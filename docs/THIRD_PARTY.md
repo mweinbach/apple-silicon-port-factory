@@ -2,7 +2,9 @@
 
 The runtime does not embed or invoke Wine, CrossOver, or D3DMetal at runtime; selected Win32/NT
 algorithms and compatibility logic ported or adapted from [Wine](https://www.winehq.org/)
-(Wine 11.23 and 12.0-rc2) and other `LGPL-2.1-or-later` references are permitted in Rust source files with
+(Wine 11.23 and 12.0-rc2) and other `LGPL-2.1-or-later` references are permitted in Rust source
+files and in Blood packages under `blood/packages/win32-*/` (plus the 6 allowlisted
+`blood/packages/port-manifest/` tables) with
 proper attribution (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
 [LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). External components fall into three groups:
 universal runtime/build libraries, optional shallow clones in the gitignored `third_party/` folder
@@ -127,6 +129,10 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 Original repository code remains dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](../LICENSE-MIT),
 [LICENSE-APACHE](../LICENSE-APACHE)). Portions ported or adapted from open-source `LGPL-2.1-or-later`
 references — in particular **[Wine](https://www.winehq.org/)** (reference versions 11.23 and 12.0-rc2,
-`https://gitlab.winehq.org/wine/wine`) — are permitted in Rust source files and governed by
-`LGPL-2.1-or-later` ([LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). Ported files must retain clear
-upstream attribution notices and be recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+`https://gitlab.winehq.org/wine/wine`) — are permitted in Rust source files and under
+`blood/packages/win32-*/` (plus the 6 allowlisted `blood/packages/port-manifest/` tables), governed
+by `LGPL-2.1-or-later` ([LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). Ported files must retain clear
+upstream copyright/origin attribution notices (and, under `blood/packages/win32-*/`, per-file
+`SPDX-License-Identifier: LGPL-2.1-or-later` headers) and be recorded in
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Non-`win32` Blood core packages remain
+strictly `MIT OR Apache-2.0` (so `d3d12-replay` stays `MIT OR Apache-2.0`).

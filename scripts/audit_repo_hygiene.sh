@@ -669,12 +669,20 @@ else
     ok "Zero duplicate top-byte handle tags across blood/packages/win32-*/"
 fi
 
-# 10. Blood packages must stay free of unexpected LGPL/Wine attribution headers
+# 10. Blood packages must enforce the LGPL-2.1-or-later / Wine attribution policy:
+# - Reject `SPDX-License-Identifier: GPL-` everywhere under blood/packages/.
+# - Outside blood/packages/win32-*/: strict deny except the 6 port-manifest files,
+#   negated clean-room disclaimer comments, and the exact filename literals
+#   `"licenses/LICENSE-LGPL-2.1"` / `"LICENSE-LGPL-2.1"` in port-factory/ and factory-bundle/.
+# - Inside blood/packages/win32-*/: allow LGPL/Wine attribution markers only when the
+#   first 20 lines include both `// SPDX-License-Identifier: LGPL-2.1-or-later` and an
+#   explicit upstream copyright/origin comment (`Copyright`, `Derived from`, `Ported from`,
+#   or `Upstream:`).
 echo "[10/10] Checking blood/packages/ for unexpected LGPL/Wine attribution headers..."
 if [[ ! -d blood/packages ]]; then
     fail "blood/packages directory is missing"
 else
-    BLOOD_LGPL_HITS="$(python3 - <<'PY'
+    BLOOD_LGPL_OUT="$(python3 - <<'PY'
 import os, re
 
 # Exact 6 Wine-derived static data-table/lookup files in blood/packages/port-manifest/.
@@ -688,7 +696,14 @@ ALLOWLIST = {
     "blood/packages/port-manifest/d3dx_forwards.blood",
     "blood/packages/port-manifest/d3dx_forwards_data.blood",
 }
+LICENSE_FILENAME_PKGS = {"port-factory", "factory-bundle"}
 
+gpl_spdx_re = re.compile(r"SPDX-License-Identifier\s*:\s*GPL-", re.IGNORECASE)
+spdx_lgpl_re = re.compile(r"^\s*//+\s*SPDX-License-Identifier:\s*LGPL-2\.1-or-later\s*$")
+origin_re = re.compile(
+    r"(?:\bCopyright\b|\bDerived\s+from\b|\bPorted\s+from\b|\bUpstream:)",
+    re.IGNORECASE,
+)
 marker_re = re.compile(
     r"\bLGPL|\bWine\s+project\s+authors\b|\bCodeWeavers\b|\bJulliard\b",
     re.IGNORECASE,
@@ -701,13 +716,12 @@ lgpl_disclaimer_re = re.compile(
 )
 
 hits = []
+win32_lgpl_count = 0
 for root, dirs, files in os.walk("blood/packages"):
     dirs[:] = sorted(d for d in dirs if d != ".blood")
     for fn in sorted(files):
         fp = os.path.join(root, fn)
         rel = fp.replace("\\", "/")
-        if rel in ALLOWLIST:
-            continue
         try:
             with open(fp, "rb") as fh:
                 data = fh.read()
@@ -715,24 +729,67 @@ for root, dirs, files in os.walk("blood/packages"):
             continue
         if b"\x00" in data[:4096]:
             continue
-        for idx, line in enumerate(data.decode("utf-8", errors="ignore").splitlines(), 1):
-            is_comment = line.lstrip().startswith(("//", "/*", "*", "#"))
-            for m in marker_re.finditer(line):
+        lines = data.decode("utf-8", errors="ignore").splitlines()
+        for idx, line in enumerate(lines, 1):
+            if gpl_spdx_re.search(line):
+                hits.append(f"{rel}:{idx}: forbidden GPL SPDX header: {line.strip()}")
+        if rel in ALLOWLIST:
+            continue
+        parts = rel.split("/")
+        pkg = parts[2] if len(parts) >= 4 else ""
+        in_win32 = pkg.startswith("win32-")
+        allow_lic_literal = pkg in LICENSE_FILENAME_PKGS
+
+        file_markers = []
+        for idx, line in enumerate(lines, 1):
+            scan_line = line
+            if allow_lic_literal:
+                scan_line = scan_line.replace('"licenses/LICENSE-LGPL-2.1"', '""').replace('"LICENSE-LGPL-2.1"', '""')
+            is_comment = scan_line.lstrip().startswith(("//", "/*", "*", "#"))
+            for m in marker_re.finditer(scan_line):
                 tok = m.group(0).lower()
-                if is_comment and tok.startswith("lgpl") and lgpl_disclaimer_re.search(line[:m.start()]):
+                if is_comment and tok.startswith("lgpl") and lgpl_disclaimer_re.search(scan_line[:m.start()]):
                     continue
-                hits.append(f"{rel}:{idx}: {line.strip()}")
+                file_markers.append((idx, line.strip()))
                 break
 
+        if not file_markers:
+            continue
+        if in_win32:
+            head = lines[:20]
+            has_spdx = any(spdx_lgpl_re.match(l) for l in head)
+            has_origin = any(
+                l.lstrip().startswith(("//", "/*", "*")) and origin_re.search(l)
+                for l in head
+            )
+            if has_spdx and has_origin:
+                win32_lgpl_count += 1
+            else:
+                missing = []
+                if not has_spdx:
+                    missing.append("// SPDX-License-Identifier: LGPL-2.1-or-later")
+                if not has_origin:
+                    missing.append("upstream copyright/origin comment")
+                first_idx, first_line = file_markers[0]
+                hits.append(
+                    f"{rel}:{first_idx}: missing {', '.join(missing)} in first 20 lines: {first_line}"
+                )
+        else:
+            for idx, text in file_markers:
+                hits.append(f"{rel}:{idx}: {text}")
+
+print(win32_lgpl_count)
 for h in hits[:30]:
     print(h)
 PY
 )"
+    WIN32_LGPL_COUNT="$(printf '%s\n' "$BLOOD_LGPL_OUT" | head -n 1)"
+    BLOOD_LGPL_HITS="$(printf '%s\n' "$BLOOD_LGPL_OUT" | tail -n +2)"
     if [[ -n "$BLOOD_LGPL_HITS" ]]; then
         fail "Unexpected LGPL/Wine attribution header(s) in blood/packages/:"
         echo "$BLOOD_LGPL_HITS" | sed 's/^/         /'
     else
-        ok "Zero unexpected LGPL/Wine attribution headers in blood/packages/ (6 port-manifest files allowlisted)"
+        ok "Zero unexpected LGPL/Wine attribution headers in blood/packages/ (6 port-manifest files allowlisted; ${WIN32_LGPL_COUNT} LGPL-2.1-or-later file(s) in win32-*/)"
     fi
 fi
 

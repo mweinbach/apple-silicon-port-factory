@@ -334,7 +334,7 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ---
 
-## Blood `0.0.20` Workspace (`blood/`)
+## Blood `0.0.21` Workspace (`blood/`)
 
 - [x] Embed `port-dll-tables` (`7,916` versioned forwards + `4,585` Wine 12 rows via
       `tools/gen_blood_dll_tables.py`), add clean-room `win32-wldap32` and `win32-steam` (`123`

@@ -22,11 +22,13 @@ See [the comparison instructions](docs/THIRD_PARTY.md#wine-reference-and-export-
   `LICENSE-LGPL-2.1` in this repository).
 - **Scope & Modifications:** Selected Windows API, NT syscall/runtime, cryptography/PKI, and
   Win32 subsystem algorithms, data tables, and compatibility logic may be ported or adapted from
-  Wine into idiomatic Rust (primarily under `crates/win32-rt/` and related runtime crates) to run
-  natively on Apple Silicon (macOS/iOS) primitives without running Wine at runtime. Files
-  containing code ported or derived from Wine carry upstream attribution notices and remain
-  governed by `LGPL-2.1-or-later`; original files written independently remain dual-licensed
-  under `MIT OR Apache-2.0`.
+  Wine into idiomatic Rust (primarily under `crates/win32-rt/` and related runtime crates) or Blood
+  (under `blood/packages/win32-*/`, plus the 6 static data-table/lookup files under
+  `blood/packages/port-manifest/`) to run natively on Apple Silicon (macOS/iOS) primitives without
+  running Wine at runtime. Files containing code ported or derived from Wine carry upstream
+  attribution notices (and, under `blood/packages/win32-*/`, per-file
+  `SPDX-License-Identifier: LGPL-2.1-or-later` headers) and remain governed by `LGPL-2.1-or-later`;
+  original files written independently remain dual-licensed under `MIT OR Apache-2.0`.
 
 The sparse best-fit mappings in `crates/win32-rt/src/kernel32/string/bestfit.rs`
 derive from the pinned Wine 12.0-rc2 `nls/c_*.nls` files. Wine's
@@ -248,13 +250,18 @@ For a published binary, download the matching source from the same
 [release](https://github.com/mweinbach/apple-silicon-port-factory/releases)
 or check out the exact `git_commit` recorded in Runtime/sdk-manifest.json.
 The source route supplies both the modified library and the other code needed
-to relink it. With the Rust targets and Apple tools described in docs/RELEASE.md,
-edit the library sources, then run `scripts/build_runtime_sdk.sh --with-ios NewRuntime`.
-This rebuilds the runner and generates the linkable objects in
-`NewRuntime/lib/{macos,ios}/libport_loader.a`. Rebuild your own app using the
-new SDK and your own signing identity. Game content and proprietary tools are
-separate. Redistributors must provide matching source and relinking materials
-alongside their binaries, including any additional changes.
+to relink it. For Rust/Cargo builds, install the Rust targets and Apple tools
+described in docs/RELEASE.md, edit the library sources, then run
+`scripts/build_runtime_sdk.sh --with-ios NewRuntime` to rebuild the runner and
+generate the linkable objects in `NewRuntime/lib/{macos,ios}/libport_loader.a`.
+For Blood workspace builds, install the matching Blood toolchain (`blood 0.0.21`)
+and Apple Clang, edit `blood/packages/win32-*/` or `blood/packages/port-manifest/`,
+then rebuild and relink from `blood/` with
+`blood build port_runner.main --release --opt 3 --lto thin` (and similarly
+`port_factory.main`). Rebuild your own app using the new SDK or binaries and
+your own signing identity. Game content and proprietary tools are separate.
+Redistributors must provide matching source and relinking materials alongside
+their binaries, including any additional changes.
 
 ## Optional integrations
 

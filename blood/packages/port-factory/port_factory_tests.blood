@@ -2662,14 +2662,14 @@ test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and stea
         let sr = run_args(["sdk-refresh-manifest", sdk.clone(), "--json"])
         std.r#test.assert_msg(sr.exit_code == 0, "sdk-refresh-manifest failed: ${sr.stdout}\n${sr.stderr}")
         let sr_env = factory_json.parse_envelope(sr.stdout)?
-        assert sr_env.data.get("files") is .Some(v) && v.as_u64() == .Some(34u64)
+        assert sr_env.data.get("files") is .Some(v) && v.as_u64() == .Some(35u64)
 
         let sv_ok = run_args(["sdk-verify", sdk.clone(), "--json"])
         std.r#test.assert_msg(sv_ok.exit_code == 0, "sdk-verify failed: ${sv_ok.stdout}\n${sv_ok.stderr}")
         let si_sdk = run_args(["--runtime-sdk", sdk.clone(), "sdk-info", "--json"])
         std.r#test.assert_msg(si_sdk.exit_code == 0, "sdk-info sdk failed: ${si_sdk.stdout}\n${si_sdk.stderr}")
         let si_env = factory_json.parse_sdk_info_envelope(si_sdk.stdout)?
-        assert si_env.data is .Some(sd) && sd.mode == "sdk" && sd.verified && sd.files == .Present { value: 34u64 }
+        assert si_env.data is .Some(sd) && sd.mode == "sdk" && sd.verified && sd.files == .Present { value: 35u64 }
         assert run_args(["--runtime-sdk", sdk.clone(), "sdk-info"]).stdout.contains("mode               : sdk")
 
         // Mutation invalidates sdk-verify with exit 4; re-refresh repairs it.
@@ -2969,5 +2969,10 @@ test "bundle-app --aot-dir copies existing .aot files without invoking prewarm a
         assert ba.stdout.contains("prewarmed disk cache (1 .aot file(s)")
         assert std.sys.Fs.exists(std.path.join(app, "Contents/Resources/AotCache/demo.exe-0000000000000001.aot"))?
         assert !std.sys.Fs.exists(std.path.join(app, "Contents/Resources/AotCache/demo.exe-0000000000000001.pcmap"))?
+        for lic in ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+            let lic_p = std.path.join(std.path.join(app, "Contents/Resources/Licenses"), lic)
+            std.r#test.assert_msg(port_manifest.is_regular_file(lic_p), "missing staged license file: $lic")
+            assert std.sys.Fs.read(lic_p)?.len() > 0u64
+        }
     }
 }

@@ -109,9 +109,9 @@ under [Baseline test health](#3-baseline-test-health).
 | **Audio (`win32-rt/src/audio`, `wwise-audio`)** | Working | Shared-mode WASAPI render + capture (`eCapture`/`eAll` + `IAudioCaptureClient`) on CoreAudio (48 kHz float32, device hotplug/invalidation, Mach RT scheduling, `mmdevapi` `ActivateAudioInterfaceAsync` + `IAudioSessionManager`/`IAudioSessionManager2`/`IAudioSessionControl2`/`ISimpleAudioVolume` + `avrt`, DualSense `PKEY_Device_ContainerId` pairing, deadlock-free parallel tests). `wwise-audio` is decoupled via `AudioDataSource` (`northlight` feature optional), implements Wwise 2022.1 `.bnk`/`.wem` parsing, Vorbis decoding, 3D spatialization, music engine, 21 source/effect DSP plugins, exact `CAkBus::IsMixingBus` pass-through bus folding (resolving bus `1134869537`), continuous fade-in→fade-out handoff, and a real partitioned overlap-add FFT convolver decoding Wwise `00 04 02 00` BFloat16 & `00 04 00 00` Float32 Convolution Reverb IRs (**88/88** lib + **4/4** integration tests). | Real-world virtual-voice threshold edge cases and live multi-game Wwise bank coverage remain ongoing validation targets. |
 | **Factory CLI (`port-factory`)** | Working | `cargo opsdb --` provides ops DB sync/query, Win32 DB sync/audit, `doctor` checks six generated TSVs (five cross-target plus `isa_coverage.tsv` on `aarch64` macOS), validates `compatibility.tsv`, and checks source references and the published catalog counts, PE scanner, `aot-prewarm`, anti-cheat/.NET/shader/app audits, `scaffold-op`, `scaffold-dll`, prototype Rust `aot`/`aot-crate`, VFS resolver, native ARM64 `DepotDownloader` management (`steam-setup`, `steam-scan`, `steam-download` with `--qr`/`--validate`, one-command `steam-port`), [native SwiftUI ASPF.app](OPS_DB.md#aspf-for-macos) via `launcher-app` and a development-only loopback UI via `launcher`, macOS 27+ `.app` bundler (`steam-convert`: release `port-runner` + `dxil-metald` + curated `games/<id>/game.toml` + prewarmed `AotCache` + dependency-checked `Contents/Frameworks/` dylibs + portable Tier-1 `ShaderCache` excluding host `*.mtl4a`; keeps `Contents/Resources/` strictly read-only via `*_FALLBACK*` while routing mutable caches and saves to per-app containers), and `bundles` / `bundle-verify` / `bundle-export` with local signing and deployment checks. | Prototype Rust source transpiler (`aot`/`aot-crate`) targets small C-leaf DLLs (like `zlib1.dll`); large games use `x86-runtime`'s ARM64 block JIT + `.aot` cache (`--max-fns 0`). |
 
-### Experimental Blood `0.0.20` workspace (`blood/`)
+### Experimental Blood `0.0.21` workspace (`blood/`)
 
-An incremental Blood `0.0.20` rewrite workspace lives alongside `crates/` under
+An incremental Blood `0.0.21` rewrite workspace lives alongside `crates/` under
 [`blood/`](../blood/README.md) ([`blood/workspace.blood`](../blood/workspace.blood)). It is tracked
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood).
@@ -168,12 +168,14 @@ remain outside Blood).
     Both `.app` bundles pass pre- and post-launch `codesign --verify --deep --strict` and
     `bundle-verify` (`10/10` and `11/11`).
 - **Honest hard limits:**
-  1. Clean-room `MIT OR Apache-2.0` `win32-*` vs. Rust's `3.48M` LOC `crates/win32-rt/src/`
-     (`68.2%` Wine-derived copyleft across `625` DLLs; `wine --limit 100` `0/100`).
-  2. `blood 0.0.20` `--emit staticlib` / `ld_flags` limitation: macOS static AOT uses signed
-     `Contents/Frameworks/libaot_*.dylib`, and `ios/PortHost` staticlib linking awaits a toolchain
-     fix. Pin `blood 0.0.20` by prepending `~/.blood/toolchains/v0.0.20` to `PATH` whenever a newer
-     host default (such as `0.0.21`) is installed, until the workspace is migrated.
+  1. `blood/packages/win32-*` now permits `LGPL-2.1-or-later` Wine-derived ports (with per-file SPDX
+     and upstream copyright/origin headers) alongside clean-room `MIT OR Apache-2.0` code, though
+     coverage currently trails Rust's `3.48M` LOC `crates/win32-rt/src/`.
+  2. `blood 0.0.21` `--emit staticlib` / `Ffi.ios` / `ld_flags` limitation: `0.0.21` still lacks
+     `Ffi.ios`, rejects `--emit staticlib` when active `Link` blocks declare `frameworks`/`libs`,
+     and restricts `ld_flags`, so macOS static AOT uses signed
+     `Contents/Frameworks/libaot_*.dylib` and `ios/PortHost` staticlib linking awaits a toolchain
+     fix.
   3. `games/alan-wake-2/crates/aw2-game` bespoke AW2 decompilation target remains separate from
      universal `port-runner`.
   4. `d3dcompiler_47` `D3DCompile*`, opt-in `PORT_DXR` (`RS_LOCAL_ROOT_SIGNATURE` / full

@@ -21,7 +21,7 @@ FNV1A_64_OFFSET = 0xCBF29CE484222325
 FNV1A_64_PRIME = 0x100000001B3
 FNV1A_64_MASK = 0xFFFFFFFFFFFFFFFF
 
-# Keep in sync with scripts/audit_repo_hygiene.sh [10/10].
+# Keep strict for port-dll-tables/ (matches non-win32 rule in scripts/audit_repo_hygiene.sh [10/10]).
 FORBIDDEN_ATTRIBUTION_RE = re.compile(
     r"\bLGPL|\bWine\s+project\s+authors\b|\bCodeWeavers\b|\bJulliard\b",
     re.IGNORECASE,

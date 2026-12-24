@@ -34,7 +34,7 @@ issues, and proposed optimizations, each tied to the code it would touch.
 ## Architecture
 
 This is a single, self-contained monorepo (zero git submodules; `db/` catalogs are plain text and
-only the large Alan Wake 2 analysis tables are stored via Git LFS). Universal runtime code lives in `crates/`; an incremental experimental Blood `0.0.20` workspace
+only the large Alan Wake 2 analysis tables are stored via Git LFS). Universal runtime code lives in `crates/`; an incremental experimental Blood `0.0.21` workspace
 lives alongside it in [`blood/`](blood/README.md) ([`blood/workspace.blood`](blood/workspace.blood));
 per-game manifests and
 opt-in game targets live in `games/<id>/` (currently including **Overwatch** and **Alan Wake 2**,
@@ -273,7 +273,7 @@ We want this framework to be easy to expand — adding support for a new game us
 - **Project board:** [current work, known issues and proposed optimizations](https://mweinbach.craft.me/aspc-whats-next)
 - **Full docs index:** [docs/README.md](docs/README.md)
 - **Contributing & agent guide:** [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
-- **Blood workspace (`0.0.20`):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
+- **Blood workspace (`0.0.21`):** [blood/README.md](blood/README.md) · [blood/workspace.blood](blood/workspace.blood)
 - **Direction & planning:** [End Goal](docs/END_GOAL.md) · [What's Needed](docs/WHATS_NEEDED.md) · [What's Next](docs/WHATS_NEXT.md) · [ToDos](docs/TODOS.md)
 - **Current status & roadmap:** [docs/STATUS.md](docs/STATUS.md) · [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Graphics & shaders:** [docs/D3D12.md](docs/D3D12.md) · [docs/SHADERS.md](docs/SHADERS.md)

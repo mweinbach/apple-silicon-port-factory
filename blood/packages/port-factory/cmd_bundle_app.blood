@@ -700,6 +700,21 @@ priv fn cmd_bundle_app(
             }
             copy_file_cow(wine_src, std.path.join(wine_dir, "wine12_exports.tsv"), "copy wine12_exports.tsv")?
         }
+        // Stage repository (or Runtime SDK) license and third-party notice files into
+        // `Contents/Resources/Licenses/` when present, matching Rust `bundle_common.rs`.
+        let is_sdk = port_manifest.is_regular_file(std.path.join(repo_root, "sdk-manifest.json"))
+        for lic_name in ["LICENSE-MIT", "LICENSE-APACHE", "LICENSE-LGPL-2.1", "THIRD_PARTY_NOTICES.md"] {
+            let lic_src = if is_sdk {
+                std.path.join(std.path.join(repo_root, "licenses"), lic_name)
+            } else {
+                std.path.join(repo_root, lic_name)
+            }
+            if port_manifest.is_regular_file(lic_src) {
+                let dst = std.path.join(lic_dst, lic_name)
+                copy_file_cow(lic_src, dst, "copy $lic_name")?
+                let _ = run_tool_checked("/bin/chmod", ["0644", dst], "chmod $lic_name")?
+            }
+        }
     }
 
     // Copy/clone runner executable.

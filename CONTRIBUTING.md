@@ -100,7 +100,7 @@ cargo test -p win32-rt --lib --target aarch64-apple-darwin -- d3d11 misc::vulkan
 cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
 ```
 
-For changes under the incremental Blood `0.0.20` workspace (`blood/`), follow
+For changes under the incremental Blood `0.0.21` workspace (`blood/`), follow
 [blood/README.md](blood/README.md) (keep `blood/packages/` game-agnostic, run `blood check`,
 `blood lint`, and `blood test` from `blood/` rather than inside a member directory, and never commit
 `.blood/` stores or compiled native artifacts).

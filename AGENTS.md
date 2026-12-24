@@ -172,7 +172,7 @@ Key host paths and env vars:
 
 ### Blood packages
 
-The incremental Blood `0.0.20` rewrite workspace lives under `blood/` (see
+The incremental Blood `0.0.21` rewrite workspace lives under `blood/` (see
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood) for
 layout, store, and FFI rules). Blood packages use `package.blood` / `workspace.blood` manifests
 alongside `.blood` source files (the local `.blood/` compiler store and native build objects are
@@ -298,7 +298,7 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 |---|---|
 | `README.md` | High-level project overview and quick start |
 | [`docs/README.md`](docs/README.md) | Full index of top-level guides in `docs/` grouped by subsystem |
-| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.20` workspace layout, store workflow, FFI, and manifest rules |
+| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.21` workspace layout, store workflow, FFI, and manifest rules |
 | `docs/END_GOAL.md` | What "done" looks like, finish-line criteria, and explicit non-goals |
 | `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps across crates |
 | `docs/WHATS_NEXT.md` | Ordered immediate execution plan from right now forward |

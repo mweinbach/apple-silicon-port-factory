@@ -1,11 +1,11 @@
-# Apple Silicon Port Factory — Blood Workspace (`0.0.20`)
+# Apple Silicon Port Factory — Blood Workspace (`0.0.21`)
 
-Incremental Blood `0.0.20` rewrite workspace living alongside the existing Rust `crates/` via
-`blood/workspace.blood` (`members: ["packages/*"]`). Target toolchain: **`blood 0.0.20`**
-(`blood 0.0.20 (#9858feae, store vintage #c0ae8ad1)`), with Clang 16+ on macOS arm64 (default
-codegen targets `apple-m1`, macOS 15.0 deployment target). If a newer host default (such as
-`0.0.21`) is installed, prepend `PATH="$HOME/.blood/toolchains/v0.0.20:$PATH"` until the workspace
-is migrated.
+Incremental Blood `0.0.21` rewrite workspace living alongside the existing Rust `crates/` via
+`blood/workspace.blood` (`members: ["packages/*"]`). Target toolchain: **`blood 0.0.21`**
+(`blood 0.0.21 (#6a1e4800, store vintage #84dcf744)`), with Clang 16+ on macOS arm64 (default
+codegen targets `apple-m1`, macOS 15.0 deployment target). Because `0.0.21` uses a new store
+vintage (`#84dcf744`), build a fresh `blood/.blood` store rather than reusing a `0.0.20`
+(`#c0ae8ad1`) store.
 
 ```text
 blood/
@@ -15,7 +15,7 @@ blood/
     versioned_forwards.tsv # extracted versioned DLL forwarders (tools/gen_win32_forwards.py)
   packages/
     <name>/                # 125 universal Blood library or app packages
-      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.20 rejects `../`)
+      native/              # optional package-local C, ObjC, and ARM64 ASM shims (0.0.21 rejects `../`)
 ```
 
 ---
@@ -80,7 +80,7 @@ Build from `blood/` (write outputs outside the repo, e.g. `/tmp`, and remove aft
 
 ```sh
 cd blood
-export PATH="$HOME/.blood/toolchains/v0.0.20:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.21:$PATH"
 blood build packages/port-runner  -o /tmp/port-runner
 blood build packages/port-factory -o /tmp/port-factory
 blood build packages/d3d12-replay -o /tmp/d3d12-replay
@@ -92,7 +92,7 @@ All three emit `Mach-O 64-bit executable arm64` linking only Apple system librar
 | Binary (CLI banner) | Size | `otool -L` system libs / frameworks | Summary |
 |---|---:|---|---|
 | `port-runner 0.2.0 (blood)` | `22.69 MiB` (`23,789,091` B, `cc86cd425`) | `21` Apple-only: `/usr/lib/{libz.1,libresolv.9,libSystem.B,libobjc.A}.dylib` + `Security`, `CoreFoundation`, `Foundation`, `VideoToolbox`, `CoreVideo`, `CoreMedia`, `GameController`, `CoreHaptics`, `IOKit`, `AudioToolbox`, `CoreAudio`, `AVFoundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `AppKit` | Wires all **44** non-base `win32-*` packages (8 core + 28 extended incl. clean-room `win32-eos`, `win32-wldap32`, and `win32-steam` + 7 Metal 4–backed GPU shims incl. `win32-d3d10` and `win32-d3d12-com` + `win32-window` via `--window` / `--headless` / `PORT_HEADLESS=0`, headless default on CLI and windowed default inside `.app` bundles; `156` `BUILTIN_DLL_NAMES` plus embedded `port-dll-tables` from `blood/data/versioned_forwards.tsv` [`7,916` rows, `59` DLLs] and `db/wine12_exports.tsv` [`4,585` rows, `96` DLLs]). Includes MSVC SEH/FH4/FH3 and RTTI unwind support, permanent GPR/XMM pinning (`new_pinned()`), `ExtPinnedStubBank`, `942/942` `Arm64` ISA coverage (`647` EVEX + `467/467` decoded VEX + `34` `fast_loops` kernels + static `PORT_INTERP_ARM64`), `30` inline ARM64 `APFT` fast thunks (`PORT_FAST_THUNKS`), boxed per-thread `RunnerJitSlot`, 64-shard call-count tracing, default-on LSE2 TSO JIT/AOT on `LSE2 + LRCPC2` hosts, hot/cold split v9 `.aot` cache (`--prewarm-aot`, `--aot-opt`, `--no-aot-lse2`, `--emit-static-o`, `--aot-only`, `--aot-pcmap`), signed `Contents/Frameworks/libaot_*.dylib` v7 static descriptors with `PortStaticExeBase`, Tier-2 `MTL4Archive` + read-only runtime Tier-1 `.metallib` `StageCache`, and `.app` bundle auto-discovery with container isolation under `$HOME/Library/Application Support/PortFactory/Containers/<bundle_id>/`. Intentionally omits `.Process` (`CreateProcess{A,W}` returns `ERROR_NOT_SUPPORTED`). |
-| `port-factory 0.1.0 (blood)` | `12.87 MiB` (`13,495,890` B, `cf393eff3`) | `13` Apple-only: `/usr/lib/{libz.1,libSystem.B,libobjc.A}.dylib` + `VideoToolbox`, `CoreVideo`, `CoreMedia`, `CoreFoundation`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit` | **`83`** ported canonical commands, **`7`** honest `rc=2` Rust-crate-only unimplemented commands (`aot`, `aot-crate`, `cubin-audit`, `launcher`, `launcher-app`, `scaffold-op`, `scaffold-dll`); `SDK_REQUIRED_FILES` is `32` (vs. Rust `33`). Includes macOS `.app` packaging via `bundle-app` (with `--aot-dir` reuse, `--precompiled-shaders`, symlink pruning, APFS CoW `cp -cR`, and `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), `steam-convert <src> --format app`, `pc-map`, GPU/shader/frame audits, `bundle-verify`, and `doctor --repo .` reporting **`11/11`** (`0` failed/drifted, `0` skipped; `cf393eff3`). |
+| `port-factory 0.1.0 (blood)` | `12.87 MiB` (`13,495,890` B, `cf393eff3`) | `13` Apple-only: `/usr/lib/{libz.1,libSystem.B,libobjc.A}.dylib` + `VideoToolbox`, `CoreVideo`, `CoreMedia`, `CoreFoundation`, `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreGraphics`, `IOKit` | **`83`** ported canonical commands, **`7`** honest `rc=2` Rust-crate-only unimplemented commands (`aot`, `aot-crate`, `cubin-audit`, `launcher`, `launcher-app`, `scaffold-op`, `scaffold-dll`); `SDK_REQUIRED_FILES` is `33` (matching Rust `33`). Includes macOS `.app` packaging via `bundle-app` (staging `Contents/Resources/Licenses/` alongside `--aot-dir` reuse, `--precompiled-shaders`, symlink pruning, APFS CoW `cp -cR`, and `--static-aot` linking `.aot.o` into signed `Contents/Frameworks/libaot_*.dylib` with zero `allow-jit`), `steam-convert <src> --format app`, `pc-map`, GPU/shader/frame audits, `bundle-verify`, and `doctor --repo .` reporting **`11/11`** (`0` failed/drifted, `0` skipped; `cf393eff3`). |
 | `d3d12-replay 0.2.0` *(manifest `0.1.0`)* | `5.40 MiB` (`5,664,054` B, `cf393eff3`) | `10` Apple-only: `/usr/lib/{libz.1,libSystem.B,libobjc.A}.dylib` + `Foundation`, `Metal`, `MetalFX`, `QuartzCore`, `CoreFoundation`, `CoreGraphics`, `IOKit` | Tier-2 live Metal 4 replay (streaming `Writer`, `mmap` trace, RGB8 golden compat, explicit nil-fragment mesh PSO validation), `--shaders`, and `--golden` (Apple `CommonCrypto` `CC_SHA256` via `native/sha256_apple.c`, zero `std.crypto`). |
 
 ### AOT caching, static `.aot.o` dylibs & macOS `.app` bundling
@@ -122,8 +122,9 @@ Build a self-contained macOS `.app` bundle using `port-factory bundle-app` (or `
 - **Deterministic PE bases:** `port-mapper` hints each module's preferred base and, when occupied
   (e.g. inside the dyld shared cache), probes a deterministic FNV-1a-seeded slot in
   `[0x90_0000_0000, 0xF0_0000_0000)` so offline AOT keys match across every run.
-- **Static AOT packaging (`0.0.20` limitation):** `blood 0.0.20` rejects `--emit staticlib` on
-  packages with embedded `-l`/`-framework` link flags and restricts `ld_flags`. On macOS,
+- **Static AOT packaging (`0.0.21` limitation):** `blood 0.0.21` still lacks an `Ffi.ios` field,
+  rejects `--emit staticlib` on packages with active `-l`/`-framework` link flags, and restricts
+  `ld_flags` (in addition, 5 packages keep `c_sources` only under `macos:`). On macOS,
   `--static-aot` emits v7 `StaticAotModuleDesc` objects (`136` bytes, appending 128-bit
   `codegen_hash_lo`/`hi`) and links each `.aot.o` via
   `xcrun clang -arch arm64 -dynamiclib -Wl,-U,_port_static_aot_register_desc -Wl,-U,_port_static_aot_host_xfer`
@@ -239,14 +240,14 @@ Run all workspace commands **from `blood/`** (the directory containing `workspac
 
 ```sh
 cd blood
-export PATH="$HOME/.blood/toolchains/v0.0.20:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.21:$PATH"
 blood check --all-errors
 blood lint
-blood test
+blood test packages/<name>   # run per package/file (workspace-wide `blood test --list` still hangs in 0.0.21)
 ```
 
 - **Never run `blood check`, `blood test`, or `blood load` inside a member directory**
-  (`blood/packages/<name>`). Blood `0.0.20` writes `.blood/store-main/` into the current working
+  (`blood/packages/<name>`). Blood `0.0.21` writes `.blood/store-main/` into the current working
   directory instead of ascending to `blood/.blood/`, leaving a stray `<member>/.blood/` and causing
   cold recompiles. Scope a single package from `blood/` by path (`blood test packages/port-bytes`)
   or unique name (`blood test port_bytes` — prefer the path if a short name collides with a `std`
@@ -268,7 +269,7 @@ blood test
   `*_tests.blood` files.
 - **External `pkg/*` packages are not bundled offline.** `std-store` contains only `std`, `bind`,
   `cli`, and `ws` (offline signature indexes live under `~/.blood/default/share/skill/{std,pkg}.sig`).
-  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.20` into
+  `blood pkg add <name>` fetches lazily from `anomalyco/blood` tag `v0.0.21` into
   `$XDG_CACHE_HOME/blood/pkgs` (default `~/.cache/blood/pkgs`). Note `core` is reserved
   (`blood_core` is the package name). Reuse `std.hash.{fnv1a, xxh64, crc32c}` and
   `std.compress.{deflate, gzip, zstd}` instead of rewriting them.
@@ -341,7 +342,7 @@ Even for a **local workspace member**, any package that calls into an FFI member
 dependency's `extern service` or build an executable — **while it remains a workspace root**).
 
 - **Non-root FFI-consuming workspace members:** once **any** other workspace member lists `P` in
-  `deps`, Blood `0.0.20` stops treating `P` as a root; if `P`'s tests `provide` a dependency's
+  `deps`, Blood `0.0.21` stops treating `P` as a root; if `P`'s tests `provide` a dependency's
   `extern service` (e.g. `port_guest_mem.GuestMemSys`), `P` must also declare
   `ffi: Ffi { symbols: [] }` (keeps `caps: []`, zero C symbols, zero `libs`/`frameworks`,
   `--emit staticlib`-safe; `test_caps: [.Ffi]` is invalid) **and** be reachable from a workspace
@@ -370,7 +371,7 @@ Package {
 
 ---
 
-## 7. Verified Blood `0.0.20` Systems & FFI Rules
+## 7. Verified Blood `0.0.21` Systems & FFI Rules
 
 1. **Unaligned `Ptr` UB hazard:** `std.ffi.Ptr.read<T>` and `std.ffi.MutPtr.write<T>` emit
    **naturally aligned** LLVM loads/stores (`align 2`, `align 4`, `align 8`), even though ARM64
@@ -438,14 +439,14 @@ Package {
      `libs`), `-framework` (use `frameworks`), `-ObjC`, `-Wl,-dead_strip`,
      `-Wl,-undefined,dynamic_lookup`, `-Wl,-exported_symbols_list,...`.
 
-7. **Security rule (TLS & cryptography):** Blood `0.0.20` warns that `pkg/tls`, `std.crypto`,
+7. **Security rule (TLS & cryptography):** Blood `0.0.21` warns that `pkg/tls`, `std.crypto`,
    BLAKE3 in `std.hash`, and `pkg/{bls,jwt,kzg,merkle,secp256k1}` are **unaudited — never use them
    for Schannel, certificate validation, or any production cryptography**. Back crypto/hashing/TLS
    with Apple `libSystem` (`CommonCrypto`, `arc4random_buf`) and `Security.framework` /
    `Network.framework`.
 
 8. **Missing language features & companion shims (`blood/packages/<name>/native/`):**
-   Blood `0.0.20` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
+   Blood `0.0.21` does **not** have inline `asm!`, `extern "win64"`, `@repr(C, packed)`
    (`@repr(C, nopad)` only asserts zero padding during lowering and does **not** pack), `offset_of`,
    `u128`/`i128` primitives (use `pkg/uint` or `std.u64.Wide`), `Atomic.fetch_xor` (use a CAS loop
    or `port_guest_mem`), mutable `static`/`global`/`thread_local`, `const Atomic`, or detached OS
@@ -643,14 +644,14 @@ as `THREAD_HANDLE_TAG`):
 
 ### Explicit hard limits
 
-1. **Clean-room Win32 scope vs. Rust `win32-rt`:** `blood/packages/win32-*` stays strictly
-   clean-room `MIT OR Apache-2.0`, compared with Rust's `3.48M` LOC `crates/win32-rt/src/`
-   (`68.2%` Wine-derived copyleft across `625` DLLs; `wine --limit 100` is `0/100` at `540b2396b`).
-2. **`blood 0.0.20` `staticlib` / `ld_flags` & toolchain pin:** `blood 0.0.20` rejects
-   `--emit staticlib` on packages with embedded link flags and restricts `ld_flags`, so macOS static
-   AOT uses signed `Contents/Frameworks/libaot_*.dylib` and `ios/PortHost` staticlib linking awaits
-   a toolchain fix. If a newer host default (such as `0.0.21`) is installed, prepend
-   `~/.blood/toolchains/v0.0.20` to `PATH` until the workspace is migrated.
+1. **Win32 scope vs. Rust `win32-rt`:** `blood/packages/win32-*/` now permits `LGPL-2.1-or-later`
+   Wine-derived ports (with per-file SPDX and upstream copyright/origin headers) alongside
+   clean-room `MIT OR Apache-2.0` code, though coverage currently trails Rust's `3.48M` LOC
+   `crates/win32-rt/src/`.
+2. **`blood 0.0.21` `staticlib` / `Ffi.ios` / `ld_flags`:** `blood 0.0.21` still lacks `Ffi.ios`,
+   rejects `--emit staticlib` on packages with active `frameworks`/`libs` in `Link` blocks, and
+   restricts `ld_flags`, so macOS static AOT uses signed `Contents/Frameworks/libaot_*.dylib` and
+   `ios/PortHost` `staticlib` linking awaits a toolchain fix.
 3. **Bespoke Alan Wake 2 decompilation target:** `games/alan-wake-2/crates/aw2-game` remains
    separate from universal `port-runner`.
 4. **Unimplemented / deferred runtime APIs:** `d3dcompiler_47` `D3DCompile*`, opt-in `PORT_DXR`
@@ -662,16 +663,21 @@ as `THREAD_HANDLE_TAG`):
    offline pre-bundling).
 6. **Rust-crate-only `port-factory` commands & SDK list:** `port-factory` leaves `7`
    Rust-crate-only commands unimplemented (`aot`, `aot-crate`, `cubin-audit`, `launcher`,
-   `launcher-app`, `scaffold-op`, `scaffold-dll`), and `SDK_REQUIRED_FILES` is `32` vs. Rust `33`.
+   `launcher-app`, `scaffold-op`, `scaffold-dll`); `SDK_REQUIRED_FILES` matches Rust `33/33`.
 
 ### Language & implementation notes
 
-- **Temporary `v0.0.20` ergonomics (scheduled to be restored in `v0.0.21`):** passing `view Vec<T>`
-  or `view Bytes` directly to a generic expecting `[T]` currently requires `.view_of()` (or a
-  direct method call), and calling a function returning a view into its `str` argument directly on
-  `x ?? ""`, `if`, `match`, or another such call requires binding the intermediate value with `let`
-  first. Local `.blood` caches automatically rebuild for `CACHE_FORMAT = 30` (`OLDEST_CHECKOUT_PIN`
-  is `0.0.20`).
+- **Blood `0.0.21` notes:**
+  - `blood build --symbols` emits DWARF v4 plus `.dSYM` bundles (verified clean with
+    `dwarfdump --verify`).
+  - `std.Box<T>` now exposes `view_of` and `view_of_mut` for in-place mutation (`slot` is `priv`).
+  - `is`-pattern bindings are immutable borrows (`cannot_mutate_immutable_borrow`): bind an
+    explicit local copy (`let x = x`) for `Copy` payloads or take ownership via `std.mem.take` for
+    affine payloads, then write back to the owner.
+  - Full-workspace `blood test --list` still hangs in `0.0.21`; run `blood test` per package or
+    file.
+  - `--emit staticlib --target ios-arm64` still lacks `Ffi.ios` and rejects active
+    `frameworks`/`libs` in `Link` blocks.
 
 - **`pspc.rs` vs `pspc.blood`:** `crates/port-loader/src/pspc.rs` implements opt-in offline
   PlayStation PC SDK discovery (not a binary cache), whereas
@@ -720,11 +726,15 @@ The Blood workspace follows the root [`Cargo.toml`](../Cargo.toml#L30) combined 
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for attributions and `LGPL-2.1` §6 relinking
 terms):
 
-- **Clean-room `MIT OR Apache-2.0` packages:** all `blood/packages/win32-*` packages (zero `LGPL`
-  headers; only two disclaimer comments in `win32-bink2/api.blood` and `win32-gdiplus/lib.blood`
-  noting the absence of LGPL code) and all other Blood runtime packages outside the 6 files below
-  are clean-room `MIT OR Apache-2.0` (including the `MIT OR Apache-2.0` `lewton` 0.10.2 Vorbis port
-  under `blood/packages/wwise-vorbis/lewton/`).
+- **Clean-room `MIT OR Apache-2.0` core packages:** all non-`win32` Blood packages outside the 6
+  `port-manifest` files below remain strictly clean-room `MIT OR Apache-2.0` (including the
+  `MIT OR Apache-2.0` `lewton` 0.10.2 Vorbis port under `blood/packages/wwise-vorbis/lewton/`).
+- **Wine-derived `LGPL-2.1-or-later` ports (`blood/packages/win32-*/`):** `LGPL-2.1-or-later`
+  ports derived from Wine (or ReactOS/other `LGPL-2.1-or-later` references in `crates/win32-rt/`)
+  are permitted under `blood/packages/win32-*/` when the file's first 20 lines contain both
+  `// SPDX-License-Identifier: LGPL-2.1-or-later` and a verbatim upstream copyright/origin comment.
+  Files written independently remain `MIT OR Apache-2.0`. `SPDX-License-Identifier: GPL-` remains
+  rejected everywhere in `blood/packages/`.
 - **Wine-derived `LGPL-2.1-or-later` files (`blood/packages/port-manifest/`, 6 files):**
   - `api_sets.blood` and `api_sets_data.blood` — adapted from Wine 11.23 / 12.0-rc2
     `apisetschema.spec` (`LGPL-2.1-or-later` headers).
@@ -734,13 +744,18 @@ terms):
     provenance alongside it).
   - `d3dx_forwards.blood` and `d3dx_forwards_data.blood` — derived from Wine 12.0-rc2
     `dlls/d3dx{9,10,11}_*/` (`LGPL-2.1-or-later` headers).
-- **Standalone binaries:** `port-manifest` links statically into **`port-runner`** and
-  **`port-factory`**, so those two binaries follow the repository's combined
+- **Standalone binaries:** `port-manifest` (and `win32-*/` for `port-runner`) links statically into
+  **`port-runner`** and **`port-factory`**, so those two binaries follow the repository's combined
   `(MIT OR Apache-2.0) AND LGPL-2.1-or-later` license. `d3d12-replay` does not depend on
-  `port-manifest` and remains `MIT OR Apache-2.0`.
+  `port-manifest` or `win32-*/` and remains `MIT OR Apache-2.0`.
 - **`db/wine12_exports.tsv`:** pure tabular `(module, symbol, ordinal, route, target)` metadata
   (`4,585` rows, parsed by `port-manifest/wine.blood` and embedded into `port-dll-tables` alongside
   `blood/data/versioned_forwards.tsv` via `tools/gen_blood_dll_tables.py`), not Wine source code.
-- **Automated check:** `scripts/audit_repo_hygiene.sh` `[10/10]` verifies that no file in
-  `blood/packages/` outside those 6 allowlisted `port-manifest` files contains an `LGPL` /
-  `LGPL-2.1` / `Wine project authors` / `CodeWeavers` / `Julliard` header.
+- **Automated check:** `scripts/audit_repo_hygiene.sh` `[10/10]` enforces this boundary: outside
+  `blood/packages/win32-*/`, it rejects `LGPL` / `Wine project authors` / `CodeWeavers` /
+  `Julliard` tokens except in the 6 allowlisted `port-manifest` files, negated clean-room
+  disclaimer comments, and the exact filename literals `"licenses/LICENSE-LGPL-2.1"` and
+  `"LICENSE-LGPL-2.1"` in `port-factory` and `factory-bundle`; inside `blood/packages/win32-*/`,
+  any file carrying those markers must include both `// SPDX-License-Identifier: LGPL-2.1-or-later`
+  and an explicit upstream copyright/origin comment in its first 20 lines; `SPDX-License-Identifier:
+  GPL-` is rejected everywhere.
