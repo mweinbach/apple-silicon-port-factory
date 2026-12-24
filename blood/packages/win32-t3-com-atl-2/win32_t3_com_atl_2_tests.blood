@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unit tests for Blood package `win32_t3_com_atl_2` (slot 0xAD).
+
+/// Unit tests covering metadata, `register_exports*` preservation/upgrade,
+/// ordinal bindings, `.DataPtr` GUID exports, lifecycle/idempotent destroy,
+/// all 12 DLLs, fail-closed host behavior, mock host hooks, and unaligned I/O.
+namespace win32_t3_com_atl_2
+
+priv fn t_write_cstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + s.len(), 0u8)
+}
+
+priv fn t_write_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(addr, bytes.view_of(), bytes.len())
+}
+
+priv fn t_regs(rcx: u64, rdx: u64, r8: u64, r9: u64) -> Win64Args {
+    Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+}
+
+priv fn t_call_hr(mut st: Win32T3ComAtl2State, dll: str, name: str, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(r) = dispatch_by_name(mut st, dll, name, a) else { return E_UNEXPECTED }
+    low_u32(r).cast_signed()
+}
+
+priv fn t_call_com(mut st: Win32T3ComAtl2State, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut st, fn_va, t_regs(obj, a1, a2, a3)) ?? 0u64
+}
+
+priv fn t_read_guid_raw(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
+    guest_read_guid(addr) ?? GUID_ZERO
+}
+
+test "slot 0xAD band constants and metadata counts" {
+    assert(DISPATCH_BASE == 0xFFFF_4000_AD00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(DISPATCH_BAND_END == 0xFFFF_4000_AE00_0000u64)
+    assert(EXPORT_COUNT == 267u64)
+    assert(DATA_EXPORT_COUNT == 3u64)
+    assert(TOTAL_EXPORT_COUNT == 270u64)
+    assert(ORDINAL_COUNT == 184u64)
+    assert(FORWARD_COUNT == 0u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 267u64 * 16u64)
+    assert(COM_VTABLE_BASE == 0xFFFF_4000_AD01_0000u64)
+    assert(COM_VTABLE_COUNT == 518u64)
+    assert(COM_VTABLE_END < DISPATCH_BAND_END)
+    assert(SLICE_DLL_NAMES.len() == 12u64)
+    assert(NEW_BUILTIN_DLL_NAMES.len() == 12u64)
+    assert(all_internal_dispatch_vas().len() == 518u64)
+    assert(ordinal_exports().len() == 184u64)
+    assert(export_name_by_id(0u32) == .Some("DllCanUnloadNow"))
+    assert(export_name_by_id(266u32) == .Some("SvcEntry_CiSvc"))
+    assert(export_name_by_id(267u32).is_none())
+    assert(export_dll_by_id(0u32) == .Some("actxprxy.dll"))
+    assert(export_dll_by_id(5u32) == .Some("atl.dll"))
+    assert(export_dll_by_id(57u32) == .Some("atl90.dll"))
+    assert(export_dll_by_id(266u32) == .Some("query.dll"))
+    assert(export_dll_by_id(267u32).is_none())
+    assert(ordinal_for_id(4u32) == .Some(3u16))
+    assert(ordinal_for_id(201u32) == .Some(248u16))
+    assert(ordinal_for_id(196u32) == .Some(258u16))
+    assert(ordinal_for_id(0u32).is_none())
+    for i in 0u64..EXPORT_COUNT {
+        assert(!is_ordinal_only(i.to_u32()))
+        let .Some(nm) = export_name_by_id(i.to_u32()) else {
+            assert(false)
+            continue
+        }
+        assert(!nm.starts_with("#"))
+    }
+}
+
+test "register exports validates bounds and upgrades stubs preserving concrete targets" {
+    provide { port_guest_mem.GuestMemSys } {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(RegisterError.NullBase))
+    assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(RegisterError.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(RegisterError.AddressOverflow))
+
+    let keep_va = 0xFFFF_1234_0000_0010u64
+    let keep_data = 0xFFFF_1234_0000_0020u64
+    let keep_ord_va = 0xFFFF_1234_0000_0030u64
+    reg.register_export("atl.dll", win32_abi_core.ExportKey.Name("AtlGetVersion"), win32_abi_core.ExportTarget.FnPtr(keep_va))
+    reg.register_export("oleacc.dll", win32_abi_core.ExportKey.Name("IID_IAccessible"), win32_abi_core.ExportTarget.DataPtr(keep_data))
+    reg.register_export("olepro32.dll", win32_abi_core.ExportKey.Ordinal(248u16), win32_abi_core.ExportTarget.FnPtr(keep_ord_va))
+    reg.register_export("query.dll", win32_abi_core.ExportKey.Name("CIShutdown"), win32_abi_core.ExportTarget.WineStub { module: "query.dll", key: win32_abi_core.ExportKey.Name("CIShutdown"), syscall: false })
+    reg.register_export("mtxdm.dll", win32_abi_core.ExportKey.Name("GetDispenserManager"), win32_abi_core.ExportTarget.Forward { dll: "comsvcs.dll", key: win32_abi_core.ExportKey.Name("GetDispenserManager") })
+
+    let .Ok(st) = (try new()) else {
+        assert(false)
+        return
+    }
+    let stats = register_exports_with_state(st, mut reg)
+    assert(stats.fn_added == 266u64)
+    assert(stats.data_added == 2u64)
+    assert(stats.fwd_added == 0u64)
+    assert(stats.ord_added == 183u64)
+    assert(stats.skipped_existing == 2u64)
+
+    let r_keep = (try reg.resolve_detailed("atl.dll", win32_abi_core.ExportKey.Name("AtlGetVersion"))).ok()
+    assert(r_keep is .Some(rk) && rk.target == win32_abi_core.ExportTarget.FnPtr(keep_va))
+    // Dual ordinal #34 points to the preserved concrete FnPtr
+    let r_keep_ord = (try reg.resolve_detailed("atl.dll", win32_abi_core.ExportKey.Ordinal(34u16))).ok()
+    assert(r_keep_ord is .Some(rko) && rko.target == win32_abi_core.ExportTarget.FnPtr(keep_va))
+
+    let r_data = (try reg.resolve_detailed("oleacc.dll", win32_abi_core.ExportKey.Name("IID_IAccessible"))).ok()
+    assert(r_data is .Some(rd) && rd.target == win32_abi_core.ExportTarget.DataPtr(keep_data))
+
+    let r_upg_stub = (try reg.resolve_detailed("query.dll", win32_abi_core.ExportKey.Name("CIShutdown"))).ok()
+    assert(r_upg_stub is .Some(rs) && rs.target == win32_abi_core.ExportTarget.FnPtr(export_token(230u32) ?? 0u64))
+    let r_upg_fwd = (try reg.resolve_detailed("mtxdm.dll", win32_abi_core.ExportKey.Name("GetDispenserManager"))).ok()
+    assert(r_upg_fwd is .Some(rf) && rf.target == win32_abi_core.ExportTarget.FnPtr(export_token(117u32) ?? 0u64))
+
+    // Verify all 3 data exports have valid GUID payloads in data_page
+    let dex = data_exports(st)
+    assert(dex.len() == 3u64)
+    assert(dex[0u64].name == "IID_IAccessible" && t_read_guid_raw(dex[0u64].va) == IID_IACCESSIBLE)
+    assert(dex[1u64].name == "IID_IAccessibleHandler" && t_read_guid_raw(dex[1u64].va) == IID_IACCESSIBLE_HANDLER)
+    assert(dex[2u64].name == "LIBID_Accessibility" && t_read_guid_raw(dex[2u64].va) == LIBID_ACCESSIBILITY)
+
+    // Verify clean registration adds all 267 + 3 + 184 and every ordinal matches named VA
+    let reg2 = win32_abi_core.DllRegistry.new()
+    let s2 = register_exports_with_state(st, mut reg2)
+    assert(s2.fn_added == 267u64)
+    assert(s2.data_added == 3u64)
+    assert(s2.ord_added == 184u64)
+    assert(s2.skipped_existing == 0u64)
+    for oe in ordinal_exports() {
+        let rn = (try reg2.resolve_detailed(oe.dll, win32_abi_core.ExportKey.Name(oe.label.clone()))).ok()
+        let ro = (try reg2.resolve_detailed(oe.dll, win32_abi_core.ExportKey.Ordinal(oe.ordinal))).ok()
+        assert(rn is .Some(a) && ro is .Some(b) && a.target == b.target)
+    }
+
+    assert(!st.is_destroyed())
+    st.destroy()
+    assert(st.is_destroyed())
+    st.destroy()
+    assert(data_exports(st).is_empty())
+    assert(dispatch_va(mut st, DISPATCH_BASE, t_regs(0u64, 0u64, 0u64, 0u64)).is_none())
+    assert(dispatch_va(mut st, COM_VTABLE_BASE, t_regs(0u64, 0u64, 0u64, 0u64)).is_none())
+    }
+}
+
+test "actxprxy mtxdm olesvr32 olecli32 and query dispatch semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try new()) else {
+        assert(false)
+        return
+    }
+    let buf = scratch_alloc_zero(mut s, 4096u64)
+    assert(buf != 0u64)
+
+    // actxprxy
+    assert(t_call_hr(mut s, "actxprxy.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+    let _ = dispatch_by_ordinal(mut s, "actxprxy.dll", 3u16, t_regs(buf + 1u64, buf + 17u64, 0u64, 0u64))
+    let clsid_ptr = port_guest_mem.GuestMemSys.rd_u64(buf + 17u64)
+    assert(t_read_guid_raw(clsid_ptr) == CLSID_PSFACTORY_BUFFER)
+    raw_write_guid(buf + 64u64, CLSID_PSFACTORY_BUFFER)
+    raw_write_guid(buf + 80u64, IID_ICLASS_FACTORY)
+    assert(t_call_hr(mut s, "actxprxy.dll", "DllGetClassObject", t_regs(buf + 64u64, buf + 80u64, buf + 96u64, 0u64)) == S_OK)
+    let cf = port_guest_mem.GuestMemSys.rd_u64(buf + 96u64)
+    assert(cf != 0u64)
+    assert(t_call_hr(mut s, "actxprxy.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_FALSE)
+    assert(t_call_com(mut s, cf, 2u64, 0u64, 0u64, 0u64) == 0u64)
+    assert(t_call_hr(mut s, "actxprxy.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+    // mtxdm fail-closed under Unavailable
+    port_guest_mem.GuestMemSys.wr_u64(buf + 128u64, 0xDEADu64)
+    assert(t_call_hr(mut s, "mtxdm.dll", "GetDispenserManager", t_regs(buf + 128u64, 0u64, 0u64, 0u64)) == E_NOTIMPL)
+    assert(port_guest_mem.GuestMemSys.rd_u64(buf + 128u64) == 0u64)
+
+    // olesvr32 lifecycle
+    t_write_cstr(buf + 200u64, "Paintbrush")
+    t_write_cstr(buf + 240u64, "Canvas1")
+    port_guest_mem.GuestMemSys.wr_u64(buf + 281u64, std.u64.MAX) // odd offset (unaligned)
+    assert(t_call_hr(mut s, "olesvr32.dll", "OleRegisterServer", t_regs(buf + 200u64, 0u64, buf + 281u64, 0u64)) == OLE_OK)
+    let hsrv = port_guest_mem.GuestMemSys.rd_u64(buf + 281u64)
+    assert(hsrv != 0u64 && (hsrv >> 32u64) == 0u64)
+    assert(t_call_hr(mut s, "olesvr32.dll", "OleRegisterServerDoc", t_regs(hsrv, buf + 240u64, 0u64, buf + 300u64)) == OLE_OK)
+    let hdoc = port_guest_mem.GuestMemSys.rd_u64(buf + 300u64)
+    assert(t_call_hr(mut s, "olesvr32.dll", "OleSavedServerDoc", t_regs(hdoc, 0u64, 0u64, 0u64)) == OLE_OK)
+    assert(t_call_hr(mut s, "olesvr32.dll", "OleRevokeServer", t_regs(hsrv, 0u64, 0u64, 0u64)) == OLE_OK)
+    assert(t_call_hr(mut s, "olesvr32.dll", "OleRevokeServerDoc", t_regs(hdoc, 0u64, 0u64, 0u64)) == OLE_ERROR_HANDLE)
+
+    // olecli32 lifecycle
+    assert(t_call_hr(mut s, "olecli32.dll", "OleRegisterClientDoc", t_regs(buf + 200u64, buf + 240u64, 0u64, buf + 321u64)) == OLE_OK)
+    let cdoc = port_guest_mem.GuestMemSys.rd_u64(buf + 321u64)
+    port_guest_mem.GuestMemSys.wr_u64(buf + 340u64, 1u64)
+    assert(t_call_hr(mut s, "olecli32.dll", "OleEnumObjects", t_regs(cdoc, buf + 340u64, 0u64, 0u64)) == OLE_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u64(buf + 340u64) == 0u64)
+    assert(t_call_hr(mut s, "olecli32.dll", "OleRevokeClientDoc", t_regs(cdoc, 0u64, 0u64, 0u64)) == OLE_OK)
+    assert(dispatch_by_ordinal(mut s, "olecli32.dll", 59u16, t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(0x0100u64))
+
+    // query.dll
+    port_guest_mem.GuestMemSys.wr_u32(buf + 400u64, 60u32)
+    assert(t_call_hr(mut s, "query.dll", "CIState", t_regs(0u64, 0u64, buf + 400u64, 0u64)) == CI_E_NOT_RUNNING)
+    assert(t_call_hr(mut s, "query.dll", "CIShutdown", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+    assert(t_call_hr(mut s, "query.dll", "CIState", t_regs(0u64, 0u64, buf + 400u64, 0u64)) == CI_E_SHUTDOWN)
+    port_guest_mem.GuestMemSys.wr_u32(buf + 480u64, 99u32)
+    port_guest_mem.GuestMemSys.wr_u32(buf + 484u64, 88u32)
+    assert(t_call_hr(mut s, "query.dll", "CollectCIPerformanceData", t_regs(0u64, 0u64, buf + 480u64, buf + 484u64)) == 0i32)
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 480u64) == 0u32)
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 484u64) == 0u32)
+
+    s.destroy()
+    }
+}
+
+test "comcat packager msado15 oleacc and olepro32 COM objects" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try new()) else {
+        assert(false)
+        return
+    }
+    let buf = scratch_alloc_zero(mut s, 4096u64)
+
+    // comcat
+    raw_write_guid(buf, CLSID_STD_COMPONENT_CATEGORIES_MGR)
+    raw_write_guid(buf + 16u64, IID_ICLASS_FACTORY)
+    assert(t_call_hr(mut s, "comcat.dll", "DllGetClassObject", t_regs(buf, buf + 16u64, buf + 32u64, 0u64)) == S_OK)
+    let ccf = port_guest_mem.GuestMemSys.rd_u64(buf + 32u64)
+    assert(t_call_com(mut s, ccf, 2u64, 0u64, 0u64, 0u64) == 0u64)
+    assert(t_call_hr(mut s, "comcat.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+    // packager
+    raw_write_guid(buf, CLSID_PACKAGE)
+    assert(t_call_hr(mut s, "packager.dll", "DllGetClassObject", t_regs(buf, buf + 16u64, buf + 32u64, 0u64)) == S_OK)
+    let pcf = port_guest_mem.GuestMemSys.rd_u64(buf + 32u64)
+    assert(t_call_com(mut s, pcf, 2u64, 0u64, 0u64, 0u64) == 0u64)
+    assert(t_call_hr(mut s, "packager.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+    // msado15 (alias msado60.dll lookup via export_id_by_name)
+    assert(export_id_by_name("msado60.dll", "DllGetClassObject") == .Some(114u32))
+    raw_write_guid(buf, CLSID_ADO_STREAM)
+    assert(t_call_hr(mut s, "msado15.dll", "DllGetClassObject", t_regs(buf, buf + 16u64, buf + 32u64, 0u64)) == S_OK)
+    let acf = port_guest_mem.GuestMemSys.rd_u64(buf + 32u64)
+    assert(t_call_com(mut s, acf, 2u64, 0u64, 0u64, 0u64) == 0u64)
+    assert(t_call_hr(mut s, "msado15.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+    // oleacc
+    let rlen = dispatch_by_name(mut s, "oleacc.dll", "GetRoleTextA", t_regs(9u64, buf + 100u64, 64u64, 0u64)) ?? 0u64
+    assert(rlen > 0u64)
+    let _ = dispatch_by_name(mut s, "oleacc.dll", "GetOleaccVersionInfo", t_regs(buf + 201u64, buf + 209u64, 0u64, 0u64))
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 201u64) != 0u32)
+    raw_write_guid(buf, IID_IACCESSIBLE)
+    assert(t_call_hr(mut s, "oleacc.dll", "CreateStdAccessibleObject", t_regs(0x1234u64, 0u64, buf, buf + 240u64)) == S_OK)
+    let acc = port_guest_mem.GuestMemSys.rd_u64(buf + 240u64)
+    assert(acc != 0u64)
+    let lres = dispatch_by_name(mut s, "oleacc.dll", "LresultFromObject", t_regs(buf, 0u64, acc, 0u64)) ?? 0u64
+    assert(lres > 0u64)
+    assert(t_call_hr(mut s, "oleacc.dll", "ObjectFromLresult", t_regs(lres, buf, 0u64, buf + 248u64)) == S_OK)
+    let acc2 = port_guest_mem.GuestMemSys.rd_u64(buf + 248u64)
+    assert(acc2 == acc)
+    let _ = t_call_com(mut s, acc2, 2u64, 0u64, 0u64, 0u64)
+    let _ = t_call_com(mut s, acc, 2u64, 0u64, 0u64, 0u64)
+
+    // olepro32: OleTranslateColor RGB + FontIndirect + ordinal #254
+    assert(t_call_hr(mut s, "olepro32.dll", "OleTranslateColor", t_regs(0x0011_2233u64, 0u64, buf + 301u64, 0u64)) == S_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 301u64) == 0x0011_2233u32)
+    // System color fails closed under .Unavailable
+    assert(t_call_hr(mut s, "olepro32.dll", "OleTranslateColor", t_regs(0x8000_0005u64, 0u64, buf + 301u64, 0u64)) == E_NOTIMPL)
+    raw_write_guid(buf, IID_IFONT)
+    assert(t_call_hr(mut s, "olepro32.dll", "OleCreateFontIndirect", t_regs(0u64, buf, buf + 320u64, 0u64)) == S_OK)
+    let fnt = port_guest_mem.GuestMemSys.rd_u64(buf + 320u64)
+    assert(fnt != 0u64)
+    assert(t_call_hr(mut s, "olepro32.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_FALSE)
+    assert(t_call_com(mut s, fnt, 2u64, 0u64, 0u64, 0u64) == 0u64)
+    assert(t_call_hr(mut s, "olepro32.dll", "DllCanUnloadNow", t_regs(0u64, 0u64, 0u64, 0u64)) == S_OK)
+
+    s.destroy()
+    }
+}
+
+test "atl and atl90 versions himetric devmode module registrar and inline com module" {
+    provide { port_guest_mem.GuestMemSys } {
+    let .Ok(s) = (try new()) else {
+        assert(false)
+        return
+    }
+    let buf = scratch_alloc_zero(mut s, 4096u64)
+
+    // Versions
+    assert(dispatch_by_ordinal(mut s, "atl.dll", 34u16, t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(0x0300u64))
+    assert(dispatch_by_ordinal(mut s, "atl90.dll", 34u16, t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(0x0900u64))
+    assert(export_id_by_name("atl90.dll", "AtlComModuleRegisterServer").is_none())
+    assert(export_id_by_name("atl90.dll", "AtlRegisterTypeLib").is_none())
+
+    // Per-user registration on atl90 (unaligned byte)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlGetPerUserRegistration", t_regs(0u64, 0u64, 0u64, 0u64)) == E_POINTER)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlSetPerUserRegistration", t_regs(1u64, 0u64, 0u64, 0u64)) == S_OK)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlGetPerUserRegistration", t_regs(buf + 1u64, 0u64, 0u64, 0u64)) == S_OK)
+    assert(port_guest_mem.GuestMemSys.rd_u8(buf + 1u64) == 1u8)
+
+    // HIMETRIC <-> Pixel (default 96 DPI)
+    port_guest_mem.GuestMemSys.wr_u32(buf + 17u64, 2540u32)
+    port_guest_mem.GuestMemSys.wr_u32(buf + 21u64, (-2540i32).cast_unsigned())
+    let _ = dispatch_by_name(mut s, "atl.dll", "AtlHiMetricToPixel", t_regs(buf + 17u64, buf + 33u64, 0u64, 0u64))
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 33u64).cast_signed() == 96i32)
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 37u64).cast_signed() == -96i32)
+    let _ = dispatch_by_name(mut s, "atl.dll", "AtlPixelToHiMetric", t_regs(buf + 33u64, buf + 49u64, 0u64, 0u64))
+    assert(port_guest_mem.GuestMemSys.rd_u32(buf + 49u64).cast_signed() == 2540i32)
+
+    // AtlDevModeW2A
+    let dm_w = buf + 100u64
+    let dm_a = buf + 400u64
+    t_write_wstr(dm_w, "Printer")
+    port_guest_mem.GuestMemSys.wr_u16(dm_w + 70u64, 2u16) // dmDriverExtra = 2
+    t_write_wstr(dm_w + 102u64, "Letter")
+    port_guest_mem.GuestMemSys.wr_u8(dm_w + 220u64, 0xABu8)
+    port_guest_mem.GuestMemSys.wr_u8(dm_w + 221u64, 0xCDu8)
+    assert(dispatch_by_name(mut s, "atl.dll", "AtlDevModeW2A", t_regs(dm_a, dm_w, 0u64, 0u64)) == .Some(dm_a))
+    assert(port_guest_mem.GuestMemSys.rd_u8(dm_a) == 80u8) // 'P'
+    assert(port_guest_mem.GuestMemSys.rd_u16(dm_a + 36u64) == 156u16)
+    assert(port_guest_mem.GuestMemSys.rd_u8(dm_a + 70u64) == 76u8) // 'L'
+    assert(port_guest_mem.GuestMemSys.rd_u8(dm_a + 156u64) == 0xABu8)
+    assert(port_guest_mem.GuestMemSys.rd_u8(dm_a + 157u64) == 0xCDu8)
+
+    // AtlModuleInit + CreateWndData + Term
+    let pm = buf + 700u64
+    port_guest_mem.GuestMemSys.wr_u32(pm, 240u32)
+    assert(t_call_hr(mut s, "atl.dll", "AtlModuleInit", t_regs(pm, 0u64, 0x400000u64, 0u64)) == S_OK)
+    let cwd = buf + 1000u64
+    let _ = dispatch_by_name(mut s, "atl.dll", "AtlModuleAddCreateWndData", t_regs(pm, cwd, 0xCAFEu64, 0u64))
+    assert(dispatch_by_name(mut s, "atl.dll", "AtlModuleExtractCreateWndData", t_regs(pm, 0u64, 0u64, 0u64)) == .Some(0xCAFEu64))
+    assert(dispatch_by_name(mut s, "atl.dll", "AtlModuleExtractCreateWndData", t_regs(pm, 0u64, 0u64, 0u64)) == .Some(0u64))
+    assert(t_call_hr(mut s, "atl.dll", "AtlModuleTerm", t_regs(pm, 0u64, 0u64, 0u64)) == S_OK)
+
+    // atl.dll!DllGetClassObject for CLSID_Registrar + RGS preprocessor error
+    raw_write_guid(buf + 1100u64, CLSID_REGISTRAR)
+    raw_write_guid(buf + 1116u64, IID_ICLASS_FACTORY)
+    raw_write_guid(buf + 1132u64, IID_IREGISTRAR)
+    assert(t_call_hr(mut s, "atl.dll", "DllGetClassObject", t_regs(buf + 1100u64, buf + 1116u64, buf + 1148u64, 0u64)) == S_OK)
+    let rcf = port_guest_mem.GuestMemSys.rd_u64(buf + 1148u64)
+    assert(t_call_com(mut s, rcf, 1u64, 0u64, 0u64, 0u64) == 2u64)
+    assert(t_call_com(mut s, rcf, 2u64, 0u64, 0u64, 0u64) == 1u64)
+    let v_rcf = port_guest_mem.GuestMemSys.rd_u64(rcf)
+    let ci_fn = port_guest_mem.GuestMemSys.rd_u64(v_rcf + 24u64)
+    assert(dispatch_va(mut s, ci_fn, t_regs(rcf, 0u64, buf + 1132u64, buf + 1156u64)) == .Some(i32_to_rax(S_OK)))
+    let reg_obj = port_guest_mem.GuestMemSys.rd_u64(buf + 1156u64)
+    t_write_wstr(buf + 1200u64, "HKCR { %MISSING% }")
+    let hr_rgs = low_u32(t_call_com(mut s, reg_obj, 9u64, buf + 1200u64, 0u64, 0u64)).cast_signed()
+    assert(hr_rgs == DISP_E_EXCEPTION)
+    assert(t_call_com(mut s, reg_obj, 2u64, 0u64, 0u64, 0u64) == 0u64)
+
+    // atl90 InlineComModule empty map returns S_FALSE & AtlWinModuleInit/CreateWndData/Term
+    let icm = buf + 1400u64
+    port_guest_mem.GuestMemSys.wr_u32(icm, 72u32)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlComModuleRegisterClassObjects", t_regs(icm, 1u64, 1u64, 0u64)) == S_FALSE)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlComModuleRevokeClassObjects", t_regs(0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+    let wm = buf + 1500u64
+    port_guest_mem.GuestMemSys.wr_u32(wm, 72u32)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlWinModuleInit", t_regs(wm, 0u64, 0u64, 0u64)) == S_OK)
+    let _ = dispatch_by_name(mut s, "atl90.dll", "AtlWinModuleAddCreateWndData", t_regs(wm, cwd, 0xBEEFu64, 0u64))
+    assert(dispatch_by_name(mut s, "atl90.dll", "AtlWinModuleExtractCreateWndData", t_regs(wm, 0u64, 0u64, 0u64)) == .Some(0xBEEFu64))
+    assert(t_call_hr(mut s, "atl90.dll", "AtlWinModuleTerm", t_regs(wm, 0u64, 0u64, 0u64)) == S_OK)
+
+    // typelib bad selector check & unaligned dangling pointer
+    t_write_wstr(buf + 1600u64, "\\..\\file.tlb")
+    assert(t_call_hr(mut s, "atl90.dll", "AtlLoadTypeLib", t_regs(0u64, buf + 1600u64, buf + 1664u64, buf + 1672u64)) == E_INVALIDARG)
+    assert(t_call_hr(mut s, "atl90.dll", "AtlLoadTypeLib", t_regs(0u64, 2u64, buf + 1664u64, buf + 1672u64)) == E_POINTER)
+
+    s.destroy()
+    }
+}
+
+priv layer MockAtlHost: Win32T3ComAtl2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr >= 0x1_0000u64 && is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { true }
+    fn call_guest(fn_va: u64, _args: [u64]) -> Option<u64> {
+        if fn_va == 0x0010_0000u64 { .Some(0u64) } else { .None }
+    }
+    fn current_thread_id() -> Option<u32> { .Some(42u32) }
+    fn current_process_id() -> Option<u32> { .Some(7u32) }
+    fn get_process_heap() -> u64 { 0x0020_0000u64 }
+    fn init_critical_section(_cs_va: u64) -> bool { false }
+    fn delete_critical_section(_cs_va: u64) -> bool { false }
+    fn enter_critical_section(_cs_va: u64) -> bool { false }
+    fn leave_critical_section(_cs_va: u64) -> bool { false }
+    fn sys_alloc_string_len(_src_va: u64, _len_units: u32) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn crt_malloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_realloc(_ptr: u64, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_free(_ptr: u64) -> bool { false }
+    fn variant_clear(_var_va: u64) -> Option<i32> { .None }
+    fn variant_copy_ind(_dst_va: u64, _src_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn safe_array_destroy(_psa_va: u64) -> Option<i32> { .None }
+    fn set_error_info(_reserved: u32, _err_info_va: u64) -> Option<i32> { .Some(S_OK) }
+    fn load_type_lib(_path_va: u64) -> (i32, u64) { (TYPE_E_CANTLOADLIBRARY, 0u64) }
+    fn register_type_lib(_tlib_va: u64, _full_path_va: u64, _help_dir_va: u64) -> i32 { E_NOTIMPL }
+    fn unregister_type_lib(_libid: Guid, _major: u16, _minor: u16, _lcid: u32, _syskind: u32) -> i32 { E_NOTIMPL }
+    fn ole_initialize() -> i32 { S_OK }
+    fn co_create_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _riid: Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn co_register_class_object(_clsid: Guid, _unk_va: u64, _clsctx: u32, _flags: u32) -> (i32, u32) { (E_NOTIMPL, 0u32) }
+    fn co_revoke_class_object(_cookie: u32) -> i32 { E_NOTIMPL }
+    fn create_stream_on_hglobal(_hglobal: u64, _delete_on_release: bool) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+    fn clsid_from_string(_str_va: u64) -> Option<Guid> { .None }
+    fn clsid_from_prog_id(_str_va: u64) -> Option<Guid> { .None }
+    fn comsvcs_create_dispenser_manager(_riid: Guid) -> (i32, u64) { (S_OK, 0x0055_0000u64) }
+    fn reg_create_key(_parent: u64, _subkey: str, _access: u32) -> (u32, u64) { (0u32, 0x77u64) }
+    fn reg_open_key(_parent: u64, _subkey: str, _access: u32) -> (u32, u64) { (0u32, 0x77u64) }
+    fn reg_close_key(_hkey: u64) -> u32 { 0u32 }
+    fn reg_delete_key(_parent: u64, _subkey: str) -> u32 { 0u32 }
+    fn reg_delete_tree(_parent: u64, _subkey: str) -> u32 { 0u32 }
+    fn reg_set_value(_hkey: u64, _name: Option<str>, _reg_type: u32, _data: [u8]) -> u32 { 0u32 }
+    fn get_module_handle_w(_name_va: u64) -> u64 { 0x400000u64 }
+    fn get_module_file_name_w(_hinst: u64) -> Option<(u32, Vec<u16>)> { .None }
+    fn load_resource_bytes(_hinst: u64, _name_or_id: u64, _type_name_or_id: u64) -> Option<Vec<u8>> { .None }
+    fn read_file_bytes_w(_path_va: u64, _max_bytes: u64) -> (u32, Vec<u8>) { (2u32, Vec.new()) }
+    fn open_process(_access: u32, _inherit: bool, _pid: u32) -> u64 { 0u64 }
+    fn msg_wait_for_single_object(_handle: u64, _timeout_ms: u32, _wake_mask: u32) -> u32 { WAIT_OBJECT_0 }
+    fn write_temp_package_file(_suggested_name: str, _data: [u8]) -> Option<str> { .Some("/tmp/mock.bin") }
+    fn remove_temp_package_file(_path: str) {}
+    fn get_object_type(hgdi: u64) -> u32 { if hgdi == 0x99u64 { 4u32 } else { 0u32 } }
+    fn create_dc_w(_driver_va: u64, _device_va: u64, _port_va: u64, _devmode_va: u64) -> u64 { 0x88u64 }
+    fn get_screen_dpi() -> Option<(i32, i32)> { .Some((192i32, 192i32)) }
+    fn register_clipboard_format_a(_name: str) -> u32 { 0xC001u32 }
+    fn is_clipboard_format_available(fmt: u32) -> bool { fmt == 0xC001u32 }
+    fn copy_icon(hicon: u64) -> u64 { if hicon != 0u64 { hicon + 1u64 } else { 0u64 } }
+    fn get_sys_color(index: i32) -> Option<u32> { if index == 5i32 { .Some(0x00FF_FFFFu32) } else { .None } }
+    fn load_cursor_a(_hinst: u64, _id_va: u64) -> u64 { 0u64 }
+    fn load_cursor_w(_hinst: u64, _id_va: u64) -> u64 { 0u64 }
+    fn get_class_info_ex_a(_hinst: u64, _name_va: u64, _wc_va: u64) -> u16 { 0u16 }
+    fn get_class_info_ex_w(_hinst: u64, _name_va: u64, _wc_va: u64) -> u16 { 0u16 }
+    fn register_class_ex_a(_wc_va: u64) -> u16 { 0x101u16 }
+    fn register_class_ex_w(_wc_va: u64) -> u16 { 0x102u16 }
+    fn unregister_class_atom(_atom: u16, _hinst: u64) -> bool { true }
+    fn register_window_message_w(name: str) -> u32 { if name == "WM_ATLGETHOST" { 0xC100u32 } else { 0xC101u32 } }
+    fn is_window(_hwnd: u64) -> bool { true }
+    fn is_window_visible(_hwnd: u64) -> bool { true }
+    fn is_window_enabled(_hwnd: u64) -> bool { true }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .Some(Rect { left: 10i32, top: 20i32, right: 110i32, bottom: 70i32 }) }
+    fn get_window_text_w(_hwnd: u64, _max_units: u64) -> Option<Vec<u16>> { .None }
+    fn get_window_thread_process_id(_hwnd: u64) -> (u32, u32) { (42u32, 7u32) }
+    fn window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn get_ancestor(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { true }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn get_message_w(_msg_va: u64, _hwnd: u64, _min_f: u32, _max_f: u32) -> i32 { 0i32 }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> i64 { 0i64 }
+    fn get_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop_w(_hwnd: u64, _name: str, _val: u64) -> bool { true }
+    fn remove_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _index: i32, _new_val: i64) -> i64 { 0i64 }
+    fn get_dialog_base_units() -> Option<u32> { .Some(0x0010_0008u32) }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { true }
+    fn is_dialog_message_w(_hwnd: u64, _msg_va: u64) -> bool { false }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { true }
+    fn create_dialog_indirect_param_w(_hinst: u64, _tmpl_va: u64, _owner: u64, _dlgproc_va: u64, _init: i64) -> u64 { 0x333u64 }
+    fn dialog_box_indirect_param_w(_hinst: u64, _tmpl_va: u64, _owner: u64, _dlgproc_va: u64, _init: i64) -> i64 { 0i64 }
+}
+
+test "mock host layer routes mtxdm olecli32 olepro32 and atl hooks" {
+    provide { port_guest_mem.GuestMemSys, MockAtlHost } {
+        let .Ok(s) = (try new()) else {
+            assert(false)
+            return
+        }
+        let buf = scratch_alloc_zero(mut s, 1024u64)
+
+        let r_mtx = dispatch_by_name_with_host(mut s, "mtxdm.dll", "GetDispenserManager", t_regs(buf, 0u64, 0u64, 0u64))
+        assert(r_mtx == .Some(0u64))
+        assert(port_guest_mem.GuestMemSys.rd_u64(buf) == 0x0055_0000u64)
+
+        assert(dispatch_by_name_with_host(mut s, "olecli32.dll", "OleIsDcMeta", t_regs(0x99u64, 0u64, 0u64, 0u64)) == .Some(1u64))
+        assert(dispatch_by_name_with_host(mut s, "olecli32.dll", "OleQueryCreateFromClip", t_regs(buf + 16u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+        assert(dispatch_by_name_with_host(mut s, "olepro32.dll", "OleIconToCursor", t_regs(0u64, 10u64, 0u64, 0u64)) == .Some(11u64))
+        assert(dispatch_by_name_with_host(mut s, "olepro32.dll", "OleTranslateColor", t_regs(0x8000_0005u64, 0u64, buf + 32u64, 0u64)) == .Some(0u64))
+        assert(port_guest_mem.GuestMemSys.rd_u32(buf + 32u64) == 0x00FF_FFFFu32)
+
+        // 192 DPI from mock host
+        port_guest_mem.GuestMemSys.wr_u32(buf + 64u64, 2540u32)
+        port_guest_mem.GuestMemSys.wr_u32(buf + 68u64, 2540u32)
+        let _ = dispatch_by_name_with_host(mut s, "atl.dll", "AtlHiMetricToPixel", t_regs(buf + 64u64, buf + 80u64, 0u64, 0u64))
+        assert(port_guest_mem.GuestMemSys.rd_u32(buf + 80u64) == 192u32)
+
+        // AtlWaitWithMessageLoop returns TRUE immediately when WAIT_OBJECT_0
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlWaitWithMessageLoop", t_regs(1u64, 0u64, 0u64, 0u64)) == .Some(1u64))
+
+        // AtlAxWinInit on atl & atl90
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlAxWinInit", t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(1u64))
+        assert(dispatch_by_name_with_host(mut s, "atl90.dll", "AtlAxWinInit", t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(1u64))
+
+        // AtlCreateRegistrar + valid RGS script with %% escape, %APP% replacement, s/d/b values
+        assert(dispatch_by_name_with_host(mut s, "atl90.dll", "AtlCreateRegistrar", t_regs(buf + 100u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+        let reg_obj = port_guest_mem.GuestMemSys.rd_u64(buf + 100u64)
+        t_write_wstr(buf + 120u64, "APP")
+        t_write_wstr(buf + 140u64, "Demo")
+        let v_reg = port_guest_mem.GuestMemSys.rd_u64(reg_obj)
+        let _ = dispatch_va_with_host(mut s, port_guest_mem.GuestMemSys.rd_u64(v_reg + 24u64), t_regs(reg_obj, buf + 120u64, buf + 140u64, 0u64))
+        t_write_wstr(buf + 200u64, "HKCR { ForceRemove '%APP%' = s '100%%' { val N = d '42' val B = b 'DE AD' } }")
+        let hr = dispatch_va_with_host(mut s, port_guest_mem.GuestMemSys.rd_u64(v_reg + 72u64), t_regs(reg_obj, buf + 200u64, 0u64, 0u64))
+        assert(hr == .Some(0u64))
+        let _ = dispatch_va_with_host(mut s, port_guest_mem.GuestMemSys.rd_u64(v_reg + 16u64), t_regs(reg_obj, 0u64, 0u64, 0u64))
+
+        s.destroy_with_host()
+    }
+}
+
+test "atl iocs five interfaces dialog rewrite persist helpers and context dispatch" {
+    provide { port_guest_mem.GuestMemSys, MockAtlHost } {
+        let .Ok(s) = (try new()) else {
+            assert(false)
+            return
+        }
+        let buf = scratch_alloc_zero(mut s, 4096u64)
+
+        // Dispatch via Context & HostCall & token
+        let ctx = win32_abi_core.Context.zeroed()
+        let tok_ver = export_token(export_id_by_name("atl.dll", "AtlGetVersion") ?? 0u32) ?? 0u64
+        assert(dispatch_context(mut s, tok_ver, mut ctx))
+        assert(ctx.gpr[win32_abi_core.RAX] == 0x0300u64)
+        assert(!dispatch_context(mut s, DISPATCH_END, mut ctx))
+        assert(dispatch_token(mut s, tok_ver, t_regs(0u64, 0u64, 0u64, 0u64)) == .Some(0x0300u64))
+        assert(dispatch_host_call(mut s, tok_ver, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0x0300u64))
+
+        // AtlAxAttachControl on an internal COM object (registrar) -> QI all 5 IOCS sub-objects
+        assert(dispatch_by_name_with_host(mut s, "atl90.dll", "AtlCreateRegistrar", t_regs(buf, 0u64, 0u64, 0u64)) == .Some(0u64))
+        let ctrl = port_guest_mem.GuestMemSys.rd_u64(buf)
+        let hr_att = dispatch_by_name_with_host(mut s, "atl.dll", "AtlAxAttachControl", t_regs(ctrl, 0u64, buf + 8u64, 0u64))
+        assert(hr_att == .Some(i32_to_rax(S_FALSE)))
+        let host_va = port_guest_mem.GuestMemSys.rd_u64(buf + 8u64)
+        assert(host_va != 0u64)
+        let iids = [IID_IOLE_CLIENT_SITE, IID_IOLE_CONTAINER, IID_IOLE_INPLACE_SITE, IID_IOLE_INPLACE_FRAME, IID_IOLE_CONTROL_SITE]
+        for idx in 0u64..5u64 {
+            raw_write_guid(buf + 32u64, iids[idx])
+            let vtbl = port_guest_mem.GuestMemSys.rd_u64(host_va)
+            let qi_fn = port_guest_mem.GuestMemSys.rd_u64(vtbl)
+            let hr = dispatch_va_with_host(mut s, qi_fn, t_regs(host_va, buf + 32u64, buf + 64u64, 0u64))
+            assert(hr == .Some(0u64))
+            let sub = port_guest_mem.GuestMemSys.rd_u64(buf + 64u64)
+            assert(sub == host_va + idx * 8u64)
+            let sub_vtbl = port_guest_mem.GuestMemSys.rd_u64(sub)
+            let _ = dispatch_va_with_host(mut s, port_guest_mem.GuestMemSys.rd_u64(sub_vtbl + 16u64), t_regs(sub, 0u64, 0u64, 0u64))
+        }
+        // AtlComPtrAssign releases and replaces
+        port_guest_mem.GuestMemSys.wr_u64(buf + 100u64, host_va)
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlComPtrAssign", t_regs(buf + 100u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlComPtrAssign", t_regs(buf, 0u64, 0u64, 0u64)) == .Some(0u64))
+
+        // AtlInternalQueryInterface with static offset entry (p_func == 1)
+        let dummy_vtbl = buf + 200u64
+        port_guest_mem.GuestMemSys.wr_u64(dummy_vtbl + 8u64, 0x0010_0000u64)
+        let dummy_obj = buf + 256u64
+        port_guest_mem.GuestMemSys.wr_u64(dummy_obj, dummy_vtbl)
+        port_guest_mem.GuestMemSys.wr_u64(dummy_obj + 16u64, dummy_vtbl)
+        raw_write_guid(buf + 300u64, IID_IOLE_WINDOW)
+        let map = buf + 320u64
+        port_guest_mem.GuestMemSys.wr_u64(map, buf + 300u64)
+        port_guest_mem.GuestMemSys.wr_u64(map + 8u64, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(map + 16u64, 1u64)
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlInternalQueryInterface", t_regs(dummy_obj, map, buf + 300u64, buf + 400u64)) == .Some(0u64))
+        assert(port_guest_mem.GuestMemSys.rd_u64(buf + 400u64) == dummy_obj + 16u64)
+
+        // AtlIPersistPropertyBag_Load (empty map -> S_OK) & StreamInit_Load (null -> E_POINTER, empty -> E_NOTIMPL)
+        let empty_pmap = buf + 500u64
+        let stack_a = buf + 600u64
+        port_guest_mem.GuestMemSys.wr_u64(stack_a, 0u64)
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlIPersistPropertyBag_Load", Win64Args.from_regs(dummy_obj, 0u64, empty_pmap, 0u64, stack_a)) == .Some(0u64))
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlIPersistStreamInit_Load", t_regs(0u64, empty_pmap, 0u64, 0u64)) == .Some(i32_to_rax(E_POINTER)))
+        port_guest_mem.GuestMemSys.wr_u64(dummy_vtbl + 24u64, 0x0010_0000u64)
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlIPersistStreamInit_Load", t_regs(dummy_obj, empty_pmap, 0u64, 0u64)) == .Some(i32_to_rax(E_NOTIMPL)))
+
+        // convert_ax_dialog_template rewrites `{...}` class to `AtlAxWin` + `{...}` title
+        let dlg = std.bytes.Bytes.new()
+        dlg.push_u32_le(0u32) // style
+        dlg.push_u32_le(0u32) // exStyle
+        dlg.push_u16_le(1u16) // cdit = 1
+        dlg.push_u16_le(0u16)
+        dlg.push_u16_le(0u16)
+        dlg.push_u16_le(100u16)
+        dlg.push_u16_le(100u16)
+        dlg.push_u16_le(0u16) // menu
+        dlg.push_u16_le(0u16) // class
+        dlg.push_u16_le(0u16) // title
+        // 24 bytes total (DWORD aligned); item header 18 bytes
+        for _ in 0u64..18u64 { dlg.push_byte(0u8) }
+        for u in win32_rt_base.utf8_to_utf16le_z("{ABC}") { dlg.push_byte(u) }
+        dlg.push_u16_le(0u16) // old title
+        dlg.push_u16_le(0u16) // extraCount
+        let dlg_v = std.bytes.Bytes.into_vec(move dlg)
+        let conv = convert_ax_dialog_template(dlg_v.view_of())
+        assert(conv.is_some())
+        if conv is .Some(ws) {
+            let txt = utf16_units_to_str_lossy(ws.view_of())
+            assert(txt.contains("AtlAxWin"))
+            assert(txt.contains("{ABC}"))
+        }
+
+        // AtlSetErrorInfo returns DISP_E_EXCEPTION on 0 and preserves non-zero HRESULT
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlSetErrorInfo", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, stack_a)) == .Some(i32_to_rax(DISP_E_EXCEPTION)))
+        port_guest_mem.GuestMemSys.wr_u64(stack_a + 8u64, E_FAIL.cast_unsigned().to_u64())
+        assert(dispatch_by_name_with_host(mut s, "atl.dll", "AtlSetErrorInfo", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, stack_a)) == .Some(i32_to_rax(E_FAIL)))
+
+        s.destroy_with_host()
+    }
+}

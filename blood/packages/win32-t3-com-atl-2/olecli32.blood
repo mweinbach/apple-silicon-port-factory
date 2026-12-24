@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/olecli32.rs (Ported from Wine 11.23
+// dlls/olecli32/ and olecli.h).
+// Copyright 1993-2026 the Wine project authors.
+
+/// `olecli32.dll`: Legacy OLE 1.0 Client Library (56 exports, all with fixed
+/// dual ordinals `1..60`).
+namespace win32_t3_com_atl_2
+
+priv const OT_STATIC: i32 = 3i32
+priv const OBJ_METADC: u32 = 4u32
+
+priv fn olecli_alloc_doc(mut st: Win32T3ComAtl2State) -> u64 {
+    let h = st.next_cli_doc
+    st.next_cli_doc = wrap_add64(h, 1u64)
+    if st.next_cli_doc == 0u64 { st.next_cli_doc = 1u64 }
+    h
+}
+
+priv fn olecli_register_client_doc(
+    mut st: Win32T3ComAtl2State,
+    classname: u64,
+    docname: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_ptr == 0u64 { return OLE_ERROR_ADDRESS }
+    if read_ansi_z_opt(classname, DEFAULT_MAX_STR_LEN).is_none() { return OLE_ERROR_NAME }
+    let .Some(doc) = read_ansi_z_opt(docname, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
+    let h = olecli_alloc_doc(mut st)
+    st.client_docs.insert(h, ClientDocEntry { doc_name: move doc, saved: false })
+    guest_wr_u64(out_ptr, h)
+    OLE_OK
+}
+
+priv fn olecli_revoke_client_doc(mut st: Win32T3ComAtl2State, h: u64) -> i32 {
+    if st.client_docs.remove(h).is_some() { OLE_OK } else { OLE_ERROR_HANDLE }
+}
+
+priv fn olecli_rename_client_doc(
+    mut st: Win32T3ComAtl2State,
+    h: u64,
+    new_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_ansi_z_opt(new_name, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
+    let .Some(e) = st.client_docs.remove(h) else { return OLE_ERROR_HANDLE }
+    e.doc_name = move name
+    st.client_docs.insert(h, move e)
+    OLE_OK
+}
+
+priv fn olecli_revert_client_doc(st: Win32T3ComAtl2State, h: u64) -> i32 {
+    if st.client_docs.contains(h) { OLE_OK } else { OLE_ERROR_HANDLE }
+}
+
+priv fn olecli_saved_client_doc(mut st: Win32T3ComAtl2State, h: u64) -> i32 {
+    let .Some(e) = st.client_docs.remove(h) else { return OLE_ERROR_HANDLE }
+    e.saved = true
+    st.client_docs.insert(h, move e)
+    OLE_OK
+}
+
+priv fn olecli_query_clip(protocol: u64, fmt_name: str, clipformat: i32) -> i32 needs {
+    Win32T3ComAtl2Host
+} {
+    if protocol == 0u64 { return OLE_ERROR_PROTOCOL }
+    let cf = Win32T3ComAtl2Host.register_clipboard_format_a(fmt_name)
+    if cf != 0u32 && Win32T3ComAtl2Host.is_clipboard_format_available(cf) {
+        if clipformat == 0i32 || Win32T3ComAtl2Host.is_clipboard_format_available(clipformat.cast_unsigned()) {
+            return OLE_OK
+        }
+    }
+    OLE_ERROR_FORMAT
+}
+
+priv fn olecli_null_out_status(pp_obj: u64, status: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    write_null_out(pp_obj)
+    status
+}
+
+priv fn olecli_check_obj(obj: u64, ok_status: i32) -> i32 {
+    if obj == 0u64 { OLE_ERROR_OBJECT } else { ok_status }
+}
+
+priv fn olecli_query_type(obj: u64, ptype: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if ptype == 0u64 { return OLE_ERROR_ADDRESS }
+    guest_wr_u32(ptype, OT_STATIC.cast_unsigned())
+    OLE_OK
+}
+
+priv fn olecli_query_bounds(obj: u64, prect: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if prect == 0u64 { return OLE_ERROR_ADDRESS }
+    guest_zero(prect, 16u64)
+    OLE_OK
+}
+
+priv fn olecli_draw(obj: u64, hdc: u64) -> i32 {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if hdc == 0u64 { return OLE_ERROR_DRAW }
+    OLE_OK
+}
+
+priv fn olecli_is_dc_meta(hdc: u64) -> i32 needs { Win32T3ComAtl2Host } {
+    bool_to_win32(Win32T3ComAtl2Host.get_object_type(hdc) == OBJ_METADC)
+}
+
+priv fn olecli_save_to_stream(obj: u64, stm: u64) -> i32 {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    let _ = stm
+    OLE_ERROR_STREAM
+}
+
+priv fn olecli_equal(obj1: u64, obj2: u64) -> i32 {
+    if obj1 == 0u64 || obj2 == 0u64 { return OLE_ERROR_OBJECT }
+    if obj1 == obj2 { OLE_OK } else { OLE_ERROR_NOT_EQUAL }
+}
+
+priv fn olecli_set_bounds(obj: u64, prect: u64) -> i32 {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if prect == 0u64 { return OLE_ERROR_ADDRESS }
+    OLE_OK
+}
+
+priv fn olecli_get_link_update_options(obj: u64, popt: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if popt != 0u64 { guest_wr_u32(popt, 0u32) }
+    OLE_OK
+}
+
+priv fn olecli_get_data(obj: u64, phdata: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(phdata)
+    if obj == 0u64 { OLE_ERROR_OBJECT } else { OLE_ERROR_FORMAT }
+}
+
+priv fn olecli_enum_objects(st: Win32T3ComAtl2State, h: u64, pp_obj: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_obj == 0u64 { return OLE_ERROR_ADDRESS }
+    if !st.client_docs.contains(h) { return OLE_ERROR_HANDLE }
+    write_null_out(pp_obj)
+    OLE_OK
+}
+
+priv fn olecli_query_name(obj: u64, buf: u64, pcbuf: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    let .Some(cap) = guest_rd_u32(pcbuf) else { return OLE_ERROR_ADDRESS }
+    guest_wr_u32(pcbuf, 0u32)
+    if buf != 0u64 {
+        if cap == 0u32 { return OLE_ERROR_SIZE }
+        guest_wr_u8(buf, 0u8)
+    }
+    OLE_OK
+}
+
+priv fn olecli_query_size(obj: u64, psize: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return OLE_ERROR_OBJECT }
+    if psize != 0u64 { guest_wr_u32(psize, 0u32) }
+    OLE_OK
+}
+
+priv fn olecli_lock_server(phsrv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(phsrv)
+    OLE_ERROR_OBJECT
+}

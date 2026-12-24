@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comcat.rs (Ported from Wine 11.23
+// dlls/comcat/ and dlls/ole32/comcat.c).
+// Copyright 1993-2026 the Wine project authors.
+
+/// `comcat.dll`: COM Component Category Manager (`CLSID_StdComponentCategoriesMgr`,
+/// `ICatRegister`, `ICatInformation`, `IEnumGUID`, `IEnumCATEGORYINFO`).
+namespace win32_t3_com_atl_2
+
+priv const WILDCARD_CATEGORIES: u32 = 0xFFFF_FFFFu32
+priv const CATEGORY_INFO_SIZE: u64 = 276u64
+
+// ---------------------------------------------------------------------------
+// Category store helpers (owned by Win32T3ComAtl2State)
+// ---------------------------------------------------------------------------
+
+priv fn cat_find_desc_idx(st: Win32T3ComAtl2State, catid: Guid) -> Option<u64> {
+    for i in 0u64..st.cat_descs.len() {
+        if st.cat_descs[i].catid == catid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cat_pick_desc(descs: Map<u32, str>, lcid: u32) -> Option<(u32, str)> {
+    if descs.get_cloned(lcid) is .Some(s) { return .Some((lcid, move s)) }
+    let primary = lcid & 0x3FFu32
+    for k in descs.keys_view() {
+        if (k & 0x3FFu32) == primary {
+            if descs.get_cloned(k) is .Some(s) { return .Some((k, move s)) }
+        }
+    }
+    if descs.get_cloned(0x0409u32) is .Some(s) { return .Some((0x0409u32, move s)) }
+    for k in descs.keys_view() {
+        if descs.get_cloned(k) is .Some(s) { return .Some((k, move s)) }
+    }
+    .None
+}
+
+priv fn guid_vec_contains(xs: [Guid], g: Guid) -> bool {
+    for x in xs { if x == g { return true } }
+    false
+}
+
+priv fn cat_map_add(mut m: Map<Guid, Vec<Guid>>, clsid: Guid, catid: Guid) {
+    let list = match m.remove(clsid) {
+        .Some(v) => move v
+        .None => Vec.new()
+    }
+    if !guid_vec_contains(list.view_of(), catid) {
+        list.push(catid)
+    }
+    m.insert(clsid, move list)
+}
+
+priv fn cat_map_remove(mut m: Map<Guid, Vec<Guid>>, clsid: Guid, catid: Guid) {
+    let .Some(list) = m.remove(clsid) else { return }
+    let kept: Vec<Guid> = Vec.new()
+    for x in list {
+        if x != catid { kept.push(x) }
+    }
+    m.insert(clsid, move kept)
+}
+
+priv fn cat_class_matches(
+    st: Win32T3ComAtl2State,
+    clsid: Guid,
+    impl_filter: Option<Vec<Guid>>,
+    req_filter: Option<Vec<Guid>>,
+) -> bool {
+    if impl_filter is .Some(req_impl) {
+        if !req_impl.is_empty() {
+            let .Some(has_impl) = st.cat_class_impl.get_view(clsid) else { return false }
+            let any_hit = for c in req_impl {
+                if guid_vec_contains(has_impl.view_of(), c) {
+                    break true
+                }
+            } else { false }
+            if !any_hit { return false }
+        }
+    }
+    if req_filter is .Some(allowed_req) {
+        if st.cat_class_req.get_view(clsid) is .Some(has_req) {
+            for i in 0u64..has_req.len() {
+                if !guid_vec_contains(allowed_req.view_of(), has_req[i]) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn cat_read_guid_slice(count: u32, ptr: u64) -> Result<Option<Vec<Guid>>, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if count == WILDCARD_CATEGORIES { return .Ok(.None) }
+    if count > 0u32 && ptr == 0u64 { return .Err(E_POINTER) }
+    let n = count.to_u64()
+    let cap = min_u64(n, 4096u64)
+    let out: Vec<Guid> = Vec.with_capacity(cap)
+    for i in 0u64..n {
+        let .Some(g) = guest_read_guid(ptr + i * 16u64) else { return .Err(E_POINTER) }
+        out.push(g)
+    }
+    .Ok(.Some(move out))
+}
+
+// ---------------------------------------------------------------------------
+// IEnumGUID (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cat_new_enum_guid(
+    mut st: Win32T3ComAtl2State,
+    move items: Vec<Guid>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_obj(mut st, st.vtables.cat_eg)
+    if obj == 0u64 { return 0u64 }
+    st.cat_live += 1u32
+    st.cat_enum_guids.insert(obj, EnumGuidEntry { refs: 1u32, items: move items, pos })
+    obj
+}
+
+priv fn dispatch_cat_eg(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_GUID {
+                let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+                e.refs += 1u32
+                st.cat_enum_guids.insert(this, move e)
+                guest_wr_u64(a.r8, this)
+                return .Some(i32_to_rax(S_OK))
+            }
+            .Some(i32_to_rax(E_NOINTERFACE))
+        }
+        1u64 => {
+            let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(0u64) }
+            e.refs += 1u32
+            let nr = e.refs
+            st.cat_enum_guids.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        2u64 => {
+            let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                st.cat_live = sat_sub_u32(st.cat_live, 1u32)
+                scratch_free(mut st, this)
+                return .Some(0u64)
+            }
+            e.refs -= 1u32
+            let nr = e.refs
+            st.cat_enum_guids.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        3u64 => {
+            if this == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let celt = a.u32(1u64)
+            let rgelt = a.r8
+            let pfetched = a.r9
+            if celt > 0u32 && rgelt == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            if celt > 1u32 && pfetched == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let fetched: u32 = 0u32
+            while fetched < celt && e.pos < e.items.len() {
+                guest_write_guid(rgelt + fetched.to_u64() * 16u64, e.items[e.pos])
+                e.pos += 1u64
+                fetched += 1u32
+            }
+            st.cat_enum_guids.insert(this, move e)
+            if pfetched != 0u64 { guest_wr_u32(pfetched, fetched) }
+            .Some(i32_to_rax(if fetched == celt { S_OK } else { S_FALSE }))
+        }
+        4u64 => {
+            let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let celt = a.u32(1u64).to_u64()
+            let rem = if e.items.len() > e.pos { e.items.len() - e.pos } else { 0u64 }
+            let step = min_u64(celt, rem)
+            e.pos += step
+            st.cat_enum_guids.insert(this, move e)
+            .Some(i32_to_rax(if step == celt { S_OK } else { S_FALSE }))
+        }
+        5u64 => {
+            let .Some(e) = st.cat_enum_guids.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.pos = 0u64
+            st.cat_enum_guids.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        6u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let .Some(e) = st.cat_enum_guids.get_view(this) else { return .Some(i32_to_rax(E_POINTER)) }
+            let items: Vec<Guid> = Vec.with_capacity(e.items.len())
+            for i in 0u64..e.items.len() { items.push(e.items[i]) }
+            let pos = e.pos
+            let clone_va = cat_new_enum_guid(mut st, move items, pos)
+            if clone_va == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(a.rdx, clone_va)
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumCATEGORYINFO (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cat_new_enum_info(
+    mut st: Win32T3ComAtl2State,
+    move items: Vec<CatInfoItem>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let obj = alloc_com_obj(mut st, st.vtables.cat_eci)
+    if obj == 0u64 { return 0u64 }
+    st.cat_live += 1u32
+    st.cat_enum_infos.insert(obj, EnumCatInfoEntry { refs: 1u32, items: move items, pos })
+    obj
+}
+
+priv fn write_category_info(addr: u64, catid: Guid, lcid: u32, desc: str) needs {
+    port_guest_mem.GuestMemSys
+} {
+    guest_zero(addr, CATEGORY_INFO_SIZE)
+    guest_write_guid(addr, catid)
+    guest_wr_u32(addr + 16u64, lcid)
+    let units = win32_rt_base.utf8_to_utf16_units(desc)
+    let n = min_u64(units.len(), 127u64)
+    for i in 0u64..n {
+        guest_wr_u16(addr + 20u64 + i * 2u64, units[i])
+    }
+}
+
+priv fn dispatch_cat_eci(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.r8)
+            let .Some(iid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_CATEGORYINFO {
+                let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+                e.refs += 1u32
+                st.cat_enum_infos.insert(this, move e)
+                guest_wr_u64(a.r8, this)
+                return .Some(i32_to_rax(S_OK))
+            }
+            .Some(i32_to_rax(E_NOINTERFACE))
+        }
+        1u64 => {
+            let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(0u64) }
+            e.refs += 1u32
+            let nr = e.refs
+            st.cat_enum_infos.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        2u64 => {
+            let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(0u64) }
+            if e.refs <= 1u32 {
+                st.cat_live = sat_sub_u32(st.cat_live, 1u32)
+                scratch_free(mut st, this)
+                return .Some(0u64)
+            }
+            e.refs -= 1u32
+            let nr = e.refs
+            st.cat_enum_infos.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        3u64 => {
+            if this == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let celt = a.u32(1u64)
+            let rgelt = a.r8
+            let pfetched = a.r9
+            if celt > 0u32 && rgelt == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            if celt > 1u32 && pfetched == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let fetched: u32 = 0u32
+            while fetched < celt && e.pos < e.items.len() {
+                let it = e.items[e.pos].clone()
+                write_category_info(rgelt + fetched.to_u64() * CATEGORY_INFO_SIZE, it.catid, it.lcid, it.desc)
+                e.pos += 1u64
+                fetched += 1u32
+            }
+            st.cat_enum_infos.insert(this, move e)
+            if pfetched != 0u64 { guest_wr_u32(pfetched, fetched) }
+            .Some(i32_to_rax(if fetched == celt { S_OK } else { S_FALSE }))
+        }
+        4u64 => {
+            let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let celt = a.u32(1u64).to_u64()
+            let rem = if e.items.len() > e.pos { e.items.len() - e.pos } else { 0u64 }
+            let step = min_u64(celt, rem)
+            e.pos += step
+            st.cat_enum_infos.insert(this, move e)
+            .Some(i32_to_rax(if step == celt { S_OK } else { S_FALSE }))
+        }
+        5u64 => {
+            let .Some(e) = st.cat_enum_infos.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.pos = 0u64
+            st.cat_enum_infos.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        6u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let .Some(e) = st.cat_enum_infos.get_view(this) else { return .Some(i32_to_rax(E_POINTER)) }
+            let items: Vec<CatInfoItem> = Vec.with_capacity(e.items.len())
+            for i in 0u64..e.items.len() {
+                items.push(CatInfoItem {
+                    catid: e.items[i].catid
+                    lcid: e.items[i].lcid
+                    desc: e.items[i].desc.clone()
+                })
+            }
+            let pos = e.pos
+            let clone_va = cat_new_enum_info(mut st, move items, pos)
+            if clone_va == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(a.rdx, clone_va)
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StdComponentCategoriesMgr — dual-interface (ICatRegister +0, ICatInformation +8)
+// ---------------------------------------------------------------------------
+
+priv fn cat_mgr_qi(mut st: Win32T3ComAtl2State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if base == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let out_va: u64 = if iid == IID_IUNKNOWN || iid == IID_ICAT_REGISTER {
+        base
+    } else if iid == IID_ICAT_INFORMATION {
+        base + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(refs) = st.cat_mgrs.remove(base) else { return E_INVALIDARG }
+    st.cat_mgrs.insert(base, refs + 1u32)
+    guest_wr_u64(ppv, out_va)
+    S_OK
+}
+
+priv fn cat_mgr_add_ref(mut st: Win32T3ComAtl2State, base: u64) -> u32 {
+    let .Some(refs) = st.cat_mgrs.remove(base) else { return 0u32 }
+    let nr = refs + 1u32
+    st.cat_mgrs.insert(base, nr)
+    nr
+}
+
+priv fn cat_mgr_release(mut st: Win32T3ComAtl2State, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = st.cat_mgrs.remove(base) else { return 0u32 }
+    if refs <= 1u32 {
+        st.cat_live = sat_sub_u32(st.cat_live, 1u32)
+        scratch_free(mut st, base)
+        return 0u32
+    }
+    let nr = refs - 1u32
+    st.cat_mgrs.insert(base, nr)
+    nr
+}
+
+priv fn dispatch_cat_reg(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(cat_mgr_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => .Some(cat_mgr_add_ref(mut st, a.rcx).to_u64())
+        2u64 => .Some(cat_mgr_release(mut st, a.rcx).to_u64())
+        3u64 => {
+            let count = a.u32(1u64)
+            let rg = a.r8
+            if count > 0u32 && rg == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            for i in 0u64..count.to_u64() {
+                let p = rg + i * CATEGORY_INFO_SIZE
+                let .Some(catid) = guest_read_guid(p) else { return .Some(i32_to_rax(E_POINTER)) }
+                let lcid = guest_rd_u32(p + 16u64) ?? 0u32
+                let units = read_wide_z_units(p + 20u64, 128u64) ?? Vec.new()
+                let desc = utf16_units_to_str_lossy(units.view_of())
+                if cat_find_desc_idx(st, catid) is .Some(idx) {
+                    st.cat_descs[idx].descs.insert(lcid, move desc)
+                } else {
+                    let m: Map<u32, str> = Map.new()
+                    m.insert(lcid, move desc)
+                    st.cat_descs.push(CatDescEntry { catid, descs: move m })
+                }
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            let count = a.u32(1u64)
+            let rg = a.r8
+            if count > 0u32 && rg == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            for i in 0u64..count.to_u64() {
+                let .Some(g) = guest_read_guid(rg + i * 16u64) else { return .Some(i32_to_rax(E_POINTER)) }
+                if cat_find_desc_idx(st, g) is .Some(idx) {
+                    let kept: Vec<CatDescEntry> = Vec.with_capacity(st.cat_descs.len() - 1u64)
+                    let cur = std.mem.take(mut st.cat_descs)
+                    let k: u64 = 0u64
+                    for entry in move cur {
+                        if k != idx { kept.push(move entry) }
+                        k += 1u64
+                    }
+                    st.cat_descs = move kept
+                }
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        5u64 | 6u64 | 7u64 | 8u64 => {
+            let .Some(clsid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            let count = a.u32(2u64)
+            let rg = a.r9
+            if count > 0u32 && rg == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            for i in 0u64..count.to_u64() {
+                let .Some(g) = guest_read_guid(rg + i * 16u64) else { return .Some(i32_to_rax(E_POINTER)) }
+                if slot == 5u64 {
+                    cat_map_add(mut st.cat_class_impl, clsid, g)
+                } else if slot == 6u64 {
+                    cat_map_remove(mut st.cat_class_impl, clsid, g)
+                } else if slot == 7u64 {
+                    cat_map_add(mut st.cat_class_req, clsid, g)
+                } else {
+                    cat_map_remove(mut st.cat_class_req, clsid, g)
+                }
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_cat_info(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let base = if a.rcx >= 8u64 { a.rcx - 8u64 } else { 0u64 }
+    match slot {
+        0u64 => {
+            if a.rcx < 8u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(cat_mgr_qi(mut st, base, a.rdx, a.r8)))
+        }
+        1u64 => .Some(cat_mgr_add_ref(mut st, base).to_u64())
+        2u64 => .Some(cat_mgr_release(mut st, base).to_u64())
+        3u64 => {
+            let lcid = a.u32(1u64)
+            let ppenum = a.r8
+            if ppenum == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let out: Vec<CatInfoItem> = Vec.with_capacity(st.cat_descs.len())
+            for i in 0u64..st.cat_descs.len() {
+                let cid = st.cat_descs[i].catid
+                let picked = cat_pick_desc(st.cat_descs[i].descs, lcid)
+                let (el, d) = picked ?? (lcid, "")
+                out.push(CatInfoItem { catid: cid, lcid: el, desc: move d })
+            }
+            let ev = cat_new_enum_info(mut st, move out, 0u64)
+            if ev == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(ppenum, ev)
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            let psz_desc = a.r9
+            if psz_desc == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(psz_desc)
+            let .Some(catid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            let lcid = a.u32(2u64)
+            let .Some(idx) = cat_find_desc_idx(st, catid) else {
+                return .Some(i32_to_rax(CAT_E_CATIDNOEXIST))
+            }
+            let .Some((_, desc)) = cat_pick_desc(st.cat_descs[idx].descs, lcid) else {
+                return .Some(i32_to_rax(CAT_E_NODESCRIPTION))
+            }
+            let bytes = win32_rt_base.utf8_to_utf16le_z(desc)
+            let mem = task_alloc(mut st, bytes.len())
+            if mem == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_write_bytes(mem, bytes.view_of())
+            guest_wr_u64(psz_desc, mem)
+            .Some(i32_to_rax(S_OK))
+        }
+        5u64 => {
+            let ppenum = a.arg(5u64)
+            if ppenum == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(ppenum)
+            let impl_f = match cat_read_guid_slice(a.u32(1u64), a.r8) {
+                .Ok(v) => v
+                .Err(hr) => return .Some(i32_to_rax(hr))
+            }
+            let req_f = match cat_read_guid_slice(a.u32(3u64), a.arg(4u64)) {
+                .Ok(v) => v
+                .Err(hr) => return .Some(i32_to_rax(hr))
+            }
+            let all_cls: Vec<Guid> = Vec.new()
+            for k in st.cat_class_impl.keys_view() { all_cls.push(k) }
+            for k in st.cat_class_req.keys_view() {
+                if !guid_vec_contains(all_cls.view_of(), k) { all_cls.push(k) }
+            }
+            let matched: Vec<Guid> = Vec.new()
+            for c in all_cls {
+                if cat_class_matches(st, c, impl_f, req_f) {
+                    matched.push(c)
+                }
+            }
+            let ev = cat_new_enum_guid(mut st, move matched, 0u64)
+            if ev == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(ppenum, ev)
+            .Some(i32_to_rax(S_OK))
+        }
+        6u64 => {
+            let .Some(clsid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            let impl_f = match cat_read_guid_slice(a.u32(2u64), a.r9) {
+                .Ok(v) => v
+                .Err(hr) => return .Some(i32_to_rax(hr))
+            }
+            let req_f = match cat_read_guid_slice(a.u32(4u64), a.arg(5u64)) {
+                .Ok(v) => v
+                .Err(hr) => return .Some(i32_to_rax(hr))
+            }
+            .Some(i32_to_rax(if cat_class_matches(st, clsid, impl_f, req_f) { S_OK } else { S_FALSE }))
+        }
+        7u64 | 8u64 => {
+            let ppenum = a.r8
+            if ppenum == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(ppenum)
+            let .Some(clsid) = guest_read_guid(a.rdx) else { return .Some(i32_to_rax(E_POINTER)) }
+            let cats: Vec<Guid> = Vec.new()
+            if slot == 7u64 {
+                if st.cat_class_impl.get_view(clsid) is .Some(xs) {
+                    for i in 0u64..xs.len() { cats.push(xs[i]) }
+                }
+            } else if st.cat_class_req.get_view(clsid) is .Some(xs) {
+                for i in 0u64..xs.len() { cats.push(xs[i]) }
+            }
+            let ev = cat_new_enum_guid(mut st, move cats, 0u64)
+            if ev == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_wr_u64(ppenum, ev)
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn cat_create_std_mgr(
+    mut st: Win32T3ComAtl2State,
+    outer: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let base = scratch_alloc(mut st, 16u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(base, st.vtables.cat_reg)
+    port_guest_mem.GuestMemSys.wr_u64(base + 8u64, st.vtables.cat_info)
+    st.cat_live += 1u32
+    st.cat_mgrs.insert(base, 1u32)
+    let hr = cat_mgr_qi(mut st, base, riid, ppv)
+    let _ = cat_mgr_release(mut st, base)
+    hr
+}
+
+priv fn cat_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = st.cat_cfs.remove(this) else { return 0u32 }
+    if refs <= 1u32 {
+        st.cat_live = sat_sub_u32(st.cat_live, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let nr = refs - 1u32
+    st.cat_cfs.insert(this, nr)
+    nr
+}
+
+priv fn cat_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let .Some(refs) = st.cat_cfs.remove(this) else { return E_INVALIDARG }
+        st.cat_cfs.insert(this, refs + 1u32)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_cat_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(cat_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(refs) = st.cat_cfs.remove(a.rcx) else { return .Some(0u64) }
+            let nr = refs + 1u32
+            st.cat_cfs.insert(a.rcx, nr)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(cat_cf_release(mut st, a.rcx).to_u64())
+        3u64 => .Some(i32_to_rax(cat_create_std_mgr(mut st, a.rdx, a.r8, a.r9)))
+        4u64 => .Some(i32_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+/// Public entry point for `ole32` builtin class-factory forwarding.
+pub fn comcat_dll_get_class_object(
+    mut st: Win32T3ComAtl2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid) else { return CLASS_E_CLASSNOTAVAILABLE }
+    if clsid != CLSID_STD_COMPONENT_CATEGORIES_MGR { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf = alloc_com_obj(mut st, st.vtables.cat_cf)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.cat_live += 1u32
+    st.cat_cfs.insert(cf, 1u32)
+    let hr = cat_cf_qi(mut st, cf, riid, ppv)
+    let _ = cat_cf_release(mut st, cf)
+    hr
+}
+
+priv fn comcat_dll_can_unload_now(st: Win32T3ComAtl2State) -> i32 {
+    if st.cat_live == 0u32 { S_OK } else { S_FALSE }
+}

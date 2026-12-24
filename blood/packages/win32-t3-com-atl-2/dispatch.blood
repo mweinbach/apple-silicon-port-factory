@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{actxprxy,atl,
+// atl90,atl80,atl110,comcat,msado15,mtxdm,oleacc,olecli32,olepro32,olesvr32,
+// packager,query}.rs (adapted from Wine 11.23/12.0-rc2).
+// Copyright 1993-2026 the Wine project authors.
+
+/// Range-split Win64 ABI dispatch (`<= 57` arms per `match`) for all `267`
+/// primary `.FnPtr` exports across 12 DLLs plus the `518` internal COM vtable
+/// and window/dialog proc tokens at `[COM_VTABLE_BASE, COM_VTABLE_END)`.
+/// Max arity: `11` integer/pointer args (`olepro32!OleCreatePropertyFrame`);
+/// zero XMM `f32`/`f64` Win64 args/returns, zero sret.
+namespace win32_t3_com_atl_2
+
+priv fn dispatch_actxprxy(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        0u32 => .Some(i32_to_rax(actx_dll_can_unload_now(st)))
+        1u32 => .Some(i32_to_rax(actxprxy_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(i32_to_rax(S_OK)) // DllRegisterServer
+        3u32 => .Some(i32_to_rax(S_OK)) // DllUnregisterServer
+        4u32 => {
+            actx_get_proxy_dll_info(st, a.rcx, a.rdx) // #3 GetProxyDllInfo
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_atl(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        5u32 => .Some(i32_to_rax(atl_advise(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #10
+        6u32 => .Some(i32_to_rax(atl_ax_attach_control(mut st, a.rcx, a.rdx, a.r8))) // #41
+        7u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64, 0u64, 0u64, 0u64,
+        ))) // #39
+        8u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 0u64,
+        ))) // #40
+        9u32 => .Some(atl_ax_create_dialog_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64))) // #38
+        10u32 => .Some(atl_ax_create_dialog_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64))) // #37
+        11u32 => .Some(i64_to_rax(atl_ax_dialog_box_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64)))) // #36
+        12u32 => .Some(i64_to_rax(atl_ax_dialog_box_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64)))) // #35
+        13u32 => .Some(i32_to_rax(atl_ax_get_control(mut st, a.rcx, a.rdx))) // #47
+        14u32 => .Some(i32_to_rax(atl_ax_get_host(mut st, a.rcx, a.rdx))) // #48
+        15u32 => .Some(i32_to_rax(atl_ax_win_init_with_names(mut st, ["AtlAxWin"], CS_GLOBALCLASS))) // #42
+        16u32 => .Some(atl_com_ptr_assign(mut st, a.rcx, a.rdx)) // #30
+        17u32 => .Some(atl_com_qi_ptr_assign(mut st, a.rcx, a.rdx, a.r8)) // #31
+        18u32 => .Some(atl_create_target_dc(mut st, a.rcx, a.rdx)) // #26
+        19u32 => .Some(atl_dev_mode_w2a(a.rcx, a.rdx)) // #29
+        20u32 => .Some(i32_to_rax(atl_free_marshal_stream(mut st, a.rcx))) // #12
+        21u32 => .Some(i32_to_rax(atl_get_object_source_interface(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ))) // #54
+        22u32 => .Some(ATL_VER_30.to_u64()) // #34 AtlGetVersion
+        23u32 => {
+            atl_himetric_to_pixel(a.rcx, a.rdx) // #27
+            .Some(0u64)
+        }
+        24u32 => .Some(i32_to_rax(atl_persist_bag_load(
+            mut st, ATL_VER_30, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ))) // #52
+        25u32 => .Some(i32_to_rax(atl_persist_bag_save(
+            mut st, ATL_VER_30, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        ))) // #53
+        26u32 => .Some(i32_to_rax(atl_persist_stream(
+            ATL_VER_30, a.rcx, a.rdx, a.r8, a.r9, true,
+        ))) // #50
+        27u32 => .Some(i32_to_rax(atl_persist_stream(
+            ATL_VER_30, a.rcx, a.r8, a.r9, a.arg(4u64), false,
+        ))) // #51
+        28u32 => .Some(i32_to_rax(atl_internal_query_interface(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #32
+        29u32 => .Some(i32_to_rax(atl_marshal_ptr_in_proc(mut st, a.rcx, a.rdx, a.r8))) // #13
+        30u32 => {
+            if a.rcx != 0u64 {
+                atl_add_create_wnd_data(a.rcx + 96u64, a.rcx + 184u64, a.rdx, a.r8) // #43
+            }
+            .Some(0u64)
+        }
+        31u32 => .Some(i32_to_rax(atl_module_add_term_func(mut st, a.rcx, a.rdx, a.r8))) // #58
+        32u32 => {
+            let p = if a.rcx == 0u64 { 0u64 } else { atl_extract_create_wnd_data(a.rcx + 96u64, a.rcx + 184u64) }
+            .Some(p) // #44
+        }
+        33u32 => .Some(i32_to_rax(atl_module_get_class_object(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #15
+        34u32 => .Some(i32_to_rax(atl_module_init(mut st, a.rcx, a.rdx, a.r8))) // #16
+        35u32 => {
+            if a.rcx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let h = guest_rd_u64(a.rcx + 24u64) ?? 0u64
+            .Some(i32_to_rax(atl_load_typelib_impl(mut st, h, a.rdx, a.r8, a.r9))) // #56
+        }
+        36u32 => .Some(i32_to_rax(atl_module_register_class_objects(mut st, a.rcx, a.u32(1u64), a.u32(2u64)))) // #17
+        37u32 => .Some(i32_to_rax(atl_module_register_server(mut st, a.rcx, a.i32(1u64), a.r8))) // #18
+        38u32 => {
+            if a.rcx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let h = guest_rd_u64(a.rcx + 24u64) ?? 0u64
+            .Some(i32_to_rax(atl_register_typelib_impl(mut st, h, a.rdx))) // #19
+        }
+        39u32 => {
+            if a.rcx == 0u64 { return .Some(0u64) }
+            let h = guest_rd_u64(a.rcx + 8u64) ?? 0u64
+            .Some(atl_register_wnd_class_info_a_impl(mut st, h, a.rdx, a.r8).to_u64()) // #46
+        }
+        40u32 => {
+            if a.rcx == 0u64 { return .Some(0u64) }
+            let h = guest_rd_u64(a.rcx + 8u64) ?? 0u64
+            .Some(atl_register_wnd_class_info_w_impl(mut st, h, a.rdx, a.r8).to_u64()) // #45
+        }
+        41u32 => .Some(i32_to_rax(atl_module_revoke_class_objects(a.rcx))) // #20
+        42u32 => .Some(i32_to_rax(atl_module_term(mut st, a.rcx))) // #21
+        43u32 => {
+            if a.rcx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let h = guest_rd_u64(a.rcx + 24u64) ?? 0u64
+            .Some(i32_to_rax(atl_unregister_typelib_impl(mut st, h, a.rdx))) // #55
+        }
+        44u32 => .Some(i32_to_rax(atl_module_unregister_server_ex(mut st, a.rcx, WIN32_FALSE, a.rdx))) // #22
+        45u32 => .Some(i32_to_rax(atl_module_unregister_server_ex(mut st, a.rcx, a.i32(1u64), a.r8))) // #57
+        46u32 => {
+            if a.rcx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let h = guest_rd_u64(a.rcx + 8u64) ?? 0u64
+            .Some(i32_to_rax(atl_update_registry_from_resource_d_impl(
+                mut st, h, a.rdx, a.i32(2u64), a.r9, a.arg(4u64),
+            ))) // #23
+        }
+        47u32 => {
+            atl_pixel_to_himetric(a.rcx, a.rdx) // #28
+            .Some(0u64)
+        }
+        48u32 => .Some(i32_to_rax(atl_register_class_categories_helper(a.rcx, a.rdx, a.i32(2u64)))) // #49
+        49u32 => .Some(i32_to_rax(atl_set_error_info(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64),
+        ))) // #25
+        50u32 => .Some(i32_to_rax(atl_unadvise(mut st, a.rcx, a.rdx, a.u32(2u64)))) // #11
+        51u32 => .Some(i32_to_rax(atl_unmarshal_ptr(mut st, a.rcx, a.rdx, a.r8))) // #14
+        52u32 => .Some(i32_to_rax(atl_wait_with_message_loop(mut st, a.rcx))) // #24
+        53u32 => .Some(i32_to_rax(S_FALSE)) // #1 DllCanUnloadNow
+        54u32 => .Some(i32_to_rax(atl_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // #2
+        55u32 => .Some(i32_to_rax(S_OK)) // #3 DllRegisterServer
+        56u32 => .Some(i32_to_rax(S_OK)) // #4 DllUnregisterServer
+        _ => .None
+    }
+}
+
+priv fn dispatch_atl90(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        57u32 => .Some(i32_to_rax(atl_advise(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #10
+        58u32 => .Some(i32_to_rax(atl_ax_attach_control(mut st, a.rcx, a.rdx, a.r8))) // #41
+        59u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64, 0u64, 0u64, 0u64,
+        ))) // #39
+        60u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), 0u64,
+        ))) // #40
+        61u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, 0u64, 0u64, 0u64, a.arg(4u64),
+        ))) // #59 AtlAxCreateControlLic
+        62u32 => .Some(i32_to_rax(atl_ax_create_control_lic_ex_impl(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        ))) // #60 AtlAxCreateControlLicEx
+        63u32 => .Some(atl_ax_create_dialog_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64))) // #38
+        64u32 => .Some(atl_ax_create_dialog_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64))) // #37
+        65u32 => .Some(i64_to_rax(atl_ax_dialog_box_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64)))) // #36
+        66u32 => .Some(i64_to_rax(atl_ax_dialog_box_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i64(4u64)))) // #35
+        67u32 => .Some(i32_to_rax(atl_ax_get_control(mut st, a.rcx, a.rdx))) // #47
+        68u32 => .Some(i32_to_rax(atl_ax_get_host(mut st, a.rcx, a.rdx))) // #48
+        69u32 => .Some(i32_to_rax(atl90_ax_win_init(mut st))) // #42
+        70u32 => {
+            atl90_call_term_func(mut st, a.rcx) // #64
+            .Some(0u64)
+        }
+        71u32 => .Some(i32_to_rax(atl90_com_module_get_class_object(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #15
+        72u32 => .Some(i32_to_rax(atl90_com_module_register_class_objects(mut st, a.rcx, a.u32(1u64), a.u32(2u64)))) // #17
+        73u32 => .Some(i32_to_rax(atl90_com_module_revoke_class_objects(a.rcx))) // #20
+        74u32 => .Some(i32_to_rax(atl90_com_module_unregister_server(mut st, a.rcx, a.i32(1u64), a.r8))) // #22
+        75u32 => .Some(atl_com_ptr_assign(mut st, a.rcx, a.rdx)) // #30
+        76u32 => .Some(atl_com_qi_ptr_assign(mut st, a.rcx, a.rdx, a.r8)) // #31
+        77u32 => .Some(i32_to_rax(atl_create_registrar_impl(mut st, a.rcx))) // #61
+        78u32 => .Some(atl_create_target_dc(mut st, a.rcx, a.rdx)) // #26
+        79u32 => .Some(atl_dev_mode_w2a(a.rcx, a.rdx)) // #29
+        80u32 => .Some(i32_to_rax(atl_free_marshal_stream(mut st, a.rcx))) // #12
+        81u32 => .Some(i32_to_rax(atl_get_object_source_interface(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ))) // #54
+        82u32 => .Some(i32_to_rax(atl90_get_per_user_registration(st, a.rcx))) // #68
+        83u32 => .Some(ATL_VER_90.to_u64()) // #34 AtlGetVersion
+        84u32 => {
+            atl_himetric_to_pixel(a.rcx, a.rdx) // #27
+            .Some(0u64)
+        }
+        85u32 => .Some(i32_to_rax(atl_persist_bag_load(
+            mut st, ATL_VER_30, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+        ))) // #52
+        86u32 => .Some(i32_to_rax(atl_persist_bag_save(
+            mut st, ATL_VER_30, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        ))) // #53
+        87u32 => .Some(i32_to_rax(atl_persist_stream(
+            ATL_VER_30, a.rcx, a.rdx, a.r8, a.r9, true,
+        ))) // #50
+        88u32 => .Some(i32_to_rax(atl_persist_stream(
+            ATL_VER_30, a.rcx, a.r8, a.r9, a.arg(4u64), false,
+        ))) // #51
+        89u32 => .Some(i32_to_rax(atl_internal_query_interface(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #32
+        90u32 => .Some(i32_to_rax(atl_load_typelib_impl(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #56
+        91u32 => .Some(i32_to_rax(atl_marshal_ptr_in_proc(mut st, a.rcx, a.rdx, a.r8))) // #13
+        92u32 => .Some(i32_to_rax(atl90_module_add_term_func(mut st, a.rcx, a.rdx, a.r8))) // #58
+        93u32 => {
+            atl_pixel_to_himetric(a.rcx, a.rdx) // #28
+            .Some(0u64)
+        }
+        94u32 => .Some(i32_to_rax(atl_register_class_categories_helper(a.rcx, a.rdx, a.i32(2u64)))) // #49
+        95u32 => .Some(i32_to_rax(atl_set_error_info(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64),
+        ))) // #25
+        96u32 => .Some(i32_to_rax(atl90_set_per_user_registration(mut st, low_u8(a.rcx)))) // #67
+        97u32 => .Some(i32_to_rax(atl_unadvise(mut st, a.rcx, a.rdx, a.u32(2u64)))) // #11
+        98u32 => .Some(i32_to_rax(atl_unmarshal_ptr(mut st, a.rcx, a.rdx, a.r8))) // #14
+        99u32 => .Some(i32_to_rax(atl_update_registry_from_resource_d_impl(
+            mut st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.arg(4u64),
+        ))) // #23
+        100u32 => .Some(i32_to_rax(atl_wait_with_message_loop(mut st, a.rcx))) // #24
+        101u32 => {
+            if a.rcx != 0u64 {
+                atl_add_create_wnd_data(a.rcx + 8u64, a.rcx + 48u64, a.rdx, a.r8) // #43
+            }
+            .Some(0u64)
+        }
+        102u32 => {
+            let p = if a.rcx == 0u64 { 0u64 } else { atl_extract_create_wnd_data(a.rcx + 8u64, a.rcx + 48u64) }
+            .Some(p) // #44
+        }
+        103u32 => .Some(i32_to_rax(atl90_win_module_init(a.rcx))) // #65
+        104u32 => .Some(atl90_win_module_register_class_ex_a(mut st, a.rcx, a.rdx).to_u64()) // #63
+        105u32 => .Some(atl90_win_module_register_class_ex_w(mut st, a.rcx, a.rdx).to_u64()) // #62
+        106u32 => .Some(atl90_win_module_register_wnd_class_info_a(mut st, a.rcx, a.r8, a.r9).to_u64()) // #46
+        107u32 => .Some(atl90_win_module_register_wnd_class_info_w(mut st, a.rcx, a.r8, a.r9).to_u64()) // #45
+        108u32 => .Some(i32_to_rax(atl90_win_module_term(mut st, a.rcx, a.rdx))) // #66
+        _ => .None
+    }
+}
+
+priv fn dispatch_comcat_ado_mtxdm(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        109u32 => .Some(i32_to_rax(comcat_dll_can_unload_now(st)))
+        110u32 => .Some(i32_to_rax(comcat_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        111u32 => .Some(i32_to_rax(S_OK))
+        112u32 => .Some(i32_to_rax(S_OK))
+        113u32 => .Some(i32_to_rax(msado15_dll_can_unload_now(st)))
+        114u32 => .Some(i32_to_rax(msado15_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        115u32 => .Some(i32_to_rax(S_OK))
+        116u32 => .Some(i32_to_rax(S_OK))
+        117u32 => .Some(i32_to_rax(mtxdm_get_dispenser_manager(a.rcx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_oleacc(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        118u32 => .Some(i32_to_rax(acc_accessible_children(
+            mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.arg(4u64),
+        )))
+        119u32 => .Some(i32_to_rax(acc_object_from_event(
+            mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64),
+        )))
+        120u32 => .Some(i32_to_rax(acc_object_from_point(mut st, a.rcx, a.rdx, a.r8)))
+        121u32 => .Some(i32_to_rax(acc_object_from_window(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        122u32 => .Some(i32_to_rax(acc_create_std_object(mut st, a.rcx, a.i32(1u64), a.r8, a.r9)))
+        123u32 => .Some(i32_to_rax(acc_create_std_object(mut st, a.rcx, a.i32(2u64), a.r9, a.arg(4u64))))
+        124u32 => .Some(i32_to_rax(acc_create_std_object(mut st, a.rcx, a.i32(2u64), a.r9, a.arg(4u64))))
+        125u32 => .Some(i32_to_rax(oleacc_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        126u32 => .Some(i32_to_rax(S_OK))
+        127u32 => .Some(i32_to_rax(S_OK))
+        128u32 => {
+            acc_get_version_info(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        129u32 => .Some(acc_get_process_handle_from_hwnd(a.rcx))
+        130u32 => .Some(acc_get_role_text_a(a.u32(0u64), a.rdx, a.u32(2u64)).to_u64())
+        131u32 => .Some(acc_get_role_text_w(a.u32(0u64), a.rdx, a.u32(2u64)).to_u64())
+        132u32 => .Some(acc_get_state_text_a(a.u32(0u64), a.rdx, a.u32(2u64)).to_u64())
+        133u32 => .Some(acc_get_state_text_w(a.u32(0u64), a.rdx, a.u32(2u64)).to_u64())
+        134u32 => .Some(i64_to_rax(acc_lresult_from_object(mut st, a.rcx, a.r8)))
+        135u32 => .Some(i32_to_rax(acc_object_from_lresult(mut st, a.i64(0u64), a.rdx, a.r9)))
+        136u32 => .Some(i32_to_rax(acc_window_from_object(mut st, a.rcx, a.rdx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_olecli32(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        137u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_GENERIC))) // #21 OleActivate
+        138u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(4u64), OLE_ERROR_OBJECT))) // #6 OleClone
+        139u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #27 OleClose
+        140u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_OBJECT))) // #7 OleCopyFromLink
+        141u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_CLIPBOARD))) // #13 OleCopyToClipboard
+        142u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_GENERIC))) // #34 OleCreate
+        143u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(4u64), OLE_ERROR_CLIPBOARD))) // #12 OleCreateFromClip
+        144u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(6u64), OLE_ERROR_GENERIC))) // #38 OleCreateFromFile
+        145u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_GENERIC))) // #33 OleCreateFromTemplate
+        146u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_GENERIC))) // #58 OleCreateInvisible
+        147u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(4u64), OLE_ERROR_CLIPBOARD))) // #11 OleCreateLinkFromClip
+        148u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(7u64), OLE_ERROR_GENERIC))) // #39 OleCreateLinkFromFile
+        149u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #2 OleDelete
+        150u32 => .Some(i32_to_rax(olecli_draw(a.rcx, a.rdx))) // #19 OleDraw
+        151u32 => .Some(0u64) // #26 OleEnumFormats
+        152u32 => .Some(i32_to_rax(olecli_enum_objects(st, a.rcx, a.rdx))) // #47 OleEnumObjects
+        153u32 => .Some(i32_to_rax(olecli_equal(a.rcx, a.rdx))) // #8 OleEqual
+        154u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_GENERIC))) // #57 OleExecute
+        155u32 => .Some(i32_to_rax(olecli_get_data(a.rcx, a.r8))) // #28 OleGetData
+        156u32 => .Some(i32_to_rax(olecli_get_link_update_options(a.rcx, a.rdx))) // #24 OleGetLinkUpdateOptions
+        157u32 => .Some(i32_to_rax(olecli_is_dc_meta(a.rcx))) // #60 OleIsDcMeta
+        158u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_STREAM))) // #4 OleLoadFromStream
+        159u32 => .Some(i32_to_rax(olecli_lock_server(a.rdx))) // #54 OleLockServer
+        160u32 => .Some(i32_to_rax(olecli_null_out_status(a.arg(5u64), OLE_ERROR_PROTOCOL))) // #32 OleObjectConvert
+        161u32 => .Some(i32_to_rax(olecli_query_bounds(a.rcx, a.rdx))) // #18 OleQueryBounds
+        162u32 => .Some(0x0100u64) // #59 OleQueryClientVersion
+        163u32 => .Some(i32_to_rax(olecli_query_clip(a.rcx, "OwnerLink", a.i32(2u64)))) // #10 OleQueryCreateFromClip
+        164u32 => .Some(i32_to_rax(olecli_query_clip(a.rcx, "ObjectLink", a.i32(2u64)))) // #9 OleQueryLinkFromClip
+        165u32 => .Some(i32_to_rax(olecli_query_name(a.rcx, a.rdx, a.r8))) // #48 OleQueryName
+        166u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_NOT_OPEN))) // #20 OleQueryOpen
+        167u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #31 OleQueryOutOfDate
+        168u32 => .Some(0u64) // #30 OleQueryProtocol
+        169u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #36 OleQueryReleaseError
+        170u32 => .Some(0u64) // #37 OleQueryReleaseMethod
+        171u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #35 OleQueryReleaseStatus
+        172u32 => .Some(i32_to_rax(olecli_query_size(a.rcx, a.rdx))) // #56 OleQuerySize
+        173u32 => .Some(i32_to_rax(olecli_query_type(a.rcx, a.rdx))) // #14 OleQueryType
+        174u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #23 OleReconnect
+        175u32 => .Some(i32_to_rax(olecli_register_client_doc(mut st, a.rcx, a.rdx, a.r9))) // #41 OleRegisterClientDoc
+        176u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #40 OleRelease
+        177u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #46 OleRename
+        178u32 => .Some(i32_to_rax(olecli_rename_client_doc(mut st, a.rcx, a.rdx))) // #43 OleRenameClientDoc
+        179u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_FORMAT))) // #50 OleRequestData
+        180u32 => .Some(i32_to_rax(olecli_revert_client_doc(st, a.rcx))) // #44 OleRevertClientDoc
+        181u32 => .Some(i32_to_rax(olecli_revoke_client_doc(mut st, a.rcx))) // #42 OleRevokeClientDoc
+        182u32 => .Some(i32_to_rax(olecli_save_to_stream(a.rcx, a.rdx))) // #3 OleSaveToStream
+        183u32 => .Some(i32_to_rax(olecli_saved_client_doc(mut st, a.rcx))) // #45 OleSavedClientDoc
+        184u32 => .Some(i32_to_rax(olecli_set_bounds(a.rcx, a.rdx))) // #17 OleSetBounds
+        185u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #49 OleSetColorScheme
+        186u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_ERROR_FORMAT))) // #29 OleSetData
+        187u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #15 OleSetHostNames
+        188u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #25 OleSetLinkUpdateOptions
+        189u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #16 OleSetTargetDevice
+        190u32 => .Some(i32_to_rax(OLE_ERROR_HANDLE)) // #55 OleUnlockServer
+        191u32 => .Some(i32_to_rax(olecli_check_obj(a.rcx, OLE_OK))) // #22 OleUpdate
+        192u32 => .Some(1u64) // #1 WEP
+        _ => .None
+    }
+}
+
+priv fn dispatch_olepro_svr_pkg(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match id {
+        193u32 => .Some(i32_to_rax(op_dll_can_unload_now(st))) // #255
+        194u32 => .Some(i32_to_rax(olepro32_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))) // #256
+        195u32 => .Some(i32_to_rax(S_OK)) // #257
+        196u32 => .Some(i32_to_rax(S_OK)) // #258
+        197u32 => .Some(i32_to_rax(op_create_font_indirect(mut st, a.rcx, a.rdx, a.r8))) // #253
+        198u32 => .Some(i32_to_rax(op_create_picture_indirect(mut st, a.rcx, a.rdx, a.r9))) // #252
+        199u32 => .Some(i32_to_rax(op_create_property_frame(mut st, a))) // #250
+        200u32 => .Some(i32_to_rax(op_create_property_frame_indirect(mut st, a.rcx))) // #249
+        201u32 => .Some(op_icon_to_cursor(a.rdx)) // #248
+        202u32 => .Some(i32_to_rax(op_load_picture(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9, a.arg(4u64)))) // #251
+        203u32 => .Some(i32_to_rax(op_translate_color(a.u32(0u64), a.rdx, a.r8))) // #254
+        204u32 => .Some(i32_to_rax(olesvr_block_server(mut st, a.rcx))) // #4
+        205u32 => .Some(0x0100u64) // #12 OleQueryServerVersion
+        206u32 => .Some(i32_to_rax(olesvr_register_server(mut st, a.rcx, a.r8))) // #2
+        207u32 => .Some(i32_to_rax(olesvr_register_server_doc(mut st, a.rcx, a.rdx, a.r9))) // #6
+        208u32 => .Some(i32_to_rax(olesvr_rename_server_doc(mut st, a.rcx, a.rdx))) // #8
+        209u32 => .Some(i32_to_rax(olesvr_revert_server_doc(st, a.rcx))) // #9
+        210u32 => .Some(i32_to_rax(olesvr_revoke_object(a.rcx))) // #11
+        211u32 => .Some(i32_to_rax(olesvr_revoke_server(mut st, a.rcx))) // #3
+        212u32 => .Some(i32_to_rax(olesvr_revoke_server_doc(mut st, a.rcx))) // #7
+        213u32 => .Some(i32_to_rax(olesvr_saved_server_doc(mut st, a.rcx))) // #10
+        214u32 => .Some(i32_to_rax(olesvr_unblock_server(mut st, a.rcx, a.rdx))) // #5
+        215u32 => .Some(1u64) // #1 WEP
+        216u32 => .Some(i32_to_rax(packager_dll_can_unload_now(st)))
+        217u32 => .Some(i32_to_rax(packager_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        218u32 => .Some(i32_to_rax(S_OK))
+        219u32 => .Some(i32_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+priv fn dispatch_query(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match id {
+        220u32 | 248u32 | 249u32 | 262u32 | 263u32 => .Some(i32_to_rax(CI_E_NOT_RUNNING))
+        221u32 => .Some(i32_to_rax(query_begin_cache_tx(a.rcx)))
+        222u32 | 223u32 | 254u32 | 256u32 => .Some(i32_to_rax(query_bind_or_load_filter(a.rcx, a.rdx, a.r8)))
+        224u32 => .Some(i32_to_rax(query_null_tree_notimpl(a.r9)))
+        225u32 | 229u32 | 232u32 => .Some(i32_to_rax(query_null_tree_notimpl(a.arg(4u64))))
+        226u32 => .Some(i32_to_rax(query_ci_create_command(a.rcx, a.rdx)))
+        227u32 => .Some(i32_to_rax(query_get_global_prop_list(a.rcx)))
+        228u32 => .Some(i32_to_rax(query_ci_make_icommand(a.rcx)))
+        230u32 | 250u32 => .Some(i32_to_rax(query_ci_shutdown(mut st)))
+        231u32 => .Some(i32_to_rax(query_ci_state(st, a.r8)))
+        233u32 => .Some(i32_to_rax(query_null_tree_notimpl(a.arg(5u64))))
+        234u32 => .Some(i32_to_rax(query_null_tree_notimpl(a.rdx)))
+        235u32 => .Some(i32_to_rax(query_null_tree_notimpl(a.r8)))
+        236u32 | 266u32 => .Some(0u64)
+        237u32 | 238u32 | 239u32 => .Some(query_collect_perf(a.r8, a.r9).to_u64())
+        240u32 | 264u32 | 265u32 => .Some(i32_to_rax(E_NOTIMPL))
+        241u32 | 243u32 | 244u32 => .Some(i32_to_rax(S_OK))
+        242u32 => .Some(i32_to_rax(query_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+        245u32 | 246u32 | 247u32 | 251u32 | 252u32 | 253u32 => .Some(ERROR_SUCCESS.to_u64())
+        255u32 | 257u32 => .Some(i32_to_rax(query_load_simple_filter(a.rcx, a.rdx)))
+        258u32 | 259u32 | 260u32 => .Some(i32_to_rax(query_locate_catalogs(a.rcx, a.r9, a.arg(5u64))))
+        261u32 => .Some(i32_to_rax(query_set_catalog_state(a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_internal_slot(
+    mut st: Win32T3ComAtl2State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    if st.destroyed || slot >= COM_VTABLE_COUNT { return .None }
+    if slot < VT_ACTX_CF_BASE { return dispatch_actx_ps(mut st, slot - VT_ACTX_PS_BASE, a) }
+    if slot < VT_CAT_EG_BASE { return dispatch_actx_cf(mut st, slot - VT_ACTX_CF_BASE, a) }
+    if slot < VT_CAT_ECI_BASE { return dispatch_cat_eg(mut st, slot - VT_CAT_EG_BASE, a) }
+    if slot < VT_CAT_REG_BASE { return dispatch_cat_eci(mut st, slot - VT_CAT_ECI_BASE, a) }
+    if slot < VT_CAT_INFO_BASE { return dispatch_cat_reg(mut st, slot - VT_CAT_REG_BASE, a) }
+    if slot < VT_CAT_CF_BASE { return dispatch_cat_info(mut st, slot - VT_CAT_INFO_BASE, a) }
+    if slot < VT_PKG_OO_BASE { return dispatch_cat_cf(mut st, slot - VT_CAT_CF_BASE, a) }
+    if slot < VT_PKG_PS_BASE { return dispatch_pkg_oo(mut st, slot - VT_PKG_OO_BASE, a) }
+    if slot < VT_PKG_CF_BASE { return dispatch_pkg_ps(mut st, slot - VT_PKG_PS_BASE, a) }
+    if slot < VT_ACC_STD_BASE { return dispatch_pkg_cf(mut st, slot - VT_PKG_CF_BASE, a) }
+    if slot < VT_ACC_OW_BASE { return dispatch_acc_std(mut st, slot - VT_ACC_STD_BASE, a) }
+    if slot < VT_ACC_APS_BASE { return dispatch_acc_ow(mut st, slot - VT_ACC_OW_BASE, a) }
+    if slot < VT_ACC_CF_BASE { return dispatch_acc_aps(mut st, slot - VT_ACC_APS_BASE, a) }
+    if slot < VT_OP_FONT_BASE { return dispatch_acc_cf(mut st, slot - VT_ACC_CF_BASE, a) }
+    if slot < VT_OP_FONTDISP_BASE { return dispatch_op_font(mut st, slot - VT_OP_FONT_BASE, a) }
+    if slot < VT_OP_PIC_BASE { return dispatch_op_fontdisp(mut st, slot - VT_OP_FONTDISP_BASE, a) }
+    if slot < VT_OP_PICDISP_BASE { return dispatch_op_pic(mut st, slot - VT_OP_PIC_BASE, a) }
+    if slot < VT_OP_PICPS_BASE { return dispatch_op_picdisp(mut st, slot - VT_OP_PICDISP_BASE, a) }
+    if slot < VT_OP_SITE_BASE { return dispatch_op_picps(mut st, slot - VT_OP_PICPS_BASE, a) }
+    if slot < VT_OP_CF_BASE { return dispatch_op_site(mut st, slot - VT_OP_SITE_BASE, a) }
+    if slot < VT_OP_FRAME_DLGPROC { return dispatch_op_cf(mut st, slot - VT_OP_CF_BASE, a) }
+    if slot == VT_OP_FRAME_DLGPROC { return dispatch_op_frame_proc(mut st, a) }
+    if slot == VT_ADO_UNIMPL { return .Some(i32_to_rax(E_NOTIMPL)) }
+    if slot < VT_ADO_CF_BASE { return .None }
+    if slot < VT_ADO_CONN_BASE { return dispatch_ado_cf(mut st, slot - VT_ADO_CF_BASE, a) }
+    if slot < VT_ADO_CMD_BASE { return dispatch_ado_conn(mut st, slot - VT_ADO_CONN_BASE, a) }
+    if slot < VT_ADO_STM_BASE { return dispatch_ado_cmd(mut st, slot - VT_ADO_CMD_BASE, a) }
+    if slot < VT_ADO_RS_BASE { return dispatch_ado_stm(mut st, slot - VT_ADO_STM_BASE, a) }
+    if slot < VT_ATL_ERRINFO_BASE { return dispatch_ado_rs(mut st, slot - VT_ADO_RS_BASE, a) }
+    if slot < VT_ATL_REG_BASE { return dispatch_atl_errinfo(mut st, slot - VT_ATL_ERRINFO_BASE, a) }
+    if slot < VT_ATL_REGCF_BASE { return dispatch_atl_reg(mut st, slot - VT_ATL_REG_BASE, a) }
+    if slot < VT_ATL_IOCS_CS_BASE { return dispatch_atl_regcf(mut st, slot - VT_ATL_REGCF_BASE, a) }
+    if slot < VT_ATL_IOCS_CONT_BASE { return dispatch_atl_iocs_cs(mut st, slot - VT_ATL_IOCS_CS_BASE, a) }
+    if slot < VT_ATL_IOCS_IPS_BASE { return dispatch_atl_iocs_cont(mut st, slot - VT_ATL_IOCS_CONT_BASE, a) }
+    if slot < VT_ATL_IOCS_IPF_BASE { return dispatch_atl_iocs_ips(mut st, slot - VT_ATL_IOCS_IPS_BASE, a) }
+    if slot < VT_ATL_IOCS_CTRL_BASE { return dispatch_atl_iocs_ipf(mut st, slot - VT_ATL_IOCS_IPF_BASE, a) }
+    if slot < VT_ATL_IOCS_WNDPROC { return dispatch_atl_iocs_ctrl(mut st, slot - VT_ATL_IOCS_CTRL_BASE, a) }
+    if slot == VT_ATL_IOCS_WNDPROC { return dispatch_atl_iocs_wndproc(mut st, a) }
+    if slot == VT_ATL_AXWIN_WNDPROC { return dispatch_atl_axwin_wndproc(mut st, a) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Uniform public dispatch contract
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense primary slot `id` (`0..267`) using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    if st.destroyed { return .None }
+    if id < 5u32 { return dispatch_actxprxy(mut st, id, a) }
+    if id < 57u32 { return dispatch_atl(mut st, id, a) }
+    if id < 109u32 { return dispatch_atl90(mut st, id, a) }
+    if id < 118u32 { return dispatch_comcat_ado_mtxdm(mut st, id, a) }
+    if id < 137u32 { return dispatch_oleacc(mut st, id, a) }
+    if id < 193u32 { return dispatch_olecli32(mut st, id, a) }
+    if id < 220u32 { return dispatch_olepro_svr_pkg(mut st, id, a) }
+    if id < 267u32 { return dispatch_query(mut st, id, a) }
+    .None
+}
+
+/// Dispatch dense primary slot `id` (`0..267`) using fail-closed `.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3ComAtl2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a VA relative to `(base, stride)` or an internal COM/callback VA
+/// in `[COM_VTABLE_BASE, COM_VTABLE_END)` using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3ComAtl2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    if st.destroyed { return .None }
+    if is_internal_va(va) {
+        return dispatch_internal_slot(mut st, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, a)
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a VA relative to `(base, stride)` using `.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Win32T3ComAtl2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) or internal
+/// COM/callback VA using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3ComAtl2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band VA using fail-closed `Win32T3ComAtl2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3ComAtl2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+/// Alias of `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: Win32T3ComAtl2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias of `dispatch_va`.
+pub fn dispatch_token(
+    mut st: Win32T3ComAtl2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_host_call_with_host(
+    mut st: Win32T3ComAtl2State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    dispatch_va_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: Win32T3ComAtl2State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using the active
+/// `Win32T3ComAtl2Host`, writing `RAX`. Returns `false` if outside band or destroyed.
+pub fn dispatch_context_with_host(
+    mut st: Win32T3ComAtl2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using `.Unavailable`.
+pub fn dispatch_context(
+    mut st: Win32T3ComAtl2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3ComAtl2Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a named export on `dll` using `.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Win32T3ComAtl2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch a named export on `dll` using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3ComAtl2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using the active `Win32T3ComAtl2Host`.
+pub fn dispatch_by_ordinal_with_host(
+    mut st: Win32T3ComAtl2State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using `.Unavailable`.
+pub fn dispatch_by_ordinal(
+    mut st: Win32T3ComAtl2State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}

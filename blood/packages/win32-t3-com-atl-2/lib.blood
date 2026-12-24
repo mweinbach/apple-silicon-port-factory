@@ -1,0 +1,1053 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{actxprxy,atl,atl90,atl80,atl110,comcat,
+// msado15,mtxdm,oleacc,olecli32,olepro32,olesvr32,packager,query}.rs,
+// crates/win32-rt/src/misc/atl/persist.rs, and
+// crates/win32-rt/src/misc/olepro32/frame.rs (adapted from Wine 11.23/12.0-rc2).
+// Copyright 1999 Corel Corporation and Sean Langley, 1999 Paul Quinn and
+// Francis Beaudet, 2002 Ove Kaaven, 2003 Alexandre Julliard, 2004 Aric Stewart,
+// 2006 Andrey Turkin, 2006 Google (Benjamin Arai), 2010 Geoffrey Hausheer and
+// Piotr Caban for CodeWeavers, 2012 Stefan Leichter and Jacek Caban for
+// CodeWeavers, 2014 Qian Hong for CodeWeavers, and the Wine project authors.
+
+/// Root constants, slot `0xAD` dispatch band (`0xFFFF_4000_AD00_0000`, stride
+/// `16`, 16 MiB band), GUID/IID/CLSID tables, `Win64Args`, ABI descriptors,
+/// internal COM object records, caller-owned `Win32T3ComAtl2State`, lifecycle
+/// entry points (`new()`, `destroy()`, `destroy_with_host()`), and `data_exports`.
+namespace win32_t3_com_atl_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names covered by Wave W5 slot `0xAD`.
+pub const DLL_ACTXPRXY: str = "actxprxy.dll"
+pub const DLL_ATL: str = "atl.dll"
+pub const DLL_ATL90: str = "atl90.dll"
+pub const DLL_COMCAT: str = "comcat.dll"
+pub const DLL_MSADO15: str = "msado15.dll"
+pub const DLL_MTXDM: str = "mtxdm.dll"
+pub const DLL_OLEACC: str = "oleacc.dll"
+pub const DLL_OLECLI32: str = "olecli32.dll"
+pub const DLL_OLEPRO32: str = "olepro32.dll"
+pub const DLL_OLESVR32: str = "olesvr32.dll"
+pub const DLL_PACKAGER: str = "packager.dll"
+pub const DLL_QUERY: str = "query.dll"
+
+/// All 12 canonical DLL names owned by Wave W5 slot `0xAD` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 12] = [
+    "actxprxy.dll"
+    "atl.dll"
+    "atl90.dll"
+    "comcat.dll"
+    "msado15.dll"
+    "mtxdm.dll"
+    "oleacc.dll"
+    "olecli32.dll"
+    "olepro32.dll"
+    "olesvr32.dll"
+    "packager.dll"
+    "query.dll"
+]
+
+/// All 12 canonical DLL names not yet present in `port_runner.BUILTIN_DLL_NAMES`.
+/// Note: `port_manifest.dll_map.canonical_dll` already maps `msado28.dll` and
+/// `msado60.dll` -> `msado15.dll`, and `ext-ms-win-oleacc-l1-1-0` -> `oleacc.dll`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 12] = [
+    "actxprxy.dll"
+    "atl.dll"
+    "atl90.dll"
+    "comcat.dll"
+    "msado15.dll"
+    "mtxdm.dll"
+    "oleacc.dll"
+    "olecli32.dll"
+    "olepro32.dll"
+    "olesvr32.dll"
+    "packager.dll"
+    "query.dll"
+]
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_AD00_0000, 0xFFFF_4000_AE00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_AD00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xAD` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_AE00_0000u64
+
+/// Total primary `.FnPtr` dispatch slots (`0..267`).
+pub const EXPORT_COUNT: u64 = 267u64
+/// Total `.DataPtr` exports (`oleacc.dll`: `IID_IAccessible`,
+/// `IID_IAccessibleHandler`, `LIBID_Accessibility`).
+pub const DATA_EXPORT_COUNT: u64 = 3u64
+/// Total unique TSV `impl` symbols covered (`267 + 3 = 270`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT
+/// Total dual-bound fixed PE32+ ordinals (`0` ordinal-only `-noname`).
+pub const ORDINAL_COUNT: u64 = 184u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `.FnPtr` dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable method and window/dialog proc tokens.
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal COM vtable / callback token slots (`0..518`).
+pub const COM_VTABLE_COUNT: u64 = 518u64
+/// Exclusive upper bound of internal COM vtable / callback tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable & callback slot bases (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_ACTX_PS_BASE: u64 = 0u64 // 5: IPSFactoryBuffer
+priv const VT_ACTX_CF_BASE: u64 = 5u64 // 5: actxprxy IClassFactory
+
+priv const VT_CAT_EG_BASE: u64 = 10u64 // 7: IEnumGUID
+priv const VT_CAT_ECI_BASE: u64 = 17u64 // 7: IEnumCATEGORYINFO
+priv const VT_CAT_REG_BASE: u64 = 24u64 // 9: ICatRegister
+priv const VT_CAT_INFO_BASE: u64 = 33u64 // 9: ICatInformation
+priv const VT_CAT_CF_BASE: u64 = 42u64 // 5: comcat IClassFactory
+
+priv const VT_PKG_OO_BASE: u64 = 47u64 // 24: IOleObject
+priv const VT_PKG_PS_BASE: u64 = 71u64 // 10: IPersistStorage
+priv const VT_PKG_CF_BASE: u64 = 81u64 // 5: packager IClassFactory
+
+priv const VT_ACC_STD_BASE: u64 = 86u64 // 28: IAccessible
+priv const VT_ACC_OW_BASE: u64 = 114u64 // 5: IOleWindow
+priv const VT_ACC_APS_BASE: u64 = 119u64 // 18: IAccPropServices
+priv const VT_ACC_CF_BASE: u64 = 137u64 // 5: oleacc IClassFactory
+
+priv const VT_OP_FONT_BASE: u64 = 142u64 // 27: IFont
+priv const VT_OP_FONTDISP_BASE: u64 = 169u64 // 7: IFontDisp
+priv const VT_OP_PIC_BASE: u64 = 176u64 // 17: IPicture
+priv const VT_OP_PICDISP_BASE: u64 = 193u64 // 7: IPictureDisp
+priv const VT_OP_PICPS_BASE: u64 = 200u64 // 8: IPersistStream
+priv const VT_OP_SITE_BASE: u64 = 208u64 // 7: IPropertyPageSite
+priv const VT_OP_CF_BASE: u64 = 215u64 // 5: olepro32 IClassFactory
+priv const VT_OP_FRAME_DLGPROC: u64 = 220u64 // 1: DLGPROC
+
+priv const VT_ADO_UNIMPL: u64 = 221u64 // 1: shared E_NOTIMPL
+priv const VT_ADO_CF_BASE: u64 = 226u64 // 5: msado15 IClassFactory
+priv const VT_ADO_CONN_BASE: u64 = 231u64 // 38: _Connection
+priv const VT_ADO_CMD_BASE: u64 = 269u64 // 33: _Command
+priv const VT_ADO_STM_BASE: u64 = 302u64 // 33: _Stream
+priv const VT_ADO_RS_BASE: u64 = 335u64 // 85: _Recordset
+
+priv const VT_ATL_ERRINFO_BASE: u64 = 420u64 // 8: IErrorInfo
+priv const VT_ATL_REG_BASE: u64 = 428u64 // 13: IRegistrar
+priv const VT_ATL_REGCF_BASE: u64 = 441u64 // 5: Registrar IClassFactory
+priv const VT_ATL_IOCS_CS_BASE: u64 = 446u64 // 9: IOleClientSite
+priv const VT_ATL_IOCS_CONT_BASE: u64 = 455u64 // 6: IOleContainer
+priv const VT_ATL_IOCS_IPS_BASE: u64 = 461u64 // 30: IOleInPlaceSiteWindowless
+priv const VT_ATL_IOCS_IPF_BASE: u64 = 491u64 // 15: IOleInPlaceFrame
+priv const VT_ATL_IOCS_CTRL_BASE: u64 = 506u64 // 10: IOleControlSite
+priv const VT_ATL_IOCS_WNDPROC: u64 = 516u64 // 1: iocs_wndproc
+priv const VT_ATL_AXWIN_WNDPROC: u64 = 517u64 // 1: atl_ax_win_wndproc
+
+// Read-only static data page offsets (`data_page`, PROT_READ after init).
+priv const DATA_OFF_IID_IACCESSIBLE: u64 = 0u64
+priv const DATA_OFF_IID_IACCESSIBLE_HANDLER: u64 = 16u64
+priv const DATA_OFF_LIBID_ACCESSIBILITY: u64 = 32u64
+priv const DATA_OFF_PROXY_FILE_LIST: u64 = 48u64
+priv const DATA_OFF_CLSID_PSFACTORY: u64 = 56u64
+priv const DATA_PAGE_USED: u64 = 72u64
+
+// ---------------------------------------------------------------------------
+// Win32 / COM HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const WAIT_OBJECT_0: u32 = win32_abi_core.WAIT_OBJECT_0
+pub const INFINITE: u32 = win32_abi_core.INFINITE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_ACCESSDENIED: i32 = win32_abi_core.E_ACCESSDENIED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEFi32 // 0x8004_0111
+pub const CAT_E_CATIDNOEXIST: i32 = -0x7FFB_FEA0i32 // 0x8004_0160
+pub const CAT_E_NODESCRIPTION: i32 = -0x7FFB_FE9Fi32 // 0x8004_0161
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0Di32 // 0x8004_01F3
+pub const OLE_E_NOCONNECTION: i32 = -0x7FFB_FFFCi32 // 0x8004_0004
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFDi32 // 0x8002_0003
+pub const DISP_E_TYPEMISMATCH: i32 = -0x7FFD_FFFBi32 // 0x8002_0005
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFAi32 // 0x8002_0006
+pub const DISP_E_BADVARTYPE: i32 = -0x7FFD_FFF8i32 // 0x8002_0008
+pub const DISP_E_EXCEPTION: i32 = -0x7FFD_FFF7i32 // 0x8002_0009
+pub const TYPE_E_CANTLOADLIBRARY: i32 = -0x7FFD_63B6i32 // 0x8002_9C4A
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7i32 // 0x8003_0009
+pub const CTL_E_INVALIDPROPERTYVALUE: i32 = -0x7FF5_FE84i32 // 0x800A_017C
+pub const CTL_E_INVALIDPICTURE: i32 = -0x7FF5_FE1Fi32 // 0x800A_01E1
+
+pub const CI_E_SHUTDOWN: i32 = -0x7FFB_E7EEi32 // 0x8004_1812
+pub const CI_E_NOT_RUNNING: i32 = -0x7FFB_E7E0i32 // 0x8004_1820
+
+// OLE 1.0 OLESTATUS values shared by olecli32 and olesvr32.
+pub const OLE_OK: i32 = 0i32
+pub const OLE_ERROR_STREAM: i32 = 5i32
+pub const OLE_ERROR_DRAW: i32 = 8i32
+pub const OLE_ERROR_CLIPBOARD: i32 = 11i32
+pub const OLE_ERROR_FORMAT: i32 = 12i32
+pub const OLE_ERROR_OBJECT: i32 = 13i32
+pub const OLE_ERROR_PROTOCOL: i32 = 15i32
+pub const OLE_ERROR_ADDRESS: i32 = 16i32
+pub const OLE_ERROR_NOT_EQUAL: i32 = 17i32
+pub const OLE_ERROR_HANDLE: i32 = 18i32
+pub const OLE_ERROR_GENERIC: i32 = 19i32
+pub const OLE_ERROR_SIZE: i32 = 26i32
+pub const OLE_ERROR_NAME: i32 = 29i32
+pub const OLE_ERROR_NOT_OPEN: i32 = 34i32
+
+// ATL / VARIANT / Win32 shared constants.
+pub const ATL_VER_30: u32 = 0x0300u32
+pub const ATL_VER_90: u32 = 0x0900u32
+pub const ATL_VER_100: u32 = 0x0A00u32
+
+priv const VARIANT_SIZE: u64 = 24u64
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_NULL: u16 = 1u16
+priv const VT_I4: u16 = 3u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_DISPATCH: u16 = 9u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_VARIANT: u16 = 12u16
+priv const VT_UNKNOWN: u16 = 13u16
+priv const VT_DECIMAL: u16 = 14u16
+priv const VT_RECORD: u16 = 36u16
+priv const VT_ARRAY: u16 = 0x2000u16
+priv const VT_BYREF: u16 = 0x4000u16
+priv const VARIANT_TRUE: i16 = -1i16
+priv const VARIANT_FALSE: i16 = 0i16
+
+priv const CS_DBLCLKS: u32 = 0x0008u32
+priv const CS_GLOBALCLASS: u32 = 0x4000u32
+priv const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+priv const BSTR_HEADER_SIZE: u64 = 16u64
+priv const PIC_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// GUID / IID / CLSID
+// ---------------------------------------------------------------------------
+
+/// Standard Win32/COM 128-bit `GUID` (`Data1`/`Data2`/`Data3` LE, `Data4` raw).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub const GUID_ZERO: Guid = Guid {}
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0x0000_0000u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICLASS_FACTORY: Guid = Guid { d1: 0x0000_0001u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IDISPATCH: Guid = Guid { d1: 0x0002_0400u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IENUM_VARIANT: Guid = Guid { d1: 0x0002_0404u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST_STREAM: Guid = Guid { d1: 0x0000_0109u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST_STORAGE: Guid = Guid { d1: 0x0000_010Au32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IPERSIST: Guid = Guid { d1: 0x0000_010Cu32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_OBJECT: Guid = Guid { d1: 0x0000_0112u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_WINDOW: Guid = Guid { d1: 0x0000_0114u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_INPLACE_UIWINDOW: Guid = Guid { d1: 0x0000_0115u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_INPLACE_FRAME: Guid = Guid { d1: 0x0000_0116u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_CLIENT_SITE: Guid = Guid { d1: 0x0000_0118u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_INPLACE_SITE: Guid = Guid { d1: 0x0000_0119u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IOLE_CONTAINER: Guid = Guid { d1: 0x0000_011Bu32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICONNECTION_POINT_CONTAINER: Guid = Guid { d1: 0xB196_B284u32, d2: 0xBAB4u16, d3: 0x101Au16, d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8] }
+pub const IID_IOLE_CONTROL_SITE: Guid = Guid { d1: 0xB196_B289u32, d2: 0xBAB4u16, d3: 0x101Au16, d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8] }
+pub const IID_IPROPERTY_PAGE_SITE: Guid = Guid { d1: 0xB196_B28Cu32, d2: 0xBAB4u16, d3: 0x101Au16, d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8] }
+pub const IID_IPROPERTY_PAGE: Guid = Guid { d1: 0xB196_B28Du32, d2: 0xBAB4u16, d3: 0x101Au16, d4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8] }
+pub const IID_IPROPERTY_PAGE2: Guid = Guid { d1: 0x01E4_4665u32, d2: 0x24ACu16, d3: 0x101Bu16, d4: [0x84u8, 0xEDu8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8] }
+pub const IID_IOLE_INPLACE_SITE_EX: Guid = Guid { d1: 0x9C2C_AD80u32, d2: 0x3424u16, d3: 0x11CFu16, d4: [0xB6u8, 0x70u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Cu8, 0xD6u8, 0xD8u8] }
+pub const IID_IOLE_INPLACE_SITE_WINDOWLESS: Guid = Guid { d1: 0x922E_ADA0u32, d2: 0x3424u16, d3: 0x11CFu16, d4: [0xB6u8, 0x70u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Cu8, 0xD6u8, 0xD8u8] }
+pub const IID_IPERSIST_STREAM_INIT: Guid = Guid { d1: 0x7FD5_2380u32, d2: 0x4E07u16, d3: 0x101Bu16, d4: [0xAEu8, 0x2Du8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8] }
+pub const IID_IPROVIDE_CLASS_INFO2: Guid = Guid { d1: 0xA6BC_3AC0u32, d2: 0xDBAAu16, d3: 0x11CEu16, d4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8] }
+pub const IID_IERROR_INFO: Guid = Guid { d1: 0x1CF2_B120u32, d2: 0x547Du16, d3: 0x101Bu16, d4: [0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8] }
+
+// actxprxy
+pub const CLSID_PSFACTORY_BUFFER: Guid = Guid { d1: 0xB8DA_6310u32, d2: 0xE19Bu16, d3: 0x11D0u16, d4: [0x93u8, 0x3Cu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Du8, 0xCAu8, 0xA9u8] }
+pub const IID_IPSFACTORY_BUFFER: Guid = Guid { d1: 0xD5F5_69D0u32, d2: 0x593Bu16, d3: 0x101Au16, d4: [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8] }
+
+// atl
+pub const CLSID_REGISTRAR: Guid = Guid { d1: 0x44EC_053Au32, d2: 0x400Fu16, d3: 0x11D0u16, d4: [0x9Du8, 0xCDu8, 0x00u8, 0xA0u8, 0xC9u8, 0x03u8, 0x91u8, 0xD3u8] }
+pub const IID_IREGISTRAR_BASE: Guid = Guid { d1: 0xE21F_8A85u32, d2: 0xB05Du16, d3: 0x4243u16, d4: [0x81u8, 0x83u8, 0xC7u8, 0xCBu8, 0x40u8, 0x55u8, 0x88u8, 0xF7u8] }
+pub const IID_IREGISTRAR: Guid = Guid { d1: 0x44EC_053Bu32, d2: 0x400Fu16, d3: 0x11D0u16, d4: [0x9Du8, 0xCDu8, 0x00u8, 0xA0u8, 0xC9u8, 0x03u8, 0x91u8, 0xD3u8] }
+pub const CLSID_WEB_BROWSER: Guid = Guid { d1: 0x8856_F961u32, d2: 0x340Au16, d3: 0x11D0u16, d4: [0xA9u8, 0x6Bu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0x05u8, 0xA2u8] }
+
+// comcat
+pub const CLSID_STD_COMPONENT_CATEGORIES_MGR: Guid = Guid { d1: 0x0002_E005u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IENUM_GUID: Guid = Guid { d1: 0x0002_E000u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_IENUM_CATEGORYINFO: Guid = Guid { d1: 0x0002_E011u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICAT_REGISTER: Guid = Guid { d1: 0x0002_E012u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+pub const IID_ICAT_INFORMATION: Guid = Guid { d1: 0x0002_E013u32, d2: 0x0000u16, d3: 0x0000u16, d4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+
+// msado15
+pub const CLSID_ADO_COMMAND: Guid = Guid { d1: 0x0000_0507u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const CLSID_ADO_CONNECTION: Guid = Guid { d1: 0x0000_0514u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const CLSID_ADO_RECORDSET: Guid = Guid { d1: 0x0000_0535u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const CLSID_ADO_STREAM: Guid = Guid { d1: 0x0000_0566u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_BASE: Guid = Guid { d1: 0x0000_0534u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_CONNECTION15: Guid = Guid { d1: 0x0000_0515u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_CONNECTION: Guid = Guid { d1: 0x0000_0550u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_COMMAND15: Guid = Guid { d1: 0x0000_0508u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_COMMAND25: Guid = Guid { d1: 0x0000_054Eu32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_COMMAND: Guid = Guid { d1: 0xB084_00BDu32, d2: 0xF9D1u16, d3: 0x4D02u16, d4: [0xB8u8, 0x56u8, 0x71u8, 0xD5u8, 0xDBu8, 0xA1u8, 0x23u8, 0xE9u8] }
+pub const IID_ADO_RECORDSET15: Guid = Guid { d1: 0x0000_050Eu32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_RECORDSET20: Guid = Guid { d1: 0x0000_054Fu32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_RECORDSET21: Guid = Guid { d1: 0x0000_0555u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_RECORDSET: Guid = Guid { d1: 0x0000_0556u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+pub const IID_ADO_STREAM: Guid = Guid { d1: 0x0000_0565u32, d2: 0x0000u16, d3: 0x0010u16, d4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x6Du8, 0x2Eu8, 0xA4u8] }
+
+// mtxdm / comsvcs
+pub const IID_IDISPENSER_MANAGER: Guid = Guid { d1: 0x5CB3_1E10u32, d2: 0x2B5Fu16, d3: 0x11CFu16, d4: [0xBEu8, 0x10u8, 0x00u8, 0xAAu8, 0x00u8, 0xA2u8, 0xFAu8, 0x25u8] }
+
+// oleacc
+pub const IID_IACCESSIBLE: Guid = Guid { d1: 0x6187_36E0u32, d2: 0x3C3Du16, d3: 0x11CFu16, d4: [0x81u8, 0x0Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const IID_IACCESSIBLE_HANDLER: Guid = Guid { d1: 0x0302_2430u32, d2: 0xABC4u16, d3: 0x11D0u16, d4: [0xBDu8, 0xE2u8, 0x00u8, 0xAAu8, 0x00u8, 0x1Au8, 0x19u8, 0x53u8] }
+pub const LIBID_ACCESSIBILITY: Guid = Guid { d1: 0x1EA4_DBF0u32, d2: 0x3C3Bu16, d3: 0x11CFu16, d4: [0x81u8, 0x0Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8] }
+pub const IID_IACC_PROP_SERVICES: Guid = Guid { d1: 0x6E26_E776u32, d2: 0x04F0u16, d3: 0x495Du16, d4: [0x80u8, 0xE4u8, 0x33u8, 0x30u8, 0x35u8, 0x2Eu8, 0x31u8, 0x69u8] }
+pub const CLSID_CACC_PROP_SERVICES: Guid = Guid { d1: 0xB5F8_350Bu32, d2: 0x0548u16, d3: 0x48B1u16, d4: [0xA6u8, 0xEEu8, 0x88u8, 0xBDu8, 0x00u8, 0xB4u8, 0xA5u8, 0xE7u8] }
+
+// olepro32
+pub const CLSID_STD_FONT: Guid = Guid { d1: 0x0BE3_5203u32, d2: 0x8F91u16, d3: 0x11CEu16, d4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8] }
+pub const CLSID_STD_PICTURE: Guid = Guid { d1: 0x0BE3_5204u32, d2: 0x8F91u16, d3: 0x11CEu16, d4: [0x9Du8, 0xE3u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8] }
+pub const IID_IFONT: Guid = Guid { d1: 0xBEF6_E002u32, d2: 0xA874u16, d3: 0x101Au16, d4: [0x8Bu8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8] }
+pub const IID_IFONT_DISP: Guid = Guid { d1: 0xBEF6_E003u32, d2: 0xA874u16, d3: 0x101Au16, d4: [0x8Bu8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8] }
+pub const IID_IPICTURE: Guid = Guid { d1: 0x7BF8_0980u32, d2: 0xBF32u16, d3: 0x101Au16, d4: [0x8Bu8, 0xBBu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8] }
+pub const IID_IPICTURE_DISP: Guid = Guid { d1: 0x7BF8_0981u32, d2: 0xBF32u16, d3: 0x101Au16, d4: [0x8Bu8, 0xBBu8, 0x00u8, 0xAAu8, 0x00u8, 0x30u8, 0x0Cu8, 0xABu8] }
+
+// packager
+pub const CLSID_PACKAGE: Guid = Guid { d1: 0xF20D_A720u32, d2: 0xC02Fu16, d3: 0x11CEu16, d4: [0x92u8, 0x7Bu8, 0x08u8, 0x00u8, 0x09u8, 0x5Au8, 0xE3u8, 0x40u8] }
+
+// ---------------------------------------------------------------------------
+// Geometry, errors, ABI args, and export descriptors
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Initialization error for `Win32T3ComAtl2State.new()`.
+@derive(Copy, Eq, Show)
+pub enum ComAtl2Error {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports*`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// One dual-bound fixed PE32+ ordinal entry registered by `register_exports`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub label: str
+    pub ordinal_only: bool
+}
+
+/// Descriptor for a global `DataPtr` export.
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and stack-argument pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index` as signed `i16`.
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object & runtime state records
+// ---------------------------------------------------------------------------
+
+priv struct ComVtables {
+    initialized: bool = false
+    actx_ps: u64 = 0u64
+    actx_cf: u64 = 0u64
+    cat_eg: u64 = 0u64
+    cat_eci: u64 = 0u64
+    cat_reg: u64 = 0u64
+    cat_info: u64 = 0u64
+    cat_cf: u64 = 0u64
+    pkg_oo: u64 = 0u64
+    pkg_ps: u64 = 0u64
+    pkg_cf: u64 = 0u64
+    acc_std: u64 = 0u64
+    acc_ow: u64 = 0u64
+    acc_aps: u64 = 0u64
+    acc_cf: u64 = 0u64
+    op_font: u64 = 0u64
+    op_fontdisp: u64 = 0u64
+    op_pic: u64 = 0u64
+    op_picdisp: u64 = 0u64
+    op_picps: u64 = 0u64
+    op_site: u64 = 0u64
+    op_cf: u64 = 0u64
+    ado_cf: u64 = 0u64
+    ado_conn: u64 = 0u64
+    ado_cmd: u64 = 0u64
+    ado_stm: u64 = 0u64
+    ado_rs: u64 = 0u64
+    atl_errinfo: u64 = 0u64
+    atl_reg: u64 = 0u64
+    atl_regcf: u64 = 0u64
+    atl_regcf_obj: u64 = 0u64
+    atl_iocs_cs: u64 = 0u64
+    atl_iocs_cont: u64 = 0u64
+    atl_iocs_ips: u64 = 0u64
+    atl_iocs_ipf: u64 = 0u64
+    atl_iocs_ctrl: u64 = 0u64
+}
+
+// olesvr32 / olecli32
+@derive(Copy)
+priv struct ServerEntry {
+    blocked: bool
+}
+
+priv struct ServerDocEntry {
+    server_handle: u64
+    doc_name: str
+    saved: bool
+}
+
+priv struct ClientDocEntry {
+    doc_name: str
+    saved: bool
+}
+
+// comcat
+priv struct CatDescEntry {
+    catid: Guid
+    descs: Map<u32, str>
+}
+
+priv struct CatInfoItem {
+    catid: Guid
+    lcid: u32
+    desc: str
+}
+
+priv struct EnumGuidEntry {
+    refs: u32
+    items: Vec<Guid>
+    pos: u64
+}
+
+priv struct EnumCatInfoEntry {
+    refs: u32
+    items: Vec<CatInfoItem>
+    pos: u64
+}
+
+// packager
+priv struct PackageCoreEntry {
+    client_site: u64
+    advises: Vec<(u32, u64)>
+    extracted_path: Option<str>
+    label: str
+    ext_cx: i32
+    ext_cy: i32
+    dirty: bool
+    face_count: u32
+}
+
+@derive(Copy)
+priv struct PackageFaceEntry {
+    refs: u32
+    core_id: u32
+}
+
+// oleacc
+@derive(Copy)
+priv struct RawVariant {
+    vt: u16 = 0u16
+    r1: u16 = 0u16
+    r2: u16 = 0u16
+    r3: u16 = 0u16
+    val1: u64 = 0u64
+    val2: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct StdAccEntry {
+    refs: u32
+    hwnd: u64
+    obj_id: i32
+}
+
+priv struct AccPropItem {
+    id_bytes: Vec<u8>
+    prop: Guid
+    val: RawVariant
+}
+
+priv struct AccPropServicesEntry {
+    refs: u32
+    props: Vec<AccPropItem>
+}
+
+// olepro32
+priv struct FontEntry {
+    refs: u32
+    name: str
+    cy_size: i64
+    weight: i16
+    charset: i16
+    italic: bool
+    underline: bool
+    strikethrough: bool
+    cy_logical: i32
+    cy_himetric: i32
+    hfont: u64
+}
+
+priv struct PictureEntry {
+    refs: u32
+    pic_type: i16
+    handle: u64
+    hpal: u64
+    width_himetric: i32
+    height_himetric: i32
+    cur_dc: u64
+    keep_original: bool
+    dirty: bool
+    raw_data: Vec<u8>
+}
+
+@derive(Copy)
+priv struct TearOffEntry {
+    refs: u32
+    owner_va: u64
+}
+
+@derive(Copy)
+priv struct OleProCfEntry {
+    refs: u32
+    is_picture: bool
+}
+
+@derive(Copy)
+priv struct PropPageSiteEntry {
+    refs: u32
+    locale: u32
+    status: u32
+    hwnd: u64
+}
+
+priv struct PropPageEntry {
+    object_va: u64
+    site_va: u64
+    title: Vec<u16>
+    width: i32
+    height: i32
+    sited: bool
+    bound: bool
+    active: bool
+}
+
+priv struct PropFrameEntry {
+    id: u64
+    hwnd: u64
+    pages: Vec<PropPageEntry>
+    selected: Option<u64>
+    area_left: i32
+    area_top: i32
+    area_right: i32
+    area_bottom: i32
+    initial: i32
+    busy: bool
+    result: i32
+}
+
+// msado15
+@derive(Copy, Eq)
+priv enum AdoKind {
+    Connection
+    Command
+    Recordset
+    Stream
+}
+
+@derive(Copy)
+priv struct AdoCfEntry {
+    refs: u32
+    kind: AdoKind
+}
+
+priv struct AdoConnEntry {
+    refs: u32
+    conn_str: str
+    cmd_timeout: i32
+    conn_timeout: i32
+    default_db: str
+    isolation_level: i32
+    attributes: i32
+    cursor_loc: i32
+    mode: i32
+    provider: str
+    open_state: i32
+    tx_level: i32
+}
+
+priv struct AdoCmdEntry {
+    refs: u32
+    text: str
+    timeout: i32
+    prepared: bool
+    cmd_type: i32
+    name: str
+    dialect: str
+    named_params: bool
+}
+
+priv struct AdoStreamEntry {
+    refs: u32
+    data: Vec<u8>
+    pos: u64
+    stream_type: i32
+    line_sep: i32
+    open_state: i32
+    mode: i32
+    charset: str
+}
+
+@derive(Copy)
+priv struct AdoRsEntry {
+    refs: u32
+    cache_size: i32
+    cursor_type: i32
+    lock_type: i32
+    max_records: i64
+    cursor_loc: i32
+    open_state: i32
+}
+
+// atl / atl90
+@derive(Copy)
+priv struct AtlErrorInfoEntry {
+    refs: u32
+    guid: Guid
+    source_bstr: u64
+    desc_bstr: u64
+    help_bstr: u64
+    help_context: u32
+}
+
+priv struct AtlRegistrarEntry {
+    refs: u32
+    replacements: Vec<(str, str)>
+}
+
+@derive(Copy)
+priv struct AtlIocsEntry {
+    refs: u32
+    hwnd: u64
+    control: u64
+    control_is_ole_object: bool
+    orig_wndproc: u64
+}
+
+/// Owned, global-free state for `win32_t3_com_atl_2` (slot `0xAD`).
+/// Uses zero new TLS slots, zero process-global slots, and zero `*_TAG` constants.
+pub struct Win32T3ComAtl2State {
+    pub heap: win32_rt_base.GuestHeap
+    priv data_page: u64
+    priv data_page_len: u64
+    priv vtables: ComVtables
+    priv bstr_ptrs: Set<u64>
+    priv task_ptrs: Set<u64>
+    priv crt_ptrs: Set<u64>
+
+    // actxprxy
+    priv actx_ps: Map<u64, u32>
+    priv actx_cf: Map<u64, u32>
+    priv actx_active: u32
+    priv actx_locks: u32
+
+    // query
+    priv query_shutdown: bool
+
+    // olesvr32 / olecli32
+    priv next_svr_handle: u64
+    priv servers: Map<u64, ServerEntry>
+    priv server_docs: Map<u64, ServerDocEntry>
+    priv next_cli_doc: u64
+    priv client_docs: Map<u64, ClientDocEntry>
+
+    // comcat
+    priv cat_descs: Vec<CatDescEntry>
+    priv cat_class_impl: Map<Guid, Vec<Guid>>
+    priv cat_class_req: Map<Guid, Vec<Guid>>
+    priv cat_live: u32
+    priv cat_enum_guids: Map<u64, EnumGuidEntry>
+    priv cat_enum_infos: Map<u64, EnumCatInfoEntry>
+    priv cat_mgrs: Map<u64, u32>
+    priv cat_cfs: Map<u64, u32>
+
+    // packager
+    priv pkg_active: u32
+    priv pkg_locks: u32
+    priv pkg_next_cookie: u32
+    priv pkg_next_core_id: u32
+    priv pkg_cores: Map<u32, PackageCoreEntry>
+    priv pkg_faces: Map<u64, PackageFaceEntry>
+    priv pkg_cfs: Map<u64, u32>
+
+    // oleacc
+    priv acc_stds: Map<u64, StdAccEntry>
+    priv acc_aps: Map<u64, AccPropServicesEntry>
+    priv acc_cfs: Map<u64, u32>
+    priv acc_next_lresult: u64
+    priv acc_lresults: Map<u64, u64>
+
+    // olepro32
+    priv op_active: u32
+    priv op_locks: u32
+    priv op_fonts: Map<u64, FontEntry>
+    priv op_font_disps: Map<u64, TearOffEntry>
+    priv op_pics: Map<u64, PictureEntry>
+    priv op_pic_disps: Map<u64, TearOffEntry>
+    priv op_pic_persists: Map<u64, TearOffEntry>
+    priv op_sites: Map<u64, PropPageSiteEntry>
+    priv op_cfs: Map<u64, OleProCfEntry>
+    priv op_frames: Vec<PropFrameEntry>
+    priv op_next_frame_id: u64
+
+    // msado15
+    priv ado_active_locks: u32
+    priv ado_cfs: Map<u64, AdoCfEntry>
+    priv ado_conns: Map<u64, AdoConnEntry>
+    priv ado_cmds: Map<u64, AdoCmdEntry>
+    priv ado_stms: Map<u64, AdoStreamEntry>
+    priv ado_rss: Map<u64, AdoRsEntry>
+
+    // atl / atl90
+    priv atl_errinfos: Map<u64, AtlErrorInfoEntry>
+    priv atl_registrars: Map<u64, AtlRegistrarEntry>
+    priv atl_iocs: Map<u64, AtlIocsEntry>
+    priv atl_wm_get_host: u32
+    priv atl_wm_get_control: u32
+    priv atl90_per_user: bool
+
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `Win32T3ComAtl2State`, including its read-only static GUID
+/// data page (`oleacc.dll` `.DataPtr` exports and `actxprxy` proxy metadata)
+/// and its owned 16-byte-aligned `GuestHeap`.
+pub fn Win32T3ComAtl2State.new() -> Win32T3ComAtl2State needs {
+    port_guest_mem.GuestMemSys
+} fails { ComAtl2Error } {
+    let ps = port_guest_mem.page_size()
+    let page_len = if ps < DATA_PAGE_USED { 4096u64 } else { ps }
+    let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) else {
+        fail .OutOfMemory
+    }
+    port_guest_mem.GuestMemSys.zero(page, page_len)
+    raw_write_guid(page + DATA_OFF_IID_IACCESSIBLE, IID_IACCESSIBLE)
+    raw_write_guid(page + DATA_OFF_IID_IACCESSIBLE_HANDLER, IID_IACCESSIBLE_HANDLER)
+    raw_write_guid(page + DATA_OFF_LIBID_ACCESSIBILITY, LIBID_ACCESSIBILITY)
+    port_guest_mem.GuestMemSys.wr_u64(page + DATA_OFF_PROXY_FILE_LIST, 0u64)
+    raw_write_guid(page + DATA_OFF_CLSID_PSFACTORY, CLSID_PSFACTORY_BUFFER)
+    let _ = (try port_guest_mem.vm_protect(page, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        let _ = (try port_guest_mem.vm_free(page, page_len)).is_ok()
+        fail .OutOfMemory
+    }
+    Win32T3ComAtl2State {
+        heap: move heap
+        data_page: page
+        data_page_len: page_len
+        vtables: ComVtables {}
+        bstr_ptrs: Set.new()
+        task_ptrs: Set.new()
+        crt_ptrs: Set.new()
+        actx_ps: Map.new()
+        actx_cf: Map.new()
+        actx_active: 0u32
+        actx_locks: 0u32
+        query_shutdown: false
+        next_svr_handle: 1u64
+        servers: Map.new()
+        server_docs: Map.new()
+        next_cli_doc: 1u64
+        client_docs: Map.new()
+        cat_descs: Vec.new()
+        cat_class_impl: Map.new()
+        cat_class_req: Map.new()
+        cat_live: 0u32
+        cat_enum_guids: Map.new()
+        cat_enum_infos: Map.new()
+        cat_mgrs: Map.new()
+        cat_cfs: Map.new()
+        pkg_active: 0u32
+        pkg_locks: 0u32
+        pkg_next_cookie: 1u32
+        pkg_next_core_id: 1u32
+        pkg_cores: Map.new()
+        pkg_faces: Map.new()
+        pkg_cfs: Map.new()
+        acc_stds: Map.new()
+        acc_aps: Map.new()
+        acc_cfs: Map.new()
+        acc_next_lresult: 0x0001_0001u64
+        acc_lresults: Map.new()
+        op_active: 0u32
+        op_locks: 0u32
+        op_fonts: Map.new()
+        op_font_disps: Map.new()
+        op_pics: Map.new()
+        op_pic_disps: Map.new()
+        op_pic_persists: Map.new()
+        op_sites: Map.new()
+        op_cfs: Map.new()
+        op_frames: Vec.new()
+        op_next_frame_id: 1u64
+        ado_active_locks: 0u32
+        ado_cfs: Map.new()
+        ado_conns: Map.new()
+        ado_cmds: Map.new()
+        ado_stms: Map.new()
+        ado_rss: Map.new()
+        atl_errinfos: Map.new()
+        atl_registrars: Map.new()
+        atl_iocs: Map.new()
+        atl_wm_get_host: 0u32
+        atl_wm_get_control: 0u32
+        atl90_per_user: false
+        destroyed: false
+    }
+}
+
+/// Convenience alias of `Win32T3ComAtl2State.new()`.
+pub fn new() -> Win32T3ComAtl2State needs {
+    port_guest_mem.GuestMemSys
+} fails { ComAtl2Error } {
+    Win32T3ComAtl2State.new()?
+}
+
+/// Return `true` after `.destroy()` or `destroy_with_host()` has run.
+pub fn Win32T3ComAtl2State.is_destroyed(st: Win32T3ComAtl2State) -> bool {
+    st.destroyed
+}
+
+/// Release all tables, notify the host to delete any extracted packager temp
+/// files, unmap the static data page, and destroy the owned `GuestHeap`.
+/// Idempotent: safe to call repeatedly.
+pub fn Win32T3ComAtl2State.destroy_with_host(mut st: Win32T3ComAtl2State) needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if st.destroyed { return }
+    st.destroyed = true
+    let core_keys: Vec<u32> = Vec.new()
+    for k in st.pkg_cores.keys_view() { core_keys.push(k) }
+    for k in core_keys {
+        if st.pkg_cores.remove(k) is .Some(c) {
+            if c.extracted_path is .Some(p) {
+                Win32T3ComAtl2Host.remove_temp_package_file(p)
+            }
+        }
+    }
+    st.bstr_ptrs.clear()
+    st.task_ptrs.clear()
+    st.crt_ptrs.clear()
+    st.actx_ps.clear()
+    st.actx_cf.clear()
+    st.actx_active = 0u32
+    st.actx_locks = 0u32
+    st.query_shutdown = false
+    st.servers.clear()
+    st.server_docs.clear()
+    st.client_docs.clear()
+    st.cat_descs.clear()
+    st.cat_class_impl.clear()
+    st.cat_class_req.clear()
+    st.cat_live = 0u32
+    st.cat_enum_guids.clear()
+    st.cat_enum_infos.clear()
+    st.cat_mgrs.clear()
+    st.cat_cfs.clear()
+    st.pkg_faces.clear()
+    st.pkg_cfs.clear()
+    st.pkg_active = 0u32
+    st.pkg_locks = 0u32
+    st.acc_stds.clear()
+    st.acc_aps.clear()
+    st.acc_cfs.clear()
+    st.acc_lresults.clear()
+    st.op_fonts.clear()
+    st.op_font_disps.clear()
+    st.op_pics.clear()
+    st.op_pic_disps.clear()
+    st.op_pic_persists.clear()
+    st.op_sites.clear()
+    st.op_cfs.clear()
+    st.op_frames.clear()
+    st.op_active = 0u32
+    st.op_locks = 0u32
+    st.ado_cfs.clear()
+    st.ado_conns.clear()
+    st.ado_cmds.clear()
+    st.ado_stms.clear()
+    st.ado_rss.clear()
+    st.ado_active_locks = 0u32
+    st.atl_errinfos.clear()
+    st.atl_registrars.clear()
+    st.atl_iocs.clear()
+    st.atl_wm_get_host = 0u32
+    st.atl_wm_get_control = 0u32
+    st.atl90_per_user = false
+    st.vtables = ComVtables {}
+    if st.data_page != 0u64 && st.data_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.data_page, st.data_page_len)).is_ok()
+        st.data_page = 0u64
+        st.data_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotent destructor using `Win32T3ComAtl2Host.Unavailable`.
+pub fn Win32T3ComAtl2State.destroy(mut st: Win32T3ComAtl2State) needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { Win32T3ComAtl2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Return the `3` read-only `oleacc.dll` `.DataPtr` GUID exports (empty after
+/// `.destroy()`).
+pub fn data_exports(st: Win32T3ComAtl2State) -> Vec<DataExport> {
+    let out: Vec<DataExport> = Vec.new()
+    if st.destroyed || st.data_page == 0u64 { return move out }
+    out.push(DataExport {
+        dll: DLL_OLEACC
+        name: "IID_IAccessible"
+        va: st.data_page + DATA_OFF_IID_IACCESSIBLE
+        size: 16u64
+    })
+    out.push(DataExport {
+        dll: DLL_OLEACC
+        name: "IID_IAccessibleHandler"
+        va: st.data_page + DATA_OFF_IID_IACCESSIBLE_HANDLER
+        size: 16u64
+    })
+    out.push(DataExport {
+        dll: DLL_OLEACC
+        name: "LIBID_Accessibility"
+        va: st.data_page + DATA_OFF_LIBID_ACCESSIBILITY
+        size: 16u64
+    })
+    move out
+}

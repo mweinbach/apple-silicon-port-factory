@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{actxprxy,mtxdm,olesvr32,query}.rs
+// (Ported from Wine 11.23 dlls/actxprxy/, dlls/mtxdm/, dlls/olesvr32/,
+// dlls/query/, and include/ntquery.h, include/cierror.h).
+// Copyright 1993-2026 the Wine project authors.
+
+/// `actxprxy.dll` (5 exports + `IPSFactoryBuffer`/`IClassFactory`),
+/// `mtxdm.dll` (1 export), `olesvr32.dll` (12 exports), and
+/// `query.dll` (47 exports).
+namespace win32_t3_com_atl_2
+
+// ===========================================================================
+// 1. actxprxy.dll
+// ===========================================================================
+
+priv fn actx_ps_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = st.actx_ps.remove(this) else { return 0u32 }
+    if refs <= 1u32 {
+        st.actx_active = sat_sub_u32(st.actx_active, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let nr = refs - 1u32
+    st.actx_ps.insert(this, nr)
+    nr
+}
+
+priv fn actx_ps_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IPSFACTORY_BUFFER {
+        let .Some(refs) = st.actx_ps.remove(this) else { return E_INVALIDARG }
+        st.actx_ps.insert(this, refs + 1u32)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_actx_ps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(actx_ps_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(refs) = st.actx_ps.remove(a.rcx) else { return .Some(0u64) }
+            let nr = refs + 1u32
+            st.actx_ps.insert(a.rcx, nr)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(actx_ps_release(mut st, a.rcx).to_u64())
+        3u64 => {
+            write_null_out(a.r9)
+            write_null_out(a.arg(4u64))
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        4u64 => {
+            write_null_out(a.r9)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        _ => .None
+    }
+}
+
+priv fn actx_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = st.actx_cf.remove(this) else { return 0u32 }
+    if refs <= 1u32 {
+        st.actx_active = sat_sub_u32(st.actx_active, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let nr = refs - 1u32
+    st.actx_cf.insert(this, nr)
+    nr
+}
+
+priv fn actx_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let .Some(refs) = st.actx_cf.remove(this) else { return E_INVALIDARG }
+        st.actx_cf.insert(this, refs + 1u32)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_actx_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(actx_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(refs) = st.actx_cf.remove(a.rcx) else { return .Some(0u64) }
+            let nr = refs + 1u32
+            st.actx_cf.insert(a.rcx, nr)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(actx_cf_release(mut st, a.rcx).to_u64())
+        3u64 => {
+            if a.r9 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return .Some(i32_to_rax(CLASS_E_NOAGGREGATION)) }
+            if !ensure_vtables(mut st) { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            let obj = alloc_com_obj(mut st, st.vtables.actx_ps)
+            if obj == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            st.actx_active += 1u32
+            st.actx_ps.insert(obj, 1u32)
+            let hr = actx_ps_qi(mut st, obj, a.r8, a.r9)
+            let _ = actx_ps_release(mut st, obj)
+            .Some(i32_to_rax(hr))
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                st.actx_locks += 1u32
+            } else {
+                st.actx_locks = sat_sub_u32(st.actx_locks, 1u32)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+priv fn actx_get_proxy_dll_info(
+    st: Win32T3ComAtl2State,
+    pp_list: u64,
+    pp_clsid: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_list != 0u64 && st.data_page != 0u64 {
+        guest_wr_u64(pp_list, st.data_page + DATA_OFF_PROXY_FILE_LIST)
+    }
+    if pp_clsid != 0u64 && st.data_page != 0u64 {
+        guest_wr_u64(pp_clsid, st.data_page + DATA_OFF_CLSID_PSFACTORY)
+    }
+}
+
+/// Public entry point for `ole32` builtin class-factory forwarding.
+pub fn actxprxy_dll_get_class_object(
+    mut st: Win32T3ComAtl2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_PSFACTORY_BUFFER { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf = alloc_com_obj(mut st, st.vtables.actx_cf)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.actx_active += 1u32
+    st.actx_cf.insert(cf, 1u32)
+    let hr = actx_cf_qi(mut st, cf, riid, ppv)
+    let _ = actx_cf_release(mut st, cf)
+    hr
+}
+
+priv fn actx_dll_can_unload_now(st: Win32T3ComAtl2State) -> i32 {
+    if st.actx_active == 0u32 && st.actx_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+// ===========================================================================
+// 2. mtxdm.dll
+// ===========================================================================
+
+priv fn mtxdm_get_dispenser_manager(dispenser_ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if dispenser_ppv == 0u64 { return E_POINTER }
+    write_null_out(dispenser_ppv)
+    let (hr, obj) = Win32T3ComAtl2Host.comsvcs_create_dispenser_manager(IID_IDISPENSER_MANAGER)
+    if hr >= 0i32 && obj != 0u64 {
+        guest_wr_u64(dispenser_ppv, obj)
+    }
+    hr
+}
+
+// ===========================================================================
+// 3. olesvr32.dll
+// ===========================================================================
+
+priv fn olesvr_alloc_handle(mut st: Win32T3ComAtl2State) -> u64 {
+    let h = st.next_svr_handle
+    st.next_svr_handle = wrap_add64(h, 1u64)
+    if st.next_svr_handle == 0u64 { st.next_svr_handle = 1u64 }
+    h
+}
+
+priv fn olesvr_register_server(
+    mut st: Win32T3ComAtl2State,
+    svrname: u64,
+    lhserver_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lhserver_out == 0u64 { return OLE_ERROR_ADDRESS }
+    if read_ansi_z_opt(svrname, DEFAULT_MAX_STR_LEN).is_none() { return OLE_ERROR_NAME }
+    let h = olesvr_alloc_handle(mut st)
+    st.servers.insert(h, ServerEntry { blocked: false })
+    guest_wr_u64(lhserver_out, h)
+    OLE_OK
+}
+
+priv fn olesvr_revoke_server(mut st: Win32T3ComAtl2State, h_server: u64) -> i32 {
+    if st.servers.remove(h_server).is_none() { return OLE_ERROR_HANDLE }
+    let drop_keys: Vec<u64> = Vec.new()
+    for k in st.server_docs.keys_view() {
+        if st.server_docs.get_view(k) is .Some(d) {
+            if d.server_handle == h_server { drop_keys.push(k) }
+        }
+    }
+    for k in drop_keys { let _ = st.server_docs.remove(k) }
+    OLE_OK
+}
+
+priv fn olesvr_block_server(mut st: Win32T3ComAtl2State, h_server: u64) -> i32 {
+    let .Some(e) = st.servers.remove(h_server) else { return OLE_ERROR_HANDLE }
+    e.blocked = true
+    st.servers.insert(h_server, move e)
+    OLE_OK
+}
+
+priv fn olesvr_unblock_server(
+    mut st: Win32T3ComAtl2State,
+    h_server: u64,
+    block_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = st.servers.remove(h_server) else { return OLE_ERROR_HANDLE }
+    e.blocked = false
+    st.servers.insert(h_server, move e)
+    if block_out != 0u64 { guest_wr_u32(block_out, WIN32_FALSE.cast_unsigned()) }
+    OLE_OK
+}
+
+priv fn olesvr_register_server_doc(
+    mut st: Win32T3ComAtl2State,
+    h_server: u64,
+    docname: u64,
+    h_ret: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_ret == 0u64 { return OLE_ERROR_ADDRESS }
+    let .Some(name) = read_ansi_z_opt(docname, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
+    if !st.servers.contains(h_server) { return OLE_ERROR_HANDLE }
+    let h = olesvr_alloc_handle(mut st)
+    st.server_docs.insert(h, ServerDocEntry { server_handle: h_server, doc_name: move name, saved: false })
+    guest_wr_u64(h_ret, h)
+    OLE_OK
+}
+
+priv fn olesvr_revoke_server_doc(mut st: Win32T3ComAtl2State, h_doc: u64) -> i32 {
+    if st.server_docs.remove(h_doc).is_some() { OLE_OK } else { OLE_ERROR_HANDLE }
+}
+
+priv fn olesvr_rename_server_doc(
+    mut st: Win32T3ComAtl2State,
+    h_doc: u64,
+    new_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_ansi_z_opt(new_name, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
+    let .Some(e) = st.server_docs.remove(h_doc) else { return OLE_ERROR_HANDLE }
+    e.doc_name = move name
+    st.server_docs.insert(h_doc, move e)
+    OLE_OK
+}
+
+priv fn olesvr_revert_server_doc(st: Win32T3ComAtl2State, h_doc: u64) -> i32 {
+    if st.server_docs.contains(h_doc) { OLE_OK } else { OLE_ERROR_HANDLE }
+}
+
+priv fn olesvr_saved_server_doc(mut st: Win32T3ComAtl2State, h_doc: u64) -> i32 {
+    let .Some(e) = st.server_docs.remove(h_doc) else { return OLE_ERROR_HANDLE }
+    e.saved = true
+    st.server_docs.insert(h_doc, move e)
+    OLE_OK
+}
+
+priv fn olesvr_revoke_object(ole_client: u64) -> i32 {
+    if ole_client == 0u64 { OLE_ERROR_OBJECT } else { OLE_OK }
+}
+
+// ===========================================================================
+// 4. query.dll
+// ===========================================================================
+
+priv const CI_STATE_SIZE: u32 = 60u32
+
+priv fn query_ci_state(st: Win32T3ComAtl2State, p_ci_state: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(cb) = guest_rd_u32(p_ci_state) else { return E_INVALIDARG }
+    if cb < CI_STATE_SIZE { return E_INVALIDARG }
+    if st.query_shutdown { CI_E_SHUTDOWN } else { CI_E_NOT_RUNNING }
+}
+
+priv fn query_locate_catalogs(scope: u64, pc_machine: u64, pc_cat: u64) -> i32 {
+    if scope == 0u64 || pc_machine == 0u64 || pc_cat == 0u64 { return E_INVALIDARG }
+    CI_E_NOT_RUNNING
+}
+
+priv fn query_bind_or_load_filter(src: u64, outer: u64, pp_iunk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_iunk == 0u64 { return E_POINTER }
+    write_null_out(pp_iunk)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if src == 0u64 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn query_load_simple_filter(path: u64, pp_iunk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_iunk == 0u64 { return E_POINTER }
+    write_null_out(pp_iunk)
+    if path == 0u64 { return E_INVALIDARG }
+    E_NOTIMPL
+}
+
+priv fn query_ci_make_icommand(pp_cmd: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_cmd == 0u64 { return E_POINTER }
+    write_null_out(pp_cmd)
+    CI_E_NOT_RUNNING
+}
+
+priv fn query_ci_create_command(pp_cmd: u64, outer: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_cmd == 0u64 { return E_POINTER }
+    write_null_out(pp_cmd)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    CI_E_NOT_RUNNING
+}
+
+priv fn query_ci_shutdown(mut st: Win32T3ComAtl2State) -> i32 {
+    st.query_shutdown = true
+    S_OK
+}
+
+priv fn query_null_tree_notimpl(pp_tree: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_tree)
+    E_NOTIMPL
+}
+
+priv fn query_get_global_prop_list(pp_list: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_list == 0u64 { return E_POINTER }
+    write_null_out(pp_list)
+    E_NOTIMPL
+}
+
+priv fn query_set_catalog_state(pdw_old: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_old != 0u64 { guest_wr_u32(pdw_old, 0u32) }
+    CI_E_NOT_RUNNING
+}
+
+priv fn query_begin_cache_tx(pul_token: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pul_token != 0u64 { guest_wr_u64(pul_token, 0u64) }
+    CI_E_NOT_RUNNING
+}
+
+priv fn query_collect_perf(lpcb_total: u64, lp_num_types: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if lpcb_total != 0u64 { guest_wr_u32(lpcb_total, 0u32) }
+    if lp_num_types != 0u64 { guest_wr_u32(lp_num_types, 0u32) }
+    ERROR_SUCCESS
+}
+
+priv fn query_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    CLASS_E_CLASSNOTAVAILABLE
+}

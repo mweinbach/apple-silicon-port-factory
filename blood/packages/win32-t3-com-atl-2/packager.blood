@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/packager.rs (Ported from Wine 11.23
+// dlls/packager/ and packager_classes.idl).
+// Copyright 1993-2026 the Wine project authors.
+
+/// `packager.dll`: Windows Object Packager (`CLSID_Package`, `IOleObject`,
+/// `IPersistStorage` with `\1Ole10Native` payload extraction routed through
+/// `Win32T3ComAtl2Host.write_temp_package_file`).
+namespace win32_t3_com_atl_2
+
+priv const PKG_STGM_SHARE_EXCLUSIVE: u64 = 0x10u64
+priv const PKG_STREAM_SEEK_SET: u64 = 0u64
+priv const PKG_STREAM_SEEK_CUR: u64 = 1u64
+priv const PKG_MAX_PAYLOAD: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn pkg_qi_common(
+    mut st: Win32T3ComAtl2State,
+    core_id: u32,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let vtbl = if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
+        st.vtables.pkg_oo
+    } else if iid == IID_IPERSIST || iid == IID_IPERSIST_STORAGE {
+        st.vtables.pkg_ps
+    } else {
+        return E_NOINTERFACE
+    }
+    let face = alloc_com_obj(mut st, vtbl)
+    if face == 0u64 { return E_OUTOFMEMORY }
+    let .Some(core) = st.pkg_cores.remove(core_id) else {
+        scratch_free(mut st, face)
+        return E_INVALIDARG
+    }
+    core.face_count += 1u32
+    st.pkg_cores.insert(core_id, move core)
+    st.pkg_active += 1u32
+    st.pkg_faces.insert(face, PackageFaceEntry { refs: 1u32, core_id })
+    guest_wr_u64(ppv, face)
+    S_OK
+}
+
+priv fn pkg_face_add_ref(mut st: Win32T3ComAtl2State, this: u64) -> u32 {
+    let .Some(f) = st.pkg_faces.remove(this) else { return 0u32 }
+    let nr = f.refs + 1u32
+    st.pkg_faces.insert(this, PackageFaceEntry { refs: nr, core_id: f.core_id })
+    nr
+}
+
+priv fn pkg_face_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let .Some(f) = st.pkg_faces.remove(this) else { return 0u32 }
+    if f.refs > 1u32 {
+        let nr = f.refs - 1u32
+        st.pkg_faces.insert(this, PackageFaceEntry { refs: nr, core_id: f.core_id })
+        return nr
+    }
+    st.pkg_active = sat_sub_u32(st.pkg_active, 1u32)
+    scratch_free(mut st, this)
+    if st.pkg_cores.remove(f.core_id) is .Some(core) {
+        if core.face_count > 1u32 {
+            core.face_count -= 1u32
+            st.pkg_cores.insert(f.core_id, move core)
+        } else {
+            if core.client_site != 0u64 {
+                let _ = com_release(mut st, core.client_site)
+            }
+            for pair in core.advises {
+                if pair.1 != 0u64 { let _ = com_release(mut st, pair.1) }
+            }
+            if core.extracted_path is .Some(p) {
+                Win32T3ComAtl2Host.remove_temp_package_file(p)
+            }
+        }
+    }
+    0u32
+}
+
+priv fn pkg_core_id_of(st: Win32T3ComAtl2State, this: u64) -> Option<u32> {
+    if st.pkg_faces.get_cloned(this) is .Some(f) { .Some(f.core_id) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// IOleObject (24 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_pkg_oo(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(pkg_qi_common(mut st, cid, a.rdx, a.r8)))
+        }
+        1u64 => .Some(pkg_face_add_ref(mut st, this).to_u64())
+        2u64 => .Some(pkg_face_release(mut st, this).to_u64())
+        3u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let new_site = a.rdx
+            if new_site != 0u64 { let _ = com_add_ref(mut st, new_site) }
+            let .Some(core) = st.pkg_cores.remove(cid) else {
+                if new_site != 0u64 { let _ = com_release(mut st, new_site) }
+                return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            let old = core.client_site
+            core.client_site = new_site
+            st.pkg_cores.insert(cid, move core)
+            if old != 0u64 { let _ = com_release(mut st, old) }
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.rdx)
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let site: u64 = 0u64
+            if st.pkg_cores.get_view(cid) is .Some(core) { site = core.client_site }
+            if site != 0u64 {
+                let _ = com_add_ref(mut st, site)
+                guest_wr_u64(a.rdx, site)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        5u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if read_wide_z_opt(a.r8, 1024u64) is .Some(lbl) {
+                if st.pkg_cores.remove(cid) is .Some(core) {
+                    core.label = move lbl
+                    st.pkg_cores.insert(cid, move core)
+                }
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        6u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let sinks: Vec<u64> = Vec.new()
+            if st.pkg_cores.get_view(cid) is .Some(core) {
+                for i in 0u64..core.advises.len() { sinks.push(core.advises[i].1) }
+            }
+            for s in sinks {
+                let _ = com_call_hr(mut st, s, 7u64, [0u64, 0u64, 0u64])
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        7u64 | 9u64 | 23u64 => .Some(i32_to_rax(E_NOTIMPL))
+        8u64 => {
+            write_null_out(a.r9)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        10u64 => {
+            write_null_out(a.r8)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        11u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let has_file = if st.pkg_cores.get_view(cid) is .Some(core) {
+                core.extracted_path.is_some()
+            } else {
+                false
+            }
+            let verb = a.i32(1u64)
+            if verb == 0i32 || verb == -1i32 || verb == -2i32 || verb == -3i32 {
+                .Some(i32_to_rax(if has_file { S_OK } else { E_FAIL }))
+            } else {
+                .Some(i32_to_rax(E_NOTIMPL))
+            }
+        }
+        12u64 | 21u64 => {
+            write_null_out(a.rdx)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        13u64 | 14u64 => .Some(i32_to_rax(S_OK))
+        15u64 => {
+            if this == 0u64 || a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            guest_write_guid(a.rdx, CLSID_PACKAGE)
+            .Some(i32_to_rax(S_OK))
+        }
+        16u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let bytes = win32_rt_base.utf8_to_utf16le_z("Package")
+            let mem = task_alloc(mut st, bytes.len())
+            if mem == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            guest_write_bytes(mem, bytes.view_of())
+            guest_wr_u64(a.r8, mem)
+            .Some(i32_to_rax(S_OK))
+        }
+        17u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_POINTER)) }
+            let cx = (guest_rd_u32(a.r8) ?? 0u32).cast_signed()
+            let cy = (guest_rd_u32(a.r8 + 4u64) ?? 0u32).cast_signed()
+            if st.pkg_cores.remove(cid) is .Some(core) {
+                core.ext_cx = cx
+                core.ext_cy = cy
+                st.pkg_cores.insert(cid, move core)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        18u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_POINTER)) }
+            let (cx, cy) = if st.pkg_cores.get_view(cid) is .Some(core) {
+                (core.ext_cx, core.ext_cy)
+            } else {
+                (0i32, 0i32)
+            }
+            guest_wr_u32(a.r8, cx.cast_unsigned())
+            guest_wr_u32(a.r8 + 4u64, cy.cast_unsigned())
+            .Some(i32_to_rax(S_OK))
+        }
+        19u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            guest_wr_u32(a.r8, 0u32)
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let sink = a.rdx
+            if sink == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let _ = com_add_ref(mut st, sink)
+            let cookie = st.pkg_next_cookie
+            st.pkg_next_cookie += 1u32
+            if st.pkg_next_cookie == 0u32 { st.pkg_next_cookie = 1u32 }
+            if st.pkg_cores.remove(cid) is .Some(core) {
+                core.advises.push((cookie, sink))
+                st.pkg_cores.insert(cid, move core)
+            }
+            guest_wr_u32(a.r8, cookie)
+            .Some(i32_to_rax(S_OK))
+        }
+        20u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let cookie = a.u32(1u64)
+            let removed_sink: u64 = 0u64
+            let found = false
+            if st.pkg_cores.remove(cid) is .Some(core) {
+                let kept: Vec<(u32, u64)> = Vec.new()
+                for pair in core.advises {
+                    if !found && pair.0 == cookie {
+                        found = true
+                        removed_sink = pair.1
+                    } else {
+                        kept.push(pair)
+                    }
+                }
+                core.advises = move kept
+                st.pkg_cores.insert(cid, move core)
+            }
+            if found {
+                if removed_sink != 0u64 { let _ = com_release(mut st, removed_sink) }
+                .Some(i32_to_rax(S_OK))
+            } else {
+                .Some(i32_to_rax(OLE_E_NOCONNECTION))
+            }
+        }
+        22u64 => {
+            if a.r8 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            guest_wr_u32(a.r8, 0u32)
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPersistStorage (10 slots) & \1Ole10Native loader
+// ---------------------------------------------------------------------------
+
+priv fn pkg_stream_read_exact(
+    mut st: Win32T3ComAtl2State,
+    stm: u64,
+    want_total: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let out = Vec.with_capacity(min_u64(want_total, 4096u64))
+    let buf = scratch_alloc(mut st, 4104u64)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    while out.len() < want_total {
+        let want = min_u64(want_total - out.len(), 4096u64)
+        port_guest_mem.GuestMemSys.wr_u32(buf + 4096u64, 0u32)
+        let hr = com_call_hr(mut st, stm, 3u64, [buf, want, buf + 4096u64])
+        if hr < 0i32 {
+            scratch_free(mut st, buf)
+            return .Err(hr)
+        }
+        let got = min_u64(port_guest_mem.GuestMemSys.rd_u32(buf + 4096u64).to_u64(), want)
+        if got == 0u64 {
+            scratch_free(mut st, buf)
+            return .Err(E_FAIL)
+        }
+        for i in 0u64..got {
+            out.push(port_guest_mem.GuestMemSys.rd_u8(buf + i))
+        }
+    }
+    scratch_free(mut st, buf)
+    .Ok(move out)
+}
+
+priv fn pkg_discard_cstr(mut st: Win32T3ComAtl2State, stm: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let buf = scratch_alloc(mut st, 12u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    for _ in 0u64..4096u64 {
+        port_guest_mem.GuestMemSys.wr_u32(buf + 4u64, 0u32)
+        let hr = com_call_hr(mut st, stm, 3u64, [buf, 1u64, buf + 4u64])
+        if hr < 0i32 {
+            scratch_free(mut st, buf)
+            return hr
+        }
+        let got = port_guest_mem.GuestMemSys.rd_u32(buf + 4u64)
+        if got == 0u32 {
+            scratch_free(mut st, buf)
+            return E_FAIL
+        }
+        if port_guest_mem.GuestMemSys.rd_u8(buf) == 0u8 {
+            scratch_free(mut st, buf)
+            return S_OK
+        }
+    }
+    scratch_free(mut st, buf)
+    E_FAIL
+}
+
+priv fn pkg_sanitize_name(raw_name: [u8]) -> str {
+    let end = raw_name.len()
+    for i in 0u64..raw_name.len() {
+        if raw_name[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0u64
+    for i in 0u64..end {
+        let b = raw_name[i]
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+    }
+    if start >= end { return "package.bin" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let b = raw_name[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    (try out.to_str()).ok() ?? "package.bin"
+}
+
+priv fn pkg_ps_load(mut st: Win32T3ComAtl2State, this: u64, p_stg: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let .Some(cid) = pkg_core_id_of(st, this) else { return E_INVALIDARG }
+    if p_stg == 0u64 { return E_INVALIDARG }
+    let name_units: [u16; 13] = [1u16, 79u16, 108u16, 101u16, 49u16, 48u16, 78u16, 97u16, 116u16, 105u16, 118u16, 101u16, 0u16]
+    let sc = scratch_alloc_zero(mut st, 40u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..13u64 { port_guest_mem.GuestMemSys.wr_u16(sc + i * 2u64, name_units[i]) }
+    let stm_out = sc + 32u64
+    let open_hr = match com_call_raw(mut st, p_stg, 4u64, [sc, 0u64, PKG_STGM_SHARE_EXCLUSIVE, 0u64, stm_out]) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_FAIL
+    }
+    let stm = port_guest_mem.GuestMemSys.rd_u64(stm_out)
+    scratch_free(mut st, sc)
+    if open_hr < 0i32 || stm == 0u64 {
+        return if open_hr < 0i32 { open_hr } else { E_FAIL }
+    }
+    let hr = com_call_hr(mut st, stm, 5u64, [6u64, PKG_STREAM_SEEK_SET, 0u64])
+    if hr >= 0i32 { hr = pkg_discard_cstr(mut st, stm) }
+    if hr >= 0i32 { hr = pkg_discard_cstr(mut st, stm) }
+    if hr >= 0i32 { hr = com_call_hr(mut st, stm, 5u64, [4u64, PKG_STREAM_SEEK_CUR, 0u64]) }
+    if hr < 0i32 {
+        let _ = com_release(mut st, stm)
+        return hr
+    }
+    let len_b = match pkg_stream_read_exact(mut st, stm, 4u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = com_release(mut st, stm)
+            return e
+        }
+    }
+    let fn_len = std.bytes.load_u32_le(len_b.view_of(), 0u64).to_u64()
+    if fn_len == 0u64 || fn_len > 4096u64 {
+        let _ = com_release(mut st, stm)
+        return E_FAIL
+    }
+    let fn_a = match pkg_stream_read_exact(mut st, stm, fn_len) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = com_release(mut st, stm)
+            return e
+        }
+    }
+    let plen_b = match pkg_stream_read_exact(mut st, stm, 4u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            let _ = com_release(mut st, stm)
+            return e
+        }
+    }
+    let payload_len = std.bytes.load_u32_le(plen_b.view_of(), 0u64).to_u64()
+    if payload_len > PKG_MAX_PAYLOAD {
+        let _ = com_release(mut st, stm)
+        return E_OUTOFMEMORY
+    }
+    let payload = if payload_len > 0u64 {
+        match pkg_stream_read_exact(mut st, stm, payload_len) {
+            .Ok(v) => v
+            .Err(e) => {
+                let _ = com_release(mut st, stm)
+                return e
+            }
+        }
+    } else {
+        Vec.new()
+    }
+    let _ = com_release(mut st, stm)
+    let base = pkg_sanitize_name(fn_a.view_of())
+    let seq = st.pkg_next_cookie
+    st.pkg_next_cookie += 1u32
+    let pid = current_pid_u32()
+    let suggested = "olepkg_${pid}_${seq}_${base}"
+    let .Some(saved_path) = Win32T3ComAtl2Host.write_temp_package_file(suggested, payload.view_of()) else {
+        return E_FAIL
+    }
+    if st.pkg_cores.remove(cid) is .Some(core) {
+        if core.extracted_path is .Some(old) {
+            Win32T3ComAtl2Host.remove_temp_package_file(old)
+        }
+        core.extracted_path = .Some(move saved_path)
+        core.dirty = false
+        st.pkg_cores.insert(cid, move core)
+    } else {
+        Win32T3ComAtl2Host.remove_temp_package_file(saved_path)
+    }
+    S_OK
+}
+
+priv fn dispatch_pkg_ps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(pkg_qi_common(mut st, cid, a.rdx, a.r8)))
+        }
+        1u64 => .Some(pkg_face_add_ref(mut st, this).to_u64())
+        2u64 => .Some(pkg_face_release(mut st, this).to_u64())
+        3u64 => {
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            guest_write_guid(a.rdx, CLSID_PACKAGE)
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let dirty = if st.pkg_cores.get_view(cid) is .Some(c) { c.dirty } else { false }
+            .Some(i32_to_rax(if dirty { S_OK } else { S_FALSE }))
+        }
+        5u64 => {
+            let .Some(cid) = pkg_core_id_of(st, this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if st.pkg_cores.remove(cid) is .Some(core) {
+                core.dirty = true
+                st.pkg_cores.insert(cid, move core)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        6u64 => .Some(i32_to_rax(pkg_ps_load(mut st, this, a.rdx)))
+        7u64 => .Some(i32_to_rax(E_NOTIMPL))
+        8u64 | 9u64 => .Some(i32_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory & DLL entry points
+// ---------------------------------------------------------------------------
+
+priv fn pkg_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(refs) = st.pkg_cfs.remove(this) else { return 0u32 }
+    if refs <= 1u32 {
+        st.pkg_active = sat_sub_u32(st.pkg_active, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let nr = refs - 1u32
+    st.pkg_cfs.insert(this, nr)
+    nr
+}
+
+priv fn pkg_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let .Some(refs) = st.pkg_cfs.remove(this) else { return E_INVALIDARG }
+        st.pkg_cfs.insert(this, refs + 1u32)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_pkg_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(pkg_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(refs) = st.pkg_cfs.remove(a.rcx) else { return .Some(0u64) }
+            let nr = refs + 1u32
+            st.pkg_cfs.insert(a.rcx, nr)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(pkg_cf_release(mut st, a.rcx).to_u64())
+        3u64 => {
+            if a.r9 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return .Some(i32_to_rax(CLASS_E_NOAGGREGATION)) }
+            let cid = st.pkg_next_core_id
+            st.pkg_next_core_id += 1u32
+            st.pkg_cores.insert(cid, PackageCoreEntry {
+                client_site: 0u64
+                advises: Vec.new()
+                extracted_path: .None
+                label: ""
+                ext_cx: 1000i32
+                ext_cy: 1000i32
+                dirty: false
+                face_count: 0u32
+            })
+            let hr = pkg_qi_common(mut st, cid, a.r8, a.r9)
+            if hr < 0i32 {
+                let _ = st.pkg_cores.remove(cid)
+            }
+            .Some(i32_to_rax(hr))
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                st.pkg_locks += 1u32
+            } else {
+                st.pkg_locks = sat_sub_u32(st.pkg_locks, 1u32)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+/// Public entry point for `ole32` builtin class-factory forwarding.
+pub fn packager_dll_get_class_object(
+    mut st: Win32T3ComAtl2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != CLSID_PACKAGE { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf = alloc_com_obj(mut st, st.vtables.pkg_cf)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.pkg_active += 1u32
+    st.pkg_cfs.insert(cf, 1u32)
+    let hr = pkg_cf_qi(mut st, cf, riid, ppv)
+    let _ = pkg_cf_release(mut st, cf)
+    hr
+}
+
+priv fn packager_dll_can_unload_now(st: Win32T3ComAtl2State) -> i32 {
+    if st.pkg_active == 0u32 && st.pkg_locks == 0u32 { S_OK } else { S_FALSE }
+}

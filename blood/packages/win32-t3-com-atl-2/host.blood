@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atl,atl90,atl80,atl110,comcat,msado15,
+// mtxdm,oleacc,olecli32,olepro32,packager}.rs, atl/persist.rs, and
+// olepro32/frame.rs (adapted from Wine 11.23/12.0-rc2).
+// Copyright 1999 Corel Corporation and Sean Langley, 2006 Andrey Turkin,
+// 2010 Geoffrey Hausheer and Piotr Caban for CodeWeavers, 2012 Stefan Leichter
+// and Jacek Caban for CodeWeavers, and the Wine project authors.
+
+/// Decoupled, fail-closed host service `Win32T3ComAtl2Host` (default
+/// `.Unavailable`) keeping `win32_t3_com_atl_2` a strict `caps: []` leaf with
+/// zero circular dependencies on sibling `win32-*` packages.
+namespace win32_t3_com_atl_2
+
+/// Result of an optional host allocation (`CoTaskMem` / `BSTR` / UCRT heap).
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Ok(u64)
+    Unavailable
+}
+
+/// Optional host bridge wired by `port_runner` (or test layers).
+/// Default `Win32T3ComAtl2Host.Unavailable` is strictly fail-closed.
+pub service Win32T3ComAtl2Host default Win32T3ComAtl2Host.Unavailable {
+    // Guest memory probing & external Win64 callback / COM dispatch.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // Threading & synchronization.
+    fn current_thread_id() -> Option<u32>
+    fn current_process_id() -> Option<u32>
+    fn get_process_heap() -> u64
+    fn init_critical_section(cs_va: u64) -> bool
+    fn delete_critical_section(cs_va: u64) -> bool
+    fn enter_critical_section(cs_va: u64) -> bool
+    fn leave_critical_section(cs_va: u64) -> bool
+
+    // Optional shared allocators (fall back to state-owned GuestHeap when .Unavailable).
+    fn sys_alloc_string_len(src_va: u64, len_units: u32) -> HostPtrResult
+    fn sys_free_string(bstr_va: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_owns(ptr: u64) -> bool
+    fn crt_malloc(bytes: u64) -> HostPtrResult
+    fn crt_realloc(ptr: u64, bytes: u64) -> HostPtrResult
+    fn crt_free(ptr: u64) -> bool
+
+    // OLEAUT32 VARIANT / SAFEARRAY / TypeLib / ErrorInfo.
+    fn variant_clear(var_va: u64) -> Option<i32>
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> Option<i32>
+    fn variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> Option<i32>
+    fn safe_array_destroy(psa_va: u64) -> Option<i32>
+    fn set_error_info(reserved: u32, err_info_va: u64) -> Option<i32>
+    fn load_type_lib(path_va: u64) -> (i32, u64)
+    fn register_type_lib(tlib_va: u64, full_path_va: u64, help_dir_va: u64) -> i32
+    fn unregister_type_lib(libid: Guid, major: u16, minor: u16, lcid: u32, syskind: u32) -> i32
+
+    // OLE32 / COM activation & registration.
+    fn ole_initialize() -> i32
+    fn co_create_instance(clsid: Guid, outer_va: u64, clsctx: u32, riid: Guid) -> (i32, u64)
+    fn co_register_class_object(clsid: Guid, unk_va: u64, clsctx: u32, flags: u32) -> (i32, u32)
+    fn co_revoke_class_object(cookie: u32) -> i32
+    fn create_stream_on_hglobal(hglobal: u64, delete_on_release: bool) -> (i32, u64)
+    fn clsid_from_string(str_va: u64) -> Option<Guid>
+    fn clsid_from_prog_id(str_va: u64) -> Option<Guid>
+
+    // comsvcs (for mtxdm!GetDispenserManager).
+    fn comsvcs_create_dispenser_manager(riid: Guid) -> (i32, u64)
+
+    // Registry (for ATL Registrar & AtlRegisterClassCategoriesHelper).
+    // Returns Win32 error code (0 = ERROR_SUCCESS).
+    fn reg_create_key(parent: u64, subkey: str, access: u32) -> (u32, u64)
+    fn reg_open_key(parent: u64, subkey: str, access: u32) -> (u32, u64)
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_delete_key(parent: u64, subkey: str) -> u32
+    fn reg_delete_tree(parent: u64, subkey: str) -> u32
+    fn reg_set_value(hkey: u64, name: Option<str>, reg_type: u32, data: [u8]) -> u32
+
+    // Kernel32 module / resource / file / process / wait.
+    fn get_module_handle_w(name_va: u64) -> u64
+    fn get_module_file_name_w(hinst: u64) -> Option<(u32, Vec<u16>)>
+    fn load_resource_bytes(hinst: u64, name_or_id: u64, type_name_or_id: u64) -> Option<Vec<u8>>
+    fn read_file_bytes_w(path_va: u64, max_bytes: u64) -> (u32, Vec<u8>)
+    fn open_process(access: u32, inherit: bool, pid: u32) -> u64
+    fn msg_wait_for_single_object(handle: u64, timeout_ms: u32, wake_mask: u32) -> u32
+    fn write_temp_package_file(suggested_name: str, data: [u8]) -> Option<str>
+    fn remove_temp_package_file(path: str)
+
+    // User32 / GDI32.
+    fn get_object_type(hgdi: u64) -> u32
+    fn create_dc_w(driver_va: u64, device_va: u64, port_va: u64, devmode_va: u64) -> u64
+    fn get_screen_dpi() -> Option<(i32, i32)>
+    fn register_clipboard_format_a(name: str) -> u32
+    fn is_clipboard_format_available(fmt: u32) -> bool
+    fn copy_icon(hicon: u64) -> u64
+    fn get_sys_color(index: i32) -> Option<u32>
+    fn load_cursor_a(hinst: u64, id_va: u64) -> u64
+    fn load_cursor_w(hinst: u64, id_va: u64) -> u64
+    fn get_class_info_ex_a(hinst: u64, name_va: u64, wc_va: u64) -> u16
+    fn get_class_info_ex_w(hinst: u64, name_va: u64, wc_va: u64) -> u16
+    fn register_class_ex_a(wc_va: u64) -> u16
+    fn register_class_ex_w(wc_va: u64) -> u16
+    fn unregister_class_atom(atom: u16, hinst: u64) -> bool
+    fn register_window_message_w(name: str) -> u32
+    fn is_window(hwnd: u64) -> bool
+    fn is_window_visible(hwnd: u64) -> bool
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn get_window_rect(hwnd: u64) -> Option<Rect>
+    fn get_window_text_w(hwnd: u64, max_units: u64) -> Option<Vec<u16>>
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32)
+    fn window_from_point(x: i32, y: i32) -> u64
+    fn get_ancestor(hwnd: u64, flags: u32) -> u64
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn get_message_w(msg_va: u64, hwnd: u64, min_f: u32, max_f: u32) -> i32
+    fn translate_message(msg_va: u64) -> bool
+    fn dispatch_message_w(msg_va: u64) -> i64
+    fn get_prop_w(hwnd: u64, name: str) -> u64
+    fn set_prop_w(hwnd: u64, name: str, val: u64) -> bool
+    fn remove_prop_w(hwnd: u64, name: str) -> u64
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, new_val: i64) -> i64
+    fn get_dialog_base_units() -> Option<u32>
+    fn map_dialog_rect(hwnd: u64, rect_va: u64) -> bool
+    fn is_dialog_message_w(hwnd: u64, msg_va: u64) -> bool
+    fn end_dialog(hwnd: u64, result: i64) -> bool
+    fn create_dialog_indirect_param_w(hinst: u64, tmpl_va: u64, owner: u64, dlgproc_va: u64, init: i64) -> u64
+    fn dialog_box_indirect_param_w(hinst: u64, tmpl_va: u64, owner: u64, dlgproc_va: u64, init: i64) -> i64
+}
+
+/// Fail-closed default `Win32T3ComAtl2Host` layer used by `dispatch_va`.
+pub layer Win32T3ComAtl2Host.Unavailable: Win32T3ComAtl2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr >= 0x1_0000u64 && is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn current_thread_id() -> Option<u32> { .None }
+    fn current_process_id() -> Option<u32> { .None }
+    fn get_process_heap() -> u64 { 0u64 }
+    fn init_critical_section(_cs_va: u64) -> bool { false }
+    fn delete_critical_section(_cs_va: u64) -> bool { false }
+    fn enter_critical_section(_cs_va: u64) -> bool { false }
+    fn leave_critical_section(_cs_va: u64) -> bool { false }
+
+    fn sys_alloc_string_len(_src_va: u64, _len_units: u32) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn crt_malloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_realloc(_ptr: u64, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_free(_ptr: u64) -> bool { false }
+
+    fn variant_clear(_var_va: u64) -> Option<i32> { .None }
+    fn variant_copy_ind(_dst_va: u64, _src_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn safe_array_destroy(_psa_va: u64) -> Option<i32> { .None }
+    fn set_error_info(_reserved: u32, _err_info_va: u64) -> Option<i32> { .None }
+    fn load_type_lib(_path_va: u64) -> (i32, u64) { (TYPE_E_CANTLOADLIBRARY, 0u64) }
+    fn register_type_lib(_tlib_va: u64, _full_path_va: u64, _help_dir_va: u64) -> i32 { E_NOTIMPL }
+    fn unregister_type_lib(_libid: Guid, _major: u16, _minor: u16, _lcid: u32, _syskind: u32) -> i32 { E_NOTIMPL }
+
+    fn ole_initialize() -> i32 { E_NOTIMPL }
+    fn co_create_instance(_clsid: Guid, _outer_va: u64, _clsctx: u32, _riid: Guid) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn co_register_class_object(_clsid: Guid, _unk_va: u64, _clsctx: u32, _flags: u32) -> (i32, u32) {
+        (E_NOTIMPL, 0u32)
+    }
+    fn co_revoke_class_object(_cookie: u32) -> i32 { E_NOTIMPL }
+    fn create_stream_on_hglobal(_hglobal: u64, _delete_on_release: bool) -> (i32, u64) {
+        (E_NOTIMPL, 0u64)
+    }
+    fn clsid_from_string(_str_va: u64) -> Option<Guid> { .None }
+    fn clsid_from_prog_id(_str_va: u64) -> Option<Guid> { .None }
+
+    fn comsvcs_create_dispenser_manager(_riid: Guid) -> (i32, u64) { (E_NOTIMPL, 0u64) }
+
+    fn reg_create_key(_parent: u64, _subkey: str, _access: u32) -> (u32, u64) {
+        (win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED, 0u64)
+    }
+    fn reg_open_key(_parent: u64, _subkey: str, _access: u32) -> (u32, u64) {
+        (win32_abi_core.ERROR_FILE_NOT_FOUND, 0u64)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { win32_abi_core.ERROR_INVALID_HANDLE }
+    fn reg_delete_key(_parent: u64, _subkey: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    fn reg_delete_tree(_parent: u64, _subkey: str) -> u32 { win32_abi_core.ERROR_FILE_NOT_FOUND }
+    fn reg_set_value(_hkey: u64, _name: Option<str>, _reg_type: u32, _data: [u8]) -> u32 {
+        win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+    }
+
+    fn get_module_handle_w(_name_va: u64) -> u64 { 0u64 }
+    fn get_module_file_name_w(_hinst: u64) -> Option<(u32, Vec<u16>)> { .None }
+    fn load_resource_bytes(_hinst: u64, _name_or_id: u64, _type_name_or_id: u64) -> Option<Vec<u8>> { .None }
+    fn read_file_bytes_w(_path_va: u64, _max_bytes: u64) -> (u32, Vec<u8>) {
+        (win32_abi_core.ERROR_FILE_NOT_FOUND, Vec.new())
+    }
+    fn open_process(_access: u32, _inherit: bool, _pid: u32) -> u64 { 0u64 }
+    fn msg_wait_for_single_object(_handle: u64, _timeout_ms: u32, _wake_mask: u32) -> u32 {
+        win32_abi_core.WAIT_FAILED
+    }
+    fn write_temp_package_file(_suggested_name: str, _data: [u8]) -> Option<str> { .None }
+    fn remove_temp_package_file(_path: str) {}
+
+    fn get_object_type(_hgdi: u64) -> u32 { 0u32 }
+    fn create_dc_w(_driver_va: u64, _device_va: u64, _port_va: u64, _devmode_va: u64) -> u64 { 0u64 }
+    fn get_screen_dpi() -> Option<(i32, i32)> { .None }
+    fn register_clipboard_format_a(_name: str) -> u32 { 0u32 }
+    fn is_clipboard_format_available(_fmt: u32) -> bool { false }
+    fn copy_icon(_hicon: u64) -> u64 { 0u64 }
+    fn get_sys_color(_index: i32) -> Option<u32> { .None }
+    fn load_cursor_a(_hinst: u64, _id_va: u64) -> u64 { 0u64 }
+    fn load_cursor_w(_hinst: u64, _id_va: u64) -> u64 { 0u64 }
+    fn get_class_info_ex_a(_hinst: u64, _name_va: u64, _wc_va: u64) -> u16 { 0u16 }
+    fn get_class_info_ex_w(_hinst: u64, _name_va: u64, _wc_va: u64) -> u16 { 0u16 }
+    fn register_class_ex_a(_wc_va: u64) -> u16 { 0u16 }
+    fn register_class_ex_w(_wc_va: u64) -> u16 { 0u16 }
+    fn unregister_class_atom(_atom: u16, _hinst: u64) -> bool { false }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn get_window_text_w(_hwnd: u64, _max_units: u64) -> Option<Vec<u16>> { .None }
+    fn get_window_thread_process_id(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn get_ancestor(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn get_message_w(_msg_va: u64, _hwnd: u64, _min_f: u32, _max_f: u32) -> i32 { -1i32 }
+    fn translate_message(_msg_va: u64) -> bool { false }
+    fn dispatch_message_w(_msg_va: u64) -> i64 { 0i64 }
+    fn get_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop_w(_hwnd: u64, _name: str, _val: u64) -> bool { false }
+    fn remove_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_window_long_ptr_w(_hwnd: u64, _index: i32, _new_val: i64) -> i64 { 0i64 }
+    fn get_dialog_base_units() -> Option<u32> { .None }
+    fn map_dialog_rect(_hwnd: u64, _rect_va: u64) -> bool { false }
+    fn is_dialog_message_w(_hwnd: u64, _msg_va: u64) -> bool { false }
+    fn end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn create_dialog_indirect_param_w(_hinst: u64, _tmpl_va: u64, _owner: u64, _dlgproc_va: u64, _init: i64) -> u64 { 0u64 }
+    fn dialog_box_indirect_param_w(_hinst: u64, _tmpl_va: u64, _owner: u64, _dlgproc_va: u64, _init: i64) -> i64 { -1i64 }
+}

@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/atl.rs (ported from Wine 11.23
+// dlls/atl/registrar.c and dlls/atl/atl.c).
+// Copyright 1993-2026 the Wine project authors.
+
+/// ATL Registrar (`CLSID_REGISTRAR` / `IRegistrar` 13-slot COM object,
+/// singleton `IClassFactory`, RGS script preprocessor/lexer/executor, and
+/// `AtlUpdateRegistryFromResourceD`).
+namespace win32_t3_com_atl_2
+
+priv const RGS_MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+priv enum RgsKeyType {
+    Normal
+    NoRemove
+    IsVal
+    ForceRemove
+    DoDelete
+}
+
+priv fn rgs_root_key(name: str) -> Option<u64> {
+    if ascii_eq_ci(name, "HKEY_CLASSES_ROOT") || ascii_eq_ci(name, "HKCR") {
+        .Some(HKEY_CLASSES_ROOT)
+    } else if ascii_eq_ci(name, "HKEY_CURRENT_USER") || ascii_eq_ci(name, "HKCU") {
+        .Some(HKEY_CURRENT_USER)
+    } else if ascii_eq_ci(name, "HKEY_LOCAL_MACHINE") || ascii_eq_ci(name, "HKLM") {
+        .Some(HKEY_LOCAL_MACHINE)
+    } else if ascii_eq_ci(name, "HKEY_USERS") || ascii_eq_ci(name, "HKU") {
+        .Some(HKEY_USERS)
+    } else if ascii_eq_ci(name, "HKEY_PERFORMANCE_DATA") || ascii_eq_ci(name, "HKPD") {
+        .Some(HKEY_PERFORMANCE_DATA)
+    } else if ascii_eq_ci(name, "HKEY_DYN_DATA") || ascii_eq_ci(name, "HKDD") {
+        .Some(HKEY_DYN_DATA)
+    } else if ascii_eq_ci(name, "HKEY_CURRENT_CONFIG") || ascii_eq_ci(name, "HKCC") {
+        .Some(HKEY_CURRENT_CONFIG)
+    } else {
+        .None
+    }
+}
+
+priv fn bytes_to_utf8_lossy(data: [u8]) -> str {
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) { return s }
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    for c in data {
+        if c < 0x80u8 {
+            b.push_byte(c)
+        } else {
+            b.push_byte(0xC0u8 | (c >> 6u8))
+            b.push_byte(0x80u8 | (c & 0x3Fu8))
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn rgs_find_replacement(reps: [(str, str)], token: str) -> Option<str> {
+    let i = reps.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (k, v) = reps[i]
+        if ascii_eq_ci(k, token) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn rgs_preprocess(script: str, reps: [(str, str)]) -> Result<str, i32> {
+    let n = script.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = script.byte(i)
+        if ch != 37u8 { // '%'
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        let tok_start = i
+        let closed = false
+        while i < n {
+            if script.byte(i) == 37u8 {
+                closed = true
+                break
+            }
+            i += 1u64
+        }
+        if !closed { return .Err(DISP_E_EXCEPTION) }
+        let tok_end = i
+        i += 1u64
+        if tok_start == tok_end {
+            out.push_byte(37u8)
+        } else {
+            let tok = script[tok_start..tok_end]
+            let .Some(val) = rgs_find_replacement(reps, tok) else {
+                return .Err(DISP_E_EXCEPTION)
+            }
+            out.push_str(val)
+        }
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv struct RgsLexer {
+    src: str
+    pos: u64
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn rgs_skip_ws(mut lex: RgsLexer) {
+    let n = lex.src.len()
+    while lex.pos < n && is_ascii_ws(lex.src.byte(lex.pos)) {
+        lex.pos += 1u64
+    }
+}
+
+priv fn rgs_peek_byte(mut lex: RgsLexer) -> Option<u8> {
+    rgs_skip_ws(mut lex)
+    if lex.pos < lex.src.len() { .Some(lex.src.byte(lex.pos)) } else { .None }
+}
+
+priv fn rgs_next_word(mut lex: RgsLexer) -> Result<str, i32> {
+    rgs_skip_ws(mut lex)
+    let n = lex.src.len()
+    if lex.pos >= n { return .Ok("") }
+    let first = lex.src.byte(lex.pos)
+    if first == 123u8 { // '{'
+        lex.pos += 1u64
+        return .Ok("{")
+    }
+    if first == 125u8 { // '}'
+        lex.pos += 1u64
+        return .Ok("}")
+    }
+    if first == 61u8 { // '='
+        lex.pos += 1u64
+        return .Ok("=")
+    }
+    if first == 39u8 { // '\''
+        lex.pos += 1u64
+        let out = std.bytes.Bytes.new()
+        while lex.pos < n {
+            let b = lex.src.byte(lex.pos)
+            lex.pos += 1u64
+            if b == 39u8 {
+                if lex.pos < n && lex.src.byte(lex.pos) == 39u8 {
+                    lex.pos += 1u64
+                    out.push_byte(39u8)
+                    continue
+                }
+                return .Ok((try out.to_str()).ok() ?? "")
+            }
+            out.push_byte(b)
+        }
+        return .Err(DISP_E_EXCEPTION)
+    }
+    let start = lex.pos
+    while lex.pos < n {
+        let b = lex.src.byte(lex.pos)
+        if is_ascii_ws(b) || b == 123u8 || b == 125u8 || b == 61u8 { break }
+        lex.pos += 1u64
+    }
+    .Ok(lex.src[start..lex.pos].clone())
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_rgs_binary(s: str) -> Vec<u8> {
+    let nibs: Vec<u8> = Vec.new()
+    for i in 0u64..s.len() {
+        if hex_nibble(s.byte(i)) is .Some(d) { nibs.push(d) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(div_ceil_u64(nibs.len(), 2u64))
+    let i: u64 = 0u64
+    while i < nibs.len() {
+        let hi = nibs[i]
+        let lo: u8 = if i + 1u64 < nibs.len() { nibs[i + 1u64] } else { 0u8 }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    move out
+}
+
+priv fn parse_u32_decimal(s: str) -> u32 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    if parsed is .Some(v) {
+        if v <= std.u32.MAX.to_u64() { return v.to_u32() }
+    }
+    0u32
+}
+
+priv fn rgs_process_key(
+    mut lex: RgsLexer,
+    parent_key: u64,
+    do_register: bool,
+) -> i32 needs { Win32T3ComAtl2Host } {
+    loop {
+        let word = match rgs_next_word(mut lex) {
+            .Ok(w) => move w
+            .Err(hr) => return hr
+        }
+        if word.is_empty() || word == "}" { return S_OK }
+        let key_type = if ascii_eq_ci(word, "NoRemove") {
+            RgsKeyType.NoRemove
+        } else if ascii_eq_ci(word, "ForceRemove") {
+            RgsKeyType.ForceRemove
+        } else if ascii_eq_ci(word, "val") {
+            RgsKeyType.IsVal
+        } else if ascii_eq_ci(word, "Delete") {
+            RgsKeyType.DoDelete
+        } else {
+            RgsKeyType.Normal
+        }
+        if key_type != RgsKeyType.Normal {
+            word = match rgs_next_word(mut lex) {
+                .Ok(w) => move w
+                .Err(hr) => return hr
+            }
+        }
+        let hkey: u64 = 0u64
+        let owned_hkey = false
+        if do_register {
+            match key_type {
+                .IsVal => { hkey = parent_key }
+                .DoDelete => { let _ = Win32T3ComAtl2Host.reg_delete_tree(parent_key, word) }
+                _ => {
+                    if key_type == RgsKeyType.ForceRemove {
+                        let _ = Win32T3ComAtl2Host.reg_delete_tree(parent_key, word)
+                    }
+                    let (rc, hk) = Win32T3ComAtl2Host.reg_create_key(parent_key, word, KEY_ALL_ACCESS)
+                    if rc != 0u32 { return hresult_from_win32(rc) }
+                    hkey = hk
+                    owned_hkey = true
+                }
+            }
+        } else if key_type != RgsKeyType.IsVal && key_type != RgsKeyType.DoDelete {
+            let (rc, hk) = Win32T3ComAtl2Host.reg_open_key(parent_key, word, KEY_READ)
+            if rc == 0u32 {
+                hkey = hk
+                owned_hkey = true
+            }
+        }
+
+        if key_type != RgsKeyType.DoDelete && rgs_peek_byte(mut lex) == .Some(61u8) {
+            let _ = rgs_next_word(mut lex)
+            let val_type = match rgs_next_word(mut lex) {
+                .Ok(w) => move w
+                .Err(hr) => {
+                    if owned_hkey { let _ = Win32T3ComAtl2Host.reg_close_key(hkey) }
+                    return hr
+                }
+            }
+            let val_data = match rgs_next_word(mut lex) {
+                .Ok(w) => move w
+                .Err(hr) => {
+                    if owned_hkey { let _ = Win32T3ComAtl2Host.reg_close_key(hkey) }
+                    return hr
+                }
+            }
+            if do_register && hkey != 0u64 {
+                let vname: Option<str> = if key_type == RgsKeyType.IsVal { .Some(word.clone()) } else { .None }
+                if val_type == "s" || val_type == "S" {
+                    let data = win32_rt_base.utf8_to_utf16le_z(val_data)
+                    let _ = Win32T3ComAtl2Host.reg_set_value(hkey, vname, REG_SZ, data.view_of())
+                } else if val_type == "d" || val_type == "D" {
+                    let dw = parse_u32_decimal(val_data)
+                    let buf = [
+                        (dw & 0xFFu32).to_u8(),
+                        ((dw >> 8u32) & 0xFFu32).to_u8(),
+                        ((dw >> 16u32) & 0xFFu32).to_u8(),
+                        ((dw >> 24u32) & 0xFFu32).to_u8(),
+                    ]
+                    let _ = Win32T3ComAtl2Host.reg_set_value(hkey, vname, REG_DWORD, buf)
+                } else if val_type == "b" || val_type == "B" {
+                    let bin = parse_rgs_binary(val_data)
+                    let _ = Win32T3ComAtl2Host.reg_set_value(hkey, vname, REG_BINARY, bin.view_of())
+                } else {
+                    if owned_hkey { let _ = Win32T3ComAtl2Host.reg_close_key(hkey) }
+                    return DISP_E_EXCEPTION
+                }
+            }
+        }
+
+        if rgs_peek_byte(mut lex) == .Some(123u8) {
+            let _ = rgs_next_word(mut lex)
+            let hr = rgs_process_key(mut lex, hkey, do_register)
+            if hr < 0i32 {
+                if owned_hkey { let _ = Win32T3ComAtl2Host.reg_close_key(hkey) }
+                return hr
+            }
+        }
+
+        if owned_hkey { let _ = Win32T3ComAtl2Host.reg_close_key(hkey) }
+        if !do_register
+            && (key_type == RgsKeyType.Normal || key_type == RgsKeyType.ForceRemove)
+            && parent_key != 0u64
+        {
+            if key_type == RgsKeyType.ForceRemove {
+                let _ = Win32T3ComAtl2Host.reg_delete_tree(parent_key, word)
+            } else {
+                let _ = Win32T3ComAtl2Host.reg_delete_key(parent_key, word)
+            }
+        }
+    }
+}
+
+priv fn rgs_snapshot_reps(st: Win32T3ComAtl2State, this_va: u64) -> Option<Vec<(str, str)>> {
+    let .Some(e) = st.atl_registrars.get_view(this_va) else { return .None }
+    let out: Vec<(str, str)> = Vec.with_capacity(e.replacements.len())
+    for i in 0u64..e.replacements.len() {
+        let (k, v) = e.replacements[i]
+        out.push((k.clone(), v.clone()))
+    }
+    .Some(move out)
+}
+
+priv fn rgs_run_script(
+    st: Win32T3ComAtl2State,
+    this_va: u64,
+    script: str,
+    do_register: bool,
+) -> i32 needs { Win32T3ComAtl2Host } {
+    let .Some(reps) = rgs_snapshot_reps(st, this_va) else { return E_INVALIDARG }
+    let expanded = match rgs_preprocess(script, reps.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let lex = RgsLexer { src: move expanded, pos: 0u64 }
+    loop {
+        let root_word = match rgs_next_word(mut lex) {
+            .Ok(w) => {
+                if w.is_empty() { return S_OK }
+                move w
+            }
+            .Err(hr) => return hr
+        }
+        let .Some(root_hkey) = rgs_root_key(root_word) else { return DISP_E_EXCEPTION }
+        match rgs_next_word(mut lex) {
+            .Ok(brace) => { if brace != "{" { return DISP_E_EXCEPTION } }
+            .Err(_) => return DISP_E_EXCEPTION
+        }
+        let hr = rgs_process_key(mut lex, root_hkey, do_register)
+        if hr < 0i32 { return hr }
+    }
+}
+
+priv fn atl_reg_add_ref(mut st: Win32T3ComAtl2State, this_va: u64) -> u32 {
+    if st.atl_registrars.remove(this_va) is .Some(e) {
+        let nr = e.refs + 1u32
+        st.atl_registrars.insert(this_va, AtlRegistrarEntry {
+            refs: nr
+            replacements: move e.replacements
+        })
+        return nr
+    }
+    0u32
+}
+
+priv fn atl_reg_release(mut st: Win32T3ComAtl2State, this_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.atl_registrars.remove(this_va) else { return 0u32 }
+    if e.refs > 1u32 {
+        let nr = e.refs - 1u32
+        st.atl_registrars.insert(this_va, AtlRegistrarEntry {
+            refs: nr
+            replacements: move e.replacements
+        })
+        return nr
+    }
+    scratch_free(mut st, this_va)
+    0u32
+}
+
+priv fn atl_reg_resource(
+    st: Win32T3ComAtl2State,
+    this_va: u64,
+    res_file_name: u64,
+    sz_id: u64,
+    sz_type: u64,
+    do_register: bool,
+) -> i32 needs { Win32T3ComAtl2Host } {
+    if res_file_name == 0u64 || sz_id == 0u64 || sz_type == 0u64 { return E_INVALIDARG }
+    let hmod = Win32T3ComAtl2Host.get_module_handle_w(res_file_name)
+    if hmod == 0u64 { return E_FAIL }
+    let .Some(bytes) = Win32T3ComAtl2Host.load_resource_bytes(hmod, sz_id, sz_type) else {
+        return E_FAIL
+    }
+    if bytes.is_empty() { return E_FAIL }
+    let script = bytes_to_utf8_lossy(bytes.view_of())
+    rgs_run_script(st, this_va, script, do_register)
+}
+
+priv fn atl_reg_file(
+    st: Win32T3ComAtl2State,
+    this_va: u64,
+    file_name: u64,
+    do_register: bool,
+) -> i32 needs { Win32T3ComAtl2Host } {
+    if file_name == 0u64 { return E_INVALIDARG }
+    let (err, bytes) = Win32T3ComAtl2Host.read_file_bytes_w(file_name, RGS_MAX_FILE_BYTES)
+    if err != 0u32 { return hresult_from_win32(err) }
+    let script = bytes_to_utf8_lossy(bytes.view_of())
+    rgs_run_script(st, this_va, script, do_register)
+}
+
+priv fn dispatch_atl_reg(
+    mut st: Win32T3ComAtl2State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let this_va = a.arg(0u64)
+    match slot {
+        0u64 => {
+            let riid_va = a.arg(1u64)
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(ppv)
+            let .Some(iid) = guest_read_guid(riid_va) else { return .Some(i32_to_rax(E_POINTER)) }
+            if !st.atl_registrars.contains(this_va) { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if iid == IID_IUNKNOWN || iid == IID_IREGISTRAR || iid == IID_IREGISTRAR_BASE {
+                let _ = atl_reg_add_ref(mut st, this_va)
+                guest_wr_u64(ppv, this_va)
+                .Some(i32_to_rax(S_OK))
+            } else {
+                .Some(i32_to_rax(E_NOINTERFACE))
+            }
+        }
+        1u64 => .Some(atl_reg_add_ref(mut st, this_va).to_u64())
+        2u64 => .Some(atl_reg_release(mut st, this_va).to_u64())
+        3u64 => {
+            let key_va = a.arg(1u64)
+            let item_va = a.arg(2u64)
+            if key_va == 0u64 || item_va == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let k = read_wide_z(key_va, DEFAULT_MAX_STR_LEN)
+            let v = read_wide_z(item_va, DEFAULT_MAX_STR_LEN)
+            let .Some(e) = st.atl_registrars.remove(this_va) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let reps = move e.replacements
+            reps.push((move k, move v))
+            st.atl_registrars.insert(this_va, AtlRegistrarEntry { refs: e.refs, replacements: move reps })
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            let .Some(e) = st.atl_registrars.remove(this_va) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            st.atl_registrars.insert(this_va, AtlRegistrarEntry { refs: e.refs, replacements: Vec.new() })
+            .Some(i32_to_rax(S_OK))
+        }
+        5u64 => .Some(i32_to_rax(atl_reg_resource(st, this_va, a.arg(1u64), a.arg(2u64), a.arg(3u64), true)))
+        6u64 => .Some(i32_to_rax(atl_reg_resource(st, this_va, a.arg(1u64), a.arg(2u64), a.arg(3u64), false)))
+        7u64 => .Some(i32_to_rax(atl_reg_file(st, this_va, a.arg(1u64), true)))
+        8u64 => .Some(i32_to_rax(atl_reg_file(st, this_va, a.arg(1u64), false)))
+        9u64 => {
+            let data = a.arg(1u64)
+            if data == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let script = read_wide_z(data, DEFAULT_MAX_STR_LEN)
+            .Some(i32_to_rax(rgs_run_script(st, this_va, script, true)))
+        }
+        10u64 => {
+            let data = a.arg(1u64)
+            if data == 0u64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let script = read_wide_z(data, DEFAULT_MAX_STR_LEN)
+            .Some(i32_to_rax(rgs_run_script(st, this_va, script, false)))
+        }
+        11u64 => .Some(i32_to_rax(atl_reg_resource(st, this_va, a.arg(1u64), a.u32(2u64).to_u64(), a.arg(3u64), true)))
+        12u64 => .Some(i32_to_rax(atl_reg_resource(st, this_va, a.arg(1u64), a.u32(2u64).to_u64(), a.arg(3u64), false)))
+        _ => .None
+    }
+}
+
+priv fn atl_regcf_qi(iface_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        guest_wr_u64(ppv, iface_va)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn dispatch_atl_regcf(
+    mut st: Win32T3ComAtl2State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    match slot {
+        0u64 => .Some(i32_to_rax(atl_regcf_qi(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
+        1u64 => .Some(2u64)
+        2u64 => .Some(1u64)
+        3u64 => {
+            let outer = a.arg(1u64)
+            let riid_va = a.arg(2u64)
+            let ppv = a.arg(3u64)
+            if ppv == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(ppv)
+            if outer != 0u64 { return .Some(i32_to_rax(CLASS_E_NOAGGREGATION)) }
+            let sc = scratch_alloc_zero(mut st, 8u64)
+            if sc == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            let hr_c = atl_create_registrar_impl(mut st, sc)
+            let reg = port_guest_mem.GuestMemSys.rd_u64(sc)
+            scratch_free(mut st, sc)
+            if hr_c < 0i32 { return .Some(i32_to_rax(hr_c)) }
+            let (hr, out) = com_qi_va(mut st, reg, riid_va)
+            if hr >= 0i32 { guest_wr_u64(ppv, out) }
+            let _ = com_release(mut st, reg)
+            .Some(i32_to_rax(hr))
+        }
+        4u64 => .Some(i32_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+priv fn atl_create_registrar_impl(mut st: Win32T3ComAtl2State, ret_ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ret_ppv == 0u64 { return E_POINTER }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_obj(mut st, st.vtables.atl_reg)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.atl_registrars.insert(obj, AtlRegistrarEntry { refs: 1u32, replacements: Vec.new() })
+    guest_wr_u64(ret_ppv, obj)
+    S_OK
+}
+
+priv fn atl_update_registry_from_resource_d_impl(
+    mut st: Win32T3ComAtl2State,
+    inst: u64,
+    res_va: u64,
+    b_register: i32,
+    p_map_entries: u64,
+    p_reg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+    let .Some((_, mod_units)) = Win32T3ComAtl2Host.get_module_file_name_w(inst) else {
+        return E_FAIL
+    }
+    strip_trailing_nul_u16(mut mod_units)
+    if mod_units.is_empty() { return E_FAIL }
+    let owned_reg = false
+    let reg = p_reg
+    if reg == 0u64 {
+        let sc = scratch_alloc_zero(mut st, 8u64)
+        if sc == 0u64 { return E_OUTOFMEMORY }
+        let hr_c = atl_create_registrar_impl(mut st, sc)
+        reg = port_guest_mem.GuestMemSys.rd_u64(sc)
+        scratch_free(mut st, sc)
+        if hr_c < 0i32 { return hr_c }
+        owned_reg = true
+    }
+    let mod_va = alloc_units_z_scratch(mut st, mod_units.view_of())
+    let key_mod_va = alloc_wide_z_scratch(mut st, "MODULE")
+    let ty_reg_va = alloc_wide_z_scratch(mut st, "REGISTRY")
+    if mod_va == 0u64 || key_mod_va == 0u64 || ty_reg_va == 0u64 {
+        scratch_free(mut st, mod_va)
+        scratch_free(mut st, key_mod_va)
+        scratch_free(mut st, ty_reg_va)
+        if owned_reg { let _ = com_release(mut st, reg) }
+        return E_OUTOFMEMORY
+    }
+    let _ = com_call_hr(mut st, reg, 3u64, [key_mod_va, mod_va])
+    if p_map_entries != 0u64 {
+        let iter = p_map_entries
+        loop {
+            let sz_key = guest_rd_u64(iter) ?? 0u64
+            let sz_data = guest_rd_u64(iter + 8u64) ?? 0u64
+            if sz_key == 0u64 { break }
+            let _ = com_call_hr(mut st, reg, 3u64, [sz_key, sz_data])
+            let .Some(next) = checked_add64(iter, 16u64) else { break }
+            iter = next
+        }
+    }
+    let hr = if is_intresource(res_va) {
+        let slot: u64 = if b_register != 0i32 { 11u64 } else { 12u64 }
+        com_call_hr(mut st, reg, slot, [mod_va, low_u32(res_va).to_u64(), ty_reg_va])
+    } else {
+        let slot: u64 = if b_register != 0i32 { 5u64 } else { 6u64 }
+        com_call_hr(mut st, reg, slot, [mod_va, res_va, ty_reg_va])
+    }
+    scratch_free(mut st, mod_va)
+    scratch_free(mut st, key_mod_va)
+    scratch_free(mut st, ty_reg_va)
+    if owned_reg { let _ = com_release(mut st, reg) }
+    hr
+}

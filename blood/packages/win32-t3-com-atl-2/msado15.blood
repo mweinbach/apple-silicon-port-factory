@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msado15.rs (Ported from Wine 11.23
+// dlls/msado15/ and include/msado15_backcompat.idl).
+// Copyright 1993-2026 the Wine project authors.
+
+/// `msado15.dll`: Microsoft ActiveX Data Objects (ADO 6.0) COM runtime
+/// (`_Connection`, `_Command`, `_Stream`, `_Recordset`, `IClassFactory`, and
+/// standard COM DLL entry points).
+namespace win32_t3_com_atl_2
+
+priv const AD_STATE_CLOSED: i32 = 0i32
+priv const AD_STATE_OPEN: i32 = 1i32
+priv const AD_TYPE_BINARY: i32 = 1i32
+priv const AD_TYPE_TEXT: i32 = 2i32
+priv const AD_CRLF: i32 = -1i32
+priv const AD_USE_SERVER: i32 = 2i32
+priv const AD_OPEN_FORWARD_ONLY: i32 = 0i32
+priv const AD_LOCK_READ_ONLY: i32 = 1i32
+priv const AD_XACT_CURSOR_STABILITY: i32 = 0x1000i32
+priv const AD_CMD_UNKNOWN: i32 = 8i32
+
+priv fn ado_write_bstr_out(mut st: Win32T3ComAtl2State, out_va: u64, s: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let b = alloc_bstr_from_str(mut st, s)
+    guest_wr_u64(out_va, b)
+    S_OK
+}
+
+priv fn ado_dispatch_idispatch(slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            guest_wr_u32(a.rdx, 0u32)
+            .Some(i32_to_rax(S_OK))
+        }
+        4u64 => {
+            write_null_out(a.r9)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        5u64 => {
+            let count = a.u32(3u64).to_u64()
+            let dispids = a.arg(5u64)
+            if dispids != 0u64 {
+                for i in 0u64..count {
+                    guest_wr_u32(dispids + i * 4u64, 0xFFFF_FFFFu32)
+                }
+            }
+            .Some(i32_to_rax(DISP_E_UNKNOWNNAME))
+        }
+        6u64 => .Some(i32_to_rax(DISP_E_MEMBERNOTFOUND))
+        _ => .None
+    }
+}
+
+priv fn ado_write_i32_out(out_va: u64, v: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    guest_wr_u32(out_va, v.cast_unsigned())
+    S_OK
+}
+
+priv fn ado_write_i16_out(out_va: u64, v: i16) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    guest_wr_u16(out_va, i16_to_u16(v))
+    S_OK
+}
+
+priv fn ado_write_i64_out(out_va: u64, v: i64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    guest_wr_u64(out_va, v.cast_unsigned())
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 1. ADODB.Connection (38 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ado_conn_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_ADO_BASE
+        || iid == IID_ADO_CONNECTION15 || iid == IID_ADO_CONNECTION
+    {
+        let .Some(e) = st.ado_conns.remove(this) else { return E_INVALIDARG }
+        e.refs += 1u32
+        st.ado_conns.insert(this, move e)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ado_conn_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.ado_conns.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        st.ado_active_locks = sat_sub_u32(st.ado_active_locks, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    e.refs -= 1u32
+    let nr = e.refs
+    st.ado_conns.insert(this, move e)
+    nr
+}
+
+priv fn dispatch_ado_conn(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if slot >= 3u64 && slot <= 6u64 { return ado_dispatch_idispatch(slot, a) }
+    let this = a.rcx
+    match slot {
+        0u64 => .Some(i32_to_rax(ado_conn_qi(mut st, this, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(0u64) }
+            e.refs += 1u32
+            let nr = e.refs
+            st.ado_conns.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(ado_conn_release(mut st, this).to_u64())
+        7u64 => {
+            write_null_out(a.rdx)
+            .Some(i32_to_rax(E_NOTIMPL))
+        }
+        8u64 | 22u64 | 32u64 => {
+            let s = match st.ado_conns.get_view(this) {
+                .Some(e) => if slot == 8u64 { e.conn_str.clone() } else if slot == 22u64 { e.default_db.clone() } else { e.provider.clone() }
+                .None => return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            .Some(i32_to_rax(ado_write_bstr_out(mut st, a.rdx, s)))
+        }
+        9u64 | 23u64 | 33u64 => {
+            let max_u: u64 = if slot == 9u64 { 65_536u64 } else { 4096u64 }
+            let s = read_wide_z(a.rdx, max_u)
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if slot == 9u64 { e.conn_str = move s } else if slot == 23u64 { e.default_db = move s } else { e.provider = move s }
+            st.ado_conns.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        10u64 | 12u64 | 24u64 | 26u64 | 28u64 | 30u64 | 34u64 => {
+            let .Some(e) = st.ado_conns.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = match slot {
+                10u64 => e.cmd_timeout
+                12u64 => e.conn_timeout
+                24u64 => e.isolation_level
+                26u64 => e.attributes
+                28u64 => e.cursor_loc
+                30u64 => e.mode
+                _ => e.open_state
+            }
+            .Some(i32_to_rax(ado_write_i32_out(a.rdx, v)))
+        }
+        11u64 | 13u64 | 25u64 | 27u64 | 29u64 | 31u64 => {
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = a.i32(1u64)
+            if slot == 11u64 { e.cmd_timeout = v }
+            else if slot == 13u64 { e.conn_timeout = v }
+            else if slot == 25u64 { e.isolation_level = v }
+            else if slot == 27u64 { e.attributes = v }
+            else if slot == 29u64 { e.cursor_loc = v }
+            else { e.mode = v }
+            st.ado_conns.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        14u64 => .Some(i32_to_rax(ado_write_bstr_out(mut st, a.rdx, "6.1")))
+        15u64 => {
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.open_state = AD_STATE_CLOSED
+            e.tx_level = 0i32
+            st.ado_conns.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        17u64 => {
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.tx_level += 1i32
+            let lv = e.tx_level
+            st.ado_conns.insert(this, move e)
+            if a.rdx != 0u64 { guest_wr_u32(a.rdx, lv.cast_unsigned()) }
+            .Some(i32_to_rax(S_OK))
+        }
+        18u64 | 19u64 => {
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if e.tx_level > 0i32 { e.tx_level -= 1i32 }
+            st.ado_conns.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        20u64 => {
+            let cs = read_wide_z(a.rdx, 65_536u64)
+            let .Some(e) = st.ado_conns.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if !cs.is_empty() { e.conn_str = move cs }
+            e.open_state = AD_STATE_OPEN
+            st.ado_conns.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        36u64 => .Some(i32_to_rax(S_OK))
+        _ => if slot < 38u64 { .Some(i32_to_rax(E_NOTIMPL)) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ADODB.Command (33 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ado_cmd_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_ADO_BASE
+        || iid == IID_ADO_COMMAND15 || iid == IID_ADO_COMMAND25 || iid == IID_ADO_COMMAND
+    {
+        let .Some(e) = st.ado_cmds.remove(this) else { return E_INVALIDARG }
+        e.refs += 1u32
+        st.ado_cmds.insert(this, move e)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ado_cmd_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.ado_cmds.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        st.ado_active_locks = sat_sub_u32(st.ado_active_locks, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    e.refs -= 1u32
+    let nr = e.refs
+    st.ado_cmds.insert(this, move e)
+    nr
+}
+
+priv fn dispatch_ado_cmd(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if slot >= 3u64 && slot <= 6u64 { return ado_dispatch_idispatch(slot, a) }
+    let this = a.rcx
+    match slot {
+        0u64 => .Some(i32_to_rax(ado_cmd_qi(mut st, this, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(e) = st.ado_cmds.remove(this) else { return .Some(0u64) }
+            e.refs += 1u32
+            let nr = e.refs
+            st.ado_cmds.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(ado_cmd_release(mut st, this).to_u64())
+        11u64 | 22u64 | 29u64 => {
+            let s = match st.ado_cmds.get_view(this) {
+                .Some(e) => if slot == 11u64 { e.text.clone() } else if slot == 22u64 { e.name.clone() } else { e.dialect.clone() }
+                .None => return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            .Some(i32_to_rax(ado_write_bstr_out(mut st, a.rdx, s)))
+        }
+        12u64 | 23u64 | 28u64 => {
+            let max_u: u64 = if slot == 12u64 { 65_536u64 } else { 4096u64 }
+            let s = read_wide_z(a.rdx, max_u)
+            let .Some(e) = st.ado_cmds.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if slot == 12u64 { e.text = move s } else if slot == 23u64 { e.name = move s } else { e.dialect = move s }
+            st.ado_cmds.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        13u64 | 21u64 => {
+            let .Some(e) = st.ado_cmds.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(ado_write_i32_out(a.rdx, if slot == 13u64 { e.timeout } else { e.cmd_type })))
+        }
+        14u64 | 20u64 => {
+            let .Some(e) = st.ado_cmds.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = a.i32(1u64)
+            if slot == 14u64 { e.timeout = v } else { e.cmd_type = v }
+            st.ado_cmds.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        15u64 | 31u64 => {
+            let .Some(e) = st.ado_cmds.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let b = if slot == 15u64 { e.prepared } else { e.named_params }
+            .Some(i32_to_rax(ado_write_i16_out(a.rdx, if b { VARIANT_TRUE } else { VARIANT_FALSE })))
+        }
+        16u64 | 30u64 => {
+            let .Some(e) = st.ado_cmds.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let b = a.i16(1u64) != 0i16
+            if slot == 16u64 { e.prepared = b } else { e.named_params = b }
+            st.ado_cmds.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        24u64 => .Some(i32_to_rax(ado_write_i32_out(a.rdx, AD_STATE_CLOSED)))
+        25u64 => .Some(i32_to_rax(S_OK))
+        _ => if slot < 33u64 { .Some(i32_to_rax(E_NOTIMPL)) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. ADODB.Stream (33 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ado_stm_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_ADO_STREAM {
+        let .Some(e) = st.ado_stms.remove(this) else { return E_INVALIDARG }
+        e.refs += 1u32
+        st.ado_stms.insert(this, move e)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ado_stm_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.ado_stms.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        st.ado_active_locks = sat_sub_u32(st.ado_active_locks, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    e.refs -= 1u32
+    let nr = e.refs
+    st.ado_stms.insert(this, move e)
+    nr
+}
+
+priv fn ado_stm_read_text(mut st: Win32T3ComAtl2State, this: u64, num_chars: i32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(e) = st.ado_stms.remove(this) else { return E_INVALIDARG }
+    let rem = if e.pos < e.data.len() { e.data.len() - e.pos } else { 0u64 }
+    let slice_bytes: Vec<u8> = Vec.with_capacity(rem)
+    for i in e.pos..e.data.len() { slice_bytes.push(e.data[i]) }
+    let text = std.text.from_utf8_lossy(slice_bytes.view_of())
+    let taken: str = ""
+    if num_chars < 0i32 {
+        e.pos = e.data.len()
+        taken = move text
+    } else {
+        let limit = num_chars.to_u64()
+        let b = std.bytes.Bytes.new()
+        let consumed: u64 = 0u64
+        let count: u64 = 0u64
+        let off: u64 = 0u64
+        while off < text.len() && count < limit {
+            let dec = std.text.decode_char(text, off)
+            let clen = dec.len
+            if clen == 0u64 { break }
+            b.push_str(text[off..off + clen])
+            off += clen
+            consumed += clen
+            count += 1u64
+        }
+        let np = e.pos + consumed
+        e.pos = if np > e.data.len() { e.data.len() } else { np }
+        taken = (try b.to_str()).ok() ?? ""
+    }
+    st.ado_stms.insert(this, move e)
+    ado_write_bstr_out(mut st, out_va, taken)
+}
+
+priv fn ado_stm_write_text(mut st: Win32T3ComAtl2State, this: u64, data_va: u64, options: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let s = read_wide_z(data_va, 4u64 * 1024u64 * 1024u64)
+    if options == 1i32 { s.push("\r\n") }
+    let bytes = std.bytes.of_str(s)
+    let .Some(e) = st.ado_stms.remove(this) else { return E_INVALIDARG }
+    let pos = e.pos
+    let end = pos + bytes.len()
+    if end > e.data.len() { e.data.resize_u8(end, 0u8) }
+    for i in 0u64..bytes.len() { e.data[pos + i] = bytes[i] }
+    e.pos = end
+    st.ado_stms.insert(this, move e)
+    S_OK
+}
+
+priv fn dispatch_ado_stm(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+} {
+    if slot >= 3u64 && slot <= 6u64 { return ado_dispatch_idispatch(slot, a) }
+    let this = a.rcx
+    match slot {
+        0u64 => .Some(i32_to_rax(ado_stm_qi(mut st, this, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(0u64) }
+            e.refs += 1u32
+            let nr = e.refs
+            st.ado_stms.insert(this, move e)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(ado_stm_release(mut st, this).to_u64())
+        7u64 => {
+            let .Some(e) = st.ado_stms.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(ado_write_i64_out(a.rdx, e.data.len().cast_signed())))
+        }
+        8u64 => {
+            let .Some(e) = st.ado_stms.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let eos = e.pos >= e.data.len()
+            .Some(i32_to_rax(ado_write_i16_out(a.rdx, if eos { VARIANT_TRUE } else { VARIANT_FALSE })))
+        }
+        9u64 => {
+            let .Some(e) = st.ado_stms.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(ado_write_i64_out(a.rdx, e.pos.cast_signed())))
+        }
+        10u64 => {
+            let pos = a.i64(1u64)
+            if pos < 0i64 { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let p = pos.cast_unsigned()
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if p > e.data.len() { e.data.resize_u8(p, 0u8) }
+            e.pos = p
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        11u64 | 13u64 | 15u64 | 16u64 => {
+            let .Some(e) = st.ado_stms.get_view(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = if slot == 11u64 { e.stream_type } else if slot == 13u64 { e.line_sep } else if slot == 15u64 { e.open_state } else { e.mode }
+            .Some(i32_to_rax(ado_write_i32_out(a.rdx, v)))
+        }
+        12u64 => {
+            let v = a.i32(1u64)
+            if v != AD_TYPE_BINARY && v != AD_TYPE_TEXT { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.stream_type = v
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        14u64 | 17u64 => {
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = a.i32(1u64)
+            if slot == 14u64 { e.line_sep = v } else { e.mode = v }
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        18u64 => {
+            let cs = match st.ado_stms.get_view(this) {
+                .Some(e) => e.charset.clone()
+                .None => return .Some(i32_to_rax(E_INVALIDARG))
+            }
+            .Some(i32_to_rax(ado_write_bstr_out(mut st, a.rdx, cs)))
+        }
+        19u64 => {
+            let s = read_wide_z(a.rdx, 256u64)
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.charset = move s
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        21u64 => {
+            let mode = a.i32(2u64)
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.open_state = AD_STATE_OPEN
+            if mode != 0i32 { e.mode = mode }
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        22u64 => {
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            e.open_state = AD_STATE_CLOSED
+            e.data.clear()
+            e.pos = 0u64
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        25u64 => {
+            let .Some(e) = st.ado_stms.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            while e.data.len() > e.pos { let _ = (try e.data.pop()).is_ok() }
+            st.ado_stms.insert(this, move e)
+            .Some(i32_to_rax(S_OK))
+        }
+        27u64 | 32u64 => .Some(i32_to_rax(S_OK))
+        30u64 => .Some(i32_to_rax(ado_stm_read_text(mut st, this, a.i32(1u64), a.r8)))
+        31u64 => .Some(i32_to_rax(ado_stm_write_text(mut st, this, a.rdx, a.i32(2u64))))
+        _ => if slot < 33u64 { .Some(i32_to_rax(E_NOTIMPL)) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ADODB.Recordset (85 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ado_rs_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_IDISPATCH || iid == IID_ADO_BASE
+        || iid == IID_ADO_RECORDSET15 || iid == IID_ADO_RECORDSET20
+        || iid == IID_ADO_RECORDSET21 || iid == IID_ADO_RECORDSET
+    {
+        let .Some(e) = st.ado_rss.remove(this) else { return E_INVALIDARG }
+        let upd = e
+        upd.refs += 1u32
+        st.ado_rss.insert(this, upd)
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ado_rs_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.ado_rss.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        st.ado_active_locks = sat_sub_u32(st.ado_active_locks, 1u32)
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let upd = e
+    upd.refs -= 1u32
+    let nr = upd.refs
+    st.ado_rss.insert(this, upd)
+    nr
+}
+
+priv fn dispatch_ado_rs(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if slot >= 3u64 && slot <= 6u64 { return ado_dispatch_idispatch(slot, a) }
+    let this = a.rcx
+    match slot {
+        0u64 => .Some(i32_to_rax(ado_rs_qi(mut st, this, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(e) = st.ado_rss.remove(this) else { return .Some(0u64) }
+            let upd = e
+            upd.refs += 1u32
+            let nr = upd.refs
+            st.ado_rss.insert(this, upd)
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(ado_rs_release(mut st, this).to_u64())
+        13u64 | 20u64 => .Some(i32_to_rax(ado_write_i16_out(a.rdx, VARIANT_TRUE)))
+        16u64 | 18u64 | 22u64 | 55u64 | 59u64 => {
+            let .Some(e) = st.ado_rss.get_cloned(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let v = if slot == 16u64 { e.cache_size }
+                else if slot == 18u64 { e.cursor_type }
+                else if slot == 22u64 { e.lock_type }
+                else if slot == 55u64 { e.open_state }
+                else { e.cursor_loc }
+            .Some(i32_to_rax(ado_write_i32_out(a.rdx, v)))
+        }
+        17u64 | 19u64 | 23u64 | 60u64 => {
+            let .Some(e) = st.ado_rss.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let upd = e
+            let v = a.i32(1u64)
+            if slot == 17u64 { upd.cache_size = v }
+            else if slot == 19u64 { upd.cursor_type = v }
+            else if slot == 23u64 { upd.lock_type = v }
+            else { upd.cursor_loc = v }
+            st.ado_rss.insert(this, upd)
+            .Some(i32_to_rax(S_OK))
+        }
+        24u64 => {
+            let .Some(e) = st.ado_rss.get_cloned(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            .Some(i32_to_rax(ado_write_i64_out(a.rdx, e.max_records)))
+        }
+        25u64 => {
+            let .Some(e) = st.ado_rss.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let upd = e
+            upd.max_records = a.i64(1u64)
+            st.ado_rss.insert(this, upd)
+            .Some(i32_to_rax(S_OK))
+        }
+        26u64 => .Some(i32_to_rax(ado_write_i64_out(a.rdx, 0i64)))
+        32u64 => {
+            let .Some(e) = st.ado_rss.remove(this) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            let upd = e
+            upd.open_state = AD_STATE_CLOSED
+            st.ado_rss.insert(this, upd)
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => if slot < 85u64 { .Some(i32_to_rax(E_NOTIMPL)) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory & DLL entry points
+// ---------------------------------------------------------------------------
+
+priv fn ado_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+        let .Some(e) = st.ado_cfs.remove(this) else { return E_INVALIDARG }
+        st.ado_cfs.insert(this, AdoCfEntry { refs: e.refs + 1u32, kind: e.kind })
+        guest_wr_u64(ppv, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ado_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.ado_cfs.remove(this) else { return 0u32 }
+    if e.refs <= 1u32 {
+        scratch_free(mut st, this)
+        return 0u32
+    }
+    let nr = e.refs - 1u32
+    st.ado_cfs.insert(this, AdoCfEntry { refs: nr, kind: e.kind })
+    nr
+}
+
+priv fn dispatch_ado_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match slot {
+        0u64 => .Some(i32_to_rax(ado_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+        1u64 => {
+            let .Some(e) = st.ado_cfs.remove(a.rcx) else { return .Some(0u64) }
+            let nr = e.refs + 1u32
+            st.ado_cfs.insert(a.rcx, AdoCfEntry { refs: nr, kind: e.kind })
+            .Some(nr.to_u64())
+        }
+        2u64 => .Some(ado_cf_release(mut st, a.rcx).to_u64())
+        3u64 => {
+            if a.r9 == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+            write_null_out(a.r9)
+            if a.rdx != 0u64 { return .Some(i32_to_rax(CLASS_E_NOAGGREGATION)) }
+            let .Some(cf) = st.ado_cfs.get_cloned(a.rcx) else { return .Some(i32_to_rax(E_INVALIDARG)) }
+            if !ensure_vtables(mut st) { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+            match cf.kind {
+                .Connection => {
+                    let obj = alloc_com_obj(mut st, st.vtables.ado_conn)
+                    if obj == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+                    st.ado_active_locks += 1u32
+                    st.ado_conns.insert(obj, AdoConnEntry {
+                        refs: 1u32, conn_str: "", cmd_timeout: 30i32, conn_timeout: 15i32,
+                        default_db: "", isolation_level: AD_XACT_CURSOR_STABILITY, attributes: 0i32,
+                        cursor_loc: AD_USE_SERVER, mode: 0i32, provider: "MSDASQL",
+                        open_state: AD_STATE_CLOSED, tx_level: 0i32
+                    })
+                    let hr = ado_conn_qi(mut st, obj, a.r8, a.r9)
+                    let _ = ado_conn_release(mut st, obj)
+                    .Some(i32_to_rax(hr))
+                }
+                .Command => {
+                    let obj = alloc_com_obj(mut st, st.vtables.ado_cmd)
+                    if obj == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+                    st.ado_active_locks += 1u32
+                    st.ado_cmds.insert(obj, AdoCmdEntry {
+                        refs: 1u32, text: "", timeout: 30i32, prepared: false, cmd_type: AD_CMD_UNKNOWN,
+                        name: "", dialect: "{C8B521FB-5CF3-11CE-ADE5-00AA0044773D}", named_params: false
+                    })
+                    let hr = ado_cmd_qi(mut st, obj, a.r8, a.r9)
+                    let _ = ado_cmd_release(mut st, obj)
+                    .Some(i32_to_rax(hr))
+                }
+                .Recordset => {
+                    let obj = alloc_com_obj(mut st, st.vtables.ado_rs)
+                    if obj == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+                    st.ado_active_locks += 1u32
+                    st.ado_rss.insert(obj, AdoRsEntry {
+                        refs: 1u32, cache_size: 1i32, cursor_type: AD_OPEN_FORWARD_ONLY,
+                        lock_type: AD_LOCK_READ_ONLY, max_records: 0i64,
+                        cursor_loc: AD_USE_SERVER, open_state: AD_STATE_CLOSED
+                    })
+                    let hr = ado_rs_qi(mut st, obj, a.r8, a.r9)
+                    let _ = ado_rs_release(mut st, obj)
+                    .Some(i32_to_rax(hr))
+                }
+                .Stream => {
+                    let obj = alloc_com_obj(mut st, st.vtables.ado_stm)
+                    if obj == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
+                    st.ado_active_locks += 1u32
+                    st.ado_stms.insert(obj, AdoStreamEntry {
+                        refs: 1u32, data: Vec.new(), pos: 0u64, stream_type: AD_TYPE_TEXT,
+                        line_sep: AD_CRLF, open_state: AD_STATE_CLOSED, mode: 0i32, charset: "Unicode"
+                    })
+                    let hr = ado_stm_qi(mut st, obj, a.r8, a.r9)
+                    let _ = ado_stm_release(mut st, obj)
+                    .Some(i32_to_rax(hr))
+                }
+            }
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                st.ado_active_locks += 1u32
+            } else {
+                st.ado_active_locks = sat_sub_u32(st.ado_active_locks, 1u32)
+            }
+            .Some(i32_to_rax(S_OK))
+        }
+        _ => .None
+    }
+}
+
+/// Public entry point for `ole32` builtin class-factory forwarding.
+pub fn msado15_dll_get_class_object(
+    mut st: Win32T3ComAtl2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid) else { return E_POINTER }
+    let kind: AdoKind = if clsid == CLSID_ADO_CONNECTION {
+        .Connection
+    } else if clsid == CLSID_ADO_COMMAND {
+        .Command
+    } else if clsid == CLSID_ADO_RECORDSET {
+        .Recordset
+    } else if clsid == CLSID_ADO_STREAM {
+        .Stream
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf = alloc_com_obj(mut st, st.vtables.ado_cf)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    st.ado_cfs.insert(cf, AdoCfEntry { refs: 1u32, kind })
+    let hr = ado_cf_qi(mut st, cf, riid, ppv)
+    let _ = ado_cf_release(mut st, cf)
+    hr
+}
+
+priv fn msado15_dll_can_unload_now(st: Win32T3ComAtl2State) -> i32 {
+    if st.ado_active_locks == 0u32 { S_OK } else { S_FALSE }
+}
