@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/d3d11/kmt.rs, crates/win32-rt/src/d3d11/tests.rs,
+// crates/win32-rt/src/misc/d3d8.rs (Wine 11.23 dlls/d3d8/),
+// crates/win32-rt/src/misc/d3dx{9_{24..42},10_{33..42},11_42}.rs (Wine 12.0-rc2),
+// and crates/win32-rt/src/misc/d3dx9_43/effects/exports.rs
+// (Copyright 2010 Christian Costa, 2011 Rico Schüller).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_d3dx_d3dkmt_ext` (Wave W3 slot `0x3C`).
+namespace win32_d3dx_d3dkmt_ext
+
+priv const POISON_U64: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+priv const BAD_VA: u64 = 0x0000_0000_BAD0_0001u64
+priv const RO_VA_SENTINEL: u64 = 0x0000_0000_BAD0_0002u64
+
+priv const CFG_KMT_DEVICE: u64 = 0x00u64
+priv const CFG_KMT_STATE: u64 = 0x08u64 // 0=NotFound, 1=Active, 2=Inactive
+priv const CFG_KMT_SRC: u64 = 0x10u64
+priv const CFG_KMT_MON_ID: u64 = 0x18u64
+priv const CFG_KMT_OWNER: u64 = 0x20u64
+priv const CFG_FX_ENABLED: u64 = 0x28u64
+priv const CFG_FX_HR: u64 = 0x30u64
+priv const CFG_FX_CALLS: u64 = 0x38u64
+priv const CFG_FX_KIND: u64 = 0x40u64
+priv const CFG_FX_EX: u64 = 0x48u64
+priv const CFG_FX_DEVICE: u64 = 0x50u64
+priv const CFG_FX_SRC_PTR: u64 = 0x58u64
+priv const CFG_FX_SRC_AUX: u64 = 0x60u64
+priv const CFG_FX_DEFINES: u64 = 0x68u64
+priv const CFG_FX_INCLUDE: u64 = 0x70u64
+priv const CFG_FX_SKIP: u64 = 0x78u64
+priv const CFG_FX_FLAGS: u64 = 0x80u64
+priv const CFG_FX_POOL: u64 = 0x88u64
+priv const CFG_FX_OUT: u64 = 0x90u64
+priv const CFG_FX_ERR: u64 = 0x98u64
+priv const CFG_FX_SDK: u64 = 0xA0u64
+priv const CFG_PAGE_BASE: u64 = 0xA8u64
+priv const CFG_PAGE_LEN: u64 = 0xB0u64
+
+priv fn effect_kind_code(kind: EffectInputKind) -> u64 {
+    match kind {
+        .Memory => 1u64
+        .FileA => 2u64
+        .FileW => 3u64
+        .ResourceA => 4u64
+        .ResourceW => 5u64
+    }
+}
+
+priv layer TestHost(cfg: u64): D3dxD3dkmtExtHost needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        if addr == BAD_VA { return .Some(false) }
+        if write && addr == RO_VA_SENTINEL { return .Some(false) }
+        if !write && addr == RO_VA_SENTINEL { return .Some(true) }
+        let base = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_PAGE_BASE)
+        let plen = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_PAGE_LEN)
+        if base != 0u64 && addr >= base && addr < base + plen {
+            let .Some(end) = checked_add64(addr, len) else { return .Some(false) }
+            return .Some(end <= base + plen)
+        }
+        .Some(false)
+    }
+
+    fn kmt_device_state(h_device: u32) -> KmtDeviceState {
+        let want = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_DEVICE)
+        if h_device.to_u64() != want || want == 0u64 {
+            return .NotFound
+        }
+        match port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_STATE) {
+            1u64 => .Active
+            2u64 => .Inactive
+            _ => .NotFound
+        }
+    }
+
+    fn kmt_monitor_id_for_source(vid_pn_source_id: u32) -> Option<u32> {
+        let want_src = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_SRC)
+        let mon_id = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_MON_ID)
+        if mon_id == 0u64 || vid_pn_source_id.to_u64() != want_src {
+            return .None
+        }
+        .Some(low_u32(mon_id))
+    }
+
+    fn kmt_is_exclusive_owner(monitor_id: u32, h_device: u32) -> bool {
+        let mon_id = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_MON_ID)
+        let owner = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_KMT_OWNER)
+        monitor_id.to_u64() == mon_id && h_device.to_u64() == owner && owner != 0u64
+    }
+
+    fn create_effect_sdk26(req: EffectCreateRequest) -> Option<i32> {
+        let n = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_CALLS)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_CALLS, n + 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_KIND, effect_kind_code(req.kind))
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_EX, if req.is_ex { 1u64 } else { 0u64 })
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_DEVICE, req.device)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_SRC_PTR, req.source_ptr)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_SRC_AUX, req.source_aux)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_DEFINES, req.defines)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_INCLUDE, req.include)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_SKIP, req.skip_constants)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_FLAGS, req.flags.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_POOL, req.pool)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_OUT, req.out_effect)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_ERR, req.out_errors)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_SDK, req.sdk.to_u64())
+        if port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_ENABLED) == 0u64 {
+            return .None
+        }
+        let hr = low_u32(port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_HR)).cast_signed()
+        .Some(hr)
+    }
+}
+
+priv fn alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => va
+        .Err(_) => 0u64
+    }
+}
+
+priv fn free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, 4096u64)).is_ok()
+    }
+}
+
+priv fn zero_range(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, 0u8)
+    }
+}
+
+priv fn write_stack_arg(rsp: u64, index: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    assert index >= 4u64
+    port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (index - 4u64) * 8u64, val)
+}
+
+priv fn is_ascii_lt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+    }
+    na < nb
+}
+
+test "win32_d3dx_d3dkmt_ext constants, tables, and sort invariants" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_3C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_END == 0xFFFF_4000_3C00_02A0u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert EXPORT_COUNT == 42u64
+    assert FORWARD_COUNT == 35u64
+    assert TOTAL_REGISTRY_ENTRIES == 77u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 0u64
+    assert EXPORT_ENTRIES.len() == EXPORT_COUNT
+    assert D3D11_FORWARD_EXPORTS.len() == FORWARD_COUNT
+    assert SLICE_DLL_NAMES.len() == 32u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 30u64
+
+    // Exact unsigned hex encodings for NTSTATUS and HRESULT constants.
+    assert STATUS_SUCCESS.cast_unsigned() == 0x0000_0000u32
+    assert STATUS_INVALID_PARAMETER.cast_unsigned() == 0xC000_000Du32
+    assert STATUS_NOT_SUPPORTED.cast_unsigned() == 0xC000_00BBu32
+    assert STATUS_DEVICE_REMOVED.cast_unsigned() == 0xC000_02B6u32
+    assert STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER.cast_unsigned() == 0xC01E_0000u32
+    assert STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE.cast_unsigned() == 0xC01E_0304u32
+    assert D3DERR_INVALIDCALL.cast_unsigned() == 0x8876_086Cu32
+    assert D3DXERR_INVALIDDATA.cast_unsigned() == 0x8876_0B59u32
+    assert E_NOTIMPL.cast_unsigned() == 0x8000_4001u32
+    assert E_FAIL.cast_unsigned() == 0x8000_4005u32
+
+    // All 42 (dll, name) concrete entries are unique and round-trip slot lookups.
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        let id = i.to_u32()
+        assert export_dll_by_id(id) == .Some(e.0.clone())
+        assert export_name_by_id(id) == .Some(e.1.clone())
+        assert export_id_by_name(e.0, e.1) == .Some(id)
+        let .Some(va) = export_va(id) else {
+            assert false
+            return
+        }
+        assert va == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(id)
+        for j in (i + 1u64)..EXPORT_COUNT {
+            let f = EXPORT_ENTRIES[j]
+            assert !(e.0 == f.0 && e.1 == f.1)
+        }
+    }
+    assert export_name_by_id(42u32).is_none()
+    assert export_dll_by_id(42u32).is_none()
+    assert export_va(42u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_id_by_name("D3D8.DLL", "D3D8GetSWInfo") == .Some(SLOT_D3D8_GET_SW_INFO)
+    assert export_id_by_name("d3d8.dll", "d3d8getswinfo").is_none()
+
+    // Forwarder table is strictly ASCII-sorted, exact 15 gdi32 + 20 win32u, and disjoint from slot 0.
+    let gdi_cnt: u64 = 0u64
+    let w32u_cnt: u64 = 0u64
+    for i in 0u64..FORWARD_COUNT {
+        let f = D3D11_FORWARD_EXPORTS[i]
+        assert f.0 != "D3DKMTSetDisplayPrivateDriverFormat"
+        if i > 0u64 {
+            assert is_ascii_lt(D3D11_FORWARD_EXPORTS[i - 1u64].0, f.0)
+        }
+        if f.1 == "gdi32.dll" {
+            assert f.2 == f.0
+            gdi_cnt += 1u64
+        } else {
+            assert f.1 == "win32u.dll"
+            assert f.2.starts_with("NtGdiDdDDI")
+            w32u_cnt += 1u64
+        }
+    }
+    assert gdi_cnt == D3D11_GDI32_FORWARD_COUNT
+    assert w32u_cnt == D3D11_WIN32U_FORWARD_COUNT
+    assert forward_exports().len() == FORWARD_COUNT
+}
+
+test "win32_d3dx_d3dkmt_ext registration atomicity, non-overlap, and 2-hop forwards" {
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 32u64, 16u64)) is .Err(.AddressOverflow)
+    assert (try register_exports_at(mut bad, 0x1000u64, std.u64.MAX)) is .Err(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    // Pre-populate concrete entries from win32-d3d11, win32-d3d9/d3d8, and win32-d3dx
+    // plus a sentinel WineStub to verify zero overwrite of concrete and replacement of stub.
+    let reg = win32_abi_core.DllRegistry.new()
+    let sentinel_d3d11: u64 = 0xFFFF_1000_0000_0010u64
+    let sentinel_d3d8: u64 = 0xFFFF_1000_0000_0020u64
+    let sentinel_d3dx: u64 = 0xFFFF_1000_0000_0030u64
+    reg.register_export("d3d11.dll", .Name("D3D11CreateDevice"), .FnPtr(sentinel_d3d11))
+    reg.register_export("d3d8.dll", .Name("Direct3DCreate8"), .FnPtr(sentinel_d3d8))
+    reg.register_export("d3dx9_25.dll", .Name("D3DXCreateEffect"), .FnPtr(sentinel_d3dx))
+    reg.register_export("d3dx9_26.dll", .Name("D3DXCheckVersion"), .WineStub { module: "d3dx9_26.dll", key: .Name("D3DXCheckVersion"), syscall: false })
+
+    let added = register_exports(mut reg)
+    assert added == TOTAL_REGISTRY_ENTRIES
+    assert reg.resolve_name("d3d11.dll", "D3D11CreateDevice")? == .FnPtr(sentinel_d3d11)
+    assert reg.resolve_name("d3d8.dll", "Direct3DCreate8")? == .FnPtr(sentinel_d3d8)
+    assert reg.resolve_name("d3dx9_25.dll", "D3DXCreateEffect")? == .FnPtr(sentinel_d3dx)
+
+    // Pre-existing concrete slot on a slice export is preserved untouched.
+    let reg_keep = win32_abi_core.DllRegistry.new()
+    let keep_va: u64 = 0xFFFF_2000_0000_0040u64
+    reg_keep.register_export("d3d8.dll", .Name("D3D8GetSWInfo"), .FnPtr(keep_va))
+    let keep_added = register_exports(mut reg_keep)
+    assert keep_added == TOTAL_REGISTRY_ENTRIES - 1u64
+    assert reg_keep.resolve_name("d3d8.dll", "D3D8GetSWInfo")? == .FnPtr(keep_va)
+
+    // All 42 concrete FnPtrs resolve at exact band tokens.
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        assert reg.resolve_name(e.0, e.1)? == .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE)
+    }
+
+    // Wire mock gdi32.dll (1 concrete + 14 -> win32u.dll) and win32u.dll targets;
+    // verify all 35 d3d11.dll D3DKMT* forwards resolve cleanly in 1 or 2 hops.
+    let gdi_open_va: u64 = 0xFFFF_3000_0000_0100u64
+    reg.register_export("gdi32.dll", .Name("D3DKMTOpenAdapterFromGdiDisplayName"), .FnPtr(gdi_open_va))
+    for i in 0u64..FORWARD_COUNT {
+        let f = D3D11_FORWARD_EXPORTS[i]
+        let target_va = 0xFFFF_3100_0000_0000u64 + i * 16u64
+        if f.1 == "gdi32.dll" {
+            if f.0 != "D3DKMTOpenAdapterFromGdiDisplayName" {
+                let nt_name = "NtGdiDdDDI${f.0[6u64..f.0.len()]}"
+                reg.register_forward("gdi32.dll", .Name(f.0.clone()), "win32u.dll", .Name(nt_name.clone()))
+                reg.register_export("win32u.dll", .Name(move nt_name), .FnPtr(target_va))
+                let res = reg.resolve_detailed("d3d11.dll", .Name(f.0.clone()))?
+                assert res.hops == 2u64
+                assert res.target == .FnPtr(target_va)
+            } else {
+                let res = reg.resolve_detailed("d3d11.dll", .Name(f.0.clone()))?
+                assert res.hops == 1u64
+                assert res.target == .FnPtr(gdi_open_va)
+            }
+        } else {
+            reg.register_export("win32u.dll", .Name(f.2.clone()), .FnPtr(target_va))
+            let res = reg.resolve_detailed("d3d11.dll", .Name(f.0.clone()))?
+            assert res.hops == 1u64
+            assert res.target == .FnPtr(target_va)
+        }
+    }
+}
+
+test "win32_d3dx_d3dkmt_ext D3DKMTSetDisplayPrivateDriverFormat validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_page()
+        assert page != 0u64
+        defer free_page(page)
+        zero_range(page, 4096u64)
+        let cfg = page
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_PAGE_BASE, page)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_PAGE_LEN, 4096u64)
+
+        let st = D3dxD3dkmtExtState.new()
+        let kmt_va = DISPATCH_BASE + SLOT_D3D11_KMT_SET_FMT.to_u64() * DISPATCH_STRIDE
+        let pkt = page + 0x201u64 // intentionally unaligned (+1)
+        port_guest_mem.GuestMemSys.wr_u32(pkt, 0x11u32)
+        port_guest_mem.GuestMemSys.wr_u32(pkt + 4u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(pkt + 8u64, 0u32)
+
+        // Null, overflowing, and default fail-closed Unavailable host all return STATUS_INVALID_PARAMETER.
+        let inv = STATUS_INVALID_PARAMETER.cast_unsigned().to_u64()
+        assert dispatch_va(mut st, kmt_va, Win64Args.from_host_call(0u64, 0, 0, 0, 0)) == .Some(inv)
+        assert dispatch_va(mut st, kmt_va, Win64Args.from_host_call(std.u64.MAX - 4u64, 0, 0, 0, 0)) == .Some(inv)
+        assert dispatch_va(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0)) == .Some(inv)
+
+        provide { TestHost(cfg) } {
+            // Unreadable packet rejected by probe_memory.
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(BAD_VA, 0, 0, 0, 0)) == .Some(inv)
+            // Packet spanning past end of page rejected.
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(page + 4090u64, 0, 0, 0, 0)) == .Some(inv)
+
+            // Unknown device -> STATUS_INVALID_PARAMETER.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_DEVICE, 0x42u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_STATE, 1u64)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0)) == .Some(inv)
+
+            // Active device, invalid VidPN source -> STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE.
+            port_guest_mem.GuestMemSys.wr_u32(pkt, 0x42u32)
+            port_guest_mem.GuestMemSys.wr_u32(pkt + 4u64, 3u32)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0))
+                == .Some(STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE.cast_unsigned().to_u64())
+
+            // Valid source without exclusive ownership -> STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_SRC, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_MON_ID, 7u64)
+            port_guest_mem.GuestMemSys.wr_u32(pkt + 4u64, 0u32)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0))
+                == .Some(STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER.cast_unsigned().to_u64())
+
+            // Exclusive owner + attr 0 -> STATUS_SUCCESS.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_OWNER, 0x42u64)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0))
+                == .Some(STATUS_SUCCESS.cast_unsigned().to_u64())
+
+            // Exclusive owner + non-zero private attr -> STATUS_NOT_SUPPORTED.
+            port_guest_mem.GuestMemSys.wr_u32(pkt + 8u64, 1u32)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0))
+                == .Some(STATUS_NOT_SUPPORTED.cast_unsigned().to_u64())
+
+            // Inactive/removed device -> STATUS_DEVICE_REMOVED (checked before source/attr).
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_KMT_STATE, 2u64)
+            assert dispatch_va_with_host(mut st, kmt_va, Win64Args.from_host_call(pkt, 0, 0, 0, 0))
+                == .Some(STATUS_DEVICE_REMOVED.cast_unsigned().to_u64())
+        }
+        assert st.kmt_format_calls == 11u64
+        st.destroy()
+    }
+}
+
+test "win32_d3dx_d3dkmt_ext D3D8GetSWInfo and all 30 CheckVersion shims" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+
+        // D3D8GetSWInfo returns 0 without dereferencing arguments.
+        let sw_va = DISPATCH_BASE + SLOT_D3D8_GET_SW_INFO.to_u64() * DISPATCH_STRIDE
+        assert dispatch_va(mut st, sw_va, Win64Args.from_host_call(BAD_VA, BAD_VA, BAD_VA, BAD_VA, 0)) == .Some(0u64)
+
+        // All 19 d3dx9_{24..42}!D3DXCheckVersion (d3d == 32, sdk == 24..=42).
+        for off in 0u64..D3DX9_CHECK_COUNT {
+            let sdk = D3DX9_FIRST_SDK + off.to_u32()
+            let va = DISPATCH_BASE + (SLOT_D3DX9_CHECK_BASE.to_u64() + off) * DISPATCH_STRIDE
+            let hi_d3d = 0xFFFF_0000_0000_0000u64 | D3D9_SDK_VERSION.to_u64()
+            let hi_sdk = 0xABCD_0000_0000_0000u64 | sdk.to_u64()
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(hi_d3d, hi_sdk, 0, 0, 0)) == .Some(1u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(32u64, (sdk - 1u32).to_u64(), 0, 0, 0)) == .Some(0u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(32u64, (sdk + 1u32).to_u64(), 0, 0, 0)) == .Some(0u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(31u64, sdk.to_u64(), 0, 0, 0)) == .Some(0u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(0x8000_0020u64, sdk.to_u64(), 0, 0, 0)) == .Some(0u64)
+        }
+
+        // All 10 d3dx10_{33..42}!D3DX10CheckVersion (d3d == 29, sdk == 33..=42).
+        for off in 0u64..D3DX10_CHECK_COUNT {
+            let sdk = D3DX10_FIRST_SDK + off.to_u32()
+            let va = DISPATCH_BASE + (SLOT_D3DX10_CHECK_BASE.to_u64() + off) * DISPATCH_STRIDE
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(29u64, sdk.to_u64(), 0, 0, 0)) == .Some(1u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(29u64, (sdk + 1u32).to_u64(), 0, 0, 0)) == .Some(0u64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(32u64, sdk.to_u64(), 0, 0, 0)) == .Some(0u64)
+        }
+
+        // d3dx11_42!D3DX11CheckVersion (d3d == 7, sdk == 42).
+        let v11 = DISPATCH_BASE + SLOT_D3DX11_CHECK_42.to_u64() * DISPATCH_STRIDE
+        assert dispatch_va(mut st, v11, Win64Args.from_host_call(7u64, 42u64, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_va(mut st, v11, Win64Args.from_host_call(7u64, 43u64, 0, 0, 0)) == .Some(0u64)
+        assert dispatch_va(mut st, v11, Win64Args.from_host_call(29u64, 42u64, 0, 0, 0)) == .Some(0u64)
+
+        // Relocated dispatch_va_at works for arbitrary base/stride.
+        let rel_base: u64 = 0xFFFF_5000_0000_0000u64
+        let rel_va = rel_base + SLOT_D3DX11_CHECK_42.to_u64() * 32u64
+        assert dispatch_va_at(mut st, rel_base, 32u64, rel_va, Win64Args.from_host_call(7u64, 42u64, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_va_at(mut st, rel_base, 32u64, rel_va + 16u64, Win64Args.from_host_call(7u64, 42u64, 0, 0, 0)).is_none()
+
+        // Context dispatch helper writes RAX and returns true/false.
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = 7u64
+        ctx.gpr[win32_abi_core.RDX] = 42u64
+        assert dispatch_context(mut st, v11, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == 1u64
+        assert !dispatch_context(mut st, DISPATCH_END, mut ctx)
+        assert dispatch_by_id(mut st, SLOT_D3DX11_CHECK_42, Win64Args.from_callee_entry(7u64, 42u64, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_token(mut st, v11, Win64Args.from_host_call(7u64, 42u64, 0, 0, 0)) == .Some(1u64)
+        assert Win64Args.from_callee_entry(0, 0, 0, 0, 0x1000u64).rsp == 0x1008u64
+        assert Win64Args.from_callee_entry(0, 0, 0, 0, std.u64.MAX - 2u64).rsp == 0u64
+
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+test "win32_d3dx_d3dkmt_ext d3dx9_26 sdk26 D3DXCreateEffect* fail-closed and wired" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_page()
+        assert page != 0u64
+        defer free_page(page)
+        zero_range(page, 4096u64)
+        let cfg = page
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_PAGE_BASE, page)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_PAGE_LEN, 4096u64)
+
+        let rsp = page + 0x203u64   // unaligned stack pointer
+        let out_va = page + 0x301u64 // unaligned LPD3DXEFFECT*
+        let err_va = page + 0x313u64 // unaligned LPD3DXBUFFER*
+        let src_va = page + 0x340u64
+        let dev_va = page + 0x380u64
+        let def_va = page + 0x390u64
+        let inc_va = page + 0x3A0u64
+        let skip_va = page + 0x3B0u64
+        let pool_va = page + 0x3C0u64
+        let mod_va = page + 0x3D0u64
+
+        let inv = D3DERR_INVALIDCALL.cast_unsigned().to_u64()
+        let bad_data = D3DXERR_INVALIDDATA.cast_unsigned().to_u64()
+        let notimpl = E_NOTIMPL.cast_unsigned().to_u64()
+        let fail_hr = E_FAIL.cast_unsigned().to_u64()
+
+        let st = D3dxD3dkmtExtState.new()
+        let fx_mem = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 0u64) * DISPATCH_STRIDE
+        let fx_mem_ex = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 1u64) * DISPATCH_STRIDE
+        let fx_file_a = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 2u64) * DISPATCH_STRIDE
+        let fx_file_exa = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 3u64) * DISPATCH_STRIDE
+        let fx_file_exw = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 4u64) * DISPATCH_STRIDE
+        let fx_file_w = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 5u64) * DISPATCH_STRIDE
+        let fx_res_a = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 6u64) * DISPATCH_STRIDE
+        let fx_res_exa = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 7u64) * DISPATCH_STRIDE
+        let fx_res_exw = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 8u64) * DISPATCH_STRIDE
+        let fx_res_w = DISPATCH_BASE + (SLOT_D3DX9_26_EFFECT_BASE.to_u64() + 9u64) * DISPATCH_STRIDE
+
+        // Null rsp -> D3DERR_INVALIDCALL.
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 16u64, 0, 0)) == .Some(inv)
+
+        // Memory: device == 0 clears out/errors and returns D3DERR_INVALIDCALL.
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+        write_stack_arg(rsp, 4u64, inc_va)
+        write_stack_arg(rsp, 5u64, 0x12u64)
+        write_stack_arg(rsp, 6u64, pool_va)
+        write_stack_arg(rsp, 7u64, out_va)
+        write_stack_arg(rsp, 8u64, err_va)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(0u64, src_va, 16u64, def_va, rsp)) == .Some(inv)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+
+        // Memory: data == 0 -> D3DERR_INVALIDCALL (clears outs); len == 0 -> E_FAIL (clears outs).
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, 0u64, 16u64, def_va, rsp)) == .Some(inv)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 0u64, def_va, rsp)) == .Some(fail_hr)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Memory: len > MAX_EFFECT_INPUT -> D3DXERR_INVALIDDATA.
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, MAX_EFFECT_INPUT + 1u64, def_va, rsp)) == .Some(bad_data)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // Memory: valid input under Unavailable clears outs and returns E_NOTIMPL (also when out == 0).
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 16u64, def_va, rsp)) == .Some(notimpl)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+
+        write_stack_arg(rsp, 7u64, 0u64)
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 16u64, def_va, rsp)) == .Some(notimpl)
+        write_stack_arg(rsp, 7u64, out_va)
+
+        // FileA: device == 0 does NOT clear out/errors (matches exports.rs:45-49).
+        write_stack_arg(rsp, 4u64, 0x33u64)
+        write_stack_arg(rsp, 5u64, pool_va)
+        write_stack_arg(rsp, 6u64, out_va)
+        write_stack_arg(rsp, 7u64, err_va)
+        port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+        assert dispatch_va(mut st, fx_file_a, Win64Args.from_host_call(0u64, src_va, def_va, inc_va, rsp)) == .Some(inv)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == POISON_U64
+        // FileA: file == 0 -> D3DERR_INVALIDCALL.
+        assert dispatch_va(mut st, fx_file_a, Win64Args.from_host_call(dev_va, 0u64, def_va, inc_va, rsp)) == .Some(inv)
+        // FileA / FileW under Unavailable clear args (6, 7) and return E_NOTIMPL.
+        for va in [fx_file_a, fx_file_w] {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+            port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(dev_va, src_va, def_va, inc_va, rsp)) == .Some(notimpl)
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+        }
+
+        // FileExA / FileExW clear args (7, 8) and return E_NOTIMPL.
+        write_stack_arg(rsp, 4u64, skip_va)
+        write_stack_arg(rsp, 5u64, 0x44u64)
+        write_stack_arg(rsp, 6u64, pool_va)
+        write_stack_arg(rsp, 7u64, out_va)
+        write_stack_arg(rsp, 8u64, err_va)
+        for va in [fx_file_exa, fx_file_exw] {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+            port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(dev_va, src_va, def_va, inc_va, rsp)) == .Some(notimpl)
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+        }
+
+        // ResourceA / ResourceW accept MAKEINTRESOURCE(1), clear args (7, 8), return E_NOTIMPL.
+        write_stack_arg(rsp, 4u64, inc_va)
+        write_stack_arg(rsp, 5u64, 0x55u64)
+        write_stack_arg(rsp, 6u64, pool_va)
+        write_stack_arg(rsp, 7u64, out_va)
+        write_stack_arg(rsp, 8u64, err_va)
+        assert dispatch_va(mut st, fx_res_a, Win64Args.from_host_call(dev_va, mod_va, 0u64, def_va, rsp)) == .Some(inv)
+        for va in [fx_res_a, fx_res_w] {
+            port_guest_mem.GuestMemSys.wr_u64(out_va, POISON_U64)
+            port_guest_mem.GuestMemSys.wr_u64(err_va, POISON_U64)
+            assert dispatch_va(mut st, va, Win64Args.from_host_call(dev_va, mod_va, 1u64, def_va, rsp)) == .Some(notimpl)
+            assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(err_va) == 0u64
+        }
+
+        // Wired host: verify probe rejection & exact 10-arg decoding for MemoryEx and ResourceExA/W.
+        provide { TestHost(cfg) } {
+            // Unwritable out_effect -> D3DERR_INVALIDCALL without crashing.
+            write_stack_arg(rsp, 7u64, RO_VA_SENTINEL)
+            assert dispatch_va_with_host(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 16u64, def_va, rsp)) == .Some(inv)
+            // Unreadable source buffer -> D3DERR_INVALIDCALL.
+            write_stack_arg(rsp, 7u64, out_va)
+            assert dispatch_va_with_host(mut st, fx_mem, Win64Args.from_host_call(dev_va, BAD_VA, 16u64, def_va, rsp)) == .Some(inv)
+            // Unreadable resource string pointer -> D3DERR_INVALIDCALL; integer atom 1u64 passes.
+            assert dispatch_va_with_host(mut st, fx_res_a, Win64Args.from_host_call(dev_va, mod_va, 0x2_0000u64, def_va, rsp)) == .Some(inv)
+
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_ENABLED, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_FX_HR, 0u64) // S_OK from wired host
+
+            write_stack_arg(rsp, 4u64, inc_va)
+            write_stack_arg(rsp, 5u64, skip_va)
+            write_stack_arg(rsp, 6u64, 0x77u64)
+            write_stack_arg(rsp, 7u64, pool_va)
+            write_stack_arg(rsp, 8u64, out_va)
+            write_stack_arg(rsp, 9u64, err_va)
+            assert dispatch_va_with_host(mut st, fx_mem_ex, Win64Args.from_host_call(dev_va, src_va, 24u64, def_va, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_KIND) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_EX) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SDK) == 26u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_DEVICE) == dev_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SRC_PTR) == src_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SRC_AUX) == 24u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_DEFINES) == def_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_INCLUDE) == inc_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SKIP) == skip_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_FLAGS) == 0x77u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_POOL) == pool_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_OUT) == out_va
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_ERR) == err_va
+
+            assert dispatch_va_with_host(mut st, fx_res_exa, Win64Args.from_host_call(dev_va, mod_va, 7u64, def_va, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_KIND) == 4u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_EX) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SRC_PTR) == 7u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SRC_AUX) == mod_va
+
+            assert dispatch_va_with_host(mut st, fx_res_exw, Win64Args.from_host_call(dev_va, mod_va, src_va, def_va, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_KIND) == 5u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_SRC_PTR) == src_va
+        }
+
+        // Idempotent destroy and post-destroy dispatch rejection.
+        assert data_exports(st).len() == 0u64
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.kmt_format_calls == 0u64
+        assert st.sdk26_effect_calls == 0u64
+        assert dispatch_va(mut st, fx_mem, Win64Args.from_host_call(dev_va, src_va, 16u64, def_va, rsp)).is_none()
+        provide { TestHost(cfg) } {
+            let calls_before = port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_CALLS)
+            assert dispatch_va_with_host(mut st, fx_mem_ex, Win64Args.from_host_call(dev_va, src_va, 24u64, def_va, rsp)).is_none()
+            assert port_guest_mem.GuestMemSys.rd_u64(cfg + CFG_FX_CALLS) == calls_before
+        }
+    }
+}

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/d3d11/kmt.rs, crates/win32-rt/src/misc/d3d8.rs
+// (Wine 11.23 dlls/d3d8/), crates/win32-rt/src/misc/d3dx{9_{24..42},10_{33..42},11_42}.rs
+// (Wine 12.0-rc2 dlls/d3dx{9,10,11}_*/), and crates/win32-rt/src/misc/d3dx9_43/effects/exports.rs
+// (Wine 12.0-rc2 dlls/d3dx9_36/effect.c: Copyright 2010 Christian Costa, 2011 Rico Schüller).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Uniform Win64 ABI dispatch entry points for all 42 concrete `FnPtr` exports
+/// of `win32_d3dx_d3dkmt_ext` (slot `0x3C`, `0xFFFF_4000_3C00_0000`).
+namespace win32_d3dx_d3dkmt_ext
+
+priv fn dispatch_sdk26_effect(
+    mut state: D3dxD3dkmtExtState,
+    offset: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    let (kind, is_ex) = match offset {
+        0u32 => (EffectInputKind.Memory, false)    // D3DXCreateEffect
+        1u32 => (EffectInputKind.Memory, true)     // D3DXCreateEffectEx
+        2u32 => (EffectInputKind.FileA, false)     // D3DXCreateEffectFromFileA
+        3u32 => (EffectInputKind.FileA, true)      // D3DXCreateEffectFromFileExA
+        4u32 => (EffectInputKind.FileW, true)      // D3DXCreateEffectFromFileExW
+        5u32 => (EffectInputKind.FileW, false)     // D3DXCreateEffectFromFileW
+        6u32 => (EffectInputKind.ResourceA, false) // D3DXCreateEffectFromResourceA
+        7u32 => (EffectInputKind.ResourceA, true)  // D3DXCreateEffectFromResourceExA
+        8u32 => (EffectInputKind.ResourceW, true)  // D3DXCreateEffectFromResourceExW
+        9u32 => (EffectInputKind.ResourceW, false) // D3DXCreateEffectFromResourceW
+        _ => return .None
+    }
+    .Some(status_to_rax(d3dx9_26_create_effect(mut state, kind, is_ex, a)))
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) with active `D3dxD3dkmtExtHost`.
+/// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut state: D3dxD3dkmtExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT {
+        return .None
+    }
+    if id == SLOT_D3D11_KMT_SET_FMT {
+        return .Some(status_to_rax(d3dkmt_set_display_private_driver_format(mut state, a.rcx)))
+    }
+    if id == SLOT_D3D8_GET_SW_INFO {
+        return .Some(d3d8_get_sw_info().to_u64())
+    }
+    if id >= SLOT_D3DX9_CHECK_BASE && id < SLOT_D3DX10_CHECK_BASE {
+        let sdk = D3DX9_FIRST_SDK + (id - SLOT_D3DX9_CHECK_BASE)
+        return .Some(status_to_rax(d3dx9_check_version(sdk, low_u32(a.rcx), low_u32(a.rdx))))
+    }
+    if id >= SLOT_D3DX10_CHECK_BASE && id < SLOT_D3DX11_CHECK_42 {
+        let sdk = D3DX10_FIRST_SDK + (id - SLOT_D3DX10_CHECK_BASE)
+        return .Some(status_to_rax(d3dx10_check_version(sdk, low_u32(a.rcx), low_u32(a.rdx))))
+    }
+    if id == SLOT_D3DX11_CHECK_42 {
+        return .Some(status_to_rax(d3dx11_check_version(low_u32(a.rcx), low_u32(a.rdx))))
+    }
+    dispatch_sdk26_effect(mut state, id - SLOT_D3DX9_26_EFFECT_BASE, a)
+}
+
+/// Dispatch dense slot `id` (`0..EXPORT_COUNT`) under fail-closed
+/// `D3dxD3dkmtExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: D3dxD3dkmtExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { D3dxD3dkmtExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `D3dxD3dkmtExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: D3dxD3dkmtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under fail-closed
+/// `D3dxD3dkmtExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: D3dxD3dkmtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { D3dxD3dkmtExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `D3dxD3dkmtExtHost`.
+pub fn dispatch_va_with_host(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under fail-closed
+/// `D3dxD3dkmtExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { D3dxD3dkmtExtHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Convenience alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+/// Convenience alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` with active
+/// `D3dxD3dkmtExtHost`, writing the return value into `ctx.gpr[RAX]`.
+pub fn dispatch_context_with_host(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch a default-band VA directly from `win32_abi_core.Context` under
+/// fail-closed `D3dxD3dkmtExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { D3dxD3dkmtExtHost.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}

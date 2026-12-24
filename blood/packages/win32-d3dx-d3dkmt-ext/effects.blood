@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d3dx9_26.rs and
+// crates/win32-rt/src/misc/d3dx9_43/effects{,.rs,/exports.rs,/model.rs,/runtime.rs}.
+// Adapted from Wine 12.0-rc2 dlls/d3dx9_36/effect.c and include/d3dx9effect.h.
+// Copyright 2010 Christian Costa, 2011 Rico Schüller.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `d3dx9_26.dll` SDK 26 `D3DXCreateEffect*` factory entry points (10 exports).
+///
+/// SDK 26 has a distinct `ID3DXEffect` ABI (`IID_ID3DXEffect_26 =
+/// {c7b17651-5420-490e-8a7f-923675a2d687}`): it adds `DeleteParameterBlock`
+/// before `CloneEffect` (unlike SDK 25) and omits `SetRawValue` after
+/// `CloneEffect` (added in SDK 27). When `D3dxD3dkmtExtHost.create_effect_sdk26`
+/// is `.Unavailable` (returns `.None`), these entry points enforce exact
+/// parameter validation, zero writable output pointers, and fail closed with
+/// `E_NOTIMPL` without fabricating an effect object or `S_OK`.
+namespace win32_d3dx_d3dkmt_ext
+
+/// `D3DERR_INVALIDCALL` (`0x8876_086C`).
+pub const D3DERR_INVALIDCALL: i32 = -0x7789_F794
+/// `D3DXERR_INVALIDDATA` (`0x8876_0B59`).
+pub const D3DXERR_INVALIDDATA: i32 = -0x7789_F4A7
+/// `E_NOTIMPL` (`0x8000_4001`).
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+/// `E_FAIL` (`0x8000_4005`).
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+
+/// SDK revision encoded on `d3dx9_26.dll` effect requests.
+pub const D3DX9_EFFECT_SDK_26: u8 = 26
+/// Maximum effect input byte length (32 MiB, matching `effects/model.rs`).
+pub const MAX_EFFECT_INPUT: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Canonical GUID bytes of `IID_ID3DXEffect` for SDK 26
+/// (`{c7b17651-5420-490e-8a7f-923675a2d687}`).
+pub const IID_ID3DXEFFECT_26: [u8; 16] = [
+    0x51, 0x76, 0xB1, 0xC7
+    0x20, 0x54
+    0x0E, 0x49
+    0x8A, 0x7F
+    0x92, 0x36, 0x75, 0xA2, 0xD6, 0x87
+]
+
+priv fn decode_effect_request(
+    kind: EffectInputKind,
+    is_ex: bool,
+    a: Win64Args,
+) -> Option<EffectCreateRequest> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    let device = a.rcx
+    let (source_ptr, source_aux, next_idx) = match kind {
+        .Memory => {
+            // (device=0, data=1, len=2, ...)
+            (a.rdx, low_u32(a.r8).to_u64(), 3u64)
+        }
+        .FileA | .FileW => {
+            // (device=0, file=1, ...)
+            (a.rdx, 0u64, 2u64)
+        }
+        .ResourceA | .ResourceW => {
+            // (device=0, module=1, resource=2, ...)
+            (a.r8, a.rdx, 3u64)
+        }
+    }
+    let .Some(defines) = a.try_arg(next_idx) else { return .None }
+    let .Some(include) = a.try_arg(next_idx + 1u64) else { return .None }
+    let (skip_constants, flags_idx) = if is_ex {
+        let .Some(skip) = a.try_arg(next_idx + 2u64) else { return .None }
+        (skip, next_idx + 3u64)
+    } else {
+        (0u64, next_idx + 2u64)
+    }
+    let .Some(flags_raw) = a.try_arg(flags_idx) else { return .None }
+    let .Some(pool) = a.try_arg(flags_idx + 1u64) else { return .None }
+    let .Some(out_effect) = a.try_arg(flags_idx + 2u64) else { return .None }
+    let .Some(out_errors) = a.try_arg(flags_idx + 3u64) else { return .None }
+
+    .Some(EffectCreateRequest {
+        kind
+        is_ex
+        sdk: D3DX9_EFFECT_SDK_26
+        device
+        source_ptr
+        source_aux
+        defines
+        include
+        skip_constants
+        flags: low_u32(flags_raw)
+        pool
+        out_effect
+        out_errors
+    })
+}
+
+/// Validate and dispatch one of the 10 `d3dx9_26.dll` `D3DXCreateEffect*` exports.
+pub fn d3dx9_26_create_effect(
+    mut state: D3dxD3dkmtExtState,
+    kind: EffectInputKind,
+    is_ex: bool,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    state.sdk26_effect_calls += 1u64
+    let .Some(req) = decode_effect_request(kind, is_ex, a) else {
+        return D3DERR_INVALIDCALL
+    }
+
+    if req.device == 0u64 {
+        // Matches `exports.rs`: only memory entry points clear output pointers when `device == NULL`.
+        if req.kind is .Memory {
+            let _ = clear_out_ptr(req.out_effect)
+            let _ = clear_out_ptr(req.out_errors)
+        }
+        return D3DERR_INVALIDCALL
+    }
+
+    match req.kind {
+        .Memory => {
+            if !clear_out_ptr(req.out_effect) { return D3DERR_INVALIDCALL }
+            if !clear_out_ptr(req.out_errors) { return D3DERR_INVALIDCALL }
+            if req.source_ptr == 0u64 { return D3DERR_INVALIDCALL }
+            if req.source_aux == 0u64 { return E_FAIL }
+            if req.out_effect != 0u64 {
+                if req.source_aux > MAX_EFFECT_INPUT { return D3DXERR_INVALIDDATA }
+                if !can_access(req.source_ptr, req.source_aux, false) { return D3DERR_INVALIDCALL }
+            }
+            match D3dxD3dkmtExtHost.create_effect_sdk26(req) {
+                .Some(hr) => hr
+                .None => E_NOTIMPL
+            }
+        }
+        .FileA | .FileW => {
+            let unit = if req.kind is .FileW { 2u64 } else { 1u64 }
+            if req.source_ptr == 0u64 || !can_access(req.source_ptr, unit, false) {
+                return D3DERR_INVALIDCALL
+            }
+            match D3dxD3dkmtExtHost.create_effect_sdk26(req) {
+                .Some(hr) => hr
+                .None => {
+                    if !clear_out_ptr(req.out_effect) { return D3DERR_INVALIDCALL }
+                    if !clear_out_ptr(req.out_errors) { return D3DERR_INVALIDCALL }
+                    E_NOTIMPL
+                }
+            }
+        }
+        .ResourceA | .ResourceW => {
+            if req.source_ptr == 0u64 { return D3DERR_INVALIDCALL }
+            // `MAKEINTRESOURCE` integer atoms (`1..=0xFFFF`) are not guest pointers.
+            if req.source_ptr >= 0x1_0000u64 {
+                let unit = if req.kind is .ResourceW { 2u64 } else { 1u64 }
+                if !can_access(req.source_ptr, unit, false) { return D3DERR_INVALIDCALL }
+            }
+            match D3dxD3dkmtExtHost.create_effect_sdk26(req) {
+                .Some(hr) => hr
+                .None => {
+                    if !clear_out_ptr(req.out_effect) { return D3DERR_INVALIDCALL }
+                    if !clear_out_ptr(req.out_errors) { return D3DERR_INVALIDCALL }
+                    E_NOTIMPL
+                }
+            }
+        }
+    }
+}

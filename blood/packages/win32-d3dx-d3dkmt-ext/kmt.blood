@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Ported from crates/win32-rt/src/d3d11/kmt.rs (WDK `d3dkmthk.h` contract).
+
+/// `d3d11.dll!D3DKMTSetDisplayPrivateDriverFormat` implementation.
+///
+/// Validates the 12-byte unaligned `D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT`
+/// packet against the host's KMT device table, display output index, and
+/// exclusive VidPN source ownership. Standard public format attribute `0`
+/// succeeds when the caller owns exclusive mode; non-zero vendor-private
+/// miniport format attributes return `STATUS_NOT_SUPPORTED`.
+namespace win32_d3dx_d3dkmt_ext
+
+/// `STATUS_SUCCESS` (`0x0000_0000`).
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+/// `STATUS_INVALID_PARAMETER` (`0xC000_000D`).
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER
+/// `STATUS_NOT_SUPPORTED` (`0xC000_00BB`).
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45
+/// `STATUS_DEVICE_REMOVED` (`0xC000_02B6`).
+pub const STATUS_DEVICE_REMOVED: i32 = -0x3FFF_FD4A
+/// `STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER` (`0xC01E_0000`).
+pub const STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER: i32 = -0x3FE2_0000
+/// `STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE` (`0xC01E_0304`).
+pub const STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE: i32 = -0x3FE1_FCFC
+
+/// `D3DKMT_DEVICESTATE_EXECUTION` selector (`d3dkmthk.h`).
+pub const D3DKMT_DEVICESTATE_EXECUTION: u32 = 1
+/// `D3DKMT_DEVICEEXECUTION_ACTIVE` value (`d3dkmthk.h`).
+pub const D3DKMT_DEVICEEXECUTION_ACTIVE: u32 = 1
+/// Byte size of Win64 `D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT` (`3 * u32`).
+pub const D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT_SIZE: u64 = 12
+
+/// `D3DKMTSetDisplayPrivateDriverFormat(const D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT*) -> NTSTATUS`.
+pub fn d3dkmt_set_display_private_driver_format(
+    mut state: D3dxD3dkmtExtState,
+    packet_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    state.kmt_format_calls += 1u64
+    if packet_va == 0u64 || !can_access(packet_va, D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT_SIZE, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(h_device) = guest_rd_u32(packet_va) else { return STATUS_INVALID_PARAMETER }
+    let .Some(vid_pn_source_id) = guest_rd_u32(packet_va + 4u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(private_attr) = guest_rd_u32(packet_va + 8u64) else { return STATUS_INVALID_PARAMETER }
+
+    match D3dxD3dkmtExtHost.kmt_device_state(h_device) {
+        .NotFound => return STATUS_INVALID_PARAMETER
+        .Inactive => return STATUS_DEVICE_REMOVED
+        .Active => {}
+    }
+
+    let .Some(monitor_id) = D3dxD3dkmtExtHost.kmt_monitor_id_for_source(vid_pn_source_id) else {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE
+    }
+    if !D3dxD3dkmtExtHost.kmt_is_exclusive_owner(monitor_id, h_device) {
+        return STATUS_GRAPHICS_NOT_EXCLUSIVE_MODE_OWNER
+    }
+    if private_attr != 0u32 {
+        return STATUS_NOT_SUPPORTED
+    }
+    STATUS_SUCCESS
+}

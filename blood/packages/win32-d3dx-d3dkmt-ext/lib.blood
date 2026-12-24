@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Core constants, Win64 ABI frames, decoupled fail-closed host service, owned
+// state lifecycle, and unaligned-safe guest-memory helpers for slice 0x3C.
+
+/// Core types, dispatch band bounds, host service contract, and owned state for
+/// `win32_d3dx_d3dkmt_ext` (Wave W3 slot `0x3C`, 16 MiB band).
+///
+/// Zero new TLS or process-global slots are claimed, and zero `*_TAG: u64`
+/// top-byte handle constants are defined. All mutable state resides inside
+/// `D3dxD3dkmtExtState` with idempotent `.destroy()`.
+namespace win32_d3dx_d3dkmt_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name for Direct3D 11.
+pub const D3D11_DLL: str = "d3d11.dll"
+/// Canonical lowercase DLL name for Direct3D 8.
+pub const D3D8_DLL: str = "d3d8.dll"
+/// Canonical lowercase DLL name for D3DX9 SDK 26 (August 2005).
+pub const D3DX9_26_DLL: str = "d3dx9_26.dll"
+
+/// Reserved Wave W3 slot `0x3C` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3C00_0000
+/// Exclusive upper limit of the 16 MiB slot `0x3C` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_3D00_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Dense slot ID of `d3d11.dll!D3DKMTSetDisplayPrivateDriverFormat`.
+pub const SLOT_D3D11_KMT_SET_FMT: u32 = 0
+/// Dense slot ID of `d3d8.dll!D3D8GetSWInfo`.
+pub const SLOT_D3D8_GET_SW_INFO: u32 = 1
+/// First dense slot ID of `d3dx9_{24..42}.dll!D3DXCheckVersion` (`2..21`).
+pub const SLOT_D3DX9_CHECK_BASE: u32 = 2
+/// Number of `d3dx9_{24..42}.dll!D3DXCheckVersion` slots.
+pub const D3DX9_CHECK_COUNT: u64 = 19
+/// First dense slot ID of `d3dx10_{33..42}.dll!D3DX10CheckVersion` (`21..31`).
+pub const SLOT_D3DX10_CHECK_BASE: u32 = 21
+/// Number of `d3dx10_{33..42}.dll!D3DX10CheckVersion` slots.
+pub const D3DX10_CHECK_COUNT: u64 = 10
+/// Dense slot ID of `d3dx11_42.dll!D3DX11CheckVersion`.
+pub const SLOT_D3DX11_CHECK_42: u32 = 31
+/// First dense slot ID of `d3dx9_26.dll!D3DXCreateEffect*` (`32..42`).
+pub const SLOT_D3DX9_26_EFFECT_BASE: u32 = 32
+/// Number of `d3dx9_26.dll!D3DXCreateEffect*` slots.
+pub const D3DX9_26_EFFECT_COUNT: u64 = 10
+
+/// Total concrete `FnPtr` exports in `[DISPATCH_BASE, DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 42
+/// Total `d3d11.dll` `D3DKMT*` `.Forward` entries (15 `gdi32.dll` + 20 `win32u.dll`).
+pub const FORWARD_COUNT: u64 = 35
+/// Total `d3d11.dll` `.Forward` entries targeting `gdi32.dll`.
+pub const D3D11_GDI32_FORWARD_COUNT: u64 = 15
+/// Total `d3d11.dll` `.Forward` entries targeting `win32u.dll`.
+pub const D3D11_WIN32U_FORWARD_COUNT: u64 = 20
+/// Total `DllRegistry` entries (`EXPORT_COUNT + FORWARD_COUNT`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports exposed by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0
+/// Number of fixed-ordinal exports owned directly by this package (`0`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0
+/// Exclusive upper bound of the populated default dispatch band (`0xFFFF_4000_3C00_02A0`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
+
+// ---------------------------------------------------------------------------
+// ABI frames, descriptors, and error types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for a registered `.Forward` export.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Descriptor for an exported global variable (`data_exports` returns empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`40` bytes, `Copy`).
+///
+/// Under `HostCall`, arguments `0..=3` arrive in `rcx..r9` and arguments
+/// `4 + k` (`k >= 0`) reside at `[rsp + 0x20 + k * 8]`. None of the 42 exports
+/// in this package accept or return scalar floating-point (`XMM`) arguments.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub rsp: u64 = 0
+}
+
+/// Construct `Win64Args` from `HostCall` register state (`[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from raw callee entry where `[rsp]` is the return address.
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, 8u64) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read the 0-based Win64 integer/pointer argument, returning `.None` if
+/// `index >= 4` and `rsp` is null, wraps, or fails `probe_memory`.
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, disp) else { return .None }
+            guest_rd_u64(va)
+        }
+    }
+}
+
+/// Read the 0-based Win64 integer/pointer argument (`0` if unreadable).
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    a.try_arg(index) ?? 0u64
+}
+
+/// Read the low 32 bits of the 0-based Win64 argument as `u32`.
+pub fn Win64Args.u32(
+    a: Win64Args,
+    index: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    low_u32(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled host hook service (default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Execution state returned by `NtGdiDdDDIGetDeviceState(D3DKMT_DEVICESTATE_EXECUTION)`.
+@derive(Copy, Eq, Show)
+pub enum KmtDeviceState {
+    /// Device handle is unknown or `NtGdiDdDDIGetDeviceState` failed.
+    NotFound
+    /// Device is active (`D3DKMT_DEVICEEXECUTION_ACTIVE == 1`).
+    Active
+    /// Device exists in the KMT table but is not active (reset/error/stopped).
+    Inactive
+}
+
+/// Input source variant for a `d3dx9_26.dll` `D3DXCreateEffect*` call.
+@derive(Copy, Eq, Show)
+pub enum EffectInputKind {
+    Memory
+    FileA
+    FileW
+    ResourceA
+    ResourceW
+}
+
+/// Decoded arguments for a `d3dx9_26.dll` SDK 26 `D3DXCreateEffect*` invocation
+/// (`88` bytes, intentionally omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct EffectCreateRequest {
+    pub kind: EffectInputKind = .Memory
+    pub is_ex: bool = false
+    pub sdk: u8 = 26
+    /// Guest `LPDIRECT3DDEVICE9` pointer.
+    pub device: u64 = 0
+    /// `pSrcData` (Memory), `pSrcFile` (FileA/W), or `pSrcResource` (ResourceA/W).
+    pub source_ptr: u64 = 0
+    /// `SrcDataLen` (Memory) or `hSrcModule` (ResourceA/W); `0` for FileA/W.
+    pub source_aux: u64 = 0
+    /// Optional `CONST D3DXMACRO*` array pointer.
+    pub defines: u64 = 0
+    /// Optional `LPD3DXINCLUDE` interface pointer.
+    pub include: u64 = 0
+    /// Optional `LPCSTR pSkipConstants` (`*Ex` variants only; `0` otherwise).
+    pub skip_constants: u64 = 0
+    /// `DWORD Flags`.
+    pub flags: u32 = 0
+    /// Optional `LPD3DXEFFECTPOOL` pointer.
+    pub pool: u64 = 0
+    /// Guest `LPD3DXEFFECT*` output pointer (`IID_ID3DXEffect_26` vtable layout).
+    pub out_effect: u64 = 0
+    /// Optional guest `LPD3DXBUFFER*` compilation-error output pointer.
+    pub out_errors: u64 = 0
+}
+
+/// Decoupled host hook bridging `win32_d3dx_d3dkmt_ext` to the runner's guest
+/// memory probe, WDDM/KMT device & display state (`win32u` / `dxgi` / display),
+/// and an optional SDK 26 `ID3DXEffect` compiler/runtime backend.
+///
+/// The default `D3dxD3dkmtExtHost.Unavailable` layer is strictly fail-closed:
+/// KMT device lookup returns `.NotFound`, monitor/owner queries return `.None`
+/// and `false`, and SDK 26 effect creation returns `.None` (yielding `E_NOTIMPL`
+/// after clearing writable output pointers).
+pub service D3dxD3dkmtExtHost default D3dxD3dkmtExtHost.Unavailable {
+    /// Probe whether `[addr, addr + len)` is accessible for read (`write == false`)
+    /// or write (`write == true`). Return `.None` when no host VM probe is wired.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Query `NtGdiDdDDIGetDeviceState(h_device, D3DKMT_DEVICESTATE_EXECUTION)`.
+    fn kmt_device_state(h_device: u32) -> KmtDeviceState
+
+    /// Map 0-based `vid_pn_source_id` to its host display/monitor identifier
+    /// (`None` if out of range -> `STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE`).
+    fn kmt_monitor_id_for_source(vid_pn_source_id: u32) -> Option<u32>
+
+    /// Return `true` iff `h_device` holds exclusive VidPN ownership (`type == 2`)
+    /// on `monitor_id` (matching `dxgi::adapter::kmt_exclusive_owner`).
+    fn kmt_is_exclusive_owner(monitor_id: u32, h_device: u32) -> bool
+
+    /// Optional SDK 26 (`IID_ID3DXEffect_26`) effect factory hook. Return
+    /// `.Some(hr)` when handled, or `.None` to fail closed with `E_NOTIMPL`.
+    fn create_effect_sdk26(req: EffectCreateRequest) -> Option<i32>
+}
+
+/// Strictly fail-closed default `D3dxD3dkmtExtHost` layer used by `dispatch_va`.
+pub layer D3dxD3dkmtExtHost.Unavailable: D3dxD3dkmtExtHost {
+    fn probe_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn kmt_device_state(_h_device: u32) -> KmtDeviceState { .NotFound }
+    fn kmt_monitor_id_for_source(_vid_pn_source_id: u32) -> Option<u32> { .None }
+    fn kmt_is_exclusive_owner(_monitor_id: u32, _h_device: u32) -> bool { false }
+    fn create_effect_sdk26(_req: EffectCreateRequest) -> Option<i32> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Owned instance state (zero TLS / global slots)
+// ---------------------------------------------------------------------------
+
+/// Owned per-runner state for `win32_d3dx_d3dkmt_ext`.
+@derive(Copy, Default, Eq, Show)
+pub struct D3dxD3dkmtExtState {
+    pub destroyed: bool = false
+    pub kmt_format_calls: u64 = 0
+    pub sdk26_effect_calls: u64 = 0
+}
+
+/// Allocate a fresh, live `D3dxD3dkmtExtState` (zero host/VM allocations).
+pub fn D3dxD3dkmtExtState.new() -> D3dxD3dkmtExtState {
+    D3dxD3dkmtExtState {
+        destroyed: false
+        kmt_format_calls: 0u64
+        sdk26_effect_calls: 0u64
+    }
+}
+
+/// Convenience constructor matching the uniform `new()` package contract.
+pub fn new() -> D3dxD3dkmtExtState {
+    D3dxD3dkmtExtState.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn D3dxD3dkmtExtState.is_destroyed(state: D3dxD3dkmtExtState) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state`. Subsequent dispatch calls return `.None`.
+pub fn D3dxD3dkmtExtState.destroy(mut state: D3dxD3dkmtExtState) {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.kmt_format_calls = 0u64
+    state.sdk26_effect_calls = 0u64
+}
+
+/// Return all exported global `DataPtr` descriptors (empty for this package).
+pub fn data_exports(_state: D3dxD3dkmtExtState) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic and unaligned-safe guest-memory helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn status_to_rax(code: i32) -> u64 {
+    code.cast_unsigned().to_u64()
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_add_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    match (try port_bytes.checked_mul_u64(a, b)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn valid_span_raw(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { D3dxD3dkmtExtHost } {
+    if len == 0u64 { return true }
+    if !valid_span_raw(addr, len) { return false }
+    if D3dxD3dkmtExtHost.probe_memory(addr, len, write) is .Some(ok) {
+        return ok
+    }
+    true
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if !can_access(addr, 4u64, false) { return .None }
+    match (try port_guest_mem.rd_u32(addr)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if !can_access(addr, 8u64, false) { return .None }
+    match (try port_guest_mem.rd_u64(addr)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if !can_access(addr, 8u64, true) { return false }
+    (try port_guest_mem.wr_u64(addr, val)).is_ok()
+}
+
+priv fn clear_out_ptr(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    if addr == 0u64 { return true }
+    guest_wr_u64(addr, 0u64)
+}

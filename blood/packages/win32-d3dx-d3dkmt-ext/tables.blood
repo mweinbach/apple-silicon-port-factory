@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/d3d11/mod.rs (Wine 12.0-rc2
+// dlls/d3d11/d3d11.spec), crates/win32-rt/src/misc/d3d8.rs (Wine 11.23
+// dlls/d3d8/), and crates/win32-rt/src/misc/d3dx{9_{24..42},10_{33..42},11_42}.rs
+// (Wine 12.0-rc2 dlls/d3dx{9,10,11}_*/; Wine project authors, LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Static export and forwarder tables, slot/VA lookup helpers, and atomic
+/// `DllRegistry` registration for `win32_d3dx_d3dkmt_ext` (42 concrete `FnPtr`
+/// exports + 35 `d3d11.dll` `D3DKMT*` `.Forward` exports = 77 entries across 32
+/// DLLs).
+namespace win32_d3dx_d3dkmt_ext
+
+/// All 32 DLLs covered by Wave W3 slice `0x3C` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 32] = [
+    "d3d11.dll"
+    "d3d8.dll"
+    "d3dx10_33.dll"
+    "d3dx10_34.dll"
+    "d3dx10_35.dll"
+    "d3dx10_36.dll"
+    "d3dx10_37.dll"
+    "d3dx10_38.dll"
+    "d3dx10_39.dll"
+    "d3dx10_40.dll"
+    "d3dx10_41.dll"
+    "d3dx10_42.dll"
+    "d3dx11_42.dll"
+    "d3dx9_24.dll"
+    "d3dx9_25.dll"
+    "d3dx9_26.dll"
+    "d3dx9_27.dll"
+    "d3dx9_28.dll"
+    "d3dx9_29.dll"
+    "d3dx9_30.dll"
+    "d3dx9_31.dll"
+    "d3dx9_32.dll"
+    "d3dx9_33.dll"
+    "d3dx9_34.dll"
+    "d3dx9_35.dll"
+    "d3dx9_36.dll"
+    "d3dx9_37.dll"
+    "d3dx9_38.dll"
+    "d3dx9_39.dll"
+    "d3dx9_40.dll"
+    "d3dx9_41.dll"
+    "d3dx9_42.dll"
+]
+
+/// The 30 D3DX version-shim DLL names not yet present in `port-runner`'s
+/// `BUILTIN_DLL_NAMES` (the other 2 slice DLLs, `d3d11.dll` and `d3d8.dll`,
+/// are already listed).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 30] = [
+    "d3dx10_33.dll"
+    "d3dx10_34.dll"
+    "d3dx10_35.dll"
+    "d3dx10_36.dll"
+    "d3dx10_37.dll"
+    "d3dx10_38.dll"
+    "d3dx10_39.dll"
+    "d3dx10_40.dll"
+    "d3dx10_41.dll"
+    "d3dx10_42.dll"
+    "d3dx11_42.dll"
+    "d3dx9_24.dll"
+    "d3dx9_25.dll"
+    "d3dx9_26.dll"
+    "d3dx9_27.dll"
+    "d3dx9_28.dll"
+    "d3dx9_29.dll"
+    "d3dx9_30.dll"
+    "d3dx9_31.dll"
+    "d3dx9_32.dll"
+    "d3dx9_33.dll"
+    "d3dx9_34.dll"
+    "d3dx9_35.dll"
+    "d3dx9_36.dll"
+    "d3dx9_37.dll"
+    "d3dx9_38.dll"
+    "d3dx9_39.dll"
+    "d3dx9_40.dll"
+    "d3dx9_41.dll"
+    "d3dx9_42.dll"
+]
+
+/// Canonical `(dll, symbol)` pairs for all 42 concrete `FnPtr` slots (`0..42`).
+pub const EXPORT_ENTRIES: [(str, str); 42] = [
+    // 0: d3d11.dll (1)
+    ("d3d11.dll", "D3DKMTSetDisplayPrivateDriverFormat")
+    // 1: d3d8.dll (1)
+    ("d3d8.dll", "D3D8GetSWInfo")
+    // 2..21: d3dx9_{24..42}.dll!D3DXCheckVersion (19)
+    ("d3dx9_24.dll", "D3DXCheckVersion")
+    ("d3dx9_25.dll", "D3DXCheckVersion")
+    ("d3dx9_26.dll", "D3DXCheckVersion")
+    ("d3dx9_27.dll", "D3DXCheckVersion")
+    ("d3dx9_28.dll", "D3DXCheckVersion")
+    ("d3dx9_29.dll", "D3DXCheckVersion")
+    ("d3dx9_30.dll", "D3DXCheckVersion")
+    ("d3dx9_31.dll", "D3DXCheckVersion")
+    ("d3dx9_32.dll", "D3DXCheckVersion")
+    ("d3dx9_33.dll", "D3DXCheckVersion")
+    ("d3dx9_34.dll", "D3DXCheckVersion")
+    ("d3dx9_35.dll", "D3DXCheckVersion")
+    ("d3dx9_36.dll", "D3DXCheckVersion")
+    ("d3dx9_37.dll", "D3DXCheckVersion")
+    ("d3dx9_38.dll", "D3DXCheckVersion")
+    ("d3dx9_39.dll", "D3DXCheckVersion")
+    ("d3dx9_40.dll", "D3DXCheckVersion")
+    ("d3dx9_41.dll", "D3DXCheckVersion")
+    ("d3dx9_42.dll", "D3DXCheckVersion")
+    // 21..31: d3dx10_{33..42}.dll!D3DX10CheckVersion (10)
+    ("d3dx10_33.dll", "D3DX10CheckVersion")
+    ("d3dx10_34.dll", "D3DX10CheckVersion")
+    ("d3dx10_35.dll", "D3DX10CheckVersion")
+    ("d3dx10_36.dll", "D3DX10CheckVersion")
+    ("d3dx10_37.dll", "D3DX10CheckVersion")
+    ("d3dx10_38.dll", "D3DX10CheckVersion")
+    ("d3dx10_39.dll", "D3DX10CheckVersion")
+    ("d3dx10_40.dll", "D3DX10CheckVersion")
+    ("d3dx10_41.dll", "D3DX10CheckVersion")
+    ("d3dx10_42.dll", "D3DX10CheckVersion")
+    // 31: d3dx11_42.dll!D3DX11CheckVersion (1)
+    ("d3dx11_42.dll", "D3DX11CheckVersion")
+    // 32..42: d3dx9_26.dll!D3DXCreateEffect* (10, ASCII-sorted)
+    ("d3dx9_26.dll", "D3DXCreateEffect")
+    ("d3dx9_26.dll", "D3DXCreateEffectEx")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromFileA")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromFileExA")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromFileExW")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromFileW")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromResourceA")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromResourceExA")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromResourceExW")
+    ("d3dx9_26.dll", "D3DXCreateEffectFromResourceW")
+]
+
+/// ASCII-sorted `d3d11.dll` `D3DKMT*` forwarders (`35` entries: `15` ->
+/// `gdi32.dll!D3DKMT*` matching `win32-gdi32-a` / W2, `20` ->
+/// `win32u.dll!NtGdiDdDDI*` matching W4; all 35 targets verified `real` in
+/// `db/win32_apis.tsv`). Tuple format: `(export_name, target_dll, target_name)`.
+pub const D3D11_FORWARD_EXPORTS: [(str, str, str); 35] = [
+    ("D3DKMTCheckVidPnExclusiveOwnership", "gdi32.dll", "D3DKMTCheckVidPnExclusiveOwnership")
+    ("D3DKMTCloseAdapter", "gdi32.dll", "D3DKMTCloseAdapter")
+    ("D3DKMTCreateAllocation", "gdi32.dll", "D3DKMTCreateAllocation")
+    ("D3DKMTCreateContext", "win32u.dll", "NtGdiDdDDICreateContext")
+    ("D3DKMTCreateDevice", "gdi32.dll", "D3DKMTCreateDevice")
+    ("D3DKMTCreateSynchronizationObject", "gdi32.dll", "D3DKMTCreateSynchronizationObject")
+    ("D3DKMTDestroyAllocation", "gdi32.dll", "D3DKMTDestroyAllocation")
+    ("D3DKMTDestroyContext", "win32u.dll", "NtGdiDdDDIDestroyContext")
+    ("D3DKMTDestroyDevice", "gdi32.dll", "D3DKMTDestroyDevice")
+    ("D3DKMTDestroySynchronizationObject", "gdi32.dll", "D3DKMTDestroySynchronizationObject")
+    ("D3DKMTEscape", "gdi32.dll", "D3DKMTEscape")
+    ("D3DKMTGetContextSchedulingPriority", "win32u.dll", "NtGdiDdDDIGetContextSchedulingPriority")
+    ("D3DKMTGetDeviceState", "win32u.dll", "NtGdiDdDDIGetDeviceState")
+    ("D3DKMTGetDisplayModeList", "win32u.dll", "NtGdiDdDDIGetDisplayModeList")
+    ("D3DKMTGetMultisampleMethodList", "win32u.dll", "NtGdiDdDDIGetMultisampleMethodList")
+    ("D3DKMTGetRuntimeData", "win32u.dll", "NtGdiDdDDIGetRuntimeData")
+    ("D3DKMTGetSharedPrimaryHandle", "win32u.dll", "NtGdiDdDDIGetSharedPrimaryHandle")
+    ("D3DKMTLock", "win32u.dll", "NtGdiDdDDILock")
+    ("D3DKMTOpenAdapterFromGdiDisplayName", "gdi32.dll", "D3DKMTOpenAdapterFromGdiDisplayName")
+    ("D3DKMTOpenAdapterFromHdc", "gdi32.dll", "D3DKMTOpenAdapterFromHdc")
+    ("D3DKMTOpenResource", "gdi32.dll", "D3DKMTOpenResource")
+    ("D3DKMTPresent", "win32u.dll", "NtGdiDdDDIPresent")
+    ("D3DKMTQueryAdapterInfo", "gdi32.dll", "D3DKMTQueryAdapterInfo")
+    ("D3DKMTQueryAllocationResidency", "win32u.dll", "NtGdiDdDDIQueryAllocationResidency")
+    ("D3DKMTQueryResourceInfo", "gdi32.dll", "D3DKMTQueryResourceInfo")
+    ("D3DKMTRender", "win32u.dll", "NtGdiDdDDIRender")
+    ("D3DKMTSetAllocationPriority", "win32u.dll", "NtGdiDdDDISetAllocationPriority")
+    ("D3DKMTSetContextSchedulingPriority", "win32u.dll", "NtGdiDdDDISetContextSchedulingPriority")
+    ("D3DKMTSetDisplayMode", "win32u.dll", "NtGdiDdDDISetDisplayMode")
+    ("D3DKMTSetGammaRamp", "win32u.dll", "NtGdiDdDDISetGammaRamp")
+    ("D3DKMTSetVidPnSourceOwner", "gdi32.dll", "D3DKMTSetVidPnSourceOwner")
+    ("D3DKMTSignalSynchronizationObject", "win32u.dll", "NtGdiDdDDISignalSynchronizationObject")
+    ("D3DKMTUnlock", "win32u.dll", "NtGdiDdDDIUnlock")
+    ("D3DKMTWaitForSynchronizationObject", "win32u.dll", "NtGdiDdDDIWaitForSynchronizationObject")
+    ("D3DKMTWaitForVerticalBlankEvent", "win32u.dll", "NtGdiDdDDIWaitForVerticalBlankEvent")
+]
+
+// ---------------------------------------------------------------------------
+// Slot / VA lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact PE32+ symbol name for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_ENTRIES[idx].1.clone())
+}
+
+/// Return the lowercase canonical DLL name for dense slot `id` (`0..EXPORT_COUNT`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_ENTRIES[idx].0.clone())
+}
+
+/// Look up dense slot `id` (`0..EXPORT_COUNT`) for `(dll, name)` (ASCII
+/// case-insensitive on `dll`, case-sensitive on `name`).
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        let entry = EXPORT_ENTRIES[i]
+        if entry.1 == name && std.text.eq_ignore_ascii_case(dll, entry.0) {
+            return .Some(low_u32(i))
+        }
+    }
+    .None
+}
+
+/// Return the default-band synthetic dispatch VA for dense slot `id`.
+pub fn export_va(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic dispatch VA relative to `(base, stride)` into a dense slot ID.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+/// Decode a default-band synthetic dispatch VA into a dense slot ID.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Return `true` iff `va` is a 16-byte-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Return all 35 `d3d11.dll` `D3DKMT*` forwarder descriptors.
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        let e = D3D11_FORWARD_EXPORTS[i]
+        out.push(ForwardExport {
+            dll: D3D11_DLL.clone()
+            name: e.0.clone()
+            target_dll: e.1.clone()
+            target_name: e.2.clone()
+        })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn reg_has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    if !reg.contains_direct(dll, .Name(name.clone())) {
+        return false
+    }
+    match (try reg.resolve_detailed(dll, .Name(name.clone()))) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) || r.target is .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+/// Validate `(base, stride)` atomically and register all 42 concrete `FnPtr`
+/// exports plus 35 `d3d11.dll` `D3DKMT*` `.Forward` exports, skipping any
+/// `(dll, name)` already concretely registered (`.FnPtr`/`.DataPtr` at 0 hops).
+/// Returns the number of entries written (77 on an empty registry).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let entry = EXPORT_ENTRIES[i]
+        if !reg_has_direct_concrete(reg, entry.0, entry.1) {
+            reg.register_export(entry.0, .Name(entry.1.clone()), .FnPtr(base + i * stride))
+            count += 1u64
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let fwd = D3D11_FORWARD_EXPORTS[i]
+        if !reg_has_direct_concrete(reg, D3D11_DLL, fwd.0) {
+            reg.register_forward(D3D11_DLL, .Name(fwd.0.clone()), fwd.1, .Name(fwd.2.clone()))
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Register all 42 `FnPtr` exports and 35 `d3d11.dll` `.Forward` exports at
+/// default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
