@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_number.rs (ReactOS
+// undocshell.h #203/#204/#209/#210) and crates/win32-rt/src/misc/shell32/dropfiles.rs
+// (adapted from Wine 12.0-rc2 dlls/shell32/shellole.c, Copyright 1997 Marcus Meissner
+// and 1998 Juergen Schmied). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy shell32 number/size formatting, quote stripping (`wine_number`), and
+/// `DROPFILES` (`HDROP`) query helpers (`dropfiles`).
+namespace win32_shell32_b
+
+priv const LOCALE_USER_DEFAULT: u32 = 0x0400u32
+priv const DROPFILES_HEADER: u64 = 20u64
+
+// ---------------------------------------------------------------------------
+// `wine_number` (#203, #204, #209, #210, SheRemoveQuotesA/W)
+// ---------------------------------------------------------------------------
+
+/// Convert locale grouping text `"3;2;0"` to `NUMBERFMT` value `32`; a missing
+/// terminal zero means stop after the stated groups (`"3;2"` -> `320`).
+pub fn number_groups_parse(text: str) -> Result<u32, u32> {
+    if text.is_empty() || text == "0" { return .Ok(0u32) }
+    let fields = text.split(";")
+    let res: u32 = 0u32
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f == "0" && i + 1u64 == fields.len() { return .Ok(res) }
+        if f.len() != 1u64 { return .Err(ERR_INVALID_PARAMETER) }
+        let d = f.byte(0u64)
+        if d < 49u8 || d > 57u8 { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(m) = checked_mul32(res, 10u32) else { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(a) = checked_add32(m, (d - 48u8).to_u32()) else { return .Err(ERR_INVALID_PARAMETER) }
+        res = a
+    }
+    let .Some(final_v) = checked_mul32(res, 10u32) else { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok(final_v)
+}
+
+priv fn locale_field(id: u32) -> Result<str, u32> needs { Shell32BHost } {
+    match Shell32BHost.get_locale_info_w(LOCALE_USER_DEFAULT, id) {
+        .Ok(s) => .Ok(s)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn locale_u32_field(raw: u64, flags: u32, bit: u32, off: u64, id: u32) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if (flags & bit) != 0u32 {
+        return .Ok(port_guest_mem.GuestMemSys.rd_u32(raw + off))
+    }
+    let s = locale_field(id)?
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .Err(ERR_INVALID_PARAMETER)
+        std.Overflow { .. } => return .Err(ERR_INVALID_PARAMETER)
+    }
+    if v > std.u32.MAX.to_u64() { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok(v.to_u32())
+}
+
+priv fn locale_sep_field(raw: u64, flags: u32, bit: u32, off: u64, id: u32) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if (flags & bit) != 0u32 {
+        let ptr = port_guest_mem.GuestMemSys.rd_u64(raw + off)
+        return read_text(ptr, true, 4u64)
+    }
+    locale_field(id)
+}
+
+priv fn format_i64_decimal(value: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, value)
+    s
+}
+
+priv fn format_number_units(
+    value: i64,
+    raw: u64,
+    raw_flags: u32,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let flags = if raw == 0u64 { 0u32 } else { raw_flags & 63u32 }
+    if flags != 0u32 && !readable(raw, 40u64) { return .Err(ERR_NOACCESS) }
+    let decimal = locale_sep_field(raw, flags, 8u32, 16u64, 0x0Eu32)?
+    let thousands = locale_sep_field(raw, flags, 16u32, 24u64, 0x0Fu32)?
+    let digits = locale_u32_field(raw, flags, 1u32, 0u64, 0x11u32)?
+    let leading_zero = locale_u32_field(raw, flags, 2u32, 4u64, 0x12u32)?
+    let grouping = if (flags & 4u32) != 0u32 {
+        port_guest_mem.GuestMemSys.rd_u32(raw + 8u64)
+    } else {
+        number_groups_parse(locale_field(0x10u32)?)?
+    }
+    let neg_order = locale_u32_field(raw, flags, 32u32, 32u64, 0x1010u32)?
+    let input = format_i64_decimal(value)
+    let formatted = match Shell32BHost.get_number_format_w(
+        LOCALE_USER_DEFAULT,
+        input,
+        digits,
+        leading_zero,
+        grouping,
+        decimal,
+        thousands,
+        neg_order,
+    ) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let u = str_to_u16s(formatted)
+    if u.len() >= 128u64 { return .Err(ERR_INSUFFICIENT_BUFFER) }
+    u.push(0u16)
+    .Ok(move u)
+}
+
+priv fn copy_wide_z_exact(units_z: [u16], out_va: u64, cap: u64) -> Result<i32, u32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if out_va == 0u64 || cap == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if cap < units_z.len() { return .Err(ERR_INSUFFICIENT_BUFFER) }
+    let .Some(bytes) = checked_mul64(units_z.len(), 2u64) else { return .Err(ERR_NOACCESS) }
+    if !writable(out_va, bytes) { return .Err(ERR_NOACCESS) }
+    for i in 0u64..units_z.len() {
+        port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, units_z[i])
+    }
+    .Ok((units_z.len() - 1u64).to_i32())
+}
+
+/// `shell32.dll!Int64ToString` (`#209`).
+pub fn int64_to_string(
+    value: i64,
+    out_va: u64,
+    capacity: u32,
+    formatted: i32,
+    format_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let text: Result<Vec<u16>, u32> = if formatted == 0i32 {
+        let u = str_to_u16s(format_i64_decimal(value))
+        u.push(0u16)
+        .Ok(move u)
+    } else {
+        format_number_units(value, format_va, flags)
+    }
+    match text {
+        .Ok(u) => match copy_wide_z_exact(u.view_of(), out_va, capacity.to_u64()) {
+            .Ok(len) => len
+            .Err(code) => { set_last_error(code); 0i32 }
+        }
+        .Err(code) => { set_last_error(code); 0i32 }
+    }
+}
+
+/// `shell32.dll!LargeIntegerToString` (`#210`).
+pub fn large_integer_to_string(
+    value_va: u64,
+    out_va: u64,
+    capacity: u32,
+    formatted: i32,
+    format_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !readable(value_va, 8u64) {
+        set_last_error(if value_va == 0u64 { ERR_INVALID_PARAMETER } else { ERR_NOACCESS })
+        return 0i32
+    }
+    let val = port_guest_mem.GuestMemSys.rd_u64(value_va).cast_signed()
+    int64_to_string(val, out_va, capacity, formatted, format_va, flags)
+}
+
+/// `shell32.dll!AddCommasW` (`#203`).
+pub fn add_commas_w(mut state: Shell32BState, value: u32, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let fmt = heap_alloc_raw(mut state, 40u64, true)
+    if fmt == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = wr_u32(fmt, 0u32)
+    let _ = wr_u32(fmt + 4u64, 1u32)
+    let n = int64_to_string(value.to_i64(), out_va, 128u32, 1i32, fmt, 3u32)
+    heap_free_raw(mut state, fmt)
+    if n == 0i32 { 0u64 } else { out_va }
+}
+
+/// `shell32.dll!ShortSizeFormatW` (`#204`).
+pub fn short_size_format_w(value: u32, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(s) = Shell32BHost.str_format_byte_size_w(value.to_i64()) else { return 0u64 }
+    let u = str_to_u16s(s)
+    if u.len() >= 64u64 { return 0u64 }
+    u.push(0u16)
+    match copy_wide_z_exact(u.view_of(), out_va, 64u64) {
+        .Ok(_) => out_va
+        .Err(code) => { set_last_error(code); 0u64 }
+    }
+}
+
+/// `shell32.dll!SheRemoveQuotesW`.
+pub fn she_remove_quotes_w(value_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let text = match checked_units_u16(value_va, 32_768u64) {
+        .Ok(t) => t
+        .Err(e) => { set_last_error(e); return 0u64 }
+    }
+    if text.len() >= 32_768u64 {
+        set_last_error(ERR_FILENAME_EXCED_RANGE)
+        return 0u64
+    }
+    if text.is_empty() || text[0u64] != 34u16 { return value_va }
+    let end: Option<u64> = .None
+    for i in 1u64..text.len() {
+        if text[i] == 34u16 { end = .Some(i - 1u64); break }
+    }
+    let .Some(length) = end else { return value_va }
+    if !writable(value_va, (length + 1u64) * 2u64) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    for i in 0u64..length {
+        port_guest_mem.GuestMemSys.wr_u16(value_va + i * 2u64, text[1u64 + i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(value_va + length * 2u64, 0u16)
+    value_va
+}
+
+/// `shell32.dll!SheRemoveQuotesA`.
+pub fn she_remove_quotes_a(value_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let text = match checked_units_u8(value_va, 32_768u64) {
+        .Ok(t) => t
+        .Err(e) => { set_last_error(e); return 0u64 }
+    }
+    if text.len() >= 32_768u64 {
+        set_last_error(ERR_FILENAME_EXCED_RANGE)
+        return 0u64
+    }
+    if text.is_empty() || text[0u64] != 34u8 { return value_va }
+    let end: Option<u64> = .None
+    for i in 1u64..text.len() {
+        if text[i] == 34u8 { end = .Some(i - 1u64); break }
+    }
+    let .Some(length) = end else { return value_va }
+    if !writable(value_va, length + 1u64) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    for i in 0u64..length {
+        port_guest_mem.GuestMemSys.wr_u8(value_va + i, text[1u64 + i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(value_va + length, 0u8)
+    value_va
+}
+
+// ---------------------------------------------------------------------------
+// `dropfiles` (`DragQueryPoint` / `DragQueryFile{,A,W}` shared helpers)
+// ---------------------------------------------------------------------------
+
+priv enum DropQuery {
+    Count(u32)
+    Name(Vec<u16>)
+}
+
+/// `shell32.dll!DragQueryPoint` implementation.
+pub fn dropfiles_point(handle: u64, pt_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if pt_va == 0u64 || !writable(pt_va, 8u64) { return WIN32_FALSE }
+    let .Some((va, sz)) = Shell32BHost.global_lock_info(handle) else { return WIN32_FALSE }
+    if va == 0u64 || sz < DROPFILES_HEADER || !is_valid_span(va, sz) {
+        Shell32BHost.global_unlock(handle)
+        return WIN32_FALSE
+    }
+    let x = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+    let y = port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+    let nc = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+    Shell32BHost.global_unlock(handle)
+    let _ = wr_u32(pt_va, x)
+    let _ = wr_u32(pt_va + 4u64, y)
+    if nc == 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn dropfiles_query(handle: u64, index: u32) -> Option<DropQuery> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some((va, sz)) = Shell32BHost.global_lock_info(handle) else { return .None }
+    if va == 0u64 || sz < DROPFILES_HEADER || !is_valid_span(va, sz) {
+        Shell32BHost.global_unlock(handle)
+        return .None
+    }
+    let pos = port_guest_mem.GuestMemSys.rd_u32(va).to_u64()
+    let wide = port_guest_mem.GuestMemSys.rd_u32(va + 16u64) != 0u32
+    let stride: u64 = if wide { 2u64 } else { 1u64 }
+    if pos < DROPFILES_HEADER || pos >= sz {
+        Shell32BHost.global_unlock(handle)
+        return .None
+    }
+    let n: u32 = 0u32
+    let result: Option<DropQuery> = .None
+    loop {
+        let start = pos
+        let ok = true
+        loop {
+            if pos + stride > sz { ok = false; break }
+            let unit = if wide {
+                port_guest_mem.GuestMemSys.rd_u16(va + pos)
+            } else {
+                port_guest_mem.GuestMemSys.rd_u8(va + pos).to_u16()
+            }
+            if unit == 0u16 { break }
+            pos += stride
+        }
+        if !ok { break }
+        if start == pos {
+            if index == std.u32.MAX { result = .Some(.Count(n)) }
+            break
+        }
+        if n == index {
+            if wide {
+                let count = (pos - start) / 2u64
+                let name: Vec<u16> = Vec.with_capacity(count)
+                for k in 0u64..count {
+                    name.push(port_guest_mem.GuestMemSys.rd_u16(va + start + k * 2u64))
+                }
+                result = .Some(.Name(move name))
+            } else if rd_bytes(va + start, pos - start) is .Some(raw) {
+                if Shell32BHost.mb_to_wide(raw.view_of()) is .Some(name) {
+                    result = .Some(.Name(move name))
+                }
+            }
+            break
+        }
+        pos += stride
+        if n == std.u32.MAX { break }
+        n += 1u32
+    }
+    Shell32BHost.global_unlock(handle)
+    move result
+}
+
+/// `DragQueryFileW` helper (shared with `win32-com-shell`).
+pub fn dropfiles_wide(handle: u64, index: u32, out_va: u64, cap: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    match dropfiles_query(handle, index) {
+        .Some(.Count(n)) => n
+        .Some(.Name(name)) => {
+            if out_va == 0u64 || cap == 0u32 { return name.len().to_u32() }
+            let n = std.num.min(name.len(), (cap - 1u32).to_u64())
+            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, name[i]) }
+            port_guest_mem.GuestMemSys.wr_u16(out_va + n * 2u64, 0u16)
+            n.to_u32()
+        }
+        .None => 0u32
+    }
+}
+
+/// `DragQueryFileA` / `DragQueryFile` helper.
+pub fn dropfiles_ansi(handle: u64, index: u32, out_va: u64, cap: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    match dropfiles_query(handle, index) {
+        .Some(.Count(n)) => n
+        .Some(.Name(name)) => {
+            let .Some(bytes) = Shell32BHost.wide_to_mb(name.view_of()) else { return 0u32 }
+            if out_va == 0u64 || cap == 0u32 { return bytes.len().to_u32() }
+            let n = std.num.min(bytes.len(), (cap - 1u32).to_u64())
+            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u8(out_va + i, bytes[i]) }
+            port_guest_mem.GuestMemSys.wr_u8(out_va + n, 0u8)
+            n.to_u32()
+        }
+        .None => 0u32
+    }
+}

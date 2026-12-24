@@ -1,0 +1,1420 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_com.rs.
+// Adapted from Wine 12.0-rc2 dlls/shell32/{shfldr_desktop.c,shfldr_fs.c,
+// shfldr_mycomp.c,shlfolder.c,shell32.rc} and include/{shlobj.h,shobjidl.idl,propkey.h}.
+// Copyright 1997 Marcus Meissner, 1998-2002 Juergen Schmied and Wine contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IShellFolder2`, `IPersistFolder3`, and `IItemNameLimits` COM object
+/// implementation for Desktop, My Computer, and FileSystem shell folders.
+namespace win32_shell32_b
+
+priv const TARGET_INFO_SIZE: u64 = 1056u64
+priv const TARGET_NAME: u64 = 8u64
+priv const TARGET_PROVIDER: u64 = 528u64
+priv const TARGET_ATTRIBUTES: u64 = 1048u64
+priv const TARGET_CSIDL: u64 = 1052u64
+priv const TRACK_TARGET: i32 = 0x4000i32
+priv const INVALID_COMPONENT_STR: str = "\\/:*?\"<>|"
+
+priv const DESKTOP_ATTRIBUTES: u32 = 0x0080_0008u32
+    | SFGAO_HASPROPSHEET
+    | SFGAO_FILESYSANCESTOR
+    | SFGAO_FOLDER
+    | SFGAO_FILESYSTEM
+    | SFGAO_HASSUBFOLDER
+
+priv const COMPUTER_ATTRIBUTES: u32 = SFGAO_CANRENAME
+    | SFGAO_CANDELETE
+    | SFGAO_HASPROPSHEET
+    | SFGAO_DROPTARGET
+    | SFGAO_FILESYSANCESTOR
+    | SFGAO_FOLDER
+    | SFGAO_HASSUBFOLDER
+
+@derive(Eq)
+priv struct FolderColumn {
+    heading: str
+    width: i32
+    pid: u32
+}
+
+priv fn folder_column(clsid: Guid, index: u32) -> Option<FolderColumn> {
+    if clsid == CLSID_COMPUTER {
+        match index {
+            0u32 => .Some(FolderColumn { heading: "File", width: 15i32, pid: 10u32 })
+            1u32 => .Some(FolderColumn { heading: "Type", width: 10i32, pid: 4u32 })
+            2u32 => .Some(FolderColumn { heading: "Size", width: 10i32, pid: 0u32 })
+            3u32 => .Some(FolderColumn { heading: "Size available", width: 10i32, pid: 0u32 })
+            _ => .None
+        }
+    } else {
+        match index {
+            0u32 => .Some(FolderColumn { heading: "File", width: 15i32, pid: 10u32 })
+            1u32 => .Some(FolderColumn { heading: "Size", width: 10i32, pid: 12u32 })
+            2u32 => .Some(FolderColumn { heading: "Type", width: 10i32, pid: 4u32 })
+            3u32 => .Some(FolderColumn { heading: "Modified", width: 12i32, pid: 14u32 })
+            4u32 => .Some(FolderColumn { heading: "Attributes", width: 5i32, pid: 13u32 })
+            _ => .None
+        }
+    }
+}
+
+priv fn is_empty_pidl(b: [u8]) -> bool {
+    b.len() == 2u64 && b[0u64] == 0u8 && b[1u64] == 0u8
+}
+
+priv fn computer_list() -> Vec<u8> {
+    let pidl: Vec<u8> = Vec.with_capacity(22u64)
+    append_pidl_guid_item(mut pidl, CLSID_MY_COMPUTER_BYTES)
+    pidl.push(0u8)
+    pidl.push(0u8)
+    move pidl
+}
+
+priv fn is_computer(pidl: [u8]) -> bool {
+    pidl.len() == 22u64 && pidl[2u64] == PT_GUID && is_my_computer_bytes(pidl[4u64..20u64])
+}
+
+priv fn create_folder(mut state: Shell32BState, clsid: Guid, root: Option<Vec<u8>>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let obj_va = heap_alloc_raw(mut state, 24u64, false)
+    if obj_va == 0u64 { return 0u64 }
+    let persist_va = obj_va + 8u64
+    let limits_va = obj_va + 16u64
+    port_guest_mem.GuestMemSys.wr_u64(obj_va, state.vtables.folder)
+    port_guest_mem.GuestMemSys.wr_u64(persist_va, state.vtables.persist)
+    port_guest_mem.GuestMemSys.wr_u64(limits_va, state.vtables.limits)
+    let id = alloc_dense_id(mut state)
+    let (initialized, identity): (bool, Vec<u8>) = match root {
+        .Some(r) => (true, clone_bytes(r.view_of()))
+        .None => (false, Vec.new())
+    }
+    let entry = FolderEntry {
+        obj_va
+        persist_va
+        limits_va
+        refs: 1u32
+        clsid
+        initialized
+        identity: move identity
+        shortcut: .None
+    }
+    let _ = state.folders.insert(id, move entry)
+    let _ = state.folder_by_va.insert(obj_va, id)
+    let _ = state.iface_to_primary.insert(persist_va, obj_va)
+    let _ = state.iface_to_primary.insert(limits_va, obj_va)
+    obj_va
+}
+
+priv fn desktop_folder(mut state: Shell32BState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.desktop_va == 0u64 {
+        let d = create_folder(mut state, CLSID_DESKTOP, .Some([0u8, 0u8]))
+        if d == 0u64 { return 0u64 }
+        state.desktop_va = d
+    }
+    let _ = folder_add_ref(mut state, state.desktop_va)
+    state.desktop_va
+}
+
+priv fn folder_primary(state: Shell32BState, this_va: u64) -> Option<u32> {
+    let p = state.iface_to_primary.lookup(this_va) ?? this_va
+    state.folder_by_va.lookup(p)
+}
+
+priv fn folder_clsid(state: Shell32BState, id: u32) -> Guid {
+    if state.folders.get_view(id) is .Some(f) { f.clsid } else { GUID_ZERO }
+}
+
+priv fn folder_qi(mut state: Shell32BState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if this_va == 0u64 { return E_INVALIDARG }
+    if out_va == 0u64 { return E_POINTER }
+    wr_null_out(out_va)
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let (clsid, obj_va, persist_va, limits_va) = if state.folders.get_view(id) is .Some(f) {
+        (f.clsid, f.obj_va, f.persist_va, f.limits_va)
+    } else {
+        return E_INVALIDARG
+    }
+    let chosen: u64 = if iid == IID_IUNKNOWN || iid == IID_FOLDER || iid == IID_FOLDER2 {
+        obj_va
+    } else if iid == IID_IPERSIST || iid == IID_PERSIST_FOLDER || iid == IID_PERSIST_FOLDER2 {
+        persist_va
+    } else if clsid == CLSID_FS_FOLDER && iid == IID_PERSIST_FOLDER3 {
+        persist_va
+    } else if clsid != CLSID_COMPUTER && iid == IID_ITEM_LIMITS {
+        limits_va
+    } else {
+        return E_NOINTERFACE
+    }
+    if state.folders.remove(id) is .Some(f) {
+        f.refs = wrap_add_u32(f.refs, 1u32)
+        let _ = state.folders.insert(id, move f)
+    }
+    let _ = wr_u64(out_va, chosen)
+    S_OK
+}
+
+priv fn folder_add_ref(mut state: Shell32BState, this_va: u64) -> u32 {
+    let .Some(id) = folder_primary(state, this_va) else { return 0u32 }
+    let .Some(f) = state.folders.remove(id) else { return 0u32 }
+    let n = wrap_add_u32(f.refs, 1u32)
+    f.refs = n
+    let _ = state.folders.insert(id, move f)
+    n
+}
+
+priv fn folder_release(mut state: Shell32BState, this_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(id) = folder_primary(state, this_va) else { return 0u32 }
+    let .Some(f) = state.folders.remove(id) else { return 0u32 }
+    let n = wrap_sub_u32(f.refs, 1u32)
+    if n == 0u32 {
+        let _ = state.folder_by_va.remove(f.obj_va)
+        let _ = state.iface_to_primary.remove(f.persist_va)
+        let _ = state.iface_to_primary.remove(f.limits_va)
+        if state.desktop_va == f.obj_va { state.desktop_va = 0u64 }
+        heap_free_raw(mut state, f.obj_va)
+        return 0u32
+    }
+    f.refs = n
+    let _ = state.folders.insert(id, move f)
+    n
+}
+
+priv fn current_csidl(id: i32, create: bool) -> Result<str, i32> needs { Shell32BHost } {
+    let flags = if create { CSIDL_FLAG_CREATE } else { CSIDL_FLAG_DONT_VERIFY }
+    let path = match Shell32BHost.shell_get_folder_path_w((id & 0xFFi32) | flags) {
+        .Ok(p) => p
+        .Err(code) => return .Err(hresult_from_win32(code))
+    }
+    if path.is_empty() { return .Err(E_FAIL) }
+    if create {
+        let attrs = Shell32BHost.get_file_attributes_w(path)
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return .Err(hresult_from_win32(ERR_PATH_NOT_FOUND))
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 { return .Err(E_FAIL) }
+    }
+    .Ok(path)
+}
+
+priv fn target_from_path(mut state: Shell32BState, name: str, attributes: u32) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if name.len() < 3u64
+        || !is_ascii_alpha(name.byte(0u64))
+        || name.byte(1u64) != 58u8
+        || (name.byte(2u64) != 92u8 && name.byte(2u64) != 47u8)
+        || str_find_byte(name[3u64..name.len()].clone(), 58u8).is_some()
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let attrs = if attributes == std.u32.MAX { FILE_ATTRIBUTE_DIRECTORY } else { attributes }
+    let abs = Shell32BHost.path_absolute(name)
+    let .Some(list) = build_pidl_bytes_for_path(abs, true, 0u32, attrs.to_u16()) else {
+        return .Err(E_INVALIDARG)
+    }
+    if !filesystem_folder(mut state, list.view_of()) { return .Err(E_INVALIDARG) }
+    .Ok(move list)
+}
+
+priv fn folder_snapshot(mut state: Shell32BState, id: u32) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let sc_info: Option<(i32, u32)> = if state.folders.get_view(id) is .Some(f) {
+        if !f.initialized { return .Err(E_FAIL) }
+        match f.shortcut {
+            .None => return .Ok(clone_bytes(f.identity.view_of()))
+            .Some(sc) => {
+                if sc.csidl != -1i32 && (sc.csidl & TRACK_TARGET) != 0i32 {
+                    .Some((sc.csidl, sc.attributes))
+                } else {
+                    return .Ok(clone_bytes(sc.folder.view_of()))
+                }
+            }
+        }
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+    let .Some((csidl, attrs)) = sc_info else { return .Err(E_FAIL) }
+    let name = current_csidl(csidl, false)?
+    target_from_path(mut state, name, attrs)
+}
+
+priv fn filesystem_path(mut state: Shell32BState, list: [u8]) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if is_empty_pidl(list) {
+        return match current_csidl(0x10i32, false) {
+            .Ok(p) => .Some(p)
+            .Err(_) => .None
+        }
+    }
+    let pos: u64 = 0u64
+    let desktop_child = false
+    while pos + 2u64 <= list.len() {
+        let cb = (slice_u16(list, pos) ?? 0u16).to_u64()
+        if cb == 0u64 {
+            if pos + 2u64 != list.len() { return .None }
+            break
+        }
+        if cb < 3u64 || pos + cb > list.len() { return .None }
+        let item = list[pos..(pos + cb)]
+        let ty = item[2u64]
+        if ty == PT_GUID {
+            if pos != 0u64 || cb < 20u64 { return .None }
+        } else if ty == 0x23u8 || ty == 0x25u8 || ty == 0x29u8 || ty == PT_DRIVE1 {
+            let valid_pos = pos == 0u64 || (pos == 20u64 && is_my_computer_bytes(list[4u64..20u64]))
+            let valid_end = cb >= 6u64
+                && is_ascii_alpha(item[3u64])
+                && item[4u64] == 58u8
+                && (item[5u64] == 0u8 || (item[5u64] == 92u8 && cb >= 7u64 && item[6u64] == 0u8))
+            if !valid_pos || !valid_end { return .None }
+        } else if ty == PT_FOLDER || ty == PT_VALUE || ty == 0x35u8 || ty == 0x36u8 {
+            if pos == 0u64 { desktop_child = true }
+            if (ty == PT_VALUE || ty == 0x36u8) && pos + cb + 2u64 != list.len() { return .None }
+            if file_names(item).is_none() { return .None }
+            let .Some(name) = decode_pidl_item_fs_name(item) else { return .None }
+            if name == "." || name == ".."
+                || str_find_byte(name, 92u8).is_some()
+                || str_find_byte(name, 47u8).is_some()
+                || str_find_byte(name, 58u8).is_some()
+            {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        pos += cb
+    }
+    if desktop_child {
+        let .Ok(dp) = current_csidl(0x10i32, false) else { return .None }
+        let .Some(base) = build_pidl_bytes_for_path(dp, true, 0u32, FILE_ATTRIBUTE_DIRECTORY.to_u16()) else {
+            return .None
+        }
+        let .Some(abs) = pidl_combine(base.view_of(), list) else { return .None }
+        decode_pidl_bytes_to_path(mut state, abs.view_of())
+    } else {
+        decode_pidl_bytes_to_path(mut state, list)
+    }
+}
+
+priv fn filesystem_folder(mut state: Shell32BState, list: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(off) = pidl_last_offset(list) else { return false }
+    if off + 2u64 >= list.len() { return false }
+    let ty = list[off + 2u64]
+    if ty == PT_VALUE || ty == 0x36u8 { return false }
+    filesystem_path(mut state, list).is_some()
+}
+
+priv fn folder_combined(root: [u8], child_va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(child) = read_pidl_bytes(child_va) else { return .Err(E_INVALIDARG) }
+    if root.len() + child.len() > MAX_PIDL_BODY + 4u64 { return .Err(E_OUTOFMEMORY) }
+    let .Some(out) = pidl_combine(root, child.view_of()) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(move out)
+}
+
+priv fn folder_child(mut state: Shell32BState, id: u32, child_va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let root = folder_snapshot(mut state, id)?
+    folder_combined(root.view_of(), child_va)
+}
+
+// ---------------------------------------------------------------------------
+// `IItemNameLimits`
+// ---------------------------------------------------------------------------
+
+priv fn limits_valid_characters(
+    mut state: Shell32BState,
+    valid_va: u64,
+    invalid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if valid_va == 0u64 || invalid_va == 0u64 { return E_POINTER }
+    if valid_va == invalid_va { return E_INVALIDARG }
+    wr_null_out(valid_va)
+    let names = alloc_cotask_wide(mut state, INVALID_COMPONENT_STR)
+    let _ = wr_u64(invalid_va, names)
+    if names == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn limits_max_name_length(
+    mut state: Shell32BState,
+    this_va: u64,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_POINTER }
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let .Some(folder) = filesystem_path(mut state, root.view_of()) else { return E_FAIL }
+    if folder.len() < 2u64 || folder.byte(1u64) != 58u8 { return E_FAIL }
+    let drv_root = folder[0u64..2u64].clone()
+    drv_root.push("\\")
+    let vol = Shell32BHost.get_volume_info_w(drv_root)
+    if !vol.ok { return hresult_from_win32(ERR_PATH_NOT_FOUND) }
+    let prefix = str_to_u16s(trim_end_slashes(folder)).len() + 1u64
+    let rem = sat_sub64(32_767u64, prefix)
+    let _ = wr_i32(out_va, std.num.min(rem, vol.max_component.to_u64()).to_i32())
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IPersistFolder3`
+// ---------------------------------------------------------------------------
+
+priv fn persist_class(state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let _ = wr_guid(out_va, folder_clsid(state, id))
+    S_OK
+}
+
+priv fn persist_initialize(mut state: Shell32BState, this_va: u64, pidl_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    if folder_clsid(state, id) != CLSID_FS_FOLDER { return E_NOTIMPL }
+    let .Some(list) = read_pidl_bytes(pidl_va) else { return E_INVALIDARG }
+    if !filesystem_folder(mut state, list.view_of()) { return E_INVALIDARG }
+    if state.folders.remove(id) is .Some(f) {
+        f.initialized = true
+        f.identity = move list
+        f.shortcut = .None
+        let _ = state.folders.insert(id, move f)
+    }
+    S_OK
+}
+
+priv fn persist_current(mut state: Shell32BState, this_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if out_va == 0u64 { return E_POINTER }
+    wr_null_out(out_va)
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let ident: Vec<u8> = if state.folders.get_view(id) is .Some(f) {
+        if !f.initialized { return E_FAIL }
+        clone_bytes(f.identity.view_of())
+    } else {
+        return E_INVALIDARG
+    }
+    return_pidl(mut state, ident.view_of(), out_va)
+}
+
+priv fn parse_shortcut_info(mut state: Shell32BState, info_va: u64) -> Result<FolderShortcut, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(info_va, TARGET_INFO_SIZE) { return .Err(E_INVALIDARG) }
+    if (rd_u16(info_va + TARGET_PROVIDER) ?? 0u16) != 0u16 {
+        return .Err(hresult_from_win32(ERR_NOT_SUPPORTED))
+    }
+    let attributes = rd_u32(info_va + TARGET_ATTRIBUTES) ?? std.u32.MAX
+    let csidl = rd_i32(info_va + TARGET_CSIDL) ?? -1i32
+    let folder: Vec<u8> = if csidl != -1i32 {
+        let allowed = 0xFFi32 | CSIDL_FLAG_CREATE | TRACK_TARGET
+        if (csidl & (allowed ^ -1i32)) != 0i32 { return .Err(E_INVALIDARG) }
+        let name = current_csidl(csidl, (csidl & CSIDL_FLAG_CREATE) != 0i32)?
+        target_from_path(mut state, name, attributes)?
+    } else if (rd_u16(info_va + TARGET_NAME) ?? 0u16) != 0u16 {
+        let units = match checked_units_u16(info_va + TARGET_NAME, 260u64) {
+            .Ok(u) => move u
+            .Err(_) => return .Err(E_INVALIDARG)
+        }
+        if units.len() == 260u64 { return .Err(E_INVALIDARG) }
+        let .Some(name) = utf16_units_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
+        target_from_path(mut state, name, attributes)?
+    } else {
+        let pidl_va = rd_u64(info_va) ?? 0u64
+        let .Some(list) = read_pidl_bytes(pidl_va) else { return .Err(E_INVALIDARG) }
+        if !filesystem_folder(mut state, list.view_of()) { return .Err(E_INVALIDARG) }
+        move list
+    }
+    .Ok(FolderShortcut { folder: move folder, attributes, csidl })
+}
+
+priv fn persist_initialize_ex(
+    mut state: Shell32BState,
+    this_va: u64,
+    _ctx_va: u64,
+    pidl_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if info_va == 0u64 { return persist_initialize(mut state, this_va, pidl_va) }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    if folder_clsid(state, id) != CLSID_FS_FOLDER { return E_NOINTERFACE }
+    let .Some(identity) = read_pidl_bytes(pidl_va) else { return E_INVALIDARG }
+    let sc = match parse_shortcut_info(mut state, info_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if state.folders.remove(id) is .Some(f) {
+        f.initialized = true
+        f.identity = move identity
+        f.shortcut = .Some(move sc)
+        let _ = state.folders.insert(id, move f)
+    }
+    S_OK
+}
+
+priv fn persist_target_info(mut state: Shell32BState, this_va: u64, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if info_va == 0u64 || !writable(info_va, TARGET_INFO_SIZE) { return E_POINTER }
+    let _ = zero_guest(info_va, TARGET_INFO_SIZE)
+    let _ = wr_u32(info_va + TARGET_ATTRIBUTES, std.u32.MAX)
+    let _ = wr_i32(info_va + TARGET_CSIDL, -1i32)
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let (sc_attrs, sc_csidl) = if state.folders.get_view(id) is .Some(f) {
+        if !f.initialized { return E_FAIL }
+        match f.shortcut {
+            .Some(sc) => (sc.attributes, sc.csidl)
+            .None => return E_FAIL
+        }
+    } else {
+        return E_INVALIDARG
+    }
+    let target = match folder_snapshot(mut state, id) {
+        .Ok(t) => move t
+        .Err(hr) => return hr
+    }
+    let .Some(name) = filesystem_path(mut state, target.view_of()) else { return E_FAIL }
+    let pidl = alloc_cotask_bytes(mut state, target.view_of())
+    if pidl == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u64(info_va, pidl)
+    if str_to_u16s(name).len() < 260u64 {
+        wr_wide_z_trunc(info_va + TARGET_NAME, 260u64, name)
+    }
+    let _ = wr_u32(info_va + TARGET_ATTRIBUTES, sc_attrs)
+    let _ = wr_i32(info_va + TARGET_CSIDL, sc_csidl)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IShellFolder` / `IShellFolder2`
+// ---------------------------------------------------------------------------
+
+priv fn parse_child(mut state: Shell32BState, root: [u8], name_in: str) -> Result<(Vec<u8>, u32), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let desktop = is_empty_pidl(root)
+    let computer = is_computer(root)
+    if desktop && (name_in.is_empty() || str_eq_ci(name_in, COMPUTER_PARSE_NAME)) {
+        return .Ok((computer_list(), COMPUTER_ATTRIBUTES))
+    }
+    let name = name_in.clone()
+    if desktop {
+        if str_find_byte(name, 92u8) is .Some(sep) {
+            if str_eq_ci(name[0u64..sep].clone(), COMPUTER_PARSE_NAME) {
+                name = name[(sep + 1u64)..name.len()].clone()
+            }
+        }
+    }
+    let drive = name.len() >= 2u64 && name.byte(1u64) == 58u8
+    let is_shell = name.len() >= 6u64 && str_eq_ci(name[0u64..6u64].clone(), "shell:")
+    let absolute = desktop && (drive || name.starts_with("::") || is_shell)
+    let full: str = ""
+    let prefix: Option<Vec<u8>> = .None
+    if absolute {
+        full = name
+    } else if computer && drive {
+        full = name
+        prefix = .Some(clone_bytes(root))
+    } else {
+        if name.is_empty() || drive || name.byte(0u64) == 92u8 || name.byte(0u64) == 47u8 {
+            return .Err(E_INVALIDARG)
+        }
+        let norm = name.replace("/", "\\")
+        for part in norm.split("\\") {
+            if part == "." || part == ".." { return .Err(E_INVALIDARG) }
+        }
+        let .Some(base) = filesystem_path(mut state, root) else { return .Err(E_INVALIDARG) }
+        let .Some(pref) = build_pidl_bytes_for_path(base, true, 0u32, FILE_ATTRIBUTE_DIRECTORY.to_u16()) else {
+            return .Err(E_INVALIDARG)
+        }
+        full = trim_end_slashes(base)
+        full.push("\\")
+        full.push(name)
+        prefix = .Some(move pref)
+    }
+    let (list, attrs) = match Shell32BHost.shell_parse_display_name(full, true) {
+        .Ok { pidl, attrs } => (move pidl, attrs)
+        .Err(hr) => return .Err(hr)
+    }
+    if !valid_stream_pidl(list.view_of()) { return .Err(E_INVALIDARG) }
+    match prefix {
+        .None => .Ok((move list, attrs))
+        .Some(pref) => {
+            let .Some(off) = pidl_find_child_offset(pref.view_of(), list.view_of()) else {
+                return .Err(E_INVALIDARG)
+            }
+            if off + 2u64 > list.len() || (slice_u16(list.view_of(), off) ?? 0u16) == 0u16 {
+                return .Err(E_INVALIDARG)
+            }
+            .Ok((clone_bytes(list.slice(off, list.len()).view_of()), attrs))
+        }
+    }
+}
+
+priv fn folder_parse(
+    mut state: Shell32BState,
+    this_va: u64,
+    _owner: u64,
+    _ctx: u64,
+    name_va: u64,
+    eaten_va: u64,
+    out_va: u64,
+    attrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    wr_null_out(out_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    if eaten_va != 0u64 { let _ = wr_u32(eaten_va, 0u32) }
+    let units = match input_units_hr(name_va, 32_768u64) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let seg_len: u64 = 0u64
+    for u in units {
+        if u == 92u16 || u == 47u16 {
+            seg_len = 0u64
+        } else {
+            seg_len += 1u64
+            if seg_len > 255u64 { return hresult_from_win32(ERR_FILENAME_EXCED_RANGE) }
+        }
+    }
+    let .Some(input) = utf16_units_to_str_strict(units.view_of()) else { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let (list, flags) = match parse_child(mut state, root.view_of(), input) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let hr = return_pidl(mut state, list.view_of(), out_va)
+    if hr >= 0i32 && attrs_va != 0u64 {
+        let cur = rd_u32(attrs_va) ?? 0u32
+        let _ = wr_u32(attrs_va, cur & flags)
+    }
+    hr
+}
+
+priv fn folder_bind(
+    mut state: Shell32BState,
+    this_va: u64,
+    child_va: u64,
+    _ctx: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    wr_null_out(out_va)
+    if iid_va == 0u64 || child_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let list = match folder_child(mut state, id, child_va) {
+        .Ok(l) => move l
+        .Err(hr) => return hr
+    }
+    if (rd_u16(child_va) ?? 0u16) == 0u16 { return E_INVALIDARG }
+    let clsid = if is_computer(list.view_of()) {
+        CLSID_COMPUTER
+    } else if filesystem_folder(mut state, list.view_of()) {
+        CLSID_FS_FOLDER
+    } else {
+        return hresult_from_win32(ERR_FILE_NOT_FOUND)
+    }
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    let sub = create_folder(mut state, clsid, .Some(move list))
+    return_interface(mut state, sub, iid, out_va)
+}
+
+priv fn folder_storage(
+    mut state: Shell32BState,
+    this_va: u64,
+    child_va: u64,
+    _ctx: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_null_out(out_va)
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    if iid != IID_ISTREAM && iid != IID_ISEQUENTIAL_STREAM { return E_NOINTERFACE }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let list = match folder_child(mut state, id, child_va) {
+        .Ok(l) => move l
+        .Err(hr) => return hr
+    }
+    let .Some(off) = pidl_last_offset(list.view_of()) else { return E_NOINTERFACE }
+    if off + 2u64 >= list.len() { return E_NOINTERFACE }
+    let ty = list[off + 2u64]
+    if ty != PT_VALUE && ty != 0x36u8 { return E_NOINTERFACE }
+    let .Some(name) = filesystem_path(mut state, list.view_of()) else { return E_INVALIDARG }
+    let (hr, stream) = Shell32BHost.sh_create_stream_on_file_w(name, 0x40u32)
+    if hr < 0i32 { return hr }
+    return_interface(mut state, stream, iid, out_va)
+}
+
+priv fn pidl_kind_norm(b: u8) -> u8 {
+    if b == 0x35u8 { PT_FOLDER } else if b == 0x36u8 { PT_VALUE } else { b }
+}
+
+priv fn compare_ids(a: [u8], b: [u8]) -> Result<i32, i32> {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    loop {
+        if ia + 2u64 > a.len() || ib + 2u64 > b.len() { return .Err(E_INVALIDARG) }
+        let ca = (slice_u16(a, ia) ?? 0u16).to_u64()
+        let cb = (slice_u16(b, ib) ?? 0u16).to_u64()
+        if ca == 0u64 || cb == 0u64 {
+            return .Ok(if ca < cb { -1i32 } else if ca > cb { 1i32 } else { 0i32 })
+        }
+        if ca < 3u64 || cb < 3u64 || ia + ca + 2u64 > a.len() || ib + cb + 2u64 > b.len() {
+            return .Err(E_INVALIDARG)
+        }
+        let ka = pidl_kind_norm(a[ia + 2u64])
+        let kb = pidl_kind_norm(b[ib + 2u64])
+        if ka != kb { return .Ok(if ka < kb { -1i32 } else { 1i32 }) }
+        let left = a[ia..(ia + ca)]
+        let right = b[ib..(ib + cb)]
+        if !same_shell_id(left, right) {
+            if ka == PT_FOLDER || ka == PT_VALUE {
+                if decode_pidl_item_fs_name(left) is .Some(x) && decode_pidl_item_fs_name(right) is .Some(y) {
+                    return .Ok(cmp_str_ci(x, y))
+                }
+            }
+            return .Ok(cmp_bytes(left[2u64..left.len()], right[2u64..right.len()]))
+        }
+        ia += ca
+        ib += cb
+    }
+}
+
+priv fn attribute_letters(bits: u16) -> str {
+    let out: str = ""
+    if (bits & 1u16) != 0u16 { out.push("R") }
+    if (bits & 2u16) != 0u16 { out.push("H") }
+    if (bits & 4u16) != 0u16 { out.push("S") }
+    if (bits & 32u16) != 0u16 { out.push("A") }
+    if (bits & 0x800u16) != 0u16 { out.push("C") }
+    out
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    cmp_bytes(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn file_column_order(pid: u32, a: [u8], b: [u8]) -> Result<i32, i32> {
+    let fa = a[2u64] == PT_VALUE || a[2u64] == 0x36u8
+    let fb = b[2u64] == PT_VALUE || b[2u64] == 0x36u8
+    let da = a[2u64] == PT_FOLDER || a[2u64] == 0x35u8
+    let db = b[2u64] == PT_FOLDER || b[2u64] == 0x35u8
+    if (fa || da) && file_names(a).is_none() { return .Err(E_INVALIDARG) }
+    if (fb || db) && file_names(b).is_none() { return .Err(E_INVALIDARG) }
+    if fa != fb { return .Ok(if fa { 1i32 } else { -1i32 }) }
+    if !fa && !(da && db) { return .Ok(0i32) }
+    match pid {
+        4u32 => {
+            if !fa { return .Ok(0i32) }
+            let .Some(na) = decode_pidl_item_fs_name(a) else { return .Err(E_INVALIDARG) }
+            let .Some(nb) = decode_pidl_item_fs_name(b) else { return .Err(E_INVALIDARG) }
+            .Ok(cmp_str_ci(describe_file_type(false, na), describe_file_type(false, nb)))
+        }
+        12u32 => {
+            if !fa { return .Ok(0i32) }
+            .Ok(cmp_u32(slice_u32(a, 4u64) ?? 0u32, slice_u32(b, 4u64) ?? 0u32))
+        }
+        13u32 => {
+            let la = attribute_letters(slice_u16(a, 12u64) ?? 0u16)
+            let lb = attribute_letters(slice_u16(b, 12u64) ?? 0u16)
+            .Ok(cmp_str_lex(la, lb))
+        }
+        14u32 => {
+            let da_t = (slice_u16(a, 8u64) ?? 0u16).to_u32() << 16u32 | (slice_u16(a, 10u64) ?? 0u16).to_u32()
+            let db_t = (slice_u16(b, 8u64) ?? 0u16).to_u32() << 16u32 | (slice_u16(b, 10u64) ?? 0u16).to_u32()
+            .Ok(cmp_u32(db_t, da_t))
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn drive_space_bytes(mut state: Shell32BState, id: u32, child_list: [u8], capacity: bool) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if child_list.len() < 5u64 || (slice_u16(child_list, 0u64) ?? 0u16).to_u64() + 2u64 != child_list.len() {
+        return .Err(E_INVALIDARG)
+    }
+    let ty = child_list[2u64]
+    if folder_clsid(state, id) != CLSID_COMPUTER
+        || (ty != 0x23u8 && ty != 0x25u8 && ty != 0x29u8 && ty != PT_DRIVE1)
+    {
+        return .Err(E_INVALIDARG)
+    }
+    let root = folder_snapshot(mut state, id)?
+    let .Some(abs) = pidl_combine(root.view_of(), child_list) else { return .Err(E_INVALIDARG) }
+    let .Some(name) = filesystem_path(mut state, abs.view_of()) else { return .Err(E_INVALIDARG) }
+    let sp = Shell32BHost.get_disk_free_space_ex_w(name)
+    if !sp.ok { return .Err(hresult_from_win32(sp.err)) }
+    .Ok(if capacity { sp.total } else { sp.available })
+}
+
+priv fn folder_compare(
+    mut state: Shell32BState,
+    this_va: u64,
+    param: u64,
+    left_va: u64,
+    right_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let a: Vec<u8> = if left_va == 0u64 { [0u8, 0u8] } else if read_pidl_bytes(left_va) is .Some(v) { move v } else { return E_INVALIDARG }
+    let b: Vec<u8> = if right_va == 0u64 { [0u8, 0u8] } else if read_pidl_bytes(right_va) is .Some(v) { move v } else { return E_INVALIDARG }
+    let p32 = low_u32(param)
+    let index = p32 & 0xFFFFu32
+    let flags = p32 & 0xFFFF_0000u32
+    let allowed = 0x8000_0000u32 | 0x1000_0000u32
+    if (flags & (allowed ^ 0xFFFF_FFFFu32)) != 0u32 || ((flags & 0x8000_0000u32) != 0u32 && index != 0u32) {
+        return E_INVALIDARG
+    }
+    let .Some(col) = folder_column(folder_clsid(state, id), index) else { return E_INVALIDARG }
+    let av = a.view_of()
+    let bv = b.view_of()
+    let ord_res: Result<i32, i32> = if index == 0u32 {
+        match compare_ids(av, bv) {
+            .Ok(o) => {
+                if o == 0i32 && (flags & 0x8000_0000u32) != 0u32 {
+                    .Ok(cmp_bytes(av, bv))
+                } else {
+                    .Ok(o)
+                }
+            }
+            .Err(hr) => .Err(hr)
+        }
+    } else {
+        let ia: u64 = 0u64
+        let ib: u64 = 0u64
+        let done = false
+        let out_r: Result<i32, i32> = .Ok(0i32)
+        while !done {
+            let ca = (slice_u16(av, ia) ?? 0u16).to_u64()
+            let cb = (slice_u16(bv, ib) ?? 0u16).to_u64()
+            if ca == 0u64 || cb == 0u64 {
+                out_r = .Ok(if ca < cb { -1i32 } else if ca > cb { 1i32 } else { 0i32 })
+                done = true
+            } else if ca < 3u64 || cb < 3u64 || ia + ca + 2u64 > av.len() || ib + cb + 2u64 > bv.len() {
+                out_r = .Err(E_INVALIDARG)
+                done = true
+            } else if (ia + ca + 2u64 < av.len() || ib + cb + 2u64 < bv.len())
+                && same_shell_id(av[ia..(ia + ca)], bv[ib..(ib + cb)])
+            {
+                ia += ca
+                ib += cb
+            } else {
+                let step: Result<i32, i32> = if col.pid == 0u32 {
+                    if same_shell_id(av[ia..(ia + ca)], bv[ib..(ib + cb)]) {
+                        .Ok(0i32)
+                    } else {
+                        match drive_space_bytes(mut state, id, av[ia..av.len()], index == 2u32) {
+                            .Ok(lv) => match drive_space_bytes(mut state, id, bv[ib..bv.len()], index == 2u32) {
+                                .Ok(rv) => .Ok(cmp_u64(lv, rv))
+                                .Err(e) => .Err(e)
+                            }
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                } else {
+                    file_column_order(col.pid, av[ia..(ia + ca)], bv[ib..(ib + cb)])
+                }
+                out_r = match step {
+                    .Ok(0i32) => compare_ids(av[ia..av.len()], bv[ib..bv.len()])
+                    .Ok(o) => .Ok(o)
+                    .Err(e) => .Err(e)
+                }
+                done = true
+            }
+        }
+        out_r
+    }
+    match ord_res {
+        .Ok(o) => i16_to_u16(o.to_i16()).to_i32()
+        .Err(hr) => hr
+    }
+}
+
+priv fn folder_view_obj(
+    mut state: Shell32BState,
+    this_va: u64,
+    _owner: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    view_for_folder(mut state, this_va, iid_va, out_va)
+}
+
+priv fn query_pidl_attrs(mut state: Shell32BState, list: [u8], mask: u32) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if is_empty_pidl(list) { return .Ok(DESKTOP_ATTRIBUTES) }
+    if is_computer(list) { return .Ok(COMPUTER_ATTRIBUTES) }
+    let .Some(name) = filesystem_path(mut state, list) else { return .Err(E_INVALIDARG) }
+    let .Some(off) = pidl_last_offset(list) else { return .Err(E_INVALIDARG) }
+    let last = list[off..list.len()]
+    let ty = if last.len() >= 3u64 { last[2u64] } else { 0u8 }
+    let attrs = if (ty == PT_FOLDER || ty == PT_VALUE || ty == 0x35u8 || ty == 0x36u8) && last.len() >= 16u64 {
+        (slice_u16(last, 12u64) ?? 0u16).to_u32()
+    } else {
+        FILE_ATTRIBUTE_DIRECTORY
+    }
+    if (mask & (SFGAO_VALIDATE | SFGAO_HASSUBFOLDER)) != 0u32 {
+        if Shell32BHost.shell_query_file_sfgao(name, 0u32, SHGFI_ATTRIBUTES) is .Some(sf) {
+            return .Ok(sf)
+        }
+        if (mask & SFGAO_VALIDATE) != 0u32 { return .Err(hresult_from_win32(ERR_FILE_NOT_FOUND)) }
+    }
+    match Shell32BHost.shell_query_file_sfgao(name, attrs, SHGFI_ATTRIBUTES | SHGFI_USEFILEATTRIBUTES) {
+        .Some(sf) => .Ok(sf)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn folder_attributes(
+    mut state: Shell32BState,
+    this_va: u64,
+    count: u32,
+    children_va: u64,
+    mask_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if mask_va == 0u64 { return E_INVALIDARG }
+    let n = count.to_u64()
+    if n > MAX_SELECTION_ITEMS { return E_OUTOFMEMORY }
+    if n != 0u64 && (children_va == 0u64 || !readable(children_va, n * 8u64)) { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let raw_mask = rd_u32(mask_va) ?? 0u32
+    let request = if raw_mask == 0u32 { SFGAO_VALIDATE ^ 0xFFFF_FFFFu32 } else { raw_mask }
+    let bits = request
+    if n == 0u64 {
+        match query_pidl_attrs(mut state, root.view_of(), request) {
+            .Ok(a) => { bits = bits & a }
+            .Err(hr) => return hr
+        }
+    } else {
+        let budget = MAX_SELECTION_BYTES
+        for i in 0u64..n {
+            let cva = rd_u64(children_va + i * 8u64) ?? 0u64
+            let list = match folder_combined(root.view_of(), cva) {
+                .Ok(l) => move l
+                .Err(hr) => return hr
+            }
+            if list.len() > budget { return E_OUTOFMEMORY }
+            budget -= list.len()
+            match query_pidl_attrs(mut state, list.view_of(), request) {
+                .Ok(a) => { bits = bits & a }
+                .Err(hr) => return hr
+            }
+        }
+    }
+    let _ = wr_u32(mask_va, bits & (SFGAO_VALIDATE ^ 0xFFFF_FFFFu32))
+    S_OK
+}
+
+priv fn item_associations(mut state: Shell32BState, abs: [u8], owner: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(off) = pidl_last_offset(abs) else { return E_INVALIDARG }
+    let .Some(path) = filesystem_path(mut state, abs) else { return E_NOINTERFACE }
+    if off + 2u64 >= abs.len() { return E_NOINTERFACE }
+    let ty = abs[off + 2u64]
+    let name: str = if ty == PT_VALUE || ty == 0x36u8 {
+        let leaf = shell_item_leaf_name(path)
+        if str_rsplit_dot(leaf) is .Some((_, suf)) && !suf.is_empty() {
+            ".$suf"
+        } else {
+            "*"
+        }
+    } else if ty == PT_FOLDER || ty == 0x35u8 {
+        "Directory"
+    } else if ty == 0x23u8 || ty == 0x25u8 || ty == 0x29u8 || ty == PT_DRIVE1 {
+        "Drive"
+    } else {
+        return E_NOINTERFACE
+    }
+    let scratch = heap_alloc_raw(mut state, 32u64, false)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_guid(scratch, CLSID_ASSOCIATIONS)
+    let _ = wr_guid(scratch + 16u64, IID_ASSOCIATIONS)
+    let (hr, query) = Shell32BHost.assoc_create(scratch, scratch + 16u64)
+    heap_free_raw(mut state, scratch)
+    if hr < 0i32 || query == 0u64 { return if hr < 0i32 { hr } else { E_NOINTERFACE } }
+    let val_va = alloc_scratch_str_w(mut state, name)
+    if val_va == 0u64 {
+        let _ = com_release(mut state, query)
+        return E_OUTOFMEMORY
+    }
+    let args: [u64; 4] = [0u64, val_va, 0u64, owner]
+    let hr2 = match com_call_raw(mut state, query, 3u64, args) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    heap_free_raw(mut state, val_va)
+    if hr2 < 0i32 {
+        let _ = com_release(mut state, query)
+        return hr2
+    }
+    let _ = wr_u64(out_va, query)
+    S_OK
+}
+
+priv fn folder_ui(
+    mut state: Shell32BState,
+    this_va: u64,
+    owner: u64,
+    count: u32,
+    children_va: u64,
+    iid_va: u64,
+    _reserved: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    wr_null_out(out_va)
+    if iid_va == 0u64 || count == 0u32 || children_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    if iid == IID_DATA_OBJECT || is_menu_iid(iid) {
+        let rva = alloc_scratch_bytes(mut state, root.view_of())
+        if rva == 0u64 { return E_OUTOFMEMORY }
+        let hr = if iid == IID_DATA_OBJECT {
+            cidl_data_create_from_id_array(mut state, rva, count, children_va, out_va)
+        } else {
+            menu_for_selection(mut state, this_va, owner, rva, count, children_va, iid, out_va)
+        }
+        heap_free_raw(mut state, rva)
+        return hr
+    }
+    if count == 1u32 && (iid == IID_EXTRACT_W || iid == IID_EXTRACT_A || iid == IID_ASSOCIATIONS) {
+        if !readable(children_va, 8u64) { return E_INVALIDARG }
+        let abs = match folder_combined(root.view_of(), rd_u64(children_va) ?? 0u64) {
+            .Ok(l) => move l
+            .Err(hr) => return hr
+        }
+        if iid == IID_ASSOCIATIONS {
+            return item_associations(mut state, abs.view_of(), owner, out_va)
+        }
+        let (hr, obj) = Shell32BHost.shell_pidl_extractor(abs.view_of(), iid)
+        if hr >= 0i32 { let _ = wr_u64(out_va, obj) }
+        return hr
+    }
+    E_NOINTERFACE
+}
+
+priv fn extension_tail(leaf: str) -> Option<str> {
+    if leaf.starts_with(".") { return .None }
+    let .Some((stem, suf)) = str_rsplit_dot(leaf) else { return .None }
+    if suf.is_empty() || str_find_byte(suf, 32u8).is_some() { return .None }
+    .Some(leaf[stem.len()..leaf.len()].clone())
+}
+
+priv fn hidden_extension(mut state: Shell32BState, leaf: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(ext) = extension_tail(leaf) else { return .None }
+    let scratch = heap_alloc_raw(mut state, 4u64, false)
+    if scratch == 0u64 { return .None }
+    let _ = wr_u32(scratch, SSF_SHOWEXTENSIONS)
+    let saved = get_last_error()
+    sh_get_settings(mut state, scratch, SSF_SHOWEXTENSIONS)
+    set_last_error(saved)
+    let val = rd_u32(scratch) ?? SSF_SHOWEXTENSIONS
+    heap_free_raw(mut state, scratch)
+    if (val & SSF_SHOWEXTENSIONS) == 0u32 { .Some(ext) } else { .None }
+}
+
+priv fn folder_name(
+    mut state: Shell32BState,
+    this_va: u64,
+    child_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let list: Vec<u8> = if child_va == 0u64 {
+        move root
+    } else {
+        match folder_combined(root.view_of(), child_va) {
+            .Ok(l) => move l
+            .Err(hr) => return hr
+        }
+    }
+    let parsing = (flags & 0x8000u32) != 0u32
+    let in_folder = (flags & 1u32) != 0u32
+    let display: str = if is_computer(list.view_of()) {
+        if parsing { COMPUTER_PARSE_NAME.clone() } else { "This PC" }
+    } else if is_empty_pidl(list.view_of()) && (!parsing || in_folder) {
+        "Desktop"
+    } else {
+        let .Some(name) = filesystem_path(mut state, list.view_of()) else { return E_INVALIDARG }
+        if parsing && !in_folder {
+            name
+        } else {
+            let leaf = shell_item_leaf_name(name)
+            let is_file = if pidl_last_offset(list.view_of()) is .Some(o) && o + 2u64 < list.len() {
+                list[o + 2u64] == PT_VALUE || list[o + 2u64] == 0x36u8
+            } else {
+                false
+            }
+            if is_file && !parsing && (in_folder || flags == 0u32) {
+                if hidden_extension(mut state, leaf) is .Some(ext) {
+                    leaf = leaf[0u64..(leaf.len() - ext.len())].clone()
+                }
+            }
+            leaf
+        }
+    }
+    write_strret(mut state, out_va, display)
+}
+
+priv fn from_find_data(data: [u8], flags: u32) -> Option<Vec<u8>> needs { Shell32BHost } {
+    if data.len() < 592u64 { return .None }
+    let attrs = slice_u32(data, 0u64) ?? 0u32
+    let dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let filter = if dir { SHCONTF_FOLDERS } else { SHCONTF_NONFOLDERS }
+    if (flags & filter) == 0u32 || ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0u32 && (flags & SHCONTF_INCLUDEHIDDEN) == 0u32) {
+        return .None
+    }
+    let units: Vec<u16> = Vec.new()
+    for i in 0u64..260u64 {
+        let u = slice_u16(data, 44u64 + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let .Some(name) = utf16_units_to_str_strict(units.view_of()) else { return .None }
+    if name.is_empty() || name == "." || name == ".." { return .None }
+    let size = if dir { 0u32 } else { slice_u32(data, 32u64) ?? 0u32 }
+    let list: Vec<u8> = Vec.new()
+    append_pidl_fs_item(mut list, name, dir, size, attrs.to_u16())
+    let lo = (slice_u32(data, 20u64) ?? 0u32).to_u64()
+    let hi = (slice_u32(data, 24u64) ?? 0u32).to_u64()
+    let ft = lo | (hi << 32u64)
+    if Shell32BHost.filetime_to_dos_datetime(ft) is .Some((d, t)) {
+        list[8u64] = (d & 0xFFu16).to_u8()
+        list[9u64] = ((d >> 8u16) & 0xFFu16).to_u8()
+        list[10u64] = (t & 0xFFu16).to_u8()
+        list[11u64] = ((t >> 8u16) & 0xFFu16).to_u8()
+    }
+    list.push(0u8)
+    list.push(0u8)
+    .Some(move list)
+}
+
+priv fn folder_rename(
+    mut state: Shell32BState,
+    this_va: u64,
+    _owner: u64,
+    child_va: u64,
+    name_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    wr_null_out(out_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let item = match pidl_single_child(child_va) {
+        .Ok(it) => move it
+        .Err(hr) => return hr
+    }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    if folder_clsid(state, id) == CLSID_COMPUTER || item[2u64] == PT_GUID { return E_FAIL }
+    if file_names(item.view_of()).is_none() { return E_INVALIDARG }
+    let units = match input_units_hr(name_va, 256u64) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let .Some(new_name) = utf16_units_to_str_strict(units.view_of()) else { return E_INVALIDARG }
+    for c in new_name.chars() {
+        if is_invalid_component_char(c) { return hresult_from_win32(ERR_CANCELLED) }
+    }
+    if new_name.is_empty()
+        || new_name.byte(new_name.len() - 1u64) == 32u8
+        || new_name.byte(new_name.len() - 1u64) == 46u8
+        || is_device_component(new_name)
+    {
+        return hresult_from_win32(ERR_INVALID_NAME)
+    }
+    let root = match folder_snapshot(mut state, id) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    let .Some(parent) = filesystem_path(mut state, root.view_of()) else { return E_INVALIDARG }
+    let item_z = clone_bytes(item.view_of())
+    item_z.push(0u8)
+    item_z.push(0u8)
+    let .Some(abs_src) = pidl_combine(root.view_of(), item_z.view_of()) else { return E_INVALIDARG }
+    let .Some(source) = filesystem_path(mut state, abs_src.view_of()) else { return E_INVALIDARG }
+    if (flags & 0x8000u32) == 0u32 && (item[2u64] == PT_VALUE || item[2u64] == 0x36u8) {
+        let leaf = shell_item_leaf_name(source)
+        if hidden_extension(mut state, leaf) is .Some(ext) {
+            for c in ext.chars() {
+                if is_invalid_component_char(c) { return E_INVALIDARG }
+            }
+            for u in str_to_u16s(ext) { units.push(u) }
+            if units.len() > 255u64 { return hresult_from_win32(ERR_FILENAME_EXCED_RANGE) }
+            new_name.push(ext)
+        }
+    }
+    let destination = trim_end_slashes(parent)
+    destination.push("\\")
+    destination.push(new_name)
+    if str_to_u16s(destination).len() > 32_767u64 { return hresult_from_win32(ERR_FILENAME_EXCED_RANGE) }
+    match Shell32BHost.vfs_same_host_parent(source, destination) {
+        .None => return E_FAIL
+        .Some(false) => return hresult_from_win32(ERR_ACCESS_DENIED)
+        .Some(true) => {}
+    }
+    let data = match Shell32BHost.get_file_attributes_ex_w(source) {
+        .Found { data592 } => move data592
+        .Err(_) => return E_FAIL
+    }
+    if data.len() < 592u64 { return E_FAIL }
+    let directory = ((slice_u32(data.view_of(), 0u64) ?? 0u32) & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let new_pidl: u64 = 0u64
+    if out_va != 0u64 {
+        let n = std.num.min(units.len(), 259u64)
+        for i in 0u64..260u64 {
+            let u = if i < n { units[i] } else { 0u16 }
+            data[44u64 + i * 2u64] = (u & 0xFFu16).to_u8()
+            data[44u64 + i * 2u64 + 1u64] = ((u >> 8u16) & 0xFFu16).to_u8()
+        }
+        let .Some(bytes) = from_find_data(data.view_of(), SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN) else {
+            return E_INVALIDARG
+        }
+        new_pidl = alloc_cotask_bytes(mut state, bytes.view_of())
+        if new_pidl == 0u64 { return E_OUTOFMEMORY }
+    }
+    if !Shell32BHost.move_file_ex_w(source, destination, 0u32) {
+        free_cotask(mut state, new_pidl)
+        return E_FAIL
+    }
+    if out_va != 0u64 { let _ = wr_u64(out_va, new_pidl) }
+    notify_renamed(mut state, source, destination, directory)
+    S_OK
+}
+
+priv fn folder_default_search(id_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if id_va == 0u64 { return E_POINTER }
+    let _ = wr_guid(id_va, GUID_ZERO)
+    E_NOTIMPL
+}
+
+priv fn folder_enum_searches(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_null_out(out_va)
+    E_NOTIMPL
+}
+
+priv fn folder_default_column(reserved: u32, sort_va: u64, display_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if reserved != 0u32 || sort_va == 0u64 || display_va == 0u64 { return E_INVALIDARG }
+    let _ = wr_u32(sort_va, 0u32)
+    let _ = wr_u32(display_va, 0u32)
+    S_OK
+}
+
+priv fn folder_column_state(state: Shell32BState, this_va: u64, index: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let .Some(col) = folder_column(folder_clsid(state, id), index) else { return E_INVALIDARG }
+    let kind = if col.pid == 14u32 { 3u32 } else { 1u32 }
+    let _ = wr_u32(out_va, 0x10u32 | kind)
+    S_OK
+}
+
+priv fn folder_column_key(state: Shell32BState, this_va: u64, index: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let .Some(col) = folder_column(folder_clsid(state, id), index) else { return E_INVALIDARG }
+    let (fmtid, pid) = if col.pid == 0u32 {
+        (FMTID_VOLUME, if index == 2u32 { 3u32 } else { 2u32 })
+    } else {
+        (FMTID_STORAGE, col.pid)
+    }
+    let _ = wr_guid(out_va, fmtid)
+    let _ = wr_u32(out_va + 16u64, pid)
+    S_OK
+}
+
+priv fn details_text(
+    mut state: Shell32BState,
+    id: u32,
+    pidl_va: u64,
+    index: u32,
+    pid: u32,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let item = pidl_single_child(pidl_va)?
+    if pid == 0u32 {
+        let .Some(full) = read_pidl_bytes(pidl_va) else { return .Err(E_INVALIDARG) }
+        let bytes = drive_space_bytes(mut state, id, full.view_of(), index == 2u32)?
+        if bytes > std.i64.MAX.cast_unsigned() { return .Err(E_FAIL) }
+        let .Some(s) = Shell32BHost.str_format_byte_size_w(bytes.cast_signed()) else { return .Err(E_FAIL) }
+        return .Ok(s)
+    }
+    let ty = item[2u64]
+    let is_file = ty == PT_VALUE || ty == 0x36u8
+    let is_dir = ty == PT_FOLDER || ty == 0x35u8
+    if is_file || is_dir {
+        if file_names(item.view_of()).is_none() { return .Err(E_INVALIDARG) }
+    } else if ty != PT_GUID && ty != 0x23u8 && ty != 0x25u8 && ty != 0x29u8 && ty != PT_DRIVE1 {
+        return .Err(E_INVALIDARG)
+    }
+    match pid {
+        4u32 => {
+            let nm = decode_pidl_item_fs_name(item.view_of()) ?? ""
+            .Ok(describe_file_type(!is_file, nm))
+        }
+        12u32 => {
+            if !is_file { return .Ok("") }
+            let .Some(sz) = slice_u32(item.view_of(), 4u64) else { return .Err(E_INVALIDARG) }
+            let .Some(s) = Shell32BHost.str_format_kb_size_w(sz.to_i64()) else { return .Err(E_FAIL) }
+            .Ok(s)
+        }
+        13u32 => if is_file || is_dir { .Ok(attribute_letters(slice_u16(item.view_of(), 12u64) ?? 0u16)) } else { .Ok("") }
+        14u32 => {
+            if !is_file && !is_dir { return .Ok("") }
+            let d = slice_u16(item.view_of(), 8u64) ?? 0u16
+            let t = slice_u16(item.view_of(), 10u64) ?? 0u16
+            let .Some(ft) = Shell32BHost.dos_datetime_to_filetime(d, t) else { return .Ok("") }
+            let .Some(s) = Shell32BHost.format_local_filetime_short(ft) else { return .Err(E_FAIL) }
+            .Ok(s)
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn folder_details(
+    mut state: Shell32BState,
+    this_va: u64,
+    child_va: u64,
+    index: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    let .Some(col) = folder_column(folder_clsid(state, id), index) else { return E_INVALIDARG }
+    let hr = if child_va == 0u64 {
+        write_strret(mut state, out_va + 8u64, col.heading)
+    } else if col.pid == 10u32 {
+        if pidl_single_child(child_va).is_err() { return E_INVALIDARG }
+        folder_name(mut state, this_va, child_va, 1u32, out_va + 8u64)
+    } else {
+        match details_text(mut state, id, child_va, index, col.pid) {
+            .Ok(text) => write_strret(mut state, out_va + 8u64, text)
+            .Err(e) => e
+        }
+    }
+    if hr >= 0i32 {
+        let _ = wr_i32(out_va, 1i32)
+        let _ = wr_i32(out_va + 4u64, col.width)
+    }
+    hr
+}
+
+priv fn folder_details_ex(
+    mut state: Shell32BState,
+    this_va: u64,
+    child_va: u64,
+    key_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if out_va == 0u64 || key_va == 0u64 { return E_INVALIDARG }
+    let _ = wr_u16(out_va, 0u16)
+    if pidl_single_child(child_va).is_err() { return E_INVALIDARG }
+    let .Some(fmtid) = rd_guid(key_va) else { return E_INVALIDARG }
+    let pid = rd_u32(key_va + 16u64) ?? 0u32
+    let .Some(id) = folder_primary(state, this_va) else { return E_INVALIDARG }
+    if fmtid == FMTID_VOLUME && (pid == 2u32 || pid == 3u32) {
+        let .Some(full) = read_pidl_bytes(child_va) else { return E_INVALIDARG }
+        let bytes = match drive_space_bytes(mut state, id, full.view_of(), pid == 3u32) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let _ = wr_u16(out_va, 21u16)
+        let _ = wr_u64(out_va + 8u64, bytes)
+        return S_OK
+    }
+    if fmtid == FMTID_STORAGE && pid == 4u32 {
+        let text = match details_text(mut state, id, child_va, 0u32, 4u32) {
+            .Ok(t) => t
+            .Err(hr) => return hr
+        }
+        let ptr = Shell32BHost.sys_alloc_string(text)
+        if ptr == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u16(out_va, 8u16)
+        let _ = wr_u64(out_va + 8u64, ptr)
+        return S_OK
+    }
+    let abs = match folder_child(mut state, id, child_va) {
+        .Ok(l) => move l
+        .Err(hr) => return hr
+    }
+    let .Some(name) = filesystem_path(mut state, abs.view_of()) else { return E_INVALIDARG }
+    let (hr, item) = Shell32BHost.shell_create_shell_item_for_pidl(abs.view_of(), name, IID_ISHELL_ITEM2)
+    if hr < 0i32 || item == 0u64 { return if hr < 0i32 { hr } else { E_NOINTERFACE } }
+    let pv_va = heap_alloc_raw(mut state, 24u64, true)
+    if pv_va == 0u64 {
+        let _ = com_release(mut state, item)
+        return E_OUTOFMEMORY
+    }
+    let hr2 = com_call_slot3(mut state, item, 13u64, key_va, pv_va, 0u64)
+    let res = if hr2 < 0i32 {
+        hr2
+    } else if (rd_u16(pv_va) ?? 0u16) == 64u16 {
+        Shell32BHost.init_variant_from_filetime(pv_va + 8u64, out_va)
+    } else {
+        Shell32BHost.prop_variant_to_variant(pv_va, out_va)
+    }
+    let _ = Shell32BHost.prop_variant_clear(pv_va)
+    heap_free_raw(mut state, pv_va)
+    let _ = com_release(mut state, item)
+    res
+}
+

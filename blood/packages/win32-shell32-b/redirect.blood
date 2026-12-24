@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_redirect.rs, adapted from
+// Wine 12.0-rc2 dlls/shell32/shellpath.c (Copyright 1998, 1999, 2000 Juergen
+// Schmied and 2004 Juan Lang) and include/knownfolders.h (Copyright 2010 Hans
+// Leidekker for CodeWeavers). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Redirected shell folder resolution helpers (`wine_redirect`, exported as
+/// `pub fn` helpers for `win32-shell32-core`, `win32-com-shell`, and internal use).
+namespace win32_shell32_b
+
+priv const KEY_USER_SHELL_FOLDERS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+priv const REDIR_DEFAULT_PATH: u32 = 0x0400u32
+priv const REDIR_CREATE: u32 = 0x8000u32
+priv const GUID_DOWNLOADS: str = "{374DE290-123F-4565-9164-39C4925E467B}"
+priv const GUID_LOCAL_LOW: str = "{A520A1A4-1780-4FF6-BD18-167343C5AF16}"
+priv const GUID_SAVED_GAMES: str = "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"
+
+priv const REDIR_COUNT: u64 = 37u64
+// 0xFF = modern known folder (no legacy CSIDL).
+priv const REDIR_CSIDLS: [u8; 37] = [
+    0x02u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Bu8, 0x0Du8, 0x0Eu8, 0x10u8,
+    0x15u8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x1Cu8, 0x20u8, 0x21u8, 0x22u8,
+    0x27u8, 0x2Du8, 0x2Eu8, 0x2Fu8, 0x30u8, 0x35u8, 0x36u8, 0x37u8, 0x3Bu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+priv const REDIR_COMMON: [bool; 37] = [
+    false, false, false, false, false, false, false, false, false, false,
+    false, true, true, true, true, false, false, false, false, false,
+    false, true, true, true, false, true, true, true, false,
+    false, false, false, false, false, false, false, false,
+]
+
+priv const REDIR_KEYS: [str; 37] = [
+    "Programs", "Personal", "Favorites", "StartUp", "Recent",
+    "SendTo", "Start Menu", "My Music", "My Videos", "Desktop",
+    "Templates", "Common Start Menu", "Common Programs", "Common StartUp", "Common Desktop",
+    "AppData", "Local AppData", "Cache", "Cookies", "History",
+    "My Pictures", "Common Templates", "Common Documents", "Common Administrative Tools", "Administrative Tools",
+    "CommonMusic", "CommonPictures", "CommonVideo", "CD Burning",
+    "{56784854-C6CB-462B-8169-88E350ACB882}",
+    GUID_DOWNLOADS,
+    "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}",
+    GUID_LOCAL_LOW,
+    "{DE92C1C7-837F-4F69-A3BB-86E631204A23}",
+    GUID_SAVED_GAMES,
+    "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}",
+    "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}",
+]
+
+priv const REDIR_GUIDS: [str; 37] = [
+    "{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}",
+    "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "{1777F761-68AD-4D8A-87BD-30B759FA33DD}",
+    "{B97D20BB-F46A-4C97-BA10-5E3608430854}",
+    "{AE50C081-EBD2-438A-8655-8A092E34987A}",
+    "{8983036C-27C0-404B-8F08-102D10DCFD74}",
+    "{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}",
+    "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+    "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+    "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "{A63293E8-664E-48DB-A079-DF759E0509F7}",
+    "{A4115719-D62E-491D-AA7C-E74B8BE3B067}",
+    "{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}",
+    "{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}",
+    "{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}",
+    "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}",
+    "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}",
+    "{352481E8-33BE-4251-BA85-6007CAEDCF9D}",
+    "{2B0F765D-C0E9-4171-908E-08A611B84FF6}",
+    "{D9DC8A3B-B784-432E-A781-5A1130A75963}",
+    "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "{B94237E7-57AC-4347-9151-B08C6C32D1F7}",
+    "{ED4824AF-DCE4-45A8-81E2-FC7965083634}",
+    "{D0384E7D-BAC3-4797-8F14-CBA229B392B5}",
+    "{724EF170-A42D-4FEF-9F26-B60E846FBA4F}",
+    "{3214FAB5-9757-4298-BB61-92A9DEAA44FF}",
+    "{B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}",
+    "{2400183A-6185-49FB-A2D8-4A392A602BA3}",
+    "{9E52AB10-F80D-49DF-ACB8-4330F5687855}",
+    "{56784854-C6CB-462B-8169-88E350ACB882}",
+    GUID_DOWNLOADS,
+    "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}",
+    GUID_LOCAL_LOW,
+    "{DE92C1C7-837F-4F69-A3BB-86E631204A23}",
+    GUID_SAVED_GAMES,
+    "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}",
+    "{B7BEDE81-DF94-4682-A7D8-57A52620B86F}",
+]
+
+priv fn redir_denied() -> i32 { hresult_from_win32(ERR_ACCESS_DENIED) }
+priv fn redir_missing() -> i32 { hresult_from_win32(ERR_PATH_NOT_FOUND) }
+priv fn redir_invalid_name() -> i32 { hresult_from_win32(ERR_INVALID_NAME) }
+priv fn redir_bad_data() -> i32 { hresult_from_win32(ERR_INVALID_DATA) }
+priv fn redir_not_dir() -> i32 { hresult_from_win32(ERR_DIRECTORY) }
+priv fn redir_too_long() -> i32 { hresult_from_win32(ERR_FILENAME_EXCED_RANGE) }
+
+priv fn redir_local_path(base_in: str, sub_in: str) -> Result<str, i32> needs { Shell32BHost } {
+    let base = base_in.replace("/", "\\")
+    let sub = sub_in.replace("/", "\\")
+    if base.len() < 3u64 || !is_ascii_alpha(base.byte(0u64))
+        || base.byte(1u64) != 58u8 || base.byte(2u64) != 92u8
+        || sub.starts_with("\\\\")
+    {
+        return .Err(redir_invalid_name())
+    }
+    let tail = base[3u64..base.len()].clone()
+    for part in tail.split("\\") {
+        if part == ".." { return .Err(redir_denied()) }
+        if !part.is_empty() && part != "." && (part.contains("%") || !is_local_component(part)) {
+            return .Err(redir_invalid_name())
+        }
+    }
+    for part in sub.split("\\") {
+        if part == ".." { return .Err(redir_denied()) }
+        if !part.is_empty() && part != "." && (part.contains("%") || !is_local_component(part)) {
+            return .Err(redir_invalid_name())
+        }
+    }
+    let nb = Shell32BHost.path_normalize(base)
+    let full = if sub.is_empty() {
+        nb
+    } else {
+        let nf = Shell32BHost.path_normalize("$nb\\$sub")
+        let same = Shell32BHost.vfs_same_local_mount(nf.clone(), nb)?
+        if !same { return .Err(redir_denied()) }
+        nf
+    }
+    if str_to_u16s(full).len() >= MAX_PATH_CHARS { return .Err(redir_too_long()) }
+    .Ok(full)
+}
+
+priv fn redir_registered(root: u64, name: str) -> Result<Option<str>, i32> needs { Shell32BHost } {
+    let (kind, data) = match Shell32BHost.reg_query_raw_w(root, KEY_USER_SHELL_FOLDERS, name, (MAX_PATH_CHARS * 2u64).to_u32()) {
+        .Ok { kind, data } => (kind, move data)
+        .Err(code) => {
+            if code == ERR_FILE_NOT_FOUND || code == ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            if code == ERR_MORE_DATA { return .Err(redir_too_long()) }
+            return .Err(hresult_from_win32(code))
+        }
+    }
+    if kind != REG_SZ && kind != REG_EXPAND_SZ { return .Ok(.None) }
+    if (data.len() & 1u64) != 0u64 { return .Err(redir_bad_data()) }
+    let count = data.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count { units.push(slice_u16(data.view_of(), i * 2u64) ?? 0u16) }
+    let end = count
+    for i in 0u64..count {
+        if units[i] == 0u16 {
+            end = i
+            break
+        }
+    }
+    for i in end..count {
+        if units[i] != 0u16 { return .Err(redir_bad_data()) }
+    }
+    let .Some(val) = utf16_units_to_str_strict(units[0u64..end]) else { return .Err(redir_bad_data()) }
+    let expanded = if kind == REG_EXPAND_SZ { Shell32BHost.expand_env_str(val) } else { val }
+    .Ok(.Some(expanded))
+}
+
+priv fn redir_ensure_dir(mut state: Shell32BState, path: str, flags: u32) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let created = Shell32BHost.vfs_ensure_redirect_dir(path, flags)?
+    for win_p in created {
+        notify_file_change(mut state, 0x8i32, win_p, .None)
+    }
+    .Ok(())
+}
+
+priv fn redir_resolve_loc(mut state: Shell32BState, base: str, sub: str, flags: u32) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let path = redir_local_path(base, sub)?
+    redir_ensure_dir(mut state, path.clone(), flags)?
+    .Ok(path)
+}
+
+priv fn redir_resolve_idx(mut state: Shell32BState, idx: u64, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let key = REDIR_KEYS[idx]
+    let base: Option<str> = if REDIR_COMMON[idx] { .None } else { redir_registered(HKCU, key)? }
+    let chosen: Option<str> = match base {
+        .Some(v) => .Some(v)
+        .None => redir_registered(HKLM, key)?
+    }
+    let .Some(b) = chosen else { return .Ok(.None) }
+    .Ok(.Some(redir_resolve_loc(mut state, b, sub, flags)?))
+}
+
+pub fn redirect_prepare_directory(mut state: Shell32BState, path_in: str) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let path = Shell32BHost.path_absolute(path_in)
+    if str_to_u16s(path).len() >= MAX_PATH_CHARS { return .Err(redir_too_long()) }
+    if !Shell32BHost.vfs_valid_mutation_path(path.clone()) { return .Err(redir_invalid_name()) }
+    match redir_ensure_dir(mut state, path, REDIR_CREATE) {
+        .Err(hr) => if hr == redir_not_dir() { .Err(redir_missing()) } else { .Err(hr) }
+        .Ok(()) => .Ok(())
+    }
+}
+
+pub fn redirect_create_default(mut state: Shell32BState, base: str, sub: str, flags: u32) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    redir_resolve_loc(mut state, base, sub, flags)
+}
+
+pub fn redirect_csidl(mut state: Shell32BState, id: i32, token: u64, flags: u32, sub: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if token != 0u64 || flags != 0u32 || id < 0i32 || id > 0xFFFFi32 { return .Ok(.None) }
+    let raw_low = (id & 0xFFi32).to_u8()
+    let id_low = if raw_low == 0u8 { 0x10u8 } else { raw_low }
+    for i in 0u64..REDIR_COUNT {
+        if REDIR_CSIDLS[i] == id_low {
+            return redir_resolve_idx(mut state, i, id.cast_unsigned(), sub)
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn redirect_known(mut state: Shell32BState, guid_str: str, token: u64, flags: u32) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if token != 0u64 || (flags & REDIR_DEFAULT_PATH) != 0u32 { return .Ok(.None) }
+    for i in 0u64..REDIR_COUNT {
+        if str_eq_ci(REDIR_GUIDS[i], guid_str) {
+            return redir_resolve_idx(mut state, i, flags, "")
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn redirect_named(mut state: Shell32BState, name: str) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let low = str_to_ascii_lower(name.trim())
+    let key = if low == "desktop" {
+        "Desktop"
+    } else if low == "personal" || low == "my documents" || low == "documents" {
+        "Personal"
+    } else if low == "local appdata" || low == "localappdata" {
+        "Local AppData"
+    } else if low == "localappdatalow" || low == "locallow" {
+        GUID_LOCAL_LOW
+    } else if low == "appdata" || low == "roamingappdata" || low == "roaming appdata" {
+        "AppData"
+    } else if low == "savedgames" || low == "saved games" {
+        GUID_SAVED_GAMES
+    } else if low == "downloads" {
+        GUID_DOWNLOADS
+    } else if low == "pictures" || low == "my pictures" {
+        "My Pictures"
+    } else if low == "music" || low == "my music" {
+        "My Music"
+    } else if low == "videos" || low == "my video" || low == "my videos" {
+        "My Videos"
+    } else if low == "favorites" {
+        "Favorites"
+    } else if low == "common documents" || low == "publicdocuments" {
+        "Common Documents"
+    } else if low == "common desktop" || low == "publicdesktop" {
+        "Common Desktop"
+    } else if low == "startup" {
+        "StartUp"
+    } else {
+        return .Ok(.None)
+    }
+    for i in 0u64..REDIR_COUNT {
+        if REDIR_KEYS[i] == key { return redir_resolve_idx(mut state, i, 0u32, "") }
+    }
+    .Ok(.None)
+}
+
+pub fn redirect_set_user_location(
+    mut state: Shell32BState,
+    csidl: Option<u8>,
+    guid_opt: Option<str>,
+    token: u64,
+    path: str,
+    literal: bool,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if token != 0u64 { return .Err(redir_denied()) }
+    let found: Option<u64> = .None
+    for i in 0u64..REDIR_COUNT {
+        let hit_c = if csidl is .Some(n) { REDIR_CSIDLS[i] != 0xFFu8 && REDIR_CSIDLS[i] == n } else { false }
+        let hit_g = if guid_opt is .Some(g) { str_eq_ci(REDIR_GUIDS[i], g) } else { false }
+        if hit_c || hit_g {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .Err(E_INVALIDARG) }
+    if REDIR_COMMON[idx] { return .Err(redir_denied()) }
+    if path.is_empty() || path.contains("%") { return .Err(E_INVALIDARG) }
+    let full = redir_resolve_loc(mut state, path.clone(), "", 0u32)?
+    Shell32BHost.vfs_check_redirect_writable(full)?
+    let stored = path.clone()
+    let kind = REG_SZ
+    if !literal {
+        if Shell32BHost.path_unexpand_env_w(path.clone()) is .Some(unexp) {
+            if str_eq_ci(Shell32BHost.expand_env_str(unexp.clone()), path) {
+                stored = unexp
+                kind = REG_EXPAND_SZ
+            }
+        }
+    }
+    let bytes: Vec<u8> = []
+    for u in str_to_u16s(stored) { push_u16_le(mut bytes, u) }
+    push_u16_le(mut bytes, 0u16)
+    let st = Shell32BHost.reg_set_key_value_w(HKCU, KEY_USER_SHELL_FOLDERS, REDIR_KEYS[idx], kind, bytes.view_of())
+    if st != ERR_SUCCESS { return .Err(hresult_from_win32(st)) }
+    .Ok(())
+}

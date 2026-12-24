@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/she98.rs (historic NT4/XP/WS03
+// shell32.dll She* path/drive exports and #525 RealDriveTypeFlags).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historic `She*` path/drive exports and `RealDriveTypeFlags` (`#525`).
+namespace win32_shell32_b
+
+priv const SHE_MAX_PATH_SCAN: u64 = 32_768u64
+priv const SHE_MAX_ENV_CHARS: u32 = 0x400u32
+priv const SHE_MAX_ENV_PREFIX: u64 = 0x103u64
+
+priv const DRIVE_NO_ROOT_DIR: i32 = 1i32
+priv const DRIVE_REMOTE: i32 = 4i32
+priv const DRIVE_LFN: i32 = 0x0020i32
+priv const DRIVE_AUTORUN: i32 = 0x0040i32
+priv const DRIVE_AUTOOPEN: i32 = 0x0100i32
+priv const DRIVE_SHELLOPEN: i32 = 0x0400i32
+priv const DRIVE_SECURITY: i32 = 0x0800i32
+priv const DRIVE_COMPRESSED: i32 = 0x1000i32
+priv const DRIVE_ISCOMPRESSIBLE: i32 = 0x2000i32
+
+priv const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008u32
+priv const FILE_FILE_COMPRESSION: u32 = 0x0000_0010u32
+
+priv const FIND_DATAW_FILENAME_OFF: u64 = 44u64
+priv const FIND_DATAW_ALTNAME_OFF: u64 = 564u64
+priv const FIND_DATAW_ALTNAME_CHARS: u64 = 14u64
+
+priv const SCS_DOS_BINARY: u32 = 1u32
+priv const SCS_WOW_BINARY: u32 = 2u32
+
+priv fn she_path_offset_units(units: [u16]) -> u32 {
+    if units.len() == 0u64 { return std.u32.MAX }
+    if units.len() >= 2u64 && units[1u64] == 58u16 {
+        if units.len() == 2u64 || units[2u64] == 92u16 || units[2u64] == 47u16 {
+            return 2u32
+        }
+    }
+    if units.len() >= 2u64 && units[0u64] == 92u16 && units[1u64] == 92u16 {
+        let slashes: u32 = 0u32
+        for idx in 0u64..units.len() {
+            let ch = units[idx]
+            if ch == 92u16 || ch == 47u16 {
+                slashes += 1u32
+                if slashes == 4u32 { return idx.to_u32() }
+            }
+        }
+        if slashes == 3u32 { return units.len().to_u32() }
+    }
+    std.u32.MAX
+}
+
+priv fn read_find_wide_field(buf: [u8], off: u64, max_chars: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0u64..max_chars {
+        let pos = off + i * 2u64
+        if pos + 2u64 > buf.len() { break }
+        let u = slice_u16(buf, pos) ?? 0u16
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    move out
+}
+
+priv fn shorten_path_units(raw: [u16], b_short: i32) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let stripped: Vec<u16> = Vec.with_capacity(raw.len())
+    for c in raw {
+        if c != 34u16 { stripped.push(c) }
+    }
+    let lead = stripped.len()
+    for i in 0u64..stripped.len() {
+        if stripped[i] != 32u16 {
+            lead = i
+            break
+        }
+    }
+    let p_len = stripped.len() - lead
+    let p_vec = stripped.slice(lead, stripped.len())
+    let off_u32 = she_path_offset_units(p_vec.view_of())
+    if off_u32 == std.u32.MAX { return .Some(move stripped) }
+    let off = off_u32.to_u64()
+    let root_len = if off < p_len { off + 1u64 } else { off }
+    if root_len >= MAX_PATH_CHARS { return .None }
+    let out: Vec<u16> = Vec.with_capacity(MAX_PATH_CHARS)
+    for i in 0u64..root_len { out.push(p_vec[i]) }
+    let saved = get_last_error()
+    let pos = root_len
+    while pos < p_len {
+        let next_sep: Option<u64> = .None
+        for i in pos..p_len {
+            if p_vec[i] == 92u16 {
+                next_sep = .Some(i)
+                break
+            }
+        }
+        let comp_end = next_sep ?? p_len
+        let orig_comp = p_vec.slice(pos, comp_end)
+        let chosen = clone_u16s(orig_comp.view_of())
+        if !orig_comp.is_empty() {
+            let prefix_str = utf16_units_to_str_lossy(p_vec[0u64..comp_end])
+            if Shell32BHost.find_first_file_w(prefix_str) is .Found { handle, data } {
+                Shell32BHost.find_close(handle)
+                let field: Vec<u16> = if b_short != 0i32 {
+                    read_find_wide_field(data.view_of(), FIND_DATAW_ALTNAME_OFF, FIND_DATAW_ALTNAME_CHARS)
+                } else {
+                    let rn = read_find_wide_field(data.view_of(), FIND_DATAW_FILENAME_OFF, MAX_PATH_CHARS)
+                    if rn.is_empty() {
+                        move rn
+                    } else if utf16_units_to_str_strict(p_vec[0u64..comp_end]) is .Some(full_s)
+                        && utf16_units_to_str_strict(rn.view_of()) is .Some(want_s)
+                    {
+                        match Shell32BHost.canonical_entry_name(full_s, want_s) {
+                            .Some(canon) => str_to_u16s(canon)
+                            .None => move rn
+                        }
+                    } else {
+                        move rn
+                    }
+                }
+                if !field.is_empty() { chosen = move field }
+            }
+        }
+        if out.len() + chosen.len() >= MAX_PATH_CHARS {
+            set_last_error(saved)
+            return .None
+        }
+        for c in chosen { out.push(c) }
+        if next_sep is .Some(sep) {
+            if out.len() + 1u64 >= MAX_PATH_CHARS {
+                set_last_error(saved)
+                return .None
+            }
+            out.push(92u16)
+            pos = sep + 1u64
+        } else {
+            break
+        }
+    }
+    set_last_error(saved)
+    .Some(move out)
+}
+
+priv fn search_path_single(name: [u16]) -> Option<Vec<u16>> needs { Shell32BHost } {
+    if name.len() == 0u64 || name.len() >= MAX_PATH_CHARS { return .None }
+    let s = utf16_units_to_str_lossy(name)
+    let .Some(found) = Shell32BHost.search_path_w(s) else { return .None }
+    let u = str_to_u16s(found)
+    if u.is_empty() || u.len() >= MAX_PATH_CHARS { .None } else { .Some(move u) }
+}
+
+priv fn search_path_programs(base: [u16]) -> Option<Vec<u16>> needs { Shell32BHost } {
+    let prof = Shell32BHost.get_profile_string_w("windows", "programs")
+    if prof.is_empty() { return .None }
+    let exts = prof.split(" ")
+    for ext in exts {
+        if ext.is_empty() { continue }
+        let ext_u = str_to_u16s(ext)
+        if base.len() + 1u64 + ext_u.len() >= MAX_PATH_CHARS { continue }
+        let cand: Vec<u16> = Vec.with_capacity(base.len() + 1u64 + ext_u.len())
+        for c in base { cand.push(c) }
+        cand.push(46u16)
+        for c in ext_u { cand.push(c) }
+        if search_path_single(cand.view_of()) is .Some(hit) { return .Some(move hit) }
+    }
+    .None
+}
+
+priv fn needs_quotes_u16(c: u16) -> bool {
+    c == 0x20u16 || c == 0x22u16 || c == 0x2Cu16 || c == 0x3Bu16 || c == 0x5Eu16
+}
+
+priv fn check_escapes_vec(move staged: Vec<u16>, cap: u64) -> Vec<u16> {
+    let has = false
+    for c in staged.view_of() {
+        if needs_quotes_u16(c) {
+            has = true
+            break
+        }
+    }
+    if !has || staged.len() + 3u64 > cap { return move staged }
+    let out: Vec<u16> = Vec.with_capacity(staged.len() + 2u64)
+    out.push(34u16)
+    for c in staged { out.push(c) }
+    out.push(34u16)
+    move out
+}
+
+/// `shell32.dll!RealDriveTypeFlags` (`#525`).
+pub fn real_drive_type_flags(i_drive: i32, ok_to_hit_net: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if i_drive < 0i32 || i_drive >= 26i32 { return DRIVE_NO_ROOT_DIR }
+    let saved = get_last_error()
+    let dtype = Shell32BHost.real_drive_type(i_drive, ok_to_hit_net != 0i32)
+    if dtype == DRIVE_NO_ROOT_DIR {
+        set_last_error(saved)
+        return DRIVE_NO_ROOT_DIR
+    }
+    let b = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte((65i32 + i_drive).to_u8())
+    b.push_byte(58u8)
+    b.push_byte(92u8)
+    let root = b.to_str() catch { std.Malformed { .. } => "A:\\" }
+    let flags = dtype
+    if dtype != DRIVE_REMOTE {
+        flags = flags | DRIVE_SHELLOPEN
+        if Shell32BHost.get_file_attributes_w("${root}autorun.inf") != INVALID_FILE_ATTRIBUTES {
+            flags = flags | DRIVE_AUTOOPEN | DRIVE_AUTORUN
+        }
+    }
+    let vi = Shell32BHost.get_volume_info_w(root.clone())
+    let max_comp = if vi.ok { vi.max_component } else { 13u32 }
+    let fs_flags = if vi.ok { vi.fs_flags } else { 0u32 }
+    if (fs_flags & FILE_FILE_COMPRESSION) != 0u32 {
+        flags = flags | DRIVE_ISCOMPRESSIBLE
+        let attr = Shell32BHost.get_file_attributes_w(root)
+        if attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_COMPRESSED) != 0u32 {
+            flags = flags | DRIVE_COMPRESSED
+        }
+    }
+    if max_comp > 12u32 { flags = flags | DRIVE_LFN }
+    if (fs_flags & FILE_PERSISTENT_ACLS) != 0u32 { flags = flags | DRIVE_SECURITY }
+    set_last_error(saved)
+    flags
+}
+
+/// `shell32.dll!SheGetPathOffsetW`.
+pub fn she_get_path_offset_w(path_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(units) = checked_units_u16(path_va, SHE_MAX_PATH_SCAN) else { return std.u32.MAX }
+    if units.len() == SHE_MAX_PATH_SCAN { return std.u32.MAX }
+    she_path_offset_units(units.view_of())
+}
+
+/// `shell32.dll!SheGetCurDrive`.
+pub fn she_get_cur_drive() -> u32 needs { Shell32BHost } {
+    let cur = Shell32BHost.get_cwd()
+    if cur.len() >= 2u64 && cur.byte(1u64) == 58u8 && is_ascii_alpha(cur.byte(0u64)) {
+        return (ascii_upper(cur.byte(0u64)) - 65u8).to_u32()
+    }
+    let units = str_to_u16s(cur)
+    let first = if units.is_empty() { 0u32 } else { units[0u64].to_u32() }
+    wrap_sub_u32(first, 65u32)
+}
+
+priv fn she_full_path_drive_w(drive: u32, buf_size: u32, buf_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(dir_s) = Shell32BHost.she_get_dir_w(drive) else { return 1u32 }
+    let out = str_to_u16s(dir_s)
+    if out.len() > 3u64 && out[out.len() - 1u64] != 92u16 {
+        if out.len() + 1u64 >= MAX_PATH_CHARS { return 1u32 }
+        out.push(92u16)
+    }
+    let cap = if buf_size == 0u32 { MAX_PATH_CHARS } else { std.num.min(buf_size.to_u64(), MAX_PATH_CHARS) }
+    if out.len() + 1u64 > cap || !wr_wide_z_checked(buf_va, out.view_of()) { return 1u32 }
+    0u32
+}
+
+/// `shell32.dll!SheFullPathW`.
+pub fn she_full_path_w(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if fname_va == 0u64 || buf_va == 0u64 { return 1u32 }
+    let .Ok(units) = checked_units_u16(fname_va, SHE_MAX_PATH_SCAN) else { return 1u32 }
+    if units.len() == SHE_MAX_PATH_SCAN { return 1u32 }
+    if units.is_empty() { return she_full_path_drive_w(0u32, buf_size, buf_va) }
+    if units.len() == 2u64 && units[1u64] == 58u16 {
+        if units[0u64] > 0x7Fu16 || !is_ascii_alpha(units[0u64].to_u8()) { return 1u32 }
+        let drive = (ascii_upper(units[0u64].to_u8()) - 65u8 + 1u8).to_u32()
+        return she_full_path_drive_w(drive, buf_size, buf_va)
+    }
+    if buf_size == 0u32 { return 1u32 }
+    let src_s = utf16_units_to_str_lossy(units.view_of())
+    let .Some(full) = Shell32BHost.get_full_path_name_w(src_s) else { return 1u32 }
+    let out = str_to_u16s(full)
+    if out.is_empty() || out.len() + 1u64 > buf_size.to_u64() { return 1u32 }
+    if !wr_wide_z_checked(buf_va, out.view_of()) { return 1u32 }
+    0u32
+}
+
+priv fn she_full_path_drive_a(drive: u32, buf_size: u32, buf_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(raw) = Shell32BHost.she_get_dir_a(drive) else { return 1u32 }
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    let out = raw.slice(0u64, end)
+    if out.len() > 3u64 && out[out.len() - 1u64] != 92u8 {
+        if out.len() + 1u64 >= MAX_PATH_CHARS { return 1u32 }
+        out.push(92u8)
+    }
+    let cap = if buf_size == 0u32 { MAX_PATH_CHARS } else { std.num.min(buf_size.to_u64(), MAX_PATH_CHARS) }
+    if out.len() + 1u64 > cap || !wr_ansi_bytes_z_checked(buf_va, out.view_of()) { return 1u32 }
+    0u32
+}
+
+/// `shell32.dll!SheFullPathA`.
+pub fn she_full_path_a(fname_va: u64, buf_size: u32, buf_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if fname_va == 0u64 || buf_va == 0u64 { return 1u32 }
+    let .Ok(bytes) = checked_units_u8(fname_va, SHE_MAX_PATH_SCAN) else { return 1u32 }
+    if bytes.len() == SHE_MAX_PATH_SCAN { return 1u32 }
+    if bytes.is_empty() { return she_full_path_drive_a(0u32, buf_size, buf_va) }
+    if bytes.len() == 2u64 && bytes[1u64] == 58u8 {
+        if !is_ascii_alpha(bytes[0u64]) { return 1u32 }
+        let drive = (ascii_upper(bytes[0u64]) - 65u8 + 1u8).to_u32()
+        return she_full_path_drive_a(drive, buf_size, buf_va)
+    }
+    if buf_size == 0u32 { return 1u32 }
+    let .Some(full) = Shell32BHost.get_full_path_name_a(bytes.view_of()) else { return 1u32 }
+    if full.is_empty() || full.len() + 1u64 > buf_size.to_u64() { return 1u32 }
+    if !wr_ansi_bytes_z_checked(buf_va, full.view_of()) { return 1u32 }
+    0u32
+}
+
+/// `shell32.dll!SheGetDirExW`.
+pub fn she_get_dir_ex_w(drive_va: u64, len_va: u64, cur_dir_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(len_va, 4u64) || !writable(len_va, 4u64) { return WIN32_FALSE }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if drive_va == 0u64 {
+        let .Some(cur_s) = Shell32BHost.get_current_directory_w() else { return WIN32_FALSE }
+        let u = str_to_u16s(cur_s)
+        let req = u.len() + 1u64
+        if req > cap {
+            let _ = wr_u32(len_va, req.to_u32())
+            return WIN32_TRUE
+        }
+        if !wr_wide_z_checked(cur_dir_va, u.view_of()) { return WIN32_FALSE }
+        let _ = wr_u32(len_va, u.len().to_u32())
+        return WIN32_TRUE
+    }
+    let .Ok(units) = checked_units_u16(drive_va, SHE_MAX_PATH_SCAN) else { return WIN32_FALSE }
+    if units.len() == SHE_MAX_PATH_SCAN { return WIN32_FALSE }
+    let off_u32 = she_path_offset_units(units.view_of())
+    if off_u32 == std.u32.MAX || off_u32.to_u64() >= SHE_MAX_ENV_PREFIX { return WIN32_FALSE }
+    let off = off_u32.to_u64()
+    let prefix_s = utf16_units_to_str_lossy(units[0u64..off])
+    let saved = get_last_error()
+    let env_opt = Shell32BHost.get_env_var_w("=$prefix_s", SHE_MAX_ENV_CHARS)
+    set_last_error(saved)
+    let resolved: Option<Vec<u16>> = if env_opt is .Some(ev) && !ev.is_empty() {
+        let eu = str_to_u16s(ev)
+        if eu.len() < SHE_MAX_ENV_CHARS.to_u64() { .Some(move eu) } else { .None }
+    } else {
+        .None
+    }
+    let final_res: Option<Vec<u16>> = match resolved {
+        .Some(v) => .Some(move v)
+        .None => {
+            if off == 2u64 && units[1u64] == 58u16 && units[0u64] <= 0x7Fu16 && is_ascii_alpha(units[0u64].to_u8()) {
+                let cur = Shell32BHost.get_cwd()
+                let target = ascii_upper(units[0u64].to_u8())
+                if cur.len() >= 2u64 && cur.byte(1u64) == 58u8 && ascii_upper(cur.byte(0u64)) == target {
+                    .Some(str_to_u16s(cur))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    if final_res is .Some(val) {
+        if val.len() + 1u64 > cap {
+            let _ = wr_u32(len_va, (val.len() + 1u64).to_u32())
+            return WIN32_FALSE
+        }
+        return if wr_wide_z_checked(cur_dir_va, val.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    let fb: Vec<u16> = Vec.with_capacity(off + 1u64)
+    for i in 0u64..off { fb.push(units[i]) }
+    fb.push(92u16)
+    if fb.len() + 1u64 > cap { return WIN32_FALSE }
+    if wr_wide_z_checked(cur_dir_va, fb.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll!SheShortenPathW`.
+pub fn she_shorten_path_w(path_va: u64, b_short: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(units) = checked_units_u16(path_va, SHE_MAX_PATH_SCAN) else { return WIN32_FALSE }
+    if units.len() == SHE_MAX_PATH_SCAN { return WIN32_FALSE }
+    let .Some(out) = shorten_path_units(units.view_of(), b_short) else { return WIN32_FALSE }
+    if wr_wide_z_checked(path_va, out.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll!SheShortenPathA`.
+pub fn she_shorten_path_a(path_va: u64, b_short: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(bytes) = checked_units_u8(path_va, MAX_PATH_CHARS) else { return WIN32_FALSE }
+    if bytes.len() == MAX_PATH_CHARS { return WIN32_FALSE }
+    let .Some(wide) = Shell32BHost.mb_to_wide(bytes.view_of()) else { return WIN32_FALSE }
+    let .Some(out_w) = shorten_path_units(wide.view_of(), b_short) else { return WIN32_FALSE }
+    let .Some(out_b) = Shell32BHost.wide_to_mb(out_w.view_of()) else { return WIN32_FALSE }
+    if out_b.len() >= MAX_PATH_CHARS { return WIN32_FALSE }
+    if wr_ansi_bytes_z_checked(path_va, out_b.view_of()) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll!SheConvertPathW`.
+pub fn she_convert_path_w(app_va: u64, file_va: u64, cch_app: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let cap = cch_app.to_u64()
+    if app_va == 0u64 || cap == 0u64 { return WIN32_FALSE }
+    let .Ok(orig) = checked_units_u16(app_va, cap) else { return WIN32_FALSE }
+    if orig.len() == cap { return WIN32_FALSE }
+    let app_part: Vec<u16> = []
+    let in_quotes = false
+    let stop_idx = orig.len()
+    for idx in 0u64..orig.len() {
+        let ch = orig[idx]
+        if ch == 32u16 && !in_quotes {
+            stop_idx = idx
+            break
+        }
+        if ch == 34u16 {
+            in_quotes = !in_quotes
+        } else {
+            app_part.push(ch)
+        }
+    }
+    let tail = orig.slice(stop_idx, orig.len())
+    let saved = get_last_error()
+    let has_dot = false
+    for c in app_part.view_of() {
+        if c == 46u16 {
+            has_dot = true
+            break
+        }
+    }
+    let qualified: Option<Vec<u16>> = if she_path_offset_units(app_part.view_of()) != std.u32.MAX {
+        .Some(move app_part)
+    } else if app_part.is_empty() || app_part.len() >= MAX_PATH_CHARS {
+        .None
+    } else if has_dot {
+        search_path_single(app_part.view_of())
+    } else {
+        search_path_programs(app_part.view_of())
+    }
+    let .Some(app_path) = qualified else {
+        set_last_error(saved)
+        return WIN32_FALSE
+    }
+    let bt_opt = Shell32BHost.get_binary_type_w(utf16_units_to_str_lossy(app_path.view_of()))
+    let converted = WIN32_FALSE
+    let is_legacy = match bt_opt {
+        .None => true
+        .Some(bt) => bt == SCS_DOS_BINARY || bt == SCS_WOW_BINARY
+    }
+    if is_legacy {
+        if shorten_path_units(app_path.view_of(), WIN32_TRUE) is .Some(sh) {
+            app_path = move sh
+        }
+        if file_va != 0u64 { let _ = she_shorten_path_w(file_va, WIN32_TRUE) }
+        converted = WIN32_TRUE
+    }
+    set_last_error(saved)
+    if app_path.len() >= cap {
+        let take = cap - 1u64
+        let _ = wr_wide_z_checked(app_va, app_path[0u64..take])
+        return WIN32_FALSE
+    }
+    let escaped = check_escapes_vec(move app_path, cap)
+    let rem = sat_sub64(cap, escaped.len())
+    if tail.len() + 1u64 <= rem {
+        for c in tail { escaped.push(c) }
+        if !wr_wide_z_checked(app_va, escaped.view_of()) { return WIN32_FALSE }
+        converted
+    } else {
+        let take = sat_sub64(rem, 1u64)
+        for i in 0u64..take { escaped.push(tail[i]) }
+        let _ = wr_wide_z_checked(app_va, escaped.view_of())
+        WIN32_FALSE
+    }
+}

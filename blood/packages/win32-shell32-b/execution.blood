@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_execution.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/shlexec.c (Copyright 1998 Marcus Meissner,
+// 2002 Eric Pouech) and dlls/shell32/{control,shellord,shell32_main}.c.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy shell execution, RunDLL, Control Panel cache, and environment entry
+/// points (`wine_execution`).
+namespace win32_shell32_b
+
+/// `shell32.dll!#127` (`SHWinHelp`).
+pub fn sh_win_help(hwnd: u64, file_va: u64, command: u32, data: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !dialog_valid_owner(hwnd) { return WIN32_FALSE }
+    Shell32BHost.win_help_w(hwnd, file_va, command, data)
+}
+
+/// `shell32.dll!RegenerateUserEnvironment`.
+pub fn regenerate_user_environment(out_va: u64, update_self: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !writable(out_va, 8u64) {
+        set_last_error(if out_va == 0u64 { ERR_INVALID_PARAMETER } else { ERR_NOACCESS })
+        return WIN32_FALSE
+    }
+    let (tok_ok, token) = Shell32BHost.open_current_process_token(0x000Au32)
+    if !tok_ok { return WIN32_FALSE }
+    let (blk_ok, block) = Shell32BHost.create_environment_block(token, true)
+    let err = get_last_error()
+    let _ = Shell32BHost.close_handle(token)
+    if !blk_ok {
+        set_last_error(err)
+        return WIN32_FALSE
+    }
+    if update_self != 0i32 && !Shell32BHost.set_environment_strings_w(block) {
+        let e2 = get_last_error()
+        let _ = Shell32BHost.destroy_environment_block(block)
+        set_last_error(e2)
+        return WIN32_FALSE
+    }
+    let _ = wr_u64(out_va, block)
+    WIN32_TRUE
+}
+
+priv fn cmd_separator(units: [u16]) -> Option<u64> {
+    let quote: u16 = 0u16
+    let escaped = false
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if escaped {
+            escaped = false
+        } else if u == 0x5Cu16 {
+            escaped = true
+        } else if u == 0x22u16 || u == 0x27u16 {
+            if quote == 0u16 { quote = u } else if quote == u { quote = 0u16 }
+        } else if (u == 0x20u16 || u == 9u16) && quote == 0u16 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `shell32.dll!ShellExec_RunDLLW`.
+pub fn shell_exec_run_dll_w(
+    mut state: Shell32BState,
+    hwnd: u64,
+    _instance: u64,
+    command_va: u64,
+    show: i32,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !dialog_valid_owner(hwnd) { return }
+    let text = match read_text(command_va, true, 32_768u64) {
+        .Ok(s) => s
+        .Err(e) => { set_last_error(e); return }
+    }
+    let units = str_to_u16s(text)
+    let args_off = units.len()
+    units.push(0u16)
+    if cmd_separator(units[0u64..args_off]) is .Some(sep) {
+        let .Some(at) = checked_add64(command_va, sep * 2u64) else {
+            set_last_error(ERR_NOACCESS)
+            return
+        }
+        if !writable(at, 2u64) {
+            set_last_error(ERR_NOACCESS)
+            return
+        }
+        let _ = wr_u16(at, 0u16)
+        units[sep] = 0u16
+        args_off = sep + 1u64
+    }
+    let scratch = heap_alloc_raw(mut state, units.len() * 2u64, false)
+    if scratch == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return
+    }
+    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(scratch + i * 2u64, units[i]) }
+    let _ = Shell32BHost.shell_execute_w(hwnd, 0u64, scratch, scratch + args_off * 2u64, 0u64, show)
+    heap_free_raw(mut state, scratch)
+}
+
+/// `shell32.dll!ShellExec_RunDLLA` (and `ShellExec_RunDLL`).
+pub fn shell_exec_run_dll_a(
+    mut state: Shell32BState,
+    hwnd: u64,
+    instance: u64,
+    command_va: u64,
+    show: i32,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let text = match read_text(command_va, false, 32_768u64) {
+        .Ok(s) => s
+        .Err(e) => { set_last_error(e); return }
+    }
+    let wva = alloc_scratch_str_w(mut state, text)
+    if wva == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return
+    }
+    shell_exec_run_dll_w(mut state, hwnd, instance, wva, show)
+    heap_free_raw(mut state, wva)
+}
+
+/// `shell32.dll!WOWShellExecute`.
+pub fn wow_shell_execute(
+    mut state: Shell32BState,
+    hwnd: u64,
+    verb_va: u64,
+    target_va: u64,
+    args_va: u64,
+    dir_va: u64,
+    show: i32,
+    _callback: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !dialog_valid_owner(hwnd) { return SE_ERR_NOASSOC }
+    let ptrs: [u64; 4] = [verb_va, target_va, args_va, dir_va]
+    let wide_vas: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let failed = false
+    for i in 0u64..4u64 {
+        match read_optional_text(ptrs[i], false) {
+            .Ok(.Some(s)) => {
+                let w = alloc_scratch_str_w(mut state, s)
+                if w == 0u64 {
+                    set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                    failed = true
+                    break
+                }
+                wide_vas[i] = w
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                set_last_error(e)
+                failed = true
+                break
+            }
+        }
+    }
+    let ret = if failed {
+        SE_ERR_NOASSOC
+    } else {
+        Shell32BHost.shell_execute_w(hwnd, wide_vas[0u64], wide_vas[1u64], wide_vas[2u64], wide_vas[3u64], show)
+    }
+    for i in 0u64..4u64 { heap_free_raw(mut state, wide_vas[i]) }
+    ret
+}
+
+/// `shell32.dll!#161` (`SHRunControlPanel`).
+pub fn sh_run_control_panel(command_va: u64, owner: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !dialog_valid_owner(owner) { return WIN32_FALSE }
+    match read_text(command_va, true, 32_768u64) {
+        .Ok(s) => set_last_error(if s.trim().is_empty() { ERR_INVALID_PARAMETER } else { ERR_NO_ASSOCIATION })
+        .Err(e) => set_last_error(e)
+    }
+    WIN32_FALSE
+}
+
+priv fn find_data_filename(data: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0u64..MAX_PATH_CHARS {
+        let pos = 44u64 + i * 2u64
+        if pos + 2u64 > data.len() { break }
+        let u = slice_u16(data, pos) ?? 0u16
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    utf16_units_to_str_lossy(units.view_of())
+}
+
+priv fn collect_guest_applets() -> Result<Vec<str>, u32> needs { Shell32BHost } {
+    let .Some(dir) = Shell32BHost.get_system_directory_w() else { return .Err(ERR_PATH_NOT_FOUND) }
+    if dir.is_empty() { return .Err(ERR_PATH_NOT_FOUND) }
+    let is_dir = Shell32BHost.checked_host_is_dir(dir)?
+    if !is_dir { return .Err(ERR_PATH_NOT_FOUND) }
+    let pattern = "$dir\\*.cpl"
+    let names: Vec<str> = []
+    let (h, first_data) = match Shell32BHost.find_first_file_w(pattern) {
+        .Found { handle, data } => (handle, move data)
+        .Err(e) => {
+            if e == ERR_FILE_NOT_FOUND || e == ERR_NO_MORE_FILES { return .Ok(move names) }
+            return .Err(e)
+        }
+    }
+    let cur = move first_data
+    let err: Option<u32> = .None
+    loop {
+        let attrs = slice_u32(cur.view_of(), 0u64) ?? 0u32
+        if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0u32 {
+            let name = find_data_filename(cur.view_of())
+            if is_local_component(name) && str_to_ascii_lower(name).ends_with(".cpl") {
+                if names.len() >= 4096u64 {
+                    err = .Some(ERR_NOT_ENOUGH_QUOTA)
+                    break
+                }
+                names.push(name)
+            }
+        }
+        match Shell32BHost.find_next_file_w(h) {
+            .Found { data, .. } => cur = move data
+            .Err(e) => {
+                if e != ERR_NO_MORE_FILES { err = .Some(e) }
+                break
+            }
+        }
+    }
+    Shell32BHost.find_close(h)
+    if err is .Some(e) { return .Err(e) }
+    names.sort_by { a, b =>
+        let c = cmp_str_ci(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }
+    .Ok(move names)
+}
+
+/// `shell32.dll!Control_FillCache_RunDLLW`.
+pub fn control_fill_cache_run_dll_w(
+    mut state: Shell32BState,
+    hwnd: u64,
+    _module: u64,
+    _command: u32,
+    _show: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !dialog_valid_owner(hwnd) { return hresult_from_win32(get_last_error()) }
+    match collect_guest_applets() {
+        .Ok(names) => { state.applets_cache = .Some(move names); S_OK }
+        .Err(e) => hresult_from_win32(e)
+    }
+}
+
+/// `shell32.dll!Control_FillCache_RunDLLA` (and `Control_FillCache_RunDLL`).
+pub fn control_fill_cache_run_dll_a(
+    mut state: Shell32BState,
+    hwnd: u64,
+    module: u64,
+    command: u32,
+    show: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    control_fill_cache_run_dll_w(mut state, hwnd, module, command, show)
+}
+
+/// `shell32.dll!Control_RunDLLW`.
+pub fn control_run_dll_w(
+    mut state: Shell32BState,
+    hwnd: u64,
+    instance: u64,
+    command_va: u64,
+    show: u32,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !dialog_valid_owner(hwnd) { return }
+    let input = match read_optional_text(command_va, true) {
+        .Ok(opt) => opt ?? ""
+        .Err(e) => { set_last_error(e); return }
+    }
+    if !input.trim().is_empty() {
+        let wva = alloc_scratch_str_w(mut state, input)
+        if wva != 0u64 {
+            let _ = sh_run_control_panel(wva, hwnd)
+            heap_free_raw(mut state, wva)
+        } else {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        }
+        return
+    }
+    if !dialog_interactive() {
+        set_last_error(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return
+    }
+    let st = control_fill_cache_run_dll_w(mut state, hwnd, instance, 0u32, show)
+    if st < 0i32 {
+        set_last_error(st.cast_unsigned() & 0xFFFFu32)
+        return
+    }
+    let text = "Installed Control Panel files\r\n"
+    let total: u64 = 0u64
+    if state.applets_cache is .Some(names) {
+        total = names.len()
+        let show_n = std.num.min(total, 40u64)
+        for i in 0u64..show_n {
+            text.push("\r\n")
+            text.push(names[i])
+        }
+    }
+    if total == 0u64 {
+        text.push("\r\nNo items found.")
+    } else if total > 40u64 {
+        text.push("\r\n")
+        std.text.push_u64(mut text, total - 40u64)
+        text.push(" additional items")
+    }
+    text.push("\r\n\r\nOpening applets is unavailable in this session.")
+    let _ = Shell32BHost.message_box_w(hwnd, text, "Control Panel", 0u32)
+}
+
+/// `shell32.dll!Control_RunDLLA` (and `Control_RunDLL`).
+pub fn control_run_dll_a(
+    mut state: Shell32BState,
+    hwnd: u64,
+    instance: u64,
+    command_va: u64,
+    show: u32,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let input = match read_optional_text(command_va, false) {
+        .Ok(opt) => opt ?? ""
+        .Err(e) => { set_last_error(e); return }
+    }
+    let wva = alloc_scratch_str_w(mut state, input)
+    if wva == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return
+    }
+    control_run_dll_w(mut state, hwnd, instance, wva, show)
+    heap_free_raw(mut state, wva)
+}
+
+/// `shell32.dll!#122` (`RunDLL_CallEntry16`).
+pub fn run_dll_call_entry16(proc16: u32, hwnd: u64, _inst: u64, _line: u64, _show: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !dialog_valid_owner(hwnd) { return }
+    set_last_error(if proc16 == 0u32 { ERR_INVALID_PARAMETER } else { ERR_BAD_EXE_FORMAT })
+}
+
+/// `shell32.dll!#166` (`CallCPLEntry16`).
+pub fn call_cpl_entry16(module: u64, entry: u64, _a: u32, _b: u32, _c: u32, _d: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    set_last_error(if module == 0u64 || entry == 0u64 { ERR_INVALID_PARAMETER } else { ERR_BAD_EXE_FORMAT })
+    0x0DEA_DBEEu32
+}
+
+/// `shell32.dll!ExtractVersionResource16W`.
+pub fn extract_version_resource16_w(file_va: u64, _data: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    match read_text(file_va, true, 32_768u64) {
+        .Ok(s) => set_last_error(if s.is_empty() { ERR_INVALID_PARAMETER } else { ERR_BAD_EXE_FORMAT })
+        .Err(e) => set_last_error(e)
+    }
+    WIN32_FALSE
+}
+
+/// Error code for shell32 ordinals retired in Vista (`#5`, `#146`).
+pub fn retired_shell_error() -> u32 needs { Shell32BHost } {
+    if (Shell32BHost.get_version() & 0xFFu32) >= 6u32 {
+        ERR_PROC_NOT_FOUND
+    } else {
+        ERR_NOT_SUPPORTED
+    }
+}
+
+/// `shell32.dll!#146` (`RLBuildListOfPaths`).
+pub fn rl_build_list_of_paths() -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    set_last_error(retired_shell_error())
+    0u32
+}
+
+/// `shell32.dll!SHHelpShortcuts_RunDLLW`.
+pub fn sh_help_shortcuts_run_dll_w(owner: u32, _inst: u32, command: u32, show: u32) -> u32 needs {
+    Shell32BHost
+} {
+    Shell32BHost.shell_print_help(owner.to_u64(), command.to_u64(), true, show)
+}
+
+/// `shell32.dll!SHHelpShortcuts_RunDLLA` (and `SHHelpShortcuts_RunDLL`).
+pub fn sh_help_shortcuts_run_dll_a(owner: u32, _inst: u32, command: u32, show: u32) -> u32 needs {
+    Shell32BHost
+} {
+    Shell32BHost.shell_print_help(owner.to_u64(), command.to_u64(), false, show)
+}

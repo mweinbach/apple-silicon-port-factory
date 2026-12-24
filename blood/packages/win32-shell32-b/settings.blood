@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/wine_settings.rs, adapted from
+// Wine 12.0-rc2 dlls/shell32/shellord.c (Copyright 1997 Marcus Meissner,
+// 1998 Juergen Schmied), dlls/shell32/shell32_main.c (Copyright 1998 Marcus
+// Meissner and Juergen Schmied), dlls/shell32/shpolicy.c (Copyright 1999 Ian
+// Schmidt), dlls/shlwapi/ordinal.c (Copyright 1997 Marcus Meissner,
+// 1998 Juergen Schmied, 2001-2003 Jon Griffiths), and include/shlobj.h
+// (Copyright (C) the Wine project). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest shell settings, cabinet state, policy restrictions, and unread mail
+/// registry helpers (`wine_settings`).
+namespace win32_shell32_b
+
+priv const KEY_EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+priv const KEY_ADVANCED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"
+priv const KEY_CABINET: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState"
+priv const KEY_POLICIES: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies"
+priv const KEY_UNREAD_MAIL: str = "Software\\Microsoft\\Windows\\CurrentVersion\\UnreadMail"
+
+priv const CABINET_SIZE: u64 = 12u64
+priv const CABINET_DEFAULT: [u8; 12] = [
+    12u8, 0u8, 2u8, 0u8, 0x0Au8, 0x01u8, 0u8, 0u8, 96u8, 0u8, 0u8, 0u8,
+]
+
+pub const SSF_SHOWALLOBJECTS: u32 = 0x0001u32
+pub const SSF_SHOWEXTENSIONS: u32 = 0x0002u32
+pub const SSF_SORTCOLUMNS: u32 = 0x0010u32
+pub const SSF_SHOWSYSFILES: u32 = 0x0020u32
+priv const SSF_HIDDEN: u32 = SSF_SHOWALLOBJECTS | SSF_SHOWSYSFILES
+priv const SSF_AUTOCHECKSELECT: u32 = 0x0080_0000u32
+priv const SSF_ICONSONLY: u32 = 0x0100_0000u32
+priv const SHELLSTATE_BLOB_SIZE: u64 = 36u64
+priv const MAX_MAIL_ACCOUNT: u64 = 256u64
+
+priv fn reg_get_bytes(root: u64, key: str, name: str, flags: u32) -> Result<Vec<u8>, u32> needs {
+    Shell32BHost
+} {
+    match Shell32BHost.reg_get_value_w(root, key, name, flags) {
+        .Ok { data, .. } => .Ok(move data)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn reg_get_dword(root: u64, key: str, name: str, flags: u32) -> Option<u32> needs {
+    Shell32BHost
+} {
+    let .Ok(data) = reg_get_bytes(root, key, name, flags) else { return .None }
+    if data.len() != 4u64 { return .None }
+    slice_u32(data.view_of(), 0u64)
+}
+
+priv fn reg_set_bytes(root: u64, key: str, name: str, kind: u32, data: [u8]) -> Result<(), u32> needs {
+    Shell32BHost
+} {
+    let st = Shell32BHost.reg_set_key_value_w(root, key, name, kind, data)
+    if st == ERR_SUCCESS { .Ok(()) } else { .Err(st) }
+}
+
+/// `shell32.dll!ReadCabinetState` (`#654` and `#651`).
+pub fn read_cabinet_state(state_va: u64, length: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if state_va == 0u64 || length < CABINET_SIZE.to_i32() { return WIN32_FALSE }
+    let max_len = std.num.min(length.to_u64(), 0xFFFFu64)
+    let stored = false
+    let out: Vec<u8> = []
+    if reg_get_bytes(HKCU, KEY_CABINET, "Settings", RRF_RT_REG_BINARY) is .Ok(data) {
+        if data.len() >= 2u64 && data.len() <= max_len {
+            let sz = (slice_u16(data.view_of(), 0u64) ?? 0u16).to_u64()
+            if sz == data.len() && sz >= CABINET_SIZE {
+                stored = true
+                out = move data
+            }
+        }
+    }
+    if !stored {
+        for i in 0u64..CABINET_SIZE { out.push(CABINET_DEFAULT[i]) }
+    }
+    if !writable(state_va, out.len()) { return WIN32_FALSE }
+    let _ = wr_bytes(state_va, out.view_of())
+    if stored { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll!#652` (`WriteCabinetState`).
+pub fn write_cabinet_state(state_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(state_va, 2u64) { return WIN32_FALSE }
+    let sz = port_guest_mem.GuestMemSys.rd_u16(state_va).to_u64()
+    if sz < CABINET_SIZE || !readable(state_va, sz) { return WIN32_FALSE }
+    let .Some(data) = rd_bytes(state_va, sz) else { return WIN32_FALSE }
+    if reg_set_bytes(HKCU, KEY_CABINET, "Settings", REG_BINARY, data.view_of()).is_ok() {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv const FIELD_MASKS: [u32; 24] = [
+    SSF_SHOWALLOBJECTS, SSF_SHOWEXTENSIONS, 0x0000_8000u32, SSF_SHOWSYSFILES,
+    0x0000_0008u32, 0x0000_0080u32, 0x0000_0200u32, 0x0000_0400u32,
+    0x0000_0800u32, 0x0000_0100u32, 0x0000_1000u32, 0x0000_2000u32,
+    0x0000_4000u32, 0x0002_0000u32, 0x0001_0000u32, 0x0004_0000u32,
+    0x0010_0000u32, 0x0008_0000u32, 0x0020_0000u32, 0x0040_0000u32,
+    SSF_AUTOCHECKSELECT, SSF_ICONSONLY, 0x0200_0000u32, 0x0400_0000u32,
+]
+
+priv const FIELD_WORDS: [u64; 24] = [
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
+]
+
+priv const FIELD_BITS: [u32; 24] = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
+    8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+    16u32, 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32,
+]
+
+priv const FIELD_NAMES: [str; 24] = [
+    "Hidden", "HideFileExt", "", "Hidden",
+    "ShowCompColor", "", "", "",
+    "DontPrettyPath", "ShowAttribCol", "MapNetDrvBtn", "ShowInfoTip",
+    "HideIcons", "", "", "ShowSuperHidden",
+    "NoNetCrawling", "SeparateProcess", "", "",
+    "UseCheckBoxes", "IconsOnly", "ShowTypeOverlay", "ShowStatusBar",
+]
+
+priv fn compact_bit_pos(mask: u32, word: u64, bit: u32) -> Option<u32> {
+    if mask == SSF_AUTOCHECKSELECT { return .Some(13u32) }
+    if mask == SSF_ICONSONLY { return .Some(14u32) }
+    if word == 0u64 && bit < 13u32 { .Some(bit) } else { .None }
+}
+
+priv fn replace_bit(word: u32, bit: u32, on: bool) -> u32 {
+    let cleared = word & (std.u32.MAX ^ (1u32 << bit))
+    if on { cleared | (1u32 << bit) } else { cleared }
+}
+
+priv struct ShellSettings {
+    blob: Vec<u8>
+    bytes: u64
+    known: u32
+    on: u32
+    sort0: u32
+    sort1: u32
+}
+
+priv fn settings_word(s: ShellSettings, idx: u64) -> u32 {
+    slice_u32(s.blob.view_of(), idx * 4u64) ?? 0u32
+}
+
+priv fn settings_put(mut s: ShellSettings, idx: u64, val: u32) {
+    vec_put_u32(mut s.blob, idx * 4u64, val)
+}
+
+priv fn settings_load_binary(mut s: ShellSettings) -> Result<(), u32> needs { Shell32BHost } {
+    let data = match reg_get_bytes(HKCU, KEY_EXPLORER, "ShellState", RRF_RT_REG_BINARY) {
+        .Ok(d) => move d
+        .Err(e) => {
+            if e == ERR_FILE_NOT_FOUND { return .Ok(()) }
+            return .Err(e)
+        }
+    }
+    let sz = data.len()
+    if sz > SHELLSTATE_BLOB_SIZE { return .Err(ERR_MORE_DATA) }
+    if sz != 16u64 && sz != 24u64 && sz != 28u64 && sz != 36u64 { return .Err(ERR_INVALID_DATA) }
+    for i in 0u64..sz { s.blob[i] = data[i] }
+    if settings_word(s, 0u64).to_u64() != sz { return .Err(ERR_INVALID_DATA) }
+    s.bytes = sz
+    for i in 0u64..24u64 {
+        let w = FIELD_WORDS[i]
+        let b = FIELD_BITS[i]
+        let m = FIELD_MASKS[i]
+        if 4u64 * (w + 2u64) <= sz {
+            s.known = s.known | m
+            if (settings_word(s, w + 1u64) & (1u32 << b)) != 0u32 {
+                s.on = s.on | m
+            }
+        }
+    }
+    if sz >= 24u64 {
+        s.sort0 = settings_word(s, 4u64)
+        s.sort1 = settings_word(s, 5u64)
+        s.known = s.known | SSF_SORTCOLUMNS
+    }
+    .Ok(())
+}
+
+priv fn settings_load_advanced(mut s: ShellSettings, selection: u32) needs { Shell32BHost } {
+    if (selection & SSF_HIDDEN) != 0u32 {
+        if reg_get_dword(HKCU, KEY_ADVANCED, "Hidden", RRF_RT_REG_DWORD) is .Some(hidden) {
+            if hidden <= 2u32 {
+                s.known = s.known | SSF_HIDDEN
+                s.on = s.on & (std.u32.MAX ^ SSF_HIDDEN)
+                if hidden == 1u32 {
+                    s.on = s.on | SSF_SHOWALLOBJECTS
+                } else if hidden == 2u32 {
+                    s.on = s.on | SSF_SHOWSYSFILES
+                }
+            }
+        }
+    }
+    for i in 0u64..24u64 {
+        let m = FIELD_MASKS[i]
+        if (m & selection) == 0u32 || (m & SSF_HIDDEN) != 0u32 { continue }
+        let name = FIELD_NAMES[i]
+        if name.is_empty() { continue }
+        let .Some(raw) = reg_get_dword(HKCU, KEY_ADVANCED, name, RRF_RT_REG_DWORD) else { continue }
+        s.known = s.known | m
+        s.on = s.on & (std.u32.MAX ^ m)
+        if (raw != 0u32) != (m == SSF_SHOWEXTENSIONS) {
+            s.on = s.on | m
+        }
+    }
+}
+
+priv fn settings_transfer(mut s: ShellSettings, va: u64, mask: u32, set: bool, compact: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let changed: u32 = 0u32
+    for i in 0u64..24u64 {
+        let flag = FIELD_MASKS[i]
+        if (flag & mask) == 0u32 { continue }
+        let w = FIELD_WORDS[i]
+        let b = FIELD_BITS[i]
+        if compact {
+            let .Some(cb) = compact_bit_pos(flag, w, b) else { continue }
+            w = 0u64
+            b = cb
+        }
+        let dst = va + w * 4u64
+        if set {
+            let enabled = (port_guest_mem.GuestMemSys.rd_u32(dst) & (1u32 << b)) != 0u32
+            if (s.known & flag) == 0u32 || ((s.on & flag) != 0u32) != enabled {
+                changed = changed | flag
+                s.on = s.on & (std.u32.MAX ^ flag)
+                if enabled { s.on = s.on | flag }
+                s.known = s.known | flag
+            }
+        } else if (s.known & flag) != 0u32 {
+            let raw = port_guest_mem.GuestMemSys.rd_u32(dst)
+            let _ = wr_u32(dst, replace_bit(raw, b, (s.on & flag) != 0u32))
+        }
+    }
+    if !compact && (mask & SSF_SORTCOLUMNS) != 0u32 {
+        if set {
+            let s0 = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+            let s1 = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            if (s.known & SSF_SORTCOLUMNS) == 0u32 || s.sort0 != s0 || s.sort1 != s1 {
+                changed = changed | SSF_SORTCOLUMNS
+                s.known = s.known | SSF_SORTCOLUMNS
+                s.sort0 = s0
+                s.sort1 = s1
+            }
+        } else if (s.known & SSF_SORTCOLUMNS) != 0u32 {
+            let _ = wr_u32(va + 12u64, s.sort0)
+            let _ = wr_u32(va + 16u64, s.sort1)
+        }
+    }
+    changed
+}
+
+priv fn settings_store_binary(mut s: ShellSettings, changed: u32) -> Result<(), u32> needs {
+    Shell32BHost
+} {
+    let needed: u64 = if (changed & SSF_SORTCOLUMNS) != 0u32 { 24u64 } else { 16u64 }
+    for i in 0u64..24u64 {
+        let m = FIELD_MASKS[i]
+        if (m & changed) == 0u32 { continue }
+        let w = FIELD_WORDS[i]
+        let b = FIELD_BITS[i]
+        let raw = replace_bit(settings_word(s, w + 1u64), b, (s.on & m) != 0u32)
+        settings_put(mut s, w + 1u64, raw)
+        if w == 7u64 { needed = SHELLSTATE_BLOB_SIZE }
+    }
+    if (changed & SSF_SORTCOLUMNS) != 0u32 {
+        settings_put(mut s, 4u64, s.sort0)
+        settings_put(mut s, 5u64, s.sort1)
+    }
+    if s.bytes < needed {
+        s.bytes = SHELLSTATE_BLOB_SIZE
+        settings_put(mut s, 0u64, SHELLSTATE_BLOB_SIZE.to_u32())
+        settings_put(mut s, 6u64, 10u32)
+    }
+    reg_set_bytes(HKCU, KEY_EXPLORER, "ShellState", REG_BINARY, s.blob[0u64..s.bytes])
+}
+
+priv fn settings_save(mut s: ShellSettings, changed: u32, new_rec: bool) -> (Result<(), u32>, bool) needs {
+    Shell32BHost
+} {
+    let notify = false
+    if (changed & SSF_HIDDEN) != 0u32 {
+        let hidden: u32 = if (s.on & SSF_SHOWALLOBJECTS) != 0u32 {
+            1u32
+        } else if (s.on & SSF_SHOWSYSFILES) != 0u32 {
+            2u32
+        } else {
+            0u32
+        }
+        let buf: [u8; 4] = [hidden.to_u8(), 0u8, 0u8, 0u8]
+        if reg_set_bytes(HKCU, KEY_ADVANCED, "Hidden", REG_DWORD, buf) is .Err(e) {
+            return (.Err(e), notify)
+        }
+        notify = true
+    }
+    for i in 0u64..24u64 {
+        let m = FIELD_MASKS[i]
+        if (m & changed) == 0u32 || (m & SSF_HIDDEN) != 0u32 { continue }
+        let name = FIELD_NAMES[i]
+        if name.is_empty() { continue }
+        let v: u8 = if ((s.on & m) != 0u32) != (m == SSF_SHOWEXTENSIONS) { 1u8 } else { 0u8 }
+        let buf: [u8; 4] = [v, 0u8, 0u8, 0u8]
+        if reg_set_bytes(HKCU, KEY_ADVANCED, name, REG_DWORD, buf) is .Err(e) {
+            return (.Err(e), notify)
+        }
+        notify = true
+    }
+    if s.bytes != 0u64 || new_rec {
+        let bits = if new_rec { s.known } else { changed }
+        if settings_store_binary(mut s, bits) is .Err(e) {
+            return (.Err(e), notify)
+        }
+        notify = true
+    }
+    (.Ok(()), notify)
+}
+
+priv fn settings_apply(mut state: Shell32BState, va: u64, mask: u32, set: bool, compact: bool) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if va == 0u64 || mask == 0u32 { return }
+    let has_w7 = false
+    for i in 0u64..24u64 {
+        if (FIELD_MASKS[i] & mask) != 0u32 && FIELD_WORDS[i] == 7u64 { has_w7 = true }
+    }
+    let required: u64 = if compact {
+        4u64
+    } else if has_w7 {
+        32u64
+    } else if (mask & SSF_SORTCOLUMNS) != 0u32 {
+        20u64
+    } else {
+        4u64
+    }
+    if !readable(va, required) || (!set && !writable(va, required)) {
+        set_last_error(ERR_NOACCESS)
+        return
+    }
+    if state.settings_busy { return }
+    state.settings_busy = true
+    let cur = ShellSettings {
+        blob: zero_vec(SHELLSTATE_BLOB_SIZE)
+        bytes: 0u64
+        known: 0u32
+        on: 0u32
+        sort0: 0u32
+        sort1: 0u32
+    }
+    let rec = settings_load_binary(mut cur)
+    let has_legacy = (mask & SSF_SORTCOLUMNS) != 0u32
+    for i in 0u64..24u64 {
+        if (FIELD_MASKS[i] & mask) != 0u32 && FIELD_NAMES[i].is_empty() { has_legacy = true }
+    }
+    let new_rec = set && cur.bytes == 0u64 && has_legacy
+    if new_rec {
+        if rec is .Err(st) {
+            state.settings_busy = false
+            set_last_error(st)
+            return
+        }
+    }
+    settings_load_advanced(mut cur, if new_rec { std.u32.MAX } else { mask })
+    let changed = settings_transfer(mut cur, va, mask, set, compact)
+    if changed == 0u32 {
+        state.settings_busy = false
+        return
+    }
+    let (res, notify) = settings_save(mut cur, changed, new_rec)
+    state.settings_busy = false
+    if notify {
+        let name_va = alloc_scratch_str_w(mut state, "ShellState")
+        if name_va != 0u64 {
+            let _ = Shell32BHost.send_message_timeout_w(0xFFFFu64, 0x001Au32, 0u64, name_va.cast_signed(), 2u32, 1000u32)
+            heap_free_raw(mut state, name_va)
+        }
+    }
+    if res is .Err(st) { set_last_error(st) }
+}
+
+/// `shell32.dll!SHGetSetSettings` (`#68`).
+pub fn sh_get_set_settings(mut state: Shell32BState, va: u64, mask: u32, set: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    settings_apply(mut state, va, mask, set != 0i32, false)
+}
+
+/// `shell32.dll!SHGetSettings`.
+pub fn sh_get_settings(mut state: Shell32BState, va: u64, mask: u32) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    settings_apply(mut state, va, mask, false, true)
+}
+
+// Sorted `RESTRICTIONS` table (109 entries, matching Wine `dlls/shell32/shpolicy.c`).
+priv const POLICY_IDS: [u32; 109] = [
+    0x0000_0001u32, 0x0000_0002u32, 0x0000_0004u32, 0x0000_0008u32, 0x0000_0010u32,
+    0x0000_0020u32, 0x0000_0040u32, 0x0000_0080u32, 0x0000_0100u32, 0x0000_0200u32,
+    0x0000_0400u32, 0x0000_0800u32, 0x0000_1000u32, 0x0000_2000u32, 0x0000_4000u32,
+    0x0000_8000u32, 0x0001_0000u32, 0x0002_0000u32, 0x0004_0000u32, 0x0008_0000u32,
+    0x0010_0000u32, 0x0020_0000u32, 0x0040_0000u32, 0x0080_0000u32, 0x0100_0000u32,
+    0x0200_0000u32, 0x0400_0000u32, 0x0800_0000u32, 0x1000_0000u32, 0x2000_0000u32,
+    0x4000_0001u32, 0x4000_0002u32, 0x4000_0003u32, 0x4000_0004u32, 0x4000_0005u32,
+    0x4000_0006u32, 0x4000_0007u32, 0x4000_0008u32, 0x4000_0009u32, 0x4000_0010u32,
+    0x4000_0011u32, 0x4000_0012u32, 0x4000_0013u32, 0x4000_0014u32, 0x4000_0015u32,
+    0x4000_0016u32, 0x4000_0017u32, 0x4000_0018u32, 0x4000_0019u32, 0x4000_001Au32,
+    0x4000_001Bu32, 0x4000_001Cu32, 0x4000_001Du32, 0x4000_001Eu32, 0x4000_001Fu32,
+    0x4000_0020u32, 0x4000_0021u32, 0x4000_0022u32, 0x4000_0023u32, 0x4000_0024u32,
+    0x4000_0025u32, 0x4000_0026u32, 0x4000_0027u32, 0x4000_0028u32, 0x4000_0029u32,
+    0x4000_002Au32, 0x4000_002Bu32, 0x4000_002Cu32, 0x4000_002Du32, 0x4000_002Eu32,
+    0x4000_002Fu32, 0x4000_0030u32, 0x4000_0031u32, 0x4000_0032u32, 0x4000_0033u32,
+    0x4000_0034u32, 0x4000_0035u32, 0x4000_0036u32, 0x4000_0037u32, 0x4000_0038u32,
+    0x4000_0039u32, 0x4000_003Au32, 0x4000_003Bu32, 0x4000_003Cu32, 0x4000_003Du32,
+    0x4000_003Eu32, 0x4000_003Fu32, 0x4000_0040u32, 0x4000_0041u32, 0x4000_0042u32,
+    0x4000_0043u32, 0x4000_0044u32, 0x4000_0045u32, 0x4000_0046u32, 0x4000_0047u32,
+    0x4000_0048u32, 0x4000_0049u32, 0x4000_004Au32, 0x4000_004Bu32, 0x4000_004Cu32,
+    0x4000_004Du32, 0x4000_004Eu32, 0x4000_004Fu32, 0x4000_0052u32, 0x4000_0061u32,
+    0x4100_0001u32, 0x4100_0002u32, 0x4100_0003u32, 0x5000_0024u32,
+]
+
+priv fn policy_app_for_index(idx: u64) -> str {
+    if idx == 19u64 { return "WinOldApp" }
+    if idx >= 39u64 && idx <= 47u64 { return "ActiveDesktop" }
+    if idx == 60u64 || (idx >= 64u64 && idx <= 67u64) { return "AddRemoveProgs" }
+    "Explorer"
+}
+
+priv const POLICY_NAMES: [str; 109] = [
+    "NoRun", "NoClose", "NoSaveSettings", "NoFileMenu", "NoSetFolders",
+    "NoSetTaskbar", "NoDesktop", "NoFind", "NoDrives", "NoDriveAutoRun",
+    "NoDriveTypeAutoRun", "NoNetHood", "NoStartBanner", "RestrictRun", "NoPrinterTabs",
+    "NoDeletePrinter", "NoAddPrinter", "NoStartMenuSubFolders", "MyDocsOnNet", "NoRealMode",
+    "EnforceShellExtensionSecurity", "LinkResolveIgnoreLinkInfo", "NoCommonGroups", "SeparateProcess", "NoWebMenu",
+    "NoTrayContextMenu", "NoViewContextMenu", "NoNetConnectDisconnect", "NoLogoff", "NoSettingsWizards",
+    "NoInternetIcon", "NoRecentDocsHistory", "NoRecentDocsMenu", "NoActiveDesktop", "NoActiveDesktopChanges",
+    "NoFavoritesMenu", "ClearRecentDocsOnExit", "ClassicShell", "NoCustomizeWebView", "NoHTMLWallpaper",
+    "NoChangingWallpaper", "NoComponents", "NoAddingComponents", "NoDeletingComponents", "NoClosingComponents",
+    "NoCloseDragDropBands", "NoMovingBands", "NoEditingComponents", "NoResolveSearch", "NoResolveTrack",
+    "ForceCopyACLWithFile", "NoMSAppLogo5ChannelNotify", "NoForgetSoftwareUpdate", "NoSetActiveDesktop", "NoWindowsUpdate",
+    "NoChangeStartMenu", "NoFolderOptions", "FindComputers", "IntelliMenus", "MemCheckBoxInRunDlg",
+    "ShowPostSetup", "NoSyncAll", "NoControlPanel", "EnumWorkgroup", "NoAddRemovePrograms",
+    "NoRemovePage", "NoAddPage", "NoWindowsSetupPage", "", "NoChangeMappedDriveLabel",
+    "NoChangeMappedDriveComment", "MaxRecentDocs", "NoNetworkConnections", "ForceStartMenuLogoff", "NoWebView",
+    "NoCustomizeThisFolder", "NoEncryption", "AllowFrenchEncryption", "DontShowSuperHidden", "NoShellSearchButton",
+    "NoHardwareTab", "NoRunasInstallPrompt", "PromptRunasInstallNetPath", "NoManageMyComputerVerb", "NoRecentDocsNetHood",
+    "DisallowRun", "NoWelcomeScreen", "RestrictCpl", "DisallowCpl", "NoSMBalloonTip",
+    "NoSMHelp", "NoWinKeys", "NoEncryptOnMove", "DisableLocalMachineRun", "DisableCurrentUserRun",
+    "DisableLocalMachineRunOnce", "DisableCurrentUserRunOnce", "ForceActiveDesktopOn", "NoComputersNearMe", "NoViewOnDrive",
+    "NoNetCrawl", "NoSharedDocs", "NoSMMyDocs", "NoneLegacyShellMode", "StartRunNoHOMEPATH",
+    "NoDisconnect", "NoNTSecurity", "NoFileAssociate", "NoFileUrl",
+]
+
+priv fn find_policy_index(policy: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = POLICY_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = POLICY_IDS[mid]
+        if v == policy { return .Some(mid) }
+        if v < policy { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn read_restriction(root: u64, sub: str, name: str) -> Option<u32> needs { Shell32BHost } {
+    reg_get_dword(root, sub, name, RRF_RT_REG_BINARY | RRF_RT_REG_DWORD)
+}
+
+/// `shell32.dll!SHRestricted` (`#100`).
+pub fn sh_restricted(mut state: Shell32BState, policy: u32) -> u32 needs { Shell32BHost } {
+    let .Some(idx) = find_policy_index(policy) else { return 0u32 }
+    if state.policy_cache.len() != POLICY_COUNT { return 0u32 }
+    let cached = state.policy_cache[idx]
+    if cached != NO_POLICY { return cached }
+    let app = policy_app_for_index(idx)
+    let name = POLICY_NAMES[idx]
+    let .Some(val) = read_restriction(HKCU, "${KEY_POLICIES}\\$app", name) else { return 0u32 }
+    state.policy_cache[idx] = val
+    val
+}
+
+priv fn checked_str_w(va: u64, limit: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Ok(u) = checked_units_u16(va, limit) else { return .None }
+    if u.len() == limit { return .None }
+    utf16_units_to_str_strict(u.view_of())
+}
+
+priv fn policy_name_opt(va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if va == 0u64 { .Some("") } else { checked_str_w(va, 32_768u64) }
+}
+
+/// `shell32.dll!#244` (`SHInitRestricted`).
+pub fn sh_init_restricted(mut state: Shell32BState, _reserved: u64, key_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if key_va != 0u64 {
+        let .Some(k) = policy_name_opt(key_va) else { return WIN32_FALSE }
+        if !str_eq_ci(k, "Policy") && !str_eq_ci(k, KEY_POLICIES) { return WIN32_FALSE }
+    }
+    for i in 0u64..state.policy_cache.len() { state.policy_cache[i] = NO_POLICY }
+    WIN32_TRUE
+}
+
+/// Helper for `SHGetRestriction` (`shlwapi.271`; not registered on `shell32.dll`).
+pub fn sh_get_restriction_helper(key_va: u64, sub_va: u64, val_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let main = if key_va == 0u64 {
+        KEY_POLICIES.clone()
+    } else {
+        let .Some(n) = policy_name_opt(key_va) else { return 0u32 }
+        n
+    }
+    let .Some(sub) = policy_name_opt(sub_va) else { return 0u32 }
+    let .Some(val) = policy_name_opt(val_va) else { return 0u32 }
+    let roots: [u64; 2] = [HKLM, HKCU]
+    for root in roots {
+        let (st, hkey) = Shell32BHost.reg_open_key_ex_w(root, main, 1u32)
+        if st == ERR_SUCCESS {
+            let res = read_restriction(hkey, sub, val) ?? 0u32
+            let _ = Shell32BHost.reg_close_key(hkey)
+            return res
+        }
+    }
+    0u32
+}
+
+/// `shell32.dll!SHSetUnreadMailCountW`.
+pub fn sh_set_unread_mail_count_w(addr_va: u64, count: u32, cmd_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(address) = checked_str_w(addr_va, MAX_MAIL_ACCOUNT) else { return E_INVALIDARG }
+    if address.trim().is_empty() || address.contains("\\") || address.contains("/") {
+        return E_INVALIDARG
+    }
+    for c in address.chars() {
+        if c < 32u32 || c == 0x7Fu32 { return E_INVALIDARG }
+    }
+    let .Some(command) = checked_str_w(cmd_va, 32_768u64) else { return E_INVALIDARG }
+    if command.trim().is_empty() { return E_INVALIDARG }
+    let cmd_bytes: Vec<u8> = []
+    for u in str_to_u16s(command) { push_u16_le(mut cmd_bytes, u) }
+    push_u16_le(mut cmd_bytes, 0u16)
+    let (st, hkey) = Shell32BHost.reg_create_inheriting_w(HKCU, "${KEY_UNREAD_MAIL}\\$address", 2u32)
+    if st != ERR_SUCCESS { return hresult_from_win32(st) }
+    let r = reg_set_bytes(hkey, "", "Application", REG_SZ, cmd_bytes.view_of())
+    let r2: Result<(), u32> = match r {
+        .Ok(()) => {
+            let ft = Shell32BHost.now_filetime()
+            let fb: Vec<u8> = Vec.with_capacity(8u64)
+            push_u32_le(mut fb, low_u32(ft))
+            push_u32_le(mut fb, low_u32(ft >> 32u64))
+            reg_set_bytes(hkey, "", "TimeStamp", REG_BINARY, fb.view_of())
+        }
+        .Err(e) => .Err(e)
+    }
+    let r3: Result<(), u32> = match r2 {
+        .Ok(()) => {
+            let cb: Vec<u8> = Vec.with_capacity(4u64)
+            push_u32_le(mut cb, count)
+            reg_set_bytes(hkey, "", "MessageCount", REG_DWORD, cb.view_of())
+        }
+        .Err(e) => .Err(e)
+    }
+    let _ = Shell32BHost.reg_close_key(hkey)
+    match r3 {
+        .Ok(()) => S_OK
+        .Err(e) => hresult_from_win32(e)
+    }
+}
+
+/// `shell32.dll!SHEnumerateUnreadMailAccountsW`.
+pub fn sh_enumerate_unread_mail_accounts_w(
+    user: u64,
+    index: u32,
+    addr_va: u64,
+    capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if addr_va == 0u64 || capacity <= 0i32 { return E_INVALIDARG }
+    let root = if user == 0u64 { HKCU } else { user }
+    let (st, hkey) = Shell32BHost.reg_open_key_ex_w(root, KEY_UNREAD_MAIL, 8u32)
+    if st != ERR_SUCCESS { return hresult_from_win32(st) }
+    let res = Shell32BHost.reg_enum_key_ex_w(hkey, index)
+    let _ = Shell32BHost.reg_close_key(hkey)
+    let name = match res {
+        .Ok(s) => s
+        .Err(e) => return hresult_from_win32(e)
+    }
+    let units = str_to_u16s(name)
+    if units.len() >= capacity.to_u64() { return hresult_from_win32(ERR_INSUFFICIENT_BUFFER) }
+    let bytes = (units.len() + 1u64) * 2u64
+    if !writable(addr_va, bytes) { return E_POINTER }
+    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(addr_va + i * 2u64, units[i]) }
+    port_guest_mem.GuestMemSys.wr_u16(addr_va + units.len() * 2u64, 0u16)
+    S_OK
+}

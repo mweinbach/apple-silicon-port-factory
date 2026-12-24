@@ -1,0 +1,1452 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/filemenu.rs.
+// Adapted from Wine 12.0-rc2 dlls/shell32/shlmenu.c,
+// Copyright 1999, 2000 Juergen Schmied and Copyright 2011 Jay Yang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All 23 ordinal-only `FileMenu_*` exports (`#104..#118`, `#120`, `#124`,
+/// `#125`, `#140..#144`), keeping backing `MenuData` (56B) and `FMITEM`
+/// (`16 + (len + 1) * 2` B) records in `Shell32BState.heap` with generation-ID
+/// anti-ABA validation and `IShellFolder`/`IEnumIDList` enumeration.
+namespace win32_shell32_b
+
+priv const FM_SEPARATOR: u64 = 1u64
+priv const FMF_NO_EMPTY_ITEM: u32 = 1u32
+priv const FMF_LARGE_ICONS: u32 = 8u32
+priv const FM_MIM_MENUDATA: u32 = 8u32
+priv const FM_MIIM_STATE: u32 = 1u32
+priv const FM_MIIM_ID: u32 = 2u32
+priv const FM_MIIM_SUBMENU: u32 = 4u32
+priv const FM_MIIM_DATA: u32 = 32u32
+priv const FM_MIIM_FTYPE: u32 = 0x100u32
+priv const FM_MFT_OWNERDRAW: u32 = 0x100u32
+priv const FM_MFT_SEPARATOR: u32 = 0x800u32
+priv const FM_MFS_DISABLED: u32 = 3u32
+priv const FM_MFS_HILITE: u32 = 0x80u32
+priv const FM_MFS_DEFAULT: u32 = 0x1000u32
+priv const FM_MF_BYPOSITION: u32 = 0x400u32
+
+@derive(Copy, Default, Eq)
+priv struct FmItemInfo {
+    kind: u32 = 0u32
+    state: u32 = 0u32
+    id: u32 = 0u32
+    submenu: u64 = 0u64
+    data: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv enum FmRemove {
+    All
+    Generated
+    Batch(u64)
+}
+
+priv enum FmLoad {
+    Insert(FmSource)
+    Replace(FmSource)
+    Append { folder: Option<Vec<u8>>, separator: bool }
+    Popup
+}
+
+priv struct FmRow {
+    text: Option<Vec<u16>>
+    id: u32
+    icon: i32
+    submenu: u64
+    height: i32
+    batch_gen: u64
+    selection: Option<FmSelection>
+}
+
+priv fn fm_icon_size(style: FmStyle) -> i32 {
+    if style.large { 32i32 } else { 16i32 }
+}
+
+priv fn fm_sync_menu_data(m: FmMenu) needs { port_guest_mem.GuestMemSys } {
+    if m.info_va == 0u64 { return }
+    let _ = wr_i32(m.info_va, if m.initialized { 1i32 } else { 0i32 })
+    let _ = wr_i32(m.info_va + 4u64, if m.fixed { 1i32 } else { 0i32 })
+    let _ = wr_u32(m.info_va + 8u64, m.style.color)
+    let _ = wr_i32(m.info_va + 12u64, m.style.border)
+    let _ = wr_u64(m.info_va + 16u64, m.style.bitmap)
+    match m.source {
+        .Some(src) => {
+            let _ = wr_u64(m.info_va + 24u64, src.folder_va)
+            let _ = wr_u32(m.info_va + 32u64, src.id)
+            let _ = wr_u32(m.info_va + 36u64, src.flags)
+            let _ = wr_u32(m.info_va + 40u64, src.filter)
+            let _ = wr_u32(m.info_va + 44u64, 0u32)
+            let _ = wr_u64(m.info_va + 48u64, src.callback)
+        }
+        .None => {
+            let _ = wr_u64(m.info_va + 24u64, 0u64)
+            let _ = wr_u32(m.info_va + 32u64, 0u32)
+            let _ = wr_u32(m.info_va + 36u64, 0u32)
+            let _ = wr_u32(m.info_va + 40u64, 0u32)
+            let _ = wr_u32(m.info_va + 44u64, 0u32)
+            let _ = wr_u64(m.info_va + 48u64, 0u64)
+        }
+    }
+}
+
+priv fn fm_free_menu_mem(mut state: Shell32BState, move m: FmMenu) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let keys = m.items.keys_view()
+    for k in keys {
+        if m.items.get_view(k) is .Some(it) {
+            if it.record_va != 0u64 { heap_free_raw(mut state, it.record_va) }
+        }
+    }
+    if m.source is .Some(src) {
+        if src.folder_va != 0u64 { heap_free_raw(mut state, src.folder_va) }
+    }
+    if m.info_va != 0u64 { heap_free_raw(mut state, m.info_va) }
+}
+
+priv fn fm_clone_source(src: FmSource) -> FmSource {
+    FmSource {
+        folder: clone_bytes(src.folder.view_of())
+        folder_va: 0u64
+        id: src.id
+        flags: src.flags
+        filter: src.filter
+        callback: src.callback
+    }
+}
+
+priv fn fm_get_item_info(
+    mut state: Shell32BState,
+    menu: u64,
+    id: u32,
+    by_pos: bool,
+) -> Option<FmItemInfo> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let buf = heap_alloc_raw(mut state, 80u64, true)
+    if buf == 0u64 { return .None }
+    let _ = wr_u32(buf, 80u32)
+    let _ = wr_u32(buf + 4u64, FM_MIIM_FTYPE | FM_MIIM_STATE | FM_MIIM_ID | FM_MIIM_SUBMENU | FM_MIIM_DATA)
+    let ok = Shell32BHost.get_menu_item_info_w(menu, id, by_pos, buf)
+    let res: Option<FmItemInfo> = if ok {
+        .Some(FmItemInfo {
+            kind: rd_u32(buf + 8u64) ?? 0u32
+            state: rd_u32(buf + 12u64) ?? 0u32
+            id: rd_u32(buf + 16u64) ?? 0u32
+            submenu: rd_u64(buf + 24u64) ?? 0u64
+            data: rd_u64(buf + 48u64) ?? 0u64
+        })
+    } else {
+        .None
+    }
+    heap_free_raw(mut state, buf)
+    res
+}
+
+priv fn fm_menu_info_va_matches(
+    mut state: Shell32BState,
+    menu: u64,
+    expected: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if expected == 0u64 { return false }
+    let buf = heap_alloc_raw(mut state, 40u64, true)
+    if buf == 0u64 { return false }
+    let _ = wr_u32(buf, 40u32)
+    let _ = wr_u32(buf + 4u64, FM_MIM_MENUDATA)
+    let ok = Shell32BHost.get_menu_info_w(menu, buf)
+    let got = rd_u64(buf + 32u64) ?? 0u64
+    heap_free_raw(mut state, buf)
+    ok && got == expected
+}
+
+priv fn fm_is_live(mut state: Shell32BState, menu: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let expected: u64 = if state.fm_menus.get_view(menu) is .Some(m) { m.info_va } else { return false }
+    fm_menu_info_va_matches(mut state, menu, expected)
+}
+
+priv fn fm_item_attached(
+    mut state: Shell32BState,
+    menu: u64,
+    record_va: u64,
+    hint: u32,
+    owner_draw: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let cnt_i = Shell32BHost.get_menu_item_count(menu)
+    if cnt_i <= 0i32 { return false }
+    let count = cnt_i.cast_unsigned()
+    if hint < count {
+        if fm_get_item_info(mut state, menu, hint, true) is .Some(info) {
+            if info.data == record_va && (!owner_draw || (info.kind & FM_MFT_OWNERDRAW) != 0u32) {
+                return true
+            }
+        }
+    }
+    let pos: u32 = 0u32
+    while pos < count {
+        if pos != hint {
+            if fm_get_item_info(mut state, menu, pos, true) is .Some(info) {
+                if info.data == record_va && (!owner_draw || (info.kind & FM_MFT_OWNERDRAW) != 0u32) {
+                    return true
+                }
+            }
+        }
+        pos += 1u32
+    }
+    false
+}
+
+priv fn fm_reap(mut state: Shell32BState) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let saved = get_last_error()
+    let raw = state.fm_menus.keys_view()
+    let dead: Vec<u64> = Vec.new()
+    for h in raw {
+        if !Shell32BHost.is_menu(h) { dead.push(h) }
+    }
+    for h in dead {
+        if state.fm_menus.remove(h) is .Some(m) {
+            fm_free_menu_mem(mut state, move m)
+        }
+    }
+    set_last_error(saved)
+}
+
+priv fn fm_create_inner(
+    mut state: Shell32BState,
+    style: FmStyle,
+    source: Option<FmSource>,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed { return 0u64 }
+    let info_va = heap_alloc_raw(mut state, 56u64, true)
+    if info_va == 0u64 { return 0u64 }
+    let resolved_src: Option<FmSource> = match source {
+        .Some(src) => {
+            let fva = alloc_scratch_bytes(mut state, src.folder.view_of())
+            if fva == 0u64 {
+                heap_free_raw(mut state, info_va)
+                return 0u64
+            }
+            .Some(FmSource {
+                folder: clone_bytes(src.folder.view_of())
+                folder_va: fva
+                id: src.id
+                flags: src.flags
+                filter: src.filter
+                callback: src.callback
+            })
+        }
+        .None => .None
+    }
+    let m = FmMenu {
+        info_va
+        style
+        source: move resolved_src
+        initialized: false
+        fixed: false
+        loading_gen: 0u64
+        items: Map.new()
+    }
+    fm_sync_menu_data(m)
+    let h = Shell32BHost.create_popup_menu()
+    if h == 0u64 {
+        fm_free_menu_mem(mut state, move m)
+        return 0u64
+    }
+    let mi = heap_alloc_raw(mut state, 40u64, true)
+    if mi == 0u64 {
+        let _ = Shell32BHost.destroy_menu(h)
+        fm_free_menu_mem(mut state, move m)
+        return 0u64
+    }
+    let _ = wr_u32(mi, 40u32)
+    let _ = wr_u32(mi + 4u64, FM_MIM_MENUDATA)
+    let _ = wr_u64(mi + 32u64, info_va)
+    let ok = Shell32BHost.set_menu_info_w(h, mi)
+    heap_free_raw(mut state, mi)
+    if !ok {
+        let _ = Shell32BHost.destroy_menu(h)
+        fm_free_menu_mem(mut state, move m)
+        return 0u64
+    }
+    if state.fm_menus.remove(h) is .Some(old) {
+        fm_free_menu_mem(mut state, move old)
+    }
+    let _ = state.fm_menus.insert(h, move m)
+    h
+}
+
+/// `shell32.dll` `#114` `FileMenu_Create`.
+pub fn file_menu_create(
+    mut state: Shell32BState,
+    color: u32,
+    border: i32,
+    bitmap: u64,
+    _sel_height: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    fm_reap(mut state)
+    let style = FmStyle { color, border, bitmap, large: (flags & FMF_LARGE_ICONS) != 0u32 }
+    fm_create_inner(mut state, style, .None)
+}
+
+/// `shell32.dll` `#118` `FileMenu_Destroy`.
+pub fn file_menu_destroy(mut state: Shell32BState, menu: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if state.fm_menus.contains(menu) {
+        let _ = Shell32BHost.destroy_menu(menu)
+        fm_reap(mut state)
+    }
+}
+
+priv fn fm_append(
+    mut state: Shell32BState,
+    menu: u64,
+    move row: FmRow,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let generated = row.batch_gen != 0u64
+    let has_text = row.text.is_some()
+    let mask = FM_MIIM_ID | FM_MIIM_FTYPE
+    let kind = FM_MFT_SEPARATOR
+    let item_state: u32 = 0u32
+    let submenu: u64 = 0u64
+    let rec_va: u64 = 0u64
+    let text_units: Vec<u16> = match row.text {
+        .Some(t) => move t
+        .None => Vec.new()
+    }
+    if has_text || generated {
+        let n_words = text_units.len() + 9u64
+        rec_va = heap_alloc_raw(mut state, n_words * 2u64, true)
+        if rec_va == 0u64 { return false }
+        let _ = wr_i32(rec_va, low_u32(text_units.len()).cast_signed())
+        let _ = wr_i32(rec_va + 4u64, row.icon)
+        let _ = wr_u64(rec_va + 8u64, menu)
+        for i in 0u64..text_units.len() {
+            port_guest_mem.GuestMemSys.wr_u16(rec_va + 16u64 + i * 2u64, text_units[i])
+        }
+        port_guest_mem.GuestMemSys.wr_u16(rec_va + 16u64 + text_units.len() * 2u64, 0u16)
+        mask = mask | FM_MIIM_DATA
+        if has_text {
+            kind = FM_MFT_OWNERDRAW
+            if row.submenu != 0u64 {
+                mask = mask | FM_MIIM_SUBMENU
+                submenu = row.submenu
+            } else {
+                mask = mask | FM_MIIM_STATE
+                item_state = if generated && row.selection.is_none() { FM_MFS_DISABLED } else { FM_MFS_DEFAULT }
+            }
+        }
+    }
+    let hint = Shell32BHost.get_menu_item_count(menu).cast_unsigned()
+    let mii = heap_alloc_raw(mut state, 80u64, true)
+    if mii == 0u64 {
+        if rec_va != 0u64 { heap_free_raw(mut state, rec_va) }
+        return false
+    }
+    let _ = wr_u32(mii, 80u32)
+    let _ = wr_u32(mii + 4u64, mask)
+    let _ = wr_u32(mii + 8u64, kind)
+    let _ = wr_u32(mii + 12u64, item_state)
+    let _ = wr_u32(mii + 16u64, row.id)
+    let _ = wr_u64(mii + 24u64, submenu)
+    let _ = wr_u64(mii + 48u64, rec_va)
+    let ok = Shell32BHost.insert_menu_item_w(menu, std.u32.MAX, true, mii)
+    heap_free_raw(mut state, mii)
+    if !ok {
+        if rec_va != 0u64 { heap_free_raw(mut state, rec_va) }
+        return false
+    }
+    let gen_id = alloc_gen(mut state)
+    let .Some(m) = state.fm_menus.remove(menu) else {
+        if rec_va != 0u64 { heap_free_raw(mut state, rec_va) }
+        return false
+    }
+    if rec_va != 0u64 {
+        let it = FmItem {
+            gen_id
+            record_va: rec_va
+            text: move text_units
+            position_hint: hint
+            menu
+            icon: row.icon
+            height: row.height
+            batch_gen: row.batch_gen
+            selection: move row.selection
+        }
+        let _ = m.items.insert(rec_va, move it)
+    }
+    if !generated {
+        m.fixed = true
+        fm_sync_menu_data(m)
+    }
+    let _ = state.fm_menus.insert(menu, move m)
+    true
+}
+
+/// `shell32.dll` `#115` `FileMenu_AppendItemAW`.
+pub fn file_menu_append_item_aw(
+    mut state: Shell32BState,
+    menu: u64,
+    text_va: u64,
+    id: u32,
+    icon: i32,
+    submenu: u64,
+    height: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let row = if text_va == FM_SEPARATOR {
+        if submenu != 0u64 { return WIN32_FALSE }
+        FmRow { text: .None, id, icon: -1i32, submenu: 0u64, height: 0i32, batch_gen: 0u64, selection: .None }
+    } else {
+        let units = match checked_units_u16(text_va, DEFAULT_MAX_STR_LEN) {
+            .Ok(u) => move u
+            .Err(_) => return WIN32_FALSE
+        }
+        if units.len() == DEFAULT_MAX_STR_LEN { return WIN32_FALSE }
+        FmRow { text: .Some(move units), id, icon, submenu, height, batch_gen: 0u64, selection: .None }
+    }
+    if !fm_is_live(mut state, menu) { return WIN32_FALSE }
+    if fm_append(mut state, menu, move row) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn fm_remove_includes(rm: FmRemove, batch_gen: Option<u64>) -> bool {
+    match rm {
+        .All => true
+        .Generated => if batch_gen is .Some(g) { g != 0u64 } else { false }
+        .Batch(want) => if batch_gen is .Some(g) { g == want } else { false }
+    }
+}
+
+priv fn fm_remove_rows(
+    mut state: Shell32BState,
+    menu: u64,
+    rm: FmRemove,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let count = Shell32BHost.get_menu_item_count(menu)
+    if count < 0i32 { return false }
+    let pos = count.cast_unsigned()
+    while pos > 0u32 {
+        pos -= 1u32
+        let .Some(info) = fm_get_item_info(mut state, menu, pos, true) else { return false }
+        let bg: Option<u64> = if state.fm_menus.get_view(menu) is .Some(m) {
+            if m.items.get_view(info.data) is .Some(it) { .Some(it.batch_gen) } else { .None }
+        } else {
+            .None
+        }
+        if !fm_remove_includes(rm, bg) { continue }
+        if !Shell32BHost.delete_menu(menu, pos, FM_MF_BYPOSITION) { return false }
+    }
+    let .Some(m) = state.fm_menus.remove(menu) else { return false }
+    let raw = m.items.keys_view()
+    let drop_keys: Vec<u64> = Vec.new()
+    for k in raw {
+        if m.items.get_view(k) is .Some(it) {
+            if fm_remove_includes(rm, .Some(it.batch_gen)) { drop_keys.push(k) }
+        }
+    }
+    for k in drop_keys {
+        if m.items.remove(k) is .Some(it) {
+            if it.record_va != 0u64 { heap_free_raw(mut state, it.record_va) }
+        }
+    }
+    if rm is .All { m.fixed = false }
+    fm_sync_menu_data(m)
+    let _ = state.fm_menus.insert(menu, move m)
+    true
+}
+
+priv fn fm_clear(
+    mut state: Shell32BState,
+    menu: u64,
+    rm: FmRemove,
+) -> bool needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_live(mut state, menu) { return false }
+    let ok = fm_remove_rows(mut state, menu, rm)
+    if ok {
+        if state.fm_menus.remove(menu) is .Some(m) {
+            m.initialized = false
+            m.loading_gen = 0u64
+            fm_sync_menu_data(m)
+            let _ = state.fm_menus.insert(menu, move m)
+        }
+    }
+    fm_reap(mut state)
+    ok
+}
+
+/// `shell32.dll` `#104` `FileMenu_DeleteAllItems`.
+pub fn file_menu_delete_all_items(mut state: Shell32BState, menu: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if fm_clear(mut state, menu, .All) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll` `#111` `FileMenu_Invalidate`.
+pub fn file_menu_invalidate(mut state: Shell32BState, menu: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let _ = fm_clear(mut state, menu, .Generated)
+}
+
+priv fn fm_delete(
+    mut state: Shell32BState,
+    menu: u64,
+    id: u32,
+    by_pos: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_live(mut state, menu) { return WIN32_FALSE }
+    let .Some(info) = fm_get_item_info(mut state, menu, id, by_pos) else { return WIN32_FALSE }
+    let flags = if by_pos { FM_MF_BYPOSITION } else { 0u32 }
+    if !Shell32BHost.delete_menu(menu, id, flags) { return WIN32_FALSE }
+    if info.data != 0u64 {
+        let keys_v = state.fm_menus.keys_view()
+        let keys: Vec<u64> = Vec.with_capacity(keys_v.len())
+        for k in keys_v { keys.push(k) }
+        for k in keys {
+            let found: Option<(u64, u32)> = if state.fm_menus.get_view(k) is .Some(m) {
+                if m.items.get_view(info.data) is .Some(it) {
+                    .Some((it.menu, it.position_hint))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if found is .Some((im, hint)) {
+                if !fm_item_attached(mut state, im, info.data, hint, false) {
+                    if state.fm_menus.remove(k) is .Some(m) {
+                        if m.items.remove(info.data) is .Some(it) {
+                            if it.record_va != 0u64 { heap_free_raw(mut state, it.record_va) }
+                        }
+                        let _ = state.fm_menus.insert(k, move m)
+                    }
+                }
+                break
+            }
+        }
+    }
+    if info.submenu != 0u64 { fm_reap(mut state) }
+    WIN32_TRUE
+}
+
+/// `shell32.dll` `#117` `FileMenu_DeleteItemByCmd`.
+pub fn file_menu_delete_item_by_cmd(mut state: Shell32BState, menu: u64, id: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    fm_delete(mut state, menu, id, false)
+}
+
+/// `shell32.dll` `#140` `FileMenu_DeleteItemByIndex`.
+pub fn file_menu_delete_item_by_index(mut state: Shell32BState, menu: u64, pos: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    fm_delete(mut state, menu, pos, true)
+}
+
+/// `shell32.dll` `#141` `FileMenu_DeleteItemByFirstID`.
+pub fn file_menu_delete_item_by_first_id(mut state: Shell32BState, menu: u64, id: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !fm_is_live(mut state, menu) { return WIN32_FALSE }
+    let count = Shell32BHost.get_menu_item_count(menu)
+    if count <= 0i32 { return WIN32_FALSE }
+    let pos: u32 = 0u32
+    while pos < count.cast_unsigned() {
+        if fm_get_item_info(mut state, menu, pos, true) is .Some(info) {
+            if info.id == id && (info.kind & FM_MFT_SEPARATOR) == 0u32 {
+                return fm_delete(mut state, menu, pos, true)
+            }
+        }
+        pos += 1u32
+    }
+    WIN32_FALSE
+}
+
+/// `shell32.dll` `#142` `FileMenu_DeleteSeparator`.
+pub fn file_menu_delete_separator(mut state: Shell32BState, menu: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !fm_is_live(mut state, menu) { return WIN32_FALSE }
+    let count = Shell32BHost.get_menu_item_count(menu)
+    if count <= 0i32 { return WIN32_FALSE }
+    let pos: u32 = 0u32
+    while pos < count.cast_unsigned() {
+        if fm_get_item_info(mut state, menu, pos, true) is .Some(info) {
+            if (info.kind & FM_MFT_SEPARATOR) != 0u32 {
+                return fm_delete(mut state, menu, pos, true)
+            }
+        }
+        pos += 1u32
+    }
+    WIN32_FALSE
+}
+
+/// `shell32.dll` `#143` `FileMenu_EnableItemByCmd`.
+pub fn file_menu_enable_item_by_cmd(
+    mut state: Shell32BState,
+    menu: u64,
+    id: u32,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_live(mut state, menu) { return WIN32_FALSE }
+    let flags = if enable != 0i32 { 0u32 } else { FM_MFS_DISABLED }
+    if Shell32BHost.enable_menu_item(menu, id, flags) != -1i32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll` `#106` `FileMenu_FindSubMenuByPidl`.
+pub fn file_menu_find_sub_menu_by_pidl(
+    mut state: Shell32BState,
+    menu: u64,
+    pidl_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(target) = read_pidl_bytes(pidl_va) else { return 0u64 }
+    let pending: Vec<u64> = [menu]
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let .Ok(h) = (try pending.pop()) else { break }
+        if !seen.insert(h) { continue }
+        let live = fm_is_live(mut state, h)
+        if !live && h == menu { return 0u64 }
+        if live && h != menu {
+            if state.fm_menus.get_view(h) is .Some(m) {
+                if m.source is .Some(src) {
+                    if pidl_is_equal(src.folder.view_of(), target.view_of()) { return h }
+                }
+            }
+        }
+        let cnt = Shell32BHost.get_menu_item_count(h)
+        let pos = cnt
+        while pos > 0i32 {
+            pos -= 1i32
+            let child = Shell32BHost.get_sub_menu(h, pos)
+            if child != 0u64 { pending.push(child) }
+        }
+    }
+    0u64
+}
+
+/// `shell32.dll` `#120` `FileMenu_AbortInitMenu`.
+@overflow(wrap)
+pub fn file_menu_abort_init_menu(mut state: Shell32BState) {
+    state.fm_abort_gen = state.fm_abort_gen + 1u64
+}
+
+priv fn fm_set_source_on(mut state: Shell32BState, menu: u64, move src: FmSource) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    let fva = alloc_scratch_bytes(mut state, src.folder.view_of())
+    if fva == 0u64 { return false }
+    let .Some(m) = state.fm_menus.remove(menu) else {
+        heap_free_raw(mut state, fva)
+        return false
+    }
+    if m.source is .Some(old) {
+        if old.folder_va != 0u64 { heap_free_raw(mut state, old.folder_va) }
+    }
+    src.folder_va = fva
+    m.source = .Some(move src)
+    fm_sync_menu_data(m)
+    let _ = state.fm_menus.insert(menu, move m)
+    true
+}
+
+priv fn fm_is_current_load(mut state: Shell32BState, menu: u64, token: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let lg: u64 = if state.fm_menus.get_view(menu) is .Some(m) { m.loading_gen } else { return false }
+    lg == token && fm_is_live(mut state, menu)
+}
+
+priv fn fm_enumerate(
+    mut state: Shell32BState,
+    folder_pidl: [u8],
+    filter: u32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let scratch = heap_alloc_raw(mut state, 40u64, true)
+    if scratch == 0u64 { return .None }
+    let hr_d = sh_get_desktop_folder(mut state, scratch)
+    let desktop = rd_u64(scratch) ?? 0u64
+    if hr_d < 0i32 || desktop == 0u64 {
+        heap_free_raw(mut state, scratch)
+        return .None
+    }
+    let folder = if folder_pidl.len() == 2u64 && folder_pidl[0u64] == 0u8 && folder_pidl[1u64] == 0u8 {
+        desktop
+    } else {
+        let pva = alloc_scratch_bytes(mut state, folder_pidl)
+        if pva == 0u64 {
+            heap_free_raw(mut state, scratch)
+            let _ = com_release(mut state, desktop)
+            return .None
+        }
+        let iid_va = scratch + 8u64
+        let out_va = scratch + 24u64
+        let _ = wr_guid(iid_va, IID_FOLDER)
+        let _ = wr_u64(out_va, 0u64)
+        let args: [u64; 4] = [pva, 0u64, iid_va, out_va]
+        let r = com_call_raw(mut state, desktop, 5u64, args)
+        let f = rd_u64(out_va) ?? 0u64
+        heap_free_raw(mut state, pva)
+        let _ = com_release(mut state, desktop)
+        let ok = if r is .Some(v) { low_u32(v).cast_signed() >= 0i32 && f != 0u64 } else { false }
+        if !ok {
+            heap_free_raw(mut state, scratch)
+            return .None
+        }
+        f
+    }
+    let enum_out = scratch + 32u64
+    let _ = wr_u64(enum_out, 0u64)
+    let hr_e = com_call_slot3(mut state, folder, 4u64, 0u64, filter.to_u64(), enum_out)
+    let objs = rd_u64(enum_out) ?? 0u64
+    heap_free_raw(mut state, scratch)
+    if hr_e < 0i32 || objs == 0u64 {
+        let _ = com_release(mut state, folder)
+        return .None
+    }
+    .Some((folder, objs))
+}
+
+priv fn fm_remove_extension(units: [u16]) -> Vec<u16> {
+    let i = units.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = units[i]
+        if c == 46u16 {
+            return clone_u16s(units[0u64..i])
+        }
+        if c == 92u16 || c == 47u16 || c == 32u16 {
+            break
+        }
+    }
+    clone_u16s(units)
+}
+
+priv fn fm_strret_read(
+    mut state: Shell32BState,
+    sr_va: u64,
+    child_va: u64,
+    label_va: u64,
+    cap: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let utype = rd_u32(sr_va) ?? 99u32
+    if utype == 0u32 {
+        let p = rd_u64(sr_va + 8u64) ?? 0u64
+        if p != 0u64 {
+            let units: Option<Vec<u16>> = match checked_units_u16(p, cap.to_u64()) {
+                .Ok(u) => .Some(move u)
+                .Err(_) => .None
+            }
+            free_cotask(mut state, p)
+            return move units
+        }
+    }
+    if Shell32BHost.str_ret_to_buf_w(sr_va, child_va, label_va, cap) < 0i32 {
+        return .None
+    }
+    match checked_units_u16(label_va, cap.to_u64()) {
+        .Ok(u) => if u.len() == cap.to_u64() { .None } else { .Some(move u) }
+        .Err(_) => .None
+    }
+}
+
+priv fn fm_describe(
+    mut state: Shell32BState,
+    folder: u64,
+    child_va: u64,
+) -> Option<(Vec<u16>, bool, i32)> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    // 8 (child ptr) + 4 (attrs) + 4 (pad) + 272 (STRRET) + 520 (label) = 808
+    let scratch = heap_alloc_raw(mut state, 808u64, true)
+    if scratch == 0u64 { return .None }
+    let _ = wr_u64(scratch, child_va)
+    let _ = wr_u32(scratch + 8u64, SFGAO_FOLDER)
+    let hr_a = com_call_slot3(mut state, folder, 9u64, 1u64, scratch, scratch + 8u64)
+    let attrs = rd_u32(scratch + 8u64) ?? 0u32
+    if hr_a < 0i32 {
+        heap_free_raw(mut state, scratch)
+        return .None
+    }
+    let is_folder = (attrs & SFGAO_FOLDER) != 0u32
+    let sr_va = scratch + 16u64
+    let label_va = scratch + 288u64
+    let hr_n = com_call_slot3(mut state, folder, 11u64, child_va, 0x8001u64, sr_va)
+    if hr_n < 0i32 {
+        heap_free_raw(mut state, scratch)
+        return .None
+    }
+    let .Some(raw_label) = fm_strret_read(mut state, sr_va, child_va, label_va, MAX_PATH_CHARS.to_u32()) else {
+        heap_free_raw(mut state, scratch)
+        return .None
+    }
+    heap_free_raw(mut state, scratch)
+    let text = if is_folder { move raw_label } else { fm_remove_extension(raw_label.view_of()) }
+    let icon = Shell32BHost.shell_map_pidl_to_sys_icon(folder, child_va)
+    .Some((move text, is_folder, icon))
+}
+
+priv fn fm_load_rows(
+    mut state: Shell32BState,
+    menu: u64,
+    token: u64,
+    abort_gen: u64,
+    source: FmSource,
+    is_replace: bool,
+    is_insert: bool,
+    append_sep: bool,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if source.callback != 0u64 && !is_callable_ext(source.callback) { return .None }
+    let .Some((folder, objs)) = fm_enumerate(mut state, source.folder.view_of(), source.filter) else {
+        return .None
+    }
+    let res = fm_load_rows_body(mut state, menu, token, abort_gen, source, is_replace, is_insert, append_sep, folder, objs)
+    let _ = com_release(mut state, objs)
+    let _ = com_release(mut state, folder)
+    res
+}
+
+priv fn fm_load_rows_body(
+    mut state: Shell32BState,
+    menu: u64,
+    token: u64,
+    abort_gen: u64,
+    source: FmSource,
+    is_replace: bool,
+    is_insert: bool,
+    append_sep: bool,
+    folder: u64,
+    objs: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_current_load(mut state, menu, token) { return .None }
+    if is_replace {
+        if !fm_clear(mut state, menu, .All) { return .None }
+        if !fm_is_live(mut state, menu) { return .None }
+        if state.fm_menus.remove(menu) is .Some(m) {
+            m.loading_gen = token
+            let _ = state.fm_menus.insert(menu, move m)
+        }
+    }
+    if !fm_is_current_load(mut state, menu, token) { return .None }
+    if is_insert || is_replace {
+        if !fm_set_source_on(mut state, menu, fm_clone_source(source)) { return .None }
+    }
+    let count: i32 = 0i32
+    let budget = MAX_SELECTION_BYTES
+    let next_buf = heap_alloc_raw(mut state, 16u64, true)
+    if next_buf == 0u64 { return .None }
+    while state.fm_abort_gen == abort_gen {
+        if !fm_is_current_load(mut state, menu, token) {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        let _ = wr_u64(next_buf, 0u64)
+        let _ = wr_u32(next_buf + 8u64, 0u32)
+        let hr = com_call_slot3(mut state, objs, 3u64, 1u64, next_buf, next_buf + 8u64)
+        let raw = rd_u64(next_buf) ?? 0u64
+        let fetched = rd_u32(next_buf + 8u64) ?? 0u32
+        if hr == S_FALSE && fetched == 0u32 && raw == 0u64 { break }
+        let child_opt = read_pidl_bytes(raw)
+        free_cotask(mut state, raw)
+        let .Some(child) = child_opt else {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        if hr != S_OK || fetched != 1u32 || child.len() <= 2u64 || count.cast_unsigned().to_u64() >= MAX_SELECTION_ITEMS {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        let child_va = alloc_scratch_bytes(mut state, child.view_of())
+        if child_va == 0u64 {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        let desc = fm_describe(mut state, folder, child_va)
+        heap_free_raw(mut state, child_va)
+        let .Some((text, is_folder, icon)) = desc else {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        let .Some(b1) = checked_sub64(budget, child.len() + text.len() * 2u64) else {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        budget = b1
+        let popup_src: Option<FmSource> = if is_folder {
+            let plen = source.folder.len() - 2u64
+            let .Some(b2) = checked_sub64(budget, plen) else {
+                heap_free_raw(mut state, next_buf)
+                return .None
+            }
+            budget = b2
+            let .Some(abs) = pidl_combine(source.folder.view_of(), child.view_of()) else {
+                heap_free_raw(mut state, next_buf)
+                return .None
+            }
+            .Some(FmSource {
+                folder: move abs
+                folder_va: 0u64
+                id: 0u32
+                flags: 0u32
+                filter: SHCONTF_FOLDERS | SHCONTF_NONFOLDERS
+                callback: 0u64
+            })
+        } else {
+            .None
+        }
+        if state.fm_abort_gen != abort_gen { break }
+        if !fm_is_current_load(mut state, menu, token) {
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        let submenu: u64 = match popup_src {
+            .Some(ps) => {
+                let h = fm_create_inner(mut state, FmStyle {}, .Some(move ps))
+                if h == 0u64 {
+                    heap_free_raw(mut state, next_buf)
+                    return .None
+                }
+                h
+            }
+            .None => 0u64
+        }
+        let row = FmRow {
+            text: .Some(move text)
+            id: source.id
+            icon
+            submenu
+            height: 0i32
+            batch_gen: token
+            selection: .Some(FmSelection {
+                folder: clone_bytes(source.folder.view_of())
+                child: clone_bytes(child.view_of())
+            })
+        }
+        let ok = fm_is_current_load(mut state, menu, token) && fm_append(mut state, menu, move row)
+        if !ok {
+            if submenu != 0u64 {
+                let _ = Shell32BHost.destroy_menu(submenu)
+                if state.fm_menus.remove(submenu) is .Some(sm) {
+                    fm_free_menu_mem(mut state, move sm)
+                }
+            }
+            heap_free_raw(mut state, next_buf)
+            return .None
+        }
+        count += 1i32
+        if source.callback != 0u64 {
+            if !is_callable_ext(source.callback) {
+                heap_free_raw(mut state, next_buf)
+                return .None
+            }
+            let cb_f = alloc_scratch_bytes(mut state, source.folder.view_of())
+            let cb_c = alloc_scratch_bytes(mut state, child.view_of())
+            if cb_f != 0u64 && cb_c != 0u64 {
+                let args: [u64; 2] = [cb_f, cb_c]
+                let _ = Shell32BHost.call_guest(source.callback, args)
+            }
+            if cb_f != 0u64 { heap_free_raw(mut state, cb_f) }
+            if cb_c != 0u64 { heap_free_raw(mut state, cb_c) }
+        }
+    }
+    heap_free_raw(mut state, next_buf)
+    if !fm_is_current_load(mut state, menu, token) { return .None }
+    if Shell32BHost.get_menu_item_count(menu) == 0i32
+        && (source.flags & FMF_NO_EMPTY_ITEM) == 0u32
+        && state.fm_abort_gen == abort_gen
+    {
+        let empty = FmRow {
+            text: .Some(str_to_u16s("(empty)"))
+            id: source.id
+            icon: -1i32
+            submenu: 0u64
+            height: 0i32
+            batch_gen: token
+            selection: .None
+        }
+        if !fm_append(mut state, menu, move empty) { return .None }
+        count += 1i32
+    }
+    if append_sep {
+        let sep = FmRow {
+            text: .None
+            id: 0u32
+            icon: -1i32
+            submenu: 0u64
+            height: 0i32
+            batch_gen: token
+            selection: .None
+        }
+        if !fm_append(mut state, menu, move sep) { return .None }
+    }
+    .Some(count)
+}
+
+priv fn fm_populate(
+    mut state: Shell32BState,
+    menu: u64,
+    load: FmLoad,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_live(mut state, menu) { return .None }
+    let token = alloc_gen(mut state)
+    let abort_gen = state.fm_abort_gen
+    let (loading, initialized) = if state.fm_menus.get_view(menu) is .Some(m) {
+        (m.loading_gen != 0u64, m.initialized)
+    } else {
+        return .None
+    }
+    if loading { return .None }
+    let is_replace = false
+    let is_insert = false
+    let append_sep = false
+    let source: FmSource = match load {
+        .Popup => {
+            if initialized { return .Some(0i32) }
+            if state.fm_menus.get_view(menu) is .Some(m) {
+                if m.source is .Some(s) { fm_clone_source(s) } else { return .Some(0i32) }
+            } else {
+                return .None
+            }
+        }
+        .Insert(s) => {
+            if initialized {
+                let _ = fm_set_source_on(mut state, menu, fm_clone_source(s))
+                return .Some(0i32)
+            }
+            is_insert = true
+            fm_clone_source(s)
+        }
+        .Replace(s) => {
+            is_replace = true
+            fm_clone_source(s)
+        }
+        .Append { folder, separator } => {
+            append_sep = separator
+            let existing: Option<FmSource> = if state.fm_menus.get_view(menu) is .Some(m) {
+                if m.source is .Some(s) { .Some(fm_clone_source(s)) } else { .None }
+            } else {
+                return .None
+            }
+            match existing {
+                .Some(base) => {
+                    if folder is .Some(f) { base.folder = clone_bytes(f.view_of()) }
+                    move base
+                }
+                .None => {
+                    let .Some(f) = folder else { return .None }
+                    FmSource {
+                        folder: clone_bytes(f.view_of())
+                        folder_va: 0u64
+                        id: 0u32
+                        flags: 0u32
+                        filter: SHCONTF_FOLDERS | SHCONTF_NONFOLDERS
+                        callback: 0u64
+                    }
+                }
+            }
+        }
+    }
+    if state.fm_menus.remove(menu) is .Some(m) {
+        m.loading_gen = token
+        let _ = state.fm_menus.insert(menu, move m)
+    }
+    let count = fm_load_rows(mut state, menu, token, abort_gen, source, is_replace, is_insert, append_sep)
+    let still_mine = if state.fm_menus.get_view(menu) is .Some(m) { m.loading_gen == token } else { return .None }
+    if !still_mine { return .None }
+    if state.fm_menus.remove(menu) is .Some(m) {
+        m.loading_gen = 0u64
+        let _ = state.fm_menus.insert(menu, move m)
+    }
+    if count.is_none() || !fm_is_live(mut state, menu) {
+        if Shell32BHost.is_menu(menu) { let _ = fm_remove_rows(mut state, menu, .Batch(token)) }
+        fm_reap(mut state)
+        return .None
+    }
+    if state.fm_menus.remove(menu) is .Some(m) {
+        m.initialized = true
+        m.loading_gen = 0u64
+        fm_sync_menu_data(m)
+        let _ = state.fm_menus.insert(menu, move m)
+    }
+    count
+}
+
+/// `shell32.dll` `#109` `FileMenu_InitMenuPopup`.
+pub fn file_menu_init_menu_popup(mut state: Shell32BState, menu: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if fm_populate(mut state, menu, .Popup).is_some() { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `shell32.dll` `#110` `FileMenu_InsertUsingPidl`.
+pub fn file_menu_insert_using_pidl(
+    mut state: Shell32BState,
+    menu: u64,
+    id: u32,
+    pidl_va: u64,
+    flags: u32,
+    filter: u32,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if callback != 0u64 && !is_callable_ext(callback) { return 0i32 }
+    let .Some(folder) = read_pidl_bytes(pidl_va) else { return 0i32 }
+    let src = FmSource { folder: move folder, folder_va: 0u64, id, flags, filter, callback }
+    fm_populate(mut state, menu, .Insert(move src)) ?? 0i32
+}
+
+/// `shell32.dll` `#125` `FileMenu_AddFilesForPidl`.
+pub fn file_menu_add_files_for_pidl(
+    mut state: Shell32BState,
+    menu: u64,
+    _reserved: u32,
+    id: u32,
+    pidl_va: u64,
+    flags: u32,
+    filter: u32,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    file_menu_insert_using_pidl(mut state, menu, id, pidl_va, flags, filter, callback)
+}
+
+/// `shell32.dll` `#113` `FileMenu_ReplaceUsingPidl`.
+pub fn file_menu_replace_using_pidl(
+    mut state: Shell32BState,
+    menu: u64,
+    id: u32,
+    pidl_va: u64,
+    filter: u32,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(folder) = read_pidl_bytes(pidl_va) else { return 0i32 }
+    let src = FmSource { folder: move folder, folder_va: 0u64, id, flags: 0u32, filter, callback }
+    fm_populate(mut state, menu, .Replace(move src)) ?? 0i32
+}
+
+/// `shell32.dll` `#124` `FileMenu_AppendFilesForPidl`.
+pub fn file_menu_append_files_for_pidl(
+    mut state: Shell32BState,
+    menu: u64,
+    pidl_va: u64,
+    separator: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let folder: Option<Vec<u8>> = if pidl_va == 0u64 {
+        .None
+    } else if read_pidl_bytes(pidl_va) is .Some(b) {
+        .Some(move b)
+    } else {
+        return 0i32
+    }
+    let _ = fm_populate(mut state, menu, .Append { folder: move folder, separator: separator != 0i32 })
+    0i32
+}
+
+priv fn fm_remember(mut state: Shell32BState, sel: FmSelectedRef) needs { Shell32BHost } {
+    let tid = Shell32BHost.current_thread_id()
+    let _ = state.fm_selected_by_tid.insert(tid, sel)
+}
+
+priv fn fm_mnemonic(text: [u16]) -> Option<u32> {
+    let s = utf16_units_to_str_lossy(text)
+    let first: Option<u32> = .None
+    let saw_amp = false
+    for c in s.chars() {
+        if saw_amp {
+            saw_amp = false
+            if c != 38u32 { return .Some(c) }
+        } else if c == 38u32 {
+            saw_amp = true
+            continue
+        }
+        let is_ws = c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+        if !is_ws && first.is_none() { first = .Some(c) }
+    }
+    first
+}
+
+priv fn fm_fold_upper(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c }
+}
+
+/// `shell32.dll` `#108` `FileMenu_HandleMenuChar`.
+pub fn file_menu_handle_menu_char(mut state: Shell32BState, menu: u64, param: u64) -> i64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let key = (param & 0xFFFFu64).to_u32()
+    if key >= 0xD800u32 && key <= 0xDFFFu32 { return 0i64 }
+    if !fm_is_live(mut state, menu) { return 0i64 }
+    let cnt = std.num.min(Shell32BHost.get_menu_item_count(menu), 65_536i32)
+    if cnt <= 0i32 { return 0i64 }
+    let matches_pos: Vec<u32> = Vec.new()
+    let matches_sub: Vec<u64> = Vec.new()
+    let matches_va: Vec<u64> = Vec.new()
+    let matches_gen: Vec<u64> = Vec.new()
+    let highlight: Option<u32> = .None
+    let key_up = fm_fold_upper(key)
+    let pos: u32 = 0u32
+    while pos < cnt.cast_unsigned() {
+        if fm_get_item_info(mut state, menu, pos, true) is .Some(info) {
+            if (info.state & FM_MFS_HILITE) != 0u32 { highlight = .Some(pos) }
+            if (info.state & FM_MFS_DISABLED) == 0u32
+                && (info.kind & (FM_MFT_OWNERDRAW | FM_MFT_SEPARATOR)) == FM_MFT_OWNERDRAW
+            {
+                if state.fm_menus.get_view(menu) is .Some(m) {
+                    if m.items.get_view(info.data) is .Some(it) {
+                        if fm_mnemonic(it.text.view_of()) is .Some(mc) {
+                            if fm_fold_upper(mc) == key_up {
+                                matches_pos.push(pos)
+                                matches_sub.push(info.submenu)
+                                matches_va.push(it.record_va)
+                                matches_gen.push(it.gen_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1u32
+    }
+    if matches_pos.is_empty() { return 0i64 }
+    if matches_pos.len() == 1u64 && matches_sub[0u64] == 0u64 {
+        fm_remember(mut state, FmSelectedRef { menu, item_va: matches_va[0u64], gen_id: matches_gen[0u64] })
+        return (2i64 << 16i64) | matches_pos[0u64].to_i64()
+    }
+    let chosen = matches_pos[0u64]
+    if highlight is .Some(h) {
+        for p in matches_pos {
+            if p > h {
+                chosen = p
+                break
+            }
+        }
+    }
+    (3i64 << 16i64) | chosen.to_i64()
+}
+
+/// `shell32.dll` `#107` `FileMenu_GetLastSelectedItemPidls`.
+pub fn file_menu_get_last_selected_item_pidls(
+    mut state: Shell32BState,
+    _reserved: u32,
+    folder_out: u64,
+    child_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !writable(folder_out, 8u64) || !writable(child_out, 8u64) || abs_diff64(folder_out, child_out) < 8u64 {
+        return WIN32_FALSE
+    }
+    let tid = Shell32BHost.current_thread_id()
+    let .Some(sel_ref) = state.fm_selected_by_tid.lookup(tid) else { return WIN32_FALSE }
+    if sel_ref.menu == 0u64 || sel_ref.item_va == 0u64 || sel_ref.gen_id == 0u64 { return WIN32_FALSE }
+    if !fm_is_live(mut state, sel_ref.menu) { return WIN32_FALSE }
+    let hint_opt: Option<(u32, Vec<u8>, Vec<u8>)> = if state.fm_menus.get_view(sel_ref.menu) is .Some(m) {
+        if m.items.get_view(sel_ref.item_va) is .Some(it) {
+            if it.gen_id == sel_ref.gen_id {
+                match it.selection {
+                    .Some(s) => .Some((it.position_hint, clone_bytes(s.folder.view_of()), clone_bytes(s.child.view_of())))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((hint, f_bytes, c_bytes)) = hint_opt else { return WIN32_FALSE }
+    if !fm_item_attached(mut state, sel_ref.menu, sel_ref.item_va, hint, true) { return WIN32_FALSE }
+    let root = alloc_cotask_bytes(mut state, f_bytes.view_of())
+    if root == 0u64 { return WIN32_FALSE }
+    let leaf = alloc_cotask_bytes(mut state, c_bytes.view_of())
+    if leaf == 0u64 || !writable(folder_out, 8u64) || !writable(child_out, 8u64) {
+        free_cotask(mut state, root)
+        free_cotask(mut state, leaf)
+        return WIN32_FALSE
+    }
+    let _ = wr_u64(folder_out, root)
+    let _ = wr_u64(child_out, leaf)
+    WIN32_TRUE
+}
+
+/// `shell32.dll` `#116` `FileMenu_TrackPopupMenuEx`.
+pub fn file_menu_track_popup_menu_ex(
+    mut state: Shell32BState,
+    menu: u64,
+    flags: u32,
+    x: i32,
+    y: i32,
+    owner: u64,
+    params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !fm_is_live(mut state, menu) {
+        set_last_error(ERR_INVALID_MENU_HANDLE)
+        return WIN32_FALSE
+    }
+    fm_remember(mut state, FmSelectedRef {})
+    let r = Shell32BHost.track_popup_menu_observed(menu, flags, x, y, owner, params_va)
+    if r.has_selection {
+        let found: Option<FmSelectedRef> = if state.fm_menus.get_view(r.popup) is .Some(m) {
+            if m.items.get_view(r.item_data) is .Some(it) {
+                .Some(FmSelectedRef { menu: r.popup, item_va: r.item_data, gen_id: it.gen_id })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if found is .Some(s) { fm_remember(mut state, s) }
+    }
+    r.ret
+}
+
+@derive(Copy)
+priv struct FmDrawSnap {
+    menu: u64
+    text_va: u64
+    text_len: i32
+    icon: i32
+    height: i32
+    style: FmStyle
+}
+
+priv fn fm_drawing_item(mut state: Shell32BState, data: u64) -> Option<FmDrawSnap> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if data == 0u64 { return .None }
+    let keys_v = state.fm_menus.keys_view()
+    let keys: Vec<u64> = Vec.with_capacity(keys_v.len())
+    for k in keys_v { keys.push(k) }
+    for k in keys {
+        let found: Option<(u64, u32, i32, i32, i32, FmStyle)> = if state.fm_menus.get_view(k) is .Some(m) {
+            if m.items.get_view(data) is .Some(it) {
+                .Some((it.menu, it.position_hint, low_u32(it.text.len()).cast_signed(), it.icon, it.height, m.style))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if found is .Some((im, hint, tlen, icon, height, style)) {
+            if fm_is_live(mut state, im) && fm_item_attached(mut state, im, data, hint, true) {
+                return .Some(FmDrawSnap { menu: im, text_va: data + 16u64, text_len: tlen, icon, height, style })
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn fm_measure(owner: u64, snap: FmDrawSnap) -> Option<(u32, u32)> needs { Shell32BHost } {
+    let dc = Shell32BHost.get_dc(owner)
+    if dc == 0u64 { return .None }
+    let ext = Shell32BHost.get_text_extent_point32_w(dc, snap.text_va, snap.text_len)
+    let _ = Shell32BHost.release_dc(owner, dc)
+    let .Some((cx, cy)) = ext else { return .None }
+    let isz = fm_icon_size(snap.style)
+    let w1 = checked_add_i32(cx, 2i32 + 4i32 + isz + 2i32 + 8i32)?
+    let b = if snap.style.border > 0i32 { snap.style.border } else { 0i32 }
+    let w = checked_add_i32(w1, b)?
+    let h0 = std.num.max(cy, isz + 4i32)
+    let h = std.num.max(h0, snap.height)
+    .Some((w.cast_unsigned(), h.cast_unsigned()))
+}
+
+/// `shell32.dll` `#112` `FileMenu_MeasureItem`.
+pub fn file_menu_measure_item(mut state: Shell32BState, owner: u64, mis_va: u64) -> i64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !writable(mis_va, 32u64) || (rd_u32(mis_va) ?? 0u32) != 1u32 { return 0i64 }
+    let data = rd_u64(mis_va + 24u64) ?? 0u64
+    let .Some(snap) = fm_drawing_item(mut state, data) else { return 0i64 }
+    if fm_measure(owner, snap) is .Some((w, h)) {
+        if writable(mis_va, 32u64) {
+            let _ = wr_u32(mis_va + 12u64, w)
+            let _ = wr_u32(mis_va + 16u64, h)
+        }
+    }
+    0i64
+}
+
+priv fn fm_draw_border(dc: u64, bounds: Rect, style: FmStyle) -> bool needs { Shell32BHost } {
+    if style.border <= 0i32 { return true }
+    if style.bitmap != 0u64 {
+        if Shell32BHost.get_object_type(style.bitmap) != 7u32 { return false }
+        let src = Shell32BHost.create_compatible_dc(dc)
+        if src == 0u64 { return false }
+        let old = Shell32BHost.select_object(src, style.bitmap)
+        let bh = sat_sub_i32(bounds.bottom, bounds.top)
+        let sy = std.num.max(bounds.top, 0i32)
+        let copied = old != 0u64
+            && Shell32BHost.bit_blt(dc, bounds.left, bounds.top, style.border, bh, src, 0i32, sy, 0x00CC_0020u32)
+        if old != 0u64 { let _ = Shell32BHost.select_object(src, old) }
+        let _ = Shell32BHost.delete_dc(src)
+        return copied
+    }
+    let strip = Rect { left: bounds.left, top: bounds.top, right: sat_add_i32(bounds.left, style.border), bottom: bounds.bottom }
+    let brush = Shell32BHost.create_solid_brush(style.color)
+    if brush == 0u64 { return false }
+    let painted = Shell32BHost.fill_rect(dc, strip, brush) != 0i32
+    let _ = Shell32BHost.delete_object(brush)
+    painted
+}
+
+priv fn fm_draw(dc: u64, bounds: Rect, flags: u32, snap: FmDrawSnap) -> bool needs { Shell32BHost } {
+    let selected = (flags & 1u32) != 0u32
+    let disabled = (flags & 6u32) != 0u32
+    let fg = Shell32BHost.get_sys_color(if disabled { 17i32 } else if selected { 14i32 } else { 7i32 })
+    let bg = Shell32BHost.get_sys_color(if selected { 13i32 } else { 4i32 })
+    let b = std.num.max(snap.style.border, 0i32)
+    let .Some(l0) = checked_add_i32(bounds.left, b) else { return false }
+    let .Some(left) = checked_add_i32(l0, 2i32) else { return false }
+    let .Some(x) = checked_add_i32(left, 4i32 + fm_icon_size(snap.style) + 2i32) else { return false }
+    let .Some(y) = checked_add_i32(bounds.top, 2i32) else { return false }
+    let .Some(h) = checked_sub_i32(bounds.bottom, bounds.top) else { return false }
+    let .Some(w) = checked_sub_i32(bounds.right, left) else { return false }
+    if h <= 2i32 || w <= 0i32 || Shell32BHost.intersect_clip_rect(dc, bounds) == 0i32 { return false }
+    if !fm_draw_border(dc, bounds, snap.style) { return false }
+    let rect = Rect { left, top: bounds.top, right: bounds.right, bottom: bounds.bottom - 2i32 }
+    let _ = Shell32BHost.set_text_color(dc, fg)
+    let _ = Shell32BHost.set_bk_color(dc, bg)
+    if !Shell32BHost.ext_text_out_w(dc, x, y, 6u32, rect, snap.text_va, snap.text_len.cast_unsigned()) {
+        return false
+    }
+    if snap.icon < 0i32 { return true }
+    let himl = Shell32BHost.shell_get_image_lists(snap.style.large)
+    himl != 0u64 && Shell32BHost.image_list_draw(himl, snap.icon, dc, left + 4i32, y, 0u32)
+}
+
+/// `shell32.dll` `#105` `FileMenu_DrawItem`.
+pub fn file_menu_draw_item(mut state: Shell32BState, _owner: u64, dis_va: u64) -> i64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(dis_va, 64u64) || (rd_u32(dis_va) ?? 0u32) != 1u32 { return 0i64 }
+    let data = rd_u64(dis_va + 56u64) ?? 0u64
+    let .Some(snap) = fm_drawing_item(mut state, data) else { return 0i64 }
+    let flags = rd_u32(dis_va + 16u64) ?? 0u32
+    let dc = rd_u64(dis_va + 32u64) ?? 0u64
+    let .Some(bounds) = rd_rect(dis_va + 40u64) else { return 0i64 }
+    let saved = Shell32BHost.save_dc(dc)
+    if saved == 0i32 { return 0i64 }
+    let ok = fm_draw(dc, bounds, flags, snap)
+    if Shell32BHost.restore_dc(dc, saved) && ok { 1i64 } else { 0i64 }
+}
+
+/// `shell32.dll` `#144` `FileMenu_GetItemExtent`.
+pub fn file_menu_get_item_extent(mut state: Shell32BState, menu: u64, pos: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !fm_is_live(mut state, menu) { return 0u32 }
+    let .Some(info) = fm_get_item_info(mut state, menu, pos, true) else { return 0u32 }
+    let (w, h) = if Shell32BHost.get_menu_item_rect(0u64, menu, pos) is .Some(r) {
+        (
+            std.num.max(sat_sub_i32(r.right, r.left), 0i32).cast_unsigned(),
+            std.num.max(sat_sub_i32(r.bottom, r.top), 0i32).cast_unsigned(),
+        )
+    } else if (info.kind & FM_MFT_SEPARATOR) != 0u32 {
+        (0u32, (std.num.max(Shell32BHost.get_system_metrics(15i32), 2i32) / 2i32).cast_unsigned())
+    } else if fm_drawing_item(mut state, info.data) is .Some(snap) {
+        if snap.menu != menu || (info.kind & FM_MFT_OWNERDRAW) == 0u32 { return 0u32 }
+        let .Some(sz) = fm_measure(0u64, snap) else { return 0u32 }
+        sz
+    } else {
+        return 0u32
+    }
+    (std.num.min(w, 0xFFFFu32) << 16u32) | std.num.min(h, 0xFFFFu32)
+}

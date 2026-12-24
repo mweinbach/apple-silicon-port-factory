@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/notify.rs and shell196.rs.
+// Adapted from Wine 12.0-rc2 dlls/shell32/changenotify.c,
+// Copyright 2000 Juergen Schmied.
+// `#643` SHChangeNotifyReceive and `#646` SHChangeRegistrationReceive follow
+// Windows 2000 SP4 shell32.dll (5.0.3900.7105) binary ABI contracts.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shell-level change notifications (`SHChangeNotify*`) and Windows 2000
+/// receiver exports (`#643` `SHChangeNotifyReceive`, `#646`
+/// `SHChangeRegistrationReceive`).
+namespace win32_shell32_b
+
+priv const SHCNRF_INTERRUPT_LEVEL: u32 = 1u32
+priv const SHCNRF_SHELL_LEVEL: u32 = 2u32
+priv const SHCNRF_RECURSIVE_INTERRUPT: u32 = 0x1000u32
+priv const SHCNRF_NEW_DELIVERY: u32 = 0x8000u32
+
+priv const SHCNF_IDLIST: u32 = 0u32
+priv const SHCNF_PATH_A: u32 = 1u32
+priv const SHCNF_DWORDS: u32 = 3u32
+priv const SHCNF_PATH_W: u32 = 5u32
+priv const SHCNF_TYPE_MASK: u32 = 0xFFu32
+priv const SHCNF_NO_INTERNALS: u32 = 0x4000u32
+priv const SHCNF_NO_CLIENTS: u32 = 0x8000u32
+
+priv const SHCNE_RENAME: u32 = 0x0002_0001u32
+priv const SHCNE_UPDATE_IMAGE: u32 = 0x0000_8000u32
+priv const SHCNE_EXTENDED: u32 = 0x0400_0000u32
+priv const SHCNE_ASSOC_CHANGED: u32 = 0x0800_0000u32
+priv const SHCNE_INTERRUPT: u32 = 0x8000_0000u32
+priv const SHCNE_SIMPLE: u32 = 0x0007_FFFFu32 & ((SHCNE_RENAME | SHCNE_UPDATE_IMAGE) ^ 0xFFFF_FFFFu32)
+
+priv const NOTIFY_HEADER: u64 = 32u64
+priv const NOTIFY_SHARED_PREFIX: u64 = 4u64
+priv const NOTIFY_MAX_PIDL: u64 = 0x0010_0002u64
+priv const CHANGEREG_HEADER_SIZE: u64 = 0x20u64
+priv const CHANGEREG_MAX_PAYLOAD: u64 = CHANGEREG_HEADER_SIZE + MAX_PIDL_BYTES + 0x100u64
+priv const SHCR_REGISTER: u32 = 1u32
+priv const SHCR_DEREGISTER: u32 = 2u32
+
+priv fn notify_aligned(n: u64) -> u64 {
+    (n + 3u64) & (3u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn notify_fail(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u32
+}
+
+priv fn notify_drain(mut state: Shell32BState) {
+    if state.notify_pending.is_empty() { return }
+    let pending = std.mem.replace(mut state.notify_pending, Vec.new())
+    for i in 0u64..pending.len() {
+        let id = pending[i].id
+        match std.mem.replace(mut pending[i].sub, .None) {
+            .Some(sub) => {
+                let _ = state.notify_entries.insert(id, move sub)
+            }
+            .None => {
+                let _ = state.notify_entries.remove(id)
+            }
+        }
+    }
+}
+
+priv fn notify_contains(state: Shell32BState, id: u32) -> bool {
+    let i = state.notify_pending.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.notify_pending[i].id == id {
+            return state.notify_pending[i].sub.is_some()
+        }
+    }
+    state.notify_entries.contains(id)
+}
+
+priv fn notify_is_async(state: Shell32BState) -> bool needs { Shell32BHost } {
+    let tid = Shell32BHost.current_thread_id()
+    state.notify_async_by_tid.lookup(tid) ?? false
+}
+
+priv fn notify_queue(mut state: Shell32BState, id: u32, move change: Option<NotifySubscription>) needs {
+    Shell32BHost
+} {
+    state.notify_pending.push(NotifyPending { id, sub: move change })
+    if state.notify_pending.len() >= 32u64 || !notify_is_async(state) {
+        notify_drain(mut state)
+    }
+}
+
+/// Helper for `windows.storage.dll` `SHChangeNotifyRegisterThread` (not registered on `shell32.dll`).
+pub fn sh_change_notify_register_thread(mut state: Shell32BState, status: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if state.destroyed { return }
+    let tid = Shell32BHost.current_thread_id()
+    if status == 0i32 {
+        let _ = state.notify_async_by_tid.insert(tid, true)
+    } else if status == 1i32 {
+        let _ = state.notify_async_by_tid.insert(tid, false)
+        notify_drain(mut state)
+    } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+    }
+}
+
+/// Remove all active and queued subscriptions owned by `hwnd` (called on window destroy).
+pub fn notify_forget_window(mut state: Shell32BState, hwnd: u64) {
+    if state.destroyed { return }
+    notify_drain(mut state)
+    let raw_keys = state.notify_entries.keys_view()
+    let drop_ids: Vec<u32> = Vec.new()
+    for k in raw_keys {
+        if state.notify_entries.get_view(k) is .Some(sub) {
+            if sub.recipient.hwnd == hwnd { drop_ids.push(k) }
+        }
+    }
+    for k in drop_ids { let _ = state.notify_entries.remove(k) }
+}
+
+/// Helper for `windows.storage.dll` `#761` `SHChangeNotifyDeregisterWindow`.
+pub fn deregister_window(mut state: Shell32BState, hwnd: u64) {
+    notify_forget_window(mut state, hwnd)
+}
+
+/// `shell32.dll` `#5` `SHChangeNotifyUpdateEntryList` (retired in Vista).
+pub fn sh_change_notify_update_entry_list(
+    mut state: Shell32BState,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if (a | b | c | d) == 0u32 {
+        return notify_fail(ERR_INVALID_PARAMETER).cast_signed()
+    }
+    notify_drain(mut state)
+    if state.notify_entries.len() == 0u64 {
+        return notify_fail(ERR_INVALID_HANDLE).cast_signed()
+    }
+    notify_fail(retired_shell_error()).cast_signed()
+}
+
+priv fn next_change_reg_id(mut state: Shell32BState) -> u32 needs { Shell32BHost } {
+    let tries: u64 = 0u64
+    while tries < 1024u64 {
+        let id = Shell32BHost.next_change_id()
+        if id == 0u32 { break }
+        if !notify_contains(state, id) { return id }
+        tries += 1u64
+    }
+    loop {
+        let id = state.next_change_fallback
+        state.next_change_fallback = wrap_add_u32(id, 1u32)
+        if state.next_change_fallback == 0u32 { state.next_change_fallback = 1u32 }
+        if id != 0u32 && !notify_contains(state, id) { return id }
+    }
+}
+
+priv fn notify_register_inner(
+    mut state: Shell32BState,
+    hwnd: u64,
+    sources_i: i32,
+    events_i: i32,
+    msg: u32,
+    count_i: i32,
+    entries_va: u64,
+    owner_gen: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed { return notify_fail(ERR_INVALID_PARAMETER) }
+    let sources = sources_i.cast_unsigned()
+    let events = events_i.cast_unsigned()
+    let allowed = SHCNRF_NEW_DELIVERY | SHCNRF_RECURSIVE_INTERRUPT | SHCNRF_SHELL_LEVEL | SHCNRF_INTERRUPT_LEVEL
+    if hwnd == 0u64
+        || !Shell32BHost.is_window(hwnd)
+        || (sources & (allowed ^ 0xFFFF_FFFFu32)) != 0u32
+        || (sources & (SHCNRF_SHELL_LEVEL | SHCNRF_INTERRUPT_LEVEL)) == 0u32
+        || ((sources & SHCNRF_RECURSIVE_INTERRUPT) != 0u32 && (sources & SHCNRF_INTERRUPT_LEVEL) == 0u32)
+        || (events & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)) == 0u32
+        || count_i <= 0i32
+        || count_i.cast_unsigned().to_u64() > MAX_SELECTION_ITEMS
+    {
+        return notify_fail(ERR_INVALID_PARAMETER)
+    }
+    if (sources & SHCNRF_SHELL_LEVEL) == 0u32 {
+        return notify_fail(ERR_NOT_SUPPORTED)
+    }
+    let count = count_i.cast_unsigned().to_u64()
+    if entries_va == 0u64 || !readable(entries_va, count * 16u64) {
+        return notify_fail(ERR_INVALID_PARAMETER)
+    }
+    let watches: Vec<NotifyWatch> = Vec.with_capacity(count)
+    let remaining = MAX_SELECTION_BYTES
+    for i in 0u64..count {
+        let item_va = entries_va + i * 16u64
+        let pidl_va = rd_u64(item_va) ?? 0u64
+        let recursive = (rd_i32(item_va + 8u64) ?? 0i32) != 0i32
+        if !recursive && (sources & SHCNRF_RECURSIVE_INTERRUPT) != 0u32 {
+            return notify_fail(ERR_INVALID_PARAMETER)
+        }
+        let root: Option<Vec<u8>> = if pidl_va == 0u64 {
+            .None
+        } else {
+            let .Some(data) = read_pidl_bytes(pidl_va) else {
+                return notify_fail(ERR_INVALID_PARAMETER)
+            }
+            let .Some(budget) = checked_sub64(remaining, data.len()) else {
+                return notify_fail(ERR_NOT_ENOUGH_MEMORY)
+            }
+            remaining = budget
+            .Some(move data)
+        }
+        watches.push(NotifyWatch { root: move root, recursive, suspended: false })
+    }
+    let sub = NotifySubscription {
+        owner_gen
+        recipient: NotifyRecipient { hwnd, msg, sources }
+        events
+        watches: move watches
+    }
+    let id = next_change_reg_id(mut state)
+    let sub_opt: Option<NotifySubscription> = .Some(move sub)
+    notify_queue(mut state, id, move sub_opt)
+    if !Shell32BHost.is_window(hwnd) {
+        let _ = worker_subscription_remove(mut state, WorkerSubscription { id, owner_gen })
+        return notify_fail(ERR_INVALID_PARAMETER)
+    }
+    id
+}
+
+/// `shell32.dll!SHChangeNotifyRegister` (`@2`).
+pub fn sh_change_notify_register(
+    mut state: Shell32BState,
+    hwnd: u64,
+    sources: i32,
+    events: i32,
+    msg: u32,
+    count: i32,
+    entries_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let gen = alloc_gen(mut state)
+    notify_register_inner(mut state, hwnd, sources, events, msg, count, entries_va, gen)
+}
+
+/// `shell32.dll` `#640` `NTSHChangeNotifyRegister`.
+pub fn sh_change_notify_nt_register(
+    mut state: Shell32BState,
+    hwnd: u64,
+    sources: i32,
+    events: i32,
+    msg: u32,
+    count: i32,
+    entries_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let s = (sources.cast_unsigned() | SHCNRF_NEW_DELIVERY).cast_signed()
+    sh_change_notify_register(mut state, hwnd, s, events, msg, count, entries_va)
+}
+
+/// Register a generation-tagged worker subscription (anti-ABA helper).
+pub fn worker_subscription_register(
+    mut state: Shell32BState,
+    hwnd: u64,
+    sources: i32,
+    events: i32,
+    msg: u32,
+    entry_va: u64,
+) -> Option<WorkerSubscription> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let owner_gen = alloc_gen(mut state)
+    let id = notify_register_inner(mut state, hwnd, sources, events, msg, 1i32, entry_va, owner_gen)
+    if id == 0u32 { .None } else { .Some(WorkerSubscription { id, owner_gen }) }
+}
+
+/// Return true iff `tok` still owns its active registration ID.
+pub fn worker_subscription_live(mut state: Shell32BState, tok: WorkerSubscription) -> bool {
+    notify_drain(mut state)
+    if state.notify_entries.get_view(tok.id) is .Some(sub) {
+        return sub.owner_gen == tok.owner_gen
+    }
+    false
+}
+
+/// Remove `tok` only if it still owns its active registration ID.
+pub fn worker_subscription_remove(mut state: Shell32BState, tok: WorkerSubscription) -> bool {
+    notify_drain(mut state)
+    let matches = if state.notify_entries.get_view(tok.id) is .Some(sub) {
+        sub.owner_gen == tok.owner_gen
+    } else {
+        false
+    }
+    if matches {
+        let _ = state.notify_entries.remove(tok.id)
+        return true
+    }
+    false
+}
+
+/// `shell32.dll!SHChangeNotifyDeregister` (`@4` and `#641`).
+pub fn sh_change_notify_deregister(mut state: Shell32BState, id: u32) -> i32 needs {
+    Shell32BHost
+} {
+    if state.destroyed || !notify_contains(state, id) { return WIN32_FALSE }
+    let none_sub: Option<NotifySubscription> = .None
+    notify_queue(mut state, id, move none_sub)
+    WIN32_TRUE
+}
+
+priv fn notify_matches_path(watched: [u8], changed: [u8], recursive: bool) -> bool {
+    let wi: u64 = 0u64
+    let ci: u64 = 0u64
+    loop {
+        if wi + 2u64 > watched.len() { return false }
+        let a = (slice_u16(watched, wi) ?? 0u16).to_u64()
+        if a == 0u64 { break }
+        if ci + 2u64 > changed.len() { return false }
+        let b = (slice_u16(changed, ci) ?? 0u16).to_u64()
+        if b == 0u64 || wi + a > watched.len() || ci + b > changed.len() { return false }
+        if !same_shell_id(watched[wi..(wi + a)], changed[ci..(ci + b)]) { return false }
+        wi += a
+        ci += b
+    }
+    if recursive { return true }
+    if ci + 2u64 > changed.len() { return false }
+    let b = (slice_u16(changed, ci) ?? 0u16).to_u64()
+    if b == 0u64 { return true }
+    if ci + b + 2u64 > changed.len() { return false }
+    (slice_u16(changed, ci + b) ?? 1u16) == 0u16
+}
+
+/// `shell32.dll!SHChangeNotifySuspendResume`.
+pub fn sh_change_notify_suspend_resume(
+    mut state: Shell32BState,
+    suspend: i32,
+    pidl_va: u64,
+    recursive: i32,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if reserved != 0u32 {
+        return notify_fail(ERR_INVALID_PARAMETER).cast_signed()
+    }
+    let .Some(target) = read_pidl_bytes(pidl_va) else {
+        return notify_fail(ERR_INVALID_PARAMETER).cast_signed()
+    }
+    notify_drain(mut state)
+    let keys_v = state.notify_entries.keys_view()
+    let keys: Vec<u32> = Vec.with_capacity(keys_v.len())
+    for k in keys_v { keys.push(k) }
+    let empty_root: [u8; 2] = [0u8, 0u8]
+    let matched = false
+    for k in keys {
+        let .Some(sub) = state.notify_entries.remove(k) else { continue }
+        for i in 0u64..sub.watches.len() {
+            let ok = match sub.watches[i].root {
+                .Some(ref_root) => {
+                    notify_matches_path(target.view_of(), ref_root.view_of(), true)
+                        && (recursive != 0i32 || notify_matches_path(ref_root.view_of(), target.view_of(), true))
+                }
+                .None => {
+                    notify_matches_path(target.view_of(), empty_root, true)
+                        && (recursive != 0i32 || notify_matches_path(empty_root, target.view_of(), true))
+                }
+            }
+            if ok {
+                sub.watches[i].suspended = suspend != 0i32
+                matched = true
+            }
+        }
+        let _ = state.notify_entries.insert(k, move sub)
+    }
+    if matched { WIN32_TRUE } else { notify_fail(ERR_NOT_FOUND).cast_signed() }
+}
+
+priv fn sub_wants_event(sub: NotifySubscription, event: u32, i0: [u8], i1: [u8]) -> bool {
+    let kind = event & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
+    let source = if (event & SHCNE_INTERRUPT) != 0u32 { SHCNRF_INTERRUPT_LEVEL } else { SHCNRF_SHELL_LEVEL }
+    if (sub.recipient.sources & source) == 0u32 || (kind & sub.events) == 0u32 {
+        return false
+    }
+    if kind == SHCNE_ASSOC_CHANGED || kind == SHCNE_UPDATE_IMAGE {
+        return true
+    }
+    for i in 0u64..sub.watches.len() {
+        if sub.watches[i].suspended { continue }
+        match sub.watches[i].root {
+            .None => return true
+            .Some(r) => {
+                if (i0.len() > 0u64 && notify_matches_path(r.view_of(), i0, sub.watches[i].recursive))
+                    || (i1.len() > 0u64 && notify_matches_path(r.view_of(), i1, sub.watches[i].recursive))
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn notify_path_item(ty: u32, raw_va: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let path = if ty == SHCNF_PATH_A {
+        match read_text(raw_va, false, MAX_PATH_CHARS) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+    } else {
+        match read_text(raw_va, true, MAX_PATH_CHARS) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+    }
+    match Shell32BHost.shell_parse_display_name(path, false) {
+        .Ok { pidl, .. } => .Some(move pidl)
+        .Err(_) => .None
+    }
+}
+
+priv fn notify_decode_event(
+    kind: u32,
+    ty: u32,
+    a_va: u64,
+    b_va: u64,
+) -> Option<(Vec<u8>, Vec<u8>)> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if kind == SHCNE_ASSOC_CHANGED && ty == SHCNF_IDLIST && a_va == 0u64 && b_va == 0u64 {
+        return .Some((Vec.new(), Vec.new()))
+    }
+    if kind == SHCNE_UPDATE_IMAGE && ty == SHCNF_DWORDS && a_va == 0u64 {
+        let item = zero_vec(12u64)
+        item[0u64] = 10u8
+        item[1u64] = 0u8
+        let idx = low_u32(b_va)
+        item[2u64] = (idx & 0xFFu32).to_u8()
+        item[3u64] = ((idx >> 8u32) & 0xFFu32).to_u8()
+        item[4u64] = ((idx >> 16u32) & 0xFFu32).to_u8()
+        item[5u64] = ((idx >> 24u32) & 0xFFu32).to_u8()
+        return .Some((move item, Vec.new()))
+    }
+    if kind == 0u32 || a_va == 0u64 { return .None }
+    if (kind & (SHCNE_SIMPLE ^ 0xFFFF_FFFFu32)) == 0u32 {
+        if b_va != 0u64 { return .None }
+    } else if (kind & (SHCNE_RENAME ^ 0xFFFF_FFFFu32)) == 0u32 {
+        if b_va == 0u64 { return .None }
+    } else if (kind != SHCNE_UPDATE_IMAGE && kind != SHCNE_EXTENDED) || ty != SHCNF_IDLIST {
+        return .None
+    }
+    let out0: Vec<u8> = match ty {
+        SHCNF_IDLIST => {
+            let .Some(v) = read_pidl_bytes(a_va) else { return .None }
+            move v
+        }
+        SHCNF_PATH_A => {
+            let .Some(v) = notify_path_item(ty, a_va) else { return .None }
+            move v
+        }
+        SHCNF_PATH_W => {
+            let .Some(v) = notify_path_item(ty, a_va) else { return .None }
+            move v
+        }
+        _ => return .None
+    }
+    let out1: Vec<u8> = if b_va == 0u64 {
+        Vec.new()
+    } else {
+        match ty {
+            SHCNF_IDLIST => {
+                let .Some(v) = read_pidl_bytes(b_va) else { return .None }
+                move v
+            }
+            SHCNF_PATH_A => {
+                let .Some(v) = notify_path_item(ty, b_va) else { return .None }
+                move v
+            }
+            SHCNF_PATH_W => {
+                let .Some(v) = notify_path_item(ty, b_va) else { return .None }
+                move v
+            }
+            _ => return .None
+        }
+    }
+    .Some((move out0, move out1))
+}
+
+priv fn notify_share(event: i32, i0: [u8], i1: [u8], pid: u32) -> u64 needs { Shell32BHost } {
+    let mid = NOTIFY_HEADER + notify_aligned(i0.len())
+    let bytes = zero_vec(mid + i1.len())
+    let ev = event.cast_unsigned()
+    let l0 = low_u32(i0.len())
+    let l1 = low_u32(i1.len())
+    bytes[0u64] = (ev & 0xFFu32).to_u8()
+    bytes[1u64] = ((ev >> 8u32) & 0xFFu32).to_u8()
+    bytes[2u64] = ((ev >> 16u32) & 0xFFu32).to_u8()
+    bytes[3u64] = ((ev >> 24u32) & 0xFFu32).to_u8()
+    bytes[4u64] = (l0 & 0xFFu32).to_u8()
+    bytes[5u64] = ((l0 >> 8u32) & 0xFFu32).to_u8()
+    bytes[6u64] = ((l0 >> 16u32) & 0xFFu32).to_u8()
+    bytes[7u64] = ((l0 >> 24u32) & 0xFFu32).to_u8()
+    bytes[8u64] = (l1 & 0xFFu32).to_u8()
+    bytes[9u64] = ((l1 >> 8u32) & 0xFFu32).to_u8()
+    bytes[10u64] = ((l1 >> 16u32) & 0xFFu32).to_u8()
+    bytes[11u64] = ((l1 >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..i0.len() { bytes[NOTIFY_HEADER + i] = i0[i] }
+    for i in 0u64..i1.len() { bytes[mid + i] = i1[i] }
+    Shell32BHost.sh_alloc_shared(bytes.view_of(), pid)
+}
+
+priv fn validate_notify_span(base_va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    let pos: u64 = 0u64
+    loop {
+        if pos + 2u64 > len { return false }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(base_va + pos).to_u64()
+        if cb == 0u64 { return pos + 2u64 == len }
+        if cb < 2u64 { return false }
+        pos += cb
+    }
+}
+
+priv fn validate_notify_view(data_va: u64, extent: u64) -> Option<(i32, u64, u64)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if data_va < NOTIFY_SHARED_PREFIX || extent < NOTIFY_SHARED_PREFIX + NOTIFY_HEADER {
+        return .None
+    }
+    let n = port_guest_mem.GuestMemSys.rd_u32(data_va - NOTIFY_SHARED_PREFIX).to_u64()
+    if n < NOTIFY_HEADER || n > extent - NOTIFY_SHARED_PREFIX { return .None }
+    let event = port_guest_mem.GuestMemSys.rd_u32(data_va).cast_signed()
+    let first = port_guest_mem.GuestMemSys.rd_u32(data_va + 4u64).to_u64()
+    let second = port_guest_mem.GuestMemSys.rd_u32(data_va + 8u64).to_u64()
+    if first > NOTIFY_MAX_PIDL || second > NOTIFY_MAX_PIDL { return .None }
+    let mid = NOTIFY_HEADER + notify_aligned(first)
+    if mid + second != n { return .None }
+    let p0: u64 = 0u64
+    let p1: u64 = 0u64
+    if first > 0u64 {
+        let base = data_va + NOTIFY_HEADER
+        if !validate_notify_span(base, first) { return .None }
+        p0 = base
+    }
+    if second > 0u64 {
+        let base = data_va + mid
+        if !validate_notify_span(base, second) { return .None }
+        p1 = base
+    }
+    .Some((event, p0, p1))
+}
+
+/// `shell32.dll!SHChangeNotification_Lock` (`@644`).
+pub fn sh_change_notification_lock(
+    mut state: Shell32BState,
+    handle: u64,
+    pid: u32,
+    pidls_va: u64,
+    event_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed
+        || handle == 0u64
+        || pid != Shell32BHost.current_process_id()
+        || (pidls_va != 0u64 && !writable(pidls_va, 8u64))
+        || (event_va != 0u64 && !writable(event_va, 4u64))
+    {
+        return 0u64
+    }
+    let max_ext = NOTIFY_SHARED_PREFIX + NOTIFY_HEADER + notify_aligned(NOTIFY_MAX_PIDL) + NOTIFY_MAX_PIDL
+    let .Some((view_va, extent)) = Shell32BHost.sh_lock_shared_checked(handle, pid, max_ext, false) else {
+        return 0u64
+    }
+    let .Some((ev, p0, p1)) = validate_notify_view(view_va, extent) else {
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return 0u64
+    }
+    let pair_va = heap_alloc_raw(mut state, 16u64, false)
+    if pair_va == 0u64 {
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return 0u64
+    }
+    let _ = wr_u64(pair_va, p0)
+    let _ = wr_u64(pair_va + 8u64, p1)
+    if pidls_va != 0u64 { let _ = wr_u64(pidls_va, pair_va) }
+    if event_va != 0u64 { let _ = wr_i32(event_va, ev) }
+    if state.notify_locks.remove(view_va) is .Some(old_pair) {
+        heap_free_raw(mut state, old_pair)
+    }
+    let _ = state.notify_locks.insert(view_va, pair_va)
+    view_va
+}
+
+/// `shell32.dll!SHChangeNotification_Unlock` (`@645`).
+pub fn sh_change_notification_unlock(mut state: Shell32BState, lock: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(pair_va) = state.notify_locks.remove(lock) else { return WIN32_FALSE }
+    heap_free_raw(mut state, pair_va)
+    if Shell32BHost.sh_unlock_shared(lock) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// Publish a filesystem change notification for mapped Windows paths.
+pub fn notify_file_change(
+    mut state: Shell32BState,
+    event: i32,
+    from_win: str,
+    to_win: Option<str>,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed { return }
+    notify_drain(mut state)
+    if state.notify_entries.len() == 0u64 { return }
+    let p_from = alloc_scratch_str_w(mut state, from_win)
+    if p_from == 0u64 { return }
+    let p_to: u64 = match to_win {
+        .Some(t) => {
+            let p = alloc_scratch_str_w(mut state, t)
+            if p == 0u64 {
+                heap_free_raw(mut state, p_from)
+                return
+            }
+            p
+        }
+        .None => 0u64
+    }
+    let saved = get_last_error()
+    sh_change_notify(mut state, event, SHCNF_PATH_W, p_from, p_to)
+    set_last_error(saved)
+    heap_free_raw(mut state, p_from)
+    if p_to != 0u64 { heap_free_raw(mut state, p_to) }
+}
+
+/// Notify creation of a file (`0x2`) or directory (`0x8`).
+pub fn notify_created(mut state: Shell32BState, win_path: str, directory: bool) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    notify_file_change(mut state, if directory { 0x8i32 } else { 0x2i32 }, win_path, .None)
+}
+
+/// Notify deletion of a file (`0x4`) or directory (`0x10`).
+pub fn notify_removed(mut state: Shell32BState, win_path: str, directory: bool) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    notify_file_change(mut state, if directory { 0x10i32 } else { 0x4i32 }, win_path, .None)
+}
+
+/// Notify rename of a file (`0x1`) or directory (`0x20000`).
+pub fn notify_renamed(mut state: Shell32BState, src_win: str, dst_win: str, directory: bool) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    notify_file_change(mut state, if directory { 0x20000i32 } else { 0x1i32 }, src_win, .Some(dst_win.clone()))
+}
+
+/// `shell32.dll!SHChangeNotify`.
+pub fn sh_change_notify(
+    mut state: Shell32BState,
+    event: i32,
+    flags: u32,
+    item1_va: u64,
+    item2_va: u64,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    deliver_change(mut state, event, flags, item1_va, item2_va, true)
+}
+
+/// Internal delivery shared by `SHChangeNotify` and `#643` `SHChangeNotifyReceive`.
+pub fn deliver_change(
+    mut state: Shell32BState,
+    event: i32,
+    flags: u32,
+    item1_va: u64,
+    item2_va: u64,
+    notify_internals: bool,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed { return }
+    let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
+    let .Some((i0, i1)) = notify_decode_event(kind, flags & SHCNF_TYPE_MASK, item1_va, item2_va) else {
+        return
+    }
+    if notify_internals && kind == SHCNE_ASSOC_CHANGED {
+        Shell32BHost.shell_invalidate_icon_cache()
+    }
+    notify_drain(mut state)
+    let keys = state.notify_entries.keys_view()
+    let recipients: Vec<NotifyRecipient> = Vec.new()
+    for k in keys {
+        if state.notify_entries.get_view(k) is .Some(sub) {
+            if sub_wants_event(sub, event.cast_unsigned(), i0.view_of(), i1.view_of()) {
+                recipients.push(sub.recipient)
+            }
+        }
+    }
+    if recipients.is_empty() { return }
+    let pid = Shell32BHost.current_process_id()
+    let shared: u64 = 0u64
+    let old_p0: u64 = 0u64
+    let old_p1: u64 = 0u64
+    let old_pair: u64 = 0u64
+    for dst in recipients {
+        if !Shell32BHost.is_window(dst.hwnd) { continue }
+        if (dst.sources & SHCNRF_NEW_DELIVERY) != 0u32 {
+            if shared == 0u64 {
+                shared = notify_share(event, i0.view_of(), i1.view_of(), pid)
+                if shared == 0u64 { continue }
+            }
+            let _ = Shell32BHost.send_message_a(dst.hwnd, dst.msg, shared, pid.to_i64())
+        } else {
+            if old_pair == 0u64 {
+                if !i0.is_empty() { old_p0 = alloc_scratch_bytes(mut state, i0.view_of()) }
+                if !i1.is_empty() { old_p1 = alloc_scratch_bytes(mut state, i1.view_of()) }
+                if (!i0.is_empty() && old_p0 == 0u64) || (!i1.is_empty() && old_p1 == 0u64) {
+                    continue
+                }
+                old_pair = heap_alloc_raw(mut state, 16u64, false)
+                if old_pair == 0u64 { continue }
+                let _ = wr_u64(old_pair, old_p0)
+                let _ = wr_u64(old_pair + 8u64, old_p1)
+            }
+            let _ = Shell32BHost.send_message_a(dst.hwnd, dst.msg, old_pair, event.to_i64())
+        }
+    }
+    if old_pair != 0u64 { heap_free_raw(mut state, old_pair) }
+    if old_p0 != 0u64 { heap_free_raw(mut state, old_p0) }
+    if old_p1 != 0u64 { heap_free_raw(mut state, old_p1) }
+    if shared != 0u64 { let _ = Shell32BHost.sh_free_shared(shared, pid) }
+}
+
+/// `shell32.dll!SHChangeNotifyReceive` (`@643`).
+pub fn sh_change_notify_receive(
+    mut state: Shell32BState,
+    event: i32,
+    flags: u32,
+    pidl1_va: u64,
+    pidl2_va: u64,
+) needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if state.destroyed || event == 0i32 { return }
+    let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
+    if (flags & SHCNF_NO_CLIENTS) != 0u32 {
+        if (flags & SHCNF_NO_INTERNALS) == 0u32 && kind == SHCNE_ASSOC_CHANGED {
+            Shell32BHost.shell_invalidate_icon_cache()
+        }
+        return
+    }
+    let p1: u64 = 0u64
+    let p2: u64 = 0u64
+    if pidl1_va != 0u64 {
+        let .Some(b1) = read_pidl_checked_no_toctou(pidl1_va) else { return }
+        p1 = alloc_scratch_bytes(mut state, b1.view_of())
+        if p1 == 0u64 { return }
+    }
+    if pidl2_va != 0u64 {
+        let .Some(b2) = read_pidl_checked_no_toctou(pidl2_va) else {
+            if p1 != 0u64 { heap_free_raw(mut state, p1) }
+            return
+        }
+        p2 = alloc_scratch_bytes(mut state, b2.view_of())
+        if p2 == 0u64 {
+            if p1 != 0u64 { heap_free_raw(mut state, p1) }
+            return
+        }
+    }
+    deliver_change(mut state, event, flags & (SHCNF_TYPE_MASK ^ 0xFFFF_FFFFu32), p1, p2, (flags & SHCNF_NO_INTERNALS) == 0u32)
+    if p1 != 0u64 { heap_free_raw(mut state, p1) }
+    if p2 != 0u64 { heap_free_raw(mut state, p2) }
+}
+
+priv fn read_inline_changereg_pidl(payload: [u8], uidl: u64) -> Result<Option<Vec<u8>>, ()> {
+    if uidl == 0u64 { return .Ok(.None) }
+    if uidl < CHANGEREG_HEADER_SIZE || uidl >= payload.len() { return .Err(()) }
+    let pos = uidl
+    loop {
+        if pos + 2u64 > payload.len() { return .Err(()) }
+        let .Some(cb_u) = slice_u16(payload, pos) else { return .Err(()) }
+        let cb = cb_u.to_u64()
+        if cb == 0u64 {
+            let total = (pos - uidl) + 2u64
+            if total > MAX_PIDL_BYTES { return .Err(()) }
+            return .Ok(.Some(clone_bytes(payload[uidl..(uidl + total)])))
+        }
+        if cb < 2u64 { return .Err(()) }
+        let .Some(next) = checked_add64(pos, cb) else { return .Err(()) }
+        if (next - uidl) > MAX_PIDL_BYTES || next > payload.len() { return .Err(()) }
+        pos = next
+    }
+}
+
+/// `shell32.dll!SHChangeRegistrationReceive` (`@646`).
+pub fn sh_change_registration_receive(
+    mut state: Shell32BState,
+    handle: u64,
+    pid: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if handle == 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if pid != Shell32BHost.current_process_id() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let max_ext = CHANGEREG_MAX_PAYLOAD + NOTIFY_SHARED_PREFIX
+    let .Some((base_va, extent)) = Shell32BHost.sh_lock_shared_checked(handle, pid, max_ext, true) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if base_va < NOTIFY_SHARED_PREFIX || extent < NOTIFY_SHARED_PREFIX + CHANGEREG_HEADER_SIZE {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let payload_len = port_guest_mem.GuestMemSys.rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
+    if payload_len < CHANGEREG_HEADER_SIZE
+        || payload_len > extent - NOTIFY_SHARED_PREFIX
+        || payload_len > CHANGEREG_MAX_PAYLOAD
+    {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let .Some(snap) = rd_bytes(base_va, payload_len) else {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return WIN32_FALSE
+    }
+    let s = snap.view_of()
+    let u_cmd = slice_u32(s, 0u64) ?? 0u32
+    let ul_id = slice_u32(s, 4u64) ?? 0u32
+    let raw_hwnd = slice_u32(s, 8u64) ?? 0u32
+    let u_msg = slice_u32(s, 12u64) ?? 0u32
+    let f_sources = (slice_u32(s, 16u64) ?? 0u32).cast_signed()
+    let l_events = (slice_u32(s, 20u64) ?? 0u32).cast_signed()
+    let f_recursive = (slice_u32(s, 24u64) ?? 0u32).cast_signed()
+    let uidl = (slice_u32(s, 28u64) ?? 0u32).to_u64()
+    if u_cmd == SHCR_REGISTER {
+        let inline_pidl = match read_inline_changereg_pidl(s, uidl) {
+            .Ok(v) => move v
+            .Err(_) => {
+                let _ = Shell32BHost.sh_unlock_shared(base_va)
+                set_last_error(ERR_INVALID_DATA)
+                return WIN32_FALSE
+            }
+        }
+        let pidl_va: u64 = match inline_pidl {
+            .Some(b) => {
+                let p = alloc_scratch_bytes(mut state, b.view_of())
+                if p == 0u64 {
+                    let _ = Shell32BHost.sh_unlock_shared(base_va)
+                    set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                    return WIN32_FALSE
+                }
+                p
+            }
+            .None => 0u64
+        }
+        let entry_va = heap_alloc_raw(mut state, 16u64, true)
+        if entry_va == 0u64 {
+            if pidl_va != 0u64 { heap_free_raw(mut state, pidl_va) }
+            let _ = Shell32BHost.sh_unlock_shared(base_va)
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return WIN32_FALSE
+        }
+        let _ = wr_u64(entry_va, pidl_va)
+        let _ = wr_i32(entry_va + 8u64, f_recursive)
+        let hwnd = sign_extend_u32_to_u64(raw_hwnd)
+        let new_id = sh_change_notify_register(mut state, hwnd, f_sources, l_events, u_msg, 1i32, entry_va)
+        let reg_err: Option<u32> = if new_id == 0u32 { .Some(get_last_error()) } else { .None }
+        heap_free_raw(mut state, entry_va)
+        if pidl_va != 0u64 { heap_free_raw(mut state, pidl_va) }
+        let _ = wr_u32(base_va + 4u64, new_id)
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        if reg_err is .Some(code) { set_last_error(code) }
+        return WIN32_TRUE
+    }
+    if u_cmd == SHCR_DEREGISTER {
+        let ok = sh_change_notify_deregister(mut state, ul_id)
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        return ok
+    }
+    let _ = Shell32BHost.sh_unlock_shared(base_va)
+    set_last_error(ERR_INVALID_PARAMETER)
+    WIN32_FALSE
+}

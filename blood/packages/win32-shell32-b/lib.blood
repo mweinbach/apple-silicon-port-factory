@@ -1,0 +1,1397 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs and
+// crates/win32-rt/src/misc/shell32/{dropfiles,filemenu,notify,wine_com,
+// wine_com/menu,wine_com/view,wine_dialog,wine_settings,wine_tray,wine_windows}.rs,
+// adapted from Wine 12.0-rc2 dlls/shell32/{pidl,shellole,shlmenu,shlview,changenotify,systray}.c.
+// Copyright (C) 1993-2026 the Wine project authors; 1997 Marcus Meissner,
+// 1998-2002 Juergen Schmied, 1999 Kai Morich, 2004 Mike Hearn for CodeWeavers,
+// 2005 Robert Shearman, 2011 Jay Yang. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned, global-free `Shell32BState` with lazy `GuestHeap` and idempotent
+/// `.destroy()`, allocator helpers (`CoTaskMem`/`Local`/scratch), internal COM
+/// vtable allocation & dispatch, `GlobalView`, and PIDL/CIDA/STRRET helpers.
+namespace win32_shell32_b
+
+// ---------------------------------------------------------------------------
+// Internal subsystem record types stored inside `Shell32BState`
+// ---------------------------------------------------------------------------
+
+pub const POLICY_COUNT: u64 = 109u64
+pub const NO_POLICY: u32 = std.u32.MAX
+
+/// Tray adapter record keyed by `hwnd:id` or 16-byte GUID hex string.
+@derive(Copy, Default, Eq)
+priv struct TrayAdapter {
+    tray: u64 = 0u64
+    owner: u64 = 0u64
+    child: u64 = 0u64
+}
+
+/// Owned `Link Window` class identity.
+@derive(Copy, Default, Eq)
+priv struct OwnedLinkClass {
+    active: bool = false
+    atom: u16 = 0u16
+    class_gen: u64 = 0u64
+}
+
+/// Registered printer UI window identity.
+@derive(Copy, Default, Eq)
+priv struct PrinterWindowEntry {
+    token: u64 = 0u64
+    hwnd: u64 = 0u64
+    hwnd_gen: u64 = 0u64
+}
+
+/// Active `wine_dialog` modal/headless session (keyed by thread ID).
+@derive(Copy, Default, Eq)
+priv struct DialogSession {
+    id: u64 = 0u64
+    hwnd: u64 = 0u64
+    callback_va: u64 = 0u64
+}
+
+/// Single `SHChangeNotifyRegister` watch entry.
+priv struct NotifyWatch {
+    root: Option<Vec<u8>>
+    recursive: bool
+    suspended: bool
+}
+
+/// Recipient metadata for `SHChangeNotify`.
+@derive(Copy, Default, Eq)
+priv struct NotifyRecipient {
+    hwnd: u64 = 0u64
+    msg: u32 = 0u32
+    sources: u32 = 0u32
+}
+
+/// Active `SHChangeNotify` subscription.
+priv struct NotifySubscription {
+    owner_gen: u64
+    recipient: NotifyRecipient
+    events: u32
+    watches: Vec<NotifyWatch>
+}
+
+/// Queued registration/deregistration when `SCNRT_ENABLE` is active on a thread.
+priv struct NotifyPending {
+    id: u32
+    sub: Option<NotifySubscription>
+}
+
+/// Public opaque subscription token returned by `worker_subscription_register`.
+@derive(Copy, Default, Eq, Show)
+pub struct WorkerSubscription {
+    pub id: u32 = 0u32
+    pub owner_gen: u64 = 0u64
+}
+
+/// `FileMenu` visual style.
+@derive(Copy, Default, Eq)
+priv struct FmStyle {
+    color: u32 = 0u32
+    border: i32 = 0i32
+    bitmap: u64 = 0u64
+    large: bool = false
+}
+
+/// `FileMenu` folder enumeration source.
+priv struct FmSource {
+    folder: Vec<u8>
+    folder_va: u64
+    id: u32
+    flags: u32
+    filter: u32
+    callback: u64
+}
+
+/// Selected `(folder, child)` PIDL pair on a generated `FileMenu` item.
+priv struct FmSelection {
+    folder: Vec<u8>
+    child: Vec<u8>
+}
+
+/// Owned `FMITEM` record backed by a guest `GuestHeap` block at `record_va`.
+priv struct FmItem {
+    gen_id: u64
+    record_va: u64
+    text: Vec<u16>
+    position_hint: u32
+    menu: u64
+    icon: i32
+    height: i32
+    batch_gen: u64 // 0 = fixed/non-generated
+    selection: Option<FmSelection>
+}
+
+/// Weak identity for the last executed `FileMenu` item on a thread.
+@derive(Copy, Default, Eq)
+priv struct FmSelectedRef {
+    menu: u64 = 0u64
+    item_va: u64 = 0u64
+    gen_id: u64 = 0u64
+}
+
+/// Per-`HMENU` `FileMenu` state backed by 56-byte `MenuData` at `info_va`.
+priv struct FmMenu {
+    info_va: u64
+    style: FmStyle
+    source: Option<FmSource>
+    initialized: bool
+    fixed: bool
+    loading_gen: u64 // 0 = idle
+    items: Map<u64, FmItem>
+}
+
+/// `IClassFactory` COM object entry.
+@derive(Copy, Eq)
+priv struct FactoryEntry {
+    obj_va: u64
+    refs: u32
+    is_builtin: bool
+    clsid: Guid
+    callback_va: u64
+    has_iface: bool
+    iface: Guid
+    dll_refs_va: u64
+    locks: u32
+}
+
+/// Folder shortcut target (`IPersistFolder3::InitializeEx`).
+priv struct FolderShortcut {
+    folder: Vec<u8>
+    attributes: u32
+    csidl: i32
+}
+
+/// `IShellFolder2` / `IPersistFolder3` / `IItemNameLimits` COM object entry.
+priv struct FolderEntry {
+    obj_va: u64
+    persist_va: u64
+    limits_va: u64
+    refs: u32
+    clsid: Guid
+    initialized: bool
+    identity: Vec<u8>
+    shortcut: Option<FolderShortcut>
+}
+
+/// `IEnumIDList` COM object entry.
+priv struct EnumEntry {
+    obj_va: u64
+    refs: u32
+    items: Vec<Vec<u8>>
+    pos: u64
+}
+
+/// `IDropSource` COM object entry.
+@derive(Copy, Eq)
+priv struct DropSourceEntry {
+    obj_va: u64
+    refs: u32
+}
+
+/// Context menu callback discriminator.
+@derive(Copy, Eq)
+priv enum MenuCallbackKind {
+    None
+    Object
+    Legacy
+    Background
+}
+
+/// `RenameTarget` metadata for the `Rename` context menu verb.
+priv struct MenuRenameTarget {
+    view_id: u32
+    view_gen: u64
+    owner: u64
+    id: Vec<u8>
+}
+
+/// Allocated command offsets from `IContextMenu::QueryContextMenu`.
+@derive(Copy, Default, Eq)
+priv struct MenuCommands {
+    first: u32 = 0u32
+    custom: u32 = 0u32
+    cut: Option<u32> = .None
+    copy: Option<u32> = .None
+    rename: Option<u32> = .None
+    view0: Option<u32> = .None
+    view1: Option<u32> = .None
+    view2: Option<u32> = .None
+}
+
+/// `IContextMenu3` / `IObjectWithSite` COM object entry.
+priv struct MenuEntry {
+    obj_va: u64
+    site_va: u64
+    refs: u32
+    owner: u64
+    folder_va: u64
+    data_va: u64
+    attributes: u32
+    rename: Option<MenuRenameTarget>
+    cb_kind: MenuCallbackKind
+    cb_va: u64
+    bg_view_va: u64
+    bg_hwnd: u64
+    merging: bool
+    commands: MenuCommands
+    site_ptr_va: u64
+}
+
+/// `IShellView3` column snapshot.
+priv struct ViewColumn {
+    heading: Vec<u16>
+    width: i32
+}
+
+/// `IShellView3` row snapshot.
+priv struct ViewRow {
+    id: Vec<u8>
+    cells: Vec<Vec<u16>>
+}
+
+/// `IShellView3` active inline label editor.
+priv struct ViewEditor {
+    child: u64
+    index: u64
+    original: Vec<u16>
+}
+
+/// `IShellView3` callback kind.
+@derive(Copy, Eq)
+priv enum ViewCallbackKind {
+    None
+    Object
+    Legacy
+}
+
+/// `IShellView3` / `IFolderView` COM object entry.
+priv struct ViewEntry {
+    id: u32
+    gen_id: u64
+    obj_va: u64
+    fv_va: u64
+    refs: u32
+    folder_va: u64
+    cb_kind: ViewCallbackKind
+    cb_va: u64
+    cb_owner_va: u64
+    hwnd: u64
+    browser_va: u64
+    browser_parent: u64
+    dialog_va: u64
+    creating: bool
+    opening_editor: bool
+    editor: Option<ViewEditor>
+    loading: bool
+    activation: u32
+    help_mode: bool
+    changing_help: bool
+    saving: bool
+    mode: u32
+    flags: u32
+    listing_gen: u64
+    columns: Vec<ViewColumn>
+    rows: Vec<ViewRow>
+    has_sort: bool
+    sort_col: u32
+    sort_desc: bool
+    selected: Set<u64>
+    checks: Map<u64, u32>
+    focus: Option<u64>
+    mark: Option<u64>
+    scroll: u64
+    width: i32
+    height: i32
+}
+
+/// Guest-memory vtable pointer table allocated lazily inside `Shell32BState.heap`.
+@derive(Copy, Default, Eq)
+priv struct ComVtables {
+    initialized: bool = false
+    factory: u64 = 0u64
+    folder: u64 = 0u64
+    persist: u64 = 0u64
+    limits: u64 = 0u64
+    enum_id: u64 = 0u64
+    drop_source: u64 = 0u64
+    menu: u64 = 0u64
+    menu_site: u64 = 0u64
+    view: u64 = 0u64
+    fv: u64 = 0u64
+}
+
+/// Owned, global-free state for `win32_shell32_b`. Zero TLS/global slots.
+pub struct Shell32BState {
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv task_ptrs: Set<u64>
+    priv local_ptrs: Set<u64>
+    priv next_id: u32
+    priv next_gen: u64
+    priv next_printer_token: u64
+    priv next_change_fallback: u32
+    priv vtables: ComVtables
+
+    // `wine_settings`
+    priv policy_cache: Vec<u32>
+    priv settings_busy: bool
+
+    // `wine_execution`
+    priv applets_cache: Option<Vec<str>>
+
+    // `wine_tray`
+    priv tray_adapters: Map<str, TrayAdapter>
+
+    // `wine_windows`
+    priv link_class: OwnedLinkClass
+    priv printer_windows: Map<str, PrinterWindowEntry>
+
+    // `wine_dialog`
+    priv dialog_sessions: Map<u64, Vec<DialogSession>>
+    priv next_dialog_id: u64
+
+    // `notify`
+    priv notify_entries: Map<u32, NotifySubscription>
+    priv notify_pending: Vec<NotifyPending>
+    priv notify_async_by_tid: Map<u64, bool>
+    priv notify_locks: Map<u64, u64> // view_va -> 16-byte guest [p0, p1] pair VA
+
+    // `filemenu`
+    priv fm_menus: Map<u64, FmMenu>
+    priv fm_abort_gen: u64
+    priv fm_selected_by_tid: Map<u64, FmSelectedRef>
+
+    // `wine_com`
+    priv desktop_va: u64
+    priv iface_to_primary: Map<u64, u64>
+    priv factory_by_va: Map<u64, u32>
+    priv factories: Map<u32, FactoryEntry>
+    priv folder_by_va: Map<u64, u32>
+    priv folders: Map<u32, FolderEntry>
+    priv enum_by_va: Map<u64, u32>
+    priv enums: Map<u32, EnumEntry>
+    priv drop_by_va: Map<u64, u32>
+    priv drops: Map<u32, DropSourceEntry>
+    priv menu_by_va: Map<u64, u32>
+    priv menus: Map<u32, MenuEntry>
+    priv view_by_va: Map<u64, u32>
+    priv views: Map<u32, ViewEntry>
+    priv view_windows: Map<u64, u64> // hwnd -> view obj_va
+    priv view_lookup_by_tid: Set<u64>
+
+    priv destroyed: bool
+}
+
+/// Construct a fresh, lazy, infallible `Shell32BState`.
+pub fn Shell32BState.new() -> Shell32BState {
+    let cache: Vec<u32> = Vec.with_capacity(POLICY_COUNT)
+    for _ in 0u64..POLICY_COUNT { cache.push(NO_POLICY) }
+    Shell32BState {
+        heap: .None
+        task_ptrs: Set.new()
+        local_ptrs: Set.new()
+        next_id: 1u32
+        next_gen: 1u64
+        next_printer_token: 1u64
+        next_change_fallback: 1u32
+        vtables: ComVtables {}
+        policy_cache: move cache
+        settings_busy: false
+        applets_cache: .None
+        tray_adapters: Map.new()
+        link_class: OwnedLinkClass {}
+        printer_windows: Map.new()
+        dialog_sessions: Map.new()
+        next_dialog_id: 1u64
+        notify_entries: Map.new()
+        notify_pending: Vec.new()
+        notify_async_by_tid: Map.new()
+        notify_locks: Map.new()
+        fm_menus: Map.new()
+        fm_abort_gen: 0u64
+        fm_selected_by_tid: Map.new()
+        desktop_va: 0u64
+        iface_to_primary: Map.new()
+        factory_by_va: Map.new()
+        factories: Map.new()
+        folder_by_va: Map.new()
+        folders: Map.new()
+        enum_by_va: Map.new()
+        enums: Map.new()
+        drop_by_va: Map.new()
+        drops: Map.new()
+        menu_by_va: Map.new()
+        menus: Map.new()
+        view_by_va: Map.new()
+        views: Map.new()
+        view_windows: Map.new()
+        view_lookup_by_tid: Set.new()
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor matching the uniform W2 package contract.
+pub fn new() -> Shell32BState {
+    Shell32BState.new()
+}
+
+pub fn Shell32BState.is_destroyed(state: Shell32BState) -> bool {
+    state.destroyed
+}
+
+/// Idempotently destroy all owned guest-heap allocations and clear all tables.
+pub fn Shell32BState.destroy(mut state: Shell32BState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.task_ptrs.clear()
+    state.local_ptrs.clear()
+    state.vtables = ComVtables {}
+    state.policy_cache.clear()
+    state.settings_busy = false
+    state.applets_cache = .None
+    state.tray_adapters.clear()
+    state.link_class = OwnedLinkClass {}
+    state.printer_windows.clear()
+    state.dialog_sessions.clear()
+    state.notify_entries.clear()
+    state.notify_pending.clear()
+    state.notify_async_by_tid.clear()
+    state.notify_locks.clear()
+    state.fm_menus.clear()
+    state.fm_selected_by_tid.clear()
+    state.desktop_va = 0u64
+    state.iface_to_primary.clear()
+    state.factory_by_va.clear()
+    state.factories.clear()
+    state.folder_by_va.clear()
+    state.folders.clear()
+    state.enum_by_va.clear()
+    state.enums.clear()
+    state.drop_by_va.clear()
+    state.drops.clear()
+    state.menu_by_va.clear()
+    state.menus.clear()
+    state.view_by_va.clear()
+    state.views.clear()
+    state.view_windows.clear()
+    state.view_lookup_by_tid.clear()
+    if std.mem.replace(mut state.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Idempotent teardown that also unlocks any active `SHChangeNotification_Lock`
+/// views and releases held `Shell32BHost` COM references before freeing the heap.
+pub fn Shell32BState.destroy_with_host(mut state: Shell32BState) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if state.destroyed { return }
+    let locks = state.notify_locks.keys_view()
+    let lock_vas: Vec<u64> = Vec.with_capacity(locks.len())
+    for k in locks { lock_vas.push(k) }
+    for v in lock_vas { let _ = Shell32BHost.sh_unlock_shared(v) }
+    state.destroy()
+}
+
+/// Return global `DataPtr` exports (empty for `win32_shell32_b`).
+pub fn data_exports(_state: Shell32BState) -> Vec<Shell32BDataExport> {
+    Vec.new()
+}
+
+priv fn alloc_dense_id(mut state: Shell32BState) -> u32 {
+    let id = state.next_id
+    state.next_id = wrap_add_u32(id, 1u32)
+    if state.next_id == 0u32 { state.next_id = 1u32 }
+    id
+}
+
+@overflow(wrap)
+priv fn alloc_gen(mut state: Shell32BState) -> u64 {
+    let g = state.next_gen
+    state.next_gen = g + 1u64
+    if state.next_gen == 0u64 { state.next_gen = 1u64 }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap` & CoTaskMem / Local / scratch allocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc_raw(mut state: Shell32BState, bytes: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.destroyed { return 0u64 }
+    let h = match std.mem.replace(mut state.heap, .None) {
+        .Some(existing) => move existing
+        .None => {
+            let .Ok(created) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+                return 0u64
+            }
+            move created
+        }
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let ptr = (try h.alloc(flags, sz)).ok() ?? 0u64
+    state.heap = .Some(move h)
+    ptr
+}
+
+priv fn heap_free_raw(mut state: Shell32BState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed { return }
+    let .Some(h) = std.mem.replace(mut state.heap, .None) else { return }
+    let _ = (try h.free(ptr)).is_ok()
+    state.heap = .Some(move h)
+}
+
+priv fn alloc_scratch_bytes(mut state: Shell32BState, data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = heap_alloc_raw(mut state, data.len(), false)
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 { let _ = wr_bytes(p, data) }
+    p
+}
+
+priv fn alloc_scratch_wide_z(mut state: Shell32BState, units: [u16]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let bytes = (units.len() + 1u64) * 2u64
+    let p = heap_alloc_raw(mut state, bytes, false)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    p
+}
+
+priv fn alloc_scratch_str_w(mut state: Shell32BState, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let u = str_to_u16s(s)
+    alloc_scratch_wide_z(mut state, u.view_of())
+}
+
+priv fn alloc_scratch_str_a(mut state: Shell32BState, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = heap_alloc_raw(mut state, s.len() + 1u64, false)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..s.len() { port_guest_mem.GuestMemSys.wr_u8(p + i, s.byte(i)) }
+    port_guest_mem.GuestMemSys.wr_u8(p + s.len(), 0u8)
+    p
+}
+
+priv fn alloc_cotask(mut state: Shell32BState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if Shell32BHost.co_task_mem_alloc(bytes) is .Handled(p) { return p }
+    let p = heap_alloc_raw(mut state, bytes, true)
+    if p != 0u64 { let _ = state.task_ptrs.insert(p) }
+    p
+}
+
+priv fn free_cotask(mut state: Shell32BState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if ptr == 0u64 { return }
+    if state.task_ptrs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return
+    }
+    let _ = Shell32BHost.co_task_mem_free(ptr)
+}
+
+priv fn did_alloc_cotask(state: Shell32BState, ptr: u64) -> i32 needs { Shell32BHost } {
+    if ptr == 0u64 { return -1i32 }
+    if state.task_ptrs.contains(ptr) { return 1i32 }
+    Shell32BHost.co_task_mem_did_alloc(ptr)
+}
+
+priv fn alloc_cotask_bytes(mut state: Shell32BState, data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let p = alloc_cotask(mut state, data.len())
+    if p == 0u64 { return 0u64 }
+    if data.len() > 0u64 { let _ = wr_bytes(p, data) }
+    p
+}
+
+priv fn alloc_cotask_wide(mut state: Shell32BState, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let units = str_to_u16s(s)
+    let p = alloc_cotask(mut state, (units.len() + 1u64) * 2u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i]) }
+    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    p
+}
+
+priv fn alloc_local_zero(mut state: Shell32BState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if Shell32BHost.local_alloc(0x40u32, bytes) is .Handled(p) { return p }
+    let p = heap_alloc_raw(mut state, bytes, true)
+    if p != 0u64 { let _ = state.local_ptrs.insert(p) }
+    p
+}
+
+priv fn free_local(mut state: Shell32BState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if ptr == 0u64 { return }
+    if state.local_ptrs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return
+    }
+    let _ = Shell32BHost.local_free(ptr)
+}
+
+/// Free a pointer allocated from the fallback `GuestHeap` (when host `CoTaskMem`/`Local` was unwired).
+pub fn try_free_alloc(mut state: Shell32BState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr) || state.local_ptrs.remove(ptr) {
+        heap_free_raw(mut state, ptr)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable allocation & cross-object calling
+// ---------------------------------------------------------------------------
+
+/// True iff `va` is a 16-byte-aligned internal COM vtable or callback token.
+pub fn is_com_vtable_va(va: u64) -> bool {
+    va >= COM_VTABLE_BASE && va < COM_VTABLE_END && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+pub fn vtable_token(slot: u64) -> u64 {
+    COM_VTABLE_BASE + slot * DISPATCH_STRIDE
+}
+
+priv fn alloc_vtable(mut state: Shell32BState, base_slot: u64, count: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = heap_alloc_raw(mut state, count * 8u64, false)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, vtable_token(base_slot + i))
+    }
+    p
+}
+
+priv fn ensure_vtables(mut state: Shell32BState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let v_fac = alloc_vtable(mut state, VT_FACTORY_BASE, 5u64)
+    let v_fld = alloc_vtable(mut state, VT_FOLDER_BASE, 20u64)
+    let v_per = alloc_vtable(mut state, VT_PERSIST_BASE, 8u64)
+    let v_lim = alloc_vtable(mut state, VT_LIMITS_BASE, 5u64)
+    let v_enm = alloc_vtable(mut state, VT_ENUM_BASE, 7u64)
+    let v_drp = alloc_vtable(mut state, VT_DROP_SOURCE_BASE, 5u64)
+    let v_mnu = alloc_vtable(mut state, VT_MENU_BASE, 8u64)
+    let v_sit = alloc_vtable(mut state, VT_MENU_SITE_BASE, 5u64)
+    let v_vw = alloc_vtable(mut state, VT_VIEW_BASE, 21u64)
+    let v_fv = alloc_vtable(mut state, VT_FV_BASE, 17u64)
+    if v_fac == 0u64 || v_fld == 0u64 || v_per == 0u64 || v_lim == 0u64 || v_enm == 0u64
+        || v_drp == 0u64 || v_mnu == 0u64 || v_sit == 0u64 || v_vw == 0u64 || v_fv == 0u64
+    {
+        return false
+    }
+    state.vtables = ComVtables {
+        initialized: true
+        factory: v_fac
+        folder: v_fld
+        persist: v_per
+        limits: v_lim
+        enum_id: v_enm
+        drop_source: v_drp
+        menu: v_mnu
+        menu_site: v_sit
+        view: v_vw
+        fv: v_fv
+    }
+    true
+}
+
+priv fn com_interface_valid(obj_va: u64, min_slots: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(obj_va, 8u64) { return false }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let .Some(bytes) = checked_mul64(min_slots, 8u64) else { return false }
+    if !readable(vtbl, bytes) { return false }
+    for i in 0u64..min_slots {
+        let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + i * 8u64)
+        if fn_va == 0u64 || (!is_com_vtable_va(fn_va) && Shell32BHost.is_bad_code_ptr(fn_va)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn com_method(obj_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(obj_va, 8u64) { return .None }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .None }
+    if !readable(entry, 8u64) { return .None }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(entry)
+    if fn_va == 0u64 { return .None }
+    if is_com_vtable_va(fn_va) || Shell32BHost.is_callable(fn_va) {
+        .Some(fn_va)
+    } else {
+        .None
+    }
+}
+
+priv fn com_call_raw(
+    mut state: Shell32BState,
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(fn_va) = com_method(obj_va, slot) else { return .None }
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        let rdx = if extra.len() > 0u64 { extra[0u64] } else { 0u64 }
+        let r8 = if extra.len() > 1u64 { extra[1u64] } else { 0u64 }
+        let r9 = if extra.len() > 2u64 { extra[2u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if extra.len() > 3u64 && !state.destroyed {
+            let n = extra.len() - 3u64
+            let p = heap_alloc_raw(mut state, n * 8u64, false)
+            if p == 0u64 { return .None }
+            for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, extra[3u64 + i]) }
+            stack_va = p
+        }
+        let a = Win64Args { rcx: obj_va, rdx, r8, r9, stack_args_va: stack_va }
+        let out = dispatch_com_slot(mut state, s_idx, a)
+        if stack_va != 0u64 { heap_free_raw(mut state, stack_va) }
+        return out
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for v in extra { all.push(v) }
+    Shell32BHost.call_guest(fn_va, all.view_of())
+}
+
+priv fn com_call_slot3(mut state: Shell32BState, obj_va: u64, slot: u64, a0: u64, a1: u64, a2: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let args: [u64; 3] = [a0, a1, a2]
+    let .Some(r) = com_call_raw(mut state, obj_va, slot, args) else { return E_NOINTERFACE }
+    low_u32(r).cast_signed()
+}
+
+priv fn com_add_ref(mut state: Shell32BState, obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if obj_va == 0u64 { return 0u32 }
+    let empty: [u64; 0] = []
+    low_u32(com_call_raw(mut state, obj_va, 1u64, empty) ?? 0u64)
+}
+
+priv fn com_release(mut state: Shell32BState, obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if obj_va == 0u64 { return 0u32 }
+    let empty: [u64; 0] = []
+    low_u32(com_call_raw(mut state, obj_va, 2u64, empty) ?? 0u64)
+}
+
+priv fn com_retain(mut state: Shell32BState, obj_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if obj_va == 0u64 { return 0u64 }
+    let _ = com_add_ref(mut state, obj_va)
+    obj_va
+}
+
+priv fn com_qi(mut state: Shell32BState, obj_va: u64, iid: Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if obj_va == 0u64 || state.destroyed { return (E_INVALIDARG, 0u64) }
+    let scratch = heap_alloc_raw(mut state, 24u64, true)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    let _ = wr_guid(scratch, iid)
+    let args: [u64; 2] = [scratch, scratch + 16u64]
+    let hr = match com_call_raw(mut state, obj_va, 0u64, args) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let out = rd_u64(scratch + 16u64) ?? 0u64
+    heap_free_raw(mut state, scratch)
+    (hr, out)
+}
+
+priv fn com_qi_va(mut state: Shell32BState, obj_va: u64, iid_va: u64) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(iid) = rd_guid(iid_va) else { return (E_POINTER, 0u64) }
+    com_qi(mut state, obj_va, iid)
+}
+
+priv fn return_interface(mut state: Shell32BState, obj_va: u64, iid: Guid, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if obj_va == 0u64 { return E_OUTOFMEMORY }
+    let (hr, res) = com_qi(mut state, obj_va, iid)
+    let _ = com_release(mut state, obj_va)
+    if hr >= 0i32 {
+        let _ = wr_u64(out_va, res)
+    }
+    hr
+}
+
+priv fn is_callable_ext(fn_va: u64) -> bool needs { Shell32BHost } {
+    fn_va > 0xFFFFu64 && (is_com_vtable_va(fn_va) || Shell32BHost.is_callable(fn_va))
+}
+
+priv fn return_pidl(mut state: Shell32BState, list: [u8], out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let copy = alloc_cotask_bytes(mut state, list)
+    let _ = wr_u64(out_va, copy)
+    if copy == 0u64 { E_OUTOFMEMORY } else { S_OK }
+}
+
+priv fn write_strret(mut state: Shell32BState, out_va: u64, text: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let val = alloc_cotask_wide(mut state, text)
+    if val == 0u64 { return E_OUTOFMEMORY }
+    let _ = wr_u32(out_va, 0u32) // STRRET_WSTR
+    let _ = wr_u64(out_va + 8u64, val)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// PIDL (`ITEMIDLIST`) & `Shell IDList Array` (CIDA) helpers
+// ---------------------------------------------------------------------------
+
+pub fn pidl_byte_len(pidl_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if pidl_va <= 0xFFFFu64 { return 0u64 }
+    let extent = Shell32BHost.heap_extent(pidl_va) ?? std.u64.MAX
+    let off: u64 = 0u64
+    loop {
+        if off + 2u64 > extent { return 0u64 }
+        let .Some(field) = checked_add64(pidl_va, off) else { return 0u64 }
+        if !Shell32BHost.is_accessible(field, 2u64, false) { return 0u64 }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(field).to_u64()
+        if cb == 0u64 {
+            let total = off + 2u64
+            if checked_add64(pidl_va, total).is_some() && Shell32BHost.is_accessible(pidl_va, total, false) {
+                return total
+            }
+            return 0u64
+        }
+        if cb < 2u64 || off + cb > MAX_PIDL_BYTES { return 0u64 }
+        off += cb
+    }
+}
+
+pub fn read_pidl_bytes(pidl_va: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let len = pidl_byte_len(pidl_va)
+    if len < 2u64 { return .None }
+    rd_bytes(pidl_va, len)
+}
+
+pub fn read_pidl_checked_no_toctou(pidl_va: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if pidl_va <= 0xFFFFu64 { return .None }
+    let extent = Shell32BHost.heap_extent(pidl_va) ?? std.u64.MAX
+    let out: Vec<u8> = Vec.new()
+    let off: u64 = 0u64
+    loop {
+        let .Some(hdr_end) = checked_add64(off, 2u64) else { return .None }
+        if hdr_end > MAX_PIDL_BYTES || hdr_end > extent { return .None }
+        let .Some(addr) = checked_add64(pidl_va, off) else { return .None }
+        if checked_add64(addr, 2u64).is_none() || !Shell32BHost.is_accessible(addr, 2u64, false) {
+            return .None
+        }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(addr).to_u64()
+        if cb == 0u64 {
+            out.push(0u8)
+            out.push(0u8)
+            return .Some(move out)
+        }
+        if cb < 2u64 { return .None }
+        let .Some(item_end) = checked_add64(off, cb) else { return .None }
+        if item_end + 2u64 > MAX_PIDL_BYTES || item_end > extent { return .None }
+        if checked_add64(addr, cb).is_none() || !Shell32BHost.is_accessible(addr, cb, false) {
+            return .None
+        }
+        push_u16_le(mut out, cb.to_u16())
+        if cb > 2u64 {
+            let .Some(body) = rd_bytes(addr + 2u64, cb - 2u64) else { return .None }
+            push_bytes(mut out, body.view_of())
+        }
+        off = item_end
+    }
+}
+
+pub fn valid_stream_pidl(bytes: [u8]) -> bool {
+    let pos: u64 = 0u64
+    while pos + 2u64 <= bytes.len() {
+        let .Some(cb) = slice_u16(bytes, pos) else { return false }
+        if cb == 0u16 { return pos + 2u64 == bytes.len() }
+        let c = cb.to_u64()
+        if c < 2u64 || pos + c > bytes.len() { return false }
+        pos += c
+    }
+    false
+}
+
+pub fn pidl_last_offset(list: [u8]) -> Option<u64> {
+    let last: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + 2u64 <= list.len() {
+        let cb = slice_u16(list, pos)?.to_u64()
+        if cb == 0u64 {
+            return if pos + 2u64 == list.len() { .Some(last) } else { .None }
+        }
+        if cb < 2u64 { return .None }
+        last = pos
+        pos += cb
+    }
+    .None
+}
+
+pub fn pidl_first_item(pidl_va: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if !readable(pidl_va, 2u64) { return .None }
+    let cb = port_guest_mem.GuestMemSys.rd_u16(pidl_va).to_u64()
+    if cb < 3u64 || !readable(pidl_va, cb) { return .None }
+    rd_bytes(pidl_va, cb)
+}
+
+pub fn pidl_single_child(pidl_va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(list) = read_pidl_bytes(pidl_va) else { return .Err(E_INVALIDARG) }
+    if list.len() < 5u64 { return .Err(E_INVALIDARG) }
+    let .Some(cb) = slice_u16(list.view_of(), 0u64) else { return .Err(E_INVALIDARG) }
+    if cb.to_u64() + 2u64 != list.len() { return .Err(E_INVALIDARG) }
+    .Ok(list.slice(0u64, list.len() - 2u64))
+}
+
+pub fn pidl_is_equal(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    loop {
+        if i + 2u64 > a.len() || j + 2u64 > b.len() { return false }
+        let ca = (slice_u16(a, i) ?? 0u16).to_u64()
+        let cb = (slice_u16(b, j) ?? 0u16).to_u64()
+        if ca == 0u64 || cb == 0u64 { return ca == 0u64 && cb == 0u64 }
+        if i + ca > a.len() || j + cb > b.len() { return false }
+        if !same_shell_id(a[i..(i + ca)], b[j..(j + cb)]) { return false }
+        i += ca
+        j += cb
+    }
+}
+
+pub fn pidl_combine(a: [u8], b: [u8]) -> Option<Vec<u8>> {
+    if a.len() < 2u64 || b.len() < 2u64 { return .None }
+    if a.len() + b.len() > MAX_PIDL_BYTES + 4u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len() - 2u64)
+    push_bytes(mut out, a[0u64..(a.len() - 2u64)])
+    push_bytes(mut out, b)
+    .Some(move out)
+}
+
+pub fn pidl_find_child_offset(parent: [u8], child: [u8]) -> Option<u64> {
+    if parent.len() < 2u64 || child.len() < 2u64 { return .None }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i + 2u64 <= parent.len() - 2u64 {
+        let ca = slice_u16(parent, i)?.to_u64()
+        if ca == 0u64 { break }
+        if j + 2u64 > child.len() { return .None }
+        let cb = slice_u16(child, j)?.to_u64()
+        if cb == 0u64 || i + ca > parent.len() || j + cb > child.len() { return .None }
+        if !same_shell_id(parent[i..(i + ca)], child[j..(j + cb)]) { return .None }
+        i += ca
+        j += cb
+    }
+    .Some(j)
+}
+
+pub fn append_pidl_guid_item(mut buf: Vec<u8>, g: [u8; 16]) {
+    push_u16_le(mut buf, 20u16)
+    buf.push(PT_GUID)
+    buf.push(0u8)
+    for i in 0u64..16u64 { buf.push(g[i]) }
+}
+
+pub fn append_pidl_drive_item(mut buf: Vec<u8>, drive_letter: u8) {
+    push_u16_le(mut buf, 25u16)
+    buf.push(PT_DRIVE1)
+    buf.push(ascii_upper(drive_letter))
+    buf.push(58u8)
+    buf.push(92u8)
+    buf.push(0u8)
+    for _ in 0u64..18u64 { buf.push(0u8) }
+}
+
+pub fn append_pidl_fs_item(mut buf: Vec<u8>, name: str, is_dir: bool, file_size: u32, attrs: u16) {
+    let start = buf.len()
+    push_u16_le(mut buf, 0u16)
+    buf.push(if is_dir { PT_FOLDER } else { PT_VALUE })
+    buf.push(0u8)
+    push_u32_le(mut buf, file_size)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, attrs)
+    for c in name.chars() {
+        buf.push(if c < 128u32 && c != 0u32 { c.to_u8() } else { 95u8 })
+    }
+    buf.push(0u8)
+    if ((buf.len() - start) & 1u64) != 0u64 { buf.push(0u8) }
+    let ext_off = (buf.len() - start).to_u16()
+    let wide = str_to_u16s(name)
+    let ext_len = (20u64 + (wide.len() + 1u64) * 2u64 + 2u64).to_u16()
+    push_u16_le(mut buf, ext_len)
+    push_u16_le(mut buf, 3u16)
+    push_u32_le(mut buf, PIDL_BEEF0004)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0x002Au16)
+    push_u16_le(mut buf, 0u16)
+    for u in wide { push_u16_le(mut buf, u) }
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, ext_off)
+    let total = (buf.len() - start).to_u16()
+    buf[start] = (total & 0xFFu16).to_u8()
+    buf[start + 1u64] = ((total >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn build_pidl_bytes_for_path(
+    win_path: str,
+    leaf_is_dir: bool,
+    leaf_size: u32,
+    leaf_attrs: u16,
+) -> Option<Vec<u8>> needs { Shell32BHost } {
+    let norm = Shell32BHost.path_normalize(win_path)
+    if norm.len() < 2u64 || !is_ascii_alpha(norm.byte(0u64)) || norm.byte(1u64) != 58u8 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(64u64 + norm.len() * 3u64)
+    append_pidl_guid_item(mut out, CLSID_MY_COMPUTER_BYTES)
+    append_pidl_drive_item(mut out, norm.byte(0u64))
+    let rest = trim_slashes(norm[2u64..norm.len()].clone())
+    if !rest.is_empty() {
+        let raw_parts = rest.split("\\")
+        let parts: Vec<str> = []
+        for p in raw_parts { if !p.is_empty() { parts.push(p.clone()) } }
+        for i in 0u64..parts.len() {
+            let is_last = i + 1u64 == parts.len()
+            let is_dir = if is_last { leaf_is_dir } else { true }
+            let sz = if is_last { leaf_size } else { 0u32 }
+            let at = if is_last { leaf_attrs } else { FILE_ATTRIBUTE_DIRECTORY.to_u16() }
+            append_pidl_fs_item(mut out, parts[i], is_dir, sz, at)
+        }
+    }
+    out.push(0u8)
+    out.push(0u8)
+    .Some(move out)
+}
+
+pub fn decode_pidl_item_fs_name(item: [u8]) -> Option<str> {
+    if item.len() < 15u64 { return .None }
+    let ty = item[2u64]
+    if item.len() >= 22u64 {
+        let ext_off = slice_u16(item, item.len() - 2u64)?.to_u64()
+        if ext_off >= 14u64 && ext_off + 20u64 <= item.len() - 2u64 {
+            let sig = slice_u32(item, ext_off + 4u64) ?? 0u32
+            if sig == PIDL_BEEF0004 {
+                let units: Vec<u16> = []
+                let pos = ext_off + 20u64
+                while pos + 1u64 < item.len() - 2u64 {
+                    let u = slice_u16(item, pos) ?? 0u16
+                    if u == 0u16 { break }
+                    units.push(u)
+                    pos += 2u64
+                }
+                if !units.is_empty() { return .Some(utf16_units_to_str_lossy(units.view_of())) }
+            }
+        }
+    }
+    if (ty & PT_UNICODE_FLAG) != 0u8 {
+        let units: Vec<u16> = []
+        let pos: u64 = 14u64
+        while pos + 1u64 < item.len() {
+            let u = slice_u16(item, pos) ?? 0u16
+            if u == 0u16 { break }
+            units.push(u)
+            pos += 2u64
+        }
+        if units.is_empty() { .None } else { .Some(utf16_units_to_str_lossy(units.view_of())) }
+    } else {
+        let end = item.len() - 14u64
+        for k in 0u64..end {
+            if item[14u64 + k] == 0u8 {
+                end = k
+                break
+            }
+        }
+        if end == 0u64 { return .None }
+        let s = std.text.from_utf8_slice(item[14u64..(14u64 + end)]) catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(s)
+    }
+}
+
+pub fn same_shell_id(a: [u8], b: [u8]) -> bool {
+    if eq_bytes(a, b) { return true }
+    if a.len() < 3u64 || b.len() < 3u64 { return false }
+    let ta = a[2u64]
+    let tb = b[2u64]
+    let is_fs_a = ta == PT_FOLDER || ta == PT_VALUE || ta == 0x35u8 || ta == 0x36u8
+    let is_fs_b = tb == PT_FOLDER || tb == PT_VALUE || tb == 0x35u8 || tb == 0x36u8
+    if is_fs_a && is_fs_b {
+        if decode_pidl_item_fs_name(a) is .Some(x) && decode_pidl_item_fs_name(b) is .Some(y) {
+            return str_eq_ci(x, y)
+        }
+        return false
+    }
+    let is_dr_a = ta == 0x23u8 || ta == 0x25u8 || ta == 0x29u8 || ta == 0x2Eu8 || ta == PT_DRIVE1
+    let is_dr_b = tb == 0x23u8 || tb == 0x25u8 || tb == 0x29u8 || tb == 0x2Eu8 || tb == PT_DRIVE1
+    if is_dr_a && is_dr_b {
+        return a.len() >= 5u64 && b.len() >= 5u64
+            && ascii_lower(a[3u64]) == ascii_lower(b[3u64])
+            && ascii_lower(a[4u64]) == ascii_lower(b[4u64])
+    }
+    if ta == PT_GUID && tb == PT_GUID {
+        return a.len() >= 20u64 && b.len() >= 20u64 && eq_bytes(a[4u64..20u64], b[4u64..20u64])
+    }
+    false
+}
+
+pub fn shell_item_leaf_name(win_path: str) -> str {
+    let trimmed = trim_end_slashes(win_path)
+    if trimmed.len() == 2u64 && trimmed.byte(1u64) == 58u8 {
+        let out = str_to_ascii_upper(trimmed)
+        out.push("\\")
+        return out
+    }
+    str_rsplit_slash(trimmed)
+}
+
+pub fn describe_file_type(is_dir: bool, name: str) -> str {
+    if is_dir { return "File folder" }
+    let .Some((_, ext)) = str_rsplit_dot(name) else { return "File" }
+    let up = str_to_ascii_upper(ext)
+    if up == "EXE" { return "Application" }
+    if up == "DLL" { return "Application extension" }
+    if up == "TXT" { return "Text Document" }
+    if up == "INI" { return "Configuration settings" }
+    if up == "BAT" || up == "CMD" { return "Windows Batch File" }
+    if up == "LNK" { return "Shortcut" }
+    if up.is_empty() { return "File" }
+    "$up File"
+}
+
+pub fn is_my_computer_bytes(b: [u8]) -> bool {
+    if b.len() != 16u64 { return false }
+    for i in 0u64..16u64 { if b[i] != CLSID_MY_COMPUTER_BYTES[i] { return false } }
+    true
+}
+
+pub fn decode_pidl_bytes_to_path(mut state: Shell32BState, bytes: [u8]) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let off: u64 = 0u64
+    let base: Option<str> = .None
+    let parts: Vec<str> = []
+    while off + 2u64 <= bytes.len() {
+        let cb = slice_u16(bytes, off)?.to_u64()
+        if cb == 0u64 { break }
+        if cb < 3u64 || off + cb > bytes.len() { return .None }
+        let item = bytes[off..(off + cb)]
+        let ty = item[2u64]
+        if ty == PT_GUID {
+            if item.len() >= 20u64 && !is_my_computer_bytes(item[4u64..20u64]) {
+                let .Some(g) = guid_from_slice(item[4u64..20u64]) else { return .None }
+                let gs = guid_to_braced(g)
+                let .Ok(mapped) = redirect_known(mut state, gs, 0u64, 0u32) else { return .None }
+                let kf = match mapped {
+                    .Some(p) => p
+                    .None => {
+                        let .Some(def) = Shell32BHost.shell_known_folder_default(gs) else { return .None }
+                        def
+                    }
+                }
+                base = .Some(kf)
+            }
+        } else if ty == 0x21u8 && cb == 0x29u64 && base.is_none() && parts.is_empty() {
+            let .Some(g) = guid_from_slice(item[0x19u64..0x29u64]) else { return .None }
+            let gs = guid_to_braced(g)
+            let root = "\\\\?\\Volume$gs\\"
+            let .Some(drv) = Shell32BHost.drive_for_volume(root) else { return .None }
+            base = .Some(drv)
+        } else if ty == 0x23u8 || ty == 0x25u8 || ty == 0x29u8 || ty == 0x2Eu8 || ty == PT_DRIVE1 {
+            let end = item.len() - 3u64
+            for k in 0u64..end {
+                if item[3u64 + k] == 0u8 {
+                    end = k
+                    break
+                }
+            }
+            let drv = std.text.from_utf8_slice(item[3u64..(3u64 + end)]) catch {
+                std.Malformed { .. } => return .None
+            }
+            if drv.len() >= 2u64 && drv.byte(1u64) == 58u8 {
+                base = .Some(drv)
+            } else {
+                return .None
+            }
+        } else if ty == PT_FOLDER || ty == PT_VALUE || ty == 0x35u8 || ty == 0x36u8 {
+            let .Some(name) = decode_pidl_item_fs_name(item) else { return .None }
+            parts.push(name)
+        } else {
+            return .None
+        }
+        off += cb
+    }
+    let .Some(path) = base else { return .None }
+    if parts.is_empty() {
+        if path.len() == 2u64 && path.byte(1u64) == 58u8 { path.push("\\") }
+        return .Some(path)
+    }
+    let trimmed = trim_end_slashes(path)
+    for p in parts {
+        trimmed.push("\\")
+        trimmed.push(p)
+    }
+    .Some(trimmed)
+}
+
+priv fn get_persisted_pidl(mut state: Shell32BState, obj_va: u64, iid: Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let (hr, persist) = com_qi(mut state, obj_va, iid)
+    if hr < 0i32 || persist == 0u64 {
+        return (if hr < 0i32 { hr } else { E_NOINTERFACE }, 0u64)
+    }
+    let out_va = heap_alloc_raw(mut state, 8u64, true)
+    if out_va == 0u64 {
+        let _ = com_release(mut state, persist)
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    let r = com_call_slot3(mut state, persist, 5u64, out_va, 0u64, 0u64)
+    let pidl = rd_u64(out_va) ?? 0u64
+    heap_free_raw(mut state, out_va)
+    let _ = com_release(mut state, persist)
+    (r, pidl)
+}
+
+/// Extract validated `(parent, children)` PIDLs from an `IDataObject`'s
+/// `Shell IDList Array` (`CIDA`) clipboard format.
+priv fn read_cida_from_data_object(
+    mut state: Shell32BState,
+    data_va: u64,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), i32> needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let cf = Shell32BHost.register_clipboard_format_w("Shell IDList Array") & 0xFFFFu32
+    if cf == 0u32 { return .Err(DV_E_FORMATETC) }
+    let scratch = heap_alloc_raw(mut state, 56u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    // FORMATETC (32 bytes): cf, NULL, DVASPECT_CONTENT(1), -1, TYMED_HGLOBAL(1)
+    let _ = wr_u64(scratch, cf.to_u64())
+    let _ = wr_u64(scratch + 8u64, 0u64)
+    let _ = wr_u64(scratch + 16u64, 0xFFFF_FFFF_0000_0001u64)
+    let _ = wr_u64(scratch + 24u64, 1u64)
+    let med = scratch + 32u64
+    let hr = com_call_slot3(mut state, data_va, 3u64, scratch, med, 0u64)
+    if hr < 0i32 {
+        heap_free_raw(mut state, scratch)
+        return .Err(hr)
+    }
+    let tymed = low_u32(rd_u64(med) ?? 0u64)
+    let hglobal = rd_u64(med + 8u64) ?? 0u64
+    let res: Result<(Vec<u8>, Vec<Vec<u8>>), i32> = if tymed != 1u32 || hglobal == 0u64 {
+        .Err(DV_E_TYMED)
+    } else if Shell32BHost.global_lock_info(hglobal) is .Some((gva, gsz)) {
+        let parsed = parse_cida_view(gva, gsz)
+        Shell32BHost.global_unlock(hglobal)
+        move parsed
+    } else {
+        .Err(E_FAIL)
+    }
+    Shell32BHost.release_stg_medium(med)
+    heap_free_raw(mut state, scratch)
+    move res
+}
+
+priv fn parse_cida_view(gva: u64, gsz: u64) -> Result<(Vec<u8>, Vec<Vec<u8>>), i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if gva == 0u64 || gsz < 4u64 || !is_valid_span(gva, gsz) { return .Err(E_FAIL) }
+    let count = port_guest_mem.GuestMemSys.rd_u32(gva).to_u64()
+    if count > MAX_SELECTION_ITEMS || gsz > MAX_SELECTION_BYTES { return .Err(E_OUTOFMEMORY) }
+    let hdr = (count + 2u64) * 4u64
+    if count == 0u64 || hdr > gsz { return .Err(E_FAIL) }
+    let decoded: u64 = 0u64
+    let parent: Vec<u8> = Vec.new()
+    let children: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for i in 0u64..=count {
+        let off = port_guest_mem.GuestMemSys.rd_u32(gva + 4u64 + i * 4u64).to_u64()
+        if off < hdr || off >= gsz { return .Err(E_FAIL) }
+        let pos = off
+        loop {
+            if pos + 2u64 > gsz { return .Err(E_FAIL) }
+            let cb = port_guest_mem.GuestMemSys.rd_u16(gva + pos).to_u64()
+            if cb == 0u64 { break }
+            if cb < 2u64 || (pos - off) + cb > MAX_PIDL_BYTES { return .Err(E_FAIL) }
+            pos += cb
+        }
+        let item_len = (pos - off) + 2u64
+        decoded += item_len
+        if decoded > MAX_SELECTION_BYTES { return .Err(E_OUTOFMEMORY) }
+        let .Some(bytes) = rd_bytes(gva + off, item_len) else { return .Err(E_FAIL) }
+        if i == 0u64 {
+            parent = move bytes
+        } else {
+            children.push(move bytes)
+        }
+    }
+    .Ok((move parent, move children))
+}
+
+priv fn alloc_global_copy(mut state: Shell32BState, bytes: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let _ = state.destroyed
+    if bytes.len() == 0u64 { return 0u64 }
+    let h = Shell32BHost.global_alloc(0x42u32, bytes.len())
+    if h == 0u64 { return 0u64 }
+    let .Some((va, sz)) = Shell32BHost.global_lock_info(h) else {
+        let _ = Shell32BHost.global_free(h)
+        return 0u64
+    }
+    if sz < bytes.len() {
+        Shell32BHost.global_unlock(h)
+        let _ = Shell32BHost.global_free(h)
+        return 0u64
+    }
+    let _ = wr_bytes(va, bytes)
+    Shell32BHost.global_unlock(h)
+    h
+}

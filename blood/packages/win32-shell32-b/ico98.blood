@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32/ico98.rs (historical Windows
+// 95/98/NT/2000/XP/2003 shell32.dll icon-extraction exports:
+// ExtractIconResInfoA/W, InternalExtractIconListA/W, SHGetFileIcon #199).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy `.ICO` and 16-bit NE icon-extraction exports (`ico98`).
+namespace win32_shell32_b
+
+priv const IMAGE_DOS_SIGNATURE: u16 = 0x5A4Du16
+priv const IMAGE_OS2_SIGNATURE: u16 = 0x454Eu16
+priv const RT_ICON_TYPE: u16 = 3u16
+priv const RT_GROUP_ICON_TYPE: u16 = 14u16
+priv const ICON_RES_WIN2X: u16 = 2u16
+priv const ICON_RES_WIN30: u16 = 3u16
+priv const SM_CXICON: i32 = 11i32
+priv const SM_CYICON: i32 = 12i32
+priv const ICO_MAX_PATH_UNITS: u64 = 32_768u64
+priv const ICO_MAX_RES_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const ICO_MAX_DIR_ENTRIES: u64 = 256u64
+priv const ICO_MAX_LIST_COUNT: u64 = 4096u64
+priv const SHFILEINFOW_SIZE: u64 = 696u64
+priv const GHND: u32 = 0x0042u32
+
+priv fn valid_res_info_outputs(lp_size: u64, lp_icon_res: u64) -> bool needs { Shell32BHost } {
+    writable(lp_size, 2u64) && writable(lp_icon_res, 8u64)
+        && !ranges_overlap(lp_size, 2u64, lp_icon_res, 8u64)
+}
+
+priv fn read_ico_wide_path(va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if va <= 0xFFFFu64 { return .None }
+    let .Ok(units) = checked_units_u16(va, ICO_MAX_PATH_UNITS) else { return .None }
+    if units.is_empty() || units.len() == ICO_MAX_PATH_UNITS { return .None }
+    .Some(utf16_units_to_str_lossy(units.view_of()))
+}
+
+priv fn read_ico_ansi_path(va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    if va <= 0xFFFFu64 { return .None }
+    let .Ok(bytes) = checked_units_u8(va, ICO_MAX_PATH_UNITS) else { return .None }
+    if bytes.is_empty() || bytes.len() == ICO_MAX_PATH_UNITS { return .None }
+    let .Some(wide) = Shell32BHost.mb_to_wide(bytes.view_of()) else { return .None }
+    if wide.is_empty() { return .None }
+    .Some(utf16_units_to_str_lossy(wide.view_of()))
+}
+
+priv fn read_disk_checked(path: str, file_len: u64, off: u64, len: u64) -> Option<Vec<u8>> needs {
+    Shell32BHost
+} {
+    if len == 0u64 || len > ICO_MAX_RES_BYTES { return .None }
+    let .Some(end) = checked_add64(off, len) else { return .None }
+    if end > file_len { return .None }
+    let .Some(data) = Shell32BHost.resolve_and_read_disk_file(path, off, len) else { return .None }
+    if data.len() != len { return .None }
+    .Some(move data)
+}
+
+priv struct NeImage {
+    is_win30: bool
+    align_shift: u32
+    res_tab: Vec<u8>
+}
+
+priv fn ne_parse(path: str, file_len: u64) -> Option<NeImage> needs { Shell32BHost } {
+    let .Some(magic) = read_disk_checked(path.clone(), file_len, 0u64, 2u64) else { return .None }
+    if (slice_u16(magic.view_of(), 0u64) ?? 0u16) != IMAGE_DOS_SIGNATURE { return .None }
+    let .Some(lf) = read_disk_checked(path.clone(), file_len, 0x3Cu64, 4u64) else { return .None }
+    let ne_off = (slice_u32(lf.view_of(), 0u64) ?? 0u32).to_u64()
+    if ne_off == 0u64 || checked_add64(ne_off, 64u64).is_none() || ne_off + 64u64 > file_len {
+        return .None
+    }
+    let .Some(hdr) = read_disk_checked(path.clone(), file_len, ne_off, 64u64) else { return .None }
+    if (slice_u16(hdr.view_of(), 0u64) ?? 0u16) != IMAGE_OS2_SIGNATURE { return .None }
+    let exetyp = hdr[0x36u64]
+    if exetyp != 0u8 && exetyp != 2u8 && exetyp != 4u8 { return .None }
+    let rsrctab = slice_u16(hdr.view_of(), 0x24u64) ?? 0u16
+    let restab = slice_u16(hdr.view_of(), 0x26u64) ?? 0u16
+    if restab <= rsrctab { return .None }
+    let tab_len = (restab - rsrctab).to_u64()
+    if tab_len < 2u64 { return .None }
+    let .Some(tab_off) = checked_add64(ne_off, rsrctab.to_u64()) else { return .None }
+    let .Some(res_tab) = read_disk_checked(path, file_len, tab_off, tab_len) else { return .None }
+    let align_shift = (slice_u16(res_tab.view_of(), 0u64) ?? 0u16).to_u32()
+    if align_shift >= 32u32 { return .None }
+    let expver = slice_u16(hdr.view_of(), 0x3Eu64) ?? 0u16
+    .Some(NeImage { is_win30: expver >= 0x0300u16, align_shift, res_tab: move res_tab })
+}
+
+priv fn ne_type_span(ne: NeImage, want_type: u16) -> Option<(u64, u64)> {
+    let tab = ne.res_tab.view_of()
+    let pos: u64 = 2u64
+    let max_steps = tab.len() / 2u64
+    for _ in 0u64..max_steps {
+        let type_id = slice_u16(tab, pos)?
+        if type_id == 0u16 { return .None }
+        let count = slice_u16(tab, pos + 2u64)?.to_u64()
+        let start = checked_add64(pos, 8u64)?
+        let bytes = checked_mul64(count, 12u64)?
+        let end = checked_add64(start, bytes)?
+        if end > tab.len() { return .None }
+        if (type_id & 0x8000u16) != 0u16 && (type_id & 0x7FFFu16) == want_type {
+            return .Some((start, count))
+        }
+        pos = end
+    }
+    .None
+}
+
+priv fn ne_entry_at(ne: NeImage, want_type: u16, idx: u64) -> Option<(u64, u64, u16)> {
+    let (start, count) = ne_type_span(ne, want_type)?
+    if idx >= count { return .None }
+    let off = start + idx * 12u64
+    let tab = ne.res_tab.view_of()
+    let rn_off = slice_u16(tab, off)?.to_u64()
+    let rn_len = slice_u16(tab, off + 2u64)?.to_u64()
+    let rn_id = slice_u16(tab, off + 6u64)?
+    let sh = ne.align_shift.to_u64()
+    let file_off = rn_off << sh
+    let byte_len = rn_len << sh
+    if byte_len == 0u64 || byte_len > ICO_MAX_RES_BYTES { return .None }
+    .Some((file_off, byte_len, rn_id))
+}
+
+priv fn ne_find_by_id(ne: NeImage, want_type: u16, want_id: u16) -> Option<u64> {
+    let (start, count) = ne_type_span(ne, want_type)?
+    let tab = ne.res_tab.view_of()
+    for idx in 0u64..count {
+        let rn_id = slice_u16(tab, start + idx * 12u64 + 6u64)?
+        if (rn_id & 0x8000u16) != 0u16 && (rn_id & 0x7FFFu16) == want_id {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn ne_load_at(ne: NeImage, path: str, file_len: u64, want_type: u16, idx: u64) -> Option<Vec<u8>> needs {
+    Shell32BHost
+} {
+    let (off, len, _) = ne_entry_at(ne, want_type, idx)?
+    read_disk_checked(path, file_len, off, len)
+}
+
+priv fn select_group_icon(group: [u8]) -> Option<u16> needs { Shell32BHost } {
+    if (slice_u16(group, 0u64) ?? 1u16) != 0u16 { return .None }
+    if (slice_u16(group, 2u64) ?? 0u16) != 1u16 { return .None }
+    let count = slice_u16(group, 4u64)?.to_u64()
+    if count == 0u64 || count > ICO_MAX_DIR_ENTRIES { return .None }
+    if group.len() < 6u64 + 14u64 * count { return .None }
+    let chosen = Shell32BHost.lookup_icon_id_from_dir(group, true)
+    if chosen <= 0i32 || chosen > 0xFFFFi32 { return .None }
+    .Some(chosen.to_u16())
+}
+
+priv fn extract_ico_res_bytes(path: str, file_len: u64, idx: u16) -> Option<Vec<u8>> needs {
+    Shell32BHost
+} {
+    if idx != 0u16 { return .None }
+    let .Some(hdr) = read_disk_checked(path.clone(), file_len, 0u64, 6u64) else { return .None }
+    if (slice_u16(hdr.view_of(), 0u64) ?? 1u16) != 0u16 { return .None }
+    if (slice_u16(hdr.view_of(), 2u64) ?? 0u16) != 1u16 { return .None }
+    let count = (slice_u16(hdr.view_of(), 4u64) ?? 0u16).to_u64()
+    if count == 0u64 || count > ICO_MAX_DIR_ENTRIES { return .None }
+    let .Some(dir) = read_disk_checked(path.clone(), file_len, 6u64, count * 16u64) else { return .None }
+    let grp: Vec<u8> = Vec.with_capacity(6u64 + count * 14u64)
+    push_u16_le(mut grp, 0u16)
+    push_u16_le(mut grp, 1u16)
+    push_u16_le(mut grp, count.to_u16())
+    let spans: Vec<(u32, u32)> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = i * 16u64
+        push_bytes(mut grp, dir[base..(base + 12u64)])
+        push_u16_le(mut grp, (i + 1u64).to_u16())
+        let cb_res = slice_u32(dir.view_of(), base + 8u64)?
+        let img_off = slice_u32(dir.view_of(), base + 12u64)?
+        spans.push((img_off, cb_res))
+    }
+    let chosen = Shell32BHost.lookup_icon_id_from_dir(grp.view_of(), true)
+    if chosen <= 0i32 || chosen.to_u64() > count { return .None }
+    let (img_off, cb_res) = spans[(chosen - 1i32).to_u64()]
+    read_disk_checked(path, file_len, img_off.to_u64(), cb_res.to_u64())
+}
+
+priv fn extract_ne_res_bytes(path: str, file_len: u64, idx: u16) -> Option<(Vec<u8>, u16)> needs {
+    Shell32BHost
+} {
+    let .Some(ne) = ne_parse(path.clone(), file_len) else { return .None }
+    let icon_idx = if ne.is_win30 {
+        let .Some(grp) = ne_load_at(ne, path.clone(), file_len, RT_GROUP_ICON_TYPE, idx.to_u64()) else {
+            return .None
+        }
+        let .Some(icon_id) = select_group_icon(grp.view_of()) else { return .None }
+        let .Some(found) = ne_find_by_id(ne, RT_ICON_TYPE, icon_id) else { return .None }
+        found
+    } else {
+        idx.to_u64()
+    }
+    let .Some(bytes) = ne_load_at(ne, path, file_len, RT_ICON_TYPE, icon_idx) else { return .None }
+    let ver = if ne.is_win30 { ICON_RES_WIN30 } else { ICON_RES_WIN2X }
+    .Some((move bytes, ver))
+}
+
+priv fn extract_icon_res_info_path(
+    mut state: Shell32BState,
+    path: str,
+    idx: u16,
+    lp_size: u64,
+    lp_icon_res: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(file_len) = Shell32BHost.resolve_disk_file_size(path.clone()) else { return 0u16 }
+    if file_len < 2u64 { return 0u16 }
+    let .Some(magic_b) = read_disk_checked(path.clone(), file_len, 0u64, 2u64) else { return 0u16 }
+    let magic = slice_u16(magic_b.view_of(), 0u64) ?? 0xFFFFu16
+    let (res_bytes, ret_ver) = if magic == 0u16 {
+        match extract_ico_res_bytes(path, file_len, idx) {
+            .Some(b) => (move b, ICON_RES_WIN30)
+            .None => return 0u16
+        }
+    } else if magic == IMAGE_DOS_SIGNATURE {
+        match extract_ne_res_bytes(path, file_len, idx) {
+            .Some(pair) => move pair
+            .None => return 0u16
+        }
+    } else {
+        return 0u16
+    }
+    let hglobal = alloc_global_copy(mut state, res_bytes.view_of())
+    if hglobal == 0u64 { return 0u16 }
+    if !valid_res_info_outputs(lp_size, lp_icon_res) {
+        let _ = Shell32BHost.global_free(hglobal)
+        return 0u16
+    }
+    let cb_size = (res_bytes.len() & 0xFFFFu64).to_u16()
+    if Shell32BHost.global_lock_info(hglobal) is .Some((_, gsz)) {
+        cb_size = (gsz & 0xFFFFu64).to_u16()
+        Shell32BHost.global_unlock(hglobal)
+    }
+    let _ = wr_u64(lp_icon_res, hglobal)
+    let _ = wr_u16(lp_size, cb_size)
+    ret_ver
+}
+
+/// `shell32.dll!ExtractIconResInfoW`.
+pub fn extract_icon_res_info_w(
+    mut state: Shell32BState,
+    _hinst: u64,
+    file_va: u64,
+    idx: u16,
+    lp_size: u64,
+    lp_icon_res: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !valid_res_info_outputs(lp_size, lp_icon_res) { return 0u16 }
+    let .Some(path) = read_ico_wide_path(file_va) else { return 0u16 }
+    extract_icon_res_info_path(mut state, path, idx, lp_size, lp_icon_res)
+}
+
+/// `shell32.dll!ExtractIconResInfoA`.
+pub fn extract_icon_res_info_a(
+    mut state: Shell32BState,
+    _hinst: u64,
+    file_va: u64,
+    idx: u16,
+    lp_size: u64,
+    lp_icon_res: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if !valid_res_info_outputs(lp_size, lp_icon_res) { return 0u16 }
+    let .Some(path) = read_ico_ansi_path(file_va) else { return 0u16 }
+    extract_icon_res_info_path(mut state, path, idx, lp_size, lp_icon_res)
+}
+
+priv fn destroy_icons(icons: [u64]) needs { Shell32BHost } {
+    for h in icons {
+        if h != 0u64 { let _ = Shell32BHost.destroy_icon(h) }
+    }
+}
+
+priv fn pack_icon_list_hglobal(icons: [u64], ids: [u32]) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let count = std.num.min(icons.len(), ids.len())
+    if count == 0u64 {
+        destroy_icons(icons)
+        return 0u64
+    }
+    let .Some(total) = checked_mul64(count, 16u64) else {
+        destroy_icons(icons)
+        return 0u64
+    }
+    let h = Shell32BHost.global_alloc(GHND, total)
+    if h == 0u64 {
+        destroy_icons(icons)
+        return 0u64
+    }
+    let .Some((va, sz)) = Shell32BHost.global_lock_info(h) else {
+        let _ = Shell32BHost.global_free(h)
+        destroy_icons(icons)
+        return 0u64
+    }
+    if sz < total {
+        Shell32BHost.global_unlock(h)
+        let _ = Shell32BHost.global_free(h)
+        destroy_icons(icons)
+        return 0u64
+    }
+    for i in 0u64..count {
+        let off = va + i * 16u64
+        let _ = wr_u64(off, icons[i])
+        let _ = wr_u32(off + 8u64, ids[i])
+        let _ = wr_u32(off + 12u64, 0u32)
+    }
+    Shell32BHost.global_unlock(h)
+    for i in count..icons.len() {
+        if icons[i] != 0u64 { let _ = Shell32BHost.destroy_icon(icons[i]) }
+    }
+    h
+}
+
+priv fn extract_ne_icon_list(path: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let .Some(file_len) = Shell32BHost.resolve_disk_file_size(path.clone()) else { return 0u64 }
+    let .Some(ne) = ne_parse(path.clone(), file_len) else { return 0u64 }
+    let cx = Shell32BHost.get_system_metrics(SM_CXICON)
+    let cy = Shell32BHost.get_system_metrics(SM_CYICON)
+    let icons: Vec<u64> = []
+    let ids: Vec<u32> = []
+    if ne.is_win30 {
+        let gcount = match ne_type_span(ne, RT_GROUP_ICON_TYPE) {
+            .Some((_, c)) => std.num.min(c, ICO_MAX_LIST_COUNT)
+            .None => 0u64
+        }
+        for gi in 0u64..gcount {
+            let .Some(grp) = ne_load_at(ne, path, file_len, RT_GROUP_ICON_TYPE, gi) else { continue }
+            let .Some(iid) = select_group_icon(grp.view_of()) else { continue }
+            let .Some(iidx) = ne_find_by_id(ne, RT_ICON_TYPE, iid) else { continue }
+            let .Some(ib) = ne_load_at(ne, path, file_len, RT_ICON_TYPE, iidx) else { continue }
+            let h = Shell32BHost.create_icon_from_resource_ex(ib.view_of(), true, 0x0003_0000u32, cx, cy, 0u32)
+            if h != 0u64 {
+                icons.push(h)
+                ids.push(iid.to_u32())
+            }
+        }
+    } else {
+        let icount = match ne_type_span(ne, RT_ICON_TYPE) {
+            .Some((_, c)) => std.num.min(c, ICO_MAX_LIST_COUNT)
+            .None => 0u64
+        }
+        for ii in 0u64..icount {
+            let .Some((_, _, rn_id)) = ne_entry_at(ne, RT_ICON_TYPE, ii) else { continue }
+            let .Some(ib) = ne_load_at(ne, path, file_len, RT_ICON_TYPE, ii) else { continue }
+            let h = Shell32BHost.create_icon_from_resource_ex(ib.view_of(), true, 0x0003_0000u32, cx, cy, 0u32)
+            if h != 0u64 {
+                icons.push(h)
+                ids.push((rn_id & 0x7FFFu16).to_u32())
+            }
+        }
+    }
+    pack_icon_list_hglobal(icons.view_of(), ids.view_of())
+}
+
+priv fn internal_extract_icon_list_path(mut state: Shell32BState, path: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32BHost
+} {
+    let count = Shell32BHost.private_extract_icons_count_w(path.clone())
+    if count == std.u32.MAX { return 0u64 }
+    if count == 0u32 { return extract_ne_icon_list(path) }
+    let n = std.num.min(count.to_u64(), ICO_MAX_LIST_COUNT)
+    let icons_va = heap_alloc_raw(mut state, n * 8u64, true)
+    let ids_va = heap_alloc_raw(mut state, n * 4u64, true)
+    if icons_va == 0u64 || ids_va == 0u64 {
+        heap_free_raw(mut state, icons_va)
+        heap_free_raw(mut state, ids_va)
+        return 0u64
+    }
+    let cx = Shell32BHost.get_system_metrics(SM_CXICON)
+    let cy = Shell32BHost.get_system_metrics(SM_CYICON)
+    let got = Shell32BHost.private_extract_icons_w(path, cx, cy, icons_va, ids_va, n.to_u32())
+    if got == 0u32 || got == std.u32.MAX {
+        heap_free_raw(mut state, icons_va)
+        heap_free_raw(mut state, ids_va)
+        return 0u64
+    }
+    let actual = std.num.min(got.to_u64(), n)
+    let icons: Vec<u64> = Vec.with_capacity(actual)
+    let ids: Vec<u32> = Vec.with_capacity(actual)
+    for i in 0u64..actual {
+        icons.push(rd_u64(icons_va + i * 8u64) ?? 0u64)
+        ids.push(rd_u32(ids_va + i * 4u64) ?? 0u32)
+    }
+    heap_free_raw(mut state, icons_va)
+    heap_free_raw(mut state, ids_va)
+    pack_icon_list_hglobal(icons.view_of(), ids.view_of())
+}
+
+/// `shell32.dll!InternalExtractIconListW`.
+pub fn internal_extract_icon_list_w(
+    mut state: Shell32BState,
+    _hinst: u64,
+    file_va: u64,
+    _lpn: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(path) = read_ico_wide_path(file_va) else { return 0u64 }
+    internal_extract_icon_list_path(mut state, path)
+}
+
+/// `shell32.dll!InternalExtractIconListA`.
+pub fn internal_extract_icon_list_a(
+    mut state: Shell32BState,
+    _hinst: u64,
+    file_va: u64,
+    _lpn: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    let .Some(path) = read_ico_ansi_path(file_va) else { return 0u64 }
+    internal_extract_icon_list_path(mut state, path)
+}
+
+/// `shell32.dll!SHGetFileIcon` (`#199`).
+pub fn sh_get_file_icon(
+    mut state: Shell32BState,
+    _reserved: u32,
+    path_va: u64,
+    attrs: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Shell32BHost } {
+    if path_va == 0u64 { return 0u64 }
+    let sfi_va = heap_alloc_raw(mut state, SHFILEINFOW_SIZE, true)
+    if sfi_va == 0u64 { return 0u64 }
+    let qflags = (flags | SHGFI_ICON) & (std.u32.MAX ^ SHGFI_SYSICONINDEX)
+    let ret = Shell32BHost.shell_get_file_info_w(path_va, attrs, sfi_va, SHFILEINFOW_SIZE.to_u32(), qflags)
+    let h_icon = rd_u64(sfi_va) ?? 0u64
+    heap_free_raw(mut state, sfi_va)
+    if ret == 0u64 {
+        if h_icon != 0u64 { let _ = Shell32BHost.destroy_icon(h_icon) }
+        return 0u64
+    }
+    h_icon
+}
