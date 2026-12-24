@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/tests.rs.
+// Copyright 2014 Henri Verbeet for CodeWeavers.
+// Copyright 2015 Henri Verbeet for CodeWeavers.
+// Copyright 2017 Lucian Poston.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_d2d1_ext` (Wave W3 slot `0x3B`).
+namespace win32_d2d1_ext
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.abs(a - b) <= eps
+}
+
+priv fn f32_bits(x: f32) -> u64 {
+    std.f32.to_bits(x).to_u64()
+}
+
+priv fn wr_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    let enc = g.to_le_bytes()
+    let _ = guest_wr_bytes(addr, enc)
+}
+
+priv fn vtbl_fn(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = guest_rd_u64(obj_va) ?? 0u64
+    guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
+}
+
+priv fn call_slot_host(
+    mut st: D2d1ExtState,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let fn_va = vtbl_fn(obj_va, slot)
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn call_slot(
+    mut st: D2d1ExtState,
+    obj_va: u64,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let fn_va = vtbl_fn(obj_va, slot)
+    let .Some(r) = dispatch_va(mut st, fn_va, a) else {
+        assert false
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn call_exp(
+    mut st: D2d1ExtState,
+    name: str,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { assert false; return DispatchResult.default() }
+    let .Some(va) = export_va_by_id(id) else { assert false; return DispatchResult.default() }
+    let .Some(r) = dispatch_va(mut st, va, a) else { assert false; return DispatchResult.default() }
+    r
+}
+
+priv fn make_stack(base: u64, s0: u64, s1: u64, s2: u64, s3: u64, s4: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(base + 0x20u64, s0)
+    let _ = guest_wr_u64(base + 0x28u64, s1)
+    let _ = guest_wr_u64(base + 0x30u64, s2)
+    let _ = guest_wr_u64(base + 0x38u64, s3)
+    let _ = guest_wr_u64(base + 0x40u64, s4)
+    base
+}
+
+priv fn release_obj(mut st: D2d1ExtState, obj_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    call_slot(mut st, obj_va, 2u64, Win64Args.from_host_call(obj_va, 0u64, 0u64, 0u64, 0u64)).rax.to_u32()
+}
+
+priv fn read_bmp_pixel(
+    mut st: D2d1ExtState,
+    bmp_va: u64,
+    scratch: u64,
+    x: u32,
+    y: u32,
+) -> (u8, u8, u8, u8) needs { port_guest_mem.GuestMemSys } {
+    let r = call_slot(mut st, bmp_va, 14u64, Win64Args.from_host_call(bmp_va, 0u64, scratch, 0u64, 0u64))
+    assert r.rax == 0u64
+    let pitch = (guest_rd_u32(scratch) ?? 0u32).to_u64()
+    let bits = guest_rd_u64(scratch + 8u64) ?? 0u64
+    assert bits != 0u64
+    let off = y.to_u64() * pitch + x.to_u64() * 4u64
+    let px = guest_rd_bytes(bits + off, 4u64) ?? [0u8, 0u8, 0u8, 0u8]
+    let ru = call_slot(mut st, bmp_va, 15u64, Win64Args.from_host_call(bmp_va, 0u64, 0u64, 0u64, 0u64))
+    assert ru.rax == 0u64
+    (px[0u64], px[1u64], px[2u64], px[3u64])
+}
+
+priv fn create_dc_and_target(
+    mut st: D2d1ExtState,
+    base: u64,
+    w: u32,
+    h: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(base, 0xDEADu64)
+    let r = call_exp(mut st, "D2D1CreateDeviceContext", Win64Args.from_host_call(0u64, 0u64, base, 0u64, 0u64))
+    assert r.rax == 0u64
+    let dc = guest_rd_u64(base) ?? 0u64
+    assert dc != 0u64
+    let sz_raw = w.to_u64() | (h.to_u64() << 32u64)
+    let rsp = make_stack(base + 0x200u64, 0u64, base + 8u64, 0u64, 0u64, 0u64)
+    let rb = call_slot(mut st, dc, 57u64, Win64Args.from_host_call(dc, sz_raw, 0u64, 0u64, rsp))
+    assert rb.rax == 0u64
+    let bmp = guest_rd_u64(base + 8u64) ?? 0u64
+    assert bmp != 0u64
+    let _ = call_slot(mut st, dc, 74u64, Win64Args.from_host_call(dc, bmp, 0u64, 0u64, 0u64))
+    (dc, bmp)
+}
+
+test "export registry contract and band layout" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_3B00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 2u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert VTABLE_SLOT_COUNT == 645u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert export_name_by_id(0u64) == .Some("D2D1ComputeMaximumScaleFactor")
+    assert export_name_by_id(1u64) == .Some("D2D1CreateDeviceContext")
+    assert export_name_by_id(2u64).is_none()
+    assert export_id_by_name("D2D1ComputeMaximumScaleFactor") == .Some(0u64)
+    assert export_id_by_name("D2D1CreateDeviceContext") == .Some(1u64)
+    assert export_id_by_name("D2D1CreateFactory").is_none()
+    assert ordinal_for_id(0u64).is_none()
+    assert ordinal_for_id(1u64).is_none()
+    assert is_export_va(DISPATCH_BASE)
+    assert is_export_va(DISPATCH_BASE + 16u64)
+    assert !is_export_va(DISPATCH_BASE + 32u64)
+    assert !is_export_va(DISPATCH_BASE + 1u64)
+    assert is_vtable_va(VTABLE_BASE)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(VTABLE_BASE + (VTABLE_SLOT_COUNT - 1u64) * 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE + 64u64)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    // Pre-populate a concrete win32-d2d export to confirm zero overwrite.
+    reg.register_export("d2d1.dll", .Name("D2D1CreateFactory"), .FnPtr(0xFFFF_4432_4400_0000u64))
+    reg.register_export("d2d1.dll", .Name("D2D1CreateDevice"), .FnPtr(0xFFFF_4432_4400_0050u64))
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 2u64
+    assert stats.skipped_existing == 0u64
+    assert (try reg.resolve_name("D2D1.DLL", "D2D1ComputeMaximumScaleFactor")) == .Ok(.FnPtr(DISPATCH_BASE))
+    assert (try reg.resolve_name("d2d1.dll", "D2D1CreateDeviceContext")) == .Ok(.FnPtr(DISPATCH_BASE + 16u64))
+    assert (try reg.resolve_name("d2d1.dll", "D2D1CreateFactory")) == .Ok(.FnPtr(0xFFFF_4432_4400_0000u64))
+    assert (try reg.resolve_name("d2d1.dll", "D2D1CreateDevice")) == .Ok(.FnPtr(0xFFFF_4432_4400_0050u64))
+
+    // Second registration skips existing concrete entries.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.skipped_existing == 2u64
+
+    // Invalid base/stride/overflow rejected atomically.
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+}
+
+test "compute maximum scale factor matches spectral norm on unaligned memory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+        assert data_exports(st).is_empty()
+
+        // Null pointer returns 0.0 in XMM0.
+        let r_null = call_exp(mut st, "D2D1ComputeMaximumScaleFactor", Win64Args.zero())
+        assert r_null.returns_xmm0
+        assert std.f32.from_bits(r_null.xmm0.to_u32()) == 0.0f32
+
+        // Use intentionally unaligned offset (+3).
+        let mv = page + 3u64
+        let _ = guest_wr_matrix(mv, D2dMatrix3x2.identity())
+        let r_id = call_exp(mut st, "D2D1ComputeMaximumScaleFactor", Win64Args.from_host_call(mv, 0u64, 0u64, 0u64, 0u64))
+        assert r_id.returns_xmm0
+        assert approx_f32(std.f32.from_bits(r_id.xmm0.to_u32()), 1.0f32, 1.0e-5f32)
+
+        // Diagonal scale with negative entry + large translation (ignored).
+        let _ = guest_wr_matrix(mv, D2dMatrix3x2 { m11: 2.0f32, m12: 0.0f32, m21: 0.0f32, m22: -5.0f32, dx: 99.0f32, dy: -42.0f32 })
+        let r_sc = call_exp(mut st, "D2D1ComputeMaximumScaleFactor", Win64Args.from_host_call(mv, 0u64, 0u64, 0u64, 0u64))
+        assert approx_f32(std.f32.from_bits(r_sc.xmm0.to_u32()), 5.0f32, 1.0e-5f32)
+
+        // Shear matrix: sqrt(3 + sqrt(8)).
+        let _ = guest_wr_matrix(mv, D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 2.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 })
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RCX] = mv
+        assert dispatch_context(mut st, DISPATCH_BASE, mut ctx)
+        let got = std.f32.from_bits((ctx.xmm(0u64).low & 0xFFFF_FFFFu64).to_u32())
+        let expected = std.f32.sqrt(3.0f32 + std.f32.sqrt(8.0f32))
+        assert approx_f32(got, expected, 1.0e-5f32)
+
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy() // idempotent
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}
+
+test "create device context lifecycle QI quarantine and device1 priority" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+
+        // Null out-ptr -> E_POINTER.
+        assert call_exp(mut st, "D2D1CreateDeviceContext", Win64Args.zero()).rax == hr_to_rax(win32_abi_core.E_POINTER)
+
+        // Invalid threadingMode in props -> E_INVALIDARG and zeroes out-ptr.
+        let _ = guest_wr_u32(page + 16u64, 99u32)
+        let _ = guest_wr_u64(page, 0x1234u64)
+        assert call_exp(mut st, "D2D1CreateDeviceContext", Win64Args.from_host_call(0u64, page + 16u64, page, 0u64, 0u64)).rax
+            == hr_to_rax(win32_abi_core.E_INVALIDARG)
+        assert (guest_rd_u64(page) ?? 1u64) == 0u64
+
+        // Valid creation with single-threaded props.
+        let _ = guest_wr_u32(page + 16u64, D2D1_THREADING_MODE_SINGLE_THREADED)
+        assert call_exp(mut st, "D2D1CreateDeviceContext", Win64Args.from_host_call(0u64, page + 16u64, page, 0u64, 0u64)).rax == 0u64
+        let dc = guest_rd_u64(page) ?? 0u64
+        assert dc != 0u64
+        assert st.object_kind(dc) == .Some(.DeviceContext1)
+
+        // QI for ID2D1DeviceContext1 succeeds, unknown IID fails & zeroes out-ptr.
+        wr_guid(page + 32u64, IID_ID2D1_DEVICE_CONTEXT1)
+        assert call_slot(mut st, dc, 0u64, Win64Args.from_host_call(dc, page + 32u64, page + 48u64, 0u64, 0u64)).rax == 0u64
+        assert (guest_rd_u64(page + 48u64) ?? 0u64) == dc
+        assert release_obj(mut st, dc) == 1u32
+        wr_guid(page + 32u64, IID_ID2D1_MESH)
+        assert call_slot(mut st, dc, 0u64, Win64Args.from_host_call(dc, page + 32u64, page + 48u64, 0u64, 0u64)).rax
+            == hr_to_rax(win32_abi_core.E_NOINTERFACE)
+        assert (guest_rd_u64(page + 48u64) ?? 1u64) == 0u64
+
+        // GetDevice -> ID2D1Device1 priority & max texture memory & CreatePrintControl (E_NOTIMPL).
+        let _ = call_slot(mut st, dc, 73u64, Win64Args.from_host_call(dc, page + 64u64, 0u64, 0u64, 0u64))
+        let dev = guest_rd_u64(page + 64u64) ?? 0u64
+        assert st.object_kind(dev) == .Some(.Device1)
+        assert call_slot(mut st, dev, 7u64, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64)).rax == 256u64 * 1024u64 * 1024u64
+        let _ = call_slot(mut st, dev, 6u64, Win64Args.from_host_call(dev, 4096u64, 0u64, 0u64, 0u64))
+        assert call_slot(mut st, dev, 7u64, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64)).rax == 4096u64
+        let _ = call_slot(mut st, dev, 10u64, Win64Args.from_host_call(dev, 1u64, 0u64, 0u64, 0u64))
+        assert call_slot(mut st, dev, 9u64, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64)).rax == 1u64
+        let _ = call_slot(mut st, dev, 10u64, Win64Args.from_host_call(dev, 5u64, 0u64, 0u64, 0u64)) // ignored
+        assert call_slot(mut st, dev, 9u64, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64)).rax == 1u64
+        let rsp = make_stack(page + 0x200u64, page + 72u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = guest_wr_u64(page + 72u64, 0x99u64)
+        assert call_slot(mut st, dev, 5u64, Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert (guest_rd_u64(page + 72u64) ?? 1u64) == 0u64
+
+        // Release both -> live_object_count drops to 0, headers quarantined.
+        assert release_obj(mut st, dev) == 1u32 // still held by dc
+        assert release_obj(mut st, dc) == 0u32
+        assert st.live_object_count() == 0u64
+        assert st.quarantined_va_count() >= 4u64
+        assert st.object_kind(dc).is_none()
+
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}
+
+test "rasterization brushes pixel units image brush crop and layers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+        let (dc, bmp) = create_dc_and_target(mut st, page, 32u32, 32u32)
+
+        // Solid red brush.
+        let _ = guest_wr_color(page + 64u64, D2dColorF { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })
+        assert call_slot(mut st, dc, 8u64, Win64Args.from_host_call(dc, page + 64u64, 0u64, page + 80u64, 0u64)).rax == 0u64
+        let red = guest_rd_u64(page + 80u64) ?? 0u64
+
+        // Clear to solid blue and fill rectangle (4,4)-(12,12) with red.
+        let _ = call_slot(mut st, dc, 48u64, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64))
+        let _ = guest_wr_color(page + 96u64, D2dColorF { r: 0.0f32, g: 0.0f32, b: 1.0f32, a: 1.0f32 })
+        let _ = call_slot(mut st, dc, 47u64, Win64Args.from_host_call(dc, page + 96u64, 0u64, 0u64, 0u64))
+        let _ = guest_wr_rect_f(page + 112u64, D2dRectF { left: 4.0f32, top: 4.0f32, right: 12.0f32, bottom: 12.0f32 })
+        let _ = call_slot(mut st, dc, 17u64, Win64Args.from_host_call(dc, page + 112u64, red, 0u64, 0u64))
+
+        // Push 50% opacity layer with green rect at (20,20)-(28,28), pop.
+        let _ = guest_wr_color(page + 128u64, D2dColorF { r: 0.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 })
+        assert call_slot(mut st, dc, 8u64, Win64Args.from_host_call(dc, page + 128u64, 0u64, page + 144u64, 0u64)).rax == 0u64
+        let green = guest_rd_u64(page + 144u64) ?? 0u64
+        let lp = page + 0x100u64
+        let _ = guest_zero_bytes(lp, 72u64)
+        let _ = guest_wr_rect_f(lp, D2dRectF { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 32.0f32 })
+        let _ = guest_wr_matrix(lp + 28u64, D2dMatrix3x2.identity())
+        let _ = guest_wr_f32(lp + 52u64, 0.5f32)
+        let _ = call_slot(mut st, dc, 40u64, Win64Args.from_host_call(dc, lp, 0u64, 0u64, 0u64))
+        let _ = guest_wr_rect_f(page + 160u64, D2dRectF { left: 20.0f32, top: 20.0f32, right: 28.0f32, bottom: 28.0f32 })
+        let _ = call_slot(mut st, dc, 17u64, Win64Args.from_host_call(dc, page + 160u64, green, 0u64, 0u64))
+        let _ = call_slot(mut st, dc, 41u64, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64))
+        assert call_slot(mut st, dc, 49u64, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 1u32, 1u32) == (0u8, 0u8, 255u8, 255u8)
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 8u32, 8u32) == (255u8, 0u8, 0u8, 255u8)
+        let blended = read_bmp_pixel(mut st, bmp, page + 0x300u64, 24u32, 24u32)
+        assert blended.1 >= 126u8 && blended.1 <= 129u8
+        assert blended.2 >= 126u8 && blended.2 <= 129u8
+        assert st.heap_live_blocks() == 0u64
+
+        // Create 2x2 bitmap at 192x96 DPI; verify local bounds in DIPs vs PIXELS.
+        let src_px = page + 0x400u64
+        let _ = guest_wr_bytes(src_px, [
+            255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+            0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        ])
+        let bp = page + 0x420u64
+        let _ = guest_wr_u32(bp, DXGI_FORMAT_R8G8B8A8_UNORM)
+        let _ = guest_wr_u32(bp + 4u64, D2D1_ALPHA_MODE_PREMULTIPLIED)
+        let _ = guest_wr_f32(bp + 8u64, 192.0f32)
+        let _ = guest_wr_f32(bp + 12u64, 96.0f32)
+        let rsp = make_stack(page + 0x200u64, bp, page + 0x440u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, dc, 4u64, Win64Args.from_host_call(dc, 2u64 | (2u64 << 32u64), src_px, 8u64, rsp)).rax == 0u64
+        let src_bmp = guest_rd_u64(page + 0x440u64) ?? 0u64
+        assert call_slot(mut st, dc, 70u64, Win64Args.from_host_call(dc, src_bmp, page + 0x450u64, 0u64, 0u64)).rax == 0u64
+        let bd = guest_rd_rect_f(page + 0x450u64) ?? D2dRectF.default()
+        assert approx_f32(bd.right, 1.0f32, 1.0e-4f32) && approx_f32(bd.bottom, 2.0f32, 1.0e-4f32)
+        let _ = call_slot(mut st, dc, 80u64, Win64Args.from_host_call(dc, D2D1_UNIT_MODE_PIXELS.to_u64(), 0u64, 0u64, 0u64))
+        assert call_slot(mut st, dc, 70u64, Win64Args.from_host_call(dc, src_bmp, page + 0x450u64, 0u64, 0u64)).rax == 0u64
+        let bp_r = guest_rd_rect_f(page + 0x450u64) ?? D2dRectF.default()
+        assert approx_f32(bp_r.right, 2.0f32, 1.0e-4f32) && approx_f32(bp_r.bottom, 2.0f32, 1.0e-4f32)
+
+        // ImageBrush cropped to pixel (1,0)-(2,1) (pure green), bilinear clamp -> no red bleed.
+        let ibp = page + 0x480u64
+        let _ = guest_wr_rect_f(ibp, D2dRectF { left: 1.0f32, top: 0.0f32, right: 2.0f32, bottom: 1.0f32 })
+        let _ = guest_wr_u32(ibp + 16u64, D2D1_EXTEND_MODE_CLAMP)
+        let _ = guest_wr_u32(ibp + 20u64, D2D1_EXTEND_MODE_CLAMP)
+        let _ = guest_wr_u32(ibp + 24u64, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR)
+        let rsp2 = make_stack(page + 0x200u64, page + 0x4A0u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, dc, 65u64, Win64Args.from_host_call(dc, src_bmp, ibp, 0u64, rsp2)).rax == 0u64
+        let img_brush = guest_rd_u64(page + 0x4A0u64) ?? 0u64
+        let _ = guest_wr_rect_f(page + 0x4B0u64, D2dRectF { left: 0.0f32, top: 0.0f32, right: 10.0f32, bottom: 10.0f32 })
+        let _ = call_slot(mut st, dc, 17u64, Win64Args.from_host_call(dc, page + 0x4B0u64, img_brush, 0u64, 0u64))
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 0u32, 0u32) == (0u8, 255u8, 0u8, 255u8)
+
+        let _ = release_obj(mut st, img_brush)
+        let _ = release_obj(mut st, src_bmp)
+        let _ = release_obj(mut st, green)
+        let _ = release_obj(mut st, red)
+        let _ = release_obj(mut st, bmp)
+        let _ = release_obj(mut st, dc)
+        assert st.live_object_count() == 0u64
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}
+
+test "geometries boolean combine tessellate mesh and realizations" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+        let (dc, bmp) = create_dc_and_target(mut st, page, 32u32, 32u32)
+        let _ = call_slot(mut st, dc, 3u64, Win64Args.from_host_call(dc, page + 16u64, 0u64, 0u64, 0u64))
+        let fac = guest_rd_u64(page + 16u64) ?? 0u64
+
+        // Two overlapping 10x10 rects: [0,10]^2 and [5,15]x[0,10] -> union 150, intersect 50, exclude 100.
+        let _ = guest_wr_rect_f(page + 32u64, D2dRectF { left: 0.0f32, top: 0.0f32, right: 10.0f32, bottom: 10.0f32 })
+        assert call_slot(mut st, fac, 5u64, Win64Args.from_host_call(fac, page + 32u64, page + 48u64, 0u64, 0u64)).rax == 0u64
+        let g1 = guest_rd_u64(page + 48u64) ?? 0u64
+        let _ = guest_wr_rect_f(page + 64u64, D2dRectF { left: 5.0f32, top: 0.0f32, right: 15.0f32, bottom: 10.0f32 })
+        assert call_slot(mut st, fac, 5u64, Win64Args.from_host_call(fac, page + 64u64, page + 80u64, 0u64, 0u64)).rax == 0u64
+        let g2 = guest_rd_u64(page + 80u64) ?? 0u64
+
+        // Compare -> OVERLAP.
+        let rsp_c = make_stack(page + 0x200u64, page + 96u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, g1, 8u64, Win64Args.from_regs_xmm(g1, g2, 0u64, 0u64, rsp_c, 0u64, 0u64, 0u64, f32_bits(0.25f32))).rax == 0u64
+        assert (guest_rd_u32(page + 96u64) ?? 0u32) == D2D1_GEOMETRY_RELATION_OVERLAP
+
+        // Combine UNION into PathGeometry sink (self-dispatched without call_guest8!).
+        assert call_slot(mut st, fac, 10u64, Win64Args.from_host_call(fac, page + 104u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let path = guest_rd_u64(page + 104u64) ?? 0u64
+        assert call_slot(mut st, path, 17u64, Win64Args.from_host_call(path, page + 112u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let sink = guest_rd_u64(page + 112u64) ?? 0u64
+        let rsp_u = make_stack(page + 0x200u64, f32_bits(0.25f32), sink, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, g1, 11u64, Win64Args.from_host_call(g1, g2, D2D1_COMBINE_MODE_UNION.to_u64(), 0u64, rsp_u)).rax == 0u64
+        assert call_slot(mut st, sink, 9u64, Win64Args.from_host_call(sink, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, path, 13u64, Win64Args.from_regs_xmm(path, 0u64, 0u64, page + 120u64, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax == 0u64
+        assert approx_f32(guest_rd_f32(page + 120u64) ?? 0.0f32, 150.0f32, 0.5f32)
+
+        // Tessellate path into ID2D1Mesh and FillMesh with white brush.
+        assert call_slot(mut st, dc, 14u64, Win64Args.from_host_call(dc, page + 128u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let mesh = guest_rd_u64(page + 128u64) ?? 0u64
+        assert call_slot(mut st, mesh, 4u64, Win64Args.from_host_call(mesh, page + 136u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let tsink = guest_rd_u64(page + 136u64) ?? 0u64
+        assert call_slot(mut st, path, 10u64, Win64Args.from_regs_xmm(path, 0u64, 0u64, tsink, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax == 0u64
+        assert call_slot(mut st, tsink, 4u64, Win64Args.from_host_call(tsink, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let _ = guest_wr_color(page + 144u64, D2dColorF { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })
+        assert call_slot(mut st, dc, 8u64, Win64Args.from_host_call(dc, page + 144u64, 0u64, page + 160u64, 0u64)).rax == 0u64
+        let white = guest_rd_u64(page + 160u64) ?? 0u64
+        let _ = call_slot(mut st, dc, 24u64, Win64Args.from_host_call(dc, mesh, white, 0u64, 0u64))
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 12u32, 5u32) == (255u8, 255u8, 255u8, 255u8)
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 20u32, 5u32) == (0u8, 0u8, 0u8, 0u8)
+
+        // Geometry realization from g1 drawn under a translation transform (20, 20).
+        assert call_slot(mut st, dc, 92u64, Win64Args.from_regs_xmm(dc, g1, 0u64, page + 168u64, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax == 0u64
+        let real = guest_rd_u64(page + 168u64) ?? 0u64
+        let _ = release_obj(mut st, g1) // realization retains source geometry
+        let _ = guest_wr_matrix(page + 176u64, D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 20.0f32, dy: 20.0f32 })
+        let _ = call_slot(mut st, dc, 30u64, Win64Args.from_host_call(dc, page + 176u64, 0u64, 0u64, 0u64))
+        let _ = call_slot(mut st, dc, 94u64, Win64Args.from_host_call(dc, real, white, 0u64, 0u64))
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 25u32, 25u32) == (255u8, 255u8, 255u8, 255u8)
+
+        // Wrong-factory realization rejected with D2DERR_WRONG_FACTORY.
+        wr_guid(page + 0x500u64, IID_ID2D1_FACTORY)
+        assert d2d1_create_factory(mut st, D2D1_FACTORY_TYPE_SINGLE_THREADED, page + 0x500u64, 0u64, page + 0x510u64) == 0i32
+        let fac2 = guest_rd_u64(page + 0x510u64) ?? 0u64
+        assert call_slot(mut st, fac2, 5u64, Win64Args.from_host_call(fac2, page + 32u64, page + 0x518u64, 0u64, 0u64)).rax == 0u64
+        let g_other = guest_rd_u64(page + 0x518u64) ?? 0u64
+        assert call_slot(mut st, dc, 92u64, Win64Args.from_regs_xmm(dc, g_other, 0u64, page + 0x520u64, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax
+            == hr_to_rax(D2DERR_WRONG_FACTORY)
+
+        // StrokeStyle validation & dash zero-padding.
+        let ssp = page + 0x540u64
+        let _ = guest_zero_bytes(ssp, 28u64)
+        let _ = guest_wr_f32(ssp + 16u64, 10.0f32)
+        let _ = guest_wr_u32(ssp + 20u64, D2D1_DASH_STYLE_DASH)
+        let rsp_ss = make_stack(page + 0x200u64, page + 0x560u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, fac, 11u64, Win64Args.from_host_call(fac, ssp, 0u64, 0u64, rsp_ss)).rax == 0u64
+        let ss = guest_rd_u64(page + 0x560u64) ?? 0u64
+        assert call_slot(mut st, ss, 11u64, Win64Args.from_host_call(ss, 0u64, 0u64, 0u64, 0u64)).rax == 2u64
+        let _ = guest_wr_f32(page + 0x578u64, 7.0f32)
+        let _ = call_slot(mut st, ss, 12u64, Win64Args.from_host_call(ss, page + 0x570u64, 3u64, 0u64, 0u64))
+        assert approx_f32(guest_rd_f32(page + 0x570u64) ?? 0.0f32, 2.0f32, 1.0e-5f32)
+        assert approx_f32(guest_rd_f32(page + 0x578u64) ?? 1.0f32, 0.0f32, 1.0e-5f32)
+
+        let _ = release_obj(mut st, ss)
+        let _ = release_obj(mut st, g_other)
+        let _ = release_obj(mut st, fac2)
+        let _ = release_obj(mut st, real)
+        let _ = release_obj(mut st, white)
+        let _ = release_obj(mut st, tsink)
+        let _ = release_obj(mut st, mesh)
+        let _ = release_obj(mut st, sink)
+        let _ = release_obj(mut st, path)
+        let _ = release_obj(mut st, g2)
+        let _ = release_obj(mut st, fac)
+        let _ = release_obj(mut st, bmp)
+        let _ = release_obj(mut st, dc)
+        assert st.live_object_count() == 0u64
+        assert st.heap_live_blocks() == 0u64
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}
+
+priv layer MockD2dHost: D2d1ExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn desktop_dpi() -> f32 { 144.0f32 }
+    fn window_client_size(hwnd: u64) -> Option<(u32, u32)> {
+        if hwnd == 0x5555u64 { .Some((320u32, 200u32)) } else { .None }
+    }
+    fn gdi_flush_rgba(_hdc: u64, _dx: i32, _dy: i32, _w: u32, _h: u32, _rgba: [u8]) -> bool { true }
+    fn load_color_profile(name: str) -> Option<Vec<u8>> {
+        if name == "srgb.icc" { .Some(builtin_srgb_icc_bytes()) } else { .None }
+    }
+    fn dwrite_layout_text(_u: [u16], _tf: u64, _mw: f32, _mh: f32) -> Option<Vec<GlyphRunInfo>> { .None }
+    fn dwrite_extract_layout_runs(_tl: u64) -> Option<Vec<GlyphRunInfo>> {
+        .Some([GlyphRunInfo {
+            font_face_va: 0x7777u64
+            em_size: 8.0f32
+            baseline_x: 2.0f32
+            baseline_y: 2.0f32
+            drawing_effect_va: 0u64
+            glyph_indices: [1u16]
+            glyph_advances: [4.0f32]
+            glyph_offset_adv: [0.0f32]
+            glyph_offset_asc: [0.0f32]
+            has_underline: false
+            underline_w: 0.0f32
+            underline_off: 0.0f32
+            underline_thick: 0.0f32
+            has_strike: false
+            strike_w: 0.0f32
+            strike_off: 0.0f32
+            strike_thick: 0.0f32
+        }])
+    }
+    fn dwrite_rasterize_glyph(_ff: u64, _gid: u16, _em: f32) -> Option<GlyphBitmap> {
+        .Some(GlyphBitmap { width: 2u32, height: 2u32, offset_x: 0i32, offset_y: 0i32, alpha: [255u8, 255u8, 255u8, 255u8] })
+    }
+    fn call_guest8(
+        fn_va: u64, _a0: u64, a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        // Mock IWICColorContext: 0x9006 = GetType -> EXIF(2), 0x9008 = GetExifColorSpace -> sRGB(1).
+        if fn_va == 0x9006u64 {
+            let _ = guest_wr_u32(a1, 2u32)
+            return .Some(0u64)
+        }
+        if fn_va == 0x9008u64 {
+            let _ = guest_wr_u32(a1, 1u32)
+            return .Some(0u64)
+        }
+        .None
+    }
+}
+
+test "color context roundtrip short buffer zeroing fail-closed and mock host hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+        let (dc, bmp) = create_dc_and_target(mut st, page, 16u32, 16u32)
+
+        // Custom ICC with null/short buffer -> E_INVALIDARG.
+        let _ = guest_wr_u64(page + 16u64, dc)
+        let rsp = make_stack(page + 0x200u64, page + 16u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, dc, 59u64, Win64Args.from_host_call(dc, D2D1_COLOR_SPACE_CUSTOM.to_u64(), 0u64, 19u64, rsp)).rax
+            == hr_to_rax(win32_abi_core.E_INVALIDARG)
+        assert (guest_rd_u64(page + 16u64) ?? 1u64) == 0u64
+
+        // Valid custom ICC profile.
+        let bytes = builtin_srgb_icc_bytes()
+        assert is_valid_icc_profile(bytes.view_of())
+        bytes[52u64] = 84u8 // 'T'
+        bytes[53u64] = 101u8 // 'e'
+        bytes[54u64] = 115u8 // 's'
+        bytes[55u64] = 116u8 // 't'
+        let prof_va = page + 0x1000u64
+        let _ = guest_wr_bytes(prof_va, bytes.view_of())
+        assert call_slot(mut st, dc, 59u64, Win64Args.from_host_call(dc, D2D1_COLOR_SPACE_CUSTOM.to_u64(), prof_va, bytes.len(), rsp)).rax == 0u64
+        let cc = guest_rd_u64(page + 16u64) ?? 0u64
+        assert call_slot(mut st, cc, 4u64, Win64Args.from_host_call(cc, 0u64, 0u64, 0u64, 0u64)).rax == D2D1_COLOR_SPACE_CUSTOM.to_u64()
+        assert call_slot(mut st, cc, 5u64, Win64Args.from_host_call(cc, 0u64, 0u64, 0u64, 0u64)).rax == bytes.len()
+
+        // Short GetProfile zeroes the caller's bytes and returns D2DERR_INSUFFICIENT_BUFFER.
+        let _ = guest_wr_bytes(prof_va, [255u8, 255u8, 255u8, 255u8, 255u8])
+        assert call_slot(mut st, cc, 6u64, Win64Args.from_host_call(cc, prof_va + 1u64, 3u64, 0u64, 0u64)).rax
+            == hr_to_rax(D2DERR_INSUFFICIENT_BUFFER)
+        let check5 = guest_rd_bytes(prof_va, 5u64) ?? []
+        assert check5 == [255u8, 0u8, 0u8, 0u8, 255u8]
+
+        // Bitmap1 retains color context even after caller releases cc.
+        let bp1 = page + 0x400u64
+        let _ = guest_zero_bytes(bp1, 32u64)
+        let _ = guest_wr_f32(bp1 + 8u64, 96.0f32)
+        let _ = guest_wr_f32(bp1 + 12u64, 96.0f32)
+        let _ = guest_wr_u64(bp1 + 24u64, cc)
+        let rsp_b = make_stack(page + 0x200u64, bp1, page + 24u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, dc, 57u64, Win64Args.from_host_call(dc, 1u64 | (1u64 << 32u64), 0u64, 0u64, rsp_b)).rax == 0u64
+        let cbmp = guest_rd_u64(page + 24u64) ?? 0u64
+        assert release_obj(mut st, cc) == 1u32
+        let _ = call_slot(mut st, cbmp, 11u64, Win64Args.from_host_call(cbmp, page + 32u64, 0u64, 0u64, 0u64))
+        let copy = guest_rd_u64(page + 32u64) ?? 0u64
+        assert copy == cc
+        assert release_obj(mut st, cbmp) == 0u32
+        assert call_slot(mut st, copy, 6u64, Win64Args.from_host_call(copy, prof_va, bytes.len(), 0u64, 0u64)).rax == 0u64
+        assert (guest_rd_bytes(prof_va, bytes.len()) ?? []) == bytes
+        assert release_obj(mut st, copy) == 0u32
+
+        // FromFilename & FromWic fail closed under .Unavailable.
+        let fname = page + 0x500u64
+        let _ = win32_rt_base.write_wstr_u16(fname, 16u64, "srgb.icc")?
+        assert call_slot(mut st, dc, 60u64, Win64Args.from_host_call(dc, fname, page + 40u64, 0u64, 0u64)).rax
+            == hr_to_rax(HRESULT_ERROR_FILE_NOT_FOUND)
+        let mock_vtbl = page + 0x600u64
+        let mock_wic = page + 0x680u64
+        let _ = guest_wr_u64(mock_wic, mock_vtbl)
+        let _ = guest_wr_u64(mock_vtbl + 48u64, 0x9006u64)
+        let _ = guest_wr_u64(mock_vtbl + 64u64, 0x9008u64)
+        assert call_slot(mut st, dc, 61u64, Win64Args.from_host_call(dc, mock_wic, page + 40u64, 0u64, 0u64)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+
+        // Under MockD2dHost: FromFilename, FromWic (EXIF sRGB), GetDesktopDpi, HwndRT, and DrawTextLayout succeed.
+        provide { MockD2dHost } {
+            assert call_slot_host(mut st, dc, 60u64, Win64Args.from_host_call(dc, fname, page + 40u64, 0u64, 0u64)).rax == 0u64
+            let cc_f = guest_rd_u64(page + 40u64) ?? 0u64
+            assert call_slot_host(mut st, cc_f, 4u64, Win64Args.from_host_call(cc_f, 0u64, 0u64, 0u64, 0u64)).rax == D2D1_COLOR_SPACE_SRGB.to_u64()
+            assert call_slot_host(mut st, cc_f, 2u64, Win64Args.from_host_call(cc_f, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+
+            assert call_slot_host(mut st, dc, 61u64, Win64Args.from_host_call(dc, mock_wic, page + 40u64, 0u64, 0u64)).rax == 0u64
+            let cc_w = guest_rd_u64(page + 40u64) ?? 0u64
+            assert call_slot_host(mut st, cc_w, 4u64, Win64Args.from_host_call(cc_w, 0u64, 0u64, 0u64, 0u64)).rax == D2D1_COLOR_SPACE_SRGB.to_u64()
+            assert call_slot_host(mut st, cc_w, 2u64, Win64Args.from_host_call(cc_w, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+
+            let _ = call_slot_host(mut st, dc, 3u64, Win64Args.from_host_call(dc, page + 48u64, 0u64, 0u64, 0u64))
+            let fac = guest_rd_u64(page + 48u64) ?? 0u64
+            let _ = call_slot_host(mut st, fac, 4u64, Win64Args.from_host_call(fac, page + 56u64, page + 60u64, 0u64, 0u64))
+            assert approx_f32(guest_rd_f32(page + 56u64) ?? 0.0f32, 144.0f32, 1.0e-4f32)
+
+            let _ = guest_wr_u64(page + 0x700u64, 0x5555u64)
+            let _ = guest_wr_u64(page + 0x708u64, 0u64)
+            assert call_slot_host(mut st, fac, 14u64, Win64Args.from_host_call(fac, 0u64, page + 0x700u64, page + 0x720u64, 0u64)).rax == 0u64
+            let hrt = guest_rd_u64(page + 0x720u64) ?? 0u64
+            let _ = call_slot_host(mut st, hrt, 54u64, Win64Args.from_host_call(hrt, page + 0x728u64, 0u64, 0u64, 0u64))
+            let hsz = guest_rd_size_u(page + 0x728u64) ?? D2dSizeU.default()
+            assert hsz.width == 320u32 && hsz.height == 200u32
+            assert call_slot_host(mut st, hrt, 2u64, Win64Args.from_host_call(hrt, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+            let _ = call_slot_host(mut st, fac, 2u64, Win64Args.from_host_call(fac, 0u64, 0u64, 0u64, 0u64))
+
+            let _ = guest_wr_color(page + 0x740u64, D2dColorF { r: 1.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 })
+            assert call_slot_host(mut st, dc, 8u64, Win64Args.from_host_call(dc, page + 0x740u64, 0u64, page + 0x750u64, 0u64)).rax == 0u64
+            let yellow = guest_rd_u64(page + 0x750u64) ?? 0u64
+            let _ = call_slot_host(mut st, dc, 28u64, Win64Args.from_host_call(dc, D2dPoint2F { x: 1.0f32, y: 1.0f32 }.to_u64(), 0x8888u64, yellow, 0u64))
+            assert call_slot_host(mut st, yellow, 2u64, Win64Args.from_host_call(yellow, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        }
+        assert read_bmp_pixel(mut st, bmp, page + 0x300u64, 3u32, 3u32) == (255u8, 255u8, 0u8, 255u8)
+
+        // D2D1ConvertColorSpace helper roundtrip.
+        let srgb_va = page + 0x800u64
+        let lin_va = page + 0x810u64
+        let back_va = page + 0x820u64
+        let _ = guest_wr_color(srgb_va, D2dColorF { r: 0.5f32, g: 0.02f32, b: 1.0f32, a: 0.75f32 })
+        assert d2d1_convert_color_space(lin_va, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SCRGB, srgb_va) == lin_va
+        let lin = guest_rd_color(lin_va) ?? D2dColorF.default()
+        assert approx_f32(lin.r, 0.214_041_14f32, 1.0e-4f32)
+        assert approx_f32(lin.g, 0.02f32 / 12.92f32, 1.0e-5f32)
+        assert d2d1_convert_color_space(back_va, D2D1_COLOR_SPACE_SCRGB, D2D1_COLOR_SPACE_SRGB, lin_va) == back_va
+        let back = guest_rd_color(back_va) ?? D2dColorF.default()
+        assert approx_f32(back.r, 0.5f32, 1.0e-4f32) && approx_f32(back.a, 0.75f32, 1.0e-5f32)
+
+        let _ = release_obj(mut st, bmp)
+        let _ = release_obj(mut st, dc)
+        assert st.live_object_count() == 0u64
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}
+
+test "bitmap map write copy compatible and dc targets hole area and simplify" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+            assert false; return
+        }
+        let st = D2d1ExtState.new()
+        let (dc, bmp) = create_dc_and_target(mut st, page, 8u32, 8u32)
+
+        // Map with WRITE | READ, mutate (1, 1), Unmap, and verify persistence + heap cleanup.
+        let map_out = page + 0x100u64
+        let map_opts = (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE).to_u64()
+        assert call_slot(mut st, bmp, 14u64, Win64Args.from_host_call(bmp, map_opts, map_out, 0u64, 0u64)).rax == 0u64
+        let pitch = (guest_rd_u32(map_out) ?? 0u32).to_u64()
+        let bits = guest_rd_u64(map_out + 8u64) ?? 0u64
+        assert pitch == 32u64 && bits != 0u64 && st.heap_live_blocks() == 1u64
+        let _ = guest_wr_bytes(bits + pitch + 4u64, [11u8, 22u8, 33u8, 255u8])
+        assert call_slot(mut st, bmp, 15u64, Win64Args.from_host_call(bmp, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert st.heap_live_blocks() == 0u64
+        assert read_bmp_pixel(mut st, bmp, map_out, 1u32, 1u32) == (11u8, 22u8, 33u8, 255u8)
+
+        // CopyFromMemory writes a single pixel at (2, 3).
+        let dst_ru = page + 0x120u64
+        let _ = guest_wr_u32(dst_ru, 2u32)
+        let _ = guest_wr_u32(dst_ru + 4u64, 3u32)
+        let _ = guest_wr_u32(dst_ru + 8u64, 3u32)
+        let _ = guest_wr_u32(dst_ru + 12u64, 4u32)
+        let _ = guest_wr_bytes(page + 0x140u64, [77u8, 88u8, 99u8, 255u8])
+        assert call_slot(mut st, bmp, 10u64, Win64Args.from_host_call(bmp, dst_ru, page + 0x140u64, 4u64, 0u64)).rax == 0u64
+        assert read_bmp_pixel(mut st, bmp, map_out, 2u32, 3u32) == (77u8, 88u8, 99u8, 255u8)
+
+        // CreateCompatibleRenderTarget + Clear + GetBitmap + CopyFromRenderTarget.
+        let rsp_c = make_stack(page + 0x200u64, 0u64, page + 0x150u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, dc, 12u64, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, rsp_c)).rax == 0u64
+        let brt = guest_rd_u64(page + 0x150u64) ?? 0u64
+        let _ = guest_wr_color(page + 0x160u64, D2dColorF { r: 0.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 })
+        let _ = call_slot(mut st, brt, 48u64, Win64Args.from_host_call(brt, 0u64, 0u64, 0u64, 0u64))
+        let _ = call_slot(mut st, brt, 47u64, Win64Args.from_host_call(brt, page + 0x160u64, 0u64, 0u64, 0u64))
+        assert call_slot(mut st, brt, 49u64, Win64Args.from_host_call(brt, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, brt, 57u64, Win64Args.from_host_call(brt, page + 0x170u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let brt_bmp = guest_rd_u64(page + 0x170u64) ?? 0u64
+        assert read_bmp_pixel(mut st, brt_bmp, map_out, 0u32, 0u32) == (0u8, 255u8, 0u8, 255u8)
+        assert call_slot(mut st, bmp, 9u64, Win64Args.from_host_call(bmp, 0u64, brt, 0u64, 0u64)).rax == 0u64
+        assert read_bmp_pixel(mut st, bmp, map_out, 0u32, 0u32) == (0u8, 255u8, 0u8, 255u8)
+        assert release_obj(mut st, brt_bmp) == 1u32
+        assert release_obj(mut st, brt) == 0u32
+
+        // DCRenderTarget::BindDC + EndDraw under MockD2dHost.
+        let _ = call_slot(mut st, dc, 3u64, Win64Args.from_host_call(dc, page + 0x180u64, 0u64, 0u64, 0u64))
+        let fac = guest_rd_u64(page + 0x180u64) ?? 0u64
+        provide { MockD2dHost } {
+            assert call_slot_host(mut st, fac, 16u64, Win64Args.from_host_call(fac, 0u64, page + 0x188u64, 0u64, 0u64)).rax == 0u64
+            let dcrt = guest_rd_u64(page + 0x188u64) ?? 0u64
+            let rc_va = page + 0x190u64
+            let _ = guest_wr_i32(rc_va, 2i32)
+            let _ = guest_wr_i32(rc_va + 4u64, 4i32)
+            let _ = guest_wr_i32(rc_va + 8u64, 14i32)
+            let _ = guest_wr_i32(rc_va + 12u64, 12i32)
+            assert call_slot_host(mut st, dcrt, 57u64, Win64Args.from_host_call(dcrt, 0xCAFEu64, rc_va, 0u64, 0u64)).rax == 0u64
+            let _ = call_slot_host(mut st, dcrt, 54u64, Win64Args.from_host_call(dcrt, page + 0x1A0u64, 0u64, 0u64, 0u64))
+            let dsz = guest_rd_size_u(page + 0x1A0u64) ?? D2dSizeU.default()
+            assert dsz.width == 12u32 && dsz.height == 8u32
+            assert call_slot_host(mut st, dcrt, 49u64, Win64Args.from_host_call(dcrt, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+            assert call_slot_host(mut st, dcrt, 2u64, Win64Args.from_host_call(dcrt, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+            assert d2d1_create_device(mut st, 0u64, 0u64, page + 0x1B0u64) == 0i32
+            let dev_h = guest_rd_u64(page + 0x1B0u64) ?? 0u64
+            assert call_slot_host(mut st, dev_h, 2u64, Win64Args.from_host_call(dev_h, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        }
+
+        // GeometryGroup hole area: ALTERNATE = 84, WINDING = 100.
+        let _ = guest_wr_rect_f(page + 0x300u64, D2dRectF { left: 0.0f32, top: 0.0f32, right: 10.0f32, bottom: 10.0f32 })
+        let _ = guest_wr_rect_f(page + 0x310u64, D2dRectF { left: 3.0f32, top: 3.0f32, right: 7.0f32, bottom: 7.0f32 })
+        assert call_slot(mut st, fac, 5u64, Win64Args.from_host_call(fac, page + 0x300u64, page + 0x320u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, fac, 5u64, Win64Args.from_host_call(fac, page + 0x310u64, page + 0x328u64, 0u64, 0u64)).rax == 0u64
+        let outer = guest_rd_u64(page + 0x320u64) ?? 0u64
+        let inner = guest_rd_u64(page + 0x328u64) ?? 0u64
+        let rsp_ga = make_stack(page + 0x200u64, page + 0x330u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, fac, 8u64, Win64Args.from_host_call(fac, D2D1_FILL_MODE_ALTERNATE.to_u64(), page + 0x320u64, 2u64, rsp_ga)).rax == 0u64
+        let rsp_gw = make_stack(page + 0x200u64, page + 0x338u64, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, fac, 8u64, Win64Args.from_host_call(fac, D2D1_FILL_MODE_WINDING.to_u64(), page + 0x320u64, 2u64, rsp_gw)).rax == 0u64
+        let g_alt = guest_rd_u64(page + 0x330u64) ?? 0u64
+        let g_wnd = guest_rd_u64(page + 0x338u64) ?? 0u64
+        assert release_obj(mut st, outer) == 2u32
+        assert release_obj(mut st, inner) == 2u32
+        assert call_slot(mut st, g_alt, 13u64, Win64Args.from_regs_xmm(g_alt, 0u64, 0u64, page + 0x340u64, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax == 0u64
+        assert call_slot(mut st, g_wnd, 13u64, Win64Args.from_regs_xmm(g_wnd, 0u64, 0u64, page + 0x344u64, 0u64, 0u64, 0u64, f32_bits(0.25f32), 0u64)).rax == 0u64
+        assert approx_f32(guest_rd_f32(page + 0x340u64) ?? 0.0f32, 84.0f32, 0.05f32)
+        assert approx_f32(guest_rd_f32(page + 0x344u64) ?? 0.0f32, 100.0f32, 0.05f32)
+        assert release_obj(mut st, g_alt) == 0u32
+        assert release_obj(mut st, g_wnd) == 0u32
+
+        // Simplify an ellipse: CUBICS_AND_LINES emits 4 cubic segments, LINES emits > 4.
+        let _ = guest_wr_f32(page + 0x350u64, 10.0f32)
+        let _ = guest_wr_f32(page + 0x354u64, 10.0f32)
+        let _ = guest_wr_f32(page + 0x358u64, 5.0f32)
+        let _ = guest_wr_f32(page + 0x35Cu64, 5.0f32)
+        assert call_slot(mut st, fac, 7u64, Win64Args.from_host_call(fac, page + 0x350u64, page + 0x360u64, 0u64, 0u64)).rax == 0u64
+        let ell = guest_rd_u64(page + 0x360u64) ?? 0u64
+        assert call_slot(mut st, fac, 10u64, Win64Args.from_host_call(fac, page + 0x368u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, fac, 10u64, Win64Args.from_host_call(fac, page + 0x370u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let pc = guest_rd_u64(page + 0x368u64) ?? 0u64
+        let pl = guest_rd_u64(page + 0x370u64) ?? 0u64
+        assert call_slot(mut st, pc, 17u64, Win64Args.from_host_call(pc, page + 0x378u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, pl, 17u64, Win64Args.from_host_call(pl, page + 0x380u64, 0u64, 0u64, 0u64)).rax == 0u64
+        let sc = guest_rd_u64(page + 0x378u64) ?? 0u64
+        let sl = guest_rd_u64(page + 0x380u64) ?? 0u64
+        let rsp_sc = make_stack(page + 0x200u64, sc, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, ell, 9u64, Win64Args.from_regs_xmm(ell, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES.to_u64(), 0u64, 0u64, rsp_sc, 0u64, 0u64, 0u64, f32_bits(0.25f32))).rax == 0u64
+        let rsp_sl = make_stack(page + 0x200u64, sl, 0u64, 0u64, 0u64, 0u64)
+        assert call_slot(mut st, ell, 9u64, Win64Args.from_regs_xmm(ell, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES.to_u64(), 0u64, 0u64, rsp_sl, 0u64, 0u64, 0u64, f32_bits(0.25f32))).rax == 0u64
+        assert call_slot(mut st, sc, 9u64, Win64Args.from_host_call(sc, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, sl, 9u64, Win64Args.from_host_call(sl, 0u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, pc, 19u64, Win64Args.from_host_call(pc, page + 0x388u64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert call_slot(mut st, pl, 19u64, Win64Args.from_host_call(pl, page + 0x38Cu64, 0u64, 0u64, 0u64)).rax == 0u64
+        assert (guest_rd_u32(page + 0x388u64) ?? 0u32) == 4u32
+        assert (guest_rd_u32(page + 0x38Cu64) ?? 0u32) > 4u32
+        assert release_obj(mut st, sc) == 0u32
+        assert release_obj(mut st, sl) == 0u32
+        assert release_obj(mut st, pc) == 0u32
+        assert release_obj(mut st, pl) == 0u32
+        assert release_obj(mut st, ell) == 0u32
+
+        let _ = release_obj(mut st, fac)
+        let _ = release_obj(mut st, bmp)
+        let _ = release_obj(mut st, dc)
+        assert st.live_object_count() == 0u64
+        assert st.heap_live_blocks() == 0u64
+        st.destroy()
+        let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok()
+    }
+}

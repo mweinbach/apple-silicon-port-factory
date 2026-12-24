@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/color_context.rs,
+// crates/win32-rt/src/misc/mscms.rs (ICC v2.1 sRGB/scRGB profile builder),
+// and Wine 12.0-rc2 include/d2d1_1.idl.
+// Copyright 2017 Lucian Poston.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `ID2D1ColorContext` (7 vtable slots) and `ID2D1DeviceContext` creation
+/// methods (`CreateColorContext`, `CreateColorContextFromFilename`,
+/// `CreateColorContextFromWicColorContext`), backed by built-in ICC v2.1 sRGB
+/// and linear scRGB profiles (matching `crates/win32-rt/src/misc/mscms.rs`).
+namespace win32_d2d1_ext
+
+priv const ICC_SIG_ACSP: u32 = 0x6163_7370u32 // "acsp"
+priv const ICC_SIG_MNTR: u32 = 0x6D6E_7472u32 // "mntr"
+priv const ICC_SIG_RGB: u32 = 0x5247_4220u32  // "RGB "
+priv const ICC_SIG_XYZ: u32 = 0x5859_5A20u32  // "XYZ "
+priv const ICC_SIG_MSFT: u32 = 0x4D53_4654u32 // "MSFT"
+priv const ICC_SIG_IEC: u32 = 0x4945_4320u32  // "IEC "
+priv const ICC_SIG_SRGB: u32 = 0x7352_4742u32 // "sRGB"
+priv const ICC_SIG_DESC: u32 = 0x6465_7363u32 // "desc"
+priv const ICC_SIG_CPRT: u32 = 0x6370_7274u32 // "cprt"
+priv const ICC_SIG_WTPT: u32 = 0x7774_7074u32 // "wtpt"
+priv const ICC_SIG_RXYZ: u32 = 0x7258_595Au32 // "rXYZ"
+priv const ICC_SIG_GXYZ: u32 = 0x6758_595Au32 // "gXYZ"
+priv const ICC_SIG_BXYZ: u32 = 0x6258_595Au32 // "bXYZ"
+priv const ICC_SIG_RTRC: u32 = 0x7254_5243u32 // "rTRC"
+priv const ICC_SIG_GTRC: u32 = 0x6754_5243u32 // "gTRC"
+priv const ICC_SIG_BTRC: u32 = 0x6254_5243u32 // "bTRC"
+priv const ICC_SIG_TEXT: u32 = 0x7465_7874u32 // "text"
+priv const ICC_SIG_CURV: u32 = 0x6375_7276u32 // "curv"
+
+priv struct ColorContextData {
+    factory_va: u64
+    space: u32
+    profile: Vec<u8>
+}
+
+priv fn srgb_eotf_f64(u: f64) -> f64 {
+    let x = clamp_f64(u, 0.0f64, 1.0f64)
+    if x <= 0.04045f64 {
+        x / 12.92f64
+    } else {
+        std.f64.pow((x + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+priv fn make_xyz_elem(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(20u64)
+    b.push_u32_be(ICC_SIG_XYZ)
+    b.push_u32_be(0u32)
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(x * 65536.0f64)).cast_unsigned())
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(y * 65536.0f64)).cast_unsigned())
+    b.push_u32_be(std.f64.to_i32_sat(std.f64.round(z * 65536.0f64)).cast_unsigned())
+    b
+}
+
+priv fn make_desc_elem(ascii: str) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_be(ICC_SIG_DESC)
+    b.push_u32_be(0u32)
+    b.push_u32_be((ascii.len() + 1u64).to_u32())
+    b.push_str(ascii)
+    b.push_byte(0u8)
+    for _ in 0u64..78u64 {
+        b.push_byte(0u8)
+    }
+    b
+}
+
+priv fn make_text_elem(ascii: str) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_be(ICC_SIG_TEXT)
+    b.push_u32_be(0u32)
+    b.push_str(ascii)
+    b.push_byte(0u8)
+    b
+}
+
+priv fn make_srgb_curv_elem() -> Vec<u8> {
+    let n = 256u64
+    let b = Vec.with_capacity_u8(12u64 + n * 2u64)
+    b.push_u32_be(ICC_SIG_CURV)
+    b.push_u32_be(0u32)
+    b.push_u32_be(n.to_u32())
+    for i in 0u64..n {
+        let lin = srgb_eotf_f64(i.to_f64() / 255.0f64)
+        let q = std.f64.to_u32_sat(clamp_f64(std.f64.round(lin * 65535.0f64), 0.0f64, 65535.0f64)).to_u16()
+        b.push_u16_be(q)
+    }
+    b
+}
+
+priv fn make_gamma1_curv_elem() -> Vec<u8> {
+    let b = Vec.with_capacity_u8(14u64)
+    b.push_u32_be(ICC_SIG_CURV)
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    b.push_u16_be(256u16)
+    b
+}
+
+priv fn wr_be_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+priv fn rd_be_u32(data: [u8], off: u64) -> Option<u32> {
+    let end = checked_add_u64(off, 4u64)?
+    if end > data.len() { return .None }
+    .Some(
+        (data[off].to_u32() << 24u32)
+            | (data[off + 1u64].to_u32() << 16u32)
+            | (data[off + 2u64].to_u32() << 8u32)
+            | data[off + 3u64].to_u32(),
+    )
+}
+
+priv fn append_icc_blob(mut data_buf: Vec<u8>, table_end: u64, blob: [u8]) -> (u32, u32) {
+    while (data_buf.len() % 4u64) != 0u64 {
+        data_buf.push_byte(0u8)
+    }
+    let off = (table_end + data_buf.len()).to_u32()
+    data_buf.push_bytes(blob)
+    (off, blob.len().to_u32())
+}
+
+priv fn build_icc_rgb_profile(desc: str, trc: [u8]) -> Vec<u8> {
+    let desc_b = make_desc_elem(desc)
+    let cprt_b = make_text_elem("Public Domain sRGB ICC v2.1")
+    let wtpt_b = make_xyz_elem(0.96420288f64, 1.0f64, 0.82490540f64)
+    let rxyz_b = make_xyz_elem(0.43606567f64, 0.22248840f64, 0.01391602f64)
+    let gxyz_b = make_xyz_elem(0.38514709f64, 0.71687317f64, 0.09707642f64)
+    let bxyz_b = make_xyz_elem(0.14306641f64, 0.06060791f64, 0.71409607f64)
+
+    let elem_count = 9u32
+    let table_end = 128u64 + 4u64 + elem_count.to_u64() * 12u64
+    let data_buf = Vec.new<u8>()
+    let e0 = append_icc_blob(mut data_buf, table_end, desc_b.view_of())
+    let e1 = append_icc_blob(mut data_buf, table_end, cprt_b.view_of())
+    let e2 = append_icc_blob(mut data_buf, table_end, wtpt_b.view_of())
+    let e3 = append_icc_blob(mut data_buf, table_end, rxyz_b.view_of())
+    let e4 = append_icc_blob(mut data_buf, table_end, gxyz_b.view_of())
+    let e5 = append_icc_blob(mut data_buf, table_end, bxyz_b.view_of())
+    let e6 = append_icc_blob(mut data_buf, table_end, trc)
+    while (data_buf.len() % 4u64) != 0u64 {
+        data_buf.push_byte(0u8)
+    }
+
+    let entries: [(u32, u32, u32); 9] = [
+        (ICC_SIG_DESC, e0.0, e0.1),
+        (ICC_SIG_CPRT, e1.0, e1.1),
+        (ICC_SIG_WTPT, e2.0, e2.1),
+        (ICC_SIG_RXYZ, e3.0, e3.1),
+        (ICC_SIG_GXYZ, e4.0, e4.1),
+        (ICC_SIG_BXYZ, e5.0, e5.1),
+        (ICC_SIG_RTRC, e6.0, e6.1),
+        (ICC_SIG_GTRC, e6.0, e6.1),
+        (ICC_SIG_BTRC, e6.0, e6.1),
+    ]
+
+    let total_size = (table_end + data_buf.len()).to_u32()
+    let out = Vec.zeroed_u8(table_end)
+    wr_be_u32(mut out, 0u64, total_size)
+    wr_be_u32(mut out, 4u64, ICC_SIG_MSFT)
+    wr_be_u32(mut out, 8u64, 0x0210_0000u32)
+    wr_be_u32(mut out, 12u64, ICC_SIG_MNTR)
+    wr_be_u32(mut out, 16u64, ICC_SIG_RGB)
+    wr_be_u32(mut out, 20u64, ICC_SIG_XYZ)
+    wr_be_u32(mut out, 36u64, ICC_SIG_ACSP)
+    wr_be_u32(mut out, 40u64, ICC_SIG_MSFT)
+    wr_be_u32(mut out, 48u64, ICC_SIG_IEC)
+    wr_be_u32(mut out, 52u64, ICC_SIG_SRGB)
+    wr_be_u32(mut out, 64u64, 0u32)
+    wr_be_u32(mut out, 68u64, 0x0000_F6D6u32)
+    wr_be_u32(mut out, 72u64, 0x0001_0000u32)
+    wr_be_u32(mut out, 76u64, 0x0000_D32Du32)
+    wr_be_u32(mut out, 80u64, ICC_SIG_IEC)
+    wr_be_u32(mut out, 128u64, elem_count)
+    for i in 0u64..9u64 {
+        let base = 132u64 + i * 12u64
+        let ent = entries[i]
+        wr_be_u32(mut out, base, ent.0)
+        wr_be_u32(mut out, base + 4u64, ent.1)
+        wr_be_u32(mut out, base + 8u64, ent.2)
+    }
+    out.push_bytes(data_buf.view_of())
+    out
+}
+
+/// Build the runtime's canonical ICC v2.1 sRGB display profile bytes.
+pub fn builtin_srgb_icc_bytes() -> Vec<u8> {
+    let trc = make_srgb_curv_elem()
+    build_icc_rgb_profile("sRGB IEC61966-2.1", trc.view_of())
+}
+
+/// Build the runtime's canonical ICC v2.1 linear scRGB display profile bytes.
+pub fn builtin_scrgb_icc_bytes() -> Vec<u8> {
+    let trc = make_gamma1_curv_elem()
+    let bytes = build_icc_rgb_profile("Linear sRGB", trc.view_of())
+    bytes[52u64] = 0u8
+    bytes[53u64] = 0u8
+    bytes[54u64] = 0u8
+    bytes[55u64] = 0u8
+    bytes
+}
+
+/// Validate ICC v2/v4 header signature (`"acsp"`) and directory bounds.
+pub fn is_valid_icc_profile(data: [u8]) -> bool {
+    if data.len() < 132u64 { return false }
+    let sig = rd_be_u32(data, 36u64) ?? 0u32
+    if sig != ICC_SIG_ACSP { return false }
+    let count = (rd_be_u32(data, 128u64) ?? 0u32).to_u64()
+    let .Some(dir_bytes) = checked_mul_u64(count, 12u64) else { return false }
+    let .Some(table_end) = checked_add_u64(132u64, dir_bytes) else { return false }
+    table_end <= data.len()
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn color_context_from_bytes(
+    mut st: D2d1ExtState,
+    rt_va: u64,
+    move profile: Vec<u8>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_icc_profile(profile.view_of()) || profile.len() > std.u32.MAX.to_u64() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(factory_va) = rt_factory_va(st, rt_va) else {
+        return win32_abi_core.E_POINTER
+    }
+    let scrgb = builtin_scrgb_icc_bytes()
+    let model_sig = rd_be_u32(profile.view_of(), 52u64) ?? 0u32
+    let space = if bytes_equal(profile.view_of(), scrgb.view_of()) {
+        D2D1_COLOR_SPACE_SCRGB
+    } else if model_sig == ICC_SIG_SRGB {
+        D2D1_COLOR_SPACE_SRGB
+    } else {
+        D2D1_COLOR_SPACE_CUSTOM
+    }
+    let .Some(va) = com_alloc(mut st, .ColorContext(ColorContextData {
+        factory_va
+        space
+        profile: move profile
+    })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, factory_va)
+    let _ = guest_wr_u64(out_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn dc_create_color_context(
+    mut st: D2d1ExtState,
+    rt_va: u64,
+    space: u32,
+    profile_va: u64,
+    size: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    guest_zero_out_ptr(out_va)
+    if rt_va == 0u64 || out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let bytes = match space {
+        D2D1_COLOR_SPACE_SRGB => builtin_srgb_icc_bytes()
+        D2D1_COLOR_SPACE_SCRGB => builtin_scrgb_icc_bytes()
+        D2D1_COLOR_SPACE_CUSTOM => {
+            if profile_va == 0u64 || size < 132u32 { return win32_abi_core.E_INVALIDARG }
+            let n = size.to_u64()
+            if n > MAX_PROFILE_BYTES { return win32_abi_core.E_OUTOFMEMORY }
+            if !guest_buffer_ok(profile_va, n, false) { return win32_abi_core.E_POINTER }
+            let .Some(buf) = guest_rd_bytes(profile_va, n) else { return win32_abi_core.E_POINTER }
+            move buf
+        }
+        _ => return win32_abi_core.E_INVALIDARG
+    }
+    color_context_from_bytes(mut st, rt_va, move bytes, out_va)
+}
+
+priv fn dc_create_color_context_from_filename(
+    mut st: D2d1ExtState,
+    rt_va: u64,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    guest_zero_out_ptr(out_va)
+    if rt_va == 0u64 || out_va == 0u64 || name_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(name) = guest_rd_wstr(name_va, MAX_WSTR_UNITS) else { return win32_abi_core.E_POINTER }
+    let .Some(bytes) = D2d1ExtHost.load_color_profile(name) else {
+        return HRESULT_ERROR_FILE_NOT_FOUND
+    }
+    color_context_from_bytes(mut st, rt_va, move bytes, out_va)
+}
+
+priv fn dc_create_color_context_from_wic(
+    mut st: D2d1ExtState,
+    rt_va: u64,
+    wic_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    guest_zero_out_ptr(out_va)
+    if rt_va == 0u64 || out_va == 0u64 || wic_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(scratch) = heap_alloc(mut st, 16u64) else { return win32_abi_core.E_OUTOFMEMORY }
+    let r_kind = call_com_slot4(mut st, wic_va, 6u64, scratch, 0u64, 0u64, 0u64)
+    let .Some(raw_hr_k) = r_kind else {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_NOTIMPL
+    }
+    let hr_k = low_u32(raw_hr_k).cast_signed()
+    if hr_k < 0i32 {
+        heap_free(mut st, scratch)
+        return hr_k
+    }
+    let kind = guest_rd_u32(scratch) ?? 0u32
+    if kind == 2u32 {
+        let r_exif = call_com_slot4(mut st, wic_va, 8u64, scratch, 0u64, 0u64, 0u64)
+        let .Some(raw_hr_e) = r_exif else {
+            heap_free(mut st, scratch)
+            return win32_abi_core.E_NOTIMPL
+        }
+        let hr_e = low_u32(raw_hr_e).cast_signed()
+        let exif = guest_rd_u32(scratch) ?? 0u32
+        heap_free(mut st, scratch)
+        if hr_e < 0i32 { return hr_e }
+        if exif != 1u32 { return win32_abi_core.E_INVALIDARG }
+        return dc_create_color_context(mut st, rt_va, D2D1_COLOR_SPACE_SRGB, 0u64, 0u32, out_va)
+    }
+    if kind != 1u32 {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_INVALIDARG
+    }
+    let r_sz = call_com_slot4(mut st, wic_va, 7u64, 0u64, 0u64, scratch, 0u64)
+    let .Some(raw_hr_s) = r_sz else {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_NOTIMPL
+    }
+    let hr_s = low_u32(raw_hr_s).cast_signed()
+    let sz = guest_rd_u32(scratch) ?? 0u32
+    if hr_s < 0i32 {
+        heap_free(mut st, scratch)
+        return hr_s
+    }
+    if sz < 132u32 {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_INVALIDARG
+    }
+    let sz_u64 = sz.to_u64()
+    if sz_u64 > MAX_PROFILE_BYTES {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let .Some(buf_va) = heap_alloc(mut st, sz_u64) else {
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u32(scratch, 0u32)
+    let r_get = call_com_slot4(mut st, wic_va, 7u64, sz_u64, buf_va, scratch, 0u64)
+    let .Some(raw_hr_g) = r_get else {
+        heap_free(mut st, buf_va)
+        heap_free(mut st, scratch)
+        return win32_abi_core.E_NOTIMPL
+    }
+    let hr_g = low_u32(raw_hr_g).cast_signed()
+    let actual = guest_rd_u32(scratch) ?? 0u32
+    heap_free(mut st, scratch)
+    if hr_g < 0i32 {
+        heap_free(mut st, buf_va)
+        return hr_g
+    }
+    if actual > sz {
+        heap_free(mut st, buf_va)
+        return D2DERR_INSUFFICIENT_BUFFER
+    }
+    let bytes_opt = guest_rd_bytes(buf_va, actual.to_u64())
+    heap_free(mut st, buf_va)
+    let .Some(bytes) = bytes_opt else { return win32_abi_core.E_OUTOFMEMORY }
+    color_context_from_bytes(mut st, rt_va, move bytes, out_va)
+}
+
+priv fn cc_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return }
+    let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return }
+    let fac_va = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .ColorContext(c) => c.factory_va
+            _ => 0u64
+        }
+        .None => 0u64
+    }
+    if fac_va != 0u64 { let _ = com_add_ref(mut st, fac_va) }
+    let _ = guest_wr_u64(out_va, fac_va)
+}
+
+priv fn cc_get_color_space(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return 0u32 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .ColorContext(c) => c.space
+            _ => 0u32
+        }
+        .None => 0u32
+    }
+}
+
+priv fn cc_get_profile_size(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return 0u32 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .ColorContext(c) => c.profile.len().to_u32()
+            _ => 0u32
+        }
+        .None => 0u32
+    }
+}
+
+priv fn cc_get_profile(
+    st: D2d1ExtState,
+    this_va: u64,
+    buffer_va: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if this_va == 0u64 || (buffer_va == 0u64 && size != 0u32) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else {
+        return win32_abi_core.E_POINTER
+    }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .ColorContext(c) => {
+                let sz = size.to_u64()
+                let plen = c.profile.len()
+                let written = min_u64(sz, plen)
+                if !guest_buffer_ok(buffer_va, written, true) {
+                    return win32_abi_core.E_POINTER
+                }
+                if sz < plen {
+                    if sz != 0u64 {
+                        let _ = guest_zero_bytes(buffer_va, sz)
+                    }
+                    return D2DERR_INSUFFICIENT_BUFFER
+                }
+                if plen != 0u64 && !guest_wr_bytes(buffer_va, c.profile.view_of()) {
+                    return win32_abi_core.E_POINTER
+                }
+                win32_abi_core.S_OK
+            }
+            _ => win32_abi_core.E_POINTER
+        }
+        .None => win32_abi_core.E_POINTER
+    }
+}

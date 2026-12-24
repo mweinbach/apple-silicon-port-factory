@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/abi.rs and
+// Wine 12.0-rc2 include/d2d1_1.idl.
+// Copyright 2014 Henri Verbeet for CodeWeavers.
+// Copyright 2017 Lucian Poston.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Direct2D 1.0 / 1.1 / 1.2 ABI constants, HRESULTs, exact COM IIDs, synthetic
+/// dispatch-band layout (slot `0x3B`), vtable slot tables, value structs,
+/// float ordering/conversion helpers, and Win64 dispatch structs for
+/// `win32_d2d1_ext`.
+namespace win32_d2d1_ext
+
+// ---------------------------------------------------------------------------
+// Package contract, synthetic dispatch band (slot 0x3B), and vtable layout
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const D2D1_DLL: str = "d2d1.dll"
+
+/// Default synthetic dispatch base (Wave W3 slot `0x3B`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3B00_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `.FnPtr` exports registered on `d2d1.dll`.
+pub const EXPORT_COUNT: u64 = 2u64
+
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Number of `.Forward` exports (none).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Number of fixed-ordinal exports (none; `d2d1.spec` uses `@` on all 12 rows).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Exclusive upper bound of the exported-function dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for synthetic COM vtable thunks.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+
+/// Default synthetic VA base of the COM vtable thunk sub-band.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+/// Exclusive upper limit of the 16 MiB slot `0x3B` reservation.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_3C00_0000u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Byte size of one guest-visible COM object header (`{ lpVtbl, handle_raw }`).
+pub const COM_HEADER_SIZE: u64 = 16u64
+
+/// Number of retired COM header VAs retained before any header VA may be reused.
+pub const RETIRED_VA_QUARANTINE: u64 = 1024u64
+
+/// Maximum nested COM self-dispatch depth.
+pub const MAX_CALL_DEPTH: u32 = 64u32
+
+/// Maximum geometry recursion depth (`GeometryGroup` / `TransformedGeometry`).
+pub const MAX_GEOM_DEPTH: u32 = 64u32
+
+/// Maximum single bitmap width or height (16,384 px).
+pub const MAX_BITMAP_SIZE: u32 = 16_384u32
+
+/// Maximum single ICC color profile or pixel allocation size (256 MiB).
+pub const MAX_PROFILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Standard Windows default logical DPI.
+pub const DEFAULT_DPI: f32 = 96.0f32
+
+/// Maximum UTF-16 code units scanned for NUL-terminated filenames.
+pub const MAX_WSTR_UNITS: u64 = 32_768u64
+
+/// Maximum gradient stops accepted in one collection (guards against DoS).
+pub const MAX_GRADIENT_STOPS: u32 = 65_536u32
+
+/// Number of distinct synthetic COM vtable classes hosted by `D2d1ExtState`.
+pub const COM_KIND_COUNT: u64 = 28u64
+
+// Exact Win64 COM vtable slot counts (matching crates/win32-rt/src/misc/d2d1*.rs).
+pub const VT_LEN_FACTORY2: u64 = 28u64
+pub const VT_LEN_DEVICE1: u64 = 12u64
+pub const VT_LEN_RT_GENERIC: u64 = 57u64
+pub const VT_LEN_RT_BITMAP: u64 = 58u64
+pub const VT_LEN_RT_HWND: u64 = 60u64
+pub const VT_LEN_RT_DC: u64 = 58u64
+pub const VT_LEN_DEVICE_CONTEXT1: u64 = 95u64
+pub const VT_LEN_BITMAP1: u64 = 16u64
+pub const VT_LEN_GRAD_STOPS: u64 = 8u64
+pub const VT_LEN_SOLID_BRUSH: u64 = 10u64
+pub const VT_LEN_LINEAR_BRUSH: u64 = 13u64
+pub const VT_LEN_RADIAL_BRUSH: u64 = 17u64
+pub const VT_LEN_BITMAP_BRUSH1: u64 = 18u64
+pub const VT_LEN_IMAGE_BRUSH: u64 = 18u64
+pub const VT_LEN_STROKE_STYLE1: u64 = 14u64
+pub const VT_LEN_GEOM_SINK: u64 = 15u64
+pub const VT_LEN_RECT_GEOM: u64 = 18u64
+pub const VT_LEN_ROUNDED_RECT_GEOM: u64 = 18u64
+pub const VT_LEN_ELLIPSE_GEOM: u64 = 18u64
+pub const VT_LEN_GEOM_GROUP: u64 = 20u64
+pub const VT_LEN_TRANSFORMED_GEOM: u64 = 19u64
+pub const VT_LEN_PATH_GEOM1: u64 = 21u64
+pub const VT_LEN_LAYER: u64 = 5u64
+pub const VT_LEN_DRAWING_STATE_BLOCK: u64 = 8u64
+pub const VT_LEN_TESS_SINK: u64 = 5u64
+pub const VT_LEN_MESH: u64 = 5u64
+pub const VT_LEN_COLOR_CONTEXT: u64 = 7u64
+pub const VT_LEN_GEOM_REALIZATION: u64 = 4u64
+
+// Contiguous vtable slot offsets inside `0..VTABLE_SLOT_COUNT`.
+pub const VT_BASE_FACTORY2: u64 = 0u64
+pub const VT_BASE_DEVICE1: u64 = VT_BASE_FACTORY2 + VT_LEN_FACTORY2
+pub const VT_BASE_RT_GENERIC: u64 = VT_BASE_DEVICE1 + VT_LEN_DEVICE1
+pub const VT_BASE_RT_BITMAP: u64 = VT_BASE_RT_GENERIC + VT_LEN_RT_GENERIC
+pub const VT_BASE_RT_HWND: u64 = VT_BASE_RT_BITMAP + VT_LEN_RT_BITMAP
+pub const VT_BASE_RT_DC: u64 = VT_BASE_RT_HWND + VT_LEN_RT_HWND
+pub const VT_BASE_DEVICE_CONTEXT1: u64 = VT_BASE_RT_DC + VT_LEN_RT_DC
+pub const VT_BASE_BITMAP1: u64 = VT_BASE_DEVICE_CONTEXT1 + VT_LEN_DEVICE_CONTEXT1
+pub const VT_BASE_GRAD_STOPS: u64 = VT_BASE_BITMAP1 + VT_LEN_BITMAP1
+pub const VT_BASE_SOLID_BRUSH: u64 = VT_BASE_GRAD_STOPS + VT_LEN_GRAD_STOPS
+pub const VT_BASE_LINEAR_BRUSH: u64 = VT_BASE_SOLID_BRUSH + VT_LEN_SOLID_BRUSH
+pub const VT_BASE_RADIAL_BRUSH: u64 = VT_BASE_LINEAR_BRUSH + VT_LEN_LINEAR_BRUSH
+pub const VT_BASE_BITMAP_BRUSH1: u64 = VT_BASE_RADIAL_BRUSH + VT_LEN_RADIAL_BRUSH
+pub const VT_BASE_IMAGE_BRUSH: u64 = VT_BASE_BITMAP_BRUSH1 + VT_LEN_BITMAP_BRUSH1
+pub const VT_BASE_STROKE_STYLE1: u64 = VT_BASE_IMAGE_BRUSH + VT_LEN_IMAGE_BRUSH
+pub const VT_BASE_GEOM_SINK: u64 = VT_BASE_STROKE_STYLE1 + VT_LEN_STROKE_STYLE1
+pub const VT_BASE_RECT_GEOM: u64 = VT_BASE_GEOM_SINK + VT_LEN_GEOM_SINK
+pub const VT_BASE_ROUNDED_RECT_GEOM: u64 = VT_BASE_RECT_GEOM + VT_LEN_RECT_GEOM
+pub const VT_BASE_ELLIPSE_GEOM: u64 = VT_BASE_ROUNDED_RECT_GEOM + VT_LEN_ROUNDED_RECT_GEOM
+pub const VT_BASE_GEOM_GROUP: u64 = VT_BASE_ELLIPSE_GEOM + VT_LEN_ELLIPSE_GEOM
+pub const VT_BASE_TRANSFORMED_GEOM: u64 = VT_BASE_GEOM_GROUP + VT_LEN_GEOM_GROUP
+pub const VT_BASE_PATH_GEOM1: u64 = VT_BASE_TRANSFORMED_GEOM + VT_LEN_TRANSFORMED_GEOM
+pub const VT_BASE_LAYER: u64 = VT_BASE_PATH_GEOM1 + VT_LEN_PATH_GEOM1
+pub const VT_BASE_DRAWING_STATE_BLOCK: u64 = VT_BASE_LAYER + VT_LEN_LAYER
+pub const VT_BASE_TESS_SINK: u64 = VT_BASE_DRAWING_STATE_BLOCK + VT_LEN_DRAWING_STATE_BLOCK
+pub const VT_BASE_MESH: u64 = VT_BASE_TESS_SINK + VT_LEN_TESS_SINK
+pub const VT_BASE_COLOR_CONTEXT: u64 = VT_BASE_MESH + VT_LEN_MESH
+pub const VT_BASE_GEOM_REALIZATION: u64 = VT_BASE_COLOR_CONTEXT + VT_LEN_COLOR_CONTEXT
+
+/// Total COM vtable slots populated across all 28 shared vtables (`645`).
+pub const VTABLE_SLOT_COUNT: u64 = VT_BASE_GEOM_REALIZATION + VT_LEN_GEOM_REALIZATION
+
+/// Exclusive upper slot index of the synthetic COM vtable sub-band.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+
+/// Exclusive upper bound of the default synthetic dispatch band (exports + vtables).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+// ---------------------------------------------------------------------------
+// Direct2D HRESULTs and enum constants (`d2d1.h` / `d2d1_1.h`)
+// ---------------------------------------------------------------------------
+
+pub const D2DERR_WRONG_STATE: i32 = -0x7766_FFFF           // 0x8899_0001
+pub const D2DERR_WRONG_FACTORY: i32 = -0x7766_FFEE         // 0x8899_0012
+pub const D2DERR_EXCEEDS_MAX_BITMAP_SIZE: i32 = -0x7766_FFE3 // 0x8899_001D
+pub const D2DERR_UNSUPPORTED_PIXEL_FORMAT: i32 = -0x7767_D080 // 0x8898_2F80
+pub const D2DERR_INSUFFICIENT_BUFFER: i32 = -0x7FF8_FF86   // 0x8007_007A
+pub const HRESULT_ERROR_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+
+pub const DXGI_FORMAT_UNKNOWN: u32 = 0u32
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28u32
+pub const DXGI_FORMAT_A8_UNORM: u32 = 65u32
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+
+pub const D2D1_ALPHA_MODE_UNKNOWN: u32 = 0u32
+pub const D2D1_ALPHA_MODE_PREMULTIPLIED: u32 = 1u32
+pub const D2D1_ALPHA_MODE_STRAIGHT: u32 = 2u32
+pub const D2D1_ALPHA_MODE_IGNORE: u32 = 3u32
+
+pub const D2D1_FACTORY_TYPE_SINGLE_THREADED: u32 = 0u32
+pub const D2D1_FACTORY_TYPE_MULTI_THREADED: u32 = 1u32
+
+pub const D2D1_THREADING_MODE_SINGLE_THREADED: u32 = 0u32
+pub const D2D1_THREADING_MODE_MULTI_THREADED: u32 = 1u32
+
+pub const D2D1_FILL_MODE_ALTERNATE: u32 = 0u32
+pub const D2D1_FILL_MODE_WINDING: u32 = 1u32
+
+pub const D2D1_FIGURE_BEGIN_FILLED: u32 = 0u32
+pub const D2D1_FIGURE_BEGIN_HOLLOW: u32 = 1u32
+pub const D2D1_FIGURE_END_OPEN: u32 = 0u32
+pub const D2D1_FIGURE_END_CLOSED: u32 = 1u32
+
+pub const D2D1_EXTEND_MODE_CLAMP: u32 = 0u32
+pub const D2D1_EXTEND_MODE_WRAP: u32 = 1u32
+pub const D2D1_EXTEND_MODE_MIRROR: u32 = 2u32
+
+pub const D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR: u32 = 0u32
+pub const D2D1_BITMAP_INTERPOLATION_MODE_LINEAR: u32 = 1u32
+
+pub const D2D1_ANTIALIAS_MODE_PER_PRIMITIVE: u32 = 0u32
+pub const D2D1_ANTIALIAS_MODE_ALIASED: u32 = 1u32
+
+pub const D2D1_PRIMITIVE_BLEND_SOURCE_OVER: u32 = 0u32
+pub const D2D1_PRIMITIVE_BLEND_COPY: u32 = 1u32
+
+pub const D2D1_UNIT_MODE_DIPS: u32 = 0u32
+pub const D2D1_UNIT_MODE_PIXELS: u32 = 1u32
+
+pub const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 0x0000_0002u32
+
+pub const D2D1_MAP_OPTIONS_READ: u32 = 1u32
+pub const D2D1_MAP_OPTIONS_WRITE: u32 = 2u32
+pub const D2D1_MAP_OPTIONS_DISCARD: u32 = 4u32
+
+pub const D2D1_CAP_STYLE_FLAT: u32 = 0u32
+pub const D2D1_CAP_STYLE_SQUARE: u32 = 1u32
+pub const D2D1_CAP_STYLE_ROUND: u32 = 2u32
+pub const D2D1_CAP_STYLE_TRIANGLE: u32 = 3u32
+
+pub const D2D1_LINE_JOIN_MITER: u32 = 0u32
+pub const D2D1_LINE_JOIN_BEVEL: u32 = 1u32
+pub const D2D1_LINE_JOIN_ROUND: u32 = 2u32
+pub const D2D1_LINE_JOIN_MITER_OR_BEVEL: u32 = 3u32
+
+pub const D2D1_DASH_STYLE_SOLID: u32 = 0u32
+pub const D2D1_DASH_STYLE_DASH: u32 = 1u32
+pub const D2D1_DASH_STYLE_DOT: u32 = 2u32
+pub const D2D1_DASH_STYLE_DASH_DOT: u32 = 3u32
+pub const D2D1_DASH_STYLE_DASH_DOT_DOT: u32 = 4u32
+pub const D2D1_DASH_STYLE_CUSTOM: u32 = 5u32
+
+pub const D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE: u32 = 0u32
+pub const D2D1_SWEEP_DIRECTION_CLOCKWISE: u32 = 1u32
+pub const D2D1_ARC_SIZE_SMALL: u32 = 0u32
+pub const D2D1_ARC_SIZE_LARGE: u32 = 1u32
+
+pub const D2D1_GEOMETRY_RELATION_UNKNOWN: u32 = 0u32
+pub const D2D1_GEOMETRY_RELATION_DISJOINT: u32 = 1u32
+pub const D2D1_GEOMETRY_RELATION_IS_CONTAINED: u32 = 2u32
+pub const D2D1_GEOMETRY_RELATION_CONTAINS: u32 = 3u32
+pub const D2D1_GEOMETRY_RELATION_OVERLAP: u32 = 4u32
+
+pub const D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES: u32 = 0u32
+pub const D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES: u32 = 1u32
+
+pub const D2D1_COMBINE_MODE_UNION: u32 = 0u32
+pub const D2D1_COMBINE_MODE_INTERSECT: u32 = 1u32
+pub const D2D1_COMBINE_MODE_XOR: u32 = 2u32
+pub const D2D1_COMBINE_MODE_EXCLUDE: u32 = 3u32
+
+pub const D2D1_COLOR_SPACE_CUSTOM: u32 = 0u32
+pub const D2D1_COLOR_SPACE_SRGB: u32 = 1u32
+pub const D2D1_COLOR_SPACE_SCRGB: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Exact COM IIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000, data2: 0x0000, data3: 0x0000, data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+pub const IID_ID2D1_FACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0615_2247, data2: 0x6F50, data3: 0x465A, data4: [0x92, 0x45, 0x11, 0x8B, 0xFD, 0x3B, 0x60, 0x07] }
+pub const IID_ID2D1_FACTORY1: port_bytes.Guid = port_bytes.Guid { data1: 0xBB12_D362, data2: 0xDAEE, data3: 0x4B9A, data4: [0xAA, 0x1D, 0x14, 0xBA, 0x40, 0x1C, 0xFA, 0x1F] }
+pub const IID_ID2D1_FACTORY2: port_bytes.Guid = port_bytes.Guid { data1: 0x94F8_1A73, data2: 0x9212, data3: 0x4376, data4: [0x9C, 0x58, 0xB1, 0x6A, 0x3A, 0x0D, 0x39, 0x92] }
+pub const IID_ID2D1_RESOURCE: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_0691, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_IMAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x6501_9F75, data2: 0x8DA2, data3: 0x497C, data4: [0xB3, 0x2C, 0xDF, 0xA3, 0x4E, 0x48, 0xED, 0xE6] }
+pub const IID_ID2D1_BITMAP: port_bytes.Guid = port_bytes.Guid { data1: 0xA229_6057, data2: 0xEA42, data3: 0x4099, data4: [0x98, 0x3B, 0x53, 0x9F, 0xB6, 0x50, 0x54, 0x26] }
+pub const IID_ID2D1_BITMAP1: port_bytes.Guid = port_bytes.Guid { data1: 0xA898_A84C, data2: 0x3873, data3: 0x4588, data4: [0xB0, 0x8B, 0xEB, 0xBF, 0x97, 0x8D, 0xF0, 0x41] }
+pub const IID_ID2D1_GRADIENT_STOP_COLLECTION: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A7, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A8, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_SOLID_COLOR_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A9, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_BITMAP_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06AA, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_BITMAP_BRUSH1: port_bytes.Guid = port_bytes.Guid { data1: 0x4134_3A53, data2: 0xE41A, data3: 0x49A2, data4: [0x91, 0xCD, 0x21, 0x79, 0x3B, 0xBB, 0x62, 0xE5] }
+pub const IID_ID2D1_IMAGE_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0xFE9E_984D, data2: 0x3F95, data3: 0x407C, data4: [0xB5, 0xDB, 0xCB, 0x94, 0xD4, 0xE8, 0xF8, 0x7C] }
+pub const IID_ID2D1_LINEAR_GRADIENT_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06AB, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_RADIAL_GRADIENT_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06AC, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_STROKE_STYLE: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069D, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_STROKE_STYLE1: port_bytes.Guid = port_bytes.Guid { data1: 0x10A7_2A66, data2: 0xE91C, data3: 0x43F4, data4: [0x99, 0x3F, 0xDD, 0xF4, 0xB8, 0x2B, 0x0B, 0x4A] }
+pub const IID_ID2D1_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A1, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_RECTANGLE_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A2, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_ROUNDED_RECTANGLE_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A3, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_ELLIPSE_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A4, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_PATH_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A5, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_PATH_GEOMETRY1: port_bytes.Guid = port_bytes.Guid { data1: 0x62BA_A2D2, data2: 0xAB54, data3: 0x41B7, data4: [0xB8, 0x72, 0x78, 0x7E, 0x01, 0x06, 0xA4, 0x21] }
+pub const IID_ID2D1_GEOMETRY_GROUP: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A6, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_TRANSFORMED_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06BB, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069E, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_GEOMETRY_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069F, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_TESSELLATION_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06C1, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_MESH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06C2, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_LAYER: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069B, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_DRAWING_STATE_BLOCK: port_bytes.Guid = port_bytes.Guid { data1: 0x2850_6E39, data2: 0xEBF6, data3: 0x46A1, data4: [0xBB, 0x47, 0xFD, 0x85, 0x56, 0x5A, 0xB9, 0x57] }
+pub const IID_ID2D1_RENDER_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_0694, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_BITMAP_RENDER_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_0695, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_HWND_RENDER_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_0698, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_DC_RENDER_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x1C51_BC64, data2: 0xDE61, data3: 0x46FD, data4: [0x98, 0x99, 0x63, 0xA5, 0xD8, 0xF0, 0x39, 0x50] }
+pub const IID_ID2D1_DEVICE: port_bytes.Guid = port_bytes.Guid { data1: 0x47DD_575D, data2: 0xAC05, data3: 0x4CDD, data4: [0x80, 0x49, 0x9B, 0x02, 0xCD, 0x16, 0xF4, 0x4C] }
+pub const IID_ID2D1_DEVICE1: port_bytes.Guid = port_bytes.Guid { data1: 0xD217_68E1, data2: 0x23A4, data3: 0x4823, data4: [0xA1, 0x4B, 0x7C, 0x3E, 0xBA, 0x85, 0xD6, 0x58] }
+pub const IID_ID2D1_DEVICE_CONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0xE8F7_FE7A, data2: 0x191C, data3: 0x466D, data4: [0xAD, 0x95, 0x97, 0x56, 0x78, 0xBD, 0xA9, 0x98] }
+pub const IID_ID2D1_DEVICE_CONTEXT1: port_bytes.Guid = port_bytes.Guid { data1: 0xD37F_57E4, data2: 0x6908, data3: 0x459F, data4: [0xA1, 0x99, 0xE7, 0x2F, 0x24, 0xF7, 0x99, 0x87] }
+pub const IID_ID2D1_GEOMETRY_REALIZATION: port_bytes.Guid = port_bytes.Guid { data1: 0xA169_07D7, data2: 0xBC02, data3: 0x4801, data4: [0x99, 0xE8, 0x8C, 0xF7, 0xF4, 0x85, 0xF7, 0x74] }
+pub const IID_ID2D1_COLOR_CONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0x1C48_20BB, data2: 0x5771, data3: 0x4518, data4: [0xA5, 0x81, 0x2F, 0xE4, 0xDD, 0x0E, 0xC6, 0x57] }
+
+// ---------------------------------------------------------------------------
+// Direct2D Win64 ABI value structs (structs > 64 B omit `Copy`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dColorF {
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub a: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dPoint2F {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+pub fn D2dPoint2F.from_u64(raw: u64) -> D2dPoint2F {
+    D2dPoint2F {
+        x: std.f32.from_bits((raw & 0xFFFF_FFFFu64).to_u32())
+        y: std.f32.from_bits((raw >> 32u64).to_u32())
+    }
+}
+
+pub fn D2dPoint2F.to_u64(p: D2dPoint2F) -> u64 {
+    std.f32.to_bits(p.x).to_u64() | (std.f32.to_bits(p.y).to_u64() << 32u64)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dPoint2U {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dSizeF {
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dSizeU {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+pub fn D2dSizeU.from_u64(raw: u64) -> D2dSizeU {
+    D2dSizeU {
+        width: (raw & 0xFFFF_FFFFu64).to_u32()
+        height: (raw >> 32u64).to_u32()
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dRectF {
+    pub left: f32 = 0.0f32
+    pub top: f32 = 0.0f32
+    pub right: f32 = 0.0f32
+    pub bottom: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dRectU {
+    pub left: u32 = 0u32
+    pub top: u32 = 0u32
+    pub right: u32 = 0u32
+    pub bottom: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dPixelFormat {
+    pub format: u32 = 0u32
+    pub alpha_mode: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dMatrix3x2 {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+pub fn D2dMatrix3x2.identity() -> D2dMatrix3x2 {
+    D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+}
+
+pub fn D2dMatrix3x2.transform_point(m: D2dMatrix3x2, x: f32, y: f32) -> (f32, f32) {
+    (x * m.m11 + y * m.m21 + m.dx, x * m.m12 + y * m.m22 + m.dy)
+}
+
+pub fn D2dMatrix3x2.mul(a: D2dMatrix3x2, b: D2dMatrix3x2) -> D2dMatrix3x2 {
+    D2dMatrix3x2 {
+        m11: a.m11 * b.m11 + a.m12 * b.m21
+        m12: a.m11 * b.m12 + a.m12 * b.m22
+        m21: a.m21 * b.m11 + a.m22 * b.m21
+        m22: a.m21 * b.m12 + a.m22 * b.m22
+        dx: a.dx * b.m11 + a.dy * b.m21 + b.dx
+        dy: a.dx * b.m12 + a.dy * b.m22 + b.dy
+    }
+}
+
+pub fn D2dMatrix3x2.determinant(m: D2dMatrix3x2) -> f32 {
+    m.m11 * m.m22 - m.m12 * m.m21
+}
+
+pub fn D2dMatrix3x2.invert(m: D2dMatrix3x2) -> Option<D2dMatrix3x2> {
+    let det = m.determinant()
+    if !std.f32.is_finite(det) || det == 0.0f32 {
+        return .None
+    }
+    let inv_det = 1.0f32 / det
+    if !std.f32.is_finite(inv_det) {
+        return .None
+    }
+    let inv = D2dMatrix3x2 {
+        m11: m.m22 * inv_det
+        m12: (0.0f32 - m.m12) * inv_det
+        m21: (0.0f32 - m.m21) * inv_det
+        m22: m.m11 * inv_det
+        dx: (m.m21 * m.dy - m.m22 * m.dx) * inv_det
+        dy: (m.m12 * m.dx - m.m11 * m.dy) * inv_det
+    }
+    if std.f32.is_finite(inv.m11)
+        && std.f32.is_finite(inv.m12)
+        && std.f32.is_finite(inv.m21)
+        && std.f32.is_finite(inv.m22)
+        && std.f32.is_finite(inv.dx)
+        && std.f32.is_finite(inv.dy)
+    {
+        .Some(inv)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dRoundedRect {
+    pub rect: D2dRectF = D2dRectF {}
+    pub radius_x: f32 = 0.0f32
+    pub radius_y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dEllipse {
+    pub point: D2dPoint2F = D2dPoint2F {}
+    pub radius_x: f32 = 0.0f32
+    pub radius_y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dBezierSegment {
+    pub point1: D2dPoint2F = D2dPoint2F {}
+    pub point2: D2dPoint2F = D2dPoint2F {}
+    pub point3: D2dPoint2F = D2dPoint2F {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dQuadBezierSegment {
+    pub point1: D2dPoint2F = D2dPoint2F {}
+    pub point2: D2dPoint2F = D2dPoint2F {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dArcSegment {
+    pub point: D2dPoint2F = D2dPoint2F {}
+    pub size: D2dSizeF = D2dSizeF {}
+    pub rotation_angle: f32 = 0.0f32
+    pub sweep_direction: u32 = 0u32
+    pub arc_size: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dBrushProperties {
+    pub opacity: f32 = 1.0f32
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dBitmapBrushProperties {
+    pub extend_mode_x: u32 = 0u32
+    pub extend_mode_y: u32 = 0u32
+    pub interpolation_mode: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dLinearGradientBrushProperties {
+    pub start_point: D2dPoint2F = D2dPoint2F {}
+    pub end_point: D2dPoint2F = D2dPoint2F {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dRadialGradientBrushProperties {
+    pub center: D2dPoint2F = D2dPoint2F {}
+    pub gradient_origin_offset: D2dPoint2F = D2dPoint2F {}
+    pub radius_x: f32 = 0.0f32
+    pub radius_y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dGradientStop {
+    pub position: f32 = 0.0f32
+    pub color: D2dColorF = D2dColorF {}
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dStrokeStyleProperties {
+    pub start_cap: u32 = 0u32
+    pub end_cap: u32 = 0u32
+    pub dash_cap: u32 = 0u32
+    pub line_join: u32 = 0u32
+    pub miter_limit: f32 = 10.0f32
+    pub dash_style: u32 = 0u32
+    pub dash_offset: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dStrokeStyleProperties1 {
+    pub base: D2dStrokeStyleProperties = D2dStrokeStyleProperties {}
+    pub transform_type: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dBitmapProperties {
+    pub pixel_format: D2dPixelFormat = D2dPixelFormat {}
+    pub dpi_x: f32 = 0.0f32
+    pub dpi_y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dImageBrushProperties {
+    pub source_rectangle: D2dRectF = D2dRectF {}
+    pub extend_mode_x: u32 = 0u32
+    pub extend_mode_y: u32 = 0u32
+    pub interpolation_mode: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dBitmapProperties1 {
+    pub pixel_format: D2dPixelFormat = D2dPixelFormat {}
+    pub dpi_x: f32 = 0.0f32
+    pub dpi_y: f32 = 0.0f32
+    pub bitmap_options: u32 = 0u32
+    pub color_context_va: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dRenderTargetProperties {
+    pub rt_type: u32 = 0u32
+    pub pixel_format: D2dPixelFormat = D2dPixelFormat {}
+    pub dpi_x: f32 = 0.0f32
+    pub dpi_y: f32 = 0.0f32
+    pub usage: u32 = 0u32
+    pub min_level: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dHwndRenderTargetProperties {
+    pub hwnd: u64 = 0u64
+    pub pixel_size: D2dSizeU = D2dSizeU {}
+    pub present_options: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dDrawingStateDescription {
+    pub antialias_mode: u32 = 0u32
+    pub text_antialias_mode: u32 = 0u32
+    pub tag1: u64 = 0u64
+    pub tag2: u64 = 0u64
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct D2dTriangle {
+    pub point1: D2dPoint2F = D2dPoint2F {}
+    pub point2: D2dPoint2F = D2dPoint2F {}
+    pub point3: D2dPoint2F = D2dPoint2F {}
+}
+
+/// `D2D1_LAYER_PARAMETERS` (72 B on Win64; omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct D2dLayerParameters {
+    pub content_bounds: D2dRectF = D2dRectF {}
+    pub geometric_mask_va: u64 = 0u64
+    pub mask_antialias_mode: u32 = 0u32
+    pub mask_transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+    pub opacity: f32 = 1.0f32
+    pub opacity_brush_va: u64 = 0u64
+    pub layer_options: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DWriteGlyphRunRaw {
+    font_face_va: u64 = 0u64
+    font_em_size: f32 = 0.0f32
+    glyph_count: u32 = 0u32
+    glyph_indices_va: u64 = 0u64
+    glyph_advances_va: u64 = 0u64
+    glyph_offsets_va: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Registration & Win64 ABI dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported data symbol descriptor (empty for `win32_d2d1_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Win64 call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`) plus the low 64
+/// IEEE-754 bits of `xmm0..xmm3` for floating-point parameters (72 B; omits `Copy`).
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Win64 return value produced by `dispatch_va` / `dispatch_va_with_host` (24 B).
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_hr(hr: i32) -> DispatchResult {
+    DispatchResult { rax: hr_to_rax(hr), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_f32(v: f32) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// COM interface classes (`28` distinct shared vtables)
+// ---------------------------------------------------------------------------
+
+/// Concrete COM interface class hosted inside `D2d1ExtState`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ComKind {
+    Factory2
+    Device1
+    RtGeneric
+    RtBitmap
+    RtHwnd
+    RtDc
+    DeviceContext1
+    Bitmap1
+    GradStops
+    SolidBrush
+    LinearBrush
+    RadialBrush
+    BitmapBrush1
+    ImageBrush
+    StrokeStyle1
+    GeomSink
+    RectGeom
+    RoundedRectGeom
+    EllipseGeom
+    GeomGroup
+    TransformedGeom
+    PathGeom1
+    Layer
+    DrawingStateBlock
+    TessSink
+    Mesh
+    ColorContext
+    GeomRealization
+}
+
+pub fn ComKind.ordinal(k: ComKind) -> u64 {
+    match k {
+        .Factory2 => 0u64
+        .Device1 => 1u64
+        .RtGeneric => 2u64
+        .RtBitmap => 3u64
+        .RtHwnd => 4u64
+        .RtDc => 5u64
+        .DeviceContext1 => 6u64
+        .Bitmap1 => 7u64
+        .GradStops => 8u64
+        .SolidBrush => 9u64
+        .LinearBrush => 10u64
+        .RadialBrush => 11u64
+        .BitmapBrush1 => 12u64
+        .ImageBrush => 13u64
+        .StrokeStyle1 => 14u64
+        .GeomSink => 15u64
+        .RectGeom => 16u64
+        .RoundedRectGeom => 17u64
+        .EllipseGeom => 18u64
+        .GeomGroup => 19u64
+        .TransformedGeom => 20u64
+        .PathGeom1 => 21u64
+        .Layer => 22u64
+        .DrawingStateBlock => 23u64
+        .TessSink => 24u64
+        .Mesh => 25u64
+        .ColorContext => 26u64
+        .GeomRealization => 27u64
+    }
+}
+
+pub fn ComKind.vtable_len(k: ComKind) -> u64 {
+    match k {
+        .Factory2 => VT_LEN_FACTORY2
+        .Device1 => VT_LEN_DEVICE1
+        .RtGeneric => VT_LEN_RT_GENERIC
+        .RtBitmap => VT_LEN_RT_BITMAP
+        .RtHwnd => VT_LEN_RT_HWND
+        .RtDc => VT_LEN_RT_DC
+        .DeviceContext1 => VT_LEN_DEVICE_CONTEXT1
+        .Bitmap1 => VT_LEN_BITMAP1
+        .GradStops => VT_LEN_GRAD_STOPS
+        .SolidBrush => VT_LEN_SOLID_BRUSH
+        .LinearBrush => VT_LEN_LINEAR_BRUSH
+        .RadialBrush => VT_LEN_RADIAL_BRUSH
+        .BitmapBrush1 => VT_LEN_BITMAP_BRUSH1
+        .ImageBrush => VT_LEN_IMAGE_BRUSH
+        .StrokeStyle1 => VT_LEN_STROKE_STYLE1
+        .GeomSink => VT_LEN_GEOM_SINK
+        .RectGeom => VT_LEN_RECT_GEOM
+        .RoundedRectGeom => VT_LEN_ROUNDED_RECT_GEOM
+        .EllipseGeom => VT_LEN_ELLIPSE_GEOM
+        .GeomGroup => VT_LEN_GEOM_GROUP
+        .TransformedGeom => VT_LEN_TRANSFORMED_GEOM
+        .PathGeom1 => VT_LEN_PATH_GEOM1
+        .Layer => VT_LEN_LAYER
+        .DrawingStateBlock => VT_LEN_DRAWING_STATE_BLOCK
+        .TessSink => VT_LEN_TESS_SINK
+        .Mesh => VT_LEN_MESH
+        .ColorContext => VT_LEN_COLOR_CONTEXT
+        .GeomRealization => VT_LEN_GEOM_REALIZATION
+    }
+}
+
+pub fn ComKind.vtable_base(k: ComKind) -> u64 {
+    match k {
+        .Factory2 => VT_BASE_FACTORY2
+        .Device1 => VT_BASE_DEVICE1
+        .RtGeneric => VT_BASE_RT_GENERIC
+        .RtBitmap => VT_BASE_RT_BITMAP
+        .RtHwnd => VT_BASE_RT_HWND
+        .RtDc => VT_BASE_RT_DC
+        .DeviceContext1 => VT_BASE_DEVICE_CONTEXT1
+        .Bitmap1 => VT_BASE_BITMAP1
+        .GradStops => VT_BASE_GRAD_STOPS
+        .SolidBrush => VT_BASE_SOLID_BRUSH
+        .LinearBrush => VT_BASE_LINEAR_BRUSH
+        .RadialBrush => VT_BASE_RADIAL_BRUSH
+        .BitmapBrush1 => VT_BASE_BITMAP_BRUSH1
+        .ImageBrush => VT_BASE_IMAGE_BRUSH
+        .StrokeStyle1 => VT_BASE_STROKE_STYLE1
+        .GeomSink => VT_BASE_GEOM_SINK
+        .RectGeom => VT_BASE_RECT_GEOM
+        .RoundedRectGeom => VT_BASE_ROUNDED_RECT_GEOM
+        .EllipseGeom => VT_BASE_ELLIPSE_GEOM
+        .GeomGroup => VT_BASE_GEOM_GROUP
+        .TransformedGeom => VT_BASE_TRANSFORMED_GEOM
+        .PathGeom1 => VT_BASE_PATH_GEOM1
+        .Layer => VT_BASE_LAYER
+        .DrawingStateBlock => VT_BASE_DRAWING_STATE_BLOCK
+        .TessSink => VT_BASE_TESS_SINK
+        .Mesh => VT_BASE_MESH
+        .ColorContext => VT_BASE_COLOR_CONTEXT
+        .GeomRealization => VT_BASE_GEOM_REALIZATION
+    }
+}
+
+pub fn ComKind.is_render_target(k: ComKind) -> bool {
+    match k {
+        .RtGeneric | .RtBitmap | .RtHwnd | .RtDc | .DeviceContext1 => true
+        _ => false
+    }
+}
+
+pub fn ComKind.is_brush(k: ComKind) -> bool {
+    match k {
+        .SolidBrush | .LinearBrush | .RadialBrush | .BitmapBrush1 | .ImageBrush => true
+        _ => false
+    }
+}
+
+pub fn ComKind.is_geometry(k: ComKind) -> bool {
+    match k {
+        .RectGeom | .RoundedRectGeom | .EllipseGeom | .GeomGroup | .TransformedGeom | .PathGeom1 => true
+        _ => false
+    }
+}
+
+pub fn ComKind.supports_iid(k: ComKind, iid: port_bytes.Guid) -> bool {
+    if iid == IID_IUNKNOWN { return true }
+    match k {
+        .Factory2 => iid == IID_ID2D1_FACTORY || iid == IID_ID2D1_FACTORY1 || iid == IID_ID2D1_FACTORY2
+        .Device1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_DEVICE || iid == IID_ID2D1_DEVICE1
+        .RtGeneric => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET
+        .RtBitmap => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET || iid == IID_ID2D1_BITMAP_RENDER_TARGET
+        .RtHwnd => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET || iid == IID_ID2D1_HWND_RENDER_TARGET
+        .RtDc => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET || iid == IID_ID2D1_DC_RENDER_TARGET
+        .DeviceContext1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET || iid == IID_ID2D1_DEVICE_CONTEXT || iid == IID_ID2D1_DEVICE_CONTEXT1
+        .Bitmap1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_IMAGE || iid == IID_ID2D1_BITMAP || iid == IID_ID2D1_BITMAP1
+        .GradStops => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GRADIENT_STOP_COLLECTION
+        .SolidBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_SOLID_COLOR_BRUSH
+        .LinearBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_LINEAR_GRADIENT_BRUSH
+        .RadialBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_RADIAL_GRADIENT_BRUSH
+        .BitmapBrush1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_BITMAP_BRUSH || iid == IID_ID2D1_BITMAP_BRUSH1
+        .ImageBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_IMAGE_BRUSH
+        .StrokeStyle1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_STROKE_STYLE || iid == IID_ID2D1_STROKE_STYLE1
+        .GeomSink => iid == IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK || iid == IID_ID2D1_GEOMETRY_SINK
+        .RectGeom => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_RECTANGLE_GEOMETRY
+        .RoundedRectGeom => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_ROUNDED_RECTANGLE_GEOMETRY
+        .EllipseGeom => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_ELLIPSE_GEOMETRY
+        .GeomGroup => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_GEOMETRY_GROUP
+        .TransformedGeom => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_TRANSFORMED_GEOMETRY
+        .PathGeom1 => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_PATH_GEOMETRY || iid == IID_ID2D1_PATH_GEOMETRY1
+        .Layer => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_LAYER
+        .DrawingStateBlock => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_DRAWING_STATE_BLOCK
+        .TessSink => iid == IID_ID2D1_TESSELLATION_SINK
+        .Mesh => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_MESH
+        .ColorContext => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_COLOR_CONTEXT
+        .GeomRealization => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY_REALIZATION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric helpers (trap-free clamping, saturation, IEEE-754 total ordering)
+// ---------------------------------------------------------------------------
+
+priv const SQRT_2_F32: f32 = 1.414_213_5f32
+priv const DEG_TO_RAD_F32: f32 = std.f32.PI / 180.0f32
+
+priv fn to_radians_f32(deg: f32) -> f32 {
+    deg * DEG_TO_RAD_F32
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) { return lo }
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(x) { return lo }
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) { return b }
+    if std.f32.is_nan(b) { return a }
+    if a > b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    if b <= 0i32 { return 0i32 }
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+priv fn f32_to_i32(x: f32) -> i32 {
+    if std.f32.is_nan(x) { return 0i32 }
+    std.f32.to_i32_sat(x)
+}
+
+priv fn f32_to_u32(x: f32) -> u32 {
+    if std.f32.is_nan(x) || x <= 0.0f32 { return 0u32 }
+    std.f32.to_u32_sat(x)
+}
+
+priv fn f32_to_u8_unit(x: f32) -> u8 {
+    let c = clamp_f32(x, 0.0f32, 1.0f32)
+    let v = f32_to_u32(c * 255.0f32 + 0.5f32)
+    if v >= 255u32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn f64_to_i64_sat(x: f64) -> i64 {
+    if std.f64.is_nan(x) { return 0i64 }
+    if x >= 9_223_372_036_854_774_784.0f64 { return std.i64.MAX }
+    if x <= -9_223_372_036_854_775_808.0f64 { return std.i64.MIN }
+    x.to_i64()
+}
+
+priv fn f32_sort_key(x: f32) -> i32 {
+    let bits = std.f32.to_bits(x)
+    let signed = bits.cast_signed()
+    let mask = ((signed >> 31i32).cast_unsigned() >> 1u32).cast_signed()
+    signed ^ mask
+}
+
+priv fn cmp_f32(a: f32, b: f32) -> Ordering {
+    let ka = f32_sort_key(a)
+    let kb = f32_sort_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+priv fn f64_sort_key(x: f64) -> i64 {
+    let bits = std.f64.to_bits(x)
+    let signed = bits.cast_signed()
+    let mask = ((signed >> 63i64).cast_unsigned() >> 1u64).cast_signed()
+    signed ^ mask
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    let ka = f64_sort_key(a)
+    let kb = f64_sort_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64_pair(a: (i64, i64), b: (i64, i64)) -> Ordering {
+    let c = cmp_i64(a.0, b.0)
+    if c is .Equal { cmp_i64(a.1, b.1) } else { c }
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > std.u32.MAX.to_u64() { std.u32.MAX } else { s.to_u32() }
+}
+
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+priv fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}

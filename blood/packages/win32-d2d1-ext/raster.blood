@@ -1,0 +1,1261 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/raster.rs and
+// Wine 12.0-rc2 dlls/d2d1/brush.c.
+// Copyright 2014 Henri Verbeet for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// RGBA32/BGRA32/A8 pixel surface, scanline rasterizer, `ID2D1Bitmap1`,
+/// `ID2D1GradientStopCollection`, and Direct2D brushes (`Solid`,
+/// `LinearGradient`, `RadialGradient`, `Bitmap1`, `Image`) for `win32_d2d1_ext`.
+namespace win32_d2d1_ext
+
+// ---------------------------------------------------------------------------
+// Pixel surface & compositing engine
+// ---------------------------------------------------------------------------
+
+priv struct Surface {
+    width: u32
+    height: u32
+    pixel_format: D2dPixelFormat
+    dpi_x: f32
+    dpi_y: f32
+    data: Vec<u8>
+    mapped_va: u64
+    mapped_len: u64
+    mapped_options: u32
+}
+
+priv fn normalize_pixel_format(pf: D2dPixelFormat) -> D2dPixelFormat {
+    D2dPixelFormat {
+        format: if pf.format == DXGI_FORMAT_UNKNOWN { DXGI_FORMAT_R8G8B8A8_UNORM } else { pf.format }
+        alpha_mode: if pf.alpha_mode == D2D1_ALPHA_MODE_UNKNOWN { D2D1_ALPHA_MODE_PREMULTIPLIED } else { pf.alpha_mode }
+    }
+}
+
+priv fn surface_new(width: u32, height: u32, pf_in: D2dPixelFormat, dpi_x: f32, dpi_y: f32) -> Surface {
+    let pf = normalize_pixel_format(pf_in)
+    let bpp = if pf.format == DXGI_FORMAT_A8_UNORM { 1u64 } else { 4u64 }
+    let len = match checked_mul_u64(width.to_u64(), height.to_u64()) {
+        .Some(px) => match checked_mul_u64(px, bpp) {
+            .Some(b) => if b <= MAX_PROFILE_BYTES { b } else { 0u64 }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let w_eff = if width == 0u32 || height == 0u32 || len > 0u64 { width } else { 0u32 }
+    let h_eff = if width == 0u32 || height == 0u32 || len > 0u64 { height } else { 0u32 }
+    Surface {
+        width: w_eff
+        height: h_eff
+        pixel_format: pf
+        dpi_x: if dpi_x > 0.0f32 && std.f32.is_finite(dpi_x) { dpi_x } else { DEFAULT_DPI }
+        dpi_y: if dpi_y > 0.0f32 && std.f32.is_finite(dpi_y) { dpi_y } else { DEFAULT_DPI }
+        data: Vec.zeroed_u8(len)
+        mapped_va: 0u64
+        mapped_len: 0u64
+        mapped_options: 0u32
+    }
+}
+
+priv fn surface_clone(s: Surface) -> Surface {
+    Surface {
+        width: s.width
+        height: s.height
+        pixel_format: s.pixel_format
+        dpi_x: s.dpi_x
+        dpi_y: s.dpi_y
+        data: s.data.clone()
+        mapped_va: 0u64
+        mapped_len: 0u64
+        mapped_options: 0u32
+    }
+}
+
+priv fn surface_bpp(s: Surface) -> u64 {
+    if s.pixel_format.format == DXGI_FORMAT_A8_UNORM { 1u64 } else { 4u64 }
+}
+
+priv fn surface_pitch(s: Surface) -> u64 {
+    s.width.to_u64() * surface_bpp(s)
+}
+
+priv fn surface_is_bgra(s: Surface) -> bool {
+    s.pixel_format.format == DXGI_FORMAT_B8G8R8A8_UNORM
+}
+
+priv fn surface_resize_by_id(mut st: D2d1ExtState, sid: u32, width: u32, height: u32) needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_in) = st.surfaces.remove(sid) else { return }
+    let slot = move slot_in
+    let old_map = slot.surface.mapped_va
+    let bpp = surface_bpp(slot.surface)
+    let len = match checked_mul_u64(width.to_u64(), height.to_u64()) {
+        .Some(px) => match checked_mul_u64(px, bpp) {
+            .Some(b) => if b <= MAX_PROFILE_BYTES { b } else { 0u64 }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    if len == 0u64 && width > 0u32 && height > 0u32 {
+        st.surfaces.insert(sid, move slot)
+        return
+    }
+    slot.surface.width = width
+    slot.surface.height = height
+    slot.surface.data = Vec.zeroed_u8(len)
+    slot.surface.mapped_va = 0u64
+    slot.surface.mapped_len = 0u64
+    slot.surface.mapped_options = 0u32
+    st.surfaces.insert(sid, move slot)
+    heap_free(mut st, old_map)
+}
+
+priv fn surface_get_pixel_raw(s: Surface, x: u32, y: u32) -> (f32, f32, f32, f32) {
+    let bpp = surface_bpp(s)
+    let idx = (y.to_u64() * s.width.to_u64() + x.to_u64()) * bpp
+    if bpp == 1u64 {
+        if idx >= s.data.len() { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+        return (0.0f32, 0.0f32, 0.0f32, s.data[idx].to_f32() / 255.0f32)
+    }
+    if idx + 4u64 > s.data.len() { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let p0 = s.data[idx].to_f32() / 255.0f32
+    let p1 = s.data[idx + 1u64].to_f32() / 255.0f32
+    let p2 = s.data[idx + 2u64].to_f32() / 255.0f32
+    let p3 = s.data[idx + 3u64].to_f32() / 255.0f32
+    if surface_is_bgra(s) { (p2, p1, p0, p3) } else { (p0, p1, p2, p3) }
+}
+
+priv fn surface_get_pixel_straight(s: Surface, x: u32, y: u32) -> (f32, f32, f32, f32) {
+    let (r, g, b, a) = surface_get_pixel_raw(s, x, y)
+    if s.pixel_format.alpha_mode == D2D1_ALPHA_MODE_PREMULTIPLIED && a > 1.0e-6f32 {
+        (min_f32(r / a, 1.0f32), min_f32(g / a, 1.0f32), min_f32(b / a, 1.0f32), a)
+    } else if s.pixel_format.alpha_mode == D2D1_ALPHA_MODE_IGNORE {
+        (r, g, b, 1.0f32)
+    } else {
+        (r, g, b, a)
+    }
+}
+
+priv fn surface_set_pixel_raw(mut s: Surface, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
+    let bpp = surface_bpp(s)
+    let idx = (y.to_u64() * s.width.to_u64() + x.to_u64()) * bpp
+    if bpp == 1u64 {
+        if idx < s.data.len() { s.data[idx] = f32_to_u8_unit(a) }
+        return
+    }
+    if idx + 4u64 > s.data.len() { return }
+    let ru = f32_to_u8_unit(r)
+    let gu = f32_to_u8_unit(g)
+    let bu = f32_to_u8_unit(b)
+    let au = f32_to_u8_unit(a)
+    if surface_is_bgra(s) {
+        s.data[idx] = bu
+        s.data[idx + 1u64] = gu
+        s.data[idx + 2u64] = ru
+        s.data[idx + 3u64] = au
+    } else {
+        s.data[idx] = ru
+        s.data[idx + 1u64] = gu
+        s.data[idx + 2u64] = bu
+        s.data[idx + 3u64] = au
+    }
+}
+
+priv fn surface_clear_rect(mut s: Surface, c: D2dColorF, clip: (i32, i32, i32, i32)) {
+    let w = s.width.to_i32()
+    let h = s.height.to_i32()
+    let x0 = clamp_i32(clip.0, 0i32, w).to_u32()
+    let y0 = clamp_i32(clip.1, 0i32, h).to_u32()
+    let x1 = clamp_i32(clip.2, 0i32, w).to_u32()
+    let y1 = clamp_i32(clip.3, 0i32, h).to_u32()
+    if x0 >= x1 || y0 >= y1 { return }
+    let cr = clamp_f32(c.r, 0.0f32, 1.0f32)
+    let cg = clamp_f32(c.g, 0.0f32, 1.0f32)
+    let cb = clamp_f32(c.b, 0.0f32, 1.0f32)
+    let ca = clamp_f32(c.a, 0.0f32, 1.0f32)
+    let (rr, rg, rb, ra) = if s.pixel_format.alpha_mode == D2D1_ALPHA_MODE_PREMULTIPLIED {
+        (cr * ca, cg * ca, cb * ca, ca)
+    } else if s.pixel_format.alpha_mode == D2D1_ALPHA_MODE_IGNORE {
+        (cr, cg, cb, 1.0f32)
+    } else {
+        (cr, cg, cb, ca)
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            surface_set_pixel_raw(mut s, x, y, rr, rg, rb, ra)
+        }
+    }
+}
+
+priv fn surface_blend_pixel(
+    mut s: Surface,
+    x: u32,
+    y: u32,
+    src: (f32, f32, f32, f32),
+    cov: f32,
+    blend_mode: u32,
+) {
+    if cov <= 0.0f32 { return }
+    let sr = clamp_f32(src.0, 0.0f32, 1.0f32)
+    let sg = clamp_f32(src.1, 0.0f32, 1.0f32)
+    let sb = clamp_f32(src.2, 0.0f32, 1.0f32)
+    let sa = clamp_f32(src.3, 0.0f32, 1.0f32)
+    let eff_a = clamp_f32(sa * cov, 0.0f32, 1.0f32)
+    let am = s.pixel_format.alpha_mode
+
+    if blend_mode == D2D1_PRIMITIVE_BLEND_COPY {
+        if am == D2D1_ALPHA_MODE_PREMULTIPLIED {
+            surface_set_pixel_raw(mut s, x, y, sr * eff_a, sg * eff_a, sb * eff_a, eff_a)
+        } else if am == D2D1_ALPHA_MODE_IGNORE {
+            surface_set_pixel_raw(mut s, x, y, sr * cov, sg * cov, sb * cov, 1.0f32)
+        } else {
+            surface_set_pixel_raw(mut s, x, y, sr, sg, sb, eff_a)
+        }
+        return
+    }
+    if eff_a <= 0.0f32 { return }
+    let (dr, dg, db, da) = surface_get_pixel_raw(s, x, y)
+    let inv = 1.0f32 - eff_a
+    if am == D2D1_ALPHA_MODE_PREMULTIPLIED {
+        surface_set_pixel_raw(mut s, x, y, sr * eff_a + dr * inv, sg * eff_a + dg * inv, sb * eff_a + db * inv, eff_a + da * inv)
+    } else if am == D2D1_ALPHA_MODE_IGNORE {
+        surface_set_pixel_raw(mut s, x, y, sr * eff_a + dr * inv, sg * eff_a + dg * inv, sb * eff_a + db * inv, 1.0f32)
+    } else {
+        let out_a = eff_a + da * inv
+        if out_a <= 1.0e-6f32 {
+            surface_set_pixel_raw(mut s, x, y, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            let k = da * inv
+            surface_set_pixel_raw(
+                mut s, x, y,
+                (sr * eff_a + dr * k) / out_a,
+                (sg * eff_a + dg * k) / out_a,
+                (sb * eff_a + db * k) / out_a,
+                out_a,
+            )
+        }
+    }
+}
+
+priv fn surface_pixels_per_unit(s: Surface, unit_mode: u32) -> (f32, f32) {
+    if unit_mode == D2D1_UNIT_MODE_PIXELS {
+        (1.0f32, 1.0f32)
+    } else {
+        (s.dpi_x / DEFAULT_DPI, s.dpi_y / DEFAULT_DPI)
+    }
+}
+
+priv fn wrap_coord(c: i32, origin: i32, stop: i32, mode: u32) -> u32 {
+    let rel = sat_sub_i32(c, origin)
+    let limit = stop - origin
+    let off = match mode {
+        D2D1_EXTEND_MODE_WRAP => rem_euclid_i32(rel, limit)
+        D2D1_EXTEND_MODE_MIRROR => {
+            let period = limit * 2i32
+            let m = rem_euclid_i32(rel, period)
+            if m < limit { m } else { period - 1i32 - m }
+        }
+        _ => clamp_i32(rel, 0i32, limit - 1i32)
+    }
+    (origin + off).to_u32()
+}
+
+priv fn cubic_weights(t: f32) -> (f32, f32, f32, f32) {
+    let tt = t * t
+    let ttt = tt * t
+    (
+        -0.5f32 * t + tt - 0.5f32 * ttt,
+        1.0f32 - 2.5f32 * tt + 1.5f32 * ttt,
+        0.5f32 * t + 2.0f32 * tt - 1.5f32 * ttt,
+        0.5f32 * (ttt - tt),
+    )
+}
+
+priv fn surface_sample_region(
+    s: Surface,
+    x: f32,
+    y: f32,
+    ex_x: u32,
+    ex_y: u32,
+    interp: u32,
+    clip_region: Option<D2dRectF>,
+) -> (f32, f32, f32, f32) {
+    if s.width == 0u32 || s.height == 0u32 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let sw = s.width.to_i32()
+    let sh = s.height.to_i32()
+    let (l, t, r, b) = match clip_region {
+        .Some(rect) => (
+            max_i32(f32_to_i32(std.f32.floor(rect.left)), 0i32),
+            max_i32(f32_to_i32(std.f32.floor(rect.top)), 0i32),
+            min_i32(f32_to_i32(std.f32.ceil(rect.right)), sw),
+            min_i32(f32_to_i32(std.f32.ceil(rect.bottom)), sh),
+        )
+        .None => (0i32, 0i32, sw, sh)
+    }
+    if l >= r || t >= b { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    if interp == D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR {
+        return surface_get_pixel_straight(
+            s,
+            wrap_coord(f32_to_i32(std.f32.floor(x)), l, r, ex_x),
+            wrap_coord(f32_to_i32(std.f32.floor(y)), t, b, ex_y),
+        )
+    }
+    let fx = x - 0.5f32
+    let fy = y - 0.5f32
+    let x0 = f32_to_i32(std.f32.floor(fx))
+    let y0 = f32_to_i32(std.f32.floor(fy))
+    let tx = clamp_f32(fx - x0.to_f32(), 0.0f32, 1.0f32)
+    let ty = clamp_f32(fy - y0.to_f32(), 0.0f32, 1.0f32)
+    if interp == 2u32 || interp == 5u32 {
+        let (wy0, wy1, wy2, wy3) = cubic_weights(ty)
+        let (wx0, wx1, wx2, wx3) = cubic_weights(tx)
+        let wys: [f32; 4] = [wy0, wy1, wy2, wy3]
+        let wxs: [f32; 4] = [wx0, wx1, wx2, wx3]
+        let or = 0.0f32
+        let og = 0.0f32
+        let ob = 0.0f32
+        let oa = 0.0f32
+        for row in 0u64..4u64 {
+            let yw = wys[row]
+            let iy = wrap_coord(sat_add_i32(y0, row.to_i32() - 1i32), t, b, ex_y)
+            for col in 0u64..4u64 {
+                let w = wxs[col] * yw
+                let ix = wrap_coord(sat_add_i32(x0, col.to_i32() - 1i32), l, r, ex_x)
+                let c = surface_get_pixel_straight(s, ix, iy)
+                or = or + c.0 * w
+                og = og + c.1 * w
+                ob = ob + c.2 * w
+                oa = oa + c.3 * w
+            }
+        }
+        return (clamp_f32(or, 0.0f32, 1.0f32), clamp_f32(og, 0.0f32, 1.0f32), clamp_f32(ob, 0.0f32, 1.0f32), clamp_f32(oa, 0.0f32, 1.0f32))
+    }
+    let ix0 = wrap_coord(x0, l, r, ex_x)
+    let ix1 = wrap_coord(sat_add_i32(x0, 1i32), l, r, ex_x)
+    let iy0 = wrap_coord(y0, t, b, ex_y)
+    let iy1 = wrap_coord(sat_add_i32(y0, 1i32), t, b, ex_y)
+    let c00 = surface_get_pixel_straight(s, ix0, iy0)
+    let c10 = surface_get_pixel_straight(s, ix1, iy0)
+    let c01 = surface_get_pixel_straight(s, ix0, iy1)
+    let c11 = surface_get_pixel_straight(s, ix1, iy1)
+    let itx = 1.0f32 - tx
+    let ity = 1.0f32 - ty
+    (
+        (c00.0 * itx + c10.0 * tx) * ity + (c01.0 * itx + c11.0 * tx) * ty,
+        (c00.1 * itx + c10.1 * tx) * ity + (c01.1 * itx + c11.1 * tx) * ty,
+        (c00.2 * itx + c10.2 * tx) * ity + (c01.2 * itx + c11.2 * tx) * ty,
+        (c00.3 * itx + c10.3 * tx) * ity + (c01.3 * itx + c11.3 * tx) * ty,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Brush evaluation & scanline rasterizer
+// ---------------------------------------------------------------------------
+
+priv struct GradientStopCollectionData {
+    stops: Vec<D2dGradientStop>
+    gamma: u32
+    extend_mode: u32
+}
+
+priv fn grad_stops_sample(gs: GradientStopCollectionData, t_raw: f32) -> (f32, f32, f32, f32) {
+    let n = gs.stops.len()
+    if n == 0u64 { return (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    let t = match gs.extend_mode {
+        D2D1_EXTEND_MODE_WRAP => std.f32.rem_euclid(t_raw, 1.0f32)
+        D2D1_EXTEND_MODE_MIRROR => {
+            let m = std.f32.rem_euclid(t_raw, 2.0f32)
+            if m <= 1.0f32 { m } else { 2.0f32 - m }
+        }
+        _ => clamp_f32(t_raw, 0.0f32, 1.0f32)
+    }
+    let first = gs.stops[0u64]
+    if t <= first.position { return (first.color.r, first.color.g, first.color.b, first.color.a) }
+    let last = gs.stops[n - 1u64]
+    if t >= last.position { return (last.color.r, last.color.g, last.color.b, last.color.a) }
+    for i in 0u64..(n - 1u64) {
+        let a = gs.stops[i]
+        let b = gs.stops[i + 1u64]
+        if t >= a.position && t <= b.position {
+            let span = b.position - a.position
+            let frac = if span > 1.0e-6f32 { (t - a.position) / span } else { 0.0f32 }
+            return (
+                a.color.r + (b.color.r - a.color.r) * frac,
+                a.color.g + (b.color.g - a.color.g) * frac,
+                a.color.b + (b.color.b - a.color.b) * frac,
+                a.color.a + (b.color.a - a.color.a) * frac,
+            )
+        }
+    }
+    (last.color.r, last.color.g, last.color.b, last.color.a)
+}
+
+priv enum BrushEval {
+    Solid((f32, f32, f32, f32))
+    Linear {
+        start: (f32, f32)
+        end: (f32, f32)
+        stops: GradientStopCollectionData
+        inv_brush: D2dMatrix3x2
+        opacity: f32
+    }
+    Radial {
+        center: (f32, f32)
+        origin_offset: (f32, f32)
+        rx: f32
+        ry: f32
+        stops: GradientStopCollectionData
+        inv_brush: D2dMatrix3x2
+        opacity: f32
+    }
+    Bitmap {
+        surface: Surface
+        source: Option<D2dRectF>
+        extend_x: u32
+        extend_y: u32
+        interp: u32
+        inv_brush: D2dMatrix3x2
+        opacity: f32
+    }
+}
+
+priv fn brush_eval_sample(be: BrushEval, wx: f32, wy: f32, unit_mode: u32) -> (f32, f32, f32, f32) {
+    match be {
+        .Solid(c) => c
+        .Linear { start, end, stops, inv_brush, opacity } => {
+            let (bx, by) = inv_brush.transform_point(wx, wy)
+            let dx = end.0 - start.0
+            let dy = end.1 - start.1
+            let len2 = dx * dx + dy * dy
+            let t = if len2 > 1.0e-8f32 { ((bx - start.0) * dx + (by - start.1) * dy) / len2 } else { 0.0f32 }
+            let c = grad_stops_sample(stops, t)
+            (c.0, c.1, c.2, c.3 * opacity)
+        }
+        .Radial { center, origin_offset, rx, ry, stops, inv_brush, opacity } => {
+            let (bx, by) = inv_brush.transform_point(wx, wy)
+            let rxa = max_f32(std.f32.abs(rx), 1.0e-5f32)
+            let rya = max_f32(std.f32.abs(ry), 1.0e-5f32)
+            let px = (bx - center.0) / rxa
+            let py = (by - center.1) / rya
+            let ox = origin_offset.0 / rxa
+            let oy = origin_offset.1 / rya
+            let o_len = std.f32.hypot(ox, oy)
+            if o_len >= 0.999f32 {
+                ox = ox / o_len * 0.999f32
+                oy = oy / o_len * 0.999f32
+            }
+            let vx = px - ox
+            let vy = py - oy
+            let v2 = vx * vx + vy * vy
+            let t = if v2 <= 1.0e-10f32 {
+                0.0f32
+            } else {
+                let ov = ox * vx + oy * vy
+                let o2 = ox * ox + oy * oy
+                let disc = max_f32(ov * ov - v2 * (o2 - 1.0f32), 0.0f32)
+                let s = ((0.0f32 - ov) + std.f32.sqrt(disc)) / v2
+                if s > 1.0e-8f32 { 1.0f32 / s } else { 1.0f32 }
+            }
+            let c = grad_stops_sample(stops, t)
+            (c.0, c.1, c.2, c.3 * opacity)
+        }
+        .Bitmap { surface, source, extend_x, extend_y, interp, inv_brush, opacity } => {
+            let (bx, by) = inv_brush.transform_point(wx, wy)
+            let (sx, sy) = surface_pixels_per_unit(surface, unit_mode)
+            let rect: Option<D2dRectF> = match source {
+                .Some(r) => .Some(D2dRectF { left: r.left * sx, top: r.top * sy, right: r.right * sx, bottom: r.bottom * sy })
+                .None => .None
+            }
+            let c = surface_sample_region(surface, bx * sx, by * sy, extend_x, extend_y, interp, rect)
+            (c.0, c.1, c.2, c.3 * opacity)
+        }
+    }
+}
+
+priv enum ShadeSpec {
+    Brush {
+        inv_total: D2dMatrix3x2
+        unit_mode: u32
+        brush: BrushEval
+        opacity: Option<BrushEval>
+    }
+    OpacityMask {
+        inv_total: D2dMatrix3x2
+        unit_mode: u32
+        brush: BrushEval
+        mask: Surface
+        dr: D2dRectF
+        sr: D2dRectF
+    }
+    Bitmap {
+        inv_total: D2dMatrix3x2
+        src: Surface
+        dr: D2dRectF
+        sr: D2dRectF
+        opacity: f32
+        interp: u32
+    }
+}
+
+priv fn shade_eval(spec: ShadeSpec, px: f32, py: f32) -> (f32, f32, f32, f32) {
+    match spec {
+        .Brush { inv_total, unit_mode, brush, opacity } => {
+            let (wx, wy) = inv_total.transform_point(px, py)
+            let c = brush_eval_sample(brush, wx, wy, unit_mode)
+            match opacity {
+                .Some(ob) => (c.0, c.1, c.2, c.3 * brush_eval_sample(ob, wx, wy, unit_mode).3)
+                .None => c
+            }
+        }
+        .OpacityMask { inv_total, unit_mode, brush, mask, dr, sr } => {
+            let (wx, wy) = inv_total.transform_point(px, py)
+            let dw = max_f32(dr.right - dr.left, 1.0e-5f32)
+            let dh = max_f32(dr.bottom - dr.top, 1.0e-5f32)
+            let u = clamp_f32((wx - dr.left) / dw, 0.0f32, 1.0f32)
+            let v = clamp_f32((wy - dr.top) / dh, 0.0f32, 1.0f32)
+            let ma = surface_sample_region(
+                mask,
+                sr.left + u * (sr.right - sr.left),
+                sr.top + v * (sr.bottom - sr.top),
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                .None,
+            ).3
+            let c = brush_eval_sample(brush, wx, wy, unit_mode)
+            (c.0, c.1, c.2, c.3 * ma)
+        }
+        .Bitmap { inv_total, src, dr, sr, opacity, interp } => {
+            let (wx, wy) = inv_total.transform_point(px, py)
+            let u = (wx - dr.left) / (dr.right - dr.left)
+            let v = (wy - dr.top) / (dr.bottom - dr.top)
+            let c = surface_sample_region(
+                src,
+                sr.left + u * (sr.right - sr.left),
+                sr.top + v * (sr.bottom - sr.top),
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_EXTEND_MODE_CLAMP,
+                interp,
+                .None,
+            )
+            (c.0, c.1, c.2, c.3 * opacity)
+        }
+    }
+}
+
+priv fn rasterize_polygons(
+    mut surface: Surface,
+    subpaths: [SubPath],
+    fill_mode: u32,
+    clip: (i32, i32, i32, i32),
+    aa_mode: u32,
+    blend_mode: u32,
+    spec: ShadeSpec,
+) {
+    let bounds = subpaths_bounds(subpaths)
+    let min_x = max_i32(max_i32(f32_to_i32(std.f32.floor(bounds.left)), clip.0), 0i32)
+    let min_y = max_i32(max_i32(f32_to_i32(std.f32.floor(bounds.top)), clip.1), 0i32)
+    let max_x = min_i32(min_i32(f32_to_i32(std.f32.ceil(bounds.right)), clip.2), surface.width.to_i32())
+    let max_y = min_i32(min_i32(f32_to_i32(std.f32.ceil(bounds.bottom)), clip.3), surface.height.to_i32())
+    if min_x >= max_x || min_y >= max_y { return }
+
+    let row_w = (max_x - min_x).to_u64()
+    let subsamples = if aa_mode == D2D1_ANTIALIAS_MODE_ALIASED { 1u32 } else { 4u32 }
+    let inv_sub = 1.0f32 / subsamples.to_f32()
+    let row_cov: Vec<f32> = Vec.with_capacity(row_w)
+    for _ in 0u64..row_w { row_cov.push(0.0f32) }
+    let crossings: Vec<(f32, i32)> = Vec.new()
+    let min_xf = min_x.to_f32()
+    let row_wf = row_w.to_f32()
+
+    for py in min_y..max_y {
+        for i in 0u64..row_w { row_cov[i] = 0.0f32 }
+        for sub in 0u32..subsamples {
+            let sy = py.to_f32() + (sub.to_f32() + 0.5f32) * inv_sub
+            crossings.clear()
+            for si in 0u64..subpaths.len() {
+                if !subpaths[si].filled { continue }
+                let pts = subpaths[si].points.view_of()
+                let n = pts.len()
+                if n < 3u64 { continue }
+                for i in 0u64..n {
+                    let (x0, y0) = pts[i]
+                    let (x1, y1) = pts[(i + 1u64) % n]
+                    if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
+                        let t = (sy - y0) / (y1 - y0)
+                        crossings.push((x0 + t * (x1 - x0), if y1 > y0 { 1i32 } else { -1i32 }))
+                    }
+                }
+            }
+            if crossings.is_empty() { continue }
+            std.slice.sort_by(mut crossings.view_of_mut()) { a, b => cmp_f32(a.0, b.0) }
+            let winding = 0i32
+            let prev_x = 0.0f32
+            for ci in 0u64..crossings.len() {
+                let (cx, dir) = crossings[ci]
+                let was_in = if fill_mode == D2D1_FILL_MODE_WINDING { winding != 0i32 } else { (winding & 1i32) != 0i32 }
+                winding += dir
+                let is_in = if fill_mode == D2D1_FILL_MODE_WINDING { winding != 0i32 } else { (winding & 1i32) != 0i32 }
+                if was_in {
+                    let l_f = clamp_f32(prev_x - min_xf, 0.0f32, row_wf)
+                    let r_f = clamp_f32(cx - min_xf, 0.0f32, row_wf)
+                    if r_f > l_f {
+                        if aa_mode == D2D1_ANTIALIAS_MODE_ALIASED {
+                            let i0 = f32_to_u32(std.f32.round(l_f)).to_u64()
+                            let i1 = min_u64(f32_to_u32(std.f32.round(r_f)).to_u64(), row_w)
+                            for idx in i0..i1 { row_cov[idx] = 1.0f32 }
+                        } else {
+                            let i0 = f32_to_u32(std.f32.floor(l_f)).to_u64()
+                            let i1 = min_u64(f32_to_u32(std.f32.ceil(r_f)).to_u64(), row_w)
+                            for idx in i0..i1 {
+                                let a = max_f32(l_f, idx.to_f32())
+                                let b = min_f32(r_f, (idx + 1u64).to_f32())
+                                if b > a { row_cov[idx] = row_cov[idx] + (b - a) * inv_sub }
+                            }
+                        }
+                    }
+                }
+                if is_in { prev_x = cx }
+            }
+        }
+        let py_f = py.to_f32() + 0.5f32
+        for idx in 0u64..row_w {
+            let cov = row_cov[idx]
+            if cov > 0.0f32 {
+                let px = (min_x.to_u64() + idx).to_u32()
+                let col = shade_eval(spec, px.to_f32() + 0.5f32, py_f)
+                surface_blend_pixel(mut surface, px, py.to_u32(), col, clamp_f32(cov, 0.0f32, 1.0f32), blend_mode)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM object payloads & lookup helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BitmapData {
+    factory_va: u64
+    surface_id: u32
+    options: u32
+    color_context_va: u64
+}
+
+@derive(Copy)
+priv struct GradStopsObj {
+    factory_va: u64
+    data_id: u32
+}
+
+@derive(Copy)
+priv struct LinearBrushData {
+    start: D2dPoint2F
+    end: D2dPoint2F
+    stops_id: u32
+    stops_va: u64
+}
+
+@derive(Copy)
+priv struct RadialBrushData {
+    center: D2dPoint2F
+    origin_offset: D2dPoint2F
+    rx: f32
+    ry: f32
+    stops_id: u32
+    stops_va: u64
+}
+
+@derive(Copy)
+priv struct BitmapBrushData {
+    bitmap_va: u64
+    surface_id: u32
+    source: Option<D2dRectF>
+    extend_x: u32
+    extend_y: u32
+    interp: u32
+}
+
+@derive(Copy)
+priv enum BrushKind {
+    Solid(D2dColorF)
+    LinearGradient(LinearBrushData)
+    RadialGradient(RadialBrushData)
+    Bitmap(BitmapBrushData)
+}
+
+priv fn brush_kind_com_kind(k: BrushKind) -> ComKind {
+    match k {
+        .Solid(_) => .SolidBrush
+        .LinearGradient(_) => .LinearBrush
+        .RadialGradient(_) => .RadialBrush
+        .Bitmap(bb) => if bb.source.is_some() { .ImageBrush } else { .BitmapBrush1 }
+    }
+}
+
+priv struct BrushData {
+    factory_va: u64
+    opacity: f32
+    transform: D2dMatrix3x2
+    kind: BrushKind
+}
+
+priv fn bitmap_info(st: D2d1ExtState, va: u64) -> Option<(u32, u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, va, .Bitmap1)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .Bitmap1(b) => .Some((b.surface_id, b.options, b.color_context_va)), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn grad_stops_id_by_va(st: D2d1ExtState, va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, va, .GradStops)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .GradStops(g) => .Some(g.data_id), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn brush_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let h = st.resolve_handle(va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .Brush(b) => .Some(b.factory_va), _ => .None }
+        .None => .None
+    }
+}
+
+priv fn brush_snapshot(st: D2d1ExtState, va: u64) -> Option<BrushEval> needs { port_guest_mem.GuestMemSys } {
+    let h = st.resolve_handle(va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Brush(b) => {
+                let op = clamp_f32(b.opacity, 0.0f32, 1.0f32)
+                let inv_brush = b.transform.invert() ?? D2dMatrix3x2.identity()
+                match b.kind {
+                    .Solid(c) => .Some(.Solid((c.r, c.g, c.b, c.a * op)))
+                    .LinearGradient(lg) => {
+                        let stops = match st.grad_stops.get_view(lg.stops_id) {
+                            .Some(gs) => gs.data.clone()
+                            .None => GradientStopCollectionData { stops: Vec.new(), gamma: 0u32, extend_mode: 0u32 }
+                        }
+                        .Some(.Linear { start: (lg.start.x, lg.start.y), end: (lg.end.x, lg.end.y), stops: move stops, inv_brush, opacity: op })
+                    }
+                    .RadialGradient(rg) => {
+                        let stops = match st.grad_stops.get_view(rg.stops_id) {
+                            .Some(gs) => gs.data.clone()
+                            .None => GradientStopCollectionData { stops: Vec.new(), gamma: 0u32, extend_mode: 0u32 }
+                        }
+                        .Some(.Radial {
+                            center: (rg.center.x, rg.center.y)
+                            origin_offset: (rg.origin_offset.x, rg.origin_offset.y)
+                            rx: rg.rx
+                            ry: rg.ry
+                            stops: move stops
+                            inv_brush
+                            opacity: op
+                        })
+                    }
+                    .Bitmap(bb) => {
+                        let surf = clone_surface_by_id(st, bb.surface_id)
+                            ?? surface_new(1u32, 1u32, D2dPixelFormat.default(), DEFAULT_DPI, DEFAULT_DPI)
+                        .Some(.Bitmap {
+                            surface: move surf
+                            source: bb.source
+                            extend_x: bb.extend_x
+                            extend_y: bb.extend_y
+                            interp: bb.interp
+                            inv_brush
+                            opacity: op
+                        })
+                    }
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn alloc_bitmap_com(
+    mut st: D2d1ExtState,
+    factory_va: u64,
+    surface_id: u32,
+    options: u32,
+    color_context_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let va = com_alloc(mut st, .Bitmap1(BitmapData { factory_va, surface_id, options, color_context_va }))?
+    retain_surface(mut st, surface_id)
+    if factory_va != 0u64 { let _ = com_add_ref(mut st, factory_va) }
+    if color_context_va != 0u64 { let _ = retain_any_com(mut st, color_context_va) }
+    .Some(va)
+}
+
+// ---------------------------------------------------------------------------
+// ID2D1Bitmap1 (slots 3..16) & ID2D1GradientStopCollection (slots 3..8)
+// ---------------------------------------------------------------------------
+
+priv fn copy_surface_rect(
+    mut dst: Surface,
+    dp: D2dPoint2U,
+    src: Surface,
+    sr_opt: Option<D2dRectU>,
+) -> i32 {
+    let sr = sr_opt ?? D2dRectU { left: 0u32, top: 0u32, right: src.width, bottom: src.height }
+    if sr.left > sr.right || sr.top > sr.bottom || sr.right > src.width || sr.bottom > src.height {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let cw = sr.right - sr.left
+    let ch = sr.bottom - sr.top
+    if dp.x.to_u64() + cw.to_u64() > dst.width.to_u64() || dp.y.to_u64() + ch.to_u64() > dst.height.to_u64() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    for row in 0u32..ch {
+        for col in 0u32..cw {
+            let px = surface_get_pixel_raw(src, sr.left + col, sr.top + row)
+            surface_set_pixel_raw(mut dst, dp.x + col, dp.y + row, px.0, px.1, px.2, px.3)
+        }
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn bmp_copy_from_surface(
+    mut st: D2d1ExtState,
+    dst_sid: u32,
+    src_sid: u32,
+    dest_pt_va: u64,
+    src_rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(src_clone) = clone_surface_by_id(st, src_sid) else { return win32_abi_core.E_INVALIDARG }
+    let dp = if dest_pt_va != 0u64 { guest_rd_pt2u(dest_pt_va) ?? D2dPoint2U.default() } else { D2dPoint2U.default() }
+    let sr: Option<D2dRectU> = if src_rect_va != 0u64 { guest_rd_rect_u(src_rect_va) } else { .None }
+    let .Some(slot_in) = st.surfaces.remove(dst_sid) else { return win32_abi_core.E_INVALIDARG }
+    let slot = move slot_in
+    let hr = copy_surface_rect(mut slot.surface, dp, src_clone, sr)
+    st.surfaces.insert(dst_sid, move slot)
+    hr
+}
+
+priv fn bmp_copy_from_memory(
+    mut st: D2d1ExtState,
+    dst_sid: u32,
+    dst_rect_va: u64,
+    src_va: u64,
+    pitch: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(slot_in) = st.surfaces.remove(dst_sid) else { return win32_abi_core.E_INVALIDARG }
+    let slot = move slot_in
+    let dr = if dst_rect_va == 0u64 {
+        D2dRectU { left: 0u32, top: 0u32, right: slot.surface.width, bottom: slot.surface.height }
+    } else {
+        match guest_rd_rect_u(dst_rect_va) {
+            .Some(r) => r
+            .None => { st.surfaces.insert(dst_sid, move slot); return win32_abi_core.E_POINTER }
+        }
+    }
+    if dr.left > dr.right || dr.top > dr.bottom || dr.right > slot.surface.width || dr.bottom > slot.surface.height {
+        st.surfaces.insert(dst_sid, move slot)
+        return win32_abi_core.E_INVALIDARG
+    }
+    let bpp = surface_bpp(slot.surface)
+    let row_bytes = (dr.right - dr.left).to_u64() * bpp
+    if pitch.to_u64() < row_bytes {
+        st.surfaces.insert(dst_sid, move slot)
+        return win32_abi_core.E_INVALIDARG
+    }
+    let dst_pitch = surface_pitch(slot.surface)
+    let ch = (dr.bottom - dr.top).to_u64()
+    if row_bytes > 0u64 && ch > 0u64 {
+        for row in 0u64..ch {
+            let .Some(row_src) = guest_rd_bytes(src_va + row * pitch.to_u64(), row_bytes) else {
+                st.surfaces.insert(dst_sid, move slot)
+                return win32_abi_core.E_POINTER
+            }
+            let dst_off = (dr.top.to_u64() + row) * dst_pitch + dr.left.to_u64() * bpp
+            slot.surface.data.copy_from_slice(dst_off, row_src.view_of(), 0u64, row_bytes)
+        }
+    }
+    st.surfaces.insert(dst_sid, move slot)
+    win32_abi_core.S_OK
+}
+
+priv fn bmp_map(mut st: D2d1ExtState, sid: u32, options: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some(slot_in) = st.surfaces.remove(sid) else { return win32_abi_core.E_INVALIDARG }
+    let slot = move slot_in
+    let pitch = surface_pitch(slot.surface).to_u32()
+    let len = slot.surface.data.len()
+    let old_va = slot.surface.mapped_va
+    let bits_va = 0u64
+    if len > 0u64 {
+        if old_va != 0u64 && slot.surface.mapped_len == len {
+            bits_va = old_va
+            old_va = 0u64
+        } else {
+            let .Some(va) = heap_alloc(mut st, len) else {
+                st.surfaces.insert(sid, move slot)
+                return win32_abi_core.E_OUTOFMEMORY
+            }
+            bits_va = va
+        }
+        let _ = guest_wr_bytes(bits_va, slot.surface.data.view_of())
+    }
+    slot.surface.mapped_va = bits_va
+    slot.surface.mapped_len = len
+    slot.surface.mapped_options = options
+    st.surfaces.insert(sid, move slot)
+    if old_va != 0u64 { heap_free(mut st, old_va) }
+    let _ = guest_wr_u32(out_va, pitch)
+    let _ = guest_wr_u32(out_va + 4u64, 0u32)
+    let _ = guest_wr_u64(out_va + 8u64, bits_va)
+    win32_abi_core.S_OK
+}
+
+priv fn bmp_unmap(mut st: D2d1ExtState, sid: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(slot_in) = st.surfaces.remove(sid) else { return win32_abi_core.E_INVALIDARG }
+    let slot = move slot_in
+    let mapped_va = slot.surface.mapped_va
+    let mapped_len = slot.surface.mapped_len
+    let mapped_opts = slot.surface.mapped_options
+    if mapped_va != 0u64 && mapped_len == slot.surface.data.len() && (mapped_opts & D2D1_MAP_OPTIONS_WRITE) != 0u32 {
+        if guest_rd_bytes(mapped_va, mapped_len) is .Some(updated) {
+            slot.surface.data = move updated
+        }
+    }
+    slot.surface.mapped_va = 0u64
+    slot.surface.mapped_len = 0u64
+    slot.surface.mapped_options = 0u32
+    st.surfaces.insert(sid, move slot)
+    heap_free(mut st, mapped_va)
+    win32_abi_core.S_OK
+}
+
+priv fn dispatch_bitmap(
+    mut st: D2d1ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let .Some(h) = com_resolve_kind(st, a.rcx, .Bitmap1) else { return bad_this_result(slot, a) }
+    if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
+    let (fac, sid, opts, cc_va) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Bitmap1(b) => (b.factory_va, b.surface_id, b.options, b.color_context_va)
+            _ => return bad_this_result(slot, a)
+        }
+        .None => return bad_this_result(slot, a)
+    }
+    match slot {
+        3u64 => {
+            if a.rdx != 0u64 {
+                if fac != 0u64 { let _ = com_add_ref(mut st, fac) }
+                let _ = guest_wr_u64(a.rdx, fac)
+            }
+            ret_u64(0u64)
+        }
+        4u64 => {
+            let sz = match st.surfaces.get_view(sid) {
+                .Some(s) => D2dSizeF {
+                    width: s.surface.width.to_f32() * DEFAULT_DPI / s.surface.dpi_x
+                    height: s.surface.height.to_f32() * DEFAULT_DPI / s.surface.dpi_y
+                }
+                .None => D2dSizeF.default()
+            }
+            if a.rdx != 0u64 { let _ = guest_wr_size_f(a.rdx, sz) }
+            ret_u64(a.rdx)
+        }
+        5u64 => {
+            let sz = match st.surfaces.get_view(sid) {
+                .Some(s) => D2dSizeU { width: s.surface.width, height: s.surface.height }
+                .None => D2dSizeU.default()
+            }
+            if a.rdx != 0u64 { let _ = guest_wr_size_u(a.rdx, sz) }
+            ret_u64(a.rdx)
+        }
+        6u64 => {
+            let pf = match st.surfaces.get_view(sid) {
+                .Some(s) => s.surface.pixel_format
+                .None => D2dPixelFormat.default()
+            }
+            if a.rdx != 0u64 { let _ = guest_wr_pf(a.rdx, pf) }
+            ret_u64(a.rdx)
+        }
+        7u64 => {
+            if st.surfaces.get_view(sid) is .Some(s) {
+                if a.rdx != 0u64 { let _ = guest_wr_f32(a.rdx, s.surface.dpi_x) }
+                if a.r8 != 0u64 { let _ = guest_wr_f32(a.r8, s.surface.dpi_y) }
+            }
+            ret_u64(0u64)
+        }
+        8u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(info) = bitmap_info(st, a.r8) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(bmp_copy_from_surface(mut st, sid, info.0, a.rdx, a.r9))
+        }
+        9u64 => {
+            if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some(src_sid) = rt_surface_id(st, a.r8) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            ret_hr(bmp_copy_from_surface(mut st, sid, src_sid, a.rdx, a.r9))
+        }
+        10u64 => ret_hr(bmp_copy_from_memory(mut st, sid, a.rdx, a.r8, low_u32(a.r9)))
+        11u64 => {
+            if a.rdx != 0u64 {
+                if cc_va != 0u64 { let _ = retain_any_com(mut st, cc_va) }
+                let _ = guest_wr_u64(a.rdx, cc_va)
+            }
+            ret_u64(0u64)
+        }
+        12u64 => ret_u32(opts)
+        13u64 => { guest_zero_out_ptr(a.rdx); ret_hr(win32_abi_core.E_NOINTERFACE) }
+        14u64 => ret_hr(bmp_map(mut st, sid, low_u32(a.rdx), a.r8))
+        15u64 => ret_hr(bmp_unmap(mut st, sid))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_grad_stops(
+    mut st: D2d1ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let .Some(h) = com_resolve_kind(st, a.rcx, .GradStops) else { return bad_this_result(slot, a) }
+    if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
+    let (fac, gid) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .GradStops(g) => (g.factory_va, g.data_id), _ => return bad_this_result(slot, a) }
+        .None => return bad_this_result(slot, a)
+    }
+    match slot {
+        3u64 => {
+            if a.rdx != 0u64 {
+                if fac != 0u64 { let _ = com_add_ref(mut st, fac) }
+                let _ = guest_wr_u64(a.rdx, fac)
+            }
+            ret_u64(0u64)
+        }
+        4u64 => ret_u32(match st.grad_stops.get_view(gid) { .Some(g) => g.data.stops.len().to_u32(), .None => 0u32 })
+        5u64 => {
+            if a.rdx != 0u64 {
+                if st.grad_stops.get_view(gid) is .Some(g) {
+                    let n = min_u64(low_u32(a.r8).to_u64(), g.data.stops.len())
+                    for i in 0u64..n {
+                        let _ = guest_wr_grad_stop(a.rdx + i * 20u64, g.data.stops[i])
+                    }
+                }
+            }
+            ret_u64(0u64)
+        }
+        6u64 => ret_u32(match st.grad_stops.get_view(gid) { .Some(g) => g.data.gamma, .None => 0u32 })
+        7u64 => ret_u32(match st.grad_stops.get_view(gid) { .Some(g) => g.data.extend_mode, .None => 0u32 })
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brushes dispatch (Solid 10, Linear 13, Radial 17, Bitmap1 18, Image 18)
+// ---------------------------------------------------------------------------
+
+priv fn brush_set_bitmap(mut st: D2d1ExtState, h: ComHandle, bmp_va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let new_sid = 0u32
+    if bmp_va != 0u64 {
+        let .Some(info) = bitmap_info(st, bmp_va) else { return }
+        new_sid = info.0
+        retain_surface(mut st, new_sid)
+        let _ = retain_any_com(mut st, bmp_va)
+    }
+    let old_va = 0u64
+    let old_sid = 0u32
+    if com_take(mut st, h) is .Some(entry_in) {
+        let entry = move entry_in
+        match move entry.payload { .Brush(b_in) => {
+            let b = move b_in
+            match move b.kind { .Bitmap(bb_in) => {
+                let bb = move bb_in
+                old_va = bb.bitmap_va
+                old_sid = bb.surface_id
+                bb.bitmap_va = bmp_va
+                bb.surface_id = new_sid
+                b.kind = .Bitmap(move bb)
+            }, orig_b_kind => { b.kind = move orig_b_kind } }
+            entry.payload = .Brush(move b)
+        }, orig_entry_payload => { entry.payload = move orig_entry_payload } }
+        com_put(mut st, h, move entry)
+    }
+    release_any_com(mut st, old_va)
+    release_surface(mut st, old_sid)
+}
+
+priv fn dispatch_brush(
+    mut st: D2d1ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let .Some(h) = st.resolve_handle(a.rcx) else { return bad_this_result(slot, a) }
+    let .Some(k) = st.object_kind(a.rcx) else { return bad_this_result(slot, a) }
+    if !k.is_brush() { return bad_this_result(slot, a) }
+    if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
+    if slot < 8u64 {
+        return match slot {
+            3u64 => {
+                if a.rdx != 0u64 {
+                    if brush_factory_va(st, a.rcx) is .Some(f) {
+                        if f != 0u64 { let _ = com_add_ref(mut st, f) }
+                        let _ = guest_wr_u64(a.rdx, f)
+                    }
+                }
+                ret_u64(0u64)
+            }
+            4u64 => {
+                let op = a.f32_arg(1u64)
+                if std.f32.is_finite(op) {
+                    if com_take(mut st, h) is .Some(e_in) {
+                        let e = move e_in
+                        match move e.payload { .Brush(b_in) => {
+                            let b = move b_in
+                            b.opacity = op
+                            e.payload = .Brush(move b)
+                        }, orig_e_payload => { e.payload = move orig_e_payload } }
+                        com_put(mut st, h, move e)
+                    }
+                }
+                ret_u64(0u64)
+            }
+            5u64 => {
+                let mat = if a.rdx == 0u64 { D2dMatrix3x2.identity() } else { guest_rd_matrix(a.rdx) ?? D2dMatrix3x2.identity() }
+                if com_take(mut st, h) is .Some(e_in) {
+                    let e = move e_in
+                    match move e.payload { .Brush(b_in) => {
+                        let b = move b_in
+                        b.transform = mat
+                        e.payload = .Brush(move b)
+                    }, orig_e_payload => { e.payload = move orig_e_payload } }
+                    com_put(mut st, h, move e)
+                }
+                ret_u64(0u64)
+            }
+            6u64 => ret_f32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Brush(b) => b.opacity, _ => 1.0f32 }
+                .None => 1.0f32
+            })
+            7u64 => {
+                if a.rdx != 0u64 {
+                    if st.slots[h.index.to_u64()].entry is .Some(e) {
+                        if e.payload is .Brush(b) { let _ = guest_wr_matrix(a.rdx, b.transform) }
+                    }
+                }
+                ret_u64(0u64)
+            }
+            _ => ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+    }
+    if (k is .BitmapBrush1 && slot == 11u64) || (k is .ImageBrush && slot == 8u64) {
+        brush_set_bitmap(mut st, h, a.rdx)
+        return ret_u64(0u64)
+    }
+    if (k is .BitmapBrush1 && slot == 15u64) || (k is .ImageBrush && slot == 13u64) {
+        if a.rdx != 0u64 {
+            let bva = match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .Brush(b) => match b.kind { .Bitmap(bb) => bb.bitmap_va, _ => 0u64 }
+                    _ => 0u64
+                }
+                .None => 0u64
+            }
+            if bva != 0u64 { let _ = retain_any_com(mut st, bva) }
+            let _ = guest_wr_u64(a.rdx, bva)
+        }
+        return ret_u64(0u64)
+    }
+    if (k is .LinearBrush && slot == 12u64) || (k is .RadialBrush && slot == 16u64) {
+        if a.rdx != 0u64 {
+            let sva = match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .Brush(b) => match b.kind {
+                        .LinearGradient(lg) => lg.stops_va
+                        .RadialGradient(rg) => rg.stops_va
+                        _ => 0u64
+                    }
+                    _ => 0u64
+                }
+                .None => 0u64
+            }
+            if sva != 0u64 { let _ = com_add_ref(mut st, sva) }
+            let _ = guest_wr_u64(a.rdx, sva)
+        }
+        return ret_u64(0u64)
+    }
+    let .Some(entry_in) = com_take(mut st, h) else { return ret_u64(0u64) }
+    let entry = move entry_in
+    let res = ret_u64(0u64)
+    match move entry.payload { .Brush(b_in) => {
+        let b = move b_in
+        match move b.kind {
+            .Solid(c) => {
+                let col = c
+                if slot == 8u64 {
+                    if guest_rd_color(a.rdx) is .Some(nc) { col = nc }
+                } else if slot == 9u64 {
+                    if a.rdx != 0u64 { let _ = guest_wr_color(a.rdx, col) }
+                    res = ret_u64(a.rdx)
+                }
+                b.kind = .Solid(col)
+            }
+            .LinearGradient(lg_in) => {
+                let lg = move lg_in
+                match slot {
+                    8u64 => { lg.start = D2dPoint2F.from_u64(a.rdx) }
+                    9u64 => { lg.end = D2dPoint2F.from_u64(a.rdx) }
+                    10u64 => { if a.rdx != 0u64 { let _ = guest_wr_pt2f(a.rdx, lg.start) }; res = ret_u64(a.rdx) }
+                    11u64 => { if a.rdx != 0u64 { let _ = guest_wr_pt2f(a.rdx, lg.end) }; res = ret_u64(a.rdx) }
+                    _ => {}
+                }
+                b.kind = .LinearGradient(move lg)
+            }
+            .RadialGradient(rg_in) => {
+                let rg = move rg_in
+                match slot {
+                    8u64 => { rg.center = D2dPoint2F.from_u64(a.rdx) }
+                    9u64 => { rg.origin_offset = D2dPoint2F.from_u64(a.rdx) }
+                    10u64 => { rg.rx = a.f32_arg(1u64) }
+                    11u64 => { rg.ry = a.f32_arg(1u64) }
+                    12u64 => { if a.rdx != 0u64 { let _ = guest_wr_pt2f(a.rdx, rg.center) }; res = ret_u64(a.rdx) }
+                    13u64 => { if a.rdx != 0u64 { let _ = guest_wr_pt2f(a.rdx, rg.origin_offset) }; res = ret_u64(a.rdx) }
+                    14u64 => { res = ret_f32(rg.rx) }
+                    15u64 => { res = ret_f32(rg.ry) }
+                    _ => {}
+                }
+                b.kind = .RadialGradient(move rg)
+            }
+            .Bitmap(bb_in) => {
+                let bb = move bb_in
+                let v = low_u32(a.rdx)
+                if k is .BitmapBrush1 {
+                    match slot {
+                        8u64 => { bb.extend_x = v }
+                        9u64 => { bb.extend_y = v }
+                        10u64 => { if v <= D2D1_BITMAP_INTERPOLATION_MODE_LINEAR { bb.interp = v } }
+                        12u64 => { res = ret_u32(bb.extend_x) }
+                        13u64 => { res = ret_u32(bb.extend_y) }
+                        14u64 => { res = ret_u32(min_u32(bb.interp, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR)) }
+                        16u64 => { if v <= 5u32 { bb.interp = v } }
+                        17u64 => { res = ret_u32(bb.interp) }
+                        _ => {}
+                    }
+                } else {
+                    match slot {
+                        9u64 => { bb.extend_x = v }
+                        10u64 => { bb.extend_y = v }
+                        11u64 => { if v <= 5u32 { bb.interp = v } }
+                        12u64 => { if guest_rd_rect_f(a.rdx) is .Some(r) { bb.source = .Some(r) } }
+                        14u64 => { res = ret_u32(bb.extend_x) }
+                        15u64 => { res = ret_u32(bb.extend_y) }
+                        16u64 => { res = ret_u32(bb.interp) }
+                        17u64 => { if a.rdx != 0u64 { if bb.source is .Some(r) { let _ = guest_wr_rect_f(a.rdx, r) } } }
+                        _ => {}
+                    }
+                }
+                b.kind = .Bitmap(move bb)
+            }
+        }
+        entry.payload = .Brush(move b)
+    }, orig_entry_payload => { entry.payload = move orig_entry_payload } }
+    com_put(mut st, h, move entry)
+    res
+}

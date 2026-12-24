@@ -1,0 +1,1381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1.rs and
+// crates/win32-rt/src/misc/d2d1/{color_context,geometry,raster,render_target}.rs.
+// Copyright 2014 Henri Verbeet for CodeWeavers.
+// Copyright 2015 Henri Verbeet for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `D2d1ExtState`, fail-closed `D2d1ExtHost` service, sealed `PROT_READ`
+/// COM vtable page, generational COM object table with retired-VA quarantine,
+/// refcounted shared resource stores (`surfaces`, `paths`, `grad_stops`,
+/// `meshes`), unaligned-safe `port_guest_mem` helpers, and COM invocation /
+/// `IUnknown` lifecycle for `win32_d2d1_ext`.
+namespace win32_d2d1_ext
+
+// ---------------------------------------------------------------------------
+// Public ABI helpers
+// ---------------------------------------------------------------------------
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `DataPtr` symbols (empty — `win32_d2d1_ext` has none).
+pub fn data_exports(_st: D2d1ExtState) -> Vec<DataExport> {
+    Vec.new()
+}
+
+// ---------------------------------------------------------------------------
+// Host service hook (`D2d1ExtHost`, default `.Unavailable`, fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Rasterized alpha-only glyph bitmap returned by `D2d1ExtHost.dwrite_rasterize_glyph`.
+@derive(Default, Eq, Show)
+pub struct GlyphBitmap {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub offset_x: i32 = 0i32
+    pub offset_y: i32 = 0i32
+    pub alpha: Vec<u8> = []
+}
+
+/// Laid-out glyph run produced by `D2d1ExtHost.dwrite_layout_text` or
+/// `dwrite_extract_layout_runs`.
+@derive(Default, Eq, Show)
+pub struct GlyphRunInfo {
+    pub font_face_va: u64 = 0u64
+    pub em_size: f32 = 0.0f32
+    pub baseline_x: f32 = 0.0f32
+    pub baseline_y: f32 = 0.0f32
+    pub drawing_effect_va: u64 = 0u64
+    pub glyph_indices: Vec<u16> = []
+    pub glyph_advances: Vec<f32> = []
+    pub glyph_offset_adv: Vec<f32> = []
+    pub glyph_offset_asc: Vec<f32> = []
+    pub has_underline: bool = false
+    pub underline_w: f32 = 0.0f32
+    pub underline_off: f32 = 0.0f32
+    pub underline_thick: f32 = 0.0f32
+    pub has_strike: bool = false
+    pub strike_w: f32 = 0.0f32
+    pub strike_off: f32 = 0.0f32
+    pub strike_thick: f32 = 0.0f32
+}
+
+/// Optional host hooks connecting `win32_d2d1_ext` to `port-runner` (windowing,
+/// GDI DC flush, ICC profile files, DirectWrite layout/rasterization, guest
+/// memory access probes, and external COM callbacks).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service D2d1ExtHost default D2d1ExtHost.Unavailable {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn desktop_dpi() -> f32
+    fn window_client_size(hwnd: u64) -> Option<(u32, u32)>
+    fn gdi_flush_rgba(hdc: u64, dst_x: i32, dst_y: i32, width: u32, height: u32, rgba: [u8]) -> bool
+    fn load_color_profile(name: str) -> Option<Vec<u8>>
+    fn dwrite_layout_text(units: [u16], text_format_va: u64, max_w: f32, max_h: f32) -> Option<Vec<GlyphRunInfo>>
+    fn dwrite_extract_layout_runs(text_layout_va: u64) -> Option<Vec<GlyphRunInfo>>
+    fn dwrite_rasterize_glyph(font_face_va: u64, glyph_id: u16, em_size: f32) -> Option<GlyphBitmap>
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+}
+
+/// Default fail-closed `D2d1ExtHost` implementation.
+pub layer D2d1ExtHost.Unavailable: D2d1ExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn desktop_dpi() -> f32 { DEFAULT_DPI }
+    fn window_client_size(_hwnd: u64) -> Option<(u32, u32)> { .None }
+    fn gdi_flush_rgba(_hdc: u64, _dx: i32, _dy: i32, _w: u32, _h: u32, _rgba: [u8]) -> bool { false }
+    fn load_color_profile(_name: str) -> Option<Vec<u8>> { .None }
+    fn dwrite_layout_text(_u: [u16], _tf: u64, _mw: f32, _mh: f32) -> Option<Vec<GlyphRunInfo>> { .None }
+    fn dwrite_extract_layout_runs(_tl: u64) -> Option<Vec<GlyphRunInfo>> { .None }
+    fn dwrite_rasterize_glyph(_ff: u64, _gid: u16, _em: f32) -> Option<GlyphBitmap> { .None }
+    fn call_guest8(
+        _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned guest-memory helpers (`port_guest_mem`, align 1, overflow-checked)
+// ---------------------------------------------------------------------------
+
+priv fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len).is_some()
+}
+
+priv fn guest_buffer_ok(addr: u64, len: u64, write: bool) -> bool needs { D2d1ExtHost } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    D2d1ExtHost.is_accessible(addr, len, write)
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 {
+        let _ = guest_wr_u64(addr, 0u64)
+    }
+}
+
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let len = data.len()
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let raw = guest_rd_bytes(addr, 16u64)?
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn guest_rd_pt2f(addr: u64) -> Option<D2dPoint2F> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(D2dPoint2F { x: guest_rd_f32(addr)?, y: guest_rd_f32(addr + 4u64)? })
+}
+
+priv fn guest_wr_pt2f(addr: u64, p: D2dPoint2F) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    guest_wr_f32(addr, p.x) && guest_wr_f32(addr + 4u64, p.y)
+}
+
+priv fn guest_rd_pt2u(addr: u64) -> Option<D2dPoint2U> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(D2dPoint2U { x: guest_rd_u32(addr)?, y: guest_rd_u32(addr + 4u64)? })
+}
+
+priv fn guest_rd_size_f(addr: u64) -> Option<D2dSizeF> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(D2dSizeF { width: guest_rd_f32(addr)?, height: guest_rd_f32(addr + 4u64)? })
+}
+
+priv fn guest_wr_size_f(addr: u64, s: D2dSizeF) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    guest_wr_f32(addr, s.width) && guest_wr_f32(addr + 4u64, s.height)
+}
+
+priv fn guest_rd_size_u(addr: u64) -> Option<D2dSizeU> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(D2dSizeU { width: guest_rd_u32(addr)?, height: guest_rd_u32(addr + 4u64)? })
+}
+
+priv fn guest_wr_size_u(addr: u64, s: D2dSizeU) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    guest_wr_u32(addr, s.width) && guest_wr_u32(addr + 4u64, s.height)
+}
+
+priv fn guest_rd_pf(addr: u64) -> Option<D2dPixelFormat> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(D2dPixelFormat { format: guest_rd_u32(addr)?, alpha_mode: guest_rd_u32(addr + 4u64)? })
+}
+
+priv fn guest_wr_pf(addr: u64, pf: D2dPixelFormat) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    guest_wr_u32(addr, pf.format) && guest_wr_u32(addr + 4u64, pf.alpha_mode)
+}
+
+priv fn guest_rd_color(addr: u64) -> Option<D2dColorF> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dColorF {
+        r: guest_rd_f32(addr)?
+        g: guest_rd_f32(addr + 4u64)?
+        b: guest_rd_f32(addr + 8u64)?
+        a: guest_rd_f32(addr + 12u64)?
+    })
+}
+
+priv fn guest_wr_color(addr: u64, c: D2dColorF) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return false }
+    guest_wr_f32(addr, c.r)
+        && guest_wr_f32(addr + 4u64, c.g)
+        && guest_wr_f32(addr + 8u64, c.b)
+        && guest_wr_f32(addr + 12u64, c.a)
+}
+
+priv fn guest_rd_rect_f(addr: u64) -> Option<D2dRectF> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dRectF {
+        left: guest_rd_f32(addr)?
+        top: guest_rd_f32(addr + 4u64)?
+        right: guest_rd_f32(addr + 8u64)?
+        bottom: guest_rd_f32(addr + 12u64)?
+    })
+}
+
+priv fn guest_wr_rect_f(addr: u64, r: D2dRectF) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return false }
+    guest_wr_f32(addr, r.left)
+        && guest_wr_f32(addr + 4u64, r.top)
+        && guest_wr_f32(addr + 8u64, r.right)
+        && guest_wr_f32(addr + 12u64, r.bottom)
+}
+
+priv fn guest_rd_rect_u(addr: u64) -> Option<D2dRectU> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dRectU {
+        left: guest_rd_u32(addr)?
+        top: guest_rd_u32(addr + 4u64)?
+        right: guest_rd_u32(addr + 8u64)?
+        bottom: guest_rd_u32(addr + 12u64)?
+    })
+}
+
+priv fn guest_rd_matrix(addr: u64) -> Option<D2dMatrix3x2> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dMatrix3x2 {
+        m11: guest_rd_f32(addr)?
+        m12: guest_rd_f32(addr + 4u64)?
+        m21: guest_rd_f32(addr + 8u64)?
+        m22: guest_rd_f32(addr + 12u64)?
+        dx: guest_rd_f32(addr + 16u64)?
+        dy: guest_rd_f32(addr + 20u64)?
+    })
+}
+
+priv fn guest_wr_matrix(addr: u64, m: D2dMatrix3x2) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return false }
+    guest_wr_f32(addr, m.m11)
+        && guest_wr_f32(addr + 4u64, m.m12)
+        && guest_wr_f32(addr + 8u64, m.m21)
+        && guest_wr_f32(addr + 12u64, m.m22)
+        && guest_wr_f32(addr + 16u64, m.dx)
+        && guest_wr_f32(addr + 20u64, m.dy)
+}
+
+priv fn guest_rd_rrect(addr: u64) -> Option<D2dRoundedRect> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dRoundedRect {
+        rect: guest_rd_rect_f(addr)?
+        radius_x: guest_rd_f32(addr + 16u64)?
+        radius_y: guest_rd_f32(addr + 20u64)?
+    })
+}
+
+priv fn guest_wr_rrect(addr: u64, rr: D2dRoundedRect) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_rect_f(addr, rr.rect)
+        && guest_wr_f32(addr + 16u64, rr.radius_x)
+        && guest_wr_f32(addr + 20u64, rr.radius_y)
+}
+
+priv fn guest_rd_ellipse(addr: u64) -> Option<D2dEllipse> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dEllipse {
+        point: guest_rd_pt2f(addr)?
+        radius_x: guest_rd_f32(addr + 8u64)?
+        radius_y: guest_rd_f32(addr + 12u64)?
+    })
+}
+
+priv fn guest_wr_ellipse(addr: u64, el: D2dEllipse) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_pt2f(addr, el.point)
+        && guest_wr_f32(addr + 8u64, el.radius_x)
+        && guest_wr_f32(addr + 12u64, el.radius_y)
+}
+
+priv fn guest_rd_bezier(addr: u64) -> Option<D2dBezierSegment> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dBezierSegment {
+        point1: guest_rd_pt2f(addr)?
+        point2: guest_rd_pt2f(addr + 8u64)?
+        point3: guest_rd_pt2f(addr + 16u64)?
+    })
+}
+
+priv fn guest_wr_bezier(addr: u64, b: D2dBezierSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_pt2f(addr, b.point1)
+        && guest_wr_pt2f(addr + 8u64, b.point2)
+        && guest_wr_pt2f(addr + 16u64, b.point3)
+}
+
+priv fn guest_rd_quad(addr: u64) -> Option<D2dQuadBezierSegment> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dQuadBezierSegment { point1: guest_rd_pt2f(addr)?, point2: guest_rd_pt2f(addr + 8u64)? })
+}
+
+priv fn guest_wr_quad(addr: u64, q: D2dQuadBezierSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_pt2f(addr, q.point1) && guest_wr_pt2f(addr + 8u64, q.point2)
+}
+
+priv fn guest_rd_arc(addr: u64) -> Option<D2dArcSegment> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 28u64) { return .None }
+    .Some(D2dArcSegment {
+        point: guest_rd_pt2f(addr)?
+        size: guest_rd_size_f(addr + 8u64)?
+        rotation_angle: guest_rd_f32(addr + 16u64)?
+        sweep_direction: guest_rd_u32(addr + 20u64)?
+        arc_size: guest_rd_u32(addr + 24u64)?
+    })
+}
+
+priv fn guest_wr_arc(addr: u64, a: D2dArcSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_pt2f(addr, a.point)
+        && guest_wr_size_f(addr + 8u64, a.size)
+        && guest_wr_f32(addr + 16u64, a.rotation_angle)
+        && guest_wr_u32(addr + 20u64, a.sweep_direction)
+        && guest_wr_u32(addr + 24u64, a.arc_size)
+}
+
+priv fn guest_rd_brush_props(addr: u64) -> D2dBrushProperties needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, 28u64) { return D2dBrushProperties.default() }
+    D2dBrushProperties {
+        opacity: guest_rd_f32(addr) ?? 1.0f32
+        transform: guest_rd_matrix(addr + 4u64) ?? D2dMatrix3x2.identity()
+    }
+}
+
+priv fn guest_rd_bmp_brush_props(addr: u64) -> D2dBitmapBrushProperties needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, 12u64) { return D2dBitmapBrushProperties.default() }
+    D2dBitmapBrushProperties {
+        extend_mode_x: guest_rd_u32(addr) ?? 0u32
+        extend_mode_y: guest_rd_u32(addr + 4u64) ?? 0u32
+        interpolation_mode: guest_rd_u32(addr + 8u64) ?? 0u32
+    }
+}
+
+priv fn guest_rd_img_brush_props(addr: u64) -> Option<D2dImageBrushProperties> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 28u64) { return .None }
+    .Some(D2dImageBrushProperties {
+        source_rectangle: guest_rd_rect_f(addr)?
+        extend_mode_x: guest_rd_u32(addr + 16u64)?
+        extend_mode_y: guest_rd_u32(addr + 20u64)?
+        interpolation_mode: guest_rd_u32(addr + 24u64)?
+    })
+}
+
+priv fn guest_rd_lg_props(addr: u64) -> Option<D2dLinearGradientBrushProperties> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    .Some(D2dLinearGradientBrushProperties {
+        start_point: guest_rd_pt2f(addr)?
+        end_point: guest_rd_pt2f(addr + 8u64)?
+    })
+}
+
+priv fn guest_rd_rg_props(addr: u64) -> Option<D2dRadialGradientBrushProperties> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dRadialGradientBrushProperties {
+        center: guest_rd_pt2f(addr)?
+        gradient_origin_offset: guest_rd_pt2f(addr + 8u64)?
+        radius_x: guest_rd_f32(addr + 16u64)?
+        radius_y: guest_rd_f32(addr + 20u64)?
+    })
+}
+
+priv fn guest_rd_grad_stop(addr: u64) -> Option<D2dGradientStop> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 20u64) { return .None }
+    .Some(D2dGradientStop { position: guest_rd_f32(addr)?, color: guest_rd_color(addr + 4u64)? })
+}
+
+priv fn guest_wr_grad_stop(addr: u64, s: D2dGradientStop) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_f32(addr, s.position) && guest_wr_color(addr + 4u64, s.color)
+}
+
+priv fn guest_rd_stroke_props(addr: u64) -> Option<D2dStrokeStyleProperties> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 28u64) { return .None }
+    .Some(D2dStrokeStyleProperties {
+        start_cap: guest_rd_u32(addr)?
+        end_cap: guest_rd_u32(addr + 4u64)?
+        dash_cap: guest_rd_u32(addr + 8u64)?
+        line_join: guest_rd_u32(addr + 12u64)?
+        miter_limit: guest_rd_f32(addr + 16u64)?
+        dash_style: guest_rd_u32(addr + 20u64)?
+        dash_offset: guest_rd_f32(addr + 24u64)?
+    })
+}
+
+priv fn guest_rd_stroke_props1(addr: u64) -> Option<D2dStrokeStyleProperties1> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 32u64) { return .None }
+    .Some(D2dStrokeStyleProperties1 {
+        base: guest_rd_stroke_props(addr)?
+        transform_type: guest_rd_u32(addr + 28u64)?
+    })
+}
+
+priv fn guest_rd_bmp_props(addr: u64) -> D2dBitmapProperties needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, 16u64) { return D2dBitmapProperties.default() }
+    D2dBitmapProperties {
+        pixel_format: guest_rd_pf(addr) ?? D2dPixelFormat.default()
+        dpi_x: guest_rd_f32(addr + 8u64) ?? 0.0f32
+        dpi_y: guest_rd_f32(addr + 12u64) ?? 0.0f32
+    }
+}
+
+priv fn guest_rd_bmp_props1(addr: u64) -> Option<D2dBitmapProperties1> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 32u64) { return .None }
+    .Some(D2dBitmapProperties1 {
+        pixel_format: guest_rd_pf(addr)?
+        dpi_x: guest_rd_f32(addr + 8u64)?
+        dpi_y: guest_rd_f32(addr + 12u64)?
+        bitmap_options: guest_rd_u32(addr + 16u64)?
+        color_context_va: guest_rd_u64(addr + 24u64)?
+    })
+}
+
+priv fn guest_rd_rt_props(addr: u64) -> D2dRenderTargetProperties needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !guest_span_ok(addr, 28u64) { return D2dRenderTargetProperties.default() }
+    D2dRenderTargetProperties {
+        rt_type: guest_rd_u32(addr) ?? 0u32
+        pixel_format: guest_rd_pf(addr + 4u64) ?? D2dPixelFormat.default()
+        dpi_x: guest_rd_f32(addr + 12u64) ?? 0.0f32
+        dpi_y: guest_rd_f32(addr + 16u64) ?? 0.0f32
+        usage: guest_rd_u32(addr + 20u64) ?? 0u32
+        min_level: guest_rd_u32(addr + 24u64) ?? 0u32
+    }
+}
+
+priv fn guest_rd_hwnd_rt_props(addr: u64) -> Option<D2dHwndRenderTargetProperties> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dHwndRenderTargetProperties {
+        hwnd: guest_rd_u64(addr)?
+        pixel_size: guest_rd_size_u(addr + 8u64)?
+        present_options: guest_rd_u32(addr + 16u64)?
+    })
+}
+
+priv fn guest_rd_dsd(addr: u64) -> Option<D2dDrawingStateDescription> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 48u64) { return .None }
+    .Some(D2dDrawingStateDescription {
+        antialias_mode: guest_rd_u32(addr)?
+        text_antialias_mode: guest_rd_u32(addr + 4u64)?
+        tag1: guest_rd_u64(addr + 8u64)?
+        tag2: guest_rd_u64(addr + 16u64)?
+        transform: guest_rd_matrix(addr + 24u64)?
+    })
+}
+
+priv fn guest_wr_dsd(addr: u64, d: D2dDrawingStateDescription) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 48u64) { return false }
+    guest_wr_u32(addr, d.antialias_mode)
+        && guest_wr_u32(addr + 4u64, d.text_antialias_mode)
+        && guest_wr_u64(addr + 8u64, d.tag1)
+        && guest_wr_u64(addr + 16u64, d.tag2)
+        && guest_wr_matrix(addr + 24u64, d.transform)
+}
+
+priv fn guest_rd_triangle(addr: u64) -> Option<D2dTriangle> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 24u64) { return .None }
+    .Some(D2dTriangle {
+        point1: guest_rd_pt2f(addr)?
+        point2: guest_rd_pt2f(addr + 8u64)?
+        point3: guest_rd_pt2f(addr + 16u64)?
+    })
+}
+
+priv fn guest_wr_triangle(addr: u64, t: D2dTriangle) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_pt2f(addr, t.point1)
+        && guest_wr_pt2f(addr + 8u64, t.point2)
+        && guest_wr_pt2f(addr + 16u64, t.point3)
+}
+
+priv fn guest_rd_layer_params(addr: u64) -> Option<D2dLayerParameters> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 72u64) { return .None }
+    .Some(D2dLayerParameters {
+        content_bounds: guest_rd_rect_f(addr)?
+        geometric_mask_va: guest_rd_u64(addr + 16u64)?
+        mask_antialias_mode: guest_rd_u32(addr + 24u64)?
+        mask_transform: guest_rd_matrix(addr + 28u64)?
+        opacity: guest_rd_f32(addr + 52u64)?
+        opacity_brush_va: guest_rd_u64(addr + 56u64)?
+        layer_options: guest_rd_u32(addr + 64u64)?
+    })
+}
+
+priv fn guest_rd_glyph_run(addr: u64) -> Option<DWriteGlyphRunRaw> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 48u64) { return .None }
+    .Some(DWriteGlyphRunRaw {
+        font_face_va: guest_rd_u64(addr)?
+        font_em_size: guest_rd_f32(addr + 8u64)?
+        glyph_count: guest_rd_u32(addr + 12u64)?
+        glyph_indices_va: guest_rd_u64(addr + 16u64)?
+        glyph_advances_va: guest_rd_u64(addr + 24u64)?
+        glyph_offsets_va: guest_rd_u64(addr + 32u64)?
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Generational COM handle, shared resource stores, and `D2d1ExtState`
+// ---------------------------------------------------------------------------
+
+/// Opaque generational handle indexing `D2d1ExtState.slots` (generation 0 = null).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct ComHandle {
+    priv index: u32 = 0u32
+    priv generation: u32 = 0u32
+}
+
+pub fn ComHandle.to_raw(h: ComHandle) -> u64 {
+    (h.generation.to_u64() << 32u64) | h.index.to_u64()
+}
+
+priv struct SurfaceSlot {
+    ref_count: u32
+    surface: Surface
+}
+
+priv struct PathSlot {
+    ref_count: u32
+    data: PathData
+}
+
+priv struct GradStopsSlot {
+    ref_count: u32
+    data: GradientStopCollectionData
+}
+
+priv struct MeshSlot {
+    ref_count: u32
+    triangles: Vec<D2dTriangle>
+}
+
+priv enum ComPayload {
+    Factory2(FactoryData)
+    Device1(DeviceData)
+    RenderTarget(RenderTargetData)
+    Bitmap1(BitmapData)
+    GradStops(GradStopsObj)
+    Brush(BrushData)
+    StrokeStyle1(StrokeStyleData)
+    GeomSink(GeometrySinkData)
+    Geometry(GeometryData)
+    Layer(LayerData)
+    DrawingStateBlock(DrawingStateBlockData)
+    TessSink(TessellationSinkData)
+    Mesh(MeshObj)
+    ColorContext(ColorContextData)
+    GeomRealization(GeometryRealizationData)
+}
+
+priv fn ComPayload.kind(p: ComPayload) -> ComKind {
+    match p {
+        .Factory2(_) => .Factory2
+        .Device1(_) => .Device1
+        .RenderTarget(rt) => rt.kind
+        .Bitmap1(_) => .Bitmap1
+        .GradStops(_) => .GradStops
+        .Brush(b) => brush_kind_com_kind(b.kind)
+        .StrokeStyle1(_) => .StrokeStyle1
+        .GeomSink(_) => .GeomSink
+        .Geometry(g) => geometry_kind_com_kind(g.kind)
+        .Layer(_) => .Layer
+        .DrawingStateBlock(_) => .DrawingStateBlock
+        .TessSink(_) => .TessSink
+        .Mesh(_) => .Mesh
+        .ColorContext(_) => .ColorContext
+        .GeomRealization(_) => .GeomRealization
+    }
+}
+
+priv struct ComEntry {
+    guest_va: u64
+    ref_count: u64
+    payload: ComPayload
+}
+
+priv struct ComSlot {
+    generation: u32
+    entry: Option<ComEntry>
+}
+
+@derive(Copy, Default, Eq)
+priv struct ArenaChunk {
+    base: u64 = 0u64
+    len: u64 = 0u64
+    used: u64 = 0u64
+}
+
+/// Owned, global-free runtime state for `win32_d2d1_ext`.
+///
+/// Allocates a sealed `PROT_READ` synthetic COM vtable page, `PROT_RW` COM
+/// object header arenas, and an internal `GuestHeap` lazily on first use.
+/// Call `.destroy()` (idempotent) to release all guest-visible mappings.
+pub struct D2d1ExtState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv vtbl_chunk: ArenaChunk
+    priv vtables: Vec<u64>
+    priv object_arenas: Vec<ArenaChunk>
+    priv retired_queue: Vec<u64>
+    priv retired_head: u64
+    priv slots: Vec<ComSlot>
+    priv free_slots: Vec<u32>
+    priv va_to_slot: Map<u64, u32>
+    priv live_objects: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv next_surface_id: u32
+    priv surfaces: Map<u32, SurfaceSlot>
+    priv next_path_id: u32
+    priv paths: Map<u32, PathSlot>
+    priv next_grad_id: u32
+    priv grad_stops: Map<u32, GradStopsSlot>
+    priv next_mesh_id: u32
+    priv meshes: Map<u32, MeshSlot>
+    priv call_depth: u32
+    priv destroyed: bool
+}
+
+/// Construct a new `D2d1ExtState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn D2d1ExtState.new() -> D2d1ExtState {
+    D2d1ExtState.new_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a new `D2d1ExtState` bound to `(dispatch_base, dispatch_stride)`.
+pub fn D2d1ExtState.new_at(dispatch_base: u64, dispatch_stride: u64) -> D2d1ExtState {
+    D2d1ExtState {
+        dispatch_base
+        dispatch_stride
+        vtbl_chunk: ArenaChunk.default()
+        vtables: Vec.new()
+        object_arenas: Vec.new()
+        retired_queue: Vec.new()
+        retired_head: 0u64
+        slots: Vec.new()
+        free_slots: Vec.new()
+        va_to_slot: Map.new()
+        live_objects: 0u64
+        heap: .None
+        next_surface_id: 1u32
+        surfaces: Map.new()
+        next_path_id: 1u32
+        paths: Map.new()
+        next_grad_id: 1u32
+        grad_stops: Map.new()
+        next_mesh_id: 1u32
+        meshes: Map.new()
+        call_depth: 0u32
+        destroyed: false
+    }
+}
+
+/// Return `true` after `D2d1ExtState.destroy()` has run.
+pub fn D2d1ExtState.is_destroyed(st: D2d1ExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of currently live COM objects tracked by `st`.
+pub fn D2d1ExtState.live_object_count(st: D2d1ExtState) -> u64 {
+    st.live_objects
+}
+
+/// Return the number of retired COM header VAs currently held in quarantine.
+pub fn D2d1ExtState.quarantined_va_count(st: D2d1ExtState) -> u64 {
+    sat_sub_u64(st.retired_queue.len(), st.retired_head)
+}
+
+/// Return the number of live allocations inside the internal `GuestHeap`.
+pub fn D2d1ExtState.heap_live_blocks(st: D2d1ExtState) -> u64 {
+    match st.heap {
+        .Some(h) => h.stats().live_blocks
+        .None => 0u64
+    }
+}
+
+/// Return the guest VA of the sealed shared vtable for `kind`, if initialized.
+pub fn D2d1ExtState.vtable_va(st: D2d1ExtState, kind: ComKind) -> u64 {
+    let idx = kind.ordinal()
+    if idx < st.vtables.len() { st.vtables[idx] } else { 0u64 }
+}
+
+/// Unmap the `GuestHeap`, sealed vtable page, and all COM header arena pages,
+/// clearing all host-side COM and shared resource tables. Idempotent.
+pub fn D2d1ExtState.destroy(mut st: D2d1ExtState) needs { port_guest_mem.GuestMemSys } {
+    st.destroyed = true
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    if st.vtbl_chunk.base != 0u64 && st.vtbl_chunk.len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_chunk.base, st.vtbl_chunk.len)).is_ok()
+    }
+    st.vtbl_chunk = ArenaChunk.default()
+    st.vtables.clear()
+    for i in 0u64..st.object_arenas.len() {
+        let chunk = st.object_arenas[i]
+        if chunk.base != 0u64 && chunk.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(chunk.base, chunk.len)).is_ok()
+        }
+    }
+    st.object_arenas.clear()
+    st.retired_queue.clear()
+    st.retired_head = 0u64
+    st.slots.clear()
+    st.free_slots.clear()
+    st.va_to_slot.clear()
+    st.live_objects = 0u64
+    st.surfaces.clear()
+    st.paths.clear()
+    st.grad_stops.clear()
+    st.meshes.clear()
+    st.call_depth = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Internal GuestHeap & shared resource store helpers (dense non-zero `u32`)
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc(mut st: D2d1ExtState, len: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || len == 0u64 { return .None }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(existing) => move existing
+        .None => (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()?
+    }
+    let res = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, len)).ok()
+    st.heap = .Some(move heap)
+    res
+}
+
+priv fn heap_free(mut st: D2d1ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    let _ = (try heap.free(ptr)).is_ok()
+    st.heap = .Some(move heap)
+}
+
+priv fn alloc_surface(mut st: D2d1ExtState, move surface: Surface) -> u32 {
+    let id = st.next_surface_id
+    st.next_surface_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    st.surfaces.insert(id, SurfaceSlot { ref_count: 1u32, surface: move surface })
+    id
+}
+
+priv fn retain_surface(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    if st.surfaces.remove(id) is .Some(slot) {
+        let s = move slot
+        s.ref_count = sat_add_u32(s.ref_count, 1u32)
+        st.surfaces.insert(id, move s)
+    }
+}
+
+priv fn release_surface(mut st: D2d1ExtState, id: u32) needs { port_guest_mem.GuestMemSys } {
+    if id == 0u32 { return }
+    let .Some(slot) = st.surfaces.remove(id) else { return }
+    if slot.ref_count > 1u32 {
+        let s = move slot
+        s.ref_count -= 1u32
+        st.surfaces.insert(id, move s)
+    } else if slot.surface.mapped_va != 0u64 {
+        heap_free(mut st, slot.surface.mapped_va)
+    }
+}
+
+priv fn clone_surface_by_id(st: D2d1ExtState, id: u32) -> Option<Surface> {
+    if id == 0u32 { return .None }
+    match st.surfaces.get_view(id) {
+        .Some(slot) => .Some(surface_clone(slot.surface))
+        .None => .None
+    }
+}
+
+priv fn alloc_path(mut st: D2d1ExtState, move data: PathData) -> u32 {
+    let id = st.next_path_id
+    st.next_path_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    st.paths.insert(id, PathSlot { ref_count: 1u32, data: move data })
+    id
+}
+
+priv fn retain_path(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    if st.paths.remove(id) is .Some(slot) {
+        let s = move slot
+        s.ref_count = sat_add_u32(s.ref_count, 1u32)
+        st.paths.insert(id, move s)
+    }
+}
+
+priv fn release_path(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    let .Some(slot) = st.paths.remove(id) else { return }
+    if slot.ref_count > 1u32 {
+        let s = move slot
+        s.ref_count -= 1u32
+        st.paths.insert(id, move s)
+    }
+}
+
+priv fn alloc_grad_stops(mut st: D2d1ExtState, move data: GradientStopCollectionData) -> u32 {
+    let id = st.next_grad_id
+    st.next_grad_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    st.grad_stops.insert(id, GradStopsSlot { ref_count: 1u32, data: move data })
+    id
+}
+
+priv fn retain_grad_stops(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    if st.grad_stops.remove(id) is .Some(slot) {
+        let s = move slot
+        s.ref_count = sat_add_u32(s.ref_count, 1u32)
+        st.grad_stops.insert(id, move s)
+    }
+}
+
+priv fn release_grad_stops(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    let .Some(slot) = st.grad_stops.remove(id) else { return }
+    if slot.ref_count > 1u32 {
+        let s = move slot
+        s.ref_count -= 1u32
+        st.grad_stops.insert(id, move s)
+    }
+}
+
+priv fn alloc_mesh(mut st: D2d1ExtState) -> u32 {
+    let id = st.next_mesh_id
+    st.next_mesh_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    st.meshes.insert(id, MeshSlot { ref_count: 1u32, triangles: Vec.new() })
+    id
+}
+
+priv fn retain_mesh(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    if st.meshes.remove(id) is .Some(slot) {
+        let s = move slot
+        s.ref_count = sat_add_u32(s.ref_count, 1u32)
+        st.meshes.insert(id, move s)
+    }
+}
+
+priv fn release_mesh(mut st: D2d1ExtState, id: u32) {
+    if id == 0u32 { return }
+    let .Some(slot) = st.meshes.remove(id) else { return }
+    if slot.ref_count > 1u32 {
+        let s = move slot
+        s.ref_count -= 1u32
+        st.meshes.insert(id, move s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sealed PROT_READ COM vtable page & PROT_RW COM header arena
+// ---------------------------------------------------------------------------
+
+priv fn ensure_vtables(mut st: D2d1ExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.vtbl_chunk.base != 0u64 { return true }
+    if st.dispatch_base == 0u64 || st.dispatch_stride == 0u64 { return false }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, st.dispatch_stride) else { return false }
+    if checked_add_u64(st.dispatch_base, span).is_none() { return false }
+
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let needed = VTABLE_SLOT_COUNT * 8u64
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(needed, page_sz)) else { return false }
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let _ = (try port_guest_mem.zero(base, alloc_len)).is_ok()
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        let token = st.dispatch_base + (VTABLE_BASE_INDEX + i) * st.dispatch_stride
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, token)).is_ok()
+    }
+    let _ = (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let vt: Vec<u64> = [
+        base + VT_BASE_FACTORY2 * 8u64,
+        base + VT_BASE_DEVICE1 * 8u64,
+        base + VT_BASE_RT_GENERIC * 8u64,
+        base + VT_BASE_RT_BITMAP * 8u64,
+        base + VT_BASE_RT_HWND * 8u64,
+        base + VT_BASE_RT_DC * 8u64,
+        base + VT_BASE_DEVICE_CONTEXT1 * 8u64,
+        base + VT_BASE_BITMAP1 * 8u64,
+        base + VT_BASE_GRAD_STOPS * 8u64,
+        base + VT_BASE_SOLID_BRUSH * 8u64,
+        base + VT_BASE_LINEAR_BRUSH * 8u64,
+        base + VT_BASE_RADIAL_BRUSH * 8u64,
+        base + VT_BASE_BITMAP_BRUSH1 * 8u64,
+        base + VT_BASE_IMAGE_BRUSH * 8u64,
+        base + VT_BASE_STROKE_STYLE1 * 8u64,
+        base + VT_BASE_GEOM_SINK * 8u64,
+        base + VT_BASE_RECT_GEOM * 8u64,
+        base + VT_BASE_ROUNDED_RECT_GEOM * 8u64,
+        base + VT_BASE_ELLIPSE_GEOM * 8u64,
+        base + VT_BASE_GEOM_GROUP * 8u64,
+        base + VT_BASE_TRANSFORMED_GEOM * 8u64,
+        base + VT_BASE_PATH_GEOM1 * 8u64,
+        base + VT_BASE_LAYER * 8u64,
+        base + VT_BASE_DRAWING_STATE_BLOCK * 8u64,
+        base + VT_BASE_TESS_SINK * 8u64,
+        base + VT_BASE_MESH * 8u64,
+        base + VT_BASE_COLOR_CONTEXT * 8u64,
+        base + VT_BASE_GEOM_REALIZATION * 8u64,
+    ]
+    st.vtbl_chunk = ArenaChunk { base, len: alloc_len, used: needed }
+    st.vtables = move vt
+    true
+}
+
+priv fn compact_retired_queue(mut st: D2d1ExtState) {
+    if st.retired_head < RETIRED_VA_QUARANTINE { return }
+    let rem = st.retired_queue.len() - st.retired_head
+    let next: Vec<u64> = Vec.with_capacity(rem)
+    for i in st.retired_head..st.retired_queue.len() {
+        next.push(st.retired_queue[i])
+    }
+    st.retired_queue = move next
+    st.retired_head = 0u64
+}
+
+priv fn com_alloc_header(mut st: D2d1ExtState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let queued = sat_sub_u64(st.retired_queue.len(), st.retired_head)
+    if queued >= RETIRED_VA_QUARANTINE {
+        let va = st.retired_queue[st.retired_head]
+        st.retired_head += 1u64
+        compact_retired_queue(mut st)
+        return .Some(va)
+    }
+    let n = st.object_arenas.len()
+    if n > 0u64 {
+        let last = st.object_arenas[n - 1u64]
+        if last.used + COM_HEADER_SIZE <= last.len {
+            let va = last.base + last.used
+            st.object_arenas[n - 1u64].used = last.used + COM_HEADER_SIZE
+            return .Some(va)
+        }
+    }
+    let page_sz = max_u64(port_guest_mem.page_size(), 4096u64)
+    let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    let _ = (try port_guest_mem.zero(base, page_sz)).is_ok()
+    st.object_arenas.push(ArenaChunk { base, len: page_sz, used: COM_HEADER_SIZE })
+    .Some(base)
+}
+
+priv fn com_alloc(mut st: D2d1ExtState, move payload: ComPayload) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return .None }
+    let vtbl_va = st.vtable_va(payload.kind())
+    if vtbl_va == 0u64 { return .None }
+    let guest_va = com_alloc_header(mut st)?
+    let (idx, gen): (u32, u32) = match st.free_slots.try_pop() {
+        .Some(reuse_idx) => {
+            let i = reuse_idx.to_u64()
+            let g = st.slots[i].generation
+            st.slots[i].entry = .Some(ComEntry { guest_va, ref_count: 1u64, payload: move payload })
+            (reuse_idx, g)
+        }
+        .None => {
+            let len = st.slots.len()
+            if len >= std.u32.MAX.to_u64() {
+                let _ = guest_wr_u64(guest_va, 0u64)
+                let _ = guest_wr_u64(guest_va + 8u64, 0u64)
+                return .None
+            }
+            let new_idx = len.to_u32()
+            st.slots.push(ComSlot {
+                generation: 1u32
+                entry: .Some(ComEntry { guest_va, ref_count: 1u64, payload: move payload })
+            })
+            (new_idx, 1u32)
+        }
+    }
+    let handle = ComHandle { index: idx, generation: gen }
+    let _ = guest_wr_u64(guest_va, vtbl_va)
+    let _ = guest_wr_u64(guest_va + 8u64, handle.to_raw())
+    st.va_to_slot.insert(guest_va, idx)
+    st.live_objects += 1u64
+    .Some(guest_va)
+}
+
+/// Resolve a guest COM pointer `this_va` to its validated generational handle.
+/// Never reads memory for addresses absent from `va_to_slot`.
+pub fn D2d1ExtState.resolve_handle(st: D2d1ExtState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || this_va == 0u64 { return .None }
+    let idx = st.va_to_slot.get_cloned(this_va)?
+    let i = idx.to_u64()
+    if i >= st.slots.len() { return .None }
+    let gen = st.slots[i].generation
+    if gen == 0u32 { return .None }
+    match st.slots[i].entry {
+        .Some(e) => {
+            if e.guest_va != this_va { return .None }
+            let handle = ComHandle { index: idx, generation: gen }
+            let raw = guest_rd_u64(this_va + 8u64) ?? 0u64
+            if raw != handle.to_raw() { return .None }
+            .Some(handle)
+        }
+        .None => .None
+    }
+}
+
+/// Return the `ComKind` of a live COM object pointer, if valid.
+pub fn D2d1ExtState.object_kind(st: D2d1ExtState, this_va: u64) -> Option<ComKind> needs { port_guest_mem.GuestMemSys } {
+    let h = st.resolve_handle(this_va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => .Some(e.payload.kind())
+        .None => .None
+    }
+}
+
+priv fn com_resolve_kind(st: D2d1ExtState, this_va: u64, kind: ComKind) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+    let h = st.resolve_handle(this_va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => if e.payload.kind() == kind { .Some(h) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn com_take(mut st: D2d1ExtState, h: ComHandle) -> Option<ComEntry> {
+    if h.generation == 0u32 { return .None }
+    let i = h.index.to_u64()
+    if i >= st.slots.len() || st.slots[i].generation != h.generation { return .None }
+    std.mem.replace(mut st.slots[i].entry, .None)
+}
+
+priv fn com_put(mut st: D2d1ExtState, h: ComHandle, move entry: ComEntry) {
+    let i = h.index.to_u64()
+    if i < st.slots.len() {
+        st.slots[i].entry = .Some(move entry)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IUnknown & cross-object COM invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn com_retire_slot(mut st: D2d1ExtState, h: ComHandle) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys } {
+    let i = h.index.to_u64()
+    let entry = std.mem.replace(mut st.slots[i].entry, .None)?
+    let _ = st.va_to_slot.remove(entry.guest_va)
+    let _ = guest_wr_u64(entry.guest_va, 0u64)
+    let _ = guest_wr_u64(entry.guest_va + 8u64, 0u64)
+    st.retired_queue.push(entry.guest_va)
+    let gen = st.slots[i].generation
+    if gen > 0u32 && gen < std.u32.MAX {
+        st.slots[i].generation = gen + 1u32
+        st.free_slots.push(h.index)
+    } else {
+        st.slots[i].generation = 0u32
+    }
+    if st.live_objects > 0u64 {
+        st.live_objects -= 1u64
+    }
+    .Some(move entry)
+}
+
+priv fn push_nz(mut q: Vec<u64>, va: u64) {
+    if va != 0u64 { q.push(va) }
+}
+
+priv fn com_finalize(
+    mut st: D2d1ExtState,
+    move entry: ComEntry,
+    mut owned_q: Vec<u64>,
+    mut ext_q: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys } {
+    match move entry.payload {
+        .Factory2(_) => {}
+        .Device1(d) => push_nz(mut owned_q, d.factory_va)
+        .RenderTarget(rt) => {
+            push_nz(mut owned_q, rt.factory_va)
+            push_nz(mut owned_q, rt.target_bitmap_va)
+            push_nz(mut owned_q, rt.device_va)
+            push_nz(mut ext_q, rt.text_rendering_params_va)
+            push_nz(mut ext_q, rt.wic_bitmap_va)
+            release_surface(mut st, rt.surface_id)
+            for i in 0u64..rt.layer_stack.len() {
+                release_surface(mut st, rt.layer_stack[i].saved_surface_id)
+            }
+        }
+        .Bitmap1(b) => {
+            push_nz(mut owned_q, b.factory_va)
+            push_nz(mut owned_q, b.color_context_va)
+            release_surface(mut st, b.surface_id)
+        }
+        .GradStops(g) => {
+            push_nz(mut owned_q, g.factory_va)
+            release_grad_stops(mut st, g.data_id)
+        }
+        .Brush(b) => {
+            push_nz(mut owned_q, b.factory_va)
+            match move b.kind {
+                .Solid(_) => {}
+                .LinearGradient(lg) => {
+                    release_grad_stops(mut st, lg.stops_id)
+                    push_nz(mut owned_q, lg.stops_va)
+                }
+                .RadialGradient(rg) => {
+                    release_grad_stops(mut st, rg.stops_id)
+                    push_nz(mut owned_q, rg.stops_va)
+                }
+                .Bitmap(bb) => {
+                    push_nz(mut owned_q, bb.bitmap_va)
+                    release_surface(mut st, bb.surface_id)
+                }
+            }
+        }
+        .StrokeStyle1(ss) => push_nz(mut owned_q, ss.factory_va)
+        .GeomSink(gs) => release_path(mut st, gs.path_id)
+        .Geometry(g) => {
+            push_nz(mut owned_q, g.factory_va)
+            match move g.kind {
+                .Path(pid) => release_path(mut st, pid)
+                .Group { fill_mode: _, children } => {
+                    for i in 0u64..children.len() {
+                        push_nz(mut ext_q, children[i])
+                    }
+                }
+                .Transformed { source_va, transform: _ } => push_nz(mut ext_q, source_va)
+                _ => {}
+            }
+        }
+        .Layer(l) => push_nz(mut owned_q, l.factory_va)
+        .DrawingStateBlock(dsb) => {
+            push_nz(mut owned_q, dsb.factory_va)
+            push_nz(mut ext_q, dsb.text_params_va)
+        }
+        .TessSink(ts) => release_mesh(mut st, ts.mesh_id)
+        .Mesh(m) => {
+            push_nz(mut owned_q, m.factory_va)
+            release_mesh(mut st, m.mesh_id)
+        }
+        .ColorContext(cc) => push_nz(mut owned_q, cc.factory_va)
+        .GeomRealization(gr) => {
+            push_nz(mut owned_q, gr.factory_va)
+            push_nz(mut owned_q, gr.geometry_va)
+            push_nz(mut owned_q, gr.stroke_style_va)
+        }
+    }
+}
+
+/// `IUnknown::AddRef` for an owned COM object (`0` if invalid/stale).
+pub fn com_add_ref(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0u32 }
+    let .Some(entry) = com_take(mut st, h) else { return 0u32 }
+    let next = if entry.ref_count < std.u32.MAX.to_u64() {
+        entry.ref_count + 1u64
+    } else {
+        std.u32.MAX.to_u64()
+    }
+    entry.ref_count = next
+    com_put(mut st, h, move entry)
+    next.to_u32()
+}
+
+/// `IUnknown::Release` for an owned COM object; iteratively releases retained
+/// owned children and forwards any external COM releases via `D2d1ExtHost`.
+pub fn com_release(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let .Some(h) = st.resolve_handle(this_va) else { return 0u32 }
+    let .Some(entry) = com_take(mut st, h) else { return 0u32 }
+    if entry.ref_count > 1u64 {
+        let next = entry.ref_count - 1u64
+        entry.ref_count = next
+        com_put(mut st, h, move entry)
+        return next.to_u32()
+    }
+    com_put(mut st, h, move entry)
+    let .Some(dead) = com_retire_slot(mut st, h) else { return 0u32 }
+    let owned_q: Vec<u64> = Vec.new()
+    let ext_q: Vec<u64> = Vec.new()
+    com_finalize(mut st, move dead, mut owned_q, mut ext_q)
+    let real_ext_q: Vec<u64> = Vec.new()
+    let cur: u64 = 0u64
+    let ecur: u64 = 0u64
+    while cur < owned_q.len() || ecur < ext_q.len() {
+        while cur < owned_q.len() {
+            let target = owned_q[cur]
+            cur += 1u64
+            let .Some(th) = st.resolve_handle(target) else { continue }
+            let .Some(te) = com_take(mut st, th) else { continue }
+            if te.ref_count > 1u64 {
+                te.ref_count -= 1u64
+                com_put(mut st, th, move te)
+            } else {
+                com_put(mut st, th, move te)
+                if com_retire_slot(mut st, th) is .Some(tdead) {
+                    com_finalize(mut st, move tdead, mut owned_q, mut ext_q)
+                }
+            }
+        }
+        while ecur < ext_q.len() {
+            let target = ext_q[ecur]
+            ecur += 1u64
+            if st.resolve_handle(target).is_some() {
+                owned_q.push(target)
+            } else {
+                real_ext_q.push(target)
+            }
+        }
+    }
+    for i in 0u64..real_ext_q.len() {
+        let _ = call_com_slot0(mut st, real_ext_q[i], 2u64)
+    }
+    0u32
+}
+
+/// `IUnknown::QueryInterface`. Always zeroes `*ppv_va` when `ppv_va != 0`.
+pub fn com_query_interface(
+    mut st: D2d1ExtState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(ppv_va, 0u64) { return win32_abi_core.E_POINTER }
+    let .Some(riid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = st.resolve_handle(this_va) else { return win32_abi_core.E_INVALIDARG }
+    let ok = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => e.payload.kind().supports_iid(riid)
+        .None => false
+    }
+    if !ok { return win32_abi_core.E_NOINTERFACE }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    win32_abi_core.S_OK
+}
+
+/// Invoke `fn_va(a0..a7)` — self-dispatches when `fn_va` sits in `st`'s own
+/// vtable band (bounded by `MAX_CALL_DEPTH`), otherwise delegates to `D2d1ExtHost`.
+priv fn call_fn8(
+    mut st: D2d1ExtState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if fn_va == 0u64 || st.destroyed { return .None }
+    if vtable_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(vslot) {
+        if st.call_depth >= MAX_CALL_DEPTH { return .None }
+        let frame_va = if a4 != 0u64 || a5 != 0u64 || a6 != 0u64 || a7 != 0u64 {
+            let fv = heap_alloc(mut st, 0x40u64)?
+            let _ = guest_wr_u64(fv + 0x20u64, a4)
+            let _ = guest_wr_u64(fv + 0x28u64, a5)
+            let _ = guest_wr_u64(fv + 0x30u64, a6)
+            let _ = guest_wr_u64(fv + 0x38u64, a7)
+            fv
+        } else {
+            0u64
+        }
+        st.call_depth += 1u32
+        let args = Win64Args.from_host_call(a0, a1, a2, a3, frame_va)
+        let res = dispatch_vtable_slot(mut st, vslot, args)
+        st.call_depth -= 1u32
+        heap_free(mut st, frame_va)
+        return match res {
+            .Some(r) => .Some(r.rax)
+            .None => .None
+        }
+    }
+    D2d1ExtHost.call_guest8(fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+}
+
+priv fn call_com_slot4(
+    mut st: D2d1ExtState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if obj_va == 0u64 { return .None }
+    let vtbl_va = guest_rd_u64(obj_va)?
+    let off = checked_mul_u64(slot, 8u64)?
+    let fn_va = guest_rd_u64(checked_add_u64(vtbl_va, off)?)?
+    if fn_va == 0u64 { return .None }
+    call_fn8(mut st, fn_va, obj_va, a1, a2, a3, a4, 0u64, 0u64, 0u64)
+}
+
+priv fn call_com_slot0(
+    mut st: D2d1ExtState,
+    obj_va: u64,
+    slot: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    call_com_slot4(mut st, obj_va, slot, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn retain_any_com(mut st: D2d1ExtState, va: u64) -> u64 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if va == 0u64 { return 0u64 }
+    if st.resolve_handle(va).is_some() {
+        let _ = com_add_ref(mut st, va)
+        return va
+    }
+    let _ = call_com_slot0(mut st, va, 1u64)
+    va
+}
+
+priv fn release_any_com(mut st: D2d1ExtState, va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if va == 0u64 { return }
+    if st.resolve_handle(va).is_some() {
+        let _ = com_release(mut st, va)
+    } else {
+        let _ = call_com_slot0(mut st, va, 2u64)
+    }
+}

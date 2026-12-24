@@ -1,0 +1,930 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/geometry.rs and
+// Wine 12.0-rc2 dlls/d2d1/geometry.c.
+// Copyright 2015 Henri Verbeet for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Polygon ear-clipping with Eberly horizontal-ray hole splicing, exact
+/// scanline-slab trapezoidation for self-intersecting contours, 2D boolean
+/// slab decomposition (`UNION`/`INTERSECT`/`XOR`/`EXCLUDE`), and seam-cancelling
+/// boundary loop extraction for `win32_d2d1_ext`.
+namespace win32_d2d1_ext
+
+priv fn reverse_pts(mut pts: Vec<(f32, f32)>) {
+    let n = pts.len()
+    let i = 0u64
+    while i * 2u64 + 1u64 < n {
+        let j = n - 1u64 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+        i += 1u64
+    }
+}
+
+priv fn poly_cross(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f64 {
+    (b.0 - a.0).to_f64() * (c.1 - a.1).to_f64() - (b.1 - a.1).to_f64() * (c.0 - a.0).to_f64()
+}
+
+priv fn poly_signed_area2(pts: [(f32, f32)]) -> f64 {
+    let n = pts.len()
+    let area2 = 0.0f64
+    for i in 0u64..n {
+        let (x0, y0) = pts[i]
+        let (x1, y1) = pts[(i + 1u64) % n]
+        area2 = area2 + x0.to_f64() * y1.to_f64() - x1.to_f64() * y0.to_f64()
+    }
+    area2
+}
+
+priv fn clean_ring(raw_pts: [(f32, f32)]) -> Vec<(f32, f32)> {
+    let pts: Vec<(f32, f32)> = Vec.with_capacity(raw_pts.len())
+    for i in 0u64..raw_pts.len() {
+        let (x, y) = raw_pts[i]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) { continue }
+        if !pts.is_empty() {
+            let (lx, ly) = pts[pts.len() - 1u64]
+            if std.f32.hypot(x - lx, y - ly) < 1.0e-5f32 { continue }
+        }
+        pts.push((x, y))
+    }
+    while pts.len() >= 2u64 {
+        let (fx, fy) = pts[0u64]
+        let (lx, ly) = pts[pts.len() - 1u64]
+        if std.f32.hypot(fx - lx, fy - ly) < 1.0e-5f32 {
+            let _ = pts.try_pop()
+        } else {
+            break
+        }
+    }
+    pts
+}
+
+priv fn point_in_ring(x: f32, y: f32, pts: [(f32, f32)]) -> bool {
+    let n = pts.len()
+    if n < 3u64 { return false }
+    let inside = false
+    for i in 0u64..n {
+        let (x0, y0) = pts[i]
+        let (x1, y1) = pts[(i + 1u64) % n]
+        if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+            let t = (y - y0) / (y1 - y0)
+            if x0 + t * (x1 - x0) > x {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+priv fn ring_interior_point(pts: [(f32, f32)]) -> (f32, f32) {
+    let n = pts.len()
+    let ccw = poly_signed_area2(pts) > 0.0f64
+    let best = 0u64
+    for i in 1u64..n {
+        if pts[i].0 > pts[best].0 || (pts[i].0 == pts[best].0 && pts[i].1 > pts[best].1) {
+            best = i
+        }
+    }
+    let prev = (best + n - 1u64) % n
+    let next = (best + 1u64) % n
+    let a = pts[prev]
+    let b = pts[best]
+    let c = pts[next]
+    let (ta, tb, tc) = if ccw { (a, b, c) } else { (c, b, a) }
+    let has_closest = false
+    let closest_pt = (0.0f32, 0.0f32)
+    let closest_d2 = std.f64.INFINITY
+    for k in 0u64..n {
+        if k == prev || k == best || k == next { continue }
+        let p = pts[k]
+        if poly_cross(ta, tb, p) >= -1.0e-7f64
+            && poly_cross(tb, tc, p) >= -1.0e-7f64
+            && poly_cross(tc, ta, p) >= -1.0e-7f64
+        {
+            let dx = (p.0 - b.0).to_f64()
+            let dy = (p.1 - b.1).to_f64()
+            let d2 = dx * dx + dy * dy
+            if !has_closest || d2 < closest_d2 {
+                has_closest = true
+                closest_pt = p
+                closest_d2 = d2
+            }
+        }
+    }
+    if has_closest {
+        (0.5f32 * (b.0 + closest_pt.0), 0.5f32 * (b.1 + closest_pt.1))
+    } else {
+        ((a.0 + b.0 + c.0) / 3.0f32, (a.1 + b.1 + c.1) / 3.0f32)
+    }
+}
+
+priv fn ring_rightmost(pts: [(f32, f32)]) -> (f32, f32) {
+    if pts.is_empty() { return (std.f32.NEG_INFINITY, 0.0f32) }
+    let best = pts[0u64]
+    for i in 1u64..pts.len() {
+        let p = pts[i]
+        let cx = cmp_f32(p.0, best.0)
+        if cx is .Greater || (cx is .Equal && (cmp_f32(p.1, best.1) is .Greater)) {
+            best = p
+        }
+    }
+    best
+}
+
+priv fn splice_holes_into_outer(move poly_in: Vec<(f32, f32)>, move holes: Vec<Vec<(f32, f32)>>) -> Vec<(f32, f32)> {
+    let poly = move poly_in
+    let hcount = holes.len()
+    let order: Vec<u64> = Vec.with_capacity(hcount)
+    let keys: Vec<(f32, f32)> = Vec.with_capacity(hcount)
+    for i in 0u64..hcount {
+        order.push(i)
+        keys.push(ring_rightmost(holes[i].view_of()))
+    }
+    // Sort holes descending by rightmost (x, y) via simple insertion sort.
+    for i in 1u64..hcount {
+        let ki = order[i]
+        let kv = keys[ki]
+        let j = i
+        while j > 0u64 {
+            let pv = keys[order[j - 1u64]]
+            let cx = cmp_f32(kv.0, pv.0)
+            let greater = (cx is .Greater) || (cx is .Equal && (cmp_f32(kv.1, pv.1) is .Greater))
+            if greater {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = ki
+    }
+
+    for oi in 0u64..hcount {
+        let hole = holes[order[oi]].view_of()
+        if hole.len() < 3u64 || poly.len() < 3u64 { continue }
+        let m_idx = 0u64
+        for i in 1u64..hole.len() {
+            if hole[i].0 > hole[m_idx].0 || (hole[i].0 == hole[m_idx].0 && hole[i].1 > hole[m_idx].1) {
+                m_idx = i
+            }
+        }
+        let m = hole[m_idx]
+        let n = poly.len()
+        let best_ix = std.f64.INFINITY
+        let has_hit = false
+        let hit_e0 = 0u64
+        let hit_e1 = 0u64
+        let hit_exact = false
+        for i in 0u64..n {
+            let j = (i + 1u64) % n
+            let a = poly[i]
+            let b = poly[j]
+            if std.f32.abs(a.1 - m.1) < 1.0e-6f32 && a.0 >= m.0 - 1.0e-6f32 {
+                let ix = a.0.to_f64()
+                if ix < best_ix - 1.0e-7f64 {
+                    best_ix = ix
+                    has_hit = true
+                    hit_e0 = i
+                    hit_e1 = j
+                    hit_exact = true
+                }
+            }
+            if (a.1 <= m.1 && b.1 > m.1) || (b.1 <= m.1 && a.1 > m.1) {
+                let t = (m.1 - a.1).to_f64() / (b.1 - a.1).to_f64()
+                let ix = a.0.to_f64() + t * (b.0 - a.0).to_f64()
+                if ix >= m.0.to_f64() - 1.0e-6f64 && ix < best_ix - 1.0e-7f64 {
+                    best_ix = ix
+                    has_hit = true
+                    hit_e0 = i
+                    hit_e1 = j
+                    hit_exact = false
+                }
+            }
+        }
+        let vis_idx = if has_hit {
+            if hit_exact {
+                hit_e0
+            } else {
+                let p_idx = if poly[hit_e0].0 >= poly[hit_e1].0 { hit_e0 } else { hit_e1 }
+                let p = poly[p_idx]
+                let hit_pt = (best_ix.to_f32(), m.1)
+                let (ta, tb, tc) = if poly_cross(m, hit_pt, p) >= 0.0f64 {
+                    (m, hit_pt, p)
+                } else {
+                    (m, p, hit_pt)
+                }
+                let has_ref = false
+                let ref_k = p_idx
+                let ref_slope = 0.0f64
+                let ref_d2 = 0.0f64
+                for k in 0u64..n {
+                    if k == p_idx { continue }
+                    let r = poly[k]
+                    if std.f32.abs(r.0 - p.0) < 1.0e-5f32 && std.f32.abs(r.1 - p.1) < 1.0e-5f32 { continue }
+                    let prev = poly[(k + n - 1u64) % n]
+                    let next = poly[(k + 1u64) % n]
+                    if poly_cross(prev, r, next) > 1.0e-7f64 { continue }
+                    if poly_cross(ta, tb, r) >= -1.0e-7f64
+                        && poly_cross(tb, tc, r) >= -1.0e-7f64
+                        && poly_cross(tc, ta, r) >= -1.0e-7f64
+                    {
+                        let raw_dx = (r.0 - m.0).to_f64()
+                        let dx = if raw_dx > 1.0e-12f64 { raw_dx } else { 1.0e-12f64 }
+                        let dy = std.f64.abs((r.1 - m.1).to_f64())
+                        let slope = dy / dx
+                        let dist2 = dx * dx + dy * dy
+                        if !has_ref || slope < ref_slope - 1.0e-9f64
+                            || (std.f64.abs(slope - ref_slope) <= 1.0e-9f64 && dist2 < ref_d2)
+                        {
+                            has_ref = true
+                            ref_k = k
+                            ref_slope = slope
+                            ref_d2 = dist2
+                        }
+                    }
+                }
+                ref_k
+            }
+        } else {
+            let best_i = 0u64
+            let best_d = std.f64.INFINITY
+            for i in 0u64..n {
+                let dx = (poly[i].0 - m.0).to_f64()
+                let dy = (poly[i].1 - m.1).to_f64()
+                let d = dx * dx + dy * dy
+                if d < best_d {
+                    best_d = d
+                    best_i = i
+                }
+            }
+            best_i
+        }
+
+        let merged: Vec<(f32, f32)> = Vec.with_capacity(poly.len() + hole.len() + 2u64)
+        for i in 0u64..=vis_idx { merged.push(poly[i]) }
+        for i in m_idx..hole.len() { merged.push(hole[i]) }
+        for i in 0u64..m_idx { merged.push(hole[i]) }
+        merged.push(hole[m_idx])
+        merged.push(poly[vis_idx])
+        for i in (vis_idx + 1u64)..poly.len() { merged.push(poly[i]) }
+        poly = move merged
+    }
+    poly
+}
+
+priv fn pt_in_tri(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    poly_cross(a, b, p) >= -1.0e-7f64
+        && poly_cross(b, c, p) >= -1.0e-7f64
+        && poly_cross(c, a, p) >= -1.0e-7f64
+}
+
+priv fn near_pt(a: (f32, f32), b: (f32, f32)) -> bool {
+    std.f32.abs(a.0 - b.0) < 1.0e-5f32 && std.f32.abs(a.1 - b.1) < 1.0e-5f32
+}
+
+priv fn push_tri_pt(mut out: Vec<D2dTriangle>, a: (f32, f32), b: (f32, f32), c: (f32, f32)) {
+    out.push(D2dTriangle {
+        point1: D2dPoint2F { x: a.0, y: a.1 }
+        point2: D2dPoint2F { x: b.0, y: b.1 }
+        point3: D2dPoint2F { x: c.0, y: c.1 }
+    })
+}
+
+priv fn triangulate_ccw_polygon(pts: [(f32, f32)], mut out: Vec<D2dTriangle>) -> bool {
+    if pts.len() < 3u64 { return true }
+    let start_len = out.len()
+    let idx: Vec<u64> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() { idx.push(i) }
+    while idx.len() > 3u64 {
+        let n = idx.len()
+        let found = false
+        let ear_pos = 0u64
+        for i in 0u64..n {
+            let i_prev = idx[(i + n - 1u64) % n]
+            let i_curr = idx[i]
+            let i_next = idx[(i + 1u64) % n]
+            let a = pts[i_prev]
+            let b = pts[i_curr]
+            let c = pts[i_next]
+            if poly_cross(a, b, c) <= 1.0e-7f64 { continue }
+            let contains_other = for j in 0u64..n {
+                let k = idx[j]
+                if k == i_prev || k == i_curr || k == i_next { continue }
+                let p = pts[k]
+                if near_pt(p, a) || near_pt(p, b) || near_pt(p, c) { continue }
+                if pt_in_tri(p, a, b, c) {
+                    break true
+                }
+            } else { false }
+            if !contains_other {
+                found = true
+                ear_pos = i
+                break
+            }
+        }
+        if !found {
+            out.truncate(start_len)
+            return false
+        }
+        let a = pts[idx[(ear_pos + n - 1u64) % n]]
+        let b = pts[idx[ear_pos]]
+        let c = pts[idx[(ear_pos + 1u64) % n]]
+        if poly_cross(a, b, c) > 1.0e-8f64 {
+            push_tri_pt(mut out, a, b, c)
+        }
+        let _ = (try idx.remove_copy(ear_pos)).is_ok()
+    }
+    if idx.len() == 3u64 {
+        let a = pts[idx[0u64]]
+        let b = pts[idx[1u64]]
+        let c = pts[idx[2u64]]
+        let cross = poly_cross(a, b, c)
+        if cross < -1.0e-7f64 {
+            out.truncate(start_len)
+            return false
+        }
+        if cross > 1.0e-8f64 {
+            push_tri_pt(mut out, a, b, c)
+        }
+    }
+    true
+}
+
+priv fn seg_touch_or_intersection(
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    d: (f32, f32),
+) -> Option<(f32, f32)> {
+    let rx = (b.0 - a.0).to_f64()
+    let ry = (b.1 - a.1).to_f64()
+    let sx = (d.0 - c.0).to_f64()
+    let sy = (d.1 - c.1).to_f64()
+    let denom = rx * sy - ry * sx
+    let qpx = (c.0 - a.0).to_f64()
+    let qpy = (c.1 - a.1).to_f64()
+    let eps = 1.0e-6f64
+    if std.f64.abs(denom) >= 1.0e-9f64 {
+        let t = (qpx * sy - qpy * sx) / denom
+        let u = (qpx * ry - qpy * rx) / denom
+        if t >= (0.0f64 - eps) && t <= 1.0f64 + eps && u >= (0.0f64 - eps) && u <= 1.0f64 + eps {
+            let tc = clamp_f64(t, 0.0f64, 1.0f64)
+            return .Some(((a.0.to_f64() + tc * rx).to_f32(), (a.1.to_f64() + tc * ry).to_f32()))
+        }
+        return .None
+    }
+    let len_r = std.f64.hypot(rx, ry)
+    if len_r < 1.0e-7f64 || std.f64.abs(qpx * ry - qpy * rx) > 1.0e-5f64 * len_r {
+        return .None
+    }
+    let r2 = rx * rx + ry * ry
+    let pc = ((c.0 - a.0).to_f64() * rx + (c.1 - a.1).to_f64() * ry) / r2
+    let pd = ((d.0 - a.0).to_f64() * rx + (d.1 - a.1).to_f64() * ry) / r2
+    let p0 = if pc < pd { pc } else { pd }
+    let p1 = if pc > pd { pc } else { pd }
+    let lo = if p0 > 0.0f64 { p0 } else { 0.0f64 }
+    let hi = if p1 < 1.0f64 { p1 } else { 1.0f64 }
+    if hi - lo > eps {
+        let mid = 0.5f64 * (lo + hi)
+        .Some(((a.0.to_f64() + mid * rx).to_f32(), (a.1.to_f64() + mid * ry).to_f32()))
+    } else {
+        .None
+    }
+}
+
+priv fn collect_edge_intersections(rings: [Vec<(f32, f32)>]) -> Vec<(f32, f32)> {
+    let segs: Vec<((f32, f32), (f32, f32), u64, u64)> = Vec.new()
+    for ri in 0u64..rings.len() {
+        let pts = rings[ri].view_of()
+        let n = pts.len()
+        for ei in 0u64..n {
+            segs.push((pts[ei], pts[(ei + 1u64) % n], ri, ei))
+        }
+    }
+    let hits: Vec<(f32, f32)> = Vec.new()
+    for i in 0u64..segs.len() {
+        let (a, b, r1, e1) = segs[i]
+        let n1 = rings[r1].len()
+        for j in (i + 1u64)..segs.len() {
+            let (c, d, r2, e2) = segs[j]
+            if r1 == r2 && (e2 == (e1 + 1u64) % n1 || e1 == (e2 + 1u64) % n1) { continue }
+            if seg_touch_or_intersection(a, b, c, d) is .Some(p) {
+                hits.push(p)
+            }
+        }
+    }
+    hits
+}
+
+priv fn collect_unique_ys(rings: [Vec<(f32, f32)>], intersections: [(f32, f32)]) -> Vec<f64> {
+    let ys: Vec<f64> = Vec.new()
+    for ri in 0u64..rings.len() {
+        let pts = rings[ri].view_of()
+        for pi in 0u64..pts.len() {
+            ys.push(pts[pi].1.to_f64())
+        }
+    }
+    for i in 0u64..intersections.len() {
+        ys.push(intersections[i].1.to_f64())
+    }
+    std.slice.sort_by(mut ys.view_of_mut()) { a, b => cmp_f64(a, b) }
+    let unique: Vec<f64> = Vec.with_capacity(ys.len())
+    for i in 0u64..ys.len() {
+        let y = ys[i]
+        if unique.is_empty() || std.f64.abs(y - unique[unique.len() - 1u64]) > 1.0e-5f64 {
+            unique.push(y)
+        }
+    }
+    unique
+}
+
+priv fn cmp_crossing3(a0: f64, a1: f64, a2: f64, b0: f64, b1: f64, b2: f64) -> Ordering {
+    let c0 = cmp_f64(a0, b0)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_f64(a1, b1)
+    if !(c1 is .Equal) { return c1 }
+    cmp_f64(a2, b2)
+}
+
+priv fn tessellate_scanline_slabs(
+    rings: [Vec<(f32, f32)>],
+    intersections: [(f32, f32)],
+    fill_mode: u32,
+    mut out: Vec<D2dTriangle>,
+) {
+    let unique_ys = collect_unique_ys(rings, intersections)
+    if unique_ys.len() < 2u64 { return }
+    let crossings: Vec<(f64, f64, f64, i32)> = Vec.new()
+    for yi in 0u64..(unique_ys.len() - 1u64) {
+        let y_lo = unique_ys[yi]
+        let y_hi = unique_ys[yi + 1u64]
+        if y_hi - y_lo <= 1.0e-6f64 { continue }
+        let y_mid = 0.5f64 * (y_lo + y_hi)
+        crossings.clear()
+        for ri in 0u64..rings.len() {
+            let pts = rings[ri].view_of()
+            let n = pts.len()
+            for i in 0u64..n {
+                let x0 = pts[i].0.to_f64()
+                let y0 = pts[i].1.to_f64()
+                let x1 = pts[(i + 1u64) % n].0.to_f64()
+                let y1 = pts[(i + 1u64) % n].1.to_f64()
+                if (y0 <= y_mid && y1 > y_mid) || (y1 <= y_mid && y0 > y_mid) {
+                    let inv_dy = 1.0f64 / (y1 - y0)
+                    let dx = x1 - x0
+                    let x_lo = x0 + (y_lo - y0) * inv_dy * dx
+                    let x_mid = x0 + (y_mid - y0) * inv_dy * dx
+                    let x_hi = x0 + (y_hi - y0) * inv_dy * dx
+                    let dir = if y1 > y0 { 1i32 } else { -1i32 }
+                    crossings.push((x_mid, x_lo, x_hi, dir))
+                }
+            }
+        }
+        std.slice.sort_by(mut crossings.view_of_mut()) { a, b => cmp_crossing3(a.0, a.1, a.2, b.0, b.1, b.2) }
+        let winding = 0i32
+        let y_lo_f = y_lo.to_f32()
+        let y_hi_f = y_hi.to_f32()
+        for idx in 0u64..sat_sub_u64(crossings.len(), 1u64) {
+            let (_, xl0, xh0, dir) = crossings[idx]
+            let (_, xl1, xh1, _) = crossings[idx + 1u64]
+            winding += dir
+            let filled = if fill_mode == D2D1_FILL_MODE_WINDING { winding != 0i32 } else { (winding & 1i32) != 0i32 }
+            if !filled { continue }
+            let bl = (xl0.to_f32(), y_lo_f)
+            let br = (xl1.to_f32(), y_lo_f)
+            let tr = (xh1.to_f32(), y_hi_f)
+            let tl = (xh0.to_f32(), y_hi_f)
+            if std.f64.abs(poly_cross(bl, br, tr)) > 1.0e-8f64 { push_tri_pt(mut out, bl, br, tr) }
+            if std.f64.abs(poly_cross(bl, tr, tl)) > 1.0e-8f64 { push_tri_pt(mut out, bl, tr, tl) }
+        }
+    }
+}
+
+priv struct RingInfo {
+    pts: Vec<(f32, f32)>
+    area2: f64
+    abs_area: f64
+    winding_sign: i32
+    probe: (f32, f32)
+}
+
+priv fn tessellate_flattened(fg: FlattenedGeometry, mut out: Vec<D2dTriangle>) {
+    let raw_rings: Vec<Vec<(f32, f32)>> = Vec.new()
+    for si in 0u64..fg.subpaths.len() {
+        if !fg.subpaths[si].filled || fg.subpaths[si].points.len() < 3u64 { continue }
+        let pts = clean_ring(fg.subpaths[si].points.view_of())
+        if pts.len() >= 3u64 { raw_rings.push(move pts) }
+    }
+    if raw_rings.is_empty() { return }
+
+    let intersections = collect_edge_intersections(raw_rings.view_of())
+    if !intersections.is_empty() {
+        tessellate_scanline_slabs(raw_rings.view_of(), intersections.view_of(), fg.fill_mode, mut out)
+        return
+    }
+
+    let rings: Vec<RingInfo> = Vec.new()
+    for i in 0u64..raw_rings.len() {
+        let pts = raw_rings[i].clone()
+        let area2 = poly_signed_area2(pts.view_of())
+        if std.f64.abs(area2) < 1.0e-8f64 { continue }
+        let probe = ring_interior_point(pts.view_of())
+        rings.push(RingInfo {
+            pts: move pts
+            area2
+            abs_area: std.f64.abs(area2)
+            winding_sign: if area2 > 0.0f64 { 1i32 } else { -1i32 }
+            probe
+        })
+    }
+    if rings.is_empty() { return }
+
+    let empty_ix: Vec<(f32, f32)> = Vec.new()
+    if rings.len() == 1u64 {
+        let pts = rings[0u64].pts.clone()
+        if poly_signed_area2(pts.view_of()) < 0.0f64 { reverse_pts(mut pts) }
+        if !triangulate_ccw_polygon(pts.view_of(), mut out) {
+            let single: Vec<Vec<(f32, f32)>> = [move pts]
+            tessellate_scanline_slabs(single.view_of(), empty_ix.view_of(), fg.fill_mode, mut out)
+        }
+        return
+    }
+
+    let m = rings.len()
+    let containers: Vec<Vec<u64>> = Vec.with_capacity(m)
+    for _ in 0u64..m { containers.push(Vec.new()) }
+    for i in 0u64..m {
+        let p = rings[i].probe
+        for j in 0u64..m {
+            if i == j || rings[j].abs_area <= rings[i].abs_area { continue }
+            if point_in_ring(p.0, p.1, rings[j].pts.view_of()) {
+                containers[i].push(j)
+            }
+        }
+    }
+
+    // 0 = redundant, 1 = outer, 2 = hole
+    let roles = Vec.zeroed_u8(m)
+    for i in 0u64..m {
+        if fg.fill_mode == D2D1_FILL_MODE_WINDING {
+            let outside_w = 0i32
+            for k in 0u64..containers[i].len() {
+                outside_w += rings[containers[i][k]].winding_sign
+            }
+            let inside_w = outside_w + rings[i].winding_sign
+            if outside_w == 0i32 && inside_w != 0i32 {
+                roles[i] = 1u8
+            } else if outside_w != 0i32 && inside_w == 0i32 {
+                roles[i] = 2u8
+            }
+        } else {
+            roles[i] = if (containers[i].len() % 2u64) == 0u64 { 1u8 } else { 2u8 }
+        }
+    }
+
+    let holes_of: Vec<Vec<u64>> = Vec.with_capacity(m)
+    for _ in 0u64..m { holes_of.push(Vec.new()) }
+    for i in 0u64..m {
+        if roles[i] != 2u8 { continue }
+        let has_parent = false
+        let parent = 0u64
+        let best_area = std.f64.INFINITY
+        for k in 0u64..containers[i].len() {
+            let j = containers[i][k]
+            if roles[j] == 1u8 && (!has_parent || rings[j].abs_area < best_area) {
+                has_parent = true
+                parent = j
+                best_area = rings[j].abs_area
+            }
+        }
+        if has_parent { holes_of[parent].push(i) }
+    }
+
+    for i in 0u64..m {
+        if roles[i] != 1u8 { continue }
+        let outer = rings[i].pts.clone()
+        if rings[i].area2 < 0.0f64 { reverse_pts(mut outer) }
+        let holes: Vec<Vec<(f32, f32)>> = Vec.with_capacity(holes_of[i].len())
+        for k in 0u64..holes_of[i].len() {
+            let h_idx = holes_of[i][k]
+            let h = rings[h_idx].pts.clone()
+            if rings[h_idx].area2 > 0.0f64 { reverse_pts(mut h) }
+            holes.push(move h)
+        }
+        let combined = if holes.is_empty() { move outer } else { splice_holes_into_outer(move outer, move holes) }
+        if !triangulate_ccw_polygon(combined.view_of(), mut out) {
+            let comp: Vec<Vec<(f32, f32)>> = Vec.with_capacity(1u64 + holes_of[i].len())
+            comp.push(rings[i].pts.clone())
+            for k in 0u64..holes_of[i].len() {
+                comp.push(rings[holes_of[i][k]].pts.clone())
+            }
+            tessellate_scanline_slabs(comp.view_of(), empty_ix.view_of(), D2D1_FILL_MODE_ALTERNATE, mut out)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Trap4 {
+    p0: (f32, f32)
+    p1: (f32, f32)
+    p2: (f32, f32)
+    p3: (f32, f32)
+}
+
+@derive(Copy)
+priv struct BoolCross {
+    x_mid: f64
+    x_lo: f64
+    x_hi: f64
+    da: i32
+    db: i32
+}
+
+priv fn extract_filled_rings(fg: FlattenedGeometry) -> Vec<Vec<(f32, f32)>> {
+    let out: Vec<Vec<(f32, f32)>> = Vec.new()
+    for i in 0u64..fg.subpaths.len() {
+        if !fg.subpaths[i].filled || fg.subpaths[i].points.len() < 3u64 { continue }
+        let pts = clean_ring(fg.subpaths[i].points.view_of())
+        if pts.len() >= 3u64 { out.push(move pts) }
+    }
+    out
+}
+
+priv fn push_bool_ring_crossings(
+    rings: [Vec<(f32, f32)>],
+    is_a: bool,
+    y_lo: f64,
+    y_mid: f64,
+    y_hi: f64,
+    mut crossings: Vec<BoolCross>,
+) {
+    for ri in 0u64..rings.len() {
+        let pts = rings[ri].view_of()
+        let n = pts.len()
+        for i in 0u64..n {
+            let x0 = pts[i].0.to_f64()
+            let y0 = pts[i].1.to_f64()
+            let x1 = pts[(i + 1u64) % n].0.to_f64()
+            let y1 = pts[(i + 1u64) % n].1.to_f64()
+            if (y0 <= y_mid && y1 > y_mid) || (y1 <= y_mid && y0 > y_mid) {
+                let inv_dy = 1.0f64 / (y1 - y0)
+                let dx = x1 - x0
+                let dir = if y1 > y0 { 1i32 } else { -1i32 }
+                crossings.push(BoolCross {
+                    x_mid: x0 + (y_mid - y0) * inv_dy * dx
+                    x_lo: x0 + (y_lo - y0) * inv_dy * dx
+                    x_hi: x0 + (y_hi - y0) * inv_dy * dx
+                    da: if is_a { dir } else { 0i32 }
+                    db: if is_a { 0i32 } else { dir }
+                })
+            }
+        }
+    }
+}
+
+priv fn flush_trap_active(
+    mut has_act: bool,
+    axl0: f64,
+    axh0: f64,
+    axl1: f64,
+    axh1: f64,
+    y_lo_f: f32,
+    y_hi_f: f32,
+    mut out: Vec<Trap4>,
+) {
+    if has_act {
+        has_act = false
+        let w_avg = 0.5f64 * ((axl1 - axl0) + (axh1 - axh0))
+        if w_avg > 1.0e-6f64 {
+            out.push(Trap4 {
+                p0: (axl0.to_f32(), y_lo_f)
+                p1: (axl1.to_f32(), y_lo_f)
+                p2: (axh1.to_f32(), y_hi_f)
+                p3: (axh0.to_f32(), y_hi_f)
+            })
+        }
+    }
+}
+
+priv fn boolean_slabs(a: FlattenedGeometry, b: FlattenedGeometry, mode: u32) -> Vec<Trap4> {
+    let rings_a = extract_filled_rings(a)
+    let rings_b = extract_filled_rings(b)
+    if rings_a.is_empty() && rings_b.is_empty() { return Vec.new() }
+    let all_rings: Vec<Vec<(f32, f32)>> = Vec.with_capacity(rings_a.len() + rings_b.len())
+    for i in 0u64..rings_a.len() { all_rings.push(rings_a[i].clone()) }
+    for i in 0u64..rings_b.len() { all_rings.push(rings_b[i].clone()) }
+    let intersections = collect_edge_intersections(all_rings.view_of())
+    let unique_ys = collect_unique_ys(all_rings.view_of(), intersections.view_of())
+    if unique_ys.len() < 2u64 { return Vec.new() }
+
+    let out: Vec<Trap4> = Vec.new()
+    let crossings: Vec<BoolCross> = Vec.new()
+    for yi in 0u64..(unique_ys.len() - 1u64) {
+        let y_lo = unique_ys[yi]
+        let y_hi = unique_ys[yi + 1u64]
+        if y_hi - y_lo <= 1.0e-6f64 { continue }
+        let y_mid = 0.5f64 * (y_lo + y_hi)
+        crossings.clear()
+        push_bool_ring_crossings(rings_a.view_of(), true, y_lo, y_mid, y_hi, mut crossings)
+        push_bool_ring_crossings(rings_b.view_of(), false, y_lo, y_mid, y_hi, mut crossings)
+        std.slice.sort_by(mut crossings.view_of_mut()) { u, v =>
+            cmp_crossing3(u.x_mid, u.x_lo, u.x_hi, v.x_mid, v.x_lo, v.x_hi)
+        }
+        let wa = 0i32
+        let wb = 0i32
+        let has_act = false
+        let axl0 = 0.0f64
+        let axh0 = 0.0f64
+        let axl1 = 0.0f64
+        let axh1 = 0.0f64
+        let y_lo_f = y_lo.to_f32()
+        let y_hi_f = y_hi.to_f32()
+        for idx in 0u64..sat_sub_u64(crossings.len(), 1u64) {
+            let c0 = crossings[idx]
+            let c1 = crossings[idx + 1u64]
+            wa += c0.da
+            wb += c0.db
+            let in_a = if a.fill_mode == D2D1_FILL_MODE_WINDING { wa != 0i32 } else { (wa & 1i32) != 0i32 }
+            let in_b = if b.fill_mode == D2D1_FILL_MODE_WINDING { wb != 0i32 } else { (wb & 1i32) != 0i32 }
+            let filled = match mode {
+                D2D1_COMBINE_MODE_UNION => in_a || in_b
+                D2D1_COMBINE_MODE_INTERSECT => in_a && in_b
+                D2D1_COMBINE_MODE_XOR => in_a != in_b
+                D2D1_COMBINE_MODE_EXCLUDE => in_a && !in_b
+                _ => in_a || in_b
+            }
+            if filled {
+                if has_act && std.f64.abs(c0.x_lo - axl1) <= 1.0e-4f64 && std.f64.abs(c0.x_hi - axh1) <= 1.0e-4f64 {
+                    axl1 = c1.x_lo
+                    axh1 = c1.x_hi
+                } else {
+                    flush_trap_active(mut has_act, axl0, axh0, axl1, axh1, y_lo_f, y_hi_f, mut out)
+                    has_act = true
+                    axl0 = c0.x_lo
+                    axh0 = c0.x_hi
+                    axl1 = c1.x_lo
+                    axh1 = c1.x_hi
+                }
+            } else {
+                flush_trap_active(mut has_act, axl0, axh0, axl1, axh1, y_lo_f, y_hi_f, mut out)
+            }
+        }
+        flush_trap_active(mut has_act, axl0, axh0, axl1, axh1, y_lo_f, y_hi_f, mut out)
+    }
+    out
+}
+
+priv fn trapezoids_area(traps: [Trap4]) -> f64 {
+    let area = 0.0f64
+    for i in 0u64..traps.len() {
+        let t = traps[i]
+        let h = std.f64.abs(t.p2.1.to_f64() - t.p0.1.to_f64())
+        let w_bot = std.f64.abs(t.p1.0.to_f64() - t.p0.0.to_f64())
+        let w_top = std.f64.abs(t.p2.0.to_f64() - t.p3.0.to_f64())
+        area = area + 0.5f64 * (w_bot + w_top) * h
+    }
+    area
+}
+
+priv fn push_horiz_seg(mut m: Map<i64, Vec<(i64, i64, i32)>>, y: i64, seg: (i64, i64, i32)) {
+    let v = match m.remove(y) {
+        .Some(existing) => move existing
+        .None => Vec.new()
+    }
+    v.push(seg)
+    m.insert(y, move v)
+}
+
+priv fn pop_adj(mut adj: Map<(i64, i64), Vec<(i64, i64)>>, k: (i64, i64)) -> Option<(i64, i64)> {
+    let v = adj.remove(k)?
+    let res = v.try_pop()
+    if !v.is_empty() {
+        adj.insert(k, move v)
+    }
+    res
+}
+
+priv fn trapezoids_to_subpaths(traps: [Trap4]) -> Vec<SubPath> {
+    if traps.is_empty() { return Vec.new() }
+    let q = 10_000.0f64
+    let horiz_by_y: Map<i64, Vec<(i64, i64, i32)>> = Map.new()
+    let directed_edges: Vec<((i64, i64), (i64, i64))> = Vec.new()
+
+    for i in 0u64..traps.len() {
+        let t = traps[i]
+        let bl = (f64_to_i64_sat(std.f64.round(t.p0.0.to_f64() * q)), f64_to_i64_sat(std.f64.round(t.p0.1.to_f64() * q)))
+        let br = (f64_to_i64_sat(std.f64.round(t.p1.0.to_f64() * q)), f64_to_i64_sat(std.f64.round(t.p1.1.to_f64() * q)))
+        let tr = (f64_to_i64_sat(std.f64.round(t.p2.0.to_f64() * q)), f64_to_i64_sat(std.f64.round(t.p2.1.to_f64() * q)))
+        let tl = (f64_to_i64_sat(std.f64.round(t.p3.0.to_f64() * q)), f64_to_i64_sat(std.f64.round(t.p3.1.to_f64() * q)))
+        if bl.0 < br.0 { push_horiz_seg(mut horiz_by_y, bl.1, (bl.0, br.0, 1i32)) }
+        if tl.0 < tr.0 { push_horiz_seg(mut horiz_by_y, tr.1, (tl.0, tr.0, -1i32)) }
+        if br.0 != tr.0 || br.1 != tr.1 { directed_edges.push((br, tr)) }
+        if tl.0 != bl.0 || tl.1 != bl.1 { directed_edges.push((tl, bl)) }
+    }
+
+    let y_keys = horiz_by_y.keys()
+    std.slice.sort_by(mut y_keys.view_of_mut()) { a, b => cmp_i64(a, b) }
+    for yi in 0u64..y_keys.len() {
+        let y = y_keys[yi]
+        let .Some(segs) = horiz_by_y.remove(y) else { continue }
+        let raw_xs: Vec<i64> = Vec.with_capacity(segs.len() * 2u64)
+        for si in 0u64..segs.len() {
+            raw_xs.push(segs[si].0)
+            raw_xs.push(segs[si].1)
+        }
+        std.slice.sort_by(mut raw_xs.view_of_mut()) { a, b => cmp_i64(a, b) }
+        let xs: Vec<i64> = Vec.with_capacity(raw_xs.len())
+        for xi in 0u64..raw_xs.len() {
+            if xs.is_empty() || raw_xs[xi] != xs[xs.len() - 1u64] { xs.push(raw_xs[xi]) }
+        }
+        for xi in 0u64..sat_sub_u64(xs.len(), 1u64) {
+            let xa = xs[xi]
+            let xb = xs[xi + 1u64]
+            if xa >= xb { continue }
+            let net = 0i32
+            for si in 0u64..segs.len() {
+                if segs[si].0 <= xa && segs[si].1 >= xb { net += segs[si].2 }
+            }
+            if net > 0i32 {
+                for _ in 0i32..net { directed_edges.push(((xa, y), (xb, y))) }
+            } else if net < 0i32 {
+                for _ in 0i32..(0i32 - net) { directed_edges.push(((xb, y), (xa, y))) }
+            }
+        }
+    }
+
+    let adj: Map<(i64, i64), Vec<(i64, i64)>> = Map.new()
+    for i in 0u64..directed_edges.len() {
+        let (u, v) = directed_edges[i]
+        let lst = match adj.remove(u) { .Some(ex) => move ex, .None => Vec.new() }
+        lst.push(v)
+        adj.insert(u, move lst)
+    }
+    let keys = adj.keys()
+    std.slice.sort_by(mut keys.view_of_mut()) { a, b => cmp_i64_pair(a, b) }
+
+    let loops: Vec<SubPath> = Vec.new()
+    let ok_all_closed = true
+    let edge_limit = directed_edges.len() + 2u64
+    for ki in 0u64..keys.len() {
+        let start = keys[ki]
+        loop {
+            let .Some(cur) = pop_adj(mut adj, start) else { break }
+            let ring_q: Vec<(i64, i64)> = [start]
+            let guard = 0u64
+            while (cur.0 != start.0 || cur.1 != start.1) && guard <= edge_limit {
+                ring_q.push(cur)
+                guard += 1u64
+                if pop_adj(mut adj, cur) is .Some(nxt) {
+                    cur = nxt
+                } else {
+                    ok_all_closed = false
+                    break
+                }
+            }
+            if cur.0 != start.0 || cur.1 != start.1 {
+                ok_all_closed = false
+                break
+            }
+            let pts: Vec<(f32, f32)> = Vec.with_capacity(ring_q.len())
+            for ri in 0u64..ring_q.len() {
+                pts.push(((ring_q[ri].0.to_f64() / q).to_f32(), (ring_q[ri].1.to_f64() / q).to_f32()))
+            }
+            let changed = true
+            while changed && pts.len() >= 3u64 {
+                changed = false
+                let simp: Vec<(f32, f32)> = Vec.with_capacity(pts.len())
+                let m = pts.len()
+                for pi in 0u64..m {
+                    let prev = pts[(pi + m - 1u64) % m]
+                    let curr = pts[pi]
+                    let next = pts[(pi + 1u64) % m]
+                    if std.f64.abs(poly_cross(prev, curr, next)) < 1.0e-4f64 {
+                        changed = true
+                    } else {
+                        simp.push(curr)
+                    }
+                }
+                pts = move simp
+            }
+            if pts.len() >= 3u64 {
+                loops.push(SubPath { points: move pts, closed: true, filled: true })
+            }
+        }
+    }
+
+    if ok_all_closed && !loops.is_empty() {
+        return loops
+    }
+    let fb: Vec<SubPath> = Vec.new()
+    for i in 0u64..traps.len() {
+        let t = traps[i]
+        let raw: [(f32, f32); 4] = [t.p0, t.p1, t.p2, t.p3]
+        let pts = clean_ring(raw)
+        if pts.len() >= 3u64 {
+            fb.push(SubPath { points: move pts, closed: true, filled: true })
+        }
+    }
+    fb
+}

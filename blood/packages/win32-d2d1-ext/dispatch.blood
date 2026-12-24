@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1.rs and
+// Wine 12.0-rc2 dlls/d2d1/d2d1.spec.
+// Copyright 2014 Henri Verbeet for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic export registry (`2` missing `d2d1.dll` `real` exports, zero
+/// overlap with `win32-d2d`'s `10` exports, zero fixed ordinals, zero
+/// `DataPtr`s) and uniform Win64 `HostCall` + COM vtable dispatcher for
+/// `win32_d2d1_ext` (Wave W3 slot `0x3B`).
+namespace win32_d2d1_ext
+
+/// ASCII-sorted concrete `.FnPtr` export names (`0..EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 2] = [
+    "D2D1ComputeMaximumScaleFactor",
+    "D2D1CreateDeviceContext",
+]
+
+// ---------------------------------------------------------------------------
+// `Win64Args` argument accessors
+// ---------------------------------------------------------------------------
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f32.from_bits(low_u32(raw))
+}
+
+// ---------------------------------------------------------------------------
+// Export / vtable VA lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive `d2d1.dll` export name for dense ID `0..2`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Look up the dense concrete export ID (`0..2`) for an exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense ID `id`, if any (always `.None` — all 12
+/// `d2d1.dll` exports in `d2d1.spec` use `@`).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..2`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Return the default synthetic dispatch VA for COM interface `kind` vtable `slot`.
+pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
+    DISPATCH_BASE + (VTABLE_BASE_INDEX + kind.vtable_base() + slot) * DISPATCH_STRIDE
+}
+
+/// Decode a synthetic export VA relative to `(base_va, stride)` into `0..2`.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Decode a synthetic COM vtable thunk VA relative to `(base_va, stride)` into
+/// `0..VTABLE_SLOT_COUNT`.
+pub fn vtable_slot_from_va_at(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some(idx - VTABLE_BASE_INDEX)
+}
+
+/// Return `true` iff `va` maps to one of the 2 default export tokens.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return `true` iff `va` maps to one of the 645 default COM vtable tokens.
+pub fn is_vtable_va(va: u64) -> bool {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Return `true` iff `va` maps to a default export or COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || is_vtable_va(va)
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(D2D1_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(D2D1_DLL, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Validate `(base_va, stride)` atomically and register both concrete `.FnPtr`
+/// exports on `d2d1.dll`, skipping any existing direct concrete entry.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(VTABLE_END_INDEX, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(D2D1_DLL, .Name(name.clone()), .FnPtr(base_va + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register both concrete `.FnPtr` exports on `d2d1.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// IUnknown & COM vtable dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_iunknown(
+    mut st: D2d1ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    match slot {
+        0u64 => ret_hr(com_query_interface(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => ret_u32(com_add_ref(mut st, a.rcx))
+        2u64 => ret_u32(com_release(mut st, a.rcx))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn bad_this_result(slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if slot == 0u64 {
+        guest_zero_out_ptr(a.r8)
+        return ret_hr(win32_abi_core.E_INVALIDARG)
+    }
+    if slot == 1u64 || slot == 2u64 { return ret_u64(0u64) }
+    ret_hr(win32_abi_core.E_INVALIDARG)
+}
+
+priv fn dispatch_color_context(
+    mut st: D2d1ExtState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if com_resolve_kind(st, a.rcx, .ColorContext).is_none() { return bad_this_result(slot, a) }
+    if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
+    match slot {
+        3u64 => { cc_get_factory(mut st, a.rcx, a.rdx); ret_u64(0u64) }
+        4u64 => ret_u32(cc_get_color_space(st, a.rcx))
+        5u64 => ret_u32(cc_get_profile_size(st, a.rcx))
+        6u64 => ret_hr(cc_get_profile(st, a.rcx, a.rdx, low_u32(a.r8)))
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut st: D2d1ExtState,
+    s: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if s < VT_BASE_DEVICE1 { return .Some(dispatch_factory(mut st, s - VT_BASE_FACTORY2, a)) }
+    if s < VT_BASE_RT_GENERIC { return .Some(dispatch_device(mut st, s - VT_BASE_DEVICE1, a)) }
+    if s < VT_BASE_RT_BITMAP { return .Some(dispatch_render_target(mut st, s - VT_BASE_RT_GENERIC, a)) }
+    if s < VT_BASE_RT_HWND { return .Some(dispatch_render_target(mut st, s - VT_BASE_RT_BITMAP, a)) }
+    if s < VT_BASE_RT_DC { return .Some(dispatch_render_target(mut st, s - VT_BASE_RT_HWND, a)) }
+    if s < VT_BASE_DEVICE_CONTEXT1 { return .Some(dispatch_render_target(mut st, s - VT_BASE_RT_DC, a)) }
+    if s < VT_BASE_BITMAP1 { return .Some(dispatch_render_target(mut st, s - VT_BASE_DEVICE_CONTEXT1, a)) }
+    if s < VT_BASE_GRAD_STOPS { return .Some(dispatch_bitmap(mut st, s - VT_BASE_BITMAP1, a)) }
+    if s < VT_BASE_SOLID_BRUSH { return .Some(dispatch_grad_stops(mut st, s - VT_BASE_GRAD_STOPS, a)) }
+    if s < VT_BASE_LINEAR_BRUSH { return .Some(dispatch_brush(mut st, s - VT_BASE_SOLID_BRUSH, a)) }
+    if s < VT_BASE_RADIAL_BRUSH { return .Some(dispatch_brush(mut st, s - VT_BASE_LINEAR_BRUSH, a)) }
+    if s < VT_BASE_BITMAP_BRUSH1 { return .Some(dispatch_brush(mut st, s - VT_BASE_RADIAL_BRUSH, a)) }
+    if s < VT_BASE_IMAGE_BRUSH { return .Some(dispatch_brush(mut st, s - VT_BASE_BITMAP_BRUSH1, a)) }
+    if s < VT_BASE_STROKE_STYLE1 { return .Some(dispatch_brush(mut st, s - VT_BASE_IMAGE_BRUSH, a)) }
+    if s < VT_BASE_GEOM_SINK { return .Some(dispatch_stroke_style(mut st, s - VT_BASE_STROKE_STYLE1, a)) }
+    if s < VT_BASE_RECT_GEOM { return .Some(dispatch_geom_sink(mut st, s - VT_BASE_GEOM_SINK, a)) }
+    if s < VT_BASE_ROUNDED_RECT_GEOM { return .Some(dispatch_geometry(mut st, s - VT_BASE_RECT_GEOM, a)) }
+    if s < VT_BASE_ELLIPSE_GEOM { return .Some(dispatch_geometry(mut st, s - VT_BASE_ROUNDED_RECT_GEOM, a)) }
+    if s < VT_BASE_GEOM_GROUP { return .Some(dispatch_geometry(mut st, s - VT_BASE_ELLIPSE_GEOM, a)) }
+    if s < VT_BASE_TRANSFORMED_GEOM { return .Some(dispatch_geometry(mut st, s - VT_BASE_GEOM_GROUP, a)) }
+    if s < VT_BASE_PATH_GEOM1 { return .Some(dispatch_geometry(mut st, s - VT_BASE_TRANSFORMED_GEOM, a)) }
+    if s < VT_BASE_LAYER { return .Some(dispatch_geometry(mut st, s - VT_BASE_PATH_GEOM1, a)) }
+    if s < VT_BASE_DRAWING_STATE_BLOCK { return .Some(dispatch_layer(mut st, s - VT_BASE_LAYER, a)) }
+    if s < VT_BASE_TESS_SINK { return .Some(dispatch_drawing_state_block(mut st, s - VT_BASE_DRAWING_STATE_BLOCK, a)) }
+    if s < VT_BASE_MESH { return .Some(dispatch_tess_sink(mut st, s - VT_BASE_TESS_SINK, a)) }
+    if s < VT_BASE_COLOR_CONTEXT { return .Some(dispatch_mesh(mut st, s - VT_BASE_MESH, a)) }
+    if s < VT_BASE_GEOM_REALIZATION { return .Some(dispatch_color_context(mut st, s - VT_BASE_COLOR_CONTEXT, a)) }
+    if s < VTABLE_SLOT_COUNT { return .Some(dispatch_geom_realization(mut st, s - VT_BASE_GEOM_REALIZATION, a)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Top-level uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense export ID `0..2` using active `D2d1ExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: D2d1ExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if st.destroyed { return .None }
+    match id {
+        0u64 => .Some(ret_f32(d2d1_compute_maximum_scale_factor(a.rcx)))
+        1u64 => .Some(ret_hr(d2d1_create_device_context(mut st, a.rcx, a.rdx, a.r8)))
+        _ => .None
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA relative to `(base_va, stride)`
+/// with active `D2d1ExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: D2d1ExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base_va, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vtable_slot_from_va_at(base_va, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot(mut st, vslot, a)
+    }
+    if st.dispatch_base != base_va || st.dispatch_stride != stride {
+        if vtable_slot_from_va_at(st.dispatch_base, st.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot(mut st, vslot, a)
+        }
+    }
+    .None
+}
+
+/// Dispatch an export or synthetic COM vtable VA at `(base_va, stride)` using
+/// fail-closed `D2d1ExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: D2d1ExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { D2d1ExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`
+/// with active `D2d1ExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: D2d1ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`
+/// using fail-closed `D2d1ExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: D2d1ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { D2d1ExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: D2d1ExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: D2d1ExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using active `D2d1ExtHost`,
+/// writing `RAX` or `XMM0`. Returns `false` without modifying `ctx` if `va` is
+/// outside the band or `st` is destroyed.
+pub fn dispatch_context_with_host(
+    mut st: D2d1ExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using `D2d1ExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: D2d1ExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { D2d1ExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

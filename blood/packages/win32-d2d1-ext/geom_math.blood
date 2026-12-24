@@ -1,0 +1,1090 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/d2d1/geometry.rs and
+// Wine 12.0-rc2 dlls/d2d1/geometry.c.
+// Copyright 2015 Henri Verbeet for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Direct2D geometry representation, quadratic-to-cubic elevation, SVG arc to
+/// cubic Bezier conversion, curve flattening, exact analytic cubic bounds,
+/// dashing, stroke expansion, and point-in-polygon winding helpers.
+namespace win32_d2d1_ext
+
+priv struct SubPath {
+    points: Vec<(f32, f32)>
+    closed: bool
+    filled: bool
+}
+
+priv struct FlattenedGeometry {
+    subpaths: Vec<SubPath>
+    fill_mode: u32
+}
+
+@derive(Copy)
+priv enum CubicSeg {
+    Line(D2dPoint2F)
+    Cubic(D2dBezierSegment)
+}
+
+priv struct CubicFigure {
+    start: D2dPoint2F
+    filled: bool
+    closed: bool
+    segments: Vec<CubicSeg>
+}
+
+@derive(Copy)
+priv enum PathSegment {
+    Line(D2dPoint2F)
+    Cubic(D2dBezierSegment)
+    Quad(D2dQuadBezierSegment)
+    Arc(D2dArcSegment)
+}
+
+priv struct PathFigure {
+    start: D2dPoint2F
+    filled: bool
+    closed: bool
+    segments: Vec<PathSegment>
+}
+
+@derive(Default)
+priv struct PathData {
+    fill_mode: u32 = 0u32
+    figures: Vec<PathFigure> = []
+}
+
+priv struct StrokeStyleInnerData {
+    props: D2dStrokeStyleProperties
+    transform_type: u32
+    dashes: Vec<f32>
+}
+
+priv struct StrokeStyleData {
+    factory_va: u64
+    data: StrokeStyleInnerData
+}
+
+priv struct GeometrySinkData {
+    path_id: u32
+    fill_mode: u32
+    figures: Vec<PathFigure>
+    current: Option<PathFigure>
+    closed: bool
+}
+
+priv enum GeometryKind {
+    Rect(D2dRectF)
+    RoundedRect(D2dRoundedRect)
+    Ellipse(D2dEllipse)
+    Path(u32)
+    Group {
+        fill_mode: u32
+        children: Vec<u64>
+    }
+    Transformed {
+        source_va: u64
+        transform: D2dMatrix3x2
+    }
+}
+
+priv fn geometry_kind_com_kind(k: GeometryKind) -> ComKind {
+    match k {
+        .Rect(_) => .RectGeom
+        .RoundedRect(_) => .RoundedRectGeom
+        .Ellipse(_) => .EllipseGeom
+        .Path(_) => .PathGeom1
+        .Group { .. } => .GeomGroup
+        .Transformed { .. } => .TransformedGeom
+    }
+}
+
+priv struct GeometryData {
+    factory_va: u64
+    kind: GeometryKind
+}
+
+@derive(Copy)
+priv struct LayerData {
+    factory_va: u64
+    size: D2dSizeF
+}
+
+@derive(Copy)
+priv struct DrawingStateBlockData {
+    factory_va: u64
+    desc: D2dDrawingStateDescription
+    text_params_va: u64
+}
+
+priv struct TessellationSinkData {
+    mesh_id: u32
+    staged: Vec<D2dTriangle>
+    closed: bool
+}
+
+@derive(Copy)
+priv struct MeshObj {
+    factory_va: u64
+    mesh_id: u32
+}
+
+priv enum ArcConversion {
+    Skip
+    Line(D2dPoint2F)
+    Cubics(Vec<D2dBezierSegment>)
+}
+
+priv fn flatten_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    tol: f32,
+    mut out: Vec<(f32, f32)>,
+) {
+    let dx = p3.0 - p0.0
+    let dy = p3.1 - p0.1
+    let d1 = std.f32.abs((p1.0 - p3.0) * dy - (p1.1 - p3.1) * dx)
+    let d2 = std.f32.abs((p2.0 - p3.0) * dy - (p2.1 - p3.1) * dx)
+    let len_sq = dx * dx + dy * dy
+    let flat_est = if len_sq > 1.0e-6f32 {
+        (d1 + d2) / std.f32.sqrt(len_sq)
+    } else {
+        std.f32.hypot(p1.0 - p0.0, p1.1 - p0.1) + std.f32.hypot(p2.0 - p0.0, p2.1 - p0.1)
+    }
+    let raw_steps = f32_to_u32(std.f32.ceil(std.f32.sqrt(flat_est / max_f32(tol, 0.1f32))))
+    let steps = min_u32(max_u32(raw_steps, 4u32), 48u32)
+    let sf = steps.to_f32()
+    for i in 1u32..=steps {
+        let t = i.to_f32() / sf
+        let mt = 1.0f32 - t
+        let x = mt * mt * mt * p0.0
+            + 3.0f32 * mt * mt * t * p1.0
+            + 3.0f32 * mt * t * t * p2.0
+            + t * t * t * p3.0
+        let y = mt * mt * mt * p0.1
+            + 3.0f32 * mt * mt * t * p1.1
+            + 3.0f32 * mt * t * t * p2.1
+            + t * t * t * p3.1
+        out.push((x, y))
+    }
+}
+
+priv fn flatten_quad(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    tol: f32,
+    mut out: Vec<(f32, f32)>,
+) {
+    let dist = std.f32.hypot(p1.0 - 0.5f32 * (p0.0 + p2.0), p1.1 - 0.5f32 * (p0.1 + p2.1))
+    let raw_steps = f32_to_u32(std.f32.ceil(std.f32.sqrt(dist / max_f32(tol, 0.1f32))))
+    let steps = min_u32(max_u32(raw_steps, 4u32), 32u32)
+    let sf = steps.to_f32()
+    for i in 1u32..=steps {
+        let t = i.to_f32() / sf
+        let mt = 1.0f32 - t
+        out.push((
+            mt * mt * p0.0 + 2.0f32 * mt * t * p1.0 + t * t * p2.0,
+            mt * mt * p0.1 + 2.0f32 * mt * t * p1.1 + t * t * p2.1,
+        ))
+    }
+}
+
+priv fn quad_to_cubic(p0: D2dPoint2F, q: D2dQuadBezierSegment) -> D2dBezierSegment {
+    let two_thirds = 2.0f32 / 3.0f32
+    D2dBezierSegment {
+        point1: D2dPoint2F {
+            x: p0.x + two_thirds * (q.point1.x - p0.x)
+            y: p0.y + two_thirds * (q.point1.y - p0.y)
+        }
+        point2: D2dPoint2F {
+            x: q.point2.x + two_thirds * (q.point1.x - q.point2.x)
+            y: q.point2.y + two_thirds * (q.point1.y - q.point2.y)
+        }
+        point3: q.point2
+    }
+}
+
+priv fn arc_xform_pt(m: D2dMatrix3x2, extra: Option<D2dMatrix3x2>, px: f32, py: f32) -> D2dPoint2F {
+    let (mx, my) = m.transform_point(px, py)
+    match extra {
+        .Some(t) => {
+            let (tx, ty) = t.transform_point(mx, my)
+            D2dPoint2F { x: tx, y: ty }
+        }
+        .None => D2dPoint2F { x: mx, y: my }
+    }
+}
+
+/// Convert a Direct2D SVG-style arc segment into `1..=4` cubic Bezier segments.
+priv fn arc_to_beziers(
+    start_point: D2dPoint2F,
+    arc: D2dArcSegment,
+    transform: Option<D2dMatrix3x2>,
+) -> ArcConversion {
+    let fuzz = 1.0e-6f32
+    let fuzz2 = fuzz * fuzz
+
+    let rx = arc.size.width
+    let ry = arc.size.height
+    let large_arc = arc.arc_size == D2D1_ARC_SIZE_LARGE
+    let sweep_up = arc.sweep_direction == D2D1_SWEEP_DIRECTION_CLOCKWISE
+
+    let x = 0.5f32 * (arc.point.x - start_point.x)
+    let y = 0.5f32 * (arc.point.y - start_point.y)
+    let half_chord2 = x * x + y * y
+    if half_chord2 < fuzz2 {
+        return .Skip
+    }
+    let rx_ok = !(rx * rx <= half_chord2 * fuzz2)
+    let ry_ok = !(ry * ry <= half_chord2 * fuzz2)
+    if rx_ok && rx < 0.0f32 { rx = 0.0f32 - rx }
+    if ry_ok && ry < 0.0f32 { ry = 0.0f32 - ry }
+    if !rx_ok || !ry_ok {
+        let end = match transform {
+            .Some(tm) => {
+                let (tx, ty) = tm.transform_point(arc.point.x, arc.point.y)
+                D2dPoint2F { x: tx, y: ty }
+            }
+            .None => arc.point
+        }
+        return .Line(end)
+    }
+
+    let r_cos = 1.0f32
+    let r_sin = 0.0f32
+    if std.f32.abs(arc.rotation_angle) >= fuzz {
+        let rot = 0.0f32 - to_radians_f32(arc.rotation_angle)
+        let (s, c) = std.f32.sin_cos(rot)
+        let tmp = x * c - y * s
+        y = x * s + y * c
+        x = tmp
+        r_cos = c
+        r_sin = s
+    }
+
+    x = x / rx
+    y = y / ry
+    half_chord2 = x * x + y * y
+
+    let cx = 0.0f32
+    let cy = 0.0f32
+    let zero_center = false
+    if half_chord2 > 1.0f32 {
+        let s = std.f32.sqrt(half_chord2)
+        rx = rx * s
+        ry = ry * s
+        x = x / s
+        y = y / s
+        zero_center = true
+    } else {
+        let tmp = std.f32.sqrt((1.0f32 - half_chord2) / half_chord2)
+        if large_arc != sweep_up {
+            cx = (0.0f32 - tmp) * y
+            cy = tmp * x
+        } else {
+            cx = tmp * y
+            cy = (0.0f32 - tmp) * x
+        }
+    }
+
+    let pt_sx = 0.0f32 - x - cx
+    let pt_sy = 0.0f32 - y - cy
+    let pt_ex = x - cx
+    let pt_ey = y - cy
+
+    let m = D2dMatrix3x2 {
+        m11: r_cos * rx
+        m12: (0.0f32 - r_sin) * rx
+        m21: r_sin * ry
+        m22: r_cos * ry
+        dx: 0.5f32 * (arc.point.x + start_point.x) + if zero_center { 0.0f32 } else { r_cos * rx * cx + r_sin * ry * cy }
+        dy: 0.5f32 * (arc.point.y + start_point.y) + if zero_center { 0.0f32 } else { (0.0f32 - r_sin) * rx * cx + r_cos * ry * cy }
+    }
+
+    let cos_angle = pt_sx * pt_ex + pt_sy * pt_ey
+    let sin_angle = pt_sx * pt_ey - pt_sy * pt_ex
+    let pieces: u64 = if cos_angle >= 0.0f32 {
+        if !large_arc { 1u64 } else { 4u64 }
+    } else if large_arc {
+        3u64
+    } else {
+        2u64
+    }
+    if pieces > 1u64 {
+        let angle = std.f32.atan2(sin_angle, cos_angle)
+        if sweep_up {
+            if angle < 0.0f32 { angle = angle + 2.0f32 * std.f32.PI }
+        } else if angle > 0.0f32 {
+            angle = angle - 2.0f32 * std.f32.PI
+        }
+        angle = angle / pieces.to_f32()
+        cos_angle = std.f32.cos(angle)
+        sin_angle = std.f32.sin(angle)
+    }
+
+    let ra = 0.5f32 * (1.0f32 + cos_angle)
+    let bez_dist = if ra < 0.0f32 {
+        0.0f32
+    } else {
+        let denom2 = 1.0f32 - ra
+        if denom2 <= 0.0f32 {
+            0.0f32
+        } else {
+            let denom = std.f32.sqrt(denom2)
+            let numer = (4.0f32 / 3.0f32) * (1.0f32 - std.f32.sqrt(ra))
+            let d = if numer <= denom * fuzz { 0.0f32 } else { numer / denom }
+            if sweep_up { d } else { 0.0f32 - d }
+        }
+    }
+
+    let v1x = (0.0f32 - bez_dist) * pt_sy
+    let v1y = bez_dist * pt_sx
+    let out: Vec<D2dBezierSegment> = Vec.with_capacity(pieces)
+    for _ in 1u64..pieces {
+        let pex = pt_sx * cos_angle - pt_sy * sin_angle
+        let pey = pt_sx * sin_angle + pt_sy * cos_angle
+        let v2x = (0.0f32 - bez_dist) * pey
+        let v2y = bez_dist * pex
+        out.push(D2dBezierSegment {
+            point1: arc_xform_pt(m, transform, pt_sx + v1x, pt_sy + v1y)
+            point2: arc_xform_pt(m, transform, pex - v2x, pey - v2y)
+            point3: arc_xform_pt(m, transform, pex, pey)
+        })
+        pt_sx = pex
+        pt_sy = pey
+        v1x = v2x
+        v1y = v2y
+    }
+    let v2x = (0.0f32 - bez_dist) * pt_ey
+    let v2y = bez_dist * pt_ex
+    let final_end = match transform {
+        .Some(tm) => {
+            let (tx, ty) = tm.transform_point(arc.point.x, arc.point.y)
+            D2dPoint2F { x: tx, y: ty }
+        }
+        .None => arc.point
+    }
+    out.push(D2dBezierSegment {
+        point1: arc_xform_pt(m, transform, pt_sx + v1x, pt_sy + v1y)
+        point2: arc_xform_pt(m, transform, pt_ex - v2x, pt_ey - v2y)
+        point3: final_end
+    })
+    .Cubics(move out)
+}
+
+priv fn ellipse_pt(cx: f32, cy: f32, rx: f32, ry: f32, ux: f32, uy: f32) -> D2dPoint2F {
+    D2dPoint2F { x: cx + ux * rx, y: cy + uy * ry }
+}
+
+priv fn ellipse_to_cubic_segments(el: D2dEllipse) -> (D2dPoint2F, [D2dBezierSegment; 4]) {
+    let kappa = 4.0f32 * (SQRT_2_F32 - 1.0f32) / 3.0f32
+    let nk = 0.0f32 - kappa
+    let rx = std.f32.abs(el.radius_x)
+    let ry = std.f32.abs(el.radius_y)
+    let cx = el.point.x
+    let cy = el.point.y
+    let start = ellipse_pt(cx, cy, rx, ry, -1.0f32, 0.0f32)
+    let segs: [D2dBezierSegment; 4] = [
+        D2dBezierSegment {
+            point1: ellipse_pt(cx, cy, rx, ry, -1.0f32, nk)
+            point2: ellipse_pt(cx, cy, rx, ry, nk, -1.0f32)
+            point3: ellipse_pt(cx, cy, rx, ry, 0.0f32, -1.0f32)
+        },
+        D2dBezierSegment {
+            point1: ellipse_pt(cx, cy, rx, ry, kappa, -1.0f32)
+            point2: ellipse_pt(cx, cy, rx, ry, 1.0f32, nk)
+            point3: ellipse_pt(cx, cy, rx, ry, 1.0f32, 0.0f32)
+        },
+        D2dBezierSegment {
+            point1: ellipse_pt(cx, cy, rx, ry, 1.0f32, kappa)
+            point2: ellipse_pt(cx, cy, rx, ry, kappa, 1.0f32)
+            point3: ellipse_pt(cx, cy, rx, ry, 0.0f32, 1.0f32)
+        },
+        D2dBezierSegment {
+            point1: ellipse_pt(cx, cy, rx, ry, nk, 1.0f32)
+            point2: ellipse_pt(cx, cy, rx, ry, -1.0f32, kappa)
+            point3: start
+        },
+    ]
+    (start, segs)
+}
+
+priv fn shift_bez(b: D2dBezierSegment, dx: f32, dy: f32) -> D2dBezierSegment {
+    D2dBezierSegment {
+        point1: D2dPoint2F { x: b.point1.x + dx, y: b.point1.y + dy }
+        point2: D2dPoint2F { x: b.point2.x + dx, y: b.point2.y + dy }
+        point3: D2dPoint2F { x: b.point3.x + dx, y: b.point3.y + dy }
+    }
+}
+
+priv fn rounded_rect_to_cubic_figure(rr: D2dRoundedRect) -> CubicFigure {
+    let l = min_f32(rr.rect.left, rr.rect.right)
+    let r = max_f32(rr.rect.left, rr.rect.right)
+    let t = min_f32(rr.rect.top, rr.rect.bottom)
+    let b = max_f32(rr.rect.top, rr.rect.bottom)
+    let rx = min_f32(std.f32.abs(rr.radius_x), (r - l) * 0.5f32)
+    let ry = min_f32(std.f32.abs(rr.radius_y), (b - t) * 0.5f32)
+    if rx < 1.0e-5f32 || ry < 1.0e-5f32 {
+        return CubicFigure {
+            start: D2dPoint2F { x: l, y: t }
+            filled: true
+            closed: true
+            segments: [
+                .Line(D2dPoint2F { x: r, y: t }),
+                .Line(D2dPoint2F { x: r, y: b }),
+                .Line(D2dPoint2F { x: l, y: b }),
+            ]
+        }
+    }
+    let unit = D2dEllipse { point: D2dPoint2F { x: 0.0f32, y: 0.0f32 }, radius_x: rx, radius_y: ry }
+    let (s0, segs) = ellipse_to_cubic_segments(unit)
+    CubicFigure {
+        start: D2dPoint2F { x: s0.x + l + rx, y: s0.y + t + ry }
+        filled: true
+        closed: true
+        segments: [
+            .Cubic(shift_bez(segs[0u64], l + rx, t + ry)),
+            .Line(D2dPoint2F { x: r - rx, y: t }),
+            .Cubic(shift_bez(segs[1u64], r - rx, t + ry)),
+            .Line(D2dPoint2F { x: r, y: b - ry }),
+            .Cubic(shift_bez(segs[2u64], r - rx, b - ry)),
+            .Line(D2dPoint2F { x: l + rx, y: b }),
+            .Cubic(shift_bez(segs[3u64], l + rx, b - ry)),
+        ]
+    }
+}
+
+priv fn tx_pt2f(m: D2dMatrix3x2, p: D2dPoint2F) -> D2dPoint2F {
+    let (x, y) = m.transform_point(p.x, p.y)
+    D2dPoint2F { x, y }
+}
+
+priv fn transform_cubic_figures(figs: Vec<CubicFigure>, m: D2dMatrix3x2) -> Vec<CubicFigure> {
+    let out: Vec<CubicFigure> = Vec.with_capacity(figs.len())
+    for i in 0u64..figs.len() {
+        let segs_in = figs[i].segments.view_of()
+        let segs_out: Vec<CubicSeg> = Vec.with_capacity(segs_in.len())
+        for j in 0u64..segs_in.len() {
+            match segs_in[j] {
+                .Line(p) => segs_out.push(.Line(tx_pt2f(m, p)))
+                .Cubic(b) => segs_out.push(.Cubic(D2dBezierSegment {
+                    point1: tx_pt2f(m, b.point1)
+                    point2: tx_pt2f(m, b.point2)
+                    point3: tx_pt2f(m, b.point3)
+                }))
+            }
+        }
+        out.push(CubicFigure {
+            start: tx_pt2f(m, figs[i].start)
+            filled: figs[i].filled
+            closed: figs[i].closed
+            segments: move segs_out
+        })
+    }
+    out
+}
+
+priv fn eval_cubic_1d(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let mt = 1.0f32 - t
+    mt * mt * mt * p0 + 3.0f32 * mt * mt * t * p1 + 3.0f32 * mt * t * t * p2 + t * t * t * p3
+}
+
+priv fn expand_cubic_1d(p0: f32, p1: f32, p2: f32, p3: f32, mut lo: f32, mut hi: f32) {
+    if p0 < lo { lo = p0 }
+    if p0 > hi { hi = p0 }
+    if p3 < lo { lo = p3 }
+    if p3 > hi { hi = p3 }
+    let a = (0.0f32 - p0) + 3.0f32 * p1 - 3.0f32 * p2 + p3
+    let b = 2.0f32 * (p0 - 2.0f32 * p1 + p2)
+    let c = p1 - p0
+    if std.f32.abs(a) < 1.0e-7f32 {
+        if std.f32.abs(b) > 1.0e-7f32 {
+            let t = (0.0f32 - c) / b
+            if t > 0.0f32 && t < 1.0f32 {
+                let v = eval_cubic_1d(p0, p1, p2, p3, t)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    } else {
+        let disc = b * b - 4.0f32 * a * c
+        if disc >= 0.0f32 {
+            let sd = std.f32.sqrt(disc)
+            let t0 = ((0.0f32 - b) - sd) / (2.0f32 * a)
+            let t1 = ((0.0f32 - b) + sd) / (2.0f32 * a)
+            if t0 > 0.0f32 && t0 < 1.0f32 {
+                let v = eval_cubic_1d(p0, p1, p2, p3, t0)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            if t1 > 0.0f32 && t1 < 1.0f32 {
+                let v = eval_cubic_1d(p0, p1, p2, p3, t1)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+}
+
+priv fn cubic_figures_bounds(figs: [CubicFigure]) -> D2dRectF {
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    for i in 0u64..figs.len() {
+        let cur = figs[i].start
+        if cur.x < min_x { min_x = cur.x }
+        if cur.y < min_y { min_y = cur.y }
+        if cur.x > max_x { max_x = cur.x }
+        if cur.y > max_y { max_y = cur.y }
+        let segs = figs[i].segments.view_of()
+        for j in 0u64..segs.len() {
+            match segs[j] {
+                .Line(p) => {
+                    if p.x < min_x { min_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y > max_y { max_y = p.y }
+                    cur = p
+                }
+                .Cubic(b) => {
+                    expand_cubic_1d(cur.x, b.point1.x, b.point2.x, b.point3.x, mut min_x, mut max_x)
+                    expand_cubic_1d(cur.y, b.point1.y, b.point2.y, b.point3.y, mut min_y, mut max_y)
+                    cur = b.point3
+                }
+            }
+        }
+    }
+    if !std.f32.is_finite(min_x) {
+        D2dRectF.default()
+    } else {
+        D2dRectF { left: min_x, top: min_y, right: max_x, bottom: max_y }
+    }
+}
+
+priv fn flatten_arc(p0: (f32, f32), arc: D2dArcSegment, tol: f32, mut out: Vec<(f32, f32)>) {
+    match arc_to_beziers(D2dPoint2F { x: p0.0, y: p0.1 }, arc, .None) {
+        .Skip => {}
+        .Line(p) => out.push((p.x, p.y))
+        .Cubics(cubics) => {
+            let cur = p0
+            for i in 0u64..cubics.len() {
+                let b = cubics[i]
+                flatten_cubic(
+                    cur,
+                    (b.point1.x, b.point1.y),
+                    (b.point2.x, b.point2.y),
+                    (b.point3.x, b.point3.y),
+                    tol,
+                    mut out,
+                )
+                cur = (b.point3.x, b.point3.y)
+            }
+        }
+    }
+}
+
+priv fn rect_subpath(r: D2dRectF) -> SubPath {
+    let l = min_f32(r.left, r.right)
+    let rr = max_f32(r.left, r.right)
+    let t = min_f32(r.top, r.bottom)
+    let b = max_f32(r.top, r.bottom)
+    SubPath { points: [(l, t), (rr, t), (rr, b), (l, b)], closed: true, filled: true }
+}
+
+priv fn rounded_rect_subpath(rr: D2dRoundedRect) -> SubPath {
+    let l = min_f32(rr.rect.left, rr.rect.right)
+    let r = max_f32(rr.rect.left, rr.rect.right)
+    let t = min_f32(rr.rect.top, rr.rect.bottom)
+    let b = max_f32(rr.rect.top, rr.rect.bottom)
+    let rx = min_f32(std.f32.abs(rr.radius_x), (r - l) * 0.5f32)
+    let ry = min_f32(std.f32.abs(rr.radius_y), (b - t) * 0.5f32)
+    if rx < 1.0e-4f32 || ry < 1.0e-4f32 {
+        return rect_subpath(rr.rect)
+    }
+    let segs = 8u64
+    let pts: Vec<(f32, f32)> = Vec.with_capacity(segs * 4u64 + 4u64)
+    let pi = std.f32.PI
+    let corners: [(f32, f32, f32, f32); 4] = [
+        (r - rx, t + ry, (0.0f32 - pi) * 0.5f32, 0.0f32),
+        (r - rx, b - ry, 0.0f32, pi * 0.5f32),
+        (l + rx, b - ry, pi * 0.5f32, pi),
+        (l + rx, t + ry, pi, pi * 1.5f32),
+    ]
+    for ci in 0u64..4u64 {
+        let (cx, cy, a0, a1) = corners[ci]
+        for i in 0u64..=segs {
+            let a = a0 + (a1 - a0) * i.to_f32() / segs.to_f32()
+            let (s, c) = std.f32.sin_cos(a)
+            pts.push((cx + rx * c, cy + ry * s))
+        }
+    }
+    SubPath { points: move pts, closed: true, filled: true }
+}
+
+priv fn ellipse_subpath(el: D2dEllipse) -> SubPath {
+    let rx = std.f32.abs(el.radius_x)
+    let ry = std.f32.abs(el.radius_y)
+    let raw = f32_to_u32(std.f32.ceil(max_f32(rx, ry) * 1.5f32))
+    let segs = min_u32(max_u32(raw, 24u32), 128u32)
+    let pts: Vec<(f32, f32)> = Vec.with_capacity(segs.to_u64())
+    for i in 0u32..segs {
+        let a = 2.0f32 * std.f32.PI * i.to_f32() / segs.to_f32()
+        let (s, c) = std.f32.sin_cos(a)
+        pts.push((el.point.x + rx * c, el.point.y + ry * s))
+    }
+    SubPath { points: move pts, closed: true, filled: true }
+}
+
+priv fn transform_subpaths(subpaths: [SubPath], m: D2dMatrix3x2) -> Vec<SubPath> {
+    let out: Vec<SubPath> = Vec.with_capacity(subpaths.len())
+    for i in 0u64..subpaths.len() {
+        let src = subpaths[i].points.view_of()
+        let pts: Vec<(f32, f32)> = Vec.with_capacity(src.len())
+        for j in 0u64..src.len() {
+            let (x, y) = src[j]
+            pts.push(m.transform_point(x, y))
+        }
+        out.push(SubPath { points: move pts, closed: subpaths[i].closed, filled: subpaths[i].filled })
+    }
+    out
+}
+
+priv fn clone_subpaths(subpaths: [SubPath]) -> Vec<SubPath> {
+    let out: Vec<SubPath> = Vec.with_capacity(subpaths.len())
+    for i in 0u64..subpaths.len() {
+        out.push(SubPath {
+            points: subpaths[i].points.clone()
+            closed: subpaths[i].closed
+            filled: subpaths[i].filled
+        })
+    }
+    out
+}
+
+priv fn apply_dashes(subpaths: [SubPath], stroke_width: f32, style: Option<StrokeStyleInnerData>) -> Vec<SubPath> {
+    let .Some(st) = style else { return clone_subpaths(subpaths) }
+    let pattern: Vec<f32> = match st.props.dash_style {
+        D2D1_DASH_STYLE_SOLID => return clone_subpaths(subpaths)
+        D2D1_DASH_STYLE_DASH => [2.0f32, 2.0f32]
+        D2D1_DASH_STYLE_DOT => [0.1f32, 2.0f32]
+        D2D1_DASH_STYLE_DASH_DOT => [2.0f32, 2.0f32, 0.1f32, 2.0f32]
+        D2D1_DASH_STYLE_DASH_DOT_DOT => [2.0f32, 2.0f32, 0.1f32, 2.0f32, 0.1f32, 2.0f32]
+        D2D1_DASH_STYLE_CUSTOM => {
+            if st.dashes.is_empty() { return clone_subpaths(subpaths) }
+            let d = st.dashes.clone()
+            if (d.len() % 2u64) == 1u64 {
+                for k in 0u64..st.dashes.len() {
+                    d.push(st.dashes[k])
+                }
+            }
+            move d
+        }
+        _ => return clone_subpaths(subpaths)
+    }
+    let scaled: Vec<f32> = Vec.with_capacity(pattern.len())
+    let total_pat = 0.0f32
+    for k in 0u64..pattern.len() {
+        let v = max_f32(pattern[k] * stroke_width, 0.5f32)
+        scaled.push(v)
+        total_pat = total_pat + v
+    }
+    if total_pat <= 1.0e-4f32 || scaled.is_empty() { return clone_subpaths(subpaths) }
+
+    let out: Vec<SubPath> = Vec.new()
+    for si in 0u64..subpaths.len() {
+        let sp_pts = subpaths[si].points.view_of()
+        if sp_pts.len() < 2u64 { continue }
+        let pts = subpaths[si].points.clone()
+        if subpaths[si].closed { pts.push(pts[0u64]) }
+        let pat_idx = 0u64
+        let pat_rem = scaled[0u64]
+        let off = std.f32.rem_euclid(st.props.dash_offset * stroke_width, total_pat)
+        if !std.f32.is_finite(off) { off = 0.0f32 }
+        while off >= pat_rem {
+            off = off - pat_rem
+            pat_idx = (pat_idx + 1u64) % scaled.len()
+            pat_rem = scaled[pat_idx]
+        }
+        pat_rem = pat_rem - off
+
+        let has_dash = (pat_idx % 2u64) == 0u64
+        let cur_dash: Vec<(f32, f32)> = if has_dash { [pts[0u64]] } else { Vec.new() }
+        for pi in 0u64..(pts.len() - 1u64) {
+            let (x0, y0) = pts[pi]
+            let (x1, y1) = pts[pi + 1u64]
+            let seg_rem = std.f32.hypot(x1 - x0, y1 - y0)
+            if seg_rem < 1.0e-5f32 { continue }
+            let ux = (x1 - x0) / seg_rem
+            let uy = (y1 - y0) / seg_rem
+            while seg_rem > 1.0e-5f32 {
+                let step = min_f32(seg_rem, pat_rem)
+                x0 = x0 + ux * step
+                y0 = y0 + uy * step
+                seg_rem = seg_rem - step
+                pat_rem = pat_rem - step
+                if has_dash {
+                    cur_dash.push((x0, y0))
+                }
+                if pat_rem <= 1.0e-5f32 {
+                    if has_dash && cur_dash.len() >= 2u64 {
+                        let done = std.mem.take(mut cur_dash)
+                        out.push(SubPath { points: move done, closed: false, filled: true })
+                    } else {
+                        cur_dash.clear()
+                    }
+                    pat_idx = (pat_idx + 1u64) % scaled.len()
+                    pat_rem = scaled[pat_idx]
+                    has_dash = (pat_idx % 2u64) == 0u64
+                    if has_dash {
+                        cur_dash.push((x0, y0))
+                    }
+                }
+            }
+        }
+        if has_dash && cur_dash.len() >= 2u64 {
+            out.push(SubPath { points: move cur_dash, closed: false, filled: true })
+        }
+    }
+    out
+}
+
+priv fn push_round_disk(mut polys: Vec<SubPath>, cx: f32, cy: f32, r: f32) {
+    let segs = 12u64
+    let pts: Vec<(f32, f32)> = Vec.with_capacity(segs)
+    for i in 0u64..segs {
+        let a = 2.0f32 * std.f32.PI * i.to_f32() / segs.to_f32()
+        let (s, c) = std.f32.sin_cos(a)
+        pts.push((cx + r * c, cy + r * s))
+    }
+    polys.push(SubPath { points: move pts, closed: true, filled: true })
+}
+
+priv fn expand_strokes(
+    subpaths: [SubPath],
+    stroke_width: f32,
+    style: Option<StrokeStyleInnerData>,
+) -> Vec<SubPath> {
+    if stroke_width <= 0.0f32 || !std.f32.is_finite(stroke_width) {
+        return Vec.new()
+    }
+    let start_cap = match style { .Some(s) => s.props.start_cap, .None => D2D1_CAP_STYLE_FLAT }
+    let end_cap = match style { .Some(s) => s.props.end_cap, .None => D2D1_CAP_STYLE_FLAT }
+    let line_join = match style { .Some(s) => s.props.line_join, .None => D2D1_LINE_JOIN_MITER }
+    let dashed = apply_dashes(subpaths, stroke_width, style)
+    let half = stroke_width * 0.5f32
+    let polys: Vec<SubPath> = Vec.new()
+
+    for di in 0u64..dashed.len() {
+        let pts = dashed[di].points.view_of()
+        let closed = dashed[di].closed
+        let n = pts.len()
+        if n < 2u64 { continue }
+        let seg_count = if closed { n } else { n - 1u64 }
+        for i in 0u64..seg_count {
+            let p0 = pts[i]
+            let p1 = pts[(i + 1u64) % n]
+            let dx = p1.0 - p0.0
+            let dy = p1.1 - p0.1
+            let len = std.f32.hypot(dx, dy)
+            if len < 1.0e-5f32 { continue }
+            let tx = dx / len
+            let ty = dy / len
+            let nx = (0.0f32 - ty) * half
+            let ny = tx * half
+
+            let s0x = if !closed && i == 0u64 && start_cap == D2D1_CAP_STYLE_SQUARE { p0.0 - tx * half } else { p0.0 }
+            let s0y = if !closed && i == 0u64 && start_cap == D2D1_CAP_STYLE_SQUARE { p0.1 - ty * half } else { p0.1 }
+            let s1x = if !closed && i + 1u64 == seg_count && end_cap == D2D1_CAP_STYLE_SQUARE { p1.0 + tx * half } else { p1.0 }
+            let s1y = if !closed && i + 1u64 == seg_count && end_cap == D2D1_CAP_STYLE_SQUARE { p1.1 + ty * half } else { p1.1 }
+            polys.push(SubPath {
+                points: [
+                    (s0x + nx, s0y + ny),
+                    (s1x + nx, s1y + ny),
+                    (s1x - nx, s1y - ny),
+                    (s0x - nx, s0y - ny),
+                ]
+                closed: true
+                filled: true
+            })
+            if !closed && i == 0u64 {
+                if start_cap == D2D1_CAP_STYLE_ROUND {
+                    push_round_disk(mut polys, p0.0, p0.1, half)
+                } else if start_cap == D2D1_CAP_STYLE_TRIANGLE {
+                    polys.push(SubPath {
+                        points: [
+                            (p0.0 + nx, p0.1 + ny),
+                            (p0.0 - tx * half, p0.1 - ty * half),
+                            (p0.0 - nx, p0.1 - ny),
+                        ]
+                        closed: true
+                        filled: true
+                    })
+                }
+            }
+            if !closed && i + 1u64 == seg_count {
+                if end_cap == D2D1_CAP_STYLE_ROUND {
+                    push_round_disk(mut polys, p1.0, p1.1, half)
+                } else if end_cap == D2D1_CAP_STYLE_TRIANGLE {
+                    polys.push(SubPath {
+                        points: [
+                            (p1.0 + nx, p1.1 + ny),
+                            (p1.0 + tx * half, p1.1 + ty * half),
+                            (p1.0 - nx, p1.1 - ny),
+                        ]
+                        closed: true
+                        filled: true
+                    })
+                }
+            }
+            if closed || i + 1u64 < seg_count {
+                if line_join == D2D1_LINE_JOIN_ROUND
+                    || line_join == D2D1_LINE_JOIN_MITER
+                    || line_join == D2D1_LINE_JOIN_BEVEL
+                {
+                    push_round_disk(mut polys, p1.0, p1.1, half)
+                }
+            }
+        }
+    }
+    polys
+}
+
+priv fn subpaths_bounds(subpaths: [SubPath]) -> D2dRectF {
+    let min_x = std.f32.INFINITY
+    let min_y = std.f32.INFINITY
+    let max_x = std.f32.NEG_INFINITY
+    let max_y = std.f32.NEG_INFINITY
+    for i in 0u64..subpaths.len() {
+        let pts = subpaths[i].points.view_of()
+        for j in 0u64..pts.len() {
+            let (x, y) = pts[j]
+            if x < min_x { min_x = x }
+            if y < min_y { min_y = y }
+            if x > max_x { max_x = x }
+            if y > max_y { max_y = y }
+        }
+    }
+    if !std.f32.is_finite(min_x) {
+        D2dRectF.default()
+    } else {
+        D2dRectF { left: min_x, top: min_y, right: max_x, bottom: max_y }
+    }
+}
+
+priv fn point_in_subpaths(x: f32, y: f32, subpaths: [SubPath], fill_mode: u32) -> bool {
+    let winding = 0i32
+    for si in 0u64..subpaths.len() {
+        if !subpaths[si].filled { continue }
+        let pts = subpaths[si].points.view_of()
+        let n = pts.len()
+        if n < 3u64 { continue }
+        for i in 0u64..n {
+            let (x0, y0) = pts[i]
+            let (x1, y1) = pts[(i + 1u64) % n]
+            if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+                let t = (y - y0) / (y1 - y0)
+                if x0 + t * (x1 - x0) > x {
+                    winding += if y1 > y0 { 1i32 } else { -1i32 }
+                }
+            }
+        }
+    }
+    if fill_mode == D2D1_FILL_MODE_WINDING {
+        winding != 0i32
+    } else {
+        (winding & 1i32) != 0i32
+    }
+}
+
+priv fn path_data_flatten(pd: PathData, tol: f32) -> FlattenedGeometry {
+    let subpaths: Vec<SubPath> = Vec.with_capacity(pd.figures.len())
+    for fi in 0u64..pd.figures.len() {
+        let start = pd.figures[fi].start
+        let pts: Vec<(f32, f32)> = [(start.x, start.y)]
+        let cur = (start.x, start.y)
+        let segs = pd.figures[fi].segments.view_of()
+        for si in 0u64..segs.len() {
+            match segs[si] {
+                .Line(p) => {
+                    pts.push((p.x, p.y))
+                    cur = (p.x, p.y)
+                }
+                .Cubic(b) => {
+                    flatten_cubic(cur, (b.point1.x, b.point1.y), (b.point2.x, b.point2.y), (b.point3.x, b.point3.y), tol, mut pts)
+                    cur = (b.point3.x, b.point3.y)
+                }
+                .Quad(q) => {
+                    flatten_quad(cur, (q.point1.x, q.point1.y), (q.point2.x, q.point2.y), tol, mut pts)
+                    cur = (q.point2.x, q.point2.y)
+                }
+                .Arc(a) => {
+                    flatten_arc(cur, a, tol, mut pts)
+                    cur = (a.point.x, a.point.y)
+                }
+            }
+        }
+        subpaths.push(SubPath { points: move pts, closed: pd.figures[fi].closed, filled: pd.figures[fi].filled })
+    }
+    FlattenedGeometry { subpaths: move subpaths, fill_mode: pd.fill_mode }
+}
+
+priv fn geom_flatten_by_va(
+    st: D2d1ExtState,
+    va: u64,
+    extra: Option<D2dMatrix3x2>,
+    tol: f32,
+    depth: u32,
+) -> Option<FlattenedGeometry> needs { port_guest_mem.GuestMemSys } {
+    if depth >= MAX_GEOM_DEPTH { return .None }
+    let h = st.resolve_handle(va)?
+    let fg: FlattenedGeometry = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Geometry(g) => match g.kind {
+                .Rect(r) => FlattenedGeometry { subpaths: [rect_subpath(r)], fill_mode: D2D1_FILL_MODE_ALTERNATE }
+                .RoundedRect(rr) => FlattenedGeometry { subpaths: [rounded_rect_subpath(rr)], fill_mode: D2D1_FILL_MODE_ALTERNATE }
+                .Ellipse(el) => FlattenedGeometry { subpaths: [ellipse_subpath(el)], fill_mode: D2D1_FILL_MODE_ALTERNATE }
+                .Path(pid) => match st.paths.get_view(pid) {
+                    .Some(ps) => path_data_flatten(ps.data, tol)
+                    .None => FlattenedGeometry { subpaths: Vec.new(), fill_mode: D2D1_FILL_MODE_ALTERNATE }
+                }
+                .Group { fill_mode, children } => {
+                    let all: Vec<SubPath> = Vec.new()
+                    for i in 0u64..children.len() {
+                        if geom_flatten_by_va(st, children[i], .None, tol, depth + 1u32) is .Some(sub) {
+                            for j in 0u64..sub.subpaths.len() {
+                                all.push(sub.subpaths[j].clone())
+                            }
+                        }
+                    }
+                    FlattenedGeometry { subpaths: move all, fill_mode }
+                }
+                .Transformed { source_va, transform } => {
+                    match geom_flatten_by_va(st, source_va, .Some(transform), tol, depth + 1u32) {
+                        .Some(sub) => move sub
+                        .None => FlattenedGeometry { subpaths: Vec.new(), fill_mode: D2D1_FILL_MODE_ALTERNATE }
+                    }
+                }
+            }
+            _ => return .None
+        }
+        .None => return .None
+    }
+    match extra {
+        .Some(m) => {
+            let tx = transform_subpaths(fg.subpaths.view_of(), m)
+            .Some(FlattenedGeometry { subpaths: move tx, fill_mode: fg.fill_mode })
+        }
+        .None => .Some(move fg)
+    }
+}
+
+priv fn geom_to_cubic_figures_by_va(
+    st: D2d1ExtState,
+    va: u64,
+    extra: Option<D2dMatrix3x2>,
+    depth: u32,
+) -> Option<(u32, Vec<CubicFigure>)> needs { port_guest_mem.GuestMemSys } {
+    if depth >= MAX_GEOM_DEPTH { return .None }
+    let h = st.resolve_handle(va)?
+    let (fm, figs): (u32, Vec<CubicFigure>) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Geometry(g) => match g.kind {
+                .Rect(r) => {
+                    let l = min_f32(r.left, r.right)
+                    let rr = max_f32(r.left, r.right)
+                    let t = min_f32(r.top, r.bottom)
+                    let b = max_f32(r.top, r.bottom)
+                    (D2D1_FILL_MODE_ALTERNATE, [CubicFigure {
+                        start: D2dPoint2F { x: l, y: t }
+                        filled: true
+                        closed: true
+                        segments: [
+                            .Line(D2dPoint2F { x: rr, y: t }),
+                            .Line(D2dPoint2F { x: rr, y: b }),
+                            .Line(D2dPoint2F { x: l, y: b }),
+                        ]
+                    }])
+                }
+                .RoundedRect(rr) => (D2D1_FILL_MODE_ALTERNATE, [rounded_rect_to_cubic_figure(rr)])
+                .Ellipse(el) => {
+                    let (start, segs) = ellipse_to_cubic_segments(el)
+                    (D2D1_FILL_MODE_ALTERNATE, [CubicFigure {
+                        start
+                        filled: true
+                        closed: true
+                        segments: [
+                            .Cubic(segs[0u64]),
+                            .Cubic(segs[1u64]),
+                            .Cubic(segs[2u64]),
+                            .Cubic(segs[3u64]),
+                        ]
+                    }])
+                }
+                .Path(pid) => match st.paths.get_view(pid) {
+                    .Some(ps) => {
+                        let out: Vec<CubicFigure> = Vec.with_capacity(ps.data.figures.len())
+                        for fi in 0u64..ps.data.figures.len() {
+                            let fig_start = ps.data.figures[fi].start
+                            let cur = fig_start
+                            let segs_in = ps.data.figures[fi].segments.view_of()
+                            let segs: Vec<CubicSeg> = Vec.with_capacity(segs_in.len())
+                            for si in 0u64..segs_in.len() {
+                                match segs_in[si] {
+                                    .Line(p) => { segs.push(.Line(p)); cur = p }
+                                    .Cubic(b) => { segs.push(.Cubic(b)); cur = b.point3 }
+                                    .Quad(q) => { segs.push(.Cubic(quad_to_cubic(cur, q))); cur = q.point2 }
+                                    .Arc(a) => match arc_to_beziers(cur, a, .None) {
+                                        .Skip => {}
+                                        .Line(p) => { segs.push(.Line(p)); cur = p }
+                                        .Cubics(cs) => {
+                                            for ci in 0u64..cs.len() {
+                                                let c = cs[ci]
+                                                cur = c.point3
+                                                segs.push(.Cubic(c))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(CubicFigure {
+                                start: fig_start
+                                filled: ps.data.figures[fi].filled
+                                closed: ps.data.figures[fi].closed
+                                segments: move segs
+                            })
+                        }
+                        (ps.data.fill_mode, move out)
+                    }
+                    .None => (D2D1_FILL_MODE_ALTERNATE, Vec.new())
+                }
+                .Group { fill_mode, children } => {
+                    let all: Vec<CubicFigure> = Vec.new()
+                    for i in 0u64..children.len() {
+                        if geom_to_cubic_figures_by_va(st, children[i], .None, depth + 1u32) is .Some(pair) {
+                            for j in 0u64..pair.1.len() {
+                                all.push(pair.1[j].clone())
+                            }
+                        }
+                    }
+                    (fill_mode, move all)
+                }
+                .Transformed { source_va, transform } => {
+                    match geom_to_cubic_figures_by_va(st, source_va, .Some(transform), depth + 1u32) {
+                        .Some(pair) => move pair
+                        .None => (D2D1_FILL_MODE_ALTERNATE, Vec.new())
+                    }
+                }
+            }
+            _ => return .None
+        }
+        .None => return .None
+    }
+    match extra {
+        .Some(m) => .Some((fm, transform_cubic_figures(figs, m)))
+        .None => .Some((fm, move figs))
+    }
+}
