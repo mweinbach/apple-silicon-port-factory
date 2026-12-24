@@ -177,8 +177,8 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
 test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
         let cmds: [str; 8] = [
-            "steam-port", "oracle", "steam-setup", "ios-devices",
-            "ios-install", "accounts", "launcher", "bench",
+            "steam-port", "steam-download", "steam-setup", "pc-map",
+            "optimize-assets", "accounts", "launcher", "bench",
         ]
         for c in cmds {
             let out = run_args([c.clone(), "--json"])
@@ -197,12 +197,12 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
         assert out_help.stderr.contains("not implemented")
 
         // Specific backend reasons are surfaced.
-        let out_oracle = run_args(["oracle"])
-        assert out_oracle.exit_code == factory_json.exit_codes.USAGE_ERROR && out_oracle.stderr.contains("Rosetta")
         let out_pcmap = run_args(["pc-map"])
         assert out_pcmap.exit_code == factory_json.exit_codes.USAGE_ERROR && out_pcmap.stderr.contains("pcmap")
-        let out_ios = run_args(["ios-install"])
-        assert out_ios.exit_code == factory_json.exit_codes.USAGE_ERROR && out_ios.stderr.contains("devicectl")
+        let out_launcher = run_args(["launcher"])
+        assert out_launcher.exit_code == factory_json.exit_codes.USAGE_ERROR && out_launcher.stderr.contains("HTTP")
+        let out_opt = run_args(["optimize-assets"])
+        assert out_opt.exit_code == factory_json.exit_codes.USAGE_ERROR && out_opt.stderr.contains("HEVC")
 
         // Partially wired commands honestly reject unimplemented modes.
         assert run_args(["ios-bundle", "/app", "--out", "/out.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
@@ -976,8 +976,8 @@ test "command registry status and help stay aligned with ported and unimplemente
         assert env.data.get("cli") is .Some(cli)
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 52
-        assert UNIMPLEMENTED_COMMANDS.len() == 38
+        assert PORTED_COMMANDS.len() == 65
+        assert UNIMPLEMENTED_COMMANDS.len() == 25
     }
 }
 
@@ -2243,4 +2243,528 @@ test "mark_bundle_static_aot_plist writes PortStaticExeBase as XML string and pr
     }
     assert dict_without.get(factory_bundle.STATIC_AOT_PLIST_KEY) is .Some(mv2) && mv2.as_str() == .Some("23")
     assert dict_without.get(STATIC_EXE_BASE_PLIST_KEY).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Wave G2: bundle-app pruning, LSSupportsGameMode, bundle-export, debug
+// wrappers, nan-trace, iOS device/identity/install, setup-check, SDK, and
+// steam-postinstall
+// ---------------------------------------------------------------------------
+
+priv const MOCK_CERT_SHA1: str = "29E2DCFBB16F63BB0254DF7585A15BB6FB5E927D"
+
+priv layer MockFactoryProcess: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let args = cmd.args
+        if prog == "xcrun" {
+            if args.len() >= 2 && args[0] == "--find" {
+                if args[1] == "devicectl" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/usr/bin/devicectl\n", stderr: "" }
+                }
+                if args[1] == "clang" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/usr/bin/clang\n", stderr: "" }
+                }
+                if args[1] == "metal" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/usr/bin/metal\n", stderr: "" }
+                }
+                if args[1] == "metallib" {
+                    return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "metallib not found\n" }
+                }
+            }
+            if args.len() >= 3 && args[0] == "--sdk" && args[2] == "--show-sdk-path" {
+                if args[1] == "macosx" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/SDKs/MacOSX.sdk\n", stderr: "" }
+                }
+                if args[1] == "iphoneos" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/SDKs/iPhoneOS.sdk\n", stderr: "" }
+                }
+            }
+            if args.len() >= 2 && args[0] == "clang" && args[1] == "--version" {
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "Apple clang version 17.0.0\nTarget: arm64-apple-darwin\n", stderr: "" }
+            }
+            if args.len() >= 2 && args[0] == "metal" && args[1] == "--version" {
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "Apple metal version 32023.0\n", stderr: "" }
+            }
+            if args.len() >= 2 && args[0] == "metallib" && args[1] == "--version" {
+                return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "missing metallib\n" }
+            }
+            if args.len() >= 5 && args[0] == "devicectl" && args[1] == "list" && args[2] == "devices" && args[3] == "--json-output" {
+                let out_path = args[4]
+                let sample = "{\"result\":{\"devices\":[{\"identifier\":\"DEV-UUID-1\",\"properties\":{\"hardware\":{\"fidelity\":\"physical\",\"osPlatform\":\"iOS\",\"marketingName\":\"iPhone 16 Pro\",\"productType\":\"iPhone17,1\",\"udid\":\"00008140-TEST0001\"},\"connection\":{\"pairingState\":\"paired\",\"state\":\"connected\",\"transportType\":\"wired\"},\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.2\"}},\"state\":{\"name\":\"Lab iPhone\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}},\"availableStorageCapacity\":999999999}}},{\"identifier\":\"SIM-UUID-2\",\"connectionProperties\":{\"pairingState\":\"unpaired\",\"tunnelState\":\"disconnected\",\"transportType\":\"sameMachine\"},\"hardwareProperties\":{\"reality\":\"simulated\",\"platform\":\"iOS\",\"udid\":\"SIM-UDID\"},\"deviceProperties\":{\"name\":\"Sim\",\"osVersionNumber\":\"26.0\",\"developerModeStatus\":\"disabled\"}}]}}"
+                std.sys.write_text(out_path, sample)?
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+            }
+            if args.len() >= 4 && args[0] == "devicectl" && args[1] == "device" && (args[2] == "install" || args[2] == "process") {
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "ok\n", stderr: "" }
+            }
+        }
+        if prog == "xcode-select" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "/Applications/Xcode.app/Contents/Developer\n", stderr: "" }
+        }
+        if prog == "xcodebuild" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "Xcode 26.0\nBuild version 17A1\n", stderr: "" }
+        }
+        if prog == "security" {
+            if args.len() >= 3 && args[0] == "find-identity" {
+                return std.sys.Output {
+                    status: .Code { code: 0 }
+                    stdout: "  1) $MOCK_CERT_SHA1 \"Apple Development: Test User (TEAM000001)\"\n     1 valid identities found\n"
+                    stderr: ""
+                }
+            }
+            if args.len() >= 4 && args[0] == "cms" && args[1] == "-D" && args[2] == "-i" {
+                // `AAAA` decodes to 3 zero bytes (`00 00 00`), whose SHA-1 is `70C881D4...`.
+                let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>AppIDName</key><string>Sample App</string>\n  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>\n  <key>DeveloperCertificates</key><array><data>AAAA</data></array>\n  <key>Entitlements</key>\n  <dict>\n    <key>application-identifier</key><string>TEAM000001.com.example.*</string>\n    <key>com.apple.developer.team-identifier</key><string>TEAM000001</string>\n  </dict>\n  <key>ExpirationDate</key><date>2027-06-15T00:00:00Z</date>\n  <key>Name</key><string>Sample Dev Profile</string>\n  <key>ProvisionedDevices</key><array><string>00008140-TEST0001</string></array>\n  <key>TeamIdentifier</key><array><string>TEAM000001</string></array>\n  <key>TeamName</key><string>Example Team</string>\n  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>\n</dict>\n</plist>"
+                return std.sys.Output { status: .Code { code: 0 }, stdout: xml, stderr: "" }
+            }
+        }
+        if prog == "/usr/bin/lipo" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        if prog == "git" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "0123456789abcdef0123456789abcdef01234567\n", stderr: "" }
+        }
+        if prog == "/usr/bin/xcrun" || prog.ends_with("/xcrun") {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "xcrun version 70.\n", stderr: "" }
+        }
+        if prog.ends_with("/cargo") {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "cargo 1.85.0\n", stderr: "" }
+        }
+        if prog.ends_with("/blood") {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "blood 0.0.20\n", stderr: "" }
+        }
+        if prog.ends_with("/zig") {
+            return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "broken zig\n" }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 42u32 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "cli parsing and help for newly wired G2 commands" {
+    let new_cmds: [str; 13] = [
+        "bundle-export",
+        "oracle",
+        "live-probe",
+        "bisect-runtime",
+        "nan-trace",
+        "ios-devices",
+        "ios-identities",
+        "ios-install",
+        "setup-check",
+        "sdk-info",
+        "sdk-verify",
+        "sdk-refresh-manifest",
+        "steam-postinstall",
+    ]
+    let top_help = format_help(.None)
+    assert top_help.contains("--runtime-sdk")
+    for c in new_cmds {
+        assert unimplemented_reason(c).is_none()
+        assert top_help.contains(c)
+        let h = format_help(.Some(c.clone()))
+        assert !h.contains("no help available")
+        assert parse_args([c.clone(), "--help"])?.command == .Help { topic: .Some(c.clone()) }
+    }
+    assert format_help(.Some("oracle")).contains("tools/debug/x86_oracle.py")
+    assert format_help(.Some("bisect-runtime")).contains("tools/debug/bisect_runtime.py")
+    assert format_help(.Some("live-probe")).contains("tools/debug/live_probe.py")
+
+    // verify-x86 --oracle cites the corrected tools/debug/x86_oracle.py path.
+    assert (try parse_args(["verify-x86", "--oracle"])) is .Err(ve) && ve.message.contains("tools/debug/x86_oracle.py")
+
+    // bundle-export & alias export-bundle
+    assert parse_args(["bundle-export", "/a.app", "/dst"])?.command == .BundleExport { app_path: "/a.app", dest_path: "/dst", force: false }
+    assert parse_args(["export-bundle", "/a.app", "/dst", "--force"])?.command == .BundleExport { app_path: "/a.app", dest_path: "/dst", force: true }
+    assert (try parse_args(["bundle-export", "/a.app"])).is_err()
+    assert (try parse_args(["bundle-export", "/a.app", "/b", "/c"])).is_err()
+    assert (try parse_args(["bundle-export", "/a.app", "/b", "--bogus"])).is_err()
+
+    // debug wrappers + aliases + `-- --help` passthrough
+    assert parse_args(["x86-oracle", "snap.json", "--max", "10"])?.command == .DebugScript {
+        command: "oracle", script: "x86_oracle.py", args: ["snap.json", "--max", "10"]
+    }
+    assert parse_args(["oracle", "--", "--help"])?.command == .DebugScript {
+        command: "oracle", script: "x86_oracle.py", args: ["--help"]
+    }
+    assert parse_args(["bisect", "--cmd", "echo hi"])?.command == .DebugScript {
+        command: "bisect-runtime", script: "bisect_runtime.py", args: ["--cmd", "echo hi"]
+    }
+    assert parse_args(["probe", "--manifest", "m.toml", "--step", "shot"])?.command == .DebugScript {
+        command: "live-probe", script: "live_probe.py", args: ["--manifest", "m.toml", "--step", "shot"]
+    }
+
+    // nan-trace parsing & PORT_NAN_TRACE formatting
+    let p_nt = parse_args([
+        "nan-trace", "game.toml", "--game-dir", "/g", "--runner", "/r",
+        "--module", "a.dll", "--module", "b.dll", "--range", "0x10..0x20",
+        "--watch", "0x100..0x200", "--host", "memcpy", "--dump-dir", "/d",
+        "--log", "/l.jsonl", "--stores", "--max", "99", "--no-boundary",
+        "--control-dir", "/ctl", "--run-oracle", "--", "-windowed",
+    ])?
+    assert p_nt.command is .NanTrace { args: nta }
+        && nta.target == "game.toml"
+        && nta.game_dir == .Some("/g")
+        && nta.runner == .Some("/r")
+        && !nta.boundary
+        && !nta.start_armed
+        && nta.run_oracle
+        && nta.game_args == ["-windowed"]
+        && format_nan_trace_env(nta) == "module=a.dll,b.dll;range=0x10..0x20;watch=0x100..0x200;host=memcpy;dump_dir=/d;log=/l.jsonl;stores=1;max=99;armed=0"
+    let p_nt_armed = parse_args(["nan-trace", "game.exe", "--armed"])?
+    assert p_nt_armed.command is .NanTrace { args: nta2 } && format_nan_trace_env(nta2) == "1"
+    assert (try parse_args(["nan-trace"])).is_err()
+
+    // ios-devices / ios-identities / ios-install
+    assert parse_args(["ios-devices"])?.command == .IosDevices
+    assert (try parse_args(["ios-devices", "extra"])).is_err()
+    assert parse_args(["ios-identities"])?.command == .IosIdentities
+    assert (try parse_args(["ios-identities", "--bad"])).is_err()
+    assert parse_args(["ios-install", "/A.app", "--device", "D1", "--launch", "--bundle-id", "com.x.y"])?.command == .IosInstall {
+        app_path: "/A.app", device: "D1", launch: true, bundle_id: .Some("com.x.y")
+    }
+    assert (try parse_args(["ios-install", "/A.app"])).is_err()
+    assert (try parse_args(["ios-install", "--device", "D1"])).is_err()
+
+    // setup-check / sdk-info / sdk-verify / sdk-refresh-manifest / --runtime-sdk
+    assert parse_args(["setup-check"])?.command == .SetupCheck
+    assert (try parse_args(["setup-check", "x"])).is_err()
+    let p_si = parse_args(["--runtime-sdk", "/sdk", "sdk-info"])?
+    assert p_si.opts.runtime_sdk == .Some("/sdk") && p_si.command == .SdkInfo
+    assert (try parse_args(["--runtime-sdk", "/a", "--runtime-sdk=/b", "sdk-info"])).is_err()
+    assert parse_args(["sdk-verify", "/sdk"])?.command == .SdkVerify { dir: "/sdk" }
+    assert (try parse_args(["sdk-verify"])).is_err()
+    assert parse_args(["sdk-refresh-manifest", "/sdk"])?.command == .SdkRefreshManifest { dir: "/sdk" }
+    assert (try parse_args(["sdk-refresh-manifest"])).is_err()
+
+    // steam-postinstall
+    assert parse_args(["steam-postinstall", "/game"])?.command == .SteamPostinstall { game_dir: "/game", app_id: "0", out_dir: .None }
+    assert parse_args(["steam-postinstall", "/game", "--appid", "123", "-o", "/out"])?.command == .SteamPostinstall { game_dir: "/game", app_id: "123", out_dir: .Some("/out") }
+    assert (try parse_args(["steam-postinstall"])).is_err()
+
+    // bundle-app --game-mode / --no-game-mode default true
+    assert parse_args(["bundle-app", "/src", "--out", "/A.app"])?.command is .BundleApp { args: ba_gm } && ba_gm.game_mode
+    assert parse_args(["bundle-app", "/src", "--out", "/A.app", "--no-game-mode"])?.command is .BundleApp { args: ba_ngm } && !ba_ngm.game_mode
+}
+
+test "bundle-app prunes invalid symlinks and junk sets LSSupportsGameMode and bundle-export succeeds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("port_factory_g2_bundle_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Build a tiny real arm64 runner binary so codesign & bundle-verify succeed end-to-end.
+        let src_c = std.path.join(root, "runner.c")
+        let runner_bin = std.path.join(root, "port-runner")
+        write_txt(src_c, "int main(void) { return 0; }\n")?
+        let cc = run_tool_status("xcrun", ["clang", "-arch", "arm64", "-mmacosx-version-min=14.0", src_c, "-o", runner_bin.clone()])?
+        std.r#test.assert_msg(output_exit_code(cc) == 0i32, "clang runner failed: ${cc.stderr}")
+
+        let game_dir = std.path.join(root, "game")
+        let outside = std.path.join(root, "outside.txt")
+        write_txt(outside, "secret")?
+        write_bin(std.path.join(game_dir, "demo.exe"), make_test_pe_with_sections(b"\xC3", b"")?)?
+        write_txt(std.path.join(game_dir, "real.dat"), "payload")?
+        write_txt(std.path.join(game_dir, ".DS_Store"), "junk")?
+        write_txt(std.path.join(game_dir, ".DepotDownloader/meta"), "depot")?
+        write_txt(std.path.join(game_dir, "vc_redist.x64.exe"), "redist")?
+        std.sys.Fs.symlink("does_not_exist.dat", std.path.join(game_dir, "dangling.lnk"))?
+        std.sys.Fs.symlink("../outside.txt", std.path.join(game_dir, "escaping.lnk"))?
+        std.sys.Fs.symlink("real.dat", std.path.join(game_dir, "valid_rel.lnk"))?
+
+        let app_out = std.path.join(root, "Demo.app")
+        let ba = run_args([
+            "bundle-app", game_dir.clone(), "--out", app_out.clone(),
+            "--runner", runner_bin.clone(), "--no-prewarm-aot", "--json",
+        ])
+        std.r#test.assert_msg(ba.exit_code == 0, "bundle-app failed: ${ba.stdout}\n${ba.stderr}")
+        let env = factory_json.parse_envelope(ba.stdout)?
+        assert env.data.get("payload_pruned") is .Some(v) && v.as_bool() == .Some(true)
+        assert env.data.get("entries_skipped") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert env.data.get("symlinks_pruned_dangling") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("symlinks_pruned_escaping") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("symlinks_pruned") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert env.data.get("symlinks_preserved") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("pruned_total") is .Some(v) && v.as_u64() == .Some(5u64)
+        assert env.data.get("verified") is .Some(v) && v.as_bool() == .Some(true)
+        assert env.data.get("codesign_verified") is .Some(v) && v.as_bool() == .Some(true)
+        assert env.data.get("game_mode") is .Some(v) && v.as_bool() == .Some(true)
+
+        let staged_game = std.path.join(app_out, "Contents/Resources/Game")
+        assert std.sys.Fs.exists(std.path.join(staged_game, "demo.exe"))?
+        assert std.sys.Fs.exists(std.path.join(staged_game, "real.dat"))?
+        assert factory_doctor.lstat_kind(std.path.join(staged_game, "valid_rel.lnk")) == .Some(.Symlink)
+        assert factory_doctor.lstat_kind(std.path.join(staged_game, "dangling.lnk")).is_none()
+        assert factory_doctor.lstat_kind(std.path.join(staged_game, "escaping.lnk")).is_none()
+        assert !std.sys.Fs.exists(std.path.join(staged_game, ".DS_Store"))?
+        assert !std.sys.Fs.exists(std.path.join(staged_game, ".DepotDownloader"))?
+        assert !std.sys.Fs.exists(std.path.join(staged_game, "vc_redist.x64.exe"))?
+
+        // Info.plist includes LSSupportsGameMode = true by default.
+        let plist_xml = std.sys.Fs.read_text(std.path.join(app_out, "Contents/Info.plist"))?
+        let parsed_pl = factory_doctor.plist_xml.parse_xml(plist_xml)?
+        assert parsed_pl.as_dict() is .Some(pd)
+            && pd.get("LSSupportsGameMode") is .Some(gm) && gm.as_bool() == .Some(true)
+
+        // Minimal 4-item check: dangling + escaping + .DS_Store + real file -> 3 pruned, real kept.
+        let min_game = std.path.join(root, "min_game")
+        write_bin(std.path.join(min_game, "tiny.exe"), make_test_pe_with_sections(b"\xC3", b"")?)?
+        write_txt(std.path.join(min_game, ".DS_Store"), "x")?
+        std.sys.Fs.symlink("missing", std.path.join(min_game, "bad_dangle"))?
+        std.sys.Fs.symlink("../outside.txt", std.path.join(min_game, "bad_escape"))?
+        let min_app = std.path.join(root, "Tiny.app")
+        let ba_txt = run_args([
+            "bundle-app", min_game, "--out", min_app.clone(),
+            "--runner", runner_bin, "--no-prewarm-aot", "--no-game-mode",
+        ])
+        std.r#test.assert_msg(ba_txt.exit_code == 0, "bundle-app text failed: ${ba_txt.stderr}")
+        assert ba_txt.stdout.contains("Pruned       : 3 entry/entries (1 skipped, 2 invalid symlink(s)")
+        let tiny_pl = std.sys.Fs.read_text(std.path.join(min_app, "Contents/Info.plist"))?
+        assert !tiny_pl.contains("LSSupportsGameMode")
+        assert run_args(["bundle-verify", min_app]).exit_code == 0
+
+        // bundle-export copies and verifies the signed .app, rejecting missing/existing/overlap.
+        let export_dir = std.path.join(root, "ssd")
+        let ex1 = run_args(["bundle-export", app_out.clone(), export_dir.clone(), "--json"])
+        std.r#test.assert_msg(ex1.exit_code == 0, "bundle-export failed: ${ex1.stdout}\n${ex1.stderr}")
+        let exported_app = std.path.join(export_dir, "Demo.app")
+        assert std.sys.Fs.exists(std.path.join(exported_app, "Contents/Resources/Game/real.dat"))?
+        assert run_args(["bundle-verify", exported_app]).exit_code == 0
+
+        // Existing destination rejected without --force; allowed with --force.
+        assert run_args(["bundle-export", app_out.clone(), export_dir.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["bundle-export", app_out.clone(), export_dir, "--force"]).exit_code == 0
+        // Missing source & overlapping destination fail with exit 2.
+        assert run_args(["bundle-export", std.path.join(root, "NoSuch.app"), std.path.join(root, "out2")]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["bundle-export", app_out.clone(), std.path.join(app_out, "Contents/Sub.app")]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "debug python wrappers and nan-trace forward args env and exit codes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("port_factory_g2_diag_")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_txt(std.path.join(root, "db/win32_apis.tsv"), "dll\tname\n")?
+
+        // Missing script fails honestly with exit 1 naming the expected tools/debug path.
+        let miss = run_args(["oracle", "--repo", root.clone(), "snap.json"])
+        assert miss.exit_code == factory_json.exit_codes.RUNTIME_ERROR
+        assert miss.stderr.contains("tools/debug/x86_oracle.py")
+
+        let script = std.path.join(root, "tools/debug/x86_oracle.py")
+        write_txt(script, "import sys\nprint('ARGS:' + '|'.join(sys.argv[1:]))\nsys.exit(4)\n")?
+        let or_out = run_args(["oracle", "--repo", root.clone(), "snap.json", "--max", "7", "--json"])
+        assert or_out.exit_code == 4
+        assert or_out.stdout.contains("ARGS:snap.json|--max|7|--json")
+
+        // nan-trace launches runner with PORT_NAN_TRACE, PORT_NAN_BOUNDARY, and optional --run-oracle.
+        let fake_runner = std.path.join(root, "fake-runner.sh")
+        write_txt(fake_runner, "#!/bin/sh\necho \"TRACE=$$PORT_NAN_TRACE BOUND=$$PORT_NAN_BOUNDARY ARGS=$$*\"\nexit 0\n")?
+        let _ = run_tool_checked("/bin/chmod", ["+x", fake_runner.clone()], "chmod fake runner")?
+        let dump_dir = std.path.join(root, "snaps")
+        let nt_out = run_args([
+            "nan-trace", "--repo", root.clone(), "game.toml",
+            "--runner", fake_runner.clone(), "--module", "foo.dll",
+            "--dump-dir", dump_dir.clone(), "--run-oracle", "--", "-arg1",
+        ])
+        assert nt_out.exit_code == 4
+        assert nt_out.stdout.contains("TRACE=module=foo.dll;dump_dir=$dump_dir;armed=0 BOUND=1 ARGS=--manifest game.toml -- -arg1")
+        assert nt_out.stdout.contains("ARGS:$dump_dir|--quiet-matches")
+
+        // Missing runner fails honestly with exit 1 when PORT_RUNNER is unset.
+        let nt_no_r = run_args(["nan-trace", "--repo", root, "game.exe", "--runner", "/no/such/runner"])
+        assert nt_no_r.exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.sys.Fs } fails { std.sys.IoError, shader_types.ShaderError } {
+    let tools = shader_types.Hash128.from_hex(tools_hex)?
+    let ns = shader_types.recorded_native_namespace(compiler_id, tools)
+    let files_b = std.text.Builder.new()
+    let first = true
+    let all_paths: Vec<str> = []
+    for req in SDK_REQUIRED_FILES { all_paths.push(req.clone()) }
+    all_paths.push("games/test/game.toml")
+    all_paths.push("lib/macos/libport_loader.a")
+    for name in all_paths {
+        let full = std.path.join(root, name)
+        if name.starts_with("bin/") {
+            let img = make_minimal_arm64_exec(factory_bundle.PLATFORM_MACOS)
+            if name == "bin/port-runner" {
+                let marker = " aspf-shader-v1:$compiler_id aspf-loader-aot7:macos "
+                let mb: [u8] = marker
+                for b in mb { img.push(b) }
+            }
+            write_bin(full, move img)?
+        } else if name == "lib/macos/libport_loader.a" {
+            write_txt(full, "!<arch>\naspf-shader-v1:$compiler_id aspf-loader-aot7:macos\n")?
+        } else if name == "db/compatibility.tsv" {
+            write_txt(full, "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+        } else {
+            write_txt(full, "fixture-$name\n")?
+        }
+        if !first { files_b.push_str(",") }
+        first = false
+        files_b.push_str("\"$name\":{\"size\":0,\"sha256\":\"\"}")
+    }
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let manifest = "{\"schema_version\":1,\"sdk_version\":\"0.2.0\",\"git_commit\":\"$commit\",\"shader_namespace\":\"$ns\",\"native_compiler_id\":\"$compiler_id\",\"metal_toolchain_id\":\"$tools_hex\",\"min_macos\":\"27.0\",\"min_ios\":\"26.0\",\"targets\":[\"macos\"],\"files\":{${files_b.finish()}}}\n"
+    write_txt(std.path.join(root, SDK_MANIFEST_FILE), manifest)?
+}
+
+test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and steam-postinstall" {
+    provide { std.sys.MemFs, std.sys.Env.Test, MockFactoryProcess, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/fakebin")
+        write_txt("/usr/bin/xcrun", "x")?
+        write_txt("/usr/bin/codesign", "x")?
+        write_txt("/usr/bin/clang", "x")?
+        write_txt("/usr/bin/metal", "x")?
+        write_txt("/fakebin/real_cargo", "x")?
+        std.sys.Fs.symlink("real_cargo", "/fakebin/cargo")?
+        write_txt("/fakebin/blood", "x")?
+        write_txt("/fakebin/zig", "x")?
+
+        // 1. SDK refresh / verify / info lifecycle on temp SDK dir.
+        let sdk = "/tmp/Runtime"
+        seed_temp_sdk(sdk, "blood-test-build", "1")?
+        let sv_bad = run_args(["sdk-verify", sdk.clone(), "--json"])
+        assert sv_bad.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        let sr = run_args(["sdk-refresh-manifest", sdk.clone(), "--json"])
+        std.r#test.assert_msg(sr.exit_code == 0, "sdk-refresh-manifest failed: ${sr.stdout}\n${sr.stderr}")
+        let sr_env = factory_json.parse_envelope(sr.stdout)?
+        assert sr_env.data.get("files") is .Some(v) && v.as_u64() == .Some(34u64)
+
+        let sv_ok = run_args(["sdk-verify", sdk.clone(), "--json"])
+        std.r#test.assert_msg(sv_ok.exit_code == 0, "sdk-verify failed: ${sv_ok.stdout}\n${sv_ok.stderr}")
+        let si_sdk = run_args(["--runtime-sdk", sdk.clone(), "sdk-info", "--json"])
+        std.r#test.assert_msg(si_sdk.exit_code == 0, "sdk-info sdk failed: ${si_sdk.stdout}\n${si_sdk.stderr}")
+        let si_env = factory_json.parse_sdk_info_envelope(si_sdk.stdout)?
+        assert si_env.data is .Some(sd) && sd.mode == "sdk" && sd.verified && sd.files == .Present { value: 34u64 }
+        assert run_args(["--runtime-sdk", sdk.clone(), "sdk-info"]).stdout.contains("mode               : sdk")
+
+        // Mutation invalidates sdk-verify with exit 4; re-refresh repairs it.
+        write_txt("$sdk/db/game_profiles.tsv", "modified\n")?
+        assert run_args(["sdk-verify", sdk.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert run_args(["sdk-refresh-manifest", sdk.clone()]).exit_code == 0
+
+        // Unrecorded file and forbidden MSC dylib are rejected.
+        write_txt("$sdk/extra.txt", "nope")?
+        assert run_args(["sdk-verify", sdk.clone()]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        std.sys.Fs.remove("$sdk/extra.txt")?
+        write_txt("$sdk/libmetalirconverter.dylib", "forbidden")?
+        assert run_args(["sdk-verify", sdk.clone()]).stderr.contains("Metal Shader Converter")
+        std.sys.Fs.remove("$sdk/libmetalirconverter.dylib")?
+
+        // Workspace-mode sdk-info.
+        write_txt("/ws/db/win32_apis.tsv", "dll\tname\n")?
+        let si_ws = run_args(["sdk-info", "--repo", "/ws", "--json"])
+        assert si_ws.exit_code == 0
+        let si_ws_env = factory_json.parse_sdk_info_envelope(si_ws.stdout)?
+        assert si_ws_env.data is .Some(wd) && wd.mode == "workspace" && !wd.verified
+
+        // 2. setup-check JSON & text structure.
+        let sc_j = run_args(["--runtime-sdk", sdk.clone(), "setup-check", "--json"])
+        std.r#test.assert_msg(sc_j.exit_code == 0, "setup-check json failed: ${sc_j.stdout}\n${sc_j.stderr}")
+        let sc_env = factory_json.parse_setup_check_envelope(sc_j.stdout)?
+        let .Some(sc) = sc_env.data else {
+            assert false
+            return
+        }
+        assert !sc.requires_rust && !sc.requires_python
+        // metallib is mocked as failing, so shader-dependent macOS build capability is false.
+        assert !sc.can_build_macos_sealed && !sc.can_build_macos_unsealed && sc.can_deploy_ios_usb
+        let seen_ids: Set<str> = Set.new()
+        let saw_zig_incompat = false
+        let saw_metallib_missing = false
+        for p in sc.prerequisites {
+            let _ = seen_ids.insert(p.id.clone())
+            if p.id == "zig" && p.status is .Incompatible { saw_zig_incompat = true }
+            if p.id == "metallib" && p.status is .Missing { saw_metallib_missing = true }
+        }
+        for want_id in ["runtime_sdk", "xcode", "xcrun", "clt_clang", "metal_toolchain", "metallib", "codesign", "cargo", "blood", "zig"] {
+            assert seen_ids.contains(want_id)
+        }
+        assert saw_zig_incompat && saw_metallib_missing
+        let sc_t = run_args(["--runtime-sdk", sdk, "setup-check"])
+        assert sc_t.exit_code == 0 && sc_t.stdout.contains("Host Setup Check") && sc_t.stdout.contains("codesign") && sc_t.stdout.contains("blood")
+
+        // 3. ios-devices, ios-identities, and ios-install (with mocked devicectl/security).
+        let id_out = run_args(["ios-devices", "--json"])
+        std.r#test.assert_msg(id_out.exit_code == 0, "ios-devices failed: ${id_out.stdout}\n${id_out.stderr}")
+        let id_env = factory_json.parse_ios_devices_envelope(id_out.stdout)?
+        assert id_env.data is .Some(dr) && dr.devices.len() == 2u64
+            && dr.devices[0].identifier == "DEV-UUID-1"
+            && dr.devices[0].gpu_family == .Present { value: "Apple9" }
+            && dr.devices[1].gpu_family == .Null
+        assert run_args(["ios-devices"]).stdout.contains("Lab iPhone")
+
+        write_bin("/home/tester/Library/Developer/Xcode/UserData/Provisioning Profiles/dev.mobileprovision", sample_mobileprovision_bytes())?
+        let ii_out = run_args(["ios-identities", "--json"])
+        std.r#test.assert_msg(ii_out.exit_code == 0, "ios-identities failed: ${ii_out.stdout}\n${ii_out.stderr}")
+        let ii_env = factory_json.parse_ios_identities_envelope(ii_out.stdout)?
+        assert ii_env.data is .Some(ir) && ir.identities.len() == 1u64
+            && ir.identities[0].sha1 == MOCK_CERT_SHA1
+            && ir.identities[0].team_ids == ["TEAM000001"]
+        assert run_args(["ios-identities"]).stdout.contains(MOCK_CERT_SHA1)
+
+        // Build minimal verified iOS device .app bundle in MemFs and invoke ios-install --launch.
+        let ios_app = "/apps/DemoIos.app"
+        let ios_plist = factory_bundle.render_info_plist(factory_bundle.InfoPlistConfig {
+            platform: .IOs
+            display_name: "DemoIos"
+            executable: "DemoIos"
+            bundle_id: "com.example.demoios"
+            min_os_version: "26.0"
+        })?
+        write_txt("$ios_app/Info.plist", ios_plist)?
+        write_bin("$ios_app/DemoIos", make_minimal_arm64_exec(factory_bundle.PLATFORM_IOS))?
+        std.sys.Fs.make_dir_all("$ios_app/Frameworks")?
+        write_bin("$ios_app/embedded.mobileprovision", sample_mobileprovision_bytes())?
+        let inst_ok = run_args(["ios-install", ios_app.clone(), "--device", "DEV-UUID-1", "--launch", "--json"])
+        std.r#test.assert_msg(inst_ok.exit_code == 0, "ios-install failed: ${inst_ok.stdout}\n${inst_ok.stderr}")
+        assert inst_ok.stdout.contains("\"installed\":true") && inst_ok.stdout.contains("\"launched\":true")
+        assert run_args(["ios-install", ios_app, "--device", "UNKNOWN-ID"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // 4. steam-postinstall on temp installscript.vdf (with Windows backslash path + redist).
+        let gdir = "/steam/mygame"
+        let vdf = "\"InstallScript\"\n{\n  \"Registry\"\n  {\n    \"HKEY_LOCAL_MACHINE\\\\SOFTWARE\\\\Example\\\\Game\"\n    {\n      \"string\"\n      {\n        \"InstallDir\" \"C:\\Games\\Example\"\n      }\n      \"dword\"\n      {\n        \"Version\" \"42\"\n      }\n    }\n  }\n  \"Run Process\"\n  {\n    \"VCRedist\"\n    {\n      \"process 1\" \"%INSTALLDIR%\\\\_CommonRedist\\\\vcredist_x64.exe\"\n      \"command 1\" \"/quiet\"\n    }\n    \"PhysX\"\n    {\n      \"process 1\" \"PhysX_9.19.exe\"\n    }\n  }\n}\n"
+        write_txt("$gdir/installscript.vdf", vdf)?
+        write_txt("$gdir/_CommonRedist/vcredist/vc_redist.x64.exe", "stub")?
+
+        let sp_out_dir = "/steam/out"
+        let sp = run_args(["steam-postinstall", gdir.clone(), "--appid", "108710", "--out", sp_out_dir.clone(), "--json"])
+        std.r#test.assert_msg(sp.exit_code == 0, "steam-postinstall failed: ${sp.stdout}\n${sp.stderr}")
+        assert std.sys.Fs.read_text("$sp_out_dir/steam_appid.txt")? == "108710\n"
+        let tsv = std.sys.Fs.read_text("$sp_out_dir/steam_registry.tsv")?
+        assert tsv.contains("key_path\tvalue_name\tvalue_type\tvalue_data")
+        assert tsv.contains("hklm\\software\\example\\game\tInstallDir\tREG_SZ\t")
+        assert tsv.contains("hklm\\software\\example\\game\tVersion\tREG_DWORD\t42")
+        assert tsv.contains("hkcu\\software\\valve\\steam\\apps\\108710\tInstalled\tREG_DWORD\t1")
+        assert sp.stdout.contains("PhysX_9.19.exe") && sp.stdout.contains("Natively provided by win32-rt runtime")
+
+        // Default --appid 0 does not emit steam_appid.txt.
+        let sp_zero_dir = "/steam/out_zero"
+        let sp0 = run_args(["steam-postinstall", gdir, "--out", sp_zero_dir.clone()])
+        assert sp0.exit_code == 0 && sp0.stdout.contains("installscript.vdf files : 1")
+        assert !std.sys.Fs.exists("$sp_zero_dir/steam_appid.txt")?
+        assert std.sys.Fs.exists("$sp_zero_dir/steam_registry.tsv")?
+        assert run_args(["steam-postinstall", "/steam/missing"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
 }

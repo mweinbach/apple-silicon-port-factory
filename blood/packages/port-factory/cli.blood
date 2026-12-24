@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 52] = [
+pub const PORTED_COMMANDS: [str; 65] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -38,18 +38,27 @@ pub const PORTED_COMMANDS: [str; 52] = [
     "aot-prewarm",
     "aot-sweep",
     "verify-x86",
+    "oracle",
+    "bisect-runtime",
+    "live-probe",
+    "nan-trace",
     "macho-inspect",
     "aot-static-obj",
     "bundle-plan",
     "bundle-app",
     "steam-convert",
+    "bundle-export",
     "ios-bundle",
+    "ios-devices",
+    "ios-identities",
+    "ios-install",
     "pso-prewarm",
     "provisioning-inspect",
     "bundle-verify",
     "ios-verify",
     "bundles",
     "steam-scan",
+    "steam-postinstall",
     "store",
     "vdf-inspect",
     "frame-report",
@@ -62,6 +71,10 @@ pub const PORTED_COMMANDS: [str; 52] = [
     "precompile-shaders",
     "pspc-inspect",
     "report-diff",
+    "setup-check",
+    "sdk-info",
+    "sdk-verify",
+    "sdk-refresh-manifest",
     "knobs",
     "status",
 ]
@@ -76,28 +89,19 @@ pub const PARTIAL_MODE_COMMANDS: [str; 4] = [
 
 /// Canonical recognized subcommands still unimplemented in standalone Blood
 /// `port-factory` (each exits `2` with an explicit reason from `unimplemented_reason`).
-pub const UNIMPLEMENTED_COMMANDS: [str; 38] = [
+pub const UNIMPLEMENTED_COMMANDS: [str; 25] = [
     "steam-port",
     "steam-setup",
     "steam-update",
     "steam-download",
-    "steam-postinstall",
-    "ios-devices",
-    "ios-identities",
-    "ios-install",
-    "bundle-export",
     "aot",
     "aot-crate",
     "pc-map",
-    "oracle",
     "graphics-audit",
     "shader-audit",
     "pso-audit",
     "cubin-audit",
     "frame-audit",
-    "live-probe",
-    "bisect-runtime",
-    "nan-trace",
     "optimize-assets",
     "accounts",
     "launcher",
@@ -109,10 +113,6 @@ pub const UNIMPLEMENTED_COMMANDS: [str; 38] = [
     "scaffold-dll",
     "check-updates",
     "sdk-install-update",
-    "sdk-refresh-manifest",
-    "sdk-info",
-    "sdk-verify",
-    "setup-check",
     "install-msc",
     "bench",
 ]
@@ -123,6 +123,7 @@ pub struct GlobalOptions {
     pub json: bool = false
     pub pretty: bool = false
     pub repo: Option<str> = .None
+    pub runtime_sdk: Option<str> = .None
 }
 
 /// Parsed CLI command with validated arguments and flags.
@@ -201,6 +202,17 @@ pub enum Command {
     AotPrewarm { args: AotPrewarmArgs }
     AotSweep { args: AotSweepArgs }
     VerifyX86 { args: VerifyX86Args }
+    BundleExport { app_path: str, dest_path: str, force: bool }
+    DebugScript { command: str, script: str, args: Vec<str> }
+    NanTrace { args: NanTraceArgs }
+    IosDevices
+    IosIdentities
+    IosInstall { app_path: str, device: str, launch: bool, bundle_id: Option<str> }
+    SetupCheck
+    SdkInfo
+    SdkVerify { dir: str }
+    SdkRefreshManifest { dir: str }
+    SteamPostinstall { game_dir: str, app_id: str, out_dir: Option<str> }
     Unimplemented { command: str, reason: str }
 }
 
@@ -312,23 +324,14 @@ pub fn unimplemented_reason(canonical: str) -> Option<str> {
         "steam-setup" => .Some("requires HTTPS download and installation of DepotDownloader")
         "steam-update" => .Some("requires network access and DepotDownloader subprocesses")
         "steam-download" => .Some("requires network access and DepotDownloader subprocesses")
-        "steam-postinstall" => .Some("requires installscript.vdf registry seeding and _CommonRedist provisioning (use vdf-inspect to inspect VDF)")
-        "ios-devices" => .Some("requires xcrun devicectl USB/device discovery subprocess")
-        "ios-identities" => .Some("requires macOS Keychain / security find-identity subprocess")
-        "ios-install" => .Some("requires xcrun devicectl device deploy/launch subprocess")
-        "bundle-export" => .Some("requires full codesign verification and APFS clone/copy orchestration (use bundle-verify for offline checks)")
         "aot" => .Some("requires prototype x86-64-to-Rust static AOT compiler (not ported to Blood)")
         "aot-crate" => .Some("requires embeddable Rust AOT crate generator (not ported to Blood)")
         "pc-map" => .Some("requires .pcmap sidecar decoder and ARM64 AOT re-translator")
-        "oracle" => .Some("requires live Rosetta 2 x86-64 hardware replay (tools/x86_oracle.py)")
         "graphics-audit" => .Some("requires unified DXIL/DXBC, PSO, CUDA cubin, and PNG frame scanner (use gpu-audit for offline shader-cache/precompile-index/selection/trace audits)")
         "shader-audit" => .Some("requires DXIL/DXBC SFI0/wave/UAV hazard scanner and optional MSL compiler (use gpu-audit for .aw2s/.aw2e cache audits)")
         "pso-audit" => .Some("requires records.p2m DXR/blend/mesh preflight auditor")
         "cubin-audit" => .Some("requires CUDA fatbin parser and PTX-to-MSL translator")
         "frame-audit" => .Some("requires 8-bit PNG decoder and tile flicker/NaN/PSNR analyzer")
-        "live-probe" => .Some("requires live_probe.py and live port-runner subprocess (PORT_CONTROL_DIR)")
-        "bisect-runtime" => .Some("requires bisect_runtime.py and live port-runner subprocess")
-        "nan-trace" => .Some("requires live port-runner subprocess (PORT_NAN_TRACE) and optional Rosetta 2 oracle")
         "optimize-assets" => .Some("requires VideoToolbox HEVC transcoding, DDS mip rewriting, and archive repacking (use estimate-storage for read-only estimation)")
         "accounts" => .Some("requires session/profile storage and loginusers.vdf parsing")
         "launcher" => .Some("requires interactive HTTP server and launcher web UI")
@@ -340,10 +343,6 @@ pub fn unimplemented_reason(canonical: str) -> Option<str> {
         "scaffold-dll" => .Some("requires Rust Win32 DLL builtin codegen templates")
         "check-updates" => .Some("requires HTTPS release manifest fetch and Runtime SDK update checker")
         "sdk-install-update" => .Some("requires Runtime SDK archive extraction and SHA-256 install workflow")
-        "sdk-refresh-manifest" => .Some("requires Runtime SDK manifest generator (runtime_sdk)")
-        "sdk-info" => .Some("requires Runtime SDK metadata/verification module (runtime_sdk)")
-        "sdk-verify" => .Some("requires Runtime SDK verification module (runtime_sdk)")
-        "setup-check" => .Some("requires host toolchain probing subprocesses (xcodebuild, clang, metal, DepotDownloader, legendary)")
         "install-msc" => .Some("requires Apple Metal Shader Converter .pkg installer workflow")
         "bench" => .Some("requires compiling and running Windows x64 guest benchmarks via port-runner")
         _ => .None
@@ -383,7 +382,20 @@ pub fn format_help(topic: Option<str>) -> str {
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
             "aot-static-obj" => "usage: port-factory aot-static-obj <FILE.aot> [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file (use aot-prewarm first to compile a PE32+ image to .aot). When --chain-entry-offset is omitted, uses 0 for pinned .aot images and 16 for unpinned images. Aliases: static-aot-obj, aot-to-o.\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
-            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--aot-opt] [--aot-lse2] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, offline AOT prewarming (default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; --aot-opt enables opt-in optimizing region/loop AOT translation [or PORT_AOT_OPT=1, default off, forwarded to port-runner]; --aot-lse2 enables opt-in LSE2 TSO AOT codegen [or PORT_AOT_LSE2=1, default off, forwarded to port-runner]; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs), codesign, and bundle verification.\n"
+            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--game-mode | --no-game-mode] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--aot-opt] [--aot-lse2] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, pruning dangling/escaping/cyclic symlinks, .DepotDownloader, .DS_Store, and skipped Windows redistributable installers via factory-bundle before signing and bundle-verify, setting LSSupportsGameMode = true by default (--no-game-mode to omit), offline AOT prewarming (default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; --aot-opt enables opt-in optimizing region/loop AOT translation [or PORT_AOT_OPT=1, default off, forwarded to port-runner]; --aot-lse2 enables opt-in LSE2 TSO AOT codegen [or PORT_AOT_LSE2=1, default off, forwarded to port-runner]; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs), codesign, and bundle verification.\n"
+            "bundle-export" => "usage: port-factory bundle-export <PATH.app> <DEST_DIR_OR_SSD> [--force] [--json [--pretty]]\n\nVerify a macOS or unpacked iOS .app bundle, stage-copy it (with COPYFILE_DISABLE=1) to the destination folder or external volume, run codesign --verify --deep --strict for macOS bundles, and publish it cleanly. Alias: export-bundle.\n"
+            "oracle" => "usage: port-factory oracle [oracle-args...] [-- <extra-args...>]\n\nThin python3 wrapper invoking tools/debug/x86_oracle.py to replay PORT_NAN_TRACE / x86-verify snapshots on Rosetta 2 x86-64 hardware (forwards trailing args and exit code; use '-- --help' for the script's own help). Alias: x86-oracle.\n"
+            "bisect-runtime" => "usage: port-factory bisect-runtime [bisect-args...] [-- <extra-args...>]\n\nThin python3 wrapper invoking tools/debug/bisect_runtime.py for execution-mode knob matrix and PORT_AOT_SKIP/PORT_JIT_SKIP binary search (forwards trailing args and exit code; use '-- --help' for the script's own help). Alias: bisect.\n"
+            "live-probe" => "usage: port-factory live-probe [probe-args...] [-- <extra-args...>]\n\nThin python3 wrapper invoking tools/debug/live_probe.py for frame-paced PORT_CONTROL_DIR automation and PNG capture (forwards trailing args and exit code; use '-- --help' for the script's own help). Alias: probe.\n"
+            "nan-trace" => "usage: port-factory nan-trace <PE_OR_MANIFEST_TOML> [--game-dir DIR] [--runner BIN] [--module MOD]... [--range SPEC]... [--watch LO..HI] [--host SUBSTR] [--dump-dir DIR] [--log FILE] [--stores] [--max N] [--armed] [--no-boundary] [--control-dir DIR] [--run-oracle] [-- <game-args...>]\n\nLaunch port-runner pre-configured with PORT_NAN_TRACE (matching Rust diag_toolkit::NanTraceSpec) and PORT_NAN_BOUNDARY=1 (unless --no-boundary), optionally invoking tools/debug/x86_oracle.py on --dump-dir after exit when --run-oracle is passed.\n"
+            "ios-devices" => "usage: port-factory ios-devices [--json [--pretty]]\n\nList connected CoreDevice iOS devices via 'xcrun devicectl list devices --json-output ... --timeout 5'.\n"
+            "ios-identities" => "usage: port-factory ios-identities [--json [--pretty]]\n\nList macOS Keychain code-signing identities via 'security find-identity -v -p codesigning' and match installed .mobileprovision profiles.\n"
+            "ios-install" => "usage: port-factory ios-install <PATH.app> --device <ID> [--launch] [--bundle-id <ID>] [--json [--pretty]]\n\nValidate, install, and optionally launch a signed iOS .app bundle on a physical device via 'xcrun devicectl'.\n"
+            "setup-check" => "usage: port-factory setup-check [--runtime-sdk <DIR>] [--repo <DIR>] [--json [--pretty]]\n\nProbe Runtime SDK, Xcode, xcrun, clang, metal, metallib, codesign, cargo, blood, zig, and optional Metal Shader Converter prerequisites honestly.\n"
+            "sdk-info" => "usage: port-factory sdk-info [--runtime-sdk <DIR>] [--repo <DIR>] [--json [--pretty]]\n\nInspect and validate the resolved Runtime SDK (--runtime-sdk, PORT_RUNTIME_SDK, or bundled sibling Runtime/) or report local workspace metadata.\n"
+            "sdk-verify" => "usage: port-factory sdk-verify <DIR> [--json [--pretty]]\n\nVerify sdk-manifest.json schema, required entries, unrecorded files, SHA-256 checksums, Mach-O/archive slices, and loader/shader ABI markers (exit 4 on failure).\n"
+            "sdk-refresh-manifest" => "usage: port-factory sdk-refresh-manifest <DIR> [--json [--pretty]]\n\nValidate a Runtime SDK directory and atomically rewrite sdk-manifest.json with recomputed file sizes and SHA-256 digests.\n"
+            "steam-postinstall" => "usage: port-factory steam-postinstall <GAME_DIR> [--appid <ID>] [--out <DIR> | -o <DIR>] [--json [--pretty]]\n\nScan <GAME_DIR> for *install*.vdf and redistributables, write optional steam_appid.txt (for non-zero numeric AppIDs), and emit steam_registry.tsv.\n"
             "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
             "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [--platform macos|ios|ios-simulator] [--min-os <VER>] [--namespace <NS>] [--verify-files] [--verify-hashes] [--allow-torn-tail] [--allow-geometry] [--allow-tessellation] [--allow-emulation] [--no-exact-min-os] [--json [--pretty]]\n\nOffline PSO prewarm planner (--plan) via factory-ios-sign (always reports archive_compiled: false). Live Metal 4 MTL4Archive compilation without --plan exits 2.\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
@@ -421,6 +433,7 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("")
     b.push_line("Global options (accepted before or after <command>):")
     b.push_line("  --repo <path>          Repository root (auto-discovered from cwd if omitted)")
+    b.push_line("  --runtime-sdk <path>   Runtime SDK root (containing sdk-manifest.json)")
     b.push_line("  --json                 Emit schema_version 1 JSON envelope on stdout")
     b.push_line("  --pretty               Pretty-print JSON output (requires --json)")
     b.push_line("  -h, --help             Show help text (or pass after <command>)")
@@ -453,19 +466,28 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  aot-prewarm <pe> [--out|--aot-dir]    Offline-prewarm a PE32+ image into a v9 .aot cache")
     b.push_line("  aot-sweep [--aot-dir D] [--max-gb N]  Evict stale/LRU .aot cache files (defaults: 4 GiB, 30 days)")
     b.push_line("  verify-x86 [--corpus|--fuzz N|<pe>]   Run 4-tier x86-64 differential verifier (exit 4 on mismatch)")
+    b.push_line("  oracle [args...]                      Replay snapshots on Rosetta 2 (tools/debug/x86_oracle.py)")
+    b.push_line("  bisect-runtime [args...]              Run knob matrix / skip bisect (tools/debug/bisect_runtime.py)")
+    b.push_line("  live-probe [args...]                  Run PORT_CONTROL_DIR probe (tools/debug/live_probe.py)")
+    b.push_line("  nan-trace <pe|toml> [opts]            Launch port-runner with PORT_NAN_TRACE (+ optional --run-oracle)")
     b.push_line("  macho-inspect <file...> [--symbols]   Inspect 64-bit Mach-O and universal fat binaries")
     b.push_line("  aot-static-obj <file.aot> [--out O]   Emit relocatable ARM64 Mach-O .aot.o (v7 desc) from a .aot file")
     b.push_line("  aot-to-o <in.aot> [<out.o>]           Alias for aot-static-obj (accepts positional output path)")
     b.push_line("  bundle-plan --out-dir D --exe-src F.. Pure macOS/iOS .app bundle layout & command plan")
-    b.push_line("  bundle-app <src> --out App.app [..]   Build, AOT-prewarm, sign, and verify a macOS .app bundle")
+    b.push_line("  bundle-app <src> --out App.app [..]   Build, prune, AOT-prewarm, sign, and verify a macOS .app bundle")
     b.push_line("  steam-convert <src> --format app [..] Alias for bundle-app (macOS .app packaging)")
+    b.push_line("  bundle-export <app> <dest> [--force]  Verify and stage-copy a .app bundle to a destination folder/SSD")
     b.push_line("  ios-bundle <src> --plan [opts]        Offline iOS .app/.ipa planner with entitlements XML (--plan only)")
+    b.push_line("  ios-devices                           List connected iOS devices via xcrun devicectl")
+    b.push_line("  ios-identities                        List macOS Keychain code-signing identities")
+    b.push_line("  ios-install <app> --device <id>       Validate, install, and optionally --launch an iOS .app bundle")
     b.push_line("  pso-prewarm --plan --manifest M ...   Offline PSO prewarm planner (archive_compiled: false)")
     b.push_line("  provisioning-inspect <file>           Inspect .mobileprovision plist (cms_signature_verified: false)")
     b.push_line("  bundle-verify <path.app...>           Offline macOS .app structural verification (exit 4 on fail)")
     b.push_line("  ios-verify <path.app>                 Offline iOS .app structural verification (exit 4 on fail)")
     b.push_line("  bundles [--dir <dir>...]              List packaged .app/.ipa bundles")
     b.push_line("  steam-scan [--root <dir>...]          Read-only local Steam library/ACF discovery")
+    b.push_line("  steam-postinstall <dir> [--appid ID]  Parse installscript.vdf and write steam_registry.tsv")
     b.push_line("  store <list-installed|status|info>    Read-only local Steam/Epic discovery & status")
     b.push_line("  vdf-inspect <file> [--format FMT]     Read-only VDF/ACF/libraryfolders/appinfo/Epic .item parser")
     b.push_line("  frame-report <file> [--baseline F]    Summarize or diff frame breakdown JSON / timing logs")
@@ -478,6 +500,10 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  precompile-shaders <pe...> [opts]     Scan & batch translate/compile embedded PE shaders")
     b.push_line("  pspc-inspect <file.pspc> [--entries]  Validate & inspect a PSPC v1 binary pipeline cache")
     b.push_line("  report-diff <old> <new>               Diff two port-runner JSON boot reports")
+    b.push_line("  setup-check                           Probe host toolchains, Xcode, and Runtime SDK prerequisites")
+    b.push_line("  sdk-info                              Inspect resolved Runtime SDK or workspace metadata")
+    b.push_line("  sdk-verify <dir>                      Verify Runtime SDK sdk-manifest.json and SHA-256 checksums")
+    b.push_line("  sdk-refresh-manifest <dir>            Recompute file sizes and SHA-256 digests in sdk-manifest.json")
     b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
     b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
     b.push_line("")
@@ -549,7 +575,7 @@ priv fn prescan_hints(args: [str]) -> ScanHints {
             json = true
         } else if tok == "--pretty" {
             pretty = true
-        } else if (tok == "--repo" || tok == "--workspace") && i + 1 < args.len() {
+        } else if (tok == "--repo" || tok == "--workspace" || tok == "--runtime-sdk") && i + 1 < args.len() {
             let next = args[i + 1]
             if !next.starts_with("-") { i += 1 }
         } else if cmd_hint == "port-factory" && !tok.starts_with("-") {
@@ -614,6 +640,17 @@ priv fn strip_global_options(args: [str], hints: ScanHints) -> StrippedArgs fail
                 fail make_parse_err(hints, "duplicate --workspace option (specify repository root at most once)")
             }
             opts.repo = .Some(move val)
+        } else if tok == "--runtime-sdk" {
+            if opts.runtime_sdk.is_some() {
+                fail make_parse_err(hints, "duplicate --runtime-sdk option")
+            }
+            let val = take_flag_value(args, mut i, tok, "<path>", hints)?
+            opts.runtime_sdk = .Some(move val)
+        } else if strip_eq_flag(tok, FlagSpec { flag: "--runtime-sdk", meta: "<path>" }, hints)? is .Some(val) {
+            if opts.runtime_sdk.is_some() {
+                fail make_parse_err(hints, "duplicate --runtime-sdk option")
+            }
+            opts.runtime_sdk = .Some(move val)
         } else {
             cmd_args.push(tok.clone())
         }
@@ -764,6 +801,19 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "aot-prewarm" => parse_aot_prewarm(rest, eoo, cmd_hints)?
         "aot-sweep" => parse_aot_sweep(rest, eoo, cmd_hints)?
         "verify-x86" => parse_verify_x86(rest, eoo, cmd_hints)?
+        "bundle-export" => parse_bundle_export(rest, eoo, cmd_hints)?
+        "oracle" => parse_debug_script("oracle", "x86_oracle.py", rest, eoo)
+        "bisect-runtime" => parse_debug_script("bisect-runtime", "bisect_runtime.py", rest, eoo)
+        "live-probe" => parse_debug_script("live-probe", "live_probe.py", rest, eoo)
+        "nan-trace" => parse_nan_trace(rest, eoo, cmd_hints)?
+        "ios-devices" => parse_no_args_cmd("ios-devices", rest, .IosDevices, cmd_hints)?
+        "ios-identities" => parse_no_args_cmd("ios-identities", rest, .IosIdentities, cmd_hints)?
+        "ios-install" => parse_ios_install(rest, eoo, cmd_hints)?
+        "setup-check" => parse_no_args_cmd("setup-check", rest, .SetupCheck, cmd_hints)?
+        "sdk-info" => parse_no_args_cmd("sdk-info", rest, .SdkInfo, cmd_hints)?
+        "sdk-verify" => parse_sdk_dir_cmd("sdk-verify", rest, eoo, false, cmd_hints)?
+        "sdk-refresh-manifest" => parse_sdk_dir_cmd("sdk-refresh-manifest", rest, eoo, true, cmd_hints)?
+        "steam-postinstall" => parse_steam_postinstall(rest, eoo, cmd_hints)?
         _ => {
             fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
         }
@@ -1418,6 +1468,7 @@ priv fn parse_bundle_app(
     let verify = true
     let codesign_verify = true
     let force = false
+    let game_mode = true
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
@@ -1445,6 +1496,10 @@ priv fn parse_bundle_app(
                 codesign_verify = false
             } else if tok == "--force" {
                 force = true
+            } else if tok == "--game-mode" {
+                game_mode = true
+            } else if tok == "--no-game-mode" {
+                game_mode = false
             } else if take_opt_val(rest, mut i, "--out", "<App.app>", hints)? is .Some(v) {
                 set_once_opt(mut out_path, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "-o", "<App.app>", hints)? is .Some(v) {
@@ -1521,6 +1576,7 @@ priv fn parse_bundle_app(
             verify
             codesign_verify
             force
+            game_mode
         }
     }
 }
@@ -2649,7 +2705,7 @@ priv fn parse_verify_x86(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Com
             if tok == "--oracle" || tok == "--oracle-dir" || tok.starts_with("--oracle-dir=")
                 || tok == "--oracle-sample" || tok.starts_with("--oracle-sample=")
             {
-                fail make_parse_err(hints, "verify-x86 $tok is not implemented in standalone Blood port-factory (missing Rosetta 2 x86-64 hardware replay harness tools/x86_oracle.py)")
+                fail make_parse_err(hints, "verify-x86 $tok is not implemented in standalone Blood port-factory (missing Rosetta 2 x86-64 hardware replay harness tools/debug/x86_oracle.py)")
             }
             if tok == "--rebuild" {
                 fail make_parse_err(hints, "verify-x86 --rebuild is not applicable (x86-verify is linked directly into standalone Blood port-factory)")
@@ -2840,4 +2896,263 @@ priv fn parse_pspc_inspect(rest: [str], eoo: Option<u64>, hints: ScanHints) -> C
         fail make_parse_err(hints, "usage: port-factory pspc-inspect <file.pspc> [--entries]")
     }
     .PspcInspect { path: move p, show_all_entries: show_all }
+}
+
+priv fn parse_no_args_cmd(
+    name: str,
+    rest: [str],
+    move cmd: Command,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    if !rest.is_empty() {
+        let first = rest[0]
+        fail make_parse_err(hints, "unexpected argument '$first' for $name")
+    }
+    cmd
+}
+
+priv fn parse_bundle_export(
+    rest: [str],
+    eoo: Option<u64>,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let app_path: Option<str> = .None
+    let dest_path: Option<str> = .None
+    let force = false
+    for i in 0..rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--force" {
+                force = true
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for bundle-export (expected --force)")
+            }
+        } else if app_path.is_none() {
+            app_path = .Some(tok.clone())
+        } else if dest_path.is_none() {
+            dest_path = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "bundle-export requires <PATH.app> <DEST_DIR_OR_SSD> [--force]")
+        }
+    }
+    let .Some(app) = app_path else {
+        fail make_parse_err(hints, "bundle-export requires <PATH.app> <DEST_DIR_OR_SSD> [--force]")
+    }
+    let .Some(dest) = dest_path else {
+        fail make_parse_err(hints, "bundle-export requires <PATH.app> <DEST_DIR_OR_SSD> [--force]")
+    }
+    .BundleExport { app_path: move app, dest_path: move dest, force }
+}
+
+priv fn parse_debug_script(
+    command: str,
+    script: str,
+    rest: [str],
+    eoo: Option<u64>,
+) -> Command {
+    let args: Vec<str> = Vec.with_capacity(rest.len() + 1)
+    let insert_sep: Option<u64> = match eoo {
+        .Some(pos) if pos > 0 && pos < rest.len() => .Some(pos)
+        _ => .None
+    }
+    for i in 0..rest.len() {
+        if insert_sep == .Some(i) {
+            args.push("--")
+        }
+        args.push(rest[i].clone())
+    }
+    .DebugScript { command: command.clone(), script: script.clone(), args }
+}
+
+priv fn parse_nan_trace(
+    rest: [str],
+    eoo: Option<u64>,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let target: Option<str> = .None
+    let game_dir: Option<str> = .None
+    let runner: Option<str> = .None
+    let modules: Vec<str> = []
+    let ranges: Vec<str> = []
+    let watch_mem: Option<str> = .None
+    let host_filter: Option<str> = .None
+    let dump_dir: Option<str> = .None
+    let log_file: Option<str> = .None
+    let trace_stores = false
+    let max_events: Option<u64> = .None
+    let start_armed = false
+    let boundary = true
+    let control_dir: Option<str> = .None
+    let run_oracle = false
+    let game_args: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if eoo is .Some(limit) && i >= limit {
+            game_args.push(rest[i].clone())
+            i += 1
+            continue
+        }
+        let tok = rest[i]
+        if tok.starts_with("-") && tok != "-" {
+            if tok == "--stores" {
+                trace_stores = true
+            } else if tok == "--armed" {
+                start_armed = true
+            } else if tok == "--no-boundary" {
+                boundary = false
+            } else if tok == "--run-oracle" {
+                run_oracle = true
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--module", "<mod>", hints)? is .Some(v) {
+                modules.push(move v)
+            } else if take_opt_val(rest, mut i, "--range", "<spec>", hints)? is .Some(v) {
+                ranges.push(move v)
+            } else if take_opt_val(rest, mut i, "--watch", "<lo..hi>", hints)? is .Some(v) {
+                set_once_opt(mut watch_mem, "--watch", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--host", "<substr>", hints)? is .Some(v) {
+                set_once_opt(mut host_filter, "--host", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--dump-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut dump_dir, "--dump-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--log", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut log_file, "--log", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--max", "<n>", hints)? is .Some(v) {
+                max_events = .Some(parse_u64_flag(v, "--max", hints)?)
+            } else if take_opt_val(rest, mut i, "--control-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut control_dir, "--control-dir", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for nan-trace")
+            }
+        } else if target.is_none() {
+            target = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for nan-trace")
+        }
+        i += 1
+    }
+    let .Some(t) = target else {
+        fail make_parse_err(hints, "nan-trace requires <PE_OR_MANIFEST_TOML>")
+    }
+    .NanTrace {
+        args: NanTraceArgs {
+            target: move t
+            game_dir
+            runner
+            modules
+            ranges
+            watch_mem
+            host_filter
+            dump_dir
+            log_file
+            trace_stores
+            max_events
+            start_armed
+            boundary
+            control_dir
+            run_oracle
+            game_args
+        }
+    }
+}
+
+priv fn parse_ios_install(
+    rest: [str],
+    eoo: Option<u64>,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let app_path: Option<str> = .None
+    let device: Option<str> = .None
+    let launch = false
+    let bundle_id: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--launch" {
+                launch = true
+            } else if take_opt_val(rest, mut i, "--device", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut device, "--device", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--bundle-id", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut bundle_id, "--bundle-id", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for ios-install")
+            }
+        } else if app_path.is_none() {
+            app_path = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for ios-install")
+        }
+        i += 1
+    }
+    let .Some(app) = app_path else {
+        fail make_parse_err(hints, "ios-install requires <PATH.app>")
+    }
+    let .Some(dev) = device else {
+        fail make_parse_err(hints, "ios-install requires --device <ID>")
+    }
+    .IosInstall { app_path: move app, device: move dev, launch, bundle_id }
+}
+
+priv fn parse_sdk_dir_cmd(
+    name: str,
+    rest: [str],
+    eoo: Option<u64>,
+    is_refresh: bool,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let dir: Option<str> = .None
+    for i in 0..rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            fail make_parse_err(hints, "unknown flag '$tok' for $name")
+        } else if dir.is_none() {
+            dir = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for $name")
+        }
+    }
+    let .Some(d) = dir else {
+        fail make_parse_err(hints, "$name requires <DIR>")
+    }
+    if is_refresh {
+        .SdkRefreshManifest { dir: move d }
+    } else {
+        .SdkVerify { dir: move d }
+    }
+}
+
+priv fn parse_steam_postinstall(
+    rest: [str],
+    eoo: Option<u64>,
+    hints: ScanHints,
+) -> Command fails { ParseError } {
+    let game_dir: Option<str> = .None
+    let app_id: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if take_opt_val(rest, mut i, "--appid", "<id>", hints)? is .Some(v) {
+                set_once_opt(mut app_id, "--appid", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut out_dir, "--out", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for steam-postinstall")
+            }
+        } else if game_dir.is_none() {
+            game_dir = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for steam-postinstall")
+        }
+        i += 1
+    }
+    let .Some(gd) = game_dir else {
+        fail make_parse_err(hints, "steam-postinstall requires <GAME_DIR> [--appid ID] [--out DIR]")
+    }
+    .SteamPostinstall { game_dir: move gd, app_id: app_id ?? "0", out_dir }
 }

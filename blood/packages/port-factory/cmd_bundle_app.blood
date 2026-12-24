@@ -34,6 +34,7 @@ priv struct BundleAppArgs {
     verify: bool
     codesign_verify: bool
     force: bool
+    game_mode: bool = true
 }
 
 priv fn run_tool_status(
@@ -289,6 +290,34 @@ priv fn effective_bundle_aot_threads(
 }
 
 priv const STATIC_EXE_BASE_PLIST_KEY: str = "PortStaticExeBase"
+priv const GAME_MODE_PLIST_KEY: str = "LSSupportsGameMode"
+
+/// Insert `LSSupportsGameMode = true` into an Apple XML 1.0 `Info.plist` when
+/// `enabled` is `true` (matching `crates/port-loader/Info.plist` for macOS Game Mode).
+priv fn apply_bundle_game_mode_plist(
+    plist_xml: str,
+    enabled: bool,
+) -> str fails { CmdError } {
+    if !enabled {
+        return plist_xml.clone()
+    }
+    let val = try {
+        factory_doctor.plist_xml.parse_xml(plist_xml)?
+    } catch {
+        e => fail map_doctor(e)
+    }
+    let dict = match val {
+        .Dictionary(d) => d
+        _ => fail runtime_error("Info.plist root must be a <dict>")
+    }
+    dict.insert(GAME_MODE_PLIST_KEY.clone(), .Boolean(true))
+    let wrapped = factory_doctor.plist_xml.PlistValue.Dictionary(move dict)
+    try {
+        wrapped.to_xml_string()?
+    } catch {
+        e => fail map_doctor(e)
+    }
+}
 
 /// Insert/update `PortStaticAOTModules` and (when `.Some`) `PortStaticExeBase`
 /// in an Apple XML 1.0 `Info.plist` using `factory_doctor.plist_xml`.
@@ -563,6 +592,7 @@ priv fn cmd_bundle_app(
         min_os_version: a.min_os.clone()
     }
     let plist_xml = try { factory_bundle.render_info_plist(plist_cfg)? } catch { e => fail map_bundle(e) }
+    plist_xml = apply_bundle_game_mode_plist(plist_xml, a.game_mode)?
     let plist_path = std.path.join(contents, "Info.plist")
     try { std.sys.write_text(plist_path, plist_xml)? } catch {
         err => fail runtime_error("$cmd_label: write Info.plist failed: ${err.kind}")
@@ -601,8 +631,12 @@ priv fn cmd_bundle_app(
     copy_file_cow(runner_bin, runner_dst, "copy port-runner")?
     let _ = run_tool_checked("/bin/chmod", ["+x", runner_dst.clone()], "chmod port-runner")?
 
-    // Copy/clone or symlink game payload.
+    // Copy/clone or symlink game payload, pruning invalid symlinks and staging junk
+    // (`.DepotDownloader`, `.DS_Store`, redistributable Windows installers) before
+    // signing and `bundle-verify` when staging a copied directory payload.
     let used_cow = false
+    let payload_pruned = false
+    let payload_report = factory_bundle.PayloadCopyReport {}
     if !src_is_dir {
         let exe_dst = std.path.join(game_dst, base_file_name(src_canon))
         copy_file_cow(src_canon, exe_dst, "copy guest executable")?
@@ -611,6 +645,15 @@ priv fn cmd_bundle_app(
         let _ = run_tool_checked("/bin/ln", ["-s", src_canon.clone(), game_dst.clone()], "symlink game payload")?
     } else {
         used_cow = copy_dir_cow(src_canon, game_dst)?
+        payload_report = try {
+            factory_bundle.prune_macos_payload_dir(
+                game_dst,
+                factory_bundle.PayloadCopyOptions { skip_installers: true },
+            )?
+        } catch {
+            e => fail map_bundle(e)
+        }
+        payload_pruned = true
     }
 
     // Offline AOT prewarm or static `.aot.o` -> `libaot_*.dylib` build in an external scratch dir.
@@ -773,13 +816,18 @@ priv fn cmd_bundle_app(
         }
     }
 
+    let symlinks_pruned = payload_report.skipped_symlinks()
+    let entries_pruned = payload_report.entries_skipped
+    let total_pruned = entries_pruned + symlinks_pruned
+
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(18)
+        let d = factory_json.JsonObj.with_capacity(27)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
         d.str("bundle_id", bundle_id)
         d.str("exe", exe_rel)
+        d.bool("game_mode", a.game_mode)
         d.bool("static_aot", a.static_aot)
         d.opt_str("static_exe_base", resolved_static_exe_base)
         match resolved_aot_threads {
@@ -792,6 +840,14 @@ priv fn cmd_bundle_app(
         d.u64("aot_files", aot_files_count)
         d.u64("static_aot_dylibs", static_dylib_count)
         d.bool("cow_cloned", used_cow)
+        d.bool("payload_pruned", payload_pruned)
+        d.u64("entries_skipped", entries_pruned)
+        d.u64("symlinks_preserved", payload_report.symlinks_preserved)
+        d.u64("symlinks_pruned", symlinks_pruned)
+        d.u64("symlinks_pruned_escaping", payload_report.symlinks_skipped_escaping)
+        d.u64("symlinks_pruned_dangling", payload_report.symlinks_skipped_dangling)
+        d.u64("symlinks_pruned_cycle", payload_report.symlinks_skipped_cycle)
+        d.u64("pruned_total", total_pruned)
         d.bool("signed", signed)
         d.str("sign_identity", if signed { sign_id } else { "" })
         d.bool("verified", verified)
@@ -817,6 +873,9 @@ priv fn cmd_bundle_app(
         b.push_line("  AOT threads  : $n")
     }
     b.push_line("  Payload      : ${if a.symlink_game { "symlink" } else if used_cow { "APFS CoW clone" } else { "copy" }}")
+    if payload_pruned {
+        b.push_line("  Pruned       : $total_pruned entry/entries ($entries_pruned skipped, $symlinks_pruned invalid symlink(s): escaping=${payload_report.symlinks_skipped_escaping}, dangling=${payload_report.symlinks_skipped_dangling}, cycle=${payload_report.symlinks_skipped_cycle}; ${payload_report.symlinks_preserved} preserved)")
+    }
     b.push_line("  Signed       : ${if signed { sign_id } else { "no (--no-sign)" }}")
     b.push_line("  Verified     : bundle=${if verified { "PASS" } else { "skipped" }} codesign=${if codesign_verified { "PASS" } else { "skipped" }}")
     CliOutput.ok_text(b.finish())
