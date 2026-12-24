@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/perf.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/mscoree.spec and winperf.h).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// CLR performance counter provider (`OpenCtrs`, `CollectCtrs`, `CloseCtrs`).
+/// Emits the exact 200-byte Win64 `PERF_OBJECT_TYPE` (64B) + 3 *
+/// `PERF_COUNTER_DEFINITION` (120B) + `ClrCounterData` (16B) block using
+/// unaligned-safe `port_guest_mem` writes.
+namespace win32_mscoree_core
+
+priv const PERF_SUBKEY: str = r"SYSTEM\CurrentControlSet\Services\.NETFramework\Performance"
+priv const PERF_DETAIL_NOVICE: u32 = 100u32
+priv const PERF_NO_INSTANCES: u32 = 0xFFFF_FFFFu32
+priv const PERF_COUNTER_RAWCOUNT: u32 = 0x0001_0000u32
+priv const DEFAULT_FIRST_COUNTER: u32 = 2000u32
+priv const DEFAULT_FIRST_HELP: u32 = 2001u32
+priv const PERF_NUM_COUNTERS: u32 = 3u32
+priv const PERF_OBJ_HDR_LEN: u32 = 64u32
+priv const PERF_DEF_LEN: u32 = 40u32
+priv const PERF_DEFINITION_LEN: u32 = 64u32 + (3u32 * 40u32)
+priv const PERF_COUNTER_BLK_LEN: u32 = 16u32
+pub const PERF_TOTAL_BLOCK_LEN: u64 = 200u64
+
+priv fn refresh_perf_title_bases(mut st: MscoreeCoreState) needs { MscoreeCoreHost } {
+    st.perf_first_counter = match MscoreeCoreHost.reg_get_dword(HKEY_LOCAL_MACHINE, PERF_SUBKEY, "First Counter") {
+        .Ok(v) => v
+        _ => DEFAULT_FIRST_COUNTER
+    }
+    st.perf_first_help = match MscoreeCoreHost.reg_get_dword(HKEY_LOCAL_MACHINE, PERF_SUBKEY, "First Help") {
+        .Ok(v) => v
+        _ => DEFAULT_FIRST_HELP
+    }
+}
+
+priv fn query_wants_perf_object(query: str, object_index: u32) -> bool {
+    let trimmed = trim_ascii(query)
+    if trimmed.is_empty() || ascii_eq_icase(trimmed, "Global") || ascii_eq_icase(trimmed, "Costly") {
+        return true
+    }
+    let i: u64 = 0u64
+    let first = true
+    while i < trimmed.len() {
+        while i < trimmed.len() && is_ascii_ws(trimmed.byte(i)) { i += 1u64 }
+        if i >= trimmed.len() { break }
+        let start = i
+        while i < trimmed.len() && !is_ascii_ws(trimmed.byte(i)) { i += 1u64 }
+        let tok = trimmed[start..i]
+        if first && ascii_eq_icase(tok, "Foreign") {
+            return false
+        }
+        first = false
+        if parse_u32_decimal(tok) is .Some(n) {
+            if n == object_index { return true }
+        }
+    }
+    false
+}
+
+priv fn push_perf_counter_def(mut wire: std.bytes.Bytes, fc: u32, fh: u32, idx: u32, offset: u32) {
+    wire.push_u32_le(PERF_DEF_LEN)
+    wire.push_u32_le(wrap_add32(fc, idx * 2u32))
+    wire.push_u32_le(0u32)
+    wire.push_u32_le(wrap_add32(fh, idx * 2u32))
+    wire.push_u32_le(0u32)
+    wire.push_u32_le(0u32) // default_scale
+    wire.push_u32_le(PERF_DETAIL_NOVICE)
+    wire.push_u32_le(PERF_COUNTER_RAWCOUNT)
+    wire.push_u32_le(4u32)
+    wire.push_u32_le(offset)
+}
+
+/// `DWORD OpenCtrs(LPWSTR lpDeviceNames)`.
+pub fn open_ctrs(
+    mut st: MscoreeCoreState,
+    device_names_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if device_names_va != 0u64 && read_terminated_text_checked(device_names_va, true, 4096u64).is_err() {
+        return ERROR_INVALID_PARAMETER
+    }
+    refresh_perf_title_bases(mut st)
+    if st.perf_open_refs < 0xFFFF_FFFFu32 {
+        st.perf_open_refs += 1u32
+    }
+    ERROR_SUCCESS
+}
+
+/// `DWORD CloseCtrs(void)`.
+pub fn close_ctrs(mut st: MscoreeCoreState) -> u32 {
+    if st.perf_open_refs > 0u32 {
+        st.perf_open_refs -= 1u32
+    }
+    ERROR_SUCCESS
+}
+
+/// `DWORD CollectCtrs(LPWSTR lpwszValue, LPVOID *lppData, LPDWORD lpcbTotalBytes, LPDWORD lpNumObjectTypes)`.
+pub fn collect_ctrs(
+    st: MscoreeCoreState,
+    value_name_va: u64,
+    data_ptr_va: u64,
+    total_bytes_va: u64,
+    num_objs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if data_ptr_va == 0u64 || total_bytes_va == 0u64 || num_objs_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !is_accessible(data_ptr_va, 8u64, true)
+        || !is_accessible(total_bytes_va, 4u64, true)
+        || !is_accessible(num_objs_va, 4u64, true)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if regions_overlap(data_ptr_va, 8u64, total_bytes_va, 4u64)
+        || regions_overlap(data_ptr_va, 8u64, num_objs_va, 4u64)
+        || regions_overlap(total_bytes_va, 4u64, num_objs_va, 4u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let query = if value_name_va == 0u64 {
+        ""
+    } else {
+        match read_terminated_text_checked(value_name_va, true, 4096u64) {
+            .Ok(s) => move s
+            .Err(_) => {
+                let _ = guest_wr_u32(total_bytes_va, 0u32)
+                let _ = guest_wr_u32(num_objs_va, 0u32)
+                return ERROR_INVALID_PARAMETER
+            }
+        }
+    }
+    if st.perf_open_refs == 0u32 || !query_wants_perf_object(query, st.perf_first_counter) {
+        let _ = guest_wr_u32(total_bytes_va, 0u32)
+        let _ = guest_wr_u32(num_objs_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    let out_ptr = guest_rd_u64(data_ptr_va) ?? 0u64
+    let avail = (guest_rd_u32(total_bytes_va) ?? 0u32).to_u64()
+    if avail < PERF_TOTAL_BLOCK_LEN {
+        let _ = guest_wr_u32(total_bytes_va, 0u32)
+        let _ = guest_wr_u32(num_objs_va, 0u32)
+        return ERROR_MORE_DATA
+    }
+    if out_ptr == 0u64 || !is_accessible(out_ptr, PERF_TOTAL_BLOCK_LEN, true) {
+        let _ = guest_wr_u32(total_bytes_va, 0u32)
+        let _ = guest_wr_u32(num_objs_va, 0u32)
+        return ERROR_INVALID_PARAMETER
+    }
+    let clock = match MscoreeCoreHost.query_perf_clock() {
+        .Some(c) => c
+        .None => PerfClock {
+            counter: port_guest_mem.GuestMemSys.cntvct().cast_signed()
+            frequency: port_guest_mem.GuestMemSys.cntfrq().cast_signed()
+        }
+    }
+    let vm = MscoreeCoreHost.clr_vm_counters() ?? ClrVmCounters {}
+    let started: u32 = if st.runtime_started { 1u32 } else { 0u32 }
+    let fc = st.perf_first_counter
+    let fh = st.perf_first_help
+
+    let wire = std.bytes.Bytes.with_capacity(PERF_TOTAL_BLOCK_LEN)
+    // PERF_OBJECT_TYPE (64 bytes)
+    wire.push_u32_le(PERF_TOTAL_BLOCK_LEN.to_u32())
+    wire.push_u32_le(PERF_DEFINITION_LEN)
+    wire.push_u32_le(PERF_OBJ_HDR_LEN)
+    wire.push_u32_le(fc)
+    wire.push_u32_le(0u32)
+    wire.push_u32_le(fh)
+    wire.push_u32_le(0u32)
+    wire.push_u32_le(PERF_DETAIL_NOVICE)
+    wire.push_u32_le(PERF_NUM_COUNTERS)
+    wire.push_u32_le(0u32) // default_counter
+    wire.push_u32_le(PERF_NO_INSTANCES)
+    wire.push_u32_le(0u32) // code_page
+    wire.push_u64_le(clock.counter.cast_unsigned())
+    wire.push_u64_le(clock.frequency.cast_unsigned())
+    // 3 * PERF_COUNTER_DEFINITION (120 bytes)
+    push_perf_counter_def(mut wire, fc, fh, 1u32, 4u32)
+    push_perf_counter_def(mut wire, fc, fh, 2u32, 8u32)
+    push_perf_counter_def(mut wire, fc, fh, 3u32, 12u32)
+    // ClrCounterData (16 bytes)
+    wire.push_u32_le(PERF_COUNTER_BLK_LEN)
+    wire.push_u32_le(vm.assemblies_loaded)
+    wire.push_u32_le(vm.domains_count)
+    wire.push_u32_le(started)
+
+    let _ = guest_write_slice(out_ptr, wire.view_of())
+    let _ = guest_wr_u64(data_ptr_va, out_ptr + PERF_TOTAL_BLOCK_LEN)
+    let _ = guest_wr_u32(total_bytes_va, PERF_TOTAL_BLOCK_LEN.to_u32())
+    let _ = guest_wr_u32(num_objs_va, 1u32)
+    ERROR_SUCCESS
+}

@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/data.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/mscoree_main.c).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// CLR native-data accessors (`ND_RU1`, `ND_RI2`, `ND_RI4`, `ND_RI8`, `ND_WU1`,
+/// `ND_WI2`, `ND_WI4`, `ND_WI8`, `ND_CopyObjDst`, `ND_CopyObjSrc`).
+///
+/// All offsets are signed 32-bit byte counts (even for 16/32/64-bit widths).
+/// Wrapped or inaccessible addresses dispatch an access violation through
+/// `MscoreeCoreHost.raise_access_violation` instead of faulting the host.
+/// Copies use overlap-safe `port_guest_mem.GuestMemSys.move_bytes`.
+namespace win32_mscoree_core
+
+priv fn checked_add_signed_i32(base: u64, offset: i32) -> (u64, bool) {
+    let off64 = offset.to_i64()
+    if off64 >= 0i64 {
+        let u = off64.cast_unsigned()
+        let wrapped = wrap_add64(base, u)
+        (wrapped, wrapped >= base)
+    } else {
+        let neg = wrap_add64(0u64, off64.cast_unsigned() ^ std.u64.MAX)
+        let mag = wrap_add64(neg, 1u64)
+        let wrapped = wrap_add64(base, off64.cast_unsigned())
+        (wrapped, base >= mag)
+    }
+}
+
+priv fn nd_resolve(
+    export_id: u32,
+    export_name: str,
+    base: u64,
+    offset: i32,
+    width: u64,
+    is_write: bool,
+) -> Option<u64> needs { MscoreeCoreHost } {
+    let (addr, ok) = checked_add_signed_i32(base, offset)
+    let export_va = DISPATCH_BASE + (export_id.to_u64() * DISPATCH_STRIDE)
+    if !ok || !is_accessible(addr, width, is_write) {
+        MscoreeCoreHost.raise_access_violation(export_name, export_va, is_write, addr)
+        return .None
+    }
+    .Some(addr)
+}
+
+/// `int ND_RU1(const void *base, int offset)`.
+pub fn nd_ru1(base: u64, offset: i32) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(32u32, "ND_RU1", base, offset, 1u64, false) else { return 0i32 }
+    (guest_rd_u8(addr) ?? 0u8).to_u32().cast_signed()
+}
+
+/// `int ND_RI2(const void *base, int offset)`.
+pub fn nd_ri2(base: u64, offset: i32) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(29u32, "ND_RI2", base, offset, 2u64, false) else { return 0i32 }
+    let v = (guest_rd_u16(addr) ?? 0u16).to_u32()
+    if (v & 0x8000u32) != 0u32 {
+        (v | 0xFFFF_0000u32).cast_signed()
+    } else {
+        v.cast_signed()
+    }
+}
+
+/// `int ND_RI4(const void *base, int offset)`.
+pub fn nd_ri4(base: u64, offset: i32) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(30u32, "ND_RI4", base, offset, 4u64, false) else { return 0i32 }
+    (guest_rd_u32(addr) ?? 0u32).cast_signed()
+}
+
+/// `INT64 ND_RI8(const void *base, int offset)`.
+pub fn nd_ri8(base: u64, offset: i32) -> i64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(31u32, "ND_RI8", base, offset, 8u64, false) else { return 0i64 }
+    (guest_rd_u64(addr) ?? 0u64).cast_signed()
+}
+
+/// `void ND_WU1(void *base, int offset, BYTE value)`.
+pub fn nd_wu1(base: u64, offset: i32, value: u8) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(36u32, "ND_WU1", base, offset, 1u64, true) else { return }
+    let _ = guest_wr_u8(addr, value)
+}
+
+/// `void ND_WI2(void *base, int offset, short value)`.
+pub fn nd_wi2(base: u64, offset: i32, value: u16) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(33u32, "ND_WI2", base, offset, 2u64, true) else { return }
+    let _ = guest_wr_u16(addr, value)
+}
+
+/// `void ND_WI4(void *base, int offset, int value)`.
+pub fn nd_wi4(base: u64, offset: i32, value: i32) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(34u32, "ND_WI4", base, offset, 4u64, true) else { return }
+    let _ = guest_wr_i32(addr, value)
+}
+
+/// `void ND_WI8(void *base, int offset, INT64 value)`.
+pub fn nd_wi8(base: u64, offset: i32, value: i64) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(addr) = nd_resolve(35u32, "ND_WI8", base, offset, 8u64, true) else { return }
+    let _ = guest_wr_u64(addr, value.cast_unsigned())
+}
+
+/// `void ND_CopyObjDst(const void *src, void *dst, int offset, int size)`.
+pub fn nd_copy_obj_dst(
+    src: u64,
+    dst: u64,
+    offset: i32,
+    size: i32,
+) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if size == 0i32 { return }
+    // A negative `int` converts to a huge `size_t` in C (`size.to_i64().cast_unsigned()`),
+    // which fails `is_accessible` (`> MAX_ACCESSIBLE_BYTES`) and raises AV without copying.
+    let len = size.to_i64().cast_unsigned()
+    let .Some(from) = nd_resolve(27u32, "ND_CopyObjDst", src, 0i32, len, false) else { return }
+    let .Some(to) = nd_resolve(27u32, "ND_CopyObjDst", dst, offset, len, true) else { return }
+    port_guest_mem.GuestMemSys.move_bytes(to, from, len)
+}
+
+/// `void ND_CopyObjSrc(const void *src, int offset, void *dst, int size)`.
+pub fn nd_copy_obj_src(
+    src: u64,
+    offset: i32,
+    dst: u64,
+    size: i32,
+) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if size == 0i32 { return }
+    let len = size.to_i64().cast_unsigned()
+    let .Some(from) = nd_resolve(28u32, "ND_CopyObjSrc", src, offset, len, false) else { return }
+    let .Some(to) = nd_resolve(28u32, "ND_CopyObjSrc", dst, 0i32, len, true) else { return }
+    port_guest_mem.GuestMemSys.move_bytes(to, from, len)
+}

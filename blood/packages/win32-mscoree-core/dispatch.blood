@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/mscoree.rs, and
+// Wine 12.0-rc2 dlls/mscoree/mscoree.spec.
+// Copyright 2006 Paul Chitescu
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 ABI dispatch for all `51` local `mscoree.dll` exports (`52` match
+/// arms, `<= 128`) plus the `146` internal callback and COM vtable slots
+/// (`INTERNAL_BASE..INTERNAL_END`), returning `.None` after `.destroy()`.
+namespace win32_mscoree_core
+
+/// Dispatch local export `id` (`0..51`) using the active `MscoreeCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: MscoreeCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if st.destroyed { return .None }
+    match id {
+        0u32 => .Some(i32_to_rax(call_function_shim(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        1u32 => .Some(close_ctrs(mut st).to_u64())
+        2u32 => .Some(0u64) // CoEEShutDownCOM (no-op)
+        3u32 => .Some(i32_to_rax(co_initialize_cor(mut st, a.u32(0u64))))
+        4u32 => .Some(i32_to_rax(co_initialize_ee(mut st, a.u32(0u64))))
+        5u32 => .Some(0u64) // CoUninitializeCor (no-op)
+        6u32 => .Some(0u64) // CoUninitializeEE (no-op)
+        7u32 => .Some(collect_ctrs(st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        8u32 => .Some(i32_to_rax(cor_get_svc(mut st, a.rcx)))
+        9u32 => .Some(i32_to_rax(cor_is_latest_svc(a.rcx, a.rdx)))
+        10u32 => .Some(0u64) // CorMarkThreadInThreadPool (no-op)
+        11u32 => .Some(i32_to_rax(cor_tickle_svc(mut st)))
+        12u32 => .Some(i32_to_rax(create_config_stream(mut st, a.rcx, a.rdx)))
+        13u32 => .Some(i32_to_rax(create_debugging_interface_from_version(mut st, a.i32(0u64), a.rdx, a.r8)))
+        14u32 => .Some(i32_to_rax(ee_dll_register_server(mut st, a.rcx)))
+        15u32 => .Some(i32_to_rax(ee_dll_unregister_server(mut st, a.rcx)))
+        16u32 => .Some(i32_to_rax(get_assembly_md_import(a.rcx, a.rdx, a.r8)))
+        17u32 => .Some(i32_to_rax(get_cor_required_version(a.rcx, a.u32(1u64), a.r8)))
+        18u32 => .Some(get_compile_info(mut st))
+        19u32 => .Some(get_process_executable_heap())
+        20u32 => .Some(i32_to_rax(get_requested_runtime_version_for_clsid(a.rcx, a.rdx, a.u32(2u64), a.r9, a.i32(4u64))))
+        21u32 => .Some(i32_to_rax(get_xml_object(mut st, a.rcx)))
+        22u32 => { init_errors(mut st, a.rcx); .Some(0u64) } // ord 17
+        23u32 => .Some(init_ss_auto_enter_thread(mut st)) // ord 19
+        24u32 => .Some(i32_to_rax(load_string_rc(a.u32(0u64), a.rdx, a.i32(2u64), a.i32(3u64)))) // ord 22
+        25u32 => .Some(i32_to_rax(load_string_rc_ex(a.u32(0u64), a.u32(1u64), a.r8, a.i32(3u64), a.i32(4u64), a.arg(5u64))))
+        26u32 => .Some(i32_to_rax(lock_clr_version(mut st, a.rcx, a.rdx, a.r8)))
+        27u32 => { nd_copy_obj_dst(a.rcx, a.rdx, a.i32(2u64), a.i32(3u64)); .Some(0u64) }
+        28u32 => { nd_copy_obj_src(a.rcx, a.i32(1u64), a.r8, a.i32(3u64)); .Some(0u64) }
+        29u32 => .Some(i32_to_rax(nd_ri2(a.rcx, a.i32(1u64))))
+        30u32 => .Some(i32_to_rax(nd_ri4(a.rcx, a.i32(1u64))))
+        31u32 => .Some(nd_ri8(a.rcx, a.i32(1u64)).cast_unsigned())
+        32u32 => .Some(i32_to_rax(nd_ru1(a.rcx, a.i32(1u64))))
+        33u32 => { nd_wi2(a.rcx, a.i32(1u64), a.u16(2u64)); .Some(0u64) }
+        34u32 => { nd_wi4(a.rcx, a.i32(1u64), a.i32(2u64)); .Some(0u64) }
+        35u32 => { nd_wi8(a.rcx, a.i32(1u64), a.i64(2u64)); .Some(0u64) }
+        36u32 => { nd_wu1(a.rcx, a.i32(1u64), a.u8(2u64)); .Some(0u64) }
+        37u32 => .Some(open_ctrs(mut st, a.rcx).to_u64())
+        38u32 => .Some(i32_to_rax(post_error(a))) // ord 18 (variadic)
+        39u32 => .Some(i32_to_rax(reopen_metadata_with_memory(a.rcx, a.rdx, a.u32(2u64)))) // ord 23
+        40u32 => .Some(i32_to_rax(reopen_metadata_with_memory_ex(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))))
+        41u32 => .Some(i32_to_rax(runtime_os_handle(st, a.rcx, a.rdx)))
+        42u32 => .Some(i32_to_rax(runtime_open_image(mut st, a.rcx, a.rdx)))
+        43u32 => .Some(i32_to_rax(runtime_release_handle(mut st, a.rcx)))
+        44u32 => .Some(strong_name_token_from_assembly(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        45u32 => .Some(strong_name_token_from_assembly_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64())
+        46u32 => .Some(strong_name_token_from_public_key(mut st, a.rcx, a.u32(1u64), a.r8, a.r9).to_u64())
+        47u32 => { update_error(mut st); .Some(0u64) } // ord 20
+        48u32 => .Some(i32_to_rax(cor_exe_main2(a.r8)))
+        49u32 => { cor_image_unloading(a.rcx); .Some(0u64) }
+        50u32 => .Some(i32_to_rax(cor_validate_image(a.rcx, a.rdx)))
+        _ => .None
+    }
+}
+
+/// Dispatch local export `id` (`0..51`) using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: MscoreeCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscoreeCoreHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+priv fn dispatch_internal_id_with_host(
+    mut st: MscoreeCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let idx = id.to_u64()
+    if idx == SLOT_BEGIN_SETUP { return .Some(i32_to_rax(begin_setup(mut st))) }
+    if idx == SLOT_END_SETUP { return .Some(i32_to_rax(end_setup(mut st))) }
+    if idx < SLOT_CONFIG_STREAM_BASE + SLOT_CONFIG_STREAM_LEN {
+        return .Some(dispatch_config_stream_slot(mut st, idx - SLOT_CONFIG_STREAM_BASE, a))
+    }
+    if idx < SLOT_COR_DEBUG_BASE + SLOT_COR_DEBUG_LEN {
+        return .Some(dispatch_cor_debug_slot(mut st, idx - SLOT_COR_DEBUG_BASE, a))
+    }
+    if idx < SLOT_COR_DEBUG_ENUM_BASE + SLOT_COR_DEBUG_ENUM_LEN {
+        return .Some(dispatch_cor_debug_enum_slot(mut st, idx - SLOT_COR_DEBUG_ENUM_BASE, a))
+    }
+    if idx < SLOT_XML_PARSER_BASE + SLOT_XML_PARSER_LEN {
+        return .Some(dispatch_xml_parser_slot(mut st, idx - SLOT_XML_PARSER_BASE, a))
+    }
+    if idx < SLOT_CLR_METAHOST_BASE + SLOT_CLR_METAHOST_LEN {
+        return .Some(dispatch_metahost_slot(mut st, idx - SLOT_CLR_METAHOST_BASE, a))
+    }
+    if idx < SLOT_CLR_RUNTIME_INFO_BASE + SLOT_CLR_RUNTIME_INFO_LEN {
+        return .Some(dispatch_runtime_info_slot(mut st, idx - SLOT_CLR_RUNTIME_INFO_BASE, a))
+    }
+    if idx < SLOT_CLR_RUNTIME_HOST_BASE + SLOT_CLR_RUNTIME_HOST_LEN {
+        return .Some(dispatch_clr_host_slot(mut st, idx - SLOT_CLR_RUNTIME_HOST_BASE, a))
+    }
+    if idx < SLOT_COR_RUNTIME_HOST_BASE + SLOT_COR_RUNTIME_HOST_LEN {
+        return .Some(dispatch_cor_host_slot(mut st, idx - SLOT_COR_RUNTIME_HOST_BASE, a))
+    }
+    if idx < SLOT_CLR_CONTROL_BASE + SLOT_CLR_CONTROL_LEN {
+        return .Some(dispatch_clr_control_slot(idx - SLOT_CLR_CONTROL_BASE, a))
+    }
+    if idx < SLOT_APP_DOMAIN_BASE + SLOT_APP_DOMAIN_LEN {
+        return .Some(dispatch_app_domain_slot(mut st, idx - SLOT_APP_DOMAIN_BASE, a))
+    }
+    if idx < SLOT_RUNTIME_INFO_ENUM_BASE + SLOT_RUNTIME_INFO_ENUM_LEN {
+        return .Some(dispatch_runtime_info_enum_slot(mut st, idx - SLOT_RUNTIME_INFO_ENUM_BASE, a))
+    }
+    if idx < SLOT_CLASS_FACTORY_BASE + SLOT_CLASS_FACTORY_LEN {
+        return .Some(dispatch_class_factory_slot(mut st, idx - SLOT_CLASS_FACTORY_BASE, a))
+    }
+    .None
+}
+
+/// Dispatch an export VA relative to `(base, stride)` (or an internal slot in
+/// `INTERNAL_BASE..INTERNAL_END`) using the active `MscoreeCoreHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: MscoreeCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if internal_id_from_va(va) is .Some(iid) {
+        return dispatch_internal_id_with_host(mut st, iid, a)
+    }
+    .None
+}
+
+/// Dispatch an export VA relative to `(base, stride)` using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: MscoreeCoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscoreeCoreHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` or
+/// `[INTERNAL_BASE, INTERNAL_END)` using the active `MscoreeCoreHost`.
+pub fn dispatch_va_with_host(
+    mut st: MscoreeCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA in slot `0x82` using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: MscoreeCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { MscoreeCoreHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: MscoreeCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: MscoreeCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `MscoreeCoreHost`.
+pub fn dispatch_host_call_with_host(
+    mut st: MscoreeCoreState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    dispatch_va_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: MscoreeCoreState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using the active `MscoreeCoreHost`.
+pub fn dispatch_context_with_host(
+    mut st: MscoreeCoreState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: MscoreeCoreState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { MscoreeCoreHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a local export by exact case-sensitive name using `MscoreeCoreHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: MscoreeCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}

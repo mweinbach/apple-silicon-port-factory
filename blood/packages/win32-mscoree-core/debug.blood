@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/debug.rs (adapted from Wine
+// 12.0-rc2 include/cordebug.idl, dlls/mscoree/mscoree_main.c,
+// dlls/mscoree/cordebug.c, and dlls/mscoree/tests/debugging.c).
+// Copyright 2006 Paul Chitescu
+// Copyright 2011 Alistair Leslie-Hughes
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy CLR 2.0 `ICorDebug` session (`CreateDebuggingInterfaceFromVersion`,
+/// `create_cor_debug`) and empty `ICorDebugProcessEnum` snapshot. Never attaches
+/// an OS debugger or launches an unmonitored child process.
+namespace win32_mscoree_core
+
+priv fn ensure_cor_debug_vtable(mut st: MscoreeCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.cor_debug != 0u64 { return .Some(st.vtables.cor_debug) }
+    let .Some(vt) = alloc_vtable(mut st, SLOT_COR_DEBUG_BASE, SLOT_COR_DEBUG_LEN) else { return .None }
+    st.vtables.cor_debug = vt
+    .Some(vt)
+}
+
+priv fn ensure_cor_debug_enum_vtable(mut st: MscoreeCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.cor_debug_enum != 0u64 { return .Some(st.vtables.cor_debug_enum) }
+    let .Some(vt) = alloc_vtable(mut st, SLOT_COR_DEBUG_ENUM_BASE, SLOT_COR_DEBUG_ENUM_LEN) else { return .None }
+    st.vtables.cor_debug_enum = vt
+    .Some(vt)
+}
+
+priv fn debug_phase_check(phase: DebugPhase) -> Result<(), i32> {
+    match phase {
+        .Created => .Err(CO_E_NOTINITIALIZED)
+        .Active => .Ok(())
+        .Terminated => .Err(CORDBG_E_OBJECT_NEUTERED)
+    }
+}
+
+priv fn debug_get_phase(st: MscoreeCoreState, this_va: u64) -> Result<DebugPhase, i32> {
+    if this_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(obj) = st.cor_debugs.get_view(this_va) else { return .Err(E_INVALIDARG) }
+    .Ok(obj.phase)
+}
+
+priv fn debug_addref(mut st: MscoreeCoreState, this_va: u64) -> u32 {
+    let .Some(obj) = st.cor_debugs.remove(this_va) else { return 0u32 }
+    obj.ref_count += 1u32
+    let rc = obj.ref_count
+    st.cor_debugs.insert(this_va, move obj)
+    rc
+}
+
+priv fn debug_release(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(obj) = st.cor_debugs.remove(this_va) else { return 0u32 }
+    if obj.ref_count > 1u32 {
+        obj.ref_count -= 1u32
+        let rc = obj.ref_count
+        st.cor_debugs.insert(this_va, move obj)
+        return rc
+    }
+    heap_free(mut st, this_va)
+    if obj.managed_primary != 0u64 { com_release_guest(obj.managed_primary) }
+    if obj.managed_second != 0u64 { com_release_guest(obj.managed_second) }
+    if obj.unmanaged != 0u64 { com_release_guest(obj.unmanaged) }
+    0u32
+}
+
+priv fn debug_qi_bytes(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    iid: [u8; 16],
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ICOR_DEBUG) {
+        return E_NOINTERFACE
+    }
+    if debug_addref(mut st, this_va) == 0u32 { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, this_va)
+    S_OK
+}
+
+priv fn debug_qi(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    debug_qi_bytes(mut st, this_va, iid, out_va)
+}
+
+priv fn debug_initialize(mut st: MscoreeCoreState, this_va: u64) -> i32 {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(obj) = st.cor_debugs.remove(this_va) else { return E_INVALIDARG }
+    let hr: i32 = match obj.phase {
+        .Created => { obj.phase = .Active; S_OK }
+        .Active => S_FALSE
+        .Terminated => CORDBG_E_OBJECT_NEUTERED
+    }
+    st.cor_debugs.insert(this_va, move obj)
+    hr
+}
+
+priv fn debug_terminate(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(obj) = st.cor_debugs.remove(this_va) else { return E_INVALIDARG }
+    if debug_phase_check(obj.phase) is .Err(hr) {
+        st.cor_debugs.insert(this_va, move obj)
+        return hr
+    }
+    let old_mp = obj.managed_primary
+    let old_ms = obj.managed_second
+    let old_un = obj.unmanaged
+    obj.managed_primary = 0u64
+    obj.managed_second = 0u64
+    obj.unmanaged = 0u64
+    obj.phase = .Terminated
+    st.cor_debugs.insert(this_va, move obj)
+    if old_mp != 0u64 { com_release_guest(old_mp) }
+    if old_ms != 0u64 { com_release_guest(old_ms) }
+    if old_un != 0u64 { com_release_guest(old_un) }
+    S_OK
+}
+
+priv fn debug_set_managed(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    callback_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if callback_va == 0u64 { return E_INVALIDARG }
+    let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
+    if debug_phase_check(phase) is .Err(hr) { return hr }
+    let _ = debug_addref(mut st, this_va)
+    for slot in 0u64..3u64 {
+        if com_method_slot(callback_va, slot) is .Err(hr) {
+            let _ = debug_release(mut st, this_va)
+            return hr
+        }
+    }
+    let second_va = match com_qi_guest(mut st, callback_va, IID_ICOR_DEBUG_CALLBACK2) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = debug_release(mut st, this_va)
+            return hr
+        }
+    }
+    if com_method_slot(second_va, 2u64) is .Err(hr) {
+        com_release_guest(second_va)
+        let _ = debug_release(mut st, this_va)
+        return hr
+    }
+    if com_method_slot(callback_va, 1u64) is .Err(hr) {
+        com_release_guest(second_va)
+        let _ = debug_release(mut st, this_va)
+        return hr
+    }
+    if com_method_slot(callback_va, 2u64) is .Err(hr) {
+        com_release_guest(second_va)
+        let _ = debug_release(mut st, this_va)
+        return hr
+    }
+    if com_add_ref_guest(callback_va).is_err() {
+        com_release_guest(second_va)
+        let _ = debug_release(mut st, this_va)
+        return E_NOINTERFACE
+    }
+    let old_mp: u64 = 0u64
+    let old_ms: u64 = 0u64
+    let hr: i32 = match st.cor_debugs.remove(this_va) {
+        .None => {
+            com_release_guest(callback_va)
+            com_release_guest(second_va)
+            E_FAIL
+        }
+        .Some(obj) => {
+            match debug_phase_check(obj.phase) {
+                .Err(err_hr) => {
+                    st.cor_debugs.insert(this_va, move obj)
+                    com_release_guest(callback_va)
+                    com_release_guest(second_va)
+                    err_hr
+                }
+                .Ok(_) => {
+                    let cur = obj
+                    old_mp = cur.managed_primary
+                    old_ms = cur.managed_second
+                    cur.managed_primary = callback_va
+                    cur.managed_second = second_va
+                    st.cor_debugs.insert(this_va, cur)
+                    S_OK
+                }
+            }
+        }
+    }
+    if old_mp != 0u64 { com_release_guest(old_mp) }
+    if old_ms != 0u64 { com_release_guest(old_ms) }
+    let _ = debug_release(mut st, this_va)
+    hr
+}
+
+priv fn debug_set_unmanaged(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    callback_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
+    if debug_phase_check(phase) is .Err(hr) { return hr }
+    if callback_va != 0u64 {
+        for slot in 0u64..3u64 {
+            if com_method_slot(callback_va, slot) is .Err(hr) { return hr }
+        }
+    }
+    let _ = debug_addref(mut st, this_va)
+    let retained: u64 = 0u64
+    if callback_va != 0u64 && com_add_ref_guest(callback_va).is_ok() {
+        retained = callback_va
+    }
+    let to_release: u64 = retained
+    let hr: i32 = match st.cor_debugs.remove(this_va) {
+        .None => CORDBG_E_OBJECT_NEUTERED
+        .Some(obj) => {
+            if obj.phase is .Active {
+                let cur = obj
+                to_release = cur.unmanaged
+                cur.unmanaged = retained
+                st.cor_debugs.insert(this_va, cur)
+                S_OK
+            } else {
+                st.cor_debugs.insert(this_va, move obj)
+                CORDBG_E_OBJECT_NEUTERED
+            }
+        }
+    }
+    if to_release != 0u64 { com_release_guest(to_release) }
+    let _ = debug_release(mut st, this_va)
+    hr
+}
+
+priv fn debug_launch_preconditions(st: MscoreeCoreState, this_va: u64) -> Result<(), i32> {
+    if this_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(obj) = st.cor_debugs.get_view(this_va) else { return .Err(E_INVALIDARG) }
+    if debug_phase_check(obj.phase) is .Err(hr) { return .Err(hr) }
+    if obj.managed_primary == 0u64 { return .Err(E_FAIL) }
+    .Ok(())
+}
+
+priv fn debug_can_launch(st: MscoreeCoreState, this_va: u64, pid: u32, interop: i32) -> i32 needs { MscoreeCoreHost } {
+    let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
+    if debug_phase_check(phase) is .Err(hr) { return hr }
+    if interop != WIN32_FALSE { return CORDBG_E_INTEROP_NOT_SUPPORTED }
+    if pid != 0u32 && pid == MscoreeCoreHost.current_process_id() {
+        return CORDBG_E_INPROC_NOT_IMPL
+    }
+    CORDBG_E_DEBUG_COMPONENT_MISSING
+}
+
+priv fn debug_create_process(
+    st: MscoreeCoreState,
+    this_va: u64,
+    app_va: u64,
+    cmd_va: u64,
+    flags: u32,
+    startup_va: u64,
+    info_va: u64,
+    options: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || startup_va == 0u64 || info_va == 0u64 || (app_va == 0u64 && cmd_va == 0u64) {
+        return E_INVALIDARG
+    }
+    if options != 0u32
+        || !is_accessible(out_va, 8u64, true)
+        || !is_accessible(startup_va, 4u64, false)
+        || !is_accessible(info_va, 24u64, true)
+    {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if debug_launch_preconditions(st, this_va) is .Err(hr) { return hr }
+    let interop: i32 = if (flags & 3u32) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+    debug_can_launch(st, this_va, 0u32, interop)
+}
+
+priv fn debug_attach(
+    st: MscoreeCoreState,
+    this_va: u64,
+    pid: u32,
+    interop: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || pid == 0u32 || !is_accessible(out_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if debug_launch_preconditions(st, this_va) is .Err(hr) { return hr }
+    debug_can_launch(st, this_va, pid, interop)
+}
+
+priv fn debug_get_process(
+    st: MscoreeCoreState,
+    this_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
+    if debug_phase_check(phase) is .Err(hr) { return hr }
+    E_INVALIDARG
+}
+
+priv fn alloc_debug_snapshot(mut st: MscoreeCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(vt) = ensure_cor_debug_enum_vtable(mut st) else { return .None }
+    let .Some(obj) = alloc_com_obj(mut st, vt) else { return .None }
+    st.cor_debug_enums.insert(obj, CorDebugEnumObj { ref_count: 1u32 })
+    .Some(obj)
+}
+
+priv fn debug_enumerate(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let phase = match debug_get_phase(st, this_va) { .Ok(p) => p, .Err(hr) => return hr }
+    if debug_phase_check(phase) is .Err(hr) { return hr }
+    let .Some(snap) = alloc_debug_snapshot(mut st) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, snap)
+    S_OK
+}
+
+priv fn dispatch_cor_debug_slot(
+    mut st: MscoreeCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    match slot {
+        0u64 => i32_to_rax(debug_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => debug_addref(mut st, a.rcx).to_u64()
+        2u64 => debug_release(mut st, a.rcx).to_u64()
+        3u64 => i32_to_rax(debug_initialize(mut st, a.rcx))
+        4u64 => i32_to_rax(debug_terminate(mut st, a.rcx))
+        5u64 => i32_to_rax(debug_set_managed(mut st, a.rcx, a.rdx))
+        6u64 => i32_to_rax(debug_set_unmanaged(mut st, a.rcx, a.rdx))
+        7u64 => i32_to_rax(debug_create_process(
+            st, a.rcx, a.rdx, a.r8, a.u32(6u64), a.arg(9u64), a.arg(10u64), a.u32(11u64), a.arg(12u64),
+        ))
+        8u64 => i32_to_rax(debug_attach(st, a.rcx, a.u32(1u64), a.i32(2u64), a.r9))
+        9u64 => i32_to_rax(debug_enumerate(mut st, a.rcx, a.rdx))
+        10u64 => i32_to_rax(debug_get_process(st, a.rcx, a.r8))
+        11u64 => i32_to_rax(debug_can_launch(st, a.rcx, a.u32(1u64), a.i32(2u64)))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_cor_debug_enum_slot(
+    mut st: MscoreeCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ICOR_DEBUG_ENUM) && !guid_eq(iid, IID_ICOR_DEBUG_PROCESS_ENUM) {
+                return i32_to_rax(E_NOINTERFACE)
+            }
+            let .Some(obj) = st.cor_debug_enums.remove(a.rcx) else { return i32_to_rax(E_INVALIDARG) }
+            obj.ref_count += 1u32
+            st.cor_debug_enums.insert(a.rcx, move obj)
+            let _ = guest_wr_u64(a.r8, a.rcx)
+            i32_to_rax(S_OK)
+        }
+        1u64 => {
+            let .Some(obj) = st.cor_debug_enums.remove(a.rcx) else { return 0u64 }
+            obj.ref_count += 1u32
+            let rc = obj.ref_count
+            st.cor_debug_enums.insert(a.rcx, move obj)
+            rc.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = st.cor_debug_enums.remove(a.rcx) else { return 0u64 }
+            if obj.ref_count > 1u32 {
+                obj.ref_count -= 1u32
+                let rc = obj.ref_count
+                st.cor_debug_enums.insert(a.rcx, move obj)
+                return rc.to_u64()
+            }
+            heap_free(mut st, a.rcx)
+            0u64
+        }
+        3u64 => i32_to_rax(if a.u32(1u64) == 0u32 { S_OK } else { S_FALSE }) // Skip
+        4u64 => i32_to_rax(S_OK) // Reset
+        5u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 8u64, true) { return i32_to_rax(E_INVALIDARG) }
+            let .Some(snap) = alloc_debug_snapshot(mut st) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, snap)
+            i32_to_rax(S_OK)
+        }
+        6u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 4u64, true) { return i32_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            i32_to_rax(S_OK)
+        }
+        7u64 => {
+            let n = a.u32(1u64)
+            let items = a.r8
+            let got = a.r9
+            if (items == 0u64 && n != 0u32) || (got == 0u64 && n != 1u32) {
+                return i32_to_rax(E_INVALIDARG)
+            }
+            if got != 0u64 {
+                if !is_accessible(got, 4u64, true) { return i32_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(got, 0u32)
+            }
+            i32_to_rax(if n == 0u32 { S_OK } else { S_FALSE })
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Create a fresh legacy CLR 2.0 `ICorDebug` session queried for `iid`.
+pub fn create_cor_debug(
+    mut st: MscoreeCoreState,
+    iid: [u8; 16],
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let .Some(vt) = ensure_cor_debug_vtable(mut st) else { return E_OUTOFMEMORY }
+    let .Some(obj) = alloc_com_obj(mut st, vt) else { return E_OUTOFMEMORY }
+    st.cor_debugs.insert(obj, CorDebugObj {
+        ref_count: 1u32
+        phase: .Created
+        managed_primary: 0u64
+        managed_second: 0u64
+        unmanaged: 0u64
+    })
+    let hr = debug_qi_bytes(mut st, obj, iid, out_va)
+    let _ = debug_release(mut st, obj)
+    hr
+}
+
+/// `STDAPI CreateDebuggingInterfaceFromVersion(int iDebuggerVersion, LPCWSTR szDebuggeeVersion, IUnknown **ppCordb)`.
+pub fn create_debugging_interface_from_version(
+    mut st: MscoreeCoreState,
+    revision: i32,
+    version_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if revision < 1i32 || revision > 4i32 || out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if revision != 3i32 || version_va == 0u64 { return E_INVALIDARG }
+    let units = match read_terminated_wide_units(version_va, 64u64) {
+        .Ok(u) => move u
+        .Err(_) => return E_INVALIDARG
+    }
+    let expected = "v2.0.50727"
+    if units.len() != expected.len() { return E_INVALIDARG }
+    for i in 0u64..expected.len() {
+        if units[i] != expected.byte(i).to_u16() { return E_INVALIDARG }
+    }
+    create_cor_debug(mut st, IID_ICOR_DEBUG, out_va)
+}

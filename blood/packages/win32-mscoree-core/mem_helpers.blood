@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/{hash,runtime,mscoree_main}.rs
+// (adapted from Wine 12.0-rc2 dlls/mscoree/mscoree_main.c).
+// Copyright 2006 Paul Chitescu
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Checked arithmetic, unaligned-safe (`align 1`) `port_guest_mem` helpers,
+/// bounded UTF-16LE / ANSI guest string codecs, GUID formatting, guest COM
+/// vtable validation/allocation, Win32-to-HRESULT conversion, and runtime
+/// version / path validation helpers.
+namespace win32_mscoree_core
+
+priv const MAX_ACCESSIBLE_BYTES: u64 = 0x7FFF_FFFFu64
+priv const HEX_LOWER: str = "0123456789abcdef"
+priv const HEX_UPPER: str = "0123456789ABCDEF"
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Convert a Win32 error code to `HRESULT_FROM_WIN32` (`E_FAIL` on `0`).
+pub fn file_error_hr(code: u32) -> i32 {
+    if code == 0u32 {
+        E_FAIL
+    } else {
+        (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+    }
+}
+
+priv fn win32_to_hr_ok(code: u32) -> i32 {
+    if code == 0u32 { S_OK } else { file_error_hr(code) }
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { MscoreeCoreHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || len > MAX_ACCESSIBLE_BYTES || !is_valid_guest_span(addr, len) {
+        return false
+    }
+    MscoreeCoreHost.is_accessible(addr, len, write)
+}
+
+priv fn regions_overlap(a_addr: u64, a_len: u64, b_addr: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let .Some(a_end) = checked_add64(a_addr, a_len) else { return true }
+    let .Some(b_end) = checked_add64(b_addr, b_len) else { return true }
+    a_addr < b_end && b_addr < a_end
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers
+// ---------------------------------------------------------------------------
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n == 0u64 { return true }
+    if !is_valid_guest_span(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !is_valid_guest_span(addr, len) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+    .Some(move out)
+}
+
+priv fn read_guest_guid(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if addr == 0u64 || !is_accessible(addr, 16u64, false) { return .None }
+    let g: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        let .Some(b) = guest_rd_u8(addr + i) else { return .None }
+        g[i] = b
+    }
+    .Some(g)
+}
+
+priv fn write_guest_guid(addr: u64, g: [u8; 16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16u64) { return false }
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u8(addr + i, g[i])
+    }
+    true
+}
+
+priv fn guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn guid_is_zero(g: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if g[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, b: u8, upper: bool) {
+    let tbl = if upper { HEX_UPPER } else { HEX_LOWER }
+    out.push_byte(tbl.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+    out.push_byte(tbl.byte((b & 0x0Fu8).to_u64()))
+}
+
+priv fn hex_bytes_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        push_hex_u8(mut out, data[i], false)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Format a little-endian 16-byte GUID as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` uppercase.
+pub fn format_guid_braced_upper(g: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte(0x7Bu8) // '{'
+    push_hex_u8(mut out, g[3], true)
+    push_hex_u8(mut out, g[2], true)
+    push_hex_u8(mut out, g[1], true)
+    push_hex_u8(mut out, g[0], true)
+    out.push_byte(0x2Du8) // '-'
+    push_hex_u8(mut out, g[5], true)
+    push_hex_u8(mut out, g[4], true)
+    out.push_byte(0x2Du8)
+    push_hex_u8(mut out, g[7], true)
+    push_hex_u8(mut out, g[6], true)
+    out.push_byte(0x2Du8)
+    push_hex_u8(mut out, g[8], true)
+    push_hex_u8(mut out, g[9], true)
+    out.push_byte(0x2Du8)
+    for i in 10u64..16u64 {
+        push_hex_u8(mut out, g[i], true)
+    }
+    out.push_byte(0x7Du8) // '}'
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Bounded UTF-16LE / ANSI guest string helpers
+// ---------------------------------------------------------------------------
+
+/// Read a NUL-terminated UTF-16LE sequence up to `max_units` (exclusive of NUL).
+/// Returns `.Err(ERROR_NOACCESS)` on null/inaccessible or `.Err(ERROR_FILENAME_EXCED_RANGE)`
+/// if no NUL terminator appears within `max_units + 1` units.
+priv fn read_terminated_wide_units(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..(max_units + 1u64) {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERROR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(ERROR_NOACCESS) }
+        if !is_accessible(cur, 2u64, false) { return .Err(ERROR_NOACCESS) }
+        let .Some(u) = guest_rd_u16(cur) else { return .Err(ERROR_NOACCESS) }
+        if u == 0u16 { return .Ok(move out) }
+        if i == max_units { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+        out.push(u)
+    }
+    .Err(ERROR_FILENAME_EXCED_RANGE)
+}
+
+/// Read a NUL-terminated ANSI/UTF-8 byte sequence up to `max_bytes` (exclusive of NUL).
+priv fn read_terminated_ansi_bytes(
+    addr: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..(max_bytes + 1u64) {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(ERROR_NOACCESS) }
+        if !is_accessible(cur, 1u64, false) { return .Err(ERROR_NOACCESS) }
+        let .Some(b) = guest_rd_u8(cur) else { return .Err(ERROR_NOACCESS) }
+        if b == 0u8 { return .Ok(move out) }
+        if i == max_bytes { return .Err(ERROR_FILENAME_EXCED_RANGE) }
+        out.push(b)
+    }
+    .Err(ERROR_FILENAME_EXCED_RANGE)
+}
+
+priv fn units_to_utf8_lossy(units: [u16]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn read_terminated_text_checked(
+    addr: u64,
+    wide: bool,
+    max_chars: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if wide {
+        match read_terminated_wide_units(addr, max_chars) {
+            .Ok(units) => .Ok(units_to_utf8_lossy(units.view_of()))
+            .Err(code) => .Err(code)
+        }
+    } else {
+        match read_terminated_ansi_bytes(addr, max_chars) {
+            .Ok(bytes) => .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+            .Err(code) => .Err(code)
+        }
+    }
+}
+
+/// Write a NUL-terminated UTF-16LE string to `(buf, *cch)` (in-out code-unit count
+/// including NUL), matching `mscoree.rs::write_wide_out`.
+priv fn write_wide_out(s: str, buf: u64, cch_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if cch_ptr == 0u64 || !is_accessible(cch_ptr, 4u64, true) { return E_POINTER }
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let needed_units = raw.len() / 2u64
+    let cap = (guest_rd_u32(cch_ptr) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(cch_ptr, needed_units.to_u32())
+    if buf == 0u64 || cap < needed_units {
+        return E_INSUFFICIENT_BUFFER
+    }
+    if !is_accessible(buf, raw.len(), true) { return E_POINTER }
+    let _ = guest_write_slice(buf, raw.view_of())
+    S_OK
+}
+
+/// Write a NUL-terminated UTF-16LE version string, reporting required **byte** length
+/// including NUL in `*bytes_ptr` (matching `legacy.rs::version_bytes`).
+priv fn write_version_bytes(
+    text: str,
+    buf: u64,
+    capacity_chars: u32,
+    bytes_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if bytes_ptr == 0u64 || !is_accessible(bytes_ptr, 4u64, true) { return E_POINTER }
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let needed_units = raw.len() / 2u64
+    let _ = guest_wr_u32(bytes_ptr, raw.len().to_u32())
+    if capacity_chars.to_u64() < needed_units {
+        return E_INSUFFICIENT_BUFFER
+    }
+    if buf == 0u64 || !is_accessible(buf, raw.len(), true) { return E_POINTER }
+    let _ = guest_write_slice(buf, raw.view_of())
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ASCII, path, and version helpers
+// ---------------------------------------------------------------------------
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if to_ascii_lower(a.byte(i)) != to_ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8
+}
+
+priv fn str_contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+priv fn str_has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Return `true` when `win_path`'s basename is a reserved DOS device name
+/// (`NUL`, `CON`, `CONIN$`, `CONOUT$`, matching `crates/win32-rt/src/path.rs`).
+pub fn is_reserved_device_name(win_path: str) -> bool {
+    if win_path.len() >= 2u64 {
+        let b0 = win_path.byte(0u64)
+        let b1 = win_path.byte(1u64)
+        if (b0 == 0x5Cu8 || b0 == 0x2Fu8) && (b1 == 0x5Cu8 || b1 == 0x2Fu8) {
+            return false
+        }
+    }
+    let start: u64 = 0u64
+    for i in 0u64..win_path.len() {
+        let b = win_path.byte(i)
+        if b == 0x5Cu8 || b == 0x2Fu8 {
+            start = i + 1u64
+        }
+    }
+    let end = win_path.len()
+    for i in start..win_path.len() {
+        if win_path.byte(i) == 0x2Eu8 {
+            end = i
+            break
+        }
+    }
+    let stem = win_path[start..end]
+    ascii_eq_icase(stem, "NUL")
+        || ascii_eq_icase(stem, "CON")
+        || ascii_eq_icase(stem, "CONIN$")
+        || ascii_eq_icase(stem, "CONOUT$")
+}
+
+/// Parse a CLR runtime version string `vM[.m[.b]]` (matching `runtime.rs::parse_version`).
+pub fn parse_runtime_version(value: str) -> Option<[u32; 3]> {
+    if value.len() < 2u64 { return .None }
+    let b0 = value.byte(0u64)
+    if b0 != 0x76u8 && b0 != 0x56u8 { return .None }
+    let out: [u32; 3] = [0u32, 0u32, 0u32]
+    let comp: u64 = 0u64
+    let seg_start: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= value.len() {
+        if i == value.len() || value.byte(i) == 0x2Eu8 {
+            if comp >= 3u64 { return .None }
+            let .Some(num) = parse_u32_decimal(value[seg_start..i]) else { return .None }
+            out[comp] = num
+            comp += 1u64
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Validate a guest local file path (rejects null, empty, UNC/device `\\` / `//`,
+/// matching `hash.rs::local_path`).
+pub fn parse_local_path(name_va: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if name_va == 0u64 { return .Err(E_POINTER) }
+    if wide {
+        match read_terminated_wide_units(name_va, 32_768u64) {
+            .Err(code) => .Err(file_error_hr(code))
+            .Ok(units) => {
+                if units.is_empty() { return .Err(E_INVALIDARG) }
+                if units.len() >= 2u64
+                    && (units[0] == 47u16 || units[0] == 92u16)
+                    && (units[1] == 47u16 || units[1] == 92u16)
+                {
+                    return .Err(E_NOTIMPL)
+                }
+                .Ok(units_to_utf8_lossy(units.view_of()))
+            }
+        }
+    } else {
+        match read_terminated_ansi_bytes(name_va, 32_768u64) {
+            .Err(code) => .Err(file_error_hr(code))
+            .Ok(bytes) => {
+                if bytes.is_empty() { return .Err(E_INVALIDARG) }
+                if bytes.len() >= 2u64
+                    && (bytes[0] == 47u8 || bytes[0] == 92u8)
+                    && (bytes[1] == 47u8 || bytes[1] == 92u8)
+                {
+                    return .Err(E_NOTIMPL)
+                }
+                .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+            }
+        }
+    }
+}
+
+/// Resolve the active `GuestMemSys` / mock-host thread ID.
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    MscoreeCoreHost.current_thread_id() ?? port_guest_mem.GuestMemSys.thr_self_id()
+}
+
+// ---------------------------------------------------------------------------
+// Owned `GuestHeap` & COM vtable helpers
+// ---------------------------------------------------------------------------
+
+priv fn heap_alloc(mut st: MscoreeCoreState, size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let req = if size == 0u64 { 1u64 } else { size }
+    (try st.heap.alloc(0u32, req)).ok()
+}
+
+priv fn heap_alloc_zero(mut st: MscoreeCoreState, size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let req = if size == 0u64 { 1u64 } else { size }
+    (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)).ok()
+}
+
+priv fn heap_free(mut st: MscoreeCoreState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || st.destroyed { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+priv fn alloc_guest_wide_z(mut st: MscoreeCoreState, s: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let .Some(ptr) = heap_alloc(mut st, raw.len()) else { return .None }
+    let _ = guest_write_slice(ptr, raw.view_of())
+    .Some(ptr)
+}
+
+priv fn alloc_vtable(
+    mut st: MscoreeCoreState,
+    slot_base: u64,
+    slot_count: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = heap_alloc_zero(mut st, slot_count * 8u64) else { return .None }
+    for i in 0u64..slot_count {
+        let va = INTERNAL_BASE + ((slot_base + i) * DISPATCH_STRIDE)
+        let _ = guest_wr_u64(ptr + (i * 8u64), va)
+    }
+    .Some(ptr)
+}
+
+priv fn alloc_com_obj(mut st: MscoreeCoreState, vtbl_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = heap_alloc_zero(mut st, 16u64) else { return .None }
+    let _ = guest_wr_u64(ptr, vtbl_va)
+    .Some(ptr)
+}
+
+/// Validate a guest COM object's vtable pointer and return `vtbl[slot]`,
+/// matching `crates/win32-rt/src/misc/combase/interface.rs::method`.
+priv fn com_method_slot(obj_va: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if obj_va == 0u64 || !is_accessible(obj_va, 8u64, false) { return .Err(E_POINTER) }
+    let .Some(vtbl_va) = guest_rd_u64(obj_va) else { return .Err(E_POINTER) }
+    if vtbl_va == 0u64 { return .Err(E_POINTER) }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(E_POINTER) }
+    let .Some(entry_va) = checked_add64(vtbl_va, off) else { return .Err(E_POINTER) }
+    if !is_accessible(entry_va, 8u64, false) { return .Err(E_POINTER) }
+    let .Some(fn_va) = guest_rd_u64(entry_va) else { return .Err(E_POINTER) }
+    if fn_va == 0u64 { return .Err(E_POINTER) }
+    if !MscoreeCoreHost.valid_code_va(fn_va) { return .Err(E_POINTER) }
+    .Ok(fn_va)
+}
+
+priv fn com_call0(obj_va: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let fn_va = match com_method_slot(obj_va, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match MscoreeCoreHost.call_guest(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn com_call1(obj_va: u64, slot: u64, a1: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let fn_va = match com_method_slot(obj_va, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match MscoreeCoreHost.call_guest(fn_va, obj_va, a1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn com_call2(obj_va: u64, slot: u64, a1: u64, a2: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let fn_va = match com_method_slot(obj_va, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match MscoreeCoreHost.call_guest(fn_va, obj_va, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn com_call3(obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let fn_va = match com_method_slot(obj_va, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match MscoreeCoreHost.call_guest(fn_va, obj_va, a1, a2, a3, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn com_call4(obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let fn_va = match com_method_slot(obj_va, slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    match MscoreeCoreHost.call_guest(fn_va, obj_va, a1, a2, a3, a4, 0u64, 0u64, 0u64) {
+        .Some(r) => .Ok(r)
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn com_add_ref_guest(obj_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    match com_call0(obj_va, 1u64) {
+        .Ok(_) => .Ok(())
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn com_release_guest(obj_va: u64) needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if obj_va == 0u64 { return }
+    let _ = com_call0(obj_va, 2u64).is_ok()
+}
+
+/// Call `QueryInterface(iid)` on a guest COM object using a scratch slot in `st.heap`.
+priv fn com_qi_guest(
+    mut st: MscoreeCoreState,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(scratch) = heap_alloc_zero(mut st, 24u64) else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guest_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let res = com_call2(obj_va, 0u64, scratch, out_va)
+    let ptr = guest_rd_u64(out_va) ?? 0u64
+    heap_free(mut st, scratch)
+    match res {
+        .Err(hr) => .Err(hr)
+        .Ok(raw) => {
+            let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if hr < 0i32 { return .Err(hr) }
+            if ptr == 0u64 { return .Err(E_NOINTERFACE) }
+            .Ok(ptr)
+        }
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && is_ascii_ws(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) { hi -= 1u64 }
+    s[lo..hi].clone()
+}

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/mscoree.rs, and
+// Wine 12.0-rc2 dlls/mscoree/mscoree.spec.
+// Copyright 2006 Paul Chitescu
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact export table for `win32_mscoree_core` (slot `0x82`): `51` local
+/// `.FnPtr` exports (with all `6` fixed named ordinals from `wine-12`
+/// `mscoree.spec`: `#17`, `#18`, `#19`, `#20`, `#22`, `#23`; `0` ordinal-only
+/// `-noname`) plus `6` cross-DLL `.Forward` entries (`5` -> `mscorwks.dll`,
+/// `1` -> `rometadata.dll`) = `57` exports total. Disjoint from
+/// `win32_media_extra` (`15`) and `win32_mscoree_clr` (`38`); union =
+/// `110 / 110` `db/win32_apis.tsv` `impl` rows (`4` `stub` rows excluded).
+namespace win32_mscoree_core
+
+/// ASCII-sorted exact names of the `51` locally dispatched `mscoree.dll` exports.
+pub const EXPORT_NAMES: [str; 51] = [
+    "CallFunctionShim" // 0
+    "CloseCtrs" // 1
+    "CoEEShutDownCOM" // 2
+    "CoInitializeCor" // 3
+    "CoInitializeEE" // 4
+    "CoUninitializeCor" // 5
+    "CoUninitializeEE" // 6
+    "CollectCtrs" // 7
+    "CorGetSvc" // 8
+    "CorIsLatestSvc" // 9
+    "CorMarkThreadInThreadPool" // 10
+    "CorTickleSvc" // 11
+    "CreateConfigStream" // 12
+    "CreateDebuggingInterfaceFromVersion" // 13
+    "EEDllRegisterServer" // 14
+    "EEDllUnregisterServer" // 15
+    "GetAssemblyMDImport" // 16
+    "GetCORRequiredVersion" // 17
+    "GetCompileInfo" // 18
+    "GetProcessExecutableHeap" // 19
+    "GetRequestedRuntimeVersionForCLSID" // 20
+    "GetXMLObject" // 21
+    "InitErrors" // 22 (ord 17)
+    "InitSSAutoEnterThread" // 23 (ord 19)
+    "LoadStringRC" // 24 (ord 22)
+    "LoadStringRCEx" // 25
+    "LockClrVersion" // 26
+    "ND_CopyObjDst" // 27
+    "ND_CopyObjSrc" // 28
+    "ND_RI2" // 29
+    "ND_RI4" // 30
+    "ND_RI8" // 31
+    "ND_RU1" // 32
+    "ND_WI2" // 33
+    "ND_WI4" // 34
+    "ND_WI8" // 35
+    "ND_WU1" // 36
+    "OpenCtrs" // 37
+    "PostError" // 38 (ord 18)
+    "ReOpenMetaDataWithMemory" // 39 (ord 23)
+    "ReOpenMetaDataWithMemoryEx" // 40
+    "RuntimeOSHandle" // 41
+    "RuntimeOpenImage" // 42
+    "RuntimeReleaseHandle" // 43
+    "StrongNameTokenFromAssembly" // 44
+    "StrongNameTokenFromAssemblyEx" // 45
+    "StrongNameTokenFromPublicKey" // 46
+    "UpdateError" // 47 (ord 20)
+    "_CorExeMain2" // 48
+    "_CorImageUnloading" // 49
+    "_CorValidateImage" // 50
+]
+
+/// ASCII-sorted exact names of the `6` cross-DLL forwarded `mscoree.dll` exports.
+pub const FORWARD_NAMES: [str; 6] = [
+    "GetMetaDataInternalInterface" // 0 -> mscorwks.dll (0x81)
+    "GetMetaDataInternalInterfaceFromPublic" // 1 -> mscorwks.dll (0x81)
+    "GetMetaDataPublicInterfaceFromInternal" // 2 -> mscorwks.dll (0x81)
+    "GetPermissionRequests" // 3 -> mscorwks.dll (0x80)
+    "MetaDataGetDispenser" // 4 -> rometadata.dll (0xA0)
+    "TranslateSecurityAttributes" // 5 -> mscorwks.dll (0x80)
+]
+
+/// Return the forwarder specification at `idx` (`0..6`).
+pub fn forward_export_by_index(idx: u64) -> Option<ForwardSpec> {
+    if idx >= FORWARD_COUNT { return .None }
+    let name = FORWARD_NAMES[idx]
+    let target_dll = if idx == 4u64 { ROMETADATA_DLL } else { MSCORWKS_DLL }
+    .Some(ForwardSpec { name: name.clone(), target_dll, target_name: move name })
+}
+
+/// Return the exact case-sensitive symbol name for dense local slot `id` (`0..51`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense local slot `id` (`0..51`) for an exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(EXPORT_NAMES[mid], name) {
+            .Equal => return .Some(mid.to_u32())
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Return the fixed PE32+ ordinal for dense local slot `id`, if defined in
+/// `wine-12` `mscoree.spec` and `db/win32_apis.tsv`.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    match id {
+        22u32 => .Some(17u16) // InitErrors
+        38u32 => .Some(18u16) // PostError
+        23u32 => .Some(19u16) // InitSSAutoEnterThread
+        47u32 => .Some(20u16) // UpdateError
+        24u32 => .Some(22u16) // LoadStringRC
+        39u32 => .Some(23u16) // ReOpenMetaDataWithMemory
+        _ => .None
+    }
+}
+
+/// Return all `6` fixed named ordinal specs sorted by ordinal (`17..=23`).
+pub fn ordinal_exports() -> Vec<OrdinalSpec> {
+    [
+        OrdinalSpec { id: 22u32, ordinal: 17u16, name: "InitErrors" }
+        OrdinalSpec { id: 38u32, ordinal: 18u16, name: "PostError" }
+        OrdinalSpec { id: 23u32, ordinal: 19u16, name: "InitSSAutoEnterThread" }
+        OrdinalSpec { id: 47u32, ordinal: 20u16, name: "UpdateError" }
+        OrdinalSpec { id: 24u32, ordinal: 22u16, name: "LoadStringRC" }
+        OrdinalSpec { id: 39u32, ordinal: 23u16, name: "ReOpenMetaDataWithMemory" }
+    ]
+}
+
+/// Return global `DataPtr` exports (`mscoree.dll` defines `0`).
+pub fn data_exports() -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..51`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into dense ID `0..51`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode an internal callback or COM vtable VA into `0..146`.
+pub fn internal_id_from_va(va: u64) -> Option<u32> {
+    if va < INTERNAL_BASE || va >= INTERNAL_END { return .None }
+    let delta = va - INTERNAL_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let idx = delta / DISPATCH_STRIDE
+    if idx >= INTERNAL_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return `true` iff `va` maps to an internal callback or COM vtable slot.
+pub fn is_internal_va(va: u64) -> bool {
+    internal_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` maps to a primary export token OR an internal slot in slot `0x82`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_internal_va(va)
+}
+
+priv fn has_direct_concrete_key(reg: win32_abi_core.DllRegistry, key: win32_abi_core.ExportKey) -> bool {
+    if !reg.contains_direct(MSCOREE_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(MSCOREE_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub_name(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(MSCOREE_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(MSCOREE_DLL, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Register all `51` `.FnPtr` exports (plus their `6` fixed `.Ordinal` aliases)
+/// and `6` cross-DLL `.Forward` entries on `mscoree.dll` at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`. Preserves existing direct concrete entries
+/// and upgrades `.WineStub` rows.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Atomically validate `(base, stride)` and register all `51` `.FnPtr` exports,
+/// `6` fixed `.Ordinal` aliases, and `6` cross-DLL `.Forward` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        let va = base + (i * stride)
+        let name_key = win32_abi_core.ExportKey.Name(name.clone())
+        if has_direct_concrete_key(reg, name_key) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(MSCOREE_DLL, .Name(name.clone()), .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+        if ordinal_for_id(i.to_u32()) is .Some(ord) {
+            let ord_key = win32_abi_core.ExportKey.Ordinal(ord)
+            if !has_direct_concrete_key(reg, ord_key) {
+                reg.register_export(MSCOREE_DLL, .Ordinal(ord), .FnPtr(va))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let .Some(spec) = forward_export_by_index(i) else { continue }
+        if has_direct_non_stub_name(reg, spec.name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(
+                MSCOREE_DLL,
+                .Name(spec.name),
+                spec.target_dll,
+                .Name(spec.target_name),
+            )
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree.rs and submodules (adapted from
+// Wine 12.0-rc2 dlls/mscoree/mscoree_main.c).
+// Copyright 2006 Paul Chitescu
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Fail-closed `pub service MscoreeCoreHost` (default
+/// `MscoreeCoreHost.Unavailable`) isolating `win32_mscoree_core` from host VFS,
+/// registry, guest loader, SEH exception raising, guest code callbacks,
+/// cryptography digests (`sha1`/`sha256` without `std.crypto`), sibling
+/// `rometadata`/`mscorwks`/`win32-mscoree-clr` calls, and the embedded CLR VM.
+namespace win32_mscoree_core
+
+/// Result for host file-read or byte-producing operations.
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    /// Win32 error code (e.g. `ERROR_FILE_NOT_FOUND`).
+    ErrWin32(u32)
+    /// Explicit HRESULT (e.g. `COR_E_BADIMAGEFORMAT`, `E_OUTOFMEMORY`).
+    ErrHr(i32)
+    Unavailable
+}
+
+/// Result for host file-open (`CreateConfigStream`).
+@derive(Copy, Eq, Show)
+pub enum HostFileResult {
+    Ok(u64)
+    ErrWin32(u32)
+    Unavailable
+}
+
+/// Result for host sequential file read (`ConfigStream::Read`).
+@derive(Copy, Eq, Show)
+pub enum HostReadResult {
+    Ok(u32)
+    ErrWin32(u32)
+    Unavailable
+}
+
+/// Result for host registry string reads (`RRF_RT_REG_SZ`).
+@derive(Eq, Show)
+pub enum HostRegStrResult {
+    Ok(str)
+    NotFound(u32)
+    ErrWin32(u32)
+    Unavailable
+}
+
+/// Result for host registry DWORD reads (`RRF_RT_REG_DWORD`).
+@derive(Copy, Eq, Show)
+pub enum HostRegDwordResult {
+    Ok(u32)
+    NotFound
+    ErrWin32(u32)
+    Unavailable
+}
+
+/// Result for host HRESULT-returning operations.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Hr(i32)
+    Unavailable
+}
+
+/// Result for host `u64`-returning operations that can fail with an HRESULT.
+@derive(Copy, Eq, Show)
+pub enum HostU64HrResult {
+    Ok(u64)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for host string-returning operations that can fail with an HRESULT.
+@derive(Eq, Show)
+pub enum HostStrHrResult {
+    Ok(str)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for host guest-callback generation probing (`LockClrVersion`).
+@derive(Copy, Eq, Show)
+pub enum HostCallbackGenResult {
+    /// Callback is registered with a valid dispatcher generation.
+    Valid(u64)
+    /// No guest dispatcher is active; callback is accepted without a generation.
+    NoDispatcher
+    /// Guest dispatcher rejected the callback pointer.
+    Invalid
+    Unavailable
+}
+
+/// Result for host guest-image reservation (`RuntimeOpenImage`).
+@derive(Copy, Eq, Show)
+pub enum HostReservationResult {
+    /// Host created and filled a guest-owned reservation `[base, base + size)`.
+    Ok { pub base: u64, pub cookie: u64 }
+    ErrWin32(u32)
+    Unavailable
+}
+
+/// Verified loaded Win64 module snapshot for `EEDll[Un]RegisterServer`.
+@derive(Eq, Show)
+pub struct HostVerifiedModule {
+    pub file_dev: u64
+    pub file_ino: u64
+    pub image_size: u64
+    pub file_bytes: Vec<u8>
+}
+
+/// Result of acquiring and verifying a loaded module's backing regular file.
+@derive(Eq, Show)
+pub enum HostModuleResult {
+    Ok(HostVerifiedModule)
+    Err(i32)
+    Unavailable
+}
+
+/// Single HKCR registry key + `(value_name, reg_sz_value)` entry for `regasm372`.
+@derive(Eq, Show)
+pub struct RegKeyEntry {
+    pub path: str
+    pub values: Vec<RegSzValue>
+}
+
+/// Single `REG_SZ` `(name, value)` pair (`name == ""` is the default value).
+@derive(Eq, Show)
+pub struct RegSzValue {
+    pub name: str
+    pub value: str
+}
+
+/// Identity-pinned COM registration ownership triple (`regasm372.rs`).
+@derive(Copy, Eq, Show)
+pub struct RegOwner {
+    pub file_dev: u64
+    pub file_ino: u64
+    pub digest: [u8; 32]
+    pub mvid: [u8; 16]
+}
+
+/// Live CLR VM counters queried by `CollectCtrs`.
+@derive(Copy, Default, Eq, Show)
+pub struct ClrVmCounters {
+    pub assemblies_loaded: u32 = 0u32
+    pub domains_count: u32 = 0u32
+}
+
+/// Snapshot of a `QueryPerformanceCounter` / `QueryPerformanceFrequency` pair.
+@derive(Copy, Default, Eq, Show)
+pub struct PerfClock {
+    pub counter: i64 = 0i64
+    pub frequency: i64 = 0i64
+}
+
+/// Decoupled fail-closed host service for `win32_mscoree_core`.
+///
+/// The default `MscoreeCoreHost.Unavailable` layer performs zero I/O, allocates
+/// nothing outside `st.heap`, reports `.Unavailable` / `.None` / `false`, and
+/// fails closed on every external dependency.
+pub service MscoreeCoreHost default MscoreeCoreHost.Unavailable {
+    // Guest memory accessibility & SEH access violation dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn raise_access_violation(export_name: str, export_va: u64, is_write: bool, bad_addr: u64)
+
+    // Process / thread identity & code heap & clocks
+    fn current_process_id() -> u32
+    fn current_thread_id() -> Option<u64>
+    fn get_thread_locale() -> u32
+    fn process_code_heap() -> u64
+    fn process_heap_alloc(bytes: u64) -> Option<u64>
+    fn process_heap_free(ptr: u64) -> bool
+    fn query_perf_clock() -> Option<PerfClock>
+
+    // Guest code callbacks & COM vtable/method validation
+    fn valid_callback(va: u64) -> bool
+    fn callback_generation(va: u64) -> HostCallbackGenResult
+    fn valid_code_va(va: u64) -> bool
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // Cryptographic digests (delegated so this package never imports `std.crypto`)
+    fn sha1(data: [u8]) -> Option<[u8; 20]>
+    fn sha256(data: [u8]) -> Option<[u8; 32]>
+
+    // Guest filesystem (VFS-confined)
+    fn open_file_read(win_path: str) -> HostFileResult
+    fn read_file(handle: u64, dst_va: u64, size: u32) -> HostReadResult
+    fn close_file(handle: u64)
+    fn read_local_file_bytes(win_path: str, max_bytes: u64, require_disk_type: bool) -> HostBytesResult
+    fn translate_win_path(win_path: str) -> Option<str>
+    fn get_local_app_data() -> HostStrHrResult
+
+    // Guest image reservations (`RuntimeOpenImage` / `RuntimeOSHandle` / `RuntimeReleaseHandle`)
+    fn create_image_reservation(bytes: [u8]) -> HostReservationResult
+    fn verify_image_reservation(cookie: u64, base: u64, size: u64) -> bool
+    fn release_image_reservation(cookie: u64) -> u32
+
+    // Guest registry & atomic identity-pinned HKCR registration (`regasm372`)
+    fn reg_get_sz(root: u64, subkey: str, value_name: str) -> HostRegStrResult
+    fn reg_get_dword(root: u64, subkey: str, value_name: str) -> HostRegDwordResult
+    fn apply_com_registration(
+        owner: RegOwner,
+        keys: Vec<RegKeyEntry>,
+        category: RegKeyEntry,
+        remove: bool,
+    ) -> HostHrResult
+
+    // Win32 system messages & OLE `IErrorInfo` (`LoadStringRCEx`, `PostError`)
+    fn system_message(code: u32) -> Option<str>
+    fn set_com_error_info(description: str, help_file: str, help_context: u32) -> HostHrResult
+
+    // Guest module loader & cross-DLL export lookups
+    fn lookup_mscorwks_name(name: str) -> Option<u64>
+    fn lookup_mscorwks_ordinal(ord: u16) -> Option<u64>
+    fn lookup_runtime_proc(name: str) -> Option<u64>
+    fn load_library_shim(library: str, has_version: bool, version: str, reserved: u64) -> HostU64HrResult
+    fn load_framework_library(library: str, has_version: bool, version: str) -> HostU64HrResult
+    fn load_library(name: str) -> Option<u64>
+    fn get_guest_pe_proc_address(hmod: u64, name: str) -> Option<u64>
+    fn free_library(hmod: u64)
+    fn acquire_verified_module(hmod: u64) -> HostModuleResult
+
+    // Sibling `rometadata` (0xA0), `mscoree-clr` (0x83), `crypt32`, and `fusion` bridges
+    fn open_metadata_scope_from_bytes(bytes: [u8], path: str, iid: [u8; 16]) -> HostU64HrResult
+    fn reopen_metadata_scope(scope_va: u64, data_va: u64, size: u32, flags: u32) -> HostHrResult
+    fn meta_data_get_dispenser(clsid: [u8; 16], iid: [u8; 16]) -> HostU64HrResult
+    fn get_latest_runtime_version() -> HostStrHrResult
+    fn set_strong_name_error(hr: i32)
+    fn cert_free_certificate_chain(chain_va: u64)
+    fn fixups_detach(image_base: u64)
+
+    // Embedded / native CLR runtime hooks
+    fn embedded_runtime_dir() -> Option<str>
+    fn embedded_runtime_version() -> Option<str>
+    fn mono_jit_init(domain_name: str) -> bool
+    fn execute_managed_entry(entry_name: str) -> HostHrResult
+    fn execute_managed_method(asm: str, ty: str, method: str, arg: str) -> HostU64HrResult
+    fn clr_create_domain(name: str) -> Option<u32>
+    fn clr_unload_domain(domain_id: u32) -> HostHrResult
+    fn clr_domain_ids() -> Option<Vec<u32>>
+    fn clr_vm_counters() -> Option<ClrVmCounters>
+}
+
+/// Default fail-closed `MscoreeCoreHost` layer (zero external I/O or handles).
+pub layer MscoreeCoreHost.Unavailable: MscoreeCoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn raise_access_violation(_name: str, _va: u64, _is_write: bool, _bad: u64) {}
+
+    fn current_process_id() -> u32 { 0u32 }
+    fn current_thread_id() -> Option<u64> { .None }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn process_code_heap() -> u64 { 0u64 }
+    fn process_heap_alloc(_bytes: u64) -> Option<u64> { .None }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn query_perf_clock() -> Option<PerfClock> { .None }
+
+    fn valid_callback(_va: u64) -> bool { false }
+    fn callback_generation(_va: u64) -> HostCallbackGenResult { .Unavailable }
+    fn valid_code_va(_va: u64) -> bool { false }
+    fn call_guest(
+        _target: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn sha1(_data: [u8]) -> Option<[u8; 20]> { .None }
+    fn sha256(_data: [u8]) -> Option<[u8; 32]> { .None }
+
+    fn open_file_read(_win_path: str) -> HostFileResult { .Unavailable }
+    fn read_file(_handle: u64, _dst_va: u64, _size: u32) -> HostReadResult { .Unavailable }
+    fn close_file(_handle: u64) {}
+    fn read_local_file_bytes(_win_path: str, _max_bytes: u64, _require_disk_type: bool) -> HostBytesResult { .Unavailable }
+    fn translate_win_path(_win_path: str) -> Option<str> { .None }
+    fn get_local_app_data() -> HostStrHrResult { .Unavailable }
+
+    fn create_image_reservation(_bytes: [u8]) -> HostReservationResult { .Unavailable }
+    fn verify_image_reservation(_cookie: u64, _base: u64, _size: u64) -> bool { false }
+    fn release_image_reservation(_cookie: u64) -> u32 { ERROR_INVALID_HANDLE }
+
+    fn reg_get_sz(_root: u64, _subkey: str, _value_name: str) -> HostRegStrResult { .Unavailable }
+    fn reg_get_dword(_root: u64, _subkey: str, _value_name: str) -> HostRegDwordResult { .Unavailable }
+    fn apply_com_registration(
+        _owner: RegOwner,
+        _keys: Vec<RegKeyEntry>,
+        _category: RegKeyEntry,
+        _remove: bool,
+    ) -> HostHrResult { .Unavailable }
+
+    fn system_message(_code: u32) -> Option<str> { .None }
+    fn set_com_error_info(_description: str, _help_file: str, _help_context: u32) -> HostHrResult { .Unavailable }
+
+    fn lookup_mscorwks_name(_name: str) -> Option<u64> { .None }
+    fn lookup_mscorwks_ordinal(_ord: u16) -> Option<u64> { .None }
+    fn lookup_runtime_proc(_name: str) -> Option<u64> { .None }
+    fn load_library_shim(_library: str, _has_version: bool, _version: str, _reserved: u64) -> HostU64HrResult { .Unavailable }
+    fn load_framework_library(_library: str, _has_version: bool, _version: str) -> HostU64HrResult { .Unavailable }
+    fn load_library(_name: str) -> Option<u64> { .None }
+    fn get_guest_pe_proc_address(_hmod: u64, _name: str) -> Option<u64> { .None }
+    fn free_library(_hmod: u64) {}
+    fn acquire_verified_module(_hmod: u64) -> HostModuleResult { .Unavailable }
+
+    fn open_metadata_scope_from_bytes(_bytes: [u8], _path: str, _iid: [u8; 16]) -> HostU64HrResult { .Unavailable }
+    fn reopen_metadata_scope(_scope_va: u64, _data_va: u64, _size: u32, _flags: u32) -> HostHrResult { .Unavailable }
+    fn meta_data_get_dispenser(_clsid: [u8; 16], _iid: [u8; 16]) -> HostU64HrResult { .Unavailable }
+    fn get_latest_runtime_version() -> HostStrHrResult { .Unavailable }
+    fn set_strong_name_error(_hr: i32) {}
+    fn cert_free_certificate_chain(_chain_va: u64) {}
+    fn fixups_detach(_image_base: u64) {}
+
+    fn embedded_runtime_dir() -> Option<str> { .None }
+    fn embedded_runtime_version() -> Option<str> { .None }
+    fn mono_jit_init(_domain_name: str) -> bool { false }
+    fn execute_managed_entry(_entry_name: str) -> HostHrResult { .Unavailable }
+    fn execute_managed_method(_asm: str, _ty: str, _method: str, _arg: str) -> HostU64HrResult { .Unavailable }
+    fn clr_create_domain(_name: str) -> Option<u32> { .None }
+    fn clr_unload_domain(_domain_id: u32) -> HostHrResult { .Unavailable }
+    fn clr_domain_ids() -> Option<Vec<u32>> { .None }
+    fn clr_vm_counters() -> Option<ClrVmCounters> { .None }
+}

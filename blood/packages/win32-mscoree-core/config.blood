@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/config.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/config.c and dlls/mscoree/tests/mscoree.c).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Vincent Povirk
+// Copyright 2011 André Hentschel
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// CLR sequential read-only configuration `IStream` (`CreateConfigStream`) and
+/// `create_checked_input_stream` (proxy preventing alternate-interface queries
+/// on guest-supplied streams and re-validating vtable slot 2/3 on every call).
+namespace win32_mscoree_core
+
+priv fn ensure_config_stream_vtable(mut st: MscoreeCoreState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.config_stream != 0u64 { return .Some(st.vtables.config_stream) }
+    let .Some(vt) = alloc_vtable(mut st, SLOT_CONFIG_STREAM_BASE, SLOT_CONFIG_STREAM_LEN) else { return .None }
+    st.vtables.config_stream = vt
+    .Some(vt)
+}
+
+priv fn alloc_config_stream(
+    mut st: MscoreeCoreState,
+    move source: ConfigStreamSource,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(vt) = ensure_config_stream_vtable(mut st) else { return .None }
+    let .Some(obj) = alloc_com_obj(mut st, vt) else { return .None }
+    st.config_streams.insert(obj, ConfigStreamObj { ref_count: 1u32, source: move source })
+    .Some(obj)
+}
+
+/// Wrap a guest-supplied `IStream` in a local read-only proxy that re-validates
+/// `vtbl[2]` (`Release`) and `vtbl[3]` (`Read`) on every call (shared helper for
+/// `CorBindToRuntimeByCfg` in `win32-mscoree-clr`).
+pub fn create_checked_input_stream(
+    mut st: MscoreeCoreState,
+    stream_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if com_method_slot(stream_va, 0u64) is .Err(hr) { return .Err(hr) }
+    if com_method_slot(stream_va, 2u64) is .Err(hr) { return .Err(hr) }
+    if com_method_slot(stream_va, 3u64) is .Err(hr) { return .Err(hr) }
+    if com_add_ref_guest(stream_va) is .Err(hr) { return .Err(hr) }
+    let .Some(proxy) = alloc_config_stream(mut st, .Supplied { stream_va }) else {
+        com_release_guest(stream_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    .Ok(proxy)
+}
+
+/// `STDAPI CreateConfigStream(LPCWSTR pszFilename, IStream **ppStream)`.
+pub fn create_config_stream(
+    mut st: MscoreeCoreState,
+    filename_va: u64,
+    stream_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if stream_out_va == 0u64 || !is_accessible(stream_out_va, 8u64, true) {
+        return E_POINTER
+    }
+    if filename_va == 0u64 {
+        return E_FAIL
+    }
+    let path = match read_terminated_text_checked(filename_va, true, 32_768u64) {
+        .Ok(s) => move s
+        .Err(_) => return E_FAIL
+    }
+    let handle = match MscoreeCoreHost.open_file_read(path) {
+        .Ok(h) => h
+        .ErrWin32(code) => {
+            if code == ERROR_FILE_NOT_FOUND { return COR_E_FILENOTFOUND }
+            return E_FAIL
+        }
+        .Unavailable => return COR_E_FILENOTFOUND
+    }
+    let .Some(obj) = alloc_config_stream(mut st, .File { handle }) else {
+        MscoreeCoreHost.close_file(handle)
+        return E_OUTOFMEMORY
+    }
+    if !is_accessible(stream_out_va, 8u64, true) {
+        let _ = config_stream_release(mut st, obj)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(stream_out_va, obj)
+    S_OK
+}
+
+priv fn config_stream_qi(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ISTREAM) {
+        return E_NOINTERFACE
+    }
+    let .Some(obj) = st.config_streams.remove(this_va) else { return E_INVALIDARG }
+    obj.ref_count += 1u32
+    st.config_streams.insert(this_va, move obj)
+    let _ = guest_wr_u64(out_va, this_va)
+    S_OK
+}
+
+priv fn config_stream_addref(mut st: MscoreeCoreState, this_va: u64) -> u32 {
+    let .Some(obj) = st.config_streams.remove(this_va) else { return 0u32 }
+    obj.ref_count += 1u32
+    let rc = obj.ref_count
+    st.config_streams.insert(this_va, move obj)
+    rc
+}
+
+priv fn config_stream_release(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let .Some(obj) = st.config_streams.remove(this_va) else { return 0u32 }
+    if obj.ref_count > 1u32 {
+        obj.ref_count -= 1u32
+        let rc = obj.ref_count
+        st.config_streams.insert(this_va, move obj)
+        return rc
+    }
+    heap_free(mut st, this_va)
+    match obj.source {
+        .File { handle } => MscoreeCoreHost.close_file(handle)
+        .Supplied { stream_va } => com_release_guest(stream_va)
+    }
+    0u32
+}
+
+priv fn config_stream_read(
+    mut st: MscoreeCoreState,
+    this_va: u64,
+    buf_va: u64,
+    size: u32,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if this_va == 0u64 { return E_POINTER }
+    let .Some(obj) = st.config_streams.remove(this_va) else { return E_POINTER }
+    // Snapshot source and retain a reference before calling out.
+    let is_file = false
+    let file_handle: u64 = 0u64
+    let supplied_va: u64 = 0u64
+    match obj.source {
+        .File { handle } => { is_file = true; file_handle = handle }
+        .Supplied { stream_va } => { supplied_va = stream_va }
+    }
+    obj.ref_count += 1u32
+    st.config_streams.insert(this_va, move obj)
+
+    let hr: i32 = if !is_file {
+        match com_call3(supplied_va, 3u64, buf_va, size.to_u64(), count_va) {
+            .Ok(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            .Err(err_hr) => err_hr
+        }
+    } else {
+        if size > 0u32 && (buf_va == 0u64 || !is_accessible(buf_va, size.to_u64(), true)) {
+            E_POINTER
+        } else if count_va != 0u64 && !is_accessible(count_va, 4u64, true) {
+            E_POINTER
+        } else {
+            match MscoreeCoreHost.read_file(file_handle, buf_va, size) {
+                .Ok(n) => {
+                    if count_va != 0u64 {
+                        let _ = guest_wr_u32(count_va, n)
+                    }
+                    S_OK
+                }
+                .ErrWin32(code) => file_error_hr(code)
+                .Unavailable => E_FAIL
+            }
+        }
+    }
+    let _ = config_stream_release(mut st, this_va)
+    hr
+}
+
+priv fn dispatch_config_stream_slot(
+    mut st: MscoreeCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    match slot {
+        0u64 => i32_to_rax(config_stream_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => config_stream_addref(mut st, a.rcx).to_u64()
+        2u64 => config_stream_release(mut st, a.rcx).to_u64()
+        3u64 => i32_to_rax(config_stream_read(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        4u64 => i32_to_rax(E_FAIL) // IStream::Write intentionally returns E_FAIL
+        5u64 => i32_to_rax(E_NOTIMPL) // Seek
+        6u64 => i32_to_rax(E_NOTIMPL) // SetSize
+        7u64 => i32_to_rax(E_NOTIMPL) // CopyTo
+        8u64 => i32_to_rax(E_NOTIMPL) // Commit
+        9u64 => i32_to_rax(E_NOTIMPL) // Revert
+        10u64 => i32_to_rax(E_NOTIMPL) // LockRegion
+        11u64 => i32_to_rax(E_NOTIMPL) // UnlockRegion
+        12u64 => i32_to_rax(E_NOTIMPL) // Stat
+        13u64 => i32_to_rax(E_NOTIMPL) // Clone
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}

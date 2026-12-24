@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/xml73.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/mscoree.spec and SSCLI 2.0 clr/src/xmlparser/xmlparser.idl).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Streaming XML decoder, entity resolver, attribute parser, line/column
+/// tracker, and tokenizer backing `GetXMLObject` (`IXMLParser`).
+namespace win32_mscoree_core
+
+pub const XML_E_BADSTARTNAMECHAR: i32 = 0xC00C_E501u32.cast_signed()
+pub const XML_E_BADNAMECHAR: i32 = 0xC00C_E502u32.cast_signed()
+pub const XML_E_DUPLICATEATTRIBUTE: i32 = 0xC00C_E504u32.cast_signed()
+pub const XML_E_MISSINGNAME: i32 = 0xC00C_E507u32.cast_signed()
+pub const XML_E_MISSINGEQUALS: i32 = 0xC00C_E508u32.cast_signed()
+pub const XML_E_MISSINGQUOTE: i32 = 0xC00C_E509u32.cast_signed()
+pub const XML_E_INVALID_DECIMAL: i32 = 0xC00C_E50Bu32.cast_signed()
+pub const XML_E_INVALID_HEXIDECIMAL: i32 = 0xC00C_E50Cu32.cast_signed()
+pub const XML_E_INVALID_UNICODE: i32 = 0xC00C_E50Du32.cast_signed()
+pub const XML_E_MISSINGSEMICOLON: i32 = 0xC00C_E50Fu32.cast_signed()
+pub const XML_E_UNCLOSEDCOMMENT: i32 = 0xC00C_E511u32.cast_signed()
+pub const XML_E_UNCLOSEDCDATA: i32 = 0xC00C_E514u32.cast_signed()
+pub const XML_E_UNCLOSEDSTARTTAG: i32 = 0xC00C_E515u32.cast_signed()
+pub const XML_E_UNCLOSEDENDTAG: i32 = 0xC00C_E516u32.cast_signed()
+pub const XML_E_UNCLOSEDPI: i32 = 0xC00C_E517u32.cast_signed()
+pub const XML_E_STOPPED: i32 = 0xC00C_E551u32.cast_signed()
+pub const XML_E_UNEXPECTEDEOF: i32 = 0xC00C_E552u32.cast_signed()
+pub const XML_E_UNCLOSEDTAG: i32 = 0xC00C_E553u32.cast_signed()
+pub const XML_E_MULTIPLEROOTS: i32 = 0xC00C_E555u32.cast_signed()
+pub const XML_E_INVALIDATROOTLEVEL: i32 = 0xC00C_E556u32.cast_signed()
+pub const XML_E_INVALIDXMLDECL: i32 = 0xC00C_E557u32.cast_signed()
+pub const XML_E_MISSINGROOT: i32 = 0xC00C_E558u32.cast_signed()
+pub const XML_E_MISMATCHEDTAG: i32 = 0xC00C_E56Du32.cast_signed()
+
+pub const XML_ELEMENT: u32 = 1u32
+pub const XML_ATTRIBUTE: u32 = 2u32
+pub const XML_PI: u32 = 3u32
+pub const XML_XMLDECL: u32 = 4u32
+pub const XML_PCDATA: u32 = 13u32
+pub const XML_CDATA: u32 = 14u32
+pub const XML_COMMENT: u32 = 16u32
+pub const XML_WHITESPACE: u32 = 18u32
+
+pub const XMLNF_STARTDOCUMENT: u32 = 0u32
+pub const XMLNF_ENDPROLOG: u32 = 5u32
+pub const XMLNF_ENDDOCUMENT: u32 = 8u32
+
+pub const XMLPARSER_IDLE: i32 = 0i32
+pub const XMLPARSER_WAITING: i32 = 1i32
+pub const XMLPARSER_BUSY: i32 = 2i32
+pub const XMLPARSER_ERROR: i32 = 3i32
+pub const XMLPARSER_STOPPED: i32 = 4i32
+pub const XMLPARSER_SUSPENDED: i32 = 5i32
+
+priv const XML_NODE_INFO_SIZE: u64 = 48u64
+priv const XML_MAX_INPUT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const XML_MAX_NESTING_DEPTH: u64 = 512u64
+priv const XML_STREAM_CHUNK: u64 = 4096u64
+
+@derive(Copy, Eq)
+priv enum XmlEncoding {
+    Unknown
+    Utf8
+    Utf16Le
+    Utf16Be
+}
+
+priv struct XmlNodeData {
+    dw_type: u32
+    f_terminal: bool
+    text: Vec<u16>
+    ns_prefix_len: u32
+    p_node: u64
+    p_reserved: u64
+}
+
+priv struct XmlOpenElement {
+    name: Vec<u16>
+    node: XmlNodeData
+    prev_parent: u64
+}
+
+priv struct XmlPendingEnd {
+    node: XmlNodeData
+    is_root: bool
+}
+
+priv struct XmlParserObj {
+    ref_count: u32
+    factory: u64
+    stream: u64
+    raw_bytes: Vec<u8>
+    raw_pos: u64
+    total_raw_bytes: u64
+    encoding: XmlEncoding
+    chars: Vec<u16>
+    pos: u64
+    eof: bool
+    has_input: bool
+    started: bool
+    running: bool
+    waiting: bool
+    suspended: bool
+    stopped: bool
+    found_non_ws: bool
+    found_root: bool
+    root_closed: bool
+    end_prolog_sent: bool
+    last_error: i32
+    line: u32
+    col: u32
+    abs_pos: u32
+    line_start_pos: u32
+    line_buf: Vec<u16>
+    line_guest_va: u64
+    line_guest_cap: u64
+    current_parent: u64
+    stack: Vec<XmlOpenElement>
+    pending_begin: Option<XmlNodeData>
+    pending_end_empty: Option<XmlPendingEnd>
+    reset_epoch: u64
+}
+
+priv struct XmlAttr {
+    name: Vec<u16>
+    value: Vec<u16>
+}
+
+priv enum XmlToken {
+    XmlDecl { target: Vec<u16>, attrs: Vec<XmlAttr> }
+    Pi { target: Vec<u16>, data: Vec<u16> }
+    Comment { text: Vec<u16> }
+    Cdata { text: Vec<u16> }
+    StartElem { name: Vec<u16>, attrs: Vec<XmlAttr>, empty: bool }
+    EndElem { name: Vec<u16> }
+    Text { text: Vec<u16>, is_ws: bool }
+}
+
+priv enum XmlScanResult {
+    Token { token: XmlToken, start: u64, next_pos: u64 }
+    NeedMore
+    Eof
+    Err(i32)
+}
+
+priv enum XmlAttrParseResult {
+    Done { attrs: Vec<XmlAttr>, empty: bool, next_pos: u64 }
+    NeedMore
+    Err(i32)
+}
+
+priv fn xml_parser_new_obj() -> XmlParserObj {
+    XmlParserObj {
+        ref_count: 1u32
+        factory: 0u64
+        stream: 0u64
+        raw_bytes: Vec.new()
+        raw_pos: 0u64
+        total_raw_bytes: 0u64
+        encoding: .Unknown
+        chars: Vec.new()
+        pos: 0u64
+        eof: false
+        has_input: false
+        started: false
+        running: false
+        waiting: false
+        suspended: false
+        stopped: false
+        found_non_ws: false
+        found_root: false
+        root_closed: false
+        end_prolog_sent: false
+        last_error: S_OK
+        line: 0u32
+        col: 0u32
+        abs_pos: 0u32
+        line_start_pos: 0u32
+        line_buf: Vec.new()
+        line_guest_va: 0u64
+        line_guest_cap: 0u64
+        current_parent: 0u64
+        stack: Vec.new()
+        pending_begin: .None
+        pending_end_empty: .None
+        reset_epoch: 0u64
+    }
+}
+
+priv fn xml_reset_parse_data(mut p: XmlParserObj) {
+    p.raw_bytes.clear()
+    p.raw_pos = 0u64
+    p.total_raw_bytes = 0u64
+    p.encoding = .Unknown
+    p.chars.clear()
+    p.pos = 0u64
+    p.eof = false
+    p.has_input = false
+    p.started = false
+    p.waiting = false
+    p.suspended = false
+    p.stopped = false
+    p.found_non_ws = false
+    p.found_root = false
+    p.root_closed = false
+    p.end_prolog_sent = false
+    p.last_error = S_OK
+    p.line = 0u32
+    p.col = 0u32
+    p.abs_pos = 0u32
+    p.line_start_pos = 0u32
+    p.line_buf.clear()
+    p.current_parent = 0u64
+    p.stack.clear()
+    p.pending_begin = .None
+    p.pending_end_empty = .None
+    p.reset_epoch = wrap_add64(p.reset_epoch, 1u64)
+}
+
+priv fn clone_u16_slice(src: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(src[i]) }
+    move out
+}
+
+priv fn u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn clone_node_data(n: XmlNodeData) -> XmlNodeData {
+    XmlNodeData {
+        dw_type: n.dw_type
+        f_terminal: n.f_terminal
+        text: clone_u16_slice(n.text.view_of(), 0u64, n.text.len())
+        ns_prefix_len: n.ns_prefix_len
+        p_node: n.p_node
+        p_reserved: n.p_reserved
+    }
+}
+
+priv fn xml_update_line_state(mut p: XmlParserObj, token_start: u64) {
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    let limit = std.num.min(token_start, p.chars.len())
+    while i < limit {
+        let c = p.chars[i]
+        if c == 0x0Du16 {
+            if line < 0xFFFF_FFFFu32 { line += 1u32 }
+            col = 1u32
+            if i + 1u64 < limit && p.chars[i + 1u64] == 0x0Au16 { i += 2u64 } else { i += 1u64 }
+            line_start = i
+        } else if c == 0x0Au16 {
+            if line < 0xFFFF_FFFFu32 { line += 1u32 }
+            col = 1u32
+            i += 1u64
+            line_start = i
+        } else {
+            if col < 0xFFFF_FFFFu32 { col += 1u32 }
+            i += 1u64
+        }
+    }
+    let line_end = line_start
+    while line_end < p.chars.len() && p.chars[line_end] != 0x0Du16 && p.chars[line_end] != 0x0Au16 {
+        line_end += 1u64
+    }
+    p.line = line
+    p.col = col
+    p.abs_pos = limit.to_u32()
+    p.line_start_pos = (limit - line_start).to_u32()
+    p.line_buf.clear()
+    for k in line_start..line_end {
+        p.line_buf.push(p.chars[k])
+    }
+}
+
+priv fn xml_compact_raw(mut p: XmlParserObj) {
+    if p.raw_pos == 0u64 { return }
+    let rem = p.raw_bytes.len() - p.raw_pos
+    if rem == 0u64 {
+        p.raw_bytes.clear()
+        p.raw_pos = 0u64
+        return
+    }
+    if p.raw_pos >= 4096u64 || p.raw_pos * 2u64 >= p.raw_bytes.len() {
+        let kept = copy_subslice(p.raw_bytes.view_of(), p.raw_pos, rem)
+        p.raw_bytes = move kept
+        p.raw_pos = 0u64
+    }
+}
+
+priv fn push_codepoint_utf16(mut out: Vec<u16>, cp: u32) {
+    if cp <= 0xFFFFu32 {
+        out.push(cp.to_u16())
+    } else {
+        let adj = cp - 0x1_0000u32
+        out.push((0xD800u32 + (adj >> 10u32)).to_u16())
+        out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+    }
+}
+
+priv fn xml_decode_pending_bytes(mut p: XmlParserObj) -> Result<(), i32> {
+    let rem = p.raw_bytes.len() - p.raw_pos
+    if p.encoding is .Unknown {
+        if rem < 3u64 && !p.eof {
+            if rem == 2u64 {
+                let b0 = p.raw_bytes[p.raw_pos]
+                let b1 = p.raw_bytes[p.raw_pos + 1u64]
+                if b0 == 0xFFu8 && b1 == 0xFEu8 {
+                    p.encoding = .Utf16Le; p.raw_pos += 2u64
+                } else if b0 == 0xFEu8 && b1 == 0xFFu8 {
+                    p.encoding = .Utf16Be; p.raw_pos += 2u64
+                } else if b0 == 0xEFu8 && b1 == 0xBBu8 {
+                    return .Ok(())
+                } else {
+                    p.encoding = .Utf8
+                }
+            } else {
+                return .Ok(())
+            }
+        } else if rem >= 3u64
+            && p.raw_bytes[p.raw_pos] == 0xEFu8
+            && p.raw_bytes[p.raw_pos + 1u64] == 0xBBu8
+            && p.raw_bytes[p.raw_pos + 2u64] == 0xBFu8
+        {
+            p.encoding = .Utf8; p.raw_pos += 3u64
+        } else if rem >= 2u64 && p.raw_bytes[p.raw_pos] == 0xFFu8 && p.raw_bytes[p.raw_pos + 1u64] == 0xFEu8 {
+            p.encoding = .Utf16Le; p.raw_pos += 2u64
+        } else if rem >= 2u64 && p.raw_bytes[p.raw_pos] == 0xFEu8 && p.raw_bytes[p.raw_pos + 1u64] == 0xFFu8 {
+            p.encoding = .Utf16Be; p.raw_pos += 2u64
+        } else {
+            p.encoding = .Utf8
+        }
+    }
+    let avail = p.raw_bytes.len() - p.raw_pos
+    match p.encoding {
+        .Unknown => .Ok(())
+        .Utf16Le | .Utf16Be => {
+            let le = p.encoding is .Utf16Le
+            let pairs = avail / 2u64
+            for i in 0u64..pairs {
+                let off = p.raw_pos + (i * 2u64)
+                let b0 = p.raw_bytes[off].to_u16()
+                let b1 = p.raw_bytes[off + 1u64].to_u16()
+                p.chars.push(if le { b0 | (b1 << 8u16) } else { (b0 << 8u16) | b1 })
+            }
+            p.raw_pos += pairs * 2u64
+            xml_compact_raw(mut p)
+            if p.eof && p.raw_pos < p.raw_bytes.len() { return .Err(XML_E_UNEXPECTEDEOF) }
+            .Ok(())
+        }
+        .Utf8 => {
+            let end = p.raw_bytes.len()
+            while p.raw_pos < end {
+                let b0 = p.raw_bytes[p.raw_pos]
+                if b0 < 0x80u8 {
+                    p.chars.push(b0.to_u16())
+                    p.raw_pos += 1u64
+                } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+                    if p.raw_pos + 1u64 >= end {
+                        xml_compact_raw(mut p)
+                        return if p.eof { .Err(XML_E_INVALID_UNICODE) } else { .Ok(()) }
+                    }
+                    let b1 = p.raw_bytes[p.raw_pos + 1u64]
+                    if (b1 & 0xC0u8) != 0x80u8 { return .Err(XML_E_INVALID_UNICODE) }
+                    let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+                    push_codepoint_utf16(mut p.chars, cp)
+                    p.raw_pos += 2u64
+                } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+                    if p.raw_pos + 2u64 >= end {
+                        if p.raw_pos + 1u64 < end && (p.raw_bytes[p.raw_pos + 1u64] & 0xC0u8) != 0x80u8 {
+                            return .Err(XML_E_INVALID_UNICODE)
+                        }
+                        xml_compact_raw(mut p)
+                        return if p.eof { .Err(XML_E_INVALID_UNICODE) } else { .Ok(()) }
+                    }
+                    let b1 = p.raw_bytes[p.raw_pos + 1u64]
+                    let b2 = p.raw_bytes[p.raw_pos + 2u64]
+                    if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return .Err(XML_E_INVALID_UNICODE) }
+                    let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                        | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                        | (b2 & 0x3Fu8).to_u32()
+                    if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .Err(XML_E_INVALID_UNICODE) }
+                    push_codepoint_utf16(mut p.chars, cp)
+                    p.raw_pos += 3u64
+                } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+                    if p.raw_pos + 3u64 >= end {
+                        xml_compact_raw(mut p)
+                        return if p.eof { .Err(XML_E_INVALID_UNICODE) } else { .Ok(()) }
+                    }
+                    let b1 = p.raw_bytes[p.raw_pos + 1u64]
+                    let b2 = p.raw_bytes[p.raw_pos + 2u64]
+                    let b3 = p.raw_bytes[p.raw_pos + 3u64]
+                    if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                        return .Err(XML_E_INVALID_UNICODE)
+                    }
+                    let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                        | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                        | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                        | (b3 & 0x3Fu8).to_u32()
+                    if cp < 0x1_0000u32 || cp > 0x10_FFFFu32 { return .Err(XML_E_INVALID_UNICODE) }
+                    push_codepoint_utf16(mut p.chars, cp)
+                    p.raw_pos += 4u64
+                } else {
+                    return .Err(XML_E_INVALID_UNICODE)
+                }
+            }
+            xml_compact_raw(mut p)
+            .Ok(())
+        }
+    }
+}
+
+priv fn is_xml_ws(c: u16) -> bool {
+    c == 0x20u16 || c == 0x09u16 || c == 0x0Au16 || c == 0x0Du16
+}
+
+priv fn is_xml_name_start(c: u16) -> bool {
+    (c >= 0x41u16 && c <= 0x5Au16)
+        || (c >= 0x61u16 && c <= 0x7Au16)
+        || c == 0x5Fu16
+        || c == 0x3Au16
+        || (c >= 0xC0u16 && c != 0xD7u16 && c != 0xF7u16 && c != 0xFFFEu16 && c != 0xFFFFu16)
+}
+
+priv fn is_xml_name_char(c: u16) -> bool {
+    is_xml_name_start(c) || (c >= 0x30u16 && c <= 0x39u16) || c == 0x2Du16 || c == 0x2Eu16 || c == 0xB7u16
+}
+
+priv fn xml_ns_prefix_len(name: [u16]) -> u32 {
+    for i in 0u64..name.len() {
+        if name[i] == 0x3Au16 { return if i > 0u64 { i.to_u32() } else { 0u32 } }
+    }
+    0u32
+}
+
+priv fn xml_matches_ascii(units: [u16], start: u64, ascii: str) -> bool {
+    if start + ascii.len() > units.len() { return false }
+    for i in 0u64..ascii.len() {
+        if units[start + i] != ascii.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn xml_matches_ascii_icase(units: [u16], ascii: str) -> bool {
+    if units.len() != ascii.len() { return false }
+    for i in 0u64..ascii.len() {
+        let u = units[i]
+        if u > 0x7Fu16 || to_ascii_lower(u.to_u8()) != to_ascii_lower(ascii.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn xml_find_ascii(units: [u16], start: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > units.len() { return .None }
+    let last = units.len() - needle.len()
+    let i = start
+    while i <= last {
+        if xml_matches_ascii(units, i, needle) { return .Some(i - start) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn xml_decode_entities(units: [u16], start: u64, end: u64) -> Result<Vec<u16>, i32> {
+    let has_amp = for i in start..end {
+        if units[i] == 0x26u16 { break true }
+    } else {
+        false
+    }
+    if !has_amp { return .Ok(clone_u16_slice(units, start, end)) }
+    let out: Vec<u16> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end {
+        if units[i] != 0x26u16 {
+            out.push(units[i])
+            i += 1u64
+            continue
+        }
+        let semi = i + 1u64
+        while semi < end && units[semi] != 0x3Bu16 { semi += 1u64 }
+        if semi >= end { return .Err(XML_E_MISSINGSEMICOLON) }
+        let e_start = i + 1u64
+        let e_len = semi - e_start
+        if e_len == 0u64 { return .Err(XML_E_MISSINGNAME) }
+        if units[e_start] == 0x23u16 {
+            let code: u64 = 0u64
+            if e_len >= 2u64 && (units[e_start + 1u64] == 0x78u16 || units[e_start + 1u64] == 0x58u16) {
+                if e_len == 2u64 { return .Err(XML_E_INVALID_HEXIDECIMAL) }
+                for k in (e_start + 2u64)..semi {
+                    let d = units[k]
+                    let digit: u64 = if d >= 0x30u16 && d <= 0x39u16 {
+                        (d - 0x30u16).to_u64()
+                    } else if d >= 0x41u16 && d <= 0x46u16 {
+                        (d - 0x41u16 + 10u16).to_u64()
+                    } else if d >= 0x61u16 && d <= 0x66u16 {
+                        (d - 0x61u16 + 10u16).to_u64()
+                    } else {
+                        return .Err(XML_E_INVALID_HEXIDECIMAL)
+                    }
+                    code = code * 16u64 + digit
+                    if code > 0x10_FFFFu64 { return .Err(XML_E_INVALID_UNICODE) }
+                }
+            } else {
+                if e_len == 1u64 { return .Err(XML_E_INVALID_DECIMAL) }
+                for k in (e_start + 1u64)..semi {
+                    let d = units[k]
+                    if d < 0x30u16 || d > 0x39u16 { return .Err(XML_E_INVALID_DECIMAL) }
+                    code = code * 10u64 + (d - 0x30u16).to_u64()
+                    if code > 0x10_FFFFu64 { return .Err(XML_E_INVALID_UNICODE) }
+                }
+            }
+            if code == 0u64 || (code >= 0xD800u64 && code <= 0xDFFFu64) || code > 0x10_FFFFu64 {
+                return .Err(XML_E_INVALID_UNICODE)
+            }
+            push_codepoint_utf16(mut out, code.to_u32())
+        } else if e_len == 3u64 && xml_matches_ascii(units, e_start, "amp") {
+            out.push(0x26u16)
+        } else if e_len == 2u64 && xml_matches_ascii(units, e_start, "lt") {
+            out.push(0x3Cu16)
+        } else if e_len == 2u64 && xml_matches_ascii(units, e_start, "gt") {
+            out.push(0x3Eu16)
+        } else if e_len == 4u64 && xml_matches_ascii(units, e_start, "quot") {
+            out.push(0x22u16)
+        } else if e_len == 4u64 && xml_matches_ascii(units, e_start, "apos") {
+            out.push(0x27u16)
+        } else {
+            return .Err(XML_E_BADNAMECHAR)
+        }
+        i = semi + 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn xml_parse_attributes(chars: [u16], start_i: u64, eof: bool, is_pi: bool) -> XmlAttrParseResult {
+    let attrs: Vec<XmlAttr> = Vec.new()
+    let i = start_i
+    let n = chars.len()
+    while true {
+        while i < n && is_xml_ws(chars[i]) { i += 1u64 }
+        if i >= n {
+            return if eof { .Err(if is_pi { XML_E_UNCLOSEDPI } else { XML_E_UNCLOSEDSTARTTAG }) } else { .NeedMore }
+        }
+        if is_pi {
+            if chars[i] == 0x3Fu16 {
+                if i + 1u64 >= n { return if eof { .Err(XML_E_UNCLOSEDPI) } else { .NeedMore } }
+                if chars[i + 1u64] == 0x3Eu16 { return .Done { attrs: move attrs, empty: true, next_pos: i + 2u64 } }
+                return .Err(XML_E_BADSTARTNAMECHAR)
+            }
+        } else {
+            if chars[i] == 0x3Eu16 { return .Done { attrs: move attrs, empty: false, next_pos: i + 1u64 } }
+            if chars[i] == 0x2Fu16 {
+                if i + 1u64 >= n { return if eof { .Err(XML_E_UNCLOSEDSTARTTAG) } else { .NeedMore } }
+                if chars[i + 1u64] == 0x3Eu16 { return .Done { attrs: move attrs, empty: true, next_pos: i + 2u64 } }
+                return .Err(XML_E_BADNAMECHAR)
+            }
+        }
+        if !is_xml_name_start(chars[i]) { return .Err(XML_E_BADSTARTNAMECHAR) }
+        let ns = i
+        i += 1u64
+        while i < n && is_xml_name_char(chars[i]) { i += 1u64 }
+        if i >= n && !eof { return .NeedMore }
+        let aname = clone_u16_slice(chars, ns, i)
+        for k in 0u64..attrs.len() {
+            if u16_eq(attrs[k].name.view_of(), aname.view_of()) { return .Err(XML_E_DUPLICATEATTRIBUTE) }
+        }
+        while i < n && is_xml_ws(chars[i]) { i += 1u64 }
+        if i >= n { return if eof { .Err(XML_E_MISSINGEQUALS) } else { .NeedMore } }
+        if chars[i] != 0x3Du16 { return .Err(XML_E_MISSINGEQUALS) }
+        i += 1u64
+        while i < n && is_xml_ws(chars[i]) { i += 1u64 }
+        if i >= n { return if eof { .Err(XML_E_MISSINGQUOTE) } else { .NeedMore } }
+        let quote = chars[i]
+        if quote != 0x22u16 && quote != 0x27u16 { return .Err(XML_E_MISSINGQUOTE) }
+        i += 1u64
+        let vs = i
+        while i < n && chars[i] != quote {
+            if chars[i] == 0x3Cu16 { return .Err(XML_E_BADNAMECHAR) }
+            i += 1u64
+        }
+        if i >= n { return if eof { .Err(XML_E_MISSINGQUOTE) } else { .NeedMore } }
+        let decoded = match xml_decode_entities(chars, vs, i) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        i += 1u64
+        attrs.push(XmlAttr { name: move aname, value: move decoded })
+    }
+    .Err(XML_E_UNEXPECTEDEOF)
+}
+
+priv fn xml_scan_next_token(chars: [u16], pos: u64, eof: bool) -> XmlScanResult {
+    let n = chars.len()
+    if pos >= n { return if eof { .Eof } else { .NeedMore } }
+    if chars[pos] != 0x3Cu16 {
+        let end = pos
+        while end < n && chars[end] != 0x3Cu16 { end += 1u64 }
+        if end == n && !eof {
+            let k = end
+            let last_amp = n
+            while k > pos {
+                k -= 1u64
+                if chars[k] == 0x3Bu16 { break }
+                if chars[k] == 0x26u16 { last_amp = k; break }
+            }
+            if last_amp < n {
+                if last_amp == pos { return .NeedMore }
+                end = last_amp
+            }
+        }
+        let is_ws = for k in pos..end {
+            if !is_xml_ws(chars[k]) { break false }
+        } else {
+            true
+        }
+        let text = if is_ws {
+            clone_u16_slice(chars, pos, end)
+        } else {
+            match xml_decode_entities(chars, pos, end) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        }
+        return .Token { token: .Text { text: move text, is_ws }, start: pos, next_pos: end }
+    }
+    if n - pos < 2u64 { return if eof { .Err(XML_E_UNEXPECTEDEOF) } else { .NeedMore } }
+    let c1 = chars[pos + 1u64]
+    if c1 == 0x21u16 {
+        let avail = n - pos
+        if avail < 4u64 { return if eof { .Err(XML_E_UNEXPECTEDEOF) } else { .NeedMore } }
+        if xml_matches_ascii(chars, pos, "<!--") {
+            let .Some(rel) = xml_find_ascii(chars, pos + 4u64, "-->") else {
+                return if eof { .Err(XML_E_UNCLOSEDCOMMENT) } else { .NeedMore }
+            }
+            return .Token {
+                token: .Comment { text: clone_u16_slice(chars, pos + 4u64, pos + 4u64 + rel) }
+                start: pos
+                next_pos: pos + 4u64 + rel + 3u64
+            }
+        }
+        let cdata_hdr = "<![CDATA["
+        if avail < 9u64 && !eof && xml_matches_ascii(chars, pos, cdata_hdr[0u64..avail]) {
+            return .NeedMore
+        }
+        if avail >= 9u64 && xml_matches_ascii(chars, pos, cdata_hdr) {
+            let .Some(rel) = xml_find_ascii(chars, pos + 9u64, "]]>") else {
+                return if eof { .Err(XML_E_UNCLOSEDCDATA) } else { .NeedMore }
+            }
+            return .Token {
+                token: .Cdata { text: clone_u16_slice(chars, pos + 9u64, pos + 9u64 + rel) }
+                start: pos
+                next_pos: pos + 9u64 + rel + 3u64
+            }
+        }
+        return .Err(XML_E_BADSTARTNAMECHAR)
+    }
+    if c1 == 0x3Fu16 {
+        let i = pos + 2u64
+        if i >= n { return if eof { .Err(XML_E_UNCLOSEDPI) } else { .NeedMore } }
+        if !is_xml_name_start(chars[i]) { return .Err(XML_E_BADSTARTNAMECHAR) }
+        let ns = i
+        i += 1u64
+        while i < n && is_xml_name_char(chars[i]) { i += 1u64 }
+        if i >= n && !eof { return .NeedMore }
+        let target = clone_u16_slice(chars, ns, i)
+        if xml_matches_ascii_icase(target.view_of(), "xml") {
+            if !xml_matches_ascii(target.view_of(), 0u64, "xml") { return .Err(XML_E_INVALIDXMLDECL) }
+            return match xml_parse_attributes(chars, i, eof, true) {
+                .Done { attrs, empty: _, next_pos } => .Token {
+                    token: .XmlDecl { target: move target, attrs: move attrs }
+                    start: pos
+                    next_pos
+                }
+                .NeedMore => .NeedMore
+                .Err(hr) => .Err(hr)
+            }
+        }
+        while i < n && is_xml_ws(chars[i]) { i += 1u64 }
+        let .Some(rel) = xml_find_ascii(chars, i, "?>") else {
+            return if eof { .Err(XML_E_UNCLOSEDPI) } else { .NeedMore }
+        }
+        return .Token {
+            token: .Pi { target: move target, data: clone_u16_slice(chars, i, i + rel) }
+            start: pos
+            next_pos: i + rel + 2u64
+        }
+    }
+    if c1 == 0x2Fu16 {
+        let i = pos + 2u64
+        if i >= n { return if eof { .Err(XML_E_UNCLOSEDENDTAG) } else { .NeedMore } }
+        if !is_xml_name_start(chars[i]) { return .Err(XML_E_BADSTARTNAMECHAR) }
+        let ns = i
+        i += 1u64
+        while i < n && is_xml_name_char(chars[i]) { i += 1u64 }
+        if i >= n && !eof { return .NeedMore }
+        let name = clone_u16_slice(chars, ns, i)
+        while i < n && is_xml_ws(chars[i]) { i += 1u64 }
+        if i >= n { return if eof { .Err(XML_E_UNCLOSEDENDTAG) } else { .NeedMore } }
+        if chars[i] != 0x3Eu16 { return .Err(XML_E_UNCLOSEDENDTAG) }
+        return .Token { token: .EndElem { name: move name }, start: pos, next_pos: i + 1u64 }
+    }
+    if !is_xml_name_start(c1) { return .Err(XML_E_BADSTARTNAMECHAR) }
+    let i = pos + 2u64
+    while i < n && is_xml_name_char(chars[i]) { i += 1u64 }
+    if i >= n && !eof { return .NeedMore }
+    let name = clone_u16_slice(chars, pos + 1u64, i)
+    match xml_parse_attributes(chars, i, eof, false) {
+        .Done { attrs, empty, next_pos } => .Token {
+            token: .StartElem { name: move name, attrs: move attrs, empty }
+            start: pos
+            next_pos
+        }
+        .NeedMore => .NeedMore
+        .Err(hr) => .Err(hr)
+    }
+}

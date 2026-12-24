@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/messages.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/mscoree_main.c and include/corerror.h).
+// Copyright 2006 Paul Chitescu
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared CLR error resources for `LoadStringRC` (#22), `LoadStringRCEx`, and
+/// `ICLRRuntimeInfo::LoadErrorString`. Unknown HRESULTs fail with `E_NOTIMPL`
+/// (`id == 0` fails with `E_FAIL`) and never fabricate strings.
+namespace win32_mscoree_core
+
+priv fn localized_clr_message(lang: u32, id: u32) -> Option<str> {
+    if lang == 7u32 {
+        match id {
+            0x8013_1700u32 => return .Some("Die Common Language Runtime konnte nicht geladen werden.")
+            0x8013_1701u32 => return .Some("Die Runtime exportiert die angeforderte Funktion nicht.")
+            0x8013_1522u32 => return .Some("Der angeforderte Typ konnte nicht geladen werden.")
+            _ => {}
+        }
+    } else if lang == 12u32 {
+        match id {
+            0x8013_1700u32 => return .Some("Impossible de charger le Common Language Runtime.")
+            0x8013_1701u32 => return .Some("Le runtime n’exporte pas la fonction demandée.")
+            0x8013_1522u32 => return .Some("Impossible de charger le type demandé.")
+            _ => {}
+        }
+    }
+    match id {
+        0x8000_4001u32 => .Some("The requested operation is not implemented.")
+        0x8000_4002u32 => .Some("The requested interface is unavailable.")
+        0x8000_4003u32 => .Some("An invalid pointer was supplied.")
+        0x8000_4005u32 => .Some("The operation failed.")
+        0x8007_000Bu32 => .Some("The file is not a valid executable image.")
+        0x8013_1014u32 => .Some("The application domain has been unloaded.")
+        0x8013_1018u32 => .Some("The module does not contain an assembly manifest.")
+        0x8013_101Bu32 => .Some("The assembly requires a newer version of the runtime.")
+        0x8013_1040u32 => .Some("The assembly manifest does not match the requested identity.")
+        0x8013_1045u32 => .Some("The assembly signature could not be verified.")
+        0x8013_1047u32 => .Some("The assembly name is invalid.")
+        0x8013_141Au32 => .Some("The strong name is invalid.")
+        0x8013_141Bu32 => .Some("The assembly has no strong name.")
+        0x8013_141Du32 => .Some("The assembly image is invalid.")
+        0x8013_141Eu32 => .Some("The public key is invalid.")
+        0x8013_1420u32 => .Some("The signature does not match the assembly.")
+        0x8013_1500u32 => .Some("A managed exception was thrown.")
+        0x8013_1502u32 => .Some("An argument is outside the permitted range.")
+        0x8013_1508u32 => .Some("An index is outside the array bounds.")
+        0x8013_1509u32 => .Some("The operation is invalid in the current state.")
+        0x8013_1511u32 => .Some("The requested field was not found.")
+        0x8013_1512u32 => .Some("The requested member was not found.")
+        0x8013_1513u32 => .Some("The requested method was not found.")
+        0x8013_1515u32 => .Some("The operation is not supported.")
+        0x8013_1522u32 => .Some("The requested type could not be loaded.")
+        0x8013_1523u32 => .Some("The entry point was not found.")
+        0x8013_1524u32 => .Some("The requested library could not be loaded.")
+        0x8013_153Au32 => .Some("The program contains invalid managed code.")
+        0x8013_1604u32 => .Some("The invoked method threw an exception.")
+        0x8013_1621u32 => .Some("The file or assembly could not be loaded.")
+        0x8013_1700u32 => .Some("The common language runtime could not be loaded.")
+        0x8013_1701u32 => .Some("The runtime does not export the requested function.")
+        0x8013_1702u32 => .Some("The runtime installation directory could not be found.")
+        0x8013_1703u32 => .Some("The runtime installation is incomplete.")
+        0x8013_1704u32 => .Some("The legacy runtime has already been bound.")
+        0x8013_1705u32 => .Some("The runtime is shutting down.")
+        _ => .None
+    }
+}
+
+/// Resolve a localized CLR or Win32-facility (`0x8007_xxxx`) error message.
+pub fn lookup_clr_message(locale: u32, id: u32) -> Result<str, i32> needs { MscoreeCoreHost } {
+    if id == 0u32 { return .Err(E_FAIL) }
+    let eff_locale = if locale == 0xFFFF_FFFFu32 {
+        MscoreeCoreHost.get_thread_locale()
+    } else {
+        locale
+    }
+    let lang = eff_locale & 0x3FFu32
+    if localized_clr_message(lang, id) is .Some(msg) {
+        return .Ok(msg)
+    }
+    if (id & 0xFFFF_0000u32) == 0x8007_0000u32 {
+        if MscoreeCoreHost.system_message(id) is .Some(msg) {
+            return .Ok(move msg)
+        }
+    }
+    .Err(E_NOTIMPL)
+}
+
+priv fn copy_message_wide(buffer: u64, cap: u32, raw_z: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if buffer == 0u64 || cap == 0u32 { return E_INVALIDARG }
+    if !is_accessible(buffer, 2u64, true) { return E_POINTER }
+    let _ = guest_wr_u16(buffer, 0u16)
+    let words = raw_z.len() / 2u64
+    if cap.to_u64() < words { return E_INSUFFICIENT_BUFFER }
+    if !is_accessible(buffer, raw_z.len(), true) { return E_POINTER }
+    let _ = guest_write_slice(buffer, raw_z)
+    S_OK
+}
+
+/// `HRESULT LoadStringRC(UINT iResouceID, LPWSTR szBuffer, int iMax, int bQuiet)` (`mscoree.dll` #22).
+pub fn load_string_rc(
+    id: u32,
+    buffer: u64,
+    cap: i32,
+    quiet: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    load_string_rc_ex(0xFFFF_FFFFu32, id, buffer, cap, quiet, 0u64)
+}
+
+/// `HRESULT LoadStringRCEx(LCID lcid, UINT iResouceID, LPWSTR szBuffer, int iMax, int bQuiet, int *pcwchUsed)`.
+pub fn load_string_rc_ex(
+    locale: u32,
+    id: u32,
+    buffer: u64,
+    cap: i32,
+    _quiet: i32,
+    used_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if buffer == 0u64 || cap <= 0i32 { return E_INVALIDARG }
+    if !is_accessible(buffer, 2u64, true) { return E_POINTER }
+    if used_ptr != 0u64 && !is_accessible(used_ptr, 4u64, true) { return E_POINTER }
+    let _ = guest_wr_u16(buffer, 0u16)
+    if used_ptr != 0u64 {
+        let _ = guest_wr_i32(used_ptr, 0i32)
+    }
+    let text = match lookup_clr_message(locale, id) {
+        .Ok(t) => move t
+        .Err(hr) => return hr
+    }
+    let raw_z = win32_rt_base.utf8_to_utf16le_z(text)
+    let words = raw_z.len() / 2u64
+    let hr = copy_message_wide(buffer, cap.cast_unsigned(), raw_z.view_of())
+    if hr == S_OK && used_ptr != 0u64 {
+        let _ = guest_wr_i32(used_ptr, (words - 1u64).to_u32().cast_signed())
+    }
+    hr
+}
+
+/// Shared helper for `ICLRRuntimeInfo::LoadErrorString` (`*count_ptr` includes the NUL).
+pub fn load_error_string(
+    locale: i32,
+    id: u32,
+    buffer: u64,
+    count_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if count_ptr == 0u64 || !is_accessible(count_ptr, 4u64, true) { return E_POINTER }
+    let cap: u32 = if buffer == 0u64 {
+        0u32
+    } else if !is_accessible(count_ptr, 4u64, false) {
+        return E_POINTER
+    } else {
+        guest_rd_u32(count_ptr) ?? 0u32
+    }
+    let text = match lookup_clr_message(locale.cast_unsigned(), id) {
+        .Ok(t) => move t
+        .Err(hr) => {
+            let _ = guest_wr_u32(count_ptr, 0u32)
+            if buffer != 0u64 && cap > 0u32 && is_accessible(buffer, 2u64, true) {
+                let _ = guest_wr_u16(buffer, 0u16)
+            }
+            return hr
+        }
+    }
+    let raw_z = win32_rt_base.utf8_to_utf16le_z(text)
+    let words = raw_z.len() / 2u64
+    let _ = guest_wr_u32(count_ptr, words.to_u32())
+    copy_message_wide(buffer, cap, raw_z.view_of())
+}

@@ -1,0 +1,1403 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/mscoree.rs +
+// submodules (adapted from Wine 12.0-rc2 dlls/mscoree/).
+// Copyright 2006 Paul Chitescu
+// Copyright 2008 Alistair Leslie-Hughes
+// Copyright 2008 James Hawkins
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Vincent Povirk
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// Copyright 2011 Alistair Leslie-Hughes
+// Copyright 2011 André Hentschel
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_mscoree_core` (slot `0x82`): catalog parity (`51`
+/// local `.FnPtr` + `6` fixed named ordinals + `6` cross-DLL `.Forward` = `57`,
+/// `0` overlap vs `win32_media_extra` `15` and `win32_mscoree_clr` `38`, `0`
+/// data exports), fail-closed `.Unavailable` host, idempotent `.destroy()`,
+/// unaligned `ND_*` native-data accessors, `LoadStringRC[Ex]`, strong-name
+/// tokens (ECMA + RSA1 + PE32/PE32+ + AXL), `CreateConfigStream` `IStream`,
+/// `CreateDebuggingInterfaceFromVersion` `ICorDebug`, `OpenCtrs`/`CollectCtrs`/
+/// `CloseCtrs` 200-byte wire layout, `LockClrVersion` 7-state gate,
+/// `RuntimeOpenImage`/`RuntimeOSHandle`/`RuntimeReleaseHandle`, `PostError`,
+/// `EEDll[Un]RegisterServer` PE64 + ECMA-335 validator, `GetXMLObject`
+/// `IXMLParser` streaming parser, and hosting COM singletons.
+namespace win32_mscoree_core
+
+priv const TBUF_LEN: u64 = 131_072u64
+priv const MOCK_CB: u64 = 0x0000_0001_9000_1000u64
+priv const MOCK_QI_CB2: u64 = 0x0000_0001_9000_2000u64
+priv const MOCK_ADDREF: u64 = 0x0000_0001_9000_2010u64
+priv const MOCK_RELEASE: u64 = 0x0000_0001_9000_2020u64
+priv const MOCK_XML_NOTIFY: u64 = 0x0000_0001_9000_2040u64
+priv const MOCK_XML_BEGIN: u64 = 0x0000_0001_9000_2050u64
+priv const MOCK_XML_END: u64 = 0x0000_0001_9000_2060u64
+priv const MOCK_XML_ERROR: u64 = 0x0000_0001_9000_2070u64
+priv const MOCK_XML_CREATE: u64 = 0x0000_0001_9000_2080u64
+priv const MOCK_SHIM_FN: u64 = 0x0000_0001_9000_20D0u64
+
+priv const MEDIA_EXTRA_15: [str; 15] = [
+    "CLRCreateInstance"
+    "CorBindToRuntimeEx"
+    "CorBindToRuntimeHost"
+    "CorExitProcess"
+    "GetCORSystemDirectory"
+    "GetCORVersion"
+    "GetRealProcAddress"
+    "GetRequestedRuntimeVersion"
+    "GetVersionFromProcess"
+    "LoadLibraryShim"
+    "StrongNameErrorInfo"
+    "StrongNameFreeBuffer"
+    "StrongNameSignatureVerificationEx"
+    "_CorDllMain"
+    "_CorExeMain"
+]
+
+priv const MSCOREE_CLR_38: [str; 38] = [
+    "ClrCreateManagedInstance"
+    "CorBindToCurrentRuntime"
+    "CorBindToRuntime"
+    "CorBindToRuntimeByCfg"
+    "CorBindToRuntimeByPath"
+    "CorBindToRuntimeByPathEx"
+    "CorDllMainWorker"
+    "CreateInterface"
+    "GetCORRootDirectory"
+    "GetFileVersion"
+    "GetHashFromAssemblyFile"
+    "GetHashFromAssemblyFileW"
+    "GetHashFromBlob"
+    "GetHashFromFile"
+    "GetHashFromFileW"
+    "GetHashFromHandle"
+    "GetHostConfigurationFile"
+    "GetPrivateContextsPerfCounters"
+    "GetRequestedRuntimeInfo"
+    "GetStartupFlags"
+    "GetTargetForVTableEntry"
+    "GetTokenForVTableEntry"
+    "LoadLibraryWithPolicyShim"
+    "SetTargetForVTableEntry"
+    "StrongNameCompareAssemblies"
+    "StrongNameGetBlob"
+    "StrongNameGetBlobFromImage"
+    "StrongNameGetPublicKey"
+    "StrongNameHashSize"
+    "StrongNameKeyDelete"
+    "StrongNameKeyGen"
+    "StrongNameKeyGenEx"
+    "StrongNameKeyInstall"
+    "StrongNameSignatureGeneration"
+    "StrongNameSignatureGenerationEx"
+    "StrongNameSignatureSize"
+    "StrongNameSignatureVerification"
+    "StrongNameSignatureVerificationFromImage"
+]
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_fill(va: u64, len: u64, b: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.fill(va, b, len)
+}
+
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = guest_write_slice(va, raw.view_of())
+}
+
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { MscoreeCoreHost.Unavailable } {
+        read_terminated_text_checked(va, true, 512u64).ok() ?? ""
+    }
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+priv fn t_a5(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(stk, a4)
+    Win64Args.from_regs(a0, a1, a2, a3, stk)
+}
+priv fn t_a6(stk: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(stk, a4)
+    let _ = guest_wr_u64(stk + 8u64, a5)
+    Win64Args.from_regs(a0, a1, a2, a3, stk)
+}
+
+priv fn t_hr(raw: u64) -> i32 { (raw & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+
+priv fn t_call(
+    mut st: MscoreeCoreState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < 51u32
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_com(
+    mut st: MscoreeCoreState,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    let vt = guest_rd_u64(obj) ?? 0u64
+    let fn_va = guest_rd_u64(vt + (slot * 8u64)) ?? 0u64
+    let frame = Win64Args { rcx: obj, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va }
+    dispatch_va_with_host(mut st, fn_va, frame) ?? std.u64.MAX
+}
+
+// ---------------------------------------------------------------------------
+// Test-only RFC 3174 SHA-1 and FIPS 180-4 SHA-256 (for mock MscoreeCoreHost)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn t_wadd32(a: u32, b: u32) -> u32 { a + b }
+
+priv fn t_rotl32(x: u32, n: u32) -> u32 { (x << n) | (x >> (32u32 - n)) }
+
+priv fn t_sha1(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = Vec.with_capacity(data.len() + 72u64)
+    for i in 0u64..data.len() { msg.push(data[i]) }
+    let bit_len = data.len() * 8u64
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 { msg.push(0u8) }
+    let sh: u64 = 64u64
+    while sh > 0u64 {
+        sh -= 8u64
+        msg.push(((bit_len >> sh) & 0xFFu64).to_u8())
+    }
+    let h0: u32 = 0x6745_2301u32
+    let h1: u32 = 0xEFCD_AB89u32
+    let h2: u32 = 0x98BA_DCFEu32
+    let h3: u32 = 0x1032_5476u32
+    let h4: u32 = 0xC3D2_E1F0u32
+    let w: [u32; 80] = [0u32; 80]
+    let off: u64 = 0u64
+    while off < msg.len() {
+        for i in 0u64..16u64 {
+            let p = off + (i * 4u64)
+            w[i] = (msg[p].to_u32() << 24u32) | (msg[p + 1u64].to_u32() << 16u32)
+                | (msg[p + 2u64].to_u32() << 8u32) | msg[p + 3u64].to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = t_rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0; let b = h1; let c = h2; let d = h3; let e = h4
+        for i in 0u64..80u64 {
+            let (f, k) = if i < 20u64 {
+                ((b & c) | ((b ^ 0xFFFF_FFFFu32) & d), 0x5A82_7999u32)
+            } else if i < 40u64 {
+                (b ^ c ^ d, 0x6ED9_EBA1u32)
+            } else if i < 60u64 {
+                ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62_C1D6u32)
+            }
+            let tmp = t_wadd32(t_wadd32(t_wadd32(t_rotl32(a, 5u32), f), t_wadd32(e, k)), w[i])
+            e = d; d = c; c = t_rotl32(b, 30u32); b = a; a = tmp
+        }
+        h0 = t_wadd32(h0, a); h1 = t_wadd32(h1, b); h2 = t_wadd32(h2, c)
+        h3 = t_wadd32(h3, d); h4 = t_wadd32(h4, e)
+        off += 64u64
+    }
+    let hs: [u32; 5] = [h0, h1, h2, h3, h4]
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..5u64 {
+        let v = hs[i]
+        out[i * 4u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 3u64] = (v & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn t_sha256_stub(data: [u8]) -> [u8; 32] {
+    // Deterministic 32-byte digest from SHA-1 for mock-host identity pinning tests.
+    let d1 = t_sha1(data)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..20u64 { out[i] = d1[i] }
+    for i in 20u64..32u64 { out[i] = d1[i - 20u64] ^ 0x5Au8 }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal valid PE32/PE32+ + BSJB metadata image builder for tests
+// ---------------------------------------------------------------------------
+
+priv fn t_build_pe_asm(is_pe64: bool, with_ecma_key: bool) -> Vec<u8> {
+    // Strings heap: "\0TestAsm\0TestMod.dll\0"
+    let strings = std.bytes.Bytes.new()
+    strings.push_byte(0u8)
+    let s_asm = strings.len().to_u16()
+    strings.push_str("TestAsm"); strings.push_byte(0u8)
+    let s_mod = strings.len().to_u16()
+    strings.push_str("TestMod.dll"); strings.push_byte(0u8)
+    while (strings.len() % 4u64) != 0u64 { strings.push_byte(0u8) }
+
+    // GUID heap: 1 non-zero MVID
+    let guids = std.bytes.Bytes.new()
+    for i in 0u64..16u64 { guids.push_byte((i + 1u64).to_u8()) }
+
+    // Blob heap: 0 + optional ECMA key (len 16)
+    let blobs = std.bytes.Bytes.new()
+    blobs.push_byte(0u8)
+    let b_key: u16 = 0u16
+    if with_ecma_key {
+        b_key = blobs.len().to_u16()
+        blobs.push_byte(16u8)
+        for i in 0u64..16u64 { blobs.push_byte(ECMA_KEY[i]) }
+    }
+    while (blobs.len() % 4u64) != 0u64 { blobs.push_byte(0u8) }
+
+    // #~ tables: Module (0x00, 1 row) + Assembly (0x20, 1 row)
+    let tbl = std.bytes.Bytes.new()
+    tbl.push_u32_le(0u32) // reserved
+    tbl.push_byte(2u8); tbl.push_byte(0u8) // major, minor
+    tbl.push_byte(0u8); tbl.push_byte(1u8) // heap sizes (all 2-byte), rid
+    tbl.push_u64_le((1u64 << 0u64) | (1u64 << 0x20u64)) // valid
+    tbl.push_u64_le(0u64) // sorted
+    tbl.push_u32_le(1u32) // Module count
+    tbl.push_u32_le(1u32) // Assembly count
+    // Module row: Gen(2), Name(2), Mvid(2), EncId(2), EncBaseId(2)
+    tbl.push_u16_le(0u16); tbl.push_u16_le(s_mod); tbl.push_u16_le(1u16)
+    tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+    // Assembly row: HashAlg(4), Ver(8), Flags(4), PublicKey(2), Name(2), Culture(2)
+    tbl.push_u32_le(0x8004u32)
+    tbl.push_u16_le(1u16); tbl.push_u16_le(2u16); tbl.push_u16_le(3u16); tbl.push_u16_le(4u16)
+    tbl.push_u32_le(if with_ecma_key { 1u32 } else { 0u32 })
+    tbl.push_u16_le(b_key); tbl.push_u16_le(s_asm); tbl.push_u16_le(0u16)
+    while (tbl.len() % 4u64) != 0u64 { tbl.push_byte(0u8) }
+
+    // BSJB header
+    let ver = "v4.0.30319\0\0" // 12 bytes
+    // 16 + 12 = 28, flags+nstreams = 4 -> 32
+    // Stream headers: "#~\0\0" (12), "#Strings\0\0\0\0" (20), "#GUID\0\0\0" (16), "#Blob\0\0\0" (16) -> 64
+    let data_start: u32 = 32u32 + 64u32
+    let off_tbl = data_start
+    let off_str = off_tbl + tbl.len().to_u32()
+    let off_guid = off_str + strings.len().to_u32()
+    let off_blob = off_guid + guids.len().to_u32()
+
+    let bsjb = std.bytes.Bytes.new()
+    bsjb.push_u32_le(0x424A_5342u32)
+    bsjb.push_u16_le(1u16); bsjb.push_u16_le(1u16); bsjb.push_u32_le(0u32)
+    bsjb.push_u32_le(ver.len().to_u32())
+    bsjb.push_str(ver)
+    bsjb.push_u16_le(0u16); bsjb.push_u16_le(4u16)
+    bsjb.push_u32_le(off_tbl); bsjb.push_u32_le(tbl.len().to_u32()); bsjb.push_str("#~\0\0")
+    bsjb.push_u32_le(off_str); bsjb.push_u32_le(strings.len().to_u32()); bsjb.push_str("#Strings\0\0\0\0")
+    bsjb.push_u32_le(off_guid); bsjb.push_u32_le(guids.len().to_u32()); bsjb.push_str("#GUID\0\0\0")
+    bsjb.push_u32_le(off_blob); bsjb.push_u32_le(blobs.len().to_u32()); bsjb.push_str("#Blob\0\0\0")
+    bsjb.push_bytes(tbl.view_of())
+    bsjb.push_bytes(strings.view_of())
+    bsjb.push_bytes(guids.view_of())
+    bsjb.push_bytes(blobs.view_of())
+
+    // Build flat PE with headers in 0..0x200, .text at RVA 0x2000 (file offset 0x200)
+    let opt_sz: u64 = if is_pe64 { 0xF0u64 } else { 0xE0u64 }
+    let img = std.bytes.Bytes.new()
+    // DOS header (0x80 bytes)
+    img.push_str("MZ")
+    for _ in 2u64..0x3Cu64 { img.push_byte(0u8) }
+    img.push_u32_le(0x80u32)
+    while img.len() < 0x80u64 { img.push_byte(0u8) }
+    // PE\0\0 + COFF
+    img.push_str("PE\0\0")
+    img.push_u16_le(if is_pe64 { 0x8664u16 } else { 0x014Cu16 })
+    img.push_u16_le(1u16) // num sections
+    img.push_u32_le(0u32); img.push_u32_le(0u32); img.push_u32_le(0u32)
+    img.push_u16_le(opt_sz.to_u16())
+    img.push_u16_le(0x2002u16) // EXEC | DLL
+    // Optional header
+    let opt_start = img.len()
+    img.push_u16_le(if is_pe64 { 0x020Bu16 } else { 0x010Bu16 })
+    for _ in 2u64..opt_sz { img.push_byte(0u8) }
+    // Section header .text
+    img.push_str(".text\0\0\0")
+    let raw_sz: u32 = 0x200u32
+    img.push_u32_le(raw_sz) // VirtualSize
+    img.push_u32_le(0x200u32) // VirtualAddress (matches file offset for simple flat mapping)
+    img.push_u32_le(raw_sz) // SizeOfRawData
+    img.push_u32_le(0x200u32) // PointerToRawData
+    for _ in 0u64..16u64 { img.push_byte(0u8) }
+    while img.len() < 0x200u64 { img.push_byte(0u8) }
+    // COR20 header at 0x200 (72 bytes), BSJB at 0x250
+    img.push_u32_le(72u32)
+    img.push_u16_le(2u16); img.push_u16_le(5u16)
+    img.push_u32_le(0x250u32) // metadata RVA
+    img.push_u32_le(bsjb.len().to_u32()) // metadata size
+    for _ in 16u64..72u64 { img.push_byte(0u8) }
+    while img.len() < 0x250u64 { img.push_byte(0u8) }
+    img.push_bytes(bsjb.view_of())
+    while img.len() < 0x400u64 { img.push_byte(0u8) }
+
+    let vec = std.bytes.Bytes.into_vec(move img)
+    // Patch SizeOfImage (opt+56), SizeOfHeaders (opt+60), NumberOfRvaAndSizes, CLI dir
+    let _ = try port_bytes.write_u32_le(mut vec.items.slice_mut(0u64, vec.len()), opt_start + 56u64, 0x1000u32)
+    let _ = try port_bytes.write_u32_le(mut vec.items.slice_mut(0u64, vec.len()), opt_start + 60u64, 0x200u32)
+    let dd_base = if is_pe64 { 112u64 } else { 96u64 }
+    let nrva_off = if is_pe64 { 108u64 } else { 92u64 }
+    let _ = try port_bytes.write_u32_le(mut vec.items.slice_mut(0u64, vec.len()), opt_start + nrva_off, 16u32)
+    let _ = try port_bytes.write_u32_le(mut vec.items.slice_mut(0u64, vec.len()), opt_start + dd_base + (14u64 * 8u64), 0x200u32)
+    let _ = try port_bytes.write_u32_le(mut vec.items.slice_mut(0u64, vec.len()), opt_start + dd_base + (14u64 * 8u64) + 4u64, 72u32)
+    move vec
+}
+
+// ---------------------------------------------------------------------------
+// Shared parameterized test layer (cfg block stored in guest test buffer)
+//   +0x00: mode (u64: 0 = AV-only, 1 = full mock, 2 = gate/debug/xml)
+//   +0x08: av_count (u32)
+//   +0x10: tid (u64)
+//   +0x18: pe64_va (u64)
+//   +0x20: pe64_len (u64)
+//   +0x28: heap_va (u64)
+//   +0x30: reg_calls (u32)
+//   +0x34: err_posted (u32)
+//   +0x38: fact_obj (u64)
+//   +0x40: xml_evt_count (u32)
+//   +0x44: xml_node_count (u32)
+//   +0x48: xml_end_count (u32)
+//   +0x4C: xml_err_slot (u32)
+//   +0x50: pe64_alt_hmod (u64)
+// ---------------------------------------------------------------------------
+
+priv const CFG_MODE: u64 = 0x00u64
+priv const CFG_AV_COUNT: u64 = 0x08u64
+priv const CFG_TID: u64 = 0x10u64
+priv const CFG_PE64_VA: u64 = 0x18u64
+priv const CFG_PE64_LEN: u64 = 0x20u64
+priv const CFG_HEAP_VA: u64 = 0x28u64
+priv const CFG_REG_CALLS: u64 = 0x30u64
+priv const CFG_ERR_POSTED: u64 = 0x34u64
+priv const CFG_FACT_OBJ: u64 = 0x38u64
+priv const CFG_XML_EVT: u64 = 0x40u64
+priv const CFG_XML_NODE: u64 = 0x44u64
+priv const CFG_XML_END: u64 = 0x48u64
+priv const CFG_XML_ERR: u64 = 0x4Cu64
+priv const CFG_PE64_ALT: u64 = 0x50u64
+
+priv fn t_inc_u32(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u32(va) ?? 0u32
+    let _ = guest_wr_u32(va, cur + 1u32)
+}
+
+priv layer TestHost(cfg: u64): MscoreeCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _w: bool) -> bool {
+        is_valid_guest_span(addr, len) && addr >= 0x1000u64
+    }
+    fn raise_access_violation(_n: str, _va: u64, _w: bool, _b: u64) {
+        t_inc_u32(cfg + CFG_AV_COUNT)
+    }
+    fn current_process_id() -> u32 {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        if m == 1u64 { 4242u32 } else if m == 2u64 { 777u32 } else { 0u32 }
+    }
+    fn current_thread_id() -> Option<u64> {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        if m == 1u64 { .Some(101u64) } else if m == 2u64 { guest_rd_u64(cfg + CFG_TID) } else { .None }
+    }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn process_code_heap() -> u64 {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { 0x0000_0001_5555_0000u64 } else { 0u64 }
+    }
+    fn process_heap_alloc(_bytes: u64) -> Option<u64> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { guest_rd_u64(cfg + CFG_HEAP_VA) } else { .None }
+    }
+    fn process_heap_free(_ptr: u64) -> bool {
+        (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64
+    }
+    fn query_perf_clock() -> Option<PerfClock> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 {
+            .Some(PerfClock { counter: 123u64.cast_signed(), frequency: 1000u64.cast_signed() })
+        } else {
+            .None
+        }
+    }
+    fn valid_callback(va: u64) -> bool {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        (m == 1u64 || m == 2u64) && va == MOCK_CB
+    }
+    fn callback_generation(va: u64) -> HostCallbackGenResult {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        if m == 0u64 { return .Unavailable }
+        if va != MOCK_CB { return .Invalid }
+        .Valid(if m == 1u64 { 7u64 } else { 1u64 })
+    }
+    fn valid_code_va(va: u64) -> bool {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        if m == 1u64 { return va >= MOCK_QI_CB2 && va <= MOCK_SHIM_FN }
+        if m == 2u64 { return va >= MOCK_QI_CB2 && va <= MOCK_XML_CREATE }
+        false
+    }
+    fn call_guest(t: u64, _a0: u64, _a1: u64, a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        let m = guest_rd_u64(cfg + CFG_MODE) ?? 0u64
+        if m == 0u64 { return .None }
+        if m == 2u64 {
+            if t == MOCK_QI_CB2 {
+                let fact_obj = guest_rd_u64(cfg + CFG_FACT_OBJ) ?? 0u64
+                let _ = guest_wr_u64(a2, fact_obj)
+                return .Some(0u64)
+            }
+            if t == MOCK_XML_NOTIFY {
+                t_inc_u32(cfg + CFG_XML_EVT)
+            } else if t == MOCK_XML_CREATE {
+                t_inc_u32(cfg + CFG_XML_NODE)
+            } else if t == MOCK_XML_END {
+                t_inc_u32(cfg + CFG_XML_END)
+            } else if t == MOCK_XML_ERROR {
+                let _ = guest_wr_u32(cfg + CFG_XML_ERR, (a2 & 0xFFFF_FFFFu64).to_u32())
+            }
+        }
+        .Some(0u64)
+    }
+    fn sha1(data: [u8]) -> Option<[u8; 20]> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some(t_sha1(data)) } else { .None }
+    }
+    fn sha256(data: [u8]) -> Option<[u8; 32]> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some(t_sha256_stub(data)) } else { .None }
+    }
+    fn open_file_read(p: str) -> HostFileResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if p == "C:\\app.config" { .Ok(77u64) } else { .ErrWin32(ERROR_FILE_NOT_FOUND) }
+    }
+    fn read_file(h: u64, dst: u64, sz: u32) -> HostReadResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if h != 77u64 { return .ErrWin32(ERROR_INVALID_HANDLE) }
+        let xml = "<configuration/>"
+        let n = std.num.min(sz.to_u64(), xml.len())
+        let raw = std.bytes.of_str(xml)
+        for i in 0u64..n { let _ = guest_wr_u8(dst + i, raw[i]) }
+        .Ok(n.to_u32())
+    }
+    fn close_file(_h: u64) {}
+    fn read_local_file_bytes(p: str, _max: u64, _disk: bool) -> HostBytesResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if p == "C:\\good.dll" {
+            let va = guest_rd_u64(cfg + CFG_PE64_VA) ?? 0u64
+            let len = guest_rd_u64(cfg + CFG_PE64_LEN) ?? 0u64
+            let .Some(v) = guest_read_vec(va, len) else { return .ErrHr(E_FAIL) }
+            return .Ok(move v)
+        }
+        if p == "C:\\bad.dll" { return .Ok(std.bytes.of_str("invalid")) }
+        .ErrWin32(ERROR_FILE_NOT_FOUND)
+    }
+    fn translate_win_path(_p: str) -> Option<str> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some("/tmp/x") } else { .None }
+    }
+    fn get_local_app_data() -> HostStrHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok("C:\\Users\\user\\AppData\\Local") } else { .Unavailable }
+    }
+    fn create_image_reservation(_b: [u8]) -> HostReservationResult { .Unavailable }
+    fn verify_image_reservation(_c: u64, _b: u64, _s: u64) -> bool {
+        (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64
+    }
+    fn release_image_reservation(_c: u64) -> u32 {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { 0u32 } else { ERROR_INVALID_HANDLE }
+    }
+    fn reg_get_sz(_r: u64, sub: str, val: str) -> HostRegStrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if val == "RuntimeVersion" && sub.starts_with("CLSID\\{") { return .Ok("v2.0.50727") }
+        .NotFound(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_get_dword(_r: u64, _sub: str, val: str) -> HostRegDwordResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if val == "First Counter" { return .Ok(4240u32) }
+        if val == "First Help" { return .Ok(4241u32) }
+        .NotFound
+    }
+    fn apply_com_registration(_o: RegOwner, _k: Vec<RegKeyEntry>, _c: RegKeyEntry, _rem: bool) -> HostHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        t_inc_u32(cfg + CFG_REG_CALLS)
+        .Hr(S_OK)
+    }
+    fn system_message(code: u32) -> Option<str> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 && code == 0x8007_0002u32 {
+            .Some("File not found")
+        } else {
+            .None
+        }
+    }
+    fn set_com_error_info(desc: str, help: str, ctx: u32) -> HostHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        if !desc.is_empty() && help == "complib.hlp" && ctx == 0x1700u32 {
+            t_inc_u32(cfg + CFG_ERR_POSTED)
+        }
+        .Hr(S_OK)
+    }
+    fn lookup_mscorwks_name(_n: str) -> Option<u64> { .None }
+    fn lookup_mscorwks_ordinal(_o: u16) -> Option<u64> { .None }
+    fn lookup_runtime_proc(n: str) -> Option<u64> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 && n == "LoadStringRC" { .Some(0x1234_5678u64) } else { .None }
+    }
+    fn load_library_shim(_l: str, _hv: bool, _v: str, _r: u64) -> HostU64HrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok(0x5000_0000u64) } else { .Unavailable }
+    }
+    fn load_framework_library(_l: str, _hv: bool, _v: str) -> HostU64HrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Err(CLR_E_SHIM_RUNTIMEEXPORT) } else { .Unavailable }
+    }
+    fn load_library(_n: str) -> Option<u64> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some(0x6000_0000u64) } else { .None }
+    }
+    fn get_guest_pe_proc_address(_h: u64, n: str) -> Option<u64> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 && n == "Run" { .Some(MOCK_SHIM_FN) } else { .None }
+    }
+    fn free_library(_h: u64) {}
+    fn acquire_verified_module(hmod: u64) -> HostModuleResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        let va = guest_rd_u64(cfg + CFG_PE64_VA) ?? 0u64
+        let alt = guest_rd_u64(cfg + CFG_PE64_ALT) ?? 0u64
+        if hmod == va || (alt != 0u64 && hmod == alt) {
+            let len = guest_rd_u64(cfg + CFG_PE64_LEN) ?? 0u64
+            let .Some(v) = guest_read_vec(va, len) else { return .Err(E_FAIL) }
+            return .Ok(HostVerifiedModule { file_dev: 1u64, file_ino: 2u64, image_size: 0x1000u64, file_bytes: move v })
+        }
+        .Err(E_HANDLE)
+    }
+    fn open_metadata_scope_from_bytes(_b: [u8], _p: str, _iid: [u8; 16]) -> HostU64HrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok(0x7000_0000u64) } else { .Unavailable }
+    }
+    fn reopen_metadata_scope(_s: u64, _d: u64, _sz: u32, flags: u32) -> HostHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        .Hr(if flags == 0x20u32 { E_INVALIDARG } else { S_OK })
+    }
+    fn meta_data_get_dispenser(_c: [u8; 16], _i: [u8; 16]) -> HostU64HrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok(0x7000_0010u64) } else { .Unavailable }
+    }
+    fn get_latest_runtime_version() -> HostStrHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok("v4.0.30319") } else { .Unavailable }
+    }
+    fn set_strong_name_error(_hr: i32) {}
+    fn cert_free_certificate_chain(_c: u64) {}
+    fn fixups_detach(_b: u64) {}
+    fn embedded_runtime_dir() -> Option<str> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some(DEFAULT_RUNTIME_DIR) } else { .None }
+    }
+    fn embedded_runtime_version() -> Option<str> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some("v4.0.30319") } else { .None }
+    }
+    fn mono_jit_init(_d: str) -> bool {
+        (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64
+    }
+    fn execute_managed_entry(_e: str) -> HostHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Hr(42i32) } else { .Unavailable }
+    }
+    fn execute_managed_method(_a: str, _t: str, _m: str, _arg: str) -> HostU64HrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Ok(106u64) } else { .Unavailable }
+    }
+    fn clr_create_domain(_n: str) -> Option<u32> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some(2u32) } else { .None }
+    }
+    fn clr_unload_domain(id: u32) -> HostHrResult {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) != 1u64 { return .Unavailable }
+        .Hr(if id == 1u32 { COR_E_CANNOTUNLOADAPPDOMAIN } else { S_OK })
+    }
+    fn clr_domain_ids() -> Option<Vec<u32>> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 { .Some([1u32, 2u32]) } else { .None }
+    }
+    fn clr_vm_counters() -> Option<ClrVmCounters> {
+        if (guest_rd_u64(cfg + CFG_MODE) ?? 0u64) == 1u64 {
+            .Some(ClrVmCounters { assemblies_loaded: 3u32, domains_count: 2u32 })
+        } else {
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog, registration, ordinals, forwards, overlap, idempotent destroy
+// ---------------------------------------------------------------------------
+
+test "catalog registration ordinals forwards overlap and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_8200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 51u64
+    assert FORWARD_COUNT == 6u64
+    assert TOTAL_EXPORT_COUNT == 57u64
+    assert ORDINAL_COUNT == 6u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (51u64 * 16u64)
+    assert INTERNAL_BASE >= DISPATCH_END && INTERNAL_END < DISPATCH_BAND_END
+    assert data_exports().is_empty()
+
+    // Strictly ASCII-sorted exports & forwards, zero duplicates.
+    for i in 0u64..EXPORT_COUNT {
+        let nm = export_name_by_id(i.to_u32()) ?? ""
+        assert !nm.is_empty()
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let va = export_va_by_id(i.to_u32()) ?? 0u64
+        assert is_dispatch_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i.to_u32())
+        if i > 0u64 {
+            assert std.text.cmp(EXPORT_NAMES[i - 1u64], nm) is .Less
+        }
+    }
+    assert export_name_by_id(51u32).is_none()
+    assert export_id_by_name("NoSuchExport").is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(BEGIN_SETUP_VA)
+    assert is_dispatch_va(END_SETUP_VA)
+
+    // Zero overlap with win32-media-extra (15) and win32-mscoree-clr (38).
+    for i in 0u64..15u64 {
+        assert export_id_by_name(MEDIA_EXTRA_15[i]).is_none()
+    }
+    for i in 0u64..38u64 {
+        assert export_id_by_name(MSCOREE_CLR_38[i]).is_none()
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let spec = forward_export_by_index(i) ?? ForwardSpec { name: "", target_dll: "", target_name: "" }
+        assert export_id_by_name(spec.name).is_none()
+        for j in 0u64..15u64 { assert spec.name != MEDIA_EXTRA_15[j] }
+        for j in 0u64..38u64 { assert spec.name != MSCOREE_CLR_38[j] }
+    }
+
+    // Invalid base/stride/overflow checks.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+
+    // Pre-seed a WineStub (must upgrade) and one existing concrete entry (must preserve).
+    reg.register_export("mscoree.dll", .Name("PostError"), .WineStub {
+        module: "mscoree.dll", key: .Name("PostError"), syscall: false
+    })
+    reg.register_export("mscoree.dll", .Name("CloseCtrs"), .FnPtr(0x1111_2222u64))
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 50u64
+    assert stats.ord_added == 6u64
+    assert stats.fwd_added == 6u64
+    assert stats.skipped_existing == 1u64
+
+    // Existing concrete preserved; alias mscoreei.dll resolves via canonical map.
+    match try reg.resolve_detailed("mscoreei.dll", .Name("CloseCtrs")) {
+        .Ok(r) => assert r.target == .FnPtr(0x1111_2222u64)
+        _ => assert false
+    }
+
+    // All 6 fixed ordinals match their exact named FnPtr VA, and no "#N" name exists.
+    let ords = ordinal_exports()
+    assert ords.len() == 6u64
+    for i in 0u64..ords.len() {
+        let o = ords[i]
+        assert ordinal_for_id(o.id) == .Some(o.ordinal)
+        let rn = try reg.resolve_detailed("mscoree.dll", .Name(o.name))
+        let ro = try reg.resolve_detailed("mscoree.dll", .Ordinal(o.ordinal))
+        match (rn, ro) {
+            (.Ok(a), .Ok(b)) => assert a.target == b.target
+            _ => assert false
+        }
+        assert (try reg.resolve_detailed("mscoree.dll", .Name("#${o.ordinal}"))).is_err()
+    }
+
+    // Forwarders resolve in 1 hop once targets are registered.
+    reg.register_export("rometadata.dll", .Name("MetaDataGetDispenser"), .FnPtr(0xAAAA_0001u64))
+    reg.register_export("mscorwks.dll", .Name("GetPermissionRequests"), .FnPtr(0xBBBB_0002u64))
+    match try reg.resolve_detailed("mscoree.dll", .Name("MetaDataGetDispenser")) {
+        .Ok(r) => assert r.target == .FnPtr(0xAAAA_0001u64) && r.hops == 1u64
+        _ => assert false
+    }
+    match try reg.resolve_detailed("mscoree.dll", .Name("GetPermissionRequests")) {
+        .Ok(r) => assert r.target == .FnPtr(0xBBBB_0002u64) && r.hops == 1u64
+        _ => assert false
+    }
+
+    // Re-registering is idempotent.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64 && stats2.ord_added == 0u64 && stats2.fwd_added == 0u64
+    assert stats2.skipped_existing == 57u64
+
+    // Lifecycle & idempotent destroy.
+    provide { port_guest_mem.GuestMemSys } {
+        let st = (try new()).ok()
+        assert st.is_some()
+        let .Some(s) = st else { return }
+        assert !s.is_destroyed()
+        s.destroy()
+        assert s.is_destroyed()
+        s.destroy()
+        assert dispatch_va(mut s, DISPATCH_BASE, t_a0()).is_none()
+        assert dispatch_va(mut s, BEGIN_SETUP_VA, t_a0()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed under MscoreeCoreHost.Unavailable
+// ---------------------------------------------------------------------------
+
+test "fail closed under unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let .Ok(st) = try new() else { assert false; return }
+    t_wr_wide_z(mem, "foo.dll")
+    t_wr_ansi_z(mem + 0x100u64, "Bar")
+    let out = mem + 0x200u64
+    let cnt = mem + 0x210u64
+
+    assert t_hr(dispatch_by_name(mut st, "CoInitializeCor", t_a1(1u64)) ?? 0u64) == E_INVALIDARG
+    assert t_hr(dispatch_by_name(mut st, "CoInitializeCor", t_a1(0u64)) ?? 0u64) == E_FAIL
+    assert t_hr(dispatch_by_name(mut st, "CoInitializeEE", t_a1(3u64)) ?? 0u64) == E_INVALIDARG
+    assert t_hr(dispatch_by_name(mut st, "CoInitializeEE", t_a1(0u64)) ?? 0u64) == E_FAIL
+    assert !runtime_started(st)
+    assert (dispatch_by_name(mut st, "GetProcessExecutableHeap", t_a0()) ?? 1u64) == 0u64
+    assert (dispatch_by_name(mut st, "GetCompileInfo", t_a0()) ?? 1u64) == 0u64
+    assert get_last_error() == ERROR_PROC_NOT_FOUND
+    assert (dispatch_by_name(mut st, "InitSSAutoEnterThread", t_a0()) ?? 1u64) == 0u64
+    assert t_hr(dispatch_by_name(mut st, "CallFunctionShim", t_a6(mem + 0x300u64, mem, mem + 0x100u64, 0u64, 0u64, 0u64, 1u64)) ?? 0u64) == E_INVALIDARG
+    assert t_hr(dispatch_by_name(mut st, "CallFunctionShim", t_a6(mem + 0x300u64, mem, mem + 0x100u64, 0u64, 0u64, 0u64, 0u64)) ?? 0u64) == E_FAIL
+    assert t_hr(dispatch_by_name(mut st, "CorGetSvc", t_a1(out)) ?? 0u64) == CLR_E_SHIM_RUNTIMEEXPORT
+    assert t_hr(dispatch_by_name(mut st, "CorTickleSvc", t_a0()) ?? 0u64) == CLR_E_SHIM_RUNTIMEEXPORT
+    assert t_hr(dispatch_by_name(mut st, "CorIsLatestSvc", t_a2(mem, cnt)) ?? 0u64) == CLR_E_SHIM_RUNTIMELOAD
+    assert t_hr(dispatch_by_name(mut st, "CreateConfigStream", t_a2(mem, out)) ?? 0u64) == COR_E_FILENOTFOUND
+    assert t_hr(dispatch_by_name(mut st, "GetAssemblyMDImport", t_a3(mem, out, cnt)) ?? 0u64) == COR_E_FILENOTFOUND
+    assert t_hr(dispatch_by_name(mut st, "ReOpenMetaDataWithMemory", t_a3(0u64, 0u64, 0u64)) ?? 0u64) == E_NOTIMPL
+    assert t_hr(dispatch_by_name(mut st, "RuntimeOpenImage", t_a2(mem, out)) ?? 0u64) == COR_E_FILENOTFOUND
+    assert t_hr(dispatch_by_name(mut st, "EEDllRegisterServer", t_a1(0u64)) ?? 0u64) == E_HANDLE
+    assert t_hr(dispatch_by_name(mut st, "EEDllRegisterServer", t_a1(0x1001u64)) ?? 0u64) == E_HANDLE
+    assert t_hr(dispatch_by_name(mut st, "EEDllUnregisterServer", t_a1(0x10000u64)) ?? 0u64) == E_HANDLE
+    assert t_hr(dispatch_by_name(mut st, "_CorExeMain2", t_a3(0u64, 0u64, mem)) ?? 0u64) == CLR_E_SHIM_RUNTIMELOAD
+    assert t_hr(dispatch_by_name(mut st, "_CorValidateImage", t_a2(0u64, mem)) ?? 0u64) == COR_E_FILENOTFOUND
+    assert t_hr(dispatch_by_name(mut st, "_CorValidateImage", t_a2(0u64, 0u64)) ?? 0u64) == E_POINTER
+    assert t_hr(dispatch_by_name(mut st, "_CorValidateImage", t_a2(out, 0u64)) ?? 0u64) == S_OK
+    assert t_hr(dispatch_by_name(mut st, "LockClrVersion", t_a3(MOCK_CB, out, out + 8u64)) ?? 0u64) == E_INVALIDARG
+
+    // StrongNameTokenFromPublicKey fails closed with CORSEC_E_CRYPTO when sha1 is unavailable.
+    let _ = guest_write_slice(mem + 0x400u64, ECMA_KEY)
+    assert (dispatch_by_name(mut st, "StrongNameTokenFromPublicKey", t_a4(mem + 0x400u64, 16u64, out, cnt)) ?? 1u64) == 0u64
+    assert strong_name_error_info(st) == CORSEC_E_CRYPTO
+
+    // Void no-ops.
+    assert dispatch_by_name(mut st, "CoEEShutDownCOM", t_a0()) == .Some(0u64)
+    assert dispatch_by_name(mut st, "CoUninitializeCor", t_a0()) == .Some(0u64)
+    assert dispatch_by_name(mut st, "CoUninitializeEE", t_a1(0u64)) == .Some(0u64)
+    assert dispatch_by_name(mut st, "CorMarkThreadInThreadPool", t_a0()) == .Some(0u64)
+    assert dispatch_by_name(mut st, "_CorImageUnloading", t_a1(0u64)) == .Some(0u64)
+
+    st.destroy()
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native-data accessors (`ND_*`)
+// ---------------------------------------------------------------------------
+
+test "native data signed offsets unaligned words overlap copy and av" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let .Ok(st) = try new() else { assert false; return }
+    let data = mem + 0x100u64
+    t_fill(data, 18u64, 0xA5u8)
+    let base = data + 8u64
+
+    let _ = dispatch_by_name(mut st, "ND_WU1", t_a3(base, (-7i32).cast_unsigned().to_u64(), 0xFEu64))
+    let _ = dispatch_by_name(mut st, "ND_WI2", t_a3(base, (-5i32).cast_unsigned().to_u64(), (-321i32).cast_unsigned().to_u64()))
+    let _ = dispatch_by_name(mut st, "ND_WI4", t_a3(base, (-3i32).cast_unsigned().to_u64(), (-123_456_789i32).cast_unsigned().to_u64()))
+    let min_plus_3 = (0x8000_0000_0000_0003u64)
+    let _ = dispatch_by_name(mut st, "ND_WI8", t_a3(base, 1u64, min_plus_3))
+
+    assert t_hr(dispatch_by_name(mut st, "ND_RU1", t_a2(base, (-7i32).cast_unsigned().to_u64())) ?? 0u64) == 254i32
+    assert t_hr(dispatch_by_name(mut st, "ND_RI2", t_a2(base, (-5i32).cast_unsigned().to_u64())) ?? 0u64) == -321i32
+    assert t_hr(dispatch_by_name(mut st, "ND_RI4", t_a2(base, (-3i32).cast_unsigned().to_u64())) ?? 0u64) == -123_456_789i32
+    assert (dispatch_by_name(mut st, "ND_RI8", t_a2(base, 1u64)) ?? 0u64) == min_plus_3
+    assert guest_rd_u8(data) == .Some(0xA5u8)
+    assert guest_rd_u8(data + 2u64) == .Some(0xA5u8)
+    assert guest_rd_u8(data + 17u64) == .Some(0xA5u8)
+
+    // ND_CopyObjDst / ND_CopyObjSrc (including overlap, size=0, negative size=-1).
+    let dst = mem + 0x200u64
+    let src = mem + 0x220u64
+    t_fill(dst, 8u64, 0xA5u8)
+    let _ = guest_write_slice(src, [9u8, 8u8, 7u8, 6u8])
+    let _ = dispatch_by_name(mut st, "ND_CopyObjDst", t_a4(src, dst + 3u64, (-2i32).cast_unsigned().to_u64(), 4u64))
+    let _ = dispatch_by_name(mut st, "ND_CopyObjSrc", t_a4(src, 1u64, dst + 5u64, 2u64))
+    let _ = dispatch_by_name(mut st, "ND_CopyObjDst", t_a4(0u64, dst, 3u64, 0u64))
+    let _ = dispatch_by_name(mut st, "ND_CopyObjSrc", t_a4(src, 0u64, dst, (-1i32).cast_unsigned().to_u64()))
+    let exp: [u8; 8] = [0xA5u8, 9u8, 8u8, 7u8, 6u8, 8u8, 7u8, 0xA5u8]
+    for i in 0u64..8u64 { assert guest_rd_u8(dst + i) == .Some(exp[i]) }
+
+    // Overlapping move (dst = src + 1)
+    let _ = dispatch_by_name(mut st, "ND_CopyObjDst", t_a4(src, src, 1u64, 3u64))
+    assert guest_rd_u8(src) == .Some(9u8)
+    assert guest_rd_u8(src + 1u64) == .Some(9u8)
+    assert guest_rd_u8(src + 2u64) == .Some(8u8)
+    assert guest_rd_u8(src + 3u64) == .Some(7u8)
+
+    // Null & wrap raise AV (recorded in scratch cfg via TestHost mode 0).
+    let cfg = mem + 0x300u64
+    let _ = guest_wr_u64(cfg + CFG_MODE, 0u64)
+    provide { TestHost(cfg) } {
+        let _ = t_call(mut st, "ND_RU1", t_a2(0u64, 0u64))
+        let _ = t_call(mut st, "ND_WU1", t_a3(0u64, 0u64, 1u64))
+        let _ = t_call(mut st, "ND_RI8", t_a2(std.u64.MAX - 2u64, 0u64))
+    }
+    assert (guest_rd_u32(cfg + CFG_AV_COUNT) ?? 0u32) == 3u32
+    st.destroy()
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. LoadStringRC (#22) / LoadStringRCEx / load_error_string
+// ---------------------------------------------------------------------------
+
+test "load string rc localized utf16 capacity and sentinels" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let .Ok(st) = try new() else { assert false; return }
+    let bytes = mem + 0x100u64
+    t_fill(bytes, 259u64, 0xEEu8)
+    let buf = bytes + 1u64 // odd unaligned
+    let store = mem + 0x300u64
+    t_fill(store, 6u64, 0xADu8)
+    let used = store + 1u64
+    let req_va = mem + 0x320u64
+    let id: u64 = 0x8013_1701u64
+
+    provide { MscoreeCoreHost.Unavailable } {
+        assert load_error_string(0x40Ci32, id.to_u32(), 0u64, req_va) == E_INVALIDARG
+    }
+    let req = guest_rd_u32(req_va) ?? 0u32
+    assert req > 1u32 && req < 128u32
+    let stk = mem + 0x400u64
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0x40Cu64, id, buf, req.to_u64(), 1u64, used)) ?? 0u64) == S_OK
+    assert (guest_rd_u32(used) ?? 0u32) == req - 1u32
+    assert guest_rd_u8(store) == .Some(0xADu8) && guest_rd_u8(store + 5u64) == .Some(0xADu8)
+    assert guest_rd_u8(bytes) == .Some(0xEEu8) && guest_rd_u8(bytes + 1u64 + (req.to_u64() * 2u64)) == .Some(0xEEu8)
+    let fr = t_rd_wide_z(buf)
+    assert fr == "Le runtime n’exporte pas la fonction demandée."
+
+    // Short buffer clears first unit and *used.
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0x40Cu64, id, buf, (req - 1u32).to_u64(), 0u64, used)) ?? 0u64) == E_INSUFFICIENT_BUFFER
+    assert (guest_rd_u32(used) ?? 99u32) == 0u32
+    assert (guest_rd_u16(buf) ?? 99u16) == 0u16
+
+    // Rejected capacities leave output untouched.
+    let _ = guest_wr_u16(buf, 0xDEADu16)
+    let _ = guest_wr_u32(used, 41u32)
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0u64, 1u64, buf, 0u64, 1u64, used)) ?? 0u64) == E_INVALIDARG
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0u64, 1u64, buf, (-1i32).cast_unsigned().to_u64(), 1u64, used)) ?? 0u64) == E_INVALIDARG
+    assert (guest_rd_u32(used) ?? 0u32) == 41u32
+    assert (guest_rd_u16(buf) ?? 0u16) == 0xDEADu16
+
+    // id=0 -> E_FAIL, unknown -> E_NOTIMPL, clears buf[0] and *used.
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0u64, 0u64, buf, 2u64, 0u64, used)) ?? 0u64) == E_FAIL
+    assert (guest_rd_u16(buf) ?? 1u16) == 0u16 && (guest_rd_u32(used) ?? 1u32) == 0u32
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRC", t_a4(0xDEAF_BEEFu64, buf, 2u64, 0u64)) ?? 0u64) == E_NOTIMPL
+
+    // German localization.
+    assert t_hr(dispatch_by_name(mut st, "LoadStringRCEx", t_a6(stk, 0x407u64, 0x8013_1700u64, buf, 128u64, 0u64, used)) ?? 0u64) == S_OK
+    assert t_rd_wide_z(buf) == "Die Common Language Runtime konnte nicht geladen werden."
+
+    st.destroy()
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Perf counters (`OpenCtrs` / `CollectCtrs` / `CloseCtrs`)
+// ---------------------------------------------------------------------------
+
+test "perf counters open collect 200 byte wire layout filter and close" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let .Ok(st) = try new() else { assert false; return }
+    let buf = mem + 0x100u64
+    let raw_out = mem + 0x400u64
+    t_fill(raw_out, 20u64, 0x5Au8)
+    let u_ptr = raw_out + 1u64
+    let u_bytes = raw_out + 10u64
+    let u_objs = raw_out + 15u64
+    let start_ptr = buf + 3u64
+    let _ = guest_wr_u64(u_ptr, start_ptr)
+    let _ = guest_wr_u32(u_bytes, 250u32)
+    let _ = guest_wr_u32(u_objs, 99u32)
+
+    // Closed state -> 0 objects.
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(0u64, u_ptr, u_bytes, u_objs)) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    assert (guest_rd_u32(u_bytes) ?? 1u32) == 0u32 && (guest_rd_u32(u_objs) ?? 1u32) == 0u32
+
+    assert (dispatch_by_name(mut st, "OpenCtrs", t_a1(0u64)) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    // Overlapping outputs rejected.
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(0u64, u_ptr, u_bytes, u_bytes)) ?? 0u64) == ERROR_INVALID_PARAMETER.to_u64()
+    // Small buffer -> ERROR_MORE_DATA.
+    let _ = guest_wr_u32(u_bytes, 64u32)
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(0u64, u_ptr, u_bytes, u_objs)) ?? 0u64) == ERROR_MORE_DATA.to_u64()
+    assert (guest_rd_u32(u_bytes) ?? 1u32) == 0u32
+
+    // Global query with unaligned outputs & sentinel checks.
+    t_wr_wide_z(mem + 0x500u64, "Global")
+    let _ = guest_wr_u64(u_ptr, start_ptr)
+    let _ = guest_wr_u32(u_bytes, 250u32)
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(mem + 0x500u64, u_ptr, u_bytes, u_objs)) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    assert (guest_rd_u32(u_bytes) ?? 0u32) == 200u32
+    assert (guest_rd_u32(u_objs) ?? 0u32) == 1u32
+    assert (guest_rd_u64(u_ptr) ?? 0u64) == start_ptr + 200u64
+    assert guest_rd_u8(raw_out) == .Some(0x5Au8) && guest_rd_u8(raw_out + 9u64) == .Some(0x5Au8)
+    assert guest_rd_u8(raw_out + 14u64) == .Some(0x5Au8) && guest_rd_u8(raw_out + 19u64) == .Some(0x5Au8)
+    assert (guest_rd_u32(start_ptr) ?? 0u32) == 200u32
+    assert (guest_rd_u32(start_ptr + 12u64) ?? 0u32) == 2000u32 // First Counter
+    assert (guest_rd_u32(start_ptr + 32u64) ?? 0u32) == 3u32 // NumCounters
+    assert (guest_rd_u32(start_ptr + 184u64) ?? 0u32) == 16u32 // ClrCounterData.byte_length
+
+    // Index hit, index miss, Foreign.
+    t_wr_wide_z(mem + 0x520u64, "100 2000 500")
+    let _ = guest_wr_u64(u_ptr, start_ptr)
+    let _ = guest_wr_u32(u_bytes, 250u32)
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(mem + 0x520u64, u_ptr, u_bytes, u_objs)) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    assert (guest_rd_u32(u_objs) ?? 0u32) == 1u32
+
+    t_wr_wide_z(mem + 0x540u64, "Foreign \\\\SERVER")
+    let _ = guest_wr_u32(u_bytes, 250u32)
+    assert (dispatch_by_name(mut st, "CollectCtrs", t_a4(mem + 0x540u64, u_ptr, u_bytes, u_objs)) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    assert (guest_rd_u32(u_objs) ?? 9u32) == 0u32
+
+    assert (dispatch_by_name(mut st, "CloseCtrs", t_a0()) ?? 99u64) == ERROR_SUCCESS.to_u64()
+    st.destroy()
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. StrongName tokens (ECMA + RSA1 + PE32/PE32+) + AXL + GetCORRequiredVersion
+// ---------------------------------------------------------------------------
+
+test "strong name token ecma rsa1 pe32 pe64 axl and required version" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let pe32 = t_build_pe_asm(false, true)
+    let pe64 = t_build_pe_asm(true, true)
+    let pe_unsigned = t_build_pe_asm(true, false)
+
+    // Verify metadata extraction directly.
+    assert read_assembly_version_from_bytes(pe32.view_of()) == .Ok("v4.0.30319")
+    assert read_assembly_version_from_bytes(pe64.view_of()) == .Ok("v4.0.30319")
+    assert extract_assembly_public_key(pe_unsigned.view_of()) == .Err(CORSEC_E_MISSING_STRONGNAME)
+
+    // Verify RSA1 and ECMA SHA-1 tokens match Rust tests verbatim.
+    let rsa_key = std.bytes.Bytes.new()
+    rsa_key.push_u32_le(0x2400u32); rsa_key.push_u32_le(0x8004u32); rsa_key.push_u32_le(84u32)
+    rsa_key.push_u32_le(0x0206u32); rsa_key.push_u32_le(0x2400u32); rsa_key.push_u32_le(0x3141_5352u32)
+    rsa_key.push_u32_le(512u32); rsa_key.push_u32_le(65537u32)
+    for _ in 0u64..64u64 { rsa_key.push_byte(0xA5u8) }
+
+    // Populate shared TestHost cfg (mode 1 = full mock).
+    let cfg = mem + 0x4000u64
+    let pe64_slot = mem + 0x1000u64
+    let pe64_tampered = mem + 0x1800u64
+    let _ = guest_write_slice(pe64_slot, pe64.view_of())
+    let _ = guest_write_slice(pe64_tampered, pe64.view_of())
+    // Flip one byte in mapped BSJB metadata for tamper-rejection check.
+    let orig_b = guest_rd_u8(pe64_tampered + 0x260u64) ?? 0u8
+    let _ = guest_wr_u8(pe64_tampered + 0x260u64, orig_b ^ 0xFFu8)
+    let _ = guest_wr_u64(cfg + CFG_MODE, 1u64)
+    let _ = guest_wr_u64(cfg + CFG_PE64_VA, pe64_slot)
+    let _ = guest_wr_u64(cfg + CFG_PE64_LEN, pe64.len())
+    let _ = guest_wr_u64(cfg + CFG_HEAP_VA, mem + 0x2000u64)
+    let _ = guest_wr_u64(cfg + CFG_PE64_ALT, pe64_tampered)
+    let reg_calls_va = cfg + CFG_REG_CALLS
+    let err_posted_va = cfg + CFG_ERR_POSTED
+
+    let .Ok(st) = try new() else { assert false; return }
+    provide { TestHost(cfg) } {
+        let ecma_tok = strong_name_token(ECMA_KEY).ok() ?? [0u8; 8]
+        assert hex_bytes_lower(ecma_tok) == "b77a5c561934e089"
+        let rsa_tok = strong_name_token(rsa_key.view_of()).ok() ?? [0u8; 8]
+        assert hex_bytes_lower(rsa_tok) == "26a551703070d52e"
+
+        // Unaligned StrongNameTokenFromPublicKey + StrongNameTokenFromAssemblyEx + free.
+        let fields = mem + 0x100u64
+        t_fill(fields, 15u64, 0xABu8)
+        let out_p = fields + 1u64
+        let out_l = fields + 10u64
+        let k_in = mem + 0x120u64
+        let _ = guest_write_slice(k_in, ECMA_KEY)
+        assert t_call(mut st, "StrongNameTokenFromPublicKey", t_a4(k_in, 15u64, out_p, out_l)) == 0u64
+        assert strong_name_error_info(st) == CORSEC_E_INVALID_PUBLICKEY
+        assert t_call(mut st, "StrongNameTokenFromPublicKey", t_a4(k_in, 16u64, out_p, out_p)) == 0u64
+        assert strong_name_error_info(st) == E_INVALIDARG
+        assert t_call(mut st, "StrongNameTokenFromPublicKey", t_a4(k_in, 16u64, out_p, out_l)) == 1u64
+        assert (guest_rd_u32(out_l) ?? 0u32) == 8u32
+        let tok_buf = guest_rd_u64(out_p) ?? 0u64
+        assert st.strong_name_buffer_count() == 1u64
+        assert strong_name_free_buffer(mut st, tok_buf)
+        assert !strong_name_free_buffer(mut st, tok_buf)
+        assert st.strong_name_buffer_count() == 0u64
+        assert guest_rd_u8(fields) == .Some(0xABu8) && guest_rd_u8(fields + 9u64) == .Some(0xABu8) && guest_rd_u8(fields + 14u64) == .Some(0xABu8)
+
+        t_wr_wide_z(mem + 0x200u64, "C:\\good.dll")
+        let pk_p = mem + 0x240u64
+        let pk_l = mem + 0x248u64
+        assert t_call(mut st, "StrongNameTokenFromAssemblyEx", t_a5(mem + 0x300u64, mem + 0x200u64, out_p, out_l, pk_p, pk_l)) == 1u64
+        assert (guest_rd_u32(out_l) ?? 0u32) == 8u32 && (guest_rd_u32(pk_l) ?? 0u32) == 16u32
+        assert st.strong_name_buffer_count() == 2u64
+
+        // GetAssemblyMDImport & ReOpenMetaDataWithMemory[Ex]
+        let iid_va = mem + 0x260u64
+        let _ = write_guest_guid(iid_va, IID_IUNKNOWN)
+        assert t_hr(t_call(mut st, "GetAssemblyMDImport", t_a3(mem + 0x200u64, iid_va, out_p))) == S_OK
+        assert (guest_rd_u64(out_p) ?? 0u64) == 0x7000_0000u64
+        t_wr_wide_z(mem + 0x220u64, "C:\\bad.dll")
+        assert t_hr(t_call(mut st, "GetAssemblyMDImport", t_a3(mem + 0x220u64, iid_va, out_p))) == COR_E_BADIMAGEFORMAT
+        assert t_hr(t_call(mut st, "ReOpenMetaDataWithMemory", t_a3(0x7000_0000u64, pe64_slot, 64u64))) == S_OK
+        assert t_hr(t_call(mut st, "ReOpenMetaDataWithMemoryEx", t_a4(0x7000_0000u64, pe64_slot, 64u64, 0x20u64))) == E_INVALIDARG
+
+        // RuntimeOpenImage / RuntimeOSHandle / RuntimeReleaseHandle
+        let hcor_va = mem + 0x280u64
+        let hmod_va = mem + 0x288u64
+        assert t_hr(t_call(mut st, "RuntimeOpenImage", t_a2(mem + 0x200u64, hcor_va))) == S_OK
+        let hcor = guest_rd_u64(hcor_va) ?? 0u64
+        assert hcor != 0u64 && st.open_image_count() == 1u64
+        assert t_hr(t_call(mut st, "RuntimeOSHandle", t_a2(hcor, hmod_va))) == S_OK
+        assert (guest_rd_u64(hmod_va) ?? 0u64) != 0u64
+        assert t_hr(t_call(mut st, "RuntimeReleaseHandle", t_a1(hcor))) == S_OK
+        assert t_hr(t_call(mut st, "RuntimeReleaseHandle", t_a1(hcor))) == E_INVALIDARG
+        assert t_hr(t_call(mut st, "RuntimeReleaseHandle", t_a1(0u64))) == S_OK
+
+        // PostError (#18)
+        assert t_hr(t_call(mut st, "PostError", t_a1(CLR_E_SHIM_RUNTIMELOAD.cast_unsigned().to_u64()))) == CLR_E_SHIM_RUNTIMELOAD
+        assert (guest_rd_u32(err_posted_va) ?? 0u32) == 1u32
+        assert t_hr(t_call(mut st, "PostError", t_a1(S_OK.cast_unsigned().to_u64()))) == S_OK
+
+        // CreateConfigStream (14-slot IStream)
+        t_wr_wide_z(mem + 0x500u64, "C:\\app.config")
+        let strm_out = mem + 0x540u64
+        assert t_hr(t_call(mut st, "CreateConfigStream", t_a2(mem + 0x500u64, strm_out))) == S_OK
+        let strm = guest_rd_u64(strm_out) ?? 0u64
+        assert st.config_stream_count() == 1u64
+        let _ = write_guest_guid(iid_va, IID_ISTREAM)
+        assert t_hr(t_com(mut st, strm, 0u64, t_a3(strm, iid_va, out_p))) == S_OK
+        assert t_com(mut st, strm, 2u64, t_a1(strm)) == 1u64
+        let rbuf = mem + 0x560u64
+        assert t_hr(t_com(mut st, strm, 3u64, t_a4(strm, rbuf, 32u64, out_l))) == S_OK
+        assert (guest_rd_u32(out_l) ?? 0u32) == 16u32
+        assert t_hr(t_com(mut st, strm, 4u64, t_a4(strm, rbuf, 1u64, 0u64))) == E_FAIL
+        assert t_hr(t_com(mut st, strm, 5u64, t_a4(strm, 0u64, 0u64, 0u64))) == E_NOTIMPL
+        assert t_com(mut st, strm, 2u64, t_a1(strm)) == 0u64
+        assert st.config_stream_count() == 0u64
+
+        // GetCORRequiredVersion, GetRequestedRuntimeVersionForCLSID, CorIsLatestSvc, CallFunctionShim
+        let vbuf = mem + 0x600u64
+        assert t_hr(t_call(mut st, "GetCORRequiredVersion", t_a3(vbuf, 2u64, out_l))) == E_INSUFFICIENT_BUFFER
+        let need_b = guest_rd_u32(out_l) ?? 0u32
+        assert need_b == 22u32
+        assert t_hr(t_call(mut st, "GetCORRequiredVersion", t_a3(vbuf, need_b.to_u64(), out_l))) == S_OK
+        assert t_rd_wide_z(vbuf) == "v4.0.30319"
+        assert t_hr(t_call(mut st, "GetRequestedRuntimeVersionForCLSID", t_a5(mem + 0x300u64, iid_va, vbuf, 32u64, out_l, 0u64))) == S_OK
+        assert t_rd_wide_z(vbuf) == "v2.0.50727"
+        assert t_hr(t_call(mut st, "CorIsLatestSvc", t_a2(vbuf, out_l))) == S_OK
+        assert (guest_rd_u32(out_l) ?? 9u32) == 0u32
+        t_wr_wide_z(vbuf, "V4.0.30319")
+        assert t_hr(t_call(mut st, "CorIsLatestSvc", t_a2(vbuf, out_l))) == S_OK
+        assert (guest_rd_u32(out_l) ?? 0u32) == 1u32
+        t_wr_ansi_z(mem + 0x680u64, "Run")
+        assert t_hr(t_call(mut st, "CallFunctionShim", t_a6(mem + 0x300u64, mem + 0x200u64, mem + 0x680u64, 1u64, 2u64, 0u64, 0u64))) == S_OK
+
+        // EEDllRegisterServer (0 exportable COM classes -> S_OK, 0 apply calls; tampered -> COR_E_BADIMAGEFORMAT) + _CorValidateImage + _CorExeMain2
+        assert t_hr(t_call(mut st, "EEDllRegisterServer", t_a1(pe64_slot))) == S_OK
+        assert t_hr(t_call(mut st, "EEDllUnregisterServer", t_a1(pe64_slot))) == S_OK
+        assert t_hr(t_call(mut st, "EEDllRegisterServer", t_a1(pe64_tampered))) == COR_E_BADIMAGEFORMAT
+        assert (guest_rd_u32(reg_calls_va) ?? 1u32) == 0u32
+        assert t_hr(t_call(mut st, "_CorValidateImage", t_a2(0u64, mem + 0x200u64))) == S_OK
+        assert t_hr(t_call(mut st, "_CorExeMain2", t_a3(0u64, 0u64, mem + 0x200u64))) == 42i32
+
+        // AXL helper + fusion_cache_directory + GetHistoryFileDirectory + DllGetClassObjectInternal
+        let capi_va = mem + 0x700u64
+        let rsa_vec = rsa_key.view_of()
+        let capi_len = rsa_vec.len() - 12u64
+        let _ = guest_write_slice(capi_va, rsa_vec[12u64..rsa_vec.len()])
+        let blob_va = mem + 0x780u64
+        let _ = guest_wr_u32(blob_va, capi_len.to_u32())
+        let _ = guest_wr_u64(blob_va + 8u64, capi_va)
+        assert axl_public_key_blob_to_token(blob_va, out_p) == S_OK
+        let tok_w = guest_rd_u64(out_p) ?? 0u64
+        assert t_rd_wide_z(tok_w) == "26a551703070d52e"
+        assert fusion_cache_directory("C:\\cache\\", "app") == .Ok("C:\\cache\\app")
+        let _ = guest_wr_u32(out_l, 0u32)
+        assert get_history_file_directory(0u64, out_l) == E_INSUFFICIENT_BUFFER
+        let _ = guest_wr_u32(out_l, 128u32)
+        assert get_history_file_directory(vbuf, out_l) == S_OK
+        assert t_rd_wide_z(vbuf) == "C:\\Users\\user\\AppData\\Local\\ApplicationHistory"
+
+        let clsid_va = mem + 0x800u64
+        let _ = write_guest_guid(clsid_va, CLSID_COR_RUNTIME_HOST)
+        let _ = write_guest_guid(iid_va, IID_ICLASS_FACTORY)
+        assert dll_get_class_object_internal(mut st, clsid_va, iid_va, out_p) == S_OK
+        let cf = guest_rd_u64(out_p) ?? 0u64
+        assert t_hr(t_com(mut st, cf, 4u64, t_a2(cf, 1u64))) == S_OK
+        assert st.server_lock_count() == 1u32
+        assert t_hr(t_com(mut st, cf, 4u64, t_a2(cf, 0u64))) == S_OK
+        assert st.server_lock_count() == 0u32
+        assert t_com(mut st, cf, 2u64, t_a1(cf)) == 0u64
+
+        // ICLRMetaHost -> IEnumUnknown -> ICLRRuntimeInfo -> ICLRRuntimeHost / ICorRuntimeHost
+        let .Some(mh) = get_clr_metahost_instance(mut st) else { assert false; return }
+        assert t_hr(t_com(mut st, mh, 5u64, t_a2(mh, out_p))) == S_OK
+        let en = guest_rd_u64(out_p) ?? 0u64
+        assert t_hr(t_com(mut st, en, 3u64, t_a4(en, 1u64, out_p, out_l))) == S_OK
+        let info = guest_rd_u64(out_p) ?? 0u64
+        assert t_com(mut st, en, 2u64, t_a1(en)) == 0u64
+        let _ = write_guest_guid(iid_va, IID_ICLR_RUNTIME_HOST)
+        assert t_hr(t_com(mut st, info, 9u64, t_a4(info, 0u64, iid_va, out_p))) == S_OK
+        let host = guest_rd_u64(out_p) ?? 0u64
+        assert t_hr(t_com(mut st, host, 3u64, t_a1(host))) == S_OK
+        assert t_hr(t_com(mut st, host, 11u64, t_a6(mem + 0x300u64, host, mem + 0x200u64, 0u64, 0u64, 0u64, out_l))) == S_OK
+        assert (guest_rd_u32(out_l) ?? 0u32) == 106u32
+        st.destroy_with_host()
+    }
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. LockClrVersion 7-state gate, InitErrors (#17), ICorDebug, and GetXMLObject
+// ---------------------------------------------------------------------------
+
+test "lock clr version gate init errors cor debug and xml parser" {
+    provide { port_guest_mem.GuestMemSys } {
+    let mem = t_alloc()
+    let .Ok(st) = try new() else { assert false; return }
+    let cfg = mem
+    let tid_slot = cfg + CFG_TID
+    let _ = guest_wr_u64(cfg + CFG_MODE, 2u64)
+    let _ = guest_wr_u64(tid_slot, 10u64)
+
+    // Mock guest XMLNodeFactory vtable & object at mem + 0x1000
+    let xml_evt_count = cfg + CFG_XML_EVT
+    let xml_node_count = cfg + CFG_XML_NODE
+    let xml_end_count = cfg + CFG_XML_END
+    let fact_vt = mem + 0x1000u64
+    let _ = guest_wr_u64(fact_vt + 0u64, MOCK_QI_CB2)
+    let _ = guest_wr_u64(fact_vt + 8u64, MOCK_ADDREF)
+    let _ = guest_wr_u64(fact_vt + 16u64, MOCK_RELEASE)
+    let _ = guest_wr_u64(fact_vt + 24u64, MOCK_XML_NOTIFY)
+    let _ = guest_wr_u64(fact_vt + 32u64, MOCK_XML_BEGIN)
+    let _ = guest_wr_u64(fact_vt + 40u64, MOCK_XML_END)
+    let _ = guest_wr_u64(fact_vt + 48u64, MOCK_XML_ERROR)
+    let _ = guest_wr_u64(fact_vt + 56u64, MOCK_XML_CREATE)
+    let fact_obj = mem + 0x1080u64
+    let _ = guest_wr_u64(fact_obj, fact_vt)
+    let _ = guest_wr_u64(cfg + CFG_FACT_OBJ, fact_obj)
+
+    provide { TestHost(cfg) } {
+        // Gate: end before register fails; overlapping outputs rejected.
+        assert end_setup(mut st) == HOST_E_INVALIDOPERATION
+        let b_out = mem + 0x100u64
+        let e_out = mem + 0x108u64
+        assert t_hr(t_call(mut st, "LockClrVersion", t_a3(MOCK_CB, b_out, b_out + 4u64))) == E_INVALIDARG
+        assert t_hr(t_call(mut st, "LockClrVersion", t_a3(MOCK_CB, b_out, e_out))) == S_OK
+        assert (guest_rd_u64(b_out) ?? 0u64) == BEGIN_SETUP_VA
+        assert (guest_rd_u64(e_out) ?? 0u64) == END_SETUP_VA
+        assert t_hr(t_call(mut st, "LockClrVersion", t_a3(MOCK_CB, b_out, e_out))) == HOST_E_INVALIDOPERATION
+
+        // Drive re-entrant gate transitions.
+        assert gate_begin_enter(mut st) is .Invoke { .. }
+        assert gate_begin_enter(mut st) is .Failed(_)
+        assert t_hr(dispatch_va_with_host(mut st, BEGIN_SETUP_VA, t_a0()) ?? 0u64) == S_OK
+        assert t_hr(dispatch_va_with_host(mut st, BEGIN_SETUP_VA, t_a0()) ?? 0u64) == HOST_E_INVALIDOPERATION
+        assert gate_begin_enter(mut st) is .AlreadyReady
+        // Different thread calling End -> HOST_E_NOT_OWNER.
+        let _ = guest_wr_u64(tid_slot, 20u64)
+        assert t_hr(dispatch_va_with_host(mut st, END_SETUP_VA, t_a0()) ?? 0u64) == HOST_E_NOT_OWNER
+        let _ = guest_wr_u64(tid_slot, 10u64)
+        assert t_hr(dispatch_va_with_host(mut st, END_SETUP_VA, t_a0()) ?? 0u64) == S_OK
+        assert gate_finish_enter(mut st, S_OK).is_ok()
+        assert is_runtime_bound(st)
+
+        // InitErrors (#17) writes 0xFFFF_FFFF unaligned and leaves sentinels intact.
+        let slot = mem + 0x120u64
+        t_fill(slot, 6u64, 0x31u8)
+        let _ = t_call(mut st, "InitErrors", t_a1(slot + 1u64))
+        assert guest_rd_u8(slot) == .Some(0x31u8) && guest_rd_u32(slot + 1u64) == .Some(0xFFFF_FFFFu32) && guest_rd_u8(slot + 5u64) == .Some(0x31u8)
+
+        // CreateDebuggingInterfaceFromVersion
+        let v2 = mem + 0x200u64
+        t_wr_wide_z(v2, "v2.0.50727")
+        let v4 = mem + 0x230u64
+        t_wr_wide_z(v4, "v4.0.30319")
+        let out = mem + 0x260u64
+        assert t_hr(t_call(mut st, "CreateDebuggingInterfaceFromVersion", t_a3(2u64, v2, out))) == E_INVALIDARG
+        assert t_hr(t_call(mut st, "CreateDebuggingInterfaceFromVersion", t_a3(3u64, v4, out))) == E_INVALIDARG
+        assert t_hr(t_call(mut st, "CreateDebuggingInterfaceFromVersion", t_a3(3u64, v2, out))) == S_OK
+        let dbg = guest_rd_u64(out) ?? 0u64
+        assert st.debug_session_count() == 1u64
+        assert t_hr(t_com(mut st, dbg, 9u64, t_a2(dbg, out))) == CO_E_NOTINITIALIZED
+        assert t_hr(t_com(mut st, dbg, 3u64, t_a1(dbg))) == S_OK // Initialize
+        assert t_hr(t_com(mut st, dbg, 3u64, t_a1(dbg))) == S_FALSE
+        assert t_hr(t_com(mut st, dbg, 8u64, t_a4(dbg, 777u64, 0u64, out))) == E_FAIL // no managed handler
+        assert t_hr(t_com(mut st, dbg, 5u64, t_a2(dbg, fact_obj))) == S_OK // SetManagedHandler
+        assert t_hr(t_com(mut st, dbg, 8u64, t_a4(dbg, 777u64, 1u64, out))) == CORDBG_E_INTEROP_NOT_SUPPORTED
+        assert t_hr(t_com(mut st, dbg, 8u64, t_a4(dbg, 777u64, 0u64, out))) == CORDBG_E_INPROC_NOT_IMPL
+        assert t_hr(t_com(mut st, dbg, 11u64, t_a3(dbg, 0u64, 0u64))) == CORDBG_E_DEBUG_COMPONENT_MISSING
+        assert t_hr(t_com(mut st, dbg, 9u64, t_a2(dbg, out))) == S_OK // EnumerateProcesses
+        let penum = guest_rd_u64(out) ?? 0u64
+        let cnt = mem + 0x270u64
+        assert t_hr(t_com(mut st, penum, 6u64, t_a2(penum, cnt))) == S_OK && (guest_rd_u32(cnt) ?? 9u32) == 0u32
+        assert t_hr(t_com(mut st, penum, 7u64, t_a4(penum, 1u64, out, cnt))) == S_FALSE
+        assert t_com(mut st, penum, 2u64, t_a1(penum)) == 0u64
+        assert t_hr(t_com(mut st, dbg, 4u64, t_a1(dbg))) == S_OK // Terminate
+        assert t_hr(t_com(mut st, dbg, 3u64, t_a1(dbg))) == CORDBG_E_OBJECT_NEUTERED
+        assert t_com(mut st, dbg, 2u64, t_a1(dbg)) == 0u64
+        assert st.debug_session_count() == 0u64
+
+        // GetXMLObject streaming parser (chunked UTF-8 with entity, suspend, reset, error)
+        assert t_hr(t_call(mut st, "GetXMLObject", t_a1(out))) == S_OK
+        let xp = guest_rd_u64(out) ?? 0u64
+        assert st.xml_parser_count() == 1u64
+        assert t_hr(t_com(mut st, xp, 25u64, t_a1(xp))) == XMLPARSER_IDLE
+        assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == E_FAIL // no factory
+        assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+        let x1 = "<?xml version=\"1.0\"?><root a=\"x&amp;y\"><child>hi</chi"
+        let x2 = "ld><empty/></root>"
+        let xb1 = mem + 0x300u64
+        let xb2 = mem + 0x380u64
+        let _ = guest_write_slice(xb1, std.bytes.of_str(x1).view_of())
+        let _ = guest_write_slice(xb2, std.bytes.of_str(x2).view_of())
+        assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xb1, x1.len(), 0u64))) == S_OK
+        assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == E_PENDING
+        assert t_hr(t_com(mut st, xp, 25u64, t_a1(xp))) == XMLPARSER_WAITING
+        assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xb2, x2.len(), 1u64))) == S_OK
+        assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == S_OK
+        assert (guest_rd_u32(xml_evt_count) ?? 0u32) == 2u32 // STARTDOCUMENT + ENDPROLOG
+        assert (guest_rd_u32(xml_node_count) ?? 0u32) >= 5u32
+        assert (guest_rd_u32(xml_end_count) ?? 0u32) == 4u32 // xmldecl, child, empty, root
+
+        // Reset + mismatched tag reports XML_E_MISMATCHEDTAG.
+        assert t_hr(t_com(mut st, xp, 27u64, t_a1(xp))) == S_OK
+        assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+        let bad = "<a></b>"
+        let _ = guest_write_slice(xb1, std.bytes.of_str(bad).view_of())
+        assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xb1, bad.len(), 1u64))) == S_OK
+        assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == XML_E_MISMATCHEDTAG
+        assert t_hr(t_com(mut st, xp, 10u64, t_a1(xp))) == XML_E_MISMATCHEDTAG
+        assert t_hr(t_com(mut st, xp, 25u64, t_a1(xp))) == XMLPARSER_ERROR
+        assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == XML_E_STOPPED
+        assert (guest_rd_u32(cfg + CFG_XML_ERR) ?? 0u32).cast_signed() == XML_E_MISMATCHEDTAG
+
+        assert t_com(mut st, xp, 2u64, t_a1(xp)) == 0u64
+        assert st.xml_parser_count() == 0u64
+        st.destroy_with_host()
+    }
+    t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. regasm372 validators, xml73 UTF-16LE/BE BOM + Suspend/Abort/GetLineBuffer
+// ---------------------------------------------------------------------------
+
+test "regasm372 validators and xml utf16 bom suspend abort line buffer" {
+    // parse_guid_attribute_text
+    assert parse_guid_attribute_text("01234567-89ab-cdef-0123-456789abcdef") == .Ok("{01234567-89AB-CDEF-0123-456789ABCDEF}")
+    assert parse_guid_attribute_text("{01234567-89AB-CDEF-0123-456789abcdef}") == .Ok("{01234567-89AB-CDEF-0123-456789ABCDEF}")
+    assert parse_guid_attribute_text("00000000-0000-0000-0000-000000000000") == .Err(E_INVALIDARG)
+    assert parse_guid_attribute_text("not-a-guid") == .Err(E_INVALIDARG)
+    assert parse_guid_attribute_text("01234567-89ab-cdef-0123-456789abcdeg") == .Err(E_INVALIDARG)
+
+    // decode_ca_bool & decode_ca_ser_string
+    assert decode_ca_bool([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) == .Ok(false)
+    assert decode_ca_bool([0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]) == .Ok(true)
+    assert decode_ca_bool([0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8]) == .Err(COR_E_BADIMAGEFORMAT)
+    assert decode_ca_bool([0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]) == .Err(COR_E_BADIMAGEFORMAT)
+    assert decode_ca_ser_string([0x01u8, 0x00u8, 0xFFu8, 0x00u8, 0x00u8]) == .Ok(.None)
+    assert decode_ca_ser_string([0x01u8, 0x00u8, 0x02u8, 0x4Fu8, 0x4Bu8, 0x00u8, 0x00u8]) == .Ok(.Some("OK"))
+    assert decode_ca_ser_string([0x01u8, 0x00u8, 0x09u8, 0x4Fu8, 0x4Bu8, 0x00u8, 0x00u8]) == .Err(COR_E_BADIMAGEFORMAT)
+
+    // valid_assembly_component & is_reserved_hkcr_root
+    assert valid_assembly_component("My.Assembly_1")
+    assert !valid_assembly_component("")
+    assert !valid_assembly_component("bad.")
+    assert !valid_assembly_component("bad ")
+    assert !valid_assembly_component("CON")
+    assert !valid_assembly_component("a,b")
+    assert is_reserved_hkcr_root("clsid")
+    assert is_reserved_hkcr_root("Wow6432Node")
+    assert is_reserved_hkcr_root("*")
+    assert !is_reserved_hkcr_root("My.ComClass")
+
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let .Ok(st) = try new() else { assert false; return }
+        let cfg = mem
+        let _ = guest_wr_u64(cfg + CFG_MODE, 2u64)
+        let fact_vt = mem + 0x1000u64
+        let _ = guest_wr_u64(fact_vt + 0u64, MOCK_QI_CB2)
+        let _ = guest_wr_u64(fact_vt + 8u64, MOCK_ADDREF)
+        let _ = guest_wr_u64(fact_vt + 16u64, MOCK_RELEASE)
+        let _ = guest_wr_u64(fact_vt + 24u64, MOCK_XML_NOTIFY)
+        let _ = guest_wr_u64(fact_vt + 32u64, MOCK_XML_BEGIN)
+        let _ = guest_wr_u64(fact_vt + 40u64, MOCK_XML_END)
+        let _ = guest_wr_u64(fact_vt + 48u64, MOCK_XML_ERROR)
+        let _ = guest_wr_u64(fact_vt + 56u64, MOCK_XML_CREATE)
+        let fact_obj = mem + 0x1080u64
+        let _ = guest_wr_u64(fact_obj, fact_vt)
+        let _ = guest_wr_u64(cfg + CFG_FACT_OBJ, fact_obj)
+        let out = mem + 0x200u64
+        let lb_ptr = mem + 0x210u64
+        let lb_len = mem + 0x218u64
+        let lb_pos = mem + 0x21Cu64
+        let xbuf = mem + 0x300u64
+
+        provide { TestHost(cfg) } {
+            // UpdateError (#20) fail-closed no-op when runtime export unavailable.
+            assert t_call(mut st, "UpdateError", t_a0()) == 0u64
+
+            assert t_hr(t_call(mut st, "GetXMLObject", t_a1(out))) == S_OK
+            let xp = guest_rd_u64(out) ?? 0u64
+
+            // UTF-16LE BOM: "<r/>"
+            let le: [u8; 10] = [0xFFu8, 0xFEu8, 0x3Cu8, 0u8, 0x72u8, 0u8, 0x2Fu8, 0u8, 0x3Eu8, 0u8]
+            let _ = guest_write_slice(xbuf, le)
+            assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+            assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xbuf, 10u64, 1u64))) == S_OK
+            assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == S_OK
+            assert (guest_rd_u32(cfg + CFG_XML_NODE) ?? 0u32) == 1u32
+            assert t_hr(t_com(mut st, xp, 9u64, t_a4(xp, lb_ptr, lb_len, lb_pos))) == S_OK
+            assert (guest_rd_u32(lb_len) ?? 0u32) == 4u32
+
+            // UTF-16BE BOM: "<b/>" + Suspend + Abort
+            assert t_hr(t_com(mut st, xp, 27u64, t_a1(xp))) == S_OK
+            assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+            let be: [u8; 10] = [0xFEu8, 0xFFu8, 0u8, 0x3Cu8, 0u8, 0x62u8, 0u8, 0x2Fu8, 0u8, 0x3Eu8]
+            let _ = guest_write_slice(xbuf, be)
+            assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xbuf, 10u64, 0u64))) == S_OK
+            assert t_hr(t_com(mut st, xp, 26u64, t_a1(xp))) == S_OK
+            assert t_hr(t_com(mut st, xp, 25u64, t_a1(xp))) == XMLPARSER_SUSPENDED
+            assert t_hr(t_com(mut st, xp, 5u64, t_a1(xp))) == S_OK
+            assert t_hr(t_com(mut st, xp, 25u64, t_a1(xp))) == XMLPARSER_STOPPED
+
+            // UTF-16BE BOM full parse after Reset
+            assert t_hr(t_com(mut st, xp, 27u64, t_a1(xp))) == S_OK
+            assert t_hr(t_com(mut st, xp, 3u64, t_a2(xp, fact_obj))) == S_OK
+            assert t_hr(t_com(mut st, xp, 17u64, t_a4(xp, xbuf, 10u64, 1u64))) == S_OK
+            assert t_hr(t_com(mut st, xp, 24u64, t_a2(xp, (-1i32).cast_unsigned().to_u64()))) == S_OK
+            assert (guest_rd_u32(cfg + CFG_XML_NODE) ?? 0u32) == 2u32
+
+            assert t_com(mut st, xp, 2u64, t_a1(xp)) == 0u64
+            st.destroy_with_host()
+        }
+        t_free(mem)
+    }
+}

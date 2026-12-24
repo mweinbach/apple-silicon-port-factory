@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mscoree/imports.rs (adapted from Wine
+// 12.0-rc2 dlls/mscoree/metadata.c and CoreCLR src/dlls/mscoree/mscoree.cpp).
+// Copyright 2010 Vincent Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Assembly metadata import entry points (`GetAssemblyMDImport`,
+/// `ReOpenMetaDataWithMemory` #23, `ReOpenMetaDataWithMemoryEx`), sharing the
+/// canonical `rometadata` COM scope (`0xA0`) through `MscoreeCoreHost`.
+namespace win32_mscoree_core
+
+/// `STDAPI GetAssemblyMDImport(LPCWSTR szFileName, REFIID riid, IUnknown **ppIUnk)`.
+pub fn get_assembly_md_import(
+    name_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MscoreeCoreHost } {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if iid_va == 0u64 || name_va == 0u64 { return E_POINTER }
+    let .Some(iid) = read_guest_guid(iid_va) else { return E_POINTER }
+    let loaded = match read_local_image(name_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if loaded.bytes.len() < 2u64 || loaded.bytes[0] != 0x4Du8 || loaded.bytes[1] != 0x5Au8 {
+        return COR_E_BADIMAGEFORMAT
+    }
+    match MscoreeCoreHost.open_metadata_scope_from_bytes(loaded.bytes.view_of(), loaded.path, iid) {
+        .Ok(scope_va) => {
+            if !is_accessible(out_va, 8u64, true) {
+                com_release_guest(scope_va)
+                return E_POINTER
+            }
+            let _ = guest_wr_u64(out_va, scope_va)
+            S_OK
+        }
+        .Err(hr) => hr
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+/// `STDAPI ReOpenMetaDataWithMemory(void *pUnk, LPCVOID pData, ULONG cbData)` (`mscoree.dll` #23).
+pub fn reopen_metadata_with_memory(
+    scope_va: u64,
+    data_va: u64,
+    size: u32,
+) -> i32 needs { MscoreeCoreHost } {
+    reopen_metadata_with_memory_ex(scope_va, data_va, size, 0u32)
+}
+
+/// `STDAPI ReOpenMetaDataWithMemoryEx(void *pUnk, LPCVOID pData, ULONG cbData, DWORD dwReOpenFlags)`.
+pub fn reopen_metadata_with_memory_ex(
+    scope_va: u64,
+    data_va: u64,
+    size: u32,
+    flags: u32,
+) -> i32 needs { MscoreeCoreHost } {
+    match MscoreeCoreHost.reopen_metadata_scope(scope_va, data_va, size, flags) {
+        .Hr(hr) => hr
+        .Unavailable => E_NOTIMPL
+    }
+}
