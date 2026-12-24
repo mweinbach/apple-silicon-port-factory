@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dialog/directory.rs and
+// crates/win32-rt/src/user32/dialog.rs, adapted from Wine 12.0-rc2
+// dlls/user32/dialog.c.
+// Copyright 1993, 1994, 1996 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Directory dialogs (`DlgDirList{A,W}`, `DlgDirListComboBox{A,W}`,
+/// `DlgDirSelectEx{A,W}`, `DlgDirSelectComboBoxEx{A,W}`) and retained
+/// posted `LB_DIR`/`CB_DIR` input mask registry (`DDL_POSTMSGS`).
+namespace win32_user32_e
+
+priv fn dir_has_wildcard(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 { // '*' or '?'
+            return true
+        }
+    }
+    false
+}
+
+priv fn dir_mask(
+    mut state: User32EState,
+    spec: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if spec.is_empty() {
+        return .Some("*")
+    }
+    if !dir_has_wildcard(spec) {
+        let va = scratch_str_w(mut state, spec)
+        if va == 0u64 {
+            set_last_error(ERR_NO_WILDCARD_CHARACTERS)
+            return .None
+        }
+        let ok = to_i32(User32EHost.call_sys(.SetCurrentDirectoryW, va, 0u64, 0u64, 0u64))
+        scratch_free(mut state, va)
+        if ok == WIN_FALSE {
+            set_last_error(ERR_NO_WILDCARD_CHARACTERS)
+            return .None
+        }
+        return .Some("*")
+    }
+    let split: u64 = 0u64
+    let i = spec.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = spec.byte(i)
+        if b == 92u8 || b == 47u8 || b == 58u8 { // '\', '/', ':'
+            split = i + 1u64
+            break
+        }
+    }
+    if split != 0u64 {
+        let dir_part = spec[0u64..split].clone()
+        let va = scratch_str_w(mut state, dir_part)
+        if va == 0u64 { return .None }
+        let ok = to_i32(User32EHost.call_sys(.SetCurrentDirectoryW, va, 0u64, 0u64, 0u64))
+        scratch_free(mut state, va)
+        if ok == WIN_FALSE { return .None }
+    }
+    .Some(spec[split..spec.len()].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Retained posted LB_DIR / CB_DIR mask registry (`DDL_POSTMSGS`)
+// ---------------------------------------------------------------------------
+
+priv fn is_dir_msg(msg: u32) -> bool {
+    msg == LB_DIR || msg == CB_DIR
+}
+
+/// Retain a runtime-owned posted `LB_DIR`/`CB_DIR` input string when queued.
+pub fn retain_directory_input(mut state: User32EState, hwnd: u64, msg: u32, lp: i64) {
+    if !is_dir_msg(msg) || lp == 0i64 { return }
+    let va = lp.cast_unsigned()
+    for cur in mut state.posted_dir_inputs {
+        if cur.hwnd == hwnd && cur.msg == msg && cur.buf_va == va {
+            cur.pending = sat_add_u64(cur.pending, 1u64)
+            return
+        }
+    }
+}
+
+/// Move one reference from `pending` to `removed` on `GetMessage` / removing `PeekMessage`.
+pub fn removed_directory_input(mut state: User32EState, hwnd: u64, msg: u32, lp: i64) {
+    if !is_dir_msg(msg) || lp == 0i64 { return }
+    let va = lp.cast_unsigned()
+    for cur in mut state.posted_dir_inputs {
+        if cur.hwnd == hwnd && cur.msg == msg && cur.buf_va == va {
+            if cur.pending != 0u64 {
+                cur.pending -= 1u64
+                cur.removed = sat_add_u64(cur.removed, 1u64)
+            }
+            return
+        }
+    }
+}
+
+/// Acquire an active dispatch reference for a runtime-owned posted `LB_DIR`/`CB_DIR` string.
+/// Pair every `true` return with `release_directory_input`.
+pub fn take_directory_input(mut state: User32EState, hwnd: u64, msg: u32, lp: i64) -> bool {
+    if !is_dir_msg(msg) || lp == 0i64 { return false }
+    let va = lp.cast_unsigned()
+    for cur in mut state.posted_dir_inputs {
+        if cur.hwnd == hwnd && cur.msg == msg && cur.buf_va == va {
+            cur.removed = sat_sub_u64(cur.removed, 1u64)
+            cur.active = sat_add_u64(cur.active, 1u64)
+            return true
+        }
+    }
+    false
+}
+
+/// Release one active dispatch reference acquired via `take_directory_input`,
+/// freeing the owned guest UTF-16 buffer when all counts reach zero.
+pub fn release_directory_input(
+    mut state: User32EState,
+    hwnd: u64,
+    msg: u32,
+    lp: i64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !is_dir_msg(msg) || lp == 0i64 { return }
+    let va = lp.cast_unsigned()
+    let out = Vec.with_capacity<PostedDirInput>(state.posted_dir_inputs.len())
+    let free_va: u64 = 0u64
+    let changed = false
+    for i in 0u64..state.posted_dir_inputs.len() {
+        let cur = state.posted_dir_inputs[i]
+        if !changed && cur.hwnd == hwnd && cur.msg == msg && cur.buf_va == va {
+            changed = true
+            let next_active = sat_sub_u64(cur.active, 1u64)
+            if cur.pending == 0u64 && cur.removed == 0u64 && next_active == 0u64 {
+                free_va = cur.buf_va
+            } else {
+                out.push(PostedDirInput {
+                    hwnd: cur.hwnd
+                    msg: cur.msg
+                    buf_va: cur.buf_va
+                    pending: cur.pending
+                    removed: cur.removed
+                    active: next_active
+                })
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+    if changed {
+        state.posted_dir_inputs = move out
+    }
+    if free_va != 0u64 {
+        scratch_free(mut state, free_va)
+    }
+}
+
+/// Drop queued/removed directory inputs belonging to `hwnd`, preserving any
+/// currently dispatching entries until their matching `release_directory_input`.
+pub fn dir_forget(mut state: User32EState, hwnd: u64) needs { port_guest_mem.GuestMemSys } {
+    let out = Vec.with_capacity<PostedDirInput>(state.posted_dir_inputs.len())
+    let to_free = Vec.new<u64>()
+    let changed = false
+    for i in 0u64..state.posted_dir_inputs.len() {
+        let cur = state.posted_dir_inputs[i]
+        if cur.hwnd == hwnd {
+            changed = true
+            if cur.active != 0u64 {
+                out.push(PostedDirInput {
+                    hwnd: cur.hwnd
+                    msg: cur.msg
+                    buf_va: cur.buf_va
+                    pending: 0u64
+                    removed: 0u64
+                    active: cur.active
+                })
+            } else {
+                to_free.push(cur.buf_va)
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+    if changed {
+        state.posted_dir_inputs = move out
+    }
+    for i in 0u64..to_free.len() {
+        scratch_free(mut state, to_free[i])
+    }
+}
+
+priv fn post_dir_input(
+    mut state: User32EState,
+    hwnd: u64,
+    msg: u32,
+    flags: u32,
+    pattern: str,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if state.posted_dir_inputs.len() >= MAX_POSTED_DIR_INPUTS {
+        set_last_error(ERR_NOT_ENOUGH_QUOTA)
+        return false
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(pattern)
+    let buf_va = scratch_wide_z(mut state, units.view_of())
+    if buf_va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return false
+    }
+    state.posted_dir_inputs.push(PostedDirInput {
+        hwnd
+        msg
+        buf_va
+        pending: 0u64
+        removed: 0u64
+        active: 0u64
+    })
+    if User32EHost.post_message(hwnd, msg, flags.to_u64(), buf_va.cast_signed()) == WIN_FALSE {
+        let out = Vec.with_capacity<PostedDirInput>(state.posted_dir_inputs.len())
+        let dropped = false
+        for i in 0u64..state.posted_dir_inputs.len() {
+            let cur = state.posted_dir_inputs[i]
+            if !dropped && cur.hwnd == hwnd && cur.msg == msg && cur.buf_va == buf_va {
+                dropped = true
+            } else {
+                out.push(cur)
+            }
+        }
+        state.posted_dir_inputs = move out
+        scratch_free(mut state, buf_va)
+        return false
+    }
+    true
+}
+
+priv fn dir_add(
+    mut state: User32EState,
+    hwnd: u64,
+    dir_msg: u32,
+    post: bool,
+    attrs: u32,
+    pattern: str,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if post {
+        return post_dir_input(mut state, hwnd, dir_msg, attrs, pattern)
+    }
+    let va = scratch_str_w(mut state, pattern)
+    if va == 0u64 { return false }
+    let _ = User32EHost.send_message(true, hwnd, dir_msg, attrs.to_u64(), va.cast_signed())
+    scratch_free(mut state, va)
+    true
+}
+
+priv fn dir_fill(
+    mut state: User32EState,
+    hwnd: u64,
+    combo: bool,
+    pattern: str,
+    flags_in: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let reset = if combo { CB_RESETCONTENT } else { LB_RESETCONTENT }
+    let dir_msg = if combo { CB_DIR } else { LB_DIR }
+    let flags = flags_in
+    let post = (flags & DDL_POSTMSGS) != 0u32
+    if post {
+        if User32EHost.post_message(hwnd, reset, 0u64, 0i64) == WIN_FALSE {
+            return false
+        }
+    } else {
+        let _ = User32EHost.send_message(true, hwnd, reset, 0u64, 0i64)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ DDL_POSTMSGS)) == DDL_DRIVES {
+        flags = flags | DDL_EXCLUSIVE
+    }
+    if (flags & DDL_DIRECTORY) != 0u32 {
+        if (flags & DDL_EXCLUSIVE) == 0u32 {
+            let file_attrs = flags & (0xFFFF_FFFFu32 ^ (DDL_DIRECTORY | DDL_DRIVES))
+            if !dir_add(mut state, hwnd, dir_msg, post, file_attrs, pattern) {
+                return false
+            }
+        }
+        let dir_attrs = (flags & (DDL_DIRECTORY | DDL_DRIVES)) | DDL_EXCLUSIVE
+        return dir_add(mut state, hwnd, dir_msg, post, dir_attrs, "*.*")
+    }
+    dir_add(mut state, hwnd, dir_msg, post, flags, pattern)
+}
+
+priv fn dir_list(
+    mut state: User32EState,
+    hdlg: u64,
+    spec_va: u64,
+    id: i32,
+    label: i32,
+    flags: u32,
+    combo: bool,
+    unicode: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.window_exists(hdlg) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    let target: u64 = 0u64
+    if id != 0i32 {
+        let item = get_dlg_item_impl(hdlg, id)
+        if item == 0u64 { return WIN_FALSE }
+        if !User32EHost.directory_target(item, combo) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return WIN_FALSE
+        }
+        target = item
+    }
+    let input: str = if spec_va == 0u64 {
+        ""
+    } else {
+        let .Some(text) = read_guest_text(spec_va, !unicode, 260u64) else {
+            set_last_error(ERR_NOACCESS)
+            return WIN_FALSE
+        }
+        move text
+    }
+    let .Some(pattern) = dir_mask(mut state, input) else { return WIN_FALSE }
+    if target != 0u64 {
+        if !dir_fill(mut state, target, combo, pattern, flags) {
+            return WIN_FALSE
+        }
+    }
+    if label != 0i32 {
+        let lower = str_to_ascii_lower(User32EHost.get_cwd())
+        let va = scratch_str_w(mut state, lower)
+        if va != 0u64 {
+            let _ = set_dlg_item_text_w_impl(hdlg, label, va)
+            scratch_free(mut state, va)
+        }
+    }
+    if spec_va != 0u64 {
+        let pat_units = win32_rt_base.utf8_to_utf16_units(pattern)
+        let upper = Vec.with_capacity<u16>(pat_units.len())
+        for i in 0u64..pat_units.len() {
+            upper.push(wupper(pat_units[i]))
+        }
+        if unicode {
+            if !valid_buffer(spec_va, (upper.len() + 1u64) * 2u64, true) {
+                set_last_error(ERR_NOACCESS)
+                return WIN_FALSE
+            }
+            if !write_wide_units_z(spec_va, upper.view_of()) {
+                set_last_error(ERR_NOACCESS)
+                return WIN_FALSE
+            }
+        } else {
+            let upper_s = utf16_units_to_str_lossy(upper.view_of())
+            if upper_s.len() >= 260u64 || !valid_buffer(spec_va, upper_s.len() + 1u64, true) {
+                set_last_error(ERR_NOACCESS)
+                return WIN_FALSE
+            }
+            write_ansi_trunc(spec_va, upper_s.len() + 1u64, upper_s)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn dir_select(
+    hdlg: u64,
+    out_va: u64,
+    capacity: i32,
+    id: i32,
+    combo: bool,
+    unicode: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if out_va == 0u64 || capacity <= 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let item = get_dlg_item_impl(hdlg, id)
+    if item == 0u64 { return WIN_FALSE }
+    let .Some(sel) = User32EHost.directory_selection(item, combo) else { return WIN_FALSE }
+    let text = Vec.new<u16>()
+    let directory = false
+    let n = sel.len()
+    if n == 5u64 && sel[0u64] == 91u16 && sel[1u64] == 45u16 && sel[3u64] == 45u16 && sel[4u64] == 93u16 {
+        text.push(sel[2u64])
+        text.push(58u16) // ':'
+        directory = true
+    } else if n >= 2u64 && sel[0u64] == 91u16 && sel[n - 1u64] == 93u16 {
+        for i in 1u64..(n - 1u64) {
+            text.push(sel[i])
+        }
+        text.push(92u16) // '\'
+        directory = true
+    } else {
+        let has_dot = false
+        for i in 0u64..n {
+            if sel[i] == 46u16 { has_dot = true }
+            text.push(sel[i])
+        }
+        if !has_dot {
+            text.push(46u16) // '.'
+        }
+    }
+    let cap_u = capacity.to_u64()
+    if unicode {
+        let count = min_u64(text.len(), cap_u - 1u64)
+        if count > 0u64 && count < text.len() {
+            let last_u = text[count - 1u64]
+            if last_u >= 0xD800u16 && last_u <= 0xDBFFu16 {
+                count -= 1u64
+            }
+        }
+        if !valid_buffer(out_va, (count + 1u64) * 2u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return WIN_FALSE
+        }
+        for i in 0u64..count {
+            let _ = wr_u16(out_va + (i * 2u64), text[i])
+        }
+        let _ = wr_u16(out_va + (count * 2u64), 0u16)
+    } else {
+        let ansi = utf16_units_to_str_lossy(text.view_of())
+        let count = ansi.floor_char_boundary(min_u64(ansi.len(), cap_u - 1u64))
+        if !valid_buffer(out_va, count + 1u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return WIN_FALSE
+        }
+        write_ansi_trunc(out_va, count + 1u64, ansi[0u64..count].clone())
+    }
+    ret_bool(directory)
+}
+
+/// `DlgDirListW` -> `int`.
+pub fn fn_dlg_dir_list_w(
+    mut state: User32EState,
+    hdlg: u64, spec_va: u64, list_id: i32, label_id: i32, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_list(mut state, hdlg, spec_va, list_id, label_id, flags, false, true)
+}
+
+/// `DlgDirListA` -> `int`.
+pub fn fn_dlg_dir_list_a(
+    mut state: User32EState,
+    hdlg: u64, spec_va: u64, list_id: i32, label_id: i32, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_list(mut state, hdlg, spec_va, list_id, label_id, flags, false, false)
+}
+
+/// `DlgDirListComboBoxW` -> `int`.
+pub fn fn_dlg_dir_list_combo_box_w(
+    mut state: User32EState,
+    hdlg: u64, spec_va: u64, combo_id: i32, label_id: i32, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_list(mut state, hdlg, spec_va, combo_id, label_id, flags, true, true)
+}
+
+/// `DlgDirListComboBoxA` -> `int`.
+pub fn fn_dlg_dir_list_combo_box_a(
+    mut state: User32EState,
+    hdlg: u64, spec_va: u64, combo_id: i32, label_id: i32, flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_list(mut state, hdlg, spec_va, combo_id, label_id, flags, true, false)
+}
+
+/// `DlgDirSelectExW` -> `BOOL`.
+pub fn fn_dlg_dir_select_ex_w(
+    hdlg: u64, out_va: u64, cap: i32, list_id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_select(hdlg, out_va, cap, list_id, false, true)
+}
+
+/// `DlgDirSelectExA` -> `BOOL`.
+pub fn fn_dlg_dir_select_ex_a(
+    hdlg: u64, out_va: u64, cap: i32, list_id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_select(hdlg, out_va, cap, list_id, false, false)
+}
+
+/// `DlgDirSelectComboBoxExW` -> `BOOL`.
+pub fn fn_dlg_dir_select_combo_box_ex_w(
+    hdlg: u64, out_va: u64, cap: i32, combo_id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_select(hdlg, out_va, cap, combo_id, true, true)
+}
+
+/// `DlgDirSelectComboBoxExA` -> `BOOL`.
+pub fn fn_dlg_dir_select_combo_box_ex_a(
+    hdlg: u64, out_va: u64, cap: i32, combo_id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    dir_select(hdlg, out_va, cap, combo_id, true, false)
+}

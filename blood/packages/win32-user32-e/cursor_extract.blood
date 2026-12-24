@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/cursor/extract.rs and
+// crates/win32-rt/src/misc/gdi32/icon_draw.rs, adapted from Wine 12.0-rc2
+// dlls/user32/{exticon,cursoricon}.c and dlls/win32u/cursoricon.c.
+// Copyright 1995 Alexandre Julliard, 1996 Martin Von Loewis,
+// 1997 Alex Korobka, 1998 Turchanov Sergey, 2000 Juergen Schmied,
+// 2003-2004 Mike McCormack, 2004 Ferenc Wagner, 2007 Henri Verbeet,
+// 2009 Vincent Povirk for CodeWeavers, 2016 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `PrivateExtractIconsA/W`, `PrivateExtractIconExA/W`, `DrawIcon`, and
+/// `DrawIconEx` (plus pure per-pixel Wine 12 icon blend helpers for
+/// `port-runner` and callers).
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// PrivateExtractIcons / PrivateExtractIconEx (`cursor/extract.rs`)
+// ---------------------------------------------------------------------------
+
+priv enum ExtractLib {
+    BuiltinShell
+    Ico { pub bytes: Vec<u8> }
+    Pe { pub pe: DiskPeResources }
+}
+
+priv fn same_materialized_image(
+    path: str,
+    file_size: u64,
+    base: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if len == 0u64 || len > MAX_RESOURCE_BYTES || file_size != len || !valid_accessible(base, len, false) {
+        return false
+    }
+    let off: u64 = 0u64
+    while off < len {
+        let n = min_u64(len - off, 4096u64)
+        let .Ok(disk) = User32EHost.disk_file_read(path, off, n) else { return false }
+        let .Some(img) = rd_bytes(base + off, n) else { return false }
+        if disk.len() != n || img.len() != n { return false }
+        for i in 0u64..n {
+            if disk[i] != img[i] { return false }
+        }
+        off += n
+    }
+    true
+}
+
+priv fn is_materialized_builtin_shell(
+    path: str,
+    file_size: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let dir = User32EHost.system_dir()
+    if !eq_ascii_icase(normalize_slashes(path), "$dir\\shell32.dll") { return false }
+    if !User32EHost.has_loader() { return false }
+    let .Some(raw_base) = User32EHost.get_module_handle("shell32.dll") else { return false }
+    let .Some(base) = builtin_shell_base(raw_base) else { return false }
+    let .Some(sz) = User32EHost.module_image_size(base) else { return false }
+    same_materialized_image(path, file_size, base, sz)
+}
+
+priv fn extract_open(
+    path_va: u64,
+    ansi: bool,
+) -> Result<ExtractLib, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(name) = image_file_name(path_va, ansi) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Err(0xFFFF_FFFFu32)
+    }
+    let resolved_opt = User32EHost.search_path(name)
+    let .Some(resolved) = resolved_opt else {
+        let dir = User32EHost.system_dir()
+        let sys_shell = "$dir\\shell32.dll"
+        if get_last_error() == ERR_FILE_NOT_FOUND
+            && (eq_ascii_icase(name, "shell32.dll") || eq_ascii_icase(normalize_slashes(name), sys_shell))
+        {
+            return .Ok(.BuiltinShell)
+        }
+        return .Err(0xFFFF_FFFFu32)
+    }
+    if resolved.len() >= 260u64 { return .Err(0xFFFF_FFFFu32) }
+    let file_size = match User32EHost.disk_file_size(resolved) {
+        .Ok(n) => n
+        .Err(code) => {
+            set_last_error(code)
+            return .Err(0u32)
+        }
+    }
+    if is_materialized_builtin_shell(resolved, file_size) {
+        return .Ok(.BuiltinShell)
+    }
+    let .Ok(hdr) = User32EHost.disk_file_read(resolved, 0u64, 6u64) else { return .Err(0u32) }
+    if hdr.len() != 6u64 { return .Err(0u32) }
+    if hdr[0] == 0u8 && hdr[1] == 0u8 && hdr[2] == 1u8 && hdr[3] == 0u8 {
+        let entries = le_u16(hdr.view_of(), 4u64).to_u64()
+        let min_len = 6u64 + (entries * 16u64)
+        if entries == 0u64 || file_size < min_len || file_size > MAX_RESOURCE_BYTES {
+            return .Err(0u32)
+        }
+        let .Ok(bytes) = User32EHost.disk_file_read(resolved, 0u64, file_size) else { return .Err(0u32) }
+        if bytes.len() != file_size { return .Err(0u32) }
+        return .Ok(.Ico { bytes: move bytes })
+    }
+    let .Some(pe) = disk_pe_open(resolved, file_size) else { return .Err(0u32) }
+    .Ok(.Pe { pe: move pe })
+}
+
+priv fn extract_count(lib: ExtractLib) -> u64 needs { User32EHost } {
+    match lib {
+        .BuiltinShell => User32EHost.builtin_shell_icon_count()
+        .Ico { .. } => 1u64
+        .Pe { pe } => disk_pe_count(pe, RT_GROUP_ICON)
+    }
+}
+
+priv fn extract_start(lib: ExtractLib, index: i32) -> Option<u64> {
+    if index >= 0i32 { return .Some(index.to_u64()) }
+    match lib {
+        .Pe { pe } => {
+            let abs = abs_i32_u32(index)
+            if abs > 0xFFFFu32 { return .None }
+            disk_pe_index(pe, RT_GROUP_ICON, abs.to_u16())
+        }
+        .Ico { .. } => if index == -1i32 { .Some(0u64) } else { .None }
+        .BuiltinShell => .None
+    }
+}
+
+priv fn extract_frame(
+    lib: ExtractLib,
+    group: u64,
+    w: i32,
+    h: i32,
+    flags: u32,
+) -> Option<(IconData, u32)> needs { User32EHost } {
+    match lib {
+        .BuiltinShell => .None
+        .Ico { bytes } => image_file_decode(bytes.view_of(), true, w, h, flags, true)
+        .Pe { pe } => {
+            let (gs, ge) = disk_pe_at_slice(pe, RT_GROUP_ICON, group)?
+            let grp = pe.bytes.view_range(gs, ge)
+            if grp.len() < 6u64 || grp[0] != 0u8 || grp[1] != 0u8 || grp[2] != 1u8 || grp[3] != 0u8 {
+                return .None
+            }
+            let cnt = le_u16(grp, 4u64).to_u64()
+            if cnt == 0u64 || grp.len() < (6u64 + (14u64 * cnt)) { return .None }
+            let entries = parse_group_icon_dir(grp)
+            let sw = if w == 0i32 { sys_metric(SM_CXICON) } else { w }
+            let sh = if h == 0i32 { sys_metric(SM_CYICON) } else { h }
+            let cands = Vec.with_capacity<SelectCand>(entries.len())
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                cands.push(SelectCand { w: e.width.cast_signed(), h: e.height.cast_signed(), bits: e.bpp, id: i.to_i32() })
+            }
+            let best = select_entry(cands.view_of(), true, sw, sh, 32u16).to_u64()
+            if best >= entries.len() { return .None }
+            let entry = entries[best]
+            let (is_, ie) = disk_pe_get_slice(pe, RT_ICON, entry.icon_id)?
+            let img = pe.bytes.view_range(is_, ie)
+            let data = decode_icon_resource_bytes(img, true, entry.width, entry.height, entry.bpp, false)?
+            let fw = if w == 0i32 && (flags & LR_DEFAULTSIZE) == 0u32 { data.width } else { sw.cast_unsigned() }
+            let fh = if h == 0i32 && (flags & LR_DEFAULTSIZE) == 0u32 { data.height } else { sh.cast_unsigned() }
+            resize_icon_data(mut data, fw, fh)
+            .Some((move data, entry.icon_id.to_u32()))
+        }
+    }
+}
+
+priv fn valid_extract_outputs(
+    left_va: u64,
+    right_va: u64,
+    n: u64,
+    right_elem: u64,
+) -> bool needs { User32EHost } {
+    let .Some(a) = checked_mul64(n, 8u64) else { return false }
+    let .Some(b) = checked_mul64(n, right_elem) else { return false }
+    let ok_l = left_va == 0u64 || valid_buffer(left_va, a, true)
+    let ok_r = right_va == 0u64 || valid_buffer(right_va, b, true)
+    if !ok_l || !ok_r { return false }
+    if left_va == 0u64 || right_va == 0u64 { return true }
+    let le = checked_add64(left_va, a) ?? std.u64.MAX
+    let re = checked_add64(right_va, b) ?? std.u64.MAX
+    le <= right_va || re <= left_va
+}
+
+priv fn extract_run(
+    mut state: User32EState,
+    lib: ExtractLib,
+    index: i32,
+    cx: i32,
+    cy: i32,
+    out_va: u64,
+    ids_va: u64,
+    count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if out_va == 0u64 && ids_va == 0u64 {
+        return extract_count(lib).to_u32()
+    }
+    let cx_u = cx.cast_unsigned()
+    let cy_u = cy.cast_unsigned()
+    let pair = (cx_u >> 16u32) != 0u32 && (cy_u >> 16u32) != 0u32
+    if count == 0u32 || (pair && (count & 1u32) != 0u32) { return 0u32 }
+    let supported = LR_COLOR | LR_LOADFROMFILE | LR_DEFAULTSIZE
+    if (flags & (0xFFFF_FFFFu32 ^ supported)) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let w0 = (cx_u & 0xFFFFu32).cast_signed()
+    let h0 = (cy_u & 0xFFFFu32).cast_signed()
+    let w1 = ((cx_u >> 16u32) & 0xFFFFu32).cast_signed()
+    let h1 = ((cy_u >> 16u32) & 0xFFFFu32).cast_signed()
+    let per_group: u64 = if pair { 2u64 } else { 1u64 }
+    if w0 > 1024i32 || h0 > 1024i32 || (pair && (w1 > 1024i32 || h1 > 1024i32)) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let is_builtin = match lib {
+        .BuiltinShell => true
+        _ => false
+    }
+    let start_opt: Option<u64> = if is_builtin {
+        if index < 0i32 { User32EHost.builtin_shell_icon_index(index) } else { .Some(index.to_u64()) }
+    } else {
+        extract_start(lib, index)
+    }
+    let total = extract_count(lib)
+    let avail = match start_opt {
+        .Some(st) => sat_sub_u64(total, st)
+        .None => 0u64
+    }
+    let n = min_u64(sat_add_u64(0u64, avail * per_group), count.to_u64())
+    if !valid_extract_outputs(out_va, ids_va, max_u64(n, 1u64), 4u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if ids_va != 0u64 {
+        let _ = wr_u32(ids_va, 0xFFFF_FFFFu32)
+    }
+    let .Some(start) = start_opt else { return 0u32 }
+    let written: u64 = 0u64
+    let remaining = MAX_RESOURCE_BYTES
+    let groups = n / per_group
+    let sizes_w: [i32; 2] = [w0, w1]
+    let sizes_h: [i32; 2] = [h0, h1]
+    for g in 0u64..groups {
+        let f_data = Vec.with_capacity<IconData>(per_group)
+        let f_ids = Vec.with_capacity<u32>(per_group)
+        for s in 0u64..per_group {
+            let fetched: Option<(IconData, u32)> = if is_builtin {
+                User32EHost.builtin_shell_extract_icon((start + g).to_i32(), sizes_w[s], sizes_h[s], flags)
+            } else {
+                extract_frame(lib, start + g, sizes_w[s], sizes_h[s], flags)
+            }
+            let .Some((frame, id)) = fetched else {
+                set_last_error(ERR_INVALID_DATA)
+                return written.to_u32()
+            }
+            let mono_len: u64 = match frame.mono_xor {
+                .Some(v) => v.len()
+                .None => 0u64
+            }
+            let used = frame.raw_data.len() + frame.bgra_pixels.len() + frame.and_mask.len() + mono_len
+            if used > remaining {
+                set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                return written.to_u32()
+            }
+            remaining -= used
+            f_data.push(move frame)
+            f_ids.push(id)
+        }
+        // Publish complete group only (unreturned handles never escape).
+        let handles = Vec.with_capacity<u64>(per_group)
+        // Consume f_data from the end into a reversed array, or pop cleanly.
+        let s_idx = per_group
+        while s_idx > 0u64 {
+            s_idx -= 1u64
+            let .Ok(fd) = try f_data.pop() else { break }
+            if out_va != 0u64 {
+                handles.push(install_image(mut state, move fd))
+            } else {
+                handles.push(0u64)
+            }
+        }
+        for s in 0u64..per_group {
+            if out_va != 0u64 {
+                let h = handles[(per_group - 1u64) - s]
+                let _ = wr_u64(out_va + (written * 8u64), h)
+            }
+            if ids_va != 0u64 {
+                let _ = wr_u32(ids_va + (written * 4u64), f_ids[s])
+            }
+            written += 1u64
+        }
+    }
+    written.to_u32()
+}
+
+priv fn extract_run_ex(
+    mut state: User32EState,
+    lib: ExtractLib,
+    index: i32,
+    large_va: u64,
+    small_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if index == -1i32 { return extract_count(lib).to_u32() }
+    if count == 0u32 || (large_va == 0u64 && small_va == 0u64) { return 0u32 }
+    let cx = sys_metric(SM_CXICON)
+    let cy = sys_metric(SM_CYICON)
+    let sx = sys_metric(SM_CXSMICON)
+    let sy = sys_metric(SM_CYSMICON)
+    if large_va == 0u64 {
+        return extract_run(mut state, lib, index, sx, sy, small_va, 0u64, count, 0u32)
+    }
+    if small_va == 0u64 {
+        return extract_run(mut state, lib, index, cx, cy, large_va, 0u64, count, 0u32)
+    }
+    let n = min_u64(extract_count(lib), count.to_u64())
+    if n == 0u64 || !valid_extract_outputs(large_va, small_va, n, 8u64) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let buf_va = scratch_alloc(mut state, n * 16u64, true)
+    if buf_va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    let pcx = (cx.cast_unsigned() & 0xFFFFu32) | ((sx.cast_unsigned() & 0xFFFFu32) << 16u32)
+    let pcy = (cy.cast_unsigned() & 0xFFFFu32) | ((sy.cast_unsigned() & 0xFFFFu32) << 16u32)
+    let got = extract_run(
+        mut state, lib, index, pcx.cast_signed(), pcy.cast_signed(),
+        buf_va, 0u64, (n * 2u64).to_u32(), 0u32,
+    )
+    if (got & 1u32) != 0u32 {
+        let odd = rd_u64(buf_va + ((got - 1u32).to_u64() * 8u64)) ?? 0u64
+        let _ = destroy_icon_or_cursor_impl(mut state, odd)
+    }
+    let pairs = (got / 2u32).to_u64()
+    for i in 0u64..pairs {
+        let lh = rd_u64(buf_va + (i * 16u64)) ?? 0u64
+        let sh = rd_u64(buf_va + (i * 16u64) + 8u64) ?? 0u64
+        let _ = wr_u64(large_va + (i * 8u64), lh)
+        let _ = wr_u64(small_va + (i * 8u64), sh)
+    }
+    scratch_free(mut state, buf_va)
+    if count == 1u32 { got & 0xFFFF_FFFEu32 } else { got / 2u32 }
+}
+
+pub fn fn_private_extract_icons_w(
+    mut state: User32EState,
+    name_va: u64,
+    index: i32,
+    cx: i32,
+    cy: i32,
+    out_va: u64,
+    ids_va: u64,
+    count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    match extract_open(name_va, false) {
+        .Ok(lib) => extract_run(mut state, lib, index, cx, cy, out_va, ids_va, count, flags)
+        .Err(ret) => ret
+    }
+}
+
+pub fn fn_private_extract_icons_a(
+    mut state: User32EState,
+    name_va: u64,
+    index: i32,
+    cx: i32,
+    cy: i32,
+    out_va: u64,
+    ids_va: u64,
+    count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    match extract_open(name_va, true) {
+        .Ok(lib) => extract_run(mut state, lib, index, cx, cy, out_va, ids_va, count, flags)
+        .Err(ret) => ret
+    }
+}
+
+pub fn fn_private_extract_icon_ex_w(
+    mut state: User32EState,
+    name_va: u64,
+    index: i32,
+    large_va: u64,
+    small_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    match extract_open(name_va, false) {
+        .Ok(lib) => extract_run_ex(mut state, lib, index, large_va, small_va, count)
+        .Err(ret) => ret
+    }
+}
+
+pub fn fn_private_extract_icon_ex_a(
+    mut state: User32EState,
+    name_va: u64,
+    index: i32,
+    large_va: u64,
+    small_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    match extract_open(name_va, true) {
+        .Ok(lib) => extract_run_ex(mut state, lib, index, large_va, small_va, count)
+        .Err(ret) => ret
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DrawIcon / DrawIconEx (`misc/gdi32/icon_draw.rs`, re-exported by `cursor.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn blend_ch(src: u8, dst: u8, a: u8) -> u8 {
+    let au = a.to_u32()
+    let s = ((src.to_u32() * au) + 127u32) / 255u32
+    let d = ((dst.to_u32() * (255u32 - au)) + 127u32) / 255u32
+    let sum = s + d
+    if sum > 255u32 { 255u8 } else { sum.to_u8() }
+}
+
+/// Evaluate one destination RGBA pixel (`[r, g, b, a]`) of `DrawIconEx`
+/// (`misc/gdi32/icon_draw.rs::Frame::pixel`).
+pub fn draw_icon_blend_pixel(
+    frame: IconFrame,
+    x: u64,
+    y: u64,
+    under: [u8; 4],
+    mode: u32,
+    alpha: bool,
+) -> [u8; 4] {
+    let w = frame.width.to_u64()
+    let mask_stride = div_ceil_16_bytes(w)
+    let sh = (7u64 - (x & 7u64)).to_u8()
+    let bit = (frame.and_mask[(y * mask_stride) + (x / 8u64)] >> sh) & 1u8
+    let mask = wrap_sub_u8(0u8, bit)
+    if mode == DI_MASK { return [mask, mask, mask, 255u8] }
+    if mode == 0u32 { return under }
+    let off = 4u64 * ((y * w) + x)
+    let b = frame.bgra[off]
+    let g = frame.bgra[off + 1u64]
+    let r = frame.bgra[off + 2u64]
+    let a = frame.bgra[off + 3u64]
+    if alpha {
+        return [
+            blend_ch(r, under[0], a)
+            blend_ch(g, under[1], a)
+            blend_ch(b, under[2], a)
+            blend_ch(255u8, under[3], a)
+        ]
+    }
+    if mode == DI_IMAGE { return [r, g, b, 255u8] }
+    [
+        (under[0] & mask) ^ r
+        (under[1] & mask) ^ g
+        (under[2] & mask) ^ b
+        if bit != 0u8 { under[3] } else { 255u8 }
+    ]
+}
+
+/// True iff `frame` uses straight-BGRA source-over blending (32-bpp with at least one nonzero alpha).
+pub fn icon_frame_has_alpha(frame: IconFrame) -> bool {
+    if frame.depth != 32u16 { return false }
+    let i: u64 = 0u64
+    while i + 4u64 <= frame.bgra.len() {
+        if frame.bgra[i + 3u64] != 0u8 { return true }
+        i += 4u64
+    }
+    false
+}
+
+/// Win32 `DrawIcon(hDC, X, Y, hIcon)`.
+pub fn fn_draw_icon(
+    mut state: User32EState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    icon: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    fn_draw_icon_ex(mut state, hdc, x, y, icon, 0i32, 0i32, 0u32, 0u64, DI_NORMAL | DI_COMPAT | DI_DEFAULTSIZE)
+}
+
+/// Win32 `DrawIconEx(hdc, xLeft, yTop, hIcon, cxWidth, cyWidth, istepIfAniCur, hbrFlickerFreeDraw, diFlags)`.
+pub fn fn_draw_icon_ex(
+    mut state: User32EState,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    icon: u64,
+    width_in: i32,
+    height_in: i32,
+    step: u32,
+    brush: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let resolved = User32EHost.host_icon_step(icon, step)
+    let .Some(frame) = icon_frame_snapshot(mut state, resolved) else {
+        set_last_error(ERR_INVALID_ICON_HANDLE)
+        return WIN_FALSE
+    }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let mask_stride = div_ceil_16_bytes(w)
+    if w == 0u64 || h == 0u64 || w > 0x7FFF_FFFFu64 || h > 0x7FFF_FFFFu64
+        || frame.bgra.len() != (w * h * 4u64)
+        || frame.and_mask.len() != (mask_stride * h)
+    {
+        set_last_error(ERR_INVALID_ICON_HANDLE)
+        return WIN_FALSE
+    }
+    let width = if width_in != 0i32 {
+        width_in
+    } else if (flags & DI_DEFAULTSIZE) != 0u32 {
+        sys_metric(SM_CXICON)
+    } else {
+        frame.width.cast_signed()
+    }
+    let height = if height_in != 0i32 {
+        height_in
+    } else if (flags & DI_DEFAULTSIZE) != 0u32 {
+        sys_metric(SM_CYICON)
+    } else {
+        frame.height.cast_signed()
+    }
+    let r = User32EHost.gdi_draw_icon_frame(hdc, x, y, width, height, brush, flags, frame)
+    if r < 0i32 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN_FALSE
+    }
+    r
+}

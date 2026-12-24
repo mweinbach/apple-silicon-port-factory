@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dialog.rs and
+// crates/win32-rt/src/user32/dialog/{aliases,encoding,wow}.rs,
+// adapted from Wine 12.0-rc2 dlls/user32/{dialog,defdlg,winproc}.c,
+// dlls/user32/controls.h, and dlls/win32u/sysparams.c.
+// Copyright 1993, 1994, 1996, 2000 Alexandre Julliard,
+// 1995 Martin von Loewis, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `DLGTEMPLATE`/`DLGTEMPLATEEX` binary parser, dialog font base units,
+/// `GetDialogBaseUnits`, `MapDialogRect`, opposite-encoding `DWLP_DLGPROC`
+/// procedure aliases, ANSI dialog W-to-A marshaling, and Win64 `DIALOGINFO`
+/// WOW handler helpers.
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// DLGTEMPLATE / DLGTEMPLATEEX binary parser (unaligned-safe, page-checked)
+// ---------------------------------------------------------------------------
+
+priv enum TemplateClass {
+    DefaultDialog
+    Atom { pub ord: u16 }
+    Name { pub units: Vec<u16> }
+}
+
+priv struct ParsedItem {
+    pub help_id: u32
+    pub style: u32
+    pub ex_style: u32
+    pub x: i16
+    pub y: i16
+    pub cx: i16
+    pub cy: i16
+    pub id: u32
+    pub class: TemplateClass
+    pub title: Vec<u16>
+    pub extra_ptr: u64
+}
+
+priv struct ParsedTemplate {
+    pub help_id: u32
+    pub menu_ord: Option<u16>
+    pub menu_name: Vec<u16>
+    pub font: Option<Vec<u8>>
+    pub style: u32
+    pub ex_style: u32
+    pub x: i16
+    pub y: i16
+    pub cx: i16
+    pub cy: i16
+    pub class: TemplateClass
+    pub title: Vec<u16>
+    pub items: Vec<ParsedItem>
+}
+
+@derive(Copy)
+pub struct TemplateCursor {
+    pub base: u64
+    pub off: u64
+    pub limit: u64
+    pub checked: u64
+}
+
+pub fn TemplateCursor.new(
+    base: u64,
+    limit_opt: Option<u64>,
+) -> TemplateCursor needs { User32EHost } {
+    let limit = limit_opt ?? std.u64.MAX
+    if limit != 0u64 && valid_accessible(base, 1u64, false) {
+        if User32EHost.heap_size(base) is .Some(sz) {
+            limit = min_u64(limit, sz)
+        }
+    } else {
+        limit = 0u64
+    }
+    TemplateCursor { base, off: 0u64, limit, checked: 0u64 }
+}
+
+priv fn tcur_check(mut cur: TemplateCursor, need: u64) -> bool needs { User32EHost } {
+    let .Some(end) = checked_add64(cur.off, need) else { return false }
+    if end > cur.limit { return false }
+    if end > cur.checked {
+        let .Some(addr) = checked_add64(cur.base, cur.checked) else { return false }
+        let page = 4096u64 - (addr & 4095u64)
+        let span = max_u64(end - cur.checked, page)
+        let length = min_u64(span, cur.limit - cur.checked)
+        if !valid_accessible(addr, length, false) { return false }
+        cur.checked += length
+    }
+    true
+}
+
+priv fn tcur_read_u8(
+    mut cur: TemplateCursor,
+) -> Option<u8> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !tcur_check(mut cur, 1u64) { return .None }
+    let v = rd_u8(cur.base + cur.off)?
+    cur.off += 1u64
+    .Some(v)
+}
+
+priv fn tcur_read_u16(
+    mut cur: TemplateCursor,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !tcur_check(mut cur, 2u64) { return .None }
+    let v = rd_u16(cur.base + cur.off)?
+    cur.off += 2u64
+    .Some(v)
+}
+
+priv fn tcur_read_i16(
+    mut cur: TemplateCursor,
+) -> Option<i16> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    .Some(u16_to_i16(tcur_read_u16(mut cur)?))
+}
+
+priv fn tcur_read_u32(
+    mut cur: TemplateCursor,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !tcur_check(mut cur, 4u64) { return .None }
+    let v = rd_u32(cur.base + cur.off)?
+    cur.off += 4u64
+    .Some(v)
+}
+
+priv fn tcur_align_dword(mut cur: TemplateCursor) -> bool needs { User32EHost } {
+    let .Some(padded) = checked_add64(cur.off, 3u64) else { return false }
+    let aligned = padded & 0xFFFF_FFFF_FFFF_FFFCu64
+    let pad = aligned - cur.off
+    if !tcur_check(mut cur, pad) { return false }
+    cur.off += pad
+    true
+}
+
+priv fn tcur_read_wide_z(
+    mut cur: TemplateCursor,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let out = Vec.new<u16>()
+    for _i in 0u64..MAX_TEMPLATE_STR_LEN {
+        let u = tcur_read_u16(mut cur)?
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn tcur_read_sz_or_ord(
+    mut cur: TemplateCursor,
+) -> Option<(Option<u16>, Vec<u16>)> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let first = tcur_read_u16(mut cur)?
+    if first == 0x0000u16 {
+        return .Some((.None, []))
+    }
+    if first == 0xFFFFu16 {
+        let ord = tcur_read_u16(mut cur)?
+        return .Some((.Some(ord), []))
+    }
+    let out = Vec.new<u16>()
+    out.push(first)
+    for _i in 1u64..MAX_TEMPLATE_STR_LEN {
+        let u = tcur_read_u16(mut cur)?
+        if u == 0u16 { return .Some((.None, move out)) }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn predefined_control_class_name(ord: u16) -> Option<str> {
+    match ord {
+        0x0080u16 => .Some("Button")
+        0x0081u16 => .Some("Edit")
+        0x0082u16 => .Some("Static")
+        0x0083u16 => .Some("ListBox")
+        0x0084u16 => .Some("ScrollBar")
+        0x0085u16 => .Some("ComboBox")
+        _ => .None
+    }
+}
+
+priv fn parse_dialog_template(
+    mut state: User32EState,
+    base: u64,
+    limit: Option<u64>,
+) -> Option<ParsedTemplate> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if base == 0u64 { return .None }
+    let cur = TemplateCursor.new(base, limit)
+    if !tcur_check(mut cur, 4u64) { return .None }
+    let w0 = rd_u16(base)?
+    let w1 = rd_u16(base + 2u64)?
+    let is_ex = if w1 == 0xFFFFu16 {
+        if w0 != 1u16 { return .None }
+        true
+    } else {
+        false
+    }
+
+    let help_id: u32 = 0u32
+    let ex_style: u32 = 0u32
+    let style: u32 = 0u32
+    let cdit: u16 = 0u16
+    let x: i16 = 0i16
+    let y: i16 = 0i16
+    let cx: i16 = 0i16
+    let cy: i16 = 0i16
+    if is_ex {
+        let _ver = tcur_read_u16(mut cur)?
+        let _sig = tcur_read_u16(mut cur)?
+        help_id = tcur_read_u32(mut cur)?
+        ex_style = tcur_read_u32(mut cur)?
+        style = tcur_read_u32(mut cur)?
+        cdit = tcur_read_u16(mut cur)?
+        x = tcur_read_i16(mut cur)?
+        y = tcur_read_i16(mut cur)?
+        cx = tcur_read_i16(mut cur)?
+        cy = tcur_read_i16(mut cur)?
+    } else {
+        style = tcur_read_u32(mut cur)?
+        ex_style = tcur_read_u32(mut cur)?
+        cdit = tcur_read_u16(mut cur)?
+        x = tcur_read_i16(mut cur)?
+        y = tcur_read_i16(mut cur)?
+        cx = tcur_read_i16(mut cur)?
+        cy = tcur_read_i16(mut cur)?
+    }
+    if cdit.to_u64() > MAX_DIALOG_ITEMS { return .None }
+
+    let menu_pair = tcur_read_sz_or_ord(mut cur)?
+    let menu_ord = menu_pair.0
+    let menu_name = move menu_pair.1
+
+    let cls_pair = tcur_read_sz_or_ord(mut cur)?
+    let class = if cls_pair.0 is .Some(ord) {
+        TemplateClass.Atom { ord }
+    } else if cls_pair.1.is_empty() {
+        TemplateClass.DefaultDialog
+    } else {
+        TemplateClass.Name { units: move cls_pair.1 }
+    }
+
+    let title = tcur_read_wide_z(mut cur)?
+
+    let font: Option<Vec<u8>> = if (style & DS_SETFONT) == 0u32 {
+        .None
+    } else {
+        let point_size = tcur_read_u16(mut cur)?
+        if point_size == 0x7FFFu16 {
+            let m_va = scratch_alloc(mut state, 504u64, true)
+            if m_va == 0u64 {
+                .None
+            } else {
+                let _ = wr_u32(m_va, 504u32)
+                let ok = to_i32(User32EHost.call_sys(.SystemParametersInfoW, 0x29u64, 504u64, m_va, 0u64))
+                let res: Option<Vec<u8>> = if ok != WIN_FALSE {
+                    rd_bytes(m_va + 408u64, 92u64)
+                } else {
+                    .None
+                }
+                scratch_free(mut state, m_va)
+                move res
+            }
+        } else {
+            let lf = Vec.zeroed_u8(92u64)
+            let pixels = mul_div_i32(u16_to_i16(point_size).to_i32(), sys_dpi().cast_signed(), 72i32)
+            let weight: u16 = 0u16
+            let italic: u8 = 0u8
+            let charset: u8 = 1u8 // DEFAULT_CHARSET
+            if is_ex {
+                weight = tcur_read_u16(mut cur)?
+                italic = tcur_read_u8(mut cur)?
+                charset = tcur_read_u8(mut cur)?
+            }
+            let face = tcur_read_wide_z(mut cur)?
+            {
+                let lfv = lf.view_of_mut()
+                put_le_u32(mut lfv, 0u64, wrap_neg_i32(pixels).cast_unsigned())
+                lfv[26u64] = 2u8 // PROOF_QUALITY
+                if is_ex {
+                    put_le_u32(mut lfv, 16u64, weight.to_u32())
+                    lfv[20u64] = italic
+                }
+                lfv[23u64] = charset
+                let face_n = min_u64(face.len(), 31u64)
+                for i in 0u64..face_n {
+                    put_le_u16(mut lfv, 28u64 + (i * 2u64), face[i])
+                }
+            }
+            .Some(move lf)
+        }
+    }
+
+    let items = Vec.with_capacity<ParsedItem>(cdit.to_u64())
+    for _i in 0u64..cdit.to_u64() {
+        if !tcur_align_dword(mut cur) { return .None }
+        let i_help: u32 = 0u32
+        let i_ex: u32 = 0u32
+        let i_style: u32 = 0u32
+        let ix: i16 = 0i16
+        let iy: i16 = 0i16
+        let icx: i16 = 0i16
+        let icy: i16 = 0i16
+        let iid: u32 = 0u32
+        if is_ex {
+            i_help = tcur_read_u32(mut cur)?
+            i_ex = tcur_read_u32(mut cur)?
+            i_style = tcur_read_u32(mut cur)?
+            ix = tcur_read_i16(mut cur)?
+            iy = tcur_read_i16(mut cur)?
+            icx = tcur_read_i16(mut cur)?
+            icy = tcur_read_i16(mut cur)?
+            iid = tcur_read_u32(mut cur)?
+        } else {
+            i_style = tcur_read_u32(mut cur)?
+            i_ex = tcur_read_u32(mut cur)?
+            ix = tcur_read_i16(mut cur)?
+            iy = tcur_read_i16(mut cur)?
+            icx = tcur_read_i16(mut cur)?
+            icy = tcur_read_i16(mut cur)?
+            iid = tcur_read_u16(mut cur)?.to_u32()
+        }
+
+        let icls_pair = tcur_read_sz_or_ord(mut cur)?
+        let item_class = if icls_pair.0 is .Some(ord) {
+            TemplateClass.Atom { ord }
+        } else if !icls_pair.1.is_empty() {
+            TemplateClass.Name { units: move icls_pair.1 }
+        } else {
+            return .None
+        }
+
+        let ititle_pair = tcur_read_sz_or_ord(mut cur)?
+        let ititle = move ititle_pair.1
+        if ititle_pair.0 is .Some(id) {
+            if id != 0u16 {
+                ititle.push(0xFFFFu16)
+                ititle.push(id)
+            }
+        }
+
+        let extra_count = tcur_read_u16(mut cur)?.to_u64()
+        let payload_len = if extra_count == 0u64 {
+            0u64
+        } else if is_ex {
+            extra_count
+        } else {
+            if extra_count < 2u64 { return .None }
+            extra_count - 2u64
+        }
+        let extra_ptr = if payload_len > 0u64 {
+            if !tcur_check(mut cur, payload_len) { return .None }
+            let p = cur.base + cur.off
+            cur.off += payload_len
+            p
+        } else {
+            0u64
+        }
+
+        items.push(ParsedItem {
+            help_id: i_help
+            style: i_style
+            ex_style: i_ex
+            x: ix
+            y: iy
+            cx: icx
+            cy: icy
+            id: iid
+            class: move item_class
+            title: move ititle
+            extra_ptr
+        })
+    }
+
+    .Some(ParsedTemplate {
+        help_id
+        menu_ord
+        menu_name: move menu_name
+        font: move font
+        style
+        ex_style
+        x
+        y
+        cx
+        cy
+        class: move class
+        title: move title
+        items: move items
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dialog base units & MapDialogRect
+// ---------------------------------------------------------------------------
+
+priv fn dialog_font_units(font: u64) -> Option<(i32, i32)> needs { User32EHost } {
+    let dc = gdi1(.CreateCompatibleDC, 0u64)
+    if dc == 0u64 { return .None }
+    let old = if font != 0u64 { gdi2(.SelectObject, dc, font) } else { 0u64 }
+    let dims = User32EHost.gdi_get_char_dimensions(dc)
+    if old != 0u64 {
+        let _ = gdi2(.SelectObject, dc, old)
+    }
+    let _ = gdi1(.DeleteDC, dc)
+    if dims is .Some(pair) {
+        if pair.0 > 0i32 && pair.1 > 0i32 {
+            return .Some(pair)
+        }
+    }
+    .None
+}
+
+/// `GetDialogBaseUnits() -> LONG` (packed `u32`).
+pub fn fn_get_dialog_base_units(mut state: User32EState) -> u32 needs { User32EHost } {
+    let base = if state.system_base_units is .Some(u) {
+        u
+    } else {
+        let u = dialog_font_units(0u64) ?? (8i32, 16i32)
+        state.system_base_units = .Some(u)
+        u
+    }
+    let dpi = sys_dpi().cast_signed()
+    let sx = mul_div_i32(base.0, dpi, 96i32).cast_unsigned() & 0xFFFFu32
+    let sy = mul_div_i32(base.1, dpi, 96i32).cast_unsigned() & 0xFFFFu32
+    sx | (sy << 16u32)
+}
+
+/// `MapDialogRect(hDlg, lpRect) -> BOOL`.
+pub fn fn_map_dialog_rect(
+    state: User32EState,
+    hwnd: u64,
+    rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if rect_va == 0u64 { return WIN_FALSE }
+    let .Some(d) = state.dialogs.get_view(hwnd) else { return WIN_FALSE }
+    let bx = d.base_x
+    let by = d.base_y
+    let .Some(r) = rd_rect(rect_va) else { return WIN_FALSE }
+    let mapped = Rect.new(
+        mul_div_i32(r.left, bx, 4i32),
+        mul_div_i32(r.top, by, 8i32),
+        mul_div_i32(r.right, bx, 4i32),
+        mul_div_i32(r.bottom, by, 8i32),
+    )
+    if !wr_rect(rect_va, mapped) { return WIN_FALSE }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Opposite-encoding procedure aliases (`dialog/aliases.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn is_proc_alias(token: u64) -> bool {
+    token >= PROC_ALIAS_FIRST && token <= PROC_ALIAS_LAST
+}
+
+priv fn alias_target_key(hwnd: u64, t: ProcAliasTarget) -> str {
+    let a: u64 = if t.ansi { 1u64 } else { 0u64 }
+    let d: u64 = if t.dialog { 1u64 } else { 0u64 }
+    let s: str = ""
+    std.text.push_u64(mut s, hwnd)
+    s.push(":")
+    std.text.push_u64(mut s, t.proc_va)
+    s.push(":")
+    std.text.push_u64(mut s, a)
+    s.push(":")
+    std.text.push_u64(mut s, d)
+    move s
+}
+
+priv fn alias_target_valid(state: User32EState, t: ProcAliasTarget) -> bool needs { User32EHost } {
+    if t.proc_va == 0u64 || is_proc_alias(t.proc_va) { return false }
+    if t.dialog {
+        return valid_dialog_proc(state, t.proc_va)
+    }
+    User32EHost.is_typed_wndproc(t.proc_va)
+        || (User32EHost.has_guest_dispatcher() && User32EHost.is_validated_wndproc(t.proc_va))
+}
+
+pub fn proc_alias(
+    mut state: User32EState,
+    hwnd: u64,
+    target: ProcAliasTarget,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !alias_target_valid(state, target) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let key = alias_target_key(hwnd, target)
+    if state.aliases_by_key.lookup(key) is .Some(tok) {
+        return tok
+    }
+    if state.next_proc_alias > PROC_ALIAS_LAST {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let tok = state.next_proc_alias
+    state.next_proc_alias = tok + 1u64
+    state.aliases_by_key.insert(move key, tok)
+    state.aliases_by_tok.insert(tok, (hwnd, target))
+    tok
+}
+
+pub fn unwrap_proc_alias(
+    state: User32EState,
+    hwnd: u64,
+    token: u64,
+) -> Option<ProcAliasTarget> needs { User32EHost } {
+    if !is_proc_alias(token) { return .None }
+    let entry = state.aliases_by_tok.lookup(token)?
+    if entry.0 != hwnd && entry.0 != 0u64 { return .None }
+    if !alias_target_valid(state, entry.1) { return .None }
+    .Some(entry.1)
+}
+
+pub fn aliases_forget(mut state: User32EState, hwnd: u64) {
+    let drop_toks = Vec.new<u64>()
+    let drop_keys = Vec.new<str>()
+    let keys = state.aliases_by_tok.keys_view()
+    for i in 0u64..keys.len() {
+        let tok = keys[i]
+        if state.aliases_by_tok.lookup(tok) is .Some(entry) {
+            if entry.0 == hwnd {
+                drop_toks.push(tok)
+                drop_keys.push(alias_target_key(hwnd, entry.1))
+            }
+        }
+    }
+    for i in 0u64..drop_toks.len() {
+        let _ = state.aliases_by_tok.remove(drop_toks[i])
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = state.aliases_by_key.remove(drop_keys[i])
+    }
+}
+
+pub fn call_proc_alias(
+    state: User32EState,
+    proc_tok: u64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+    ansi: bool,
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !is_proc_alias(proc_tok) { return .None }
+    let .Some(target) = unwrap_proc_alias(state, hwnd, proc_tok) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Some(0i64)
+    }
+    if !User32EHost.window_exists(hwnd) || !User32EHost.can_invoke_guest_hooks() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Some(0i64)
+    }
+    .Some(User32EHost.dispatch_converted_proc(target.proc_va, hwnd, msg, wp, lp, ansi, target.ansi))
+}
+
+/// `GetWindowLongPtr`/`SetWindowLongPtr` hook for `DWLP_DLGPROC`.
+pub fn proc_slot(
+    mut state: User32EState,
+    hwnd: u64,
+    value: Option<i64>,
+    ansi: bool,
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let win = User32EHost.window_snap(hwnd)?
+    if win.class_atom != ATOM_DIALOG { return .None }
+    let old = User32EHost.read_window_extra_u64(hwnd, DWLP_DLGPROC.to_u64())?
+    let cur_proc_ansi = false
+    {
+        let .Some(d) = state.dialogs.get_view(hwnd) else { return .None }
+        if !d.has_unicode_override { return .None }
+        cur_proc_ansi = d.proc_ansi
+    }
+    let previous = if old == 0u64 || cur_proc_ansi == ansi {
+        old
+    } else {
+        let alias = proc_alias(mut state, hwnd, ProcAliasTarget { proc_va: old, ansi: cur_proc_ansi, dialog: true })
+        if alias == 0u64 { return .Some(0i64) }
+        alias
+    }
+    if value is .Some(val_i) {
+        let val = val_i.cast_unsigned()
+        let next = val
+        let target_ansi = ansi
+        if is_proc_alias(val) {
+            let .Some(t) = unwrap_proc_alias(state, hwnd, val) else {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return .Some(0i64)
+            }
+            if !t.dialog {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return .Some(0i64)
+            }
+            next = t.proc_va
+            target_ansi = t.ansi
+        }
+        if !User32EHost.write_window_extra_u64(hwnd, DWLP_DLGPROC.to_u64(), next) {
+            return .None
+        }
+        if state.dialogs.remove(hwnd) is .Some(entry) {
+            let ent = entry
+            ent.proc_ansi = target_ansi
+            state.dialogs.insert(hwnd, ent)
+        }
+        set_last_error(ERR_SUCCESS)
+    }
+    .Some(previous.cast_signed())
+}
+
+priv fn raw_dialog_proc(hwnd: u64) -> u64 needs { User32EHost } {
+    User32EHost.read_window_extra_u64(hwnd, DWLP_DLGPROC.to_u64()) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// ANSI built-in dialog encoding bridge (`dialog/encoding.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn default_ansi_dialog_proc(
+    mut state: User32EState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if msg == WM_SETTEXT && lp != 0i64 {
+        let .Some(text) = read_guest_text(lp.cast_unsigned(), true, MAX_CONVERT_UNITS) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let wide_va = scratch_str_w(mut state, text)
+        if wide_va == 0u64 { return 0i64 }
+        let r = User32EHost.def_window_proc(false, hwnd, msg, wp, wide_va.cast_signed())
+        scratch_free(mut state, wide_va)
+        return r
+    }
+    User32EHost.def_window_proc(true, hwnd, msg, wp, lp)
+}
+
+priv fn invoke_ansi_target(
+    mut state: User32EState,
+    target_proc: u64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if target_proc == 0u64 {
+        fn_def_dlg_proc_a(mut state, hwnd, msg, wp, lp)
+    } else {
+        User32EHost.dispatch_wndproc(target_proc, hwnd, msg, wp, lp)
+    }
+}
+
+/// Marshal an internally wide window message to an ANSI target procedure
+/// (`target_proc == 0` invokes `fn_def_dlg_proc_a`).
+pub fn dispatch_wide_to_ansi(
+    mut state: User32EState,
+    target_proc: u64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (msg == WM_SETTEXT
+        || msg == EM_REPLACESEL
+        || msg == WM_SETTINGCHANGE
+        || msg == WM_DEVMODECHANGE
+        || msg == CB_DIR
+        || msg == LB_DIR
+        || msg == LB_ADDFILE) && lp != 0i64
+    {
+        let .Some(units) = read_guest_wide_units(lp.cast_unsigned(), MAX_CONVERT_UNITS) else {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let s = utf16_units_to_str_lossy(units.view_of())
+        let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+        buf.push_str(s)
+        buf.push_byte(0u8)
+        let va = scratch_bytes(mut state, buf.view_of())
+        if va == 0u64 { return 0i64 }
+        let r = invoke_ansi_target(mut state, target_proc, hwnd, msg, wp, va.cast_signed())
+        scratch_free(mut state, va)
+        return r
+    }
+    if (msg == WM_GETTEXT || msg == WM_ASKCBFORMATNAME) && wp != 0u64 && lp != 0i64 {
+        if wp > MAX_CONVERT_UNITS || !valid_buffer(lp.cast_unsigned(), wp * 2u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let cap = min_u64(wp * 3u64, MAX_CONVERT_UNITS)
+        let va = scratch_alloc(mut state, cap, true)
+        if va == 0u64 { return 0i64 }
+        let n = invoke_ansi_target(mut state, target_proc, hwnd, msg, cap, va.cast_signed())
+        let raw_opt = rd_bytes(va, cap)
+        scratch_free(mut state, va)
+        let .Some(raw) = raw_opt else { return 0i64 }
+        let limit = if msg == WM_GETTEXT {
+            if n < 0i64 { 0u64 } else { n.to_u64() }
+        } else {
+            cap
+        }
+        let scan_end = min_u64(cap, limit)
+        let len = scan_end
+        for i in 0u64..scan_end {
+            if raw[i] == 0u8 {
+                len = i
+                break
+            }
+        }
+        let text = if (try std.text.from_utf8_slice(raw.view_range(0u64, len))) is .Ok(ok_s) {
+            move ok_s
+        } else {
+            let tmp = Vec.with_capacity<u16>(len)
+            for i in 0u64..len {
+                let b = raw[i]
+                tmp.push(if b < 0x80u8 { b.to_u16() } else { 0xFFFDu16 })
+            }
+            utf16_units_to_str_lossy(tmp.view_of())
+        }
+        if !valid_buffer(lp.cast_unsigned(), wp * 2u64, true) {
+            set_last_error(ERR_NOACCESS)
+            return 0i64
+        }
+        let written: u64 = 0u64
+        for cp in text.chars() {
+            let need: u64 = if cp <= 0xFFFFu32 { 1u64 } else { 2u64 }
+            if written + need >= wp { break }
+            if cp <= 0xFFFFu32 {
+                let _ = wr_u16(lp.cast_unsigned() + (written * 2u64), cp.to_u16())
+                written += 1u64
+            } else {
+                let adj = cp - 0x1_0000u32
+                let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                let _ = wr_u16(lp.cast_unsigned() + (written * 2u64), hi)
+                let _ = wr_u16(lp.cast_unsigned() + ((written + 1u64) * 2u64), lo)
+                written += 2u64
+            }
+        }
+        let _ = wr_u16(lp.cast_unsigned() + (written * 2u64), 0u16)
+        if msg == WM_GETTEXT { return written.cast_signed() }
+        return n
+    }
+    invoke_ansi_target(mut state, target_proc, hwnd, msg, wp, lp)
+}
+
+/// Dispatch an internally wide message to a built-in ANSI dialog.
+pub fn dispatch_ansi_dialog(
+    mut state: User32EState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if msg == WM_GETTEXTLENGTH {
+        return fn_def_dlg_proc_w(mut state, hwnd, msg, wp, lp)
+    }
+    dispatch_wide_to_ansi(mut state, 0u64, hwnd, msg, wp, lp)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 DIALOGINFO WOW mirror (`dialog/wow.rs`, 48 bytes)
+// ---------------------------------------------------------------------------
+
+priv fn wow_update_fields(
+    wow_va: u64,
+    ended: bool,
+    result: i64,
+    def_id: u16,
+) needs { port_guest_mem.GuestMemSys } {
+    if wow_va == 0u64 { return }
+    let res_val = if ended { result } else { def_id.to_i64() }
+    let flags_val: u32 = if ended { 1u32 } else { 0u32 }
+    let _ = wr_u64(wow_va + 32u64, res_val.cast_unsigned())
+    let _ = wr_u32(wow_va + 40u64, flags_val)
+}
+
+pub fn wow_get_info(
+    mut state: User32EState,
+    hwnd: u64,
+    create: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = User32EHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if w.tid != sys_current_tid() {
+        set_last_error(ERR_WINDOW_OF_OTHER_THREAD)
+        return 0u64
+    }
+    let focus_raw = User32EHost.call_sys(.GetFocus, 0u64, 0u64, 0u64, 0u64)
+    let focus = if focus_raw != 0u64 && User32EHost.is_child_of(focus_raw, hwnd) {
+        focus_raw
+    } else {
+        0u64
+    }
+    let menu = User32EHost.call_sys(.GetMenu, hwnd, 0u64, 0u64, 0u64)
+    let units = fn_get_dialog_base_units(mut state)
+    if create != WIN_FALSE && w.class_atom == ATOM_DIALOG && !state.dialogs.contains(hwnd) {
+        state.dialogs.insert(hwnd, DialogEntry {
+            proc_ansi: false
+            has_unicode_override: true
+            unicode_val: true
+            ended: false
+            result: 0i64
+            def_id: 0u16
+            base_x: (units & 0xFFFFu32).to_i32()
+            base_y: (units >> 16u32).to_i32()
+            font: 0u64
+            wow_va: 0u64
+        })
+    }
+    let .Some(entry) = state.dialogs.remove(hwnd) else { return 0u64 }
+    let va = entry.wow_va
+    if va == 0u64 {
+        va = scratch_alloc(mut state, DIALOGINFO_SIZE, true)
+        if va != 0u64 {
+            let _ = wr_u64(va + 8u64, entry.font)
+            let _ = wr_u32(va + 24u64, entry.base_x.cast_unsigned())
+            let _ = wr_u32(va + 28u64, entry.base_y.cast_unsigned())
+            wow_update_fields(va, entry.ended, entry.result, entry.def_id)
+            let _ = wr_u32(va + 44u64, 0u32)
+            entry.wow_va = va
+        }
+    }
+    state.dialogs.insert(hwnd, move entry)
+    if va != 0u64 {
+        let _ = wr_u64(va, focus)
+        let _ = wr_u64(va + 16u64, menu)
+    }
+    va
+}
+
+pub fn wow_run(
+    mut state: User32EState,
+    hwnd: u64,
+    owner: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = User32EHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return -1i64
+    }
+    if w.tid != sys_current_tid() {
+        set_last_error(ERR_WINDOW_OF_OTHER_THREAD)
+        return -1i64
+    }
+    if owner != 0u64 && (owner == hwnd || w.owner != owner) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i64
+    }
+    let .Some(entry) = state.dialogs.remove(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return -1i64
+    }
+    if entry.wow_va != 0u64 {
+        let info_res = (rd_u64(entry.wow_va + 32u64) ?? 0u64).cast_signed()
+        let info_flags = rd_u32(entry.wow_va + 40u64) ?? 0u32
+        if (info_flags & 1u32) != 0u32 && !entry.ended {
+            entry.ended = true
+            entry.result = info_res
+        } else if !entry.ended {
+            entry.def_id = to_u16(info_res.cast_unsigned())
+        }
+    }
+    state.dialogs.insert(hwnd, move entry)
+    let disabled = owner != 0u64
+        && to_i32(User32EHost.call_sys(.EnableWindow, owner, 0u64, 0u64, 0u64)) == WIN_FALSE
+    modal_loop(mut state, hwnd, owner, disabled)
+}

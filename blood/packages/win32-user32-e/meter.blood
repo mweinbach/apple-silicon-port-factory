@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/user32/meter.rs.
+// Handle accounting for `GetGuiResources` (Microsoft Learn "User Objects" and
+// "GDI Objects" tables). Count handles at publication and removal, not
+// references to a window, selected bitmap, cursor shape, or shared table.
+
+namespace win32_user32_e
+
+/// Record `count` newly published USER handles inside `state`.
+pub fn meter_acquired(mut state: User32EState, count: u32) {
+    if count == 0u32 { return }
+    let next = sat_add_u32(state.user_live, count)
+    state.user_live = next
+    if next > state.user_peak {
+        state.user_peak = next
+    }
+}
+
+/// Record `count` released USER handles inside `state`.
+pub fn meter_released(mut state: User32EState, count: u32) {
+    if count != 0u32 && state.user_live >= count {
+        state.user_live -= count
+    }
+}
+
+/// Current live USER handles tracked by `state`.
+pub fn meter_live_user_handles(state: User32EState) -> u32 {
+    state.user_live
+}
+
+/// Peak live USER handles tracked by `state`.
+pub fn meter_peak_user_handles(state: User32EState) -> u32 {
+    state.user_peak
+}
+
+/// Win32 `GetGuiResources(hProcess, uiFlags)`.
+/// `uiFlags`: `0` (`GR_GDIOBJECTS`), `1` (`GR_USEROBJECTS`),
+/// `2` (`GR_GDIOBJECTS_PEAK`), `4` (`GR_USEROBJECTS_PEAK`).
+/// `GR_GLOBAL` (`(HANDLE)-2`) and foreign process handles fail with
+/// `ERROR_NOT_SUPPORTED`.
+pub fn fn_get_gui_resources(
+    state: User32EState,
+    process: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if flags != 0u32 && flags != 1u32 && flags != 2u32 && flags != 4u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if process == GR_GLOBAL_HANDLE {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let pid = to_u32(User32EHost.call_sys(.GetProcessId, process, 0u64, 0u64, 0u64))
+    let cur_pid = to_u32(User32EHost.call_sys(.GetCurrentProcessId, 0u64, 0u64, 0u64, 0u64))
+    if pid == 0u32 {
+        if process != CURRENT_PROCESS_HANDLE || cur_pid != 0u32 {
+            // If host left last error unset (e.g. `.Unavailable`), report invalid handle.
+            if get_last_error() == ERR_SUCCESS {
+                set_last_error(ERR_INVALID_HANDLE)
+            }
+            return 0u32
+        }
+        // Standalone `.Unavailable` with `GetCurrentProcess()` pseudo-handle (`-1`).
+    } else if pid != cur_pid {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let result = match flags {
+        1u32 => {
+            let (extra_live, _) = User32EHost.extra_user_handle_counts()
+            sat_add_u32(state.user_live, extra_live)
+        }
+        4u32 => {
+            let (_, extra_peak) = User32EHost.extra_user_handle_counts()
+            sat_add_u32(state.user_peak, extra_peak)
+        }
+        0u32 => {
+            let (live, _) = User32EHost.gdi_gui_resource_counts()
+            live
+        }
+        _ => {
+            let (_, peak) = User32EHost.gdi_gui_resource_counts()
+            peak
+        }
+    }
+    if result == 0u32 {
+        set_last_error(ERR_SUCCESS)
+    }
+    result
+}

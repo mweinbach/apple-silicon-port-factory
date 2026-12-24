@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window/{owned,reparent}.rs, adapted
+// from Wine 12.0-rc2 dlls/user32/win.c and dlls/win32u/{window,defwnd}.c.
+// Copyright 1993, 1994, 1996 Alexandre Julliard, 1995 Alex Korobka,
+// 2022 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned popup visibility, title, icon, title-bar info, minimize, and core-window
+/// exports (`AnyPopup`, `ShowOwnedPopups`, `OpenIcon`, `SwitchToThisWindow`,
+/// `InternalGetWindowText`, `InternalGetWindowIcon`, `GetTitleBarInfo`,
+/// `CloseWindow`, `SetCoreWindow@2571`, and `#2572` `is_core_window`).
+namespace win32_user32_e
+
+/// Win32 `AnyPopup()`.
+pub fn fn_any_popup() -> i32 needs { User32EHost } {
+    let wins = User32EHost.top_level_windows()
+    for i in 0u64..wins.len() {
+        if User32EHost.window_snap(wins[i]) is .Some(w) {
+            if w.visible && w.owner != 0u64 {
+                return WIN_TRUE
+            }
+        }
+    }
+    WIN_FALSE
+}
+
+/// Win32 `ShowOwnedPopups(hWnd, fShow)`.
+pub fn fn_show_owned_popups(
+    owner: u64,
+    show: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if require_window(owner).is_none() { return WIN_FALSE }
+    let wins = User32EHost.top_level_windows()
+    let i = wins.len()
+    while i > 0u64 {
+        i -= 1u64
+        let hwnd = wins[i]
+        if User32EHost.window_snap(hwnd) is .Some(w) {
+            let notify = w.owner == owner
+                && (if show != 0i32 { w.hidden_by_owner } else { w.visible })
+            if notify {
+                let wp = if show != 0i32 { 1u64 } else { 0u64 }
+                let reason = if show != 0i32 { SW_PARENTOPENING } else { SW_PARENTCLOSING }
+                let _ = User32EHost.send_message(true, hwnd, WM_SHOWWINDOW, wp, reason)
+            }
+        }
+    }
+    WIN_TRUE
+}
+
+/// Win32 `OpenIcon(hWnd)`.
+pub fn fn_open_icon(hwnd: u64) -> i32 needs { User32EHost } {
+    if to_i32(User32EHost.call_sys(.IsIconic, hwnd, 0u64, 0u64, 0u64)) == WIN_FALSE {
+        return WIN_FALSE
+    }
+    let _ = User32EHost.call_sys(.ShowWindow, hwnd, ret_i32(SW_SHOWNORMAL), 0u64, 0u64)
+    WIN_TRUE
+}
+
+/// Win32 `SwitchToThisWindow(hwnd, fUnknown)`.
+pub fn fn_switch_to_this_window(hwnd: u64, _alt_tab: i32) needs { User32EHost } {
+    if to_i32(User32EHost.call_sys(.IsIconic, hwnd, 0u64, 0u64, 0u64)) != WIN_FALSE {
+        let _ = User32EHost.call_sys(.ShowWindow, hwnd, ret_i32(SW_RESTORE), 0u64, 0u64)
+    } else {
+        let _ = User32EHost.call_sys(.BringWindowToTop, hwnd, 0u64, 0u64, 0u64)
+    }
+}
+
+/// Win32 `InternalGetWindowText(hWnd, pString, cchMaxCount)`.
+/// Reads stored UTF-16 code units without messaging the window; truncation may
+/// split a surrogate pair (matching `window/owned.rs`).
+pub fn fn_internal_get_window_text(
+    hwnd: u64,
+    text_va: u64,
+    count: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.desktop_handle_allowed(hwnd) { return 0i32 }
+    if count <= 0i32 { return 0i32 }
+    let desktop = sys_desktop_hwnd()
+    let stored: Vec<u16> = if desktop != 0u64 && hwnd == desktop {
+        []
+    } else {
+        match User32EHost.internal_window_text(hwnd) {
+            .Some(t) => move t
+            .None => {
+                set_last_error(ERR_INVALID_WINDOW_HANDLE)
+                return 0i32
+            }
+        }
+    }
+    let max_copy = (count - 1i32).to_u64()
+    let limit = min_u64(stored.len(), max_copy)
+    let len: u64 = 0u64
+    while len < limit && stored[len] != 0u16 {
+        len += 1u64
+    }
+    let need = (len + 1u64) * 2u64
+    if !valid_buffer(text_va, need, true) {
+        set_last_error(ERR_NOACCESS)
+        return 0i32
+    }
+    let out = std.bytes.Bytes.with_capacity(need)
+    for i in 0u64..len {
+        out.push_u16_le(stored[i])
+    }
+    out.push_u16_le(0u16)
+    let _ = wr_bytes(text_va, out.view_of())
+    len.to_i32()
+}
+
+priv fn small_or_derived(big: u64, small: u64, derived: u64) -> u64 {
+    if small != 0u64 {
+        small
+    } else if derived != 0u64 {
+        derived
+    } else {
+        big
+    }
+}
+
+/// Win32 `InternalGetWindowIcon(hwnd, iconType)`.
+pub fn fn_internal_get_window_icon(
+    mut state: User32EState,
+    hwnd: u64,
+    kind: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.desktop_handle_allowed(hwnd) { return 0u64 }
+    let desktop = sys_desktop_hwnd()
+    if desktop != 0u64 && hwnd == desktop { return 0u64 }
+    let .Some(w) = require_window(hwnd) else { return 0u64 }
+    let icon = match kind {
+        1u32 => w.icon_big
+        0u32 | 2u32 => small_or_derived(w.icon_big, w.icon_small, w.icon_derived)
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    if icon == 0u64 {
+        if state.window_icons.lookup(hwnd) is .Some((b, s, d)) {
+            icon = if kind == 1u32 { b } else { small_or_derived(b, s, d) }
+        }
+    }
+    if icon == 0u64 && kind != 1u32 {
+        icon = w.class_icon_sm
+    }
+    if icon == 0u64 {
+        icon = w.class_icon
+    }
+    if icon == 0u64 {
+        icon = fn_load_icon_w(mut state, 0u64, 32512u64) // IDI_APPLICATION
+    }
+    fn_copy_icon(mut state, icon)
+}
+
+priv fn compute_title_rect(r: Rect, style: u32, exstyle: u32) -> Rect needs { User32EHost } {
+    let inset = if (style & WS_THICKFRAME) != 0u32 && (style & WS_CAPTION) != WS_DLGFRAME {
+        sys_metric(SM_CXFRAME)
+    } else if (exstyle & WS_EX_DLGMODALFRAME) != 0u32
+        || (style & (WS_DLGFRAME | WS_THICKFRAME)) == WS_DLGFRAME
+    {
+        sys_metric(SM_CXDLGFRAME)
+    } else if (style & WS_BORDER) != 0u32 || (style & (WS_CHILD | WS_POPUP)) == 0u32 {
+        sys_metric(SM_CXBORDER)
+    } else {
+        0i32
+    }
+    if (style & WS_CHILD) != 0u32 && (exstyle & WS_EX_MDICHILD) == 0u32 {
+        if (exstyle & WS_EX_CLIENTEDGE) != 0u32 {
+            inset = sat_add_i32(inset, sys_metric(SM_CXEDGE))
+        }
+        if (exstyle & WS_EX_STATICEDGE) != 0u32 {
+            inset = sat_add_i32(inset, sys_metric(SM_CXBORDER))
+        }
+    }
+    let left = sat_add_i32(r.left, inset)
+    let top = sat_add_i32(r.top, inset)
+    let right = sat_sub_i32(r.right, inset)
+    let height = if (exstyle & WS_EX_TOOLWINDOW) != 0u32 {
+        sys_metric(SM_CYSMCAPTION)
+    } else {
+        left = sat_add_i32(left, sys_metric(SM_CXSIZE))
+        sys_metric(SM_CYCAPTION)
+    }
+    Rect.new(left, top, right, sat_add_i32(top, height))
+}
+
+/// Win32 `GetTitleBarInfo(hwnd, pti)`.
+pub fn fn_get_title_bar_info(
+    hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !valid_buffer(out_va, 4u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let cb = rd_u32(out_va) ?? 0u32
+    if cb != TITLEBARINFO_SIZE.to_u32() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    if !valid_buffer(out_va, TITLEBARINFO_SIZE, true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN_FALSE
+    }
+    let .Some(win_rc) = User32EHost.window_rect_screen(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    let rect = compute_title_rect(win_rc, w.style, w.exstyle)
+    let focusable: u32 = 0x0010_0000u32
+    let invisible: u32 = 0x8000u32
+    let unavailable: u32 = 1u32
+    let s0: u32 = focusable
+    let s1: u32 = 0u32
+    let s2: u32 = 0u32
+    let s3: u32 = 0u32
+    let s4: u32 = 0u32
+    let s5: u32 = 0u32
+    if (w.style & WS_CAPTION) == 0u32 {
+        s0 |= invisible
+    } else {
+        s1 = invisible
+        if (w.style & WS_SYSMENU) == 0u32 {
+            s2 = invisible
+            s3 = invisible
+            s4 = invisible
+            s5 = invisible
+        } else {
+            if (w.style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) == 0u32 {
+                s2 = invisible
+                s3 = invisible
+            } else if (w.style & WS_MINIMIZEBOX) == 0u32 {
+                s2 = unavailable
+            } else if (w.style & WS_MAXIMIZEBOX) == 0u32 {
+                s3 = unavailable
+            }
+            if (w.exstyle & WS_EX_CONTEXTHELP) == 0u32 {
+                s4 = invisible
+            }
+            if (w.class_style & CS_NOCLOSE) != 0u32 {
+                s5 = unavailable
+            }
+        }
+    }
+    let _ = wr_u32(out_va, TITLEBARINFO_SIZE.to_u32())
+    let _ = wr_rect(out_va + 4u64, rect)
+    let _ = wr_u32(out_va + 20u64, s0)
+    let _ = wr_u32(out_va + 24u64, s1)
+    let _ = wr_u32(out_va + 28u64, s2)
+    let _ = wr_u32(out_va + 32u64, s3)
+    let _ = wr_u32(out_va + 36u64, s4)
+    let _ = wr_u32(out_va + 40u64, s5)
+    WIN_TRUE
+}
+
+/// Win32 `CloseWindow(hWnd)` — minimizes a non-child window without destroying it.
+pub fn fn_close_window(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    if (w.style & WS_CHILD) != 0u32 {
+        return WIN_FALSE
+    }
+    let _ = User32EHost.call_sys(.ShowWindow, hwnd, ret_i32(SW_MINIMIZE), 0u64, 0u64)
+    WIN_TRUE
+}
+
+/// Win32 `SetCoreWindow(hwnd, enabled)` (fixed ordinal `2571`, `NtUserSetCoreWindow`).
+pub fn fn_set_core_window(
+    hwnd: u64,
+    enabled: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = User32EHost.full_window_handle(hwnd)
+    let .Some(w) = User32EHost.window_snap(h) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let desktop = sys_desktop_hwnd()
+    if w.destroying || (desktop != 0u64 && h == desktop) || h == HWND_MESSAGE {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if !User32EHost.set_core_window(h, enabled != WIN_FALSE) {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+/// `user32.dll` ordinal `#2572` (`-noname`, `IsCoreWindow`).
+pub fn fn_is_core_window(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = User32EHost.full_window_handle(hwnd)
+    let desktop = sys_desktop_hwnd()
+    if !User32EHost.desktop_handle_allowed(h) || (desktop != 0u64 && h == desktop) {
+        return WIN_FALSE
+    }
+    match User32EHost.is_core_window(h) {
+        .Some(v) => ret_bool(v)
+        .None => {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            WIN_FALSE
+        }
+    }
+}

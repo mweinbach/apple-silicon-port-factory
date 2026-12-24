@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dialog.rs and
+// crates/win32-rt/src/user32/window/{desktop,drawing,owned,reparent,dce}.rs
+// unit tests and Wine 12.0-rc2 dlls/user32/tests/.
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Dialog, directory-dialog, and window unit tests for `win32_user32_e`
+/// (`user32.dll` slot `0x2A`).
+namespace win32_user32_e
+
+test "dialog template parsing (std, ex, unaligned, 0x7fff)" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let _ = wr_u32(sc + 376u64, 1u32) // SPI_GETNONCLIENTMETRICS ok
+        provide { MockHost(sc) } {
+            let std_t = make_std_dlg_template(true, false)
+            let raw = scratch_alloc(mut state, std_t.len() + 4u64, true)
+            let unaligned = raw + 1u64
+            assert wr_bytes(unaligned, std_t.view_of())
+            let .Some(pt) = parse_dialog_template(mut state, unaligned, .Some(std_t.len())) else {
+                assert false
+                return
+            }
+            assert pt.items.len() == 2u64
+            assert pt.font.is_some()
+            assert utf16_units_to_str_lossy(pt.title.view_of()) == "TestDlg"
+            if pt.items.get_view(1u64) is .Some(it) {
+                assert it.id == 77u32
+                assert it.extra_ptr != 0u64
+                assert (rd_u16(it.extra_ptr) ?? 0u16) == 0x1234u16
+            } else {
+                assert false
+            }
+
+            // 0x7FFF sentinel font
+            let f7 = make_std_dlg_template(true, true)
+            let f7_va = scratch_bytes(mut state, f7.view_of())
+            let .Some(pt7) = parse_dialog_template(mut state, f7_va, .Some(f7.len())) else {
+                assert false
+                return
+            }
+            assert pt7.font.is_some()
+            if pt7.font is .Some(lf) {
+                assert le_i32(lf.view_of(), 0u64) == -15i32
+            }
+
+            // DLGTEMPLATEEX
+            let ex_t = make_ex_dlg_template()
+            let ex_va = scratch_bytes(mut state, ex_t.view_of())
+            let .Some(pex) = parse_dialog_template(mut state, ex_va, .Some(ex_t.len())) else {
+                assert false
+                return
+            }
+            assert pex.help_id == 99u32
+            assert pex.menu_ord == .Some(500u16)
+            assert pex.items.len() == 1u64
+            if pex.items.get_view(0u64) is .Some(it) {
+                assert it.id == 0x12345u32
+                assert it.title.len() == 2u64 && it.title[0u64] == 0xFFFFu16 && it.title[1u64] == 42u16
+                assert (rd_u8(it.extra_ptr) ?? 0u8) == 0x99u8
+            } else {
+                assert false
+            }
+        }
+        state.destroy()
+    }
+}
+
+test "dialog base units, map rect, item_integer, defdlgproc, and items" {
+    provide { port_guest_mem.GuestMemSys } {
+        // item_integer semantics
+        assert item_integer(std.bytes.of_str("  -42abc").view_of(), true) == .Some(wrap_neg_u32(42u32))
+        assert item_integer(std.bytes.of_str("-1").view_of(), false) == .Some(0xFFFF_FFFFu32)
+        assert item_integer(std.bytes.of_str("0").view_of(), true) == .Some(0u32)
+        assert item_integer(std.bytes.of_str("2147483648").view_of(), true).is_none()
+        assert item_integer(std.bytes.of_str("-2147483648").view_of(), true) == .Some(0x8000_0000u32)
+        assert item_integer(std.bytes.of_str("   ").view_of(), true).is_none()
+
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            // Default 8x16 @ 96 DPI -> 0x0010_0008
+            assert call_name_host(mut state, "GetDialogBaseUnits", 0u64, 0u64, 0u64, 0u64) == 0x0010_0008u64
+
+            // Insert dialog entry for 0x1000
+            state.dialogs.insert(0x1000u64, DialogEntry {
+                proc_ansi: false
+                has_unicode_override: true
+                unicode_val: true
+                ended: false
+                result: 0i64
+                def_id: 0u16
+                base_x: 8i32
+                base_y: 16i32
+                font: 0xF001u64
+                wow_va: 0u64
+            })
+            let rc_va = scratch_alloc(mut state, 16u64, true)
+            assert wr_rect(rc_va, Rect.new(4i32, 8i32, 12i32, 24i32))
+            assert call_name_host(mut state, "MapDialogRect", 0x1000u64, rc_va, 0u64, 0u64) == 1u64
+            assert rd_rect(rc_va) == .Some(Rect.new(8i32, 16i32, 24i32, 48i32))
+
+            // valid_dialog_proc rejects DefDlgProcA/W handles, host thunks, and own tokens
+            assert !valid_dialog_proc(state, WNDPROC_HANDLE_DEF_DLG_W)
+            assert !valid_dialog_proc(state, WNDPROC_HANDLE_DEF_DLG_A)
+            assert !valid_dialog_proc(state, 0xDEAD_0001u64)
+            let .Some(tok_w) = export_token(15u32) else {
+                assert false
+                return
+            }
+            assert !valid_dialog_proc(state, tok_w)
+            assert valid_dialog_proc(state, 0x1_0000u64)
+
+            // DefDlgProcW: WM_GETFONT, DM_SETDEFID/DM_GETDEFID, WM_CLOSE, custom DWLP_MSGRESULT
+            assert call_name_host(mut state, "DefDlgProcW", 0x1000u64, WM_GETFONT.to_u64(), 0u64, 0u64) == 0xF001u64
+            assert call_name_host(mut state, "DefDlgProcW", 0x1000u64, DM_SETDEFID.to_u64(), 77u64, 0u64) == 1u64
+            let def_r = call_name_host(mut state, "DefDlgProcW", 0x1000u64, DM_GETDEFID.to_u64(), 0u64, 0u64)
+            assert def_r == ((DC_HASDEFID << 16u64) | 77u64)
+            let _ = wr_u64(sc + 224u64, 0x1_0000u64)
+            assert call_name_host(mut state, "DefDlgProcW", 0x1000u64, (WM_USER + 50u32).to_u64(), 0u64, 0u64) == 0xBEEFu64
+            let _ = call_name_host(mut state, "DefDlgProcW", 0x1000u64, WM_CLOSE.to_u64(), 0u64, 0u64)
+            assert (rd_u32(sc + 100u64) ?? 0u32) == WM_COMMAND
+            assert (rd_u64(sc + 104u64) ?? 0u64) == 2u64 // IDCANCEL
+
+            // Dialog item helpers
+            assert call_name_host(mut state, "GetDlgCtrlID", 0x1003u64, 0u64, 0u64, 0u64) == 100u64
+            let txt_src = scratch_bytes(mut state, std.bytes.of_str("-123").view_of())
+            let _ = wr_u8(txt_src + 4u64, 0u8)
+            let txt_va = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_bytes(txt_va, [45u8, 49u8, 50u8, 51u8, 0u8])
+            let _ = wr_u64(sc + 144u64, txt_va)
+            let ok_va = scratch_alloc(mut state, 8u64, true)
+            let val = call_name_host(mut state, "GetDlgItemInt", 0x1000u64, 100u64, ok_va, 1u64)
+            assert to_i32(val) == -123i32
+            assert (rd_u32(ok_va) ?? 0u32) == 1u32
+            assert call_name_host(mut state, "SetDlgItemInt", 0x1000u64, 100u64, 987u64, 0u64) == 1u64
+            assert read_wstr_test(sc + 1024u64, 32u64) == "987"
+            let out_w = scratch_alloc(mut state, 32u64, true)
+            assert call_name_host(mut state, "GetDlgItemTextW", 0x1000u64, 100u64, out_w, 16u64) == 4u64
+            assert read_wstr_test(out_w, 16u64) == "-123"
+            assert call_name_host(mut state, "CheckDlgButton", 0x1000u64, 1u64, 1u64, 0u64) == 1u64
+            assert call_name_host(mut state, "IsDlgButtonChecked", 0x1000u64, 1u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "CheckRadioButton", 0x1000u64, 100u64, 101u64, 101u64) == 1u64
+            assert call_name_host(mut state, "IsDlgButtonChecked", 0x1000u64, 101u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "IsDlgButtonChecked", 0x1000u64, 100u64, 0u64, 0u64) == 0u64
+
+            // Tab & group navigation
+            assert call_name_host(mut state, "GetNextDlgTabItem", 0x1000u64, 0u64, 0u64, 0u64) == 0x1001u64
+            assert call_name_host(mut state, "GetNextDlgTabItem", 0x1000u64, 0x1001u64, 0u64, 0u64) == 0x1002u64
+            assert call_name_host(mut state, "GetNextDlgTabItem", 0x1000u64, 0x1003u64, 0u64, 0u64) == 0x1001u64
+            assert call_name_host(mut state, "GetNextDlgTabItem", 0x1000u64, 0x1001u64, 1u64, 0u64) == 0x1003u64
+            assert call_name_host(mut state, "GetNextDlgGroupItem", 0x1000u64, 0x1001u64, 0u64, 0u64) == 0x1002u64
+            assert call_name_host(mut state, "GetNextDlgGroupItem", 0x1000u64, 0x1002u64, 0u64, 0u64) == 0x1001u64
+
+            // IsDialogMessageW: VK_TAB, VK_RETURN (def id), VK_ESCAPE, mnemonic '&c'
+            let _ = wr_u64(sc + 24u64, 0x1001u64)
+            let msg_va = scratch_alloc(mut state, MSG_SIZE, true)
+            assert wr_msg(msg_va, Msg { hwnd: 0x1001u64, message: WM_KEYDOWN, wparam: VK_TAB, lparam: 0i64, time: 0u32, pt: Point { x: 0i32, y: 0i32 }, l_private: 0u32 })
+            assert call_name_host(mut state, "IsDialogMessageW", 0x1000u64, msg_va, 0u64, 0u64) == 1u64
+            assert (rd_u64(sc + 256u64) ?? 0u64) == 0x1002u64
+
+            assert wr_msg(msg_va, Msg { hwnd: 0x1001u64, message: WM_KEYDOWN, wparam: VK_ESCAPE, lparam: 0i64, time: 0u32, pt: Point { x: 0i32, y: 0i32 }, l_private: 0u32 })
+            assert call_name_host(mut state, "IsDialogMessage", 0x1000u64, msg_va, 0u64, 0u64) == 1u64
+            assert (rd_u32(sc + 168u64) ?? 0u32) == 2u32
+
+            assert wr_msg(msg_va, Msg { hwnd: 0x1001u64, message: WM_SYSCHAR, wparam: 99u64, lparam: 0i64, time: 0u32, pt: Point { x: 0i32, y: 0i32 }, l_private: 0u32 })
+            assert call_name_host(mut state, "IsDialogMessageA", 0x1000u64, msg_va, 0u64, 0u64) == 1u64
+            assert (rd_u64(sc + 272u64) ?? 0u64) == 0x1002u64
+
+            // Proc alias round-trip & proc_slot
+            let tok = proc_alias(mut state, 0x1000u64, ProcAliasTarget { proc_va: 0x1_0000u64, ansi: false, dialog: true })
+            assert is_proc_alias(tok)
+            assert unwrap_proc_alias(state, 0x1000u64, tok).is_some()
+            assert unwrap_proc_alias(state, 0x2000u64, tok).is_none()
+            assert call_proc_alias(state, tok, 0x1000u64, WM_USER, 0u64, 0i64, true) == .Some(0x1234i64)
+            let prev_slot = proc_slot(mut state, 0x1000u64, .Some(0x2_0000i64), true)
+            assert prev_slot == .Some(tok.cast_signed())
+
+            // WOW mirror
+            let wi = wow_get_info(mut state, 0x1000u64, 0i32)
+            assert wi != 0u64
+            assert (rd_u64(wi + 8u64) ?? 0u64) == 0xF001u64
+            assert end_dialog_impl(mut state, 0x1000u64, 55i64) == WIN_TRUE
+            assert (rd_u32(wi + 40u64) ?? 0u32) == 1u32
+            assert (rd_u64(wi + 32u64) ?? 0u64) == 55u64
+            let _ = txt_src
+        }
+        state.destroy()
+    }
+}
+
+test "dialog creation and rollback on child failure" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let _ = wr_u64(sc + 40u64, 0x5000u64)
+        provide { MockHost(sc) } {
+            let tmpl = make_std_dlg_template(false, false)
+            let t_va = scratch_bytes(mut state, tmpl.view_of())
+            let stk = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u64(stk, 0u64)
+            let _ = wr_u64(stk + 8u64, 1u64) // AorW flag != 0 -> ANSI
+            let hdlg = call_name_args_host(mut state, "CreateDialogIndirectParamAorW",
+                Win64Args.from_regs(0u64, t_va, 0x2001u64, 0x1_0000u64, stk))
+            assert hdlg == 0x5000u64
+            assert dialog_unicode(state, hdlg) == .Some(false)
+            assert (rd_u32(sc + 288u64) ?? 0u32) == 3u32 // dialog + 2 children
+            forget_dialog(mut state, hdlg)
+            assert dialog_unicode(state, hdlg).is_none()
+
+            // Rollback when child creation fails without DS_NOFAILCREATE
+            let _ = wr_u32(sc + 296u64, 1u32)
+            let bad = call_name_args_host(mut state, "CreateDialogIndirectParamW",
+                Win64Args.from_regs(0u64, t_va, 0u64, 0u64, stk))
+            assert bad == 0u64
+            assert get_last_error() == ERR_SUCCESS
+            let _ = wr_u32(sc + 296u64, 0u32)
+
+            // Modal dialog returns 0 when GetMessageW returns 0 (WM_QUIT) and re-posts quit
+            let _ = wr_u64(sc + 192u64, t_va)
+            let _ = wr_u64(sc + 200u64, tmpl.len())
+            let mr = call_name_args_host(mut state, "DialogBoxParamA",
+                Win64Args.from_regs(0u64, 100u64, 0x2001u64, 0u64, stk))
+            assert mr == 0u64
+            assert (rd_u32(sc + 416u64) ?? 0u32) == 1u32
+        }
+        state.destroy()
+    }
+}
+
+test "directory dialogs and posted mask lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let _ = wr_u32(sc + 344u64, 1u32)
+        provide { MockHost(sc) } {
+            let spec_va = scratch_alloc(mut state, 520u64, true)
+            assert write_wide_units_z(spec_va, win32_rt_base.utf8_to_utf16_units("Q:\\User32-Dirs\\*.txt").view_of())
+            let stk = scratch_alloc(mut state, 16u64, true)
+            let _ = wr_u64(stk, DDL_DIRECTORY.to_u64())
+            assert call_name_args_host(mut state, "DlgDirListW",
+                Win64Args.from_regs(0x1000u64, spec_va, 102u64, 104u64, stk)) == 1u64
+            assert read_wstr_test(spec_va, 260u64) == "*.TXT"
+            assert read_wstr_test(sc + 1024u64, 64u64) == "q:\\user32-dirs"
+
+            // No wildcard + failed SetCurrentDirectory -> ERROR_NO_WILDCARD_CHARACTERS
+            let _ = wr_u32(sc + 344u64, 0u32)
+            assert write_wide_units_z(spec_va, win32_rt_base.utf8_to_utf16_units("Noext").view_of())
+            assert call_name_args_host(mut state, "DlgDirListW",
+                Win64Args.from_regs(0x1000u64, spec_va, 102u64, 0u64, stk)) == 0u64
+            assert get_last_error() == ERR_NO_WILDCARD_CHARACTERS
+            let _ = wr_u32(sc + 344u64, 1u32)
+
+            // DDL_POSTMSGS on combo box retains buffer until take + release
+            let spec_a = scratch_alloc(mut state, 260u64, true)
+            let _ = wr_bytes(spec_a, [78u8, 111u8, 42u8, 0u8]) // "No*"
+            let _ = wr_u64(stk, DDL_POSTMSGS.to_u64())
+            assert call_name_args_host(mut state, "DlgDirListComboBoxA",
+                Win64Args.from_regs(0x1000u64, spec_a, 103u64, 0u64, stk)) == 1u64
+            assert read_astr_test(spec_a, 260u64) == "NO*"
+            let posted_lp = (rd_u64(sc + 400u64) ?? 0u64).cast_signed()
+            assert posted_lp != 0i64
+            assert state.posted_dir_inputs.len() == 1u64
+            retain_directory_input(mut state, 0x1006u64, CB_DIR, posted_lp)
+            removed_directory_input(mut state, 0x1006u64, CB_DIR, posted_lp)
+            assert take_directory_input(mut state, 0x1006u64, CB_DIR, posted_lp)
+            release_directory_input(mut state, 0x1006u64, CB_DIR, posted_lp)
+            assert state.posted_dir_inputs.len() == 0u64
+
+            // DlgDirSelectExW: [Folder], [-q-], Noext, Example.txt
+            let sel_va = scratch_alloc(mut state, 128u64, true)
+            let _ = wr_u64(sc + 136u64, sel_va)
+            assert write_wide_units_z(sel_va, win32_rt_base.utf8_to_utf16_units("[Folder]").view_of())
+            assert call_name_host(mut state, "DlgDirSelectExW", 0x1000u64, spec_va, 260u64, 102u64) == 1u64
+            assert read_wstr_test(spec_va, 260u64) == "Folder\\"
+            assert write_wide_units_z(sel_va, win32_rt_base.utf8_to_utf16_units("[-q-]").view_of())
+            assert call_name_host(mut state, "DlgDirSelectComboBoxExW", 0x1000u64, spec_va, 260u64, 103u64) == 1u64
+            assert read_wstr_test(spec_va, 260u64) == "q:"
+            assert write_wide_units_z(sel_va, win32_rt_base.utf8_to_utf16_units("Noext").view_of())
+            assert call_name_host(mut state, "DlgDirSelectComboBoxExA", 0x1000u64, spec_a, 260u64, 103u64) == 0u64
+            assert read_astr_test(spec_a, 260u64) == "Noext."
+        }
+        state.destroy()
+    }
+}
+
+test "window desktop, drawing, dce, and owned apis" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            // Shell hook & progman/taskman/shell windows
+            assert call_name_host(mut state, "RegisterShellHookWindow", 0x2001u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "DeregisterShellHookWindow", 0x2001u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "SetShellWindowEx", 0x2001u64, 0x2002u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "GetShellWindow", 0u64, 0u64, 0u64, 0u64) == 0x2001u64
+            assert call_name_host(mut state, "SetShellWindow", 0x2003u64, 0u64, 0u64, 0u64) == 0u64
+            let _ = call_name_host(mut state, "SetProgmanWindow", 0x2001u64, 0u64, 0u64, 0u64)
+            assert call_name_host(mut state, "GetProgmanWindow", 0u64, 0u64, 0u64, 0u64) == 0x2001u64
+            let _ = call_name_host(mut state, "SetTaskmanWindow", 0x2003u64, 0u64, 0u64, 0u64)
+            assert call_name_host(mut state, "GetTaskmanWindow", 0u64, 0u64, 0u64, 0u64) == 0x2003u64
+            assert call_name_host(mut state, "SetShellChangeNotifyWindow", 0x2001u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "GetShellChangeNotifyWindow", 0u64, 0u64, 0u64, 0u64) == 0x2001u64
+            assert call_name_host(mut state, "PaintDesktop", 0x8000u64, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u32(sc + 312u64) ?? 0u32) == 1u32
+
+            // LockWindowUpdate, PrintWindow, IsWindowRedirectedForPrint, DCE
+            assert call_name_host(mut state, "LockWindowUpdate", 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "LockWindowUpdate", 0x2001u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_name_host(mut state, "LockWindowUpdate", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "IsWindowRedirectedForPrint", 0x1000u64, 0u64, 0u64, 0u64) == 0u64
+            state.print_depth.insert(0x1000u64, 1u32)
+            assert call_name_host(mut state, "IsWindowRedirectedForPrint", 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+            let _ = state.print_depth.remove(0x1000u64)
+            let _ = wr_u32(sc + 328u64, 1u32)
+            assert call_name_host(mut state, "PrintWindow", 0x1000u64, 0x8000u64, 0u64, 0u64) == 1u64
+            let dce_dc = dce_acquire(mut state, 0x1000u64, 0u64, DCX_CACHE)
+            assert dce_dc != 0u64
+            assert dce_release(mut state, dce_dc) == WIN_TRUE
+
+            // Owned popups, OpenIcon, SwitchToThisWindow, CloseWindow, InternalGetWindowText/Icon, GetTitleBarInfo
+            assert call_name_host(mut state, "AnyPopup", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "ShowOwnedPopups", 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u64(sc + 336u64) ?? 0u64) == 1u64
+            assert call_name_host(mut state, "ShowOwnedPopups", 0x1000u64, 1u64, 0u64, 0u64) == 1u64
+            assert (rd_u64(sc + 336u64) ?? 0u64) == 0u64
+            assert call_name_host(mut state, "OpenIcon", 0x2003u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "CloseWindow", 0x2001u64, 0u64, 0u64, 0u64) == 1u64
+            let _ = call_name_host(mut state, "SwitchToThisWindow", 0x2001u64, 1u64, 0u64, 0u64)
+
+            let wt_va = scratch_alloc(mut state, 64u64, true)
+            assert call_name_host(mut state, "InternalGetWindowText", 0x1000u64, wt_va, 32u64, 0u64) == 7u64
+            assert read_wstr_test(wt_va, 32u64) == "MainDlg"
+
+            let tbi_va = scratch_alloc(mut state, TITLEBARINFO_SIZE, true)
+            let _ = wr_u32(tbi_va, 16u32)
+            assert call_name_host(mut state, "GetTitleBarInfo", 0x1000u64, tbi_va, 0u64, 0u64) == 0u64
+            let _ = wr_u32(tbi_va, TITLEBARINFO_SIZE.to_u32())
+            assert call_name_host(mut state, "GetTitleBarInfo", 0x1000u64, tbi_va, 0u64, 0u64) == 1u64
+
+            // SetCoreWindow@2571, #2572 IsCoreWindow, #2005 SetChildWindowNoActivate
+            assert call_ord_host(mut state, 2571u16, 0x1000u64, 1u64, 0u64, 0u64) == 1u64
+            assert call_ord_host(mut state, 2572u16, 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "SetCoreWindow", 0x1000u64, 0u64, 0u64, 0u64) == 1u64
+            assert call_ord_host(mut state, 2572u16, 0x1000u64, 0u64, 0u64, 0u64) == 0u64
+            assert call_ord_host(mut state, 2005u16, 0x1001u64, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u32(sc + 216u64) ?? 0u32) == 1u32
+
+            forget_window(mut state, 0x2001u64)
+            assert call_name_host(mut state, "GetShellWindow", 0u64, 0u64, 0u64, 0u64) == 0u64
+        }
+        state.destroy()
+    }
+}
+
+test "create_icon, create_icon_indirect, load_bitmap, extract_ex, draw_icon" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let bits_va = scratch_alloc(mut state, 64u64, true)
+        let _ = wr_u64(sc + 448u64, bits_va)
+        let _ = wr_u32(sc + 432u64, 2u32)
+        let _ = wr_u32(sc + 436u64, 2u32)
+        let _ = wr_u16(sc + 440u64, 32u16)
+        let _ = wr_u64(sc + 456u64, 2u64)
+        provide { MockHost(sc) } {
+            // CreateIcon (2x2 monochrome, 1 plane, 1 bpp)
+            let and_va = scratch_bytes(mut state, [0u8, 0u8, 0u8, 0u8])
+            let xor_va = scratch_bytes(mut state, [0xC0u8, 0u8, 0xC0u8, 0u8])
+            let stk = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u64(stk, 1u64) // bpp = 1
+            let _ = wr_u64(stk + 8u64, and_va)
+            let _ = wr_u64(stk + 16u64, xor_va)
+            let ci = call_name_args_host(mut state, "CreateIcon",
+                Win64Args.from_regs(0u64, 2u64, 2u64, 1u64, stk))
+            assert ci != 0u64
+
+            // CreateIconIndirect with null returns 0; with valid ICONINFO succeeds
+            assert call_name_host(mut state, "CreateIconIndirect", 0u64, 0u64, 0u64, 0u64) == 0u64
+            let ii_va = scratch_alloc(mut state, ICONINFO_SIZE, true)
+            let _ = wr_u32(ii_va, 1u32) // fIcon
+            let _ = wr_u32(ii_va + 4u64, 1u32)
+            let _ = wr_u32(ii_va + 8u64, 1u32)
+            let _ = wr_u64(ii_va + 16u64, 0x8100u64) // hbmMask
+            let _ = wr_u64(ii_va + 24u64, 0x8200u64) // hbmColor
+            let cii = call_name_host(mut state, "CreateIconIndirect", ii_va, 0u64, 0u64, 0u64)
+            assert cii != 0u64
+
+            // DrawIcon
+            assert call_name_host(mut state, "DrawIcon", 0x8000u64, 1u64, 2u64, ci) == 1u64
+            assert (rd_u32(sc + 48u64) ?? 0u32) == 1u32
+
+            // LoadBitmapW OEM (OBM_CHECKBOXES = 32759)
+            let bm = call_name_host(mut state, "LoadBitmapW", 0u64, 32759u64, 0u64, 0u64)
+            assert bm != 0u64
+
+            // PrivateExtractIconExW extracts 1 large + 1 small from builtin shell32.dll
+            let sh_w = scratch_str_w(mut state, "shell32.dll")
+            let large_va = scratch_alloc(mut state, 8u64, true)
+            let small_va = scratch_alloc(mut state, 8u64, true)
+            let _ = wr_u64(stk, 1u64) // nIcons = 1
+            let ex_cnt = call_name_args_host(mut state, "PrivateExtractIconExW",
+                Win64Args.from_regs(sh_w, 0u64, large_va, small_va, stk))
+            // Win32 quirk: count == 1 with both large and small returns 2 (total handles).
+            assert ex_cnt == 2u64
+            assert (rd_u64(large_va) ?? 0u64) != 0u64
+            assert (rd_u64(small_va) ?? 0u64) != 0u64
+
+            // InternalGetWindowIcon on dialog returns 0 or fallback icon handle
+            let _ = call_name_host(mut state, "InternalGetWindowIcon", 0x1000u64, 0u64, 0u64, 0u64)
+
+            assert destroy_icon_or_cursor_impl(mut state, ci) == WIN_TRUE
+            assert destroy_icon_or_cursor_impl(mut state, cii) == WIN_TRUE
+        }
+        state.destroy()
+    }
+}

@@ -1,0 +1,1279 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{cursor,dialog,meter}.rs and
+// crates/win32-rt/src/user32/window/{desktop,drawing,owned,reparent,dce}.rs
+// unit tests and Wine 12.0-rc2 dlls/user32/tests/.
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Comprehensive unit tests for `win32_user32_e` (`user32.dll` slot `0x2A`).
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// Dispatch & buffer helpers
+// ---------------------------------------------------------------------------
+
+priv fn call_name(
+    mut state: User32EState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_ord(
+    mut state: User32EState,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_name_host(
+    mut state: User32EState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_name_args_host(
+    mut state: User32EState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn call_ord_host(
+    mut state: User32EState,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn read_wstr_test(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { User32EHost.Unavailable } {
+        let u = read_guest_wide_units(va, max_u) ?? []
+        utf16_units_to_str_lossy(u.view_of())
+    }
+}
+
+priv fn read_astr_test(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { User32EHost.Unavailable } {
+        read_guest_text(va, true, max_b) ?? ""
+    }
+}
+
+priv fn push_wstr_z(mut b: std.bytes.Bytes, s: str) {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    b.push_bytes(raw.view_of())
+}
+
+priv fn align4_bytes(mut b: std.bytes.Bytes) {
+    while (b.len() & 3u64) != 0u64 {
+        b.push_byte(0u8)
+    }
+}
+
+/// Build a valid 2x2 32-bpp BGRA icon/cursor DIB resource blob (40 + 16 + 8 = 64 bytes).
+priv fn make_2x2_icon_res() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(40u32) // biSize
+    b.push_u32_le(2u32) // biWidth
+    b.push_u32_le(4u32) // biHeight (2 * 2 for XOR + AND)
+    b.push_u16_le(1u16) // biPlanes
+    b.push_u16_le(32u16) // biBitCount
+    b.push_u32_le(BI_RGB)
+    b.push_u32_le(16u32) // biSizeImage
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    // 4 BGRA pixels (bottom-up)
+    b.push_bytes([10u8, 20u8, 30u8, 255u8])
+    b.push_bytes([40u8, 50u8, 60u8, 128u8])
+    b.push_bytes([70u8, 80u8, 90u8, 255u8])
+    b.push_bytes([100u8, 110u8, 120u8, 0u8])
+    // AND mask: 2 rows * 4 bytes (DWORD aligned)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build a valid single-entry `.ico` file wrapping `make_2x2_icon_res()`.
+priv fn make_2x2_ico_file() -> Vec<u8> {
+    let res = make_2x2_icon_res()
+    let b = std.bytes.Bytes.with_capacity(22u64 + res.len())
+    b.push_u16_le(0u16) // reserved
+    b.push_u16_le(1u16) // type = icon
+    b.push_u16_le(1u16) // count = 1
+    b.push_byte(2u8) // width
+    b.push_byte(2u8) // height
+    b.push_byte(0u8) // colors
+    b.push_byte(0u8) // reserved
+    b.push_u16_le(1u16) // planes
+    b.push_u16_le(32u16) // bpp
+    b.push_u32_le(res.len().to_u32())
+    b.push_u32_le(22u32) // offset
+    b.push_bytes(res.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build a valid 2x1 24-bpp BMP file with an explicit padding gap between DIB header and bits.
+priv fn make_2x1_bmp_with_gap(gap: u32) -> Vec<u8> {
+    let off = 54u32 + gap
+    let b = std.bytes.Bytes.with_capacity(off.to_u64() + 8u64)
+    b.push_bytes([66u8, 77u8]) // "BM"
+    b.push_u32_le(off + 8u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(off)
+    b.push_u32_le(40u32)
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(24u16)
+    b.push_u32_le(BI_RGB)
+    b.push_u32_le(8u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    for _i in 0u64..gap.to_u64() {
+        b.push_byte(0xAAu8)
+    }
+    // 2 BGR pixels + 2 padding bytes = 8 bytes
+    b.push_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build a standard `DLGTEMPLATE` with `Static`, `Edit`, and `DEFPUSHBUTTON`.
+priv fn make_std_dlg_template(set_font: bool, sentinel_7fff: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    let style = WS_POPUP | WS_CAPTION | WS_VISIBLE | (if set_font { DS_SETFONT } else { 0u32 })
+    b.push_u32_le(style)
+    b.push_u32_le(WS_EX_DLGMODALFRAME)
+    b.push_u16_le(2u16) // cdit
+    b.push_u16_le(10u16) // x
+    b.push_u16_le(20u16) // y
+    b.push_u16_le(100u16) // cx
+    b.push_u16_le(60u16) // cy
+    b.push_u16_le(0u16) // no menu
+    b.push_u16_le(0u16) // default class
+    push_wstr_z(mut b, "TestDlg")
+    if set_font {
+        if sentinel_7fff {
+            b.push_u16_le(0x7FFFu16)
+        } else {
+            b.push_u16_le(10u16) // 10pt
+            push_wstr_z(mut b, "Segoe UI")
+        }
+    }
+    // Item 0: Static
+    align4_bytes(mut b)
+    b.push_u32_le(WS_CHILD | WS_VISIBLE)
+    b.push_u32_le(0u32)
+    b.push_u16_le(4u16)
+    b.push_u16_le(4u16)
+    b.push_u16_le(40u16)
+    b.push_u16_le(12u16)
+    b.push_u16_le(10u16) // id
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(0x0082u16) // Static
+    push_wstr_z(mut b, "Label")
+    b.push_u16_le(0u16) // extraCount
+    // Item 1: DefPushButton with standard extraCount = 4 (2 header + 2 payload bytes)
+    align4_bytes(mut b)
+    b.push_u32_le(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON)
+    b.push_u32_le(0u32)
+    b.push_u16_le(4u16)
+    b.push_u16_le(24u16)
+    b.push_u16_le(40u16)
+    b.push_u16_le(14u16)
+    b.push_u16_le(77u16) // id
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(0x0080u16) // Button
+    push_wstr_z(mut b, "OK")
+    b.push_u16_le(4u16)
+    b.push_u16_le(0x1234u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Build a `DLGTEMPLATEEX` with `DS_SETFONT`, ordinal title, and ex `extraCount`.
+priv fn make_ex_dlg_template() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u16_le(1u16) // dlgVer
+    b.push_u16_le(0xFFFFu16) // signature
+    b.push_u32_le(99u32) // helpID
+    b.push_u32_le(0u32) // exStyle
+    b.push_u32_le(WS_POPUP | DS_SETFONT) // style
+    b.push_u16_le(1u16) // cdit
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(80u16)
+    b.push_u16_le(40u16)
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(500u16) // menu ordinal
+    b.push_u16_le(0u16) // default class
+    push_wstr_z(mut b, "ExDlg")
+    b.push_u16_le(12u16) // pointsize
+    b.push_u16_le(700u16) // weight (bold)
+    b.push_byte(1u8) // italic
+    b.push_byte(0u8) // ANSI_CHARSET
+    push_wstr_z(mut b, "Tahoma")
+    align4_bytes(mut b)
+    b.push_u32_le(55u32) // item helpID
+    b.push_u32_le(0u32)
+    b.push_u32_le(WS_CHILD | WS_VISIBLE)
+    b.push_u16_le(2u16)
+    b.push_u16_le(2u16)
+    b.push_u16_le(20u16)
+    b.push_u16_le(10u16)
+    b.push_u32_le(0x12345u32) // 32-bit id
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(0x0081u16) // Edit
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(42u16) // ordinal caption -> [0xFFFF, 42]
+    b.push_u16_le(1u16) // ex extraCount = 1 payload byte (allowed in ex, invalid in std!)
+    b.push_byte(0x99u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory-backed MockHost layer
+// ---------------------------------------------------------------------------
+
+priv fn base_snap(hwnd: u64, parent: u64, id: u64, cls_atom: u16, cls: str, style: u32) -> WindowSnap {
+    WindowSnap {
+        hwnd
+        tid: 1u32
+        parent
+        owner: 0u64
+        style
+        exstyle: 0u32
+        id
+        class_atom: cls_atom
+        class_name: cls.clone()
+        class_style: 0u32
+        class_icon: 0u64
+        class_icon_sm: 0u64
+        wndproc: WNDPROC_HANDLE_DEFAULT_CTRL
+        rect: Rect.new(0i32, 0i32, 200i32, 120i32)
+        client: Rect.new(4i32, 24i32, 196i32, 116i32)
+        visible: (style & WS_VISIBLE) != 0u32
+        enabled: (style & WS_DISABLED) == 0u32
+        minimized: (style & WS_MINIMIZE) != 0u32
+        topmost: false
+        destroying: false
+        native: false
+        hidden_by_owner: false
+        nc_activated: true
+        painting: false
+        has_shape: false
+        shape: RegionData.empty()
+        icon_big: 0u64
+        icon_small: 0u64
+        icon_derived: 0u64
+        outer_dc: 0u64
+    }
+}
+
+priv fn sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = rd_u32(sc + off) ?? 0u32
+    let _ = wr_u32(sc + off, cur + 1u32)
+}
+
+priv layer MockHost(sc: u64): User32EHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+
+    fn call_gdi(op: GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64, _a6: u64) -> u64 {
+        match op {
+            .CreateCompatibleDC => {
+                let raw = rd_u64(sc + 240u64) ?? 0u64
+                let h = if raw == 0u64 { 0x8000u64 } else { raw }
+                let _ = wr_u64(sc + 240u64, h + 16u64)
+                h
+            }
+            .DeleteDC | .DeleteObject | .RestoreDC | .SetStretchBltMode | .SetDIBits
+            | .IntersectClipRect | .ExcludeClipRect | .OffsetViewportOrgEx
+            | .ExtSelectClipRgn | .SelectClipRgn | .SetMapMode | .SetWindowOrgEx
+            | .SetViewportOrgEx | .PatBlt | .SetDrawingLocked | .BypassDrawingLock
+            | .ResetDcAttributes | .ModifyWorldTransform | .EnsureWindowBitmap => 1u64
+            .SaveDC => 1u64
+            .SelectObject => 0x7001u64
+            .GetObjectType => if a0 != 0u64 { OBJ_BITMAP.to_u64() } else { 0u64 }
+            .GetObjectW => {
+                if a0 == 0u64 || a1 < 32u64 || a2 == 0u64 { return 0u64 }
+                let w: u32 = if a0 == 0x8100u64 || a0 == 0x8200u64 { 2u32 } else { rd_u32(sc + 432u64) ?? 2u32 }
+                let h: u32 = if a0 == 0x8100u64 || a0 == 0x8200u64 { 2u32 } else { rd_u32(sc + 436u64) ?? 2u32 }
+                let bpp: u16 = if a0 == 0x8100u64 { 1u16 } else if a0 == 0x8200u64 { 32u16 } else { rd_u16(sc + 440u64) ?? 32u16 }
+                let wb = (((w.to_u64() * bpp.to_u64()) + 15u64) / 16u64) * 2u64
+                let _ = wr_u32(a2, 0u32)
+                let _ = wr_u32(a2 + 4u64, w)
+                let _ = wr_u32(a2 + 8u64, h)
+                let _ = wr_u32(a2 + 12u64, wb.to_u32())
+                let _ = wr_u16(a2 + 16u64, 1u16)
+                let _ = wr_u16(a2 + 18u64, bpp)
+                32u64
+            }
+            .GetBitmapBits => {
+                let src = rd_u64(sc + 448u64) ?? 0u64
+                if src == 0u64 || a2 == 0u64 { return 0u64 }
+                if rd_bytes(src, a1) is .Some(raw) {
+                    if wr_bytes(a2, raw.view_of()) { return a1 }
+                }
+                0u64
+            }
+            .CreateBitmap => {
+                let _ = wr_u32(sc + 432u64, to_u32(a0))
+                let _ = wr_u32(sc + 436u64, to_u32(a1))
+                let _ = wr_u16(sc + 440u64, to_u16(a3))
+                let raw = rd_u64(sc + 240u64) ?? 0u64
+                let h = if raw == 0u64 { 0x8000u64 } else { raw }
+                let _ = wr_u64(sc + 240u64, h + 16u64)
+                h
+            }
+            .GetDIBits => rd_u32(sc + 436u64).unwrap_or(2u32).to_u64()
+            .SetLayout => 0u64
+            .WindowDc => if a0 != 0u64 { 0x9000u64 + (a0 & 0xFFu64) } else { 0u64 }
+            .DcWindowHandle => if a0 >= 0x9000u64 && a0 < 0x9100u64 { 0x1000u64 + (a0 - 0x9000u64) } else { 0u64 }
+            .IsOuterDc => 0u64
+            .ForgetWindowDc => 0u64
+            .GetRegionData => 0u64
+            .ExtCreateRegion | .TakeRegion => 0u64
+        }
+    }
+
+    fn call_sys(op: SysOp, a0: u64, a1: u64, a2: u64, _a3: u64) -> u64 {
+        match op {
+            .GetSystemMetrics => {
+                let idx = to_i32(a0)
+                if idx == SM_CXICON || idx == SM_CYICON || idx == SM_CXCURSOR || idx == SM_CYCURSOR { 32u64 }
+                else if idx == SM_CXSMICON || idx == SM_CYSMICON { 16u64 }
+                else if idx == SM_CYCAPTION { 20u64 }
+                else if idx == SM_CYSMCAPTION { 16u64 }
+                else if idx == SM_CXSIZE { 18u64 }
+                else if idx == SM_CXBORDER { 1u64 }
+                else if idx == SM_CXEDGE { 2u64 }
+                else if idx == SM_CXDLGFRAME { 3u64 }
+                else if idx == SM_CXFRAME { 4u64 }
+                else { 0u64 }
+            }
+            .GetDpiForSystem => {
+                let d = rd_u32(sc) ?? 96u32
+                if d == 0u32 { 96u64 } else { d.to_u64() }
+            }
+            .GetDesktopWindow => 0x0100u64
+            .GetProcessId => {
+                if a0 == CURRENT_PROCESS_HANDLE || a0 == 0xCAFEu64 { return 4242u64 }
+                set_last_error(ERR_INVALID_HANDLE)
+                0u64
+            }
+            .GetCurrentProcessId => 4242u64
+            .GetCurrentThreadId => 1u64
+            .IsWindowVisible => if a0 == 0x1009u64 { 0u64 } else { 1u64 }
+            .IsIconic => if a0 == 0x2003u64 { 1u64 } else { 0u64 }
+            .DestroyWindow => {
+                if a0 >= 0x5000u64 && a0 < 0x5040u64 {
+                    let mask = rd_u64(sc + 304u64) ?? 0u64
+                    let _ = wr_u64(sc + 304u64, mask | (1u64 << (a0 - 0x5000u64)))
+                }
+                1u64
+            }
+            .ShowWindow => {
+                sc_inc32(sc, 120u64)
+                let _ = wr_u32(sc + 124u64, to_u32(a1))
+                if a0 == 0x2000u64 {
+                    let bit = if to_i32(a1) == SW_HIDE { 1u64 } else { 0u64 }
+                    let _ = wr_u64(sc + 336u64, bit)
+                }
+                1u64
+            }
+            .EnableWindow => 0u64
+            .BringWindowToTop | .RedrawWindow | .SetWindowContextHelpId
+            | .FillRect | .DrawCaption | .DrawWindowScrollbars | .SetFocus => {
+                if op == .SetFocus { let _ = wr_u64(sc + 24u64, a0) }
+                1u64
+            }
+            .AdjustWindowRectEx => 1u64
+            .GetWindowLongPtrW => {
+                if to_i32(a1) == DWLP_MSGRESULT { rd_u64(sc + 232u64) ?? 0u64 }
+                else if to_i32(a1) == DWLP_DLGPROC { rd_u64(sc + 224u64) ?? 0u64 }
+                else { 0u64 }
+            }
+            .SetWindowLongPtrA | .SetWindowLongPtrW => {
+                if to_i32(a1) == DWLP_MSGRESULT {
+                    let old = rd_u64(sc + 232u64) ?? 0u64
+                    let _ = wr_u64(sc + 232u64, a2)
+                    old
+                } else if to_i32(a1) == DWLP_DLGPROC {
+                    let old = rd_u64(sc + 224u64) ?? 0u64
+                    let _ = wr_u64(sc + 224u64, a2)
+                    old
+                } else { 0u64 }
+            }
+            .SetWindowTextA | .SetWindowTextW => {
+                let _ = wr_u64(sc + 152u64, a1)
+                if op == .SetWindowTextW && a1 != 0u64 {
+                    for i in 0u64..256u64 {
+                        let u = rd_u16(a1 + (i * 2u64)) ?? 0u16
+                        let _ = wr_u16(sc + 1024u64 + (i * 2u64), u)
+                        if u == 0u16 { break }
+                    }
+                }
+                1u64
+            }
+            .GetWindowTextW => {
+                let txt = if a0 == 0x1001u64 { "&OK" } else if a0 == 0x1002u64 { "&Cancel" } else { "" }
+                if txt.is_empty() || a1 == 0u64 || a2 == 0u64 { return 0u64 }
+                let units = win32_rt_base.utf8_to_utf16_units(txt)
+                let cnt = min_u64(units.len(), a2 - 1u64)
+                for i in 0u64..cnt { let _ = wr_u16(a1 + (i * 2u64), units[i]) }
+                let _ = wr_u16(a1 + (cnt * 2u64), 0u16)
+                cnt
+            }
+            .RegisterWindowMessageW => {
+                let m = rd_u32(sc + 352u64) ?? 0u32
+                if m == 0u32 { 0xC123u64 } else { m.to_u64() }
+            }
+            .PostQuitMessage => { let _ = wr_u32(sc + 416u64, 1u32)
+                0u64 }
+            .TranslateMessage | .DispatchMessageA | .DispatchMessageW => 0u64
+            .GetMessageW => 0u64
+            .GetFocus => rd_u64(sc + 24u64) ?? 0u64
+            .GetMenu => 0u64
+            .IsMenu => 0u64
+            .DestroyMenu => 1u64
+            .LoadMenuW => if a1 == 500u64 { 0x7777u64 } else { 0u64 }
+            .GetSysColorBrush => 0x6001u64
+            .SetCurrentDirectoryW => (rd_u32(sc + 344u64) ?? 1u32).to_u64()
+            .SystemParametersInfoW => {
+                if a0 == 0x29u64 && (rd_u32(sc + 376u64) ?? 0u32) != 0u32 && a2 != 0u64 {
+                    // Put lfHeight = -15 at offset 408
+                    let _ = wr_u32(a2 + 408u64, wrap_neg_i32(15i32).cast_unsigned())
+                    return 1u64
+                }
+                0u64
+            }
+        }
+    }
+
+    fn gdi_create_dib_section(_bmi_va: u64, out_bits_va: u64) -> u64 {
+        let bits = rd_u64(sc + 448u64) ?? 0u64
+        if out_bits_va != 0u64 && bits != 0u64 {
+            let _ = wr_u64(out_bits_va, bits)
+        }
+        let raw = rd_u64(sc + 240u64) ?? 0u64
+        let h = if raw == 0u64 { 0x8000u64 } else { raw }
+        let _ = wr_u64(sc + 240u64, h + 16u64)
+        h
+    }
+    fn gdi_stretch_dibits(
+        _hdc: u64, _dw: i32, _dh: i32, _sw: i32, sh: i32, _bits_va: u64, _bmi_va: u64,
+    ) -> i32 { sh }
+    fn gdi_bit_blt(
+        _dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32,
+    ) -> i32 { 1i32 }
+    fn gdi_get_char_dimensions(_hdc: u64) -> Option<(i32, i32)> {
+        let w = (rd_u32(sc + 384u64) ?? 0u32).cast_signed()
+        let h = (rd_u32(sc + 388u64) ?? 0u32).cast_signed()
+        if w > 0i32 && h > 0i32 { .Some((w, h)) } else { .None }
+    }
+    fn gdi_create_font_indirect_w(_logfont_va: u64) -> u64 { 0xF001u64 }
+    fn gdi_copy_bitmap_bgra_opaque(_hbm: u64) -> Option<DecodedImage> {
+        .Some(DecodedImage { width: 2u32, height: 1u32, bgra: [1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8] })
+    }
+    fn gdi_dc_has_memory_bitmap(hdc: u64) -> bool { hdc >= 0x8000u64 }
+    fn gdi_window_outer_dc(_hwnd: u64, _w: i32, _h: i32, _local: Rect) -> u64 { 0x9500u64 }
+    fn gdi_get_transform(_hdc: u64) -> Option<XForm> {
+        .Some(XForm { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 })
+    }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
+    fn gdi_alloc_region(_rgn: RegionData) -> u64 { 0xA001u64 }
+    fn gdi_set_acquisition_clip(_hdc: u64, _has_clip: bool, _clip: RegionData) -> bool { true }
+    fn gdi_draw_icon_frame(
+        _hdc: u64, _x: i32, _y: i32, w: i32, h: i32, _brush: u64, flags: u32, _frame: IconFrame,
+    ) -> i32 {
+        sc_inc32(sc, 48u64)
+        let _ = wr_u32(sc + 52u64, w.cast_unsigned())
+        let _ = wr_u32(sc + 56u64, h.cast_unsigned())
+        let _ = wr_u32(sc + 60u64, flags)
+        1i32
+    }
+
+    fn gdi_gui_resource_counts() -> (u32, u32) {
+        (rd_u32(sc + 8u64) ?? 0u32, rd_u32(sc + 12u64) ?? 0u32)
+    }
+    fn extra_user_handle_counts() -> (u32, u32) {
+        (rd_u32(sc + 16u64) ?? 0u32, rd_u32(sc + 20u64) ?? 0u32)
+    }
+
+    fn host_cursor_pos() -> Option<Point> { .None }
+    fn host_set_cursor_pos(_x: i32, _y: i32) -> Option<i32> { .None }
+    fn host_cursor_state() -> Option<HostCursorState> { .None }
+    fn host_set_cursor(_handle: u64) -> Option<u64> { .None }
+    fn host_cursor_suppressed() -> bool { false }
+    fn host_effective_cursor(raw: u64, _visible: bool) -> u64 { raw }
+    fn host_animated_frame(_handle: u64, _step: u32) -> Option<AnimatedFrame> { .None }
+    fn host_icon_step(handle: u64, _step: u32) -> u64 { handle }
+    fn host_release_win32u_cursor(_handle: u64) -> bool { false }
+    fn host_get_icon_info(_handle: u64) -> Option<IconInfo> { .None }
+    fn host_icon_frame(_handle: u64) -> Option<IconFrame> { .None }
+    fn host_decode_png(_bytes: [u8]) -> Option<DecodedImage> { .None }
+    fn host_on_cursor_state_changed() {}
+    fn host_set_shell_clip(_rotation: u32, _regions: [Rect]) { sc_inc32(sc, 424u64) }
+
+    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn full_window_handle(hwnd: u64) -> u64 { hwnd }
+    fn window_exists(hwnd: u64) -> bool {
+        if (hwnd >= 0x1000u64 && hwnd <= 0x1009u64) || (hwnd >= 0x2000u64 && hwnd <= 0x2003u64) || hwnd == 0x0100u64 {
+            return true
+        }
+        if hwnd >= 0x5000u64 && hwnd < 0x5040u64 {
+            let next = rd_u64(sc + 40u64) ?? 0x5000u64
+            let mask = rd_u64(sc + 304u64) ?? 0u64
+            return hwnd < next && ((mask & (1u64 << (hwnd - 0x5000u64))) == 0u64)
+        }
+        false
+    }
+    fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        if hwnd == 0x1000u64 {
+            let s = base_snap(hwnd, 0u64, 0u64, ATOM_DIALOG, "#32770",
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+            s.wndproc = WNDPROC_HANDLE_DEF_DLG_W
+            return .Some(move s)
+        }
+        if hwnd == 0x1001u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 1u64, 0u16, "Button",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON))
+        }
+        if hwnd == 0x1002u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 2u64, 0u16, "Button",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP))
+        }
+        if hwnd == 0x1003u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 100u64, 0u16, "Edit",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP))
+        }
+        if hwnd == 0x1004u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 101u64, 0u16, "Button",
+                WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON))
+        }
+        if hwnd == 0x1005u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 102u64, 0u16, "ListBox", WS_CHILD | WS_VISIBLE))
+        }
+        if hwnd == 0x1006u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 103u64, 0u16, "ComboBox", WS_CHILD | WS_VISIBLE))
+        }
+        if hwnd == 0x1007u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 104u64, 0u16, "Static", WS_CHILD | WS_VISIBLE))
+        }
+        if hwnd == 0x1008u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 105u64, 0u16, "Button", WS_CHILD | WS_VISIBLE | WS_DISABLED))
+        }
+        if hwnd == 0x1009u64 {
+            return .Some(base_snap(hwnd, 0x1000u64, 106u64, 0u16, "Button", WS_CHILD | WS_TABSTOP))
+        }
+        if hwnd == 0x2000u64 {
+            let hidden = (rd_u64(sc + 336u64) ?? 0u64) != 0u64
+            let st = if hidden { WS_POPUP } else { WS_POPUP | WS_VISIBLE }
+            let s = base_snap(hwnd, 0u64, 0u64, 0u16, "Popup", st)
+            s.owner = 0x1000u64
+            s.hidden_by_owner = hidden
+            return .Some(move s)
+        }
+        if hwnd == 0x2001u64 {
+            return .Some(base_snap(hwnd, 0u64, 0u64, 0u16, "Shell", WS_POPUP | WS_VISIBLE))
+        }
+        if hwnd == 0x2002u64 {
+            return .Some(base_snap(hwnd, 0x2001u64, 0u64, 0u16, "SysListView32", WS_CHILD | WS_VISIBLE))
+        }
+        if hwnd == 0x2003u64 {
+            return .Some(base_snap(hwnd, 0u64, 0u64, 0u16, "MinWin", WS_POPUP | WS_VISIBLE | WS_MINIMIZE))
+        }
+        if hwnd == 0x0100u64 {
+            return .Some(base_snap(hwnd, 0u64, 0u64, 0u16, "#32769", WS_POPUP | WS_VISIBLE))
+        }
+        if hwnd >= 0x5000u64 && hwnd < 0x5040u64 {
+            let next = rd_u64(sc + 40u64) ?? 0x5000u64
+            let mask = rd_u64(sc + 304u64) ?? 0u64
+            if hwnd < next && ((mask & (1u64 << (hwnd - 0x5000u64))) == 0u64) {
+                let s = base_snap(hwnd, 0u64, 0u64, ATOM_DIALOG, "#32770", WS_POPUP | WS_VISIBLE)
+                s.wndproc = WNDPROC_HANDLE_DEF_DLG_W
+                s.owner = 0x2001u64
+                return .Some(move s)
+            }
+        }
+        .None
+    }
+    fn window_children(hwnd: u64) -> Vec<u64> {
+        if hwnd == 0x1000u64 {
+            return [0x1001u64, 0x1002u64, 0x1003u64, 0x1004u64, 0x1005u64, 0x1006u64, 0x1007u64, 0x1008u64, 0x1009u64]
+        }
+        if hwnd == 0x2001u64 { return [0x2002u64] }
+        []
+    }
+    fn top_level_windows() -> Vec<u64> {
+        [0x1000u64, 0x2000u64, 0x2001u64, 0x2003u64]
+    }
+    fn descendant_windows(hwnd: u64) -> Vec<u64> {
+        if hwnd == 0x1000u64 {
+            return [0x1001u64, 0x1002u64, 0x1003u64, 0x1004u64, 0x1005u64, 0x1006u64, 0x1007u64, 0x1008u64, 0x1009u64]
+        }
+        []
+    }
+    fn is_child_of(child: u64, parent: u64) -> bool {
+        (parent == 0x1000u64 && child >= 0x1001u64 && child <= 0x1009u64)
+            || (parent == 0x2001u64 && child == 0x2002u64)
+    }
+    fn virtual_screen() -> Rect { Rect.new(0i32, 0i32, 1920i32, 1080i32) }
+    fn screen_rects(hwnd: u64) -> Option<ScreenRects> {
+        if hwnd == 0u64 { return .None }
+        .Some(ScreenRects {
+            outer: Rect.new(0i32, 0i32, 200i32, 120i32)
+            client: Rect.new(4i32, 24i32, 196i32, 116i32)
+            style: WS_POPUP | WS_VISIBLE
+            exstyle: 0u32
+        })
+    }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .Some(Rect.new(0i32, 0i32, 200i32, 120i32)) }
+    fn client_origin_screen(_hwnd: u64) -> Option<Point> { .Some(Point { x: 4i32, y: 24i32 }) }
+    fn physical_child_rects(_parent: u64, rect: Rect, client: Rect) -> Option<(Rect, Rect)> {
+        .Some((rect, client))
+    }
+    fn caption_bounds(_outer: Rect, _client: Rect, _style: u32, _exstyle: u32) -> Option<Rect> {
+        .Some(Rect.new(4i32, 4i32, 196i32, 24i32))
+    }
+    fn internal_window_text(hwnd: u64) -> Option<Vec<u16>> {
+        if hwnd == 0x1000u64 {
+            return .Some(win32_rt_base.utf8_to_utf16_units("MainDlg"))
+        }
+        .None
+    }
+    fn create_window_ex_w(
+        _ex_style: u32, _cls_va: u64, _title_va: u64, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, parent: u64, _menu: u64, _hinst: u64, _param: u64,
+    ) -> u64 {
+        if parent >= 0x5000u64 && (rd_u32(sc + 296u64) ?? 0u32) != 0u32 {
+            return 0u64
+        }
+        let next = rd_u64(sc + 40u64) ?? 0x5000u64
+        let _ = wr_u64(sc + 40u64, next + 1u64)
+        sc_inc32(sc, 288u64)
+        next
+    }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { 1i32 }
+    fn ensure_dialog_extra(_hwnd: u64, _min_bytes: u64) {}
+    fn set_dialog_default_proc_ansi(_hwnd: u64) -> bool { true }
+    fn read_window_extra_u64(_hwnd: u64, offset: u64) -> Option<u64> {
+        if offset == 8u64 { .Some(rd_u64(sc + 224u64) ?? 0u64) } else { .Some(0u64) }
+    }
+    fn write_window_extra_u64(_hwnd: u64, offset: u64, value: u64) -> bool {
+        if offset == 8u64 { wr_u64(sc + 224u64, value) } else { true }
+    }
+    fn set_child_no_activate(_hwnd: u64) -> bool {
+        sc_inc32(sc, 216u64)
+        true
+    }
+    fn set_core_window(_hwnd: u64, enabled: bool) -> bool {
+        let _ = wr_u64(sc + 208u64, if enabled { 1u64 } else { 0u64 })
+        true
+    }
+    fn is_core_window(_hwnd: u64) -> Option<bool> {
+        .Some((rd_u64(sc + 208u64) ?? 0u64) != 0u64)
+    }
+    fn set_window_outer_dc(_hwnd: u64, _hdc: u64) -> u64 { 0u64 }
+    fn invalidate_window(_hwnd: u64) { sc_inc32(sc, 320u64) }
+    fn invalidate_frame(_hwnd: u64) { sc_inc32(sc, 320u64) }
+    fn layered_has_surface(_hwnd: u64) -> bool { (rd_u32(sc + 328u64) ?? 0u32) != 0u32 }
+    fn layered_compose(_hwnd: u64, _dest: u64, _w: i32, _h: i32) -> Option<bool> {
+        if (rd_u32(sc + 328u64) ?? 0u32) != 0u32 { .Some(true) } else { .None }
+    }
+    fn dwm_compose_client(_hwnd: u64, _dest: u64) -> bool { true }
+    fn floating_combo_list(_hwnd: u64) -> bool { false }
+    fn paint_wallpaper(_hdc: u64, _client: Rect) -> i32 {
+        sc_inc32(sc, 312u64)
+        1i32
+    }
+    fn on_shell_window_set(hwnd: u64) { let _ = wr_u64(sc + 360u64, hwnd) }
+    fn publish_notify_window(hwnd: u64) { let _ = wr_u64(sc + 368u64, hwnd) }
+    fn is_ghosting_disabled() -> bool { false }
+    fn shift_down() -> bool { (rd_u32(sc + 32u64) ?? 0u32) != 0u32 }
+
+    fn send_message(wide: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let _ = wr_u64(sc + 64u64, hwnd)
+        let _ = wr_u32(sc + 72u64, msg)
+        let _ = wr_u64(sc + 80u64, wp)
+        let _ = wr_u64(sc + 88u64, lp.cast_unsigned())
+        if msg == WM_SHOWWINDOW && hwnd == 0x2000u64 {
+            let bit = if wp == 0u64 { 1u64 } else { 0u64 }
+            let _ = wr_u64(sc + 336u64, bit)
+            return 0i64
+        }
+        if msg == WM_GETDLGCODE {
+            if hwnd == 0x1001u64 { return DLGC_BUTTON | DLGC_DEFPUSHBUTTON }
+            if hwnd == 0x1002u64 { return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON }
+            if hwnd == 0x1003u64 { return DLGC_HASSETSEL | DLGC_WANTCHARS }
+            if hwnd == 0x1004u64 { return DLGC_BUTTON | DLGC_RADIOBUTTON }
+            if hwnd == 0x1007u64 { return DLGC_STATIC }
+            return 0i64
+        }
+        if msg == WM_GETTEXT && hwnd == 0x1003u64 && lp != 0i64 && wp > 0u64 {
+            let src = rd_u64(sc + 144u64) ?? 0u64
+            if src == 0u64 { return 0i64 }
+            let cap = wp - 1u64
+            let n: u64 = 0u64
+            while n < cap {
+                let b = rd_u8(src + n) ?? 0u8
+                if b == 0u8 { break }
+                if wide {
+                    let _ = wr_u16(lp.cast_unsigned() + (n * 2u64), b.to_u16())
+                } else {
+                    let _ = wr_u8(lp.cast_unsigned() + n, b)
+                }
+                n += 1u64
+            }
+            if wide { let _ = wr_u16(lp.cast_unsigned() + (n * 2u64), 0u16) }
+            else { let _ = wr_u8(lp.cast_unsigned() + n, 0u8) }
+            return n.cast_signed()
+        }
+        if msg == BM_SETCHECK {
+            let bit = 1u64 << (hwnd & 0xFu64)
+            let cur = rd_u64(sc + 160u64) ?? 0u64
+            let next = if wp != 0u64 { cur | bit } else { cur & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit) }
+            let _ = wr_u64(sc + 160u64, next)
+            return 0i64
+        }
+        if msg == BM_GETCHECK {
+            let bit = 1u64 << (hwnd & 0xFu64)
+            let cur = rd_u64(sc + 160u64) ?? 0u64
+            return if (cur & bit) != 0u64 { 1i64 } else { 0i64 }
+        }
+        if msg == BM_CLICK {
+            let _ = wr_u64(sc + 272u64, hwnd)
+            sc_inc32(sc, 280u64)
+            return 0i64
+        }
+        if msg == WM_NEXTDLGCTL {
+            let _ = wr_u64(sc + 256u64, wp)
+            sc_inc32(sc, 264u64)
+            return 0i64
+        }
+        if msg == WM_COMMAND {
+            let _ = wr_u32(sc + 168u64, (wp & 0xFFFFu64).to_u32())
+            sc_inc32(sc, 172u64)
+            return 0i64
+        }
+        if msg == DM_GETDEFID {
+            let ov = rd_u32(sc + 248u64) ?? 0u32
+            if ov != 0u32 { return make_long(ov.to_i32(), DC_HASDEFID.to_i32()) }
+            return 0i64
+        }
+        0i64
+    }
+    fn post_message(_hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 {
+        sc_inc32(sc, 96u64)
+        let _ = wr_u32(sc + 100u64, msg)
+        let _ = wr_u64(sc + 104u64, wp)
+        let _ = wr_u64(sc + 112u64, lp.cast_unsigned())
+        if msg == CB_RESETCONTENT || msg == LB_RESETCONTENT {
+            sc_inc32(sc, 392u64)
+        }
+        if msg == CB_DIR || msg == LB_DIR {
+            let _ = wr_u64(sc + 400u64, lp.cast_unsigned())
+            let _ = wr_u32(sc + 408u64, msg)
+        }
+        1i32
+    }
+    fn post_null_to_thread(_tid: u32, _hwnd: u64) {}
+    fn def_window_proc(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user_api_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _wide: bool) -> Option<i64> { .None }
+    fn has_guest_dispatcher() -> bool { true }
+    fn is_validated_wndproc(proc_va: u64) -> bool { proc_va == 0x1_0000u64 || proc_va == 0x2_0000u64 }
+    fn is_typed_wndproc(proc_va: u64) -> bool { proc_va == WNDPROC_HANDLE_DEF_WINDOW_W }
+    fn is_def_dlg_proc_thunk(proc_va: u64) -> bool { proc_va == 0xDEAD_0001u64 }
+    fn can_invoke_guest_hooks() -> bool { true }
+    fn dispatch_wndproc(proc_va: u64, _hwnd: u64, msg: u32, _wp: u64, _lp: i64) -> i64 {
+        if proc_va == 0x1_0000u64 && msg == WM_INITDIALOG { return 1i64 }
+        if proc_va == 0x1_0000u64 && msg == (WM_USER + 50u32) {
+            let _ = wr_u64(sc + 232u64, 0xBEEFu64)
+            return 1i64
+        }
+        0i64
+    }
+    fn dispatch_converted_proc(
+        _proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _from_ansi: bool, _to_ansi: bool,
+    ) -> i64 { 0x1234i64 }
+    fn directory_target(hwnd: u64, combo: bool) -> bool {
+        if combo { hwnd == 0x1006u64 } else { hwnd == 0x1005u64 }
+    }
+    fn directory_selection(_hwnd: u64, _combo: bool) -> Option<Vec<u16>> {
+        let va = rd_u64(sc + 136u64) ?? 0u64
+        if va == 0u64 { return .None }
+        let out = Vec.new<u16>()
+        for i in 0u64..128u64 {
+            let u = rd_u16(va + (i * 2u64)) ?? 0u16
+            if u == 0u16 { return .Some(move out) }
+            out.push(u)
+        }
+        .Some(move out)
+    }
+    fn get_cwd() -> str { "Q:\\User32-Dirs" }
+    fn find_dialog_resource(_wide: bool, _hinst: u64, _name_va: u64) -> Option<(u64, u64)> {
+        let va = rd_u64(sc + 192u64) ?? 0u64
+        let len = rd_u64(sc + 200u64) ?? 0u64
+        if va != 0u64 && len != 0u64 { .Some((va, len)) } else { .None }
+    }
+
+    fn has_loader() -> bool { true }
+    fn module_path(_hinst: u64) -> Option<str> { .None }
+    fn module_image_size(_hinst: u64) -> Option<u64> { .None }
+    fn datafile_mapping(_hinst: u64) -> Option<(u64, u64)> { .None }
+    fn is_builtin_module(_base: u64) -> bool { false }
+    fn get_module_handle(name: str) -> Option<u64> {
+        if eq_ascii_icase(name, "shell32.dll") && (rd_u64(sc + 456u64) ?? 0u64) > 0u64 {
+            return .Some(0x7000_0000u64)
+        }
+        .None
+    }
+    fn search_path(name: str) -> Option<str> {
+        if eq_ascii_icase(name, "test.cur") { return .Some("C:\\test.cur") }
+        set_last_error(ERR_FILE_NOT_FOUND)
+        .None
+    }
+    fn disk_file_size(path: str) -> Result<u64, u32> {
+        let len = rd_u64(sc + 184u64) ?? 0u64
+        if (eq_ascii_icase(path, "C:\\test.cur") || eq_ascii_icase(path, "test.cur")) && len > 0u64 {
+            return .Ok(len)
+        }
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn disk_file_read(path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
+        let va = rd_u64(sc + 176u64) ?? 0u64
+        let total = rd_u64(sc + 184u64) ?? 0u64
+        if (eq_ascii_icase(path, "C:\\test.cur") || eq_ascii_icase(path, "test.cur")) && va != 0u64 && offset + len <= total {
+            if rd_bytes(va + offset, len) is .Some(raw) {
+                return .Ok(move raw)
+            }
+        }
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn builtin_shell_icon_count() -> u64 { rd_u64(sc + 456u64) ?? 0u64 }
+    fn builtin_shell_icon_index(_index: i32) -> Option<u64> { .Some(1u64) }
+    fn builtin_shell_extract_icon(
+        index: i32, _cx: i32, _cy: i32, _flags: u32,
+    ) -> Option<(IconData, u32)> {
+        if index < 0i32 || index.to_u64() >= (rd_u64(sc + 456u64) ?? 0u64) { return .None }
+        let d = IconData {
+            origin: .None
+            alpha: true
+            mono_xor: .None
+            f_icon: true
+            x_hotspot: 1u32
+            y_hotspot: 1u32
+            width: 2u32
+            height: 2u32
+            bpp: 32u16
+            is_png: false
+            raw_data: make_2x2_icon_res()
+            bgra_pixels: Vec.zeroed_u8(16u64)
+            and_mask: Vec.zeroed_u8(4u64)
+            shared: false
+        }
+        .Some((move d, (100i32 + index).to_u32()))
+    }
+    fn wide_to_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn acp_to_utf8(_bytes: [u8]) -> Option<str> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "contract, registration, ordinals, overlap, and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_2A00_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 94u64
+        assert NAMED_EXPORT_COUNT == 91u64
+        assert ORDINAL_ONLY_EXPORT_COUNT == 3u64
+        assert FIXED_ORDINAL_COUNT == 4u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FORWARD_EXPORT_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + (94u64 * 16u64)
+        assert (PRIVATE_IMAGE_BASE >> 56u64) == 0u64
+        assert (SYSTEM_CURSOR_BASE >> 56u64) == 0u64
+        assert (SYSTEM_ICON_BASE >> 56u64) == 0u64
+
+        // Strict ASCII sorted uniqueness of all 91 named exports.
+        for i in 1u64..NAMED_EXPORT_COUNT {
+            assert USER32_E_NAMED_NAMES[i - 1u64] < USER32_E_NAMED_NAMES[i]
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        register_exports(mut reg)
+        let named_cnt: u64 = 0u64
+        let ord_cnt: u64 = 0u64
+        let dual_cnt: u64 = 0u64
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(tok) = export_token(id) else {
+                assert false
+                return
+            }
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+            if export_name_by_id(id) is .Some(nm) {
+                named_cnt += 1u64
+                assert !is_ordinal_only(id)
+                assert export_id_by_name(nm) == .Some(id)
+                assert reg.contains_direct(USER32_DLL, .Name(nm.clone()))
+                if ordinal_for_id(id) is .Some(o) {
+                    dual_cnt += 1u64
+                    ord_cnt += 1u64
+                    assert export_id_by_ordinal(o) == .Some(id)
+                    assert reg.contains_direct(USER32_DLL, .Ordinal(o))
+                }
+            } else {
+                assert is_ordinal_only(id)
+                let .Some(o) = ordinal_for_id(id) else {
+                    assert false
+                    return
+                }
+                ord_cnt += 1u64
+                assert export_id_by_ordinal(o) == .Some(id)
+                assert reg.contains_direct(USER32_DLL, .Ordinal(o))
+                assert export_label_by_id(id) == .Some("#${o}")
+            }
+        }
+        assert named_cnt == 91u64
+        assert dual_cnt == 1u64
+        assert ord_cnt == 4u64
+        assert export_id_by_name("SetCoreWindow") == .Some(79u32)
+        assert ordinal_for_id(79u32) == .Some(2571u16)
+        assert ordinal_for_id(91u32) == .Some(2005u16)
+        assert ordinal_for_id(92u32) == .Some(2572u16)
+        assert ordinal_for_id(93u32) == .Some(2598u16)
+
+        // Ordinal-only slots must never be bound as "#N" names.
+        let hidden: [str; 3] = ["#2005", "#2572", "#2598"]
+        for h in hidden {
+            assert !reg.contains_direct(USER32_DLL, .Name(h.clone()))
+            assert export_id_by_name(h).is_none()
+        }
+        // Never register on win32u.dll / unicows.dll or duplicate the 17 UGA exports.
+        assert !reg.contains_direct("win32u.dll", .Name("DrawIcon"))
+        assert !reg.contains_direct("unicows.dll", .Name("DrawIcon"))
+        let uga_exports: [str; 6] = ["LoadCursorA", "LoadIconA", "DestroyIcon", "DialogBoxParamW", "EndDialog", "GetDlgItem"]
+        for u in uga_exports {
+            assert !reg.contains_direct(USER32_DLL, .Name(u.clone()))
+        }
+
+        // Fail-closed under Unavailable and idempotent destroy.
+        let state = User32EState.new()
+        assert !state.is_destroyed()
+        assert !is_dispatch_va(DISPATCH_END)
+        assert dispatch_va(mut state, DISPATCH_END, Win64Args {}).is_none()
+        assert dispatch_by_name(mut state, "NoSuchExport", Win64Args {}).is_none()
+        assert call_name(mut state, "AnyPopup", 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert call_ord(mut state, 2598u16, 0u64, 0u64, 0u64, 0u64) == 1u64
+        assert state.dpi_cursor_scaling_disabled
+
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_by_name(mut state, "AnyPopup", Win64Args {}).is_none()
+    }
+}
+
+test "get gui resources flags, global handle, and metering" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let _ = wr_u32(sc + 8u64, 5u32) // gdi live
+        let _ = wr_u32(sc + 12u64, 9u32) // gdi peak
+        let _ = wr_u32(sc + 16u64, 2u32) // extra user live
+        let _ = wr_u32(sc + 20u64, 4u32) // extra user peak
+        provide { MockHost(sc) } {
+            meter_acquired(mut state, 3u32)
+            assert meter_live_user_handles(state) == 3u32
+            assert meter_peak_user_handles(state) == 3u32
+            meter_released(mut state, 1u32)
+            assert meter_live_user_handles(state) == 2u32
+            assert meter_peak_user_handles(state) == 3u32
+
+            assert call_name_host(mut state, "GetGuiResources", CURRENT_PROCESS_HANDLE, 0u64, 0u64, 0u64) == 5u64
+            assert call_name_host(mut state, "GetGuiResources", CURRENT_PROCESS_HANDLE, 1u64, 0u64, 0u64) == 4u64
+            assert call_name_host(mut state, "GetGuiResources", CURRENT_PROCESS_HANDLE, 2u64, 0u64, 0u64) == 9u64
+            assert call_name_host(mut state, "GetGuiResources", CURRENT_PROCESS_HANDLE, 4u64, 0u64, 0u64) == 7u64
+            assert call_name_host(mut state, "GetGuiResources", GR_GLOBAL_HANDLE, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_NOT_SUPPORTED
+            // Invalid flag 3 -> ERROR_INVALID_PARAMETER
+            assert call_name_host(mut state, "GetGuiResources", CURRENT_PROCESS_HANDLE, 3u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_INVALID_PARAMETER
+            // Null process handle -> ERROR_INVALID_HANDLE
+            assert call_name_host(mut state, "GetGuiResources", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERR_INVALID_HANDLE
+        }
+        state.destroy()
+    }
+}
+
+test "stock cursors, icons, cursor info, physical pos, and set system cursor" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            let arrow = call_name_host(mut state, "LoadCursorW", 0u64, 32512u64, 0u64, 0u64)
+            assert arrow == SYSTEM_CURSOR_BASE + 32512u64
+            let app_icon = call_name_host(mut state, "LoadIconW", 0u64, 32512u64, 0u64, 0u64)
+            assert app_icon == SYSTEM_ICON_BASE + 32512u64
+            assert call_name_host(mut state, "GetCursor", 0u64, 0u64, 0u64, 0u64) == arrow
+
+            // Physical cursor pos
+            let pt_va = scratch_alloc(mut state, 8u64, true)
+            assert call_name_host(mut state, "SetPhysicalCursorPos", 123u64, 456u64, 0u64, 0u64) == 1u64
+            assert call_name_host(mut state, "GetPhysicalCursorPos", pt_va, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u32(pt_va) ?? 0u32) == 123u32
+            assert (rd_u32(pt_va + 4u64) ?? 0u32) == 456u32
+
+            // GetCursorInfo wrong cbSize vs valid
+            let ci_va = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(ci_va, 16u32)
+            assert call_name_host(mut state, "GetCursorInfo", ci_va, 0u64, 0u64, 0u64) == 0u64
+            let _ = wr_u32(ci_va, CURSORINFO_SIZE.to_u32())
+            assert call_name_host(mut state, "GetCursorInfo", ci_va, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u32(ci_va + 4u64) ?? 0u32) == 1u32 // CURSOR_SHOWING
+            assert (rd_u64(ci_va + 8u64) ?? 0u64) == arrow
+
+            // GetCursorFrameInfo on non-animated cursor
+            let rate_va = scratch_alloc(mut state, 8u64, true)
+            let steps_va = rate_va + 4u64
+            let stk = scratch_alloc(mut state, 8u64, true)
+            let _ = wr_u64(stk, steps_va)
+            let fi = call_name_args_host(mut state, "GetCursorFrameInfo",
+                Win64Args.from_regs(arrow, 0u64, 0u64, rate_va, stk))
+            assert fi == 0u64 || fi == arrow
+
+            // SetSystemCursor rejects shared stock handle and IDC_HELP (32651)
+            assert call_name_host(mut state, "SetSystemCursor", arrow, 32512u64, 0u64, 0u64) == 0u64
+            let priv_c = call_name_host(mut state, "CopyIcon", arrow, 0u64, 0u64, 0u64)
+            assert priv_c != 0u64 && priv_c != arrow
+            assert call_name_host(mut state, "SetSystemCursor", priv_c, 32651u64, 0u64, 0u64) == 0u64
+            assert call_name_host(mut state, "SetSystemCursor", priv_c, 32512u64, 0u64, 0u64) == 1u64
+        }
+        state.destroy()
+    }
+}
+
+test "icon resource, lookup, copy image, rle, bmp, oem, and draw blend" {
+    provide { port_guest_mem.GuestMemSys } {
+        // RLE8 simple encoded run (2x2: pixel 1,1 then EOL then pixel 2,2 then EOB)
+        let rle8: [u8; 10] = [2u8, 1u8, 0u8, 0u8, 2u8, 2u8, 0u8, 1u8, 0u8, 0u8]
+        let .Some(dec8) = rle_decode_indices(rle8, 2u64, 2u64, 8u64, 4u64) else {
+            assert false
+            return
+        }
+        assert dec8.len() == 4u64 && dec8[0u64] == 1u8 && dec8[1u64] == 1u8 && dec8[2u64] == 2u8 && dec8[3u64] == 2u8
+
+        // RLE4 simple encoded run (2x1: nibbles 1, 2 then EOB)
+        let rle4: [u8; 4] = [2u8, 0x12u8, 0u8, 1u8]
+        let .Some(dec4) = rle_decode_indices(rle4, 2u64, 1u64, 4u64, 4u64) else {
+            assert false
+            return
+        }
+        assert dec4.len() == 2u64 && dec4[0u64] == 1u8 && dec4[1u64] == 2u8
+
+        // BMP with offset gap & truncated BMP rejection
+        let bmp = make_2x1_bmp_with_gap(12u32)
+        let .Some(img) = image_file_decode_bmp(bmp.view_of()) else {
+            assert false
+            return
+        }
+        assert img.width == 2u32 && img.height == 1u32
+        assert img.bgra[0u64] == 1u8 && img.bgra[1u64] == 2u8 && img.bgra[2u64] == 3u8
+        assert image_file_decode_bmp(bmp.view_range(0u64, 20u64)).is_none()
+
+        // OEM checkboxes 52x39
+        let .Some(cb) = render_oem_bitmap(32759u16) else {
+            assert false
+            return
+        }
+        assert cb.width == 52u32 && cb.height == 39u32
+
+        // draw_icon_blend_pixel truth table (DI_MASK, DI_IMAGE, DI_NORMAL, alpha)
+        let frame = IconFrame {
+            width: 1u32
+            height: 1u32
+            bgra: [20u8, 40u8, 60u8, 128u8]
+            and_mask: [0u8]
+            depth: 32u16
+        }
+        let under: [u8; 4] = [100u8, 100u8, 100u8, 255u8]
+        let p_mask = draw_icon_blend_pixel(frame, 0u64, 0u64, under, DI_MASK, false)
+        assert p_mask[0u64] == 0u8 && p_mask[1u64] == 0u8 && p_mask[2u64] == 0u8
+        let p_norm = draw_icon_blend_pixel(frame, 0u64, 0u64, under, DI_NORMAL, false)
+        assert p_norm[0u64] == 60u8 && p_norm[1u64] == 40u8 && p_norm[2u64] == 20u8 && p_norm[3u64] == 255u8
+        let p_alpha = draw_icon_blend_pixel(frame, 0u64, 0u64, under, DI_NORMAL, true)
+        assert p_alpha[0u64] != 60u8 && p_alpha[0u64] != 100u8
+        assert icon_frame_has_alpha(frame)
+
+        // CreateIconFromResource, LookupIconIdFromDirectoryEx, CopyImage, GetIconInfoEx, DrawIconEx
+        let state = User32EState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let res = make_2x2_icon_res()
+        let res_va = scratch_bytes(mut state, res.view_of())
+        let ico = make_2x2_ico_file()
+        let ico_va = scratch_bytes(mut state, ico.view_of())
+        let _ = wr_u64(sc + 176u64, ico_va)
+        let _ = wr_u64(sc + 184u64, ico.len())
+        let bits_va = scratch_alloc(mut state, 64u64, true)
+        let _ = wr_u64(sc + 448u64, bits_va)
+        let _ = wr_u32(sc + 432u64, 2u32)
+        let _ = wr_u32(sc + 436u64, 2u32)
+        let _ = wr_u16(sc + 440u64, 32u16)
+        let _ = wr_u64(sc + 456u64, 2u64) // 2 builtin shell32 icons
+
+        provide { MockHost(sc) } {
+            let h = call_name_host(mut state, "CreateIconFromResource", res_va, res.len(), 1u64, 0x0003_0000u64)
+            assert h != 0u64
+            let stk = scratch_alloc(mut state, 64u64, true)
+            let c1 = call_name_args_host(mut state, "CopyImage",
+                Win64Args.from_regs(h, IMAGE_ICON.to_u64(), 4u64, 4u64, stk))
+            assert c1 != 0u64 && c1 != h
+            // LR_COPYRETURNORG with matching size returns original
+            let _ = wr_u64(stk, LR_COPYRETURNORG.to_u64())
+            let c_org = call_name_args_host(mut state, "CopyImage",
+                Win64Args.from_regs(h, IMAGE_ICON.to_u64(), 32u64, 32u64, stk))
+            assert c_org == h
+
+            // LookupIconIdFromDirectory on a 1-entry GRPICONDIR
+            let grp = std.bytes.Bytes.with_capacity(20u64)
+            grp.push_u16_le(0u16)
+            grp.push_u16_le(1u16)
+            grp.push_u16_le(1u16)
+            grp.push_byte(32u8)
+            grp.push_byte(32u8)
+            grp.push_byte(0u8)
+            grp.push_byte(0u8)
+            grp.push_u16_le(1u16)
+            grp.push_u16_le(32u16)
+            grp.push_u32_le(100u32)
+            grp.push_u16_le(777u16) // nID
+            let grp_va = scratch_bytes(mut state, grp.view_of())
+            assert call_name_host(mut state, "LookupIconIdFromDirectory", grp_va, 1u64, 0u64, 0u64) == 777u64
+
+            // GetIconInfoExW & GetIconInfoExA unaligned buffer + wrong cbSize
+            let ex_raw = scratch_alloc(mut state, ICONINFOEXW_SIZE + 8u64, true)
+            let ex_va = ex_raw + 1u64 // unaligned
+            let _ = wr_u32(ex_va, 12u32)
+            assert call_name_host(mut state, "GetIconInfoExW", h, ex_va, 0u64, 0u64) == 0u64
+            let _ = wr_u32(ex_va, ICONINFOEXW_SIZE.to_u32())
+            assert call_name_host(mut state, "GetIconInfoExW", h, ex_va, 0u64, 0u64) == 1u64
+            assert (rd_u32(ex_va + 4u64) ?? 0u32) == 1u32 // fIcon
+            let _ = wr_u32(ex_va, ICONINFOEXA_SIZE.to_u32())
+            assert call_name_host(mut state, "GetIconInfoExA", h, ex_va, 0u64, 0u64) == 1u64
+
+            // LoadCursorFromFileW & LoadImageW (LR_LOADFROMFILE)
+            let fn_w = scratch_str_w(mut state, "test.cur")
+            let hc = call_name_host(mut state, "LoadCursorFromFileW", fn_w, 0u64, 0u64, 0u64)
+            assert hc != 0u64
+
+            // PrivateExtractIconsW count query & extraction from builtin shell32.dll
+            let sh_w = scratch_str_w(mut state, "shell32.dll")
+            let _ = wr_u64(stk, 0u64)
+            let _ = wr_u64(stk + 8u64, 0u64)
+            let _ = wr_u64(stk + 16u64, 0u64)
+            let _ = wr_u64(stk + 24u64, 0u64)
+            let cnt = call_name_args_host(mut state, "PrivateExtractIconsW",
+                Win64Args.from_regs(sh_w, 0u64, 32u64, 32u64, stk))
+            assert cnt == 2u64
+
+            // DrawIconEx delegates to host_draw_icon_frame with default size 32x32
+            let _ = wr_u64(stk, 0u64) // cxWidth = 0
+            let _ = wr_u64(stk + 8u64, 0u64) // cyWidth = 0
+            let _ = wr_u64(stk + 16u64, 0u64) // istep
+            let _ = wr_u64(stk + 24u64, 0u64) // brush
+            let _ = wr_u64(stk + 32u64, (DI_NORMAL | DI_DEFAULTSIZE).to_u64())
+            assert call_name_args_host(mut state, "DrawIconEx",
+                Win64Args.from_regs(0x8000u64, 5u64, 6u64, h, stk)) == 1u64
+            assert (rd_u32(sc + 48u64) ?? 0u32) == 1u32
+            assert (rd_u32(sc + 52u64) ?? 0u32) == 32u32
+            assert (rd_u32(sc + 56u64) ?? 0u32) == 32u32
+            assert destroy_icon_or_cursor_impl(mut state, h) == WIN_TRUE
+        }
+        state.destroy()
+    }
+}

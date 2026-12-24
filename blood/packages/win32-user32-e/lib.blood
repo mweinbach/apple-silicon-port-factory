@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{cursor,dialog,meter,mod}.rs and
+// crates/win32-rt/src/user32/window/{desktop,drawing,owned,reparent,dce}.rs,
+// adapted from Wine 12.0-rc2 dlls/user32/{cursoricon,dialog,defdlg,exticon,
+// desktop,win,winproc}.c and dlls/win32u/{window,dce,defwnd,cursoricon,dib}.c.
+// Copyright 1993-2008 Alexandre Julliard, 1995-1996 Martin von Loewis,
+// 1995-1999 Alex Korobka, 1998 Turchanov Sergey, 2000 Juergen Schmied,
+// 2003-2004 Mike McCormack, 2004 Ferenc Wagner, 2007 Henri Verbeet,
+// 2009 Vincent Povirk for CodeWeavers, 2016 Dmitry Timoshkov,
+// 2022 Jacek Caban for CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`User32EState`), dispatch-band constants (`0xFFFF_4000_2A00_0000`),
+/// Win32 constants, `Win64Args` ABI argument reader, and shared value types for
+/// `win32_user32_e` (`user32.dll` slot `0x2A`, `94` exports).
+namespace win32_user32_e
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const USER32_DLL: str = "user32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_2A00_0000..0xFFFF_4000_2B00_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2A00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `user32.dll` part-E `FnPtr` export slots (`0..94`).
+pub const EXPORT_COUNT: u64 = 94u64
+/// Number of named public exports (`0..91`; 1 also carries fixed ordinal `2571`).
+pub const NAMED_EXPORT_COUNT: u64 = 91u64
+/// Number of ordinal-only `-noname` exports (`91..94`: `#2005`, `#2572`, `#2598`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 3u64
+/// Total fixed PE32+ ordinals bound (`1` named@ord + `3` ordinal-only).
+pub const FIXED_ORDINAL_COUNT: u64 = 4u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports owned by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Base for stock `IDC_*` system cursor handles (top byte `0x00`).
+pub const SYSTEM_CURSOR_BASE: u64 = 0x0006_0000u64
+/// Base for default-size stock `IDI_*` system icon handles (top byte `0x00`).
+pub const SYSTEM_ICON_BASE: u64 = 0x0008_0000u64
+/// First allocated private/alternate-size icon or cursor handle (top byte `0x00`, 4-byte aligned).
+pub const PRIVATE_IMAGE_BASE: u64 = 0x002A_0008_8000u64
+
+/// Sign-extended opaque opposite-encoding procedure alias range (disjoint from
+/// `0xFFFF_xxxx` host handles and user-mode addresses; matches Rust `dialog/aliases.rs`).
+pub const PROC_ALIAS_FIRST: u64 = 0xFFFF_FFFF_FFFF_0100u64
+pub const PROC_ALIAS_LAST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+/// Opaque `0xFFFF_xxxx` host procedure handles matching `crates/win32-rt/src/user32/mod.rs`.
+pub const WNDPROC_HANDLE_DEF_WINDOW_W: u64 = 0xFFFF_0001u64
+pub const WNDPROC_HANDLE_DEF_WINDOW_A: u64 = 0xFFFF_0002u64
+pub const WNDPROC_HANDLE_DEF_DLG_W: u64 = 0xFFFF_0003u64
+pub const WNDPROC_HANDLE_DEF_DLG_A: u64 = 0xFFFF_0004u64
+pub const WNDPROC_HANDLE_BUTTON: u64 = 0xFFFF_0005u64
+pub const WNDPROC_HANDLE_EDIT: u64 = 0xFFFF_0006u64
+pub const WNDPROC_HANDLE_DEFAULT_CTRL: u64 = 0xFFFF_0007u64
+pub const WNDPROC_HANDLE_STATIC: u64 = 0xFFFF_0008u64
+
+/// Standard built-in dialog class atom (`#32770`).
+pub const ATOM_DIALOG: u16 = 32770u16
+/// Default `HWND_MESSAGE` sentinel (`(HWND)-3`).
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+/// Default `HWND_TOP` (`0`) and `HWND_BOTTOM` (`1`) for `SetWindowPos`.
+pub const HWND_TOP: u64 = 0u64
+pub const HWND_BOTTOM: u64 = 1u64
+/// Pseudo-handle for `GetCurrentProcess()` (`(HANDLE)-1`).
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Pseudo-handle for `GR_GLOBAL` (`(HANDLE)-2`).
+pub const GR_GLOBAL_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+/// Default Windows system directory used in `ICONINFOEX` and `shell32.dll` lookup.
+pub const DEFAULT_SYSTEM_DIR: str = "C:\\Windows\\System32"
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Maximum decoded resource/file byte budget (80 MiB, matching `cursor/icon_api.rs`).
+pub const MAX_RESOURCE_BYTES: u64 = 80u64 * 1024u64 * 1024u64
+/// Maximum cached alternate-size stock cursor pixel area (32 Mi pixels).
+pub const MAX_STOCK_CACHED_AREA: u64 = 32u64 * 1024u64 * 1024u64
+/// Maximum UTF-16/ANSI text units for `dispatch_wide_to_ansi` (16 Mi).
+pub const MAX_CONVERT_UNITS: u64 = 16u64 * 1024u64 * 1024u64
+/// Maximum `DLGTEMPLATE` item count and string length.
+pub const MAX_DIALOG_ITEMS: u64 = 4096u64
+pub const MAX_TEMPLATE_STR_LEN: u64 = 4096u64
+/// Maximum retained posted `LB_DIR`/`CB_DIR` input masks.
+pub const MAX_POSTED_DIR_INPUTS: u64 = 10_000u64
+/// Size of Win64 `MSG` (48 bytes).
+pub const MSG_SIZE: u64 = 48u64
+/// Size of Win64 `ICONINFO` (32 bytes).
+pub const ICONINFO_SIZE: u64 = 32u64
+/// Size of Win64 `ICONINFOEXA` (560 bytes) and `ICONINFOEXW` (1080 bytes).
+pub const ICONINFOEXA_SIZE: u64 = 560u64
+pub const ICONINFOEXW_SIZE: u64 = 1080u64
+/// Size of Win64 `CURSORINFO` (24 bytes).
+pub const CURSORINFO_SIZE: u64 = 24u64
+/// Size of Win64 `TITLEBARINFO` (44 bytes).
+pub const TITLEBARINFO_SIZE: u64 = 44u64
+/// Size of Win64 `DIALOGINFO` (48 bytes).
+pub const DIALOGINFO_SIZE: u64 = 48u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERR_BUSY: u32 = 170u32
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_STACK_OVERFLOW: u32 = 1001u32
+pub const ERR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_INVALID_CURSOR_HANDLE: u32 = 1402u32
+pub const ERR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERR_INVALID_ICON_HANDLE: u32 = 1414u32
+pub const ERR_NO_WILDCARD_CHARACTERS: u32 = 1417u32
+pub const ERR_CONTROL_ID_NOT_FOUND: u32 = 1421u32
+pub const ERR_RESOURCE_DATA_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_DATA_NOT_FOUND
+pub const ERR_RESOURCE_TYPE_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_TYPE_NOT_FOUND
+pub const ERR_RESOURCE_NAME_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND
+pub const ERR_NOT_ENOUGH_QUOTA: u32 = win32_abi_core.ERROR_NOT_ENOUGH_QUOTA
+
+// ---------------------------------------------------------------------------
+// Resource types, LoadImage/CopyImage/DrawIconEx flags, system metrics
+// ---------------------------------------------------------------------------
+
+pub const RT_CURSOR: u16 = 1u16
+pub const RT_BITMAP: u16 = 2u16
+pub const RT_ICON: u16 = 3u16
+pub const RT_DIALOG: u16 = 5u16
+pub const RT_GROUP_CURSOR: u16 = 12u16
+pub const RT_GROUP_ICON: u16 = 14u16
+
+pub const IMAGE_BITMAP: u32 = 0u32
+pub const IMAGE_ICON: u32 = 1u32
+pub const IMAGE_CURSOR: u32 = 2u32
+
+pub const LR_MONOCHROME: u32 = 0x0001u32
+pub const LR_COLOR: u32 = 0x0002u32
+pub const LR_COPYRETURNORG: u32 = 0x0004u32
+pub const LR_COPYDELETEORG: u32 = 0x0008u32
+pub const LR_LOADFROMFILE: u32 = 0x0010u32
+pub const LR_DEFAULTSIZE: u32 = 0x0040u32
+pub const LR_CREATEDIBSECTION: u32 = 0x2000u32
+pub const LR_COPYFROMRESOURCE: u32 = 0x4000u32
+pub const LR_SHARED: u32 = 0x8000u32
+
+pub const DI_MASK: u32 = 0x01u32
+pub const DI_IMAGE: u32 = 0x02u32
+pub const DI_NORMAL: u32 = 0x03u32
+pub const DI_COMPAT: u32 = 0x04u32
+pub const DI_DEFAULTSIZE: u32 = 0x08u32
+pub const DI_NOMIRROR: u32 = 0x10u32
+
+pub const SM_CYCAPTION: i32 = 4i32
+pub const SM_CXBORDER: i32 = 5i32
+pub const SM_CXDLGFRAME: i32 = 7i32
+pub const SM_CXICON: i32 = 11i32
+pub const SM_CYICON: i32 = 12i32
+pub const SM_CXCURSOR: i32 = 13i32
+pub const SM_CYCURSOR: i32 = 14i32
+pub const SM_CXSIZE: i32 = 30i32
+pub const SM_CXFRAME: i32 = 32i32
+pub const SM_CXEDGE: i32 = 45i32
+pub const SM_CXSMICON: i32 = 49i32
+pub const SM_CYSMICON: i32 = 50i32
+pub const SM_CYSMCAPTION: i32 = 51i32
+
+// ---------------------------------------------------------------------------
+// Window styles, messages, ShowWindow, SWP, dialog, DCX, PrintWindow
+// ---------------------------------------------------------------------------
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_MINIMIZE: u32 = 0x2000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000u32
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_BORDER: u32 = 0x0080_0000u32
+pub const WS_DLGFRAME: u32 = 0x0040_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+pub const WS_GROUP: u32 = 0x0002_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_MDICHILD: u32 = 0x0000_0040u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200u32
+pub const WS_EX_CONTEXTHELP: u32 = 0x0000_0400u32
+pub const WS_EX_CONTROLPARENT: u32 = 0x0001_0000u32
+pub const WS_EX_STATICEDGE: u32 = 0x0002_0000u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+
+pub const CS_OWNDC: u32 = 0x0020u32
+pub const CS_CLASSDC: u32 = 0x0040u32
+pub const CS_NOCLOSE: u32 = 0x0200u32
+
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SW_SHOWNOACTIVATE: i32 = 4i32
+pub const SW_MINIMIZE: i32 = 6i32
+pub const SW_RESTORE: i32 = 9i32
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+
+pub const WM_NULL: u32 = 0x0000u32
+pub const WM_SETFOCUS: u32 = 0x0007u32
+pub const WM_SETTEXT: u32 = 0x000Cu32
+pub const WM_GETTEXT: u32 = 0x000Du32
+pub const WM_GETTEXTLENGTH: u32 = 0x000Eu32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+pub const WM_SETTINGCHANGE: u32 = 0x001Au32
+pub const WM_DEVMODECHANGE: u32 = 0x001Bu32
+pub const WM_NEXTDLGCTL: u32 = 0x0028u32
+pub const WM_VKEYTOITEM: u32 = 0x002Eu32
+pub const WM_CHARTOITEM: u32 = 0x002Fu32
+pub const WM_SETFONT: u32 = 0x0030u32
+pub const WM_GETFONT: u32 = 0x0031u32
+pub const WM_QUERYDRAGICON: u32 = 0x0037u32
+pub const WM_COMPAREITEM: u32 = 0x0039u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_GETDLGCODE: u32 = 0x0087u32
+pub const EM_SETSEL: u32 = 0x00B1u32
+pub const EM_REPLACESEL: u32 = 0x00C2u32
+pub const BM_GETCHECK: u32 = 0x00F0u32
+pub const BM_SETCHECK: u32 = 0x00F1u32
+pub const BM_SETSTYLE: u32 = 0x00F4u32
+pub const BM_CLICK: u32 = 0x00F5u32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_CHAR: u32 = 0x0102u32
+pub const WM_SYSCHAR: u32 = 0x0106u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+pub const WM_CTLCOLORMSGBOX: u32 = 0x0132u32
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138u32
+pub const CB_DIR: u32 = 0x0145u32
+pub const CB_RESETCONTENT: u32 = 0x014Bu32
+pub const LB_RESETCONTENT: u32 = 0x0184u32
+pub const LB_DIR: u32 = 0x018Du32
+pub const LB_ADDFILE: u32 = 0x0196u32
+pub const WM_ASKCBFORMATNAME: u32 = 0x030Cu32
+pub const WM_PRINT: u32 = 0x0317u32
+pub const WM_PRINTCLIENT: u32 = 0x0318u32
+pub const WM_USER: u32 = 0x0400u32
+pub const DM_GETDEFID: u32 = 0x0400u32
+pub const DM_SETDEFID: u32 = 0x0401u32
+
+pub const DWLP_MSGRESULT: i32 = 0i32
+pub const DWLP_DLGPROC: i32 = 8i32
+pub const DWLP_USER: i32 = 16i32
+pub const DLGWINDOWEXTRA: u64 = 30u64
+
+pub const DS_NOFAILCREATE: u32 = 0x0000_0010u32
+pub const DS_SETFONT: u32 = 0x0000_0040u32
+
+pub const BS_TYPEMASK: u32 = 0x0000_000Fu32
+pub const BS_PUSHBUTTON: u32 = 0x0000_0000u32
+pub const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+pub const BS_GROUPBOX: u32 = 0x0000_0007u32
+pub const BS_AUTORADIOBUTTON: u32 = 0x0000_0009u32
+
+pub const BN_CLICKED: u64 = 0u64
+pub const IDOK: i32 = 1i32
+pub const IDCANCEL: i32 = 2i32
+pub const DC_HASDEFID: u64 = 0x534Bu64
+
+pub const DLGC_WANTARROWS: i64 = 0x0001i64
+pub const DLGC_WANTTAB: i64 = 0x0002i64
+pub const DLGC_WANTMESSAGE: i64 = 0x0004i64
+pub const DLGC_WANTALLKEYS: i64 = 0x0004i64
+pub const DLGC_HASSETSEL: i64 = 0x0008i64
+pub const DLGC_DEFPUSHBUTTON: i64 = 0x0010i64
+pub const DLGC_UNDEFPUSHBUTTON: i64 = 0x0020i64
+pub const DLGC_RADIOBUTTON: i64 = 0x0040i64
+pub const DLGC_WANTCHARS: i64 = 0x0080i64
+pub const DLGC_STATIC: i64 = 0x0100i64
+pub const DLGC_BUTTON: i64 = 0x2000i64
+
+pub const VK_TAB: u64 = 0x09u64
+pub const VK_RETURN: u64 = 0x0Du64
+pub const VK_ESCAPE: u64 = 0x1Bu64
+
+pub const DDL_DIRECTORY: u32 = 0x0010u32
+pub const DDL_POSTMSGS: u32 = 0x2000u32
+pub const DDL_DRIVES: u32 = 0x4000u32
+pub const DDL_EXCLUSIVE: u32 = 0x8000u32
+
+pub const HSHELL_WINDOWCREATED: u64 = 1u64
+pub const HSHELL_WINDOWDESTROYED: u64 = 2u64
+pub const HSHELL_WINDOWACTIVATED: u64 = 4u64
+pub const HSHELL_REDRAW: u64 = 6u64
+pub const HSHELL_FLASH: u64 = 0x8006u64
+pub const FLASHW_STOP: u32 = 0u32
+pub const FLASHW_TRAY: u32 = 2u32
+
+pub const PW_CLIENTONLY: u32 = 1u32
+pub const PW_RENDERFULLCONTENT: u32 = 2u32
+pub const PRF_CHECKVISIBLE: i64 = 1i64
+pub const PRF_NONCLIENT: i64 = 2i64
+pub const PRF_CLIENT: i64 = 4i64
+pub const PRF_ERASEBKGND: i64 = 8i64
+pub const PRF_CHILDREN: i64 = 16i64
+pub const SRCCOPY: u32 = 0x00CC_0020u32
+pub const BLACKNESS: u32 = 0x0000_0042u32
+
+pub const DCX_WINDOW: u32 = 0x0001u32
+pub const DCX_CACHE: u32 = 0x0002u32
+pub const DCX_NORESETATTRS: u32 = 0x0004u32
+pub const DCX_CLIPCHILDREN: u32 = 0x0008u32
+pub const DCX_CLIPSIBLINGS: u32 = 0x0010u32
+pub const DCX_PARENTCLIP: u32 = 0x0020u32
+pub const DCX_EXCLUDERGN: u32 = 0x0040u32
+pub const DCX_INTERSECTRGN: u32 = 0x0080u32
+pub const DCX_LOCKWINDOWUPDATE: u32 = 0x0400u32
+pub const DCX_USESTYLE: u32 = 0x0001_0000u32
+pub const DCX_EXTRA_CLIP: u32 = 0x00C0u32
+
+pub const SW_PARENTCLOSING: i64 = 1i64
+pub const SW_PARENTOPENING: i64 = 3i64
+pub const RDW_PRINT_FLAGS: u32 = 0x0585u32
+
+pub const BI_RGB: u32 = 0u32
+pub const BI_RLE8: u32 = 1u32
+pub const BI_RLE4: u32 = 2u32
+pub const BI_BITFIELDS: u32 = 3u32
+pub const BI_ALPHABITFIELDS: u32 = 6u32
+
+pub const OBJ_BITMAP: u32 = 7u32
+pub const HALFTONE: i32 = 4i32
+pub const RGN_AND: i32 = 1i32
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument reader and registration errors
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, Win32 records, and host snapshot types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.width(r: Rect) -> i32 {
+    sat_sub_i32(r.right, r.left)
+}
+
+pub fn Rect.height(r: Rect) -> i32 {
+    sat_sub_i32(r.bottom, r.top)
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: Point = Point { x: 0i32, y: 0i32 }
+    pub l_private: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct IconInfo {
+    pub f_icon: i32 = 0i32
+    pub x_hotspot: u32 = 0u32
+    pub y_hotspot: u32 = 0u32
+    pub hbm_mask: u64 = 0u64
+    pub hbm_color: u64 = 0u64
+}
+
+@derive(Copy, Default, Show)
+pub struct XForm {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ScreenRects {
+    pub outer: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub client: Rect = Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct RegionData {
+    pub extents: Rect
+    pub rects: Vec<Rect>
+}
+
+pub fn RegionData.empty() -> RegionData {
+    RegionData { extents: Rect.new(0i32, 0i32, 0i32, 0i32), rects: [] }
+}
+
+pub fn RegionData.from_rect(left: i32, top: i32, right: i32, bottom: i32) -> RegionData {
+    if right <= left || bottom <= top {
+        return RegionData.empty()
+    }
+    let r = Rect.new(left, top, right, bottom)
+    RegionData { extents: r, rects: [r] }
+}
+
+@derive(Eq, Show)
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub bgra: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct IconFrame {
+    pub width: u32
+    pub height: u32
+    pub bgra: Vec<u8>
+    pub and_mask: Vec<u8>
+    pub depth: u16
+}
+
+@derive(Eq, Show)
+pub struct DuplicationCursor {
+    pub width: u32
+    pub height: u32
+    pub hotspot_x: u32
+    pub hotspot_y: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostCursorState {
+    pub cursor: u64
+    pub visible: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimatedFrame {
+    pub frame: u64
+    pub delay: u32
+    pub count: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorShapeKind {
+    Arrow
+    IBeam
+    Wait
+    Cross
+    Hand
+    SizeNWSE
+    SizeNESW
+    SizeWE
+    SizeNS
+    SizeAll
+    No
+    Blank
+    Custom
+}
+
+@derive(Eq, Show)
+pub struct CursorEntry {
+    pub kind: CursorShapeKind
+    pub width: u32
+    pub height: u32
+    pub hotspot_x: u32
+    pub hotspot_y: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct IconResId {
+    pub is_int: bool
+    pub int_id: u16
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct IconOrigin {
+    pub module: str
+    pub resource: IconResId
+}
+
+@derive(Eq, Show)
+pub struct IconData {
+    pub origin: Option<IconOrigin>
+    pub alpha: bool
+    pub mono_xor: Option<Vec<u8>>
+    pub f_icon: bool
+    pub x_hotspot: u32
+    pub y_hotspot: u32
+    pub width: u32
+    pub height: u32
+    pub bpp: u16
+    pub is_png: bool
+    pub raw_data: Vec<u8>
+    pub bgra_pixels: Vec<u8>
+    pub and_mask: Vec<u8>
+    pub shared: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GrpIconDirEntry {
+    pub width: u32
+    pub height: u32
+    pub bpp: u16
+    pub icon_id: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct StockCursorKey {
+    pub id: u16
+    pub width: u32
+    pub height: u32
+    pub mono: bool
+}
+
+@derive(Eq, Show)
+pub struct WindowSnap {
+    pub hwnd: u64
+    pub tid: u32
+    pub parent: u64
+    pub owner: u64
+    pub style: u32
+    pub exstyle: u32
+    pub id: u64
+    pub class_atom: u16
+    pub class_name: str
+    pub class_style: u32
+    pub class_icon: u64
+    pub class_icon_sm: u64
+    pub wndproc: u64
+    pub rect: Rect
+    pub client: Rect
+    pub visible: bool
+    pub enabled: bool
+    pub minimized: bool
+    pub topmost: bool
+    pub destroying: bool
+    pub native: bool
+    pub hidden_by_owner: bool
+    pub nc_activated: bool
+    pub painting: bool
+    pub has_shape: bool
+    pub shape: RegionData
+    pub icon_big: u64
+    pub icon_small: u64
+    pub icon_derived: u64
+    pub outer_dc: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProcAliasTarget {
+    pub proc_va: u64
+    pub ansi: bool
+    pub dialog: bool
+}
+
+@derive(Copy)
+pub struct DialogEntry {
+    pub proc_ansi: bool
+    pub has_unicode_override: bool
+    pub unicode_val: bool
+    pub ended: bool
+    pub result: i64
+    pub def_id: u16
+    pub base_x: i32
+    pub base_y: i32
+    pub font: u64
+    pub wow_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PostedDirInput {
+    pub hwnd: u64
+    pub msg: u32
+    pub buf_va: u64
+    pub pending: u64
+    pub removed: u64
+    pub active: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DceRequest {
+    pub hwnd: u64
+    pub flags: u32
+    pub extra: u64
+}
+
+pub struct DceLease {
+    pub request: DceRequest
+    pub count: u64
+    pub clip: Option<RegionData>
+}
+
+pub struct DceBinding {
+    pub persistent: Option<DceLease>
+    pub cached: Vec<DceLease>
+}
+
+// ---------------------------------------------------------------------------
+// Instance-scoped owned state (`User32EState`, zero globals / TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct User32EState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    // Handle metering (`meter.rs`)
+    pub user_live: u32
+    pub user_peak: u32
+    // Cursors and icons (`cursor.rs`, `cursor/stock_cursor.rs`)
+    priv next_image: u64
+    priv icons: Map<u64, IconData>
+    priv cursors: Map<u64, CursorEntry>
+    priv shared_pe_resources: Map<str, u64>
+    priv stock_replacements: Map<u16, IconData>
+    priv stock_shared: Map<str, u64>
+    priv stock_shared_keys: Vec<StockCursorKey>
+    priv stock_pixels: u64
+    pub current_cursor: u64
+    pub show_count: i32
+    pub no_capture_hidden: bool
+    pub dpi_cursor_scaling_disabled: bool
+    pub cursor_pos: Point
+    priv dpi_cursor_links: Map<str, u64>
+    // Dialogs (`dialog.rs`, `dialog/aliases.rs`, `dialog/directory.rs`, `dialog/wow.rs`)
+    priv system_base_units: Option<(i32, i32)>
+    priv dialogs: Map<u64, DialogEntry>
+    priv next_proc_alias: u64
+    priv aliases_by_key: Map<str, u64>
+    priv aliases_by_tok: Map<u64, (u64, ProcAliasTarget)>
+    priv posted_dir_inputs: Vec<PostedDirInput>
+    // Desktop shell state (`window/desktop.rs`)
+    pub shell_hwnd: u64
+    pub shell_list_view: u64
+    pub progman_hwnd: u64
+    pub taskman_hwnd: u64
+    pub change_notify_hwnd: u64
+    pub setting_shell: bool
+    priv shell_listeners: Vec<u64>
+    pub shell_hook_message: u32
+    priv shell_announced: Set<u64>
+    priv shell_flashing: Set<u64>
+    priv ghost_to_hung: Map<u64, u64>
+    priv hung_to_ghost: Map<u64, u64>
+    // Drawing lock & DCE (`window/drawing.rs`, `window/dce.rs`)
+    pub lock_root: u64
+    priv lock_dcs: Map<u64, u64>
+    priv print_depth: Map<u64, u32>
+    priv dce_bindings: Map<u64, DceBinding>
+    // Window icon slot fallback cache (when host delegates `WM_GETICON`/`WM_SETICON`)
+    priv window_icons: Map<u64, (u64, u64, u64)>
+}
+
+/// Construct a fresh, empty `User32EState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn User32EState.new() -> User32EState {
+    User32EState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh, empty `User32EState` bound to an explicit `(base, stride)`.
+pub fn User32EState.with_dispatch(base: u64, stride: u64) -> User32EState {
+    User32EState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        user_live: 0u32
+        user_peak: 0u32
+        next_image: PRIVATE_IMAGE_BASE
+        icons: Map.new()
+        cursors: Map.new()
+        shared_pe_resources: Map.new()
+        stock_replacements: Map.new()
+        stock_shared: Map.new()
+        stock_shared_keys: []
+        stock_pixels: 0u64
+        current_cursor: SYSTEM_CURSOR_BASE + 32512u64
+        show_count: 0i32
+        no_capture_hidden: false
+        dpi_cursor_scaling_disabled: false
+        cursor_pos: Point { x: 0i32, y: 0i32 }
+        dpi_cursor_links: Map.new()
+        system_base_units: .None
+        dialogs: Map.new()
+        next_proc_alias: PROC_ALIAS_FIRST
+        aliases_by_key: Map.new()
+        aliases_by_tok: Map.new()
+        posted_dir_inputs: []
+        shell_hwnd: 0u64
+        shell_list_view: 0u64
+        progman_hwnd: 0u64
+        taskman_hwnd: 0u64
+        change_notify_hwnd: 0u64
+        setting_shell: false
+        shell_listeners: []
+        shell_hook_message: 0u32
+        shell_announced: Set.new()
+        shell_flashing: Set.new()
+        ghost_to_hung: Map.new()
+        hung_to_ghost: Map.new()
+        lock_root: 0u64
+        lock_dcs: Map.new()
+        print_depth: Map.new()
+        dce_bindings: Map.new()
+        window_icons: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` has already been called on `state`.
+pub fn User32EState.is_destroyed(state: User32EState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables and the lazy guest scratch heap owned by `state` (idempotent).
+pub fn User32EState.destroy(mut state: User32EState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.user_live = 0u32
+    state.user_peak = 0u32
+    state.icons = Map.new()
+    state.cursors = Map.new()
+    state.shared_pe_resources = Map.new()
+    state.stock_replacements = Map.new()
+    state.stock_shared = Map.new()
+    state.stock_shared_keys = []
+    state.stock_pixels = 0u64
+    state.current_cursor = 0u64
+    state.show_count = 0i32
+    state.no_capture_hidden = false
+    state.dpi_cursor_scaling_disabled = false
+    state.cursor_pos = Point { x: 0i32, y: 0i32 }
+    state.dpi_cursor_links = Map.new()
+    state.system_base_units = .None
+    state.dialogs = Map.new()
+    state.aliases_by_key = Map.new()
+    state.aliases_by_tok = Map.new()
+    state.posted_dir_inputs = []
+    state.shell_hwnd = 0u64
+    state.shell_list_view = 0u64
+    state.progman_hwnd = 0u64
+    state.taskman_hwnd = 0u64
+    state.change_notify_hwnd = 0u64
+    state.setting_shell = false
+    state.shell_listeners = []
+    state.shell_hook_message = 0u32
+    state.shell_announced = Set.new()
+    state.shell_flashing = Set.new()
+    state.ghost_to_hung = Map.new()
+    state.hung_to_ghost = Map.new()
+    state.lock_root = 0u64
+    state.lock_dcs = Map.new()
+    state.print_depth = Map.new()
+    state.dce_bindings = Map.new()
+    state.window_icons = Map.new()
+}

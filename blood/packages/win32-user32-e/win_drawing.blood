@@ -1,0 +1,1041 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window/{drawing,dce}.rs, adapted from
+// Wine 12.0-rc2 dlls/win32u/{dce,defwnd}.c.
+// Copyright 1993-1996, 2001, 2004, 2005, 2008 Alexandre Julliard,
+// 1995-1999 Alex Korobka and 2022 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window drawing lock, `WM_PRINT`/`PrintWindow` rendering, and DCE lease
+/// tracking (`LockWindowUpdate`, `IsWindowRedirectedForPrint`, `PrintWindow`,
+/// plus region and DCE helpers for `0x26` / `port-runner`).
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// Rectangle-list RegionData helpers
+// ---------------------------------------------------------------------------
+
+priv fn region_recompute_extents(rects: [Rect]) -> Rect {
+    if rects.len() == 0u64 { return Rect.new(0i32, 0i32, 0i32, 0i32) }
+    let l = rects[0].left
+    let t = rects[0].top
+    let r = rects[0].right
+    let b = rects[0].bottom
+    for i in 1u64..rects.len() {
+        let rc = rects[i]
+        if rc.left < l { l = rc.left }
+        if rc.top < t { t = rc.top }
+        if rc.right > r { r = rc.right }
+        if rc.bottom > b { b = rc.bottom }
+    }
+    Rect.new(l, t, r, b)
+}
+
+priv fn region_translate(mut reg: RegionData, dx: i32, dy: i32) -> bool {
+    if reg.rects.is_empty() { return true }
+    if checked_add_i32(reg.extents.left, dx).is_none()
+        || checked_add_i32(reg.extents.right, dx).is_none()
+        || checked_add_i32(reg.extents.top, dy).is_none()
+        || checked_add_i32(reg.extents.bottom, dy).is_none()
+    {
+        return false
+    }
+    reg.extents = Rect.new(
+        reg.extents.left + dx,
+        reg.extents.top + dy,
+        reg.extents.right + dx,
+        reg.extents.bottom + dy,
+    )
+    for rc in mut reg.rects {
+        rc = Rect.new(rc.left + dx, rc.top + dy, rc.right + dx, rc.bottom + dy)
+    }
+    true
+}
+
+priv fn region_intersect(a: RegionData, b: RegionData) -> RegionData {
+    let out = Vec.new<Rect>()
+    for i in 0u64..a.rects.len() {
+        let ra = a.rects[i]
+        for j in 0u64..b.rects.len() {
+            let rb = b.rects[j]
+            let l = max_i32(ra.left, rb.left)
+            let t = max_i32(ra.top, rb.top)
+            let r = min_i32(ra.right, rb.right)
+            let bt = min_i32(ra.bottom, rb.bottom)
+            if r > l && bt > t {
+                out.push(Rect.new(l, t, r, bt))
+            }
+        }
+    }
+    let ext = region_recompute_extents(out.view_of())
+    RegionData { extents: ext, rects: move out }
+}
+
+priv fn rect_subtract_one(a: Rect, b: Rect, mut out: Vec<Rect>) {
+    let il = max_i32(a.left, b.left)
+    let it = max_i32(a.top, b.top)
+    let ir = min_i32(a.right, b.right)
+    let ib = min_i32(a.bottom, b.bottom)
+    if ir <= il || ib <= it {
+        out.push(a)
+        return
+    }
+    if it > a.top { out.push(Rect.new(a.left, a.top, a.right, it)) }
+    if ib < a.bottom { out.push(Rect.new(a.left, ib, a.right, a.bottom)) }
+    if il > a.left { out.push(Rect.new(a.left, it, il, ib)) }
+    if ir < a.right { out.push(Rect.new(ir, it, a.right, ib)) }
+}
+
+priv fn region_subtract(a: RegionData, b: RegionData) -> RegionData {
+    let cur = clone_rect_vec(a.rects.view_of())
+    for j in 0u64..b.rects.len() {
+        let cut = b.rects[j]
+        let next = Vec.with_capacity<Rect>(cur.len())
+        for i in 0u64..cur.len() {
+            rect_subtract_one(cur[i], cut, mut next)
+        }
+        cur = move next
+        if cur.is_empty() { break }
+    }
+    let ext = region_recompute_extents(cur.view_of())
+    RegionData { extents: ext, rects: move cur }
+}
+
+priv fn window_client_region(w: WindowSnap) -> Option<RegionData> {
+    if w.minimized || w.client.right <= w.client.left || w.client.bottom <= w.client.top {
+        return .Some(RegionData.empty())
+    }
+    let cw = checked_sub_i32(w.client.right, w.client.left)?
+    let ch = checked_sub_i32(w.client.bottom, w.client.top)?
+    if !w.has_shape {
+        return .Some(RegionData.from_rect(0i32, 0i32, cw, ch))
+    }
+    let x = checked_sub_i32(w.client.left, w.rect.left)?
+    let y = checked_sub_i32(w.client.top, w.rect.top)?
+    let xr = checked_add_i32(x, cw)?
+    let yb = checked_add_i32(y, ch)?
+    let client_reg = RegionData.from_rect(x, y, xr, yb)
+    let clipped = region_intersect(w.shape, client_reg)
+    let nx = checked_neg_i32(x)?
+    let ny = checked_neg_i32(y)?
+    if !region_translate(mut clipped, nx, ny) { return .None }
+    .Some(move clipped)
+}
+
+// ---------------------------------------------------------------------------
+// DrawingLock (`LockWindowUpdate`)
+// ---------------------------------------------------------------------------
+
+priv fn lock_cover(
+    mut state: User32EState,
+    hwnd: u64,
+    dc: u64,
+) -> bool needs { User32EHost } {
+    if state.lock_dcs.lookup(hwnd) is .Some(prev) {
+        if prev == dc { return true }
+    }
+    if gdi2(.SetDrawingLocked, dc, 1u64) == 0u64 {
+        return false
+    }
+    state.lock_dcs.insert(hwnd, dc)
+    true
+}
+
+priv fn lock_release(mut state: User32EState) -> u64 needs { User32EHost } {
+    let keys = clone_u64_vec(state.lock_dcs.keys_view())
+    for i in 0u64..keys.len() {
+        let hwnd = keys[i]
+        if state.lock_dcs.remove(hwnd) is .Some(dc) {
+            if gdi1(.DcWindowHandle, dc) == hwnd {
+                let _ = gdi2(.SetDrawingLocked, dc, 0u64)
+            }
+        }
+    }
+    let old = state.lock_root
+    state.lock_root = 0u64
+    old
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+/// Tear down drawing lock, print redirection depth, and DCE leases for `hwnd`.
+pub fn drawing_forget(mut state: User32EState, hwnd: u64) needs { User32EHost } {
+    if state.lock_root == hwnd {
+        let _ = lock_release(mut state)
+    } else {
+        let _ = state.lock_dcs.remove(hwnd)
+    }
+    let _ = state.print_depth.remove(hwnd)
+    dce_forget(mut state, hwnd)
+}
+
+/// Win32 `LockWindowUpdate(hWndLock)`.
+pub fn fn_lock_window_update(
+    mut state: User32EState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if hwnd == 0u64 {
+        let old = lock_release(mut state)
+        if old != 0u64 && User32EHost.window_exists(old) {
+            User32EHost.invalidate_window(old)
+        }
+        return WIN_TRUE
+    }
+    if require_window(hwnd).is_none() { return WIN_FALSE }
+    if state.lock_root != 0u64 {
+        set_last_error(ERR_BUSY)
+        return WIN_FALSE
+    }
+    if !User32EHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    state.lock_root = hwnd
+    let pending: Vec<u64> = [hwnd]
+    while !pending.is_empty() {
+        let .Ok(h) = try pending.pop() else { break }
+        if state.lock_dcs.contains(h) || !User32EHost.window_exists(h) {
+            continue
+        }
+        let wdc = gdi1(.WindowDc, h)
+        if wdc == 0u64 || !lock_cover(mut state, h, wdc) {
+            let _ = lock_release(mut state)
+            set_last_error(ERR_INVALID_HANDLE)
+            return WIN_FALSE
+        }
+        let kids = User32EHost.window_children(h)
+        for i in 0u64..kids.len() {
+            pending.push(kids[i])
+        }
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Window DC target helpers and clipping
+// ---------------------------------------------------------------------------
+
+priv fn drawing_dc(
+    mut state: User32EState,
+    w: WindowSnap,
+    painting: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let cw = w.client.width()
+    let ch = w.client.height()
+    let dc = gdi1(.WindowDc, w.hwnd)
+    if (!w.native || painting) && cw > 0i32 && ch > 0i32 {
+        if gdi3(.EnsureWindowBitmap, dc, ret_i32(cw), ret_i32(ch)) == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+    }
+    if !User32EHost.window_exists(w.hwnd) {
+        let _ = gdi1(.ForgetWindowDc, w.hwnd)
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if state.lock_root != 0u64
+        && (state.lock_root == w.hwnd || User32EHost.is_child_of(w.hwnd, state.lock_root))
+    {
+        if !lock_cover(mut state, w.hwnd, dc) {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    dc
+}
+
+priv fn drawing_outer_dc(
+    mut state: User32EState,
+    w: WindowSnap,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let outer = w.rect
+    let client = if w.minimized && !w.native { w.rect } else { w.client }
+    let hdc = drawing_dc(mut state, w, true)
+    if hdc == 0u64 { return 0u64 }
+    if outer == client && (outer.width() == 0i32 || outer.height() == 0i32) {
+        return hdc
+    }
+    let local = Rect.new(
+        sat_sub_i32(client.left, outer.left),
+        sat_sub_i32(client.top, outer.top),
+        sat_sub_i32(client.right, outer.left),
+        sat_sub_i32(client.bottom, outer.top),
+    )
+    if local.left < 0i32
+        || local.top < 0i32
+        || local.right <= local.left
+        || local.bottom <= local.top
+        || local.right > outer.width()
+        || local.bottom > outer.height()
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let result = User32EHost.gdi_window_outer_dc(w.hwnd, outer.width(), outer.height(), local)
+    if result == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+    } else {
+        let prev = User32EHost.set_window_outer_dc(w.hwnd, result)
+        if prev != result && outer != client {
+            let saved = get_last_error()
+            let _ = print_frame(mut state, w, result)
+            set_last_error(saved)
+        }
+    }
+    result
+}
+
+priv fn drawing_ensure_target(
+    mut state: User32EState,
+    w: WindowSnap,
+    hdc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if gdi1(.IsOuterDc, hdc) != 0u64 {
+        drawing_outer_dc(mut state, w) == hdc
+    } else {
+        drawing_dc(mut state, w, true) == hdc
+    }
+}
+
+priv fn drawing_get_dc(
+    mut state: User32EState,
+    hwnd: u64,
+    outer: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.desktop_handle_allowed(hwnd) { return 0u64 }
+    let desktop = sys_desktop_hwnd()
+    if hwnd == 0u64 || (desktop != 0u64 && hwnd == desktop) {
+        return gdi1(.WindowDc, hwnd)
+    }
+    let .Some(w) = require_window(hwnd) else { return 0u64 }
+    if outer { drawing_outer_dc(mut state, w) } else { drawing_dc(mut state, w, false) }
+}
+
+priv fn is_identity_int_xform(xf: XForm) -> bool {
+    if xf.m11 != 1.0f32 || xf.m12 != 0.0f32 || xf.m21 != 0.0f32 || xf.m22 != 1.0f32 {
+        return false
+    }
+    let ix = xf.dx.to_i32().to_f32()
+    let iy = xf.dy.to_i32().to_f32()
+    ix == xf.dx && iy == xf.dy
+}
+
+priv fn intersect_shape(
+    mut state: User32EState,
+    w: WindowSnap,
+    dest: u64,
+    client_only: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !w.has_shape { return true }
+    let rgn = if client_only {
+        let .Some(v) = window_client_region(w) else { return false }
+        move v
+    } else {
+        clone_region(w.shape)
+    }
+    let .Some(xf) = User32EHost.gdi_get_transform(dest) else { return false }
+    let clip = if is_identity_int_xform(xf) {
+        if !region_translate(mut rgn, xf.dx.to_i32(), xf.dy.to_i32()) { return false }
+        User32EHost.gdi_alloc_region(rgn)
+    } else {
+        let handle = User32EHost.gdi_alloc_region(rgn)
+        if handle == 0u64 { return false }
+        let size = to_u32(gdi3(.GetRegionData, handle, 0u64, 0u64))
+        let buf_va = if size > 0u32 { scratch_alloc(mut state, size.to_u64(), false) } else { 0u64 }
+        let copied = size > 0u32 && buf_va != 0u64
+            && to_u32(gdi3(.GetRegionData, handle, size.to_u64(), buf_va)) == size
+        gdi_delete_object(handle)
+        if !copied {
+            scratch_free(mut state, buf_va)
+            return false
+        }
+        let xf_va = scratch_alloc(mut state, 24u64, false)
+        let ext = if xf_va != 0u64 {
+            let _ = (try port_guest_mem.wr_f32(xf_va, xf.m11)).is_ok()
+            let _ = (try port_guest_mem.wr_f32(xf_va + 4u64, xf.m12)).is_ok()
+            let _ = (try port_guest_mem.wr_f32(xf_va + 8u64, xf.m21)).is_ok()
+            let _ = (try port_guest_mem.wr_f32(xf_va + 12u64, xf.m22)).is_ok()
+            let _ = (try port_guest_mem.wr_f32(xf_va + 16u64, xf.dx)).is_ok()
+            let _ = (try port_guest_mem.wr_f32(xf_va + 20u64, xf.dy)).is_ok()
+            gdi3(.ExtCreateRegion, xf_va, size.to_u64(), buf_va)
+        } else {
+            0u64
+        }
+        scratch_free(mut state, xf_va)
+        scratch_free(mut state, buf_va)
+        ext
+    }
+    if clip == 0u64 { return false }
+    let ok = gdi3(.ExtSelectClipRgn, dest, clip, ret_i32(RGN_AND)) != 0u64
+    gdi_delete_object(clip)
+    ok
+}
+
+priv fn rel_rect(outer: Rect, r: Rect) -> Rect {
+    Rect.new(
+        sat_sub_i32(r.left, outer.left),
+        sat_sub_i32(r.top, outer.top),
+        sat_sub_i32(r.right, outer.left),
+        sat_sub_i32(r.bottom, outer.top),
+    )
+}
+
+priv fn print_frame(
+    mut state: User32EState,
+    w: WindowSnap,
+    hdc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(sr) = User32EHost.screen_rects(w.hwnd) else { return false }
+    let level = to_i32(gdi1(.SaveDC, hdc))
+    if level == 0i32 { return false }
+    let c = rel_rect(sr.outer, sr.client)
+    let ro = rel_rect(sr.outer, sr.outer)
+    let rc_va = scratch_alloc(mut state, 16u64, false)
+    let ok = rc_va != 0u64
+        && intersect_shape(mut state, w, hdc, false)
+        && gdi5(.ExcludeClipRect, hdc, ret_i32(c.left), ret_i32(c.top), ret_i32(c.right), ret_i32(c.bottom)) != 0u64
+    if ok {
+        let _ = wr_rect(rc_va, ro)
+        let brush = User32EHost.call_sys(.GetSysColorBrush, 15u64, 0u64, 0u64, 0u64)
+        ok = User32EHost.call_sys(.FillRect, hdc, rc_va, brush, 0u64) != 0u64
+    }
+    if ok {
+        if User32EHost.caption_bounds(sr.outer, sr.client, sr.style, sr.exstyle) is .Some(cap) {
+            let active_bit: u32 = if w.nc_activated { 1u32 } else { 0u32 }
+            let opts: u32 = 0x1008u32 | active_bit
+            if (sr.exstyle & WS_EX_TOOLWINDOW) != 0u32 {
+                opts |= 2u32
+            } else if (sr.style & WS_SYSMENU) != 0u32 {
+                opts |= 4u32
+            }
+            let _ = wr_rect(rc_va, rel_rect(sr.outer, cap))
+            ok = to_i32(User32EHost.call_sys(.DrawCaption, w.hwnd, hdc, rc_va, opts.to_u64())) != WIN_FALSE
+        }
+    }
+    if ok {
+        let _ = wr_rect(rc_va, sr.outer)
+        ok = to_i32(User32EHost.call_sys(.DrawWindowScrollbars, w.hwnd, hdc, rc_va, 0u64)) != WIN_FALSE
+    }
+    scratch_free(mut state, rc_va)
+    to_i32(gdi2(.RestoreDC, hdc, ret_i32(level))) != WIN_FALSE && ok
+}
+
+priv fn enter_child_dc(hdc: u64, rect: Rect) -> i32 needs { User32EHost } {
+    let level = to_i32(gdi1(.SaveDC, hdc))
+    if level == 0i32 { return 0i32 }
+    let ok = gdi5(.IntersectClipRect, hdc, ret_i32(rect.left), ret_i32(rect.top), ret_i32(rect.right), ret_i32(rect.bottom)) != 0u64
+        && to_i32(gdi3(.OffsetViewportOrgEx, hdc, ret_i32(rect.left), ret_i32(rect.top))) != WIN_FALSE
+    if !ok {
+        let _ = gdi2(.RestoreDC, hdc, ret_i32(level))
+        return 0i32
+    }
+    level
+}
+
+priv fn leave_child_dc(hdc: u64, level: i32, ok: bool) -> bool needs { User32EHost } {
+    to_i32(gdi2(.RestoreDC, hdc, ret_i32(level))) != WIN_FALSE && ok
+}
+
+priv fn print_client(
+    mut state: User32EState,
+    hwnd: u64,
+    hdc: u64,
+    flags: i64,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (flags & PRF_ERASEBKGND) != 0i64 {
+        let _ = User32EHost.send_message(true, hwnd, WM_ERASEBKGND, hdc, 0i64)
+    }
+    if (flags & PRF_CLIENT) != 0i64 && User32EHost.window_exists(hwnd) {
+        let _ = User32EHost.send_message(true, hwnd, WM_PRINTCLIENT, hdc, flags)
+        if (flags & PRF_CHILDREN) != 0i64 {
+            let kids = User32EHost.window_children(hwnd)
+            let i = kids.len()
+            while i > 0u64 {
+                i -= 1u64
+                let h = kids[i]
+                if User32EHost.window_snap(h) is .Some(w) {
+                    if w.visible {
+                        if User32EHost.physical_child_rects(hwnd, w.rect, w.rect) is .Some((rc, _)) {
+                            let lv = enter_child_dc(hdc, rc)
+                            if lv != 0i32 {
+                                let ok = intersect_shape(mut state, w, hdc, false)
+                                if ok {
+                                    let pf = PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN
+                                    let _ = User32EHost.send_message(true, h, WM_PRINT, hdc, pf)
+                                }
+                                let _ = leave_child_dc(hdc, lv, ok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Default `WM_PRINT` handler (`window/drawing.rs`).
+pub fn drawing_default_print(
+    mut state: User32EState,
+    hwnd: u64,
+    hdc: u64,
+    flags: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (flags & PRF_CHECKVISIBLE) != 0i64
+        && to_i32(User32EHost.call_sys(.IsWindowVisible, hwnd, 0u64, 0u64, 0u64)) == WIN_FALSE
+    {
+        return 0i64
+    }
+    let .Some(w) = User32EHost.window_snap(hwnd) else { return 0i64 }
+    let nc = (flags & PRF_NONCLIENT) != 0i64
+    if nc && w.rect != w.client && !print_frame(mut state, w, hdc) {
+        return 0i64
+    }
+    if (flags & (PRF_ERASEBKGND | PRF_CLIENT)) == 0i64 {
+        return 1i64
+    }
+    let x = if nc { sat_sub_i32(w.client.left, w.rect.left) } else { 0i32 }
+    let y = if nc { sat_sub_i32(w.client.top, w.rect.top) } else { 0i32 }
+    let area = Rect.new(x, y, sat_add_i32(x, w.client.width()), sat_add_i32(y, w.client.height()))
+    let lv = enter_child_dc(hdc, area)
+    if lv == 0i32 { return 0i64 }
+    let ok = intersect_shape(mut state, w, hdc, true)
+    if ok {
+        print_client(mut state, hwnd, hdc, flags)
+    }
+    if leave_child_dc(hdc, lv, ok) { 1i64 } else { 0i64 }
+}
+
+priv fn copy_tree(
+    mut state: User32EState,
+    w: WindowSnap,
+    dest: u64,
+    depth: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if depth >= 64u64 { return false }
+    let width = w.client.width()
+    let height = w.client.height()
+    if width <= 0i32 || height <= 0i32 { return true }
+    if !intersect_shape(mut state, w, dest, true) { return false }
+    let copied = match User32EHost.layered_compose(w.hwnd, dest, width, height) {
+        .Some(v) => v
+        .None => {
+            let src = drawing_dc(mut state, w, true)
+            src != 0u64 && User32EHost.gdi_bit_blt(dest, 0i32, 0i32, width, height, src, 0i32, 0i32, SRCCOPY) != WIN_FALSE
+        }
+    }
+    if !copied { return false }
+    let kids = User32EHost.window_children(w.hwnd)
+    let i = kids.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ch = kids[i]
+        if User32EHost.window_snap(ch) is .Some(child) {
+            let vis = child.visible && !child.minimized
+            if !vis { continue }
+            let .Some((rc, cl)) = User32EHost.physical_child_rects(w.hwnd, child.rect, child.client) else {
+                continue
+            }
+            if cl != rc {
+                let lv = enter_child_dc(dest, rc)
+                if lv == 0i32 { return false }
+                let fok = print_frame(mut state, child, dest)
+                if !leave_child_dc(dest, lv, fok) { return false }
+            }
+            let lv2 = enter_child_dc(dest, cl)
+            if lv2 == 0i32 { return false }
+            let cok = copy_tree(mut state, child, dest, depth + 1u64)
+            if !leave_child_dc(dest, lv2, cok) { return false }
+        }
+    }
+    User32EHost.dwm_compose_client(w.hwnd, dest)
+}
+
+/// Win32 `IsWindowRedirectedForPrint(hwnd)`.
+pub fn fn_is_window_redirected_for_print(
+    state: User32EState,
+    hwnd: u64,
+) -> i32 needs { User32EHost } {
+    if !User32EHost.window_exists(hwnd) { return WIN_FALSE }
+    let d = state.print_depth.lookup(hwnd) ?? 0u32
+    ret_bool(d != 0u32)
+}
+
+priv fn dec_print_depth(mut state: User32EState, hwnd: u64) {
+    let cur = state.print_depth.lookup(hwnd) ?? 0u32
+    if cur <= 1u32 {
+        let _ = state.print_depth.remove(hwnd)
+    } else {
+        state.print_depth.insert(hwnd, cur - 1u32)
+    }
+}
+
+/// Win32 `PrintWindow(hwnd, hdcBlt, nFlags)`.
+pub fn fn_print_window(
+    mut state: User32EState,
+    hwnd: u64,
+    hdc: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    if (flags & (0xFFFF_FFFFu32 ^ (PW_CLIENTONLY | PW_RENDERFULLCONTENT))) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return WIN_FALSE
+    }
+    let dc_hwnd = gdi1(.DcWindowHandle, hdc)
+    if dc_hwnd != 0u64 {
+        if User32EHost.window_snap(dc_hwnd) is .Some(dest) {
+            if !drawing_ensure_target(mut state, dest, hdc) { return WIN_FALSE }
+        } else if !User32EHost.gdi_dc_has_memory_bitmap(hdc) {
+            set_last_error(ERR_INVALID_HANDLE)
+            return WIN_FALSE
+        }
+    } else if !User32EHost.gdi_dc_has_memory_bitmap(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN_FALSE
+    }
+    let client_only = (flags & PW_CLIENTONLY) != 0u32
+    let area = if client_only { w.client } else { w.rect }
+    let width = max_i32(area.width(), 0i32)
+    let height = max_i32(area.height(), 0i32)
+    if to_i32(User32EHost.call_sys(.IsWindowVisible, hwnd, 0u64, 0u64, 0u64)) == WIN_FALSE || w.minimized {
+        return to_i32(User32EHost.call_gdi(
+            .PatBlt, hdc, 0u64, 0u64, ret_i32(width), ret_i32(height), BLACKNESS.to_u64(), 0u64,
+        ))
+    }
+    let cur_depth = state.print_depth.lookup(hwnd) ?? 0u32
+    if cur_depth >= 64u32 {
+        set_last_error(ERR_STACK_OVERFLOW)
+        return WIN_FALSE
+    }
+    state.print_depth.insert(hwnd, cur_depth + 1u32)
+    if !User32EHost.layered_has_surface(hwnd) {
+        if drawing_dc(mut state, w, true) == 0u64
+            || to_i32(User32EHost.call_sys(.RedrawWindow, hwnd, 0u64, 0u64, RDW_PRINT_FLAGS.to_u64())) == WIN_FALSE
+            || !User32EHost.window_exists(hwnd)
+        {
+            dec_print_depth(mut state, hwnd)
+            return WIN_FALSE
+        }
+    }
+    let x = sat_sub_i32(w.client.left, area.left)
+    let y = sat_sub_i32(w.client.top, area.top)
+    let target = Rect.new(x, y, sat_add_i32(x, w.client.width()), sat_add_i32(y, w.client.height()))
+    let ok = if client_only || w.client == w.rect {
+        let lv = enter_child_dc(hdc, target)
+        if lv == 0i32 { false } else { leave_child_dc(hdc, lv, copy_tree(mut state, w, hdc, 0u64)) }
+    } else {
+        let lv = enter_child_dc(hdc, Rect.new(0i32, 0i32, width, height))
+        if lv == 0i32 {
+            false
+        } else {
+            let fok = print_frame(mut state, w, hdc)
+            let cok = if fok {
+                let lv2 = enter_child_dc(hdc, target)
+                if lv2 == 0i32 { false } else { leave_child_dc(hdc, lv2, copy_tree(mut state, w, hdc, 0u64)) }
+            } else {
+                false
+            }
+            leave_child_dc(hdc, lv, cok)
+        }
+    }
+    dec_print_depth(mut state, hwnd)
+    ret_bool(ok)
+}
+
+// ---------------------------------------------------------------------------
+// DCE clipping & lease helpers (`window/dce.rs`, called by `0x26` / runner)
+// ---------------------------------------------------------------------------
+
+priv fn subtract_windows(
+    move reg: RegionData,
+    parent: u64,
+    stop: u64,
+) -> Option<RegionData> needs { User32EHost } {
+    let kids = User32EHost.window_children(parent)
+    for i in 0u64..kids.len() {
+        let h = kids[i]
+        if h == stop { break }
+        let .Some(w) = User32EHost.window_snap(h) else { continue }
+        if !w.visible || w.minimized || w.rect.right <= w.rect.left || w.rect.bottom <= w.rect.top {
+            continue
+        }
+        let (rc, _) = User32EHost.physical_child_rects(parent, w.rect, w.rect)?
+        let occ = RegionData.from_rect(rc.left, rc.top, rc.right, rc.bottom)
+        if w.has_shape {
+            let sh = clone_region(w.shape)
+            if !region_translate(mut sh, rc.left, rc.top) { return .None }
+            occ = region_intersect(occ, sh)
+        }
+        reg = region_subtract(reg, occ)
+    }
+    .Some(move reg)
+}
+
+priv fn dc_region(
+    w: WindowSnap,
+    outer: bool,
+    clip_children: bool,
+    clip_siblings_in: bool,
+) -> Option<RegionData> needs { User32EHost } {
+    let reg = if outer {
+        let bw = checked_sub_i32(w.rect.right, w.rect.left)?
+        let bh = checked_sub_i32(w.rect.bottom, w.rect.top)?
+        let bounds = RegionData.from_rect(0i32, 0i32, bw, bh)
+        if w.has_shape { region_intersect(bounds, w.shape) } else { move bounds }
+    } else {
+        window_client_region(w)?
+    }
+    if clip_children && !outer {
+        reg = subtract_windows(move reg, w.hwnd, 0u64)?
+    }
+    if eq_ascii_icase(w.class_name, "ComboLBox") && User32EHost.floating_combo_list(w.hwnd) {
+        let sr = User32EHost.screen_rects(w.hwnd)?
+        let area = if outer { sr.outer } else { sr.client }
+        let scr = User32EHost.virtual_screen()
+        let bounds = RegionData.from_rect(
+            sat_sub_i32(scr.left, area.left),
+            sat_sub_i32(scr.top, area.top),
+            sat_sub_i32(scr.right, area.left),
+            sat_sub_i32(scr.bottom, area.top),
+        )
+        return .Some(region_intersect(reg, bounds))
+    }
+    let x = 0i32
+    let y = 0i32
+    let h = w.hwnd
+    let style = w.style
+    let clip_siblings = clip_siblings_in
+    let rect = w.rect
+    let client = if outer { w.rect } else { w.client }
+    let parent = w.parent
+    let desktop = sys_desktop_hwnd()
+    for _ in 0u64..64u64 {
+        if (style & WS_CHILD) == 0u32 || parent == 0u64 || (desktop != 0u64 && parent == desktop) {
+            let nx = checked_neg_i32(x)?
+            let ny = checked_neg_i32(y)?
+            if !region_translate(mut reg, nx, ny) { return .None }
+            return .Some(move reg)
+        }
+        let (_, phys) = User32EHost.physical_child_rects(parent, rect, client)?
+        x = checked_add_i32(x, phys.left)?
+        y = checked_add_i32(y, phys.top)?
+        if !region_translate(mut reg, phys.left, phys.top) { return .None }
+        if clip_siblings {
+            reg = subtract_windows(move reg, parent, h)?
+        }
+        let next = User32EHost.window_snap(parent)?
+        if !next.visible || next.minimized {
+            return .Some(RegionData.empty())
+        }
+        let next_cl = window_client_region(next)?
+        reg = region_intersect(reg, next_cl)
+        h = parent
+        style = next.style
+        clip_siblings = (style & WS_CLIPSIBLINGS) != 0u32
+        rect = next.rect
+        client = next.client
+        parent = next.parent
+    }
+    .None
+}
+
+priv fn binding_owns_rgn(b: DceBinding, handle: u64) -> bool {
+    for i in 0u64..b.cached.len() {
+        if b.cached[i].request.extra == handle { return true }
+    }
+    match b.persistent {
+        .Some(p) => p.request.extra == handle
+        .None => false
+    }
+}
+
+/// Release DCE leases held on `hwnd` (and dispose of owned extra `HRGN`s).
+pub fn dce_forget(mut state: User32EState, hwnd: u64) needs { User32EHost } {
+    let keys = clone_u64_vec(state.dce_bindings.keys_view())
+    for i in 0u64..keys.len() {
+        let hdc = keys[i]
+        let .Some(b) = state.dce_bindings.remove(hdc) else { continue }
+        let owner_opt: Option<u64> = if !b.cached.is_empty() {
+            .Some(b.cached[b.cached.len() - 1u64].request.hwnd)
+        } else {
+            match b.persistent {
+                .Some(p) => .Some(p.request.hwnd)
+                .None => .None
+            }
+        }
+        let keep = match owner_opt {
+            .Some(ow) => ow != hwnd
+            .None => false
+        }
+        if keep {
+            state.dce_bindings.insert(hdc, move b)
+        } else {
+            for j in 0u64..b.cached.len() {
+                if b.cached[j].request.extra != 0u64 {
+                    let _ = gdi1(.TakeRegion, b.cached[j].request.extra)
+                }
+            }
+            if b.persistent is .Some(p) {
+                if p.request.extra != 0u64 {
+                    let _ = gdi1(.TakeRegion, p.request.extra)
+                }
+            }
+        }
+    }
+}
+
+priv fn dce_compute_clip(
+    req: DceRequest,
+    desktop: u64,
+) -> Result<Option<RegionData>, u32> needs { User32EHost } {
+    let extra: Option<RegionData> = if (req.flags & DCX_EXTRA_CLIP) == 0u32 {
+        .None
+    } else if req.extra == 0u64 {
+        .Some(RegionData.empty())
+    } else {
+        match User32EHost.gdi_snapshot_region(req.extra) {
+            .Some(r) => .Some(move r)
+            .None => { return .Err(ERR_INVALID_HANDLE) }
+        }
+    }
+    let area = RegionData.empty()
+    let origin = Point { x: 0i32, y: 0i32 }
+    if desktop != 0u64 && req.hwnd == desktop {
+        if extra.is_none() { return .Ok(.None) }
+        let vs = User32EHost.virtual_screen()
+        area = RegionData.from_rect(vs.left, vs.top, vs.right, vs.bottom)
+    } else {
+        let .Some(w) = User32EHost.window_snap(req.hwnd) else {
+            return .Err(ERR_INVALID_WINDOW_HANDLE)
+        }
+        let children = if (req.flags & DCX_USESTYLE) != 0u32 {
+            (w.style & WS_CLIPCHILDREN) != 0u32
+        } else {
+            (req.flags & DCX_CLIPCHILDREN) != 0u32
+        }
+        let siblings = if (req.flags & DCX_USESTYLE) != 0u32 {
+            (w.style & WS_CLIPSIBLINGS) != 0u32
+        } else {
+            (req.flags & DCX_CLIPSIBLINGS) != 0u32
+        }
+        let outer = (req.flags & DCX_WINDOW) != 0u32
+        let eff_children = children && !outer
+        if extra.is_none() && !w.has_shape && !eff_children && !w.minimized && (w.style & WS_CHILD) == 0u32 {
+            return .Ok(.None)
+        }
+        let .Some(a) = dc_region(w, outer, eff_children, siblings) else {
+            return .Err(ERR_NOT_ENOUGH_MEMORY)
+        }
+        area = move a
+        if outer {
+            let .Some(wr) = User32EHost.window_rect_screen(req.hwnd) else {
+                return .Err(ERR_INVALID_WINDOW_HANDLE)
+            }
+            origin = Point { x: wr.left, y: wr.top }
+        } else {
+            let .Some(pt) = User32EHost.client_origin_screen(req.hwnd) else {
+                return .Err(ERR_INVALID_WINDOW_HANDLE)
+            }
+            origin = pt
+        }
+    }
+    if extra is .Some(ex) {
+        let .Some(nx) = checked_neg_i32(origin.x) else { return .Err(ERR_INVALID_PARAMETER) }
+        let .Some(ny) = checked_neg_i32(origin.y) else { return .Err(ERR_INVALID_PARAMETER) }
+        if !region_translate(mut ex, nx, ny) { return .Err(ERR_INVALID_PARAMETER) }
+        area = if (req.flags & DCX_INTERSECTRGN) != 0u32 {
+            region_intersect(area, ex)
+        } else {
+            region_subtract(area, ex)
+        }
+    }
+    .Ok(.Some(move area))
+}
+
+/// Acquire a window DC lease (`GetDCEx` helper).
+pub fn dce_acquire(
+    mut state: User32EState,
+    hwnd: u64,
+    extra: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let desktop = sys_desktop_hwnd()
+    let owner = if hwnd == 0u64 { desktop } else { hwnd }
+    let persistent = if desktop != 0u64 && owner == desktop {
+        false
+    } else if owner == 0u64 {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    } else {
+        let .Some(w) = User32EHost.window_snap(owner) else {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return 0u64
+        }
+        (flags & (DCX_WINDOW | DCX_PARENTCLIP | DCX_CACHE | DCX_LOCKWINDOWUPDATE)) == 0u32
+            && (w.class_style & (CS_OWNDC | CS_CLASSDC)) != 0u32
+    }
+    let hdc = drawing_get_dc(mut state, hwnd, (flags & DCX_WINDOW) != 0u32)
+    if hdc == 0u64 { return 0u64 }
+    let req = DceRequest { hwnd: owner, flags, extra: if (flags & DCX_EXTRA_CLIP) != 0u32 { extra } else { 0u64 } }
+    let clip = match dce_compute_clip(req, desktop) {
+        .Ok(c) => move c
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    if User32EHost.window_snap(owner) is .Some(w) {
+        if (w.exstyle & WS_EX_LAYOUTRTL) != 0u32 && to_u32(gdi2(.SetLayout, hdc, 1u64)) == 0xFFFF_FFFFu32 {
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    if gdi1(.DcWindowHandle, hdc) != owner || (!(desktop != 0u64 && owner == desktop) && !User32EHost.window_exists(owner)) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let b = state.dce_bindings.remove(hdc) ?? DceBinding { persistent: .None, cached: [] }
+    if persistent && (flags & DCX_EXTRA_CLIP) == 0u32 && b.persistent.is_some() {
+        state.dce_bindings.insert(hdc, move b)
+        return hdc
+    }
+    if !persistent && !b.cached.is_empty() {
+        let last = b.cached.len() - 1u64
+        if b.cached[last].request == req {
+            b.cached[last].count += 1u64
+            state.dce_bindings.insert(hdc, move b)
+            return hdc
+        }
+    }
+    if !persistent || b.cached.is_empty() {
+        let (has_c, reg_c) = match clip {
+            .Some(r) => (true, clone_region(r))
+            .None => (false, RegionData.empty())
+        }
+        if !User32EHost.gdi_set_acquisition_clip(hdc, has_c, reg_c) {
+            state.dce_bindings.insert(hdc, move b)
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let bypass: u64 = if (flags & DCX_LOCKWINDOWUPDATE) != 0u32 { 1u64 } else { 0u64 }
+        if gdi2(.BypassDrawingLock, hdc, bypass) == 0u64 {
+            let (prev_has, prev_reg) = binding_active_clip(b)
+            let _ = User32EHost.gdi_set_acquisition_clip(hdc, prev_has, prev_reg)
+            state.dce_bindings.insert(hdc, move b)
+            set_last_error(ERR_INVALID_HANDLE)
+            return 0u64
+        }
+    }
+    let lease = DceLease { request: req, count: 1u64, clip: move clip }
+    if persistent {
+        let old = std.mem.replace(mut b.persistent, .Some(move lease))
+        if old is .Some(ol) {
+            if ol.request.extra != 0u64 && !binding_owns_rgn(b, ol.request.extra) {
+                let _ = gdi1(.TakeRegion, ol.request.extra)
+            }
+        }
+    } else {
+        b.cached.push(move lease)
+    }
+    state.dce_bindings.insert(hdc, move b)
+    hdc
+}
+
+priv fn binding_active_clip(b: DceBinding) -> (bool, RegionData) {
+    if !b.cached.is_empty() {
+        match b.cached[b.cached.len() - 1u64].clip {
+            .Some(r) => { return (true, clone_region(r)) }
+            .None => { return (false, RegionData.empty()) }
+        }
+    }
+    match b.persistent {
+        .Some(p) => match p.clip {
+            .Some(r) => (true, clone_region(r))
+            .None => (false, RegionData.empty())
+        }
+        .None => (false, RegionData.empty())
+    }
+}
+
+/// Release a cached DCE lease (`ReleaseDC` helper).
+pub fn dce_release(mut state: User32EState, hdc: u64) -> i32 needs { User32EHost } {
+    let dc_hwnd = gdi1(.DcWindowHandle, hdc)
+    let painting = match User32EHost.window_snap(dc_hwnd) {
+        .Some(w) => w.painting
+        .None => false
+    }
+    let .Some(b) = state.dce_bindings.remove(hdc) else { return 0i32 }
+    if b.cached.is_empty() {
+        let has_p = b.persistent.is_some()
+        state.dce_bindings.insert(hdc, move b)
+        return ret_bool(has_p)
+    }
+    let last = b.cached.len() - 1u64
+    if b.cached[last].count > 1u64 {
+        b.cached[last].count -= 1u64
+        state.dce_bindings.insert(hdc, move b)
+        return 1i32
+    }
+    let .Ok(lease) = try b.cached.pop() else {
+        state.dce_bindings.insert(hdc, move b)
+        return 0i32
+    }
+    let (has_r, reg_r) = binding_active_clip(b)
+    let bypass: u64 = if !b.cached.is_empty() {
+        if (b.cached[b.cached.len() - 1u64].request.flags & DCX_LOCKWINDOWUPDATE) != 0u32 { 1u64 } else { 0u64 }
+    } else if b.persistent is .Some(p) {
+        if (p.request.flags & DCX_LOCKWINDOWUPDATE) != 0u32 { 1u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+    if !User32EHost.gdi_set_acquisition_clip(hdc, has_r, reg_r)
+        || gdi2(.BypassDrawingLock, hdc, bypass) == 0u64
+    {
+        let (lh, lr) = match lease.clip {
+            .Some(r) => (true, clone_region(r))
+            .None => (false, RegionData.empty())
+        }
+        let _ = User32EHost.gdi_set_acquisition_clip(hdc, lh, lr)
+        b.cached.push(move lease)
+        state.dce_bindings.insert(hdc, move b)
+        return 0i32
+    }
+    if lease.request.extra != 0u64 && !binding_owns_rgn(b, lease.request.extra) {
+        let _ = gdi1(.TakeRegion, lease.request.extra)
+    }
+    if b.cached.is_empty() && b.persistent.is_none() {
+        if !painting && (lease.request.flags & DCX_NORESETATTRS) == 0u32 {
+            return ret_bool(gdi1(.ResetDcAttributes, hdc) != 0u64)
+        }
+        return 1i32
+    }
+    state.dce_bindings.insert(hdc, move b)
+    1i32
+}
+
+/// Resolve the active `HWND` associated with a leased window `HDC` (`WindowFromDC` helper).
+pub fn dce_window_from_dc(state: User32EState, hdc: u64) -> u64 needs { User32EHost } {
+    let hwnd = gdi1(.DcWindowHandle, hdc)
+    let active = match state.dce_bindings.get_view(hdc) {
+        .Some(b) => if !b.cached.is_empty() {
+            b.cached[b.cached.len() - 1u64].request.hwnd == hwnd
+        } else if b.persistent is .Some(p) {
+            p.request.hwnd == hwnd
+        } else {
+            false
+        }
+        .None => false
+    }
+    let desktop = sys_desktop_hwnd()
+    if desktop != 0u64 && hwnd == desktop {
+        return if active { hwnd } else { 0u64 }
+    }
+    let .Some(w) = User32EHost.window_snap(hwnd) else { return 0u64 }
+    if active || (gdi1(.IsOuterDc, hdc) == 0u64 && w.painting) { hwnd } else { 0u64 }
+}

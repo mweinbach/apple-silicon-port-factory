@@ -1,0 +1,843 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/cursor/rle.rs, cursor.rs,
+// cursor/icon_api.rs, and cursor/stock_cursor.rs; adapted from Wine 12.0-rc2
+// dlls/win32u/dib.c (build_rle_bitmap) and dlls/user32/cursoricon.c.
+// Copyright 1993, 1994, 1995 Alexandre Julliard, 1996 Martin Von Loewis,
+// 1997 Alex Korobka, 1998 Turchanov Sergey, 2007 Henri Verbeet,
+// 2009 Vincent Povirk for CodeWeavers, 2016 Dmitry Timoshkov,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `BI_RLE4`/`BI_RLE8` DIB run decoder, `BI_BITFIELDS`/`BI_ALPHABITFIELDS`
+/// channel extraction, DIB/PNG/monochrome icon resource decoding, premultiplied
+/// bilinear resizing, 1-bpp mask scaling, and monochrome conversion.
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// BI_RLE4 / BI_RLE8 DIB run decoder (`cursor/rle.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn rle_pixel_count(width: u64, height: u64) -> Option<u64> {
+    let n = checked_mul64(width, height)?
+    if n == 0u64 || n > (1u64 << 26u64) { return .None }
+    .Some(n)
+}
+
+/// Unpack a `BI_RLE4` or `BI_RLE8` stream into one byte per palette index,
+/// bottom row first. Unwritten delta/tail holes stay `0`.
+pub fn rle_decode_indices(
+    data: [u8],
+    width: u64,
+    height: u64,
+    depth: u64,
+    palette_len: u64,
+) -> Option<Vec<u8>> {
+    let total = rle_pixel_count(width, height)?
+    if (depth != 4u64 && depth != 8u64) || palette_len == 0u64 || palette_len > (1u64 << depth) {
+        return .None
+    }
+    if data.len() < 2u64 { return .None }
+    let indices = Vec.zeroed_u8(total)
+    let pos: u64 = 0u64
+    let x: u64 = 0u64
+    let y: u64 = 0u64
+    while pos + 2u64 <= data.len() {
+        let count = data[pos]
+        let value = data[pos + 1u64]
+        pos += 2u64
+        if count == 0u8 && value == 1u8 {
+            return .Some(move indices)
+        }
+        if y >= height { return .None }
+        if count == 0u8 && value == 0u8 {
+            x = 0u64
+            y += 1u64
+            if y == height && pos == data.len() {
+                return .Some(move indices)
+            }
+            continue
+        }
+        if count == 0u8 && value == 2u8 {
+            if pos + 2u64 > data.len() { return .None }
+            let dx = data[pos].to_u64()
+            let dy = data[pos + 1u64].to_u64()
+            pos += 2u64
+            x += dx
+            y += dy
+            if x > width || y >= height { return .None }
+            continue
+        }
+        let n = if count == 0u8 { value.to_u64() } else { count.to_u64() }
+        if x + n > width { return .None }
+        let lit_start = pos
+        if count == 0u8 {
+            let bytes = div_ceil_16_bytes(n * depth)
+            if pos + bytes > data.len() { return .None }
+            pos += bytes
+        }
+        for i in 0u64..n {
+            let byte = if count == 0u8 {
+                data[lit_start + ((i * depth) / 8u64)]
+            } else {
+                value
+            }
+            let idx = if depth == 4u64 {
+                if (i & 1u64) == 0u64 { byte >> 4u8 } else { byte & 15u8 }
+            } else {
+                byte
+            }
+            if idx.to_u64() >= palette_len { return .None }
+            indices[(y * width) + x + i] = idx
+        }
+        x += n
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// BI_BITFIELDS / BI_ALPHABITFIELDS decoding (`cursor.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ChannelMask {
+    mask: u32
+    shift: u32
+    max_val: u64
+}
+
+priv fn channel_mask_from(mask: u32, bpp: u16) -> Option<ChannelMask> {
+    if mask == 0u32 {
+        return .Some(ChannelMask { mask: 0u32, shift: 0u32, max_val: 0u64 })
+    }
+    if bpp == 16u16 && (mask & 0xFFFF_0000u32) != 0u32 {
+        return .None
+    }
+    let shift = std.u32.trailing_zeros(mask)
+    let shifted = mask >> shift
+    if shifted != 0xFFFF_FFFFu32 && (shifted & wrap_add_u32(shifted, 1u32)) != 0u32 {
+        return .None
+    }
+    .Some(ChannelMask { mask, shift, max_val: shifted.to_u64() })
+}
+
+priv fn channel_extract(cm: ChannelMask, v: u32, default_zero: u8) -> u8 {
+    if cm.mask == 0u32 { return default_zero }
+    let raw = ((v & cm.mask) >> cm.shift).to_u64()
+    (((raw * 255u64) + (cm.max_val / 2u64)) / cm.max_val).to_u8()
+}
+
+@derive(Copy, Eq, Show)
+priv struct BitfieldLayout {
+    r: ChannelMask
+    g: ChannelMask
+    b: ChannelMask
+    a: ChannelMask
+}
+
+priv fn bitfield_from_masks(r_m: u32, g_m: u32, b_m: u32, a_m: u32, bpp: u16) -> Option<BitfieldLayout> {
+    if ((r_m & g_m) | (r_m & b_m) | (g_m & b_m) | ((r_m | g_m | b_m) & a_m)) != 0u32 {
+        return .None
+    }
+    if (r_m | g_m | b_m) == 0u32 {
+        return .None
+    }
+    let r = channel_mask_from(r_m, bpp)?
+    let g = channel_mask_from(g_m, bpp)?
+    let b = channel_mask_from(b_m, bpp)?
+    let a = channel_mask_from(a_m, bpp)?
+    .Some(BitfieldLayout { r, g, b, a })
+}
+
+// ---------------------------------------------------------------------------
+// Standalone DIB bitmap decoding (`RT_BITMAP` / stripped `.bmp`)
+// ---------------------------------------------------------------------------
+
+priv fn decode_dib_bitmap_to_bgra(bytes: [u8]) -> Option<DecodedImage> {
+    if bytes.len() < 40u64 { return .None }
+    let bi_size = le_u32(bytes, 0u64).to_u64()
+    if bi_size < 40u64 || bi_size > bytes.len() { return .None }
+    let raw_w = le_i32(bytes, 4u64)
+    let raw_h = le_i32(bytes, 8u64)
+    let bpp = le_u16(bytes, 14u64)
+    let compression = le_u32(bytes, 16u64)
+    let bi_clr_used = le_u32(bytes, 32u64).to_u64()
+
+    let width = abs_i32_u32(raw_w)
+    let height = abs_i32_u32(raw_h)
+    if width == 0u32 || height == 0u32 || width > 8192u32 || height > 8192u32 {
+        return .None
+    }
+    let is_bitfields = compression == BI_BITFIELDS || compression == BI_ALPHABITFIELDS
+    let is_rle = (compression == BI_RLE8 && bpp == 8u16) || (compression == BI_RLE4 && bpp == 4u16)
+    if compression != BI_RGB && !is_rle && !(is_bitfields && (bpp == 16u16 || bpp == 32u16)) {
+        return .None
+    }
+
+    let bf_opt: Option<BitfieldLayout> = .None
+    let extra_masks: u64 = 0u64
+    if is_bitfields {
+        let r_m = 0u32
+        let g_m = 0u32
+        let b_m = 0u32
+        let a_m = 0u32
+        if bi_size == 40u64 {
+            let need = if compression == BI_ALPHABITFIELDS { 56u64 } else { 52u64 }
+            if bytes.len() < need { return .None }
+            r_m = le_u32(bytes, 40u64)
+            g_m = le_u32(bytes, 44u64)
+            b_m = le_u32(bytes, 48u64)
+            if compression == BI_ALPHABITFIELDS {
+                a_m = le_u32(bytes, 52u64)
+                extra_masks = 4u64
+            } else {
+                extra_masks = 3u64
+            }
+        } else if bi_size >= 52u64 {
+            if bytes.len() < 52u64 { return .None }
+            r_m = le_u32(bytes, 40u64)
+            g_m = le_u32(bytes, 44u64)
+            b_m = le_u32(bytes, 48u64)
+            if bi_size >= 56u64 {
+                if bytes.len() < 56u64 { return .None }
+                a_m = le_u32(bytes, 52u64)
+            } else if compression == BI_ALPHABITFIELDS {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        bf_opt = .Some(bitfield_from_masks(r_m, g_m, b_m, a_m, bpp)?)
+    }
+
+    let top_down = raw_h < 0i32
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let palette_entries: u64 = if bpp <= 8u16 {
+        if bi_clr_used != 0u64 { min_u64(bi_clr_used, 256u64) } else { 1u64 << bpp.to_u64() }
+    } else {
+        0u64
+    }
+    let palette_off = checked_add64(bi_size, extra_masks * 4u64)?
+    let pixel_off = checked_add64(palette_off, palette_entries * 4u64)?
+
+    if is_rle {
+        if top_down || raw_w < 0i32 || bytes[12] != 1u8 || bytes[13] != 0u8 || bi_clr_used > (1u64 << bpp.to_u64()) {
+            return .None
+        }
+        let img_sz = le_u32(bytes, 20u64).to_u64()
+        let end = checked_add64(pixel_off, img_sz)?
+        if end > bytes.len() { return .None }
+        let encoded = bytes[pixel_off..end]
+        let indices = rle_decode_indices(encoded, w_u, h_u, bpp.to_u64(), palette_entries)?
+        let out_len = checked_mul64(indices.len(), 4u64)?
+        let bgra = Vec.with_capacity<u8>(out_len)
+        let row = h_u
+        while row > 0u64 {
+            row -= 1u64
+            let base = row * w_u
+            for x in 0u64..w_u {
+                let po = palette_off + (4u64 * indices[base + x].to_u64())
+                bgra.push(bytes[po])
+                bgra.push(bytes[po + 1u64])
+                bgra.push(bytes[po + 2u64])
+                bgra.push(255u8)
+            }
+        }
+        return .Some(DecodedImage { width, height, bgra: move bgra })
+    }
+
+    let stride = stride_32_bytes(w_u, bpp.to_u64())?
+    let pixel_bytes = checked_mul64(stride, h_u)?
+    if checked_add64(pixel_off, pixel_bytes)? > bytes.len() { return .None }
+    let bgra_len = checked_mul64(checked_mul64(w_u, h_u)?, 4u64)?
+    let bgra = Vec.zeroed_u8(bgra_len)
+
+    for y in 0u64..h_u {
+        let src_row = if top_down { y } else { (h_u - 1u64) - y }
+        let rbase = pixel_off + (src_row * stride)
+        for x in 0u64..w_u {
+            let pb = 0u8
+            let pg = 0u8
+            let pr = 0u8
+            let pa = 255u8
+            match bpp {
+                32u16 => {
+                    let o = rbase + (x * 4u64)
+                    if bf_opt is .Some(bf) {
+                        let v = le_u32(bytes, o)
+                        pb = channel_extract(bf.b, v, 0u8)
+                        pg = channel_extract(bf.g, v, 0u8)
+                        pr = channel_extract(bf.r, v, 0u8)
+                        pa = channel_extract(bf.a, v, 255u8)
+                    } else {
+                        pb = bytes[o]
+                        pg = bytes[o + 1u64]
+                        pr = bytes[o + 2u64]
+                        pa = bytes[o + 3u64]
+                    }
+                }
+                24u16 => {
+                    let o = rbase + (x * 3u64)
+                    pb = bytes[o]
+                    pg = bytes[o + 1u64]
+                    pr = bytes[o + 2u64]
+                }
+                16u16 => {
+                    let o = rbase + (x * 2u64)
+                    let v = le_u16(bytes, o).to_u32()
+                    if bf_opt is .Some(bf) {
+                        pb = channel_extract(bf.b, v, 0u8)
+                        pg = channel_extract(bf.g, v, 0u8)
+                        pr = channel_extract(bf.r, v, 0u8)
+                        pa = channel_extract(bf.a, v, 255u8)
+                    } else {
+                        pr = ((((v >> 10u32) & 0x1Fu32) * 255u32) / 31u32).to_u8()
+                        pg = ((((v >> 5u32) & 0x1Fu32) * 255u32) / 31u32).to_u8()
+                        pb = (((v & 0x1Fu32) * 255u32) / 31u32).to_u8()
+                    }
+                }
+                8u16 => {
+                    let idx = bytes[rbase + x].to_u64()
+                    let po = palette_off + (idx * 4u64)
+                    if idx < palette_entries && po + 4u64 <= bytes.len() {
+                        pb = bytes[po]
+                        pg = bytes[po + 1u64]
+                        pr = bytes[po + 2u64]
+                    }
+                }
+                4u16 => {
+                    let b = bytes[rbase + (x / 2u64)]
+                    let idx = if (x & 1u64) == 0u64 { ((b >> 4u8) & 0xFu8).to_u64() } else { (b & 0xFu8).to_u64() }
+                    let po = palette_off + (idx * 4u64)
+                    if idx < palette_entries && po + 4u64 <= bytes.len() {
+                        pb = bytes[po]
+                        pg = bytes[po + 1u64]
+                        pr = bytes[po + 2u64]
+                    }
+                }
+                1u16 => {
+                    let sh = (7u64 - (x & 7u64)).to_u8()
+                    let idx = ((bytes[rbase + (x / 8u64)] >> sh) & 1u8).to_u64()
+                    let po = palette_off + (idx * 4u64)
+                    if idx < palette_entries && po + 4u64 <= bytes.len() {
+                        pb = bytes[po]
+                        pg = bytes[po + 1u64]
+                        pr = bytes[po + 2u64]
+                    } else if idx != 0u64 {
+                        pb = 255u8
+                        pg = 255u8
+                        pr = 255u8
+                    }
+                }
+                _ => { return .None }
+            }
+            let dst = ((y * w_u) + x) * 4u64
+            bgra[dst] = pb
+            bgra[dst + 1u64] = pg
+            bgra[dst + 2u64] = pr
+            bgra[dst + 3u64] = pa
+        }
+    }
+    .Some(DecodedImage { width, height, bgra: move bgra })
+}
+
+// ---------------------------------------------------------------------------
+// Monochrome, premultiplied RGBA, mask scaling, and bilinear resampling
+// ---------------------------------------------------------------------------
+
+priv fn decode_monochrome_cursor_bgra(
+    w: u64,
+    h: u64,
+    and_plane: [u8],
+    xor_plane: [u8],
+) -> Vec<u8> {
+    let stride = div_ceil_16_bytes(w)
+    let bgra = Vec.zeroed_u8(w * h * 4u64)
+    for y in 0u64..h {
+        let row = y * stride
+        for x in 0u64..w {
+            let bi = row + (x / 8u64)
+            let sh = (7u64 - (x & 7u64)).to_u8()
+            let ab = (and_plane[bi] >> sh) & 1u8
+            let xb = (xor_plane[bi] >> sh) & 1u8
+            let dst = ((y * w) + x) * 4u64
+            if ab == 0u8 && xb == 0u8 {
+                bgra[dst + 3u64] = 255u8
+            } else if ab == 0u8 && xb == 1u8 {
+                bgra[dst] = 255u8
+                bgra[dst + 1u64] = 255u8
+                bgra[dst + 2u64] = 255u8
+                bgra[dst + 3u64] = 255u8
+            } else if ab == 1u8 && xb == 1u8 {
+                // Screen-invert fallback rendered as opaque black for cursor preview.
+                bgra[dst + 3u64] = 255u8
+            }
+        }
+    }
+    move bgra
+}
+
+priv fn bgra_to_premul_rgba(bgra: [u8]) -> Vec<u8> {
+    let n = bgra.len()
+    let rgba = Vec.zeroed_u8(n)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a = bgra[i + 3u64].to_u32()
+        rgba[i] = (((bgra[i + 2u64].to_u32() * a) + 127u32) / 255u32).to_u8()
+        rgba[i + 1u64] = (((bgra[i + 1u64].to_u32() * a) + 127u32) / 255u32).to_u8()
+        rgba[i + 2u64] = (((bgra[i].to_u32() * a) + 127u32) / 255u32).to_u8()
+        rgba[i + 3u64] = bgra[i + 3u64]
+        i += 4u64
+    }
+    move rgba
+}
+
+priv fn shape_from_icon_data(icon: IconData) -> CursorEntry {
+    let all_trans = !icon.bgra_pixels.is_empty()
+    let i: u64 = 0u64
+    while all_trans && i + 4u64 <= icon.bgra_pixels.len() {
+        if icon.bgra_pixels[i + 3u64] != 0u8 {
+            all_trans = false
+        }
+        i += 4u64
+    }
+    if all_trans {
+        return CursorEntry {
+            kind: .Blank
+            width: 0u32
+            height: 0u32
+            hotspot_x: 0u32
+            hotspot_y: 0u32
+            rgba: []
+        }
+    }
+    let rgba = bgra_to_premul_rgba(icon.bgra_pixels.view_of())
+    CursorEntry {
+        kind: .Custom
+        width: icon.width
+        height: icon.height
+        hotspot_x: icon.x_hotspot
+        hotspot_y: icon.y_hotspot
+        rgba: move rgba
+    }
+}
+
+priv fn scale_plane(src: [u8], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u8> {
+    let src_stride = div_ceil_16_bytes(sw)
+    let dst_stride = div_ceil_16_bytes(dw)
+    let out = Vec.zeroed_u8(dh * dst_stride)
+    for dy in 0u64..dh {
+        let sy = (dy * sh) / dh
+        for dx in 0u64..dw {
+            let sx = (dx * sw) / dw
+            let sbit = 0x80u8 >> (sx & 7u64).to_u8()
+            if (src[(sy * src_stride) + (sx / 8u64)] & sbit) != 0u8 {
+                let dbit = 0x80u8 >> (dx & 7u64).to_u8()
+                out[(dy * dst_stride) + (dx / 8u64)] |= dbit
+            }
+        }
+    }
+    move out
+}
+
+priv fn round_clamp_u8(v: f64) -> u8 {
+    let c = clamp_f64(v, 0.0f64, 255.0f64)
+    (c + 0.5f64).to_u8()
+}
+
+priv fn sample_premul(bgra: [u8], sw: u64, x: u64, y: u64) -> (f64, f64, f64, f64) {
+    let o = ((y * sw) + x) * 4u64
+    let a = bgra[o + 3u64].to_f64()
+    let af = a / 255.0f64
+    (bgra[o].to_f64() * af, bgra[o + 1u64].to_f64() * af, bgra[o + 2u64].to_f64() * af, a)
+}
+
+priv fn scale_hotspot(hot: u32, src_dim: u32, dst_dim: u32) -> u32 {
+    let scaled = ((hot.to_u64() * dst_dim.to_u64()) + (src_dim.to_u64() / 2u64)) / src_dim.to_u64()
+    let max_h = if dst_dim == 0u32 { 0u32 } else { dst_dim - 1u32 }
+    if scaled.to_u32() > max_h { max_h } else { scaled.to_u32() }
+}
+
+priv fn resize_icon_data(mut icon: IconData, new_w: u32, new_h: u32) {
+    let dst_w = clamp_u32(new_w, 1u32, 1024u32)
+    let dst_h = clamp_u32(new_h, 1u32, 1024u32)
+    let src_w = icon.width
+    let src_h = icon.height
+    if src_w == 0u32 || src_h == 0u32 || (src_w == dst_w && src_h == dst_h) {
+        return
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let new_bgra = Vec.zeroed_u8(dw * dh * 4u64)
+    if icon.bgra_pixels.len() == sw * sh * 4u64 {
+        if icon.bpp <= 1u16 {
+            for dy in 0u64..dh {
+                let sy = (dy * sh) / dh
+                for dx in 0u64..dw {
+                    let sx = (dx * sw) / dw
+                    let s = ((sy * sw) + sx) * 4u64
+                    let d = ((dy * dw) + dx) * 4u64
+                    new_bgra[d] = icon.bgra_pixels[s]
+                    new_bgra[d + 1u64] = icon.bgra_pixels[s + 1u64]
+                    new_bgra[d + 2u64] = icon.bgra_pixels[s + 2u64]
+                    new_bgra[d + 3u64] = icon.bgra_pixels[s + 3u64]
+                }
+            }
+        } else {
+            let sw_f = sw.to_f64()
+            let sh_f = sh.to_f64()
+            let dw_f = dw.to_f64()
+            let dh_f = dh.to_f64()
+            let max_x_f = (sw - 1u64).to_f64()
+            let max_y_f = (sh - 1u64).to_f64()
+            for dy in 0u64..dh {
+                let fy = clamp_f64((((dy.to_f64() + 0.5f64) * sh_f) / dh_f) - 0.5f64, 0.0f64, max_y_f)
+                let y0 = fy.to_u64()
+                let y1 = min_u64(y0 + 1u64, sh - 1u64)
+                let wy = fy - y0.to_f64()
+                for dx in 0u64..dw {
+                    let fx = clamp_f64((((dx.to_f64() + 0.5f64) * sw_f) / dw_f) - 0.5f64, 0.0f64, max_x_f)
+                    let x0 = fx.to_u64()
+                    let x1 = min_u64(x0 + 1u64, sw - 1u64)
+                    let wx = fx - x0.to_f64()
+                    let (b00, g00, r00, a00) = sample_premul(icon.bgra_pixels.view_of(), sw, x0, y0)
+                    let (b10, g10, r10, a10) = sample_premul(icon.bgra_pixels.view_of(), sw, x1, y0)
+                    let (b01, g01, r01, a01) = sample_premul(icon.bgra_pixels.view_of(), sw, x0, y1)
+                    let (b11, g11, r11, a11) = sample_premul(icon.bgra_pixels.view_of(), sw, x1, y1)
+                    let w00 = (1.0f64 - wx) * (1.0f64 - wy)
+                    let w10 = wx * (1.0f64 - wy)
+                    let w01 = (1.0f64 - wx) * wy
+                    let w11 = wx * wy
+                    let pb = (b00 * w00) + (b10 * w10) + (b01 * w01) + (b11 * w11)
+                    let pg = (g00 * w00) + (g10 * w10) + (g01 * w01) + (g11 * w11)
+                    let pr = (r00 * w00) + (r10 * w10) + (r01 * w01) + (r11 * w11)
+                    let a = (a00 * w00) + (a10 * w10) + (a01 * w01) + (a11 * w11)
+                    let out_a = round_clamp_u8(a)
+                    let d = ((dy * dw) + dx) * 4u64
+                    if out_a != 0u8 {
+                        let inv = 255.0f64 / a
+                        new_bgra[d] = round_clamp_u8(pb * inv)
+                        new_bgra[d + 1u64] = round_clamp_u8(pg * inv)
+                        new_bgra[d + 2u64] = round_clamp_u8(pr * inv)
+                        new_bgra[d + 3u64] = out_a
+                    }
+                }
+            }
+        }
+    }
+    let src_and_stride = div_ceil_16_bytes(sw)
+    let dst_and_stride = div_ceil_16_bytes(dw)
+    let new_and = if icon.and_mask.len() == src_and_stride * sh {
+        scale_plane(icon.and_mask.view_of(), sw, sh, dw, dh)
+    } else {
+        let m = Vec.zeroed_u8(dst_and_stride * dh)
+        for dy in 0u64..dh {
+            for dx in 0u64..dw {
+                if new_bgra[(((dy * dw) + dx) * 4u64) + 3u64] == 0u8 {
+                    m[(dy * dst_and_stride) + (dx / 8u64)] |= 0x80u8 >> (dx & 7u64).to_u8()
+                }
+            }
+        }
+        move m
+    }
+    if icon.f_icon {
+        icon.x_hotspot = dst_w / 2u32
+        icon.y_hotspot = dst_h / 2u32
+    } else {
+        icon.x_hotspot = scale_hotspot(icon.x_hotspot, src_w, dst_w)
+        icon.y_hotspot = scale_hotspot(icon.y_hotspot, src_h, dst_h)
+    }
+    if icon.mono_xor is .Some(xor) {
+        let scaled_xor = scale_plane(xor.view_of(), sw, sh, dw, dh)
+        icon.mono_xor = .Some(move scaled_xor)
+    }
+    icon.width = dst_w
+    icon.height = dst_h
+    icon.bgra_pixels = move new_bgra
+    icon.and_mask = move new_and
+}
+
+/// Convert an `IconData` to 1-bpp monochrome XOR/AND planes (`cursor/stock_cursor.rs`).
+priv fn stock_monochrome(mut data: IconData) {
+    if data.mono_xor.is_some() { return }
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let stride = div_ceil_16_bytes(w)
+    let xor = Vec.zeroed_u8(stride * h)
+    if data.alpha {
+        for b in mut data.and_mask {
+            b = 0u8
+        }
+    }
+    let total = w * h
+    for i in 0u64..total {
+        let o = i * 4u64
+        let bit = 0x80u8 >> ((i % w) & 7u64).to_u8()
+        let idx = ((i / w) * stride) + ((i % w) / 8u64)
+        if data.alpha && data.bgra_pixels[o + 3u64] < 128u8 {
+            data.and_mask[idx] |= bit
+            data.bgra_pixels[o] = 0u8
+            data.bgra_pixels[o + 1u64] = 0u8
+            data.bgra_pixels[o + 2u64] = 0u8
+            data.bgra_pixels[o + 3u64] = 0u8
+            continue
+        }
+        let luma = (data.bgra_pixels[o].to_u32() * 29u32)
+            + (data.bgra_pixels[o + 1u64].to_u32() * 150u32)
+            + (data.bgra_pixels[o + 2u64].to_u32() * 77u32)
+        let bright = luma >= (128u32 * 256u32)
+        if bright {
+            xor[idx] |= bit
+        }
+        let masked = (data.and_mask[idx] & bit) != 0u8
+        let gray = if bright && !masked { 255u8 } else { 0u8 }
+        let alpha = if masked && !bright { 0u8 } else { 255u8 }
+        data.bgra_pixels[o] = gray
+        data.bgra_pixels[o + 1u64] = gray
+        data.bgra_pixels[o + 2u64] = gray
+        data.bgra_pixels[o + 3u64] = alpha
+    }
+    data.alpha = false
+    data.mono_xor = .Some(move xor)
+    data.bpp = 1u16
+}
+
+// ---------------------------------------------------------------------------
+// PNG / DIB icon resource decoder (`cursor.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_png_header(bytes: [u8]) -> bool {
+    bytes.len() >= 26u64
+        && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+        && bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+        && bytes[12] == 0x49u8 && bytes[13] == 0x48u8 && bytes[14] == 0x44u8 && bytes[15] == 0x52u8
+}
+
+priv fn decode_icon_resource_bytes(
+    bytes: [u8],
+    f_icon: bool,
+    fallback_w: u32,
+    fallback_h: u32,
+    fallback_bpp: u16,
+    shared: bool,
+) -> Option<IconData> needs { User32EHost } {
+    if bytes.len() == 0u64 { return .None }
+    if is_png_header(bytes) {
+        let width = be_u32(bytes, 16u64)
+        let height = be_u32(bytes, 20u64)
+        if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 {
+            return .None
+        }
+        let bit_depth = bytes[24].to_u16()
+        let color_type = bytes[25]
+        let mul: u16 = match color_type {
+            6u8 => 4u16
+            2u8 => 3u16
+            4u8 => 2u16
+            _ => 1u16
+        }
+        let bpp = if bit_depth * mul == 0u16 { 1u16 } else { bit_depth * mul }
+        let dec = User32EHost.host_decode_png(bytes)?
+        if dec.width == 0u32 || dec.height == 0u32 || dec.width > 4096u32 || dec.height > 4096u32 {
+            return .None
+        }
+        let dw = dec.width.to_u64()
+        let dh = dec.height.to_u64()
+        if dec.bgra.len() != dw * dh * 4u64 { return .None }
+        let ddb_and_stride = div_ceil_16_bytes(dw)
+        let and_mask = Vec.zeroed_u8(ddb_and_stride * dh)
+        for y in 0u64..dh {
+            for x in 0u64..dw {
+                if dec.bgra[(((y * dw) + x) * 4u64) + 3u64] == 0u8 {
+                    and_mask[(y * ddb_and_stride) + (x / 8u64)] |= 0x80u8 >> (x & 7u64).to_u8()
+                }
+            }
+        }
+        return .Some(IconData {
+            origin: .None
+            alpha: true
+            mono_xor: .None
+            f_icon
+            x_hotspot: dec.width / 2u32
+            y_hotspot: dec.height / 2u32
+            width: dec.width
+            height: dec.height
+            bpp
+            is_png: true
+            raw_data: clone_u8_vec(bytes)
+            bgra_pixels: move dec.bgra
+            and_mask: move and_mask
+            shared
+        })
+    }
+    if bytes.len() < 40u64 { return .None }
+    let bi_size = le_u32(bytes, 0u64).to_u64()
+    if bi_size < 40u64 || bi_size > bytes.len() { return .None }
+    let raw_w = le_i32(bytes, 4u64)
+    let raw_h = le_i32(bytes, 8u64)
+    let bi_bpp = le_u16(bytes, 14u64)
+    let bi_clr_used = le_u32(bytes, 32u64).to_u64()
+
+    let aw = abs_i32_u32(raw_w)
+    let width = if aw > 0u32 { aw } else if fallback_w > 0u32 { fallback_w } else { 1u32 }
+    let top_down = raw_h < 0i32
+    let abs_h = abs_i32_u32(raw_h)
+    let height = if abs_h >= 2u32 {
+        abs_h / 2u32
+    } else if abs_h == 1u32 {
+        1u32
+    } else if fallback_h > 0u32 {
+        fallback_h
+    } else {
+        1u32
+    }
+    if width == 0u32 || height == 0u32 || width > 4096u32 || height > 4096u32 {
+        return .None
+    }
+    let bpp = if bi_bpp != 0u16 { bi_bpp } else if fallback_bpp >= 32u16 { fallback_bpp } else { 32u16 }
+    if bpp != 1u16 && bpp != 4u16 && bpp != 8u16 && bpp != 24u16 && bpp != 32u16 {
+        return .None
+    }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let palette_entries: u64 = if bpp <= 8u16 {
+        if bi_clr_used != 0u64 { min_u64(bi_clr_used, 256u64) } else { 1u64 << bpp.to_u64() }
+    } else {
+        0u64
+    }
+    let palette_off = bi_size
+    let xor_off = checked_add64(palette_off, palette_entries * 4u64)?
+    let xor_stride = stride_32_bytes(w_u, bpp.to_u64())?
+    let xor_bytes = checked_mul64(xor_stride, h_u)?
+    let and_off = checked_add64(xor_off, xor_bytes)?
+    let dib_and_stride = stride_32_bytes(w_u, 1u64)?
+    if and_off > bytes.len() { return .None }
+
+    let ddb_and_stride = div_ceil_16_bytes(w_u)
+    let and_mask = Vec.zeroed_u8(ddb_and_stride * h_u)
+    let has_and = sat_add_u64(and_off, dib_and_stride * h_u) <= bytes.len()
+    if has_and {
+        let copy_n = min_u64(dib_and_stride, ddb_and_stride)
+        for y in 0u64..h_u {
+            let src_row = if top_down { y } else { (h_u - 1u64) - y }
+            let sb = and_off + (src_row * dib_and_stride)
+            let db = y * ddb_and_stride
+            for k in 0u64..copy_n {
+                and_mask[db + k] = bytes[sb + k]
+            }
+        }
+    }
+
+    let bgra = Vec.zeroed_u8(w_u * h_u * 4u64)
+    let any_alpha = false
+    let has_mono = bpp == 1u16
+    let mono_xor_buf = if has_mono { Vec.zeroed_u8(ddb_and_stride * h_u) } else { [] }
+    for y in 0u64..h_u {
+        let src_row = if top_down { y } else { (h_u - 1u64) - y }
+        let rbase = xor_off + (src_row * xor_stride)
+        if has_mono {
+            let db = y * ddb_and_stride
+            for k in 0u64..ddb_and_stride {
+                mono_xor_buf[db + k] = bytes[rbase + k]
+            }
+        }
+        for x in 0u64..w_u {
+            let sh = (7u64 - (x & 7u64)).to_u8()
+            let and_bit = if has_and {
+                (and_mask[(y * ddb_and_stride) + (x / 8u64)] >> sh) & 1u8
+            } else {
+                0u8
+            }
+            let mask_alpha = if and_bit != 0u8 { 0u8 } else { 255u8 }
+            let pb = 0u8
+            let pg = 0u8
+            let pr = 0u8
+            let pa = mask_alpha
+            match bpp {
+                32u16 => {
+                    let o = rbase + (x * 4u64)
+                    pb = bytes[o]
+                    pg = bytes[o + 1u64]
+                    pr = bytes[o + 2u64]
+                    pa = bytes[o + 3u64]
+                    if pa != 0u8 { any_alpha = true }
+                }
+                24u16 => {
+                    let o = rbase + (x * 3u64)
+                    pb = bytes[o]
+                    pg = bytes[o + 1u64]
+                    pr = bytes[o + 2u64]
+                }
+                8u16 => {
+                    let idx = bytes[rbase + x].to_u64()
+                    let po = palette_off + (idx * 4u64)
+                    if idx < palette_entries && po + 4u64 <= bytes.len() {
+                        pb = bytes[po]
+                        pg = bytes[po + 1u64]
+                        pr = bytes[po + 2u64]
+                    }
+                }
+                4u16 => {
+                    let b = bytes[rbase + (x / 2u64)]
+                    let idx = if (x & 1u64) == 0u64 { ((b >> 4u8) & 0xFu8).to_u64() } else { (b & 0xFu8).to_u64() }
+                    let po = palette_off + (idx * 4u64)
+                    if idx < palette_entries && po + 4u64 <= bytes.len() {
+                        pb = bytes[po]
+                        pg = bytes[po + 1u64]
+                        pr = bytes[po + 2u64]
+                    }
+                }
+                _ => {
+                    let idx = ((bytes[rbase + (x / 8u64)] >> sh) & 1u8).to_u64()
+                    if and_bit != 0u8 {
+                        pa = if idx != 0u64 { 255u8 } else { 0u8 }
+                    } else {
+                        let po = palette_off + (idx * 4u64)
+                        pa = 255u8
+                        if idx < palette_entries && po + 4u64 <= bytes.len() {
+                            pb = bytes[po]
+                            pg = bytes[po + 1u64]
+                            pr = bytes[po + 2u64]
+                        } else if idx != 0u64 {
+                            pb = 255u8
+                            pg = 255u8
+                            pr = 255u8
+                        }
+                    }
+                }
+            }
+            let d = ((y * w_u) + x) * 4u64
+            bgra[d] = pb
+            bgra[d + 1u64] = pg
+            bgra[d + 2u64] = pr
+            bgra[d + 3u64] = pa
+        }
+    }
+    if bpp == 32u16 && !any_alpha && has_and {
+        for y in 0u64..h_u {
+            for x in 0u64..w_u {
+                let sh = (7u64 - (x & 7u64)).to_u8()
+                let ab = (and_mask[(y * ddb_and_stride) + (x / 8u64)] >> sh) & 1u8
+                bgra[(((y * w_u) + x) * 4u64) + 3u64] = if ab != 0u8 { 0u8 } else { 255u8 }
+            }
+        }
+    }
+    .Some(IconData {
+        origin: .None
+        alpha: bpp == 32u16 && any_alpha
+        mono_xor: if has_mono { .Some(move mono_xor_buf) } else { .None }
+        f_icon
+        x_hotspot: width / 2u32
+        y_hotspot: height / 2u32
+        width
+        height
+        bpp
+        is_png: false
+        raw_data: clone_u8_vec(bytes)
+        bgra_pixels: move bgra
+        and_mask: move and_mask
+        shared
+    })
+}

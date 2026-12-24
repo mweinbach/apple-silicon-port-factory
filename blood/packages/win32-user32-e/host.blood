@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{cursor,dialog,meter}.rs and
+// crates/win32-rt/src/user32/window/{desktop,drawing,owned,reparent,dce}.rs,
+// adapted from Wine 12.0-rc2 dlls/user32/ and dlls/win32u/.
+// Copyright 1993-2008 Alexandre Julliard, 1995-1996 Martin von Loewis,
+// 1995-1999 Alex Korobka, 2000 Juergen Schmied, 2022 Jacek Caban for
+// CodeWeavers, and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`User32EHost`) routing cross-package
+/// window, GDI, input, cursor/icon, module/PE, VFS, shell32, callback, and PNG
+/// operations out of the pure-Blood `win32_user32_e` package. The default
+/// `User32EHost.Unavailable` layer fails closed without faking success.
+namespace win32_user32_e
+
+/// Scalar Win32 `gdi32` operation selectors (arguments match Win64 ABI).
+@derive(Copy, Eq, Show)
+pub enum GdiOp {
+    CreateCompatibleDC
+    DeleteDC
+    SelectObject
+    DeleteObject
+    GetObjectType
+    GetObjectW
+    GetBitmapBits
+    CreateBitmap
+    SetStretchBltMode
+    SetDIBits
+    GetDIBits
+    SaveDC
+    RestoreDC
+    IntersectClipRect
+    ExcludeClipRect
+    OffsetViewportOrgEx
+    GetRegionData
+    ExtCreateRegion
+    ExtSelectClipRgn
+    SelectClipRgn
+    TakeRegion
+    SetLayout
+    ModifyWorldTransform
+    SetMapMode
+    SetWindowOrgEx
+    SetViewportOrgEx
+    PatBlt
+    DcWindowHandle
+    IsOuterDc
+    WindowDc
+    EnsureWindowBitmap
+    ForgetWindowDc
+    SetDrawingLocked
+    BypassDrawingLock
+    ResetDcAttributes
+}
+
+/// Scalar `user32` / `kernel32` operation selectors.
+@derive(Copy, Eq, Show)
+pub enum SysOp {
+    GetSystemMetrics
+    GetDpiForSystem
+    GetDesktopWindow
+    GetProcessId
+    GetCurrentProcessId
+    GetCurrentThreadId
+    IsWindowVisible
+    IsIconic
+    DestroyWindow
+    ShowWindow
+    EnableWindow
+    BringWindowToTop
+    RedrawWindow
+    AdjustWindowRectEx
+    SetWindowContextHelpId
+    GetWindowLongPtrW
+    SetWindowLongPtrA
+    SetWindowLongPtrW
+    SetWindowTextA
+    SetWindowTextW
+    GetWindowTextW
+    RegisterWindowMessageW
+    PostQuitMessage
+    TranslateMessage
+    DispatchMessageA
+    DispatchMessageW
+    GetMessageW
+    GetFocus
+    SetFocus
+    GetMenu
+    IsMenu
+    DestroyMenu
+    LoadMenuW
+    GetSysColorBrush
+    FillRect
+    DrawCaption
+    DrawWindowScrollbars
+    SetCurrentDirectoryW
+    SystemParametersInfoW
+}
+
+/// Host contract provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_user32_e` exports. Every method defaults to fail-closed behavior in
+/// `User32EHost.Unavailable`.
+pub service User32EHost {
+    // Memory / heap validation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn system_dir() -> str
+
+    // Scalar Win32/GDI dispatch
+    fn call_gdi(op: GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64
+    fn call_sys(op: SysOp, a0: u64, a1: u64, a2: u64, a3: u64) -> u64
+    fn gdi_create_dib_section(bmi_va: u64, out_bits_va: u64) -> u64
+    fn gdi_stretch_dibits(
+        hdc: u64, dw: i32, dh: i32, sw: i32, sh: i32, bits_va: u64, bmi_va: u64,
+    ) -> i32
+    fn gdi_bit_blt(
+        dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32,
+    ) -> i32
+    fn gdi_get_char_dimensions(hdc: u64) -> Option<(i32, i32)>
+    fn gdi_create_font_indirect_w(logfont_va: u64) -> u64
+    fn gdi_copy_bitmap_bgra_opaque(hbm: u64) -> Option<DecodedImage>
+    fn gdi_dc_has_memory_bitmap(hdc: u64) -> bool
+    fn gdi_window_outer_dc(hwnd: u64, w: i32, h: i32, local: Rect) -> u64
+    fn gdi_get_transform(hdc: u64) -> Option<XForm>
+    fn gdi_snapshot_region(hrgn: u64) -> Option<RegionData>
+    fn gdi_alloc_region(rgn: RegionData) -> u64
+    fn gdi_set_acquisition_clip(hdc: u64, has_clip: bool, clip: RegionData) -> bool
+    fn gdi_draw_icon_frame(
+        hdc: u64, x: i32, y: i32, w: i32, h: i32, brush: u64, flags: u32, frame: IconFrame,
+    ) -> i32
+
+    // Resource metering
+    fn gdi_gui_resource_counts() -> (u32, u32)
+    fn extra_user_handle_counts() -> (u32, u32)
+
+    // Cursor/icon cross-package coordination
+    fn host_cursor_pos() -> Option<Point>
+    fn host_set_cursor_pos(x: i32, y: i32) -> Option<i32>
+    fn host_cursor_state() -> Option<HostCursorState>
+    fn host_set_cursor(handle: u64) -> Option<u64>
+    fn host_cursor_suppressed() -> bool
+    fn host_effective_cursor(raw: u64, visible: bool) -> u64
+    fn host_animated_frame(handle: u64, step: u32) -> Option<AnimatedFrame>
+    fn host_icon_step(handle: u64, step: u32) -> u64
+    fn host_release_win32u_cursor(handle: u64) -> bool
+    fn host_get_icon_info(handle: u64) -> Option<IconInfo>
+    fn host_icon_frame(handle: u64) -> Option<IconFrame>
+    fn host_decode_png(bytes: [u8]) -> Option<DecodedImage>
+    fn host_on_cursor_state_changed()
+    fn host_set_shell_clip(rotation: u32, regions: [Rect])
+
+    // Window state and lifecycle
+    fn desktop_handle_allowed(hwnd: u64) -> bool
+    fn full_window_handle(hwnd: u64) -> u64
+    fn window_exists(hwnd: u64) -> bool
+    fn window_snap(hwnd: u64) -> Option<WindowSnap>
+    fn window_children(hwnd: u64) -> Vec<u64>
+    fn top_level_windows() -> Vec<u64>
+    fn descendant_windows(hwnd: u64) -> Vec<u64>
+    fn is_child_of(child: u64, parent: u64) -> bool
+    fn virtual_screen() -> Rect
+    fn screen_rects(hwnd: u64) -> Option<ScreenRects>
+    fn window_rect_screen(hwnd: u64) -> Option<Rect>
+    fn client_origin_screen(hwnd: u64) -> Option<Point>
+    fn physical_child_rects(parent: u64, rect: Rect, client: Rect) -> Option<(Rect, Rect)>
+    fn caption_bounds(outer: Rect, client: Rect, style: u32, exstyle: u32) -> Option<Rect>
+    fn internal_window_text(hwnd: u64) -> Option<Vec<u16>>
+    fn create_window_ex_w(
+        ex_style: u32, cls_va: u64, title_va: u64, style: u32,
+        x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, hinst: u64, param: u64,
+    ) -> u64
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32
+    fn ensure_dialog_extra(hwnd: u64, min_bytes: u64)
+    fn set_dialog_default_proc_ansi(hwnd: u64) -> bool
+    fn read_window_extra_u64(hwnd: u64, offset: u64) -> Option<u64>
+    fn write_window_extra_u64(hwnd: u64, offset: u64, value: u64) -> bool
+    fn set_child_no_activate(hwnd: u64) -> bool
+    fn set_core_window(hwnd: u64, enabled: bool) -> bool
+    fn is_core_window(hwnd: u64) -> Option<bool>
+    fn set_window_outer_dc(hwnd: u64, hdc: u64) -> u64
+    fn invalidate_window(hwnd: u64)
+    fn invalidate_frame(hwnd: u64)
+    fn layered_has_surface(hwnd: u64) -> bool
+    fn layered_compose(hwnd: u64, dest: u64, w: i32, h: i32) -> Option<bool>
+    fn dwm_compose_client(hwnd: u64, dest: u64) -> bool
+    fn floating_combo_list(hwnd: u64) -> bool
+    fn paint_wallpaper(hdc: u64, client: Rect) -> i32
+    fn on_shell_window_set(hwnd: u64)
+    fn publish_notify_window(hwnd: u64)
+    fn is_ghosting_disabled() -> bool
+    fn shift_down() -> bool
+
+    // Messaging & dialog procedure callbacks
+    fn send_message(wide: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32
+    fn post_null_to_thread(tid: u32, hwnd: u64)
+    fn def_window_proc(ansi: bool, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn user_api_proc(hwnd: u64, msg: u32, wp: u64, lp: i64, wide: bool) -> Option<i64>
+    fn has_guest_dispatcher() -> bool
+    fn is_validated_wndproc(proc_va: u64) -> bool
+    fn is_typed_wndproc(proc_va: u64) -> bool
+    fn is_def_dlg_proc_thunk(proc_va: u64) -> bool
+    fn can_invoke_guest_hooks() -> bool
+    fn dispatch_wndproc(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn dispatch_converted_proc(
+        proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64, from_ansi: bool, to_ansi: bool,
+    ) -> i64
+    fn directory_target(hwnd: u64, combo: bool) -> bool
+    fn directory_selection(hwnd: u64, combo: bool) -> Option<Vec<u16>>
+    fn get_cwd() -> str
+    fn find_dialog_resource(wide: bool, hinst: u64, name_va: u64) -> Option<(u64, u64)>
+
+    // Modules, VFS disk files, builtin shell32 icons, and codepage conversion
+    fn has_loader() -> bool
+    fn module_path(hinst: u64) -> Option<str>
+    fn module_image_size(hinst: u64) -> Option<u64>
+    fn datafile_mapping(hinst: u64) -> Option<(u64, u64)>
+    fn is_builtin_module(base: u64) -> bool
+    fn get_module_handle(name: str) -> Option<u64>
+    fn search_path(name: str) -> Option<str>
+    fn disk_file_size(path: str) -> Result<u64, u32>
+    fn disk_file_read(path: str, offset: u64, len: u64) -> Result<Vec<u8>, u32>
+    fn builtin_shell_icon_count() -> u64
+    fn builtin_shell_icon_index(index: i32) -> Option<u64>
+    fn builtin_shell_extract_icon(
+        index: i32, cx: i32, cy: i32, flags: u32,
+    ) -> Option<(IconData, u32)>
+    fn wide_to_acp(units: [u16]) -> Option<Vec<u8>>
+    fn acp_to_utf8(bytes: [u8]) -> Option<str>
+}
+
+/// Fail-closed default `User32EHost` layer used when no runtime host is wired.
+/// Every external window/GDI/VFS/module/callback lookup returns `0` / `.None` /
+/// `false` / `.Err`, never fabricating success.
+pub layer User32EHost.Unavailable: User32EHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn system_dir() -> str { DEFAULT_SYSTEM_DIR }
+
+    fn call_gdi(op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> u64 {
+        match op {
+            .SetLayout => 0xFFFF_FFFFu64
+            _ => 0u64
+        }
+    }
+    fn call_sys(_op: SysOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> u64 { 0u64 }
+    fn gdi_create_dib_section(_bmi_va: u64, _out_bits_va: u64) -> u64 { 0u64 }
+    fn gdi_stretch_dibits(
+        _hdc: u64, _dw: i32, _dh: i32, _sw: i32, _sh: i32, _bits_va: u64, _bmi_va: u64,
+    ) -> i32 { 0i32 }
+    fn gdi_bit_blt(
+        _dst: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _src: u64, _sx: i32, _sy: i32, _rop: u32,
+    ) -> i32 { 0i32 }
+    fn gdi_get_char_dimensions(_hdc: u64) -> Option<(i32, i32)> { .None }
+    fn gdi_create_font_indirect_w(_logfont_va: u64) -> u64 { 0u64 }
+    fn gdi_copy_bitmap_bgra_opaque(_hbm: u64) -> Option<DecodedImage> { .None }
+    fn gdi_dc_has_memory_bitmap(_hdc: u64) -> bool { false }
+    fn gdi_window_outer_dc(_hwnd: u64, _w: i32, _h: i32, _local: Rect) -> u64 { 0u64 }
+    fn gdi_get_transform(_hdc: u64) -> Option<XForm> { .None }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
+    fn gdi_alloc_region(_region: RegionData) -> u64 { 0u64 }
+    fn gdi_set_acquisition_clip(_hdc: u64, _has_clip: bool, _clip: RegionData) -> bool { false }
+    fn gdi_draw_icon_frame(
+        _hdc: u64, _x: i32, _y: i32, _w: i32, _h: i32, _brush: u64, _flags: u32, _frame: IconFrame,
+    ) -> i32 { -1i32 }
+
+    fn gdi_gui_resource_counts() -> (u32, u32) { (0u32, 0u32) }
+    fn extra_user_handle_counts() -> (u32, u32) { (0u32, 0u32) }
+
+    fn host_cursor_pos() -> Option<Point> { .None }
+    fn host_set_cursor_pos(_x: i32, _y: i32) -> Option<i32> { .None }
+    fn host_cursor_state() -> Option<HostCursorState> { .None }
+    fn host_set_cursor(_handle: u64) -> Option<u64> { .None }
+    fn host_cursor_suppressed() -> bool { false }
+    fn host_effective_cursor(raw: u64, _visible: bool) -> u64 { raw }
+    fn host_animated_frame(_handle: u64, _step: u32) -> Option<AnimatedFrame> { .None }
+    fn host_icon_step(handle: u64, _step: u32) -> u64 { handle }
+    fn host_release_win32u_cursor(_handle: u64) -> bool { false }
+    fn host_get_icon_info(_handle: u64) -> Option<IconInfo> { .None }
+    fn host_icon_frame(_handle: u64) -> Option<IconFrame> { .None }
+    fn host_decode_png(_bytes: [u8]) -> Option<DecodedImage> { .None }
+    fn host_on_cursor_state_changed() {}
+    fn host_set_shell_clip(_rotation: u32, _regions: [Rect]) {}
+
+    fn desktop_handle_allowed(_hwnd: u64) -> bool { true }
+    fn full_window_handle(hwnd: u64) -> u64 { hwnd }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowSnap> { .None }
+    fn window_children(_hwnd: u64) -> Vec<u64> { [] }
+    fn top_level_windows() -> Vec<u64> { [] }
+    fn descendant_windows(_hwnd: u64) -> Vec<u64> { [] }
+    fn is_child_of(_child: u64, _parent: u64) -> bool { false }
+    fn virtual_screen() -> Rect { Rect.new(0i32, 0i32, 0i32, 0i32) }
+    fn screen_rects(_hwnd: u64) -> Option<ScreenRects> { .None }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .None }
+    fn client_origin_screen(_hwnd: u64) -> Option<Point> { .None }
+    fn physical_child_rects(_parent: u64, rect: Rect, client: Rect) -> Option<(Rect, Rect)> {
+        .Some((rect, client))
+    }
+    fn caption_bounds(_outer: Rect, _client: Rect, _style: u32, _exstyle: u32) -> Option<Rect> { .None }
+    fn internal_window_text(_hwnd: u64) -> Option<Vec<u16>> { .None }
+    fn create_window_ex_w(
+        _ex_style: u32, _cls_va: u64, _title_va: u64, _style: u32,
+        _x: i32, _y: i32, _w: i32, _h: i32, _parent: u64, _menu: u64, _hinst: u64, _param: u64,
+    ) -> u64 { 0u64 }
+    fn set_window_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { 0i32 }
+    fn ensure_dialog_extra(_hwnd: u64, _min_bytes: u64) {}
+    fn set_dialog_default_proc_ansi(_hwnd: u64) -> bool { false }
+    fn read_window_extra_u64(_hwnd: u64, _offset: u64) -> Option<u64> { .None }
+    fn write_window_extra_u64(_hwnd: u64, _offset: u64, _value: u64) -> bool { false }
+    fn set_child_no_activate(_hwnd: u64) -> bool { false }
+    fn set_core_window(_hwnd: u64, _enabled: bool) -> bool { false }
+    fn is_core_window(_hwnd: u64) -> Option<bool> { .None }
+    fn set_window_outer_dc(_hwnd: u64, _hdc: u64) -> u64 { 0u64 }
+    fn invalidate_window(_hwnd: u64) {}
+    fn invalidate_frame(_hwnd: u64) {}
+    fn layered_has_surface(_hwnd: u64) -> bool { false }
+    fn layered_compose(_hwnd: u64, _dest: u64, _w: i32, _h: i32) -> Option<bool> { .None }
+    fn dwm_compose_client(_hwnd: u64, _dest: u64) -> bool { false }
+    fn floating_combo_list(_hwnd: u64) -> bool { false }
+    fn paint_wallpaper(_hdc: u64, _client: Rect) -> i32 { 0i32 }
+    fn on_shell_window_set(_hwnd: u64) {}
+    fn publish_notify_window(_hwnd: u64) {}
+    fn is_ghosting_disabled() -> bool { false }
+    fn shift_down() -> bool { false }
+
+    fn send_message(_wide: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i32 { 0i32 }
+    fn post_null_to_thread(_tid: u32, _hwnd: u64) {}
+    fn def_window_proc(_ansi: bool, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user_api_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _wide: bool) -> Option<i64> { .None }
+    fn has_guest_dispatcher() -> bool { false }
+    fn is_validated_wndproc(_proc_va: u64) -> bool { false }
+    fn is_typed_wndproc(_proc_va: u64) -> bool { false }
+    fn is_def_dlg_proc_thunk(_proc_va: u64) -> bool { false }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn dispatch_wndproc(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn dispatch_converted_proc(
+        _proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64, _from_ansi: bool, _to_ansi: bool,
+    ) -> i64 { 0i64 }
+    fn directory_target(_hwnd: u64, _combo: bool) -> bool { false }
+    fn directory_selection(_hwnd: u64, _combo: bool) -> Option<Vec<u16>> { .None }
+    fn get_cwd() -> str { "" }
+    fn find_dialog_resource(_wide: bool, _hinst: u64, _name_va: u64) -> Option<(u64, u64)> { .None }
+
+    fn has_loader() -> bool { false }
+    fn module_path(_hinst: u64) -> Option<str> { .None }
+    fn module_image_size(_hinst: u64) -> Option<u64> { .None }
+    fn datafile_mapping(_hinst: u64) -> Option<(u64, u64)> { .None }
+    fn is_builtin_module(_base: u64) -> bool { false }
+    fn get_module_handle(_name: str) -> Option<u64> { .None }
+    fn search_path(_name: str) -> Option<str> { .None }
+    fn disk_file_size(_path: str) -> Result<u64, u32> { .Err(ERR_FILE_NOT_FOUND) }
+    fn disk_file_read(_path: str, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> {
+        .Err(ERR_FILE_NOT_FOUND)
+    }
+    fn builtin_shell_icon_count() -> u64 { 0u64 }
+    fn builtin_shell_icon_index(_index: i32) -> Option<u64> { .None }
+    fn builtin_shell_extract_icon(
+        _index: i32, _cx: i32, _cy: i32, _flags: u32,
+    ) -> Option<(IconData, u32)> { .None }
+    fn wide_to_acp(_units: [u16]) -> Option<Vec<u8>> { .None }
+    fn acp_to_utf8(_bytes: [u8]) -> Option<str> { .None }
+}

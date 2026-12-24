@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/user32/cursor/{stock,stock_cursor}.rs and
+// crates/win32-rt/src/user32/cursor.rs (OEM bitmaps).
+// Original local geometric artwork for the 7 public IDI_* stock icons, 14
+// IDC_* stock cursors (including SetSystemCursor replacement and reset), and
+// 26 OBM_* standard OEM bitmaps (plus the 52x39 OBM_CHECKBOXES sprite sheet).
+
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// Stock IDI_* icons (`32512..=32518`)
+// ---------------------------------------------------------------------------
+
+priv fn is_stock_icon_id(id: u16) -> bool {
+    id >= 32512u16 && id <= 32518u16
+}
+
+priv fn make_stock_origin(id: u16) -> IconOrigin needs { User32EHost } {
+    let dir = User32EHost.system_dir()
+    IconOrigin {
+        module: "$dir\\user32.dll"
+        resource: IconResId { is_int: true, int_id: id, name: "" }
+    }
+}
+
+priv fn rect_hit(x: i32, y: i32, l: i32, t: i32, r: i32, b: i32) -> bool {
+    x >= l && x < r && y >= t && y < b
+}
+
+priv fn disk_hit(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
+    let dx = x - cx
+    let dy = y - cy
+    (dx * dx) + (dy * dy) <= (r * r)
+}
+
+priv fn shield_edge(dx: i32, y: i32, inset: i32) -> bool {
+    (dx + inset) < 25i32
+        && y >= (4i32 + (dx / 4i32) + inset)
+        && y <= ((60i32 - ((dx * dx) / 20i32)) - inset)
+}
+
+priv fn stock_icon_pixel(id: u16, x: i32, y: i32) -> Option<u32> {
+    let ink: u32 = 0x203851u32
+    let blue: u32 = 0x2467BAu32
+    let sky: u32 = 0x7EC5EFu32
+    let white: u32 = 0xF8FBFFu32
+    let red: u32 = 0xD13C46u32
+    let gold: u32 = 0xFBC045u32
+    let dx = if x >= 32i32 { x - 32i32 } else { 32i32 - x }
+    let dy = if y >= 32i32 { y - 32i32 } else { 32i32 - y }
+    match id {
+        32512u16 => {
+            if !rect_hit(x, y, 2i32, 8i32, 62i32, 56i32) { return .None }
+            if !rect_hit(x, y, 5i32, 11i32, 59i32, 53i32) { return .Some(ink) }
+            if y < 20i32 {
+                if rect_hit(x, y, 48i32, 13i32, 56i32, 18i32) || rect_hit(x, y, 8i32, 13i32, 14i32, 18i32) {
+                    return .Some(white)
+                }
+                return .Some(blue)
+            }
+            if x < 19i32 { return .Some(sky) }
+            if rect_hit(x, y, 23i32, 25i32, 53i32, 29i32)
+                || rect_hit(x, y, 23i32, 34i32, 50i32, 37i32)
+                || rect_hit(x, y, 23i32, 42i32, 40i32, 45i32)
+            {
+                return .Some(blue)
+            }
+            .Some(white)
+        }
+        32513u16 | 32514u16 | 32516u16 => {
+            if !disk_hit(x, y, 32i32, 32i32, 29i32) { return .None }
+            if !disk_hit(x, y, 32i32, 32i32, 26i32) {
+                return .Some(if id == 32513u16 { 0x972C37u32 } else { 0x184777u32 })
+            }
+            let glyph = match id {
+                32513u16 => {
+                    let dd = if dx >= dy { dx - dy } else { dy - dx }
+                    dx <= 14i32 && dy <= 14i32 && dd <= 4i32
+                }
+                32514u16 => (disk_hit(x, y, 32i32, 25i32, 12i32) && !disk_hit(x, y, 32i32, 25i32, 5i32) && (y <= 25i32 || x >= 32i32))
+                    || rect_hit(x, y, 29i32, 32i32, 36i32, 40i32)
+                    || disk_hit(x, y, 32i32, 47i32, 4i32)
+                _ => disk_hit(x, y, 32i32, 17i32, 4i32)
+                    || rect_hit(x, y, 29i32, 26i32, 36i32, 47i32)
+                    || rect_hit(x, y, 23i32, 25i32, 36i32, 30i32)
+                    || rect_hit(x, y, 23i32, 45i32, 42i32, 50i32)
+            }
+            if glyph { .Some(white) } else if id == 32513u16 { .Some(red) } else { .Some(blue) }
+        }
+        32515u16 => {
+            if y < 4i32 || y > 57i32 || (dx * 18i32) > ((y - 3i32) * 10i32) { return .None }
+            if y > 53i32 || (dx * 18i32) > ((y - 10i32) * 10i32)
+                || rect_hit(x, y, 29i32, 22i32, 36i32, 40i32)
+                || disk_hit(x, y, 32i32, 47i32, 4i32)
+            {
+                return .Some(ink)
+            }
+            .Some(gold)
+        }
+        32517u16 => {
+            if !rect_hit(x, y, 6i32, 6i32, 58i32, 58i32)
+                || (x >= 30i32 && x < 34i32)
+                || (y >= 30i32 && y < 34i32)
+            {
+                return .None
+            }
+            if x < 32i32 && y < 32i32 { .Some(blue) }
+            else if y < 32i32 { .Some(sky) }
+            else if x < 32i32 { .Some(0x1E497Du32) }
+            else { .Some(0x348DCAu32) }
+        }
+        32518u16 => {
+            if !shield_edge(dx, y, 0i32) { return .None }
+            if !shield_edge(dx, y, 3i32) { return .Some(ink) }
+            if (x < 32i32) == (y < 30i32) { .Some(blue) } else { .Some(gold) }
+        }
+        _ => .None
+    }
+}
+
+priv fn stock_icon_raster(id: u16, w: u32, h: u32, shared: bool) -> IconData needs { User32EHost } {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = div_ceil_16_bytes(wu)
+    let bgra = Vec.zeroed_u8(wu * hu * 4u64)
+    let mask = Vec.zeroed_u8(stride * hu)
+    let offsets: [u64; 2] = [1u64, 3u64]
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let s0: u32 = 0u32
+            let s1: u32 = 0u32
+            let s2: u32 = 0u32
+            let covered: u32 = 0u32
+            for vi in 0u64..2u64 {
+                for ui in 0u64..2u64 {
+                    let sx = ((((4u64 * x) + offsets[ui]) * 16u64) / wu).to_i32()
+                    let sy = ((((4u64 * y) + offsets[vi]) * 16u64) / hu).to_i32()
+                    if stock_icon_pixel(id, sx, sy) is .Some(rgb) {
+                        s0 += rgb & 255u32
+                        s1 += (rgb >> 8u32) & 255u32
+                        s2 += (rgb >> 16u32) & 255u32
+                        covered += 1u32
+                    }
+                }
+            }
+            if covered == 0u32 {
+                mask[(y * stride) + (x / 8u64)] |= 0x80u8 >> (x & 7u64).to_u8()
+                continue
+            }
+            let at = ((y * wu) + x) * 4u64
+            bgra[at] = ((s0 + (covered / 2u32)) / covered).to_u8()
+            bgra[at + 1u64] = ((s1 + (covered / 2u32)) / covered).to_u8()
+            bgra[at + 2u64] = ((s2 + (covered / 2u32)) / covered).to_u8()
+            bgra[at + 3u64] = (((covered * 255u32) + 2u32) / 4u32).to_u8()
+        }
+    }
+    IconData {
+        origin: .Some(make_stock_origin(id))
+        alpha: true
+        mono_xor: .None
+        f_icon: true
+        x_hotspot: w / 2u32
+        y_hotspot: h / 2u32
+        width: w
+        height: h
+        bpp: 32u16
+        is_png: false
+        raw_data: []
+        bgra_pixels: move bgra
+        and_mask: move mask
+        shared
+    }
+}
+
+priv fn shared_pe_key(inst: u64, is_icon: bool, res: IconResId, want_w: u32, want_h: u32) -> str {
+    let ik = if is_icon { "I" } else { "C" }
+    if res.is_int {
+        "$inst:$ik:#${res.int_id}:$want_w:$want_h"
+    } else {
+        let up = str_to_ascii_upper(res.name)
+        "$inst:$ik:S:$up:$want_w:$want_h"
+    }
+}
+
+priv fn stock_icon_load(
+    mut state: User32EState,
+    id: u16,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if cx < 0i32 || cx > 1024i32 || cy < 0i32 || cy > 1024i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let w = if cx == 0i32 { 32u32 } else { cx.cast_unsigned() }
+    let h = if cy == 0i32 { 32u32 } else { cy.cast_unsigned() }
+    let shared = (flags & LR_SHARED) != 0u32
+    if !shared {
+        let data = stock_icon_raster(id, w, h, false)
+        return install_image(mut state, move data)
+    }
+    let key = shared_pe_key(0u64, true, IconResId { is_int: true, int_id: id, name: "" }, w, h)
+    if state.shared_pe_resources.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let data = stock_icon_raster(id, w, h, true)
+    let handle = if w == 32u32 && h == 32u32 {
+        SYSTEM_ICON_BASE + id.to_u64()
+    } else {
+        alloc_image_handle(mut state)
+    }
+    insert_icon_metered(mut state, handle, move data)
+    state.shared_pe_resources.insert(move key, handle)
+    handle
+}
+
+// ---------------------------------------------------------------------------
+// Stock IDC_* cursors (14 standard shapes)
+// ---------------------------------------------------------------------------
+
+priv fn system_shape(id: u16) -> Option<CursorShapeKind> {
+    match id {
+        32512u16 | 32516u16 | 32651u16 => .Some(.Arrow)
+        32513u16 => .Some(.IBeam)
+        32514u16 | 32650u16 => .Some(.Wait)
+        32515u16 => .Some(.Cross)
+        32642u16 => .Some(.SizeNWSE)
+        32643u16 => .Some(.SizeNESW)
+        32644u16 => .Some(.SizeWE)
+        32645u16 => .Some(.SizeNS)
+        32646u16 => .Some(.SizeAll)
+        32648u16 => .Some(.No)
+        32649u16 => .Some(.Hand)
+        _ => .None
+    }
+}
+
+priv fn stock_cursor_key_str(k: StockCursorKey) -> str {
+    let m = if k.mono { "1" } else { "0" }
+    "${k.id}:${k.width}:${k.height}:$m"
+}
+
+priv fn stock_cursor_is_base(k: StockCursorKey) -> bool {
+    k.width == 32u32 && k.height == 32u32 && !k.mono
+}
+
+priv fn iabs(v: i32) -> i32 { if v < 0i32 { 0i32 - v } else { v } }
+
+priv fn cursor_arrow_ink(x: i32, y: i32) -> bool {
+    let ax = x - 3i32
+    let ay = y - 2i32
+    (ax >= 0i32 && ay >= 0i32 && ay <= 23i32 && (5i32 * ax) <= (4i32 * ay) && ((ax + ay) <= 22i32 || ay <= 16i32))
+        || (ay >= 16i32 && ay <= 26i32 && ((3i32 * ax) - ay) >= 12i32 && ((3i32 * ax) - ay) <= 21i32)
+}
+
+priv fn cursor_resize_ink(along: i32, across: i32) -> bool {
+    let l = iabs(along)
+    let r = iabs(across)
+    l <= 13i32 && (r <= 1i32 || (l >= 7i32 && r <= (13i32 - l)))
+}
+
+priv fn cursor_ink(id: u16, x: i32, y: i32) -> bool {
+    let u = x - 16i32
+    let v = y - 16i32
+    let a = iabs(u)
+    let b = iabs(v)
+    match id {
+        32512u16 => cursor_arrow_ink(x, y)
+        32513u16 => (a <= 1i32 && b <= 12i32) || (b == 12i32 && a <= 5i32) || (b == 11i32 && a == 2i32)
+        32514u16 => (b == 12i32 && a <= 9i32)
+            || (b < 12i32 && a == (((b * 2i32) / 3i32) + 1i32))
+            || (v < -3i32 && v >= -7i32 && a < ((b * 2i32) / 3i32))
+            || (v > 7i32 && b < 12i32 && a <= (b - 7i32))
+            || (a == 0i32 && b <= 7i32)
+        32515u16 => (a == 0i32 && b >= 3i32 && b <= 13i32)
+            || (b == 0i32 && a >= 3i32 && a <= 13i32)
+            || (a == 0i32 && b == 0i32)
+        32516u16 => (a <= 1i32 && y >= 3i32 && y <= 28i32) || (y >= 3i32 && y <= 12i32 && a <= (y - 3i32))
+        32642u16 | 32643u16 => {
+            let sv = if id == 32642u16 { v } else { 0i32 - v }
+            let l = iabs(u + sv)
+            let r = iabs(u - sv)
+            l <= 20i32 && (r <= 1i32 || (l >= 13i32 && r <= (20i32 - l)))
+        }
+        32644u16 => cursor_resize_ink(u, v)
+        32645u16 => cursor_resize_ink(v, u)
+        32646u16 => cursor_resize_ink(u, v) || cursor_resize_ink(v, u)
+        32648u16 => {
+            let r2 = (a * a) + (b * b)
+            (r2 >= 105i32 && r2 <= 156i32) || (r2 < 105i32 && iabs(u - v) <= 2i32)
+        }
+        32649u16 => (x >= 10i32 && x <= 13i32 && y >= 4i32 && y <= 21i32)
+            || (x >= 15i32 && x <= 17i32 && y >= 11i32 && y <= 20i32)
+            || (x >= 19i32 && x <= 21i32 && y >= 12i32 && y <= 20i32)
+            || (x >= 23i32 && x <= 25i32 && y >= 14i32 && y <= 20i32)
+            || (y >= 18i32 && y <= 27i32 && x >= (y - 10i32) && x <= (25i32 - ((y - 18i32) / 4i32)))
+            || (x >= 5i32 && x <= 13i32 && (y - x) >= 10i32 && (y - x) <= 13i32)
+        32650u16 => {
+            let dx = x - 23i32
+            let dy = y - 9i32
+            let d = (dx * dx) + (dy * dy)
+            cursor_arrow_ink(x, y) || (d >= 14i32 && d <= 32i32 && (x < 25i32 || y >= 9i32))
+        }
+        32651u16 => cursor_arrow_ink(x, y)
+            || (x >= 20i32 && x <= 26i32 && y == 3i32)
+            || (y >= 4i32 && y <= 7i32 && x == 27i32)
+            || (y >= 4i32 && y <= 5i32 && x == 19i32)
+            || (x >= 23i32 && x <= 26i32 && y == 8i32)
+            || (x == 23i32 && (y == 9i32 || y == 10i32 || y == 13i32))
+        _ => false
+    }
+}
+
+priv fn cursor_has_outline(id: u16, x: i32, y: i32) -> bool {
+    let dy = -1i32
+    while dy <= 1i32 {
+        let dx = -1i32
+        while dx <= 1i32 {
+            if cursor_ink(id, x + dx, y + dy) { return true }
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    false
+}
+
+priv fn stock_cursor_builtin(id: u16) -> IconData needs { User32EHost } {
+    let (xh, yh) = match id {
+        32512u16 | 32650u16 | 32651u16 => (3u32, 2u32)
+        32516u16 => (16u32, 3u32)
+        32649u16 => (11u32, 4u32)
+        _ => (16u32, 16u32)
+    }
+    let bgra = Vec.zeroed_u8(32u64 * 32u64 * 4u64)
+    let mask = Vec.zeroed_u8(4u64 * 32u64)
+    for yu in 0u64..32u64 {
+        let y = yu.to_i32()
+        for xu in 0u64..32u64 {
+            let x = xu.to_i32()
+            let i = (32u64 * yu) + xu
+            let dark = cursor_ink(id, x, y)
+            let outline = !dark && cursor_has_outline(id, x, y)
+            if dark || outline {
+                let gray = if dark { 0u8 } else { 255u8 }
+                let o = 4u64 * i
+                bgra[o] = gray
+                bgra[o + 1u64] = gray
+                bgra[o + 2u64] = gray
+                bgra[o + 3u64] = 255u8
+            } else {
+                mask[i / 8u64] |= 0x80u8 >> (i & 7u64).to_u8()
+            }
+        }
+    }
+    IconData {
+        origin: .Some(make_stock_origin(id))
+        alpha: true
+        mono_xor: .None
+        f_icon: false
+        x_hotspot: xh
+        y_hotspot: yh
+        width: 32u32
+        height: 32u32
+        bpp: 32u16
+        is_png: false
+        raw_data: []
+        bgra_pixels: move bgra
+        and_mask: move mask
+        shared: true
+    }
+}
+
+priv fn stock_cursor_render(
+    state: User32EState,
+    key: StockCursorKey,
+    shared: bool,
+) -> (CursorEntry, IconData) needs { User32EHost } {
+    let has_custom = state.stock_replacements.contains(key.id)
+    let data = match state.stock_replacements.get_view(key.id) {
+        .Some(c) => clone_icon_data(c)
+        .None => stock_cursor_builtin(key.id)
+    }
+    data.shared = shared
+    data.origin = .Some(make_stock_origin(key.id))
+    data.raw_data = []
+    data.is_png = false
+    if key.mono {
+        stock_monochrome(mut data)
+    }
+    if !stock_cursor_is_base(key) {
+        resize_icon_data(mut data, key.width, key.height)
+    }
+    let entry = if !has_custom && stock_cursor_is_base(key) {
+        let kind = system_shape(key.id) ?? .Arrow
+        CursorEntry { kind, width: 0u32, height: 0u32, hotspot_x: 0u32, hotspot_y: 0u32, rgba: [] }
+    } else {
+        shape_from_icon_data(data)
+    }
+    (move entry, move data)
+}
+
+priv fn stock_cursor_install(
+    mut state: User32EState,
+    key: StockCursorKey,
+    shared: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let kstr = stock_cursor_key_str(key)
+    if shared {
+        if state.stock_shared.lookup(kstr) is .Some(h) {
+            return h
+        }
+        if !stock_cursor_is_base(key) {
+            let pixels = key.width.to_u64() * key.height.to_u64()
+            if state.stock_shared.len() >= 4096u64 || (state.stock_pixels + pixels) > MAX_STOCK_CACHED_AREA {
+                set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                return 0u64
+            }
+            state.stock_pixels += pixels
+        }
+    }
+    let handle = if shared && stock_cursor_is_base(key) {
+        SYSTEM_CURSOR_BASE + key.id.to_u64()
+    } else {
+        alloc_image_handle(mut state)
+    }
+    let (entry, data) = stock_cursor_render(state, key, shared)
+    insert_icon_metered(mut state, handle, move data)
+    state.cursors.insert(handle, move entry)
+    if shared {
+        state.stock_shared.insert(move kstr, handle)
+        state.stock_shared_keys.push(key)
+    }
+    handle
+}
+
+priv fn stock_cursor_load(
+    mut state: User32EState,
+    id: u16,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if cx < 0i32 || cx > 1024i32 || cy < 0i32 || cy > 1024i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let allowed = LR_SHARED | LR_DEFAULTSIZE | LR_MONOCHROME | LR_COLOR
+    if (flags & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let key = StockCursorKey {
+        id
+        width: if cx == 0i32 { 32u32 } else { cx.cast_unsigned() }
+        height: if cy == 0i32 { 32u32 } else { cy.cast_unsigned() }
+        mono: (flags & LR_MONOCHROME) != 0u32
+    }
+    stock_cursor_install(mut state, key, (flags & LR_SHARED) != 0u32)
+}
+
+priv fn stock_cursor_ensure(
+    mut state: User32EState,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if handle >= SYSTEM_CURSOR_BASE && handle < (SYSTEM_CURSOR_BASE + 0x1_0000u64) {
+        let id = (handle - SYSTEM_CURSOR_BASE).to_u16()
+        if system_shape(id).is_some() {
+            let key = StockCursorKey { id, width: 32u32, height: 32u32, mono: false }
+            let _ = stock_cursor_install(mut state, key, true)
+        }
+    }
+}
+
+priv fn stock_cursor_refresh(
+    mut state: User32EState,
+    id: u16,
+) -> bool needs { User32EHost } {
+    let active = false
+    let current = match User32EHost.host_cursor_state() {
+        .Some(cs) => cs.cursor
+        .None => state.current_cursor
+    }
+    let n = state.stock_shared_keys.len()
+    for i in 0u64..n {
+        let key = state.stock_shared_keys[i]
+        if key.id != id { continue }
+        let kstr = stock_cursor_key_str(key)
+        if state.stock_shared.lookup(kstr) is .Some(handle) {
+            let (entry, data) = stock_cursor_render(state, key, true)
+            insert_icon_metered(mut state, handle, move data)
+            state.cursors.insert(handle, move entry)
+            if handle == current { active = true }
+        }
+    }
+    active
+}
+
+priv fn stock_cursor_replace(
+    mut state: User32EState,
+    handle: u64,
+    id_u32: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if id_u32 > 0xFFFFu32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let id = id_u32.to_u16()
+    // IDC_HELP (32651) is not a valid OCR_* replacement target.
+    if system_shape(id).is_none() || id == 32651u16 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    let ok = match state.icons.get_view(handle) {
+        .Some(v) => !v.shared && !v.f_icon && state.cursors.contains(handle)
+        .None => false
+    }
+    if !ok {
+        set_last_error(ERR_INVALID_CURSOR_HANDLE)
+        return WIN_FALSE
+    }
+    let _ = state.cursors.remove(handle)
+    let .Some(data) = remove_icon_metered(mut state, handle) else {
+        set_last_error(ERR_INVALID_CURSOR_HANDLE)
+        return WIN_FALSE
+    }
+    state.stock_replacements.insert(id, move data)
+    let target = stock_cursor_install(mut state, StockCursorKey { id, width: 32u32, height: 32u32, mono: false }, true)
+    if state.current_cursor == handle {
+        state.current_cursor = target
+    }
+    if User32EHost.host_cursor_state() is .Some(cs) {
+        if cs.cursor == handle {
+            let _ = User32EHost.host_set_cursor(target)
+        }
+    }
+    if stock_cursor_refresh(mut state, id) {
+        User32EHost.host_on_cursor_state_changed()
+    }
+    WIN_TRUE
+}
+
+/// Reset all replaced stock cursors back to their built-in artwork (`SPI_SETCURSORS`).
+pub fn reset_system_cursors(mut state: User32EState) needs { User32EHost } {
+    let ids = Vec.new<u16>()
+    let raw_keys = state.stock_replacements.keys_view()
+    for i in 0u64..raw_keys.len() {
+        ids.push(raw_keys[i])
+    }
+    state.stock_replacements = Map.new()
+    let active = false
+    for i in 0u64..ids.len() {
+        if stock_cursor_refresh(mut state, ids[i]) {
+            active = true
+        }
+    }
+    if active {
+        User32EHost.host_on_cursor_state_changed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OEM bitmaps (`OBM_*`, 16x16 glyphs + 52x39 `OBM_CHECKBOXES`)
+// ---------------------------------------------------------------------------
+
+priv fn put_px(mut bgra: [u8], w: u64, h: u64, x: u64, y: u64, c: [u8; 4]) {
+    if x < w && y < h {
+        let o = ((y * w) + x) * 4u64
+        bgra[o] = c[0]
+        bgra[o + 1u64] = c[1]
+        bgra[o + 2u64] = c[2]
+        bgra[o + 3u64] = c[3]
+    }
+}
+
+// style: 0 = Normal, 1 = Pressed, 2 = Inactive, 3 = Flat
+priv fn render_oem_glyph_16x16(rows: [u16; 16], style: u8) -> DecodedImage {
+    let bg_face: [u8; 4] = [0xD4u8, 0xD4u8, 0xD4u8, 0xFFu8]
+    let bg_white: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let hi_light: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let shadow: [u8; 4] = [0x80u8, 0x80u8, 0x80u8, 0xFFu8]
+    let dark: [u8; 4] = [0x40u8, 0x40u8, 0x40u8, 0xFFu8]
+    let fg_black: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0xFFu8]
+    let fg_gray: [u8; 4] = [0x80u8, 0x80u8, 0x80u8, 0xFFu8]
+    let bgra = Vec.zeroed_u8(16u64 * 16u64 * 4u64)
+    let fill = if style == 3u8 { bg_white } else { bg_face }
+    let fg = if style == 2u8 { fg_gray } else { fg_black }
+    let shift: u64 = if style == 1u8 { 1u64 } else { 0u64 }
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let color = if style == 3u8 {
+                fill
+            } else if style == 1u8 {
+                if x == 0u64 || y == 0u64 { dark }
+                else if x == 15u64 || y == 15u64 { hi_light }
+                else if x == 1u64 || y == 1u64 { shadow }
+                else { fill }
+            } else {
+                if x == 15u64 || y == 15u64 { dark }
+                else if x == 0u64 || y == 0u64 { hi_light }
+                else if x == 14u64 || y == 14u64 { shadow }
+                else { fill }
+            }
+            put_px(mut bgra.view_of_mut(), 16u64, 16u64, x, y, color)
+        }
+    }
+    for y in 0u64..16u64 {
+        let bits = rows[y]
+        for x in 0u64..16u64 {
+            if (bits & (0x8000u16 >> x.to_u16())) != 0u16 {
+                if style == 2u8 {
+                    put_px(mut bgra.view_of_mut(), 16u64, 16u64, x + 1u64, y + 1u64, hi_light)
+                }
+                put_px(mut bgra.view_of_mut(), 16u64, 16u64, x + shift, y + shift, fg)
+            }
+        }
+    }
+    DecodedImage { width: 16u32, height: 16u32, bgra: move bgra }
+}
+
+priv fn render_oem_checkboxes() -> DecodedImage {
+    let cell: u64 = 13u64
+    let w: u64 = cell * 4u64
+    let h: u64 = cell * 3u64
+    let bgra = Vec.with_capacity<u8>(w * h * 4u64)
+    for _ in 0u64..(w * h * 4u64) {
+        bgra.push(0xFFu8)
+    }
+    let border: [u8; 4] = [0x40u8, 0x40u8, 0x40u8, 0xFFu8]
+    let face: [u8; 4] = [0xD4u8, 0xD4u8, 0xD4u8, 0xFFu8]
+    let white: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let check: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0xFFu8]
+    let marks_x: [u64; 13] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+    let marks_y: [u64; 13] = [6u64, 7u64, 8u64, 7u64, 6u64, 5u64, 4u64, 8u64, 9u64, 8u64, 7u64, 6u64, 5u64]
+    for row in 0u64..3u64 {
+        for col in 0u64..4u64 {
+            let ox = col * cell
+            let oy = row * cell
+            let is_radio = row == 1u64
+            let checked = (col & 1u64) != 0u64
+            let pressed = (col & 2u64) != 0u64
+            let interior = if pressed || row == 2u64 { face } else { white }
+            for cy in 1u64..12u64 {
+                for cx in 1u64..12u64 {
+                    if is_radio {
+                        let dx = cx.to_i32() - 6i32
+                        let dy = cy.to_i32() - 6i32
+                        let d2 = (dx * dx) + (dy * dy)
+                        if d2 >= 18i32 && d2 <= 27i32 {
+                            put_px(mut bgra.view_of_mut(), w, h, ox + cx, oy + cy, border)
+                        } else if d2 < 18i32 {
+                            put_px(mut bgra.view_of_mut(), w, h, ox + cx, oy + cy, interior)
+                            if checked && d2 <= 4i32 {
+                                put_px(mut bgra.view_of_mut(), w, h, ox + cx, oy + cy, check)
+                            }
+                        }
+                    } else if cx == 1u64 || cx == 11u64 || cy == 1u64 || cy == 11u64 {
+                        put_px(mut bgra.view_of_mut(), w, h, ox + cx, oy + cy, border)
+                    } else {
+                        put_px(mut bgra.view_of_mut(), w, h, ox + cx, oy + cy, interior)
+                    }
+                }
+            }
+            if !is_radio && checked {
+                for k in 0u64..13u64 {
+                    put_px(mut bgra.view_of_mut(), w, h, ox + marks_x[k], oy + marks_y[k], check)
+                }
+            }
+        }
+    }
+    DecodedImage { width: w.to_u32(), height: h.to_u32(), bgra: move bgra }
+}
+
+priv fn render_oem_bitmap(id: u16) -> Option<DecodedImage> {
+    let g_close: [u16; 16] = [0, 0, 0, 0x1818, 0x0C30, 0x0660, 0x03C0, 0x0180, 0x03C0, 0x0660, 0x0C30, 0x1818, 0, 0, 0, 0]
+    let g_up: [u16; 16] = [0, 0, 0, 0, 0x0180, 0x03C0, 0x07E0, 0x0FF0, 0x1FF8, 0, 0, 0, 0, 0, 0, 0]
+    let g_dn: [u16; 16] = [0, 0, 0, 0, 0, 0, 0x1FF8, 0x0FF0, 0x07E0, 0x03C0, 0x0180, 0, 0, 0, 0, 0]
+    let g_rg: [u16; 16] = [0, 0, 0, 0x0400, 0x0600, 0x0700, 0x0780, 0x07C0, 0x0780, 0x0700, 0x0600, 0x0400, 0, 0, 0, 0]
+    let g_lf: [u16; 16] = [0, 0, 0, 0x0020, 0x0060, 0x00E0, 0x01E0, 0x03E0, 0x01E0, 0x00E0, 0x0060, 0x0020, 0, 0, 0, 0]
+    let g_red: [u16; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0FF0, 0x0FF0, 0, 0, 0, 0]
+    let g_zoom: [u16; 16] = [0, 0, 0, 0x1FF8, 0x1FF8, 0x1008, 0x1008, 0x1008, 0x1008, 0x1008, 0x1008, 0x1FF8, 0, 0, 0, 0]
+    let g_rest: [u16; 16] = [0, 0, 0x03F8, 0x03F8, 0x0208, 0x1FC8, 0x1FC8, 0x1078, 0x1040, 0x1040, 0x1FC0, 0, 0, 0, 0, 0]
+    let g_chk: [u16; 16] = [0, 0, 0, 0x000C, 0x0018, 0x0030, 0x0060, 0x30C0, 0x1980, 0x0F00, 0x0600, 0, 0, 0, 0, 0]
+    let g_grip: [u16; 16] = [0, 0, 0, 0, 0x0004, 0x000C, 0x0014, 0x0024, 0x0044, 0x0094, 0x0134, 0x0254, 0x0494, 0x0FFC, 0, 0]
+    let g_size: [u16; 16] = [0, 0x0180, 0x03C0, 0x07E0, 0x0180, 0x1188, 0x318C, 0x7FFE, 0x7FFE, 0x318C, 0x1188, 0x0180, 0x07E0, 0x03C0, 0x0180, 0]
+    let g_corn: [u16; 16] = [0xC003, 0x8001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x8001, 0xC003]
+    match id {
+        32754u16 | 32767u16 => .Some(render_oem_glyph_16x16(g_close, 0u8))
+        32753u16 | 32764u16 => .Some(render_oem_glyph_16x16(g_up, 0u8))
+        32752u16 | 32763u16 => .Some(render_oem_glyph_16x16(g_dn, 0u8))
+        32751u16 | 32762u16 => .Some(render_oem_glyph_16x16(g_rg, 0u8))
+        32750u16 | 32761u16 => .Some(render_oem_glyph_16x16(g_lf, 0u8))
+        32749u16 | 32757u16 => .Some(render_oem_glyph_16x16(g_red, 0u8))
+        32748u16 | 32756u16 => .Some(render_oem_glyph_16x16(g_zoom, 0u8))
+        32747u16 | 32755u16 => .Some(render_oem_glyph_16x16(g_rest, 0u8))
+        32746u16 => .Some(render_oem_glyph_16x16(g_red, 1u8))
+        32745u16 => .Some(render_oem_glyph_16x16(g_zoom, 1u8))
+        32744u16 => .Some(render_oem_glyph_16x16(g_rest, 1u8))
+        32743u16 => .Some(render_oem_glyph_16x16(g_up, 1u8))
+        32742u16 => .Some(render_oem_glyph_16x16(g_dn, 1u8))
+        32741u16 => .Some(render_oem_glyph_16x16(g_rg, 1u8))
+        32740u16 => .Some(render_oem_glyph_16x16(g_lf, 1u8))
+        32739u16 => .Some(render_oem_glyph_16x16(g_rg, 3u8))
+        32738u16 => .Some(render_oem_glyph_16x16(g_dn, 0u8))
+        32737u16 => .Some(render_oem_glyph_16x16(g_up, 2u8))
+        32736u16 => .Some(render_oem_glyph_16x16(g_dn, 2u8))
+        32735u16 => .Some(render_oem_glyph_16x16(g_rg, 2u8))
+        32734u16 => .Some(render_oem_glyph_16x16(g_lf, 2u8))
+        32760u16 => .Some(render_oem_glyph_16x16(g_chk, 3u8))
+        32759u16 => .Some(render_oem_checkboxes())
+        32758u16 => .Some(render_oem_glyph_16x16(g_corn, 3u8))
+        32766u16 => .Some(render_oem_glyph_16x16(g_size, 0u8))
+        32765u16 => .Some(render_oem_glyph_16x16(g_grip, 0u8))
+        _ => .None
+    }
+}

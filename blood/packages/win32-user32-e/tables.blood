@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/user32/user32.spec and
+// crates/win32-rt/src/user32/{mod,cursor,dialog,meter,window}.rs
+// (cross-checked with db/win32_apis.tsv and the authoritative 5-way split).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Exact `user32.dll` part-E export catalog (`94` TSV `real`+`partial` entries:
+/// `91` named [`1` dual `SetCoreWindow@2571`, `90` unnumbered] and `3`
+/// ordinal-only `-noname` entries `#2005`, `#2572`, `#2598`), ordinal lookup,
+/// VA decoding, and `DllRegistry` registration.
+///
+/// Ordinal-only slots (`91..94`) are registered strictly via `.Ordinal(ord)`
+/// (never `.Name("#N")`). `export_name_by_id` returns `.None` for them; use
+/// `export_label_by_id` for diagnostic labels (`"#2005"`, `"#2572"`, `"#2598"`).
+namespace win32_user32_e
+
+/// Canonical sorted named `user32.dll` exports owned by `win32_user32_e` (`0..91`).
+pub const USER32_E_NAMED_NAMES: [str; 91] = [
+    "AnyPopup" // 0: window/owned.rs
+    "CheckDlgButton" // 1: dialog.rs
+    "CheckRadioButton" // 2: dialog.rs
+    "CloseWindow" // 3: window/reparent.rs
+    "CopyIcon" // 4: cursor.rs
+    "CopyImage" // 5: cursor.rs
+    "CreateDialogIndirectParamA" // 6: dialog.rs
+    "CreateDialogIndirectParamAorW" // 7: dialog.rs
+    "CreateDialogIndirectParamW" // 8: dialog.rs
+    "CreateDialogParamA" // 9: dialog.rs
+    "CreateDialogParamW" // 10: dialog.rs
+    "CreateIcon" // 11: cursor.rs
+    "CreateIconFromResource" // 12: cursor/icon_api.rs
+    "CreateIconIndirect" // 13: cursor.rs
+    "DefDlgProcA" // 14: dialog.rs
+    "DefDlgProcW" // 15: dialog.rs
+    "DeregisterShellHookWindow" // 16: window/desktop.rs
+    "DialogBoxIndirectParamA" // 17: dialog.rs
+    "DialogBoxIndirectParamAorW" // 18: dialog.rs
+    "DialogBoxIndirectParamW" // 19: dialog.rs
+    "DialogBoxParamA" // 20: dialog.rs
+    "DlgDirListA" // 21: dialog.rs
+    "DlgDirListComboBoxA" // 22: dialog.rs
+    "DlgDirListComboBoxW" // 23: dialog.rs
+    "DlgDirListW" // 24: dialog.rs
+    "DlgDirSelectComboBoxExA" // 25: dialog.rs
+    "DlgDirSelectComboBoxExW" // 26: dialog.rs
+    "DlgDirSelectExA" // 27: dialog.rs
+    "DlgDirSelectExW" // 28: dialog.rs
+    "DrawIcon" // 29: cursor.rs (re-export from misc/gdi32/icon_draw.rs)
+    "DrawIconEx" // 30: cursor.rs (re-export from misc/gdi32/icon_draw.rs)
+    "GetCursor" // 31: cursor.rs
+    "GetCursorFrameInfo" // 32: cursor.rs
+    "GetCursorInfo" // 33: cursor.rs
+    "GetDialogBaseUnits" // 34: dialog.rs
+    "GetDlgCtrlID" // 35: dialog.rs
+    "GetDlgItemInt" // 36: dialog.rs
+    "GetDlgItemTextA" // 37: dialog.rs
+    "GetDlgItemTextW" // 38: dialog.rs
+    "GetGuiResources" // 39: meter.rs
+    "GetIconInfoExA" // 40: cursor/icon_api.rs
+    "GetIconInfoExW" // 41: cursor/icon_api.rs
+    "GetNextDlgGroupItem" // 42: dialog.rs
+    "GetNextDlgTabItem" // 43: dialog.rs
+    "GetPhysicalCursorPos" // 44: cursor.rs
+    "GetProgmanWindow" // 45: window/desktop.rs
+    "GetShellChangeNotifyWindow" // 46: window/desktop.rs (partial)
+    "GetShellWindow" // 47: window/desktop.rs
+    "GetTaskmanWindow" // 48: window/desktop.rs
+    "GetTitleBarInfo" // 49: window/owned.rs
+    "InternalGetWindowIcon" // 50: window/owned.rs
+    "InternalGetWindowText" // 51: window/owned.rs
+    "IsDialogMessage" // 52: dialog.rs (alias -> IsDialogMessageA)
+    "IsDialogMessageA" // 53: dialog.rs
+    "IsDialogMessageW" // 54: dialog.rs
+    "IsDlgButtonChecked" // 55: dialog.rs
+    "IsWindowRedirectedForPrint" // 56: window/drawing.rs
+    "LoadBitmapA" // 57: cursor.rs
+    "LoadBitmapW" // 58: cursor.rs
+    "LoadCursorFromFileA" // 59: cursor/image_file.rs
+    "LoadCursorFromFileW" // 60: cursor/image_file.rs
+    "LoadCursorW" // 61: cursor.rs
+    "LoadIconW" // 62: cursor.rs
+    "LoadImageA" // 63: cursor.rs
+    "LoadImageW" // 64: cursor.rs
+    "LockWindowUpdate" // 65: window/drawing.rs
+    "LookupIconIdFromDirectory" // 66: cursor/icon_api.rs
+    "LookupIconIdFromDirectoryEx" // 67: cursor/icon_api.rs
+    "MapDialogRect" // 68: dialog.rs
+    "OpenIcon" // 69: window/owned.rs
+    "PaintDesktop" // 70: window/desktop.rs
+    "PrintWindow" // 71: window/drawing.rs
+    "PrivateExtractIconExA" // 72: cursor/extract.rs
+    "PrivateExtractIconExW" // 73: cursor/extract.rs
+    "PrivateExtractIconsA" // 74: cursor/extract.rs
+    "PrivateExtractIconsW" // 75: cursor/extract.rs
+    "RegisterShellHookWindow" // 76: window/desktop.rs
+    "SendDlgItemMessageA" // 77: dialog.rs
+    "SendDlgItemMessageW" // 78: dialog.rs
+    "SetCoreWindow" // 79: window/reparent.rs (partial, ord 2571)
+    "SetDlgItemInt" // 80: dialog.rs
+    "SetDlgItemTextA" // 81: dialog.rs
+    "SetPhysicalCursorPos" // 82: cursor.rs
+    "SetProgmanWindow" // 83: window/desktop.rs
+    "SetShellChangeNotifyWindow" // 84: window/desktop.rs (partial)
+    "SetShellWindow" // 85: window/desktop.rs
+    "SetShellWindowEx" // 86: window/desktop.rs
+    "SetSystemCursor" // 87: cursor.rs
+    "SetTaskmanWindow" // 88: window/desktop.rs
+    "ShowOwnedPopups" // 89: window/owned.rs
+    "SwitchToThisWindow" // 90: window/owned.rs
+]
+
+/// Fixed PE32+ ordinals for dense slot `id` (`0..94`).
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    match id {
+        79u32 => .Some(2571u16) // SetCoreWindow
+        91u32 => .Some(2005u16) // #2005 set_child_window_no_activate (partial)
+        92u32 => .Some(2572u16) // #2572 is_core_window (partial)
+        93u32 => .Some(2598u16) // #2598 disable_dpi_cursor_scaling_for_process (partial)
+        _ => .None
+    }
+}
+
+/// Return `true` iff dense slot `id` (`0..94`) is an ordinal-only (`-noname`) export.
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= NAMED_EXPORT_COUNT && idx < EXPORT_COUNT
+}
+
+/// Return the public export symbol name for dense slot `id` (`0..91`), or `.None`
+/// for ordinal-only (`91..94`) and out-of-range slots.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= NAMED_EXPORT_COUNT { return .None }
+    .Some(USER32_E_NAMED_NAMES[idx])
+}
+
+/// Return a human-readable diagnostic label (`"Name"` or `"#N"`) for slot `id`.
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < NAMED_EXPORT_COUNT {
+        return .Some(USER32_E_NAMED_NAMES[idx].clone())
+    }
+    let .Some(ord) = ordinal_for_id(id) else { return .None }
+    let s: str = "#"
+    std.text.push_u64(mut s, ord.to_u64())
+    .Some(move s)
+}
+
+/// Look up the dense slot `id` (`0..91`) for an exact case-sensitive public name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = NAMED_EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cur = USER32_E_NAMED_NAMES[mid]
+        if cur == name {
+            return .Some(mid.to_u32())
+        }
+        if cur < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Look up the dense slot `id` (`0..94`) for an exact fixed PE32+ ordinal.
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    match ord {
+        2571u16 => .Some(79u32)
+        2005u16 => .Some(91u32)
+        2572u16 => .Some(92u32)
+        2598u16 => .Some(93u32)
+        _ => .None
+    }
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..94`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Decode a public export VA relative to `(base, stride)` back into its dense ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` belongs to `win32_user32_e`'s default export band.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all `94` `user32.dll` part-E exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all `94` `user32.dll` part-E exports at `(base, stride)`, validating bounds.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(max_off) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, max_off).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let va = base + (i * stride)
+        if i < NAMED_EXPORT_COUNT {
+            reg.register_export(USER32_DLL, .Name(USER32_E_NAMED_NAMES[i].clone()), .FnPtr(va))
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            reg.register_export(USER32_DLL, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+}

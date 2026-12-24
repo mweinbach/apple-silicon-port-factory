@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/cursor/{copy,image_file,icon_api}.rs,
+// adapted from Wine 12.0-rc2 dlls/user32/cursoricon.c.
+// Copyright 1995 Alexandre Julliard, 1996 Martin Von Loewis,
+// 1997 Alex Korobka, 1998 Turchanov Sergey, 2007 Henri Verbeet,
+// 2009 Vincent Povirk for CodeWeavers, 2016 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Static ICO/CUR/BMP file loading (`LoadCursorFromFileA/W`, `LoadImageA/W`),
+/// and `CopyImage` (bitmap, icon, and cursor copying with `LR_COPYRETURNORG`,
+/// `LR_COPYDELETEORG`, `LR_MONOCHROME`, `LR_CREATEDIBSECTION`, and
+/// `LR_COPYFROMRESOURCE`).
+namespace win32_user32_e
+
+// ---------------------------------------------------------------------------
+// ICO / CUR / BMP file loading (`cursor/image_file.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn image_file_name(
+    name_va: u64,
+    ansi: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let s = read_guest_text(name_va, ansi, 32768u64)?
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn image_file_contents(name: str) -> Result<Vec<u8>, u32> needs { User32EHost } {
+    let sz = match User32EHost.disk_file_size(name) {
+        .Ok(n) => n
+        .Err(e) => { return .Err(e) }
+    }
+    if sz < 6u64 || sz > MAX_RESOURCE_BYTES {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let bytes = match User32EHost.disk_file_read(name, 0u64, sz) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    if bytes.len() != sz {
+        return .Err(ERR_INVALID_DATA)
+    }
+    .Ok(move bytes)
+}
+
+@derive(Copy, Eq, Show)
+priv struct FileImgRef {
+    cand: SelectCand
+    entry_off: u64
+    img_off: u64
+    img_len: u64
+}
+
+priv fn image_file_decode(
+    bytes: [u8],
+    icon: bool,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    extract: bool,
+) -> Option<(IconData, u32)> needs { User32EHost } {
+    if bytes.len() < 6u64 { return .None }
+    let kind = le_u16(bytes, 2u64)
+    let count = le_u16(bytes, 4u64).to_u64()
+    if le_u16(bytes, 0u64) != 0u16 || (kind != 1u16 && kind != 2u16) || count == 0u64 {
+        return .None
+    }
+    let end = checked_add64(6u64, checked_mul64(count, 16u64)?)?
+    if end > bytes.len() { return .None }
+    let images = Vec.with_capacity<FileImgRef>(count)
+    let cands = Vec.with_capacity<SelectCand>(count)
+    for i in 0u64..count {
+        let eo = 6u64 + (i * 16u64)
+        let img_len = le_u32(bytes, eo + 8u64).to_u64()
+        let img_off = le_u32(bytes, eo + 12u64).to_u64()
+        if img_off < end || checked_add64(img_off, img_len)? > bytes.len() { return .None }
+        let w = if bytes[eo] == 0u8 { 256i32 } else { bytes[eo].to_i32() }
+        let h = if bytes[eo + 1u64] == 0u8 { 256i32 } else { bytes[eo + 1u64].to_i32() }
+        let img = bytes[img_off..(img_off + img_len)]
+        let bits: u16 = if img.len() >= 8u64
+            && img[0] == 0x89u8 && img[1] == 0x50u8 && img[2] == 0x4Eu8 && img[3] == 0x47u8
+            && img[4] == 0x0Du8 && img[5] == 0x0Au8 && img[6] == 0x1Au8 && img[7] == 0x0Au8
+        {
+            if !is_png_header(img) { return .None }
+            if be_u32(img, 16u64) != w.cast_unsigned() || be_u32(img, 20u64) != h.cast_unsigned() {
+                return .None
+            }
+            let ch: u16 = match img[25] {
+                0u8 | 3u8 => 1u16
+                2u8 => 3u16
+                4u8 => 2u16
+                6u8 => 4u16
+                _ => { return .None }
+            }
+            img[24].to_u16() * ch
+        } else {
+            if img.len() < 40u64 { return .None }
+            let sz = le_u32(img, 0u64).to_u64()
+            if sz < 40u64 || sz > img.len()
+                || le_u16(img, 12u64) != 1u16
+                || le_u32(img, 4u64).to_i32() != w
+                || abs_i32_u32(le_i32(img, 8u64)) != (2u32 * h.cast_unsigned())
+                || le_u32(img, 16u64) != 0u32
+            {
+                return .None
+            }
+            le_u16(img, 14u64)
+        }
+        let cand = SelectCand { w, h, bits, id: i.to_i32() }
+        images.push(FileImgRef { cand, entry_off: eo, img_off, img_len })
+        cands.push(cand)
+    }
+    let metric = if icon { SM_CXICON } else { SM_CXCURSOR }
+    let def_sz = (flags & LR_DEFAULTSIZE) != 0u32
+    let tw = if cx == 0i32 && def_sz { sys_metric(metric) } else { cx }
+    let th = if cy == 0i32 && def_sz { sys_metric(metric + 1i32) } else { cy }
+    let chosen_idx: u64 = if extract {
+        let w = if tw == 0i32 { sys_metric(SM_CXICON) } else { tw }
+        let h = if th == 0i32 { sys_metric(SM_CYICON) } else { th }
+        select_entry(cands.view_of(), true, w, h, 32u16).to_u64()
+    } else if !icon && tw == 0i32 && th == 0i32 {
+        0u64
+    } else {
+        let sw = if tw == 0i32 && th == 0i32 { images[0].cand.w } else { tw }
+        let sh = if tw == 0i32 && th == 0i32 { images[0].cand.h } else { th }
+        select_entry(cands.view_of(), icon, sw, sh, 32u16).to_u64()
+    }
+    if chosen_idx >= images.len() { return .None }
+    let sel = images[chosen_idx]
+    let img_slice = bytes[sel.img_off..(sel.img_off + sel.img_len)]
+    let data = decode_icon_resource_bytes(
+        img_slice, icon, sel.cand.w.cast_unsigned(), sel.cand.h.cast_unsigned(), sel.cand.bits, false,
+    )?
+    if !icon && kind == 2u16 {
+        data.x_hotspot = le_u16(bytes, sel.entry_off + 4u64).to_u32()
+        data.y_hotspot = le_u16(bytes, sel.entry_off + 6u64).to_u32()
+    }
+    let width = if tw == 0i32 { data.width } else { tw.cast_unsigned() }
+    let height = if th == 0i32 { data.height } else { th.cast_unsigned() }
+    resize_icon_data(mut data, width, height)
+    .Some((move data, chosen_idx.to_u32()))
+}
+
+priv fn image_file_load_icon(
+    mut state: User32EState,
+    name_va: u64,
+    ansi: bool,
+    icon: bool,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if cx < 0i32 || cx > 1024i32 || cy < 0i32 || cy > 1024i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if (flags & LR_MONOCHROME) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let .Some(name) = image_file_name(name_va, ansi) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let bytes = match image_file_contents(name) {
+        .Ok(b) => move b
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let .Some((data, _)) = image_file_decode(bytes.view_of(), icon, cx, cy, flags, false) else {
+        set_last_error(ERR_INVALID_DATA)
+        return 0u64
+    }
+    install_image(mut state, move data)
+}
+
+/// Strip `BITMAPFILEHEADER` (and any gap before `bfOffBits`) and decode a `.bmp` buffer.
+priv fn image_file_decode_bmp(bytes: [u8]) -> Option<DecodedImage> {
+    if bytes.len() < 54u64 || bytes[0] != 0x42u8 || bytes[1] != 0x4Du8 || le_u16(bytes, 26u64) != 1u16 {
+        return .None
+    }
+    let size = le_u32(bytes, 2u64).to_u64()
+    let end = if size != 0u64 {
+        if size < 54u64 || size > bytes.len() { return .None }
+        size
+    } else {
+        bytes.len()
+    }
+    let pixels = le_u32(bytes, 10u64).to_u64()
+    let header_size = le_u32(bytes, 14u64).to_u64()
+    let bpp = le_u16(bytes, 28u64)
+    let compression = le_u32(bytes, 30u64)
+    let used = le_u32(bytes, 46u64).to_u64()
+    if header_size < 40u64
+        || (bpp != 1u16 && bpp != 4u16 && bpp != 8u16 && bpp != 16u16 && bpp != 24u16 && bpp != 32u16)
+        || le_u32(bytes, 18u64) > 0x7FFF_FFFFu32
+    {
+        return .None
+    }
+    let colors: u64 = if bpp <= 8u16 {
+        let max_c = 1u64 << bpp.to_u64()
+        if used > max_c { return .None }
+        if used == 0u64 { max_c } else { used }
+    } else {
+        0u64
+    }
+    let masks: u64 = if header_size == 40u64 && compression == BI_BITFIELDS {
+        12u64
+    } else if header_size == 40u64 && compression == BI_ALPHABITFIELDS {
+        16u64
+    } else {
+        0u64
+    }
+    let first = checked_add64(checked_add64(14u64, header_size)?, masks + (colors * 4u64))?
+    if pixels < first || pixels >= end { return .None }
+    if pixels == first {
+        return decode_dib_bitmap_to_bgra(bytes[14u64..end])
+    }
+    let packed = Vec.with_capacity<u8>((first - 14u64) + (end - pixels))
+    for i in 14u64..first { packed.push(bytes[i]) }
+    for i in pixels..end { packed.push(bytes[i]) }
+    decode_dib_bitmap_to_bgra(packed.view_of())
+}
+
+priv fn image_file_load_bmp(
+    mut state: User32EState,
+    name_va: u64,
+    ansi: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(name) = image_file_name(name_va, ansi) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let bytes = match image_file_contents(name) {
+        .Ok(b) => move b
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let .Some(img) = image_file_decode_bmp(bytes.view_of()) else {
+        set_last_error(ERR_INVALID_DATA)
+        return 0u64
+    }
+    let handle = create_icon_color_dib(mut state, img.width, img.height, img.bgra.view_of())
+    if handle == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    handle
+}
+
+priv fn load_bitmap_sized(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+    ansi: bool,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if cx < 0i32 || cy < 0i32 || (flags & LR_MONOCHROME) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let bitmap = if (flags & LR_LOADFROMFILE) != 0u32 {
+        image_file_load_bmp(mut state, name_va, ansi)
+    } else {
+        load_bitmap_impl(mut state, inst, name_va, ansi)
+    }
+    if bitmap == 0u64 || (cx == 0i32 && cy == 0i32) { return bitmap }
+    let .Some((w, h, _)) = bitmap_dims(mut state, bitmap) else {
+        gdi_delete_object(bitmap)
+        return 0u64
+    }
+    let tw = if cx == 0i32 { w } else { cx.to_u64() }
+    let th = if cy == 0i32 { h } else { cy.to_u64() }
+    if tw == w && th == h { return bitmap }
+    let result: u64 = if tw <= 4096u64 && th <= 4096u64 {
+        match copy_bitmap_bytes(mut state, bitmap, w * h * 4u64) {
+            .Some(src) => {
+                let pixels = Vec.zeroed_u8(tw * th * 4u64)
+                for y in 0u64..th {
+                    for x in 0u64..tw {
+                        let inp = ((((y * h) / th) * w) + ((x * w) / tw)) * 4u64
+                        let outp = ((y * tw) + x) * 4u64
+                        pixels[outp] = src[inp]
+                        pixels[outp + 1u64] = src[inp + 1u64]
+                        pixels[outp + 2u64] = src[inp + 2u64]
+                        pixels[outp + 3u64] = src[inp + 3u64]
+                    }
+                }
+                create_icon_color_dib(mut state, tw.to_u32(), th.to_u32(), pixels.view_of())
+            }
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    gdi_delete_object(bitmap)
+    result
+}
+
+pub fn fn_load_cursor_from_file_w(
+    mut state: User32EState,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    fn_load_image_w(mut state, 0u64, name_va, IMAGE_CURSOR, 0i32, 0i32, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+}
+
+pub fn fn_load_cursor_from_file_a(
+    mut state: User32EState,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    fn_load_image_a(mut state, 0u64, name_va, IMAGE_CURSOR, 0i32, 0i32, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+}
+
+pub fn fn_load_image_w(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+    ty: u32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (flags & LR_LOADFROMFILE) != 0u32 && (ty == IMAGE_ICON || ty == IMAGE_CURSOR) {
+        return image_file_load_icon(mut state, name_va, false, ty == IMAGE_ICON, cx, cy, flags)
+    }
+    match ty {
+        0u32 => load_bitmap_sized(mut state, inst, name_va, false, cx, cy, flags)
+        1u32 => load_icon_impl(mut state, inst, name_va, false, cx, cy, flags)
+        2u32 => load_cursor_impl(mut state, inst, name_va, false, cx, cy, flags)
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            0u64
+        }
+    }
+}
+
+pub fn fn_load_image_a(
+    mut state: User32EState,
+    inst: u64,
+    name_va: u64,
+    ty: u32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (flags & LR_LOADFROMFILE) != 0u32 && (ty == IMAGE_ICON || ty == IMAGE_CURSOR) {
+        return image_file_load_icon(mut state, name_va, true, ty == IMAGE_ICON, cx, cy, flags)
+    }
+    match ty {
+        0u32 => load_bitmap_sized(mut state, inst, name_va, true, cx, cy, flags)
+        1u32 => load_icon_impl(mut state, inst, name_va, true, cx, cy, flags)
+        2u32 => load_cursor_impl(mut state, inst, name_va, true, cx, cy, flags)
+        _ => {
+            set_last_error(ERR_INVALID_PARAMETER)
+            0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CopyImage (`cursor/copy.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn copy_bitmap_stretch(
+    bitmap: u64,
+    dw: i32,
+    dh: i32,
+    sw: i32,
+    sh: i32,
+    is_mono: bool,
+    bmi_va: u64,
+    bits_va: u64,
+) -> bool needs { User32EHost } {
+    let dc = gdi1(.CreateCompatibleDC, 0u64)
+    if dc == 0u64 { return false }
+    let old = gdi2(.SelectObject, dc, bitmap)
+    let copied = old != 0u64
+        && (is_mono || gdi2(.SetStretchBltMode, dc, ret_i32(HALFTONE)) != 0u64)
+        && User32EHost.gdi_stretch_dibits(dc, dw, dh, sw, sh, bits_va, bmi_va) == sh
+    if old != 0u64 {
+        let _ = gdi2(.SelectObject, dc, old)
+    }
+    let _ = gdi1(.DeleteDC, dc)
+    copied
+}
+
+priv fn copy_image_bitmap(
+    mut state: User32EState,
+    original: u64,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if to_u32(gdi1(.GetObjectType, original)) != OBJ_BITMAP {
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let sec_va = scratch_alloc(mut state, 104u64, true)
+    if sec_va == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let got = to_i32(gdi3(.GetObjectW, original, 104u64, sec_va))
+    let is_dib = got == 104i32
+    if got != 32i32 && got != 104i32 {
+        scratch_free(mut state, sec_va)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let sw = (rd_u32(sec_va + 4u64) ?? 0u32).cast_signed()
+    let sh = (rd_u32(sec_va + 8u64) ?? 0u32).cast_signed()
+    let planes = rd_u16(sec_va + 16u64) ?? 0u16
+    let depth = rd_u16(sec_va + 18u64) ?? 0u16
+    let comp = if is_dib { rd_u32(sec_va + 48u64) ?? 0u32 } else { 0u32 }
+    scratch_free(mut state, sec_va)
+    if planes != 1u16 || (depth != 1u16 && depth != 4u16 && depth != 8u16 && depth != 16u16 && depth != 24u16 && depth != 32u16) {
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    let dw = if width == 0i32 { sw } else { width }
+    let dh = if height == 0i32 { sh } else { height }
+    if sw < 1i32 || sw > 32768i32 || sh < 1i32 || sh > 32768i32
+        || dw < 1i32 || dw > 32768i32 || dh < 1i32 || dh > 32768i32
+        || (max_i32(sw, dw).to_u64() * max_i32(sh, dh).to_u64()) > (1u64 << 26u64)
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let bmi_bytes: u64 = (10u64 + 256u64) * 4u64
+    let bmi_va = scratch_alloc(mut state, bmi_bytes, true)
+    if bmi_va == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let _ = wr_u32(bmi_va, 40u32)
+    let _ = wr_u32(bmi_va + 4u64, sw.cast_unsigned())
+    let _ = wr_u32(bmi_va + 8u64, sh.cast_unsigned())
+    let _ = wr_u32(bmi_va + 12u64, 1u32 | (depth.to_u32() << 16u32))
+    let _ = wr_u32(bmi_va + 16u64, comp)
+    if User32EHost.call_gdi(.GetDIBits, 0u64, original, 0u64, sh.to_u64(), 0u64, bmi_va, 0u64) == 0u64 {
+        scratch_free(mut state, bmi_va)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let c0 = rd_u32(bmi_va + 40u64) ?? 0u32
+    let c1 = rd_u32(bmi_va + 44u64) ?? 0u32
+    let black_white = (c0 == 0u32 && c1 == 0x00FF_FFFFu32) || (c0 == 0x00FF_FFFFu32 && c1 == 0u32)
+    let dib = (flags & LR_CREATEDIBSECTION) != 0u32
+    let target_depth: u16 = if dib {
+        depth
+    } else if (flags & LR_MONOCHROME) != 0u32 || (depth == 1u16 && (!is_dib || black_white)) {
+        1u16
+    } else {
+        32u16
+    }
+    if (flags & LR_COPYRETURNORG) != 0u32 && sw == dw && sh == dh && depth == target_depth && (!dib || is_dib) {
+        let probe_va = scratch_alloc(mut state, 1u64, true)
+        let ok = probe_va != 0u64 && to_i32(gdi3(.GetBitmapBits, original, 1u64, probe_va)) == 1i32
+        scratch_free(mut state, probe_va)
+        scratch_free(mut state, bmi_va)
+        if ok { return .Ok(original) }
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let img_bytes = (rd_u32(bmi_va + 20u64) ?? 0u32).to_u64()
+    if img_bytes == 0u64 || img_bytes > (256u64 << 20u64) {
+        scratch_free(mut state, bmi_va)
+        return .Err(ERR_INVALID_DATA)
+    }
+    let bits_va = scratch_alloc(mut state, img_bytes, true)
+    if bits_va == 0u64 {
+        scratch_free(mut state, bmi_va)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    if to_i32(User32EHost.call_gdi(.GetDIBits, 0u64, original, 0u64, sh.to_u64(), bits_va, bmi_va, 0u64)) != sh {
+        scratch_free(mut state, bits_va)
+        scratch_free(mut state, bmi_va)
+        return .Err(ERR_INVALID_HANDLE)
+    }
+    let new_hbm: u64 = if dib {
+        let dst_bmi_va = scratch_alloc(mut state, bmi_bytes + 8u64, true)
+        if dst_bmi_va == 0u64 {
+            0u64
+        } else {
+            let _ = (try port_guest_mem.copy(dst_bmi_va, bmi_va, bmi_bytes)).is_ok()
+            let _ = wr_u32(dst_bmi_va + 4u64, dw.cast_unsigned())
+            let _ = wr_u32(dst_bmi_va + 8u64, dh.cast_unsigned())
+            let _ = wr_u32(dst_bmi_va + 20u64, 0u32)
+            let h = User32EHost.gdi_create_dib_section(dst_bmi_va, dst_bmi_va + bmi_bytes)
+            scratch_free(mut state, dst_bmi_va)
+            h
+        }
+    } else {
+        gdi_create_bitmap(dw, dh, 1u32, target_depth.to_u32(), 0u64)
+    }
+    if new_hbm == 0u64 {
+        scratch_free(mut state, bits_va)
+        scratch_free(mut state, bmi_va)
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let copied = if sw == dw && sh == dh {
+        to_i32(User32EHost.call_gdi(.SetDIBits, 0u64, new_hbm, 0u64, sh.to_u64(), bits_va, bmi_va, 0u64)) == sh
+    } else {
+        copy_bitmap_stretch(new_hbm, dw, dh, sw, sh, depth == 1u16, bmi_va, bits_va)
+    }
+    scratch_free(mut state, bits_va)
+    scratch_free(mut state, bmi_va)
+    if !copied {
+        gdi_delete_object(new_hbm)
+        return .Err(ERR_INVALID_DATA)
+    }
+    .Ok(new_hbm)
+}
+
+priv fn resource_instance_for(
+    state: User32EState,
+    original: u64,
+    origin: IconOrigin,
+) -> Option<u64> needs { User32EHost } {
+    // Check shared_pe_resources entries ("<inst>:...") matching `original`.
+    let keys = state.shared_pe_resources.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.shared_pe_resources.lookup(k) == .Some(original) {
+            if (try k.find(":")) is .Ok(pos) {
+                let parsed: Option<u64> = try std.num.parse_u64(k[0u64..pos])
+                if parsed is .Some(inst) {
+                    return .Some(inst)
+                }
+            }
+        }
+    }
+    if origin.module.is_empty() { return .None }
+    let dir = User32EHost.system_dir()
+    if eq_ascii_icase(origin.module, "$dir\\user32.dll") { return .Some(0u64) }
+    User32EHost.get_module_handle(origin.module)
+}
+
+priv fn reload_from_resource(
+    mut state: User32EState,
+    instance: u64,
+    name: IconResId,
+    icon: bool,
+    width: i32,
+    height: i32,
+    mono: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if instance == 0u64 || (icon && builtin_shell_base(instance).is_some()) {
+        if !name.is_int { return .Err(ERR_RESOURCE_NAME_NOT_FOUND) }
+        let nva = name.int_id.to_u64()
+        let fresh = if icon {
+            load_icon_impl(mut state, instance, nva, false, width, height, 0u32)
+        } else {
+            load_cursor_impl(mut state, instance, nva, false, width, height, if mono { LR_MONOCHROME } else { 0u32 })
+        }
+        return if fresh != 0u64 { .Ok(fresh) } else { .Err(ERR_RESOURCE_NAME_NOT_FOUND) }
+    }
+    let .Some(pe) = pe_view_from_hinstance(instance) else { return .Err(ERR_RESOURCE_TYPE_NOT_FOUND) }
+    let group_ty = if icon { RT_GROUP_ICON } else { RT_GROUP_CURSOR }
+    let .Some(dir_bytes) = pe_find_resource_bytes(pe, group_ty, name) else { return .Err(ERR_RESOURCE_NAME_NOT_FOUND) }
+    let entries = if icon { parse_group_icon_dir(dir_bytes.view_of()) } else { parse_group_cursor_dir(dir_bytes.view_of()) }
+    if entries.is_empty() { return .Err(ERR_INVALID_DATA) }
+    let idx: u64 = if width == 0i32 && height == 0i32 {
+        0u64
+    } else {
+        let cands = Vec.with_capacity<SelectCand>(entries.len())
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            let depth = if mono && !icon { 0xFFFFu16 - e.bpp } else { e.bpp }
+            cands.push(SelectCand { w: e.width.cast_signed(), h: e.height.cast_signed(), bits: depth, id: i.to_i32() })
+        }
+        select_entry(cands.view_of(), icon, width, height, if mono { 1u16 } else { 32u16 }).to_u64()
+    }
+    if idx >= entries.len() { return .Err(ERR_INVALID_DATA) }
+    let chosen = entries[idx]
+    let ty = if icon { RT_ICON } else { RT_CURSOR }
+    let .Some((va, len)) = pe_find_resource_span(pe, ty, IconResId { is_int: true, int_id: chosen.icon_id, name: "" }) else {
+        return .Err(ERR_RESOURCE_NAME_NOT_FOUND)
+    }
+    if len > 0xFFFF_FFFFu64 { return .Err(ERR_INVALID_DATA) }
+    let fresh = from_resource_impl(mut state, va, len.to_u32(), ret_bool(icon), 0x0003_0000u32, width, height, 0u32)
+    if fresh != 0u64 { .Ok(fresh) } else { .Err(ERR_INVALID_DATA) }
+}
+
+priv fn copy_image_icon_or_cursor(
+    mut state: User32EState,
+    original: u64,
+    kind: u32,
+    width_in: i32,
+    height_in: i32,
+    flags: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    stock_cursor_ensure(mut state, original)
+    let width = width_in
+    let height = height_in
+    if (flags & LR_DEFAULTSIZE) != 0u32 {
+        let metric = if kind == IMAGE_ICON { SM_CXICON } else { SM_CXCURSOR }
+        if width == 0i32 { width = sys_metric(metric) }
+        if height == 0i32 { height = sys_metric(metric + 1i32) }
+    }
+    let mono = (flags & LR_MONOCHROME) != 0u32
+    let data_opt: Option<IconData> = match state.icons.get_view(original) {
+        .Some(v) => .Some(clone_icon_data(v))
+        .None => .None
+    }
+    let .Some(data) = data_opt else { return .Err(ERR_INVALID_CURSOR_HANDLE) }
+    let dw = if width == 0i32 { data.width } else { width.cast_unsigned() }
+    let dh = if height == 0i32 { data.height } else { height.cast_unsigned() }
+    let same_size = data.width == dw && data.height == dh
+    if !same_size && (dw < 1u32 || dw > 1024u32 || dh < 1u32 || dh > 1024u32) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if (flags & LR_COPYRETURNORG) != 0u32 && same_size && (!mono || data.mono_xor.is_some()) {
+        return .Ok(original)
+    }
+    if (flags & LR_COPYFROMRESOURCE) != 0u32 && data.shared {
+        let origin_copy = clone_opt_origin(data.origin)
+        if origin_copy is .Some(origin) {
+            if resource_instance_for(state, original, origin) is .Some(inst) {
+                let fresh = match reload_from_resource(mut state, inst, origin.resource, data.f_icon, width, height, mono) {
+                    .Ok(h) => h
+                    .Err(code) => { return .Err(code) }
+                }
+                if !mono { return .Ok(fresh) }
+                let frame_opt: Option<IconData> = match state.icons.get_view(fresh) {
+                    .Some(f) => .Some(clone_icon_data(f))
+                    .None => .None
+                }
+                let .Some(frame) = frame_opt else { return .Err(ERR_INVALID_CURSOR_HANDLE) }
+                if frame.mono_xor.is_some() { return .Ok(fresh) }
+                data = move frame
+                let _ = destroy_icon_or_cursor_impl(mut state, fresh)
+                dw = data.width
+                dh = data.height
+            }
+        }
+    }
+    data.shared = false
+    data.origin = .None
+    let convert = mono && data.mono_xor.is_none()
+    let resize = data.width != dw || data.height != dh
+    if convert { stock_monochrome(mut data) }
+    if resize { resize_icon_data(mut data, dw, dh) }
+    if resize || convert {
+        data.is_png = false
+        data.raw_data = []
+    }
+    .Ok(install_image(mut state, move data))
+}
+
+/// Win32 `CopyImage(h, type, cx, cy, flags)`.
+pub fn fn_copy_image(
+    mut state: User32EState,
+    original: u64,
+    kind: u32,
+    width: i32,
+    height: i32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let copy_flags = LR_MONOCHROME | LR_COLOR | LR_COPYRETURNORG | LR_COPYDELETEORG
+        | LR_DEFAULTSIZE | LR_CREATEDIBSECTION | LR_COPYFROMRESOURCE
+    let res: Result<u64, u32> = if width < 0i32 || height < 0i32 {
+        .Err(ERR_INVALID_PARAMETER)
+    } else if (flags & (0xFFFF_FFFFu32 ^ copy_flags)) != 0u32
+        || (flags & (LR_MONOCHROME | LR_COLOR)) == (LR_MONOCHROME | LR_COLOR)
+    {
+        .Err(ERR_INVALID_FLAGS)
+    } else if kind == IMAGE_BITMAP {
+        copy_image_bitmap(mut state, original, width, height, flags)
+    } else if kind == IMAGE_ICON || kind == IMAGE_CURSOR {
+        copy_image_icon_or_cursor(mut state, original, kind, width, height, flags)
+    } else {
+        .Err(ERR_INVALID_PARAMETER)
+    }
+    let new_h = match res {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    if new_h != original && (flags & LR_COPYDELETEORG) != 0u32 {
+        if kind == IMAGE_BITMAP {
+            gdi_delete_object(original)
+        } else {
+            let _ = destroy_icon_or_cursor_impl(mut state, original)
+        }
+    }
+    new_h
+}

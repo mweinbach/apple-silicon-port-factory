@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window/desktop.rs, adapted from
+// Wine 12.0-rc2 dlls/win32u/window.c, server/window.c and dlls/user32/desktop.c.
+// Copyright 1993, 1994, 2001 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Virtual desktop shell state (`RegisterShellHookWindow`, `Get/SetShellWindow`,
+/// `SetShellWindowEx`, `Get/SetProgmanWindow`, `Get/SetTaskmanWindow`,
+/// `Get/SetShellChangeNotifyWindow`, `PaintDesktop`, `#2005`
+/// `set_child_window_no_activate`, and ghost-window pairing helpers).
+namespace win32_user32_e
+
+priv fn desktop_publish(
+    state: User32EState,
+    event: u64,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if state.shell_listeners.is_empty() { return }
+    let msg = state.shell_hook_message
+    let listeners = Vec.with_capacity<u64>(state.shell_listeners.len())
+    for i in 0u64..state.shell_listeners.len() {
+        listeners.push(state.shell_listeners[i])
+    }
+    let saved = get_last_error()
+    for i in 0u64..listeners.len() {
+        let _ = User32EHost.post_message(listeners[i], msg, event, hwnd.cast_signed())
+    }
+    set_last_error(saved)
+}
+
+/// Tear down virtual desktop shell slots and ghost-window pairings for `hwnd`.
+pub fn desktop_forget(mut state: User32EState, hwnd: u64) needs { User32EHost } {
+    if state.shell_hwnd == hwnd {
+        User32EHost.host_set_shell_clip(1u32, [])
+        state.shell_hwnd = 0u64
+    }
+    let _ = vec_remove_u64(mut state.shell_listeners, hwnd)
+    if state.change_notify_hwnd == hwnd {
+        User32EHost.publish_notify_window(0u64)
+        state.change_notify_hwnd = 0u64
+    }
+    if state.shell_list_view == hwnd { state.shell_list_view = 0u64 }
+    if state.progman_hwnd == hwnd { state.progman_hwnd = 0u64 }
+    if state.taskman_hwnd == hwnd { state.taskman_hwnd = 0u64 }
+    let _ = state.shell_announced.remove(hwnd)
+    let _ = state.shell_flashing.remove(hwnd)
+    if state.ghost_to_hung.remove(hwnd) is .Some(hung) {
+        let _ = state.hung_to_ghost.remove(hung)
+    }
+    if state.hung_to_ghost.remove(hwnd) is .Some(ghost) {
+        let _ = state.ghost_to_hung.remove(ghost)
+    }
+}
+
+/// Announce a newly created top-level unowned window to registered shell hooks.
+pub fn desktop_window_created(
+    mut state: User32EState,
+    w: WindowSnap,
+    active_hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !is_top_level(w) || w.owner != 0u64 || w.destroying || state.shell_announced.contains(w.hwnd) {
+        return
+    }
+    let _ = state.shell_announced.insert(w.hwnd)
+    desktop_publish(state, HSHELL_WINDOWCREATED, w.hwnd)
+    if active_hwnd == w.hwnd {
+        desktop_publish(state, HSHELL_WINDOWACTIVATED, w.hwnd)
+    }
+}
+
+/// Announce destruction of a previously announced window.
+pub fn desktop_window_destroyed(
+    mut state: User32EState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if state.shell_announced.remove(hwnd) {
+        desktop_publish(state, HSHELL_WINDOWDESTROYED, hwnd)
+    }
+}
+
+/// Invalidate caption frame if applicable and notify shell hook listeners of redraw.
+pub fn desktop_window_redraw(
+    state: User32EState,
+    w: WindowSnap,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if (w.style & WS_CAPTION) == WS_CAPTION && !w.destroying {
+        User32EHost.invalidate_frame(w.hwnd)
+    }
+    if state.shell_announced.contains(w.hwnd) {
+        desktop_publish(state, HSHELL_REDRAW, w.hwnd)
+    }
+}
+
+/// Notify shell hook listeners of a tray flash start/stop.
+pub fn desktop_window_flash(
+    mut state: User32EState,
+    hwnd: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !state.shell_announced.contains(hwnd) { return }
+    if (flags & FLASHW_TRAY) != 0u32 {
+        let _ = state.shell_flashing.insert(hwnd)
+        desktop_publish(state, HSHELL_FLASH, hwnd)
+    } else if flags == FLASHW_STOP && state.shell_flashing.remove(hwnd) {
+        desktop_publish(state, HSHELL_REDRAW, hwnd)
+    }
+}
+
+/// Win32 `RegisterShellHookWindow(hwnd)`.
+pub fn fn_register_shell_hook_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    if w.destroying {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    let msg = state.shell_hook_message
+    if msg == 0u32 {
+        let name_va = scratch_str_w(mut state, "SHELLHOOK")
+        if name_va == 0u64 {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return WIN_FALSE
+        }
+        msg = to_u32(User32EHost.call_sys(.RegisterWindowMessageW, name_va, 0u64, 0u64, 0u64))
+        scratch_free(mut state, name_va)
+        if msg == 0u32 {
+            return WIN_FALSE
+        }
+    }
+    if !User32EHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    state.shell_hook_message = msg
+    if !vec_contains_u64(state.shell_listeners.view_of(), hwnd) {
+        state.shell_listeners.push(hwnd)
+    }
+    WIN_TRUE
+}
+
+/// Win32 `DeregisterShellHookWindow(hwnd)`.
+pub fn fn_deregister_shell_hook_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    ret_bool(vec_remove_u64(mut state.shell_listeners, hwnd))
+}
+
+/// Win32 `GetShellWindow()`.
+pub fn fn_get_shell_window(state: User32EState) -> u64 {
+    state.shell_hwnd
+}
+
+/// Win32 `GetShellChangeNotifyWindow()`.
+pub fn fn_get_shell_change_notify_window(state: User32EState) -> u64 {
+    state.change_notify_hwnd
+}
+
+/// Win32 `SetShellChangeNotifyWindow(hwnd)`.
+pub fn fn_set_shell_change_notify_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    let tid = sys_current_tid()
+    if w.tid != tid {
+        set_last_error(ERR_ACCESS_DENIED)
+        return WIN_FALSE
+    }
+    if state.change_notify_hwnd != 0u64 {
+        if User32EHost.window_snap(state.change_notify_hwnd) is .Some(prev) {
+            if prev.tid != tid {
+                set_last_error(ERR_ACCESS_DENIED)
+                return WIN_FALSE
+            }
+        }
+    }
+    state.change_notify_hwnd = hwnd
+    User32EHost.publish_notify_window(hwnd)
+    WIN_TRUE
+}
+
+/// Win32 `GetProgmanWindow()`.
+pub fn fn_get_progman_window(state: User32EState) -> u64 {
+    state.progman_hwnd
+}
+
+/// Win32 `GetTaskmanWindow()`.
+pub fn fn_get_taskman_window(state: User32EState) -> u64 {
+    state.taskman_hwnd
+}
+
+priv fn validate_manager_slot(
+    cur: u64,
+    hwnd: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if hwnd != 0u64 {
+        if cur != 0u64 {
+            set_last_error(ERR_ACCESS_DENIED)
+            return false
+        }
+        if !User32EHost.window_exists(hwnd) {
+            set_last_error(ERR_INVALID_WINDOW_HANDLE)
+            return false
+        }
+    }
+    true
+}
+
+/// Win32 `SetProgmanWindow(hwnd)`.
+pub fn fn_set_progman_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !validate_manager_slot(state.progman_hwnd, hwnd) { return 0u64 }
+    state.progman_hwnd = hwnd
+    hwnd
+}
+
+/// Win32 `SetTaskmanWindow(hwnd)`.
+pub fn fn_set_taskman_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !validate_manager_slot(state.taskman_hwnd, hwnd) { return 0u64 }
+    state.taskman_hwnd = hwnd
+    hwnd
+}
+
+/// Win32 `SetShellWindow(hwnd)`.
+pub fn fn_set_shell_window(
+    mut state: User32EState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    fn_set_shell_window_ex(mut state, hwnd, hwnd)
+}
+
+/// Win32 `SetShellWindowEx(hwndShell, hwndListView)`.
+pub fn fn_set_shell_window_ex(
+    mut state: User32EState,
+    shell: u64,
+    list_view: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(shell) else { return WIN_FALSE }
+    if w.topmost { return WIN_FALSE }
+    let separate = list_view != 0u64 && list_view != shell
+    if separate {
+        let .Some(v) = require_window(list_view) else { return WIN_FALSE }
+        if v.topmost { return WIN_FALSE }
+    }
+    if state.setting_shell
+        || state.shell_hwnd != 0u64
+        || (list_view != 0u64 && state.shell_list_view != 0u64)
+    {
+        return WIN_FALSE
+    }
+    state.setting_shell = true
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    let ok = true
+    if separate {
+        ok = User32EHost.set_window_pos(list_view, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, flags) != WIN_FALSE
+    }
+    if ok {
+        ok = User32EHost.set_window_pos(shell, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, flags) != WIN_FALSE
+    }
+    state.setting_shell = false
+    if !ok
+        || !User32EHost.window_exists(shell)
+        || (separate && !User32EHost.window_exists(list_view))
+    {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    state.shell_hwnd = shell
+    state.shell_list_view = list_view
+    User32EHost.on_shell_window_set(shell)
+    WIN_TRUE
+}
+
+/// Win32 `PaintDesktop(hdc)`.
+pub fn fn_paint_desktop(
+    mut state: User32EState,
+    hdc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let dc_hwnd = gdi1(.DcWindowHandle, hdc)
+    if dc_hwnd != 0u64 {
+        if User32EHost.window_snap(dc_hwnd) is .Some(w) {
+            if !drawing_ensure_target(mut state, w, hdc) {
+                return WIN_FALSE
+            }
+        } else if !User32EHost.gdi_dc_has_memory_bitmap(hdc) {
+            set_last_error(ERR_INVALID_HANDLE)
+            return WIN_FALSE
+        }
+    } else if !User32EHost.gdi_dc_has_memory_bitmap(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN_FALSE
+    }
+    let desktop = sys_desktop_hwnd()
+    let client = if desktop != 0u64 {
+        match User32EHost.window_snap(desktop) {
+            .Some(dw) => Rect.new(0i32, 0i32, dw.client.width(), dw.client.height())
+            .None => {
+                let vs = User32EHost.virtual_screen()
+                if vs.is_empty() { return WIN_FALSE }
+                Rect.new(0i32, 0i32, vs.width(), vs.height())
+            }
+        }
+    } else {
+        let vs = User32EHost.virtual_screen()
+        if vs.is_empty() { return WIN_FALSE }
+        Rect.new(0i32, 0i32, vs.width(), vs.height())
+    }
+    let brush = User32EHost.call_sys(.GetSysColorBrush, 1u64, 0u64, 0u64, 0u64)
+    if brush == 0u64 { return WIN_FALSE }
+    let rc_va = scratch_alloc(mut state, 16u64, false)
+    if rc_va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return WIN_FALSE
+    }
+    let _ = wr_rect(rc_va, client)
+    let filled = to_i32(User32EHost.call_sys(.FillRect, hdc, rc_va, brush, 0u64))
+    scratch_free(mut state, rc_va)
+    if filled == WIN_FALSE { return WIN_FALSE }
+    User32EHost.paint_wallpaper(hdc, client)
+}
+
+/// `user32.dll` ordinal `#2005` (`-noname`, `NtUserSetChildWindowNoActivate`).
+/// Marks a `WS_CHILD` window so `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`.
+pub fn fn_set_child_window_no_activate(
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN_FALSE }
+    if (w.style & WS_CHILD) == 0u32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if !User32EHost.set_child_no_activate(hwnd) {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+/// Register a ghost <-> hung window pair (cleaned up in `desktop_forget`).
+pub fn desktop_register_ghost_window(
+    mut state: User32EState,
+    ghost: u64,
+    hung: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.window_exists(ghost) || !User32EHost.window_exists(hung) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN_FALSE
+    }
+    if ghost == hung {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN_FALSE
+    }
+    if User32EHost.is_ghosting_disabled() {
+        set_last_error(ERR_ACCESS_DENIED)
+        return WIN_FALSE
+    }
+    if state.ghost_to_hung.remove(ghost) is .Some(prev_h) {
+        let _ = state.hung_to_ghost.remove(prev_h)
+    }
+    if state.hung_to_ghost.remove(hung) is .Some(prev_g) {
+        let _ = state.ghost_to_hung.remove(prev_g)
+    }
+    state.ghost_to_hung.insert(ghost, hung)
+    state.hung_to_ghost.insert(hung, ghost)
+    WIN_TRUE
+}
+
+pub fn desktop_hung_window_from_ghost(
+    state: User32EState,
+    ghost: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.window_exists(ghost) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    state.ghost_to_hung.lookup(ghost) ?? 0u64
+}
+
+pub fn desktop_ghost_window_from_hung(
+    state: User32EState,
+    hung: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !User32EHost.window_exists(hung) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    state.hung_to_ghost.lookup(hung) ?? 0u64
+}
