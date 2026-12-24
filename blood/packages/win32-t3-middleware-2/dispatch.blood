@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust sources under crates/win32-rt/src/misc/.
+
+/// Export lookup helpers, `DllRegistry` registration (preserving existing
+/// direct concrete `.FnPtr`/`.DataPtr` and upgrading `.WineStub`/`.Forward`),
+/// VA/token decoding for both the `349` exported `.FnPtr` tokens and the
+/// internal C++ vtable thunk sub-band `[VTHUNK_BASE, VTHUNK_END)`, and
+/// uniform Win64 dispatch entry points for `win32_t3_middleware_2`.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Export lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive `.FnPtr` symbol name for dense ID `0..349`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id < PROTOBUF_ID_BASE {
+        return .Some(COHTML_EXPORT_NAMES[id - COHTML_ID_BASE].clone())
+    }
+    if id < NVCLOTH_ID_BASE {
+        return .Some(PROTOBUF_EXPORT_NAMES[id - PROTOBUF_ID_BASE].clone())
+    }
+    if id < PHYSX3_ID_BASE {
+        return .Some(NVCLOTH_EXPORT_NAMES[id - NVCLOTH_ID_BASE].clone())
+    }
+    if id < PHYSX3COOKING_ID_BASE {
+        return .Some(PHYSX3_EXPORT_NAMES[id - PHYSX3_ID_BASE].clone())
+    }
+    if id < PHYSXCOMMON64_ID_BASE {
+        return .Some(PHYSX3COOKING_EXPORT_NAMES[id - PHYSX3COOKING_ID_BASE].clone())
+    }
+    if id < PHYSXFOUNDATION64_ID_BASE {
+        return .Some(PHYSXCOMMON64_EXPORT_NAMES[id - PHYSXCOMMON64_ID_BASE].clone())
+    }
+    if id < PXFOUNDATION_ID_BASE {
+        return .Some(PHYSXFOUNDATION64_EXPORT_NAMES[id - PHYSXFOUNDATION64_ID_BASE].clone())
+    }
+    if id < TBBMALLOC_ID_BASE {
+        return .Some(PXFOUNDATION_EXPORT_NAMES[id - PXFOUNDATION_ID_BASE].clone())
+    }
+    if id < ZSTD_ID_BASE {
+        return .Some(TBBMALLOC_EXPORT_NAMES[id - TBBMALLOC_ID_BASE].clone())
+    }
+    if id < EXPORT_COUNT {
+        return .Some(ZSTD_EXPORT_NAMES[id - ZSTD_ID_BASE].clone())
+    }
+    .None
+}
+
+/// Return the canonical lowercase DLL name for dense `.FnPtr` ID `0..349`.
+pub fn export_dll_by_id(id: u64) -> Option<str> {
+    if id < PROTOBUF_ID_BASE { return .Some(COHTML_DLL) }
+    if id < NVCLOTH_ID_BASE { return .Some(PROTOBUF_DLL) }
+    if id < PHYSX3_ID_BASE { return .Some(NVCLOTH_DLL) }
+    if id < PHYSX3COOKING_ID_BASE { return .Some(PHYSX3_DLL) }
+    if id < PHYSXCOMMON64_ID_BASE { return .Some(PHYSX3COOKING_DLL) }
+    if id < PHYSXFOUNDATION64_ID_BASE { return .Some(PHYSXCOMMON64_DLL) }
+    if id < PXFOUNDATION_ID_BASE { return .Some(PHYSXFOUNDATION64_DLL) }
+    if id < TBBMALLOC_ID_BASE { return .Some(PXFOUNDATION_DLL) }
+    if id < ZSTD_ID_BASE { return .Some(TBBMALLOC_DLL) }
+    if id < EXPORT_COUNT { return .Some(ZSTD_DLL) }
+    .None
+}
+
+/// Return `(dll, name)` for dense `.FnPtr` ID `0..349`.
+pub fn export_entry_by_id(id: u64) -> Option<(str, str)> {
+    let .Some(dll) = export_dll_by_id(id) else { return .None }
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    .Some((move dll, move name))
+}
+
+priv fn bsearch_str(table: [str], name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(table[mid], name) {
+            .Equal => return .Some(mid)
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Look up the first dense `.FnPtr` ID (`0..349`) matching `name`.
+/// Note: `PxCreateFoundation` and `PxGetFoundation` appear on multiple PhysX
+/// DLLs; prefer `export_id_by_dll_name` when disambiguating by DLL.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    if bsearch_str(COHTML_EXPORT_NAMES, name) is .Some(i) { return .Some(COHTML_ID_BASE + i) }
+    if bsearch_str(PROTOBUF_EXPORT_NAMES, name) is .Some(i) { return .Some(PROTOBUF_ID_BASE + i) }
+    if bsearch_str(NVCLOTH_EXPORT_NAMES, name) is .Some(i) { return .Some(NVCLOTH_ID_BASE + i) }
+    if bsearch_str(PHYSX3_EXPORT_NAMES, name) is .Some(i) { return .Some(PHYSX3_ID_BASE + i) }
+    if bsearch_str(PHYSX3COOKING_EXPORT_NAMES, name) is .Some(i) { return .Some(PHYSX3COOKING_ID_BASE + i) }
+    if bsearch_str(PHYSXCOMMON64_EXPORT_NAMES, name) is .Some(i) { return .Some(PHYSXCOMMON64_ID_BASE + i) }
+    if bsearch_str(PHYSXFOUNDATION64_EXPORT_NAMES, name) is .Some(i) { return .Some(PHYSXFOUNDATION64_ID_BASE + i) }
+    if bsearch_str(PXFOUNDATION_EXPORT_NAMES, name) is .Some(i) { return .Some(PXFOUNDATION_ID_BASE + i) }
+    if bsearch_str(TBBMALLOC_EXPORT_NAMES, name) is .Some(i) { return .Some(TBBMALLOC_ID_BASE + i) }
+    if bsearch_str(ZSTD_EXPORT_NAMES, name) is .Some(i) { return .Some(ZSTD_ID_BASE + i) }
+    .None
+}
+
+/// Look up the exact dense `.FnPtr` ID (`0..349`) by `(dll, name)`
+/// (case-insensitive DLL, accepting canonical names and `dll_map` aliases).
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u64> {
+    if std.text.eq_ignore_ascii_case(dll, COHTML_DLL)
+        || std.text.eq_ignore_ascii_case(dll, "cohtml.windowsdesktop.dll")
+    {
+        return match bsearch_str(COHTML_EXPORT_NAMES, name) {
+            .Some(i) => .Some(COHTML_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PROTOBUF_DLL) {
+        return match bsearch_str(PROTOBUF_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PROTOBUF_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, NVCLOTH_DLL) {
+        return match bsearch_str(NVCLOTH_EXPORT_NAMES, name) {
+            .Some(i) => .Some(NVCLOTH_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PHYSX3_DLL) {
+        return match bsearch_str(PHYSX3_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PHYSX3_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PHYSX3COOKING_DLL) {
+        return match bsearch_str(PHYSX3COOKING_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PHYSX3COOKING_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PHYSXCOMMON64_DLL) {
+        return match bsearch_str(PHYSXCOMMON64_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PHYSXCOMMON64_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PHYSXFOUNDATION64_DLL) {
+        return match bsearch_str(PHYSXFOUNDATION64_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PHYSXFOUNDATION64_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, PXFOUNDATION_DLL) {
+        return match bsearch_str(PXFOUNDATION_EXPORT_NAMES, name) {
+            .Some(i) => .Some(PXFOUNDATION_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, TBBMALLOC_DLL)
+        || std.text.eq_ignore_ascii_case(dll, "tbb.dll")
+        || std.text.eq_ignore_ascii_case(dll, "tbb12.dll")
+    {
+        return match bsearch_str(TBBMALLOC_EXPORT_NAMES, name) {
+            .Some(i) => .Some(TBBMALLOC_ID_BASE + i)
+            .None => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, ZSTD_DLL)
+        || std.text.eq_ignore_ascii_case(dll, "libzstd.dll")
+    {
+        return match bsearch_str(ZSTD_EXPORT_NAMES, name) {
+            .Some(i) => .Some(ZSTD_ID_BASE + i)
+            .None => .None
+        }
+    }
+    .None
+}
+
+/// Fixed PE32+ ordinal for slot `id` (always `.None`; none of the 10 DLLs define ordinals).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense `.FnPtr` ID `0..349`.
+pub fn export_va(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Alias of `export_va`.
+pub fn export_token(id: u64) -> Option<u64> { export_va(id) }
+
+/// Alias of `export_va`.
+pub fn export_va_by_id(id: u64) -> Option<u64> { export_va(id) }
+
+/// Decode a synthetic export VA relative to `(base_va, stride)` into `0..349`.
+pub fn export_id_from_va_at(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Decode a default-band synthetic export VA back into its dense ID `0..349`.
+pub fn export_id_from_va(va: u64) -> Option<u64> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Return `true` iff `va` maps to one of the `349` default export tokens.
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Return `true` iff `va` maps to either an export token in
+/// `[DISPATCH_BASE, DISPATCH_END)` or an internal vtable thunk in
+/// `[VTHUNK_BASE, VTHUNK_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || vthunk_id_from_va(va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+priv fn validate_dispatch_band(base_va: u64, stride: u64, count: u64) fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(count, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, span).is_none() { fail .AddressOverflow }
+}
+
+priv fn register_dll_table(
+    mut reg: win32_abi_core.DllRegistry,
+    dll: str,
+    names: [str],
+    id_base: u64,
+    base_va: u64,
+    stride: u64,
+    mut stats: RegisterStats,
+) {
+    let n = names.len()
+    for i in 0u64..n {
+        let name = names[i]
+        if has_direct_concrete(reg, dll, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, .Name(name.clone()), .FnPtr(base_va + ((id_base + i) * stride)))
+            stats.fn_added += 1u64
+        }
+    }
+}
+
+/// Atomically validate `(base_va, stride)` and register all `349` concrete
+/// `.FnPtr` exports across the 10 canonical DLLs, preserving any existing
+/// direct concrete `.FnPtr`/`.DataPtr` and upgrading `.WineStub`/`.Forward`.
+///
+/// Call `register_data_exports` (or `register_exports_with_state`) with a live
+/// `Middleware2State` to also materialize and register the 350th TSV row
+/// (`libprotobuf.dll` `fixed_address_empty_string` as `.DataPtr`).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    validate_dispatch_band(base_va, stride, EXPORT_COUNT)?
+    let stats = RegisterStats.default()
+    register_dll_table(mut reg, COHTML_DLL, COHTML_EXPORT_NAMES, COHTML_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PROTOBUF_DLL, PROTOBUF_EXPORT_NAMES, PROTOBUF_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, NVCLOTH_DLL, NVCLOTH_EXPORT_NAMES, NVCLOTH_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PHYSX3_DLL, PHYSX3_EXPORT_NAMES, PHYSX3_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PHYSX3COOKING_DLL, PHYSX3COOKING_EXPORT_NAMES, PHYSX3COOKING_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PHYSXCOMMON64_DLL, PHYSXCOMMON64_EXPORT_NAMES, PHYSXCOMMON64_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PHYSXFOUNDATION64_DLL, PHYSXFOUNDATION64_EXPORT_NAMES, PHYSXFOUNDATION64_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, PXFOUNDATION_DLL, PXFOUNDATION_EXPORT_NAMES, PXFOUNDATION_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, TBBMALLOC_DLL, TBBMALLOC_EXPORT_NAMES, TBBMALLOC_ID_BASE, base_va, stride, mut stats)
+    register_dll_table(mut reg, ZSTD_DLL, ZSTD_EXPORT_NAMES, ZSTD_ID_BASE, base_va, stride, mut stats)
+    stats
+}
+
+/// Register all `349` concrete `.FnPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+/// Materialize and register the `1` concrete `.DataPtr` export
+/// (`libprotobuf.dll` `fixed_address_empty_string`), preserving any existing
+/// direct concrete `.FnPtr`/`.DataPtr` and upgrading `.WineStub`/`.Forward`.
+/// Returns `1` if registered, or `0` if already present, destroyed, or OOM.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut st: Middleware2State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let va = proto_ensure_empty_string(mut st)
+    if va == 0u64 { return 0u64 }
+    if has_direct_concrete(reg, PROTOBUF_DLL, PROTOBUF_EMPTY_STRING_SYMBOL) {
+        return 0u64
+    }
+    reg.register_export(
+        PROTOBUF_DLL,
+        .Name(PROTOBUF_EMPTY_STRING_SYMBOL.clone()),
+        .DataPtr(va),
+    )
+    1u64
+}
+
+/// Register all `350` TSV exports (`349` `.FnPtr` + `1` `.DataPtr`) at the
+/// default band, preserving existing direct concrete entries.
+pub fn register_exports_with_state(
+    mut reg: win32_abi_core.DllRegistry,
+    mut st: Middleware2State,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    let stats = register_exports(mut reg)
+    if !st.destroyed {
+        if has_direct_concrete(reg, PROTOBUF_DLL, PROTOBUF_EMPTY_STRING_SYMBOL) {
+            stats.skipped_existing += 1u64
+        } else {
+            stats.data_added += register_data_exports(mut reg, mut st)
+        }
+    }
+    stats
+}
+
+/// Alias of `register_exports_with_state`.
+pub fn register_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut st: Middleware2State,
+) -> RegisterStats needs { port_guest_mem.GuestMemSys } {
+    register_exports_with_state(mut reg, mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Win64 dispatch (exports + internal vtable thunks)
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense `.FnPtr` export ID `0..349` with active `Middleware2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Middleware2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if id < PROTOBUF_ID_BASE {
+        return .Some(cohtml_dispatch_export(mut st, id - COHTML_ID_BASE, a))
+    }
+    if id < NVCLOTH_ID_BASE {
+        return .Some(proto_dispatch_export(mut st, id - PROTOBUF_ID_BASE, a))
+    }
+    if id < PHYSX3_ID_BASE {
+        return .Some(nvcloth_dispatch_export(mut st, id - NVCLOTH_ID_BASE, a))
+    }
+    if id < PHYSX3COOKING_ID_BASE {
+        return .Some(physx3_dispatch_export(mut st, id - PHYSX3_ID_BASE, a))
+    }
+    if id < PHYSXCOMMON64_ID_BASE {
+        return .Some(physx_cooking_dispatch_export(mut st, id - PHYSX3COOKING_ID_BASE, a))
+    }
+    if id < PHYSXFOUNDATION64_ID_BASE {
+        return .Some(physx_common_dispatch_export(mut st, id - PHYSXCOMMON64_ID_BASE, a))
+    }
+    if id < PXFOUNDATION_ID_BASE {
+        return .Some(physx_foundation64_dispatch_export(mut st, id - PHYSXFOUNDATION64_ID_BASE, a))
+    }
+    if id < TBBMALLOC_ID_BASE {
+        return .Some(pxfoundation_dispatch_export(mut st, id - PXFOUNDATION_ID_BASE, a))
+    }
+    if id < ZSTD_ID_BASE {
+        return .Some(tbbmalloc_dispatch_export(mut st, id - TBBMALLOC_ID_BASE, a))
+    }
+    if id < EXPORT_COUNT {
+        return .Some(zstd_dispatch_export(id - ZSTD_ID_BASE, a))
+    }
+    .None
+}
+
+/// Dispatch an internal vtable thunk ID `0..VTHUNK_COUNT` with active `Middleware2Host`.
+pub fn dispatch_vthunk_with_host(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if vtid < VTHUNK_PXFOUND_BASE {
+        return cohtml_dispatch_vthunk(mut st, vtid - VTHUNK_COHTML_BASE, a)
+    }
+    if vtid < VTHUNK_PXCOOK_BASE {
+        return pxfoundation_dispatch_vthunk(mut st, vtid - VTHUNK_PXFOUND_BASE, a)
+    }
+    if vtid < VTHUNK_PXCOMMON_BASE {
+        return physx_cooking_dispatch_vthunk(mut st, vtid - VTHUNK_PXCOOK_BASE, a)
+    }
+    if vtid < VTHUNK_PHYSX3_BASE {
+        return physx_common_dispatch_vthunk(mut st, vtid - VTHUNK_PXCOMMON_BASE, a)
+    }
+    if vtid < VTHUNK_PROTO_BASE {
+        return physx3_dispatch_vthunk(mut st, vtid - VTHUNK_PHYSX3_BASE, a)
+    }
+    if vtid < VTHUNK_NVCLOTH_BASE {
+        return proto_dispatch_vthunk(mut st, vtid - VTHUNK_PROTO_BASE, a)
+    }
+    if vtid < VTHUNK_COUNT {
+        return nvcloth_dispatch_vthunk(mut st, vtid - VTHUNK_NVCLOTH_BASE, a)
+    }
+    .None
+}
+
+/// Dispatch an export VA at `(base_va, stride)` or an internal vtable thunk VA
+/// in `[VTHUNK_BASE, VTHUNK_END)` with active `Middleware2Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Middleware2State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if vthunk_id_from_va(va) is .Some(vtid) {
+        return dispatch_vthunk_with_host(mut st, vtid, a)
+    }
+    .None
+}
+
+/// Dispatch an export or vtable thunk VA at `(base_va, stride)` under
+/// `Middleware2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Middleware2State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch `va` in `[DISPATCH_BASE, DISPATCH_END)` or `[VTHUNK_BASE, VTHUNK_END)`
+/// with active `Middleware2Host`.
+pub fn dispatch_va_with_host(
+    mut st: Middleware2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` under `Middleware2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Middleware2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias of `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: Middleware2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias of `dispatch_va`.
+pub fn dispatch_token(
+    mut st: Middleware2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch by exact symbol name with active `Middleware2Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: Middleware2State,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch by exact symbol name under `Middleware2Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Middleware2State,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}
+
+/// Dispatch by `(dll, name)` with active `Middleware2Host`.
+pub fn dispatch_by_dll_name_with_host(
+    mut st: Middleware2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch by `(dll, name)` under `Middleware2Host.Unavailable`.
+pub fn dispatch_by_dll_name(
+    mut st: Middleware2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_by_dll_name_with_host(mut st, dll, name, a)
+    }
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` with active `Middleware2Host`.
+pub fn dispatch_context_with_host(
+    mut st: Middleware2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0u64, win32_abi_core.M128A.from_parts(res.xmm0, 0u64))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` under `Middleware2Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: Middleware2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch `va` against a `port_guest_mem.CallFrame` + guest `rsp` with active
+/// `Middleware2Host`.
+pub fn dispatch_frame_with_host(
+    mut st: Middleware2State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(res) = dispatch_va_with_host(mut st, va, Win64Args.from_call_frame(frame, rsp)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        frame.xmm[0] = res.xmm0
+        frame.xmm[1] = 0u64
+    } else {
+        frame.gpr[0] = res.rax
+    }
+    true
+}
+
+/// Dispatch `va` against a `port_guest_mem.CallFrame` under `Middleware2Host.Unavailable`.
+pub fn dispatch_frame(
+    mut st: Middleware2State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Middleware2Host.Unavailable } {
+        dispatch_frame_with_host(mut st, va, rsp, mut frame)
+    }
+}

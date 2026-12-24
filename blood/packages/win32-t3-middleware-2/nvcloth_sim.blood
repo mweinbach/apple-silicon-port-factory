@@ -1,0 +1,965 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/nvcloth_x64.rs.
+
+/// Pure-Blood `SwSolverKernel` simulation pipeline (integration, wind, motion,
+/// tether, distance fabric, separation, sleep state machine) and
+/// `SwInterCollision` for `nvcloth_x64.dll`.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// `SwSolverKernel` per-iteration steps
+// ---------------------------------------------------------------------------
+
+priv fn nv_step_integrate_particles(mut cloth: NvCloth, it: NvIterState) {
+    let n = min_u64(cloth.current_particles.items.len(), cloth.previous_particles.items.len())
+    let has_accel = cloth.particle_accelerations.items.len() >= n && n > 0u64
+    let sqr_dt = it.iter_dt * it.iter_dt
+    let cur_bias = it.cur_bias
+    let prev_bias = it.prev_bias
+
+    if !it.is_turning {
+        let scale = it.scale
+        for i in 0u64..n {
+            let cur = cloth.current_particles.items[i]
+            let prev = cloth.previous_particles.items[i]
+            if cur[3] <= 0.0f32 {
+                cur[3] = prev[3]
+            }
+            if prev[3] > 0.0f32 {
+                let accel = if has_accel {
+                    let pa = cloth.particle_accelerations.items[i]
+                    [
+                        cur_bias[0] + pa[0] * sqr_dt,
+                        cur_bias[1] + pa[1] * sqr_dt,
+                        cur_bias[2] + pa[2] * sqr_dt,
+                    ]
+                } else {
+                    cur_bias
+                }
+                let dx = (cur[0] - prev[0]) * scale[0] + accel[0]
+                let dy = (cur[1] - prev[1]) * scale[1] + accel[1]
+                let dz = (cur[2] - prev[2]) * scale[2] + accel[2]
+                cloth.current_particles.items[i] = [cur[0] + dx, cur[1] + dy, cur[2] + dz, cur[3]]
+                cloth.previous_particles.items[i] = [
+                    cur[0] + prev_bias[0],
+                    cur[1] + prev_bias[1],
+                    cur[2] + prev_bias[2],
+                    prev[3],
+                ]
+            } else {
+                cloth.current_particles.items[i] = cur
+                cloth.previous_particles.items[i] = [cur[0], cur[1], cur[2], prev[3]]
+            }
+        }
+    } else {
+        let cur_m = it.cur_matrix
+        let prev_m = it.prev_matrix
+        for i in 0u64..n {
+            let cur = cloth.current_particles.items[i]
+            let prev = cloth.previous_particles.items[i]
+            if cur[3] <= 0.0f32 {
+                cur[3] = prev[3]
+            }
+            if prev[3] > 0.0f32 {
+                let accel = if has_accel {
+                    let pa = cloth.particle_accelerations.items[i]
+                    [
+                        cur_bias[0] + pa[0] * sqr_dt,
+                        cur_bias[1] + pa[1] * sqr_dt,
+                        cur_bias[2] + pa[2] * sqr_dt,
+                    ]
+                } else {
+                    cur_bias
+                }
+                let delta = nv_v3_add(
+                    nv_mat3_mul_vec(cur_m, nv_v4_xyz(cur)),
+                    nv_v3_add(nv_mat3_mul_vec(prev_m, nv_v4_xyz(prev)), accel),
+                )
+                cloth.current_particles.items[i] = [
+                    cur[0] + delta[0],
+                    cur[1] + delta[1],
+                    cur[2] + delta[2],
+                    cur[3],
+                ]
+                cloth.previous_particles.items[i] = [
+                    cur[0] + prev_bias[0],
+                    cur[1] + prev_bias[1],
+                    cur[2] + prev_bias[2],
+                    prev[3],
+                ]
+            } else {
+                cloth.current_particles.items[i] = cur
+                cloth.previous_particles.items[i] = [cur[0], cur[1], cur[2], prev[3]]
+            }
+        }
+    }
+}
+
+priv fn nv_apply_wind_vertex(mut cloth: NvCloth, idx: u64, w: f32, impulse: [f32; 3]) {
+    cloth.current_particles.items[idx][0] -= impulse[0] * w
+    cloth.current_particles.items[idx][1] -= impulse[1] * w
+    cloth.current_particles.items[idx][2] -= impulse[2] * w
+}
+
+priv fn nv_step_apply_wind(
+    mut cloth: NvCloth,
+    fabric: NvClothFabric,
+    it: NvIterState,
+    eff_drag: f32,
+    eff_lift: f32,
+    half_density: f32,
+) {
+    let num_tris = fabric.triangles.len() / 3u64
+    if (eff_drag == 0.0f32 && eff_lift == 0.0f32) || num_tris == 0u64 || it.iter_dt <= NV_EPS {
+        return
+    }
+    let n = min_u64(cloth.current_particles.items.len(), cloth.previous_particles.items.len())
+    let inv_iter_dt = 1.0f32 / it.iter_dt
+    let one_third = 1.0f32 / 3.0f32
+
+    for t in 0u64..num_tris {
+        let base = t * 3u64
+        let i0 = fabric.triangles[base].to_u64()
+        let i1 = fabric.triangles[base + 1u64].to_u64()
+        let i2 = fabric.triangles[base + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n { continue }
+        let c0 = cloth.current_particles.items[i0]
+        let c1 = cloth.current_particles.items[i1]
+        let c2 = cloth.current_particles.items[i2]
+        let p0 = cloth.previous_particles.items[i0]
+        let p1 = cloth.previous_particles.items[i1]
+        let p2 = cloth.previous_particles.items[i2]
+
+        let current: [f32; 3] = [
+            (c0[0] + c1[0] + c2[0]) * one_third,
+            (c0[1] + c1[1] + c2[1]) * one_third,
+            (c0[2] + c1[2] + c2[2]) * one_third,
+        ]
+        let previous: [f32; 3] = [
+            (p0[0] + p1[0] + p2[0]) * one_third,
+            (p0[1] + p1[1] + p2[1]) * one_third,
+            (p0[2] + p1[2] + p2[2]) * one_third,
+        ]
+
+        let delta = nv_v3_add(nv_v3_sub(current, previous), it.wind)
+        if it.is_turning {
+            delta = nv_v3_add(current, nv_mat3_mul_vec(it.rotation_matrix, nv_v3_sub(delta, current)))
+        }
+
+        let normal_raw = nv_v3_cross(
+            nv_v3_sub(nv_v4_xyz(c2), nv_v4_xyz(c0)),
+            nv_v3_sub(nv_v4_xyz(c1), nv_v4_xyz(c0)),
+        )
+        let double_area = std.f32.sqrt(nv_v3_dot(normal_raw, normal_raw))
+        let inv_sqr_scale = nv_v3_dot(delta, delta)
+        if !(inv_sqr_scale >= NV_EPS && double_area > NV_EPS) { continue }
+
+        let normal = nv_v3_scale(normal_raw, 1.0f32 / double_area)
+        let delta_len = std.f32.sqrt(inv_sqr_scale)
+        let scale = 1.0f32 / delta_len
+        let cos_theta = nv_v3_dot(normal, delta) * scale
+        let sin_theta = std.f32.sqrt(std.f32.max(1.0f32 - cos_theta * cos_theta, 0.0f32))
+
+        let lift_dir = nv_v3_cross(nv_v3_cross(delta, normal), nv_v3_scale(delta, scale))
+        let speed = delta_len * inv_iter_dt
+        let lift = nv_v3_scale(lift_dir, eff_lift * cos_theta * sin_theta * speed)
+        let drag = nv_v3_scale(delta, eff_drag * std.f32.abs(cos_theta) * speed)
+        let impulse = nv_v3_scale(nv_v3_add(drag, lift), half_density * double_area)
+
+        if nv_v3_is_finite(impulse) {
+            nv_apply_wind_vertex(mut cloth, i0, c0[3], impulse)
+            nv_apply_wind_vertex(mut cloth, i1, c1[3], impulse)
+            nv_apply_wind_vertex(mut cloth, i2, c2[3], impulse)
+        }
+    }
+}
+
+priv fn nv_step_constrain_motion(mut cloth: NvCloth, it: NvIterState, eff_motion_stiff: f32) {
+    let start_len = cloth.motion_constraints.start.items.len()
+    if start_len == 0u64 { return }
+    let n = min_u64(cloth.current_particles.items.len(), start_len)
+    let has_target = cloth.motion_constraints.target.items.len() >= n && n > 0u64
+    let use_target = it.remaining_iterations == 1u32
+    let alpha = nv_iter_cur_alpha(it)
+    let scale = cloth.motion_constraint_scale
+    let bias = cloth.motion_constraint_bias
+    let prev_len = cloth.previous_particles.items.len()
+
+    for i in 0u64..n {
+        let sph = if !has_target {
+            cloth.motion_constraints.start.items[i]
+        } else if use_target {
+            cloth.motion_constraints.target.items[i]
+        } else {
+            nv_v4_lerp(
+                cloth.motion_constraints.start.items[i],
+                cloth.motion_constraints.target.items[i],
+                alpha,
+            )
+        }
+        let cur = cloth.current_particles.items[i]
+        if !nv_v3_is_finite(nv_v4_xyz(sph)) {
+            // Propagate non-finite upstream bone constraint to this particle only.
+            cloth.current_particles.items[i] = [sph[0], sph[1], sph[2], cur[3]]
+            continue
+        }
+        if !nv_v3_is_finite(nv_v4_xyz(cur)) {
+            // Recover once a previously non-finite bone constraint becomes finite again.
+            cloth.current_particles.items[i] = [sph[0], sph[1], sph[2], cur[3]]
+            if i < prev_len {
+                let pw = cloth.previous_particles.items[i][3]
+                cloth.previous_particles.items[i] = [sph[0], sph[1], sph[2], pw]
+            }
+            continue
+        }
+        let dx = sph[0] - cur[0]
+        let dy = sph[1] - cur[1]
+        let dz = sph[2] - cur[2]
+        let sqr_len = NV_EPS + dx * dx + dy * dy + dz * dz
+        let radius = std.f32.max(sph[3] * scale + bias, 0.0f32)
+        let slack = 1.0f32 - radius / std.f32.sqrt(sqr_len)
+        if slack > 0.0f32 {
+            let new_w = if radius <= 0.0f32 { 0.0f32 } else { cur[3] }
+            let f = slack * eff_motion_stiff
+            cloth.current_particles.items[i] = [cur[0] + dx * f, cur[1] + dy * f, cur[2] + dz * f, new_w]
+        }
+    }
+}
+
+priv fn nv_step_constrain_tether(
+    mut cloth: NvCloth,
+    fabric: NvClothFabric,
+    eff_tether_stiff: f32,
+    eff_tether_scale: f32,
+) {
+    if eff_tether_stiff == 0.0f32 || fabric.tethers.is_empty() { return }
+    let n = cloth.current_particles.items.len()
+    if n == 0u64 { return }
+    let strands = fabric.tethers.len() / n
+    if strands == 0u64 { return }
+    let stiff = eff_tether_stiff / strands.to_f32()
+
+    for p in 0u64..n {
+        let pos = nv_v4_xyz(cloth.current_particles.items[p])
+        let off_x = 0.0f32
+        let off_y = 0.0f32
+        let off_z = 0.0f32
+        for s in 0u64..strands {
+            let tether = fabric.tethers[p + (s * n)]
+            let anchor = tether.anchor.to_u64()
+            if anchor >= n { continue }
+            let a_pos = nv_v4_xyz(cloth.current_particles.items[anchor])
+            let delta = nv_v3_sub(a_pos, pos)
+            let sqr_len = NV_EPS + nv_v3_dot(delta, delta)
+            let slack = 1.0f32 - (tether.length * eff_tether_scale) / std.f32.sqrt(sqr_len)
+            if slack > 0.0f32 {
+                off_x += delta[0] * slack
+                off_y += delta[1] * slack
+                off_z += delta[2] * slack
+            }
+        }
+        cloth.current_particles.items[p][0] = pos[0] + off_x * stiff
+        cloth.current_particles.items[p][1] = pos[1] + off_y * stiff
+        cloth.current_particles.items[p][2] = pos[2] + off_z * stiff
+    }
+}
+
+priv fn nv_step_solve_fabric(mut cloth: NvCloth, fabric: NvClothFabric, stiff_exp: f32) {
+    if cloth.phase_configs.is_empty() || fabric.sets.len() < 2u64 { return }
+    let n = cloth.current_particles.items.len()
+    let has_per_stiff = fabric.stiffness_values.len() >= fabric.restvalues.len()
+        && !fabric.stiffness_values.is_empty()
+    let max_c = min_u64(fabric.restvalues.len(), fabric.indices.len() / 2u64)
+
+    for ci in 0u64..cloth.phase_configs.len() {
+        let cfg = cloth.phase_configs[ci]
+        let p_idx = cfg.phase_index.to_u64()
+        if p_idx >= fabric.phases.len() { continue }
+        let set_idx = fabric.phases[p_idx].to_u64()
+        if set_idx + 1u64 >= fabric.sets.len() { continue }
+        let c_start = fabric.sets[set_idx].to_u64()
+        let c_end = min_u64(fabric.sets[set_idx + 1u64].to_u64(), max_c)
+        if c_start >= c_end { continue }
+
+        let eff_stiff = nv_eff_stiffness(cfg.stiffness, stiff_exp)
+        let eff_mult = nv_eff_stiffness(cfg.stiffness_multiplier, stiff_exp)
+        let comp_lim = cfg.compression_limit
+        let stretch_lim = cfg.stretch_limit
+        let use_mult = !(eff_mult == 0.0f32 && comp_lim == 0.0f32 && stretch_lim == 0.0f32)
+
+        for c in c_start..c_end {
+            let r = fabric.restvalues[c]
+            if !(r > NV_EPS && std.f32.is_finite(r)) { continue }
+            let i = fabric.indices[2u64 * c].to_u64()
+            let j = fabric.indices[2u64 * c + 1u64].to_u64()
+            if i >= n || j >= n { continue }
+            let pi = cloth.current_particles.items[i]
+            let pj = cloth.current_particles.items[j]
+            let hx = pj[0] - pi[0]
+            let hy = pj[1] - pi[1]
+            let hz = pj[2] - pi[2]
+            let wi = pi[3]
+            let wj = pj[3]
+            let st_k = if has_per_stiff {
+                nv_eff_stiffness(fabric.stiffness_values[c], stiff_exp)
+            } else {
+                eff_stiff
+            }
+            let e2 = NV_EPS + hx * hx + hy * hy + hz * hz
+            let er = 1.0f32 - r / std.f32.sqrt(e2)
+            if use_mult {
+                er -= eff_mult * f32_clamp(er, comp_lim, stretch_lim)
+            }
+            let ex = er * st_k / (NV_EPS + wi + wj)
+            if !std.f32.is_finite(ex) { continue }
+            let cx = hx * ex
+            let cy = hy * ex
+            let cz = hz * ex
+            cloth.current_particles.items[i][0] += cx * wi
+            cloth.current_particles.items[i][1] += cy * wi
+            cloth.current_particles.items[i][2] += cz * wi
+            cloth.current_particles.items[j][0] -= cx * wj
+            cloth.current_particles.items[j][1] -= cy * wj
+            cloth.current_particles.items[j][2] -= cz * wj
+        }
+    }
+}
+
+priv fn nv_step_constrain_separation(mut cloth: NvCloth, it: NvIterState) {
+    let start_len = cloth.separation_constraints.start.items.len()
+    if start_len == 0u64 { return }
+    let n = min_u64(cloth.current_particles.items.len(), start_len)
+    let has_target = cloth.separation_constraints.target.items.len() >= n && n > 0u64
+    let use_target = it.remaining_iterations == 1u32
+    let alpha = nv_iter_cur_alpha(it)
+
+    for i in 0u64..n {
+        let sph = if !has_target {
+            cloth.separation_constraints.start.items[i]
+        } else if use_target {
+            cloth.separation_constraints.target.items[i]
+        } else {
+            nv_v4_lerp(
+                cloth.separation_constraints.start.items[i],
+                cloth.separation_constraints.target.items[i],
+                alpha,
+            )
+        }
+        let cur = cloth.current_particles.items[i]
+        let dx = sph[0] - cur[0]
+        let dy = sph[1] - cur[1]
+        let dz = sph[2] - cur[2]
+        let sqr_len = NV_EPS + dx * dx + dy * dy + dz * dz
+        let slack = 1.0f32 - sph[3] / std.f32.sqrt(sqr_len)
+        if slack < 0.0f32 {
+            cloth.current_particles.items[i][0] = cur[0] + dx * slack
+            cloth.current_particles.items[i][1] = cur[1] + dy * slack
+            cloth.current_particles.items[i][2] = cur[2] + dz * slack
+        }
+    }
+}
+
+priv fn nv_step_update_sleep_state(
+    cloth: NvCloth,
+    iter_dt: f32,
+    mut sleep_test_counter: u32,
+    mut sleep_pass_counter: u32,
+) {
+    let dt_ms = max_u32(std.f32.to_u32_sat(iter_dt * 1000.0f32), 1u32)
+    sleep_test_counter = std.u32.wrapping_add(sleep_test_counter, dt_ms)
+    if sleep_test_counter >= cloth.sleep_test_interval {
+        let n = min_u64(cloth.current_particles.items.len(), cloth.previous_particles.items.len())
+        let max_d: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..n {
+            for a in 0u64..3u64 {
+                let diff = std.f32.abs(cloth.current_particles.items[i][a] - cloth.previous_particles.items[i][a])
+                max_d[a] = std.f32.max(max_d[a], diff)
+            }
+        }
+        sleep_pass_counter = sat_add_u32(sleep_pass_counter, 1u32)
+        let thresh = cloth.sleep_threshold * iter_dt
+        if max_d[0] >= thresh || max_d[1] >= thresh || max_d[2] >= thresh {
+            sleep_pass_counter = 0u32
+        }
+        sleep_test_counter -= cloth.sleep_test_interval
+    }
+}
+
+priv fn nv_fabric_empty() -> NvClothFabric {
+    NvClothFabric {
+        num_particles: 0u32
+        factory_va: 0u64
+        phases: []
+        sets: []
+        restvalues: []
+        stiffness_values: []
+        indices: []
+        tethers: []
+        tether_length_scale: 1.0f32
+        triangles: []
+    }
+}
+
+priv fn nv_simulate_inner(
+    mut sim: NvSimulatedCloth,
+    mut cloth: NvCloth,
+    has_fabric: bool,
+    fabric: NvClothFabric,
+    frame_dt: f32,
+) {
+    let fac = nv_iter_factory_new(mut cloth, frame_dt)
+    sim.inv_num_iterations = fac.inv_num_iterations
+    let it = nv_iter_factory_create(fac, cloth)
+
+    let stiff_exp = cloth.stiffness_frequency * cloth.prev_iter_dt
+    let eff_tether_stiff = nv_eff_stiffness(cloth.tether_constraint_log_stiffness, stiff_exp)
+    let fab_tether_scale = if has_fabric { fabric.tether_length_scale } else { 1.0f32 }
+    let eff_tether_scale = cloth.tether_constraint_scale * fab_tether_scale
+    let eff_drag = nv_eff_stiffness(cloth.drag_log_coefficient, stiff_exp)
+    let eff_lift = nv_eff_stiffness(cloth.lift_log_coefficient, stiff_exp)
+    let half_density = cloth.fluid_density * 0.5f32
+    let eff_motion_stiff = nv_eff_stiffness(cloth.motion_constraint_log_stiffness, stiff_exp)
+    let eff_self_stiff = nv_eff_stiffness(cloth.self_collision_log_stiffness, stiff_exp)
+
+    let cur_bounds = NvBounds {
+        lo: nv_v3_sub(cloth.bbox_center, cloth.bbox_scale)
+        hi: nv_v3_add(cloth.bbox_center, cloth.bbox_scale)
+    }
+    let prev_bounds = nv_bounds_zero()
+    let sleep_test_counter = cloth.sleep_test_counter
+    let sleep_pass_counter = cloth.sleep_pass_counter
+
+    let need_prev_shapes = cloth.enable_continuous_collision || cloth.friction > 0.0f32
+    if need_prev_shapes && !cloth.start_collision_spheres.is_empty() {
+        let empty_v4: Vec<[f32; 4]> = []
+        nv_generate_spheres(
+            mut sim.scratch.prev_spheres,
+            cloth.start_collision_spheres.view_of(),
+            empty_v4.view_of(),
+            0.0f32,
+            false,
+        )
+        nv_generate_cones(
+            mut sim.scratch.prev_cones,
+            sim.scratch.prev_spheres.view_of(),
+            cloth.capsule_indices.view_of(),
+        )
+    }
+
+    while it.remaining_iterations > 0u32 {
+        nv_step_integrate_particles(mut cloth, it)
+        if has_fabric {
+            nv_step_apply_wind(mut cloth, fabric, it, eff_drag, eff_lift, half_density)
+        }
+        nv_step_constrain_motion(mut cloth, it, eff_motion_stiff)
+        if has_fabric {
+            nv_step_constrain_tether(mut cloth, fabric, eff_tether_stiff, eff_tether_scale)
+            nv_step_solve_fabric(mut cloth, fabric, stiff_exp)
+        }
+        nv_step_constrain_separation(mut cloth, it)
+        nv_step_collide_particles(
+            mut cloth,
+            it,
+            mut cur_bounds,
+            mut prev_bounds,
+            mut sim.scratch,
+            need_prev_shapes,
+        )
+        nv_step_self_collide(mut cloth, cur_bounds, eff_self_stiff, mut sim.scratch)
+        nv_step_update_sleep_state(cloth, it.iter_dt, mut sleep_test_counter, mut sleep_pass_counter)
+        nv_iter_update(mut it)
+    }
+
+    nv_cloth_set_particle_bounds(mut cloth, cur_bounds.lo, cur_bounds.hi)
+    cloth.sleep_test_counter = sleep_test_counter
+    cloth.sleep_pass_counter = sleep_pass_counter
+}
+
+/// Simulate one cloth chunk and advance target constraints / collision shapes
+/// to start. Returns `(free_motion_va, free_sep_va)` to release via `mw_free`.
+priv fn nv_simulate_and_destroy(
+    mut sim: NvSimulatedCloth,
+    mut cloth: NvCloth,
+    has_fabric: bool,
+    fabric: NvClothFabric,
+    frame_dt: f32,
+) -> (u64, u64) {
+    if frame_dt > 0.0f32 && std.f32.is_finite(frame_dt) && !cloth.current_particles.items.is_empty() {
+        nv_simulate_inner(mut sim, mut cloth, has_fabric, fabric, frame_dt)
+    }
+    let free_motion = nv_constraints_pop(mut cloth.motion_constraints)
+    let free_sep = nv_constraints_pop(mut cloth.separation_constraints)
+    if !cloth.target_collision_spheres.is_empty() {
+        std.mem.swap(mut cloth.start_collision_spheres, mut cloth.target_collision_spheres)
+        cloth.target_collision_spheres.clear()
+    }
+    if !cloth.target_collision_planes.is_empty() {
+        std.mem.swap(mut cloth.start_collision_planes, mut cloth.target_collision_planes)
+        cloth.target_collision_planes.clear()
+    }
+    if !cloth.target_collision_triangles.is_empty() {
+        std.mem.swap(mut cloth.start_collision_triangles, mut cloth.target_collision_triangles)
+        cloth.target_collision_triangles.clear()
+    }
+    (free_motion, free_sep)
+}
+
+// ---------------------------------------------------------------------------
+// Solver sorting & `SwInterCollision` (`SwInterCollision.cpp`)
+// ---------------------------------------------------------------------------
+
+priv fn nv_cloth_particle_count(cloths: Map<u64, NvCloth>, cloth_va: u64) -> u64 {
+    if cloth_va == 0u64 { return 0u64 }
+    let .Some(c) = cloths.get_view(cloth_va) else { return 0u64 }
+    c.current_particles.items.len()
+}
+
+/// Stable descending sort of `simulated_cloths` by `current_particles.len()`.
+priv fn nv_sort_simulated_cloths(mut sims: Vec<NvSimulatedCloth>, cloths: Map<u64, NvCloth>) {
+    let n = sims.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let na = nv_cloth_particle_count(cloths, sims[j - 1u64].cloth_va)
+            let nb = nv_cloth_particle_count(cloths, sims[j].cloth_va)
+            if nb > na {
+                sims.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn nv_sort_cloth_indices(mut sorted: Vec<u64>, bounds: [NvBounds], axis: u64) {
+    sorted.sort_by { a, b => nv_cmp_f32_total(bounds[a].lo[axis], bounds[b].lo[axis]) }
+}
+
+priv fn nv_resolve_inter_pair_cloth(
+    mut cloth1: NvCloth,
+    p1_idx: u64,
+    mut pos0: [f32; 4],
+    mut imp0: [f32; 4],
+    d: f32,
+    d_sq: f32,
+    stiff: f32,
+) {
+    if p1_idx >= cloth1.current_particles.items.len() || p1_idx >= cloth1.previous_particles.items.len() {
+        return
+    }
+    let pos1 = cloth1.current_particles.items[p1_idx]
+    let imp1 = cloth1.previous_particles.items[p1_idx]
+    let dx = pos1[0] - pos0[0]
+    let dy = pos1[1] - pos0[1]
+    let dz = pos1[2] - pos0[2]
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    if !(dist_sq <= d_sq) { return }
+    let w0 = pos0[3]
+    let w1 = pos1[3]
+    let ratio = d / std.f32.sqrt(dist_sq + NV_EPS)
+    let scale = stiff / (NV_EPS + w0 + w1)
+    let f = (1.0f32 - ratio) * scale
+    let cx = dx * f
+    let cy = dy * f
+    let cz = dz * f
+    pos0[0] += cx * w0
+    pos0[1] += cy * w0
+    pos0[2] += cz * w0
+    imp0[0] += cx * w0
+    imp0[1] += cy * w0
+    imp0[2] += cz * w0
+    cloth1.current_particles.items[p1_idx] = [pos1[0] - cx * w1, pos1[1] - cy * w1, pos1[2] - cz * w1, pos1[3]]
+    cloth1.previous_particles.items[p1_idx] = [imp1[0] - cx * w1, imp1[1] - cy * w1, imp1[2] - cz * w1, imp1[3]]
+}
+
+priv fn nv_resolve_inter_pair(
+    mut cloths: Map<u64, NvCloth>,
+    j: u64,
+    cloth0_idx: u64,
+    mut pos0: [f32; 4],
+    mut imp0: [f32; 4],
+    num_cloths: u64,
+    d: f32,
+    d_sq: f32,
+    stiff: f32,
+    sims: [NvSimulatedCloth],
+    scratch: NvInterScratch,
+) {
+    let ci1 = scratch.sorted_indices[j].to_u64()
+    let cloth1_idx = scratch.cand_cloth[ci1]
+    if !scratch.overlap_matrix[cloth0_idx * num_cloths + cloth1_idx] { return }
+    let p1_idx = scratch.cand_particle[ci1]
+    let c1_va = sims[cloth1_idx].cloth_va
+    let .Some(c1) = cloths.remove(c1_va) else { return }
+    nv_resolve_inter_pair_cloth(mut c1, p1_idx, mut pos0, mut imp0, d, d_sq, stiff)
+    cloths.insert(c1_va, move c1)
+}
+
+priv fn nv_inter_collect_candidates(
+    mut cloth_a: NvCloth,
+    idx_a: u64,
+    a_pose: NvPose,
+    imp_inv_scale: f32,
+    overlap_boxes: [NvBounds],
+    mut world_bounds: NvBounds,
+    mut cand_cloth: Vec<u64>,
+    mut cand_particle: Vec<u64>,
+) {
+    let n_particles = min_u64(cloth_a.current_particles.items.len(), cloth_a.previous_particles.items.len())
+    let use_subset = !cloth_a.self_collision_indices.is_empty()
+    let active_count = if use_subset { cloth_a.self_collision_indices.len() } else { n_particles }
+    let nb = overlap_boxes.len()
+
+    for k in 0u64..active_count {
+        let p_idx = if use_subset { cloth_a.self_collision_indices[k].to_u64() } else { k }
+        if p_idx >= n_particles { continue }
+        let cur = cloth_a.current_particles.items[p_idx]
+        let inside_any = for bi in 0u64..nb {
+            let bx = overlap_boxes[bi]
+            if cur[0] >= bx.lo[0]
+                && cur[1] >= bx.lo[1]
+                && cur[2] >= bx.lo[2]
+                && cur[0] <= bx.hi[0]
+                && cur[1] <= bx.hi[1]
+                && cur[2] <= bx.hi[2]
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !inside_any { continue }
+        let prev = cloth_a.previous_particles.items[p_idx]
+        let cur_w = nv_pose_transform_point(a_pose, nv_v4_xyz(cur))
+        let vel_local = nv_v3_scale(nv_v3_sub(nv_v4_xyz(cur), nv_v4_xyz(prev)), imp_inv_scale)
+        let vel_w = nv_quat_rotate(a_pose.q, vel_local)
+        cloth_a.current_particles.items[p_idx] = [cur_w[0], cur_w[1], cur_w[2], cur[3]]
+        cloth_a.previous_particles.items[p_idx] = [vel_w[0], vel_w[1], vel_w[2], prev[3]]
+        world_bounds.lo = nv_v3_min(world_bounds.lo, cur_w)
+        world_bounds.hi = nv_v3_max(world_bounds.hi, cur_w)
+        cand_cloth.push(idx_a)
+        cand_particle.push(p_idx)
+    }
+}
+
+priv fn nv_inter_collision_run(
+    mut st: Middleware2State,
+    mut solver: NvClothSolver,
+) needs { Middleware2Host } {
+    let d = solver.inter_collision_distance
+    let stiff = solver.inter_collision_stiffness
+    let nb_iters = solver.inter_collision_iterations
+    let filter = solver.inter_collision_filter
+    let num_cloths = solver.simulated_cloths.len()
+    if nb_iters == 0u32 || !(d > 0.0f32 && std.f32.is_finite(d)) || filter == 0u64 || num_cloths < 2u64 {
+        return
+    }
+    let d_sq = d * d
+    let d3: [f32; 3] = [d, d, d]
+    let eps3: [f32; 3] = [NV_EPS, NV_EPS, NV_EPS]
+    let zero4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    for _iter in 0u32..nb_iters {
+        solver.inter_scratch.world_bounds.clear()
+        solver.inter_scratch.sorted_cloths.clear()
+        let union_lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+        let union_hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+
+        for i in 0u64..num_cloths {
+            let c_va = solver.simulated_cloths[i].cloth_va
+            let wb = if st.nvcloth.cloths.get_view(c_va) is .Some(cloth) {
+                let ext = nv_v3_add(cloth.bbox_scale, d3)
+                nv_transform_aabb(cloth.target_motion, cloth.bbox_center, ext)
+            } else {
+                nv_bounds_zero()
+            }
+            union_lo = nv_v3_min(union_lo, wb.lo)
+            union_hi = nv_v3_max(union_hi, wb.hi)
+            solver.inter_scratch.world_bounds.push(wb)
+            solver.inter_scratch.sorted_cloths.push(i)
+        }
+
+        let cloth_sweep_axis = nv_longest_axis(nv_v3_sub(union_hi, union_lo))
+        let sorted_tmp = std.mem.replace(mut solver.inter_scratch.sorted_cloths, [])
+        nv_sort_cloth_indices(mut sorted_tmp, solver.inter_scratch.world_bounds.view_of(), cloth_sweep_axis)
+        solver.inter_scratch.sorted_cloths = move sorted_tmp
+
+        solver.inter_scratch.overlap_matrix.clear()
+        nv_vec_resize_bool(mut solver.inter_scratch.overlap_matrix, num_cloths * num_cloths, false)
+        solver.inter_scratch.cand_cloth.clear()
+        solver.inter_scratch.cand_particle.clear()
+        let world_bounds = NvBounds {
+            lo: [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+            hi: [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+        }
+
+        for si in 0u64..num_cloths {
+            let idx_a = solver.inter_scratch.sorted_cloths[si]
+            let cloth_a_va = solver.simulated_cloths[idx_a].cloth_va
+            let imp_scale = solver.simulated_cloths[idx_a].inv_num_iterations
+            let has_a = false
+            let a_pose = nv_pose_identity()
+            let a_user = 0u64
+            let a_center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let a_scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            if st.nvcloth.cloths.get_view(cloth_a_va) is .Some(ca) {
+                has_a = true
+                a_pose = ca.target_motion
+                a_user = ca.user_data
+                a_center = ca.bbox_center
+                a_scale = ca.bbox_scale
+            }
+            if !has_a { continue }
+            let a_inv = nv_pose_inverse(a_pose)
+            let a_ext = nv_v3_add(a_scale, d3)
+            let a_lo = nv_v3_sub(a_center, a_ext)
+            let a_hi = nv_v3_add(a_center, a_ext)
+            let axis_min = solver.inter_scratch.world_bounds[idx_a].lo[cloth_sweep_axis]
+            let axis_max = solver.inter_scratch.world_bounds[idx_a].hi[cloth_sweep_axis]
+
+            let start_j = 0u64
+            while start_j < num_cloths
+                && solver.inter_scratch.world_bounds[solver.inter_scratch.sorted_cloths[start_j]].hi[cloth_sweep_axis]
+                    < axis_min
+            {
+                start_j += 1u64
+            }
+
+            solver.inter_scratch.overlap_boxes.clear()
+            let sj = start_j
+            while sj < num_cloths {
+                if sj != si {
+                    let idx_b = solver.inter_scratch.sorted_cloths[sj]
+                    if solver.inter_scratch.world_bounds[idx_b].lo[cloth_sweep_axis] > axis_max {
+                        break
+                    }
+                    let cloth_b_va = solver.simulated_cloths[idx_b].cloth_va
+                    let has_b = false
+                    let b_pose = nv_pose_identity()
+                    let b_user = 0u64
+                    let b_center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let b_scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    if st.nvcloth.cloths.get_view(cloth_b_va) is .Some(cb) {
+                        has_b = true
+                        b_pose = cb.target_motion
+                        b_user = cb.user_data
+                        b_center = cb.bbox_center
+                        b_scale = cb.bbox_scale
+                    }
+                    if has_b {
+                        let pass = match host_call_guest8(
+                            filter,
+                            a_user,
+                            b_user,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                        ) {
+                            .Some(v) => low_u8(v) != 0u8
+                            .None => false
+                        }
+                        if pass {
+                            solver.inter_scratch.overlap_matrix[idx_a * num_cloths + idx_b] = true
+                            let b_in_a = nv_pose_mul(a_inv, b_pose)
+                            let bb = nv_transform_aabb(b_in_a, b_center, nv_v3_add(b_scale, d3))
+                            let ib_lo = nv_v3_max(a_lo, bb.lo)
+                            let ib_hi = nv_v3_min(a_hi, bb.hi)
+                            if ib_lo[0] <= ib_hi[0] && ib_lo[1] <= ib_hi[1] && ib_lo[2] <= ib_hi[2] {
+                                solver.inter_scratch.overlap_boxes.push(NvBounds { lo: ib_lo, hi: ib_hi })
+                            }
+                        }
+                    }
+                }
+                sj += 1u64
+            }
+
+            if solver.inter_scratch.overlap_boxes.is_empty() { continue }
+            let imp_inv_scale = if imp_scale > NV_EPS { 1.0f32 / imp_scale } else { 1.0f32 }
+            if st.nvcloth.cloths.remove(cloth_a_va) is .Some(cloth_a) {
+                nv_inter_collect_candidates(
+                    mut cloth_a,
+                    idx_a,
+                    a_pose,
+                    imp_inv_scale,
+                    solver.inter_scratch.overlap_boxes.view_of(),
+                    mut world_bounds,
+                    mut solver.inter_scratch.cand_cloth,
+                    mut solver.inter_scratch.cand_particle,
+                )
+                st.nvcloth.cloths.insert(cloth_a_va, move cloth_a)
+            }
+        }
+
+        let num_cands = solver.inter_scratch.cand_cloth.len()
+        if num_cands >= 2u64 {
+            let edge = nv_v3_max(nv_v3_sub(world_bounds.hi, world_bounds.lo), eps3)
+            let sweep_axis = nv_longest_axis(edge)
+            let h0 = (sweep_axis + 1u64) % 3u64
+            let h1 = (sweep_axis + 2u64) % 3u64
+
+            let cell: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            cell[h0] = std.f32.max(d, edge[h0] / 253.0f32)
+            cell[h1] = std.f32.max(d, edge[h1] / 253.0f32)
+            cell[sweep_axis] = edge[sweep_axis] / 65533.0f32
+
+            let grid_scale: [f32; 3] = [1.0f32 / cell[0], 1.0f32 / cell[1], 1.0f32 / cell[2]]
+            let grid_bias: [f32; 3] = [
+                (-world_bounds.lo[0]) * grid_scale[0] + 1.0f32,
+                (-world_bounds.lo[1]) * grid_scale[1] + 1.0f32,
+                (-world_bounds.lo[2]) * grid_scale[2] + 1.0f32,
+            ]
+            let grid_max: [f32; 3] = [254.0f32, 254.0f32, 254.0f32]
+            grid_max[sweep_axis] = 65534.0f32
+
+            solver.inter_scratch.keys.clear()
+            solver.inter_scratch.keys.reserve(num_cands)
+            for i in 0u64..num_cands {
+                let c_va = solver.simulated_cloths[solver.inter_scratch.cand_cloth[i]].cloth_va
+                let p_idx = solver.inter_scratch.cand_particle[i]
+                let pos = if st.nvcloth.cloths.get_view(c_va) is .Some(cc) {
+                    if p_idx < cc.current_particles.items.len() { cc.current_particles.items[p_idx] } else { zero4 }
+                } else {
+                    zero4
+                }
+                let c: [u32; 3] = [0u32, 0u32, 0u32]
+                for a in 0u64..3u64 {
+                    let kf = pos[a] * grid_scale[a] + grid_bias[a]
+                    let clamped = if std.f32.is_finite(kf) { f32_clamp(kf, 1.0f32, grid_max[a]) } else { 1.0f32 }
+                    c[a] = std.f32.to_u32_sat(std.f32.floor(clamped))
+                }
+                solver.inter_scratch.keys.push(c[sweep_axis] | (c[h0] << 16u32) | (c[h1] << 24u32))
+            }
+
+            nv_radix_sort_indices(
+                solver.inter_scratch.keys.view_of(),
+                mut solver.inter_scratch.sorted_indices,
+                mut solver.inter_scratch.scratch_indices,
+            )
+
+            solver.inter_scratch.sorted_keys.clear()
+            solver.inter_scratch.sorted_keys.reserve(num_cands + 1u64)
+            for i in 0u64..num_cands {
+                solver.inter_scratch.sorted_keys.push(
+                    solver.inter_scratch.keys[solver.inter_scratch.sorted_indices[i].to_u64()],
+                )
+            }
+            solver.inter_scratch.sorted_keys.push(std.u32.MAX)
+
+            let bucket_dist = std.f32.to_u32_sat(
+                2.0f32 + f32_clamp(std.f32.floor(grid_scale[sweep_axis] * d), 0.0f32, 65535.0f32),
+            )
+            let k_first: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+            let k_last: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+
+            for i in 0u64..num_cands {
+                let ci0 = solver.inter_scratch.sorted_indices[i].to_u64()
+                let cloth0_idx = solver.inter_scratch.cand_cloth[ci0]
+                let p0_idx = solver.inter_scratch.cand_particle[ci0]
+                let c0_va = solver.simulated_cloths[cloth0_idx].cloth_va
+                let pos0 = zero4
+                let imp0 = zero4
+                if st.nvcloth.cloths.get_view(c0_va) is .Some(c0) {
+                    if p0_idx < c0.current_particles.items.len() {
+                        pos0 = c0.current_particles.items[p0_idx]
+                    }
+                    if p0_idx < c0.previous_particles.items.len() {
+                        imp0 = c0.previous_particles.items[p0_idx]
+                    }
+                }
+
+                let key = solver.inter_scratch.sorted_keys[i]
+                let first_key = key - min_u32(bucket_dist, key & 0xFFFFu32)
+                let last_key = min_u32(sat_add_u32(key, bucket_dist), key | 0xFFFFu32)
+
+                while solver.inter_scratch.sorted_keys[k_last[0]] < last_key {
+                    k_last[0] += 1u64
+                }
+                let j0 = i + 1u64
+                while j0 < k_last[0] {
+                    nv_resolve_inter_pair(
+                        mut st.nvcloth.cloths,
+                        j0,
+                        cloth0_idx,
+                        mut pos0,
+                        mut imp0,
+                        num_cloths,
+                        d,
+                        d_sq,
+                        stiff,
+                        solver.simulated_cloths.view_of(),
+                        solver.inter_scratch,
+                    )
+                    j0 += 1u64
+                }
+                for k in 1u64..5u64 {
+                    let fk = sat_add_u32(first_key, NV_KEY_OFFSETS[k])
+                    let lk = sat_add_u32(last_key, NV_KEY_OFFSETS[k])
+                    while solver.inter_scratch.sorted_keys[k_first[k]] < fk {
+                        k_first[k] += 1u64
+                    }
+                    while solver.inter_scratch.sorted_keys[k_last[k]] < lk {
+                        k_last[k] += 1u64
+                    }
+                    let jk = k_first[k]
+                    while jk < k_last[k] {
+                        nv_resolve_inter_pair(
+                            mut st.nvcloth.cloths,
+                            jk,
+                            cloth0_idx,
+                            mut pos0,
+                            mut imp0,
+                            num_cloths,
+                            d,
+                            d_sq,
+                            stiff,
+                            solver.simulated_cloths.view_of(),
+                            solver.inter_scratch,
+                        )
+                        jk += 1u64
+                    }
+                }
+
+                if st.nvcloth.cloths.remove(c0_va) is .Some(c0_mut) {
+                    if p0_idx < c0_mut.current_particles.items.len() {
+                        c0_mut.current_particles.items[p0_idx] = pos0
+                    }
+                    if p0_idx < c0_mut.previous_particles.items.len() {
+                        c0_mut.previous_particles.items[p0_idx] = imp0
+                    }
+                    st.nvcloth.cloths.insert(c0_va, move c0_mut)
+                }
+            }
+        }
+
+        for i in 0u64..num_cands {
+            let c_idx = solver.inter_scratch.cand_cloth[i]
+            let p_idx = solver.inter_scratch.cand_particle[i]
+            let c_va = solver.simulated_cloths[c_idx].cloth_va
+            let imp_scale = solver.simulated_cloths[c_idx].inv_num_iterations
+            if st.nvcloth.cloths.remove(c_va) is .Some(cloth) {
+                if p_idx < cloth.current_particles.items.len() && p_idx < cloth.previous_particles.items.len() {
+                    let a_inv = nv_pose_inverse(cloth.target_motion)
+                    let cur_w = cloth.current_particles.items[p_idx]
+                    let imp_w = cloth.previous_particles.items[p_idx]
+                    let local_cur = nv_pose_transform_point(a_inv, nv_v4_xyz(cur_w))
+                    let local_vel = nv_quat_rotate(a_inv.q, nv_v3_scale(nv_v4_xyz(imp_w), imp_scale))
+                    let local_prev = nv_v3_sub(local_cur, local_vel)
+                    cloth.current_particles.items[p_idx] = [local_cur[0], local_cur[1], local_cur[2], cur_w[3]]
+                    cloth.previous_particles.items[p_idx] = [
+                        local_prev[0],
+                        local_prev[1],
+                        local_prev[2],
+                        std.f32.max(imp_w[3], 0.0f32),
+                    ]
+                }
+                st.nvcloth.cloths.insert(c_va, move cloth)
+            }
+        }
+    }
+}

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/tbbmalloc.rs.
+
+/// Pure-Blood `tbbmalloc.dll` / `tbb.dll` / `tbb12.dll` (oneTBB scalable
+/// allocator, `9` exports) backed by `Middleware2State`'s aligned `GuestHeap`
+/// with optional delegation to `Middleware2Host.host_heap_*` for unaligned
+/// cross-DLL allocations.
+namespace win32_t3_middleware_2
+
+/// Reported oneTBB runtime interface version (`2021.13`).
+pub const TBB_RUNTIME_INTERFACE_VERSION: i32 = 12130
+
+/// `scalable_malloc(size) -> ptr`.
+pub fn tbb_scalable_malloc(
+    mut st: Middleware2State,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    mw_heap_alloc(mut st, max_u64(size, 16u64), false)
+}
+
+/// `scalable_calloc(num, size) -> ptr`.
+pub fn tbb_scalable_calloc(
+    mut st: Middleware2State,
+    num: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(bytes) = checked_mul_u64(num, size) else { return 0u64 }
+    mw_heap_alloc(mut st, max_u64(bytes, 16u64), true)
+}
+
+/// `scalable_aligned_malloc(size, alignment) -> ptr`.
+///
+/// Tracks exact requested `size` (including `0`) and power-of-two `alignment`
+/// inside `st.local_allocs` so `scalable_msize` returns exact sizes and foreign
+/// pointers are never probed out of bounds.
+pub fn tbb_scalable_aligned_malloc(
+    mut st: Middleware2State,
+    size: u64,
+    alignment: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !is_pow2_u64(alignment) { return 0u64 }
+    let eff_align = max_u64(alignment, 8u64)
+    mw_alloc_aligned(mut st, size, eff_align, false)
+}
+
+/// `scalable_free(ptr)`.
+pub fn tbb_scalable_free(
+    mut st: Middleware2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    mw_heap_free(mut st, ptr)
+}
+
+/// `scalable_aligned_free(ptr)`.
+pub fn tbb_scalable_aligned_free(
+    mut st: Middleware2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    mw_heap_free(mut st, ptr)
+}
+
+/// `scalable_aligned_realloc(ptr, size, alignment) -> ptr`.
+pub fn tbb_scalable_aligned_realloc(
+    mut st: Middleware2State,
+    ptr: u64,
+    size: u64,
+    alignment: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if !is_pow2_u64(alignment) { return 0u64 }
+    if ptr == 0u64 {
+        return tbb_scalable_aligned_malloc(mut st, size, alignment)
+    }
+    if size == 0u64 {
+        tbb_scalable_aligned_free(mut st, ptr)
+        return 0u64
+    }
+    let .Some(old_size) = mw_heap_size(st, ptr) else { return 0u64 }
+    let new_ptr = tbb_scalable_aligned_malloc(mut st, size, alignment)
+    if new_ptr == 0u64 { return 0u64 }
+    let copy_len = min_u64(old_size, size)
+    if copy_len > 0u64 {
+        let _ = guest_copy(new_ptr, ptr, copy_len)
+    }
+    tbb_scalable_aligned_free(mut st, ptr)
+    new_ptr
+}
+
+/// `scalable_realloc(ptr, size) -> ptr`.
+pub fn tbb_scalable_realloc(
+    mut st: Middleware2State,
+    ptr: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if ptr == 0u64 {
+        return tbb_scalable_malloc(mut st, size)
+    }
+    if mw_alloc_info(st, ptr) is .Some(rec) {
+        if rec.align > 16u64 || rec.user_size != max_u64(rec.user_size, 16u64) {
+            return tbb_scalable_aligned_realloc(mut st, ptr, size, rec.align)
+        }
+    }
+    if size == 0u64 {
+        tbb_scalable_free(mut st, ptr)
+        return 0u64
+    }
+    mw_heap_realloc(mut st, ptr, max_u64(size, 16u64))
+}
+
+/// `scalable_msize(ptr) -> size_t`.
+pub fn tbb_scalable_msize(
+    st: Middleware2State,
+    ptr: u64,
+) -> u64 needs { Middleware2Host } {
+    mw_heap_size(st, ptr) ?? 0u64
+}
+
+/// Dispatch sorted `tbbmalloc.dll` export IDs `0..9`.
+pub fn tbbmalloc_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    match local_id {
+        0u64 => ret_i32(TBB_RUNTIME_INTERFACE_VERSION)
+        1u64 => {
+            tbb_scalable_aligned_free(mut st, a.rcx)
+            ret_void()
+        }
+        2u64 => ret_u64(tbb_scalable_aligned_malloc(mut st, a.rcx, a.rdx))
+        3u64 => ret_u64(tbb_scalable_aligned_realloc(mut st, a.rcx, a.rdx, a.r8))
+        4u64 => ret_u64(tbb_scalable_calloc(mut st, a.rcx, a.rdx))
+        5u64 => {
+            tbb_scalable_free(mut st, a.rcx)
+            ret_void()
+        }
+        6u64 => ret_u64(tbb_scalable_malloc(mut st, a.rcx))
+        7u64 => ret_u64(tbb_scalable_msize(st, a.rcx))
+        8u64 => ret_u64(tbb_scalable_realloc(mut st, a.rcx, a.rdx))
+        _ => ret_u64(0u64)
+    }
+}

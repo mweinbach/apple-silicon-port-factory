@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust sources:
+// crates/win32-rt/src/misc/physxcommon_64.rs and
+// crates/win32-rt/src/misc/physx3common_x64.rs (CmCollection / PsHashBase).
+
+/// Pure-Blood `physxcommon_64.dll` (`PxCreateCollection`, `PxGetFoundation`,
+/// `2` exports). Delegates `PxCreateCollection` to
+/// `Middleware2Host.create_physx_collection` when wired to a sibling
+/// `physx3common_x64` package, and otherwise allocates an ABI-compatible
+/// `0x78`-byte `CmCollection` (`PsHashBase` + 16-slot vtable) backed by
+/// `px_allocator_allocate` / `px_allocator_deallocate`.
+namespace win32_t3_middleware_2
+
+priv const HASH_EOL: u32 = 0xFFFF_FFFFu32
+priv const CM_COLLECTION_SIZE: u64 = 0x78u64
+priv const CM_OFF_IDS: u64 = 0x08u64
+priv const CM_OFF_OBJECTS: u64 = 0x40u64
+
+// `PsHashBase` field offsets (`0x38` bytes).
+priv const HB_OFF_BUFFER: u64 = 0x00u64
+priv const HB_OFF_ENTRIES: u64 = 0x08u64
+priv const HB_OFF_NEXT: u64 = 0x10u64
+priv const HB_OFF_HASH: u64 = 0x18u64
+priv const HB_OFF_CAP: u64 = 0x20u64
+priv const HB_OFF_HASH_SIZE: u64 = 0x24u64
+priv const HB_OFF_LOAD: u64 = 0x28u64
+priv const HB_OFF_FREE_LIST: u64 = 0x2cu64
+priv const HB_OFF_TIMESTAMP: u64 = 0x30u64
+priv const HB_OFF_COUNT: u64 = 0x34u64
+
+// Vtable thunk offsets relative to `VTHUNK_PXCOMMON_BASE` (16 slots).
+priv const VT_COL_ADD_COL: u64 = 0u64
+priv const VT_COL_ADD_OBJ: u64 = 1u64
+priv const VT_COL_REM_COL: u64 = 2u64
+priv const VT_COL_REM_OBJ: u64 = 3u64
+priv const VT_COL_CONTAINS: u64 = 4u64
+priv const VT_COL_ADD_ID: u64 = 5u64
+priv const VT_COL_REM_ID: u64 = 6u64
+priv const VT_COL_GET_NB_OBJS: u64 = 7u64
+priv const VT_COL_GET_OBJ: u64 = 8u64
+priv const VT_COL_GET_OBJS: u64 = 9u64
+priv const VT_COL_FIND: u64 = 10u64
+priv const VT_COL_GET_NB_IDS: u64 = 11u64
+priv const VT_COL_GET_IDS: u64 = 12u64
+priv const VT_COL_GET_ID: u64 = 13u64
+priv const VT_COL_RELEASE: u64 = 14u64
+priv const VT_COL_DTOR: u64 = 15u64
+
+priv fn col_vt(k: u64) -> u64 { vthunk_va(VTHUNK_PXCOMMON_BASE + k) }
+
+priv fn ensure_collection_vtbl(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.physx.collection_vtbl_va != 0u64 { return st.physx.collection_vtbl_va }
+    let va = mw_alloc_vtbl(mut st, [
+        col_vt(VT_COL_ADD_COL),
+        col_vt(VT_COL_ADD_OBJ),
+        col_vt(VT_COL_REM_COL),
+        col_vt(VT_COL_REM_OBJ),
+        col_vt(VT_COL_CONTAINS),
+        col_vt(VT_COL_ADD_ID),
+        col_vt(VT_COL_REM_ID),
+        col_vt(VT_COL_GET_NB_OBJS),
+        col_vt(VT_COL_GET_OBJ),
+        col_vt(VT_COL_GET_OBJS),
+        col_vt(VT_COL_FIND),
+        col_vt(VT_COL_GET_NB_IDS),
+        col_vt(VT_COL_GET_IDS),
+        col_vt(VT_COL_GET_ID),
+        col_vt(VT_COL_RELEASE),
+        col_vt(VT_COL_DTOR),
+    ])
+    st.physx.collection_vtbl_va = va
+    va
+}
+
+/// Thomas Wang 64-bit hash truncated to 32 bits (`Ps::hash(PxU64)`).
+@overflow(wrap)
+pub fn physx_hash_u64(raw: u64) -> u32 {
+    let k = raw
+    k = k + ((k << 32u32) ^ std.u64.MAX)
+    k = k ^ (k >> 22u32)
+    k = k + ((k << 13u32) ^ std.u64.MAX)
+    k = k ^ (k >> 8u32)
+    k = k + (k << 3u32)
+    k = k ^ (k >> 15u32)
+    k = k + ((k << 27u32) ^ std.u64.MAX)
+    k = k ^ (k >> 31u32)
+    low_u32(k)
+}
+
+/// Thomas Wang 32-bit hash (`Ps::hash(PxU32)`).
+@overflow(wrap)
+pub fn physx_hash_u32(k: u32) -> u32 {
+    let c = ((k << 15u32) ^ 0xFFFF_FFFFu32) + k
+    c = c ^ (c >> 10u32)
+    c = c * 9u32
+    c = c ^ (c >> 6u32)
+    c = ((c << 11u32) ^ 0xFFFF_FFFFu32) + c
+    c ^ (c >> 16u32)
+}
+
+priv fn hb_init(
+    mut st: Middleware2State,
+    h: u64,
+    initial_size: u32,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let _ = guest_zero(h, 0x38u64)
+    let _ = guest_wr_f32(h + HB_OFF_LOAD, 0.75f32)
+    let _ = guest_wr_u32(h + HB_OFF_FREE_LIST, HASH_EOL)
+    if initial_size > 0u32 {
+        hb_reserve(mut st, h, initial_size)
+    }
+}
+
+priv fn hb_reserve(
+    mut st: Middleware2State,
+    h: u64,
+    req_size: u32,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let new_hash_size = if is_pow2_u32(req_size) { req_size } else { next_pow2_u32(req_size) }
+    let load = guest_rd_f32(h + HB_OFF_LOAD) ?? 0.75f32
+    let cap_f = new_hash_size.to_f32() * load
+    let new_cap = if cap_f > 0.0f32 && std.f32.is_finite(cap_f) { cap_f.to_u32() } else { 0u32 }
+    if new_cap == 0u32 { return }
+    let hash_bytes = new_hash_size.to_u64() * 4u64
+    let next_bytes = new_cap.to_u64() * 4u64
+    let .Some(entries_off) = align_up_u64(hash_bytes + next_bytes, 16u64) else { return }
+    let .Some(total) = checked_add_u64(entries_off, new_cap.to_u64() * 16u64) else { return }
+    let tag_va = intern_guest_cstr(mut st, "HashBase")
+    let file_va = intern_guest_cstr(mut st, "PsHashInternals.h")
+    let new_buf = px_allocator_allocate(mut st, 0u64, total, tag_va, file_va, 372)
+    if new_buf == 0u64 { return }
+    let new_hash = new_buf
+    let new_next = new_buf + hash_bytes
+    let new_entries = new_buf + entries_off
+    let _ = guest_fill(new_hash, 0xFFu8, hash_bytes)
+
+    let count = guest_rd_u32(h + HB_OFF_COUNT) ?? 0u32
+    let old_entries = guest_rd_u64(h + HB_OFF_ENTRIES) ?? 0u64
+    let mask = new_hash_size - 1u32
+    if old_entries != 0u64 {
+        for i in 0u32..count {
+            let e_va = old_entries + (i.to_u64() * 16u64)
+            let k = guest_rd_u64(e_va) ?? 0u64
+            let v = guest_rd_u64(e_va + 8u64) ?? 0u64
+            let bucket = (physx_hash_u64(k) & mask).to_u64()
+            let prev_head = guest_rd_u32(new_hash + (bucket * 4u64)) ?? HASH_EOL
+            let _ = guest_wr_u32(new_next + (i.to_u64() * 4u64), prev_head)
+            let _ = guest_wr_u32(new_hash + (bucket * 4u64), i)
+            let dst_e = new_entries + (i.to_u64() * 16u64)
+            let _ = guest_wr_u64(dst_e, k)
+            let _ = guest_wr_u64(dst_e + 8u64, v)
+        }
+    }
+    let j = count
+    while j < new_cap {
+        let nxt = if j + 1u32 < new_cap { j + 1u32 } else { HASH_EOL }
+        let _ = guest_wr_u32(new_next + (j.to_u64() * 4u64), nxt)
+        j += 1u32
+    }
+    let _ = guest_wr_u32(h + HB_OFF_FREE_LIST, if count < new_cap { count } else { HASH_EOL })
+    let old_buf = guest_rd_u64(h + HB_OFF_BUFFER) ?? 0u64
+    if old_buf != 0u64 {
+        px_allocator_deallocate(mut st, 0u64, old_buf)
+    }
+    let _ = guest_wr_u64(h + HB_OFF_BUFFER, new_buf)
+    let _ = guest_wr_u64(h + HB_OFF_HASH, new_hash)
+    let _ = guest_wr_u32(h + HB_OFF_HASH_SIZE, new_hash_size)
+    let _ = guest_wr_u64(h + HB_OFF_NEXT, new_next)
+    let _ = guest_wr_u64(h + HB_OFF_ENTRIES, new_entries)
+    let _ = guest_wr_u32(h + HB_OFF_CAP, new_cap)
+}
+
+priv fn hb_find(h: u64, key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let hash_va = guest_rd_u64(h + HB_OFF_HASH) ?? 0u64
+    let hash_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
+    if hash_va == 0u64 || hash_sz == 0u32 { return 0u64 }
+    let cap = guest_rd_u32(h + HB_OFF_CAP) ?? 0u32
+    let entries_va = guest_rd_u64(h + HB_OFF_ENTRIES) ?? 0u64
+    let next_va = guest_rd_u64(h + HB_OFF_NEXT) ?? 0u64
+    if entries_va == 0u64 || next_va == 0u64 { return 0u64 }
+    let bucket = (physx_hash_u64(key) & (hash_sz - 1u32)).to_u64()
+    let idx = guest_rd_u32(hash_va + (bucket * 4u64)) ?? HASH_EOL
+    let steps = 0u32
+    while idx != HASH_EOL && idx < cap && steps <= cap {
+        let e_va = entries_va + (idx.to_u64() * 16u64)
+        if (guest_rd_u64(e_va) ?? 0u64) == key {
+            return e_va
+        }
+        idx = guest_rd_u32(next_va + (idx.to_u64() * 4u64)) ?? HASH_EOL
+        steps += 1u32
+    }
+    0u64
+}
+
+priv fn hb_insert(
+    mut st: Middleware2State,
+    h: u64,
+    key: u64,
+    val: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let existing = hb_find(h, key)
+    if existing != 0u64 {
+        let _ = guest_wr_u64(existing + 8u64, val)
+        return false
+    }
+    let free_list = guest_rd_u32(h + HB_OFF_FREE_LIST) ?? HASH_EOL
+    let count = guest_rd_u32(h + HB_OFF_COUNT) ?? 0u32
+    let cap = guest_rd_u32(h + HB_OFF_CAP) ?? 0u32
+    if free_list == HASH_EOL || count >= cap {
+        let cur_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
+        let next_sz = if cur_sz == 0u32 { 64u32 } else { wrap_mul_u32(cur_sz, 2u32) }
+        if next_sz == 0u32 { return false }
+        hb_reserve(mut st, h, next_sz)
+    }
+    let new_cap = guest_rd_u32(h + HB_OFF_CAP) ?? 0u32
+    let hash_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
+    let hash_va = guest_rd_u64(h + HB_OFF_HASH) ?? 0u64
+    let next_va = guest_rd_u64(h + HB_OFF_NEXT) ?? 0u64
+    let entries_va = guest_rd_u64(h + HB_OFF_ENTRIES) ?? 0u64
+    let idx = guest_rd_u32(h + HB_OFF_COUNT) ?? 0u32
+    if idx >= new_cap || hash_sz == 0u32 || hash_va == 0u64 || next_va == 0u64 || entries_va == 0u64 {
+        return false
+    }
+    let _ = guest_wr_u32(h + HB_OFF_COUNT, idx + 1u32)
+    let fl = guest_rd_u32(h + HB_OFF_FREE_LIST) ?? HASH_EOL
+    if fl != HASH_EOL {
+        let next_fl = guest_rd_u32(next_va + (idx.to_u64() * 4u64)) ?? HASH_EOL
+        let _ = guest_wr_u32(h + HB_OFF_FREE_LIST, next_fl)
+    }
+    let ts = guest_rd_u32(h + HB_OFF_TIMESTAMP) ?? 0u32
+    let _ = guest_wr_u32(h + HB_OFF_TIMESTAMP, wrap_add_u32(ts, 1u32))
+    let bucket = (physx_hash_u64(key) & (hash_sz - 1u32)).to_u64()
+    let prev_head = guest_rd_u32(hash_va + (bucket * 4u64)) ?? HASH_EOL
+    let _ = guest_wr_u32(next_va + (idx.to_u64() * 4u64), prev_head)
+    let _ = guest_wr_u32(hash_va + (bucket * 4u64), idx)
+    let dst_e = entries_va + (idx.to_u64() * 16u64)
+    let _ = guest_wr_u64(dst_e, key)
+    let _ = guest_wr_u64(dst_e + 8u64, val)
+    true
+}
+
+priv fn hb_erase(h: u64, key: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let count = guest_rd_u32(h + HB_OFF_COUNT) ?? 0u32
+    let hash_va = guest_rd_u64(h + HB_OFF_HASH) ?? 0u64
+    let hash_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
+    let cap = guest_rd_u32(h + HB_OFF_CAP) ?? 0u32
+    let next_va = guest_rd_u64(h + HB_OFF_NEXT) ?? 0u64
+    let entries_va = guest_rd_u64(h + HB_OFF_ENTRIES) ?? 0u64
+    if count == 0u32 || hash_va == 0u64 || hash_sz == 0u32 || next_va == 0u64 || entries_va == 0u64 {
+        return .None
+    }
+    let mask = hash_sz - 1u32
+    let bucket = (physx_hash_u64(key) & mask).to_u64()
+    let prev_slot = hash_va + (bucket * 4u64)
+    let idx = guest_rd_u32(prev_slot) ?? HASH_EOL
+    let steps = 0u32
+    while idx != HASH_EOL && idx < cap && steps <= cap {
+        let e_va = entries_va + (idx.to_u64() * 16u64)
+        let ek = guest_rd_u64(e_va) ?? 0u64
+        if ek == key {
+            let ev = guest_rd_u64(e_va + 8u64) ?? 0u64
+            let after = guest_rd_u32(next_va + (idx.to_u64() * 4u64)) ?? HASH_EOL
+            let _ = guest_wr_u32(prev_slot, after)
+            let last_idx = count - 1u32
+            let _ = guest_wr_u32(h + HB_OFF_COUNT, last_idx)
+            let ts = guest_rd_u32(h + HB_OFF_TIMESTAMP) ?? 0u32
+            let _ = guest_wr_u32(h + HB_OFF_TIMESTAMP, wrap_add_u32(ts, 1u32))
+            if idx != last_idx {
+                let last_va = entries_va + (last_idx.to_u64() * 16u64)
+                let mk = guest_rd_u64(last_va) ?? 0u64
+                let mv = guest_rd_u64(last_va + 8u64) ?? 0u64
+                let _ = guest_wr_u64(e_va, mk)
+                let _ = guest_wr_u64(e_va + 8u64, mv)
+                let last_nxt = guest_rd_u32(next_va + (last_idx.to_u64() * 4u64)) ?? HASH_EOL
+                let _ = guest_wr_u32(next_va + (idx.to_u64() * 4u64), last_nxt)
+                let mb = (physx_hash_u64(mk) & mask).to_u64()
+                let slot = hash_va + (mb * 4u64)
+                let cur = guest_rd_u32(slot) ?? HASH_EOL
+                let msteps = 0u32
+                while cur != HASH_EOL && cur != last_idx && msteps <= cap {
+                    slot = next_va + (cur.to_u64() * 4u64)
+                    cur = guest_rd_u32(slot) ?? HASH_EOL
+                    msteps += 1u32
+                }
+                if cur == last_idx {
+                    let _ = guest_wr_u32(slot, idx)
+                }
+            }
+            let fl = guest_rd_u32(h + HB_OFF_FREE_LIST) ?? HASH_EOL
+            let _ = guest_wr_u32(next_va + (last_idx.to_u64() * 4u64), fl)
+            let _ = guest_wr_u32(h + HB_OFF_FREE_LIST, last_idx)
+            return .Some((ek, ev))
+        }
+        prev_slot = next_va + (idx.to_u64() * 4u64)
+        idx = guest_rd_u32(prev_slot) ?? HASH_EOL
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn col_add_object(
+    mut st: Middleware2State,
+    this_va: u64,
+    obj: u64,
+    id: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 || obj == 0u64 { return }
+    if id != 0u64 {
+        let _ = hb_insert(mut st, this_va + CM_OFF_IDS, id, obj)
+    }
+    let _ = hb_insert(mut st, this_va + CM_OFF_OBJECTS, obj, id)
+}
+
+priv fn col_remove_object(this_va: u64, obj: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || obj == 0u64 { return }
+    if hb_erase(this_va + CM_OFF_OBJECTS, obj) is .Some(pair) {
+        if pair.1 != 0u64 {
+            let _ = hb_erase(this_va + CM_OFF_IDS, pair.1)
+        }
+    }
+}
+
+priv fn col_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va != 0u64 {
+        let ids_buf = guest_rd_u64(this_va + CM_OFF_IDS + HB_OFF_BUFFER) ?? 0u64
+        if ids_buf != 0u64 {
+            px_allocator_deallocate(mut st, 0u64, ids_buf)
+            let _ = guest_wr_u64(this_va + CM_OFF_IDS + HB_OFF_BUFFER, 0u64)
+        }
+        let obj_buf = guest_rd_u64(this_va + CM_OFF_OBJECTS + HB_OFF_BUFFER) ?? 0u64
+        if obj_buf != 0u64 {
+            px_allocator_deallocate(mut st, 0u64, obj_buf)
+            let _ = guest_wr_u64(this_va + CM_OFF_OBJECTS + HB_OFF_BUFFER, 0u64)
+        }
+        if (flags & 1u32) != 0u32 {
+            px_allocator_deallocate(mut st, 0u64, this_va)
+        }
+    }
+    this_va
+}
+
+/// `PxCreateCollection() -> PxCollection*`.
+pub fn px_create_collection(
+    mut st: Middleware2State,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let host_col = Middleware2Host.create_physx_collection()
+    if host_col != 0u64 { return host_col }
+    let vtbl = ensure_collection_vtbl(mut st)
+    if vtbl == 0u64 { return 0u64 }
+    let tag_va = intern_guest_cstr(mut st, "Collection")
+    let file_va = intern_guest_cstr(mut st, "CmCollection.cpp")
+    let ptr = px_allocator_allocate(mut st, 0u64, CM_COLLECTION_SIZE, tag_va, file_va, 216)
+    if ptr == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(ptr, vtbl)
+    hb_init(mut st, ptr + CM_OFF_IDS, 64u32)
+    hb_init(mut st, ptr + CM_OFF_OBJECTS, 64u32)
+    ptr
+}
+
+/// Dispatch sorted `physxcommon_64.dll` export IDs (`0` = `PxCreateCollection`, `1` = `PxGetFoundation`).
+pub fn physx_common_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    _a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    match local_id {
+        0u64 => ret_u64(px_create_collection(mut st))
+        1u64 => ret_u64(px_get_foundation(mut st))
+        _ => ret_u64(0u64)
+    }
+}
+
+/// Dispatch `CmCollection` vtable thunks `0..16`.
+pub fn physx_common_dispatch_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let res = match vtid {
+        VT_COL_ADD_COL => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.rcx != a.rdx {
+                let count = guest_rd_u32(a.rdx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32
+                let entries = guest_rd_u64(a.rdx + CM_OFF_OBJECTS + HB_OFF_ENTRIES) ?? 0u64
+                if entries != 0u64 {
+                    for i in 0u32..count {
+                        let e_va = entries + (i.to_u64() * 16u64)
+                        col_add_object(mut st, a.rcx, guest_rd_u64(e_va) ?? 0u64, guest_rd_u64(e_va + 8u64) ?? 0u64)
+                    }
+                }
+            }
+            ret_void()
+        }
+        VT_COL_ADD_OBJ => {
+            col_add_object(mut st, a.rcx, a.rdx, a.r8)
+            ret_void()
+        }
+        VT_COL_REM_COL => {
+            if a.rcx != 0u64 && a.rdx != 0u64 {
+                if a.rcx == a.rdx {
+                    while (guest_rd_u32(a.rcx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32) > 0u32 {
+                        let entries = guest_rd_u64(a.rcx + CM_OFF_OBJECTS + HB_OFF_ENTRIES) ?? 0u64
+                        if entries == 0u64 { break }
+                        let obj = guest_rd_u64(entries) ?? 0u64
+                        if obj == 0u64 { break }
+                        col_remove_object(a.rcx, obj)
+                    }
+                } else {
+                    let count = guest_rd_u32(a.rdx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32
+                    let entries = guest_rd_u64(a.rdx + CM_OFF_OBJECTS + HB_OFF_ENTRIES) ?? 0u64
+                    if entries != 0u64 {
+                        for i in 0u32..count {
+                            let obj = guest_rd_u64(entries + (i.to_u64() * 16u64)) ?? 0u64
+                            col_remove_object(a.rcx, obj)
+                        }
+                    }
+                }
+            }
+            ret_void()
+        }
+        VT_COL_REM_OBJ => {
+            col_remove_object(a.rcx, a.rdx)
+            ret_void()
+        }
+        VT_COL_CONTAINS => {
+            if a.rcx == 0u64 || a.rdx == 0u64 {
+                ret_u8(0u8)
+            } else {
+                ret_bool(hb_find(a.rcx + CM_OFF_OBJECTS, a.rdx) != 0u64)
+            }
+        }
+        VT_COL_ADD_ID => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.r8 != 0u64 {
+                col_add_object(mut st, a.rcx, a.rdx, a.r8)
+            }
+            ret_void()
+        }
+        VT_COL_REM_ID => {
+            if a.rcx != 0u64 && a.rdx != 0u64 {
+                if hb_erase(a.rcx + CM_OFF_IDS, a.rdx) is .Some(pair) {
+                    let oe = hb_find(a.rcx + CM_OFF_OBJECTS, pair.1)
+                    if oe != 0u64 { let _ = guest_wr_u64(oe + 8u64, 0u64) }
+                }
+            }
+            ret_void()
+        }
+        VT_COL_GET_NB_OBJS => {
+            ret_u32(if a.rcx == 0u64 { 0u32 } else { guest_rd_u32(a.rcx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32 })
+        }
+        VT_COL_GET_OBJ => {
+            let idx = a.u32_arg(1u64)
+            if a.rcx == 0u64 {
+                ret_u64(0u64)
+            } else {
+                let count = guest_rd_u32(a.rcx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32
+                let entries = guest_rd_u64(a.rcx + CM_OFF_OBJECTS + HB_OFF_ENTRIES) ?? 0u64
+                if idx >= count || entries == 0u64 {
+                    ret_u64(0u64)
+                } else {
+                    ret_u64(guest_rd_u64(entries + (idx.to_u64() * 16u64)) ?? 0u64)
+                }
+            }
+        }
+        VT_COL_GET_OBJS => {
+            let buf = a.rdx
+            let buf_sz = a.u32_arg(2u64)
+            let start = a.u32_arg(3u64)
+            if a.rcx == 0u64 || buf == 0u64 || buf_sz == 0u32 {
+                ret_u32(0u32)
+            } else {
+                let total = guest_rd_u32(a.rcx + CM_OFF_OBJECTS + HB_OFF_COUNT) ?? 0u32
+                let entries = guest_rd_u64(a.rcx + CM_OFF_OBJECTS + HB_OFF_ENTRIES) ?? 0u64
+                let dst = 0u32
+                let src = start
+                while entries != 0u64 && src < total && dst < buf_sz {
+                    let v = guest_rd_u64(entries + (src.to_u64() * 16u64)) ?? 0u64
+                    let _ = guest_wr_u64(buf + (dst.to_u64() * 8u64), v)
+                    src += 1u32
+                    dst += 1u32
+                }
+                ret_u32(dst)
+            }
+        }
+        VT_COL_FIND => {
+            if a.rcx == 0u64 || a.rdx == 0u64 {
+                ret_u64(0u64)
+            } else {
+                let e = hb_find(a.rcx + CM_OFF_IDS, a.rdx)
+                ret_u64(if e == 0u64 { 0u64 } else { guest_rd_u64(e + 8u64) ?? 0u64 })
+            }
+        }
+        VT_COL_GET_NB_IDS => {
+            ret_u32(if a.rcx == 0u64 { 0u32 } else { guest_rd_u32(a.rcx + CM_OFF_IDS + HB_OFF_COUNT) ?? 0u32 })
+        }
+        VT_COL_GET_IDS => {
+            let buf = a.rdx
+            let buf_sz = a.u32_arg(2u64)
+            let start = a.u32_arg(3u64)
+            if a.rcx == 0u64 || buf == 0u64 || buf_sz == 0u32 {
+                ret_u32(0u32)
+            } else {
+                let total = guest_rd_u32(a.rcx + CM_OFF_IDS + HB_OFF_COUNT) ?? 0u32
+                let entries = guest_rd_u64(a.rcx + CM_OFF_IDS + HB_OFF_ENTRIES) ?? 0u64
+                let dst = 0u32
+                let src = start
+                while entries != 0u64 && src < total && dst < buf_sz {
+                    let v = guest_rd_u64(entries + (src.to_u64() * 16u64)) ?? 0u64
+                    let _ = guest_wr_u64(buf + (dst.to_u64() * 8u64), v)
+                    src += 1u32
+                    dst += 1u32
+                }
+                ret_u32(dst)
+            }
+        }
+        VT_COL_GET_ID => {
+            if a.rcx == 0u64 || a.rdx == 0u64 {
+                ret_u64(0u64)
+            } else {
+                let e = hb_find(a.rcx + CM_OFF_OBJECTS, a.rdx)
+                ret_u64(if e == 0u64 { 0u64 } else { guest_rd_u64(e + 8u64) ?? 0u64 })
+            }
+        }
+        VT_COL_RELEASE => {
+            if a.rcx != 0u64 { let _ = col_dtor(mut st, a.rcx, 1u32) }
+            ret_void()
+        }
+        VT_COL_DTOR => ret_u64(col_dtor(mut st, a.rcx, a.u32_arg(1u64)))
+        _ => return .None
+    }
+    .Some(res)
+}

@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust sources under crates/win32-rt/src/misc/.
+
+/// Owned `Middleware2State` (with idempotent `.destroy()`), fail-closed
+/// `pub service Middleware2Host` (default `Middleware2Host.Unavailable`),
+/// lazy `PROT_RW` `win32_rt_base.GuestHeap` with tracked aligned allocations,
+/// vtable slab emitter, interned NUL-terminated C-string pool, and
+/// unaligned-safe `port_guest_mem` (`align 1`) readers, writers, and atomics
+/// for `win32_t3_middleware_2`.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Public ABI helpers
+// ---------------------------------------------------------------------------
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Materialize all lazily allocated `.DataPtr` exports (`fixed_address_empty_string`).
+/// Returns the number of materialized data exports (`1` on success, `0` on failure).
+pub fn ensure_data_exports(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let va = proto_ensure_empty_string(mut st)
+    if va != 0u64 { 1u64 } else { 0u64 }
+}
+
+/// Return materialized `.DataPtr` descriptors (`fixed_address_empty_string` once
+/// initialized via `ensure_data_exports` or `register_data_exports`, else `[]`).
+pub fn data_exports(st: Middleware2State) -> Vec<DataExport> {
+    if st.destroyed { return [] }
+    let va = proto_empty_string_va(st)
+    if va == 0u64 { return [] }
+    [DataExport {
+        dll: PROTOBUF_DLL.clone()
+        name: PROTOBUF_EMPTY_STRING_SYMBOL.clone()
+        va
+        size: PROTOBUF_EMPTY_STRING_SIZE
+    }]
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`Middleware2Host`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_t3_middleware_2` to `port-runner`:
+/// - Guest memory accessibility probes (`is_accessible`).
+/// - Re-entrant Win64 guest callback invocation (`call_guest`).
+/// - Optional shared process/UCRT heap delegation (`host_heap_*`).
+/// - OS event and guest thread primitives (`create_manual_reset_event`,
+///   `close_handle`, `set_event`, `reset_event`, `wait_single_object`,
+///   `spawn_thread`, `set_thread_name`, `current_thread_id`,
+///   `exit_current_thread`, `default_stack_size`).
+/// - Optional `physx3common_x64` `PxCreateCollection` handoff and configured
+///   PhysX manifest version (`create_physx_collection`, `physx_configured_version`).
+/// - Optional game-agnostic middleware lifecycle observers
+///   (`physx_on_completion_task`, `cohtml_on_*`, `nvcloth_debug_nan_enabled`,
+///   `report_boundary_nan`, `log_message`).
+///
+/// The default `Middleware2Host.Unavailable` layer fails closed without
+/// executing host callbacks, touching the host filesystem, or fabricating OS
+/// thread/event handles.
+pub service Middleware2Host default Middleware2Host.Unavailable {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn host_heap_alloc(size: u64, zero: bool) -> Option<u64>
+    fn host_heap_realloc(ptr: u64, size: u64) -> Option<u64>
+    fn host_heap_free(ptr: u64) -> bool
+    fn host_heap_size(ptr: u64) -> Option<u64>
+    fn create_manual_reset_event() -> u64
+    fn close_handle(handle: u64) -> bool
+    fn set_event(handle: u64) -> bool
+    fn reset_event(handle: u64) -> bool
+    fn wait_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn spawn_thread(stack_size: u32, fn_ptr: u64, arg: u64, is_runnable: bool) -> Option<(u64, u32)>
+    fn set_thread_name(handle: u64, name: str)
+    fn current_thread_id() -> u64
+    fn exit_current_thread(code: u32)
+    fn default_stack_size() -> u32
+    fn create_physx_collection() -> u64
+    fn physx_configured_version() -> Option<str>
+    fn physx_on_completion_task(task_va: u64, run_fn_va: u64) -> bool
+    fn cohtml_on_first_advance(view_id: u32)
+    fn cohtml_on_advance(view_id: u32, advance_count: u32)
+    fn cohtml_on_register_event(view_id: u32, event_name: str, handler_va: u64)
+    fn cohtml_on_trigger_event(view_id: u32, advance_count: u32, event_name: Option<str>)
+    fn nvcloth_debug_nan_enabled() -> bool
+    fn report_boundary_nan(where_name: str, addr: u64, count: u64, detail: str)
+    fn log_message(level: u32, tag: str, message: str)
+}
+
+/// Default fail-closed `Middleware2Host` layer.
+pub layer Middleware2Host.Unavailable: Middleware2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn call_guest(
+        _target: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn host_heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn host_heap_realloc(_ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn host_heap_free(_ptr: u64) -> bool { false }
+    fn host_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn create_manual_reset_event() -> u64 { 0u64 }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn reset_event(_handle: u64) -> bool { false }
+    fn wait_single_object(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn spawn_thread(_stack_size: u32, _fn_ptr: u64, _arg: u64, _is_runnable: bool) -> Option<(u64, u32)> {
+        .None
+    }
+    fn set_thread_name(_handle: u64, _name: str) {}
+    fn current_thread_id() -> u64 { 0u64 }
+    fn exit_current_thread(_code: u32) {}
+    fn default_stack_size() -> u32 { 0x10_0000u32 }
+    fn create_physx_collection() -> u64 { 0u64 }
+    fn physx_configured_version() -> Option<str> { .None }
+    fn physx_on_completion_task(_task_va: u64, _run_fn_va: u64) -> bool { false }
+    fn cohtml_on_first_advance(_view_id: u32) {}
+    fn cohtml_on_advance(_view_id: u32, _advance_count: u32) {}
+    fn cohtml_on_register_event(_view_id: u32, _event_name: str, _handler_va: u64) {}
+    fn cohtml_on_trigger_event(_view_id: u32, _advance_count: u32, _event_name: Option<str>) {}
+    fn nvcloth_debug_nan_enabled() -> bool { false }
+    fn report_boundary_nan(_where_name: str, _addr: u64, _count: u64, _detail: str) {}
+    fn log_message(_level: u32, _tag: str, _message: str) {}
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`Middleware2State`)
+// ---------------------------------------------------------------------------
+
+/// Metadata tracked for each allocation backed by `Middleware2State.heap`.
+@derive(Copy, Eq, Show)
+pub struct AllocRec {
+    pub raw_va: u64
+    pub user_size: u64
+    pub align: u64
+}
+
+/// Caller-owned runtime state for `win32_t3_middleware_2`.
+///
+/// Claims zero TLS or process-global slots. All package-owned guest memory
+/// (vtables, singletons, interned C strings, `.DataPtr` empty string, and
+/// tracked aligned heap blocks) lives inside a lazily created `PROT_RW`
+/// `win32_rt_base.GuestHeap` and is unmapped on `.destroy()`.
+pub struct Middleware2State {
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_allocs: Map<u64, AllocRec>
+    priv interned_strs: Map<str, u64>
+    priv teardown_errors: u32
+    priv next_local_id: u32
+    pub cohtml: CohtmlState
+    pub physx: PhysxState
+    pub proto: ProtoState
+    pub nvcloth: NvClothState
+}
+
+/// Construct a fresh `Middleware2State` (lazy guest-heap allocation).
+pub fn Middleware2State.new() -> Middleware2State {
+    Middleware2State {
+        destroyed: false
+        heap: .None
+        local_allocs: Map.new()
+        interned_strs: Map.new()
+        teardown_errors: 0u32
+        next_local_id: FIRST_LOCAL_ID
+        cohtml: CohtmlState.new()
+        physx: PhysxState.new()
+        proto: ProtoState.new()
+        nvcloth: NvClothState.new()
+    }
+}
+
+/// Top-level convenience constructor forwarding to `Middleware2State.new()`.
+pub fn new() -> Middleware2State {
+    Middleware2State.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called on `st`.
+pub fn Middleware2State.is_destroyed(st: Middleware2State) -> bool {
+    st.destroyed
+}
+
+/// Return the count of `GuestHeap` teardown errors encountered on `st`.
+pub fn Middleware2State.teardown_error_count(st: Middleware2State) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the number of live local guest-heap blocks tracked by `st`.
+pub fn Middleware2State.live_heap_blocks(mut st: Middleware2State) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+/// Idempotently release all subsystem state and unmap the owned `GuestHeap`.
+pub fn Middleware2State.destroy(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.cohtml = CohtmlState.new()
+    st.physx = PhysxState.new()
+    st.proto = ProtoState.new()
+    st.nvcloth = NvClothState.new()
+    st.local_allocs = Map.new()
+    st.interned_strs = Map.new()
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+    }
+}
+
+/// Allocate the next unique dense `u32` ID (`1..MAX_LOCAL_ID`), or `0` on exhaustion.
+pub fn alloc_local_id(mut st: Middleware2State) -> u32 {
+    if st.destroyed || st.next_local_id >= MAX_LOCAL_ID {
+        return 0u32
+    }
+    let id = st.next_local_id
+    st.next_local_id = id + 1u32
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `PROT_RW` `GuestHeap`, aligned allocator, and optional host delegation
+// ---------------------------------------------------------------------------
+
+priv fn raw_heap_alloc(mut st: Middleware2State, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || size == 0u64 { return 0u64 }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(h) => move h
+        .None => {
+            let ps = port_guest_mem.page_size()
+            let init_sz = if ps < 65536u64 { 65536u64 } else { ps }
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, init_sz, 0u64)) else {
+                return 0u64
+            }
+            move h
+        }
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let va = match (try heap.alloc(flags, size)) {
+        .Ok(ptr) => ptr
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move heap)
+    va
+}
+
+priv fn raw_heap_free(mut st: Middleware2State, raw_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if raw_va == 0u64 || st.destroyed { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    if (try heap.free(raw_va)) is .Err(_) {
+        st.teardown_errors += 1u32
+    }
+    st.heap = .Some(move heap)
+}
+
+/// Allocate `size` bytes (minimum 1-byte backing, `align` power of two) from
+/// the package-owned `GuestHeap` (always `>= 16`-byte aligned).
+pub fn mw_alloc_aligned(
+    mut st: Middleware2State,
+    size: u64,
+    align: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || !is_pow2_u64(align) { return 0u64 }
+    let eff_align = max_u64(align, 8u64)
+    let backing = max_u64(size, 1u64)
+    if eff_align <= 16u64 {
+        let raw = raw_heap_alloc(mut st, backing, zero)
+        if raw == 0u64 { return 0u64 }
+        st.local_allocs.insert(raw, AllocRec { raw_va: raw, user_size: size, align: eff_align })
+        return raw
+    }
+    let .Some(total) = checked_add_u64(backing, eff_align) else { return 0u64 }
+    let raw = raw_heap_alloc(mut st, total, zero)
+    if raw == 0u64 { return 0u64 }
+    let .Some(aligned) = align_up_u64(raw, eff_align) else {
+        raw_heap_free(mut st, raw)
+        return 0u64
+    }
+    st.local_allocs.insert(aligned, AllocRec { raw_va: raw, user_size: size, align: eff_align })
+    aligned
+}
+
+/// Allocate `size` bytes (16-byte aligned) from the package-owned `GuestHeap`.
+pub fn mw_alloc(mut st: Middleware2State, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    mw_alloc_aligned(mut st, size, 16u64, zero)
+}
+
+/// Free a block previously returned by `mw_alloc` / `mw_alloc_aligned`.
+/// Returns `true` iff `va` was owned by `st.local_allocs`.
+pub fn mw_free(mut st: Middleware2State, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return false }
+    let .Some(rec) = st.local_allocs.remove(va) else { return false }
+    raw_heap_free(mut st, rec.raw_va)
+    true
+}
+
+/// Query exact requested `AllocRec` for a block in `st.local_allocs`.
+pub fn mw_alloc_info(st: Middleware2State, va: u64) -> Option<AllocRec> {
+    if va == 0u64 || st.destroyed { return .None }
+    st.local_allocs.get_cloned(va)
+}
+
+/// Query exact requested byte size for a block in `st.local_allocs`.
+pub fn mw_msize(st: Middleware2State, va: u64) -> Option<u64> {
+    match mw_alloc_info(st, va) {
+        .Some(rec) => .Some(rec.user_size)
+        .None => .None
+    }
+}
+
+/// Reallocate a block in `st.local_allocs` with `new_align` (preserving `min(old, new)` bytes).
+pub fn mw_realloc_aligned(
+    mut st: Middleware2State,
+    va: u64,
+    new_size: u64,
+    new_align: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || !is_pow2_u64(new_align) { return 0u64 }
+    if va == 0u64 {
+        return mw_alloc_aligned(mut st, new_size, new_align, zero)
+    }
+    if new_size == 0u64 {
+        let _ = mw_free(mut st, va)
+        return 0u64
+    }
+    let .Some(old_rec) = mw_alloc_info(st, va) else { return 0u64 }
+    let new_va = mw_alloc_aligned(mut st, new_size, new_align, zero)
+    if new_va == 0u64 { return 0u64 }
+    let copy_len = min_u64(old_rec.user_size, new_size)
+    if copy_len > 0u64 {
+        let _ = guest_copy(new_va, va, copy_len)
+    }
+    let _ = mw_free(mut st, va)
+    new_va
+}
+
+/// Allocate via `Middleware2Host.host_heap_alloc` when wired, else local `GuestHeap`.
+pub fn mw_heap_alloc(
+    mut st: Middleware2State,
+    size: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if st.destroyed { return 0u64 }
+    if Middleware2Host.host_heap_alloc(size, zero) is .Some(va) {
+        return va
+    }
+    mw_alloc(mut st, size, zero)
+}
+
+/// Free either a locally-tracked `GuestHeap` block or delegate to `Middleware2Host`.
+pub fn mw_heap_free(
+    mut st: Middleware2State,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if va == 0u64 { return }
+    if mw_free(mut st, va) { return }
+    let _ = Middleware2Host.host_heap_free(va)
+}
+
+/// Query block size from local `GuestHeap` first, then `Middleware2Host`.
+pub fn mw_heap_size(
+    st: Middleware2State,
+    va: u64,
+) -> Option<u64> needs { Middleware2Host } {
+    if va == 0u64 { return .None }
+    if mw_msize(st, va) is .Some(sz) { return .Some(sz) }
+    Middleware2Host.host_heap_size(va)
+}
+
+/// Reallocate from local `GuestHeap` first, then `Middleware2Host`.
+pub fn mw_heap_realloc(
+    mut st: Middleware2State,
+    va: u64,
+    new_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if va == 0u64 { return mw_heap_alloc(mut st, new_size, false) }
+    if new_size == 0u64 {
+        mw_heap_free(mut st, va)
+        return 0u64
+    }
+    if mw_alloc_info(st, va) is .Some(rec) {
+        return mw_realloc_aligned(mut st, va, new_size, rec.align, false)
+    }
+    Middleware2Host.host_heap_realloc(va, new_size) ?? 0u64
+}
+
+/// Allocate and populate a guest-visible `u64` vtable array in `st.heap`.
+pub fn mw_alloc_vtbl(
+    mut st: Middleware2State,
+    entries: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = entries.len()
+    if n == 0u64 || st.destroyed { return 0u64 }
+    let va = mw_alloc_aligned(mut st, n * 8u64, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        let _ = guest_wr_u64(va + (i * 8u64), entries[i])
+    }
+    va
+}
+
+/// Intern a NUL-terminated UTF-8/ASCII C string inside `st.heap`.
+pub fn intern_guest_cstr(
+    mut st: Middleware2State,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.interned_strs.get_cloned_str(text) is .Some(va) {
+        return va
+    }
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add_u64(raw.len(), 1u64) else { return 0u64 }
+    let va = mw_alloc(mut st, need, true)
+    if va == 0u64 { return 0u64 }
+    if raw.len() > 0u64 {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = (try port_guest_mem.wr_u8(va + raw.len(), 0u8)).is_ok()
+    st.interned_strs.insert(text.clone(), va)
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len - 1u64).is_some()
+}
+
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { Middleware2Host } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    Middleware2Host.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_i16(addr: u64) -> Option<i16> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u16(addr) {
+        .Some(v) => .Some(v.to_i16())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u32(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    match guest_rd_u64(addr) {
+        .Some(v) => .Some(v.cast_signed())
+        .None => .None
+    }
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+pub fn guest_rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_f64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_f64(addr, v)).is_ok()
+}
+
+pub fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(dst, len) || !guest_span_ok(src, len) { return false }
+    (try port_guest_mem.copy(dst, src, len)).is_ok()
+}
+
+pub fn guest_move(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(dst, len) || !guest_span_ok(src, len) { return false }
+    (try port_guest_mem.move_bytes(dst, src, len)).is_ok()
+}
+
+pub fn guest_zero(dst: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(dst, len) { return false }
+    (try port_guest_mem.zero(dst, len)).is_ok()
+}
+
+pub fn guest_fill(dst: u64, byte: u8, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(dst, len) { return false }
+    (try port_guest_mem.fill(dst, byte, len)).is_ok()
+}
+
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut out.view_of_mut())) else { return .None }
+    .Some(move out)
+}
+
+pub fn guest_rd_bytes_checked(
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_ok(addr, len, false) { return .None }
+    guest_rd_bytes(addr, len)
+}
+
+pub fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !guest_span_ok(addr, n) { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+pub fn guest_rd_cstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, MAX_GUEST_CSTR_BYTES)).ok()
+}
+
+pub fn guest_rd_cstr_bytes_max(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_bytes(addr, max_bytes)).ok()
+}
+
+/// Atomic 32-bit saturating decrement on `addr` (aligned atomic CAS, else unaligned fallback).
+/// Returns the previous value before decrement.
+pub fn guest_atomic_sat_sub_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return 1u32 }
+    if (addr & 3u64) == 0u64 {
+        let .Ok(cur_v) = (try port_guest_mem.atomic_load_u32(addr, .Acquire)) else { return 1u32 }
+        let expected = cur_v
+        loop {
+            let desired = sat_sub_u32(expected, 1u32)
+            let .Ok(res) = (try port_guest_mem.atomic_cas_u32(addr, expected, desired, .AcqRel, .Acquire)) else {
+                return 1u32
+            }
+            if res.exchanged { return res.previous }
+            expected = res.previous
+        }
+    }
+    let prev = guest_rd_u32(addr) ?? 1u32
+    let _ = guest_wr_u32(addr, sat_sub_u32(prev, 1u32))
+    prev
+}
+
+/// Atomic 32-bit increment on `addr` (aligned atomic RMW, else unaligned fallback).
+pub fn guest_atomic_inc_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return 0u32 }
+    if (addr & 3u64) == 0u64 {
+        return (try port_guest_mem.atomic_fetch_add_u32(addr, 1u32, .AcqRel)).ok() ?? 0u32
+    }
+    let prev = guest_rd_u32(addr) ?? 0u32
+    let _ = guest_wr_u32(addr, wrap_add_u32(prev, 1u32))
+    prev
+}
+
+/// Atomic 32-bit wrapping decrement returning the new `i32` value.
+pub fn guest_atomic_dec_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return 0 }
+    if (addr & 3u64) == 0u64 {
+        let prev = (try port_guest_mem.atomic_fetch_sub_u32(addr, 1u32, .SeqCst)).ok() ?? 0u32
+        return wrap_sub_u32(prev, 1u32).cast_signed()
+    }
+    let prev = guest_rd_i32(addr) ?? 0
+    let next = wrap_sub_i32(prev, 1)
+    let _ = guest_wr_i32(addr, next)
+    next
+}
+
+/// Atomic 32-bit load (aligned SeqCst, else unaligned fallback).
+pub fn guest_atomic_load_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return 0 }
+    if (addr & 3u64) == 0u64 {
+        let v = (try port_guest_mem.atomic_load_u32(addr, .SeqCst)).ok() ?? 0u32
+        return v.cast_signed()
+    }
+    guest_rd_i32(addr) ?? 0
+}
+
+/// Atomic 32-bit wrapping increment (SeqCst) returning previous `i32`.
+pub fn guest_atomic_inc_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return 0 }
+    if (addr & 3u64) == 0u64 {
+        let prev = (try port_guest_mem.atomic_fetch_add_u32(addr, 1u32, .SeqCst)).ok() ?? 0u32
+        return prev.cast_signed()
+    }
+    let prev = guest_rd_i32(addr) ?? 0
+    let _ = guest_wr_i32(addr, wrap_add_i32(prev, 1))
+    prev
+}
+
+/// Convenience helper invoking a guest callback via `Middleware2Host.call_guest`.
+pub fn host_call_guest8(
+    target: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> Option<u64> needs { Middleware2Host } {
+    if target == 0u64 { return .None }
+    Middleware2Host.call_guest(target, a0, a1, a2, a3, a4, a5, a6, a7)
+}

@@ -1,0 +1,1026 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Origin: original clean-room unit tests for `win32_t3_middleware_2`
+// (slot `0x9F`: 10 middleware DLLs, 349 `.FnPtr` + 1 `.DataPtr` = 350 TSV exports).
+
+namespace win32_t3_middleware_2
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
+}
+
+priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0u64 {
+        let _ = guest_wr_bytes(va, raw.view_of())
+    }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn wr_stack(rsp: u64, k: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (k * 8u64), v)
+}
+
+priv fn call_vslot(
+    mut st: Middleware2State,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let vtbl = guest_rd_u64(obj) ?? 0u64
+    assert vtbl != 0u64
+    let fn_va = guest_rd_u64(vtbl + (slot * 8u64)) ?? 0u64
+    assert is_dispatch_va(fn_va)
+    let .Some(res) = dispatch_va(mut st, fn_va, Win64Args.from_host_call(obj, rdx, r8, r9, rsp)) else {
+        assert false
+        return ret_void()
+    }
+    res
+}
+
+priv fn call_vslot_xmm(
+    mut st: Middleware2State,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let vtbl = guest_rd_u64(obj) ?? 0u64
+    assert vtbl != 0u64
+    let fn_va = guest_rd_u64(vtbl + (slot * 8u64)) ?? 0u64
+    assert is_dispatch_va(fn_va)
+    let a = Win64Args.from_host_call_xmm(obj, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3)
+    let .Some(res) = dispatch_va(mut st, fn_va, a) else {
+        assert false
+        return ret_void()
+    }
+    res
+}
+
+priv fn check_sorted_unique(names: [str]) {
+    let n = names.len()
+    for i in 1u64..n {
+        assert std.text.cmp(names[i - 1u64], names[i]) == .Less
+    }
+}
+
+priv struct MockHostState {
+    first_advances: u32
+    advances: u32
+    reg_events: Vec<str>
+    trig_events: Vec<str>
+    guest_calls: Vec<(u64, u64, u64)>
+    cooked_len: u64
+    cooked_magic_ok: bool
+    registered_serializers: Map<u64, u64>
+    completion_intercepted: bool
+    completion_count: u32
+}
+
+priv fn mock_host_new() -> MockHostState {
+    MockHostState {
+        first_advances: 0u32
+        advances: 0u32
+        reg_events: []
+        trig_events: []
+        guest_calls: []
+        cooked_len: 0u64
+        cooked_magic_ok: false
+        registered_serializers: Map.new()
+        completion_intercepted: false
+        completion_count: 0u32
+    }
+}
+
+priv fn release_mock_host(move m: std.sync.Shared<std.sync.Mutex<MockHostState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv const MOCK_CB_STREAM_WRITE: u64 = 0x0000_0000_7000_1000u64
+priv const MOCK_CB_SR_REG: u64 = 0x0000_0000_7000_2000u64
+priv const MOCK_CB_SR_UNREG: u64 = 0x0000_0000_7000_2010u64
+priv const MOCK_CB_ON_READY: u64 = 0x0000_0000_7000_3000u64
+priv const MOCK_CB_ON_FINISH: u64 = 0x0000_0000_7000_3010u64
+
+priv layer MockHost(
+    move shared: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): Middleware2Host needs { port_guest_mem.GuestMemSys } {
+    defer release_mock_host(move shared)
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        if target == MOCK_CB_STREAM_WRITE {
+            let b0 = guest_rd_u8(a1) ?? 0u8
+            let b1 = guest_rd_u8(a1 + 1u64) ?? 0u8
+            let b2 = guest_rd_u8(a1 + 2u64) ?? 0u8
+            let b3 = guest_rd_u8(a1 + 3u64) ?? 0u8
+            let ok = b0 == 'N' && b1 == 'X' && b2 == 'S' && b3 == 0x01u8
+            std.sync.Shared.with_mutex(shared) { mut s =>
+                s.cooked_len = a2
+                s.cooked_magic_ok = ok
+            }
+            return .Some(a2)
+        }
+        if target == MOCK_CB_SR_REG {
+            std.sync.Shared.with_mutex(shared) { mut s =>
+                s.registered_serializers.insert(a1, a2)
+            }
+            return .Some(0u64)
+        }
+        if target == MOCK_CB_SR_UNREG {
+            let prev = std.sync.Shared.with_mutex(shared) { mut s =>
+                s.registered_serializers.remove(a1) ?? 0u64
+            }
+            return .Some(prev)
+        }
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.guest_calls.push((target, a0, a1))
+        }
+        .Some(0u64)
+    }
+    fn host_heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn host_heap_realloc(_ptr: u64, _size: u64) -> Option<u64> { .None }
+    fn host_heap_free(_ptr: u64) -> bool { false }
+    fn host_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn create_manual_reset_event() -> u64 { 0u64 }
+    fn close_handle(_h: u64) -> bool { false }
+    fn set_event(_h: u64) -> bool { false }
+    fn reset_event(_h: u64) -> bool { false }
+    fn wait_single_object(_h: u64, _ms: u32) -> u32 { WAIT_FAILED }
+    fn spawn_thread(_sz: u32, _fp: u64, _arg: u64, _r: bool) -> Option<(u64, u32)> { .None }
+    fn set_thread_name(_h: u64, _name: str) {}
+    fn current_thread_id() -> u64 { 42u64 }
+    fn exit_current_thread(_code: u32) {}
+    fn default_stack_size() -> u32 { 0x10_0000u32 }
+    fn create_physx_collection() -> u64 { 0u64 }
+    fn physx_configured_version() -> Option<str> { .Some("5.x") }
+    fn physx_on_completion_task(_task: u64, _run: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            s.completion_count += 1u32
+            s.completion_intercepted
+        }
+    }
+    fn cohtml_on_first_advance(_vid: u32) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.first_advances += 1u32 }
+    }
+    fn cohtml_on_advance(_vid: u32, _adv: u32) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.advances += 1u32 }
+    }
+    fn cohtml_on_register_event(_vid: u32, name: str, _handler: u64) {
+        std.sync.Shared.with_mutex(shared) { mut s => s.reg_events.push(name.clone()) }
+    }
+    fn cohtml_on_trigger_event(_vid: u32, _adv: u32, name: Option<str>) {
+        if name is .Some(n) {
+            std.sync.Shared.with_mutex(shared) { mut s => s.trig_events.push(n.clone()) }
+        }
+    }
+    fn nvcloth_debug_nan_enabled() -> bool { false }
+    fn report_boundary_nan(_w: str, _a: u64, _c: u64, _d: str) {}
+    fn log_message(_lvl: u32, _tag: str, _msg: str) {}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract constants, export tables, and registration
+// ---------------------------------------------------------------------------
+
+test "contract constants and export tables are sorted unique and in slot 0x9F" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_9F00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 349u64
+    assert DATA_EXPORT_COUNT == 1u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (349u64 * 16u64)
+    assert DISPATCH_END < VTHUNK_BASE
+    assert VTHUNK_END <= DISPATCH_BAND_LIMIT
+    assert NEW_BUILTIN_DLL_NAMES.len() == 10u64
+    check_sorted_unique(NEW_BUILTIN_DLL_NAMES)
+    check_sorted_unique(COHTML_EXPORT_NAMES)
+    check_sorted_unique(PROTOBUF_EXPORT_NAMES)
+    check_sorted_unique(NVCLOTH_EXPORT_NAMES)
+    check_sorted_unique(PHYSX3_EXPORT_NAMES)
+    check_sorted_unique(PHYSX3COOKING_EXPORT_NAMES)
+    check_sorted_unique(PHYSXCOMMON64_EXPORT_NAMES)
+    check_sorted_unique(PHYSXFOUNDATION64_EXPORT_NAMES)
+    check_sorted_unique(PXFOUNDATION_EXPORT_NAMES)
+    check_sorted_unique(TBBMALLOC_EXPORT_NAMES)
+    check_sorted_unique(ZSTD_EXPORT_NAMES)
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = export_dll_by_id(i) else {
+        assert false
+        return
+    }
+        let .Some(nm) = export_name_by_id(i) else {
+        assert false
+        return
+    }
+        let .Some(va) = export_va(i) else {
+        assert false
+        return
+    }
+        assert export_id_by_dll_name(dll, nm) == .Some(i)
+        assert export_id_from_va(va) == .Some(i)
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert !is_export_va(va + 1u64)
+        assert ordinal_for_id(i).is_none()
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_va(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(VTHUNK_BASE)
+    assert !is_dispatch_va(VTHUNK_END)
+
+    // Alias lookups & cross-DLL disambiguation.
+    assert export_id_by_dll_name("cohtml.WindowsDesktop.dll", "?HintThreadUsage@Library@cohtml@@SAXW4WorkType@2@@Z").is_some()
+    assert export_id_by_dll_name("tbb12.dll", "scalable_malloc") == export_id_by_dll_name("tbbmalloc.dll", "scalable_malloc")
+    assert export_id_by_dll_name("libzstd.dll", "ZSTD_decompress") == export_id_by_dll_name("zstd.dll", "ZSTD_decompress")
+    let f1 = export_id_by_dll_name("pxfoundation_x64.dll", "PxGetFoundation")
+    let f2 = export_id_by_dll_name("physxfoundation_64.dll", "PxGetFoundation")
+    let f3 = export_id_by_dll_name("physxcommon_64.dll", "PxGetFoundation")
+    assert f1.is_some() && f2.is_some() && f3.is_some()
+    assert f1 != f2 && f2 != f3 && f1 != f3
+}
+
+test "register_exports preserves concrete and upgrades stubs and forwards" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+
+        let pinned_fn = 0xFFFF_4400_0000_0010u64
+        let pinned_data = 0x0000_0001_0000_4000u64
+        reg.register_export(ZSTD_DLL, .Name("ZSTD_versionNumber"), .FnPtr(pinned_fn))
+        reg.register_export(TBBMALLOC_DLL, .Name("scalable_malloc"), .DataPtr(pinned_data))
+        reg.register_export(ZSTD_DLL, .Name("ZSTD_isError"), .WineStub { module: "zstd.dll", key: .Name("ZSTD_isError"), syscall: false })
+        reg.register_forward(TBBMALLOC_DLL, .Name("scalable_free"), "ucrtbase.dll", .Name("free"))
+        reg.register_export(PROTOBUF_DLL, .Name(PROTOBUF_EMPTY_STRING_SYMBOL.clone()), .WineStub { module: "libprotobuf.dll", key: .Name(PROTOBUF_EMPTY_STRING_SYMBOL.clone()), syscall: false })
+
+        let st = new()
+        assert data_exports(st).is_empty()
+        let stats = register_exports_with_state(mut reg, mut st)
+        assert stats.fn_added == 347u64
+        assert stats.data_added == 1u64
+        assert stats.skipped_existing == 2u64
+        assert data_exports(st).len() == 1u64
+
+        let .Ok(r_pin) = (try reg.resolve_detailed(ZSTD_DLL, .Name("ZSTD_versionNumber"))) else {
+        assert false
+        return
+    }
+        assert r_pin.target == .FnPtr(pinned_fn)
+        let .Ok(r_pdata) = (try reg.resolve_detailed(TBBMALLOC_DLL, .Name("scalable_malloc"))) else {
+        assert false
+        return
+    }
+        assert r_pdata.target == .DataPtr(pinned_data)
+        let .Ok(r_upg1) = (try reg.resolve_detailed(ZSTD_DLL, .Name("ZSTD_isError"))) else {
+        assert false
+        return
+    }
+        assert r_upg1.target is .FnPtr(_)
+        let .Ok(r_upg2) = (try reg.resolve_detailed(TBBMALLOC_DLL, .Name("scalable_free"))) else {
+        assert false
+        return
+    }
+        assert r_upg2.target is .FnPtr(_)
+        let .Ok(r_empty) = (try reg.resolve_detailed(PROTOBUF_DLL, .Name(PROTOBUF_EMPTY_STRING_SYMBOL.clone()))) else {
+        assert false
+        return
+    }
+        assert r_empty.target == .DataPtr(data_exports(st)[0].va)
+
+        // Idempotent re-registration preserves all 350.
+        let stats2 = register_exports_with_state(mut reg, mut st)
+        assert stats2.fn_added == 0u64 && stats2.data_added == 0u64 && stats2.skipped_existing == 350u64
+
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert st.teardown_error_count() == 0u32
+        assert data_exports(st).is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. zstd.dll real RFC 8878 compress/decompress round-trip
+// ---------------------------------------------------------------------------
+
+test "zstd compress decompress round trip and error paths" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let rsp = mw_alloc(mut st, 256u64, true)
+        let .Some(vr) = dispatch_by_name(mut st, "ZSTD_versionNumber", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        assert vr.rax >= 10500u64
+        let .Some(e0) = dispatch_by_name(mut st, "ZSTD_isError", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert e0.rax == 0u64
+        let .Some(e1) = dispatch_by_name(mut st, "ZSTD_isError", Win64Args.from_host_call(std.u64.MAX, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert e1.rax == 1u64
+
+        // Repetitive payload should compress smaller than input and round-trip identically.
+        let phrase = std.bytes.of_str("The quick brown fox jumps over the lazy dog. ")
+        let in_len = phrase.len() * 64u64
+        let src_va = mw_alloc(mut st, in_len, false)
+        for rep in 0u64..64u64 {
+            assert guest_wr_bytes(src_va + (rep * phrase.len()), phrase.view_of())
+        }
+        let bound = zstd_compress_bound(in_len)
+        assert bound > in_len
+        let cmp_va = mw_alloc(mut st, bound, true)
+        wr_stack(rsp, 0u64, 3u64)
+        let .Some(cr) = dispatch_by_name(mut st, "ZSTD_compress", Win64Args.from_host_call(cmp_va, bound, src_va, in_len, rsp)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(cr.rax) == 0u32
+        assert cr.rax > 0u64 && cr.rax < in_len
+
+        let dst_va = mw_alloc(mut st, in_len, true)
+        let .Some(dr) = dispatch_by_name(mut st, "ZSTD_decompress", Win64Args.from_host_call(dst_va, in_len, cmp_va, cr.rax, 0u64)) else {
+        assert false
+        return
+    }
+        assert dr.rax == in_len
+        assert (try port_guest_mem.cmp(src_va, dst_va, in_len)) == .Ok(0)
+
+        // Empty payload round-trip.
+        let b0 = zstd_compress_bound(0u64)
+        assert b0 > 0u64
+        let .Some(c0) = dispatch_by_name(mut st, "ZSTD_compress", Win64Args.from_host_call(cmp_va, b0, 0u64, 0u64, rsp)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(c0.rax) == 0u32 && c0.rax > 0u64
+        let .Some(d0) = dispatch_by_name(mut st, "ZSTD_decompress", Win64Args.from_host_call(dst_va, 16u64, cmp_va, c0.rax, 0u64)) else {
+        assert false
+        return
+    }
+        assert d0.rax == 0u64
+
+        // Error paths: tiny dst, corrupt magic, null src with nonzero len.
+        let .Some(tiny) = dispatch_by_name(mut st, "ZSTD_compress", Win64Args.from_host_call(cmp_va, 4u64, src_va, in_len, rsp)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(tiny.rax) == 1u32
+        let .Some(small) = dispatch_by_name(mut st, "ZSTD_decompress", Win64Args.from_host_call(dst_va, 8u64, cmp_va, cr.rax, 0u64)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(small.rax) == 1u32
+        let bad_va = mw_alloc(mut st, 8u64, false)
+        assert guest_wr_u64(bad_va, 0x3322_1100_EFBE_ADDEu64)
+        let .Some(bad_r) = dispatch_by_name(mut st, "ZSTD_decompress", Win64Args.from_host_call(dst_va, 64u64, bad_va, 8u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(bad_r.rax) == 1u32
+        let .Some(null_r) = dispatch_by_name(mut st, "ZSTD_decompress", Win64Args.from_host_call(dst_va, 64u64, 0u64, 16u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert zstd_is_error(null_r.rax) == 1u32
+
+        st.destroy()
+        assert st.teardown_error_count() == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. tbbmalloc.dll aligned & unaligned allocator semantics
+// ---------------------------------------------------------------------------
+
+test "tbbmalloc alloc aligned realloc and msize semantics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let .Some(vr) = dispatch_by_name(mut st, "TBB_runtime_interface_version", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        assert vr.rax == 12130u64
+
+        let .Some(p0) = dispatch_by_name(mut st, "scalable_malloc", Win64Args.from_host_call(256u64, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert p0.rax != 0u64
+        let .Some(ms0) = dispatch_by_name(mut st, "scalable_msize", Win64Args.from_host_call(p0.rax, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert ms0.rax >= 256u64
+        let _ = dispatch_by_name(mut st, "scalable_free", Win64Args.from_host_call(p0.rax, 0u64, 0u64, 0u64, 0u64))
+
+        // Non-power-of-two alignments fail cleanly.
+        for bad_a in [0u64, 3u64, 24u64] {
+            let .Some(r) = dispatch_by_name(mut st, "scalable_aligned_malloc", Win64Args.from_host_call(64u64, bad_a, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            assert r.rax == 0u64
+        }
+        // Aligned zero-size returns aligned non-null with exact msize == 0.
+        let .Some(za) = dispatch_by_name(mut st, "scalable_aligned_malloc", Win64Args.from_host_call(0u64, 64u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert za.rax != 0u64 && (za.rax % 64u64) == 0u64
+        let .Some(zm) = dispatch_by_name(mut st, "scalable_msize", Win64Args.from_host_call(za.rax, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert zm.rax == 0u64
+        let _ = dispatch_by_name(mut st, "scalable_aligned_free", Win64Args.from_host_call(za.rax, 0u64, 0u64, 0u64, 0u64))
+
+        // Grow and raise alignment preserving bytes; invalid align leaves old block alive.
+        let .Some(a1) = dispatch_by_name(mut st, "scalable_aligned_malloc", Win64Args.from_host_call(37u64, 16u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert a1.rax != 0u64 && (a1.rax % 16u64) == 0u64
+        for i in 0u64..37u64 {
+            assert guest_wr_u8(a1.rax + i, low_u8(i * 7u64 + 3u64))
+        }
+        let .Some(a2) = dispatch_by_name(mut st, "scalable_aligned_realloc", Win64Args.from_host_call(a1.rax, 512u64, 256u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert a2.rax != 0u64 && (a2.rax % 256u64) == 0u64
+        for i in 0u64..37u64 {
+            assert guest_rd_u8(a2.rax + i) == .Some(low_u8(i * 7u64 + 3u64))
+        }
+        let .Some(bad_rr) = dispatch_by_name(mut st, "scalable_aligned_realloc", Win64Args.from_host_call(a2.rax, 64u64, 3u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert bad_rr.rax == 0u64
+        let .Some(still) = dispatch_by_name(mut st, "scalable_msize", Win64Args.from_host_call(a2.rax, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert still.rax == 512u64
+        let .Some(freed) = dispatch_by_name(mut st, "scalable_aligned_realloc", Win64Args.from_host_call(a2.rax, 0u64, 16u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert freed.rax == 0u64
+
+        st.destroy()
+        assert st.live_heap_blocks() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. cohtml_windowsdesktop.dll vtables, formatting, URL decode, and host hook
+// ---------------------------------------------------------------------------
+
+test "cohtml lifecycle vtables formatting xmm and observer callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let shared = std.sync.Shared.new_mutex(mock_host_new())
+        let shared_chk = shared.share()
+        provide { MockHost(move shared) } {
+            let .Some(lib_r) = dispatch_by_name_with_host(
+                mut st,
+                "?Initialize@Library@cohtml@@SAPEAV12@PEBDAEBULibraryParams@2@@Z",
+                Win64Args.zero(),
+            ) else {
+        assert false
+        return
+    }
+            let lib = lib_r.rax
+            assert lib != 0u64
+            let lib_vtbl = guest_rd_u64(lib) ?? 0u64
+            let get_ver_va = guest_rd_u64(lib_vtbl + (14u64 * 8u64)) ?? 0u64
+            let .Some(ver_r) = dispatch_va_with_host(mut st, get_ver_va, Win64Args.from_host_call(lib, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            assert guest_rd_cstr_opt(ver_r.rax) == .Some("1.40.3.4")
+
+            let create_sys_va = guest_rd_u64(lib_vtbl + 8u64) ?? 0u64
+            let .Some(sys_r) = dispatch_va_with_host(mut st, create_sys_va, Win64Args.from_host_call(lib, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let sys = sys_r.rax
+            assert sys != 0u64
+
+            // Build listener & ViewSettings.
+            let listener_vtbl = mw_alloc(mut st, 0x40u64, true)
+            assert guest_wr_u64(listener_vtbl + 0x30u64, MOCK_CB_ON_FINISH)
+            assert guest_wr_u64(listener_vtbl + 0x38u64, MOCK_CB_ON_READY)
+            let listener = mw_alloc(mut st, 8u64, true)
+            assert guest_wr_u64(listener, listener_vtbl)
+            let settings = mw_alloc(mut st, 0x20u64, true)
+            assert guest_wr_u64(settings, listener)
+            assert guest_wr_u32(settings + 0x10u64, 1280u32)
+            assert guest_wr_u32(settings + 0x14u64, 720u32)
+
+            let sys_vtbl = guest_rd_u64(sys) ?? 0u64
+            let create_view_va = guest_rd_u64(sys_vtbl + (3u64 * 8u64)) ?? 0u64
+            let .Some(view_r) = dispatch_va_with_host(mut st, create_view_va, Win64Args.from_host_call(sys, settings, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let view = view_r.rax
+            assert view != 0u64
+            let view_vtbl = guest_rd_u64(view) ?? 0u64
+            let w_va = guest_rd_u64(view_vtbl + (13u64 * 8u64)) ?? 0u64
+            let h_va = guest_rd_u64(view_vtbl + (14u64 * 8u64)) ?? 0u64
+            let sc_va = guest_rd_u64(view_vtbl + (34u64 * 8u64)) ?? 0u64
+            let .Some(wr) = dispatch_va_with_host(mut st, w_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let .Some(hr) = dispatch_va_with_host(mut st, h_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let .Some(scr) = dispatch_va_with_host(mut st, sc_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            assert wr.rax == 1280u64 && hr.rax == 720u64
+            assert scr.returns_xmm0 && approx_f32(std.f32.from_bits(low_u32(scr.xmm0)), 1.0f32, 1.0e-6f32)
+
+            // Advance fires OnReadyForBindings and OnFinishLoad on first advance.
+            let adv_va = guest_rd_u64(view_vtbl + (6u64 * 8u64)) ?? 0u64
+            let .Some(f1) = dispatch_va_with_host(mut st, adv_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let .Some(f2) = dispatch_va_with_host(mut st, adv_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            assert f1.rax == 1u64 && f2.rax == 2u64
+
+            // CoherentToString<f32> and <f64> via XMM0 + DecodeURLString.
+            let buf = mw_alloc(mut st, 64u64, true)
+            let len_p = mw_alloc(mut st, 8u64, true)
+            assert guest_wr_u64(len_p, 64u64)
+            let a_f64 = Win64Args.from_host_call_xmm(0u64, buf, len_p, 0u64, 0u64, std.f64.to_bits(2.5f64), 0u64, 0u64, 0u64)
+            let .Some(tr) = dispatch_by_name_with_host(mut st, r#"?Invoke@?$CoherentToString@N@cohtml@@SA_NNPEADPEA_K@Z"#, a_f64) else {
+        assert false
+        return
+    }
+            assert tr.rax == 1u64 && guest_rd_cstr_opt(buf) == .Some("2.5")
+
+            let url_in = mw_alloc(mut st, 32u64, true)
+            wr_cstr(url_in, "a%20b%2Fc")
+            let out_len_u32 = mw_alloc(mut st, 4u64, true)
+            let _ = dispatch_by_name_with_host(
+                mut st,
+                "?DecodeURLString@Library@cohtml@@SAXPEBDIPEADPEAI@Z",
+                Win64Args.from_host_call(url_in, 9u64, buf, out_len_u32, 0u64),
+            )
+            assert guest_rd_cstr_opt(buf) == .Some("a b/c")
+            assert guest_rd_u32(out_len_u32) == .Some(6u32)
+
+            // Binder RegisterType zeroes sret and Read(string) returns non-null empty string.
+            let gb_va = guest_rd_u64(view_vtbl + (67u64 * 8u64)) ?? 0u64
+            let .Some(br) = dispatch_va_with_host(mut st, gb_va, Win64Args.from_host_call(view, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let binder = br.rax
+            let b_vtbl = guest_rd_u64(binder) ?? 0u64
+            let sret = mw_alloc(mut st, 16u64, false)
+            assert guest_wr_u64(sret, 0xDEADu64) && guest_wr_u64(sret + 8u64, 0xBEEFu64)
+            let reg_ty = guest_rd_u64(b_vtbl + 16u64) ?? 0u64
+            let _ = dispatch_va_with_host(mut st, reg_ty, Win64Args.from_host_call(binder, sret, 0u64, 0u64, 0u64))
+            assert guest_rd_u64(sret) == .Some(0u64) && guest_rd_u64(sret + 8u64) == .Some(0u64)
+            let rd_str = guest_rd_u64(b_vtbl + (55u64 * 8u64)) ?? 0u64
+            let out_sp = mw_alloc(mut st, 8u64, true)
+            let out_sl = mw_alloc(mut st, 8u64, true)
+            let _ = dispatch_va_with_host(mut st, rd_str, Win64Args.from_host_call(binder, out_sp, out_sl, 0u64, 0u64))
+            assert (guest_rd_u64(out_sp) ?? 0u64) != 0u64
+            assert guest_rd_u64(out_sl) == .Some(0u64)
+        }
+        std.sync.Shared.with_mutex(shared_chk) { s =>
+            assert s.first_advances == 1u32
+            assert s.advances == 2u32
+            assert s.guest_calls.len() == 2u64
+            assert s.guest_calls[0].0 == MOCK_CB_ON_READY
+            assert s.guest_calls[1].0 == MOCK_CB_ON_FINISH
+        }
+        release_mock_host(move shared_chk)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. pxfoundation, physxfoundation_64, physxcommon_64, physx3cooking_x64, physx3_x64
+// ---------------------------------------------------------------------------
+
+test "physx foundation sync slist thread snprintf math common and cooking" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let rsp = mw_alloc(mut st, 256u64, true)
+
+        // Foundation singleton shared across pxfoundation_x64, physxfoundation_64, physxcommon_64.
+        let .Some(f_cr) = dispatch_by_dll_name(mut st, PHYSXFOUNDATION64_DLL, "PxCreateFoundation", Win64Args.from_host_call(0x0501_0000u64, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        let .Some(f_g1) = dispatch_by_dll_name(mut st, PXFOUNDATION_DLL, "PxGetFoundation", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        let .Some(f_g2) = dispatch_by_dll_name(mut st, PHYSXCOMMON64_DLL, "PxGetFoundation", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        assert f_cr.rax != 0u64 && f_cr.rax == f_g1.rax && f_g1.rax == f_g2.rax
+
+        // SyncImpl local fallback event.
+        let sync_va = mw_alloc(mut st, 8u64, true)
+        let _ = dispatch_by_name(mut st, "??0SyncImpl@shdfnd@physx@@QEAA@XZ", Win64Args.from_host_call(sync_va, 0u64, 0u64, 0u64, 0u64))
+        let .Some(w0) = dispatch_by_name(mut st, "?wait@SyncImpl@shdfnd@physx@@QEAA_NI@Z", Win64Args.from_host_call(sync_va, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert w0.rax == 0u64
+        let _ = dispatch_by_name(mut st, "?set@SyncImpl@shdfnd@physx@@QEAAXXZ", Win64Args.from_host_call(sync_va, 0u64, 0u64, 0u64, 0u64))
+        let .Some(w1) = dispatch_by_name(mut st, "?wait@SyncImpl@shdfnd@physx@@QEAA_NI@Z", Win64Args.from_host_call(sync_va, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert w1.rax == 1u64
+        let _ = dispatch_by_name(mut st, "??1SyncImpl@shdfnd@physx@@QEAA@XZ", Win64Args.from_host_call(sync_va, 0u64, 0u64, 0u64, 0u64))
+
+        // SListImpl LIFO push/pop.
+        let head = mw_alloc_aligned(mut st, 16u64, 16u64, true)
+        let n1 = mw_alloc_aligned(mut st, 16u64, 16u64, true)
+        let n2 = mw_alloc_aligned(mut st, 16u64, 16u64, true)
+        let _ = dispatch_by_name(mut st, "??0SListImpl@shdfnd@physx@@QEAA@XZ", Win64Args.from_host_call(head, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_by_name(mut st, "?push@SListImpl@shdfnd@physx@@QEAAXPEAVSListEntry@23@@Z", Win64Args.from_host_call(head, n1, 0u64, 0u64, 0u64))
+        let _ = dispatch_by_name(mut st, "?push@SListImpl@shdfnd@physx@@QEAAXPEAVSListEntry@23@@Z", Win64Args.from_host_call(head, n2, 0u64, 0u64, 0u64))
+        let .Some(p1) = dispatch_by_name(mut st, "?pop@SListImpl@shdfnd@physx@@QEAAPEAVSListEntry@23@XZ", Win64Args.from_host_call(head, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        let .Some(p2) = dispatch_by_name(mut st, "?pop@SListImpl@shdfnd@physx@@QEAAPEAVSListEntry@23@XZ", Win64Args.from_host_call(head, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        let .Some(p3) = dispatch_by_name(mut st, "?pop@SListImpl@shdfnd@physx@@QEAAPEAVSListEntry@23@XZ", Win64Args.from_host_call(head, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert p1.rax == n2 && p2.rax == n1 && p3.rax == 0u64
+
+        // ThreadImpl::start fails closed under Unavailable (state remains 0).
+        let th = mw_alloc(mut st, 0x30u64, true)
+        let _ = dispatch_by_name(mut st, "??0ThreadImpl@shdfnd@physx@@QEAA@XZ", Win64Args.from_host_call(th, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_by_name(mut st, "?start@ThreadImpl@shdfnd@physx@@QEAAXIPEAVRunnable@23@@Z", Win64Args.from_host_call(th, 0u64, 0x1000u64, 0u64, 0u64))
+        assert guest_rd_u32(th + 0x0cu64) == .Some(0u32)
+        let _ = dispatch_by_name(mut st, "??1ThreadImpl@shdfnd@physx@@QEAA@XZ", Win64Args.from_host_call(th, 0u64, 0u64, 0u64, 0u64))
+
+        // snprintf & stricmp.
+        let fmt_va = mw_alloc(mut st, 32u64, true)
+        let sarg_va = mw_alloc(mut st, 16u64, true)
+        let out_va = mw_alloc(mut st, 64u64, true)
+        wr_cstr(fmt_va, "%s=%d:%x")
+        wr_cstr(sarg_va, "px")
+        wr_stack(rsp, 0u64, 42u64)
+        wr_stack(rsp, 1u64, 0x1fu64)
+        let .Some(snr) = dispatch_by_name(mut st, "?snprintf@shdfnd@physx@@YAHPEAD_KPEBDZZ", Win64Args.from_host_call(out_va, 64u64, fmt_va, sarg_va, rsp)) else {
+        assert false
+        return
+    }
+        assert snr.rax == 8u64 && guest_rd_cstr_opt(out_va) == .Some("px=42:1f")
+
+        // Math: PxShortestRotation & PxDiagonalize.
+        let q = shortest_rotation_quat([1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+        assert approx_f32(q[0], 0.0f32, 1.0e-5f32) && approx_f32(q[1], 0.0f32, 1.0e-5f32)
+        assert approx_f32(q[2], 0.707_106_77f32, 1.0e-5f32) && approx_f32(q[3], 0.707_106_77f32, 1.0e-5f32)
+        let (evals, eq) = diagonalize_mat33([3.0f32, 1.0f32, 0.0f32, 1.0f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 5.0f32])
+        let sum = evals[0] + evals[1] + evals[2]
+        assert approx_f32(sum, 11.0f32, 1.0e-3f32)
+        assert approx_f32(eq[0] * eq[0] + eq[1] * eq[1] + eq[2] * eq[2] + eq[3] * eq[3], 1.0f32, 1.0e-4f32)
+
+        // physxcommon_64!PxCreateCollection (CmCollection fallback).
+        let .Some(col_r) = dispatch_by_dll_name(mut st, PHYSXCOMMON64_DLL, "PxCreateCollection", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        let col = col_r.rax
+        assert col != 0u64
+        let _ = call_vslot(mut st, col, 1u64, 0x1110u64, 99u64, 0u64, 0u64)
+        assert call_vslot(mut st, col, 4u64, 0x1110u64, 0u64, 0u64, 0u64).rax == 1u64
+        assert call_vslot(mut st, col, 7u64, 0u64, 0u64, 0u64, 0u64).rax == 1u64
+        assert call_vslot(mut st, col, 10u64, 99u64, 0u64, 0u64, 0u64).rax == 0x1110u64
+        let _ = call_vslot(mut st, col, 3u64, 0x1110u64, 0u64, 0u64, 0u64)
+        assert call_vslot(mut st, col, 7u64, 0u64, 0u64, 0u64, 0u64).rax == 0u64
+        let _ = call_vslot(mut st, col, 14u64, 0u64, 0u64, 0u64, 0u64)
+
+        // physx3cooking_x64!PxCreateCooking + cookConvexMesh stream write callback.
+        let shared = std.sync.Shared.new_mutex(mock_host_new())
+        let shared_chk = shared.share()
+        provide { MockHost(move shared) } {
+            let .Some(ck_r) = dispatch_by_name_with_host(mut st, "PxCreateCooking", Win64Args.from_host_call(0x0304_0200u64, f_g1.rax, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+            let ck = ck_r.rax
+            assert ck != 0u64
+            let stream_vtbl = mw_alloc(mut st, 8u64, true)
+            assert guest_wr_u64(stream_vtbl, MOCK_CB_STREAM_WRITE)
+            let stream = mw_alloc(mut st, 8u64, true)
+            assert guest_wr_u64(stream, stream_vtbl)
+            let cond = mw_alloc(mut st, 4u64, false)
+            assert guest_wr_u32(cond, 77u32)
+            let ck_vtbl = guest_rd_u64(ck) ?? 0u64
+            let cook_fn = guest_rd_u64(ck_vtbl + (7u64 * 8u64)) ?? 0u64
+            let .Some(ok_r) = dispatch_va_with_host(mut st, cook_fn, Win64Args.from_host_call(ck, 0u64, stream, cond, 0u64)) else {
+        assert false
+        return
+    }
+            assert ok_r.rax == 1u64 && guest_rd_u32(cond) == .Some(0u32)
+            let rel_fn = guest_rd_u64(ck_vtbl) ?? 0u64
+            let _ = dispatch_va_with_host(mut st, rel_fn, Win64Args.from_host_call(ck, 0u64, 0u64, 0u64, 0u64))
+        }
+        std.sync.Shared.with_mutex(shared_chk) { s =>
+            assert s.cooked_len == 32u64 && s.cooked_magic_ok
+        }
+        release_mock_host(move shared_chk)
+        st.destroy()
+    }
+}
+
+test "physx3 physics material xmm shape actor scene and serializers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let rsp = mw_alloc(mut st, 256u64, true)
+        let scale = mw_alloc(mut st, 8u64, true)
+        assert guest_wr_f32(scale, 1.0f32) && guest_wr_f32(scale + 4u64, 10.0f32)
+        wr_stack(rsp, 0u64, 0u64)
+        let .Some(pr) = dispatch_by_name(mut st, "PxCreateBasePhysics", Win64Args.from_host_call(0x0304_0200u64, 0u64, scale, 0u64, rsp)) else {
+        assert false
+        return
+    }
+        let phy = pr.rax
+        assert phy != 0u64
+        let .Some(pg) = dispatch_by_name(mut st, "PxGetPhysics", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        assert pg.rax == phy
+
+        // createMaterial(static=0.8, dynamic=0.6, restitution=0.2) via XMM1..3.
+        let mat_r = call_vslot_xmm(
+            mut st, phy, 32u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            std.f32.to_bits(0.8f32).to_u64(),
+            std.f32.to_bits(0.6f32).to_u64(),
+            std.f32.to_bits(0.2f32).to_u64(),
+        )
+        let mat = mat_r.rax
+        assert mat != 0u64
+        let sf = call_vslot(mut st, mat, 10u64, 0u64, 0u64, 0u64, 0u64)
+        let df = call_vslot(mut st, mat, 8u64, 0u64, 0u64, 0u64, 0u64)
+        assert sf.returns_xmm0 && approx_f32(std.f32.from_bits(low_u32(sf.xmm0)), 0.8f32, 1.0e-6f32)
+        assert df.returns_xmm0 && approx_f32(std.f32.from_bits(low_u32(df.xmm0)), 0.6f32, 1.0e-6f32)
+
+        // Box shape + dynamic actor attach/detach.
+        let geom = mw_alloc(mut st, 16u64, true)
+        assert guest_wr_u32(geom, 3u32)
+        assert guest_wr_f32(geom + 4u64, 2.0f32)
+        let mats_arr = mw_alloc(mut st, 8u64, true)
+        assert guest_wr_u64(mats_arr, mat)
+        wr_stack(rsp, 0u64, 0u64)
+        wr_stack(rsp, 1u64, 0u64)
+        let shp = call_vslot(mut st, phy, 27u64, geom, mats_arr, 1u64, rsp).rax
+        assert shp != 0u64
+        let act = call_vslot(mut st, phy, 22u64, 0u64, 0u64, 0u64, 0u64).rax
+        assert act != 0u64
+        assert call_vslot(mut st, act, 23u64, shp, 0u64, 0u64, 0u64).rax == 1u64
+        assert call_vslot(mut st, act, 25u64, 0u64, 0u64, 0u64, 0u64).rax == 1u64
+        let _ = call_vslot(mut st, act, 24u64, shp, 0u64, 0u64, 0u64)
+        assert call_vslot(mut st, act, 25u64, 0u64, 0u64, 0u64, 0u64).rax == 0u64
+
+        // Scene gravity & fetchResults.
+        let scn = call_vslot(mut st, phy, 18u64, 0u64, 0u64, 0u64, 0u64).rax
+        assert scn != 0u64
+        let err_p = mw_alloc(mut st, 4u64, false)
+        assert guest_wr_u32(err_p, 99u32)
+        assert call_vslot(mut st, scn, 61u64, 1u64, err_p, 0u64, 0u64).rax == 1u64
+        assert guest_rd_u32(err_p) == .Some(0u32)
+
+        // Serializers register 18 adapters and unregister all 18.
+        let shared = std.sync.Shared.new_mutex(mock_host_new())
+        let shared_chk = shared.share()
+        provide { MockHost(move shared) } {
+            let sr_vtbl = mw_alloc(mut st, 16u64, true)
+            assert guest_wr_u64(sr_vtbl, MOCK_CB_SR_REG)
+            assert guest_wr_u64(sr_vtbl + 8u64, MOCK_CB_SR_UNREG)
+            let sr = mw_alloc(mut st, 8u64, true)
+            assert guest_wr_u64(sr, sr_vtbl)
+            let _ = dispatch_by_name_with_host(mut st, "PxRegisterPhysicsSerializers", Win64Args.from_host_call(sr, 0u64, 0u64, 0u64, 0u64))
+            std.sync.Shared.with_mutex(shared_chk) { s =>
+                assert s.registered_serializers.len() == 18u64
+            }
+            let _ = dispatch_by_name_with_host(mut st, "PxUnregisterPhysicsSerializers", Win64Args.from_host_call(sr, 0u64, 0u64, 0u64, 0u64))
+            std.sync.Shared.with_mutex(shared_chk) { s =>
+                assert s.registered_serializers.is_empty()
+            }
+        }
+        release_mock_host(move shared_chk)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. libprotobuf.dll data export, arena, wire XMM, base64, and dispatch_frame
+// ---------------------------------------------------------------------------
+
+test "libprotobuf empty string arena wire float double xmm and dispatch frame" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert ensure_data_exports(mut st) == 1u64
+        let data_va = data_exports(st)[0].va
+        assert data_va != 0u64
+        assert guest_rd_u64(data_va + 0x10u64) == .Some(0u64)
+        assert guest_rd_u64(data_va + 0x18u64) == .Some(15u64)
+
+        let .Some(es_r) = dispatch_by_dll_name(
+            mut st,
+            PROTOBUF_DLL,
+            r#"?GetEmptyStringAlreadyInited@internal@protobuf@google@@YAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ"#,
+            Win64Args.zero(),
+        ) else {
+        assert false
+        return
+    }
+        assert es_r.rax == data_va
+
+        // Arena alloc + space allocated + reset + dtor.
+        let arena = mw_alloc(mut st, 0x40u64, true)
+        let _ = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "??0Arena@protobuf@google@@QEAA@XZ", Win64Args.from_host_call(arena, 0u64, 0u64, 0u64, 0u64))
+        let .Some(blk) = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "?AllocateAligned@Arena@protobuf@google@@AEAAPEAX_K0@Z", Win64Args.from_host_call(arena, 64u64, 32u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert blk.rax != 0u64 && (blk.rax % 32u64) == 0u64
+        let .Some(sp) = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "?SpaceAllocated@Arena@protobuf@google@@QEBA_KXZ", Win64Args.from_host_call(arena, 0u64, 0u64, 0u64, 0u64)) else {
+        assert false
+        return
+    }
+        assert sp.rax >= 64u64
+        let _ = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "??1Arena@protobuf@google@@QEAA@XZ", Win64Args.from_host_call(arena, 0u64, 0u64, 0u64, 0u64))
+
+        // WireFormatLite::WriteFloatToArray (field 1, 1.5f32 in XMM1) & WriteDoubleToArray (field 2, 3.25f64 in XMM1).
+        let wbuf = mw_alloc(mut st, 32u64, true)
+        let af = Win64Args.from_host_call_xmm(1u64, 0u64, wbuf, 0u64, 0u64, 0u64, std.f32.to_bits(1.5f32).to_u64(), 0u64, 0u64)
+        let .Some(wf_r) = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "?WriteFloatToArray@WireFormatLite@internal@protobuf@google@@SAPEAEHMPEAE@Z", af) else {
+        assert false
+        return
+    }
+        assert wf_r.rax == wbuf + 5u64
+        assert guest_rd_u8(wbuf) == .Some(0x0du8)
+        assert approx_f32(guest_rd_f32(wbuf + 1u64) ?? 0.0f32, 1.5f32, 1.0e-6f32)
+
+        let ad = Win64Args.from_host_call_xmm(2u64, 0u64, wbuf, 0u64, 0u64, 0u64, std.f64.to_bits(3.25f64), 0u64, 0u64)
+        let .Some(wd_r) = dispatch_by_dll_name(mut st, PROTOBUF_DLL, "?WriteDoubleToArray@WireFormatLite@internal@protobuf@google@@SAPEAEHNPEAE@Z", ad) else {
+        assert false
+        return
+    }
+        assert wd_r.rax == wbuf + 9u64
+        assert guest_rd_u8(wbuf) == .Some(0x11u8)
+        assert approx_f64(guest_rd_f64(wbuf + 1u64) ?? 0.0f64, 3.25f64, 1.0e-12f64)
+
+        // Reflection::GetDouble returns 0.0 in XMM0 via dispatch_frame.
+        let .Some(gd_id) = export_id_by_dll_name(PROTOBUF_DLL, "?GetDouble@Reflection@protobuf@google@@QEBANAEBVMessage@23@PEBVFieldDescriptor@23@@Z") else {
+        assert false
+        return
+    }
+        let .Some(gd_va) = export_va(gd_id) else {
+        assert false
+        return
+    }
+        let frame = port_guest_mem.CallFrame.zero()
+        frame.xmm[0] = 0x1234_5678_9ABC_DEF0u64
+        assert dispatch_frame(mut st, gd_va, 0u64, mut frame)
+        assert frame.xmm[0] == 0u64 && frame.xmm[1] == 0u64
+
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. nvcloth_x64.dll factory, fabric, cloth, and solver simulation step
+// ---------------------------------------------------------------------------
+
+test "nvcloth factory cloth solver gravity step and pinned particle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let rsp = mw_alloc(mut st, 256u64, true)
+        let _ = dispatch_by_name(mut st, "InitializeNvCloth", Win64Args.zero())
+        let .Some(fr) = dispatch_by_name(mut st, "NvClothCreateFactoryCPU", Win64Args.zero()) else {
+        assert false
+        return
+    }
+        let fac = fr.rax
+        assert fac != 0u64
+
+        // Empty fabric ranges for 2 particles (particle 0 pinned inv_mass=0, particle 1 free inv_mass=1).
+        let empty_r = mw_alloc(mut st, 16u64, true)
+        for k in 0u64..6u64 {
+            wr_stack(rsp, k, empty_r)
+        }
+        let fab = call_vslot(mut st, fac, 2u64, 2u64, empty_r, empty_r, rsp).rax
+        assert fab != 0u64
+        assert call_vslot(mut st, fab, 7u64, 0u64, 0u64, 0u64, 0u64).rax == 2u64
+
+        let parts = mw_alloc(mut st, 32u64, true)
+        assert guest_wr_f32(parts, 0.0f32)
+        assert guest_wr_f32(parts + 4u64, 10.0f32)
+        assert guest_wr_f32(parts + 8u64, 0.0f32)
+        assert guest_wr_f32(parts + 12u64, 0.0f32)
+        assert guest_wr_f32(parts + 16u64, 0.0f32)
+        assert guest_wr_f32(parts + 20u64, 10.0f32)
+        assert guest_wr_f32(parts + 24u64, 0.0f32)
+        assert guest_wr_f32(parts + 28u64, 1.0f32)
+        let p_range = mw_alloc(mut st, 16u64, true)
+        assert guest_wr_u64(p_range, parts)
+        assert guest_wr_u64(p_range + 8u64, parts + 32u64)
+
+        let cloth = call_vslot(mut st, fac, 3u64, p_range, fab, 0u64, 0u64).rax
+        assert cloth != 0u64
+        assert call_vslot(mut st, cloth, 4u64, 0u64, 0u64, 0u64, 0u64).rax == 2u64
+
+        let grav = mw_alloc(mut st, 12u64, true)
+        assert guest_wr_f32(grav, 0.0f32)
+        assert guest_wr_f32(grav + 4u64, -10.0f32)
+        assert guest_wr_f32(grav + 8u64, 0.0f32)
+        let _ = call_vslot(mut st, cloth, 21u64, grav, 0u64, 0u64, 0u64)
+        let _ = call_vslot_xmm(mut st, cloth, 35u64, 0u64, 0u64, 0u64, 0u64, 0u64, std.f32.to_bits(60.0f32).to_u64(), 0u64, 0u64)
+
+        let solver = call_vslot(mut st, fac, 4u64, 0u64, 0u64, 0u64, 0u64).rax
+        assert solver != 0u64
+        let _ = call_vslot(mut st, solver, 1u64, cloth, 0u64, 0u64, 0u64)
+        assert call_vslot(mut st, solver, 4u64, 0u64, 0u64, 0u64, 0u64).rax == 1u64
+        let _ = call_vslot_xmm(mut st, solver, 6u64, 0u64, 0u64, 0u64, 0u64, 0u64, std.f32.to_bits(0.1f32).to_u64(), 0u64, 0u64)
+        let chunks = call_vslot(mut st, solver, 9u64, 0u64, 0u64, 0u64, 0u64).rax
+        for ci in 0u64..chunks {
+            let _ = call_vslot(mut st, solver, 7u64, ci, 0u64, 0u64, 0u64)
+        }
+        let _ = call_vslot(mut st, solver, 8u64, 0u64, 0u64, 0u64, 0u64)
+
+        // Read back current particles via slot 8 (sret MappedRangePxVec4).
+        let mapped = mw_alloc(mut st, 0x38u64, true)
+        let _ = call_vslot(mut st, cloth, 8u64, mapped, 0u64, 0u64, 0u64)
+        let begin_va = guest_rd_u64(mapped) ?? 0u64
+        let end_va = guest_rd_u64(mapped + 8u64) ?? 0u64
+        assert begin_va != 0u64 && end_va == begin_va + 32u64
+        let y0 = guest_rd_f32(begin_va + 4u64) ?? 0.0f32
+        let y1 = guest_rd_f32(begin_va + 20u64) ?? 0.0f32
+        assert approx_f32(y0, 10.0f32, 1.0e-5f32)
+        assert y1 < 10.0f32
+
+        let _ = call_vslot(mut st, solver, 3u64, cloth, 0u64, 0u64, 0u64)
+        let _ = call_vslot(mut st, solver, 0u64, 1u64, 0u64, 0u64, 0u64)
+        let _ = call_vslot(mut st, cloth, 0u64, 1u64, 0u64, 0u64, 0u64)
+        let _ = call_vslot(mut st, fab, 0u64, 1u64, 0u64, 0u64, 0u64)
+        let _ = dispatch_by_name(mut st, "NvClothDestroyFactory", Win64Args.from_host_call(fac, 0u64, 0u64, 0u64, 0u64))
+        st.destroy()
+        assert st.teardown_error_count() == 0u32
+    }
+}

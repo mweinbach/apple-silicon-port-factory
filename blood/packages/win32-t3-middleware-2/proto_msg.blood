@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/libprotobuf.rs.
+
+/// Pure-Blood `libprotobuf.dll` `Message`, `MessageLite`, virtual-dispatch
+/// helpers (with direct self-dispatch for default `MESSAGE_VTBL` thunks and
+/// guest-heap scratch buffers for re-entrant `Middleware2Host.call_guest`
+/// calls), and descriptor helpers.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Virtual-dispatch helpers on guest `Message` / `MessageLite`
+// ---------------------------------------------------------------------------
+
+priv fn proto_msg_vtable_slot(this_va: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return .None }
+    let vptr = guest_rd_u64(this_va) ?? 0u64
+    if vptr == 0u64 { return .None }
+    let fn_ptr = guest_rd_u64(wrap_add_u64(vptr, slot * 8u64)) ?? 0u64
+    if fn_ptr == 0u64 { .None } else { .Some(fn_ptr) }
+}
+
+priv fn proto_is_default_noop(fn_ptr: u64) -> bool {
+    fn_ptr == proto_vt(VT_PROTO_MSG_CLEAR)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_DISCARD_UNKNOWN_FIELDS)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_19)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_20)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_21)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_22)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_23)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_RESERVED_24)
+}
+
+priv fn proto_call_msg_clear(
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_CLEAR) else { return }
+    if proto_is_default_noop(fn_ptr) { return }
+    let _ = host_call_guest8(fn_ptr, this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn proto_call_msg_is_initialized(
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_IS_INITIALIZED) else {
+        return true
+    }
+    if fn_ptr == proto_vt(VT_PROTO_MSG_IS_INITIALIZED) { return true }
+    match host_call_guest8(fn_ptr, this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(r) => low_u8(r) != 0u8
+        .None => false
+    }
+}
+
+priv fn proto_call_msg_byte_size_long(
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_BYTE_SIZE_LONG) else {
+        return 0u64
+    }
+    if fn_ptr == proto_vt(VT_PROTO_MSG_BYTE_SIZE_LONG)
+        || fn_ptr == proto_vt(VT_PROTO_MSG_SPACE_USED_LONG)
+    {
+        return 0u64
+    }
+    host_call_guest8(fn_ptr, this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+}
+
+priv fn proto_call_msg_get_cached_size(
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_GET_CACHED_SIZE) else {
+        return 0
+    }
+    if fn_ptr == proto_vt(VT_PROTO_MSG_GET_CACHED_SIZE) { return 0 }
+    let raw = host_call_guest8(fn_ptr, this_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    low_u32(raw).cast_signed()
+}
+
+priv fn proto_call_msg_internal_parse(
+    this_va: u64,
+    ptr_va: u64,
+    ctx_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_INTERNAL_PARSE) else {
+        return .None
+    }
+    if fn_ptr == proto_vt(VT_PROTO_MSG_INTERNAL_PARSE) {
+        return .Some(proto_msg_internal_parse(ptr_va, ctx_va))
+    }
+    host_call_guest8(fn_ptr, this_va, ptr_va, ctx_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn proto_call_msg_internal_serialize(
+    this_va: u64,
+    target_va: u64,
+    stream_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let .Some(fn_ptr) = proto_msg_vtable_slot(this_va, PROTO_VTABLE_SLOT_INTERNAL_SERIALIZE) else {
+        return .None
+    }
+    if fn_ptr == proto_vt(VT_PROTO_MSG_INTERNAL_SERIALIZE) {
+        return .Some(target_va)
+    }
+    host_call_guest8(fn_ptr, this_va, target_va, stream_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// `Message` constructors, vtable methods, and `MessageLite::GetArena`
+// ---------------------------------------------------------------------------
+
+priv fn proto_msg_ctor_default(
+    mut st: Middleware2State,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let vtbl = proto_ensure_msg_vtbl(mut st)
+        let _ = guest_wr_u64(this_va, vtbl)
+        let _ = guest_wr_u64(wrap_add_u64(this_va, 8u64), 0u64)
+    }
+    this_va
+}
+
+priv fn proto_msg_ctor_arena(
+    mut st: Middleware2State,
+    this_va: u64,
+    arena_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let vtbl = proto_ensure_msg_vtbl(mut st)
+        let _ = guest_wr_u64(this_va, vtbl)
+        let _ = guest_wr_u64(wrap_add_u64(this_va, 8u64), arena_va)
+    }
+    this_va
+}
+
+priv fn proto_msg_internal_parse(
+    ptr_va: u64,
+    ctx_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ptr_va == 0u64 || ctx_va == 0u64 { return ptr_va }
+    let cur = ptr_va
+    let unused: Vec<ProtoUnknownFieldEntry> = []
+    loop {
+        let (is_done, updated) = proto_parse_context_done_val(ctx_va, cur)
+        cur = updated
+        if is_done { return cur }
+        let .Some(tpair) = proto_ctx_read_tag(ctx_va, cur) else { return 0u64 }
+        if tpair.1 == 0u32 { return 0u64 }
+        let .Some(next) = proto_parse_unknown_field_entry(
+            tpair.1.to_u64(),
+            tpair.0,
+            ctx_va,
+            0u64,
+            false,
+            mut unused,
+        ) else {
+            return 0u64
+        }
+        cur = next
+    }
+}
+
+priv fn proto_msg_get_metadata(
+    mut st: Middleware2State,
+    sret_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if sret_va != 0u64 {
+        let refl = proto_ensure_dummy_refl(mut st)
+        let _ = guest_wr_u64(sret_va, 0u64)
+        let _ = guest_wr_u64(wrap_add_u64(sret_va, 8u64), refl)
+    }
+    sret_va
+}
+
+priv fn proto_msg_sret_empty_string(sret_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    proto_init_empty_string(sret_va)
+    sret_va
+}
+
+priv fn proto_msg_get_reflection(
+    mut st: Middleware2State,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    proto_ensure_dummy_refl(mut st)
+}
+
+priv fn proto_message_lite_get_arena(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let ptr = guest_rd_u64(wrap_add_u64(this_va, 8u64)) ?? 0u64
+    if (ptr & 3u64) == 0u64 {
+        return ptr & 0xFFFF_FFFF_FFFF_FFFCu64
+    }
+    if ((ptr >> 1u64) & 1u64) != 0u64 {
+        return 0u64
+    }
+    let container = ptr & 0xFFFF_FFFF_FFFF_FFFCu64
+    if container == 0u64 {
+        0u64
+    } else {
+        guest_rd_u64(container) ?? 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `MessageLite` serialization and parsing
+// ---------------------------------------------------------------------------
+
+priv fn proto_init_flat_output_stream(
+    eps_va: u64,
+    target_va: u64,
+    known_size: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(eps_va, PROTO_EPS_OUT_SIZE)
+    let end_va = if target_va == 0u64 || known_size == 0u64 {
+        0u64
+    } else if known_size >= PROTO_EPS_SLOP_BYTES {
+        wrap_add_u64(target_va, known_size - PROTO_EPS_SLOP_BYTES)
+    } else {
+        wrap_add_u64(target_va, known_size)
+    }
+    let _ = guest_wr_u64(wrap_add_u64(eps_va, PROTO_EPS_OUT_OFF_END), end_va)
+}
+
+priv fn proto_message_lite_serialize_with_cached_sizes_to_array(
+    mut st: Middleware2State,
+    this_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 || target_va == 0u64 { return target_va }
+    let cached = proto_call_msg_get_cached_size(this_va)
+    let known_size = if cached > 0 {
+        cached.to_u64()
+    } else {
+        proto_call_msg_byte_size_long(this_va)
+    }
+    let eps_va = mw_alloc(mut st, PROTO_EPS_OUT_SIZE, true)
+    if eps_va == 0u64 { return target_va }
+    proto_init_flat_output_stream(eps_va, target_va, known_size)
+    let res = proto_call_msg_internal_serialize(this_va, target_va, eps_va)
+    let _ = st.proto.eps_slop.remove(eps_va)
+    let _ = mw_free(mut st, eps_va)
+    match res {
+        .Some(end_ptr) => if end_ptr != 0u64 { end_ptr } else { target_va }
+        .None => target_va
+    }
+}
+
+priv fn proto_serialize_message_to_vec(
+    mut st: Middleware2State,
+    this_va: u64,
+    check_initialized: bool,
+    mut out: Vec<u8>,
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    out.clear()
+    if this_va == 0u64 { return false }
+    if check_initialized && !proto_call_msg_is_initialized(this_va) { return false }
+    let byte_size = proto_call_msg_byte_size_long(this_va)
+    if byte_size > std.i32.MAX.to_u64() { return false }
+    if byte_size == 0u64 { return true }
+    let .Some(buf_len) = checked_add_u64(byte_size, PROTO_EPS_SLOP_BYTES) else { return false }
+    let buf_va = mw_alloc(mut st, buf_len, true)
+    if buf_va == 0u64 { return false }
+    let eps_va = mw_alloc(mut st, PROTO_EPS_OUT_SIZE, true)
+    if eps_va == 0u64 {
+        let _ = mw_free(mut st, buf_va)
+        return false
+    }
+    proto_init_flat_output_stream(eps_va, buf_va, byte_size)
+    let res = proto_call_msg_internal_serialize(this_va, buf_va, eps_va)
+    let had_error = guest_rd_u8(wrap_add_u64(eps_va, PROTO_EPS_OUT_OFF_HAD_ERROR)) ?? 1u8
+    let _ = st.proto.eps_slop.remove(eps_va)
+    let _ = mw_free(mut st, eps_va)
+    let ok = false
+    if res is .Some(end_ptr) {
+        if end_ptr != 0u64 && had_error == 0u8 && end_ptr >= buf_va && (end_ptr - buf_va) <= byte_size {
+            let written = end_ptr - buf_va
+            if written == 0u64 {
+                ok = true
+            } else if guest_rd_bytes(buf_va, written) is .Some(bytes) {
+                out = move bytes
+                ok = true
+            }
+        }
+    }
+    let _ = mw_free(mut st, buf_va)
+    ok
+}
+
+priv fn proto_message_lite_serialize_to_string_impl(
+    mut st: Middleware2State,
+    this_va: u64,
+    output_va: u64,
+    check_initialized: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if output_va == 0u64 { return 0u8 }
+    proto_msvc_string_clear(output_va)
+    let bytes: Vec<u8> = []
+    if !proto_serialize_message_to_vec(mut st, this_va, check_initialized, mut bytes) {
+        return 0u8
+    }
+    let bview = bytes.view_of()
+    proto_msvc_string_assign_bytes(mut st, output_va, bview)
+    1u8
+}
+
+priv fn proto_message_lite_append_to_string(
+    mut st: Middleware2State,
+    this_va: u64,
+    output_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if output_va == 0u64 { return 0u8 }
+    let bytes: Vec<u8> = []
+    if !proto_serialize_message_to_vec(mut st, this_va, true, mut bytes) {
+        return 0u8
+    }
+    let bview = bytes.view_of()
+    proto_msvc_string_append_bytes(mut st, output_va, bview)
+    1u8
+}
+
+priv fn proto_serialize_message_to_array_impl(
+    mut st: Middleware2State,
+    this_va: u64,
+    data_va: u64,
+    size: i32,
+    check_initialized: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 || size < 0 || (size > 0 && data_va == 0u64) { return 0u8 }
+    if check_initialized && !proto_call_msg_is_initialized(this_va) { return 0u8 }
+    let cap = size.to_u64()
+    let byte_size = proto_call_msg_byte_size_long(this_va)
+    if byte_size > cap { return 0u8 }
+    if byte_size == 0u64 { return 1u8 }
+    let eps_va = mw_alloc(mut st, PROTO_EPS_OUT_SIZE, true)
+    if eps_va == 0u64 { return 0u8 }
+    proto_init_flat_output_stream(eps_va, data_va, cap)
+    let res = proto_call_msg_internal_serialize(this_va, data_va, eps_va)
+    let had_error = guest_rd_u8(wrap_add_u64(eps_va, PROTO_EPS_OUT_OFF_HAD_ERROR)) ?? 1u8
+    let _ = st.proto.eps_slop.remove(eps_va)
+    let _ = mw_free(mut st, eps_va)
+    let .Some(end_ptr) = res else { return 0u8 }
+    if end_ptr == 0u64 || had_error != 0u8 || end_ptr < data_va || (end_ptr - data_va) > cap {
+        return 0u8
+    }
+    1u8
+}
+
+priv fn proto_parse_message_from_array_impl(
+    mut st: Middleware2State,
+    this_va: u64,
+    data_va: u64,
+    size: i32,
+    check_initialized: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 || size < 0 || (size > 0 && data_va == 0u64) { return 0u8 }
+    proto_call_msg_clear(this_va)
+    if size == 0 {
+        return if !check_initialized || proto_call_msg_is_initialized(this_va) { 1u8 } else { 0u8 }
+    }
+    let ctx_va = mw_alloc(mut st, PROTO_EPS_IN_SIZE, true)
+    if ctx_va == 0u64 { return 0u8 }
+    let start_ptr = proto_init_parse_context(ctx_va, data_va, size.to_u64())
+    let res = proto_call_msg_internal_parse(this_va, start_ptr, ctx_va)
+    let parsed_ok = false
+    if res is .Some(end_ptr) {
+        if end_ptr != 0u64 {
+            let (is_done, final_ptr) = proto_parse_context_done_val(ctx_va, end_ptr)
+            if is_done && final_ptr != 0u64 {
+                parsed_ok = true
+            }
+        }
+    }
+    let _ = mw_free(mut st, ctx_va)
+    if !parsed_ok { return 0u8 }
+    if check_initialized && !proto_call_msg_is_initialized(this_va) { return 0u8 }
+    1u8
+}
+
+priv fn proto_message_lite_parse_from_string_impl(
+    mut st: Middleware2State,
+    this_va: u64,
+    data_va: u64,
+    check_initialized: bool,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if data_va == 0u64 { return 0u8 }
+    let (ptr_va, len) = proto_msvc_string_data_and_len(data_va)
+    if len > std.i32.MAX.to_u64() { return 0u8 }
+    proto_parse_message_from_array_impl(mut st, this_va, ptr_va, len.to_i32(), check_initialized)
+}
+
+priv fn proto_message_lite_parse_from_string_piece(
+    mut st: Middleware2State,
+    this_va: u64,
+    sp_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if sp_va == 0u64 { return 0u8 }
+    let ptr_va = guest_rd_u64(sp_va) ?? 0u64
+    let len = guest_rd_u64(wrap_add_u64(sp_va, 8u64)) ?? 0u64
+    if len > std.i32.MAX.to_u64() { return 0u8 }
+    proto_parse_message_from_array_impl(mut st, this_va, ptr_va, len.to_i32(), true)
+}

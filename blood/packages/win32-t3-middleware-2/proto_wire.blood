@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/libprotobuf.rs.
+
+/// Pure-Blood `libprotobuf.dll` wire-format primitives, `WireFormatLite` and
+/// `CodedOutputStream` writers/size helpers, UTF-8 verification, and Base64
+/// escaping (`Base64Escape`, `WebSafeBase64Escape`).
+namespace win32_t3_middleware_2
+
+priv const PROTO_BASE64_STD_TABLE: [u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+priv const PROTO_BASE64_WEB_TABLE: [u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+// ---------------------------------------------------------------------------
+// Core varint, zigzag, fixed, and little-endian helpers
+// ---------------------------------------------------------------------------
+
+priv fn proto_varint32_size(v: u32) -> u64 {
+    let log2 = 31u32 - std.u32.leading_zeros(v | 1u32)
+    ((log2 * 9u32 + 73u32) / 64u32).to_u64()
+}
+
+priv fn proto_varint64_size(v: u64) -> u64 {
+    let log2 = 63u64 - std.u64.leading_zeros(v | 1u64)
+    (log2 * 9u64 + 73u64) / 64u64
+}
+
+@overflow(wrap)
+priv fn proto_zigzag_encode32(v: i32) -> u32 {
+    (v.cast_unsigned() << 1u32) ^ (v >> 31i32).cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn proto_zigzag_decode32(v: u32) -> i32 {
+    (v >> 1u32).cast_signed() ^ -((v & 1u32).cast_signed())
+}
+
+@overflow(wrap)
+priv fn proto_zigzag_encode64(v: i64) -> u64 {
+    (v.cast_unsigned() << 1u64) ^ (v >> 63i64).cast_unsigned()
+}
+
+@overflow(wrap)
+priv fn proto_zigzag_decode64(v: u64) -> i64 {
+    (v >> 1u64).cast_signed() ^ -((v & 1u64).cast_signed())
+}
+
+priv fn proto_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn proto_le_u64(b: [u8], off: u64) -> u64 {
+    let lo = proto_le_u32(b, off).to_u64()
+    let hi = proto_le_u32(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn proto_append_varint32(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while v >= 0x80u32 {
+        out.push_byte((v & 0x7Fu32).to_u8() | 0x80u8)
+        v = v >> 7u32
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn proto_append_varint64(mut out: Vec<u8>, val: u64) {
+    let v = val
+    while v >= 0x80u64 {
+        out.push_byte(low_u8(v & 0x7Fu64) | 0x80u8)
+        v = v >> 7u64
+    }
+    out.push_byte(low_u8(v))
+}
+
+priv fn proto_write_varint32_raw(
+    val: u32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let v = val
+    let cur = target_va
+    while v >= 0x80u32 {
+        let _ = guest_wr_u8(cur, (v & 0x7Fu32).to_u8() | 0x80u8)
+        v = v >> 7u32
+        cur = wrap_add_u64(cur, 1u64)
+    }
+    let _ = guest_wr_u8(cur, v.to_u8())
+    wrap_add_u64(cur, 1u64)
+}
+
+priv fn proto_write_varint64_raw(
+    val: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let v = val
+    let cur = target_va
+    while v >= 0x80u64 {
+        let _ = guest_wr_u8(cur, low_u8(v & 0x7Fu64) | 0x80u8)
+        v = v >> 7u64
+        cur = wrap_add_u64(cur, 1u64)
+    }
+    let _ = guest_wr_u8(cur, low_u8(v))
+    wrap_add_u64(cur, 1u64)
+}
+
+priv fn proto_write_tag_raw(
+    field_number: i32,
+    wire_type: u32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    proto_write_varint32_raw(proto_make_tag(field_number, wire_type), target_va)
+}
+
+priv fn proto_write_fixed32_raw(
+    val: u32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(target_va, val)
+    wrap_add_u64(target_va, 4u64)
+}
+
+priv fn proto_write_fixed64_raw(
+    val: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(target_va, val)
+    wrap_add_u64(target_va, 8u64)
+}
+
+priv fn proto_decode_varint32_raw(
+    p_va: u64,
+) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys } {
+    if p_va == 0u64 { return .None }
+    let res = 0u32
+    for i in 0u64..5u64 {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(p_va, i)) else { return .None }
+        res |= proto_shl_u32((b & 0x7Fu8).to_u32(), low_u32(7u64 * i))
+        if b < 0x80u8 {
+            return .Some((wrap_add_u64(p_va, i + 1u64), res))
+        }
+    }
+    // Consume sign-extended bytes 5..10 (negative int32/enum as 10-byte varint).
+    for i in 5u64..10u64 {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(p_va, i)) else { return .None }
+        if b < 0x80u8 {
+            return .Some((wrap_add_u64(p_va, i + 1u64), res))
+        }
+    }
+    .None
+}
+
+priv fn proto_decode_varint64_raw(
+    p_va: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if p_va == 0u64 { return .None }
+    let res = 0u64
+    for i in 0u64..10u64 {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(p_va, i)) else { return .None }
+        res |= proto_shl_u64((b & 0x7Fu8).to_u64(), 7u64 * i)
+        if b < 0x80u8 {
+            return .Some((wrap_add_u64(p_va, i + 1u64), res))
+        }
+    }
+    .None
+}
+
+priv fn proto_decode_tag_raw(
+    p_va: u64,
+) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys } {
+    if p_va == 0u64 { return .None }
+    let res = 0u32
+    for i in 0u64..5u64 {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(p_va, i)) else { return .None }
+        res |= proto_shl_u32((b & 0x7Fu8).to_u32(), low_u32(7u64 * i))
+        if b < 0x80u8 {
+            return .Some((wrap_add_u64(p_va, i + 1u64), res))
+        }
+    }
+    .None
+}
+
+priv fn proto_decode_size_raw(
+    p_va: u64,
+) -> Option<(u64, i32)> needs { port_guest_mem.GuestMemSys } {
+    if p_va == 0u64 { return .None }
+    let res = 0u32
+    for i in 0u64..4u64 {
+        let .Some(b) = guest_rd_u8(wrap_add_u64(p_va, i)) else { return .None }
+        res |= proto_shl_u32((b & 0x7Fu8).to_u32(), low_u32(7u64 * i))
+        if b < 0x80u8 {
+            return .Some((wrap_add_u64(p_va, i + 1u64), res.cast_signed()))
+        }
+    }
+    let .Some(b4) = guest_rd_u8(wrap_add_u64(p_va, 4u64)) else { return .None }
+    if b4 >= 8u8 { return .None }
+    res |= b4.to_u32() << 28u32
+    if res > (std.i32.MAX.cast_unsigned() - PROTO_EPS_SLOP_BYTES_U32) {
+        return .None
+    }
+    .Some((wrap_add_u64(p_va, 5u64), res.cast_signed()))
+}
+
+priv fn proto_decode_varint64_slice(slice: [u8], start_pos: u64) -> Option<(u64, u64)> {
+    let pos = start_pos
+    let res = 0u64
+    for i in 0u64..10u64 {
+        if pos >= slice.len() { return .None }
+        let b = slice[pos]
+        pos += 1u64
+        res |= proto_shl_u64((b & 0x7Fu8).to_u64(), 7u64 * i)
+        if b < 0x80u8 {
+            return .Some((pos, res))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `WireFormatLite` / `CodedOutputStream` write & size exports
+// ---------------------------------------------------------------------------
+
+priv fn proto_wire_write_int32_to_array(
+    field_number: i32,
+    val: i32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    if val < 0 {
+        proto_write_varint64_raw(val.to_i64().cast_unsigned(), t)
+    } else {
+        proto_write_varint32_raw(val.cast_unsigned(), t)
+    }
+}
+
+priv fn proto_wire_write_uint32_to_array(
+    field_number: i32,
+    val: u32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    proto_write_varint32_raw(val, t)
+}
+
+priv fn proto_wire_write_uint64_to_array(
+    field_number: i32,
+    val: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    proto_write_varint64_raw(val, t)
+}
+
+priv fn proto_wire_write_sint32_to_array(
+    field_number: i32,
+    val: i32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    proto_write_varint32_raw(proto_zigzag_encode32(val), t)
+}
+
+priv fn proto_wire_write_sint64_to_array(
+    field_number: i32,
+    val: i64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    proto_write_varint64_raw(proto_zigzag_encode64(val), t)
+}
+
+priv fn proto_wire_write_bool_to_array(
+    field_number: i32,
+    val: u8,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_VARINT, target_va)
+    let _ = guest_wr_u8(t, if val != 0u8 { 1u8 } else { 0u8 })
+    wrap_add_u64(t, 1u64)
+}
+
+priv fn proto_wire_write_fixed32_to_array(
+    field_number: i32,
+    val: u32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_FIXED32, target_va)
+    proto_write_fixed32_raw(val, t)
+}
+
+priv fn proto_wire_write_fixed64_to_array(
+    field_number: i32,
+    val: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_FIXED64, target_va)
+    proto_write_fixed64_raw(val, t)
+}
+
+priv fn proto_wire_write_float_to_array(
+    field_number: i32,
+    val: f32,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    proto_wire_write_fixed32_to_array(field_number, std.f32.to_bits(val), target_va)
+}
+
+priv fn proto_wire_write_double_to_array(
+    field_number: i32,
+    val: f64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    proto_wire_write_fixed64_to_array(field_number, std.f64.to_bits(val), target_va)
+}
+
+priv fn proto_wire_write_string_to_array(
+    field_number: i32,
+    val_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target_va == 0u64 { return 0u64 }
+    let (data_va, len) = proto_msvc_string_data_and_len(val_va)
+    let t = proto_write_tag_raw(field_number, PROTO_WIRETYPE_LENGTH_DELIMITED, target_va)
+    let t2 = proto_write_varint32_raw(low_u32(len), t)
+    if len > 0u64 && data_va != 0u64 {
+        let _ = guest_copy(t2, data_va, len)
+    }
+    wrap_add_u64(t2, len)
+}
+
+priv fn proto_wire_int32_size(v: i32) -> u64 {
+    if v < 0 { 10u64 } else { proto_varint32_size(v.cast_unsigned()) }
+}
+
+priv fn proto_wire_length_delimited_size(len: u64) -> u64 {
+    sat_add_u64(len, proto_varint32_size(low_u32(len)))
+}
+
+priv fn proto_wire_string_size(s_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (_, len) = proto_msvc_string_data_and_len(s_va)
+    sat_add_u64(len, proto_varint32_size(low_u32(len)))
+}
+
+priv fn proto_wire_uint64_repeated_size(rf_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rf_va == 0u64 { return 0u64 }
+    let cur_size = guest_rd_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_CUR)) ?? 0
+    let total_size = guest_rd_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_TOTAL)) ?? 0
+    let ptr_va = guest_rd_u64(wrap_add_u64(rf_va, PROTO_RF_OFF_PTR)) ?? 0u64
+    if cur_size <= 0 || total_size <= 0 || ptr_va == 0u64 { return 0u64 }
+    let total = 0u64
+    let count = cur_size.to_u64()
+    for i in 0u64..count {
+        let v = guest_rd_u64(wrap_add_u64(ptr_va, i * 8u64)) ?? 0u64
+        total += proto_varint64_size(v)
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 verification
+// ---------------------------------------------------------------------------
+
+priv fn proto_is_valid_utf8_raw(
+    data_va: u64,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if data_va == 0u64 { return false }
+    let .Some(bytes) = guest_rd_bytes(data_va, len) else { return false }
+    let bview = bytes.view_of()
+    (try std.bytes.validate_utf8(bview)).is_ok()
+}
+
+priv fn proto_verify_utf8_string(
+    data_va: u64,
+    len: i32,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if len < 0 { return 0u8 }
+    if proto_is_valid_utf8_raw(data_va, len.to_u64()) { 1u8 } else { 0u8 }
+}
+
+priv fn proto_verify_utf8(sp_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if sp_va == 0u64 { return 0u8 }
+    let ptr_va = guest_rd_u64(sp_va) ?? 0u64
+    let len = guest_rd_u64(wrap_add_u64(sp_va, 8u64)) ?? 0u64
+    if proto_is_valid_utf8_raw(ptr_va, len) { 1u8 } else { 0u8 }
+}
+
+// ---------------------------------------------------------------------------
+// `Base64Escape` & `WebSafeBase64Escape`
+// ---------------------------------------------------------------------------
+
+priv fn proto_b64_char(web_safe: bool, idx: u64) -> u8 {
+    if web_safe { PROTO_BASE64_WEB_TABLE[idx] } else { PROTO_BASE64_STD_TABLE[idx] }
+}
+
+priv fn proto_base64_encode_to_vec(input: [u8], web_safe: bool, pad: bool) -> Vec<u8> {
+    let n = input.len()
+    if n == 0u64 { return [] }
+    let full = (n / 3u64) * 3u64
+    let cap = sat_add_u64((n / 3u64) * 4u64, if full < n { 4u64 } else { 0u64 })
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let i = 0u64
+    while i < full {
+        let b0 = input[i].to_u64()
+        let b1 = input[i + 1u64].to_u64()
+        let b2 = input[i + 2u64].to_u64()
+        out.push_byte(proto_b64_char(web_safe, b0 >> 2u64))
+        out.push_byte(proto_b64_char(web_safe, ((b0 & 0x03u64) << 4u64) | (b1 >> 4u64)))
+        out.push_byte(proto_b64_char(web_safe, ((b1 & 0x0Fu64) << 2u64) | (b2 >> 6u64)))
+        out.push_byte(proto_b64_char(web_safe, b2 & 0x3Fu64))
+        i += 3u64
+    }
+    let rem = n - full
+    if rem == 1u64 {
+        let b0 = input[full].to_u64()
+        out.push_byte(proto_b64_char(web_safe, b0 >> 2u64))
+        out.push_byte(proto_b64_char(web_safe, (b0 & 0x03u64) << 4u64))
+        if pad {
+            out.push_byte('=')
+            out.push_byte('=')
+        }
+    } else if rem == 2u64 {
+        let b0 = input[full].to_u64()
+        let b1 = input[full + 1u64].to_u64()
+        out.push_byte(proto_b64_char(web_safe, b0 >> 2u64))
+        out.push_byte(proto_b64_char(web_safe, ((b0 & 0x03u64) << 4u64) | (b1 >> 4u64)))
+        out.push_byte(proto_b64_char(web_safe, (b1 & 0x0Fu64) << 2u64))
+        if pad {
+            out.push_byte('=')
+        }
+    }
+    move out
+}
+
+priv fn proto_base64_escape_string_piece(
+    mut st: Middleware2State,
+    src_va: u64,
+    dest_va: u64,
+    web_safe: bool,
+    pad: bool,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if dest_va == 0u64 { return }
+    if src_va == 0u64 {
+        proto_msvc_string_clear(dest_va)
+        return
+    }
+    let ptr_va = guest_rd_u64(src_va) ?? 0u64
+    let len = guest_rd_u64(wrap_add_u64(src_va, 8u64)) ?? 0u64
+    if len == 0u64 || ptr_va == 0u64 {
+        proto_msvc_string_clear(dest_va)
+        return
+    }
+    let .Some(input) = guest_rd_bytes(ptr_va, len) else { return }
+    let iview = input.view_of()
+    let encoded = proto_base64_encode_to_vec(iview, web_safe, pad)
+    let eview = encoded.view_of()
+    proto_msvc_string_assign_bytes(mut st, dest_va, eview)
+}
+
+priv fn proto_base64_escape_buf_impl(
+    src_va: u64,
+    slen: i32,
+    dest_va: u64,
+    szdest: i32,
+    web_safe: bool,
+    pad: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if slen < 0 || szdest < 0 || dest_va == 0u64 || (slen > 0 && src_va == 0u64) {
+        return 0
+    }
+    if slen == 0 { return 0 }
+    let .Some(input) = guest_rd_bytes(src_va, slen.to_u64()) else { return 0 }
+    let iview = input.view_of()
+    let encoded = proto_base64_encode_to_vec(iview, web_safe, pad)
+    if encoded.len() > szdest.to_u64() { return 0 }
+    if !encoded.is_empty() {
+        let eview = encoded.view_of()
+        let _ = guest_wr_bytes(dest_va, eview)
+    }
+    encoded.len().to_i32()
+}

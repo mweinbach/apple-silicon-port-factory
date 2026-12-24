@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/nvcloth_x64.rs.
+
+/// Pure-Blood math, quaternion, matrix, pose, `MovingAverage`, spatial LSB
+/// radix sort, `IterationState`, and interpolated shape-splice helpers for
+/// `nvcloth_x64.dll`.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Scalar, log2/exp2, and vector primitives
+// ---------------------------------------------------------------------------
+
+priv fn nv_safe_log2(x: f32) -> f32 {
+    if x > 0.0f32 { std.f32.log2(x) } else { NV_SAFE_LOG2_MIN }
+}
+
+priv fn nv_safe_exp2(x: f32) -> f32 {
+    if x <= NV_SAFE_LOG2_MIN { 0.0f32 } else { std.f32.exp2(x) }
+}
+
+priv fn nv_safe_log2_v3(v: [f32; 3]) -> [f32; 3] {
+    [nv_safe_log2(v[0]), nv_safe_log2(v[1]), nv_safe_log2(v[2])]
+}
+
+priv fn nv_safe_exp2_v3(v: [f32; 3]) -> [f32; 3] {
+    [nv_safe_exp2(v[0]), nv_safe_exp2(v[1]), nv_safe_exp2(v[2])]
+}
+
+priv fn nv_eff_stiffness(log_k: f32, stiff_exp: f32) -> f32 {
+    let val = 1.0f32 - std.f32.exp2(stiff_exp * log_k)
+    if std.f32.is_finite(val) { val } else { 0.0f32 }
+}
+
+priv fn nv_v3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn nv_v3_is_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn nv_v4_is_finite(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0])
+        && std.f32.is_finite(v[1])
+        && std.f32.is_finite(v[2])
+        && std.f32.is_finite(v[3])
+}
+
+priv fn nv_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn nv_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn nv_v3_mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+priv fn nv_v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn nv_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn nv_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn nv_v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2])]
+}
+
+priv fn nv_v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1]), std.f32.max(a[2], b[2])]
+}
+
+priv fn nv_v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+priv fn nv_v4_lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+priv fn nv_v4_xyz(v: [f32; 4]) -> [f32; 3] {
+    [v[0], v[1], v[2]]
+}
+
+priv fn nv_v4_dist_sq(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let d0 = a[0] - b[0]
+    let d1 = a[1] - b[1]
+    let d2 = a[2] - b[2]
+    let d3 = a[3] - b[3]
+    d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
+}
+
+priv fn nv_longest_axis(e: [f32; 3]) -> u64 {
+    if e[0] > e[1] {
+        if e[0] > e[2] { 0u64 } else { 2u64 }
+    } else if e[1] > e[2] {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+/// Order-preserving IEEE-754 `f32` total-order key matching `f32::total_cmp`.
+priv fn nv_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x8000_0000u32) != 0u32 { bits ^ 0xFFFF_FFFFu32 } else { bits ^ 0x8000_0000u32 }
+}
+
+priv fn nv_cmp_f32_total(a: f32, b: f32) -> Ordering {
+    let ka = nv_f32_total_key(a)
+    let kb = nv_f32_total_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// Quaternion, 3x3 column-major matrix, and Pose helpers
+// ---------------------------------------------------------------------------
+
+priv fn nv_quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+priv fn nv_quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+priv fn nv_quat_normalize_or_identity(q: [f32; 4]) -> [f32; 4] {
+    let sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if sq > NV_EPS && std.f32.is_finite(sq) {
+        let inv = 1.0f32 / std.f32.sqrt(sq)
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+/// Half-angle quaternion logarithm matching `IterationState.h:60-66`.
+priv fn nv_quat_log_half(q: [f32; 4]) -> [f32; 3] {
+    let theta = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+    let s = if theta > NV_EPS {
+        std.f32.asin(f32_clamp(theta, -1.0f32, 1.0f32)) / theta
+    } else {
+        1.0f32
+    }
+    if q[3] < 0.0f32 {
+        s = -s
+    }
+    [q[0] * s, q[1] * s, q[2] * s]
+}
+
+/// Half-angle quaternion exponential matching `IterationState.h:68-73`.
+priv fn nv_quat_exp_half(v: [f32; 3]) -> [f32; 4] {
+    let theta = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    let s = if theta > NV_EPS { std.f32.sin(theta) / theta } else { 1.0f32 }
+    [v[0] * s, v[1] * s, v[2] * s, std.f32.cos(theta)]
+}
+
+/// Column-major 3x3 rotation matrix from unit quaternion (`m[col][row]`).
+priv fn nv_mat3_from_quat(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let qn = nv_quat_normalize_or_identity(q)
+    let x = qn[0]
+    let y = qn[1]
+    let z = qn[2]
+    let w = qn[3]
+    let x2 = x + x
+    let y2 = y + y
+    let z2 = z + z
+    let xx = x * x2
+    let yy = y * y2
+    let zz = z * z2
+    let xy = x * y2
+    let xz = x * z2
+    let yz = y * z2
+    let wx = w * x2
+    let wy = w * y2
+    let wz = w * z2
+    [
+        [1.0f32 - (yy + zz), xy + wz, xz - wy],
+        [xy - wz, 1.0f32 - (xx + zz), yz + wx],
+        [xz + wy, yz - wx, 1.0f32 - (xx + yy)],
+    ]
+}
+
+priv fn nv_mat3_mul_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Skew-symmetric cross-product matrix (`star(v) * x = v x x`), `m[col][row]`.
+priv fn nv_star(v: [f32; 3]) -> [[f32; 3]; 3] {
+    [
+        [0.0f32, v[2], -v[1]],
+        [-v[2], 0.0f32, v[0]],
+        [v[1], -v[0], 0.0f32],
+    ]
+}
+
+priv fn nv_quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qn = nv_quat_normalize_or_identity(q)
+    let u = [qn[0], qn[1], qn[2]]
+    let t = nv_v3_scale(nv_v3_cross(u, v), 2.0f32)
+    nv_v3_add(v, nv_v3_add(nv_v3_scale(t, qn[3]), nv_v3_cross(u, t)))
+}
+
+priv fn nv_pose_identity() -> NvPose {
+    NvPose { p: [0.0f32, 0.0f32, 0.0f32], q: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+priv fn nv_pose_inverse(pose: NvPose) -> NvPose {
+    let q_inv = nv_quat_conj(nv_quat_normalize_or_identity(pose.q))
+    let p_inv = nv_v3_scale(nv_quat_rotate(q_inv, pose.p), -1.0f32)
+    NvPose { p: p_inv, q: q_inv }
+}
+
+priv fn nv_pose_mul(lhs: NvPose, rhs: NvPose) -> NvPose {
+    NvPose {
+        p: nv_v3_add(nv_quat_rotate(lhs.q, rhs.p), lhs.p)
+        q: nv_quat_mul(lhs.q, rhs.q)
+    }
+}
+
+priv fn nv_pose_transform_point(pose: NvPose, v: [f32; 3]) -> [f32; 3] {
+    nv_v3_add(nv_quat_rotate(pose.q, v), pose.p)
+}
+
+priv fn nv_transform_aabb(pose: NvPose, center: [f32; 3], half_ext: [f32; 3]) -> NvBounds {
+    let m = nv_mat3_from_quat(pose.q)
+    let wc = nv_v3_add(nv_mat3_mul_vec(m, center), pose.p)
+    let we: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    for r in 0u64..3u64 {
+        we[r] = std.f32.abs(m[0][r] * half_ext[0])
+            + std.f32.abs(m[1][r] * half_ext[1])
+            + std.f32.abs(m[2][r] * half_ext[2])
+    }
+    NvBounds { lo: nv_v3_sub(wc, we), hi: nv_v3_add(wc, we) }
+}
+
+// ---------------------------------------------------------------------------
+// `MovingAverage` ring buffer (`MovingAverage.h`)
+// ---------------------------------------------------------------------------
+
+priv fn nv_ma_new(cap: u64) -> NvMovingAverage {
+    let data: Vec<f32> = Vec.filled(cap, 0.0f32)
+    NvMovingAverage { data: move data, begin: 0u64, count: 0u64 }
+}
+
+priv fn nv_ma_empty(ma: NvMovingAverage) -> bool {
+    ma.count == 0u64
+}
+
+priv fn nv_ma_size(ma: NvMovingAverage) -> u32 {
+    ma.data.len().to_u32()
+}
+
+priv fn nv_ma_reset(mut ma: NvMovingAverage) {
+    ma.begin = 0u64
+    ma.count = 0u64
+}
+
+priv fn nv_ma_resize(mut ma: NvMovingAverage, n: u64) {
+    if n == 0u64 {
+        ma.data.clear()
+        ma.begin = 0u64
+        ma.count = 0u64
+        return
+    }
+    let old_size = ma.data.len()
+    if old_size == 0u64 {
+        ma.data = Vec.filled(n, 0.0f32)
+        ma.begin = 0u64
+        ma.count = 0u64
+        return
+    }
+    let cut_off_front = sat_sub_u64(ma.count, n)
+    let keep = ma.count - cut_off_front
+    let new_data: Vec<f32> = Vec.filled(n, 0.0f32)
+    let idx = (ma.begin + cut_off_front) % old_size
+    for i in 0u64..keep {
+        new_data[i] = ma.data[idx]
+        idx = (idx + 1u64) % old_size
+    }
+    ma.data = move new_data
+    ma.count = keep
+    ma.begin = 0u64
+}
+
+priv fn nv_ma_push(mut ma: NvMovingAverage, n_u32: u32, value: f32) {
+    let cap = ma.data.len()
+    if cap == 0u64 || n_u32 == 0u32 { return }
+    let n = min_u64(n_u32.to_u64(), cap)
+    let start = (ma.begin + ma.count) % cap
+    let end = start + n
+    let end1 = min_u64(end, cap)
+    let end2 = sat_sub_u64(end, end1)
+    for i in start..end1 {
+        ma.data[i] = value
+    }
+    for i in 0u64..end2 {
+        ma.data[i] = value
+    }
+    let new_count = min_u64(ma.count + n, cap)
+    let advance = n - (new_count - ma.count)
+    ma.begin = (ma.begin + advance) % cap
+    ma.count = new_count
+}
+
+priv fn nv_ma_average(ma: NvMovingAverage) -> f32 {
+    let cap = ma.data.len()
+    if ma.count == 0u64 || cap == 0u64 { return 0.0f32 }
+    let ramp = max_u64(ma.count / 8u64, 1u64)
+    let sum = 0.0f32
+    let total_weight = 0u64
+    for c in 0u64..ma.count {
+        let idx = (ma.begin + c) % cap
+        let w = min_u64(min_u64(c + 1u64, ramp), min_u64(ma.count - c, ramp))
+        sum += ma.data[idx] * w.to_f32()
+        total_weight += w
+    }
+    if total_weight > 0u64 { sum / total_weight.to_f32() } else { 0.0f32 }
+}
+
+// ---------------------------------------------------------------------------
+// 4-pass 8-bit LSB radix sort
+// ---------------------------------------------------------------------------
+
+priv fn nv_radix_sort_indices(
+    keys: [u32],
+    mut sorted_indices: Vec<u32>,
+    mut scratch_indices: Vec<u32>,
+) {
+    let n = keys.len()
+    nv_vec_resize_u32(mut sorted_indices, n, 0u32)
+    nv_vec_resize_u32(mut scratch_indices, n, 0u32)
+    if n == 0u64 { return }
+    let hist: [u32; 1024] = [0u32; 1024]
+    for i in 0u64..n {
+        let k = keys[i]
+        let b0 = (k & 0xFFu32).to_u64()
+        let b1 = ((k >> 8u32) & 0xFFu32).to_u64()
+        let b2 = ((k >> 16u32) & 0xFFu32).to_u64()
+        let b3 = ((k >> 24u32) & 0xFFu32).to_u64()
+        hist[b0] = wrap_add_u32(hist[b0], 1u32)
+        hist[256u64 + b1] = wrap_add_u32(hist[256u64 + b1], 1u32)
+        hist[512u64 + b2] = wrap_add_u32(hist[512u64 + b2], 1u32)
+        hist[768u64 + b3] = wrap_add_u32(hist[768u64 + b3], 1u32)
+    }
+    let sums: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    for b in 0u64..256u64 {
+        for p in 0u64..4u64 {
+            let slot = (p * 256u64) + b
+            let c = hist[slot]
+            hist[slot] = sums[p]
+            sums[p] = wrap_add_u32(sums[p], c)
+        }
+    }
+    for i in 0u64..n {
+        let b = (keys[i] & 0xFFu32).to_u64()
+        let dst = hist[b].to_u64()
+        hist[b] = wrap_add_u32(hist[b], 1u32)
+        scratch_indices[dst] = i.to_u32()
+    }
+    for i in 0u64..n {
+        let idx = scratch_indices[i]
+        let slot = 256u64 + ((keys[idx.to_u64()] >> 8u32) & 0xFFu32).to_u64()
+        let dst = hist[slot].to_u64()
+        hist[slot] = wrap_add_u32(hist[slot], 1u32)
+        sorted_indices[dst] = idx
+    }
+    for i in 0u64..n {
+        let idx = sorted_indices[i]
+        let slot = 512u64 + ((keys[idx.to_u64()] >> 16u32) & 0xFFu32).to_u64()
+        let dst = hist[slot].to_u64()
+        hist[slot] = wrap_add_u32(hist[slot], 1u32)
+        scratch_indices[dst] = idx
+    }
+    for i in 0u64..n {
+        let idx = scratch_indices[i]
+        let slot = 768u64 + ((keys[idx.to_u64()] >> 24u32) & 0xFFu32).to_u64()
+        let dst = hist[slot].to_u64()
+        hist[slot] = wrap_add_u32(hist[slot], 1u32)
+        sorted_indices[dst] = idx
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IterationStateFactory` & `IterationState` (`IterationState.h`)
+// ---------------------------------------------------------------------------
+
+priv fn nv_iter_factory_new(mut cloth: NvCloth, frame_dt: f32) -> NvIterFactory {
+    let freq = if std.f32.is_finite(cloth.solver_frequency) && cloth.solver_frequency > 0.0f32 {
+        cloth.solver_frequency
+    } else {
+        0.0f32
+    }
+    let raw_iters = f32_clamp(frame_dt * freq + 0.5f32, 1.0f32, 10_000.0f32)
+    let num_iterations = max_u32(std.f32.to_u32_sat(raw_iters), 1u32)
+    let inv_num_iterations = 1.0f32 / num_iterations.to_f32()
+    let iter_dt = frame_dt * inv_num_iterations
+    let iter_dt_ratio = if cloth.prev_iter_dt > 0.0f32 && std.f32.is_finite(cloth.prev_iter_dt) {
+        iter_dt / cloth.prev_iter_dt
+    } else {
+        1.0f32
+    }
+    let iter_dt_average = if nv_ma_empty(cloth.iter_dt_avg) {
+        iter_dt
+    } else {
+        nv_ma_average(cloth.iter_dt_avg)
+    }
+
+    let current_rotation = cloth.current_motion.q
+    let prev_linear_velocity = cloth.linear_velocity
+    let prev_angular_velocity = cloth.angular_velocity
+
+    if !cloth.ignore_velocity_discontinuity_next_frame {
+        let inv_frame_dt = 1.0f32 / frame_dt
+        cloth.linear_velocity = nv_v3_scale(
+            nv_v3_sub(cloth.target_motion.p, cloth.current_motion.p),
+            inv_frame_dt,
+        )
+        let dq = nv_quat_mul(cloth.target_motion.q, nv_quat_conj(cloth.current_motion.q))
+        cloth.angular_velocity = nv_v3_scale(nv_quat_log_half(dq), inv_frame_dt)
+    }
+    cloth.ignore_velocity_discontinuity_next_frame = false
+
+    cloth.prev_iter_dt = iter_dt
+    nv_ma_push(mut cloth.iter_dt_avg, num_iterations, iter_dt)
+    cloth.current_motion = cloth.target_motion
+
+    NvIterFactory {
+        num_iterations
+        inv_num_iterations
+        iter_dt
+        iter_dt_ratio
+        iter_dt_average
+        current_rotation
+        prev_linear_velocity
+        prev_angular_velocity
+    }
+}
+
+priv fn nv_iter_factory_create(fac: NvIterFactory, cloth: NvCloth) -> NvIterState {
+    let damp_exp = cloth.stiffness_frequency * fac.iter_dt
+    let translation = nv_v3_scale(cloth.linear_velocity, fac.iter_dt)
+    let gravity = nv_v3_scale(cloth.gravity, fac.iter_dt_average * fac.iter_dt_average)
+
+    let damp_scale: [f32; 3] = [
+        std.f32.exp2(cloth.log_damping[0] * damp_exp),
+        std.f32.exp2(cloth.log_damping[1] * damp_exp),
+        std.f32.exp2(cloth.log_damping[2] * damp_exp),
+    ]
+    let first_damp_scale = nv_v3_scale(damp_scale, fac.iter_dt_ratio)
+
+    let linear_drag: [f32; 3] = [
+        (1.0f32 - std.f32.exp2(cloth.linear_log_drag[0] * damp_exp)) * translation[0],
+        (1.0f32 - std.f32.exp2(cloth.linear_log_drag[1] * damp_exp)) * translation[1],
+        (1.0f32 - std.f32.exp2(cloth.linear_log_drag[2] * damp_exp)) * translation[2],
+    ]
+    let linear_inertia = nv_v3_mul(
+        cloth.linear_inertia,
+        nv_v3_scale(nv_v3_sub(fac.prev_linear_velocity, cloth.linear_velocity), fac.iter_dt),
+    )
+
+    let linear_alpha = (fac.num_iterations.to_f32() + 1.0f32) * 0.5f32 * fac.inv_num_iterations
+    let cur_linear_inertia = nv_v3_scale(linear_inertia, linear_alpha)
+    let inv_rot = nv_mat3_from_quat(nv_quat_conj(fac.current_rotation))
+
+    let bias = nv_v3_sub(gravity, linear_drag)
+    let cur_bias = nv_mat3_mul_vec(inv_rot, nv_v3_add(cur_linear_inertia, bias))
+    let prev_bias = nv_mat3_mul_vec(inv_rot, nv_v3_sub(linear_inertia, cur_linear_inertia))
+    let wind = nv_mat3_mul_vec(
+        inv_rot,
+        nv_v3_sub(translation, nv_v3_scale(cloth.wind, fac.iter_dt)),
+    )
+
+    let is_turning = nv_v3_dot(fac.prev_angular_velocity, fac.prev_angular_velocity)
+        + nv_v3_dot(cloth.angular_velocity, cloth.angular_velocity)
+        > 0.0f32
+
+    let rotation_matrix: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    let prev_matrix: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+    let cur_matrix: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+
+    if is_turning {
+        let cur_ang = nv_mat3_mul_vec(inv_rot, cloth.angular_velocity)
+        let prev_ang = nv_mat3_mul_vec(inv_rot, fac.prev_angular_velocity)
+        let cur_inv_angle = nv_v3_scale(cur_ang, -fac.iter_dt)
+        let prev_inv_angle = nv_v3_scale(prev_ang, -fac.iter_dt)
+        let cur_inv_rot = nv_quat_exp_half(cur_inv_angle)
+        let prev_inv_rot = nv_quat_exp_half(prev_inv_angle)
+        let cur_mat = nv_mat3_from_quat(cur_inv_rot)
+        let prev_mat = nv_mat3_from_quat(nv_quat_mul(prev_inv_rot, cur_inv_rot))
+        rotation_matrix = cur_mat
+
+        let ang_drag: [f32; 3] = [
+            1.0f32 - std.f32.exp2(cloth.angular_log_drag[0] * damp_exp),
+            1.0f32 - std.f32.exp2(cloth.angular_log_drag[1] * damp_exp),
+            1.0f32 - std.f32.exp2(cloth.angular_log_drag[2] * damp_exp),
+        ]
+        let ang_acc = nv_v3_sub(cur_ang, prev_ang)
+        let eps = std.f32.sqrt(std.f32.MIN_POSITIVE)
+        let vel_sq = nv_v3_dot(cur_ang, cur_ang) + eps
+        let drag_v = nv_v3_mul(cur_ang, ang_drag)
+        let drag_sq = nv_v3_dot(drag_v, drag_v) + eps
+        let cent_v = nv_v3_mul(cur_ang, cloth.centrifugal_inertia)
+        let cent_sq = nv_v3_dot(cent_v, cent_v) + eps
+        let acc_sq = nv_v3_dot(ang_acc, ang_acc) + eps
+        let inert_v = nv_v3_mul(ang_acc, cloth.angular_inertia)
+        let inert_sq = nv_v3_dot(inert_v, inert_v) + eps
+
+        let drag_scale = std.f32.sqrt(drag_sq / vel_sq)
+        let inertia_scale = fac.inv_num_iterations * std.f32.sqrt(inert_sq / acc_sq)
+        let cent_alpha = (2.0f32 * fac.num_iterations.to_f32() - 1.0f32) * fac.inv_num_iterations
+        let cent_scale = cent_alpha * std.f32.sqrt(cent_sq / vel_sq) - inertia_scale
+
+        let cent_vel = nv_v3_scale(nv_v3_add(prev_inv_angle, cur_inv_angle), 0.5f32)
+        let cent_sqr_len = nv_v3_dot(cent_vel, cent_vel) * cent_scale
+        let coriolis_mat = nv_star(nv_v3_scale(cent_vel, cent_scale))
+
+        for j in 0u64..3u64 {
+            let cent_j = (-cent_vel[j]) * cent_scale
+            let damp = first_damp_scale[j]
+            for i in 0u64..3u64 {
+                let cor = coriolis_mat[j][i]
+                let cent = cent_vel[i] * cent_j
+                let pv = (cent - cor) + (cur_mat[j][i] * (inertia_scale - damp)) - (prev_mat[j][i] * inertia_scale)
+                let cv = (cent + cor) + (cur_mat[j][i] * (inertia_scale + damp + drag_scale))
+                prev_matrix[j][i] = pv
+                cur_matrix[j][i] = cv
+            }
+            cur_matrix[j][j] += cent_sqr_len - inertia_scale - drag_scale
+            prev_matrix[j][j] += cent_sqr_len
+        }
+    }
+
+    let damp_scale_update = nv_v3_sub(damp_scale, first_damp_scale)
+    NvIterState {
+        rotation_matrix
+        cur_bias
+        prev_bias
+        wind
+        prev_matrix
+        cur_matrix
+        scale: first_damp_scale
+        damp_scale_update
+        remaining_iterations: fac.num_iterations
+        inv_num_iterations: fac.inv_num_iterations
+        iter_dt: fac.iter_dt
+        is_turning
+    }
+}
+
+priv fn nv_iter_prev_alpha(it: NvIterState) -> f32 {
+    1.0f32 - it.remaining_iterations.to_f32() * it.inv_num_iterations
+}
+
+priv fn nv_iter_cur_alpha(it: NvIterState) -> f32 {
+    nv_iter_prev_alpha(it) + it.inv_num_iterations
+}
+
+priv fn nv_iter_update(mut it: NvIterState) {
+    if it.is_turning {
+        it.cur_bias = nv_mat3_mul_vec(it.rotation_matrix, it.cur_bias)
+        it.prev_bias = nv_mat3_mul_vec(it.rotation_matrix, it.prev_bias)
+        it.wind = nv_mat3_mul_vec(it.rotation_matrix, it.wind)
+        for col in 0u64..3u64 {
+            for row in 0u64..3u64 {
+                let delta = it.rotation_matrix[col][row] * it.damp_scale_update[row]
+                it.prev_matrix[col][row] -= delta
+                it.cur_matrix[col][row] += delta
+            }
+        }
+    } else {
+        it.scale = nv_v3_add(it.scale, it.damp_scale_update)
+    }
+    it.damp_scale_update = [0.0f32, 0.0f32, 0.0f32]
+    it.remaining_iterations = sat_sub_u32(it.remaining_iterations, 1u32)
+}
+
+// ---------------------------------------------------------------------------
+// Interpolated shape-range splice helpers (`ClothImpl.h`)
+// ---------------------------------------------------------------------------
+
+priv fn nv_splice_interpolated_v4(
+    mut start: Vec<[f32; 4]>,
+    mut target: Vec<[f32; 4]>,
+    items: [[f32; 4]],
+    count: u64,
+    first_in: u64,
+    last_in: u64,
+) -> NvSpliceResult {
+    let old_size = start.len()
+    let f = min_u64(first_in, old_size)
+    let l = max_u64(f, min_u64(last_in, old_size))
+    let new_size = (old_size - (l - f)) + count
+    let delta = new_size.to_i64() - old_size.to_i64()
+    if old_size == 0u64 && new_size == 0u64 {
+        return NvSpliceResult { first: f, last: l, delta: 0i64 }
+    }
+    if old_size == 0u64 {
+        for i in 0u64..count { start.push(items[i]) }
+        target.clear()
+        return NvSpliceResult { first: f, last: l, delta }
+    }
+    let cur_len = target.len()
+    if cur_len < old_size {
+        for i in cur_len..old_size { target.push(start[i]) }
+    }
+    let zero: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let max_size = max_u64(old_size, new_size)
+    nv_vec_resize_v4(mut start, max_size, zero)
+    nv_vec_resize_v4(mut target, max_size, zero)
+    if delta != 0i64 {
+        let dst = f + count
+        let move_len = old_size - l
+        if dst < l {
+            for k in 0u64..move_len {
+                start[dst + k] = start[l + k]
+                target[dst + k] = target[l + k]
+            }
+        } else if dst > l {
+            let k = move_len
+            while k > 0u64 {
+                k -= 1u64
+                start[dst + k] = start[l + k]
+                target[dst + k] = target[l + k]
+            }
+            for i in l..dst {
+                start[i] = items[i - f]
+            }
+        }
+        start.truncate(new_size)
+        target.truncate(new_size)
+    }
+    for i in 0u64..count {
+        target[f + i] = items[i]
+    }
+    NvSpliceResult { first: f, last: l, delta }
+}
+
+priv fn nv_splice_interpolated_v3(
+    mut start: Vec<[f32; 3]>,
+    mut target: Vec<[f32; 3]>,
+    items: [[f32; 3]],
+    count: u64,
+    first_in: u64,
+    last_in: u64,
+) -> NvSpliceResult {
+    let old_size = start.len()
+    let f = min_u64(first_in, old_size)
+    let l = max_u64(f, min_u64(last_in, old_size))
+    let new_size = (old_size - (l - f)) + count
+    let delta = new_size.to_i64() - old_size.to_i64()
+    if old_size == 0u64 && new_size == 0u64 {
+        return NvSpliceResult { first: f, last: l, delta: 0i64 }
+    }
+    if old_size == 0u64 {
+        for i in 0u64..count { start.push(items[i]) }
+        target.clear()
+        return NvSpliceResult { first: f, last: l, delta }
+    }
+    let cur_len = target.len()
+    if cur_len < old_size {
+        for i in cur_len..old_size { target.push(start[i]) }
+    }
+    let zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let max_size = max_u64(old_size, new_size)
+    nv_vec_resize_v3(mut start, max_size, zero)
+    nv_vec_resize_v3(mut target, max_size, zero)
+    if delta != 0i64 {
+        let dst = f + count
+        let move_len = old_size - l
+        if dst < l {
+            for k in 0u64..move_len {
+                start[dst + k] = start[l + k]
+                target[dst + k] = target[l + k]
+            }
+        } else if dst > l {
+            let k = move_len
+            while k > 0u64 {
+                k -= 1u64
+                start[dst + k] = start[l + k]
+                target[dst + k] = target[l + k]
+            }
+            for i in l..dst {
+                start[i] = items[i - f]
+            }
+        }
+        start.truncate(new_size)
+        target.truncate(new_size)
+    }
+    for i in 0u64..count {
+        target[f + i] = items[i]
+    }
+    NvSpliceResult { first: f, last: l, delta }
+}

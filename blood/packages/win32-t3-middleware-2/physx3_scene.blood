@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/physx3_x64.rs.
+
+/// PhysX 3.4 `PxPhysics`, `PxScene`, exported C / C++ entry points (`41`
+/// exports of `physx3_x64.dll`), and top-level `physx3_dispatch_vthunk`.
+namespace win32_t3_middleware_2
+
+priv const PXPHYS_INST_SIZE: u64 = 0x110u64
+priv const PXPHYS_OFF_FOUNDATION: u64 = 0x08u64
+priv const PXPHYS_OFF_PVD: u64 = 0x10u64
+priv const PXPHYS_OFF_SCALE: u64 = 0x20u64
+priv const PXPHYS_OFF_INSERTION: u64 = 0x60u64
+
+priv const PXSCENE_INST_SIZE: u64 = 0x2948u64
+priv const PXSCENE_OFF_GRAVITY: u64 = 0x10u64
+priv const PXSCENE_OFF_LIMITS: u64 = 0x1cu64
+priv const PXSCENE_OFF_PVD_CLIENT: u64 = 0x40u64
+priv const PXSCENE_OFF_CPU_DISP: u64 = 0x48u64
+
+priv const PXMAT_INST_SIZE: u64 = 0x50u64
+priv const PXSHAPE_INST_SIZE: u64 = 0x110u64
+priv const PXACTOR_STATIC_SIZE: u64 = 0xb0u64
+priv const PXACTOR_DYNAMIC_SIZE: u64 = 0x190u64
+
+/// Return the lazily initialized `PxPhysics` singleton guest VA.
+pub fn px3_get_or_init_physics(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.physx.px3_physics_va != 0u64 { return st.physx.px3_physics_va }
+    if !px3_ensure_vtbls(mut st) { return 0u64 }
+    let inst = mw_alloc(mut st, PXPHYS_INST_SIZE, true)
+    if inst == 0u64 { return 0u64 }
+    let found = px_get_foundation(mut st)
+    let _ = guest_wr_u64(inst, st.physx.px3_physics_vtbl_va)
+    let _ = guest_wr_u64(inst + PXPHYS_OFF_FOUNDATION, found)
+    let _ = guest_wr_f32(inst + PXPHYS_OFF_SCALE, 1.0f32)
+    let _ = guest_wr_f32(inst + PXPHYS_OFF_SCALE + 4u64, 10.0f32)
+    let _ = guest_wr_u64(inst + PXPHYS_OFF_INSERTION, st.physx.px3_insertion_vtbl_va)
+    st.physx.px3_physics_va = inst
+    inst
+}
+
+/// `PxPhysics::createShape` (shared with `PxRigidActor::createExclusiveShape`).
+pub fn px3_physics_create_shape(
+    mut st: Middleware2State,
+    geom: u64,
+    materials: u64,
+    material_count: u16,
+    is_exclusive: u8,
+    shape_flags_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if !px3_ensure_vtbls(mut st) { return 0u64 }
+    let ptr = px_alloc_tagged(mut st, PXSHAPE_INST_SIZE, "NpShape")
+    if ptr == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(ptr, st.physx.px3_shape_vtbl_va)
+    let _ = guest_wr_u16(ptr + 0x08u64, 8u16)
+    let _ = guest_wr_u16(ptr + 0x0au64, 3u16)
+    let _ = guest_wr_u32(ptr + 0x20u64, 1u32)
+    if materials != 0u64 && material_count > 0u16 {
+        let mat = guest_rd_u64(materials) ?? 0u64
+        let _ = guest_wr_u64(ptr + 0x48u64, mat)
+        if mat != 0u64 {
+            let _ = guest_atomic_inc_u32(mat + 0x20u64)
+        }
+    }
+    px3_wr_identity_transform(ptr + 0x70u64)
+    let _ = guest_wr_f32(ptr + 0x8cu64, 0.02f32)
+    let sflags = if shape_flags_ptr == 0u64 { 0x0bu8 } else { guest_rd_u8(shape_flags_ptr) ?? 0x0bu8 }
+    let _ = guest_wr_u8(ptr + 0x90u64, sflags)
+    if geom != 0u64 {
+        let gtype = guest_rd_u32(geom) ?? 0u32
+        let _ = guest_copy(ptr + 0x98u64, geom, px3_geom_byte_size(gtype))
+    }
+    let _ = guest_wr_u32(ptr + 0x108u64, if is_exclusive != 0u8 { 0x8000_0000u32 } else { 0u32 })
+    ptr
+}
+
+priv fn px3_scene_complete_task(
+    this_va: u64,
+    task: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if task == 0u64 { return }
+    let vtbl = guest_rd_u64(task) ?? 0u64
+    if vtbl != 0u64 {
+        let run_fn = guest_rd_u64(vtbl + 0x08u64) ?? 0u64
+        if Middleware2Host.physx_on_completion_task(task, run_fn) {
+            return
+        }
+    }
+    if this_va != 0u64 {
+        let disp = guest_rd_u64(this_va + PXSCENE_OFF_CPU_DISP) ?? 0u64
+        if disp != 0u64 {
+            let dvtbl = guest_rd_u64(disp) ?? 0u64
+            if dvtbl != 0u64 {
+                let submit = guest_rd_u64(dvtbl) ?? 0u64
+                if submit != 0u64 {
+                    let _ = host_call_guest8(submit, disp, task, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    return
+                }
+            }
+        }
+    }
+    if vtbl != 0u64 {
+        let run_fn = guest_rd_u64(vtbl + 0x08u64) ?? 0u64
+        if run_fn != 0u64 {
+            let _ = host_call_guest8(run_fn, task, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+        let rel_fn = guest_rd_u64(vtbl + 0x30u64) ?? 0u64
+        if rel_fn != 0u64 {
+            let _ = host_call_guest8(rel_fn, task, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn px3_create_rigid_actor(
+    mut st: Middleware2State,
+    ctype: u16,
+    pose: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if !px3_ensure_vtbls(mut st) { return 0u64 }
+    let is_dyn = ctype == 6u16
+    let sz = if is_dyn { PXACTOR_DYNAMIC_SIZE } else { PXACTOR_STATIC_SIZE }
+    let ptr = px_alloc_tagged(mut st, sz, if is_dyn { "NpRigidDynamic" } else { "NpRigidStatic" })
+    if ptr == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(ptr, st.physx.px3_rigid_actor_vtbl_va)
+    let _ = guest_wr_u16(ptr + 0x08u64, ctype)
+    let _ = guest_wr_u16(ptr + 0x0au64, 3u16)
+    let pose_off = if is_dyn { 0xb0u64 } else { 0x90u64 }
+    if pose == 0u64 {
+        px3_wr_identity_transform(ptr + pose_off)
+    } else {
+        let _ = guest_copy(ptr + pose_off, pose, 0x1cu64)
+    }
+    if is_dyn {
+        px3_wr_identity_transform(ptr + 0x150u64)
+    }
+    ptr
+}
+
+priv fn px3_dispatch_scene_physics_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let res = match vtid {
+        VT_PX3_SCN_RELEASE => {
+            if a.rcx != 0u64 { px_allocator_deallocate(mut st, 0u64, a.rcx) }
+            ret_void()
+        }
+        VT_PX3_SCN_GET_LIMITS => {
+            if a.rdx != 0u64 {
+                if a.rcx == 0u64 { let _ = guest_zero(a.rdx, 0x24u64) }
+                else { let _ = guest_copy(a.rdx, a.rcx + PXSCENE_OFF_LIMITS, 0x24u64) }
+            }
+            ret_u64(a.rdx)
+        }
+        VT_PX3_SCN_GET_PHYSICS => ret_u64(px3_get_or_init_physics(mut st))
+        VT_PX3_SCN_GET_ACTIVE => {
+            if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, 0u32) }
+            ret_u64(0u64)
+        }
+        VT_PX3_SCN_COLLIDE => {
+            px3_scene_complete_task(a.rcx, a.r8)
+            ret_void()
+        }
+        VT_PX3_SCN_ADVANCE => {
+            px3_scene_complete_task(a.rcx, a.rdx)
+            ret_void()
+        }
+        VT_PX3_SCN_FETCH_RES => {
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, 0u32) }
+            ret_u8(1u8)
+        }
+        VT_PX3_SCN_SET_GRAV => {
+            if a.rcx != 0u64 && a.rdx != 0u64 { let _ = guest_copy(a.rcx + PXSCENE_OFF_GRAVITY, a.rdx, 12u64) }
+            ret_void()
+        }
+        VT_PX3_SCN_GET_GRAV => {
+            if a.rdx != 0u64 {
+                if a.rcx == 0u64 {
+                    let _ = guest_wr_f32(a.rdx, 0.0f32)
+                    let _ = guest_wr_f32(a.rdx + 4u64, -9.81f32)
+                    let _ = guest_wr_f32(a.rdx + 8u64, 0.0f32)
+                } else {
+                    let _ = guest_copy(a.rdx, a.rcx + PXSCENE_OFF_GRAVITY, 12u64)
+                }
+            }
+            ret_u64(a.rdx)
+        }
+        VT_PX3_SCN_GET_PVD => ret_u64(if a.rcx == 0u64 { 0u64 } else { a.rcx + PXSCENE_OFF_PVD_CLIENT })
+        VT_PX3_PHY_DTOR => ret_u64(a.rcx)
+        VT_PX3_PHY_RELEASE => ret_void()
+        VT_PX3_PHY_GET_FOUND => ret_u64(px_get_foundation(mut st))
+        VT_PX3_PHY_CREATE_AGG => {
+            let max_sz = a.u32_arg(1u64)
+            let ptr = px3_alloc_generic_base_obj(mut st, 14u16, 0x50u64)
+            if ptr != 0u64 {
+                let _ = guest_wr_u32(ptr + 0x34u64, max_sz)
+                let _ = guest_wr_u8(ptr + 0x38u64, a.u8_arg(2u64))
+                let _ = guest_wr_u32(ptr + 0x40u64, 0u32)
+                if max_sz != 0u32 {
+                    let arr = px_alloc_tagged(mut st, max_sz.to_u64() * 8u64, "NpAggregate")
+                    let _ = guest_wr_u64(ptr + 0x48u64, arr)
+                }
+            }
+            ret_u64(ptr)
+        }
+        VT_PX3_PHY_GET_SCALE => {
+            let p = if a.rcx == 0u64 { px3_get_or_init_physics(mut st) } else { a.rcx }
+            ret_u64(if p == 0u64 { 0u64 } else { p + PXPHYS_OFF_SCALE })
+        }
+        VT_PX3_PHY_CREATE_TRI => ret_u64(px3_alloc_generic_base_obj(mut st, 4u16, 0x118u64))
+        VT_PX3_PHY_CREATE_HF => ret_u64(px3_alloc_generic_base_obj(mut st, 1u16, 0x88u64))
+        VT_PX3_PHY_CREATE_CVX => ret_u64(px3_alloc_generic_base_obj(mut st, 2u16, 0xa8u64))
+        VT_PX3_PHY_CREATE_CLOTH_FAB => ret_u64(px3_alloc_generic_base_obj(mut st, 5u16, 0x40u64))
+        VT_PX3_PHY_CREATE_SCENE => {
+            if !px3_ensure_vtbls(mut st) {
+                ret_u64(0u64)
+            } else {
+                let ptr = px_alloc_tagged(mut st, PXSCENE_INST_SIZE, "NpScene")
+                if ptr != 0u64 {
+                    let _ = guest_wr_u64(ptr, st.physx.px3_scene_vtbl_va)
+                    let _ = guest_wr_f32(ptr + PXSCENE_OFF_GRAVITY, 0.0f32)
+                    let _ = guest_wr_f32(ptr + PXSCENE_OFF_GRAVITY + 4u64, -9.81f32)
+                    let _ = guest_wr_f32(ptr + PXSCENE_OFF_GRAVITY + 8u64, 0.0f32)
+                    let _ = guest_wr_u64(ptr + PXSCENE_OFF_PVD_CLIENT, st.physx.px3_pvd_client_vtbl_va)
+                    if a.rdx != 0u64 {
+                        let _ = guest_wr_u64(ptr + PXSCENE_OFF_CPU_DISP, guest_rd_u64(a.rdx + 0xa0u64) ?? 0u64)
+                    }
+                }
+                ret_u64(ptr)
+            }
+        }
+        VT_PX3_PHY_CREATE_STATIC => ret_u64(px3_create_rigid_actor(mut st, 7u16, a.rdx))
+        VT_PX3_PHY_CREATE_DYNAMIC => ret_u64(px3_create_rigid_actor(mut st, 6u16, a.rdx))
+        VT_PX3_PHY_CREATE_SHAPE => {
+            ret_u64(px3_physics_create_shape(mut st, a.rdx, a.r8, a.u16_arg(3u64), a.u8_arg(4u64), a.arg(5u64)))
+        }
+        VT_PX3_PHY_CREATE_CON => {
+            let ptr = px3_alloc_generic_base_obj(mut st, 10u16, 0xb8u64)
+            if ptr != 0u64 {
+                let _ = guest_wr_u16(ptr + 0x0au64, 1u16)
+                let _ = guest_wr_u64(ptr + 0x10u64, a.rdx)
+                let _ = guest_wr_u64(ptr + 0x18u64, a.r8)
+                px3_constraint_set_functions(ptr, a.r9, a.arg(4u64))
+            }
+            ret_u64(ptr)
+        }
+        VT_PX3_PHY_CREATE_ART => ret_u64(px3_alloc_generic_base_obj(mut st, 15u16, 0xa8u64))
+        VT_PX3_PHY_CREATE_MAT => {
+            if !px3_ensure_vtbls(mut st) {
+                ret_u64(0u64)
+            } else {
+                let ptr = px_alloc_tagged(mut st, PXMAT_INST_SIZE, "NpMaterial")
+                if ptr != 0u64 {
+                    let _ = guest_wr_u64(ptr, st.physx.px3_material_vtbl_va)
+                    let _ = guest_wr_u16(ptr + 0x08u64, 9u16)
+                    let _ = guest_wr_u16(ptr + 0x0au64, 3u16)
+                    let _ = guest_wr_u32(ptr + 0x20u64, 1u32)
+                    let _ = guest_wr_f32(ptr + 0x30u64, a.f32_arg(2u64))
+                    let _ = guest_wr_f32(ptr + 0x34u64, a.f32_arg(1u64))
+                    let _ = guest_wr_f32(ptr + 0x38u64, a.f32_arg(3u64))
+                }
+                ret_u64(ptr)
+            }
+        }
+        VT_PX3_PHY_GET_INS => {
+            let p = if a.rcx == 0u64 { px3_get_or_init_physics(mut st) } else { a.rcx }
+            ret_u64(if p == 0u64 { 0u64 } else { p + PXPHYS_OFF_INSERTION })
+        }
+        _ => return .None
+    }
+    .Some(res)
+}
+
+/// Dispatch all PhysX 3.4 internal vtable thunks (`0..118`).
+pub fn physx3_dispatch_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if vtid < VT_PX3_SCN_RELEASE {
+        return px3_dispatch_object_vthunk(mut st, vtid, a)
+    }
+    if vtid < VT_PX3_SER_TYPE_NAME {
+        return px3_dispatch_scene_physics_vthunk(mut st, vtid, a)
+    }
+    px3_dispatch_serializer_vthunk(mut st, vtid, a)
+}
+
+priv fn px3_shape_geom_helper_get(
+    shape: u64,
+    geom_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if shape == 0u64 || geom_out == 0u64 { return 0u8 }
+    let gtype = guest_rd_u32(shape + 0x98u64) ?? 0xFFFF_FFFFu32
+    if gtype > 6u32 { return 0u8 }
+    px3_shape_copy_geom_if_type(shape, geom_out, gtype, px3_geom_byte_size(gtype))
+}
+
+/// Dispatch sorted `physx3_x64.dll` export IDs `0..41`.
+pub fn physx3_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if local_id <= 23u64 {
+        return ret_u64(a.rcx)
+    }
+    if local_id <= 30u64 {
+        return ret_u8(px3_shape_geom_helper_get(a.rdx, a.r8))
+    }
+    match local_id {
+        31u64 => ret_void()
+        32u64 => {
+            let p = px3_get_or_init_physics(mut st)
+            if p != 0u64 {
+                if a.rdx != 0u64 { let _ = guest_wr_u64(p + PXPHYS_OFF_FOUNDATION, a.rdx) }
+                if a.r8 != 0u64 {
+                    let _ = guest_wr_f32(p + PXPHYS_OFF_SCALE, guest_rd_f32(a.r8) ?? 1.0f32)
+                    let _ = guest_wr_f32(p + PXPHYS_OFF_SCALE + 4u64, guest_rd_f32(a.r8 + 4u64) ?? 10.0f32)
+                }
+                let _ = guest_wr_u64(p + PXPHYS_OFF_PVD, a.arg(4u64))
+            }
+            ret_u64(p)
+        }
+        33u64 => ret_u64(px3_get_or_init_physics(mut st))
+        34u64 | 35u64 | 36u64 | 37u64 | 38u64 => ret_void()
+        39u64 => {
+            px3_register_physics_serializers(mut st, a.rcx)
+            ret_void()
+        }
+        40u64 => {
+            px3_unregister_physics_serializers(mut st, a.rcx)
+            ret_void()
+        }
+        _ => ret_u64(0u64)
+    }
+}

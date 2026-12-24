@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/cohtml_windowsdesktop.rs.
+
+/// Pure-Blood `cohtml_windowsdesktop.dll` (`cohtml.WindowsDesktop.dll`,
+/// `69` exports) and its 8 MSVC x64 C++ vtables (`BaseObject`, `ArgsBinder`,
+/// `Binder`, `Library`, `System`, `SystemRenderer`, `ViewRenderer`, `View`).
+namespace win32_t3_middleware_2
+
+priv const COHTML_BINDER_SIZE: u64 = 0x28u64
+priv const COHTML_ARGS_BINDER_SIZE: u64 = 0xd8u64
+priv const COHTML_LIBRARY_SIZE: u64 = 0x60u64
+priv const COHTML_SYSTEM_SIZE: u64 = 0x870u64
+priv const COHTML_SYSREND_SIZE: u64 = 0x68u64
+priv const COHTML_VIEWREND_SIZE: u64 = 0x40u64
+priv const COHTML_VIEW_SIZE: u64 = 0x220u64
+
+// Vtable thunk offsets relative to `VTHUNK_COHTML_BASE` (35 distinct thunks <= 64).
+priv const VT_CO_RET0: u64 = 0u64
+priv const VT_CO_ARGS_GET_ARG: u64 = 1u64
+priv const VT_CO_ARGS_GET_COUNT: u64 = 2u64
+priv const VT_CO_BINDER_DTOR: u64 = 3u64
+priv const VT_CO_BINDER_REG_TYPE: u64 = 4u64
+priv const VT_CO_BINDER_SET_MODE: u64 = 5u64
+priv const VT_CO_BINDER_GET_MODE: u64 = 6u64
+priv const VT_CO_BINDER_READ_ZERO: u64 = 7u64
+priv const VT_CO_BINDER_READ_STR: u64 = 8u64
+priv const VT_CO_BINDER_READ_F64: u64 = 9u64
+priv const VT_CO_BINDER_READ_BOOL: u64 = 10u64
+priv const VT_CO_LIB_DTOR: u64 = 11u64
+priv const VT_CO_LIB_CREATE_SYS: u64 = 12u64
+priv const VT_CO_LIB_CREATE_COMPILER: u64 = 13u64
+priv const VT_CO_LIB_GET_VERSION: u64 = 14u64
+priv const VT_CO_SYS_GET_ID: u64 = 15u64
+priv const VT_CO_SYS_DTOR: u64 = 16u64
+priv const VT_CO_SYS_CREATE_VIEW: u64 = 17u64
+priv const VT_CO_SYS_CREATE_SYSREND: u64 = 18u64
+priv const VT_CO_SYS_DESTROY: u64 = 19u64
+priv const VT_CO_SYSREND_DTOR: u64 = 20u64
+priv const VT_CO_SYSREND_CREATE_VR: u64 = 21u64
+priv const VT_CO_SYSREND_DESTROY: u64 = 22u64
+priv const VT_CO_SYSREND_REG_THREAD: u64 = 23u64
+priv const VT_CO_VR_DTOR: u64 = 24u64
+priv const VT_CO_VR_DESTROY: u64 = 25u64
+priv const VT_CO_VIEW_DTOR: u64 = 26u64
+priv const VT_CO_VIEW_DESTROY: u64 = 27u64
+priv const VT_CO_VIEW_LOAD_URL: u64 = 28u64
+priv const VT_CO_VIEW_GET_SCHED: u64 = 29u64
+priv const VT_CO_VIEW_ADVANCE: u64 = 30u64
+priv const VT_CO_VIEW_GET_ID: u64 = 31u64
+priv const VT_CO_VIEW_RESIZE: u64 = 32u64
+priv const VT_CO_VIEW_CONT_REPAINT: u64 = 33u64
+priv const VT_CO_VIEW_GET_WIDTH: u64 = 34u64
+priv const VT_CO_VIEW_GET_HEIGHT: u64 = 35u64
+priv const VT_CO_VIEW_GET_SCALE: u64 = 36u64
+priv const VT_CO_VIEW_REG_EVENT: u64 = 37u64
+priv const VT_CO_VIEW_TRIGGER_EVENT: u64 = 38u64
+priv const VT_CO_VIEW_IS_READY: u64 = 39u64
+priv const VT_CO_VIEW_GET_BINDER: u64 = 40u64
+
+priv fn co_vt(k: u64) -> u64 { vthunk_va(VTHUNK_COHTML_BASE + k) }
+
+/// Caller-owned Cohtml subsystem state embedded in `Middleware2State`.
+pub struct CohtmlState {
+    pub next_view_id: u32
+    pub next_frame_id: u32
+    pub base_vtbl_va: u64
+    pub args_binder_vtbl_va: u64
+    pub binder_vtbl_va: u64
+    pub library_vtbl_va: u64
+    pub system_vtbl_va: u64
+    pub sysrend_vtbl_va: u64
+    pub viewrend_vtbl_va: u64
+    pub view_vtbl_va: u64
+    pub dummy_compiler_va: u64
+    pub dummy_scheduler_va: u64
+    pub fallback_binder_va: u64
+    pub empty_cstr_va: u64
+    pub version_cstr_va: u64
+}
+
+pub fn CohtmlState.new() -> CohtmlState {
+    CohtmlState {
+        next_view_id: 1u32
+        next_frame_id: 1u32
+        base_vtbl_va: 0u64
+        args_binder_vtbl_va: 0u64
+        binder_vtbl_va: 0u64
+        library_vtbl_va: 0u64
+        system_vtbl_va: 0u64
+        sysrend_vtbl_va: 0u64
+        viewrend_vtbl_va: 0u64
+        view_vtbl_va: 0u64
+        dummy_compiler_va: 0u64
+        dummy_scheduler_va: 0u64
+        fallback_binder_va: 0u64
+        empty_cstr_va: 0u64
+        version_cstr_va: 0u64
+    }
+}
+
+priv fn cohtml_ensure_init(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.cohtml.base_vtbl_va != 0u64 { return true }
+    if st.destroyed { return false }
+    let r0 = co_vt(VT_CO_RET0)
+
+    let base_v: Vec<u64> = Vec.filled(16u64, r0)
+    st.cohtml.base_vtbl_va = mw_alloc_vtbl(mut st, base_v.view_of())
+
+    let ab_v: Vec<u64> = Vec.filled(16u64, r0)
+    ab_v[1] = co_vt(VT_CO_ARGS_GET_ARG)
+    ab_v[5] = co_vt(VT_CO_ARGS_GET_COUNT)
+    st.cohtml.args_binder_vtbl_va = mw_alloc_vtbl(mut st, ab_v.view_of())
+
+    let b_v: Vec<u64> = Vec.filled(80u64, r0)
+    b_v[0] = co_vt(VT_CO_BINDER_DTOR)
+    b_v[2] = co_vt(VT_CO_BINDER_REG_TYPE)
+    b_v[14] = co_vt(VT_CO_BINDER_SET_MODE)
+    b_v[15] = co_vt(VT_CO_BINDER_GET_MODE)
+    b_v[53] = co_vt(VT_CO_BINDER_READ_ZERO)
+    b_v[54] = co_vt(VT_CO_BINDER_READ_ZERO)
+    b_v[55] = co_vt(VT_CO_BINDER_READ_STR)
+    b_v[56] = co_vt(VT_CO_BINDER_READ_F64)
+    b_v[69] = co_vt(VT_CO_BINDER_READ_BOOL)
+    st.cohtml.binder_vtbl_va = mw_alloc_vtbl(mut st, b_v.view_of())
+
+    let l_v: Vec<u64> = Vec.filled(16u64, r0)
+    l_v[0] = co_vt(VT_CO_LIB_DTOR)
+    l_v[1] = co_vt(VT_CO_LIB_CREATE_SYS)
+    l_v[7] = co_vt(VT_CO_LIB_CREATE_COMPILER)
+    l_v[14] = co_vt(VT_CO_LIB_GET_VERSION)
+    l_v[15] = co_vt(VT_CO_LIB_GET_VERSION)
+    st.cohtml.library_vtbl_va = mw_alloc_vtbl(mut st, l_v.view_of())
+
+    let s_v: Vec<u64> = Vec.filled(30u64, r0)
+    s_v[0] = co_vt(VT_CO_SYS_GET_ID)
+    s_v[2] = co_vt(VT_CO_SYS_DTOR)
+    s_v[3] = co_vt(VT_CO_SYS_CREATE_VIEW)
+    s_v[4] = co_vt(VT_CO_SYS_CREATE_SYSREND)
+    s_v[6] = co_vt(VT_CO_SYS_CREATE_SYSREND)
+    s_v[13] = co_vt(VT_CO_SYS_DESTROY)
+    s_v[21] = co_vt(VT_CO_SYS_CREATE_SYSREND)
+    st.cohtml.system_vtbl_va = mw_alloc_vtbl(mut st, s_v.view_of())
+
+    let sr_v: Vec<u64> = Vec.filled(10u64, r0)
+    sr_v[0] = co_vt(VT_CO_SYSREND_DTOR)
+    sr_v[1] = co_vt(VT_CO_SYSREND_CREATE_VR)
+    sr_v[2] = co_vt(VT_CO_SYSREND_DESTROY)
+    sr_v[3] = co_vt(VT_CO_SYSREND_REG_THREAD)
+    st.cohtml.sysrend_vtbl_va = mw_alloc_vtbl(mut st, sr_v.view_of())
+
+    let vr_v: Vec<u64> = Vec.filled(12u64, r0)
+    vr_v[0] = co_vt(VT_CO_VR_DTOR)
+    vr_v[1] = co_vt(VT_CO_VR_DESTROY)
+    vr_v[4] = co_vt(VT_CO_VR_DESTROY)
+    st.cohtml.viewrend_vtbl_va = mw_alloc_vtbl(mut st, vr_v.view_of())
+
+    let v_v: Vec<u64> = Vec.filled(80u64, r0)
+    v_v[0] = co_vt(VT_CO_VIEW_DTOR)
+    v_v[1] = co_vt(VT_CO_VIEW_DESTROY)
+    v_v[2] = co_vt(VT_CO_VIEW_LOAD_URL)
+    v_v[5] = co_vt(VT_CO_VIEW_GET_SCHED)
+    v_v[6] = co_vt(VT_CO_VIEW_ADVANCE)
+    v_v[7] = co_vt(VT_CO_VIEW_GET_ID)
+    v_v[9] = co_vt(VT_CO_VIEW_RESIZE)
+    v_v[12] = co_vt(VT_CO_VIEW_CONT_REPAINT)
+    v_v[13] = co_vt(VT_CO_VIEW_GET_WIDTH)
+    v_v[14] = co_vt(VT_CO_VIEW_GET_HEIGHT)
+    v_v[34] = co_vt(VT_CO_VIEW_GET_SCALE)
+    v_v[54] = co_vt(VT_CO_VIEW_REG_EVENT)
+    v_v[56] = co_vt(VT_CO_VIEW_REG_EVENT)
+    v_v[60] = co_vt(VT_CO_VIEW_IS_READY)
+    v_v[67] = co_vt(VT_CO_VIEW_GET_BINDER)
+    v_v[74] = co_vt(VT_CO_VIEW_TRIGGER_EVENT)
+    st.cohtml.view_vtbl_va = mw_alloc_vtbl(mut st, v_v.view_of())
+
+    st.cohtml.dummy_compiler_va = mw_alloc(mut st, 16u64, true)
+    st.cohtml.dummy_scheduler_va = mw_alloc(mut st, 16u64, true)
+    st.cohtml.fallback_binder_va = mw_alloc(mut st, COHTML_BINDER_SIZE, true)
+    if st.cohtml.dummy_compiler_va != 0u64 {
+        let _ = guest_wr_u64(st.cohtml.dummy_compiler_va, st.cohtml.base_vtbl_va)
+    }
+    if st.cohtml.dummy_scheduler_va != 0u64 {
+        let _ = guest_wr_u64(st.cohtml.dummy_scheduler_va, st.cohtml.base_vtbl_va)
+    }
+    if st.cohtml.fallback_binder_va != 0u64 {
+        let _ = guest_wr_u64(st.cohtml.fallback_binder_va, st.cohtml.binder_vtbl_va)
+    }
+    st.cohtml.empty_cstr_va = intern_guest_cstr(mut st, "")
+    st.cohtml.version_cstr_va = intern_guest_cstr(mut st, "1.40.3.4")
+    st.cohtml.base_vtbl_va != 0u64
+}
+
+/// Invoke a zero-argument guest `cohtml::IEventHandler::Invoke` via `Middleware2Host`.
+pub fn cohtml_fire_event_0(
+    mut st: Middleware2State,
+    handler: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if handler == 0u64 || !cohtml_ensure_init(mut st) { return }
+    let vtbl = guest_rd_u64(handler) ?? 0u64
+    if vtbl == 0u64 { return }
+    let invoke_fn = guest_rd_u64(vtbl + 8u64) ?? 0u64
+    if invoke_fn == 0u64 { return }
+    let ab = mw_alloc(mut st, COHTML_ARGS_BINDER_SIZE, true)
+    if ab == 0u64 { return }
+    let _ = guest_wr_u64(ab, st.cohtml.args_binder_vtbl_va)
+    for i in 0u64..5u64 {
+        let _ = guest_wr_u64(ab + 0x10u64 + (i * COHTML_BINDER_SIZE), st.cohtml.binder_vtbl_va)
+    }
+    let _ = host_call_guest8(invoke_fn, handler, ab, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let _ = mw_free(mut st, ab)
+}
+
+priv fn cohtml_write_to_string_buf(
+    text: str,
+    buf: u64,
+    inout_len: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if inout_len == 0u64 { return 0u8 }
+    let raw = std.bytes.of_str(text)
+    let cap = guest_rd_u64(inout_len) ?? 0u64
+    if buf != 0u64 && cap > 0u64 {
+        let copy_len = min_u64(raw.len(), cap - 1u64)
+        if copy_len > 0u64 {
+            let _ = guest_wr_bytes(buf, raw.slice(0u64, copy_len).view_of())
+        }
+        let _ = guest_wr_u8(buf + copy_len, 0u8)
+    }
+    let _ = guest_wr_u64(inout_len, raw.len())
+    1u8
+}
+
+priv fn cohtml_to_string_cstr(
+    val: u64,
+    buf: u64,
+    inout_len: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if inout_len == 0u64 { return 0u8 }
+    if val == 0u64 {
+        let _ = guest_wr_u64(inout_len, 0u64)
+        return 1u8
+    }
+    let .Some(bytes) = guest_rd_cstr_bytes_max(val, 1024u64 * 1024u64) else {
+        let _ = guest_wr_u64(inout_len, 0u64)
+        return 1u8
+    }
+    if buf != 0u64 {
+        let cap = guest_rd_u64(inout_len) ?? 0u64
+        let copy_len = min_u64(bytes.len(), cap)
+        if copy_len > 0u64 {
+            let _ = guest_wr_bytes(buf, bytes.slice(0u64, copy_len).view_of())
+        }
+    }
+    let _ = guest_wr_u64(inout_len, bytes.len())
+    1u8
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn cohtml_decode_url_string(
+    url: u64,
+    len: u32,
+    out: u64,
+    out_len: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let slice: Vec<u8> = if url == 0u64 || len == 0u32 {
+        []
+    } else {
+        guest_rd_bytes(url, len.to_u64()) ?? []
+    }
+    let n = slice.len()
+    let decoded: Vec<u8> = Vec.with_capacity(n + 1u64)
+    let i = 0u64
+    while i < n {
+        let b = slice[i]
+        if b == '%' && i + 2u64 < n {
+            if hex_nibble(slice[i + 1u64]) is .Some(hi) {
+                if hex_nibble(slice[i + 2u64]) is .Some(lo) {
+                    decoded.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        if b == 0u8 { break }
+        decoded.push(b)
+        i += 1u64
+    }
+    decoded.push(0u8)
+    let dlen = decoded.len()
+    if out_len != 0u64 {
+        let _ = guest_wr_u32(out_len, low_u32(dlen))
+    }
+    if out != 0u64 && dlen > 0u64 {
+        let _ = guest_wr_bytes(out, decoded.view_of())
+    }
+}
+
+priv fn cohtml_library_initialize(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !cohtml_ensure_init(mut st) { return 0u64 }
+    let lib = mw_alloc(mut st, COHTML_LIBRARY_SIZE, true)
+    if lib != 0u64 {
+        let _ = guest_wr_u64(lib, st.cohtml.library_vtbl_va)
+    }
+    lib
+}
+
+priv fn cohtml_system_create_view(
+    mut st: Middleware2State,
+    settings: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !cohtml_ensure_init(mut st) { return 0u64 }
+    let listener = 0u64
+    let width = 1920u32
+    let height = 1080u32
+    if settings != 0u64 {
+        listener = guest_rd_u64(settings) ?? 0u64
+        let w = guest_rd_u32(settings + 0x10u64) ?? 0u32
+        let h = guest_rd_u32(settings + 0x14u64) ?? 0u32
+        if w > 0u32 && w <= 16384u32 { width = w }
+        if h > 0u32 && h <= 16384u32 { height = h }
+    }
+    let id = st.cohtml.next_view_id
+    st.cohtml.next_view_id = wrap_add_u32(id, 1u32)
+    let view = mw_alloc(mut st, COHTML_VIEW_SIZE, true)
+    if view == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(view, st.cohtml.view_vtbl_va)
+    let _ = guest_wr_u64(view + 0x08u64, listener)
+    let _ = guest_wr_u32(view + 0x10u64, id)
+    let _ = guest_wr_u32(view + 0x14u64, width)
+    let _ = guest_wr_u32(view + 0x18u64, height)
+    let _ = guest_wr_u8(view + 0x1cu64, 0u8)
+    let _ = guest_wr_u8(view + 0x1du64, 1u8)
+    let _ = guest_wr_u64(view + 0x20u64, st.cohtml.binder_vtbl_va)
+    view
+}
+
+priv fn cohtml_view_advance(
+    mut st: Middleware2State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va != 0u64 {
+        let prev = guest_rd_u32(this_va + 0x48u64) ?? 0u32
+        let adv = sat_add_u32(prev, 1u32)
+        let _ = guest_wr_u32(this_va + 0x48u64, adv)
+        let view_id = guest_rd_u32(this_va + 0x10u64) ?? 0u32
+        let listener = guest_rd_u64(this_va + 0x08u64) ?? 0u64
+        if adv == 1u32 && listener != 0u64 {
+            Middleware2Host.cohtml_on_first_advance(view_id)
+            let vtbl = guest_rd_u64(listener) ?? 0u64
+            if vtbl != 0u64 {
+                let on_ready = guest_rd_u64(vtbl + 0x38u64) ?? 0u64
+                if on_ready != 0u64 {
+                    let _ = host_call_guest8(on_ready, listener, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+                let on_finish = guest_rd_u64(vtbl + 0x30u64) ?? 0u64
+                if on_finish != 0u64 {
+                    let _ = host_call_guest8(on_finish, listener, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+        Middleware2Host.cohtml_on_advance(view_id, adv)
+    }
+    let fid = st.cohtml.next_frame_id
+    st.cohtml.next_frame_id = wrap_add_u32(fid, 1u32)
+    fid
+}
+
+/// Dispatch sorted `cohtml_windowsdesktop.dll` export IDs `0..69`.
+pub fn cohtml_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if local_id <= 10u64 {
+        if cohtml_ensure_init(mut st) && a.rcx != 0u64 {
+            let _ = guest_wr_u64(a.rcx, st.cohtml.base_vtbl_va)
+        }
+        return ret_u64(a.rcx)
+    }
+    if local_id <= 21u64 {
+        if cohtml_ensure_init(mut st) && a.rcx != 0u64 {
+            let _ = guest_wr_u64(a.rcx, st.cohtml.base_vtbl_va)
+        }
+        return ret_void()
+    }
+    match local_id {
+        22u64 | 27u64 | 32u64 | 43u64 | 44u64 | 45u64 | 46u64 | 47u64 | 48u64 | 49u64
+        | 50u64 | 51u64 | 52u64 | 53u64 | 55u64 | 56u64 | 57u64 | 63u64 | 64u64 | 67u64
+        | 68u64 => ret_void()
+        23u64 | 24u64 => ret_u64(mw_heap_alloc(mut st, max_u64(a.rcx, 16u64), true))
+        25u64 | 26u64 => {
+            mw_heap_free(mut st, a.rcx)
+            ret_void()
+        }
+        28u64 | 29u64 | 54u64 | 59u64 | 60u64 | 61u64 => ret_u64(0u64)
+        30u64 => {
+            cohtml_decode_url_string(a.rcx, a.u32_arg(1u64), a.r8, a.r9)
+            ret_void()
+        }
+        31u64 | 40u64 | 41u64 | 42u64 | 65u64 | 66u64 => ret_i32(-1)
+        33u64 => ret_u64(cohtml_library_initialize(mut st))
+        34u64 => {
+            let s = ""
+            std.text.push_i64(mut s, a.i32_arg(0u64).to_i64())
+            ret_u8(cohtml_write_to_string_buf(s, a.rdx, a.r8))
+        }
+        35u64 => {
+            let s = ""
+            std.text.push_u64(mut s, a.u32_arg(0u64).to_u64())
+            ret_u8(cohtml_write_to_string_buf(s, a.rdx, a.r8))
+        }
+        36u64 => ret_u8(cohtml_write_to_string_buf(f32_format_shortest(a.f32_arg(0u64)), a.rdx, a.r8))
+        37u64 => ret_u8(cohtml_write_to_string_buf(f64_format_shortest(a.f64_arg(0u64)), a.rdx, a.r8))
+        38u64 => ret_u8(cohtml_to_string_cstr(a.rcx, a.rdx, a.r8))
+        39u64 => ret_u8(cohtml_write_to_string_buf(if a.u8_arg(0u64) != 0u8 { "true" } else { "false" }, a.rdx, a.r8))
+        58u64 => ret_u8(1u8)
+        62u64 => {
+            let sret = a.rdx
+            if sret != 0u64 {
+                let _ = guest_wr_u32(sret, 1920u32)
+                let _ = guest_wr_u32(sret + 4u64, 1080u32)
+                let _ = guest_wr_u32(sret + 8u64, 1920u32)
+                let _ = guest_wr_u32(sret + 12u64, 1080u32)
+                let _ = guest_wr_u32(sret + 16u64, 24u32)
+                let _ = guest_wr_u32(sret + 20u64, 24u32)
+            }
+            ret_u64(sret)
+        }
+        _ => ret_u64(0u64)
+    }
+}
+
+/// Dispatch Cohtml internal vtable thunks `0..41`.
+pub fn cohtml_dispatch_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let res = match vtid {
+        VT_CO_RET0 => ret_u64(0u64)
+        VT_CO_ARGS_GET_ARG => {
+            if a.rcx == 0u64 {
+                let _ = cohtml_ensure_init(mut st)
+                ret_u64(st.cohtml.fallback_binder_va)
+            } else {
+                let raw = a.i32_arg(1u64)
+                let idx = max_i32(0, min_i32(4, raw)).to_u64()
+                ret_u64(a.rcx + 0x10u64 + (idx * COHTML_BINDER_SIZE))
+            }
+        }
+        VT_CO_ARGS_GET_COUNT => ret_i32(if a.rcx == 0u64 { 0 } else { guest_rd_i32(a.rcx + 8u64) ?? 0 })
+        VT_CO_BINDER_DTOR => ret_u64(a.rcx)
+        VT_CO_BINDER_REG_TYPE => {
+            if a.rdx != 0u64 {
+                let _ = guest_wr_u64(a.rdx, 0u64)
+                let _ = guest_wr_u64(a.rdx + 8u64, 0u64)
+            }
+            ret_u64(a.rdx)
+        }
+        VT_CO_BINDER_SET_MODE => {
+            if a.rcx != 0u64 { let _ = guest_wr_u32(a.rcx + 8u64, a.u32_arg(1u64)) }
+            ret_u64(0u64)
+        }
+        VT_CO_BINDER_GET_MODE => ret_u32(if a.rcx == 0u64 { 0u32 } else { guest_rd_u32(a.rcx + 8u64) ?? 0u32 })
+        VT_CO_BINDER_READ_ZERO => {
+            if a.rdx != 0u64 { let _ = guest_wr_u64(a.rdx, 0u64) }
+            ret_u64(0u64)
+        }
+        VT_CO_BINDER_READ_STR => {
+            let _ = cohtml_ensure_init(mut st)
+            let sp = if a.rcx != 0u64 { guest_rd_u64(a.rcx + 0x10u64) ?? 0u64 } else { 0u64 }
+            let sl = if sp != 0u64 { guest_rd_u64(a.rcx + 0x18u64) ?? 0u64 } else { 0u64 }
+            let out_p = if sp != 0u64 { sp } else { st.cohtml.empty_cstr_va }
+            if a.rdx != 0u64 { let _ = guest_wr_u64(a.rdx, out_p) }
+            if a.r8 != 0u64 { let _ = guest_wr_u64(a.r8, sl) }
+            ret_u64(0u64)
+        }
+        VT_CO_BINDER_READ_F64 => {
+            if a.rdx != 0u64 {
+                let v = if a.rcx == 0u64 { 0.0f64 } else { guest_rd_f64(a.rcx + 0x20u64) ?? 0.0f64 }
+                let _ = guest_wr_f64(a.rdx, v)
+            }
+            ret_u64(0u64)
+        }
+        VT_CO_BINDER_READ_BOOL => {
+            if a.rdx != 0u64 {
+                let v = if a.rcx == 0u64 { 0u8 } else { guest_rd_u8(a.rcx + 0x0cu64) ?? 0u8 }
+                let _ = guest_wr_u8(a.rdx, v)
+            }
+            ret_u64(0u64)
+        }
+        VT_CO_LIB_DTOR | VT_CO_SYS_DTOR | VT_CO_SYSREND_DTOR | VT_CO_VR_DTOR | VT_CO_VIEW_DTOR => {
+            if (a.u32_arg(1u64) & 1u32) != 0u32 && a.rcx != 0u64 {
+                let _ = mw_free(mut st, a.rcx)
+            }
+            ret_u64(a.rcx)
+        }
+        VT_CO_LIB_CREATE_SYS => {
+            if !cohtml_ensure_init(mut st) {
+                ret_u64(0u64)
+            } else {
+                let sys = mw_alloc(mut st, COHTML_SYSTEM_SIZE, true)
+                if sys != 0u64 {
+                    let _ = guest_wr_u64(sys, st.cohtml.system_vtbl_va)
+                    let _ = guest_wr_u32(sys + 8u64, 1u32)
+                }
+                ret_u64(sys)
+            }
+        }
+        VT_CO_LIB_CREATE_COMPILER => {
+            let _ = cohtml_ensure_init(mut st)
+            ret_u64(st.cohtml.dummy_compiler_va)
+        }
+        VT_CO_LIB_GET_VERSION => {
+            let _ = cohtml_ensure_init(mut st)
+            ret_u64(st.cohtml.version_cstr_va)
+        }
+        VT_CO_SYS_GET_ID => ret_u32(if a.rcx == 0u64 { 0u32 } else { guest_rd_u32(a.rcx + 8u64) ?? 0u32 })
+        VT_CO_SYS_CREATE_VIEW => ret_u64(cohtml_system_create_view(mut st, a.rdx))
+        VT_CO_SYS_CREATE_SYSREND => {
+            if !cohtml_ensure_init(mut st) {
+                ret_u64(0u64)
+            } else {
+                let sr = mw_alloc(mut st, COHTML_SYSREND_SIZE, true)
+                if sr != 0u64 { let _ = guest_wr_u64(sr, st.cohtml.sysrend_vtbl_va) }
+                ret_u64(sr)
+            }
+        }
+        VT_CO_SYS_DESTROY | VT_CO_SYSREND_DESTROY | VT_CO_VR_DESTROY | VT_CO_VIEW_DESTROY => {
+            if a.rcx != 0u64 { let _ = mw_free(mut st, a.rcx) }
+            ret_void()
+        }
+        VT_CO_SYSREND_CREATE_VR => {
+            if !cohtml_ensure_init(mut st) {
+                ret_u64(0u64)
+            } else {
+                let vr = mw_alloc(mut st, COHTML_VIEWREND_SIZE, true)
+                if vr != 0u64 {
+                    let _ = guest_wr_u64(vr, st.cohtml.viewrend_vtbl_va)
+                    let _ = guest_wr_u64(vr + 8u64, a.rdx)
+                }
+                ret_u64(vr)
+            }
+        }
+        VT_CO_SYSREND_REG_THREAD => {
+            if a.rcx != 0u64 { let _ = guest_wr_u64(a.rcx + 8u64, a.rdx) }
+            ret_void()
+        }
+        VT_CO_VIEW_LOAD_URL => {
+            if a.rcx != 0u64 { let _ = guest_wr_u8(a.rcx + 0x1du64, 1u8) }
+            ret_void()
+        }
+        VT_CO_VIEW_GET_SCHED => {
+            let _ = cohtml_ensure_init(mut st)
+            ret_u64(st.cohtml.dummy_scheduler_va)
+        }
+        VT_CO_VIEW_ADVANCE => ret_u32(cohtml_view_advance(mut st, a.rcx))
+        VT_CO_VIEW_GET_ID => ret_u32(if a.rcx == 0u64 { 1u32 } else { guest_rd_u32(a.rcx + 0x10u64) ?? 1u32 })
+        VT_CO_VIEW_RESIZE => {
+            if a.rcx != 0u64 {
+                let _ = guest_wr_u32(a.rcx + 0x14u64, a.u32_arg(1u64))
+                let _ = guest_wr_u32(a.rcx + 0x18u64, a.u32_arg(2u64))
+            }
+            ret_void()
+        }
+        VT_CO_VIEW_CONT_REPAINT => {
+            if a.rcx != 0u64 { let _ = guest_wr_u8(a.rcx + 0x1cu64, a.u8_arg(1u64)) }
+            ret_void()
+        }
+        VT_CO_VIEW_GET_WIDTH => ret_u32(if a.rcx == 0u64 { 1920u32 } else { guest_rd_u32(a.rcx + 0x14u64) ?? 1920u32 })
+        VT_CO_VIEW_GET_HEIGHT => ret_u32(if a.rcx == 0u64 { 1080u32 } else { guest_rd_u32(a.rcx + 0x18u64) ?? 1080u32 })
+        VT_CO_VIEW_GET_SCALE => ret_f32(1.0f32)
+        VT_CO_VIEW_REG_EVENT => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.r8 != 0u64 {
+                if guest_rd_cstr_opt(a.rdx) is .Some(name) {
+                    let vid = guest_rd_u32(a.rcx + 0x10u64) ?? 0u32
+                    Middleware2Host.cohtml_on_register_event(vid, name, a.r8)
+                }
+            }
+            ret_u64(1u64)
+        }
+        VT_CO_VIEW_TRIGGER_EVENT => {
+            if a.rcx != 0u64 {
+                let vid = guest_rd_u32(a.rcx + 0x10u64) ?? 0u32
+                let adv = guest_rd_u32(a.rcx + 0x48u64) ?? 0u32
+                let name_opt: Option<str> = if a.rdx == 0u64 { .None } else { guest_rd_cstr_opt(a.rdx) }
+                Middleware2Host.cohtml_on_trigger_event(vid, adv, name_opt)
+            }
+            ret_u64(0u64)
+        }
+        VT_CO_VIEW_IS_READY => ret_u8(if a.rcx == 0u64 { 1u8 } else { guest_rd_u8(a.rcx + 0x1du64) ?? 1u8 })
+        VT_CO_VIEW_GET_BINDER => {
+            let _ = cohtml_ensure_init(mut st)
+            ret_u64(if a.rcx == 0u64 { st.cohtml.fallback_binder_va } else { a.rcx + 0x20u64 })
+        }
+        _ => return .None
+    }
+    .Some(res)
+}

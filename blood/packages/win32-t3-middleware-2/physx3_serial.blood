@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/physx3_x64.rs.
+
+/// PhysX 3.4 binary serialization adapters (`PxSerializerDefaultAdapter<T>`
+/// vtable, 18 concrete type specs, `requiresObjects`, `registerReferences`,
+/// `exportData`, `exportExtraData`, `createObject`, `Sn::DeserializationContext`
+/// reference-map probe, and `PxRegisterPhysicsSerializers` /
+/// `PxUnregisterPhysicsSerializers`).
+namespace win32_t3_middleware_2
+
+priv const SERIAL_REF_KIND_PXBASE: u32 = 0x8000_0000u32
+priv const SERIAL_ADAPTER_SIZE: u64 = 0x20u64
+
+priv fn serializer_spec_count() -> u64 { 18u64 }
+
+priv fn serializer_spec(idx: u64) -> (u16, u64, str) {
+    match idx {
+        0u64 => (2u16, 0xa8u64, "ConvexMesh")
+        1u64 => (3u16, 0x100u64, "RTreeTriangleMesh")
+        2u64 => (4u16, 0x118u64, "BV4TriangleMesh")
+        3u64 => (1u16, 0x88u64, "HeightField")
+        4u64 => (6u16, 0x190u64, "NpRigidDynamic")
+        5u64 => (7u16, 0xb0u64, "NpRigidStatic")
+        6u64 => (8u16, 0x110u64, "NpShape")
+        7u64 => (9u16, 0x50u64, "NpMaterial")
+        8u64 => (10u16, 0xb8u64, "NpConstraint")
+        9u64 => (14u16, 0x50u64, "NpAggregate")
+        10u64 => (15u16, 0xa8u64, "NpArticulation")
+        11u64 => (16u16, 0x1e0u64, "NpArticulationLink")
+        12u64 => (17u16, 0xf0u64, "NpArticulationJoint")
+        13u64 => (18u16, 0x58u64, "Sq::PruningStructure")
+        14u64 => (11u16, 0xe0u64, "NpCloth")
+        15u64 => (5u16, 0x40u64, "NpClothFabric")
+        16u64 => (12u16, 0x108u64, "NpParticleSystem")
+        _ => (13u16, 0x108u64, "NpParticleFluid")
+    }
+}
+
+priv fn collect_required_objects(ctype: u16, obj: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u64> = []
+    if obj == 0u64 { return out }
+    match ctype {
+        8u16 => {
+            let gtype = guest_rd_u32(obj + 0x98u64) ?? 0u32
+            let mesh = if gtype == 4u32 { guest_rd_u64(obj + 0xb8u64) ?? 0u64 }
+                else if gtype == 5u32 { guest_rd_u64(obj + 0xc0u64) ?? 0u64 }
+                else if gtype == 6u32 { guest_rd_u64(obj + 0xa0u64) ?? 0u64 }
+                else { 0u64 }
+            if mesh != 0u64 { out.push(mesh) }
+        }
+        6u16 | 7u16 => {
+            let nb = (guest_rd_u16(obj + 0x30u64) ?? 0u16).to_u64()
+            if nb == 1u64 {
+                let s = guest_rd_u64(obj + 0x28u64) ?? 0u64
+                if s != 0u64 { out.push(s) }
+            } else if nb > 1u64 {
+                let list = guest_rd_u64(obj + 0x28u64) ?? 0u64
+                if list != 0u64 {
+                    for i in 0u64..nb {
+                        let s = guest_rd_u64(list + (i * 8u64)) ?? 0u64
+                        if s != 0u64 { out.push(s) }
+                    }
+                }
+            }
+        }
+        10u16 => {
+            let a0 = guest_rd_u64(obj + 0x10u64) ?? 0u64
+            let a1 = guest_rd_u64(obj + 0x18u64) ?? 0u64
+            if a0 != 0u64 { out.push(a0) }
+            if a1 != 0u64 { out.push(a1) }
+        }
+        14u16 | 18u16 => {
+            if ctype == 18u16 && (guest_rd_u8(obj + 0x50u64) ?? 0u8) == 0u8 { return out }
+            let n = (guest_rd_u32(obj + 0x40u64) ?? 0u32).to_u64()
+            let list = guest_rd_u64(obj + 0x48u64) ?? 0u64
+            if list != 0u64 {
+                for i in 0u64..n {
+                    let a = guest_rd_u64(list + (i * 8u64)) ?? 0u64
+                    if a != 0u64 { out.push(a) }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn sctx_align(ctx: u64, vtbl: u64, align: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let f = guest_rd_u64(vtbl + 24u64) ?? 0u64
+    if f != 0u64 {
+        let _ = host_call_guest8(f, ctx, align, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn sctx_write(
+    mut st: Middleware2State,
+    ctx: u64,
+    vtbl: u64,
+    data: u64,
+    size: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if size == 0u64 { return }
+    let f = guest_rd_u64(vtbl + 16u64) ?? 0u64
+    if f == 0u64 { return }
+    if data == 0u64 {
+        let zeros = mw_alloc(mut st, size, true)
+        if zeros != 0u64 {
+            let _ = host_call_guest8(f, ctx, zeros, size, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = mw_free(mut st, zeros)
+        }
+    } else {
+        let _ = host_call_guest8(f, ctx, data, size, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn sctx_write_name(ctx: u64, vtbl: u64, name: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let f = guest_rd_u64(vtbl + 32u64) ?? 0u64
+    if f != 0u64 {
+        let _ = host_call_guest8(f, ctx, name, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn convex_hull_bytes(obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let nb_edges = guest_rd_i16(obj + 0x44u64) ?? 0
+    let nb_verts = (guest_rd_u8(obj + 0x46u64) ?? 0u8).to_u64()
+    let nb_polys = (guest_rd_u8(obj + 0x47u64) ?? 0u8).to_u64()
+    let eabs = (nb_edges.to_u16() & 0x7fffu16).to_u64()
+    let bytes = nb_verts * 15u64 + (eabs + nb_polys * 10u64) * 2u64
+    if nb_edges < 0 { bytes += eabs * 4u64 }
+    let adj = ((guest_rd_u32(obj + 0x68u64) ?? 0u32) & 0x7fff_ffffu32).to_u64()
+    bytes += adj
+    if (bytes & 3u64) != 0u64 {
+        bytes += 4u64 - (bytes & 3u64)
+    }
+    bytes
+}
+
+priv fn trimesh_export_extra_data(
+    mut st: Middleware2State,
+    obj: u64,
+    ctx: u64,
+    vtbl: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let nb_verts = (guest_rd_u32(obj + 0x20u64) ?? 0u32).to_u64()
+    let nb_tris = (guest_rd_u32(obj + 0x24u64) ?? 0u32).to_u64()
+    let flags = guest_rd_u8(obj + 0x5cu64) ?? 0u8
+    let tri_bytes = if (flags & 2u8) != 0u8 { nb_tris * 6u64 } else { nb_tris * 12u64 }
+    let pairs: [(u64, u64); 6] = [
+        (0x28u64, nb_verts * 12u64),
+        (0x30u64, tri_bytes),
+        (0x50u64, nb_tris),
+        (0x60u64, nb_tris * 2u64),
+        (0x68u64, nb_tris * 4u64),
+        (0x70u64, nb_tris * 12u64),
+    ]
+    for item in pairs {
+        let p = guest_rd_u64(obj + item.0) ?? 0u64
+        if p != 0u64 {
+            sctx_align(ctx, vtbl, 16u64)
+            sctx_write(mut st, ctx, vtbl, p, item.1)
+        }
+    }
+}
+
+priv fn serializer_export_extra_data(
+    mut st: Middleware2State,
+    this_va: u64,
+    obj: u64,
+    ctx: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 || obj == 0u64 || ctx == 0u64 { return }
+    let vtbl = guest_rd_u64(ctx) ?? 0u64
+    if vtbl == 0u64 { return }
+    let ctype = guest_rd_u16(this_va + 0x18u64) ?? 0u16
+    match ctype {
+        2u16 => {
+            sctx_align(ctx, vtbl, 16u64)
+            sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0x48u64) ?? 0u64, convex_hull_bytes(obj))
+            let bcd = guest_rd_u64(obj + 0x70u64) ?? 0u64
+            if bcd != 0u64 {
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, bcd, 0x30u64)
+                let samples = guest_rd_u64(bcd + 0x08u64) ?? 0u64
+                if samples != 0u64 {
+                    let n = (guest_rd_u16(bcd + 0x02u64) ?? 0u16).to_u64()
+                    sctx_align(ctx, vtbl, 16u64)
+                    sctx_write(mut st, ctx, vtbl, samples, n * 2u64)
+                }
+                let valencies = guest_rd_u64(bcd + 0x18u64) ?? 0u64
+                if valencies != 0u64 {
+                    let tv = ((wrap_add_u32(guest_rd_u32(bcd + 0x10u64) ?? 0u32, 3u32)) & 0xFFFF_FFFCu32).to_u64()
+                    let adj_sz = (guest_rd_u32(bcd + 0x14u64) ?? 0u32).to_u64()
+                    sctx_align(ctx, vtbl, 16u64)
+                    sctx_write(mut st, ctx, vtbl, valencies, tv * 4u64)
+                    sctx_write(mut st, ctx, vtbl, guest_rd_u64(bcd + 0x20u64) ?? 0u64, adj_sz)
+                }
+            }
+        }
+        3u16 => {
+            let pages = (guest_rd_u32(obj + 0xf0u64) ?? 0u32).to_u64()
+            sctx_align(ctx, vtbl, 128u64)
+            sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0xf8u64) ?? 0u64, pages * 0x70u64)
+            trimesh_export_extra_data(mut st, obj, ctx, vtbl)
+        }
+        4u16 => {
+            let nb_nodes = (guest_rd_u32(obj + 0xe8u64) ?? 0u32).to_u64()
+            if nb_nodes != 0u64 {
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0xf0u64) ?? 0u64, nb_nodes * 16u64)
+            }
+            trimesh_export_extra_data(mut st, obj, ctx, vtbl)
+        }
+        1u16 => {
+            let rows = (guest_rd_u32(obj + 0x38u64) ?? 0u32).to_u64()
+            let cols = (guest_rd_u32(obj + 0x3cu64) ?? 0u32).to_u64()
+            sctx_align(ctx, vtbl, 16u64)
+            sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0x50u64) ?? 0u64, rows * cols * 4u64)
+        }
+        8u16 => {
+            let gtype = guest_rd_u32(obj + 0x98u64) ?? 0u32
+            if gtype == 5u32 {
+                let nm = (guest_rd_u16(obj + 0xe0u64) ?? 0u16).to_u64()
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0xd8u64) ?? 0u64, nm * 2u64)
+            } else if gtype == 6u32 {
+                let nm = (guest_rd_u16(obj + 0xc8u64) ?? 0u16).to_u64()
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0xc0u64) ?? 0u64, nm * 2u64)
+            }
+            sctx_write_name(ctx, vtbl, guest_rd_u64(obj + 0x100u64) ?? 0u64)
+        }
+        6u16 | 7u16 => {
+            let nb_s = (guest_rd_u16(obj + 0x30u64) ?? 0u16).to_u64()
+            if nb_s > 1u64 {
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0x28u64) ?? 0u64, nb_s * 8u64)
+            }
+            let nb_q = (guest_rd_u16(obj + 0x40u64) ?? 0u16).to_u64()
+            if nb_q > 1u64 {
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, guest_rd_u64(obj + 0x38u64) ?? 0u64, nb_q * 8u64)
+            }
+            let conn = guest_rd_u64(obj + 0x20u64) ?? 0u64
+            if conn != 0u64 {
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, conn, 0x58u64)
+                let count = guest_rd_u32(conn + 0x50u64) ?? 0u32
+                let entries = guest_rd_u64(conn + 0x48u64) ?? 0u64
+                if count != 0u32 && (guest_rd_u8(conn + 0x40u64) ?? 0u8) == 0u8 && entries != 0u64 {
+                    let cap = ((guest_rd_u32(conn + 0x54u64) ?? 0u32) & 0x7fff_ffffu32).to_u64()
+                    sctx_write(mut st, ctx, vtbl, entries, cap * 16u64)
+                }
+            }
+            sctx_write_name(ctx, vtbl, guest_rd_u64(obj + 0x18u64) ?? 0u64)
+        }
+        14u16 => {
+            let actors = guest_rd_u64(obj + 0x48u64) ?? 0u64
+            if actors != 0u64 {
+                let n = (guest_rd_u32(obj + 0x40u64) ?? 0u32).to_u64()
+                sctx_align(ctx, vtbl, 16u64)
+                sctx_write(mut st, ctx, vtbl, actors, n * 8u64)
+            }
+        }
+        18u16 => {
+            if (guest_rd_u8(obj + 0x50u64) ?? 0u8) != 0u8 {
+                let specs: [(u64, u64, u64); 5] = [
+                    (0x18u64, 0x10u64, 0x1cu64),
+                    (0x30u64, 0x28u64, 4u64),
+                    (0x20u64, 0x14u64, 0x1cu64),
+                    (0x38u64, 0x2cu64, 4u64),
+                    (0x48u64, 0x40u64, 8u64),
+                ]
+                for sp in specs {
+                    let p = guest_rd_u64(obj + sp.0) ?? 0u64
+                    if p != 0u64 {
+                        let n = (guest_rd_u32(obj + sp.1) ?? 0u32).to_u64()
+                        sctx_align(ctx, vtbl, 16u64)
+                        sctx_write(mut st, ctx, vtbl, p, n * sp.2)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ctx_consume_extra(ctx: u64, align: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u64(ctx + 0x08u64) ?? 0u64
+    let aligned = if align <= 1u64 { cur } else { align_up_u64(cur, align) ?? cur }
+    let _ = guest_wr_u64(ctx + 0x08u64, wrap_add_u64(aligned, bytes))
+    aligned
+}
+
+priv fn ctx_read_name(ctx: u64, dst_ptr_slot: u64) needs { port_guest_mem.GuestMemSys } {
+    let p_extra = guest_rd_u64(ctx + 0x08u64) ?? 0u64
+    if p_extra == 0u64 { return }
+    let name_len = (guest_rd_u32(p_extra) ?? 0u32).to_u64()
+    let name_start = wrap_add_u64(p_extra, 4u64)
+    let _ = guest_wr_u64(dst_ptr_slot, if name_len == 0u64 { 0u64 } else { name_start })
+    let _ = guest_wr_u64(ctx + 0x08u64, wrap_add_u64(name_start, name_len))
+}
+
+priv fn ctx_ref_map_contains(
+    mut st: Middleware2State,
+    ctx: u64,
+    kind: u32,
+    id: u64,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let map = guest_rd_u64(ctx + 0x28u64) ?? 0u64
+    if map == 0u64 { return .None }
+    let entries = guest_rd_u64(map + 0x08u64) ?? 0u64
+    let next = guest_rd_u64(map + 0x10u64) ?? 0u64
+    let buckets = guest_rd_u64(map + 0x18u64) ?? 0u64
+    let nb_buckets = guest_rd_u32(map + 0x24u64) ?? 0u32
+    let size = guest_rd_u32(map + 0x34u64) ?? 0u32
+    if size == 0u32 { return .Some(false) }
+    if entries == 0u64 || next == 0u64 || buckets == 0u64 || !is_pow2_u32(nb_buckets) {
+        return .None
+    }
+    let h = wrap_mul_u32(physx_hash_u64(id) ^ 0xfc95_5b95u32, 0xf4247u32) ^ physx_hash_u32(kind)
+    let idx = guest_rd_u32(buckets + ((h & (nb_buckets - 1u32)).to_u64() * 4u64)) ?? 0xFFFF_FFFFu32
+    let steps = 0u32
+    while idx != 0xFFFF_FFFFu32 && steps <= size {
+        let e = entries + (idx.to_u64() * 24u64)
+        if (guest_rd_u64(e) ?? 0u64) == id && (guest_rd_u32(e + 8u64) ?? 0u32) == kind {
+            if !st.physx.px3_ref_verified {
+                st.physx.px3_ref_verified = true
+                Middleware2Host.log_message(1u32, "physx3", "serial reference map lookup verified")
+            }
+            return .Some(true)
+        }
+        idx = guest_rd_u32(next + (idx.to_u64() * 4u64)) ?? 0xFFFF_FFFFu32
+        steps += 1u32
+    }
+    for i in 0u32..size {
+        let e = entries + (i.to_u64() * 24u64)
+        if (guest_rd_u64(e) ?? 0u64) == id && (guest_rd_u32(e + 8u64) ?? 0u32) == kind {
+            if st.physx.px3_log_disagree_count < 4u32 {
+                st.physx.px3_log_disagree_count += 1u32
+                Middleware2Host.log_message(2u32, "physx3", "resolveReference hash disagrees; linear match found")
+            }
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+priv fn ctx_resolve_ref(
+    mut st: Middleware2State,
+    ctx: u64,
+    kind: u32,
+    id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if ctx == 0u64 || id == 0u64 { return 0u64 }
+    let vtbl = guest_rd_u64(ctx) ?? 0u64
+    if vtbl == 0u64 { return 0u64 }
+    let resolve_fn = guest_rd_u64(vtbl) ?? 0u64
+    if resolve_fn == 0u64 { return 0u64 }
+    if ctx_ref_map_contains(mut st, ctx, kind, id) == .Some(false) {
+        if st.physx.px3_log_miss_count < 32u32 {
+            st.physx.px3_log_miss_count += 1u32
+            Middleware2Host.log_message(2u32, "physx3", "unresolved serial reference; using null")
+        }
+        return 0u64
+    }
+    host_call_guest8(resolve_fn, ctx, kind.to_u64(), id, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+}
+
+priv fn trimesh_import_extra_data(obj: u64, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    let nb_verts = (guest_rd_u32(obj + 0x20u64) ?? 0u32).to_u64()
+    let nb_tris = (guest_rd_u32(obj + 0x24u64) ?? 0u32).to_u64()
+    let flags = guest_rd_u8(obj + 0x5cu64) ?? 0u8
+    let tri_bytes = if (flags & 2u8) != 0u8 { nb_tris * 6u64 } else { nb_tris * 12u64 }
+    let pairs: [(u64, u64); 6] = [
+        (0x28u64, nb_verts * 12u64),
+        (0x30u64, tri_bytes),
+        (0x50u64, nb_tris),
+        (0x60u64, nb_tris * 2u64),
+        (0x68u64, nb_tris * 4u64),
+        (0x70u64, nb_tris * 12u64),
+    ]
+    for item in pairs {
+        if (guest_rd_u64(obj + item.0) ?? 0u64) != 0u64 {
+            let _ = guest_wr_u64(obj + item.0, ctx_consume_extra(ctx, 16u64, item.1))
+        }
+    }
+    let _ = guest_zero(obj + 0x80u64, 0x20u64)
+}
+
+priv fn serializer_create_object(
+    mut st: Middleware2State,
+    this_va: u64,
+    address_ptr: u64,
+    ctx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if address_ptr == 0u64 || !px3_ensure_vtbls(mut st) { return 0u64 }
+    let obj = guest_rd_u64(address_ptr) ?? 0u64
+    if obj == 0u64 { return 0u64 }
+    let sz = if this_va == 0u64 { 0x50u64 } else { guest_rd_u64(this_va + 0x10u64) ?? 0x50u64 }
+    let ctype = if this_va == 0u64 { 0u16 } else { guest_rd_u16(this_va + 0x18u64) ?? 0u16 }
+    let _ = guest_wr_u64(obj, px3_vtbl_for_ctype(st, ctype))
+    let base_flags: u16 = if ctype == 10u16 || ctype == 16u16 || ctype == 17u16 { 0u16 } else { 2u16 }
+    let _ = guest_wr_u16(obj + 0x0au64, base_flags)
+    let _ = guest_wr_u64(address_ptr, wrap_add_u64(obj, sz))
+    if ctx == 0u64 { return obj }
+
+    match ctype {
+        2u16 => {
+            let _ = guest_wr_u32(obj + 0x18u64, 1u32)
+            let hull_bytes = convex_hull_bytes(obj)
+            let nb_adj = (guest_rd_u32(obj + 0x68u64) ?? 0u32) & 0x7fff_ffffu32
+            let _ = guest_wr_u32(obj + 0x68u64, nb_adj | 0x8000_0000u32)
+            let _ = guest_wr_u64(obj + 0x48u64, ctx_consume_extra(ctx, 16u64, hull_bytes))
+            if (guest_rd_u64(obj + 0x70u64) ?? 0u64) != 0u64 {
+                let bcd = ctx_consume_extra(ctx, 16u64, 0x30u64)
+                let _ = guest_wr_u64(obj + 0x70u64, bcd)
+                if (guest_rd_u64(bcd + 0x08u64) ?? 0u64) != 0u64 {
+                    let subdiv = (guest_rd_u16(bcd + 0x02u64) ?? 0u16).to_u64()
+                    let _ = guest_wr_u64(bcd + 0x08u64, ctx_consume_extra(ctx, 16u64, subdiv * 2u64))
+                }
+                if (guest_rd_u64(bcd + 0x18u64) ?? 0u64) != 0u64 {
+                    let tv = ((wrap_add_u32(guest_rd_u32(bcd + 0x10u64) ?? 0u32, 3u32)) & 0xFFFF_FFFCu32).to_u64()
+                    let _ = guest_wr_u64(bcd + 0x18u64, ctx_consume_extra(ctx, 16u64, tv * 4u64))
+                    let adj_sz = (guest_rd_u32(bcd + 0x14u64) ?? 0u32).to_u64()
+                    let _ = guest_wr_u64(bcd + 0x20u64, ctx_consume_extra(ctx, 1u64, adj_sz))
+                }
+                let _ = guest_wr_u64(obj + 0x50u64, bcd)
+            }
+        }
+        3u16 => {
+            let _ = guest_wr_u32(obj + 0x18u64, 1u32)
+            let pages = (guest_rd_u32(obj + 0xf0u64) ?? 0u32).to_u64()
+            let _ = guest_wr_u64(obj + 0xf8u64, ctx_consume_extra(ctx, 128u64, pages * 0x70u64))
+            trimesh_import_extra_data(obj, ctx)
+        }
+        4u16 => {
+            let _ = guest_wr_u32(obj + 0x18u64, 1u32)
+            let _ = guest_wr_u8(obj + 0x114u64, 1u8)
+            let nb_nodes = (guest_rd_u32(obj + 0xe8u64) ?? 0u32).to_u64()
+            if nb_nodes != 0u64 {
+                let _ = guest_wr_u64(obj + 0xf0u64, ctx_consume_extra(ctx, 16u64, nb_nodes * 16u64))
+            }
+            trimesh_import_extra_data(obj, ctx)
+            let flags = guest_rd_u8(obj + 0x5cu64) ?? 0u8
+            let verts = guest_rd_u64(obj + 0x28u64) ?? 0u64
+            let tris = guest_rd_u64(obj + 0x30u64) ?? 0u64
+            let tris32 = if (flags & 2u8) != 0u8 { 0u64 } else { tris }
+            let tris16 = if (flags & 2u8) != 0u8 { tris } else { 0u64 }
+            let _ = guest_wr_u64(obj + 0xa8u64, verts)
+            let _ = guest_wr_u64(obj + 0xb8u64, tris32)
+            let _ = guest_wr_u64(obj + 0xc0u64, tris16)
+            let _ = guest_wr_u64(obj + 0xd0u64, wrap_add_u64(obj, 0xa0u64))
+        }
+        1u16 => {
+            let _ = guest_wr_u32(obj + 0x18u64, 1u32)
+            let _ = guest_wr_u32(obj + 0x78u64, 0u32)
+            let rows = (guest_rd_u32(obj + 0x38u64) ?? 0u32).to_u64()
+            let cols = (guest_rd_u32(obj + 0x3cu64) ?? 0u32).to_u64()
+            let _ = guest_wr_u64(obj + 0x50u64, ctx_consume_extra(ctx, 16u64, rows * cols * 4u64))
+        }
+        8u16 => {
+            let _ = guest_wr_u32(obj + 0x20u64, 1u32)
+            let scb = guest_rd_u32(obj + 0x38u64) ?? 0u32
+            let _ = guest_wr_u32(obj + 0x38u64, scb & 0x0f00_0000u32)
+            let _ = guest_wr_u64(obj + 0x30u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x40u64, 0u64)
+            let _ = guest_wr_u8(obj + 0x91u64, 0u8)
+            let excl = guest_rd_u32(obj + 0x108u64) ?? 0u32
+            let _ = guest_wr_u32(obj + 0x108u64, excl & 0x8000_0000u32)
+            let gtype = guest_rd_u32(obj + 0x98u64) ?? 0u32
+            if gtype == 5u32 {
+                let nm = (guest_rd_u16(obj + 0xe0u64) ?? 0u16).to_u64()
+                let _ = guest_wr_u64(obj + 0xd8u64, ctx_consume_extra(ctx, 16u64, nm * 2u64))
+            } else if gtype == 6u32 {
+                let nm = (guest_rd_u16(obj + 0xc8u64) ?? 0u16).to_u64()
+                let _ = guest_wr_u64(obj + 0xc0u64, ctx_consume_extra(ctx, 16u64, nm * 2u64))
+            }
+            ctx_read_name(ctx, obj + 0x100u64)
+            let actor_ref = guest_rd_u64(obj + 0x28u64) ?? 0u64
+            if actor_ref != 0u64 {
+                let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, actor_ref)
+                let _ = guest_wr_u64(obj + 0x28u64, res)
+            }
+            if gtype == 4u32 {
+                let mref = guest_rd_u64(obj + 0xb8u64) ?? 0u64
+                if mref != 0u64 {
+                    let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, mref)
+                    let _ = guest_wr_u64(obj + 0xb8u64, res)
+                    if res != 0u64 { let _ = guest_wr_u64(obj + 0xc8u64, wrap_add_u64(res, 0x20u64)) }
+                }
+            } else if gtype == 5u32 {
+                let mref = guest_rd_u64(obj + 0xc0u64) ?? 0u64
+                if mref != 0u64 {
+                    let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, mref)
+                    let _ = guest_wr_u64(obj + 0xc0u64, res)
+                    let _ = guest_wr_u64(obj + 0xc8u64, res)
+                }
+            } else if gtype == 6u32 {
+                let href = guest_rd_u64(obj + 0xa0u64) ?? 0u64
+                if href != 0u64 {
+                    let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, href)
+                    let _ = guest_wr_u64(obj + 0xa0u64, res)
+                }
+            }
+        }
+        6u16 | 7u16 => {
+            let scb = guest_rd_u32(obj + 0x68u64) ?? 0u32
+            let _ = guest_wr_u32(obj + 0x68u64, scb & 0x0f00_0000u32)
+            let _ = guest_wr_u64(obj + 0x60u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x70u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x80u64, 0u64)
+            let _ = guest_wr_u8(obj + 0x8eu64, 0u8)
+            let nb_shapes = (guest_rd_u16(obj + 0x30u64) ?? 0u16).to_u64()
+            let _ = guest_wr_u8(obj + 0x32u64, if nb_shapes < 2u64 { 1u8 } else { 0u8 })
+            if nb_shapes == 0u64 {
+                let _ = guest_wr_u64(obj + 0x28u64, 0u64)
+            } else if nb_shapes > 1u64 {
+                let _ = guest_wr_u64(obj + 0x28u64, ctx_consume_extra(ctx, 16u64, nb_shapes * 8u64))
+            }
+            let nb_sq = (guest_rd_u16(obj + 0x40u64) ?? 0u16).to_u64()
+            let _ = guest_wr_u8(obj + 0x42u64, if nb_sq < 2u64 { 1u8 } else { 0u8 })
+            if nb_sq == 0u64 {
+                let _ = guest_wr_u64(obj + 0x38u64, 0u64)
+            } else if nb_sq > 1u64 {
+                let _ = guest_wr_u64(obj + 0x38u64, ctx_consume_extra(ctx, 16u64, nb_sq * 8u64))
+            }
+            if (guest_rd_u64(obj + 0x20u64) ?? 0u64) != 0u64 {
+                let conn = ctx_consume_extra(ctx, 16u64, 0x58u64)
+                let _ = guest_wr_u64(obj + 0x20u64, conn)
+                if (guest_rd_u64(conn + 0x48u64) ?? 0u64) != 0u64 {
+                    let cap = guest_rd_u32(conn + 0x54u64) ?? 0u32
+                    let _ = guest_wr_u32(conn + 0x54u64, cap | 0x8000_0000u32)
+                }
+                if (guest_rd_u8(conn + 0x40u64) ?? 0u8) != 0u8 {
+                    let _ = guest_wr_u64(conn + 0x48u64, conn)
+                }
+                let count = guest_rd_u32(conn + 0x50u64) ?? 0u32
+                if count == 0u32 {
+                    let _ = guest_wr_u64(obj + 0x20u64, 0u64)
+                } else if (guest_rd_u8(conn + 0x40u64) ?? 0u8) == 0u8
+                    && (guest_rd_u64(conn + 0x48u64) ?? 0u64) != 0u64
+                {
+                    let cap = ((guest_rd_u32(conn + 0x54u64) ?? 0u32) & 0x7fff_ffffu32).to_u64()
+                    let _ = guest_wr_u64(conn + 0x48u64, ctx_consume_extra(ctx, 1u64, cap * 16u64))
+                }
+            }
+            ctx_read_name(ctx, obj + 0x18u64)
+            let slots_va = if nb_shapes == 1u64 { obj + 0x28u64 } else { guest_rd_u64(obj + 0x28u64) ?? 0u64 }
+            if slots_va != 0u64 {
+                for i in 0u64..nb_shapes {
+                    let rid = guest_rd_u64(slots_va + (i * 8u64)) ?? 0u64
+                    if rid != 0u64 {
+                        let sp = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, rid)
+                        let _ = guest_wr_u64(slots_va + (i * 8u64), sp)
+                        if sp != 0u64 { let _ = guest_wr_u64(sp + 0x28u64, obj) }
+                    }
+                }
+            }
+            let conn = guest_rd_u64(obj + 0x20u64) ?? 0u64
+            if conn != 0u64 {
+                let count = (guest_rd_u32(conn + 0x50u64) ?? 0u32).to_u64()
+                let entries = guest_rd_u64(conn + 0x48u64) ?? 0u64
+                if entries != 0u64 {
+                    for i in 0u64..count {
+                        let slot = entries + (i * 16u64) + 8u64
+                        let rid = guest_rd_u64(slot) ?? 0u64
+                        if rid != 0u64 {
+                            let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, rid)
+                            let _ = guest_wr_u64(slot, res)
+                        }
+                    }
+                }
+            }
+        }
+        10u16 => {
+            let scb = guest_rd_u32(obj + 0x28u64) ?? 0u32
+            let _ = guest_wr_u32(obj + 0x28u64, scb & 0x0f00_0000u32)
+            let _ = guest_wr_u64(obj + 0x20u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x30u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x58u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x88u64, 0u64)
+            let _ = guest_wr_u16(obj + 0xa8u64, 0u16)
+            let a0_ref = guest_rd_u64(obj + 0x10u64) ?? 0u64
+            if a0_ref != 0u64 {
+                let _ = guest_wr_u64(obj + 0x10u64, ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, a0_ref))
+            }
+            let a1_ref = guest_rd_u64(obj + 0x18u64) ?? 0u64
+            if a1_ref != 0u64 {
+                let _ = guest_wr_u64(obj + 0x18u64, ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, a1_ref))
+            }
+        }
+        14u16 => {
+            let scb = guest_rd_u32(obj + 0x18u64) ?? 0u32
+            let _ = guest_wr_u32(obj + 0x18u64, scb & 0x0f00_0000u32)
+            let _ = guest_wr_u64(obj + 0x10u64, 0u64)
+            let _ = guest_wr_u64(obj + 0x20u64, 0u64)
+            let nb = (guest_rd_u32(obj + 0x40u64) ?? 0u32).to_u64()
+            if (guest_rd_u64(obj + 0x48u64) ?? 0u64) != 0u64 {
+                let list = ctx_consume_extra(ctx, 16u64, nb * 8u64)
+                let _ = guest_wr_u64(obj + 0x48u64, list)
+                for i in 0u64..nb {
+                    let rid = guest_rd_u64(list + (i * 8u64)) ?? 0u64
+                    if rid != 0u64 {
+                        let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, rid)
+                        let _ = guest_wr_u64(list + (i * 8u64), res)
+                    }
+                }
+            }
+        }
+        18u16 => {
+            if (guest_rd_u8(obj + 0x50u64) ?? 0u8) != 0u8 {
+                let specs: [(u64, u64, u64); 4] = [
+                    (0x18u64, 0x10u64, 0x1cu64),
+                    (0x30u64, 0x28u64, 4u64),
+                    (0x20u64, 0x14u64, 0x1cu64),
+                    (0x38u64, 0x2cu64, 4u64),
+                ]
+                for sp in specs {
+                    if (guest_rd_u64(obj + sp.0) ?? 0u64) != 0u64 {
+                        let n = (guest_rd_u32(obj + sp.1) ?? 0u32).to_u64()
+                        let _ = guest_wr_u64(obj + sp.0, ctx_consume_extra(ctx, 16u64, n * sp.2))
+                    }
+                }
+                if (guest_rd_u64(obj + 0x48u64) ?? 0u64) != 0u64 {
+                    let n = (guest_rd_u32(obj + 0x40u64) ?? 0u32).to_u64()
+                    let list = ctx_consume_extra(ctx, 16u64, n * 8u64)
+                    let _ = guest_wr_u64(obj + 0x48u64, list)
+                    for i in 0u64..n {
+                        let rid = guest_rd_u64(list + (i * 8u64)) ?? 0u64
+                        if rid != 0u64 {
+                            let res = ctx_resolve_ref(mut st, ctx, SERIAL_REF_KIND_PXBASE, rid)
+                            let _ = guest_wr_u64(list + (i * 8u64), res)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    obj
+}
+
+/// `PxRegisterPhysicsSerializers(PxSerializationRegistry&)`.
+pub fn px3_register_physics_serializers(
+    mut st: Middleware2State,
+    sr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if !px3_ensure_vtbls(mut st) || sr == 0u64 { return }
+    let vtbl = guest_rd_u64(sr) ?? 0u64
+    if vtbl == 0u64 { return }
+    let reg_fn = guest_rd_u64(vtbl) ?? 0u64
+    if reg_fn == 0u64 { return }
+    let tag_va = intern_guest_cstr(mut st, "PxSerializerDefaultAdapter")
+    let file_va = intern_guest_cstr(mut st, "NpSerializerAdapter.cpp")
+    for i in 0u64..serializer_spec_count() {
+        let (ctype, class_size, name) = serializer_spec(i)
+        let adapter = px_allocator_allocate(mut st, 0u64, SERIAL_ADAPTER_SIZE, tag_va, file_va, 153)
+        if adapter != 0u64 {
+            let name_va = intern_guest_cstr(mut st, name)
+            let _ = guest_wr_u64(adapter, st.physx.px3_serializer_vtbl_va)
+            let _ = guest_wr_u64(adapter + 0x08u64, name_va)
+            let _ = guest_wr_u64(adapter + 0x10u64, class_size)
+            let _ = guest_wr_u16(adapter + 0x18u64, ctype)
+            let _ = host_call_guest8(reg_fn, sr, ctype.to_u64(), adapter, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+/// `PxUnregisterPhysicsSerializers(PxSerializationRegistry&)`.
+pub fn px3_unregister_physics_serializers(
+    mut st: Middleware2State,
+    sr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if sr == 0u64 { return }
+    let vtbl = guest_rd_u64(sr) ?? 0u64
+    if vtbl == 0u64 { return }
+    let unreg_fn = guest_rd_u64(vtbl + 8u64) ?? 0u64
+    if unreg_fn == 0u64 { return }
+    for i in 0u64..serializer_spec_count() {
+        let (ctype, _, _) = serializer_spec(i)
+        let adapter = host_call_guest8(unreg_fn, sr, ctype.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        if adapter != 0u64 {
+            px_allocator_deallocate(mut st, 0u64, adapter)
+        }
+    }
+}
+
+/// Dispatch `PxSerializer` vtable thunks `109..118`.
+pub fn px3_dispatch_serializer_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let res = match vtid {
+        VT_PX3_SER_TYPE_NAME => {
+            if a.rcx == 0u64 {
+                ret_u64(intern_guest_cstr(mut st, "PxBase"))
+            } else {
+                ret_u64(guest_rd_u64(a.rcx + 0x08u64) ?? 0u64)
+            }
+        }
+        VT_PX3_SER_REQ_OBJS => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.r8 != 0u64 {
+                let vtbl = guest_rd_u64(a.r8) ?? 0u64
+                let proc_fn = if vtbl == 0u64 { 0u64 } else { guest_rd_u64(vtbl + 8u64) ?? 0u64 }
+                if proc_fn != 0u64 {
+                    let ctype = guest_rd_u16(a.rcx + 0x18u64) ?? 0u16
+                    let deps = collect_required_objects(ctype, a.rdx)
+                    for base in deps {
+                        if st.physx.px3_log_req_count < 16u32 {
+                            st.physx.px3_log_req_count += 1u32
+                            Middleware2Host.log_message(1u32, "physx3", "requiresObjects type=$ctype")
+                        }
+                        let _ = host_call_guest8(proc_fn, a.r8, base, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    }
+                }
+            }
+            ret_void()
+        }
+        VT_PX3_SER_IS_SUBORD => {
+            if a.rcx == 0u64 {
+                ret_u8(0u8)
+            } else {
+                let ct = guest_rd_u16(a.rcx + 0x18u64) ?? 0u16
+                ret_bool(ct == 10u16 || ct == 16u16 || ct == 17u16)
+            }
+        }
+        VT_PX3_SER_EXP_EXTRA => {
+            serializer_export_extra_data(mut st, a.rcx, a.rdx, a.r8)
+            ret_void()
+        }
+        VT_PX3_SER_EXP_DATA => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.r8 != 0u64 {
+                let vtbl = guest_rd_u64(a.r8) ?? 0u64
+                let wd = if vtbl == 0u64 { 0u64 } else { guest_rd_u64(vtbl + 16u64) ?? 0u64 }
+                if wd != 0u64 {
+                    let sz = guest_rd_u64(a.rcx + 0x10u64) ?? 0u64
+                    let _ = host_call_guest8(wd, a.r8, a.rdx, sz, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+            ret_void()
+        }
+        VT_PX3_SER_REG_REFS => {
+            if a.rcx != 0u64 && a.rdx != 0u64 && a.r8 != 0u64 {
+                let vtbl = guest_rd_u64(a.r8) ?? 0u64
+                let reg_fn = if vtbl == 0u64 { 0u64 } else { guest_rd_u64(vtbl) ?? 0u64 }
+                if reg_fn != 0u64 {
+                    let ctype = guest_rd_u16(a.rcx + 0x18u64) ?? 0u16
+                    if st.physx.px3_log_reg_count < 16u32 {
+                        st.physx.px3_log_reg_count += 1u32
+                        Middleware2Host.log_message(1u32, "physx3", "registerReferences type=$ctype")
+                    }
+                    let _ = host_call_guest8(reg_fn, a.r8, a.rdx, SERIAL_REF_KIND_PXBASE.to_u64(), a.rdx, 0u64, 0u64, 0u64, 0u64)
+                    let deps = collect_required_objects(ctype, a.rdx)
+                    for base in deps {
+                        let _ = host_call_guest8(reg_fn, a.r8, base, SERIAL_REF_KIND_PXBASE.to_u64(), base, 0u64, 0u64, 0u64, 0u64)
+                    }
+                }
+            }
+            ret_void()
+        }
+        VT_PX3_SER_CLASS_SZ => ret_u64(if a.rcx == 0u64 { 0x50u64 } else { guest_rd_u64(a.rcx + 0x10u64) ?? 0x50u64 })
+        VT_PX3_SER_CREATE_OBJ => ret_u64(serializer_create_object(mut st, a.rcx, a.rdx, a.r8))
+        VT_PX3_SER_DTOR => ret_u64(a.rcx)
+        _ => return .None
+    }
+    .Some(res)
+}

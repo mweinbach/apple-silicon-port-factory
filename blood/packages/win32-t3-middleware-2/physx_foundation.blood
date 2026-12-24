@@ -1,0 +1,1216 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust sources:
+// crates/win32-rt/src/misc/pxfoundation_x64.rs,
+// crates/win32-rt/src/misc/physxfoundation_64.rs, and
+// crates/win32-rt/src/middleware/physx.rs.
+
+/// Pure-Blood `pxfoundation_x64.dll` (`41` exports) and `physxfoundation_64.dll`
+/// (`2` exports), shared `PhysxState` (embedded in `Middleware2State`),
+/// `PxFoundation` / `PxAllocatorCallback` / `PxErrorCallback` vtables,
+/// `SyncImpl`, `SListImpl`, `ThreadImpl`, `TempAllocator`, C99 `snprintf`
+/// formatting, `PxShortestRotation`, and `PxDiagonalize`.
+namespace win32_t3_middleware_2
+
+priv const PXFOUND_INST_SIZE: u64 = 0x1e0u64
+priv const PXFOUND_OFF_ERR_CB: u64 = 0x08u64
+priv const PXFOUND_OFF_USER_ALLOC: u64 = 0x10u64
+priv const PXFOUND_OFF_ALLOC_BRIDGE: u64 = 0x18u64
+priv const PXFOUND_OFF_ERR_BRIDGE: u64 = 0x20u64
+priv const PXFOUND_OFF_ERR_LEVEL: u64 = 0x28u64
+priv const PXFOUND_OFF_REPORT_NAMES: u64 = 0x2cu64
+
+priv const THREAD_NOT_STARTED: u32 = 0u32
+priv const THREAD_STARTED: u32 = 1u32
+priv const THREAD_STOPPED: u32 = 2u32
+priv const THREAD_IMPL_SIZE: u64 = 0x30u64
+
+// Dense index of `allocator_allocate` / `allocator_deallocate` in `pxfoundation_x64.dll`.
+priv const PXF_EXP_ALLOC_ALLOC: u64 = 39u64
+priv const PXF_EXP_ALLOC_DEALLOC: u64 = 40u64
+
+// Vtable thunk offsets relative to `VTHUNK_PXFOUND_BASE` (13 slots <= 32).
+priv const VT_PXF_ALLOC_DTOR: u64 = 0u64
+priv const VT_PXF_ALLOC_ALLOC: u64 = 1u64
+priv const VT_PXF_ALLOC_DEALLOC: u64 = 2u64
+priv const VT_PXF_ERR_DTOR: u64 = 3u64
+priv const VT_PXF_ERR_REPORT: u64 = 4u64
+priv const VT_PXF_FOUND_RELEASE: u64 = 5u64
+priv const VT_PXF_FOUND_GET_ERR_CB: u64 = 6u64
+priv const VT_PXF_FOUND_SET_ERR_LVL: u64 = 7u64
+priv const VT_PXF_FOUND_GET_ERR_LVL: u64 = 8u64
+priv const VT_PXF_FOUND_GET_ALLOC_CB: u64 = 9u64
+priv const VT_PXF_FOUND_GET_RPT_NAMES: u64 = 10u64
+priv const VT_PXF_FOUND_SET_RPT_NAMES: u64 = 11u64
+priv const VT_PXF_FOUND_DTOR: u64 = 12u64
+
+priv fn pxf_vt(k: u64) -> u64 { vthunk_va(VTHUNK_PXFOUND_BASE + k) }
+
+/// Shared caller-owned PhysX state across `pxfoundation_x64`, `physxfoundation_64`,
+/// `physxcommon_64`, `physx3cooking_x64`, and `physx3_x64`.
+pub struct PhysxState {
+    // Foundation
+    pub foundation_vtbl_va: u64
+    pub allocator_vtbl_va: u64
+    pub error_vtbl_va: u64
+    pub foundation_va: u64
+    pub foundation_refcount: u32
+    pub assert_handler_va: u64
+    pub local_events: Map<u64, bool>
+    pub live_threads: Map<u64, bool>
+    // Cooking & common
+    pub cooking_vtbl_va: u64
+    pub cooking_cvxm_hdr_va: u64
+    pub collection_vtbl_va: u64
+    // PhysX 3 core
+    pub px3_vtbls_ready: bool
+    pub px3_physics_vtbl_va: u64
+    pub px3_scene_vtbl_va: u64
+    pub px3_material_vtbl_va: u64
+    pub px3_shape_vtbl_va: u64
+    pub px3_rigid_actor_vtbl_va: u64
+    pub px3_generic_base_vtbl_va: u64
+    pub px3_convex_mesh_vtbl_va: u64
+    pub px3_trimesh_vtbl_va: u64
+    pub px3_constraint_vtbl_va: u64
+    pub px3_aggregate_vtbl_va: u64
+    pub px3_insertion_vtbl_va: u64
+    pub px3_pvd_client_vtbl_va: u64
+    pub px3_serializer_vtbl_va: u64
+    pub px3_physics_va: u64
+    pub px3_log_req_count: u32
+    pub px3_log_reg_count: u32
+    pub px3_log_miss_count: u32
+    pub px3_log_disagree_count: u32
+    pub px3_ref_verified: bool
+}
+
+pub fn PhysxState.new() -> PhysxState {
+    PhysxState {
+        foundation_vtbl_va: 0u64
+        allocator_vtbl_va: 0u64
+        error_vtbl_va: 0u64
+        foundation_va: 0u64
+        foundation_refcount: 0u32
+        assert_handler_va: 0u64
+        local_events: Map.new()
+        live_threads: Map.new()
+        cooking_vtbl_va: 0u64
+        cooking_cvxm_hdr_va: 0u64
+        collection_vtbl_va: 0u64
+        px3_vtbls_ready: false
+        px3_physics_vtbl_va: 0u64
+        px3_scene_vtbl_va: 0u64
+        px3_material_vtbl_va: 0u64
+        px3_shape_vtbl_va: 0u64
+        px3_rigid_actor_vtbl_va: 0u64
+        px3_generic_base_vtbl_va: 0u64
+        px3_convex_mesh_vtbl_va: 0u64
+        px3_trimesh_vtbl_va: 0u64
+        px3_constraint_vtbl_va: 0u64
+        px3_aggregate_vtbl_va: 0u64
+        px3_insertion_vtbl_va: 0u64
+        px3_pvd_client_vtbl_va: 0u64
+        px3_serializer_vtbl_va: 0u64
+        px3_physics_va: 0u64
+        px3_log_req_count: 0u32
+        px3_log_reg_count: 0u32
+        px3_log_miss_count: 0u32
+        px3_log_disagree_count: 0u32
+        px3_ref_verified: false
+    }
+}
+
+priv fn pxf_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.physx.foundation_vtbl_va != 0u64 { return true }
+    if st.destroyed { return false }
+    st.physx.allocator_vtbl_va = mw_alloc_vtbl(mut st, [
+        pxf_vt(VT_PXF_ALLOC_DTOR),
+        pxf_vt(VT_PXF_ALLOC_ALLOC),
+        pxf_vt(VT_PXF_ALLOC_DEALLOC),
+    ])
+    st.physx.error_vtbl_va = mw_alloc_vtbl(mut st, [
+        pxf_vt(VT_PXF_ERR_DTOR),
+        pxf_vt(VT_PXF_ERR_REPORT),
+    ])
+    st.physx.foundation_vtbl_va = mw_alloc_vtbl(mut st, [
+        pxf_vt(VT_PXF_FOUND_RELEASE),
+        pxf_vt(VT_PXF_FOUND_GET_ERR_CB),
+        pxf_vt(VT_PXF_FOUND_SET_ERR_LVL),
+        pxf_vt(VT_PXF_FOUND_GET_ERR_LVL),
+        pxf_vt(VT_PXF_FOUND_GET_ALLOC_CB),
+        pxf_vt(VT_PXF_FOUND_GET_RPT_NAMES),
+        pxf_vt(VT_PXF_FOUND_SET_RPT_NAMES),
+        pxf_vt(VT_PXF_FOUND_DTOR),
+    ])
+    st.physx.foundation_vtbl_va != 0u64
+}
+
+/// Return the lazily initialized `PxFoundation` singleton guest VA.
+pub fn px_get_foundation(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.physx.foundation_va != 0u64 { return st.physx.foundation_va }
+    if !pxf_ensure_vtbls(mut st) { return 0u64 }
+    let inst = mw_alloc(mut st, PXFOUND_INST_SIZE, true)
+    if inst == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(inst, st.physx.foundation_vtbl_va)
+    let _ = guest_wr_u64(inst + PXFOUND_OFF_ALLOC_BRIDGE, st.physx.allocator_vtbl_va)
+    let _ = guest_wr_u64(inst + PXFOUND_OFF_ERR_BRIDGE, st.physx.error_vtbl_va)
+    let _ = guest_wr_u32(inst + PXFOUND_OFF_ERR_LEVEL, 0xFFFF_FFFFu32)
+    let _ = guest_wr_u8(inst + PXFOUND_OFF_REPORT_NAMES, 0u8)
+    st.physx.foundation_va = inst
+    inst
+}
+
+/// `PxCreateFoundation(version, allocator, errorCallback) -> PxFoundation*`.
+pub fn px_create_foundation(
+    mut st: Middleware2State,
+    _version: u32,
+    allocator: u64,
+    error_callback: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let f = px_get_foundation(mut st)
+    if f == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(f + PXFOUND_OFF_USER_ALLOC, allocator)
+    let _ = guest_wr_u64(f + PXFOUND_OFF_ERR_CB, error_callback)
+    st.physx.foundation_refcount = 1u32
+    f
+}
+
+/// `PxAllocatorCallback::allocate` (shared across PhysX modules).
+pub fn px_allocator_allocate(
+    mut st: Middleware2State,
+    _this_va: u64,
+    size: u64,
+    type_name: u64,
+    filename: u64,
+    line: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let f = px_get_foundation(mut st)
+    if f != 0u64 {
+        let user_alloc = guest_rd_u64(f + PXFOUND_OFF_USER_ALLOC) ?? 0u64
+        if user_alloc != 0u64 {
+            let vtbl = guest_rd_u64(user_alloc) ?? 0u64
+            if vtbl != 0u64 {
+                let alloc_fn = guest_rd_u64(vtbl + 0x08u64) ?? 0u64
+                let self_vt = pxf_vt(VT_PXF_ALLOC_ALLOC)
+                let self_exp = DISPATCH_BASE + ((PXFOUNDATION_ID_BASE + PXF_EXP_ALLOC_ALLOC) * DISPATCH_STRIDE)
+                if alloc_fn != 0u64 && alloc_fn != self_vt && alloc_fn != self_exp {
+                    let res = host_call_guest8(
+                        alloc_fn,
+                        user_alloc,
+                        size,
+                        type_name,
+                        filename,
+                        line.cast_unsigned().to_u64(),
+                        0u64,
+                        0u64,
+                        0u64,
+                    ) ?? 0u64
+                    if res != 0u64 {
+                        let _ = guest_zero(res, size)
+                        return res
+                    }
+                }
+            }
+        }
+    }
+    mw_alloc_aligned(mut st, max_u64(size, 16u64), 16u64, true)
+}
+
+/// `PxAllocatorCallback::deallocate` (shared across PhysX modules).
+pub fn px_allocator_deallocate(
+    mut st: Middleware2State,
+    _this_va: u64,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if ptr == 0u64 { return }
+    let f = px_get_foundation(mut st)
+    if f != 0u64 && mw_alloc_info(st, ptr).is_none() {
+        let user_alloc = guest_rd_u64(f + PXFOUND_OFF_USER_ALLOC) ?? 0u64
+        if user_alloc != 0u64 {
+            let vtbl = guest_rd_u64(user_alloc) ?? 0u64
+            if vtbl != 0u64 {
+                let dealloc_fn = guest_rd_u64(vtbl + 0x10u64) ?? 0u64
+                let self_vt = pxf_vt(VT_PXF_ALLOC_DEALLOC)
+                let self_exp = DISPATCH_BASE + ((PXFOUNDATION_ID_BASE + PXF_EXP_ALLOC_DEALLOC) * DISPATCH_STRIDE)
+                if dealloc_fn != 0u64 && dealloc_fn != self_vt && dealloc_fn != self_exp {
+                    let _ = host_call_guest8(dealloc_fn, user_alloc, ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    return
+                }
+            }
+        }
+    }
+    let _ = mw_free(mut st, ptr)
+}
+
+/// Convenience helper allocating a zeroed 16-byte-aligned block tagged with `tag`.
+pub fn px_alloc_tagged(
+    mut st: Middleware2State,
+    size: u64,
+    tag_name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let t_va = intern_guest_cstr(mut st, tag_name)
+    let f_va = intern_guest_cstr(mut st, "physx3_x64.rs")
+    px_allocator_allocate(mut st, 0u64, size, t_va, f_va, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal C99 `snprintf` formatter for `shdfnd::snprintf` & `Foundation::error`
+// ---------------------------------------------------------------------------
+
+priv fn push_u64_base(mut out: std.bytes.Bytes, v_in: u64, base: u64, upper: bool) {
+    let v = v_in
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev: Vec<u8> = []
+    while v > 0u64 {
+        rev.push(digits.byte(v % base))
+        v = v / base
+    }
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+}
+
+priv fn take_arg(args: [u64], mut ai: u64) -> u64 {
+    let v = if ai < args.len() { args[ai] } else { 0u64 }
+    ai += 1u64
+    v
+}
+
+priv fn format_c_printf(
+    fmt_bytes: [u8],
+    args: [u64],
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    let n = fmt_bytes.len()
+    let i = 0u64
+    let ai = 0u64
+    while i < n && out.len() < 16384u64 {
+        let ch = fmt_bytes[i]
+        if ch != '%' {
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { break }
+        if fmt_bytes[i] == '%' {
+            out.push_byte('%')
+            i += 1u64
+            continue
+        }
+        let left_align = false
+        let plus_sign = false
+        let space_sign = false
+        let zero_pad = false
+        let alt_form = false
+        while i < n {
+            match fmt_bytes[i] {
+                '-' => { left_align = true }
+                '+' => { plus_sign = true }
+                ' ' => { space_sign = true }
+                '0' => { zero_pad = true }
+                '#' => { alt_form = true }
+                _ => break
+            }
+            i += 1u64
+        }
+        let width = 0u64
+        if i < n && fmt_bytes[i] == '*' {
+            let w = take_arg(args, mut ai).cast_signed()
+            if w < 0 {
+                left_align = true
+                width = wrap_sub_u64(0u64, w.cast_unsigned())
+            } else {
+                width = w.cast_unsigned()
+            }
+            i += 1u64
+        } else {
+            while i < n && fmt_bytes[i] >= '0' && fmt_bytes[i] <= '9' {
+                width = min_u64(width * 10u64 + (fmt_bytes[i] - '0').to_u64(), 4096u64)
+                i += 1u64
+            }
+        }
+        let has_prec = false
+        let prec = 0u64
+        if i < n && fmt_bytes[i] == '.' {
+            has_prec = true
+            i += 1u64
+            if i < n && fmt_bytes[i] == '*' {
+                let p = take_arg(args, mut ai).cast_signed()
+                if p < 0 { has_prec = false } else { prec = min_u64(p.cast_unsigned(), 4096u64) }
+                i += 1u64
+            } else {
+                while i < n && fmt_bytes[i] >= '0' && fmt_bytes[i] <= '9' {
+                    prec = min_u64(prec * 10u64 + (fmt_bytes[i] - '0').to_u64(), 4096u64)
+                    i += 1u64
+                }
+            }
+        }
+        let is_64 = false
+        if i < n && (fmt_bytes[i] == 'l' || fmt_bytes[i] == 'h') {
+            let lm = fmt_bytes[i]
+            i += 1u64
+            if i < n && fmt_bytes[i] == lm {
+                if lm == 'l' { is_64 = true }
+                i += 1u64
+            }
+        } else if i < n && (fmt_bytes[i] == 'z' || fmt_bytes[i] == 't' || fmt_bytes[i] == 'j') {
+            is_64 = true
+            i += 1u64
+        } else if i + 2u64 < n && fmt_bytes[i] == 'I' && fmt_bytes[i + 1u64] == '6' && fmt_bytes[i + 2u64] == '4' {
+            is_64 = true
+            i += 3u64
+        }
+        if i >= n { break }
+        let spec = fmt_bytes[i]
+        i += 1u64
+
+        let body = std.bytes.Bytes.new()
+        let prefix = std.bytes.Bytes.new()
+        let pad_byte: u8 = if zero_pad && !left_align { '0' } else { ' ' }
+        match spec {
+            'c' => {
+                body.push_byte(low_u8(take_arg(args, mut ai)))
+                pad_byte = ' '
+            }
+            's' => {
+                pad_byte = ' '
+                let ptr = take_arg(args, mut ai)
+                if ptr == 0u64 {
+                    let lit = "(null)"
+                    let lim = if has_prec { min_u64(prec, lit.len()) } else { lit.len() }
+                    body.push_bytes(std.bytes.of_str(lit).slice(0u64, lim).view_of())
+                } else {
+                    let lim = if has_prec { prec } else { 4096u64 }
+                    let raw = guest_rd_cstr_bytes_max(ptr, lim) ?? []
+                    body.push_bytes(raw.view_of())
+                }
+            }
+            'd' | 'i' => {
+                let raw = take_arg(args, mut ai)
+                let signed = if is_64 { raw.cast_signed() } else { low_u32(raw).cast_signed().to_i64() }
+                let mag = if signed < 0 {
+                    prefix.push_byte('-')
+                    wrap_sub_u64(0u64, signed.cast_unsigned())
+                } else {
+                    if plus_sign { prefix.push_byte('+') }
+                    else if space_sign { prefix.push_byte(' ') }
+                    signed.cast_unsigned()
+                }
+                if !(has_prec && prec == 0u64 && mag == 0u64) {
+                    push_u64_base(mut body, mag, 10u64, false)
+                }
+                if has_prec { pad_byte = ' ' }
+            }
+            'u' => {
+                let raw = take_arg(args, mut ai)
+                let v = if is_64 { raw } else { low_u32(raw).to_u64() }
+                if !(has_prec && prec == 0u64 && v == 0u64) {
+                    push_u64_base(mut body, v, 10u64, false)
+                }
+                if has_prec { pad_byte = ' ' }
+            }
+            'o' => {
+                let raw = take_arg(args, mut ai)
+                let v = if is_64 { raw } else { low_u32(raw).to_u64() }
+                if alt_form && v != 0u64 { prefix.push_byte('0') }
+                if !(has_prec && prec == 0u64 && v == 0u64) || alt_form {
+                    push_u64_base(mut body, v, 8u64, false)
+                }
+                if has_prec { pad_byte = ' ' }
+            }
+            'x' | 'X' => {
+                let upper = spec == 'X'
+                let raw = take_arg(args, mut ai)
+                let v = if is_64 { raw } else { low_u32(raw).to_u64() }
+                if alt_form && v != 0u64 {
+                    prefix.push_str(if upper { "0X" } else { "0x" })
+                }
+                if !(has_prec && prec == 0u64 && v == 0u64) {
+                    push_u64_base(mut body, v, 16u64, upper)
+                }
+                if has_prec { pad_byte = ' ' }
+            }
+            'p' => {
+                let raw = take_arg(args, mut ai)
+                prefix.push_str("0x")
+                push_u64_base(mut body, raw, 16u64, false)
+            }
+            'f' | 'F' | 'g' | 'G' | 'e' | 'E' => {
+                let fv = std.f64.from_bits(take_arg(args, mut ai))
+                let tmp = ""
+                let dec: u8 = if has_prec { min_u64(prec, 18u64).to_u8() } else { 6u8 }
+                if spec == 'e' || spec == 'E' {
+                    std.text.push_f64_sci(mut tmp, fv, dec)
+                } else if spec == 'f' || spec == 'F' {
+                    std.text.push_f64(mut tmp, fv, dec)
+                } else {
+                    std.text.push_f64_shortest(mut tmp, fv)
+                }
+                body.push_str(tmp)
+            }
+            _ => {
+                body.push_byte('%')
+                body.push_byte(spec)
+            }
+        }
+        let total_len = prefix.len() + body.len()
+        let pad = if width > total_len { width - total_len } else { 0u64 }
+        if !left_align && pad_byte == ' ' {
+            for _ in 0u64..pad { out.push_byte(' ') }
+        }
+        out.push_bytes(prefix.view_of())
+        if !left_align && pad_byte == '0' {
+            for _ in 0u64..pad { out.push_byte('0') }
+        }
+        out.push_bytes(body.view_of())
+        if left_align {
+            for _ in 0u64..pad { out.push_byte(' ') }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn collect_va_from_guest(va_ptr: u64, count: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    if va_ptr == 0u64 { return out }
+    for i in 0u64..count {
+        out.push(guest_rd_u64(va_ptr + (i * 8u64)) ?? 0u64)
+    }
+    out
+}
+
+priv fn collect_va_from_args(a: Win64Args, start_idx: u64, count: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let slot = start_idx + i
+        let v = a.arg(slot)
+        out.push(if slot == 3u64 && v == 0u64 && a.xmm3_bits != 0u64 { a.xmm3_bits } else { v })
+    }
+    out
+}
+
+priv fn shdfnd_vsnprintf_vec(
+    buf: u64,
+    count: u64,
+    fmt: u64,
+    va_args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if fmt == 0u64 {
+        if buf != 0u64 && count > 0u64 { let _ = guest_wr_u8(buf, 0u8) }
+        return 0
+    }
+    let fmt_bytes = guest_rd_cstr_bytes_max(fmt, 4096u64) ?? []
+    let rendered = format_c_printf(fmt_bytes.view_of(), va_args)
+    let rlen = rendered.len()
+    if buf != 0u64 && count > 0u64 {
+        let copy_len = min_u64(rlen, count - 1u64)
+        if copy_len > 0u64 {
+            let _ = guest_wr_bytes(buf, rendered.slice(0u64, copy_len).view_of())
+        }
+        let _ = guest_wr_u8(buf + copy_len, 0u8)
+    }
+    min_u64(rlen, std.i32.MAX.to_u64()).to_i32()
+}
+
+priv fn pxf_foundation_error_vec(
+    mut st: Middleware2State,
+    this_va: u64,
+    code: u32,
+    file: u64,
+    line: i32,
+    fmt: u64,
+    va_args: [u64],
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let f = if this_va == 0u64 { px_get_foundation(mut st) } else { this_va }
+    if f == 0u64 { return }
+    let mask = guest_rd_u32(f + PXFOUND_OFF_ERR_LEVEL) ?? 0xFFFF_FFFFu32
+    if (code & mask) == 0u32 && code != 0u32 { return }
+    let fmt_bytes = if fmt == 0u64 { [] } else { guest_rd_cstr_bytes_max(fmt, 4096u64) ?? [] }
+    let rendered = format_c_printf(fmt_bytes.view_of(), va_args)
+    let msg_len = min_u64(rendered.len(), 511u64)
+    let cb = guest_rd_u64(f + PXFOUND_OFF_ERR_CB) ?? 0u64
+    if cb != 0u64 {
+        let vtbl = guest_rd_u64(cb) ?? 0u64
+        if vtbl != 0u64 {
+            let report_fn = guest_rd_u64(vtbl + 0x08u64) ?? 0u64
+            if report_fn != 0u64 && report_fn != pxf_vt(VT_PXF_ERR_REPORT) {
+                let tmp_va = mw_alloc(mut st, 512u64, true)
+                if tmp_va != 0u64 {
+                    if msg_len > 0u64 {
+                        let _ = guest_wr_bytes(tmp_va, rendered.slice(0u64, msg_len).view_of())
+                    }
+                    let _ = host_call_guest8(
+                        report_fn,
+                        cb,
+                        code.to_u64(),
+                        tmp_va,
+                        file,
+                        line.cast_unsigned().to_u64(),
+                        0u64,
+                        0u64,
+                        0u64,
+                    )
+                    let _ = mw_free(mut st, tmp_va)
+                    return
+                }
+            }
+        }
+    }
+    let msg_str = (try std.text.from_utf8_slice(rendered.slice(0u64, msg_len).view_of())).ok() ?? ""
+    let file_str = guest_rd_cstr_opt(file) ?? ""
+    Middleware2Host.log_message(2u32, "pxfoundation", "error($code) $file_str:$line: $msg_str")
+}
+
+priv fn shdfnd_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if a == b { return 0 }
+    if a == 0u64 { return -1 }
+    if b == 0u64 { return 1 }
+    let i = 0u64
+    while i < (1024u64 * 1024u64) {
+        let ca = ascii_lower_byte(guest_rd_u8(a + i) ?? 0u8)
+        let cb = ascii_lower_byte(guest_rd_u8(b + i) ?? 0u8)
+        if ca != cb { return ca.to_i32() - cb.to_i32() }
+        if ca == 0u8 { return 0 }
+        i += 1u64
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// SyncImpl (8-byte handle wrapper), SListImpl (16-byte SLIST_HEADER), ThreadImpl
+// ---------------------------------------------------------------------------
+
+priv fn sync_ctor(
+    mut st: Middleware2State,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va != 0u64 {
+        let h = Middleware2Host.create_manual_reset_event()
+        if h == 0u64 {
+            let lid = alloc_local_id(mut st).to_u64()
+            if lid != 0u64 {
+                st.physx.local_events.insert(lid, false)
+                let _ = guest_wr_u64(this_va, lid)
+            } else {
+                let _ = guest_wr_u64(this_va, 0u64)
+            }
+        } else {
+            let _ = guest_wr_u64(this_va, h)
+        }
+    }
+    this_va
+}
+
+priv fn sync_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    let h = guest_rd_u64(this_va) ?? 0u64
+    if h != 0u64 {
+        if st.physx.local_events.remove(h).is_none() {
+            let _ = Middleware2Host.close_handle(h)
+        }
+        let _ = guest_wr_u64(this_va, 0u64)
+    }
+}
+
+priv fn sync_set(
+    mut st: Middleware2State,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    let h = guest_rd_u64(this_va) ?? 0u64
+    if h == 0u64 { return }
+    if st.physx.local_events.contains(h) {
+        st.physx.local_events.insert(h, true)
+    } else {
+        let _ = Middleware2Host.set_event(h)
+    }
+}
+
+priv fn sync_reset(
+    mut st: Middleware2State,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    let h = guest_rd_u64(this_va) ?? 0u64
+    if h == 0u64 { return }
+    if st.physx.local_events.contains(h) {
+        st.physx.local_events.insert(h, false)
+    } else {
+        let _ = Middleware2Host.reset_event(h)
+    }
+}
+
+priv fn sync_wait(
+    st: Middleware2State,
+    this_va: u64,
+    ms: u32,
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return 1u8 }
+    let h = guest_rd_u64(this_va) ?? 0u64
+    if h == 0u64 { return 1u8 }
+    if st.physx.local_events.get_cloned(h) is .Some(signaled) {
+        return if signaled { 1u8 } else { 0u8 }
+    }
+    if Middleware2Host.wait_single_object(h, ms) == WAIT_OBJECT_0 { 1u8 } else { 0u8 }
+}
+
+priv fn slist_pack_lo(depth: u64, seq: u64) -> u64 {
+    (depth & 0xFFFFu64) | ((seq & 0x0000_FFFF_FFFF_FFFFu64) << 16u32)
+}
+
+priv fn slist_init(head_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if head_va == 0u64 || !guest_span_ok(head_va, 16u64) { return }
+    if (head_va & 15u64) == 0u64 {
+        let .Ok(init_r) = (try port_guest_mem.atomic_cas_u128(
+            head_va, port_guest_mem.U128.zero(), port_guest_mem.U128.zero(),
+        )) else { return }
+        let expected = init_r.previous
+        if expected.lo == 0u64 && expected.hi == 0u64 { return }
+        loop {
+            let .Ok(r) = (try port_guest_mem.atomic_cas_u128(
+                head_va, expected, port_guest_mem.U128.zero(),
+            )) else { return }
+            if r.exchanged { return }
+            expected = r.previous
+        }
+    }
+    let _ = guest_wr_u64(head_va, 0u64)
+    let _ = guest_wr_u64(head_va + 8u64, 0u64)
+}
+
+@overflow(wrap)
+priv fn slist_push(head_va: u64, entry_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if head_va == 0u64 || entry_va == 0u64 { return }
+    if !guest_span_ok(head_va, 16u64) || !guest_span_ok(entry_va, 8u64) { return }
+    if (head_va & 15u64) == 0u64 {
+        let .Ok(init_r) = (try port_guest_mem.atomic_cas_u128(
+            head_va, port_guest_mem.U128.zero(), port_guest_mem.U128.zero(),
+        )) else { return }
+        let expected = init_r.previous
+        loop {
+            let _ = guest_wr_u64(entry_va, expected.hi)
+            let depth = (expected.lo & 0xFFFFu64) + 1u64
+            let seq = ((expected.lo >> 16u32) & 0x0000_FFFF_FFFF_FFFFu64) + 1u64
+            let desired = port_guest_mem.U128.new(slist_pack_lo(depth, seq), entry_va)
+            let .Ok(r) = (try port_guest_mem.atomic_cas_u128(head_va, expected, desired)) else { return }
+            if r.exchanged { return }
+            expected = r.previous
+        }
+    }
+    let lo = guest_rd_u64(head_va) ?? 0u64
+    let hi = guest_rd_u64(head_va + 8u64) ?? 0u64
+    let _ = guest_wr_u64(entry_va, hi)
+    let _ = guest_wr_u64(head_va, slist_pack_lo((lo & 0xFFFFu64) + 1u64, ((lo >> 16u32) & 0x0000_FFFF_FFFF_FFFFu64) + 1u64))
+    let _ = guest_wr_u64(head_va + 8u64, entry_va)
+}
+
+@overflow(wrap)
+priv fn slist_pop(head_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if head_va == 0u64 || !guest_span_ok(head_va, 16u64) { return 0u64 }
+    if (head_va & 15u64) == 0u64 {
+        let .Ok(init_r) = (try port_guest_mem.atomic_cas_u128(
+            head_va, port_guest_mem.U128.zero(), port_guest_mem.U128.zero(),
+        )) else { return 0u64 }
+        let expected = init_r.previous
+        loop {
+            let first = expected.hi
+            if first == 0u64 { return 0u64 }
+            let .Some(next) = guest_rd_u64(first) else { return 0u64 }
+            let d = expected.lo & 0xFFFFu64
+            let nd = if d == 0u64 { 0u64 } else { d - 1u64 }
+            let seq = ((expected.lo >> 16u32) & 0x0000_FFFF_FFFF_FFFFu64) + 1u64
+            let desired = port_guest_mem.U128.new(slist_pack_lo(nd, seq), next)
+            let .Ok(r) = (try port_guest_mem.atomic_cas_u128(head_va, expected, desired)) else { return 0u64 }
+            if r.exchanged { return first }
+            expected = r.previous
+        }
+    }
+    let lo = guest_rd_u64(head_va) ?? 0u64
+    let first = guest_rd_u64(head_va + 8u64) ?? 0u64
+    if first == 0u64 { return 0u64 }
+    let next = guest_rd_u64(first) ?? 0u64
+    let d = lo & 0xFFFFu64
+    let nd = if d == 0u64 { 0u64 } else { d - 1u64 }
+    let _ = guest_wr_u64(head_va, slist_pack_lo(nd, ((lo >> 16u32) & 0x0000_FFFF_FFFF_FFFFu64) + 1u64))
+    let _ = guest_wr_u64(head_va + 8u64, next)
+    first
+}
+
+priv fn thread_start(
+    mut st: Middleware2State,
+    this_va: u64,
+    stack_size: u32,
+    runnable: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    if (guest_rd_u32(this_va + 0x0cu64) ?? THREAD_STOPPED) != THREAD_NOT_STARTED { return }
+    let _ = guest_wr_u32(this_va + 0x0cu64, THREAD_STARTED)
+    let fn_ptr = guest_rd_u64(this_va + 0x18u64) ?? 0u64
+    let arg = guest_rd_u64(this_va + 0x20u64) ?? 0u64
+    if runnable != 0u64 && arg == 0u64 && fn_ptr == 0u64 {
+        let _ = guest_wr_u64(this_va + 0x20u64, runnable)
+        arg = runnable
+    }
+    let eff_stack = if stack_size == 0u32 { Middleware2Host.default_stack_size() } else { stack_size }
+    let is_runnable = fn_ptr == 0u64 && arg != 0u64
+    match Middleware2Host.spawn_thread(eff_stack, fn_ptr, arg, is_runnable) {
+        .Some((h, tid)) => {
+            st.physx.live_threads.insert(h, true)
+            let _ = guest_wr_u64(this_va, h)
+            let _ = guest_wr_u32(this_va + 0x10u64, tid)
+        }
+        .None => {
+            let _ = guest_wr_u32(this_va + 0x0cu64, THREAD_NOT_STARTED)
+            Middleware2Host.log_message(2u32, "pxfoundation", "ThreadImpl::start failed: host thread spawning unavailable")
+        }
+    }
+}
+
+priv fn thread_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    let _ = guest_atomic_inc_i32(this_va + 0x08u64)
+    let h = guest_rd_u64(this_va) ?? 0u64
+    if h != 0u64 {
+        let _ = st.physx.live_threads.remove(h)
+        let _ = Middleware2Host.close_handle(h)
+        let _ = guest_wr_u64(this_va, 0u64)
+    }
+    let _ = guest_wr_u32(this_va + 0x0cu64, THREAD_STOPPED)
+}
+
+// ---------------------------------------------------------------------------
+// Math utilities: `PxShortestRotation` & `PxDiagonalize`
+// ---------------------------------------------------------------------------
+
+/// Compute unit quaternion `[x, y, z, w]` rotating unit vector `v0` onto `v1`.
+pub fn shortest_rotation_quat(v0: [f32; 3], v1: [f32; 3]) -> [f32; 4] {
+    let d = v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2]
+    let cx = v0[1] * v1[2] - v0[2] * v1[1]
+    let cy = v0[2] * v1[0] - v0[0] * v1[2]
+    let cz = v0[0] * v1[1] - v0[1] * v1[0]
+    if d > -1.0f32 {
+        let s = std.f32.sqrt((1.0f32 + d) * 2.0f32)
+        if s > 1.0e-6f32 {
+            let r = 1.0f32 / s
+            return [cx * r, cy * r, cz * r, 0.5f32 * s]
+        }
+    }
+    if std.f32.abs(v0[0]) < std.f32.abs(v0[1]) {
+        let len = f32_max(std.f32.sqrt(v0[1] * v0[1] + v0[2] * v0[2]), 1.0e-6f32)
+        return [0.0f32, -v0[2] / len, v0[1] / len, 0.0f32]
+    }
+    let len = f32_max(std.f32.sqrt(v0[0] * v0[0] + v0[2] * v0[2]), 1.0e-6f32)
+    [v0[2] / len, 0.0f32, -v0[0] / len, 0.0f32]
+}
+
+priv fn px_indexed_rotation(axis: u64, s: f32, c: f32) -> [f32; 4] {
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, c]
+    if axis == 0u64 { [s, 0.0f32, 0.0f32, c] }
+    else if axis == 1u64 { [0.0f32, s, 0.0f32, c] }
+    else { [0.0f32, 0.0f32, s, q[3]] }
+}
+
+priv fn px_quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + b[3] * a[0] + a[1] * b[2] - b[1] * a[2],
+        a[3] * b[1] + b[3] * a[1] + a[2] * b[0] - b[2] * a[0],
+        a[3] * b[2] + b[3] * a[2] + a[0] * b[1] - b[0] * a[1],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+priv fn px_quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let len = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if len > 0.0f32 {
+        let inv = 1.0f32 / len
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn px_mat33_from_quat(q: [f32; 4]) -> [f32; 9] {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let x2 = x + x
+    let y2 = y + y
+    let z2 = z + z
+    let xx = x2 * x
+    let yy = y2 * y
+    let zz = z2 * z
+    let xy = x2 * y
+    let xz = x2 * z
+    let xw = x2 * w
+    let yz = y2 * z
+    let yw = y2 * w
+    let zw = z2 * w
+    [
+        1.0f32 - yy - zz, xy + zw, xz - yw,
+        xy - zw, 1.0f32 - xx - zz, yz + xw,
+        xz + yw, yz - xw, 1.0f32 - xx - yy,
+    ]
+}
+
+priv fn px_mat33_at(m: [f32; 9], col: u64, row: u64) -> f32 {
+    m[col * 3u64 + row]
+}
+
+priv fn px_mat33_transpose(m: [f32; 9]) -> [f32; 9] {
+    [
+        m[0], m[3], m[6],
+        m[1], m[4], m[7],
+        m[2], m[5], m[8],
+    ]
+}
+
+priv fn px_mat33_mul(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let out: Vec<f32> = Vec.filled(9u64, 0.0f32)
+    for col in 0u64..3u64 {
+        for row in 0u64..3u64 {
+            out[col * 3u64 + row] =
+                px_mat33_at(a, 0u64, row) * px_mat33_at(b, col, 0u64)
+                + px_mat33_at(a, 1u64, row) * px_mat33_at(b, col, 1u64)
+                + px_mat33_at(a, 2u64, row) * px_mat33_at(b, col, 2u64)
+        }
+    }
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8]]
+}
+
+/// Symmetric 3x3 Jacobi eigendecomposition (`PxDiagonalize`).
+pub fn diagonalize_mat33(m: [f32; 9]) -> ([f32; 3], [f32; 4]) {
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    for _ in 0u32..24u32 {
+        let axes = px_mat33_from_quat(q)
+        let d = px_mat33_mul(px_mat33_mul(px_mat33_transpose(axes), m), axes)
+        let d0 = std.f32.abs(px_mat33_at(d, 1u64, 2u64))
+        let d1 = std.f32.abs(px_mat33_at(d, 0u64, 2u64))
+        let d2 = std.f32.abs(px_mat33_at(d, 0u64, 1u64))
+        let axis = if d0 > d1 && d0 > d2 { 0u64 } else if d1 > d2 { 1u64 } else { 2u64 }
+        let a1 = (axis + 1u64) % 3u64
+        let a2 = (a1 + 1u64) % 3u64
+        let off = px_mat33_at(d, a1, a2)
+        let diff = px_mat33_at(d, a1, a1) - px_mat33_at(d, a2, a2)
+        if off == 0.0f32 || std.f32.abs(diff) > 2.0e6f32 * std.f32.abs(2.0f32 * off) {
+            break
+        }
+        let w = diff / (2.0f32 * off)
+        let absw = std.f32.abs(w)
+        let r = if absw > 1000.0f32 {
+            px_indexed_rotation(axis, 1.0f32 / (4.0f32 * w), 1.0f32)
+        } else {
+            let t = 1.0f32 / (absw + std.f32.sqrt(w * w + 1.0f32))
+            let h = 1.0f32 / std.f32.sqrt(t * t + 1.0f32)
+            let sw = if w >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+            px_indexed_rotation(
+                axis,
+                std.f32.sqrt(f32_max((1.0f32 - h) * 0.5f32, 0.0f32)) * sw,
+                std.f32.sqrt((1.0f32 + h) * 0.5f32),
+            )
+        }
+        q = px_quat_normalize(px_quat_mul(q, r))
+    }
+    let axes = px_mat33_from_quat(q)
+    let d = px_mat33_mul(px_mat33_mul(px_mat33_transpose(axes), m), axes)
+    ([px_mat33_at(d, 0u64, 0u64), px_mat33_at(d, 1u64, 1u64), px_mat33_at(d, 2u64, 2u64)], q)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch (`physxfoundation_64.dll` 2 + `pxfoundation_x64.dll` 41 + vthunks)
+// ---------------------------------------------------------------------------
+
+/// Dispatch sorted `physxfoundation_64.dll` export IDs (`0..2`).
+pub fn physx_foundation64_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    match local_id {
+        0u64 => {
+            let ver = a.u32_arg(0u64)
+            let maj = (ver >> 24u32) & 0xFFu32
+            let min_v = (ver >> 16u32) & 0xFFu32
+            let bug = (ver >> 8u32) & 0xFFu32
+            let cfg = Middleware2Host.physx_configured_version() ?? "none"
+            Middleware2Host.log_message(
+                1u32,
+                "physxfoundation_64",
+                "PxCreateFoundation: version=$maj.$min_v.$bug (configured=$cfg)",
+            )
+            ret_u64(px_create_foundation(mut st, ver, a.rdx, a.r8))
+        }
+        1u64 => ret_u64(px_get_foundation(mut st))
+        _ => ret_u64(0u64)
+    }
+}
+
+/// Dispatch sorted `pxfoundation_x64.dll` export IDs `0..41`.
+pub fn pxfoundation_dispatch_export(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    match local_id {
+        0u64 => {
+            slist_init(a.rcx)
+            ret_u64(a.rcx)
+        }
+        1u64 => ret_u64(sync_ctor(mut st, a.rcx))
+        2u64 => {
+            if a.rcx != 0u64 { let _ = guest_zero(a.rcx, THREAD_IMPL_SIZE) }
+            ret_u64(a.rcx)
+        }
+        3u64 => ret_void()
+        4u64 => {
+            sync_dtor(mut st, a.rcx)
+            ret_void()
+        }
+        5u64 => {
+            thread_dtor(mut st, a.rcx)
+            ret_void()
+        }
+        6u64 => {
+            let (evals, q) = if a.rdx == 0u64 {
+                ([1.0f32, 1.0f32, 1.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            } else {
+                let m: [f32; 9] = [
+                    guest_rd_f32(a.rdx) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 4u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 8u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 12u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 16u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 20u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 24u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 28u64) ?? 0.0f32,
+                    guest_rd_f32(a.rdx + 32u64) ?? 0.0f32,
+                ]
+                diagonalize_mat33(m)
+            }
+            if a.r8 != 0u64 {
+                for k in 0u64..4u64 { let _ = guest_wr_f32(a.r8 + (k * 4u64), q[k]) }
+            }
+            if a.rcx != 0u64 {
+                for k in 0u64..3u64 { let _ = guest_wr_f32(a.rcx + (k * 4u64), evals[k]) }
+            }
+            ret_u64(a.rcx)
+        }
+        7u64 => {
+            st.physx.assert_handler_va = a.rcx
+            ret_void()
+        }
+        8u64 => {
+            if a.rcx != 0u64 {
+                let v0: [f32; 3] = if a.rdx == 0u64 {
+                    [1.0f32, 0.0f32, 0.0f32]
+                } else {
+                    [guest_rd_f32(a.rdx) ?? 0.0f32, guest_rd_f32(a.rdx + 4u64) ?? 0.0f32, guest_rd_f32(a.rdx + 8u64) ?? 0.0f32]
+                }
+                let v1: [f32; 3] = if a.r8 == 0u64 {
+                    [1.0f32, 0.0f32, 0.0f32]
+                } else {
+                    [guest_rd_f32(a.r8) ?? 0.0f32, guest_rd_f32(a.r8 + 4u64) ?? 0.0f32, guest_rd_f32(a.r8 + 8u64) ?? 0.0f32]
+                }
+                let q = shortest_rotation_quat(v0, v1)
+                for k in 0u64..4u64 { let _ = guest_wr_f32(a.rcx + (k * 4u64), q[k]) }
+            }
+            ret_u64(a.rcx)
+        }
+        9u64 => {
+            let sz = a.rdx
+            if sz == 0u64 {
+                ret_u64(0u64)
+            } else {
+                let tag_va = intern_guest_cstr(mut st, "TempAlloc")
+                ret_u64(px_allocator_allocate(mut st, 0u64, sz, tag_va, a.r8, a.i32_arg(3u64)))
+            }
+        }
+        10u64 => ret_i32(if a.rcx == 0u64 { 0 } else { guest_atomic_dec_i32(a.rcx) })
+        11u64 => {
+            px_allocator_deallocate(mut st, 0u64, a.rdx)
+            ret_void()
+        }
+        12u64 => {
+            st.physx.foundation_refcount = sat_sub_u32(st.physx.foundation_refcount, 1u32)
+            ret_void()
+        }
+        13u64 => {
+            let va_args = collect_va_from_args(a, 5u64, 11u64)
+            pxf_foundation_error_vec(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.i32_arg(3u64), a.arg(4u64), va_args.view_of())
+            ret_void()
+        }
+        14u64 => {
+            let va_args = collect_va_from_guest(a.arg(5u64), 16u64)
+            pxf_foundation_error_vec(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.i32_arg(3u64), a.arg(4u64), va_args.view_of())
+            ret_void()
+        }
+        15u64 => {
+            let f = px_get_foundation(mut st)
+            ret_u64(if f == 0u64 { 0u64 } else { f + PXFOUND_OFF_ALLOC_BRIDGE })
+        }
+        16u64 => ret_u32(0x10_0000u32)
+        17u64 => ret_u64(Middleware2Host.current_thread_id())
+        18u64 => ret_u64(px_get_foundation(mut st))
+        19u64 => ret_u32(16u32)
+        20u64 => ret_u32(8u32)
+        21u64 => ret_u32(0x30u32)
+        22u64 => {
+            st.physx.foundation_refcount = wrap_add_u32(st.physx.foundation_refcount, 1u32)
+            ret_void()
+        }
+        23u64 => ret_u64(slist_pop(a.rcx))
+        24u64 => {
+            slist_push(a.rcx, a.rdx)
+            ret_void()
+        }
+        25u64 => {
+            if a.rcx != 0u64 {
+                let _ = guest_wr_u32(a.rcx + 0x0cu64, THREAD_STOPPED)
+                let tid = guest_rd_u32(a.rcx + 0x10u64) ?? 0u32
+                let cur = Middleware2Host.current_thread_id()
+                if tid != 0u32 && cur == tid.to_u64() {
+                    Middleware2Host.exit_current_thread(0u32)
+                }
+            }
+            ret_void()
+        }
+        26u64 => {
+            if a.rcx == 0u64 {
+                ret_u8(1u8)
+            } else {
+                ret_bool(guest_atomic_load_i32(a.rcx + 0x08u64) != 0)
+            }
+        }
+        27u64 => {
+            sync_reset(mut st, a.rcx)
+            ret_void()
+        }
+        28u64 => {
+            sync_set(mut st, a.rcx)
+            ret_void()
+        }
+        29u64 => {
+            if a.rcx == 0u64 {
+                ret_u32(0u32)
+            } else {
+                let prev = guest_rd_u32(a.rcx + 0x28u64) ?? 0u32
+                let _ = guest_wr_u32(a.rcx + 0x28u64, a.u32_arg(1u64))
+                ret_u32(prev)
+            }
+        }
+        30u64 => {
+            if a.rcx != 0u64 && a.rdx != 0u64 {
+                let h = guest_rd_u64(a.rcx) ?? 0u64
+                if h != 0u64 {
+                    if guest_rd_cstr_opt(a.rdx) is .Some(name) {
+                        Middleware2Host.set_thread_name(h, name)
+                    }
+                }
+            }
+            ret_void()
+        }
+        31u64 => {
+            if a.rcx != 0u64 { let _ = guest_atomic_inc_i32(a.rcx + 0x08u64) }
+            ret_void()
+        }
+        32u64 => {
+            let va_args = collect_va_from_args(a, 3u64, 13u64)
+            ret_i32(shdfnd_vsnprintf_vec(a.rcx, a.rdx, a.r8, va_args.view_of()))
+        }
+        33u64 => {
+            thread_start(mut st, a.rcx, a.u32_arg(1u64), a.r8)
+            ret_void()
+        }
+        34u64 => ret_i32(shdfnd_stricmp(a.rcx, a.rdx))
+        35u64 => ret_u8(sync_wait(st, a.rcx, a.u32_arg(1u64)))
+        36u64 => {
+            if a.rcx == 0u64 {
+                ret_u8(0u8)
+            } else if (guest_rd_u32(a.rcx + 0x0cu64) ?? THREAD_NOT_STARTED) == THREAD_NOT_STARTED {
+                ret_u8(0u8)
+            } else {
+                let h = guest_rd_u64(a.rcx) ?? 0u64
+                if h != 0u64 {
+                    let _ = Middleware2Host.wait_single_object(h, 0xFFFF_FFFFu32)
+                }
+                let _ = guest_wr_u32(a.rcx + 0x0cu64, THREAD_STOPPED)
+                ret_u8(1u8)
+            }
+        }
+        37u64 => ret_u64(px_create_foundation(mut st, a.u32_arg(0u64), a.rdx, a.r8))
+        38u64 => ret_u64(px_get_foundation(mut st))
+        39u64 => ret_u64(px_allocator_allocate(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32_arg(4u64)))
+        40u64 => {
+            px_allocator_deallocate(mut st, a.rcx, a.rdx)
+            ret_void()
+        }
+        _ => ret_u64(0u64)
+    }
+}
+
+/// Dispatch `PxFoundation` / `PxAllocatorCallback` / `PxErrorCallback` vtable thunks `0..13`.
+pub fn pxfoundation_dispatch_vthunk(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    let res = match vtid {
+        VT_PXF_ALLOC_DTOR | VT_PXF_ERR_DTOR | VT_PXF_FOUND_DTOR => ret_u64(a.rcx)
+        VT_PXF_ALLOC_ALLOC => ret_u64(px_allocator_allocate(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32_arg(4u64)))
+        VT_PXF_ALLOC_DEALLOC => {
+            px_allocator_deallocate(mut st, a.rcx, a.rdx)
+            ret_void()
+        }
+        VT_PXF_ERR_REPORT => {
+            let code = a.u32_arg(1u64)
+            let msg = guest_rd_cstr_opt(a.r8) ?? ""
+            let file = guest_rd_cstr_opt(a.r9) ?? ""
+            let line = a.i32_arg(4u64)
+            Middleware2Host.log_message(2u32, "physx", "error($code) $file:$line: $msg")
+            ret_void()
+        }
+        VT_PXF_FOUND_RELEASE => ret_void()
+        VT_PXF_FOUND_GET_ERR_CB => {
+            let f = if a.rcx == 0u64 { px_get_foundation(mut st) } else { a.rcx }
+            if f == 0u64 {
+                ret_u64(0u64)
+            } else {
+                let cb = guest_rd_u64(f + PXFOUND_OFF_ERR_CB) ?? 0u64
+                ret_u64(if cb != 0u64 { cb } else { f + PXFOUND_OFF_ERR_BRIDGE })
+            }
+        }
+        VT_PXF_FOUND_SET_ERR_LVL => {
+            if a.rcx != 0u64 { let _ = guest_wr_u32(a.rcx + PXFOUND_OFF_ERR_LEVEL, a.u32_arg(1u64)) }
+            ret_void()
+        }
+        VT_PXF_FOUND_GET_ERR_LVL => {
+            ret_u32(if a.rcx == 0u64 { 0xFFFF_FFFFu32 } else { guest_rd_u32(a.rcx + PXFOUND_OFF_ERR_LEVEL) ?? 0xFFFF_FFFFu32 })
+        }
+        VT_PXF_FOUND_GET_ALLOC_CB => {
+            let f = if a.rcx == 0u64 { px_get_foundation(mut st) } else { a.rcx }
+            ret_u64(if f == 0u64 { 0u64 } else { f + PXFOUND_OFF_ALLOC_BRIDGE })
+        }
+        VT_PXF_FOUND_GET_RPT_NAMES => {
+            ret_u8(if a.rcx == 0u64 { 0u8 } else { guest_rd_u8(a.rcx + PXFOUND_OFF_REPORT_NAMES) ?? 0u8 })
+        }
+        VT_PXF_FOUND_SET_RPT_NAMES => {
+            if a.rcx != 0u64 { let _ = guest_wr_u8(a.rcx + PXFOUND_OFF_REPORT_NAMES, a.u8_arg(1u64)) }
+            ret_void()
+        }
+        _ => return .None
+    }
+    .Some(res)
+}

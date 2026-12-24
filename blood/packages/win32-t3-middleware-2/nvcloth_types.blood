@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/nvcloth_x64.rs.
+
+/// Pure-Blood data types, constants, `NvClothState`, mirrored `GuestHeap`
+/// particle/constraint buffers, and unaligned-safe `PxRange<T>` I/O helpers
+/// for `nvcloth_x64.dll` (NvCloth 1.1.6 CPU runtime).
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Numeric, layout, and vtable-thunk constants
+// ---------------------------------------------------------------------------
+
+priv const NV_EPS: f32 = std.f32.EPSILON
+priv const NV_SAFE_LOG2_MIN: f32 = -128.0f32
+/// `(1.0 - 0.2)^2 - 1.0`: trajectory must penetrate > 20% radius to trigger CCD.
+priv const NV_SKELETON_WIDTH: f32 = -0.36f32
+priv const NV_MAX_BOUNDARY_NAN_LOGS: u64 = 64u64
+priv const NV_MAX_SPHERES: u64 = 32u64
+
+priv const NV_KIND_FACTORY: u32 = 1u32
+priv const NV_KIND_FABRIC: u32 = 2u32
+priv const NV_KIND_CLOTH: u32 = 3u32
+priv const NV_KIND_SOLVER: u32 = 4u32
+
+priv const NV_STUB_SIZE: u64 = 16u64
+/// `NvCloth` stub: 16-byte header plus 64-byte synced inline ref block for
+/// `getTranslation`, `getRotation`, `getBoundingBoxCenter`, `getBoundingBoxScale`.
+priv const NV_CLOTH_STUB_SIZE: u64 = 80u64
+
+priv const NV_OFF_VTBL: u64 = 0x00u64
+priv const NV_OFF_ID: u64 = 0x08u64
+priv const NV_OFF_KIND: u64 = 0x0cu64
+/// `nv::cloth::Fabric::mRefCount` (`i32` atomic) sits at `+0x08`.
+priv const NV_FAB_OFF_REF_COUNT: u64 = 0x08u64
+
+priv const NV_CLOTH_OFF_TRANS: u64 = 0x10u64
+priv const NV_CLOTH_OFF_ROT: u64 = 0x20u64
+priv const NV_CLOTH_OFF_BBOX_CENTER: u64 = 0x30u64
+priv const NV_CLOTH_OFF_BBOX_SCALE: u64 = 0x40u64
+
+// Vtable thunk offsets relative to `VTHUNK_NVCLOTH_BASE` (158 of 192 used).
+priv const NV_VT_FACTORY_BASE: u64 = 0u64
+priv const NV_VT_FACTORY_COUNT: u64 = 14u64
+priv const NV_VT_FABRIC_BASE: u64 = 14u64
+priv const NV_VT_FABRIC_COUNT: u64 = 12u64
+priv const NV_VT_SOLVER_BASE: u64 = 26u64
+priv const NV_VT_SOLVER_COUNT: u64 = 18u64
+priv const NV_VT_CLOTH_BASE: u64 = 44u64
+priv const NV_VT_CLOTH_COUNT: u64 = 114u64
+priv const NV_VT_TOTAL: u64 = 158u64
+
+priv const NV_KEY_OFFSETS: [u32; 5] = [
+    0x0000_0000u32,
+    0x0001_0000u32,
+    0x00ff_0000u32,
+    0x0100_0000u32,
+    0x0101_0000u32,
+]
+
+priv fn nv_vt(rel: u64) -> u64 {
+    vthunk_va(VTHUNK_NVCLOTH_BASE + rel)
+}
+
+// ---------------------------------------------------------------------------
+// Small `@derive(Copy)` value types (every struct strictly <= 64 bytes)
+// ---------------------------------------------------------------------------
+
+/// Rigid transform (`28` bytes).
+@derive(Copy)
+priv struct NvPose {
+    p: [f32; 3]
+    q: [f32; 4]
+}
+
+/// MSVC x64 `nv::cloth::PhaseConfig` (`20` bytes).
+@derive(Copy)
+priv struct NvPhaseConfig {
+    stiffness: f32
+    stiffness_multiplier: f32
+    compression_limit: f32
+    stretch_limit: f32
+    phase_index: u16
+    padding: u16
+}
+
+/// Single tether entry `(anchor_idx, length)` (`8` bytes).
+@derive(Copy)
+priv struct NvTether {
+    anchor: u32
+    length: f32
+}
+
+/// Axis-aligned bounding box (`24` bytes).
+@derive(Copy)
+priv struct NvBounds {
+    lo: [f32; 3]
+    hi: [f32; 3]
+}
+
+/// Precomputed tapered-capsule cone (`60` bytes <= 64).
+@derive(Copy)
+priv struct NvConeData {
+    center: [f32; 3]
+    radius: f32
+    axis: [f32; 3]
+    slope: f32
+    sqr_cos: f32
+    half_len: f32
+    first_idx: u32
+    second_idx: u32
+    first_mask: u32
+    second_mask: u32
+    both_mask: u32
+}
+
+/// Per-particle collision impulse accumulator (`28` bytes).
+@derive(Copy)
+priv struct NvImpulseAccum {
+    delta: [f32; 3]
+    vel: [f32; 3]
+    count: u32
+}
+
+/// Validated guest `PxRange<T>` span (`16` bytes).
+@derive(Copy)
+priv struct NvRange {
+    begin: u64
+    count: u64
+}
+
+/// Result of `nv_splice_interpolated_*` (`24` bytes).
+@derive(Copy)
+priv struct NvSpliceResult {
+    first: u64
+    last: u64
+    delta: i64
+}
+
+priv fn nv_cone_default() -> NvConeData {
+    NvConeData {
+        center: [0.0f32, 0.0f32, 0.0f32]
+        radius: 0.0f32
+        axis: [0.0f32, 0.0f32, 0.0f32]
+        slope: 0.0f32
+        sqr_cos: 0.0f32
+        half_len: 0.0f32
+        first_idx: 0u32
+        second_idx: 0u32
+        first_mask: 0u32
+        second_mask: 0u32
+        both_mask: 0u32
+    }
+}
+
+priv fn nv_accum_default() -> NvImpulseAccum {
+    NvImpulseAccum {
+        delta: [0.0f32, 0.0f32, 0.0f32]
+        vel: [0.0f32, 0.0f32, 0.0f32]
+        count: 0u32
+    }
+}
+
+priv fn nv_bounds_zero() -> NvBounds {
+    NvBounds {
+        lo: [0.0f32, 0.0f32, 0.0f32]
+        hi: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Larger / owning internal structs (non-`Copy`)
+// ---------------------------------------------------------------------------
+
+/// Precomputed collision triangle (`76` bytes — intentionally non-`Copy`).
+priv struct NvTriangleData {
+    p0: [f32; 3]
+    e0: [f32; 3]
+    e1: [f32; 3]
+    normal: [f32; 3]
+    e0_sq: f32
+    e1_sq: f32
+    e0_e1: f32
+    inv_det: f32
+    inv_denom: f32
+    inv_e0_sq: f32
+    inv_e1_sq: f32
+}
+
+/// Trapezoidal-weighted moving average ring buffer matching `MovingAverage.h`.
+priv struct NvMovingAverage {
+    data: Vec<f32>
+    begin: u64
+    count: u64
+}
+
+/// `[f32; 4]` vector lazily mirrored into a stable 16-byte-aligned `GuestHeap`
+/// buffer once exposed to guest code via a `MappedRange` or `PxRange`.
+///
+/// Invariant: whenever `buf_va != 0`, `buf_cap >= items.len()` and `buf_va`
+/// holds the canonical guest-visible contents (pushed after internal writes,
+/// pulled before internal reads).
+priv struct NvVec4Mirror {
+    items: Vec<[f32; 4]>
+    buf_va: u64
+    buf_cap: u64
+}
+
+priv struct NvConstraintsPair {
+    start: NvVec4Mirror
+    target: NvVec4Mirror
+}
+
+priv struct NvSolverScratch {
+    cur_spheres: Vec<[f32; 4]>
+    prev_spheres: Vec<[f32; 4]>
+    cur_cones: Vec<NvConeData>
+    prev_cones: Vec<NvConeData>
+    planes: Vec<[f32; 4]>
+    plane_dists: Vec<f32>
+    triangles: Vec<NvTriangleData>
+    sc_keys: Vec<u32>
+    sc_sorted_indices: Vec<u32>
+    sc_scratch_indices: Vec<u32>
+    sc_sorted_keys: Vec<u32>
+    sc_mapped_indices: Vec<u32>
+}
+
+priv struct NvSimulatedCloth {
+    cloth_va: u64
+    inv_num_iterations: f32
+    scratch: NvSolverScratch
+}
+
+priv struct NvInterScratch {
+    world_bounds: Vec<NvBounds>
+    sorted_cloths: Vec<u64>
+    overlap_matrix: Vec<bool>
+    overlap_boxes: Vec<NvBounds>
+    cand_cloth: Vec<u64>
+    cand_particle: Vec<u64>
+    keys: Vec<u32>
+    sorted_indices: Vec<u32>
+    scratch_indices: Vec<u32>
+    sorted_keys: Vec<u32>
+}
+
+@derive(Copy)
+priv struct NvIterFactory {
+    num_iterations: u32
+    inv_num_iterations: f32
+    iter_dt: f32
+    iter_dt_ratio: f32
+    iter_dt_average: f32
+    current_rotation: [f32; 4]
+    prev_linear_velocity: [f32; 3]
+    prev_angular_velocity: [f32; 3]
+}
+
+priv struct NvIterState {
+    rotation_matrix: [[f32; 3]; 3]
+    cur_bias: [f32; 3]
+    prev_bias: [f32; 3]
+    wind: [f32; 3]
+    prev_matrix: [[f32; 3]; 3]
+    cur_matrix: [[f32; 3]; 3]
+    scale: [f32; 3]
+    damp_scale_update: [f32; 3]
+    remaining_iterations: u32
+    inv_num_iterations: f32
+    iter_dt: f32
+    is_turning: bool
+}
+
+priv struct NvClothFabric {
+    num_particles: u32
+    factory_va: u64
+    phases: Vec<u32>
+    /// Prefixed with 0: `sets[0] == 0`; set `s` spans `sets[s]..sets[s + 1]`.
+    sets: Vec<u32>
+    restvalues: Vec<f32>
+    /// Empty if omitted; else pre-encoded in `log2(1 - k)` space.
+    stiffness_values: Vec<f32>
+    indices: Vec<u32>
+    tethers: Vec<NvTether>
+    tether_length_scale: f32
+    triangles: Vec<u32>
+}
+
+priv struct NvCloth {
+    factory_va: u64
+    fabric_va: u64
+    num_particles: u32
+    bbox_center: [f32; 3]
+    bbox_scale: [f32; 3]
+    gravity: [f32; 3]
+    log_damping: [f32; 3]
+    linear_log_drag: [f32; 3]
+    angular_log_drag: [f32; 3]
+    linear_inertia: [f32; 3]
+    angular_inertia: [f32; 3]
+    centrifugal_inertia: [f32; 3]
+    solver_frequency: f32
+    stiffness_frequency: f32
+    target_motion: NvPose
+    current_motion: NvPose
+    linear_velocity: [f32; 3]
+    angular_velocity: [f32; 3]
+    ignore_velocity_discontinuity_next_frame: bool
+    prev_iter_dt: f32
+    iter_dt_avg: NvMovingAverage
+    wind: [f32; 3]
+    drag_log_coefficient: f32
+    lift_log_coefficient: f32
+    fluid_density: f32
+    sleep_test_interval: u32
+    sleep_after_count: u32
+    sleep_threshold: f32
+    sleep_pass_counter: u32
+    sleep_test_counter: u32
+    current_particles: NvVec4Mirror
+    previous_particles: NvVec4Mirror
+    phase_configs: Vec<NvPhaseConfig>
+    tether_constraint_log_stiffness: f32
+    tether_constraint_scale: f32
+    motion_constraints: NvConstraintsPair
+    motion_constraint_scale: f32
+    motion_constraint_bias: f32
+    motion_constraint_log_stiffness: f32
+    separation_constraints: NvConstraintsPair
+    particle_accelerations: NvVec4Mirror
+    capsule_indices: Vec<[u32; 2]>
+    start_collision_spheres: Vec<[f32; 4]>
+    target_collision_spheres: Vec<[f32; 4]>
+    convex_masks: Vec<u32>
+    start_collision_planes: Vec<[f32; 4]>
+    target_collision_planes: Vec<[f32; 4]>
+    start_collision_triangles: Vec<[f32; 3]>
+    target_collision_triangles: Vec<[f32; 3]>
+    enable_continuous_collision: bool
+    collision_mass_scale: f32
+    friction: f32
+    virtual_particle_indices: Vec<[u32; 4]>
+    /// Stores `[wx, wy, wz, 1.0 / (wx^2 + wy^2 + wz^2)]`.
+    virtual_particle_weights: Vec<[f32; 4]>
+    self_collision_distance: f32
+    self_collision_log_stiffness: f32
+    self_collision_indices: Vec<u32>
+    rest_positions: Vec<[f32; 4]>
+    user_data: u64
+}
+
+priv struct NvClothSolver {
+    cloths: Vec<u64>
+    cloths_buf_va: u64
+    cloths_buf_cap: u64
+    simulated_cloths: Vec<NvSimulatedCloth>
+    current_dt: f32
+    inter_collision_distance: f32
+    inter_collision_stiffness: f32
+    inter_collision_iterations: u32
+    inter_collision_filter: u64
+    inter_scratch: NvInterScratch
+}
+
+/// Caller-owned `nvcloth_x64.dll` subsystem state (zero globals or TLS).
+pub struct NvClothState {
+    priv factory_vtbl_va: u64
+    priv fabric_vtbl_va: u64
+    priv solver_vtbl_va: u64
+    priv cloth_vtbl_va: u64
+    priv zero_vec3_va: u64
+    priv ident_quat_va: u64
+    priv logged_init: bool
+    priv nan_count: u64
+    priv factories: Map<u64, u32>
+    priv fabrics: Map<u64, NvClothFabric>
+    priv cloths: Map<u64, NvCloth>
+    priv solvers: Map<u64, NvClothSolver>
+}
+
+/// Construct an empty `NvClothState` with lazy vtable allocation.
+pub fn NvClothState.new() -> NvClothState {
+    NvClothState {
+        factory_vtbl_va: 0u64
+        fabric_vtbl_va: 0u64
+        solver_vtbl_va: 0u64
+        cloth_vtbl_va: 0u64
+        zero_vec3_va: 0u64
+        ident_quat_va: 0u64
+        logged_init: false
+        nan_count: 0u64
+        factories: Map.new()
+        fabrics: Map.new()
+        cloths: Map.new()
+        solvers: Map.new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal constructors & small collection helpers
+// ---------------------------------------------------------------------------
+
+priv fn nv_mirror_empty() -> NvVec4Mirror {
+    NvVec4Mirror { items: [], buf_va: 0u64, buf_cap: 0u64 }
+}
+
+priv fn nv_mirror_from(move items: Vec<[f32; 4]>) -> NvVec4Mirror {
+    NvVec4Mirror { items: move items, buf_va: 0u64, buf_cap: 0u64 }
+}
+
+priv fn nv_constraints_empty() -> NvConstraintsPair {
+    NvConstraintsPair { start: nv_mirror_empty(), target: nv_mirror_empty() }
+}
+
+/// Swap `target` into `start` and clear `target`. Returns the obsolete guest
+/// buffer VA to release via `mw_free` (or `0` if none).
+priv fn nv_constraints_pop(mut pair: NvConstraintsPair) -> u64 {
+    if pair.target.items.is_empty() {
+        return 0u64
+    }
+    std.mem.swap(mut pair.start, mut pair.target)
+    pair.target.items.clear()
+    let free_va = pair.target.buf_va
+    pair.target.buf_va = 0u64
+    pair.target.buf_cap = 0u64
+    free_va
+}
+
+priv fn nv_solver_scratch_new() -> NvSolverScratch {
+    NvSolverScratch {
+        cur_spheres: []
+        prev_spheres: []
+        cur_cones: []
+        prev_cones: []
+        planes: []
+        plane_dists: []
+        triangles: []
+        sc_keys: []
+        sc_sorted_indices: []
+        sc_scratch_indices: []
+        sc_sorted_keys: []
+        sc_mapped_indices: []
+    }
+}
+
+priv fn nv_sim_cloth_new(cloth_va: u64) -> NvSimulatedCloth {
+    NvSimulatedCloth {
+        cloth_va
+        inv_num_iterations: 0.0f32
+        scratch: nv_solver_scratch_new()
+    }
+}
+
+priv fn nv_inter_scratch_new() -> NvInterScratch {
+    NvInterScratch {
+        world_bounds: []
+        sorted_cloths: []
+        overlap_matrix: []
+        overlap_boxes: []
+        cand_cloth: []
+        cand_particle: []
+        keys: []
+        sorted_indices: []
+        scratch_indices: []
+        sorted_keys: []
+    }
+}
+
+priv fn nv_vec_resize_u32(mut v: Vec<u32>, n: u64, fill: u32) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+priv fn nv_vec_resize_f32(mut v: Vec<f32>, n: u64, fill: f32) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+priv fn nv_vec_resize_bool(mut v: Vec<bool>, n: u64, fill: bool) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+priv fn nv_vec_resize_v3(mut v: Vec<[f32; 3]>, n: u64, fill: [f32; 3]) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+priv fn nv_vec_resize_v4(mut v: Vec<[f32; 4]>, n: u64, fill: [f32; 4]) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    }
+}
+
+priv fn nv_cloth_wake_up(mut cloth: NvCloth) {
+    cloth.sleep_pass_counter = 0u32
+}
+
+priv fn nv_cloth_is_sleeping(cloth: NvCloth) -> bool {
+    cloth.sleep_pass_counter >= cloth.sleep_after_count
+}
+
+priv fn nv_cloth_set_particle_bounds(mut cloth: NvCloth, lower: [f32; 3], upper: [f32; 3]) {
+    for i in 0u64..3u64 {
+        let c = (upper[i] + lower[i]) * 0.5f32
+        let e = (upper[i] - lower[i]) * 0.5f32
+        cloth.bbox_center[i] = if std.f32.is_finite(c) { c } else { 0.0f32 }
+        cloth.bbox_scale[i] = if std.f32.is_finite(e) { std.f32.max(e, 0.0f32) } else { 0.0f32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory vector & range helpers
+// ---------------------------------------------------------------------------
+
+priv fn nv_rd_v3(addr: u64) -> [f32; 3] needs { port_guest_mem.GuestMemSys } {
+    [
+        guest_rd_f32(addr) ?? 0.0f32,
+        guest_rd_f32(addr + 4u64) ?? 0.0f32,
+        guest_rd_f32(addr + 8u64) ?? 0.0f32,
+    ]
+}
+
+priv fn nv_wr_v3(addr: u64, v: [f32; 3]) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_f32(addr, v[0])
+    let _ = guest_wr_f32(addr + 4u64, v[1])
+    let _ = guest_wr_f32(addr + 8u64, v[2])
+}
+
+priv fn nv_rd_v4(addr: u64) -> [f32; 4] needs { port_guest_mem.GuestMemSys } {
+    [
+        guest_rd_f32(addr) ?? 0.0f32,
+        guest_rd_f32(addr + 4u64) ?? 0.0f32,
+        guest_rd_f32(addr + 8u64) ?? 0.0f32,
+        guest_rd_f32(addr + 12u64) ?? 0.0f32,
+    ]
+}
+
+priv fn nv_wr_v4(addr: u64, v: [f32; 4]) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_f32(addr, v[0])
+    let _ = guest_wr_f32(addr + 4u64, v[1])
+    let _ = guest_wr_f32(addr + 8u64, v[2])
+    let _ = guest_wr_f32(addr + 12u64, v[3])
+}
+
+priv fn nv_read_range_hdr(range_va: u64, elem_size: u64) -> NvRange needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || elem_size == 0u64 {
+        return NvRange { begin: 0u64, count: 0u64 }
+    }
+    let begin = guest_rd_u64(range_va) ?? 0u64
+    let end = guest_rd_u64(range_va + 8u64) ?? 0u64
+    if begin == 0u64 || end == 0u64 || end <= begin {
+        return NvRange { begin: 0u64, count: 0u64 }
+    }
+    let bytes = end - begin
+    if bytes > MAX_GUEST_BLOB_BYTES || !guest_span_ok(begin, bytes) {
+        return NvRange { begin: 0u64, count: 0u64 }
+    }
+    NvRange { begin, count: bytes / elem_size }
+}
+
+priv fn nv_read_range_u32(range_va: u64) -> Vec<u32> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 4u64)
+    let out: Vec<u32> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        out.push(guest_rd_u32(r.begin + (i * 4u64)) ?? 0u32)
+    }
+    out
+}
+
+priv fn nv_read_range_u64(range_va: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 8u64)
+    let out: Vec<u64> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        out.push(guest_rd_u64(r.begin + (i * 8u64)) ?? 0u64)
+    }
+    out
+}
+
+priv fn nv_read_range_f32(range_va: u64) -> Vec<f32> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 4u64)
+    let out: Vec<f32> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        out.push(guest_rd_f32(r.begin + (i * 4u64)) ?? 0.0f32)
+    }
+    out
+}
+
+priv fn nv_read_range_v3(range_va: u64) -> Vec<[f32; 3]> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 12u64)
+    let out: Vec<[f32; 3]> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        out.push(nv_rd_v3(r.begin + (i * 12u64)))
+    }
+    out
+}
+
+priv fn nv_read_range_v4(range_va: u64) -> Vec<[f32; 4]> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 16u64)
+    let out: Vec<[f32; 4]> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        out.push(nv_rd_v4(r.begin + (i * 16u64)))
+    }
+    out
+}
+
+priv fn nv_read_range_u32_4(range_va: u64) -> Vec<[u32; 4]> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 16u64)
+    let out: Vec<[u32; 4]> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        let p = r.begin + (i * 16u64)
+        out.push([
+            guest_rd_u32(p) ?? 0u32,
+            guest_rd_u32(p + 4u64) ?? 0u32,
+            guest_rd_u32(p + 8u64) ?? 0u32,
+            guest_rd_u32(p + 12u64) ?? 0u32,
+        ])
+    }
+    out
+}
+
+priv fn nv_read_range_phase_configs(range_va: u64) -> Vec<NvPhaseConfig> needs { port_guest_mem.GuestMemSys } {
+    let r = nv_read_range_hdr(range_va, 20u64)
+    let out: Vec<NvPhaseConfig> = Vec.with_capacity(r.count)
+    for i in 0u64..r.count {
+        let p = r.begin + (i * 20u64)
+        out.push(NvPhaseConfig {
+            stiffness: guest_rd_f32(p) ?? 0.0f32
+            stiffness_multiplier: guest_rd_f32(p + 4u64) ?? 0.0f32
+            compression_limit: guest_rd_f32(p + 8u64) ?? 0.0f32
+            stretch_limit: guest_rd_f32(p + 12u64) ?? 0.0f32
+            phase_index: guest_rd_u16(p + 16u64) ?? 0u16
+            padding: guest_rd_u16(p + 18u64) ?? 0u16
+        })
+    }
+    out
+}
+
+priv fn nv_write_range_u32(range_va: u64, src: [u32]) needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || src.len() == 0u64 { return }
+    let r = nv_read_range_hdr(range_va, 4u64)
+    let n = min_u64(r.count, src.len())
+    for i in 0u64..n {
+        let _ = guest_wr_u32(r.begin + (i * 4u64), src[i])
+    }
+}
+
+priv fn nv_write_range_f32(range_va: u64, src: [f32]) needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || src.len() == 0u64 { return }
+    let r = nv_read_range_hdr(range_va, 4u64)
+    let n = min_u64(r.count, src.len())
+    for i in 0u64..n {
+        let _ = guest_wr_f32(r.begin + (i * 4u64), src[i])
+    }
+}
+
+priv fn nv_write_range_v3(range_va: u64, src: [[f32; 3]]) needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || src.len() == 0u64 { return }
+    let r = nv_read_range_hdr(range_va, 12u64)
+    let n = min_u64(r.count, src.len())
+    for i in 0u64..n {
+        nv_wr_v3(r.begin + (i * 12u64), src[i])
+    }
+}
+
+priv fn nv_write_range_v4(range_va: u64, src: [[f32; 4]]) needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || src.len() == 0u64 { return }
+    let r = nv_read_range_hdr(range_va, 16u64)
+    let n = min_u64(r.count, src.len())
+    for i in 0u64..n {
+        nv_wr_v4(r.begin + (i * 16u64), src[i])
+    }
+}
+
+priv fn nv_write_range_u32_4(range_va: u64, src: [[u32; 4]]) needs { port_guest_mem.GuestMemSys } {
+    if range_va == 0u64 || src.len() == 0u64 { return }
+    let r = nv_read_range_hdr(range_va, 16u64)
+    let n = min_u64(r.count, src.len())
+    for i in 0u64..n {
+        let p = r.begin + (i * 16u64)
+        let v = src[i]
+        let _ = guest_wr_u32(p, v[0])
+        let _ = guest_wr_u32(p + 4u64, v[1])
+        let _ = guest_wr_u32(p + 8u64, v[2])
+        let _ = guest_wr_u32(p + 12u64, v[3])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mirrored `GuestHeap` buffer synchronization helpers
+// ---------------------------------------------------------------------------
+
+/// Expose `m` as a stable `(begin, end)` guest VA range without clobbering
+/// guest writes if already allocated.
+priv fn nv_mirror_expose(
+    mut st: Middleware2State,
+    mut m: NvVec4Mirror,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let n = m.items.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    let .Some(bytes) = checked_mul_u64(n, 16u64) else { return (0u64, 0u64) }
+    if m.buf_va == 0u64 || m.buf_cap < n {
+        let va = mw_alloc_aligned(mut st, bytes, 16u64, false)
+        if va == 0u64 { return (0u64, 0u64) }
+        if m.buf_va != 0u64 {
+            let _ = mw_free(mut st, m.buf_va)
+        }
+        for i in 0u64..n {
+            nv_wr_v4(va + (i * 16u64), m.items[i])
+        }
+        m.buf_va = va
+        m.buf_cap = n
+    }
+    (m.buf_va, m.buf_va + bytes)
+}
+
+/// Pull any guest writes from `m.buf_va` back into `m.items`.
+priv fn nv_mirror_pull(mut m: NvVec4Mirror) needs { port_guest_mem.GuestMemSys } {
+    let n = m.items.len()
+    if m.buf_va == 0u64 || n == 0u64 || m.buf_cap < n { return }
+    for i in 0u64..n {
+        m.items[i] = nv_rd_v4(m.buf_va + (i * 16u64))
+    }
+}
+
+/// Push internal writes from `m.items` into `m.buf_va` (if already exposed).
+priv fn nv_mirror_push(m: NvVec4Mirror) needs { port_guest_mem.GuestMemSys } {
+    let n = m.items.len()
+    if m.buf_va == 0u64 || n == 0u64 || m.buf_cap < n { return }
+    for i in 0u64..n {
+        nv_wr_v4(m.buf_va + (i * 16u64), m.items[i])
+    }
+}
+
+priv fn nv_mirror_clear(
+    mut st: Middleware2State,
+    mut m: NvVec4Mirror,
+) needs { port_guest_mem.GuestMemSys } {
+    m.items.clear()
+    if m.buf_va != 0u64 {
+        let _ = mw_free(mut st, m.buf_va)
+        m.buf_va = 0u64
+        m.buf_cap = 0u64
+    }
+}
+
+priv fn nv_cloth_pull_particles(mut cloth: NvCloth) needs { port_guest_mem.GuestMemSys } {
+    nv_mirror_pull(mut cloth.current_particles)
+    nv_mirror_pull(mut cloth.previous_particles)
+}
+
+priv fn nv_cloth_push_particles(cloth: NvCloth) needs { port_guest_mem.GuestMemSys } {
+    nv_mirror_push(cloth.current_particles)
+    nv_mirror_push(cloth.previous_particles)
+}
+
+priv fn nv_cloth_pull_all_mirrors(mut cloth: NvCloth) needs { port_guest_mem.GuestMemSys } {
+    nv_cloth_pull_particles(mut cloth)
+    nv_mirror_pull(mut cloth.motion_constraints.start)
+    nv_mirror_pull(mut cloth.motion_constraints.target)
+    nv_mirror_pull(mut cloth.separation_constraints.start)
+    nv_mirror_pull(mut cloth.separation_constraints.target)
+    nv_mirror_pull(mut cloth.particle_accelerations)
+}
+
+priv fn nv_cloth_free_mirrors(
+    mut st: Middleware2State,
+    cloth: NvCloth,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth.current_particles.buf_va != 0u64 { let _ = mw_free(mut st, cloth.current_particles.buf_va) }
+    if cloth.previous_particles.buf_va != 0u64 { let _ = mw_free(mut st, cloth.previous_particles.buf_va) }
+    if cloth.motion_constraints.start.buf_va != 0u64 { let _ = mw_free(mut st, cloth.motion_constraints.start.buf_va) }
+    if cloth.motion_constraints.target.buf_va != 0u64 { let _ = mw_free(mut st, cloth.motion_constraints.target.buf_va) }
+    if cloth.separation_constraints.start.buf_va != 0u64 { let _ = mw_free(mut st, cloth.separation_constraints.start.buf_va) }
+    if cloth.separation_constraints.target.buf_va != 0u64 { let _ = mw_free(mut st, cloth.separation_constraints.target.buf_va) }
+    if cloth.particle_accelerations.buf_va != 0u64 { let _ = mw_free(mut st, cloth.particle_accelerations.buf_va) }
+}
+
+priv fn nv_cloth_sync_stub_refs(cloth_va: u64, cloth: NvCloth) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    nv_wr_v3(cloth_va + NV_CLOTH_OFF_TRANS, cloth.target_motion.p)
+    nv_wr_v4(cloth_va + NV_CLOTH_OFF_ROT, cloth.target_motion.q)
+    nv_wr_v3(cloth_va + NV_CLOTH_OFF_BBOX_CENTER, cloth.bbox_center)
+    nv_wr_v3(cloth_va + NV_CLOTH_OFF_BBOX_SCALE, cloth.bbox_scale)
+}
+
+priv fn nv_solver_sync_cloth_list_buf(
+    mut st: Middleware2State,
+    mut solver: NvClothSolver,
+) needs { port_guest_mem.GuestMemSys } {
+    let n = solver.cloths.len()
+    if n == 0u64 {
+        if solver.cloths_buf_va != 0u64 {
+            let _ = mw_free(mut st, solver.cloths_buf_va)
+            solver.cloths_buf_va = 0u64
+            solver.cloths_buf_cap = 0u64
+        }
+        return
+    }
+    let .Some(bytes) = checked_mul_u64(n, 8u64) else { return }
+    if solver.cloths_buf_va == 0u64 || solver.cloths_buf_cap < n {
+        let va = mw_alloc_aligned(mut st, bytes, 16u64, false)
+        if va == 0u64 { return }
+        if solver.cloths_buf_va != 0u64 {
+            let _ = mw_free(mut st, solver.cloths_buf_va)
+        }
+        solver.cloths_buf_va = va
+        solver.cloths_buf_cap = n
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u64(solver.cloths_buf_va + (i * 8u64), solver.cloths[i])
+    }
+}

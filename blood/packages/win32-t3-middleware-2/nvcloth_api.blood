@@ -1,0 +1,821 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/nvcloth_x64.rs.
+
+/// Pure-Blood `nvcloth_x64.dll` C exports, lazy vtable/constant allocators,
+/// and `SwFactory`, `SwFabric`, and `SwSolver` method handlers.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Lazy vtables, null-receiver ref constants, and boundary-NaN diagnostic
+// ---------------------------------------------------------------------------
+
+priv fn nv_alloc_vtbl_range(
+    mut st: Middleware2State,
+    rel_base: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let entries: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        entries.push(nv_vt(rel_base + i))
+    }
+    mw_alloc_vtbl(mut st, entries.view_of())
+}
+
+priv fn nv_ensure_vtables(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys } {
+    if st.nvcloth.factory_vtbl_va == 0u64 {
+        st.nvcloth.factory_vtbl_va = nv_alloc_vtbl_range(mut st, NV_VT_FACTORY_BASE, NV_VT_FACTORY_COUNT)
+    }
+    if st.nvcloth.fabric_vtbl_va == 0u64 {
+        st.nvcloth.fabric_vtbl_va = nv_alloc_vtbl_range(mut st, NV_VT_FABRIC_BASE, NV_VT_FABRIC_COUNT)
+    }
+    if st.nvcloth.solver_vtbl_va == 0u64 {
+        st.nvcloth.solver_vtbl_va = nv_alloc_vtbl_range(mut st, NV_VT_SOLVER_BASE, NV_VT_SOLVER_COUNT)
+    }
+    if st.nvcloth.cloth_vtbl_va == 0u64 {
+        st.nvcloth.cloth_vtbl_va = nv_alloc_vtbl_range(mut st, NV_VT_CLOTH_BASE, NV_VT_CLOTH_COUNT)
+    }
+}
+
+priv fn nv_ensure_zero_vec3(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.nvcloth.zero_vec3_va != 0u64 { return st.nvcloth.zero_vec3_va }
+    let va = mw_alloc_aligned(mut st, 16u64, 16u64, true)
+    st.nvcloth.zero_vec3_va = va
+    va
+}
+
+priv fn nv_ensure_ident_quat(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.nvcloth.ident_quat_va != 0u64 { return st.nvcloth.ident_quat_va }
+    let va = mw_alloc_aligned(mut st, 16u64, 16u64, true)
+    if va != 0u64 {
+        nv_wr_v4(va, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    st.nvcloth.ident_quat_va = va
+    va
+}
+
+@overflow(wrap)
+priv fn nv_wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn nv_push_hex_addr(mut s: str, v: u64) {
+    s.push("0x")
+    std.text.push_hex_u64(mut s, v, 1u64)
+}
+
+priv fn nv_log_boundary_nan_spheres(
+    mut st: Middleware2State,
+    where_name: str,
+    cloth_n: u64,
+    ptr: u64,
+    items: [[f32; 4]],
+) needs { Middleware2Host } {
+    let bad = 0u64
+    let first_idx = 0u64
+    let first_val: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..items.len() {
+        let s = items[i]
+        if !nv_v4_is_finite(s) {
+            if bad == 0u64 {
+                first_idx = i
+                first_val = s
+            }
+            bad += 1u64
+        }
+    }
+    if bad == 0u64 || st.nvcloth.nan_count >= NV_MAX_BOUNDARY_NAN_LOGS { return }
+    st.nvcloth.nan_count += 1u64
+    let first_addr = wrap_add_u64(ptr, nv_wrap_mul_u64(first_idx, 16u64))
+    let detail = "n_particles="
+    std.text.push_u64(mut detail, cloth_n)
+    detail.push(" ptr=")
+    nv_push_hex_addr(mut detail, ptr)
+    detail.push(" len=")
+    std.text.push_u64(mut detail, items.len())
+    detail.push(" bad=")
+    std.text.push_u64(mut detail, bad)
+    detail.push(" first_idx=")
+    std.text.push_u64(mut detail, first_idx)
+    detail.push(" val=[")
+    detail.push(f32_format_shortest(first_val[0]))
+    detail.push(", ")
+    detail.push(f32_format_shortest(first_val[1]))
+    detail.push(", ")
+    detail.push(f32_format_shortest(first_val[2]))
+    detail.push(", ")
+    detail.push(f32_format_shortest(first_val[3]))
+    detail.push("]")
+    let loc = "nvcloth::"
+    loc.push(where_name)
+    let msg = "[diag-boundary] "
+    msg.push(loc)
+    msg.push(" ")
+    msg.push(detail)
+    msg.push(" first_addr=")
+    nv_push_hex_addr(mut msg, first_addr)
+    Middleware2Host.log_message(2u32, "nvcloth", msg)
+    Middleware2Host.report_boundary_nan(loc, first_addr, 16u64, detail)
+}
+
+// ---------------------------------------------------------------------------
+// Guest stub constructors & C exports
+// ---------------------------------------------------------------------------
+
+priv fn nv_alloc_stub(
+    mut st: Middleware2State,
+    vtbl_va: u64,
+    id: u32,
+    kind: u32,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if vtbl_va == 0u64 { return 0u64 }
+    let va = mw_alloc_aligned(mut st, size, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va + NV_OFF_VTBL, vtbl_va)
+    let _ = guest_wr_u32(va + NV_OFF_ID, id)
+    let _ = guest_wr_u32(va + NV_OFF_KIND, kind)
+    va
+}
+
+priv fn nv_initialize(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    nv_ensure_vtables(mut st)
+    if !st.nvcloth.logged_init {
+        st.nvcloth.logged_init = true
+        Middleware2Host.log_message(1u32, "nvcloth", "NvCloth_x64 (builtin): InitializeNvCloth (native CPU solver)")
+    }
+}
+
+priv fn nv_create_factory_cpu(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    nv_ensure_vtables(mut st)
+    let id = alloc_local_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = nv_alloc_stub(mut st, st.nvcloth.factory_vtbl_va, id, NV_KIND_FACTORY, NV_STUB_SIZE)
+    if va == 0u64 { return 0u64 }
+    st.nvcloth.factories.insert(va, id)
+    va
+}
+
+priv fn nv_factory_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 && (flags & 1u32) != 0u32 {
+        if st.nvcloth.factories.remove(this_va).is_some() {
+            let _ = mw_free(mut st, this_va)
+        }
+    }
+    this_va
+}
+
+// ---------------------------------------------------------------------------
+// `SwFactory` methods (slots 0..13)
+// ---------------------------------------------------------------------------
+
+priv fn nv_factory_create_fabric(
+    mut st: Middleware2State,
+    this_va: u64,
+    num_particles: u32,
+    phase_indices_va: u64,
+    sets_va: u64,
+    restvalues_va: u64,
+    stiffness_values_va: u64,
+    indices_va: u64,
+    anchors_va: u64,
+    tether_lengths_va: u64,
+    triangles_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    nv_ensure_vtables(mut st)
+    let phases = nv_read_range_u32(phase_indices_va)
+    let raw_sets = nv_read_range_u32(sets_va)
+    let rest = nv_read_range_f32(restvalues_va)
+    let stiff = nv_read_range_f32(stiffness_values_va)
+    let idx = nv_read_range_u32(indices_va)
+    let anc = nv_read_range_u32(anchors_va)
+    let tlen = nv_read_range_f32(tether_lengths_va)
+    let tris = nv_read_range_u32(triangles_va)
+
+    let num_constraints = min_u64(rest.len(), idx.len() / 2u64)
+    rest.truncate(num_constraints)
+    idx.truncate(num_constraints * 2u64)
+    if !stiff.is_empty() {
+        nv_vec_resize_f32(mut stiff, num_constraints, 0.0f32)
+    }
+
+    let prefixed_sets: Vec<u32> = Vec.with_capacity(raw_sets.len() + 1u64)
+    prefixed_sets.push(0u32)
+    let prev_end = 0u32
+    for i in 0u64..raw_sets.len() {
+        let clamped = min_u64(raw_sets[i].to_u64(), num_constraints).to_u32()
+        let mono = max_u32(clamped, prev_end)
+        prefixed_sets.push(mono)
+        prev_end = mono
+    }
+
+    let num_tethers = min_u64(anc.len(), tlen.len())
+    let tethers: Vec<NvTether> = Vec.with_capacity(num_tethers)
+    for i in 0u64..num_tethers {
+        tethers.push(NvTether { anchor: anc[i], length: tlen[i] })
+    }
+
+    if st.nvcloth.fabric_vtbl_va == 0u64 { return 0u64 }
+    let va = mw_alloc_aligned(mut st, NV_STUB_SIZE, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va + NV_OFF_VTBL, st.nvcloth.fabric_vtbl_va)
+    let _ = guest_wr_i32(va + NV_FAB_OFF_REF_COUNT, 1i32)
+    let _ = guest_wr_u32(va + NV_OFF_KIND, NV_KIND_FABRIC)
+
+    st.nvcloth.fabrics.insert(va, NvClothFabric {
+        num_particles
+        factory_va: this_va
+        phases: move phases
+        sets: move prefixed_sets
+        restvalues: move rest
+        stiffness_values: move stiff
+        indices: move idx
+        tethers: move tethers
+        tether_length_scale: 1.0f32
+        triangles: move tris
+    })
+    va
+}
+
+priv fn nv_factory_create_cloth(
+    mut st: Middleware2State,
+    this_va: u64,
+    particles_range_va: u64,
+    fabric_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    nv_ensure_vtables(mut st)
+    let particles = nv_read_range_v4(particles_range_va)
+    let id = alloc_local_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = nv_alloc_stub(mut st, st.nvcloth.cloth_vtbl_va, id, NV_KIND_CLOTH, NV_CLOTH_STUB_SIZE)
+    if va == 0u64 { return 0u64 }
+    if fabric_va != 0u64 && st.nvcloth.fabrics.contains(fabric_va) {
+        let _ = guest_atomic_inc_i32(fabric_va + NV_FAB_OFF_REF_COUNT)
+    }
+
+    let bbox_center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let bbox_scale: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if !particles.is_empty() {
+        let lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+        let hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+        for i in 0u64..particles.len() {
+            let p = nv_v4_xyz(particles[i])
+            lo = nv_v3_min(lo, p)
+            hi = nv_v3_max(hi, p)
+        }
+        bbox_center = nv_v3_scale(nv_v3_add(hi, lo), 0.5f32)
+        bbox_scale = nv_v3_scale(nv_v3_sub(hi, lo), 0.5f32)
+    }
+    let num_particles = particles.len().to_u32()
+    let prev_particles = particles.clone()
+    let cloth = NvCloth {
+        factory_va: this_va
+        fabric_va
+        num_particles
+        bbox_center
+        bbox_scale
+        gravity: [0.0f32, 0.0f32, 0.0f32]
+        log_damping: [0.0f32, 0.0f32, 0.0f32]
+        linear_log_drag: [0.0f32, 0.0f32, 0.0f32]
+        angular_log_drag: [0.0f32, 0.0f32, 0.0f32]
+        linear_inertia: [1.0f32, 1.0f32, 1.0f32]
+        angular_inertia: [1.0f32, 1.0f32, 1.0f32]
+        centrifugal_inertia: [1.0f32, 1.0f32, 1.0f32]
+        solver_frequency: 300.0f32
+        stiffness_frequency: 10.0f32
+        target_motion: nv_pose_identity()
+        current_motion: nv_pose_identity()
+        linear_velocity: [0.0f32, 0.0f32, 0.0f32]
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+        ignore_velocity_discontinuity_next_frame: false
+        prev_iter_dt: 0.0f32
+        iter_dt_avg: nv_ma_new(30u64)
+        wind: [0.0f32, 0.0f32, 0.0f32]
+        drag_log_coefficient: 0.0f32
+        lift_log_coefficient: 0.0f32
+        fluid_density: 1.0f32
+        sleep_test_interval: std.u32.MAX
+        sleep_after_count: std.u32.MAX
+        sleep_threshold: 0.0f32
+        sleep_pass_counter: 0u32
+        sleep_test_counter: 0u32
+        current_particles: nv_mirror_from(move particles)
+        previous_particles: nv_mirror_from(move prev_particles)
+        phase_configs: []
+        tether_constraint_log_stiffness: NV_SAFE_LOG2_MIN
+        tether_constraint_scale: 1.0f32
+        motion_constraints: nv_constraints_empty()
+        motion_constraint_scale: 1.0f32
+        motion_constraint_bias: 0.0f32
+        motion_constraint_log_stiffness: NV_SAFE_LOG2_MIN
+        separation_constraints: nv_constraints_empty()
+        particle_accelerations: nv_mirror_empty()
+        capsule_indices: []
+        start_collision_spheres: []
+        target_collision_spheres: []
+        convex_masks: []
+        start_collision_planes: []
+        target_collision_planes: []
+        start_collision_triangles: []
+        target_collision_triangles: []
+        enable_continuous_collision: false
+        collision_mass_scale: 0.0f32
+        friction: 0.0f32
+        virtual_particle_indices: []
+        virtual_particle_weights: []
+        self_collision_distance: 0.0f32
+        self_collision_log_stiffness: NV_SAFE_LOG2_MIN
+        self_collision_indices: []
+        rest_positions: []
+        user_data: 0u64
+    }
+    nv_cloth_sync_stub_refs(va, cloth)
+    st.nvcloth.cloths.insert(va, move cloth)
+    va
+}
+
+priv fn nv_factory_create_solver(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    nv_ensure_vtables(mut st)
+    let id = alloc_local_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = nv_alloc_stub(mut st, st.nvcloth.solver_vtbl_va, id, NV_KIND_SOLVER, NV_STUB_SIZE)
+    if va == 0u64 { return 0u64 }
+    st.nvcloth.solvers.insert(va, NvClothSolver {
+        cloths: []
+        cloths_buf_va: 0u64
+        cloths_buf_cap: 0u64
+        simulated_cloths: []
+        current_dt: 0.0f32
+        inter_collision_distance: 0.0f32
+        inter_collision_stiffness: 1.0f32
+        inter_collision_iterations: 1u32
+        inter_collision_filter: 0u64
+        inter_scratch: nv_inter_scratch_new()
+    })
+    va
+}
+
+priv fn nv_clone_cloth_data(factory_va: u64, src: NvCloth) -> NvCloth {
+    NvCloth {
+        factory_va
+        fabric_va: src.fabric_va
+        num_particles: src.num_particles
+        bbox_center: src.bbox_center
+        bbox_scale: src.bbox_scale
+        gravity: src.gravity
+        log_damping: src.log_damping
+        linear_log_drag: src.linear_log_drag
+        angular_log_drag: src.angular_log_drag
+        linear_inertia: src.linear_inertia
+        angular_inertia: src.angular_inertia
+        centrifugal_inertia: src.centrifugal_inertia
+        solver_frequency: src.solver_frequency
+        stiffness_frequency: src.stiffness_frequency
+        target_motion: src.target_motion
+        current_motion: src.current_motion
+        linear_velocity: src.linear_velocity
+        angular_velocity: src.angular_velocity
+        ignore_velocity_discontinuity_next_frame: src.ignore_velocity_discontinuity_next_frame
+        prev_iter_dt: src.prev_iter_dt
+        iter_dt_avg: NvMovingAverage {
+            data: src.iter_dt_avg.data.clone()
+            begin: src.iter_dt_avg.begin
+            count: src.iter_dt_avg.count
+        }
+        wind: src.wind
+        drag_log_coefficient: src.drag_log_coefficient
+        lift_log_coefficient: src.lift_log_coefficient
+        fluid_density: src.fluid_density
+        sleep_test_interval: src.sleep_test_interval
+        sleep_after_count: src.sleep_after_count
+        sleep_threshold: src.sleep_threshold
+        sleep_pass_counter: src.sleep_pass_counter
+        sleep_test_counter: src.sleep_test_counter
+        current_particles: nv_mirror_from(src.current_particles.items.clone())
+        previous_particles: nv_mirror_from(src.previous_particles.items.clone())
+        phase_configs: src.phase_configs.clone()
+        tether_constraint_log_stiffness: src.tether_constraint_log_stiffness
+        tether_constraint_scale: src.tether_constraint_scale
+        motion_constraints: NvConstraintsPair {
+            start: nv_mirror_from(src.motion_constraints.start.items.clone())
+            target: nv_mirror_from(src.motion_constraints.target.items.clone())
+        }
+        motion_constraint_scale: src.motion_constraint_scale
+        motion_constraint_bias: src.motion_constraint_bias
+        motion_constraint_log_stiffness: src.motion_constraint_log_stiffness
+        separation_constraints: NvConstraintsPair {
+            start: nv_mirror_from(src.separation_constraints.start.items.clone())
+            target: nv_mirror_from(src.separation_constraints.target.items.clone())
+        }
+        particle_accelerations: nv_mirror_from(src.particle_accelerations.items.clone())
+        capsule_indices: src.capsule_indices.clone()
+        start_collision_spheres: src.start_collision_spheres.clone()
+        target_collision_spheres: src.target_collision_spheres.clone()
+        convex_masks: src.convex_masks.clone()
+        start_collision_planes: src.start_collision_planes.clone()
+        target_collision_planes: src.target_collision_planes.clone()
+        start_collision_triangles: src.start_collision_triangles.clone()
+        target_collision_triangles: src.target_collision_triangles.clone()
+        enable_continuous_collision: src.enable_continuous_collision
+        collision_mass_scale: src.collision_mass_scale
+        friction: src.friction
+        virtual_particle_indices: src.virtual_particle_indices.clone()
+        virtual_particle_weights: src.virtual_particle_weights.clone()
+        self_collision_distance: src.self_collision_distance
+        self_collision_log_stiffness: src.self_collision_log_stiffness
+        self_collision_indices: src.self_collision_indices.clone()
+        rest_positions: src.rest_positions.clone()
+        user_data: src.user_data
+    }
+}
+
+priv fn nv_factory_clone(
+    mut st: Middleware2State,
+    this_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return 0u64 }
+    let .Some(src) = st.nvcloth.cloths.remove(src_va) else { return 0u64 }
+    nv_cloth_pull_all_mirrors(mut src)
+    let cloned = nv_clone_cloth_data(this_va, src)
+    let fab_va = src.fabric_va
+    st.nvcloth.cloths.insert(src_va, move src)
+
+    nv_ensure_vtables(mut st)
+    let id = alloc_local_id(mut st)
+    if id == 0u32 { return 0u64 }
+    let va = nv_alloc_stub(mut st, st.nvcloth.cloth_vtbl_va, id, NV_KIND_CLOTH, NV_CLOTH_STUB_SIZE)
+    if va == 0u64 { return 0u64 }
+    if fab_va != 0u64 && st.nvcloth.fabrics.contains(fab_va) {
+        let _ = guest_atomic_inc_i32(fab_va + NV_FAB_OFF_REF_COUNT)
+    }
+    nv_cloth_sync_stub_refs(va, cloned)
+    st.nvcloth.cloths.insert(va, move cloned)
+    va
+}
+
+priv fn nv_factory_extract_fabric_data(
+    st: Middleware2State,
+    fabric_va: u64,
+    phase_indices_va: u64,
+    sets_va: u64,
+    restvalues_va: u64,
+    stiffness_values_va: u64,
+    indices_va: u64,
+    anchors_va: u64,
+    tether_lengths_va: u64,
+    triangles_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if fabric_va == 0u64 { return }
+    let .Some(fab) = st.nvcloth.fabrics.get_view(fabric_va) else { return }
+    nv_write_range_u32(phase_indices_va, fab.phases.view_of())
+    if fab.sets.len() > 1u64 {
+        nv_write_range_u32(sets_va, fab.sets.view_of()[1u64..])
+    }
+    nv_write_range_f32(restvalues_va, fab.restvalues.view_of())
+    nv_write_range_f32(stiffness_values_va, fab.stiffness_values.view_of())
+    nv_write_range_u32(indices_va, fab.indices.view_of())
+    if anchors_va != 0u64 && !fab.tethers.is_empty() {
+        let r = nv_read_range_hdr(anchors_va, 4u64)
+        let n = min_u64(r.count, fab.tethers.len())
+        for i in 0u64..n {
+            let _ = guest_wr_u32(r.begin + (i * 4u64), fab.tethers[i].anchor)
+        }
+    }
+    if tether_lengths_va != 0u64 && !fab.tethers.is_empty() {
+        let r = nv_read_range_hdr(tether_lengths_va, 4u64)
+        let n = min_u64(r.count, fab.tethers.len())
+        for i in 0u64..n {
+            let _ = guest_wr_f32(r.begin + (i * 4u64), fab.tethers[i].length * fab.tether_length_scale)
+        }
+    }
+    nv_write_range_u32(triangles_va, fab.triangles.view_of())
+}
+
+priv fn nv_factory_extract_collision_data(
+    st: Middleware2State,
+    cloth_va: u64,
+    spheres_va: u64,
+    capsules_va: u64,
+    planes_va: u64,
+    convexes_va: u64,
+    triangles_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
+    nv_write_range_v4(spheres_va, c.start_collision_spheres.view_of())
+    if capsules_va != 0u64 && !c.capsule_indices.is_empty() {
+        let r = nv_read_range_hdr(capsules_va, 4u64)
+        let total = c.capsule_indices.len() * 2u64
+        let n = min_u64(r.count, total)
+        for i in 0u64..n {
+            let val = c.capsule_indices[i / 2u64][i % 2u64]
+            let _ = guest_wr_u32(r.begin + (i * 4u64), val)
+        }
+    }
+    nv_write_range_v4(planes_va, c.start_collision_planes.view_of())
+    nv_write_range_u32(convexes_va, c.convex_masks.view_of())
+    nv_write_range_v3(triangles_va, c.start_collision_triangles.view_of())
+}
+
+priv fn nv_factory_extract_constraint_pair(
+    mut st: Middleware2State,
+    cloth_va: u64,
+    dest_va: u64,
+    is_separation: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.remove(cloth_va) else { return }
+    if is_separation {
+        if !c.separation_constraints.target.items.is_empty() {
+            nv_mirror_pull(mut c.separation_constraints.target)
+            nv_write_range_v4(dest_va, c.separation_constraints.target.items.view_of())
+        } else {
+            nv_mirror_pull(mut c.separation_constraints.start)
+            nv_write_range_v4(dest_va, c.separation_constraints.start.items.view_of())
+        }
+    } else if !c.motion_constraints.target.items.is_empty() {
+        nv_mirror_pull(mut c.motion_constraints.target)
+        nv_write_range_v4(dest_va, c.motion_constraints.target.items.view_of())
+    } else {
+        nv_mirror_pull(mut c.motion_constraints.start)
+        nv_write_range_v4(dest_va, c.motion_constraints.start.items.view_of())
+    }
+    st.nvcloth.cloths.insert(cloth_va, move c)
+}
+
+priv fn nv_factory_extract_particle_accelerations(
+    mut st: Middleware2State,
+    cloth_va: u64,
+    dest_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.remove(cloth_va) else { return }
+    nv_mirror_pull(mut c.particle_accelerations)
+    nv_write_range_v4(dest_va, c.particle_accelerations.items.view_of())
+    st.nvcloth.cloths.insert(cloth_va, move c)
+}
+
+priv fn nv_factory_extract_virtual_particles(
+    st: Middleware2State,
+    cloth_va: u64,
+    dest_indices_va: u64,
+    dest_weights_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
+    nv_write_range_u32_4(dest_indices_va, c.virtual_particle_indices.view_of())
+    if dest_weights_va != 0u64 && !c.virtual_particle_weights.is_empty() {
+        let r = nv_read_range_hdr(dest_weights_va, 12u64)
+        let n = min_u64(r.count, c.virtual_particle_weights.len())
+        for i in 0u64..n {
+            let w = c.virtual_particle_weights[i]
+            nv_wr_v3(r.begin + (i * 12u64), [w[0], w[1], w[2]])
+        }
+    }
+}
+
+priv fn nv_factory_extract_self_collision_indices(
+    st: Middleware2State,
+    cloth_va: u64,
+    dest_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
+    nv_write_range_u32(dest_va, c.self_collision_indices.view_of())
+}
+
+priv fn nv_factory_extract_rest_positions(
+    st: Middleware2State,
+    cloth_va: u64,
+    dest_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if cloth_va == 0u64 { return }
+    let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
+    nv_write_range_v4(dest_va, c.rest_positions.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `SwFabric` methods (slots 0..11)
+// ---------------------------------------------------------------------------
+
+priv fn nv_fabric_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 && (flags & 1u32) != 0u32 {
+        if st.nvcloth.fabrics.remove(this_va).is_some() {
+            let _ = mw_free(mut st, this_va)
+        }
+    }
+    this_va
+}
+
+priv fn nv_fabric_scale_restvalues(mut st: Middleware2State, this_va: u64, scale: f32) {
+    if this_va == 0u64 { return }
+    if st.nvcloth.fabrics.remove(this_va) is .Some(fab) {
+        for elem in mut fab.restvalues {
+            elem *= scale
+        }
+        st.nvcloth.fabrics.insert(this_va, move fab)
+    }
+}
+
+priv fn nv_fabric_scale_tether_lengths(mut st: Middleware2State, this_va: u64, scale: f32) {
+    if this_va == 0u64 { return }
+    if st.nvcloth.fabrics.remove(this_va) is .Some(fab) {
+        fab.tether_length_scale *= scale
+        st.nvcloth.fabrics.insert(this_va, move fab)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SwSolver` methods (slots 0..17)
+// ---------------------------------------------------------------------------
+
+priv fn nv_solver_dtor(
+    mut st: Middleware2State,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 && (flags & 1u32) != 0u32 {
+        if st.nvcloth.solvers.remove(this_va) is .Some(solver) {
+            if solver.cloths_buf_va != 0u64 {
+                let _ = mw_free(mut st, solver.cloths_buf_va)
+            }
+            let _ = mw_free(mut st, this_va)
+        }
+    }
+    this_va
+}
+
+priv fn nv_solver_add_cloth(
+    mut st: Middleware2State,
+    this_va: u64,
+    cloth_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || cloth_va == 0u64 { return }
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
+    if !solver.cloths.contains(cloth_va) {
+        solver.cloths.push(cloth_va)
+        solver.simulated_cloths.push(nv_sim_cloth_new(cloth_va))
+        nv_sort_simulated_cloths(mut solver.simulated_cloths, st.nvcloth.cloths)
+        nv_solver_sync_cloth_list_buf(mut st, mut solver)
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+}
+
+priv fn nv_solver_add_cloths(
+    mut st: Middleware2State,
+    this_va: u64,
+    cloths_range_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || cloths_range_va == 0u64 { return }
+    let list = nv_read_range_u64(cloths_range_va)
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
+    let added = false
+    for i in 0u64..list.len() {
+        let c = list[i]
+        if c != 0u64 && !solver.cloths.contains(c) {
+            solver.cloths.push(c)
+            solver.simulated_cloths.push(nv_sim_cloth_new(c))
+            added = true
+        }
+    }
+    if added {
+        nv_sort_simulated_cloths(mut solver.simulated_cloths, st.nvcloth.cloths)
+        nv_solver_sync_cloth_list_buf(mut st, mut solver)
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+}
+
+priv fn nv_solver_remove_cloth(
+    mut st: Middleware2State,
+    this_va: u64,
+    cloth_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
+    let sim_pos: Option<u64> = for i in 0u64..solver.simulated_cloths.len() {
+        if solver.simulated_cloths[i].cloth_va == cloth_va {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if sim_pos is .Some(idx) {
+        let _ = (try solver.simulated_cloths.swap_remove(idx)).is_ok()
+        nv_sort_simulated_cloths(mut solver.simulated_cloths, st.nvcloth.cloths)
+    }
+    let c_pos: Option<u64> = for i in 0u64..solver.cloths.len() {
+        if solver.cloths[i] == cloth_va {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if c_pos is .Some(idx) {
+        let _ = (try solver.cloths.swap_remove(idx)).is_ok()
+        nv_solver_sync_cloth_list_buf(mut st, mut solver)
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+}
+
+priv fn nv_solver_begin_simulation(
+    mut st: Middleware2State,
+    this_va: u64,
+    dt: f32,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u8 }
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return 0u8 }
+    let ok = if solver.simulated_cloths.is_empty() {
+        0u8
+    } else {
+        solver.current_dt = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
+        for i in 0u64..solver.simulated_cloths.len() {
+            let c_va = solver.simulated_cloths[i].cloth_va
+            if st.nvcloth.cloths.remove(c_va) is .Some(c) {
+                nv_cloth_pull_all_mirrors(mut c)
+                st.nvcloth.cloths.insert(c_va, move c)
+            }
+        }
+        1u8
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+    ok
+}
+
+priv fn nv_solver_simulate_chunk(
+    mut st: Middleware2State,
+    this_va: u64,
+    idx: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || idx < 0i32 { return }
+    let i = idx.to_u64()
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
+    let free_motion = 0u64
+    let free_sep = 0u64
+    if i < solver.simulated_cloths.len() {
+        let dt = solver.current_dt
+        let sim = std.mem.replace(mut solver.simulated_cloths[i], nv_sim_cloth_new(0u64))
+        let cloth_va = sim.cloth_va
+        if cloth_va != 0u64 {
+            if st.nvcloth.cloths.remove(cloth_va) is .Some(cloth) {
+                nv_cloth_pull_all_mirrors(mut cloth)
+                let fab_va = cloth.fabric_va
+                let freed = if fab_va != 0u64 && st.nvcloth.fabrics.contains(fab_va) {
+                    if st.nvcloth.fabrics.remove(fab_va) is .Some(fab) {
+                        let r = nv_simulate_and_destroy(mut sim, mut cloth, true, fab, dt)
+                        st.nvcloth.fabrics.insert(fab_va, move fab)
+                        r
+                    } else {
+                        nv_simulate_and_destroy(mut sim, mut cloth, false, nv_fabric_empty(), dt)
+                    }
+                } else {
+                    nv_simulate_and_destroy(mut sim, mut cloth, false, nv_fabric_empty(), dt)
+                }
+                free_motion = freed.0
+                free_sep = freed.1
+                nv_cloth_push_particles(cloth)
+                nv_cloth_sync_stub_refs(cloth_va, cloth)
+                st.nvcloth.cloths.insert(cloth_va, move cloth)
+            }
+        }
+        solver.simulated_cloths[i] = move sim
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+    if free_motion != 0u64 { let _ = mw_free(mut st, free_motion) }
+    if free_sep != 0u64 { let _ = mw_free(mut st, free_sep) }
+}
+
+priv fn nv_solver_end_simulation(
+    mut st: Middleware2State,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    if this_va == 0u64 { return }
+    let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
+    let will_run = solver.inter_collision_iterations > 0u32
+        && solver.inter_collision_distance > 0.0f32
+        && std.f32.is_finite(solver.inter_collision_distance)
+        && solver.inter_collision_filter != 0u64
+        && solver.simulated_cloths.len() >= 2u64
+    if will_run {
+        for i in 0u64..solver.simulated_cloths.len() {
+            let c_va = solver.simulated_cloths[i].cloth_va
+            if st.nvcloth.cloths.remove(c_va) is .Some(c) {
+                nv_cloth_pull_particles(mut c)
+                st.nvcloth.cloths.insert(c_va, move c)
+            }
+        }
+        nv_inter_collision_run(mut st, mut solver)
+        for i in 0u64..solver.simulated_cloths.len() {
+            let c_va = solver.simulated_cloths[i].cloth_va
+            if st.nvcloth.cloths.get_view(c_va) is .Some(c) {
+                nv_cloth_push_particles(c)
+            }
+        }
+    }
+    st.nvcloth.solvers.insert(this_va, move solver)
+}

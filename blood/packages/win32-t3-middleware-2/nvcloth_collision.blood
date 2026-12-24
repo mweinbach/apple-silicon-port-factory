@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust source: crates/win32-rt/src/misc/nvcloth_x64.rs.
+
+/// Pure-Blood `SwCollision` (spheres, tapered capsules/cones discrete & CCD,
+/// convex planes, triangles, virtual particles) and `SwSelfCollision` for
+/// `nvcloth_x64.dll`.
+namespace win32_t3_middleware_2
+
+// ---------------------------------------------------------------------------
+// Impulse accumulator & Coulomb friction
+// ---------------------------------------------------------------------------
+
+priv fn nv_accum_add(mut a: NvImpulseAccum, dir: [f32; 3], scale: f32) {
+    a.delta[0] += dir[0] * scale
+    a.delta[1] += dir[1] * scale
+    a.delta[2] += dir[2] * scale
+    a.count = sat_add_u32(a.count, 1u32)
+}
+
+priv fn nv_accum_subtract(mut a: NvImpulseAccum, dir: [f32; 3], scale: f32) {
+    a.delta[0] -= dir[0] * scale
+    a.delta[1] -= dir[1] * scale
+    a.delta[2] -= dir[2] * scale
+    a.count = sat_add_u32(a.count, 1u32)
+}
+
+priv fn nv_accum_add_vel(mut a: NvImpulseAccum, v: [f32; 3]) {
+    a.vel[0] += v[0]
+    a.vel[1] += v[1]
+    a.vel[2] += v[2]
+}
+
+priv fn nv_calc_friction_impulse(
+    accum_delta: [f32; 3],
+    accum_vel: [f32; 3],
+    cur_pos: [f32; 3],
+    prev_pos: [f32; 3],
+    inv_n: f32,
+    friction: f32,
+) -> [f32; 3] {
+    let d_sq = nv_v3_dot(accum_delta, accum_delta)
+    let rcp_d = 1.0f32 / std.f32.sqrt(d_sq + NV_EPS)
+    let n = nv_v3_scale(accum_delta, rcp_d)
+    let rv = nv_v3_sub(nv_v3_sub(cur_pos, prev_pos), nv_v3_scale(accum_vel, inv_n))
+    let rvt = nv_v3_sub(rv, nv_v3_scale(n, nv_v3_dot(rv, n)))
+    let rcp_vt = 1.0f32 / std.f32.sqrt(nv_v3_dot(rvt, rvt) + NV_EPS)
+    let j = std.f32.max((-friction) * d_sq * rcp_d * rcp_vt, -1.0f32)
+    let imp = nv_v3_scale(rvt, j)
+    if nv_v3_is_finite(imp) { imp } else { [0.0f32, 0.0f32, 0.0f32] }
+}
+
+priv fn nv_full_mask_u32(count: u64) -> u32 {
+    if count >= 32u64 {
+        std.u32.MAX
+    } else {
+        (1u32 << count.to_u32()) - 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sphere & tapered-capsule (cone) generation
+// ---------------------------------------------------------------------------
+
+priv fn nv_generate_spheres(
+    mut dst: Vec<[f32; 4]>,
+    start: [[f32; 4]],
+    target: [[f32; 4]],
+    alpha: f32,
+    use_target: bool,
+) {
+    dst.clear()
+    let n = start.len()
+    dst.reserve(n)
+    let nt = target.len()
+    if nt == 0u64 {
+        for i in 0u64..n {
+            let s = start[i]
+            dst.push([s[0], s[1], s[2], std.f32.max(s[3], 0.0f32)])
+        }
+    } else if use_target {
+        for i in 0u64..n {
+            let s = if i < nt { target[i] } else { start[i] }
+            dst.push([s[0], s[1], s[2], std.f32.max(s[3], 0.0f32)])
+        }
+    } else {
+        for i in 0u64..n {
+            let a = start[i]
+            let b = if i < nt { target[i] } else { a }
+            let m = nv_v4_lerp(a, b, alpha)
+            dst.push([m[0], m[1], m[2], std.f32.max(m[3], 0.0f32)])
+        }
+    }
+}
+
+priv fn nv_generate_cones(
+    mut dst: Vec<NvConeData>,
+    spheres: [[f32; 4]],
+    capsules: [[u32; 2]],
+) {
+    dst.clear()
+    let nc = capsules.len()
+    dst.reserve(nc)
+    let num_spheres = spheres.len()
+    for i in 0u64..nc {
+        let cap = capsules[i]
+        let s0 = cap[0].to_u64()
+        let s1 = cap[1].to_u64()
+        if s0 >= num_spheres || s1 >= num_spheres || s0 >= 32u64 || s1 >= 32u64 {
+            dst.push(nv_cone_default())
+            continue
+        }
+        let first = spheres[s0]
+        let second = spheres[s1]
+        let center = nv_v3_scale(nv_v3_add(nv_v4_xyz(second), nv_v4_xyz(first)), 0.5f32)
+        let half_axis = nv_v3_scale(nv_v3_sub(nv_v4_xyz(second), nv_v4_xyz(first)), 0.5f32)
+        let half_dr = (second[3] - first[3]) * 0.5f32
+        let sqr_axis = nv_v3_dot(half_axis, half_axis)
+        let sqr_cone = sqr_axis - half_dr * half_dr
+        let first_mask = 1u32 << cap[0]
+        let second_mask = 1u32 << cap[1]
+        let both_mask = first_mask | second_mask
+        if !(sqr_cone > 0.0f32
+            && sqr_axis > NV_EPS
+            && std.f32.is_finite(sqr_cone)
+            && std.f32.is_finite(sqr_axis)
+            && std.f32.is_finite(first[3])
+            && std.f32.is_finite(second[3]))
+        {
+            dst.push(NvConeData {
+                center
+                radius: 0.0f32
+                axis: [0.0f32, 0.0f32, 0.0f32]
+                slope: 0.0f32
+                sqr_cos: 1.0f32
+                half_len: 0.0f32
+                first_idx: cap[0]
+                second_idx: cap[1]
+                first_mask
+                second_mask
+                both_mask
+            })
+            continue
+        }
+        let inv_axis = 1.0f32 / std.f32.sqrt(sqr_axis)
+        let inv_cone = 1.0f32 / std.f32.sqrt(sqr_cone)
+        let half_len = sqr_axis * inv_axis
+        let axis = nv_v3_scale(half_axis, inv_axis)
+        let slope = half_dr * inv_cone
+        let radius = (half_dr + first[3]) * inv_cone * half_len
+        let sin_a = half_dr * inv_axis
+        let sqr_cos = 1.0f32 - sin_a * sin_a
+        dst.push(NvConeData {
+            center
+            radius
+            axis
+            slope
+            sqr_cos
+            half_len
+            first_idx: cap[0]
+            second_idx: cap[1]
+            first_mask
+            second_mask
+            both_mask
+        })
+    }
+}
+
+priv fn nv_cone_add_friction_vel(
+    cone: NvConeData,
+    d_axis: f32,
+    cur_spheres: [[f32; 4]],
+    prev_spheres: [[f32; 4]],
+    mut accum: NvImpulseAccum,
+) {
+    let i0 = cone.first_idx.to_u64()
+    let i1 = cone.second_idx.to_u64()
+    if i0 >= prev_spheres.len() || i1 >= prev_spheres.len() { return }
+    let p0 = nv_v4_xyz(prev_spheres[i0])
+    let p1 = nv_v4_xyz(prev_spheres[i1])
+    if nv_v3_is_finite(p0) && nv_v3_is_finite(p1) {
+        let v0 = nv_v3_sub(nv_v4_xyz(cur_spheres[i0]), p0)
+        let v1 = nv_v3_sub(nv_v4_xyz(cur_spheres[i1]), p1)
+        let t = d_axis * 0.5f32 + 0.5f32
+        nv_accum_add_vel(mut accum, nv_v3_add(v0, nv_v3_scale(nv_v3_sub(v1, v0), t)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discrete and continuous cone/sphere narrowphase
+// ---------------------------------------------------------------------------
+
+priv fn nv_collide_discrete_cones_and_spheres(
+    pos: [f32; 3],
+    cur_spheres: [[f32; 4]],
+    prev_spheres: [[f32; 4]],
+    cur_cones: [NvConeData],
+    friction_enabled: bool,
+    mut accum: NvImpulseAccum,
+) {
+    let n_sph = min_u64(cur_spheres.len(), 32u64)
+    let sphere_mask = nv_full_mask_u32(n_sph)
+
+    for ci in 0u64..cur_cones.len() {
+        let cone = cur_cones[ci]
+        if !(cone.radius > 0.0f32) { continue }
+        let delta = nv_v3_sub(pos, cone.center)
+        let d_axis = nv_v3_dot(delta, cone.axis)
+        let r = std.f32.max(d_axis * cone.slope + cone.radius, 0.0f32)
+        let raw_sqr_dist = nv_v3_dot(delta, delta) - d_axis * d_axis
+        if !(r * r > raw_sqr_dist) {
+            sphere_mask &= 0xFFFF_FFFFu32 ^ cone.both_mask
+            continue
+        }
+        let sqr_dist = std.f32.max(raw_sqr_dist, NV_EPS)
+        let inv_dist = 1.0f32 / std.f32.sqrt(sqr_dist)
+        let base = d_axis + cone.slope * sqr_dist * inv_dist
+        let left = base < (-cone.half_len)
+        let right = base > cone.half_len
+        if !left { sphere_mask &= 0xFFFF_FFFFu32 ^ cone.first_mask }
+        if !right { sphere_mask &= 0xFFFF_FFFFu32 ^ cone.second_mask }
+        if base >= (-cone.half_len) && base <= cone.half_len {
+            let n_dir = nv_v3_sub(delta, nv_v3_scale(cone.axis, base))
+            let scale = (r * inv_dist - 1.0f32) * cone.sqr_cos
+            nv_accum_add(mut accum, n_dir, scale)
+            if friction_enabled {
+                nv_cone_add_friction_vel(cone, d_axis, cur_spheres, prev_spheres, mut accum)
+            }
+        }
+    }
+
+    let mask = sphere_mask
+    while mask != 0u32 {
+        let s = std.u32.trailing_zeros(mask).to_u64()
+        mask &= mask - 1u32
+        let sph = cur_spheres[s]
+        let delta = nv_v3_sub(pos, nv_v4_xyz(sph))
+        let sqr_dist = NV_EPS + nv_v3_dot(delta, delta)
+        let neg_scale = 1.0f32 - sph[3] / std.f32.sqrt(sqr_dist)
+        if neg_scale < 0.0f32 {
+            nv_accum_subtract(mut accum, delta, neg_scale)
+            if friction_enabled && s < prev_spheres.len() {
+                let prev_c = nv_v4_xyz(prev_spheres[s])
+                if nv_v3_is_finite(prev_c) {
+                    nv_accum_add_vel(mut accum, nv_v3_sub(nv_v4_xyz(sph), prev_c))
+                }
+            }
+        }
+    }
+}
+
+priv fn nv_collide_continuous_cones_and_spheres(
+    prev_pos: [f32; 3],
+    mut cur_pos: [f32; 3],
+    cur_spheres: [[f32; 4]],
+    prev_spheres: [[f32; 4]],
+    cur_cones: [NvConeData],
+    prev_cones: [NvConeData],
+    friction_enabled: bool,
+    mut accum: NvImpulseAccum,
+) {
+    let n_sph = min_u64(cur_spheres.len(), 32u64)
+    let sphere_mask = nv_full_mask_u32(n_sph)
+
+    for ci in 0u64..cur_cones.len() {
+        let cur_cone = cur_cones[ci]
+        if !(cur_cone.radius > 0.0f32) { continue }
+        let prev_cone = if ci < prev_cones.len() && prev_cones[ci].radius > 0.0f32 {
+            prev_cones[ci]
+        } else {
+            cur_cone
+        }
+
+        let prev = nv_v3_sub(prev_pos, prev_cone.center)
+        let prev_tuv = nv_v3_cross(prev, prev_cone.axis)
+        let prev_dot = nv_v3_dot(prev, prev_cone.axis)
+        let prev_r = std.f32.max(prev_dot * prev_cone.slope + prev_cone.radius, 0.0f32)
+
+        let cur = nv_v3_sub(cur_pos, cur_cone.center)
+        let cur_tuv = nv_v3_cross(cur, cur_cone.axis)
+        let cur_dot = nv_v3_dot(cur, cur_cone.axis)
+        let cur_r = std.f32.max(cur_dot * cur_cone.slope + cur_cone.radius, 0.0f32)
+        let cur_sqr_dist = NV_EPS + nv_v3_dot(cur_tuv, cur_tuv)
+
+        let d_pp = nv_v3_dot(prev_tuv, prev_tuv) - prev_r * prev_r
+        let d_pc = nv_v3_dot(prev_tuv, cur_tuv) - prev_r * cur_r
+        let d_cc = cur_sqr_dist - cur_r * cur_r
+
+        let disc = d_pc * d_pc - d_cc * d_pp
+        let half_b = d_pc - d_pp
+        let minus_a = d_pc - d_cc + half_b
+
+        let ccd_hit = false
+        if disc >= 0.0f32 && minus_a < (-NV_EPS) {
+            let sqrt_d = std.f32.sqrt(disc)
+            let toi = std.f32.min(half_b + sqrt_d, 0.0f32) / minus_a
+            let r_min = prev_r + half_b * minus_a * (cur_r - prev_r)
+            if toi < 1.0f32 && half_b < sqrt_d && disc > minus_a * r_min * r_min * NV_SKELETON_WIDTH {
+                ccd_hit = true
+                let delta = nv_v3_sub(prev, cur)
+                let pos_toi = nv_v3_sub(prev, nv_v3_scale(delta, toi))
+                let cur_scaled_axis = nv_v3_scale(cur_cone.axis, cur_cone.half_len)
+                let prev_scaled_axis = nv_v3_scale(prev_cone.axis, prev_cone.half_len)
+                let delta_scaled_axis = nv_v3_sub(cur_scaled_axis, prev_scaled_axis)
+                let one_minus_toi = 1.0f32 - toi
+                let axis_toi = nv_v3_sub(cur_scaled_axis, nv_v3_scale(delta_scaled_axis, one_minus_toi))
+                let slope_toi = prev_cone.slope * one_minus_toi + cur_cone.slope * toi
+                let sqr_hl = nv_v3_dot(axis_toi, axis_toi)
+                if sqr_hl > NV_EPS {
+                    let inv_hl = 1.0f32 / std.f32.sqrt(sqr_hl)
+                    let dot_toi = nv_v3_dot(pos_toi, axis_toi) * inv_hl
+                    let sqr_dist_toi = nv_v3_dot(pos_toi, pos_toi) - dot_toi * dot_toi
+                    let inv_dist_toi = if sqr_dist_toi > 0.0f32 {
+                        1.0f32 / std.f32.sqrt(sqr_dist_toi)
+                    } else {
+                        0.0f32
+                    }
+                    let base_toi = dot_toi + slope_toi * sqr_dist_toi * inv_dist_toi
+                    let scale_toi = base_toi * inv_hl
+                    if std.f32.abs(scale_toi) < 1.0f32 {
+                        delta = nv_v3_add(delta, nv_v3_scale(delta_scaled_axis, scale_toi))
+                        let minus_k = if one_minus_toi > NV_EPS {
+                            sqrt_d / (minus_a * one_minus_toi)
+                        } else {
+                            0.0f32
+                        }
+                        one_minus_toi = one_minus_toi / (1.0f32 - minus_k)
+                        cur = nv_v3_add(cur, nv_v3_scale(delta, one_minus_toi))
+                        cur_dot = nv_v3_dot(cur, cur_cone.axis)
+                        cur_r = std.f32.max(cur_dot * cur_cone.slope + cur_cone.radius, 0.0f32)
+                        cur_sqr_dist = nv_v3_dot(cur, cur) - cur_dot * cur_dot
+                        cur_pos = nv_v3_add(cur_cone.center, cur)
+                    }
+                }
+            }
+        }
+
+        let contact = cur_r * cur_r > cur_sqr_dist
+        if !ccd_hit && !contact {
+            sphere_mask &= 0xFFFF_FFFFu32 ^ cur_cone.both_mask
+        }
+        if !contact { continue }
+        let inv_dist = if cur_sqr_dist > 0.0f32 {
+            1.0f32 / std.f32.sqrt(cur_sqr_dist)
+        } else {
+            0.0f32
+        }
+        let base = cur_dot + cur_cone.slope * cur_sqr_dist * inv_dist
+        let left = base < (-cur_cone.half_len)
+        let right = base > cur_cone.half_len
+        if ccd_hit {
+            if !left { sphere_mask &= 0xFFFF_FFFFu32 ^ cur_cone.first_mask }
+            if !right { sphere_mask &= 0xFFFF_FFFFu32 ^ cur_cone.second_mask }
+        }
+        if base >= (-cur_cone.half_len) && base <= cur_cone.half_len {
+            let n_dir = nv_v3_sub(cur, nv_v3_scale(cur_cone.axis, base))
+            let scale = (cur_r * inv_dist - 1.0f32) * cur_cone.sqr_cos
+            nv_accum_add(mut accum, n_dir, scale)
+            if friction_enabled {
+                nv_cone_add_friction_vel(cur_cone, cur_dot, cur_spheres, prev_spheres, mut accum)
+            }
+        }
+    }
+
+    let mask = sphere_mask
+    while mask != 0u32 {
+        let s = std.u32.trailing_zeros(mask).to_u64()
+        mask &= mask - 1u32
+        let cur_sph = cur_spheres[s]
+        let prev_sph = if s < prev_spheres.len() && nv_v4_is_finite(prev_spheres[s]) {
+            prev_spheres[s]
+        } else {
+            cur_sph
+        }
+
+        let prev = nv_v3_sub(prev_pos, nv_v4_xyz(prev_sph))
+        let cur = nv_v3_sub(cur_pos, nv_v4_xyz(cur_sph))
+        let r0 = prev_sph[3]
+        let r1 = cur_sph[3]
+        let sqr_dist = NV_EPS + nv_v3_dot(cur, cur)
+
+        let d_pp = nv_v3_dot(prev, prev) - r0 * r0
+        let d_pc = nv_v3_dot(prev, cur) - r0 * r1
+        let d_cc = sqr_dist - r1 * r1
+
+        let disc = d_pc * d_pc - d_cc * d_pp
+        let half_b = d_pc - d_pp
+        let minus_a = d_pc - d_cc + half_b
+
+        if disc >= 0.0f32 && minus_a < (-NV_EPS) {
+            let sqrt_d = std.f32.sqrt(disc)
+            let toi = std.f32.min(half_b + sqrt_d, 0.0f32) / minus_a
+            let r_min = r0 + half_b * minus_a * (r1 - r0)
+            if toi < 1.0f32 && half_b < sqrt_d && disc > minus_a * r_min * r_min * NV_SKELETON_WIDTH {
+                let one_minus_toi = 1.0f32 - toi
+                let minus_k = if one_minus_toi > NV_EPS {
+                    sqrt_d / (minus_a * one_minus_toi)
+                } else {
+                    0.0f32
+                }
+                one_minus_toi = one_minus_toi / (1.0f32 - minus_k)
+                cur = nv_v3_add(cur, nv_v3_scale(nv_v3_sub(prev, cur), one_minus_toi))
+                cur_pos = nv_v3_add(nv_v4_xyz(cur_sph), cur)
+                sqr_dist = NV_EPS + nv_v3_dot(cur, cur)
+            }
+        }
+
+        let neg_scale = 1.0f32 - r1 / std.f32.sqrt(sqr_dist)
+        if neg_scale < 0.0f32 {
+            nv_accum_subtract(mut accum, cur, neg_scale)
+            if friction_enabled {
+                nv_accum_add_vel(mut accum, nv_v3_sub(nv_v4_xyz(cur_sph), nv_v4_xyz(prev_sph)))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convex planes, triangles, and combined `step_collide_particles`
+// ---------------------------------------------------------------------------
+
+priv fn nv_step_collide_convexes(mut cloth: NvCloth, it: NvIterState, mut scratch: NvSolverScratch) {
+    if cloth.convex_masks.is_empty() || cloth.start_collision_planes.is_empty() { return }
+    let num_planes = min_u64(cloth.start_collision_planes.len(), 32u64)
+    let use_target = it.remaining_iterations == 1u32
+    let alpha = nv_iter_cur_alpha(it)
+    let nt = cloth.target_collision_planes.len()
+
+    scratch.planes.clear()
+    if nt == 0u64 {
+        for i in 0u64..num_planes {
+            scratch.planes.push(cloth.start_collision_planes[i])
+        }
+    } else if use_target {
+        for i in 0u64..num_planes {
+            let p = if i < nt { cloth.target_collision_planes[i] } else { cloth.start_collision_planes[i] }
+            scratch.planes.push(p)
+        }
+    } else {
+        for i in 0u64..num_planes {
+            let a = cloth.start_collision_planes[i]
+            let b = if i < nt { cloth.target_collision_planes[i] } else { a }
+            scratch.planes.push(nv_v4_lerp(a, b, alpha))
+        }
+    }
+    nv_vec_resize_f32(mut scratch.plane_dists, num_planes, 0.0f32)
+
+    let friction_enabled = cloth.friction > 0.0f32
+    let friction = cloth.friction
+    let n = min_u64(cloth.current_particles.items.len(), cloth.previous_particles.items.len())
+    let valid_planes_mask = nv_full_mask_u32(num_planes)
+    let zero_v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    for i in 0u64..n {
+        let cur = nv_v4_xyz(cloth.current_particles.items[i])
+        let inside_mask = 0u32
+        for p in 0u64..num_planes {
+            let pl = scratch.planes[p]
+            let d = pl[0] * cur[0] + pl[1] * cur[1] + pl[2] * cur[2] + pl[3]
+            scratch.plane_dists[p] = d
+            if d < 0.0f32 {
+                inside_mask |= 1u32 << p.to_u32()
+            }
+        }
+        if inside_mask == 0u32 { continue }
+        let accum = nv_accum_default()
+        for ci in 0u64..cloth.convex_masks.len() {
+            let mask = cloth.convex_masks[ci] & valid_planes_mask
+            if mask == 0u32 || (inside_mask & mask) != mask { continue }
+            let m = mask
+            let first_p = std.u32.trailing_zeros(m).to_u64()
+            m &= m - 1u32
+            let best_p = first_p
+            let best_d = scratch.plane_dists[first_p]
+            while m != 0u32 {
+                let p = std.u32.trailing_zeros(m).to_u64()
+                m &= m - 1u32
+                let d = scratch.plane_dists[p]
+                if d > best_d {
+                    best_d = d
+                    best_p = p
+                }
+            }
+            nv_accum_subtract(mut accum, nv_v4_xyz(scratch.planes[best_p]), best_d)
+        }
+        if accum.count > 0u32 {
+            let inv_n = 1.0f32 / accum.count.to_f32()
+            if friction_enabled {
+                let prev = nv_v4_xyz(cloth.previous_particles.items[i])
+                let imp = nv_calc_friction_impulse(accum.delta, zero_v, cur, prev, inv_n, friction)
+                cloth.previous_particles.items[i][0] -= imp[0]
+                cloth.previous_particles.items[i][1] -= imp[1]
+                cloth.previous_particles.items[i][2] -= imp[2]
+            }
+            cloth.current_particles.items[i][0] += accum.delta[0] * inv_n
+            cloth.current_particles.items[i][1] += accum.delta[1] * inv_n
+            cloth.current_particles.items[i][2] += accum.delta[2] * inv_n
+        }
+    }
+}
+
+priv fn nv_tri_vert(
+    cloth: NvCloth,
+    has_target: bool,
+    use_target: bool,
+    alpha: f32,
+    idx: u64,
+) -> [f32; 3] {
+    if !has_target {
+        cloth.start_collision_triangles[idx]
+    } else if use_target {
+        cloth.target_collision_triangles[idx]
+    } else {
+        nv_v3_lerp(cloth.start_collision_triangles[idx], cloth.target_collision_triangles[idx], alpha)
+    }
+}
+
+priv fn nv_step_collide_triangles(mut cloth: NvCloth, it: NvIterState, mut scratch: NvSolverScratch) {
+    let num_tris = cloth.start_collision_triangles.len() / 3u64
+    if num_tris == 0u64 { return }
+    let use_target = it.remaining_iterations == 1u32
+    let alpha = nv_iter_cur_alpha(it)
+    let has_target = cloth.target_collision_triangles.len() >= num_tris * 3u64
+    let eps2 = NV_EPS * NV_EPS
+
+    scratch.triangles.clear()
+    scratch.triangles.reserve(num_tris)
+    for t in 0u64..num_tris {
+        let base = t * 3u64
+        let p0 = nv_tri_vert(cloth, has_target, use_target, alpha, base)
+        let p1 = nv_tri_vert(cloth, has_target, use_target, alpha, base + 1u64)
+        let p2 = nv_tri_vert(cloth, has_target, use_target, alpha, base + 2u64)
+        let e0 = nv_v3_sub(p1, p0)
+        let e1 = nv_v3_sub(p2, p0)
+        let n_raw = nv_v3_cross(e0, e1)
+        let n_sq = nv_v3_dot(n_raw, n_raw)
+        let e0_sq = nv_v3_dot(e0, e0)
+        let e1_sq = nv_v3_dot(e1, e1)
+        let e0_e1 = nv_v3_dot(e0, e1)
+        let det = e0_sq * e1_sq - e0_e1 * e0_e1
+        let denom = e0_sq + e1_sq - 2.0f32 * e0_e1
+        if !(n_sq > eps2
+            && std.f32.abs(det) > eps2
+            && e0_sq > eps2
+            && e1_sq > eps2
+            && denom > eps2
+            && std.f32.is_finite(n_sq)
+            && std.f32.is_finite(det))
+        {
+            continue
+        }
+        let normal = nv_v3_scale(n_raw, 1.0f32 / std.f32.sqrt(n_sq))
+        scratch.triangles.push(NvTriangleData {
+            p0
+            e0
+            e1
+            normal
+            e0_sq
+            e1_sq
+            e0_e1
+            inv_det: 1.0f32 / det
+            inv_denom: 1.0f32 / denom
+            inv_e0_sq: 1.0f32 / e0_sq
+            inv_e1_sq: 1.0f32 / e1_sq
+        })
+    }
+
+    let nt = scratch.triangles.len()
+    if nt == 0u64 { return }
+
+    for pi in 0u64..cloth.current_particles.items.len() {
+        let pos = nv_v4_xyz(cloth.current_particles.items[pi])
+        let min_sqr_len = std.f32.MAX
+        let best_n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let best_dn = 0.0f32
+        for ti in 0u64..nt {
+            let tri = scratch.triangles.get_view(ti)
+            let .Some(tv) = tri else { continue }
+            let d = nv_v3_sub(pos, tv.p0)
+            let d0 = nv_v3_dot(d, tv.e0)
+            let d1 = nv_v3_dot(d, tv.e1)
+            let dn = nv_v3_dot(d, tv.normal)
+            let s_raw = tv.e1_sq * d0 - tv.e0_e1 * d1
+            let t_raw = tv.e0_sq * d1 - tv.e0_e1 * d0
+            let s = if t_raw > 0.0f32 { s_raw * tv.inv_det } else { d0 * tv.inv_e0_sq }
+            let t = if s_raw > 0.0f32 { t_raw * tv.inv_det } else { d1 * tv.inv_e1_sq }
+            if s + t > 1.0f32 {
+                s = (tv.e1_sq - tv.e0_e1 + d0 - d1) * tv.inv_denom
+            }
+            s = f32_clamp(s, 0.0f32, 1.0f32)
+            t = f32_clamp(t, 0.0f32, 1.0f32 - s)
+            let off = nv_v3_sub(nv_v3_sub(d, nv_v3_scale(tv.e0, s)), nv_v3_scale(tv.e1, t))
+            let sqr_len = nv_v3_dot(off, off)
+            if dn < 0.0f32 {
+                sqr_len += sqr_len * 1.0e-4f32
+            }
+            if sqr_len < min_sqr_len {
+                min_sqr_len = sqr_len
+                best_n = tv.normal
+                best_dn = dn
+            }
+        }
+        if best_dn < 0.0f32 {
+            cloth.current_particles.items[pi][0] -= best_n[0] * best_dn
+            cloth.current_particles.items[pi][1] -= best_n[1] * best_dn
+            cloth.current_particles.items[pi][2] -= best_n[2] * best_dn
+        }
+    }
+}
+
+priv fn nv_apply_particle_contact(
+    mut cloth: NvCloth,
+    i: u64,
+    cur_p: [f32; 3],
+    prev_p: [f32; 3],
+    accum: NvImpulseAccum,
+    friction_enabled: bool,
+    friction: f32,
+    mass_scale_enabled: bool,
+    mass_scale: f32,
+) {
+    let inv_n = 1.0f32 / accum.count.to_f32()
+    if friction_enabled {
+        let imp = nv_calc_friction_impulse(accum.delta, accum.vel, cur_p, prev_p, inv_n, friction)
+        cloth.previous_particles.items[i][0] -= imp[0]
+        cloth.previous_particles.items[i][1] -= imp[1]
+        cloth.previous_particles.items[i][2] -= imp[2]
+    }
+    let disp = nv_v3_scale(accum.delta, inv_n)
+    if mass_scale_enabled {
+        let d_sq = nv_v3_dot(disp, disp)
+        cloth.current_particles.items[i][3] *= 1.0f32 / (1.0f32 + mass_scale * d_sq)
+    }
+    cloth.current_particles.items[i][0] = cur_p[0] + disp[0]
+    cloth.current_particles.items[i][1] = cur_p[1] + disp[1]
+    cloth.current_particles.items[i][2] = cur_p[2] + disp[2]
+}
+
+priv fn nv_collide_virtual_particles(
+    mut cloth: NvCloth,
+    n: u64,
+    scratch: NvSolverScratch,
+    friction_enabled: bool,
+    friction: f32,
+    mass_scale_enabled: bool,
+    mass_scale: f32,
+) {
+    let num_weights = cloth.virtual_particle_weights.len()
+    if cloth.virtual_particle_indices.is_empty() || num_weights == 0u64 { return }
+    for vi in 0u64..cloth.virtual_particle_indices.len() {
+        let tup = cloth.virtual_particle_indices[vi]
+        let i0 = tup[0].to_u64()
+        let i1 = tup[1].to_u64()
+        let i2 = tup[2].to_u64()
+        let wi = tup[3].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n || wi >= num_weights { continue }
+        let w = cloth.virtual_particle_weights[wi]
+        let c0 = cloth.current_particles.items[i0]
+        let c1 = cloth.current_particles.items[i1]
+        let c2 = cloth.current_particles.items[i2]
+        let vp: [f32; 3] = [
+            w[0] * c0[0] + w[1] * c1[0] + w[2] * c2[0],
+            w[0] * c0[1] + w[1] * c1[1] + w[2] * c2[1],
+            w[0] * c0[2] + w[1] * c1[2] + w[2] * c2[2],
+        ]
+        let accum = nv_accum_default()
+        nv_collide_discrete_cones_and_spheres(
+            vp,
+            scratch.cur_spheres.view_of(),
+            scratch.prev_spheres.view_of(),
+            scratch.cur_cones.view_of(),
+            friction_enabled,
+            mut accum,
+        )
+        if accum.count == 0u32 { continue }
+        let inv_n = 1.0f32 / accum.count.to_f32()
+        let disp = nv_v3_scale(accum.delta, inv_n)
+        let rw: [f32; 3] = [w[0] * w[3], w[1] * w[3], w[2] * w[3]]
+        let idxs: [u64; 3] = [i0, i1, i2]
+        if friction_enabled {
+            let q0 = cloth.previous_particles.items[i0]
+            let q1 = cloth.previous_particles.items[i1]
+            let q2 = cloth.previous_particles.items[i2]
+            let prev_vp: [f32; 3] = [
+                w[0] * q0[0] + w[1] * q1[0] + w[2] * q2[0],
+                w[0] * q0[1] + w[1] * q1[1] + w[2] * q2[1],
+                w[0] * q0[2] + w[1] * q1[2] + w[2] * q2[2],
+            ]
+            let imp = nv_calc_friction_impulse(accum.delta, accum.vel, vp, prev_vp, inv_n, friction)
+            for k in 0u64..3u64 {
+                let idx = idxs[k]
+                if cloth.current_particles.items[idx][3] > 0.0f32 {
+                    cloth.previous_particles.items[idx][0] -= rw[k] * imp[0]
+                    cloth.previous_particles.items[idx][1] -= rw[k] * imp[1]
+                    cloth.previous_particles.items[idx][2] -= rw[k] * imp[2]
+                }
+            }
+        }
+        if mass_scale_enabled {
+            let ws = 1.0f32 / (1.0f32 + mass_scale * nv_v3_dot(disp, disp)) - 1.0f32
+            for k in 0u64..3u64 {
+                cloth.current_particles.items[idxs[k]][3] *= 1.0f32 + ws * w[k]
+            }
+        }
+        for k in 0u64..3u64 {
+            let idx = idxs[k]
+            if cloth.current_particles.items[idx][3] > 0.0f32 {
+                cloth.current_particles.items[idx][0] += rw[k] * disp[0]
+                cloth.current_particles.items[idx][1] += rw[k] * disp[1]
+                cloth.current_particles.items[idx][2] += rw[k] * disp[2]
+            }
+        }
+    }
+}
+
+priv fn nv_step_collide_particles(
+    mut cloth: NvCloth,
+    it: NvIterState,
+    mut cur_bounds: NvBounds,
+    mut prev_bounds: NvBounds,
+    mut scratch: NvSolverScratch,
+    need_prev_shapes: bool,
+) {
+    nv_step_collide_convexes(mut cloth, it, mut scratch)
+    nv_step_collide_triangles(mut cloth, it, mut scratch)
+
+    let n = min_u64(cloth.current_particles.items.len(), cloth.previous_particles.items.len())
+    let lower: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let upper: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+    for i in 0u64..n {
+        let p = cloth.current_particles.items[i]
+        lower = nv_v3_min(lower, nv_v4_xyz(p))
+        upper = nv_v3_max(upper, nv_v4_xyz(p))
+        if p[3] > 0.0f32 {
+            cloth.current_particles.items[i][3] = cloth.previous_particles.items[i][3]
+        }
+    }
+    if n == 0u64 {
+        lower = [0.0f32, 0.0f32, 0.0f32]
+        upper = [0.0f32, 0.0f32, 0.0f32]
+    }
+    prev_bounds = cur_bounds
+    cur_bounds = NvBounds { lo: lower, hi: upper }
+
+    if cloth.start_collision_spheres.is_empty() { return }
+
+    let last_iter = it.remaining_iterations == 1u32
+    let alpha = nv_iter_cur_alpha(it)
+    nv_generate_spheres(
+        mut scratch.cur_spheres,
+        cloth.start_collision_spheres.view_of(),
+        cloth.target_collision_spheres.view_of(),
+        alpha,
+        last_iter,
+    )
+    nv_generate_cones(
+        mut scratch.cur_cones,
+        scratch.cur_spheres.view_of(),
+        cloth.capsule_indices.view_of(),
+    )
+
+    let sph_lo: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    let sph_hi: [f32; 3] = [std.f32.MIN, std.f32.MIN, std.f32.MIN]
+    for i in 0u64..scratch.cur_spheres.len() {
+        let s = scratch.cur_spheres[i]
+        let r: [f32; 3] = [s[3], s[3], s[3]]
+        sph_lo = nv_v3_min(sph_lo, nv_v3_sub(nv_v4_xyz(s), r))
+        sph_hi = nv_v3_max(sph_hi, nv_v3_add(nv_v4_xyz(s), r))
+    }
+    let part_lo = cur_bounds.lo
+    let part_hi = cur_bounds.hi
+    if cloth.enable_continuous_collision {
+        for i in 0u64..scratch.prev_spheres.len() {
+            let s = scratch.prev_spheres[i]
+            let r: [f32; 3] = [s[3], s[3], s[3]]
+            sph_lo = nv_v3_min(sph_lo, nv_v3_sub(nv_v4_xyz(s), r))
+            sph_hi = nv_v3_max(sph_hi, nv_v3_add(nv_v4_xyz(s), r))
+        }
+        part_lo = nv_v3_min(part_lo, prev_bounds.lo)
+        part_hi = nv_v3_max(part_hi, prev_bounds.hi)
+    }
+
+    let overlap_lo = nv_v3_max(sph_lo, part_lo)
+    let overlap_hi = nv_v3_min(sph_hi, part_hi)
+    let overlaps = overlap_hi[0] >= overlap_lo[0]
+        && overlap_hi[1] >= overlap_lo[1]
+        && overlap_hi[2] >= overlap_lo[2]
+
+    if overlaps {
+        let friction_enabled = cloth.friction > 0.0f32
+        let friction = cloth.friction
+        let mass_scale_enabled = cloth.collision_mass_scale > 0.0f32
+        let mass_scale = cloth.collision_mass_scale
+        if cloth.enable_continuous_collision {
+            for i in 0u64..n {
+                let prev_p = nv_v4_xyz(cloth.previous_particles.items[i])
+                let cur_p = nv_v4_xyz(cloth.current_particles.items[i])
+                let accum = nv_accum_default()
+                nv_collide_continuous_cones_and_spheres(
+                    prev_p,
+                    mut cur_p,
+                    scratch.cur_spheres.view_of(),
+                    scratch.prev_spheres.view_of(),
+                    scratch.cur_cones.view_of(),
+                    scratch.prev_cones.view_of(),
+                    friction_enabled,
+                    mut accum,
+                )
+                if accum.count > 0u32 {
+                    nv_apply_particle_contact(
+                        mut cloth,
+                        i,
+                        cur_p,
+                        prev_p,
+                        accum,
+                        friction_enabled,
+                        friction,
+                        mass_scale_enabled,
+                        mass_scale,
+                    )
+                }
+            }
+        } else {
+            for i in 0u64..n {
+                let cur_p = nv_v4_xyz(cloth.current_particles.items[i])
+                let accum = nv_accum_default()
+                nv_collide_discrete_cones_and_spheres(
+                    cur_p,
+                    scratch.cur_spheres.view_of(),
+                    scratch.prev_spheres.view_of(),
+                    scratch.cur_cones.view_of(),
+                    friction_enabled,
+                    mut accum,
+                )
+                if accum.count > 0u32 {
+                    let prev_p = nv_v4_xyz(cloth.previous_particles.items[i])
+                    nv_apply_particle_contact(
+                        mut cloth,
+                        i,
+                        cur_p,
+                        prev_p,
+                        accum,
+                        friction_enabled,
+                        friction,
+                        mass_scale_enabled,
+                        mass_scale,
+                    )
+                }
+            }
+        }
+        nv_collide_virtual_particles(
+            mut cloth,
+            n,
+            scratch,
+            friction_enabled,
+            friction,
+            mass_scale_enabled,
+            mass_scale,
+        )
+    }
+
+    if need_prev_shapes {
+        std.mem.swap(mut scratch.cur_spheres, mut scratch.prev_spheres)
+        std.mem.swap(mut scratch.cur_cones, mut scratch.prev_cones)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SwSelfCollision` (`SwSelfCollision.cpp`)
+// ---------------------------------------------------------------------------
+
+priv fn nv_resolve_self_pair(
+    mut pos0: [f32; 4],
+    mut cloth: NvCloth,
+    p1: u64,
+    rest0: [f32; 4],
+    use_rest: bool,
+    d: f32,
+    d_sq: f32,
+    eff_stiff: f32,
+) {
+    let pos1 = cloth.current_particles.items[p1]
+    let dx = pos1[0] - pos0[0]
+    let dy = pos1[1] - pos0[1]
+    let dz = pos1[2] - pos0[2]
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    if !(dist_sq <= d_sq) { return }
+    if use_rest {
+        let rest1 = cloth.rest_positions[p1]
+        let rdx = rest1[0] - rest0[0]
+        let rdy = rest1[1] - rest0[1]
+        let rdz = rest1[2] - rest0[2]
+        if rdx * rdx + rdy * rdy + rdz * rdz < d_sq { return }
+    }
+    let w0 = pos0[3]
+    let w1 = pos1[3]
+    let ratio = d / std.f32.sqrt(dist_sq + NV_EPS)
+    let scale = eff_stiff / (NV_EPS + w0 + w1)
+    let f = (1.0f32 - ratio) * scale
+    let cx = dx * f
+    let cy = dy * f
+    let cz = dz * f
+    pos0[0] += cx * w0
+    pos0[1] += cy * w0
+    pos0[2] += cz * w0
+    cloth.current_particles.items[p1][0] = pos1[0] - cx * w1
+    cloth.current_particles.items[p1][1] = pos1[1] - cy * w1
+    cloth.current_particles.items[p1][2] = pos1[2] - cz * w1
+}
+
+priv fn nv_step_self_collide(
+    mut cloth: NvCloth,
+    cur_bounds: NvBounds,
+    eff_self_stiff: f32,
+    mut scratch: NvSolverScratch,
+) {
+    let d = cloth.self_collision_distance
+    if !(d > 0.0f32 && eff_self_stiff > 0.0f32 && std.f32.is_finite(d) && std.f32.is_finite(eff_self_stiff)) {
+        return
+    }
+    let num_particles = cloth.current_particles.items.len()
+    let use_subset = !cloth.self_collision_indices.is_empty()
+    let num_active = if use_subset { cloth.self_collision_indices.len() } else { num_particles }
+    if num_active < 2u64 { return }
+
+    let lower = cur_bounds.lo
+    let eps3: [f32; 3] = [NV_EPS, NV_EPS, NV_EPS]
+    let edge = nv_v3_max(nv_v3_sub(cur_bounds.hi, lower), eps3)
+    let sweep_axis = nv_longest_axis(edge)
+    let h0 = (sweep_axis + 1u64) % 3u64
+    let h1 = (sweep_axis + 2u64) % 3u64
+
+    let cell: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    cell[h0] = std.f32.max(d, edge[h0] / 253.0f32)
+    cell[h1] = std.f32.max(d, edge[h1] / 253.0f32)
+    cell[sweep_axis] = edge[sweep_axis] / 65533.0f32
+
+    let grid_scale: [f32; 3] = [1.0f32 / cell[0], 1.0f32 / cell[1], 1.0f32 / cell[2]]
+    let grid_bias: [f32; 3] = [
+        (-lower[0]) * grid_scale[0] + 1.0f32,
+        (-lower[1]) * grid_scale[1] + 1.0f32,
+        (-lower[2]) * grid_scale[2] + 1.0f32,
+    ]
+    let grid_max: [f32; 3] = [254.0f32, 254.0f32, 254.0f32]
+    grid_max[sweep_axis] = 65534.0f32
+
+    scratch.sc_keys.clear()
+    scratch.sc_keys.reserve(num_active)
+    scratch.sc_mapped_indices.clear()
+    scratch.sc_mapped_indices.reserve(num_active)
+
+    for i in 0u64..num_active {
+        let p_idx = if use_subset { cloth.self_collision_indices[i].to_u64() } else { i }
+        if p_idx >= num_particles { continue }
+        let pos = cloth.current_particles.items[p_idx]
+        let c: [u32; 3] = [0u32, 0u32, 0u32]
+        for a in 0u64..3u64 {
+            let kf = pos[a] * grid_scale[a] + grid_bias[a]
+            let clamped = if std.f32.is_finite(kf) { f32_clamp(kf, 1.0f32, grid_max[a]) } else { 1.0f32 }
+            c[a] = std.f32.to_u32_sat(std.f32.floor(clamped))
+        }
+        let key = c[sweep_axis] | (c[h0] << 16u32) | (c[h1] << 24u32)
+        scratch.sc_keys.push(key)
+        scratch.sc_mapped_indices.push(p_idx.to_u32())
+    }
+
+    let count = scratch.sc_keys.len()
+    if count < 2u64 { return }
+
+    nv_radix_sort_indices(
+        scratch.sc_keys.view_of(),
+        mut scratch.sc_sorted_indices,
+        mut scratch.sc_scratch_indices,
+    )
+
+    scratch.sc_sorted_keys.clear()
+    scratch.sc_sorted_keys.reserve(count + 1u64)
+    for i in 0u64..count {
+        scratch.sc_sorted_keys.push(scratch.sc_keys[scratch.sc_sorted_indices[i].to_u64()])
+    }
+    scratch.sc_sorted_keys.push(std.u32.MAX)
+
+    let bucket_dist = std.f32.to_u32_sat(
+        2.0f32 + f32_clamp(std.f32.floor(grid_scale[sweep_axis] * d), 0.0f32, 65535.0f32),
+    )
+    let d_sq = d * d
+    let use_rest = cloth.rest_positions.len() == num_particles
+    let k_first: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let k_last: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let zero4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    for i in 0u64..count {
+        let p0 = scratch.sc_mapped_indices[scratch.sc_sorted_indices[i].to_u64()].to_u64()
+        let pos0 = cloth.current_particles.items[p0]
+        let rest0 = if use_rest { cloth.rest_positions[p0] } else { zero4 }
+
+        let key = scratch.sc_sorted_keys[i]
+        let first_key = key - min_u32(bucket_dist, key & 0xFFFFu32)
+        let last_key = min_u32(sat_add_u32(key, bucket_dist), key | 0xFFFFu32)
+
+        while scratch.sc_sorted_keys[k_last[0]] < last_key {
+            k_last[0] += 1u64
+        }
+        let j0 = i + 1u64
+        while j0 < k_last[0] {
+            let p1 = scratch.sc_mapped_indices[scratch.sc_sorted_indices[j0].to_u64()].to_u64()
+            if p1 != p0 {
+                nv_resolve_self_pair(mut pos0, mut cloth, p1, rest0, use_rest, d, d_sq, eff_self_stiff)
+            }
+            j0 += 1u64
+        }
+
+        for k in 1u64..5u64 {
+            let fk = sat_add_u32(first_key, NV_KEY_OFFSETS[k])
+            let lk = sat_add_u32(last_key, NV_KEY_OFFSETS[k])
+            while scratch.sc_sorted_keys[k_first[k]] < fk {
+                k_first[k] += 1u64
+            }
+            while scratch.sc_sorted_keys[k_last[k]] < lk {
+                k_last[k] += 1u64
+            }
+            let jk = k_first[k]
+            while jk < k_last[k] {
+                let p1 = scratch.sc_mapped_indices[scratch.sc_sorted_indices[jk].to_u64()].to_u64()
+                if p1 != p0 {
+                    nv_resolve_self_pair(mut pos0, mut cloth, p1, rest0, use_rest, d, d_sq, eff_self_stiff)
+                }
+                jk += 1u64
+            }
+        }
+        cloth.current_particles.items[p0] = pos0
+    }
+}
