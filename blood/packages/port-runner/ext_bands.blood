@@ -178,9 +178,7 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
             }
         }
         0xFFFF_4D53_5600_0000u64 => {
-            if in_aligned_range(va, win32_msvcp.DISPATCH_BASE, win32_msvcp.DISPATCH_END, s)
-                || in_aligned_range(va, win32_msvcp.PMR_VTABLE_BASE, msvcp_pmr_end(), s)
-            {
+            if win32_msvcp.is_msvcp_token(va) {
                 return .Some(.Msvcp(va))
             }
         }
@@ -212,10 +210,7 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
             }
         }
         0xFFFF_5359_4D00_0000u64 => {
-            if in_aligned_range(va, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_DISPATCH_END, s)
-                || in_aligned_range(va, win32_system_misc.VTBL_IPROPERTYSTORE_BASE, win32_system_misc.VTBL_IPROPERTYSTORE_BASE + win32_system_misc.IPROPERTYSTORE_VTABLE_SLOTS.to_u64() * s, s)
-                || in_aligned_range(va, win32_system_misc.VTBL_IMONIKER_BASE, win32_system_misc.VTBL_IMONIKER_BASE + win32_system_misc.IMONIKER_VTABLE_SLOTS.to_u64() * s, s)
-            {
+            if win32_system_misc.is_dispatch_va(va) {
                 return .Some(.SystemMisc(va))
             }
         }
@@ -291,9 +286,16 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
         .Msvcp(va) => {
             if win32_msvcp.export_id_from_token(va) is .Some(id) {
                 let spec = win32_msvcp.MSVCP_EXPORTS[id.to_u64()]
-                return "${msvcp_dll_name(spec.dll_id)}!${spec.name}"
+                return "${win32_msvcp.msvcp_dll_name_for_id(spec.dll_id)}!${spec.name}"
             }
-            fmt_pkg_va("msvcp140.pmr", va)
+            if win32_msvcp.legacy_index_from_token(va) is .Some(idx) {
+                let list = win32_msvcp.legacy_export_list()
+                if idx < list.len() {
+                    let spec = list[idx]
+                    return "${win32_msvcp.msvcp_dll_name_for_id(spec.dll_id)}!${spec.name}"
+                }
+            }
+            fmt_pkg_va("msvcp140.thunk", va)
         }
         .Crypt32(va) => {
             if band_slot(va, win32_crypt32.DISPATCH_BASE, win32_crypt32.TOTAL_EXPORT_COUNT) is .Some(i) {
@@ -443,16 +445,6 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
     }
 }
 
-priv fn msvcp_dll_name(dll_id: u8) -> str {
-    match dll_id {
-        win32_msvcp.DLL_ID_MSVCP140 => win32_msvcp.MSVCP140_DLL
-        win32_msvcp.DLL_ID_MSVCP140_1 => win32_msvcp.MSVCP140_1_DLL
-        win32_msvcp.DLL_ID_MSVCP140_2 => win32_msvcp.MSVCP140_2_DLL
-        win32_msvcp.DLL_ID_MSVCP140_ATOMIC_WAIT => win32_msvcp.MSVCP140_ATOMIC_WAIT_DLL
-        _ => win32_msvcp.CONCRT140_DLL
-    }
-}
-
 priv fn dsound_ordinal_for(id: u64) -> Option<u16> {
     match id {
         0u64 => .Some(1u16)
@@ -476,6 +468,7 @@ priv fn dsound_ordinal_for(id: u64) -> Option<u16> {
 priv fn register_ext_builtin_bands(
     mut reg: win32_abi_core.DllRegistry,
     byte_reverse_table_va: u64,
+    sdk_version_va: u64,
 ) fails { BandRegisterError } {
     // 9. win32-bcrypt (MUST run after win32-com-shell to overwrite bcrypt/bcryptprimitives)
     let _ = win32_bcrypt.register_exports(mut reg)
@@ -537,8 +530,9 @@ priv fn register_ext_builtin_bands(
     win32_bink2.register_exports(mut reg)
     // 25. win32-d3dx (d3dx9_43 + d3dx10_43 + d3dx11_43)
     win32_d3dx.register_exports(mut reg)
-    // 26. win32-gpu-vendor (dstorage/directml/amd_ags/libxess/nvngx_dlss/nrd/nri)
+    // 26. win32-gpu-vendor (dstorage/directml/amd_ags/libxess/nvngx_dlss/nrd/nri + ffx/streamline/nvapi64)
     win32_gpu_vendor.register_exports(mut reg)
+    win32_gpu_vendor.register_extra_vendor_dlls(mut reg)
     // 27. win32-gdiplus (gdiplus + dcomp + dxva2 + ddraw)
     win32_gdiplus.register_exports(mut reg)
     // 28. win32-media-extra (normaliz/msacm32/usp10/wintypes/xapofx1_5/gameinput/xmllite/msxml6/riched20/mscoree)
@@ -557,8 +551,9 @@ priv fn register_ext_builtin_bands(
     win32_audio.register_exports(mut reg)
     // 34. win32-dxgi (dxgi)
     win32_dxgi.register_exports(mut reg)
-    // 35. win32-d3d12-com (d3d12)
+    // 35. win32-d3d12-com (d3d12 + d3d12core)
     win32_d3d12_com.register_exports(mut reg)
+    win32_d3d12_com.register_d3d12core_exports(mut reg, sdk_version_va)
     // 36. win32-d3d11 (d3d11)
     win32_d3d11.register_exports(mut reg)
     // 37. win32-vulkan (vulkan-1)
@@ -603,6 +598,9 @@ priv fn append_xinput_name(
 priv fn append_ext_mapper_exports(
     mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
     byte_reverse_table_va: u64,
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
 ) {
     let s = BAND_STRIDE
 
@@ -656,8 +654,16 @@ priv fn append_ext_mapper_exports(
     // 13. win32-msvcp
     for i in 0u64..win32_msvcp.MSVCP_FN_EXPORT_COUNT {
         let spec = win32_msvcp.MSVCP_EXPORTS[i]
-        let dll = msvcp_dll_name(spec.dll_id)
+        let dll = win32_msvcp.msvcp_dll_name_for_id(spec.dll_id)
         append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(spec.name, win32_msvcp.DISPATCH_BASE + i * s))
+    }
+    if include_msvcp_legacy {
+        let legacy = win32_msvcp.legacy_export_list()
+        for i in 0u64..legacy.len() {
+            let spec = legacy[i]
+            let dll = win32_msvcp.msvcp_dll_name_for_id(spec.dll_id)
+            append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(spec.name, win32_msvcp.legacy_export_token(i)))
+        }
     }
     if byte_reverse_table_va != 0u64 {
         append_builtin_export(
@@ -675,6 +681,10 @@ priv fn append_ext_mapper_exports(
                 ),
             )
         }
+    }
+    for i in win32_msvcp.MSVCP_DATA_EXPORT_COUNT..msvcp_data.len() {
+        let d = msvcp_data[i]
+        append_builtin_export(mut lists, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
     }
 
     // 14. win32-crypt32 (crypt32 + wintrust + secur32 + sspicli)
@@ -787,6 +797,9 @@ priv fn append_ext_mapper_exports(
     gv_idx = append_named_slice(mut lists, "nvngx_dlss.dll", win32_gpu_vendor.NVNGX_DLSS_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
     gv_idx = append_named_slice(mut lists, "nrd.dll", win32_gpu_vendor.NRD_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
     let _ = append_named_slice(mut lists, "nri.dll", win32_gpu_vendor.NRI_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, gv_idx, s)
+    let ffx_idx = append_named_slice(mut lists, "amd_fidelityfx_loader_dx12.dll", win32_gpu_vendor.FFX_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, win32_gpu_vendor.FFX_FIRST_SLOT, s)
+    ffx_idx = append_named_slice(mut lists, "sl.interposer.dll", win32_gpu_vendor.STREAMLINE_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, ffx_idx, s)
+    let _ = append_named_slice(mut lists, "nvapi64.dll", win32_gpu_vendor.NVAPI_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, ffx_idx, s)
 
     // 27. win32-gdiplus
     for i in 0u64..win32_gdiplus.GDIPLUS_EXPORT_COUNT {
@@ -908,6 +921,22 @@ priv fn append_ext_mapper_exports(
             .None => append_builtin_export(mut lists, "d3d12.dll", port_builtin_pe.ImageExport.code(name, va))
         }
     }
+    for i in 0u64..win32_d3d12_com.D3D12CORE_EXPORT_NAMES.len() {
+        let va = win32_d3d12_com.d3d12core_export_va(i)
+        let name = win32_d3d12_com.D3D12CORE_EXPORT_NAMES[i]
+        if i == 0u64 {
+            append_builtin_export(mut lists, win32_d3d12_com.D3D12CORE_DLL, port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [win32_d3d12_com.D3D12CORE_ORD_GET_INTERFACE], va))
+        } else {
+            append_builtin_export(mut lists, win32_d3d12_com.D3D12CORE_DLL, port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    if sdk_version_va != 0u64 {
+        append_builtin_export(
+            mut lists,
+            win32_d3d12_com.D3D12CORE_DLL,
+            port_builtin_pe.ImageExport.data_with_ordinals(.Some("D3D12SDKVersion"), [win32_d3d12_com.D3D12CORE_ORD_SDK_VERSION], sdk_version_va),
+        )
+    }
     // 36. win32-d3d11
     let _ = append_named_slice(mut lists, "d3d11.dll", win32_d3d11.D3D11_EXPORT_NAMES, win32_d3d11.DISPATCH_BASE, 0u64, s)
     // 37. win32-vulkan
@@ -956,6 +985,8 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_msi.DISPATCH_BASE, win32_msi.DISPATCH_END, s)
     push_aligned_range(mut out, win32_msvcp.DISPATCH_BASE, win32_msvcp.DISPATCH_END, s)
     push_aligned_range(mut out, win32_msvcp.PMR_VTABLE_BASE, msvcp_pmr_end(), s)
+    push_aligned_range(mut out, win32_msvcp.THUNK_VTABLE_BASE, win32_msvcp.THUNK_VTABLE_END, win32_msvcp.THUNK_VTABLE_STRIDE)
+    push_band_slots(mut out, win32_msvcp.LEGACY_DISPATCH_BASE, win32_msvcp.legacy_export_count(), s)
     push_aligned_range(mut out, win32_net.DISPATCH_BASE, win32_net.DISPATCH_END, s)
     push_aligned_range(mut out, win32_wldap32.DISPATCH_BASE, win32_wldap32.DISPATCH_END, s)
     push_aligned_range(mut out, win32_steam.DISPATCH_BASE, win32_steam.DISPATCH_END, s)
@@ -965,6 +996,9 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_system_misc.DISPATCH_BASE, win32_system_misc.EXPORT_DISPATCH_END, s)
     push_band_slots(mut out, win32_system_misc.VTBL_IPROPERTYSTORE_BASE, win32_system_misc.IPROPERTYSTORE_VTABLE_SLOTS.to_u64(), s)
     push_band_slots(mut out, win32_system_misc.VTBL_IMONIKER_BASE, win32_system_misc.IMONIKER_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_system_misc.VTBL_IDXCORE_FACTORY_BASE, win32_system_misc.IDXCORE_FACTORY_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_system_misc.VTBL_IDXCORE_LIST_BASE, win32_system_misc.IDXCORE_LIST_VTABLE_SLOTS.to_u64(), s)
+    push_band_slots(mut out, win32_system_misc.VTBL_IDXCORE_ADAPTER_BASE, win32_system_misc.IDXCORE_ADAPTER_VTABLE_SLOTS.to_u64(), s)
     push_aligned_range(mut out, win32_vcomp.DISPATCH_BASE, win32_vcomp.DISPATCH_END, s)
     push_band_slots(mut out, win32_xaudio2.DISPATCH_BASE, win32_xaudio2.XAUDIO2_ALL_EXPORT_SLOTS, s)
     push_band_slots(mut out, win32_xaudio2.IXAUDIO2_VTBL_DISPATCH_BASE, win32_xaudio2.IXAUDIO2_VTBL_SLOTS, s)

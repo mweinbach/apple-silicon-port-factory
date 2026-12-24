@@ -112,6 +112,7 @@ pub bundle RunnerHostServices = {
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
     win32_crypt32.Crypt32AppleFfi,
+    win32_net.NetAppleFfi,
     win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
     port_zlib.Zlib,
@@ -918,6 +919,16 @@ priv struct SharedMeta {
     v8_jitless: bool
     win_pump_active: bool
     pso_cache_root: Option<str>
+    pso_cache_fallback: Option<str>
+    pso_env: Vec<(str, str)>
+    net_online: bool
+    interp_arm64: bool
+    msvcp_meta_lo: u64
+    msvcp_meta_hi: u64
+    sdk_version_page: win32_d3d12_com.SdkVersionPage
+    type_info_vftable_page: (u64, u64)
+    eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
+    dxgi_waitables: Map<u64, u64>
     boot_ns: u64
     kuser_va: u64
     kuser_is_direct: bool
@@ -1329,6 +1340,13 @@ priv fn destroy_runner_state(
         meta.wine_stub_cur_va = 0u64
         meta.wine_stub_cur_rem = 0u64
         meta.wine_stub_strs = Map.new()
+        meta.eh_catch_plans = Map.new()
+        meta.dxgi_waitables = Map.new()
+        meta.sdk_version_page.free()
+        if meta.type_info_vftable_page.0 != 0u64 && meta.type_info_vftable_page.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(meta.type_info_vftable_page.0, meta.type_info_vftable_page.1)).is_ok()
+            meta.type_info_vftable_page = (0u64, 0u64)
+        }
     }
 }
 
@@ -1577,7 +1595,13 @@ priv fn create_crt_state_above_arena(
     move env: Vec<str>,
 ) -> win32_crt.CrtState needs { port_guest_mem.GuestMemSys } fails { win32_crt.CrtError } {
     let first = win32_crt.CrtState.new(win32_crt.CrtConfig.new(argv.clone(), env.clone()))?
-    if data_va_fits_placement_arena(pa_range, first.fmode_va(), 8u64) {
+    let (crt_lo, crt_span) = first.data_export_span()
+    let crt_ok = if crt_lo != 0u64 && crt_span != 0u64 {
+        data_va_fits_placement_arena(pa_range, crt_lo, crt_span)
+    } else {
+        data_va_fits_placement_arena(pa_range, first.fmode_va(), 8u64)
+    }
+    if crt_ok {
         return first
     }
     first.destroy()
@@ -1596,7 +1620,13 @@ priv fn create_msvcp_state_above_arena(
 ) -> win32_msvcp.MsvcpState needs { port_guest_mem.GuestMemSys } fails { win32_msvcp.MsvcpError } {
     let span = win32_msvcp.CODECVT_ID_OFFSET + win32_msvcp.CODECVT_ID_COUNT * win32_msvcp.CODECVT_ID_STRIDE
     let first = win32_msvcp.MsvcpState.default_new()?
-    if data_va_fits_placement_arena(pa_range, first.byte_reverse_table(), span) {
+    let (slab_base, slab_size) = first.data_slab_span()
+    let msvcp_ok = if slab_base != 0u64 && slab_size != 0u64 {
+        data_va_fits_placement_arena(pa_range, slab_base, slab_size)
+    } else {
+        data_va_fits_placement_arena(pa_range, first.byte_reverse_table(), span)
+    }
+    if msvcp_ok {
         return first
     }
     first.destroy()
@@ -1606,6 +1636,25 @@ priv fn create_msvcp_state_above_arena(
     let plugs = plug_vm_gaps_below(pa_start)
     defer release_vm_plugs(mut plugs)
     win32_msvcp.MsvcpState.default_new()?
+}
+
+priv fn create_sdk_version_page_above_arena(
+    pa_range: Option<(u64, u64)>,
+) -> win32_d3d12_com.SdkVersionPage needs { port_guest_mem.GuestMemSys } {
+    let ps = host_page_bytes()
+    let .Ok(first) = try win32_d3d12_com.SdkVersionPage.alloc() else {
+        return win32_d3d12_com.SdkVersionPage.default()
+    }
+    if data_va_fits_placement_arena(pa_range, first.va(), ps) {
+        return first
+    }
+    first.free()
+    let .Some((pa_start, _)) = pa_range else {
+        return (try win32_d3d12_com.SdkVersionPage.alloc()).ok() ?? win32_d3d12_com.SdkVersionPage.default()
+    }
+    let plugs = plug_vm_gaps_below(pa_start)
+    defer release_vm_plugs(mut plugs)
+    (try win32_d3d12_com.SdkVersionPage.alloc()).ok() ?? win32_d3d12_com.SdkVersionPage.default()
 }
 
 priv fn win_path_to_nt_path(full_path: str, fallback_name: str) -> str {
@@ -1710,7 +1759,7 @@ priv fn drain_smc_invalidations(
     let .Some((inv, after_cgen)) = move drained_opt else { return }
     if !inv.is_empty() {
         for r in inv {
-            let _ = with_aot_table(h) { mut tbl => tbl.invalidate_range(r.0, r.1) }
+            invalidate_aot_range(h, r.0, r.1, false)
             if x86_exec.JitRunner.is_enabled() {
                 let _ = (try x86_exec.JitRunner.invalidate_range(r.0, r.1)).is_ok()
             }
@@ -1863,6 +1912,14 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                     win32_kernel32.register_snapshot_module(mut k32, sm.0, sm.1, sm.2, sm.3)
                 }
                 slot = .Some(move k32)
+            }
+        }
+        with_crt_slot(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(crt) {
+                for sm in new_snap_mods {
+                    win32_crt.crt_register_module_range(mut crt, sm.0, sm.1.to_u64())
+                }
+                slot = .Some(move crt)
             }
         }
     }
@@ -3173,6 +3230,11 @@ priv layer RunnerLoaderHooks(
             if info.5 != 0u64 {
                 let _ = invoke_guest_callback(h, info.5, info.0, x86_exec.DLL_PROCESS_DETACH.to_u64(), 0u64, 0u64).is_ok()
             }
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                win32_crt.crt_unregister_module_range(mut crt, info.0)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            }
+            invalidate_aot_range(h, info.0, info.1.to_u64(), true)
             fire_dll_notifications(
                 h,
                 win32_ntdll.LDR_DLL_NOTIFICATION_REASON_UNLOADED,
@@ -3389,6 +3451,19 @@ priv fn dispatch_ntdll_call(
             args.arg(3u64), args.arg(4u64), args.arg(5u64),
         )
     }
+    if id == win32_ntdll.EXP_RTL_UNWIND {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), 0u64, 0u64,
+        )
+    }
+    if id == win32_ntdll.EXP_C_SPECIFIC_HANDLER {
+        return runner_c_specific_handler(h, cpu, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64))
+    }
+    if id == win32_ntdll.EXP_RTL_RESTORE_CONTEXT {
+        return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
+    }
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
         let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
         emit_stderr_line("error: re-entrant ntdll.dll!$name while NtdllState unavailable")
@@ -3396,6 +3471,22 @@ priv fn dispatch_ntdll_call(
     }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, args)
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if id == win32_ntdll.EXP_NT_PROTECT_VIRTUAL_MEMORY {
+        if outcome is .Return(0u32) {
+            let new_prot = args.u32(3u64) & 0xFFu32
+            if new_prot == 0x10u32 || new_prot == 0x20u32 || new_prot == 0x40u32 || new_prot == 0x80u32 {
+                let p_base = args.arg(1u64)
+                let p_size = args.arg(2u64)
+                if p_base != 0u64 && p_size != 0u64 {
+                    let b = (try port_guest_mem.rd_u64(p_base)).ok() ?? 0u64
+                    let sz = (try port_guest_mem.rd_u64(p_size)).ok() ?? 0u64
+                    if b != 0u64 && sz != 0u64 {
+                        revive_aot_range(h, b, sz)
+                    }
+                }
+            }
+        }
+    }
     if id == win32_ntdll.EXP_NT_SET_EVENT
         || id == win32_ntdll.EXP_NT_RESET_EVENT
         || id == win32_ntdll.EXP_NT_CLEAR_EVENT
@@ -3689,7 +3780,200 @@ priv fn dispatch_switch_to_fiber(
     .ContinueCpu
 }
 
+priv fn dispatch_k32_tp_and_fiber(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_kernel32.GuestCallbackRunner,
+} {
+    if id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK {
+        let pwk = args.arg(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 SubmitThreadpoolWork" })
+        }
+        let item = win32_kernel32.peek_work_item_for_async(k32, pwk)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if item is .Some((cb, ctx, group)) {
+            with_meta(h) { mut m =>
+                inc_inflight(mut m.tp_work_inflight, pwk)
+                inc_inflight(mut m.tp_group_inflight, group)
+            }
+            if !runner_try_send_spawn(h, .TpWork { cb, ctx, pwk, group }) {
+                with_meta(h) { mut m =>
+                    dec_inflight(mut m.tp_work_inflight, pwk)
+                    dec_inflight(mut m.tp_group_inflight, group)
+                }
+            }
+        }
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_TRY_SUBMIT_THREADPOOL_CALLBACK {
+        let pfns = args.arg(0u64)
+        if pfns == 0u64 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: 0u64 }
+        }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 TrySubmitThreadpoolCallback" })
+        }
+        let grp_opt = win32_kernel32.parse_tp_env_cleanup_group(k32, args.arg(2u64))
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        let .Some(group) = grp_opt else {
+            return .Continue { rax: 0u64 }
+        }
+        with_meta(h) { mut m =>
+            inc_inflight(mut m.tp_group_inflight, group)
+        }
+        if !runner_try_send_spawn(h, .TpWork { cb: pfns, ctx: args.arg(1u64), pwk: 0u64, group }) {
+            with_meta(h) { mut m =>
+                dec_inflight(mut m.tp_group_inflight, group)
+            }
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+            return .Continue { rax: 0u64 }
+        }
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS {
+        let pwk = args.arg(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 WaitForThreadpoolWorkCallbacks" })
+        }
+        win32_kernel32.wait_for_threadpool_work_callbacks(mut k32, pwk, args.u32(1u64))
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        wait_tp_work_inflight(h, pwk)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_DELETE_FIBER {
+        let lp_fiber = args.arg(0u64)
+        with_meta(h) { mut m =>
+            let _ = m.fiber_contexts.remove(lp_fiber)
+        }
+        if lp_fiber == 0u64 {
+            return .Continue { rax: 0u64 }
+        }
+        let fls_cbs: Vec<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let cbs = win32_kernel32.take_fls_exit_callbacks(mut k32, lp_fiber)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            cbs
+        } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 DeleteFiber" })
+        }
+        for pair in fls_cbs {
+            if pair.0 != 0u64 {
+                let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
+            }
+        }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 DeleteFiber" })
+        }
+        let oc = win32_kernel32.delete_fiber(mut k32, lp_fiber)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return match oc {
+            .TerminateThread(code) => .Stop(.ThreadExit { code })
+            _ => .Continue { rax: 0u64 }
+        }
+    }
+    if id == win32_kernel32.EXP_FLS_FREE {
+        let idx = args.u32(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 FlsFree" })
+        }
+        let cbs_opt = win32_kernel32.take_fls_free_callbacks(mut k32, idx)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        let .Some(cbs) = cbs_opt else {
+            return .Continue { rax: 0u64 }
+        }
+        for pair in cbs {
+            if pair.0 != 0u64 {
+                let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
+            }
+        }
+        return .Continue { rax: 1u64 }
+    }
+    if id == win32_kernel32.EXP_EXIT_THREAD {
+        let code = args.u32(0u64)
+        let tid = win32_kernel32.get_current_thread_id()
+        let teb_va = win32_rt_base.tls_get_teb()
+        let cbs: Vec<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let drained = win32_kernel32.take_fls_exit_callbacks(mut k32, tid.to_u64())
+            if teb_va != 0u64 {
+                win32_kernel32.unregister_teb(mut k32, teb_va)
+            }
+            win32_kernel32.clear_thread_apcs(mut k32, tid)
+            win32_kernel32.unregister_snapshot_thread(mut k32, tid)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            drained
+        } else {
+            return .Stop(.ThreadExit { code })
+        }
+        for pair in cbs {
+            if pair.0 != 0u64 {
+                let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
+            }
+        }
+        return .Stop(.ThreadExit { code })
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 k32-op #$id" })
+    }
+    let res: DispatchAction = if id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK {
+        win32_kernel32.close_threadpool_work(mut k32, args.arg(0u64))
+        .Continue { rax: 0u64 }
+    } else if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS {
+        win32_kernel32.wait_for_threadpool_timer_callbacks(mut k32, args.arg(0u64), args.u32(1u64))
+        .Continue { rax: 0u64 }
+    } else {
+        .Continue { rax: win32_kernel32.unhandled_exception_filter(k32, args.arg(0u64)).cast_unsigned().to_u64() }
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    res
+}
+
 priv fn dispatch_kernel32_call(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_ntdll.Win64Args,
+    return_rip: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_ntdll.LoaderHooks,
+    win32_kernel32.GuestCallbackRunner,
+    x86_eh.GuestDispatch,
+} {
+    // Keep EH/unwind exports out of `dispatch_kernel32_call_body`'s frame so
+    // nested unwinds in `--dev` do not carry `Kernel32State`/`NtState` allocas.
+    if id == win32_kernel32.EXP_RTL_UNWIND_EX {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), args.arg(4u64), args.arg(5u64),
+        )
+    }
+    if id == win32_kernel32.EXP_RTL_UNWIND {
+        return runner_rtl_unwind_ex(
+            h, cpu,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64),
+            args.arg(3u64), 0u64, 0u64,
+        )
+    }
+    if id == win32_kernel32.EXP_RTL_RESTORE_CONTEXT {
+        return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
+    }
+    if id == win32_kernel32.EXP_RAISE_EXCEPTION {
+        if win32_kernel32.raise_exception(args.u32(0u64), args.u32(1u64), args.u32(2u64), args.arg(3u64)) is .RaiseException(req) {
+            return dispatch_guest_exception(h, mut cpu, req.code, req.flags, req.num_args, req.args)
+        }
+        return .Continue { rax: 0u64 }
+    }
+    dispatch_kernel32_call_body(h, id, args, return_rip, mut cpu)
+}
+
+priv fn dispatch_kernel32_call_body(
     h: RunnerHandle,
     id: u32,
     args: win32_ntdll.Win64Args,
@@ -3792,6 +4076,9 @@ priv fn dispatch_kernel32_call(
             args.arg(0u64), args.arg(1u64), args.arg(2u64),
             args.arg(3u64), 0u64, 0u64,
         )
+    }
+    if id == win32_kernel32.EXP_RTL_RESTORE_CONTEXT {
+        return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
     }
     if id == win32_kernel32.EXP_TRY_ENTER_CRITSEC {
         return .Continue { rax: win32_kernel32.try_enter_critical_section(args.arg(0u64)).to_u64() }
@@ -3965,6 +4252,54 @@ priv fn dispatch_kernel32_call(
     if id == win32_kernel32.EXP_CLOSE_HANDLE && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: close_thread_handle(h, args.arg(0u64)).to_u64() }
     }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && win32_dxgi.is_waitable_handle(args.arg(0u64)) {
+        if close_dxgi_waitable(h, args.arg(0u64)) {
+            return .Continue { rax: 1u64 }
+        }
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_DUPLICATE_HANDLE {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 DuplicateHandle" })
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll DuplicateHandle" })
+        }
+        let dup_res = win32_kernel32.duplicate_handle_checked(
+            mut k32, mut nt,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64),
+            args.u32(4u64), args.u32(5u64), args.u32(6u64),
+        )
+        let src_is_cur = win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+        let dst_is_cur = win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        match dup_res {
+            .Handled(v) => return .Continue { rax: v.to_u64() }
+            .ExternalSource { source_handle, target_handle_va, close_source, .. } => {
+                if src_is_cur && dst_is_cur && is_thread_handle(source_handle) {
+                    if duplicate_guest_thread_handle(h, source_handle, close_source) is .Some(dup_h) {
+                        if target_handle_va != 0u64 {
+                            if (try port_guest_mem.wr_u64(target_handle_va, dup_h)).is_err() {
+                                if !close_source {
+                                    let _ = close_thread_handle(h, dup_h)
+                                }
+                                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+                                return .Continue { rax: 0u64 }
+                            }
+                        } else if close_source {
+                            let _ = close_thread_handle(h, dup_h)
+                        }
+                        return .Continue { rax: 1u64 }
+                    }
+                }
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                return .Continue { rax: 0u64 }
+            }
+        }
+    }
     if id == win32_kernel32.EXP_CLOSE_THREADPOOL_CLEANUP_GROUP_MEMBERS {
         let group = args.arg(0u64)
         wait_tp_group_inflight(h, group)
@@ -4052,147 +4387,7 @@ priv fn dispatch_kernel32_call(
         || id == win32_kernel32.EXP_FLS_FREE
         || id == win32_kernel32.EXP_EXIT_THREAD
     {
-        if id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK {
-            let pwk = args.arg(0u64)
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 SubmitThreadpoolWork" })
-            }
-            let item = win32_kernel32.peek_work_item_for_async(k32, pwk)
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            if item is .Some((cb, ctx, group)) {
-                with_meta(h) { mut m =>
-                    inc_inflight(mut m.tp_work_inflight, pwk)
-                    inc_inflight(mut m.tp_group_inflight, group)
-                }
-                if !runner_try_send_spawn(h, .TpWork { cb, ctx, pwk, group }) {
-                    with_meta(h) { mut m =>
-                        dec_inflight(mut m.tp_work_inflight, pwk)
-                        dec_inflight(mut m.tp_group_inflight, group)
-                    }
-                }
-            }
-            return .Continue { rax: 0u64 }
-        }
-        if id == win32_kernel32.EXP_TRY_SUBMIT_THREADPOOL_CALLBACK {
-            let pfns = args.arg(0u64)
-            if pfns == 0u64 {
-                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
-                return .Continue { rax: 0u64 }
-            }
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 TrySubmitThreadpoolCallback" })
-            }
-            let grp_opt = win32_kernel32.parse_tp_env_cleanup_group(k32, args.arg(2u64))
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            let .Some(group) = grp_opt else {
-                return .Continue { rax: 0u64 }
-            }
-            with_meta(h) { mut m =>
-                inc_inflight(mut m.tp_group_inflight, group)
-            }
-            if !runner_try_send_spawn(h, .TpWork { cb: pfns, ctx: args.arg(1u64), pwk: 0u64, group }) {
-                with_meta(h) { mut m =>
-                    dec_inflight(mut m.tp_group_inflight, group)
-                }
-                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
-                return .Continue { rax: 0u64 }
-            }
-            return .Continue { rax: 1u64 }
-        }
-        if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_WORK_CALLBACKS {
-            let pwk = args.arg(0u64)
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 WaitForThreadpoolWorkCallbacks" })
-            }
-            win32_kernel32.wait_for_threadpool_work_callbacks(mut k32, pwk, args.u32(1u64))
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            wait_tp_work_inflight(h, pwk)
-            return .Continue { rax: 0u64 }
-        }
-        if id == win32_kernel32.EXP_DELETE_FIBER {
-            let lp_fiber = args.arg(0u64)
-            with_meta(h) { mut m =>
-                let _ = m.fiber_contexts.remove(lp_fiber)
-            }
-            if lp_fiber == 0u64 {
-                return .Continue { rax: 0u64 }
-            }
-            let fls_cbs: Vec<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
-                let cbs = win32_kernel32.take_fls_exit_callbacks(mut k32, lp_fiber)
-                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-                cbs
-            } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 DeleteFiber" })
-            }
-            for pair in fls_cbs {
-                if pair.0 != 0u64 {
-                    let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
-                }
-            }
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 DeleteFiber" })
-            }
-            let oc = win32_kernel32.delete_fiber(mut k32, lp_fiber)
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            return match oc {
-                .TerminateThread(code) => .Stop(.ThreadExit { code })
-                _ => .Continue { rax: 0u64 }
-            }
-        }
-        if id == win32_kernel32.EXP_FLS_FREE {
-            let idx = args.u32(0u64)
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 FlsFree" })
-            }
-            let cbs_opt = win32_kernel32.take_fls_free_callbacks(mut k32, idx)
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-            let .Some(cbs) = cbs_opt else {
-                return .Continue { rax: 0u64 }
-            }
-            for pair in cbs {
-                if pair.0 != 0u64 {
-                    let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
-                }
-            }
-            return .Continue { rax: 1u64 }
-        }
-        if id == win32_kernel32.EXP_EXIT_THREAD {
-            let code = args.u32(0u64)
-            let tid = win32_kernel32.get_current_thread_id()
-            let teb_va = win32_rt_base.tls_get_teb()
-            let cbs: Vec<(u64, u64)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
-                let drained = win32_kernel32.take_fls_exit_callbacks(mut k32, tid.to_u64())
-                if teb_va != 0u64 {
-                    win32_kernel32.unregister_teb(mut k32, teb_va)
-                }
-                win32_kernel32.clear_thread_apcs(mut k32, tid)
-                win32_kernel32.unregister_snapshot_thread(mut k32, tid)
-                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-                drained
-            } else {
-                return .Stop(.ThreadExit { code })
-            }
-            for pair in cbs {
-                if pair.0 != 0u64 {
-                    let _ = invoke_guest_callback(h, pair.0, pair.1, 0u64, 0u64, 0u64).is_ok()
-                }
-            }
-            return .Stop(.ThreadExit { code })
-        }
-        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 k32-op #$id" })
-        }
-        let res: DispatchAction = if id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK {
-            win32_kernel32.close_threadpool_work(mut k32, args.arg(0u64))
-            .Continue { rax: 0u64 }
-        } else if id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS {
-            win32_kernel32.wait_for_threadpool_timer_callbacks(mut k32, args.arg(0u64), args.u32(1u64))
-            .Continue { rax: 0u64 }
-        } else {
-            .Continue { rax: win32_kernel32.unhandled_exception_filter(k32, args.arg(0u64)).cast_unsigned().to_u64() }
-        }
-        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-        return res
+        return dispatch_k32_tp_and_fiber(h, id, args)
     }
 
     // 4. General `kernel32` dispatch (takes `k32` then `nt` in canonical lock order).
@@ -4238,6 +4433,18 @@ priv fn dispatch_kernel32_call(
         || id == win32_kernel32.EXP_CANCEL_WAITABLE_TIMER
     {
         notify_sync_handle(h, args.arg(0u64))
+    }
+    if id == win32_kernel32.EXP_VIRTUAL_PROTECT || id == win32_kernel32.EXP_VIRTUAL_PROTECT_EX {
+        if outcome is .Return64(ok) && ok != 0u64 {
+            let (vp_base, vp_size, vp_prot) = if id == win32_kernel32.EXP_VIRTUAL_PROTECT {
+                (args.arg(0u64), args.arg(1u64), args.u32(2u64) & 0xFFu32)
+            } else {
+                (args.arg(1u64), args.arg(2u64), args.u32(3u64) & 0xFFu32)
+            }
+            if vp_prot == 0x10u32 || vp_prot == 0x20u32 || vp_prot == 0x40u32 || vp_prot == 0x80u32 {
+                revive_aot_range(h, vp_base, vp_size)
+            }
+        }
     }
     if id == win32_kernel32.EXP_TLS_SET_VALUE {
         if outcome is .Return64(ok) && ok != 0u64 {
@@ -4347,6 +4554,61 @@ priv fn apply_crt_outcome(
             .Stop(.Exit { code, reason: "crt_exit($code)" })
         }
         .LongJmp(target) => {
+            if target.frame != 0u64 {
+                let .Some(jb) = target.read_buffer() else {
+                    emit_stderr_line("error: longjmp failed to read _JUMP_BUFFER")
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "invalid longjmp buffer" })
+                }
+                let rv = if target.return_value == 0i32 { 1i32 } else { target.return_value }
+                let rv_u64 = rv.to_i64().cast_unsigned()
+                let ps = host_page_bytes()
+                if (try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)) is .Ok(exc_va) {
+                    defer { let _ = (try port_guest_mem.vm_free(exc_va, ps)).is_ok() }
+                    let lj_rec = win32_abi_core.ExceptionRecord {
+                        code: 0x8000_0026u32
+                        flags: 0u32
+                        record: 0u64
+                        address: cpu.rip
+                        number_parameters: 0u32
+                        reserved: 0u32
+                        information: [0u64; 15]
+                    }
+                    let _ = (try x86_eh.write_exception_record_raw(exc_va, lj_rec)).is_ok()
+                    let unw_act = runner_rtl_unwind_ex(h, cpu, target.frame, target.rip, exc_va, rv_u64, 0u64, 0u64)
+                    if unw_act is .Stop(.Unwind { target: ut }) {
+                        if ut.context_va != 0u64 {
+                            if (try x86_eh.read_context_raw(ut.context_va)) is .Ok(ctx) {
+                                ctx.gpr[win32_abi_core.RBX] = jb.rbx
+                                ctx.gpr[win32_abi_core.RSP] = jb.rsp
+                                ctx.gpr[win32_abi_core.RBP] = jb.rbp
+                                ctx.gpr[win32_abi_core.RSI] = jb.rsi
+                                ctx.gpr[win32_abi_core.RDI] = jb.rdi
+                                ctx.gpr[win32_abi_core.R12] = jb.r12
+                                ctx.gpr[win32_abi_core.R13] = jb.r13
+                                ctx.gpr[win32_abi_core.R14] = jb.r14
+                                ctx.gpr[win32_abi_core.R15] = jb.r15
+                                ctx.gpr[win32_abi_core.RAX] = rv_u64
+                                ctx.rip = jb.rip
+                                if jb.mx_csr != 0u32 {
+                                    ctx.mx_csr = jb.mx_csr
+                                }
+                                for xi in 0u8..10u8 {
+                                    let xv = jb.xmm[xi.to_u64()]
+                                    let off = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET + (6u64 + xi.to_u64()) * 16u64
+                                    std.bytes.store_u64_le_slice(mut ctx.flt_save, off, xv.low)
+                                    std.bytes.store_u64_le_slice(mut ctx.flt_save, off + 8u64, xv.high)
+                                }
+                                let _ = (try x86_eh.write_context_raw(ut.context_va, ctx)).is_ok()
+                            }
+                        }
+                        ut.rip = jb.rip
+                        ut.rsp = jb.rsp
+                        ut.return_value = rv_u64
+                        return .Stop(.Unwind { target: ut })
+                    }
+                    return unw_act
+                }
+            }
             if !apply_longjmp(mut cpu, target) {
                 emit_stderr_line("error: longjmp failed to read _JUMP_BUFFER")
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "invalid longjmp buffer" })
@@ -4354,15 +4616,7 @@ priv fn apply_crt_outcome(
             .ContinueCpu
         }
         .UnwindToHandler(ht) => {
-            let ut = win32_ntdll.UnwindTarget {
-                rip: ht.target_ip
-                rsp: ht.target_frame
-                return_value: ht.return_value
-                target_frame: ht.target_frame
-                context_va: ht.context_va
-            }
-            apply_unwind_target(mut cpu, ut)
-            .ContinueCpu
+            runner_rtl_unwind_ex(h, cpu, ht.target_frame, ht.target_ip, ht.exception_record_va, ht.return_value, ht.context_va, 0u64)
         }
         .RaiseException(rt) => {
             let ea: [u64; 15] = [0u64; 15]
@@ -4380,10 +4634,64 @@ priv fn apply_crt_outcome(
     }
 }
 
+priv fn crt_cxx_throw_under_lock(
+    h: RunnerHandle,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+) -> Option<win32_crt.CrtCallOutcome> needs { port_guest_mem.GuestMemSys } {
+    let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+        return .None
+    }
+    let crt_base = if throw_info_va != 0u64 { win32_crt.crt_resolve_module_base(crt, throw_info_va) } else { 0u64 }
+    let throw_base = eh_resolve_module_base_for_addr(h, throw_info_va, crt_base)
+    let oc = win32_crt.crt_cxx_throw_exception_with_base(mut crt, exc_obj_va, throw_info_va, throw_base)
+    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    .Some(oc)
+}
+
 priv fn dispatch_crt_call(
     h: RunnerHandle,
     id: u32,
     args: win32_crt.Win64Args,
+    return_rip: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+} {
+    // Keep EH/setjmp exports out of `dispatch_crt_call_body`'s frame so nested
+    // throws in `--dev` do not carry `CrtState` stack allocas.
+    if id == win32_crt.EXP_C_SPECIFIC_HANDLER {
+        return runner_c_specific_handler(h, cpu, args.rcx, args.rdx, args.r8, args.r9)
+    }
+    if id == win32_crt.EXP_CXX_FRAME_HANDLER
+        || id == win32_crt.EXP_CXX_FRAME_HANDLER2
+        || id == win32_crt.EXP_CXX_FRAME_HANDLER3
+    {
+        return runner_cxx_frame_handler(h, cpu, false, args.rcx, args.rdx, args.r8, args.r9)
+    }
+    if id == win32_crt.EXP_CXX_FRAME_HANDLER4 {
+        return runner_cxx_frame_handler(h, cpu, true, args.rcx, args.rdx, args.r8, args.r9)
+    }
+    if id == win32_crt.EXP_CXX_THROW_EXCEPTION {
+        let .Some(oc) = crt_cxx_throw_under_lock(h, args.rcx, args.rdx) else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!_CxxThrowException" })
+        }
+        return apply_crt_outcome(h, mut cpu, id, oc)
+    }
+    if id == win32_crt.EXP_LONGJMP {
+        return apply_crt_outcome(h, mut cpu, id, win32_crt.crt_longjmp(args.rcx, args.i32(1u64)))
+    }
+    dispatch_crt_call_body(h, id, args, return_rip, mut cpu)
+}
+
+priv fn dispatch_crt_call_body(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_crt.Win64Args,
+    return_rip: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs {
     RunnerHostServices,
@@ -4577,20 +4885,38 @@ priv fn dispatch_crt_call(
     if id == win32_crt.EXP_C_SPECIFIC_HANDLER {
         return runner_c_specific_handler(h, cpu, args.rcx, args.rdx, args.r8, args.r9)
     }
-    if id == win32_crt.EXP_SETJMP || id == win32_crt.EXP_U_SETJMP || id == win32_crt.EXP_SETJMPEX {
-        return .Continue { rax: win32_crt.crt_setjmp(args.rcx, args.rdx).cast_unsigned().to_u64() }
+    if id == win32_crt.EXP_SETJMP
+        || id == win32_crt.EXP_U_SETJMP
+        || id == win32_crt.EXP_SETJMPEX
+        || id == win32_crt.EXP_INTRINSIC_SETJMP
+        || id == win32_crt.EXP_INTRINSIC_SETJMPEX
+    {
+        let sj_ctx = cpu_to_context(cpu)
+        sj_ctx.rip = return_rip
+        let _ = win32_crt.crt_setjmp_with_context(args.rcx, args.rdx, sj_ctx)
+        return .Continue { rax: 0u64 }
     }
     if id == win32_crt.EXP_LONGJMP {
         return apply_crt_outcome(h, mut cpu, id, win32_crt.crt_longjmp(args.rcx, args.i32(1u64)))
     }
-    if id == win32_crt.EXP_CXX_FRAME_HANDLER3 {
-        return apply_crt_outcome(h, mut cpu, id, win32_crt.crt_cxx_frame_handler3())
+    if id == win32_crt.EXP_CXX_FRAME_HANDLER
+        || id == win32_crt.EXP_CXX_FRAME_HANDLER2
+        || id == win32_crt.EXP_CXX_FRAME_HANDLER3
+    {
+        return runner_cxx_frame_handler(h, cpu, false, args.rcx, args.rdx, args.r8, args.r9)
     }
     if id == win32_crt.EXP_CXX_FRAME_HANDLER4 {
-        return apply_crt_outcome(h, mut cpu, id, win32_crt.crt_cxx_frame_handler4(args.rcx, args.rdx, args.r8, args.r9))
+        return runner_cxx_frame_handler(h, cpu, true, args.rcx, args.rdx, args.r8, args.r9)
     }
     if id == win32_crt.EXP_CXX_THROW_EXCEPTION {
-        return apply_crt_outcome(h, mut cpu, id, win32_crt.crt_cxx_throw_exception(args.rcx, args.rdx))
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!_CxxThrowException" })
+        }
+        let crt_base = if args.rdx != 0u64 { win32_crt.crt_resolve_module_base(crt, args.rdx) } else { 0u64 }
+        let throw_base = eh_resolve_module_base_for_addr(h, args.rdx, crt_base)
+        let oc = win32_crt.crt_cxx_throw_exception_with_base(mut crt, args.rcx, args.rdx, throw_base)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        return apply_crt_outcome(h, mut cpu, id, oc)
     }
     if id == win32_crt.EXP_RAISE {
         let sig = args.i32(0u64)
@@ -4998,6 +5324,84 @@ priv fn call_guest_com_method(
     invoke_guest_callback(h, fn_va, this_va, a1, a2, a3)
 }
 
+priv fn is_msvcp_meta_thunk_va(h: RunnerHandle, va: u64) -> bool {
+    let (lo, hi) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.msvcp_meta_lo, ri.atomics.msvcp_meta_hi)
+    }
+    lo != 0u64 && va >= lo && va < hi && ((va - lo) % win32_msvcp.META_THUNK_STRIDE) == 0u64
+}
+
+priv fn dispatch_runner_synth(
+    h: RunnerHandle,
+    slot: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    match slot {
+        SYNTH_CXX_CONSOLIDATE_CB => runner_cxx_consolidate_cb(h, rcx)
+        SYNTH_STD_EXC_DTOR => {
+            if rcx != 0u64 {
+                win32_crt.crt_std_exception_destroy(rcx + 8u64)
+                if (rdx & 1u64) != 0u64 {
+                    let _ = win32_crt.CrtAllocator.free(rcx)
+                }
+            }
+            .Continue { rax: rcx }
+        }
+        SYNTH_STD_EXC_WHAT => {
+            let p = if rcx != 0u64 { (try port_guest_mem.rd_u64(rcx + 8u64)).ok() ?? 0u64 } else { 0u64 }
+            .Continue { rax: p }
+        }
+        SYNTH_STD_EXC_COPY => {
+            if rcx != 0u64 && rdx != 0u64 {
+                if (try port_guest_mem.rd_u64(rdx)) is .Ok(vtbl) {
+                    let _ = (try port_guest_mem.wr_u64(rcx, vtbl)).is_ok()
+                }
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                    win32_crt.crt_std_exception_copy(mut crt, rdx + 8u64, rcx + 8u64)
+                    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                }
+            }
+            .Continue { rax: rcx }
+        }
+        SYNTH_TYPE_INFO_DTOR => {
+            if rcx != 0u64 && (rdx & 1u64) != 0u64 {
+                let _ = win32_crt.CrtAllocator.free(rcx)
+            }
+            .Continue { rax: rcx }
+        }
+        SYNTH_MSVCRT_RT_CAST_TO_VOID => {
+            let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant msvcrt!__RTCastToVoid" })
+            }
+            let oc = win32_crt.crt_rt_cast_to_void_ex(mut crt, rcx, true)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            apply_crt_outcome(h, mut cpu, win32_crt.EXP_RT_CAST_TO_VOID, oc)
+        }
+        SYNTH_MSVCRT_RT_DYNAMIC_CAST => {
+            let is_ref = ((x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant msvcrt!__RTDynamicCast" })
+            }
+            let oc = win32_crt.crt_rt_dynamic_cast_ex(mut crt, rcx, (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed(), r8, r9, is_ref, true)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            apply_crt_outcome(h, mut cpu, win32_crt.EXP_RT_DYNAMIC_CAST, oc)
+        }
+        SYNTH_MSVCRT_RT_TYPEID => {
+            let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant msvcrt!__RTtypeid" })
+            }
+            let oc = win32_crt.crt_rt_typeid_ex(mut crt, rcx, true)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            apply_crt_outcome(h, mut cpu, win32_crt.EXP_RT_TYPEID, oc)
+        }
+        _ => .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unknown runner synth slot #$slot" })
+    }
+}
+
 priv fn dispatch_host_call(
     h: RunnerHandle,
     target_va: u64,
@@ -5055,10 +5459,17 @@ priv fn dispatch_host_call(
         return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "UNIMPLEMENTED $label" })
     }
 
-    let .Some(target) = resolve_dispatch_va(resolved_va) else {
-        let hex = win32_abi_core.format_hex_u64(target_va)
-        emit_stderr_line("UNIMPLEMENTED unknown_host_target!$hex")
-        return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unknown host target $hex" })
+    let target = match resolve_dispatch_va(resolved_va) {
+        .Some(t) => t
+        .None => {
+            if is_msvcp_meta_thunk_va(h, resolved_va) {
+                DispatchTarget.Msvcp(resolved_va)
+            } else {
+                let hex = win32_abi_core.format_hex_u64(target_va)
+                emit_stderr_line("UNIMPLEMENTED unknown_host_target!$hex")
+                return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unknown host target $hex" })
+            }
+        }
     }
 
     if verbose {
@@ -5116,7 +5527,7 @@ priv fn dispatch_host_call(
                 RunnerGuestDispatch(h),
                 win32_crt.CrtCallbackRunner.FromGuestDispatch,
             } {
-                dispatch_crt_call(h, id, c_args, mut cpu)
+                dispatch_crt_call(h, id, c_args, return_rip, mut cpu)
             }
         }
         .Winmm(exp) => {
@@ -5297,7 +5708,15 @@ priv fn dispatch_host_call(
                 }
             }
         }
-        other => dispatch_ext_target(h, other, rcx, rdx, r8, r9, rsp, mut cpu)
+        .RunnerSynth(slot) => {
+            provide {
+                RunnerGuestDispatch(h),
+                win32_crt.CrtCallbackRunner.FromGuestDispatch,
+            } {
+                dispatch_runner_synth(h, slot, rcx, rdx, r8, r9, mut cpu)
+            }
+        }
+        other => dispatch_ext_target(h, other, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
     }
 
     let _ = return_rip
@@ -5450,6 +5869,7 @@ priv fn fast_thunk_kind_for_k32(id: u32) -> Option<x86_jit.FastThunkKind> {
         win32_kernel32.EXP_TLS_SET_VALUE => .Some(.TlsSetValue)
         win32_kernel32.EXP_QUERY_PERF_COUNTER => .Some(.QueryPerformanceCounter)
         win32_kernel32.EXP_QUERY_PERF_FREQUENCY => .Some(.QueryPerformanceFrequency)
+        win32_kernel32.EXP_GET_TICK_COUNT => .Some(.GetTickCount)
         win32_kernel32.EXP_GET_TICK_COUNT64 => .Some(.GetTickCount64)
         win32_kernel32.EXP_ENTER_CRITSEC => .Some(.EnterCriticalSection)
         win32_kernel32.EXP_LEAVE_CRITSEC => .Some(.LeaveCriticalSection)
@@ -5471,6 +5891,8 @@ priv fn fast_thunk_kind_for_k32(id: u32) -> Option<x86_jit.FastThunkKind> {
 /// leave `RAX` untouched or return `1`).
 priv fn fast_thunk_kind_for_ntdll(id: u32) -> Option<x86_jit.FastThunkKind> {
     match id {
+        win32_ntdll.EXP_RTL_ENTER_CRITSEC => .Some(.RtlEnterCriticalSection)
+        win32_ntdll.EXP_RTL_LEAVE_CRITSEC => .Some(.RtlLeaveCriticalSection)
         win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC => .Some(.TryEnterCriticalSection)
         win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL => .Some(.AcquireSRWLockExclusive)
         win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL => .Some(.TryAcquireSRWLockExclusive)
@@ -5478,6 +5900,7 @@ priv fn fast_thunk_kind_for_ntdll(id: u32) -> Option<x86_jit.FastThunkKind> {
         win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED => .Some(.AcquireSRWLockShared)
         win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED => .Some(.TryAcquireSRWLockShared)
         win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED => .Some(.ReleaseSRWLockShared)
+        win32_ntdll.EXP_NT_YIELD_EXECUTION => .Some(.NtYieldExecution)
         _ => .None
     }
 }
@@ -5591,7 +6014,7 @@ priv fn configure_runner_jit_obs_fast_thunks(
     // (`teb_tls_registered == teb`) so `TlsFree`/`TlsAlloc` reuse clears its slots.
     RunnerJitObs.set_fast_thunk_tls_mask(0u64)
     let registered_count: u64 = 0u64
-    let k32_ids: [u32; 19] = [
+    let k32_ids: [u32; 20] = [
         win32_kernel32.EXP_GET_CURRENT_THREAD_ID,
         win32_kernel32.EXP_GET_CURRENT_PROCESS_ID,
         win32_kernel32.EXP_GET_LAST_ERROR,
@@ -5600,6 +6023,7 @@ priv fn configure_runner_jit_obs_fast_thunks(
         win32_kernel32.EXP_TLS_SET_VALUE,
         win32_kernel32.EXP_QUERY_PERF_COUNTER,
         win32_kernel32.EXP_QUERY_PERF_FREQUENCY,
+        win32_kernel32.EXP_GET_TICK_COUNT,
         win32_kernel32.EXP_GET_TICK_COUNT64,
         win32_kernel32.EXP_ENTER_CRITSEC,
         win32_kernel32.EXP_LEAVE_CRITSEC,
@@ -5619,7 +6043,9 @@ priv fn configure_runner_jit_obs_fast_thunks(
             }
         }
     }
-    let nt_ids: [u32; 7] = [
+    let nt_ids: [u32; 10] = [
+        win32_ntdll.EXP_RTL_ENTER_CRITSEC,
+        win32_ntdll.EXP_RTL_LEAVE_CRITSEC,
         win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC,
         win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL,
         win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL,
@@ -5627,6 +6053,7 @@ priv fn configure_runner_jit_obs_fast_thunks(
         win32_ntdll.EXP_RTL_ACQUIRE_SRW_SHARED,
         win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_SHARED,
         win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED,
+        win32_ntdll.EXP_NT_YIELD_EXECUTION,
     ]
     for id in nt_ids {
         if fast_thunk_kind_for_ntdll(id) is .Some(kind) {
@@ -5733,6 +6160,7 @@ priv fn make_runner_jit_state(
     st.set_has_afp(has_afp)
     st.set_cpu_feats(feats)
     st.set_lse2_tso(eff_lse2)
+    st.set_pin_fpcr(true)
     // Default `fast_thunk_tls_mask` in `x86-jit-exec` is `u64::MAX`; start at 0
     // so unallocated or unregistered-TEB slots always bail to the host.
     st.set_fast_thunk_tls_mask(0u64)
@@ -5746,6 +6174,14 @@ priv fn make_runner_jit_engine(
 ) -> x86_exec.ExecEngine needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner } fails { x86_exec.ExecError } {
     let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
     eng.enable_fast_loops(runner_interp_loops(h))
+    let ia_vars: Vec<(str, str)> = if runner_interp_arm64(h) {
+        [("PORT_INTERP_ARM64", "1")]
+    } else {
+        []
+    }
+    let _ = provide { SteamSnapshotEnv(move ia_vars) } {
+        eng.configure_interp_arm64_from_env()
+    }
     eng.cache = x86_exec.DecodeCache.with_capacity(decode_cap)
     let cpu_count = runner_cpu_count(h)
     let eng_ictx = x86_interp.InterpCtx.with_segments(teb_va, 0u64)
@@ -5756,6 +6192,8 @@ priv fn make_runner_jit_engine(
     for va in all_dispatch_vas() {
         let _ = (try eng.hooks.register(va, "builtin", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
     }
+    let cur_tid = current_jit_tid()
+    with_meta(h) { mut m => let _ = m.jit_synced_hooks.remove(cur_tid) }
     sync_jit_hooks(h, mut eng)
     eng
 }
@@ -5787,6 +6225,8 @@ priv fn sync_jit_hooks(h: RunnerHandle, mut eng: x86_exec.ExecEngine) needs { po
 priv fn destroy_jit_engine(
     h: RunnerHandle,
 ) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner, RunnerThreadLocal } {
+    let tid = current_jit_tid()
+    with_meta(h) { mut m => let _ = m.jit_synced_hooks.remove(tid) }
     let eng_opt = take_jit_engine(h)
     if eng_opt is .Some(slot) {
         let _ = (try slot.eng.destroy_jit()).is_ok()
@@ -5870,8 +6310,15 @@ priv fn handle_host_call_result(
 /// Host CPUID feature bits honestly supported end-to-end by `x86-decode-ext`
 /// and `x86-avx` (`CRC32` -> SSE 4.2 leaf 1 ECX bit 20). `SHA1`/`SHA256` and
 /// 256-bit VEX `VAES`/`VPCLMULQDQ` remain unadvertised until implemented.
-priv fn runner_cpuid_features() -> x86_cpu.HostFeatures {
-    x86_cpu.HostFeatures.from_bits(x86_cpu.HostFeatures.CRC32)
+priv fn runner_cpuid_features() -> x86_cpu.HostFeatures needs { port_guest_mem.GuestMemSys } {
+    let cf = port_guest_mem.cpu_features()
+    let bits: u8 = 0u8
+    if (cf & port_guest_mem.CPU_FEAT_AES) != 0u32 { bits |= x86_cpu.HostFeatures.AES }
+    if (cf & port_guest_mem.CPU_FEAT_PMULL) != 0u32 { bits |= x86_cpu.HostFeatures.PMULL }
+    if (cf & port_guest_mem.CPU_FEAT_SHA1) != 0u32 { bits |= x86_cpu.HostFeatures.SHA1 }
+    if (cf & port_guest_mem.CPU_FEAT_SHA256) != 0u32 { bits |= x86_cpu.HostFeatures.SHA256 }
+    if (cf & port_guest_mem.CPU_FEAT_CRC32) != 0u32 { bits |= x86_cpu.HostFeatures.CRC32 }
+    x86_cpu.HostFeatures.from_bits(bits)
 }
 
 /// Execute the hottest lock-free, callback-free `kernel32.dll` leaf exports
@@ -8108,6 +8555,16 @@ priv fn make_empty_meta(
         v8_jitless: false
         win_pump_active: false
         pso_cache_root: .None
+        pso_cache_fallback: .None
+        pso_env: []
+        net_online: false
+        interp_arm64: false
+        msvcp_meta_lo: 0u64
+        msvcp_meta_hi: 0u64
+        sdk_version_page: win32_d3d12_com.SdkVersionPage.default()
+        type_info_vftable_page: (0u64, 0u64)
+        eh_catch_plans: Map.new()
+        dxgi_waitables: Map.new()
         boot_ns: limits.start_ns
         kuser_va: 0u64
         kuser_is_direct: false
@@ -8216,6 +8673,7 @@ priv fn run_main_guest_body(
             let ft_cfg = configure_runner_jit_fast_thunks(handle, jit_state, aot_only)
             let jit_obs = jit_state.share()
             defer jit_obs.release()
+            defer jit_obs.restore_host_fpcr()
             let jit_obs_arg = jit_obs.share()
             provide {
                 x86_jit_exec.JitRunnerLiveTrapped(move jit_state),
@@ -8226,8 +8684,12 @@ priv fn run_main_guest_body(
                         put_jit_engine(handle, move eng, move ft_cfg)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
+                        let jt_end = jit_obs.totals()
+                        if aot_enabled {
+                            record_aot_strict_bailouts(handle, jt_end.bailouts, entry_va)
+                        }
                         if verbose || meta_trace_gpu(handle) {
-                            let jt = jit_obs.totals()
+                            let jt = jt_end
                             let jc = jit_obs.cache_stats()
                             let je = jit_obs.ext_stats()
                             let ah = jit_obs.aot_hits()
@@ -8718,6 +9180,31 @@ pub fn run_config(
         }
     }
     let fmode_va = crt_state_init.fmode_va()
+    let sdk_version_page = create_sdk_version_page_above_arena(pa_range)
+    let sdk_version_va = sdk_version_page.va()
+    defer sdk_version_page.free()
+    let ti_ps = host_page_bytes()
+    let type_info_vftable_page: (u64, u64) = match (try port_guest_mem.vm_alloc(0u64, ti_ps, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => {
+            port_guest_mem.GuestMemSys.zero(va, ti_ps)
+            port_guest_mem.GuestMemSys.wr_u64(va, runner_synth_va(SYNTH_TYPE_INFO_DTOR))
+            let _ = (try port_guest_mem.vm_protect(va, ti_ps, port_guest_mem.PROT_READ)).is_ok()
+            (va, ti_ps)
+        }
+        .Err(_) => (0u64, 0u64)
+    }
+    defer {
+        if type_info_vftable_page.0 != 0u64 && type_info_vftable_page.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(type_info_vftable_page.0, type_info_vftable_page.1)).is_ok()
+        }
+    }
+    win32_crt.crt_set_std_exception_thunks(mut crt_state_init, win32_crt.StdExceptionThunks {
+        dtor_va: runner_synth_va(SYNTH_STD_EXC_DTOR)
+        what_va: runner_synth_va(SYNTH_STD_EXC_WHAT)
+        copy_va: runner_synth_va(SYNTH_STD_EXC_COPY)
+        type_info_vftable_va: type_info_vftable_page.0
+    })
+    let crt_data = win32_crt.crt_data_exports(crt_state_init)
     let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_state_init)
     defer {
         if std.mem.take(mut crt_opt) is .Some(cs) {
@@ -8726,13 +9213,26 @@ pub fn run_config(
     }
 
     // Create `MsvcpState` alongside `CrtState` so `concrt140.dll!_Byte_reverse_table`
-    // and the 4 `CODECVT_ID`s can be registered as reachable `ExportTarget.DataPtr`s.
+    // and the 4 `CODECVT_ID`s (plus extended ABI data exports) sit above `PlacementArena`.
     let msvcp_opt: Option<win32_msvcp.MsvcpState> = match (try create_msvcp_state_above_arena(pa_range)) {
         .Ok(s) => .Some(move s)
         .Err(e) => {
             emit_stderr_line("warning: failed to initialize MsvcpState: $e")
             .None
         }
+    }
+    let msvcp_meta_lo: u64 = 0u64
+    let msvcp_meta_hi: u64 = 0u64
+    let msvcp_data: Vec<win32_msvcp.MsvcpDataExport> = []
+    if std.mem.take(mut msvcp_opt) is .Some(ms) {
+        if type_info_vftable_page.0 != 0u64 {
+            ms.set_type_info_vftable(type_info_vftable_page.0)
+        }
+        let (mlo, mhi) = ms.meta_thunk_range()
+        msvcp_meta_lo = mlo
+        msvcp_meta_hi = mhi
+        msvcp_data = win32_msvcp.msvcp_data_exports(ms)
+        msvcp_opt = .Some(move ms)
     }
     let byte_reverse_va: u64 = match msvcp_opt {
         .Some(ms) => ms.byte_reverse_table()
@@ -8744,14 +9244,20 @@ pub fn run_config(
         }
     }
 
-    // Populate `DllRegistry` (versioned forwards + optional wine exports + 39 builtin bands).
-    let (reg_summary, tsv_builtin_dlls) = match (try populate_dll_registry_with_tsv(mut mapper.registry, fmode_va, byte_reverse_va, env.repo_root, verbose)) {
+    // Populate `DllRegistry` (versioned forwards + optional wine exports + builtin bands).
+    let (reg_summary, tsv_builtin_dlls) = match (try populate_dll_registry_full(
+        mut mapper.registry, fmode_va, byte_reverse_va, crt_data.view_of(), sdk_version_va, env.repo_root, verbose,
+    )) {
         .Ok(pair) => move pair
         .Err(e) => {
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("error: failed to populate DllRegistry: ${e.message}")
             return RunOutput.with_code(EXIT_ERROR, "registry error")
         }
+    }
+    if std.mem.take(mut msvcp_opt) is .Some(ms) {
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut ms)
+        msvcp_opt = .Some(move ms)
     }
     log_verbose(
         verbose,
@@ -8782,7 +9288,9 @@ pub fn run_config(
             }
         }
     }
-    register_mapper_builtin_exports_with_msvcp(mut mapper, fmode_va, byte_reverse_va)
+    register_mapper_builtin_exports_full(
+        mut mapper, fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
+    )
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
     let boot_ns = std.sys.Clock.now()
@@ -8940,6 +9448,10 @@ pub fn run_config(
         let lm = init_mods[mi]
         register_loaded_module_in_vm(mut nt_state.vm, lm)
         win32_kernel32.register_snapshot_module(mut k32_state, lm.base, lm.size_of_image, lm.name.clone(), lm.full_path.clone())
+        if std.mem.take(mut crt_opt) is .Some(cs) {
+            win32_crt.crt_register_module_range(mut cs, lm.base, lm.size_of_image.to_u64())
+            crt_opt = .Some(move cs)
+        }
     }
     let main_tid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD)).ok() ?? 1u64).to_u32()
     let main_pid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)).ok() ?? 1u64).to_u32()
@@ -8991,6 +9503,46 @@ pub fn run_config(
     meta.live_audio = live_audio
     meta.trace_gpu = env.trace_gpu ?? false
     meta.pso_cache_root = env.pso_cache_root.clone()
+    meta.pso_cache_fallback = match env.pso_cache_fallback {
+        .Some(fb) if !fb.trim().is_empty() => .Some(fb.trim())
+        _ => match env.bundle_contents {
+            .Some(bc) => {
+                let sc = std.path.join(bc, "Resources/ShaderCache")
+                if (try std.sys.Fs.lstat(sc)) is .Ok(st) && st.kind == .Dir {
+                    .Some(move sc)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    }
+    if env.pso_max_compiles is .Some(v) { meta.pso_env.push(("PORT_MAX_PSO_COMPILES", v.clone())) }
+    if env.mtl_shader_validation is .Some(v) { meta.pso_env.push(("MTL_SHADER_VALIDATION", v.clone())) }
+    if meta.pso_cache_fallback is .Some(v) { meta.pso_env.push(("PORT_PSO_CACHE_FALLBACK", v.clone())) }
+    let eff_pso_rw: Option<str> = match meta.pso_cache_root {
+        .Some(r) if !r.is_empty() && r != "0" => .Some(r.clone())
+        _ => .None
+    }
+    if eff_pso_rw.is_some() || meta.pso_cache_fallback.is_some() {
+        d3d12_pipeline.set_stage_cache_dirs(eff_pso_rw, meta.pso_cache_fallback.clone())
+    }
+    meta.net_online = env.net_online
+    meta.interp_arm64 = env.interp_arm64
+    meta.msvcp_meta_lo = msvcp_meta_lo
+    meta.msvcp_meta_hi = msvcp_meta_hi
+    meta.sdk_version_page = sdk_version_page
+    sdk_version_page = win32_d3d12_com.SdkVersionPage.default()
+    meta.type_info_vftable_page = type_info_vftable_page
+    type_info_vftable_page = (0u64, 0u64)
+    if msvcp_meta_lo != 0u64 && msvcp_meta_hi > msvcp_meta_lo {
+        let mva = msvcp_meta_lo
+        while mva < msvcp_meta_hi {
+            meta.hook_vas.push(mva)
+            mva += win32_msvcp.META_THUNK_STRIDE
+        }
+        meta.hook_dirty = true
+    }
     meta.v8_jitless = env.v8_jitless ?? match target_opt {
         .Some(t) => t.manifest.v8_jitless ?? false
         .None => false
@@ -9190,6 +9742,10 @@ pub fn run_config(
     final_reason = run_res.1
     if final_code != EXIT_FAULT {
         finalize_aot_session_clean(handle)
+    }
+    if aot_enabled && finalize_aot_strict_report(handle) && final_code != EXIT_AOT_STRICT {
+        final_code = x86_aot_cache.EXIT_AOT_FALLBACK.to_u8()
+        final_reason = "aot strict fallback"
     }
 
     let steps_used = load_steps_used(handle)

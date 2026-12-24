@@ -33,6 +33,7 @@ pub struct RunnerEnv {
     pub aot_opt: Option<bool> = .None
     pub aot_lse2: Option<bool> = .None
     pub interp_loops: bool = false
+    pub interp_arm64: bool = false
     pub base_retry_attempt: u32 = 0u32
     pub no_base_retry: bool = false
     pub allow_base_reexec: bool = false
@@ -45,6 +46,10 @@ pub struct RunnerEnv {
     pub builtin_overrides: Option<str> = .None
     pub repo_root: Option<str> = .None
     pub pso_cache_root: Option<str> = .None
+    pub pso_cache_fallback: Option<str> = .None
+    pub pso_max_compiles: Option<str> = .None
+    pub mtl_shader_validation: Option<str> = .None
+    pub net_online: bool = false
     pub steam_app_id: Option<str> = .None
     pub steam_client_dylib: Option<str> = .None
     pub steam_library_path: Option<str> = .None
@@ -149,6 +154,11 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .Some(v) => parse_env_bool(v) ?? false
         .None => false
     }
+    let interp_arm64 = x86_exec.interp_arm64_env_enabled()
+    let pso_cache_fallback: Option<str> = match read_opt_env("PORT_PSO_CACHE_FALLBACK") {
+        .Some(v) => .Some(move v)
+        .None => read_opt_env("PORT_SHADER_CACHE_FALLBACK")
+    }
     let no_base_retry = match read_opt_env("PORT_NO_BASE_RETRY") {
         .Some(v) => parse_env_bool(v) ?? false
         .None => false
@@ -186,6 +196,7 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         aot_opt
         aot_lse2
         interp_loops
+        interp_arm64
         base_retry_attempt: read_opt_env_u32("PORT_BASE_RETRY_ATTEMPT") ?? 0u32
         no_base_retry
         allow_base_reexec: false
@@ -198,6 +209,10 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         builtin_overrides: read_opt_env("PORT_BUILTIN_OVERRIDES")
         repo_root: read_opt_env("PORT_REPO_ROOT")
         pso_cache_root: d3d12_pipeline.default_pso_cache_root()
+        pso_cache_fallback
+        pso_max_compiles: read_opt_env("PORT_MAX_PSO_COMPILES")
+        mtl_shader_validation: read_opt_env("MTL_SHADER_VALIDATION")
+        net_online: false
         steam_app_id: match read_opt_env("STEAM_APPID") {
             .Some(v) => .Some(move v)
             .None => read_opt_env("SteamAppId")
@@ -242,7 +257,21 @@ pub fn detect_bundle_contents_from_arg0() -> Option<str> needs { std.sys.Fs, por
 pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.sys.Fs, port_guest_mem.GuestMemSys } {
     let .Some(contents) = detect_bundle_contents_from_arg0() else { return }
     env.bundle_contents = .Some(contents.clone())
-    let pairs = port_manifest.bundle_paths.runtime_paths(contents, "com.portfactory.standalone")
+    let plist_path = std.path.join(contents, "Info.plist")
+    let xml_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(plist_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let bundle_id: str = match xml_opt {
+        .Some(xml) => match factory_bundle.extract_plist_string(xml, "CFBundleIdentifier") {
+            .Some(raw_id) if !raw_id.trim().is_empty() => raw_id.trim()
+            _ => "com.portfactory.standalone"
+        }
+        .None => "com.portfactory.standalone"
+    }
+    let pairs = port_manifest.bundle_paths.runtime_paths(contents, bundle_id)
     let has_explicit_pso = read_opt_env("PORT_PSO_CACHE").is_some()
         || read_opt_env("AW2_PSO_CACHE").is_some()
         || read_opt_env("PORT_SHADER_CACHE").is_some()
@@ -258,6 +287,14 @@ pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.s
             env.aot_fallback_dir = .Some(v.clone())
         } else if k == "PORT_SHADER_CACHE" && !has_explicit_pso {
             env.pso_cache_root = .Some(v.clone())
+        } else if (k == "PORT_PSO_CACHE_FALLBACK" || k == "PORT_SHADER_CACHE_FALLBACK") && env.pso_cache_fallback.is_none() {
+            env.pso_cache_fallback = .Some(v.clone())
+        }
+    }
+    if env.pso_cache_fallback.is_none() {
+        let bundled_sc = std.path.join(contents, "Resources/ShaderCache")
+        if (try std.sys.Fs.lstat(bundled_sc)) is .Ok(st) && st.kind == .Dir {
+            env.pso_cache_fallback = .Some(move bundled_sc)
         }
     }
     if env.repo_root.is_none() {
@@ -271,13 +308,6 @@ pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.s
     // Static-AOT bundles omit `com.apple.security.cs.allow-jit`; default to
     // zero-MAP_JIT `aot_only` mode unless explicitly overridden.
     if env.aot_only.is_none() && env.jit.is_none() {
-        let plist_path = std.path.join(contents, "Info.plist")
-        let xml_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(plist_path)?)
-        } catch {
-            std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
-        }
         if xml_opt is .Some(xml) {
             if factory_bundle.extract_plist_string(xml, factory_bundle.STATIC_AOT_PLIST_KEY) is .Some(_) {
                 env.aot_only = .Some(true)
@@ -619,6 +649,7 @@ priv fn run_args(
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
     win32_crypt32.Crypt32AppleFfi,
+    win32_net.NetAppleFfi,
     win32_steam.SteamBridgeSys,
     win32_audio.CoreAudioSys,
     port_zlib.Zlib,

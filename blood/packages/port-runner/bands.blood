@@ -23,6 +23,24 @@ pub const BAND_WS2_BASE: u64 = 0xFFFF_5705_0000_0000u64
 pub const BAND_REGISTRY_BASE: u64 = 0xFFFF_5706_0000_0000u64
 pub const BAND_COM_SHELL_BASE: u64 = 0xFFFF_5707_0000_0000u64
 
+/// Runner-owned synthetic dispatch band for internal EH consolidate callbacks,
+/// synthetic `std::exception` / `type_info` thunks, and pre-VC80 `msvcrt.dll` RTTI.
+pub const BAND_RUNNER_SYNTH_BASE: u64 = 0xFFFF_57FE_0000_0000u64
+pub const SYNTH_CXX_CONSOLIDATE_CB: u32 = 0u32
+pub const SYNTH_STD_EXC_DTOR: u32 = 1u32
+pub const SYNTH_STD_EXC_WHAT: u32 = 2u32
+pub const SYNTH_STD_EXC_COPY: u32 = 3u32
+pub const SYNTH_TYPE_INFO_DTOR: u32 = 4u32
+pub const SYNTH_MSVCRT_RT_CAST_TO_VOID: u32 = 5u32
+pub const SYNTH_MSVCRT_RT_DYNAMIC_CAST: u32 = 6u32
+pub const SYNTH_MSVCRT_RT_TYPEID: u32 = 7u32
+pub const RUNNER_SYNTH_COUNT: u64 = 8u64
+
+/// Return the synthetic dispatch VA for runner-internal slot `slot` (`0..RUNNER_SYNTH_COUNT`).
+pub fn runner_synth_va(slot: u32) -> u64 {
+    BAND_RUNNER_SYNTH_BASE + slot.to_u64() * BAND_STRIDE
+}
+
 /// Single trap-handler sentinel VA embedded in `StubArch.X64DirectJump` trap thunks.
 pub const TRAP_HANDLER_VA: u64 = 0xFFFF_57FF_0000_0000u64
 
@@ -74,6 +92,7 @@ pub enum DispatchTarget {
     Vulkan(u64)
     D3d9(u64)
     OpenGl32(u64)
+    RunnerSynth(u32)
     TrapHandler
 }
 
@@ -134,6 +153,9 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     }
     if va == TRAP_HANDLER_VA {
         return .Some(.TrapHandler)
+    }
+    if band_slot(va, BAND_RUNNER_SYNTH_BASE, RUNNER_SYNTH_COUNT) is .Some(i) {
+        return .Some(.RunnerSynth(i.to_u32()))
     }
     if band_slot(va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(i) {
         return .Some(.Ntdll(i.to_u32()))
@@ -202,6 +224,17 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             let dll = win32_com_shell.primary_dll_for_id(id) ?? "ole32.dll"
             let name = win32_com_shell.export_name_by_id(id) ?? "#$id"
             "$dll!$name"
+        }
+        .RunnerSynth(slot) => match slot {
+            SYNTH_CXX_CONSOLIDATE_CB => "runner!__cxx_consolidate_cb"
+            SYNTH_STD_EXC_DTOR => "runner!std_exception_dtor"
+            SYNTH_STD_EXC_WHAT => "runner!std_exception_what"
+            SYNTH_STD_EXC_COPY => "runner!std_exception_copy"
+            SYNTH_TYPE_INFO_DTOR => "runner!type_info_dtor"
+            SYNTH_MSVCRT_RT_CAST_TO_VOID => "msvcrt.dll!__RTCastToVoid"
+            SYNTH_MSVCRT_RT_DYNAMIC_CAST => "msvcrt.dll!__RTDynamicCast"
+            SYNTH_MSVCRT_RT_TYPEID => "msvcrt.dll!__RTtypeid"
+            _ => "runner!synth#$slot"
         }
         .TrapHandler => "<trap>"
         other => ext_dispatch_target_label(other)
@@ -321,6 +354,18 @@ priv fn populate_dll_registry_with_tsv(
     repo_root_opt: Option<str>,
     verbose: bool,
 ) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
+    populate_dll_registry_full(mut reg, fmode_va, byte_reverse_table_va, [], 0u64, repo_root_opt, verbose)?
+}
+
+priv fn populate_dll_registry_full(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    sdk_version_va: u64,
+    repo_root_opt: Option<str>,
+    verbose: bool,
+) -> (RegistryInitSummary, Set<str>) needs { std.sys.Fs, OutputSink } fails { BandRegisterError } {
     let fwd_override: Option<str> = .None
     let wine_override: Option<str> = .None
     if repo_root_opt is .Some(root) {
@@ -396,7 +441,7 @@ priv fn populate_dll_registry_with_tsv(
         }
     }
 
-    let summary = register_builtin_bands_with_msvcp(mut reg, fmode_va, byte_reverse_table_va)?
+    let summary = register_builtin_bands_full(mut reg, fmode_va, byte_reverse_table_va, crt_data, sdk_version_va)?
     let full_summary = RegistryInitSummary {
         ntdll_count: summary.ntdll_count
         kernel32_count: summary.kernel32_count
@@ -419,10 +464,20 @@ priv fn populate_dll_registry_with_tsv(
 /// Pure registration of all 33 concrete Win32/CRT builtin packages into `reg`
 /// using disjoint dispatch bands. Overwrites any prior builtin forward or stub
 /// for the same `(dll, name)`.
-pub fn register_builtin_bands_with_msvcp(
+priv fn register_builtin_bands_with_msvcp(
     mut reg: win32_abi_core.DllRegistry,
     fmode_va: u64,
     byte_reverse_table_va: u64,
+) -> RegistryInitSummary fails { BandRegisterError } {
+    register_builtin_bands_full(mut reg, fmode_va, byte_reverse_table_va, [], 0u64)?
+}
+
+priv fn register_builtin_bands_full(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    sdk_version_va: u64,
 ) -> RegistryInitSummary fails { BandRegisterError } {
     let ntdll_count = win32_ntdll.register_exports_table(mut reg, BAND_NTDLL_BASE, BAND_STRIDE)
     if ntdll_count != win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
@@ -439,6 +494,16 @@ pub fn register_builtin_bands_with_msvcp(
         reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("_fmode"), .DataPtr(fmode_va))
         fmode_registered = true
     }
+    for de in crt_data {
+        if fmode_va != 0u64 && de.name == "_fmode" && (de.dll == win32_crt.UCRTBASE_DLL_NAME || de.dll == win32_crt.MSVCRT_DLL_NAME) {
+            continue
+        }
+        reg.register_export(de.dll.clone(), .Name(de.name.clone()), .DataPtr(de.va))
+    }
+    // Pre-VC80 `msvcrt.dll` RTTI uses non-`std::` namespace formatting.
+    reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("__RTCastToVoid"), .FnPtr(runner_synth_va(SYNTH_MSVCRT_RT_CAST_TO_VOID)))
+    reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("__RTDynamicCast"), .FnPtr(runner_synth_va(SYNTH_MSVCRT_RT_DYNAMIC_CAST)))
+    reg.register_export(win32_crt.MSVCRT_DLL_NAME, .Name("__RTtypeid"), .FnPtr(runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)))
     try {
         win32_winmm.register_exports_at(mut reg, BAND_WINMM_BASE, BAND_STRIDE)?
     } catch {
@@ -470,7 +535,7 @@ pub fn register_builtin_bands_with_msvcp(
     } catch {
         e => fail BandRegisterError { message: "failed to register win32-com-shell: $e" }
     }
-    register_ext_builtin_bands(mut reg, byte_reverse_table_va)?
+    register_ext_builtin_bands(mut reg, byte_reverse_table_va, sdk_version_va)?
     RegistryInitSummary {
         ntdll_count
         kernel32_count
@@ -490,7 +555,7 @@ pub fn register_builtin_bands_with_msvcp(
 }
 
 /// Canonical list of builtin DLL names synthesized across all 41 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 131] = [
+pub const BUILTIN_DLL_NAMES: [str; 145] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -538,6 +603,16 @@ pub const BUILTIN_DLL_NAMES: [str; 131] = [
     "msvcp140_atomic_wait.dll"
     "msvcp140_codecvt_ids.dll"
     "concrt140.dll"
+    "msvcp_win.dll"
+    "msvcp60.dll"
+    "msvcp80.dll"
+    "msvcp90.dll"
+    "msvcp100.dll"
+    "msvcp110.dll"
+    "msvcp120.dll"
+    "msvcr100.dll"
+    "msvcr110.dll"
+    "msvcr120.dll"
     // win32-crypt32
     "crypt32.dll"
     "wintrust.dll"
@@ -605,6 +680,9 @@ pub const BUILTIN_DLL_NAMES: [str; 131] = [
     "nvngx_dlss.dll"
     "nrd.dll"
     "nri.dll"
+    "amd_fidelityfx_loader_dx12.dll"
+    "sl.interposer.dll"
+    "nvapi64.dll"
     // win32-gdiplus
     "gdiplus.dll"
     "dcomp.dll"
@@ -647,6 +725,7 @@ pub const BUILTIN_DLL_NAMES: [str; 131] = [
     // GPU COM / API shims (Metal 4 backed, headless surface hooks by default)
     "dxgi.dll"
     "d3d12.dll"
+    "d3d12core.dll"
     "d3d11.dll"
     "vulkan-1.dll"
     "d3d9.dll"
@@ -691,17 +770,46 @@ priv fn append_builtin_export(
 /// Register the explicit `port_builtin_pe.ImageExport` catalog for every builtin
 /// DLL on `mapper` so synthesized fake PE export directories mirror `DllRegistry`,
 /// also exporting `concrt140.dll!_Byte_reverse_table` when `byte_reverse_table_va != 0`.
-pub fn register_mapper_builtin_exports_with_msvcp(
+priv fn register_mapper_builtin_exports_with_msvcp(
     mut mapper: port_mapper.ImageMapper,
     fmode_va: u64,
     byte_reverse_table_va: u64,
 ) {
+    register_mapper_builtin_exports_full(mut mapper, fmode_va, byte_reverse_table_va, [], [], 0u64, false)
+}
+
+priv fn msvcrt_export_va(name: str, default_va: u64) -> u64 {
+    if name == "__RTCastToVoid" {
+        return runner_synth_va(SYNTH_MSVCRT_RT_CAST_TO_VOID)
+    }
+    if name == "__RTDynamicCast" {
+        return runner_synth_va(SYNTH_MSVCRT_RT_DYNAMIC_CAST)
+    }
+    if name == "__RTtypeid" {
+        return runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)
+    }
+    default_va
+}
+
+priv fn register_mapper_builtin_exports_full(
+    mut mapper: port_mapper.ImageMapper,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
+) {
     let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
 
-    // 1. ntdll.dll
+    // 1. ntdll.dll (plus `Zw*` aliases mirroring `Nt*` entries)
     for i in 0u64..win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
         let name = win32_ntdll.NTDLL_EXPORT_NAMES[i]
-        append_builtin_export(mut lists, "ntdll.dll", port_builtin_pe.ImageExport.code(name, BAND_NTDLL_BASE + i * BAND_STRIDE))
+        let nt_va = BAND_NTDLL_BASE + i * BAND_STRIDE
+        append_builtin_export(mut lists, "ntdll.dll", port_builtin_pe.ImageExport.code(name, nt_va))
+        if win32_ntdll.zw_alias_for_name(name) is .Some(zw) {
+            append_builtin_export(mut lists, "ntdll.dll", port_builtin_pe.ImageExport.code(zw, nt_va))
+        }
     }
 
     // 2. kernel32.dll + kernelbase.dll
@@ -725,7 +833,11 @@ pub fn register_mapper_builtin_exports_with_msvcp(
             append_builtin_export(mut lists, "ucrtbase.dll", move e)
         }
         if (spec.dll_mask & win32_crt.DLL_MASK_MSVCRT) != 0u8 {
-            let e = if is_fmode_data { port_builtin_pe.ImageExport.data(spec.name, fmode_va) } else { port_builtin_pe.ImageExport.code(spec.name, va) }
+            let e = if is_fmode_data {
+                port_builtin_pe.ImageExport.data(spec.name, fmode_va)
+            } else {
+                port_builtin_pe.ImageExport.code(spec.name, msvcrt_export_va(spec.name, va))
+            }
             append_builtin_export(mut lists, "msvcrt.dll", move e)
         }
         if (spec.dll_mask & win32_crt.DLL_MASK_VCRUNTIME140) != 0u8 {
@@ -734,6 +846,12 @@ pub fn register_mapper_builtin_exports_with_msvcp(
         if (spec.dll_mask & win32_crt.DLL_MASK_VCRUNTIME140_1) != 0u8 {
             append_builtin_export(mut lists, "vcruntime140_1.dll", port_builtin_pe.ImageExport.code(spec.name, va))
         }
+    }
+    for de in crt_data {
+        if fmode_va != 0u64 && de.name == "_fmode" && (de.dll == win32_crt.UCRTBASE_DLL_NAME || de.dll == win32_crt.MSVCRT_DLL_NAME) {
+            continue
+        }
+        append_builtin_export(mut lists, de.dll, port_builtin_pe.ImageExport.data(de.name, de.va))
     }
 
     // 4. winmm.dll
@@ -812,7 +930,7 @@ pub fn register_mapper_builtin_exports_with_msvcp(
     }
 
     // 9..33. Extended non-GPU Win32 packages
-    append_ext_mapper_exports(mut lists, byte_reverse_table_va)
+    append_ext_mapper_exports(mut lists, byte_reverse_table_va, msvcp_data, sdk_version_va, include_msvcp_legacy)
 
     let registered: Set<str> = Set.new()
     for dll in BUILTIN_DLL_NAMES {
@@ -868,6 +986,9 @@ priv fn all_dispatch_vas() -> Vec<u64> {
         out.push(BAND_COM_SHELL_BASE + i * BAND_STRIDE)
     }
     push_ext_dispatch_vas(mut out)
+    for i in 0u64..RUNNER_SYNTH_COUNT {
+        out.push(runner_synth_va(i.to_u32()))
+    }
     out.push(TRAP_HANDLER_VA)
     out
 }

@@ -28,6 +28,7 @@ pub fn main() -> u8 {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -38,9 +39,15 @@ pub fn main() -> u8 {
     } {
         let pool = port_metal4.pool_push()
         defer port_metal4.pool_pop(pool)
+        let activity_tok = port_metal4.begin_latency_critical_activity()
+        defer port_metal4.end_activity(activity_tok)
         let args = std.os.args()
         let env = RunnerEnv.from_host()
         env.allow_base_reexec = true
+        env.net_online = match read_opt_env("PORT_NET_OFFLINE") {
+            .Some(v) => !(parse_env_bool(v) ?? false)
+            .None => true
+        }
         apply_host_bundle_defaults(mut env)
         let out = run_args_streaming(args.view_of(), env)
         out.exit_code

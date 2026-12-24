@@ -17,30 +17,32 @@ priv enum TakeLazy<T> {
     Ready(T)
 }
 
-/// Inline lazily-initialized state slot paired with a reusable `WakeBucket`
-/// (zero heap allocation on `put_lazy` / `notify_one`, zero 50 us polling).
+/// Lazily-initialized state slot (mutex boxed once at startup to keep
+/// `RunnerInner` compact under Blood 0.0.20 `Shared.with` checks) paired with
+/// a reusable `WakeBucket` (zero heap allocation on `put_lazy` / `notify_one`,
+/// zero 50 us polling).
 priv struct LazyCell<T> {
-    mu: std.sync.Mutex<LazySlot<T>>
+    mu: std.sync.Shared<std.sync.Mutex<LazySlot<T>>>
     wake: WakeBucket
 }
 
 priv fn new_lazy_cell<T: std.Portable + std.Storable>(move init: LazySlot<T>) -> LazyCell<T> {
     LazyCell {
-        mu: std.sync.Mutex.new(move init)
+        mu: std.sync.Shared.new_mutex(move init)
         wake: new_wake_bucket()
     }
 }
 
 priv fn close_lazy_cell<T: std.Portable + std.Storable>(move cell: LazyCell<T>) {
     let LazyCell { mu, wake } = cell
-    let _ = std.sync.Mutex.into_inner(move mu)
+    std.sync.Shared.release_mutex(move mu)
     close_wake_bucket(move wake)
 }
 
 priv fn take_lazy_once<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<TakeLazy<T>> needs { port_guest_mem.GuestMemSys } {
-    cell.mu.with { mut slot =>
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
         let raw_tid = port_guest_mem.thr_self_id()
         let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
         match std.mem.replace(mut slot, .Uninit) {
@@ -85,7 +87,7 @@ priv fn put_lazy_staged<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
     staged: view std.sync.Mutex<LazySlot<T>>,
 ) {
-    cell.mu.with { mut slot =>
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
         slot = staged.with { mut src => std.mem.replace(mut src, .Uninit) }
     }
     wake_bucket_notify_one_key(cell.wake, 0u64)
@@ -106,7 +108,7 @@ priv fn put_lazy<T: std.Portable + std.Storable>(
     move val: T,
 ) {
     let staged = std.sync.Mutex.new(LazySlot<T>.Ready(move val))
-    cell.mu.with { mut slot =>
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
         slot = staged.with { mut src => std.mem.replace(mut src, .Uninit) }
     }
     let _ = std.sync.Mutex.into_inner(move staged)
@@ -116,7 +118,7 @@ priv fn put_lazy<T: std.Portable + std.Storable>(
 priv fn release_lazy_uninit<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) {
-    cell.mu.with { mut slot =>
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
         slot = .Uninit
     }
     wake_bucket_notify_one_key(cell.wake, 0u64)
@@ -125,7 +127,7 @@ priv fn release_lazy_uninit<T: std.Portable + std.Storable>(
 priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     cell: view LazyCell<T>,
 ) -> Option<T> {
-    cell.mu.with { mut slot =>
+    std.sync.Shared.with_mutex(cell.mu) { mut slot =>
         match std.mem.replace(mut slot, .Uninit) {
             .Ready(v) => .Some(move v)
             _ => .None
@@ -133,7 +135,7 @@ priv fn take_lazy_opt<T: std.Portable + std.Storable>(
     }
 }
 
-priv fn open_shared_d3d12_com_state() -> Option<win32_d3d12_com.D3d12ComState> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+priv fn open_shared_d3d12_com_state(sdk_version_va: u64) -> Option<win32_d3d12_com.D3d12ComState> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let .Ok(st) = try win32_d3d12_com.D3d12ComState.new() else { return .None }
     let .Ok(dev) = try d3d12_resources.D3d12Device.open_shared() else {
         st.destroy()
@@ -169,6 +171,9 @@ priv fn open_shared_d3d12_com_state() -> Option<win32_d3d12_com.D3d12ComState> n
     })
     st.external_backend = true
     st.adapter_luid_override = luid
+    if sdk_version_va != 0u64 {
+        st.sdk_version_va = sdk_version_va
+    }
     .Some(move st)
 }
 
@@ -178,7 +183,8 @@ priv fn take_or_init_d3d12_com(
     match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d12) }) {
         .Ready(s) => .Some(move s)
         .Init => {
-            let .Some(s) = open_shared_d3d12_com_state() else {
+            let sdk_va = with_meta(h) { mut m => m.sdk_version_page.va() }
+            let .Some(s) = open_shared_d3d12_com_state(sdk_va) else {
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
                 return .None
             }
@@ -243,11 +249,6 @@ priv struct FenceWaitQueue {
     started: bool
     headless_audio_active: bool
     pending: Vec<PendingFenceWait>
-    pso_compilers: Vec<port_metal4.Compiler>
-    pso_disk_init: bool
-    pso_disk_dir: str
-    pso_serializer: port_metal4.PipelineSerializer
-    pso_archives: Vec<port_metal4.Archive>
     pso_compiles: u64
     pso_archive_hits: u64
     pso_lower_ns: u64
@@ -262,11 +263,6 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
         started: false
         headless_audio_active: false
         pending: []
-        pso_compilers: []
-        pso_disk_init: false
-        pso_disk_dir: ""
-        pso_serializer: port_metal4.PipelineSerializer.null()
-        pso_archives: []
         pso_compiles: 0u64
         pso_archive_hits: 0u64
         pso_lower_ns: 0u64
@@ -276,138 +272,33 @@ priv fn new_fence_wait_queue() -> FenceWaitQueue {
     }
 }
 
-priv const MAX_RUNNER_PSO_ARCHIVES: u64 = 16u64
-
-priv fn release_archive_vec(move arcs: Vec<port_metal4.Archive>) needs { port_metal4.Metal4Ffi } {
-    for a in move arcs {
-        if !a.is_null() {
-            port_metal4.release(a.handle())
-        }
-    }
-}
-
-priv fn prune_old_runner_archives(ddir: str) needs { std.sys.Fs } {
-    let .Ok(entries) = (try std.sys.Fs.list(ddir)) else { return }
-    let names: Vec<str> = []
-    for i in 0u64..entries.len() {
-        let name = entries[i].name
-        if (entries[i].kind is .File) && name.starts_with("runner-") && name.ends_with(".mtl4a") {
-            names.push(name.clone())
-        }
-    }
-    if names.len() <= MAX_RUNNER_PSO_ARCHIVES {
-        return
-    }
-    names.sort_by { a, b => std.text.cmp(a, b) }
-    let drop_n = names.len() - MAX_RUNNER_PSO_ARCHIVES
-    for i in 0u64..drop_n {
-        let _ = (try std.sys.Fs.remove(std.path.join(ddir, names[i]))).is_ok()
-    }
-}
-
-priv fn ensure_pso_disk_cache(
+priv fn ensure_runner_pso_cache(
     h: RunnerHandle,
     dev: port_metal4.Device,
-) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
-    let already = with_fence_waits(h) { mut q => q.pso_disk_init }
-    if already { return }
-    let root_opt = with_meta(h) { mut m => m.pso_cache_root.clone() }
-    let ddir = ""
-    let ser = port_metal4.PipelineSerializer.null()
-    let arcs: Vec<port_metal4.Archive> = []
-    if root_opt is .Some(root) && !root.is_empty() && root != "0" {
-        let dir = d3d12_pipeline.pso_archive_device_dir(dev, root)
-        if (try std.sys.Fs.make_dir_all(dir)).is_ok() {
-            ddir = dir.clone()
-            if (try std.sys.Fs.list(dir)) is .Ok(entries) {
-                let names: Vec<str> = []
-                for i in 0u64..entries.len() {
-                    let name = entries[i].name
-                    if (entries[i].kind is .File) && !name.starts_with(".") && name.ends_with(".mtl4a") {
-                        names.push(name.clone())
-                    }
-                }
-                names.sort_by { a, b => std.text.cmp(a, b) }
-                let start = if names.len() > MAX_RUNNER_PSO_ARCHIVES { names.len() - MAX_RUNNER_PSO_ARCHIVES } else { 0u64 }
-                for i in start..names.len() {
-                    if (try port_metal4.Archive.open(dev, std.path.join(dir, names[i]))) is .Ok(arc) {
-                        arcs.push(arc)
-                    }
+) -> Option<metal_core.pipeline.PipelineCache> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let (root_opt, fb_opt, penv) = with_meta(h) { mut m =>
+        (m.pso_cache_root.clone(), m.pso_cache_fallback.clone(), m.pso_env.clone())
+    }
+    let eff_root: Option<str> = match root_opt {
+        .Some(r) if !r.is_empty() && r != "0" => .Some(move r)
+        _ => .None
+    }
+    if eff_root.is_none() && fb_opt.is_none() {
+        return .None
+    }
+    let res = provide { SteamSnapshotEnv(move penv) } {
+        try d3d12_pipeline.ensure_pso_disk_cache(dev, eff_root, fb_opt)
+    }
+    match res {
+        .Ok(cache) => {
+            std.sync.Shared.with(h.inner) { ri =>
+                std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc =>
+                    d3d12_pipeline.apply_global_stage_cache_config(mut sc)
                 }
             }
-            if (try port_metal4.PipelineSerializer.new(dev, port_metal4.SERIALIZER_CAPTURE_BINARIES)) is .Ok(s) {
-                ser = s
-            }
+            .Some(cache)
         }
-    }
-    let dir_box = std.sync.Shared.new_mutex(ddir)
-    let arc_box = std.sync.Shared.new_mutex(move arcs)
-    let kept = with_fence_waits(h) { mut q =>
-        if q.pso_disk_init {
-            false
-        } else {
-            q.pso_disk_init = true
-            q.pso_disk_dir = std.sync.Shared.with_mutex(dir_box) { mut d => d.clone() }
-            q.pso_serializer = ser
-            q.pso_archives = std.sync.Shared.with_mutex(arc_box) { mut a => std.mem.replace(mut a, []) }
-            true
-        }
-    }
-    let leftover = std.sync.Shared.with_mutex(arc_box) { mut a => std.mem.replace(mut a, []) }
-    std.sync.Shared.release_mutex(move arc_box)
-    std.sync.Shared.release_mutex(move dir_box)
-    if !kept {
-        if !ser.is_null() { port_metal4.release(ser.handle()) }
-        release_archive_vec(move leftover)
-    }
-}
-
-priv fn acquire_pso_compile_ctx(
-    h: RunnerHandle,
-    dev: port_metal4.Device,
-) -> (port_metal4.Compiler, port_metal4.PipelineSerializer, Vec<port_metal4.Archive>) needs { port_metal4.Metal4Ffi, std.sys.Fs } {
-    ensure_pso_disk_cache(h, dev)
-    let (pooled, ser, arcs) = with_fence_waits(h) { mut q =>
-        let c = q.pso_compilers.try_pop()
-        let s = if q.pso_serializer.is_null() { port_metal4.PipelineSerializer.null() } else { q.pso_serializer.retain() }
-        let out_a: Vec<port_metal4.Archive> = Vec.with_capacity(q.pso_archives.len())
-        for i in 0u64..q.pso_archives.len() {
-            out_a.push(q.pso_archives[i].retain())
-        }
-        (c, s, out_a)
-    }
-    if pooled is .Some(c) && !c.is_null() {
-        return (c, ser, move arcs)
-    }
-    let created = if !ser.is_null() {
-        match (try port_metal4.Compiler.new_with_serializer(dev, ser, "port-runner-pso")) {
-            .Ok(c) => c
-            .Err(_) => port_metal4.Compiler.null()
-        }
-    } else {
-        match (try port_metal4.Compiler.new(dev)) {
-            .Ok(c) => c
-            .Err(_) => port_metal4.Compiler.null()
-        }
-    }
-    (created, ser, move arcs)
-}
-
-priv fn release_pso_compiler(
-    h: RunnerHandle,
-    comp: port_metal4.Compiler,
-) needs { port_metal4.Metal4Ffi } {
-    if comp.is_null() { return }
-    let kept = with_fence_waits(h) { mut q =>
-        if q.pso_compilers.len() < 16u64 {
-            q.pso_compilers.push(comp)
-            true
-        } else {
-            false
-        }
-    }
-    if !kept {
-        port_metal4.release(comp.handle())
+        .Err(_) => .None
     }
 }
 
@@ -512,7 +403,7 @@ priv fn notify_headless_audio_started(h: RunnerHandle) needs { port_metal4.Metal
 
 priv fn run_fence_watcher(
     h: RunnerHandle,
-) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_audio.CoreAudioSys, std.sys.Clock } {
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_audio.CoreAudioSys, std.sys.Clock, std.sys.Fs } {
     let last_audio_ns: u64 = 0u64
     loop {
         let exiting = is_process_exiting(h)
@@ -536,6 +427,7 @@ priv fn run_fence_watcher(
         if exiting {
             return
         }
+        maybe_tick_aot_bg(h)
         let still_audio = audio_active
         if audio_active {
             let now = std.sys.Clock.now()
@@ -719,22 +611,16 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.shader) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let (comp, ser, arcs) = acquire_pso_compile_ctx(h, mtl_dev)
-                defer {
-                    if !comp.is_null() { release_pso_compiler(h, comp) }
-                    if !ser.is_null() { port_metal4.release(ser.handle()) }
-                    release_archive_vec(move arcs)
-                }
-                let built = if comp.is_null() {
-                    try {
+                let pso_cache = ensure_runner_pso_cache(h, mtl_dev)
+                let built = match pso_cache {
+                    .Some(cache) => std.sync.Shared.with(h.inner) { ri =>
+                        try d3d12_pipeline.ComputePipeline.create_with_disk_cache(
+                            mtl_dev, cache, ri.ext.stage_cache, desc,
+                        )
+                    }
+                    .None => try {
                         let p = d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)?
                         (move p, d3d12_pipeline.PsoBuildStats.zero())
-                    }
-                } else {
-                    std.sync.Shared.with(h.inner) { ri =>
-                        try d3d12_pipeline.ComputePipeline.create_v2_cached(
-                            mtl_dev, comp, arcs.view_of(), ser, ri.ext.stage_cache, desc,
-                        )
                     }
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
@@ -774,22 +660,16 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             } else {
                 if trace { nbytes = shader_source_bytes(desc.vs) }
                 let t0 = if trace { std.sys.Clock.now() } else { 0u64 }
-                let (comp, ser, arcs) = acquire_pso_compile_ctx(h, mtl_dev)
-                defer {
-                    if !comp.is_null() { release_pso_compiler(h, comp) }
-                    if !ser.is_null() { port_metal4.release(ser.handle()) }
-                    release_archive_vec(move arcs)
-                }
-                let built = if comp.is_null() {
-                    try {
+                let pso_cache = ensure_runner_pso_cache(h, mtl_dev)
+                let built = match pso_cache {
+                    .Some(cache) => std.sync.Shared.with(h.inner) { ri =>
+                        try d3d12_pipeline.GraphicsPipeline.create_with_disk_cache(
+                            mtl_dev, cache, ri.ext.stage_cache, .None, desc,
+                        )
+                    }
+                    .None => try {
                         let p = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)?
                         (move p, d3d12_pipeline.PsoBuildStats.zero())
-                    }
-                } else {
-                    std.sync.Shared.with(h.inner) { ri =>
-                        try d3d12_pipeline.GraphicsPipeline.create_v2_cached(
-                            mtl_dev, comp, arcs.view_of(), ser, ri.ext.stage_cache, desc,
-                        )
                     }
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
@@ -1206,7 +1086,7 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
         []
     }
     let dxgi_pres: u32 = std.sync.Shared.with(h.inner) { ri =>
-        ri.ext.dxgi.mu.with { mut slot =>
+        std.sync.Shared.with_mutex(ri.ext.dxgi.mu) { mut slot =>
             match slot {
                 .Ready(st) => st.global_presents
                 _ => 0u32
@@ -1214,10 +1094,10 @@ priv fn emit_gpu_and_call_summary(h: RunnerHandle) needs { OutputSink } {
         }
     }
     let audio_init: bool = std.sync.Shared.with(h.inner) { ri =>
-        ri.ext.audio.mu.with { mut slot => slot is .Ready(_) }
+        std.sync.Shared.with_mutex(ri.ext.audio.mu) { mut slot => slot is .Ready(_) }
     }
     let d3d_line: str = std.sync.Shared.with(h.inner) { ri =>
-        ri.ext.d3d12.mu.with { mut slot =>
+        std.sync.Shared.with_mutex(ri.ext.d3d12.mu) { mut slot =>
             match slot {
                 .Ready(st) => match st.backend {
                     .Some(be) => {
@@ -1317,7 +1197,7 @@ priv fn destroy_ext_states(
         }
         .None => if move d3d12_opt is .Some(d3d12_st) { d3d12_st.destroy() }
     }
-    let (flush_compiles, flush_dir, flush_ser, flush_arcs, flush_comps) = e.fence_waits.with { mut q =>
+    e.fence_waits.with { mut q =>
         let leftover = std.mem.replace(mut q.pending, [])
         for item in move leftover {
             let ev = item.event
@@ -1327,39 +1207,8 @@ priv fn destroy_ext_states(
             q.wake_sem.release()
             q.wake_sem = port_metal4.Semaphore.null()
         }
-        let comps = std.mem.replace(mut q.pso_compilers, [])
-        let arcs = std.mem.replace(mut q.pso_archives, [])
-        let ser = q.pso_serializer
-        q.pso_serializer = port_metal4.PipelineSerializer.null()
-        let dir = q.pso_disk_dir.clone()
-        q.pso_disk_dir = ""
-        let compiles = q.pso_compiles
-        q.pso_compiles = 0u64
-        (compiles, move dir, ser, move arcs, move comps)
     }
-    for c in move flush_comps {
-        if !c.is_null() {
-            port_metal4.release(c.handle())
-        }
-    }
-    if flush_compiles > 0u64 && !flush_ser.is_null() && !flush_dir.is_empty() {
-        let ts = std.sync.wait_clock_ns()
-        let tmp = std.path.join(flush_dir, ".tmp-runner-$ts.mtl4a")
-        let dst = std.path.join(flush_dir, "runner-$ts.mtl4a")
-        if (try flush_ser.write_to_path(tmp)).is_ok() {
-            if (try std.sys.Fs.rename(tmp, dst)).is_err() {
-                let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-            } else {
-                prune_old_runner_archives(flush_dir)
-            }
-        } else {
-            let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-        }
-    }
-    if !flush_ser.is_null() {
-        port_metal4.release(flush_ser.handle())
-    }
-    release_archive_vec(move flush_arcs)
+    let _ = (try d3d12_pipeline.flush_pso_archive()).is_ok()
     std.sync.Shared.with_mutex(e.stage_cache) { mut sc => sc.close() }
     if take_lazy_opt(e.audio_com) is .Some(st) { destroy_audio_com(mut st) }
     if take_lazy_opt(e.audio) is .Some(st) { st.destroy() }
@@ -1600,6 +1449,125 @@ priv layer RunnerMsvcpCallbackRunner(
     }
 }
 
+priv layer RunnerMsvcpHostHooks(
+    move h: RunnerHandle,
+): win32_msvcp.MsvcpHostHooks needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 {
+        win32_crt.CrtAllocator.alloc(bytes, zero)
+    }
+
+    fn heap_free(ptr: u64) -> bool {
+        win32_crt.CrtAllocator.free(ptr)
+    }
+
+    fn current_exception_record() -> u64 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let va = match win32_crt.crt_cxx_peek_active_exception(crt) {
+                .Some(a) => a.exc_rec_va
+                .None => 0u64
+            }
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            va
+        } else {
+            0u64
+        }
+    }
+
+    fn uncaught_exceptions() -> u32 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let n = win32_crt.crt_uncaught_exceptions(crt)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+            if n > 0i32 { n.cast_unsigned() } else { 0u32 }
+        } else {
+            0u32
+        }
+    }
+
+    fn resolve_image_base(va: u64) -> u64 {
+        let crt_base = if va != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                let b = win32_crt.crt_resolve_module_base(crt, va)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                b
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        eh_resolve_module_base_for_addr(h, va, crt_base)
+    }
+
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { win32_msvcp.CallbackError } {
+        if fn_va == 0u64 { fail .Unavailable }
+        match invoke_guest_callback(h, fn_va, rcx, rdx, r8, r9) {
+            .Ok(v) => v
+            .Err(_) => fail .Unavailable
+        }
+    }
+}
+
+priv layer RunnerMsvcpThreadSpawnHook(
+    move h: RunnerHandle,
+): win32_msvcp.ThreadSpawnHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn spawn(entry_va: u64, arg: u64) -> (u64, u32) fails { win32_msvcp.ThreadSpawnError } {
+        if entry_va == 0u64 { fail .Invalid }
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size: 0u64
+            start_va: entry_va
+            param: arg
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        if th == 0u64 { fail .Failed }
+        let tid = with_meta(h) { mut m =>
+            match m.threads.get_cloned(th) {
+                .Some(info) => info.tid
+                .None => 0u32
+            }
+        }
+        (th, tid)
+    }
+
+    fn join(handle: u64, tid: u32) -> i32 fails { win32_msvcp.ThreadSpawnError } {
+        let cur_tid = win32_kernel32.get_current_thread_id()
+        if tid != 0u32 && tid == cur_tid { fail .Busy }
+        let th = if handle != 0u64 { handle } else if tid != 0u32 { open_guest_thread(h, tid) } else { 0u64 }
+        if th == 0u64 || !is_thread_handle(th) { fail .Invalid }
+        let self_check = with_meta(h) { mut m =>
+            match m.threads.get_cloned(th) {
+                .Some(info) => info.tid == cur_tid
+                .None => false
+            }
+        }
+        if self_check { fail .Busy }
+        match wait_single_unlocked(h, th, INFINITE_MS, 0u32) {
+            .Done(0u32) => {}
+            _ => fail .Failed
+        }
+        let exit_code: u32 = with_meta(h) { mut m =>
+            match m.threads.get_cloned(th) {
+                .Some(info) => if info.exited { info.exit_code } else { 0u32 }
+                .None => 0u32
+            }
+        }
+        let _ = close_thread_handle(h, th)
+        exit_code.cast_signed()
+    }
+
+    fn detach(handle: u64, tid: u32) fails { win32_msvcp.ThreadSpawnError } {
+        let th = if handle != 0u64 { handle } else if tid != 0u32 { open_guest_thread(h, tid) } else { 0u64 }
+        if th == 0u64 || !is_thread_handle(th) { fail .Invalid }
+        if close_thread_handle(h, th) == 0u32 { fail .Invalid }
+    }
+}
+
 priv layer RunnerDInputCallback(
     move h: RunnerHandle,
 ): win32_dinput.DInputCallback needs { RunnerHostServices, RunnerBaseLayers } {
@@ -1767,6 +1735,7 @@ priv layer SteamSnapshotEnv(move vars: Vec<(str, str)>): std.sys.Env {
 priv fn dispatch_ext_target(
     h: RunnerHandle,
     target: DispatchTarget,
+    raw_target_va: u64,
     rcx: u64,
     rdx: u64,
     r8: u64,
@@ -1780,10 +1749,120 @@ priv fn dispatch_ext_target(
     let x3 = cpu.xmm_get(3u8).0
 
     match target {
+        .Msvcp(va) => dispatch_ext_msvcp(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
         .Dxgi(_) | .D3d12(_) | .D3d11(_) | .Vulkan(_) | .D3d9(_) | .OpenGl32(_) => {
             dispatch_ext_gpu(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         }
         _ => dispatch_ext_core(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+    }
+}
+
+priv fn dispatch_ext_msvcp(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    // Intercept `_Thrd_{start,create,join,detach}` before taking `h.ext.msvcp`
+    // so joining a guest thread that calls into MSVCP cannot deadlock.
+    if win32_msvcp.export_id_from_token(va) is .Some(thrd_id) {
+        if thrd_id == win32_msvcp.EXP_THRD_START || thrd_id == win32_msvcp.EXP_THRD_CREATE {
+            let rc = provide { RunnerMsvcpThreadSpawnHook(share_runner_handle(h)) } {
+                win32_msvcp.thrd_start_with_hook(rcx, rdx, r8)
+            }
+            return .Continue { rax: rc.cast_unsigned().to_u64() }
+        }
+        if thrd_id == win32_msvcp.EXP_THRD_JOIN {
+            let rc = provide { RunnerMsvcpThreadSpawnHook(share_runner_handle(h)) } {
+                win32_msvcp.thrd_join_with_hook(rcx, rdx)
+            }
+            return .Continue { rax: rc.cast_unsigned().to_u64() }
+        }
+        if thrd_id == win32_msvcp.EXP_THRD_DETACH {
+            let rc = provide { RunnerMsvcpThreadSpawnHook(share_runner_handle(h)) } {
+                win32_msvcp.thrd_detach_with_hook(rcx)
+            }
+            return .Continue { rax: rc.cast_unsigned().to_u64() }
+        }
+    }
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.msvcp) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp.MsvcpState.default_new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.msvcp) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    let (xf0_lo, xf0_hi) = cpu.xmm_get(0u8)
+    let (xf1_lo, xf1_hi) = cpu.xmm_get(1u8)
+    let (xf2_lo, xf2_hi) = cpu.xmm_get(2u8)
+    frame.xmm[0] = xf0_lo
+    frame.xmm[1] = xf0_hi
+    frame.xmm[2] = xf1_lo
+    frame.xmm[3] = xf1_hi
+    frame.xmm[4] = xf2_lo
+    frame.xmm[5] = xf2_hi
+    let stack_args_va = std.u64.wrapping_add(rsp, 0x20u64)
+    let out_opt = provide {
+        RunnerMsvcpCallbackRunner(share_runner_handle(h)),
+        RunnerMsvcpHostHooks(share_runner_handle(h)),
+        RunnerMsvcpThreadSpawnHook(share_runner_handle(h)),
+        win32_msvcp.TaskSpawnHook.Inline,
+    } {
+        win32_msvcp.dispatch_msvcp_any_frame(mut st, va, mut frame, stack_args_va)
+    }
+    let pending_exc: Option<win32_msvcp.MsvcpPendingException> = if out_opt is .Some(.Throw { .. }) {
+        win32_msvcp.take_pending_exception(mut st)
+    } else {
+        .None
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
+    match move out_opt {
+        .Some(.Return(v)) => {
+            cpu.xmm_set(0u8, frame.xmm[0], frame.xmm[1])
+            .Continue { rax: v }
+        }
+        .Some(.Throw { kind, msg }) => {
+            if move pending_exc is .Some(pe) {
+                let ea: [u64; 15] = [0u64; 15]
+                ea[0] = pe.param0
+                ea[1] = pe.object_va
+                ea[2] = pe.throw_info_va
+                ea[3] = pe.image_base
+                let nparams = if pe.num_params > 4u32 { 4u32 } else { pe.num_params }
+                let exc_addr = if pe.code == win32_abi_core.CXX_EXCEPTION {
+                    eh_inc_processing_throw(h)
+                    0u64
+                } else {
+                    raw_target_va
+                }
+                return provide { RunnerGuestDispatch(h) } {
+                    dispatch_guest_exception_at(h, mut cpu, pe.code, pe.flags, nparams, ea, exc_addr)
+                }
+            }
+            let lbl = dispatch_target_label(target)
+            emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
+        }
+        .Some(.Unsupported { symbol }) => {
+            log_unimpl_once(h, "msvcp140.dll!$symbol", "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
+        }
+        .None => finish_opt_u64(h, target, .None)
     }
 }
 
@@ -1920,68 +1999,25 @@ priv fn dispatch_ext_core(
                 .None => finish_opt_u64(h, target, .None)
             }
         }
-        .Msvcp(va) => {
-            let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.msvcp) }) {
-                .Ready(s) => move s
-                .Init => {
-                    let .Ok(s) = try win32_msvcp.MsvcpState.default_new() else {
-                        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.msvcp) }
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp init failed" })
-                    }
-                    move s
-                }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
-            }
-            if win32_msvcp.dispatch_pmr_vcall(mut st, va, rcx, rdx, r8, r9) is .Some(pmr_out) {
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
-                return match move pmr_out {
-                    .Return(v) => .Continue { rax: v }
-                    .Throw { kind, msg } => {
-                        emit_stderr_line("UNHANDLED_EXCEPTION msvcp PMR $kind: $msg")
-                        .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
-                    }
-                    .Unsupported { symbol } => {
-                        log_unimpl_once(h, "msvcp140.dll!$symbol", "")
-                        .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
-                    }
-                }
-            }
-            let .Some(id) = win32_msvcp.export_id_from_token(va) else {
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
-                return finish_opt_u64(h, target, .None)
-            }
-            if id == win32_msvcp.EXP_SMF_HYPOT3 || id == win32_msvcp.EXP_SMF_HYPOT3F {
-                let name = win32_msvcp.MSVCP_EXPORTS[id.to_u64()].name
-                let frame = port_guest_mem.CallFrame.zero()
-                frame.xmm[0] = x0
-                frame.xmm[2] = x1
-                frame.xmm[4] = x2
-                let out = win32_msvcp.dispatch_msvcp_frame(mut st, name, mut frame, 0u64)
-                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
-                if out is .Return(_) {
-                    cpu.xmm_set(0u8, frame.xmm[0], frame.xmm[1])
-                    return .Continue { rax: 0u64 }
-                }
-                return finish_opt_u64(h, target, .None)
-            }
-            let args = win32_msvcp.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let out = provide { RunnerMsvcpCallbackRunner(share_runner_handle(h)) } {
-                win32_msvcp.dispatch_msvcp_by_id_with_callbacks(mut st, id, args)
-            }
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
-            match move out {
-                .Return(v) => .Continue { rax: v }
-                .Throw { kind, msg } => {
-                    let lbl = dispatch_target_label(target)
-                    emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
-                    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
-                }
-                .Unsupported { symbol } => {
-                    log_unimpl_once(h, "msvcp140.dll!$symbol", "")
-                    .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp140.dll!$symbol" })
-                }
-            }
-        }
+        _ => dispatch_ext_core_crypto(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+    }
+}
+
+priv fn dispatch_ext_core_crypto(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    match target {
         .Crypt32(va) => {
             let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.crypt32) }) {
                 .Ready(s) => {
@@ -2005,16 +2041,41 @@ priv fn dispatch_ext_core(
             finish_opt_u64(h, target, res)
         }
         .CryptExtra(va) => {
+            let needs_c32 = win32_crypt_extra.va_needs_crypt32(va)
+            let c32_opt: Option<win32_crypt32.Crypt32State> = if needs_c32 {
+                // Canonical lock order: `crypt32` before `crypt_extra`.
+                match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.crypt32) }) {
+                    .Ready(s) => .Some(move s)
+                    .Init => .Some(win32_crypt32.Crypt32State.new())
+                    .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crypt32" })
+                }
+            } else {
+                .None
+            }
             let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.crypt_extra) }) {
                 .Ready(s) => move s
-                .Init => win32_crypt_extra.CryptExtraState.new()
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crypt-extra" })
+                .Init => win32_crypt_extra.CryptExtraState.new_shared()
+                .Busy => {
+                    if move c32_opt is .Some(c32) {
+                        put_lazy_with(h, move c32) { ri_h, sg_h => put_lazy_staged(ri_h.ext.crypt32, sg_h) }
+                    }
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crypt-extra" })
+                }
             }
             let args = win32_crypt_extra.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
             let res = provide { win32_crypt_extra.DpapiKeyHook.Ephemeral } {
-                win32_crypt_extra.dispatch_va(mut st, va, args)
+                if std.mem.take(mut c32_opt) is .Some(c32) {
+                    let r = win32_crypt_extra.dispatch_va_with_crypt32(mut st, mut c32, va, args)
+                    c32_opt = .Some(move c32)
+                    r
+                } else {
+                    win32_crypt_extra.dispatch_va(mut st, va, args)
+                }
             }
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.crypt_extra, sg_h) }
+            if move c32_opt is .Some(c32) {
+                put_lazy_with(h, move c32) { ri_h, sg_h => put_lazy_staged(ri_h.ext.crypt32, sg_h) }
+            }
             finish_opt_u64(h, target, res)
         }
         .Cabinet(va) => {
@@ -2039,11 +2100,21 @@ priv fn dispatch_ext_core(
                 .Init => win32_net.NetState.new()
                 .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-net" })
             }
-            let res = provide {
-                win32_net.HttpTransport.Offline,
-                win32_net.DnsResolver.Offline,
-            } {
-                win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+            let online = with_meta(h) { mut m => m.net_online }
+            let res = if online {
+                provide {
+                    win32_net.HttpTransport.System,
+                    win32_net.DnsResolver.System,
+                } {
+                    win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+                }
+            } else {
+                provide {
+                    win32_net.HttpTransport.Offline,
+                    win32_net.DnsResolver.Offline,
+                } {
+                    win32_net.dispatch_net_id(mut st, va, rcx, rdx, r8, r9, rsp)
+                }
             }
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.net, sg_h) }
             finish_opt_u64(h, target, res)
@@ -2058,6 +2129,25 @@ priv fn dispatch_ext_core(
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.wldap32, sg_h) }
             finish_opt_u64(h, target, res)
         }
+        _ => dispatch_ext_core_sys(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+    }
+}
+
+priv fn dispatch_ext_core_sys(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    match target {
         .Steam(va) => {
             let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.steam) }) {
                 .Ready(s) => move s
@@ -2116,7 +2206,37 @@ priv fn dispatch_ext_core(
         .SystemMisc(va) => {
             let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.system_misc) }) {
                 .Ready(s) => move s
-                .Init => win32_system_misc.SystemMiscState.new()
+                .Init => {
+                    let s = win32_system_misc.SystemMiscState.new()
+                    if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+                        if (try win32_dxgi.AdapterInfo.from_device(dev)) is .Ok(ai) {
+                            win32_system_misc.SystemMiscState.set_dxcore_adapter(mut s, win32_system_misc.DxCoreAdapterInfo {
+                                description: ai.description.clone()
+                                instance_luid: ai.adapter_luid
+                                driver_version: ai.driver_version
+                                vendor_id: ai.vendor_id
+                                device_id: ai.device_id
+                                sub_sys_id: ai.sub_sys_id
+                                sub_vendor_id: 0u32
+                                revision: ai.revision
+                                kmd_model_version: 2700u32
+                                compute_preemption: ai.compute_preemption.to_u16()
+                                graphics_preemption: ai.graphics_preemption.to_u16()
+                                dedicated_adapter_memory: ai.dedicated_video_memory
+                                dedicated_system_memory: ai.dedicated_system_memory
+                                shared_system_memory: ai.shared_system_memory
+                                current_usage: ai.current_usage
+                                acg_compatible: true
+                                is_hardware: true
+                                is_integrated: ai.unified_memory
+                                is_detachable: false
+                                present: ai.present
+                            })
+                        }
+                        dev.destroy()
+                    }
+                    move s
+                }
                 .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-system-misc" })
             }
             let args = win32_system_misc.Win64Args.from_regs(rcx, rdx, r8, r9, rsp)
@@ -2434,6 +2554,605 @@ priv fn dispatch_ext_media_input(
     }
 }
 
+priv fn try_take_ready_d3d11(
+    h: RunnerHandle,
+) -> Option<win32_d3d11.D3d11State> needs { port_guest_mem.GuestMemSys } {
+    match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d11) }) {
+        .Ready(s) => .Some(move s)
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d11) }
+            .None
+        }
+        .Busy => .None
+    }
+}
+
+priv fn reacquire_dxgi_d3d12(
+    h: RunnerHandle,
+) -> Option<(win32_dxgi.DxgiState, win32_d3d12_com.D3d12ComState, win32_d3d12_com.D3d12Backend)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let dxgi_st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.dxgi) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
+            return .None
+        }
+        .Busy => return .None
+    }
+    let d3d12_st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d12) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
+            put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+            return .None
+        }
+        .Busy => {
+            put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+            return .None
+        }
+    }
+    let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
+        put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+        return .None
+    }
+    .Some((move dxgi_st, move d3d12_st, move be))
+}
+
+priv fn close_dxgi_waitable(
+    h: RunnerHandle,
+    wh: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let ev_opt = with_meta(h) { mut m => m.dxgi_waitables.remove(wh) }
+    let .Some(ev) = ev_opt else { return false }
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let _ = win32_ntdll.nt_close(mut nt, ev)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        notify_sync_handle(h, ev)
+    }
+    true
+}
+
+priv fn dispatch_ext_dxgi(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    // Route DXGI calls on D3D11-owned COM objects without lazily creating D3D11.
+    if rcx != 0u64 {
+        if try_take_ready_d3d11(h) is .Some(d11) {
+            if d11.owns_dxgi_object(rcx) {
+                let d11_args = win32_d3d11.Win64Args.from_host_call_xmm(
+                    rcx, rdx, r8, r9, rsp,
+                    low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+                )
+                let d11_res = provide { RunnerDxgiSurfaceHook(share_runner_handle(h)) } {
+                    win32_d3d11.dispatch_dxgi_va_with_surface(mut d11, va, d11_args)
+                }
+                let d11_evs = d11.drain_pending_dxgi_events()
+                put_lazy_with(h, move d11) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
+                for evh in d11_evs {
+                    signal_nt_event(h, evh)
+                }
+                return finish_opt_u64(h, target, d11_res)
+            }
+            put_lazy_with(h, move d11) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
+        }
+    }
+    // Strict lock order: `dxgi` -> `d3d12` (`.D3d12` never acquires `dxgi`).
+    let dxgi_slot = std.sync.Shared.with(h.inner) { ri_h => take_lazy(ri_h.ext.dxgi) }
+    let dxgi_ready: Option<win32_dxgi.DxgiState> = match move dxgi_slot {
+        .Ready(s) => .Some(move s)
+        .Init => .None
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dxgi" })
+    }
+    let .Some(d3d12_st) = take_or_init_d3d12_com(h) else {
+        match move dxgi_ready {
+            .Some(s) => put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+            .None => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
+        }
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 shared Metal 4 device unavailable" })
+    }
+    let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
+        put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        match move dxgi_ready {
+            .Some(s) => put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+            .None => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
+        }
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 backend missing" })
+    }
+    let dxgi_st = match move dxgi_ready {
+        .Some(s) => move s
+        .None => {
+            let adapter = (try win32_dxgi.AdapterInfo.from_device(be.dev)).ok()
+                ?? win32_dxgi.AdapterInfo.default_headless()
+            if adapter.adapter_luid != 0u64 {
+                be.adapter_luid = adapter.adapter_luid
+                d3d12_st.adapter_luid_override = adapter.adapter_luid
+            }
+            let .Ok(state) = try win32_dxgi.DxgiState.new(move adapter) else {
+                d3d12_st.backend = .Some(move be)
+                put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi state init failed" })
+            }
+            move state
+        }
+    }
+    let args = win32_dxgi.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let sc_present_va = win32_dxgi.com_slot_va(.SwapChain, 8u64)
+    let sc_present1_va = win32_dxgi.com_slot_va(.SwapChain, 22u64)
+    let sc_resize_buffers_va = win32_dxgi.com_slot_va(.SwapChain, 13u64)
+    let sc_resize_buffers1_va = win32_dxgi.com_slot_va(.SwapChain, 39u64)
+    let blitted_sc: Option<d3d12_resources.SwapchainId> = .None
+    let prep_opt: Option<d3d12_cmdlist.PreparedPresent> = .None
+    let prep_sc_id: Option<d3d12_resources.SwapchainId> = .None
+    if va == sc_present_va || va == sc_present1_va {
+        let sync_interval = (rdx & 0xFFFF_FFFFu64).to_u32()
+        let p_flags = (r8 & 0xFFFF_FFFFu64).to_u32()
+        let params_ok = va == sc_present_va || r9 != 0u64
+        if params_ok && sync_interval <= d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL && (p_flags & d3d12_resources.DXGI_PRESENT_TEST) == 0u32 {
+            if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
+                if dxgi_st.swapchain_queue_and_hwnd(rcx) is .Some((q_va, _hwnd)) {
+                    if d3d12_st.queue_id(q_va) is .Some(qid) {
+                        match (try be.cmd.prepare_present_blit(be.dev, qid, sc_id)) {
+                            .Ok(.Some(prep)) => {
+                                prep_opt = .Some(move prep)
+                                prep_sc_id = .Some(sc_id)
+                            }
+                            .Ok(.None) => {}
+                            .Err(e) => {
+                                if meta_is_verbose(h) {
+                                    emit_stderr_line("warning: DXGI prepare present blit failed: ${std.text.show(e)}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if move prep_opt is .Some(prep) {
+        d3d12_st.backend = .Some(move be)
+        put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+        put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+        let ad_res = try d3d12_cmdlist.acquire_prepared_drawable(prep)
+        let .Some((dx2, d12_2, be2)) = reacquire_dxgi_d3d12(h) else {
+            prep.release()
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 re-acquire failed after Present" })
+        }
+        dxgi_st = move dx2
+        d3d12_st = move d12_2
+        be = move be2
+        match move ad_res {
+            .Ok(.Some(ad)) => {
+                match (try be.cmd.finish_present_blit(mut be.dev, move prep, ad)) {
+                    .Ok(true) => blitted_sc = prep_sc_id
+                    .Ok(false) => {}
+                    .Err(e) => {
+                        if meta_is_verbose(h) {
+                            emit_stderr_line("warning: DXGI finish present blit failed: ${std.text.show(e)}")
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {
+                prep.release()
+            }
+            .Err(e) => {
+                prep.release()
+                if meta_is_verbose(h) {
+                    emit_stderr_line("warning: DXGI acquire drawable failed: ${std.text.show(e)}")
+                }
+            }
+        }
+    }
+    if va == sc_resize_buffers_va || va == sc_resize_buffers1_va {
+        if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
+            dxgi_st.set_external_buffer_refs(sc_id.to_raw(), 0u32)
+        }
+    }
+    let d3d12_box: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>> =
+        std.sync.Shared.new_mutex(.Some(move d3d12_st))
+    let res = provide {
+        RunnerDxgiSurfaceHook(share_runner_handle(h)),
+        RunnerDxgiResourceHook(std.sync.Shared.share(d3d12_box)),
+    } {
+        win32_dxgi.dispatch_va(mut dxgi_st, mut be.dev, va, args)
+    }
+    if blitted_sc is .Some(sc_id) {
+        if !(res is .Some(0u64)) {
+            let _ = (try be.dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+        }
+    }
+    if res is .Some(0u64) {
+        let fac_create_sc_va = win32_dxgi.com_slot_va(.Factory, 10u64)
+        let fac_create_sc_hwnd_va = win32_dxgi.com_slot_va(.Factory, 15u64)
+        let pp_sc_va: u64 = if va == fac_create_sc_va {
+            r9
+        } else if va == fac_create_sc_hwnd_va {
+            x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
+        } else {
+            0u64
+        }
+        if pp_sc_va != 0u64 {
+            let sc_va = (try port_guest_mem.rd_u64(pp_sc_va)).ok() ?? 0u64
+            if sc_va != 0u64 {
+                if dxgi_st.swapchain_id(sc_va) is .Some(sc_id) {
+                    if dxgi_st.swapchain_queue_and_hwnd(sc_va) is .Some((q_va, hwnd)) {
+                        if q_va != 0u64 {
+                            let _ = dxgi_st.set_swapchain_device(sc_va, q_va)
+                        }
+                        let layer_raw = lookup_host_window_layer(h, hwnd)
+                        if layer_raw != 0u64 {
+                            if (try be.dev.swapchain_attach_layer(sc_id, layer_raw)) is .Err(e) {
+                                if meta_is_verbose(h) {
+                                    emit_stderr_line("warning: swapchain_attach_layer failed: ${std.text.show(e)}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dev_addrefs = dxgi_st.drain_pending_device_addrefs()
+    let waitables = dxgi_st.drain_pending_waitables()
+    let waitable_closes = dxgi_st.drain_pending_waitable_closes()
+    let resizes = dxgi_st.drain_pending_resizes()
+    let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
+    close_d3d12_com_box(move d3d12_box)
+    if move back_st_opt is .Some(back_st) {
+        for dv in dev_addrefs {
+            let _ = win32_d3d12_com.com_add_ref(mut back_st, dv)
+        }
+        back_st.backend = .Some(move be)
+        put_lazy_with(h, move back_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+    } else {
+        be.cmd.destroy()
+        be.psos.destroy()
+        be.dev.destroy()
+        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
+    }
+    put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
+    for req in waitables {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let ev = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let eh = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 1u32, 0u64)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                eh
+            } else {
+                0u64
+            }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if ev != 0u64 {
+                with_meta(h) { mut m => m.dxgi_waitables.insert(req.handle, ev) }
+            }
+        }
+    }
+    for wh in waitable_closes {
+        let _ = close_dxgi_waitable(h, wh)
+    }
+    for rz in resizes {
+        maybe_resize_host_window(h, rz.hwnd, rz.width, rz.height)
+        if rz.hwnd != 0u64 {
+            let lparam = (rz.width & 0xFFFFu32).to_u64() | ((rz.height & 0xFFFFu32).to_u64() << 16u32)
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let _ = win32_user_gdi_advapi.post_message_w(mut uga.user32, rz.hwnd, 0x0005u32, 0u64, lparam)
+                put_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_slot_staged(ri_h.uga, sg_h) }
+            }
+        }
+    }
+    if meta_trace_gpu(h) {
+        if va == sc_present_va || va == sc_present1_va {
+            let n = std.sync.Shared.with(h.inner) { ri =>
+                ri.atomics.gpu_presents.fetch_add(1u64, .Relaxed) + 1u64
+            }
+            if n <= 15u64 || (n % 30u64) == 0u64 {
+                emit_stderr_line("[gpu] DXGI Present #$n hr=${win32_abi_core.format_hex_u64(res ?? 0u64)}")
+            }
+        } else if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
+            let off = (va - win32_dxgi.DISPATCH_BASE) / win32_dxgi.DISPATCH_STRIDE
+            log_gpu_err_once(h, "dxgi#$off", v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)}")
+        }
+    }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_d3d12(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if va == win32_d3d12_com.com_slot_va(.Fence, 9u64) {
+        return dispatch_d3d12_set_event_on_completion(h, rcx, rdx, r8)
+    }
+    if va == win32_d3d12_com.com_slot_va(.Device, 11u64) {
+        return dispatch_d3d12_create_pso_unlocked(h, va, .Compute, rcx, rdx, r8, r9, cpu.rip)
+    }
+    if va == win32_d3d12_com.com_slot_va(.Device, 10u64) {
+        return dispatch_d3d12_create_pso_unlocked(h, va, .Graphics, rcx, rdx, r8, r9, cpu.rip)
+    }
+    if va == win32_d3d12_com.com_slot_va(.Device, 47u64) {
+        return dispatch_d3d12_create_pso_unlocked(h, va, .Stream, rcx, rdx, r8, r9, cpu.rip)
+    }
+    let .Some(st) = take_or_init_d3d12_com(h) else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
+    }
+    let args = win32_d3d12_com.Win64Args.from_host_call_xmm(
+        rcx, rdx, r8, r9, rsp,
+        low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+    )
+    let trace = meta_trace_gpu(h)
+    let is_pso = va == win32_d3d12_com.com_slot_va(.Device, 10u64)
+        || va == win32_d3d12_com.com_slot_va(.Device, 11u64)
+        || va == win32_d3d12_com.com_slot_va(.Device, 47u64)
+    let pso_t0 = if trace && is_pso { std.sys.Clock.now() } else { 0u64 }
+    let res = win32_d3d12_com.dispatch_va(mut st, va, args)
+    let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
+    let err_msg = if trace && is_err && !st.last_error_msg.is_empty() {
+        let m = st.last_error_msg.clone()
+        st.last_error_msg = ""
+        m
+    } else {
+        ""
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
+    if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
+        wake_fence_watcher(h)
+    }
+    if trace {
+        let is_exec = va == win32_d3d12_com.com_slot_va(.Queue, 10u64)
+        if is_exec {
+            std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.gpu_exec_lists.fetch_add(1u64, .Relaxed) }
+        }
+        if is_pso {
+            let ok = res is .Some(0u64)
+            let cnt = std.sync.Shared.with(h.inner) { ri =>
+                if ok {
+                    let _ = ri.atomics.gpu_pso_ok.fetch_add(1u64, .Relaxed)
+                } else {
+                    let _ = ri.atomics.gpu_pso_err.fetch_add(1u64, .Relaxed)
+                }
+                ri.atomics.gpu_pso_ok.load(.Relaxed) + ri.atomics.gpu_pso_err.load(.Relaxed)
+            }
+            let elapsed_ms = (std.sys.Clock.now() - pso_t0) / 1_000_000u64
+            if elapsed_ms >= 100u64 {
+                emit_stderr_line("[gpu-pso] #$cnt kind=stream ${elapsed_ms}ms ok=$ok")
+            }
+        }
+        if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
+            let msg_part = if err_msg.is_empty() { "" } else { "msg=\"$err_msg\" " }
+            log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "${msg_part}rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}")
+        }
+    }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_d3d11(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d11) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_d3d11.D3d11State.new_shared() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d11) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d11 state init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d11" })
+    }
+    let args = win32_d3d11.Win64Args.from_host_call_xmm(
+        rcx, rdx, r8, r9, rsp,
+        low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+    )
+    let res = provide { RunnerDxgiSurfaceHook(share_runner_handle(h)) } {
+        win32_d3d11.dispatch_va_with_surface(mut st, va, args)
+    }
+    let evs = st.drain_pending_dxgi_events()
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
+    for evh in evs {
+        signal_nt_event(h, evh)
+    }
+    if (va == win32_d3d11.com_slot_va(.Context, 56u64) || va == win32_d3d11.com_slot_va(.DeferredContext, 56u64)) {
+        if res is .Some(v) {
+            cpu.xmm_set(0u8, v & 0xFFFF_FFFFu64, 0u64)
+        }
+    }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_vulkan(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.vulkan) }) {
+        .Ready(s) => move s
+        .Init => win32_vulkan.VulkanBridgeState.new()
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-vulkan" })
+    }
+    let vk_wait_fences_va = win32_vulkan.DISPATCH_BASE + 78u64 * BAND_STRIDE
+    let vk_queue_wait_idle_va = win32_vulkan.DISPATCH_BASE + 30u64 * BAND_STRIDE
+    let vk_device_wait_idle_va = win32_vulkan.DISPATCH_BASE + 28u64 * BAND_STRIDE
+    if va == vk_wait_fences_va {
+        let fcount = (rdx & 0xFFFF_FFFFu64).to_u32().to_u64()
+        if fcount > 0u64 && fcount <= 256u64 && r8 != 0u64 {
+            let fraw: Vec<u64> = Vec.with_capacity(fcount)
+            let read_ok = for fi in 0u64..fcount {
+                if (try port_guest_mem.rd_u64(r8 + fi * 8u64)) is .Ok(fh) {
+                    fraw.push(fh)
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if read_ok {
+                let wait_all = (r9 & 0xFFFF_FFFFu64) != 0u64
+                let timeout_ns = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+                if (try win32_vulkan.take_fence_wait_targets(mut st, rcx, fraw.view_of(), wait_all)) is .Ok(bw) {
+                    let dev_h = bw.device
+                    let fhandles = bw.handles()
+                    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
+                    let vk_rc = win32_vulkan.wait_fences_unlocked(move bw, timeout_ns)
+                    if vk_rc == 0i32 {
+                        match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.vulkan) }) {
+                            .Ready(st2) => {
+                                win32_vulkan.finish_fence_wait(mut st2, dev_h, fhandles.view_of())
+                                put_lazy_with(h, move st2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
+                            }
+                            .Init => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.vulkan) }
+                            .Busy => {}
+                        }
+                    }
+                    return .Continue { rax: vk_rc.to_i64().cast_unsigned() }
+                }
+            }
+        }
+    } else if va == vk_queue_wait_idle_va || va == vk_device_wait_idle_va {
+        let iw_res = if va == vk_queue_wait_idle_va {
+            try win32_vulkan.take_queue_wait_idle_target(mut st, rcx)
+        } else {
+            try win32_vulkan.take_device_wait_idle_targets(mut st, rcx)
+        }
+        if iw_res is .Ok(iw) {
+            let dev_h = iw.device
+            let qhandles = iw.queues()
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
+            let vk_rc = win32_vulkan.wait_idle_unlocked(move iw, std.u64.MAX)
+            if vk_rc == 0i32 {
+                match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.vulkan) }) {
+                    .Ready(st2) => {
+                        win32_vulkan.finish_idle_wait(mut st2, dev_h, qhandles.view_of())
+                        put_lazy_with(h, move st2) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
+                    }
+                    .Init => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.vulkan) }
+                    .Busy => {}
+                }
+            }
+            return .Continue { rax: vk_rc.to_i64().cast_unsigned() }
+        }
+    }
+    let args = win32_vulkan.Win64Args.from_host_call_xmm(
+        rcx, rdx, r8, r9, rsp,
+        low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+    )
+    let res = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
+        win32_vulkan.dispatch_va(mut st, va, args)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_d3d9(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d9) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_d3d9.D3d9State.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d9) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d9 state init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d9" })
+    }
+    let args = win32_d3d9.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let res = provide {
+        std.sys.Env.Empty,
+        sm13_metal.Sm13ArtifactStore.Unavailable,
+        win32_d3d9.D3d9PresentHook.Headless,
+    } {
+        win32_d3d9.dispatch_va(mut st, va, args)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d9, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
+priv fn dispatch_ext_opengl32(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.opengl32) }) {
+        .Ready(s) => move s
+        .Init => win32_opengl32.OpenGl32State.new()
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-opengl32" })
+    }
+    let args = win32_opengl32.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+    let res = provide { win32_opengl32.WglPresentHook.Headless } {
+        win32_opengl32.dispatch_va(mut st, va, args)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.opengl32, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
 priv fn dispatch_ext_gpu(
     h: RunnerHandle,
     target: DispatchTarget,
@@ -2449,278 +3168,12 @@ priv fn dispatch_ext_gpu(
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     match target {
-        .Dxgi(va) => {
-            // Strict lock order: `dxgi` -> `d3d12` (`.D3d12` never acquires `dxgi`).
-            let dxgi_slot = std.sync.Shared.with(h.inner) { ri_h => take_lazy(ri_h.ext.dxgi) }
-            let dxgi_ready: Option<win32_dxgi.DxgiState> = match move dxgi_slot {
-                .Ready(s) => .Some(move s)
-                .Init => .None
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-dxgi" })
-            }
-            let .Some(d3d12_st) = take_or_init_d3d12_com(h) else {
-                match move dxgi_ready {
-                    .Some(s) => put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
-                    .None => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
-                }
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 shared Metal 4 device unavailable" })
-            }
-            let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
-                put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
-                match move dxgi_ready {
-                    .Some(s) => put_lazy_with(h, move s) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
-                    .None => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
-                }
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 backend missing" })
-            }
-            let dxgi_st = match move dxgi_ready {
-                .Some(s) => move s
-                .None => {
-                    let adapter = (try win32_dxgi.AdapterInfo.from_device(be.dev)).ok()
-                        ?? win32_dxgi.AdapterInfo.default_headless()
-                    if adapter.adapter_luid != 0u64 {
-                        be.adapter_luid = adapter.adapter_luid
-                        d3d12_st.adapter_luid_override = adapter.adapter_luid
-                    }
-                    let .Ok(state) = try win32_dxgi.DxgiState.new(move adapter) else {
-                        d3d12_st.backend = .Some(move be)
-                        put_lazy_with(h, move d3d12_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
-                        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dxgi) }
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi state init failed" })
-                    }
-                    move state
-                }
-            }
-            let args = win32_dxgi.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let sc_present_va = win32_dxgi.com_slot_va(.SwapChain, 8u64)
-            let sc_present1_va = win32_dxgi.com_slot_va(.SwapChain, 22u64)
-            let blitted_sc: Option<d3d12_resources.SwapchainId> = .None
-            if va == sc_present_va || va == sc_present1_va {
-                let sync_interval = (rdx & 0xFFFF_FFFFu64).to_u32()
-                let p_flags = (r8 & 0xFFFF_FFFFu64).to_u32()
-                let params_ok = va == sc_present_va || r9 != 0u64
-                if params_ok && sync_interval <= d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL && (p_flags & d3d12_resources.DXGI_PRESENT_TEST) == 0u32 {
-                    if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
-                        if dxgi_st.swapchain_queue_and_hwnd(rcx) is .Some((q_va, _hwnd)) {
-                            if d3d12_st.queue_id(q_va) is .Some(qid) {
-                                match (try be.cmd.present_swapchain_blit(mut be.dev, qid, sc_id)) {
-                                    .Ok(true) => blitted_sc = .Some(sc_id)
-                                    .Ok(false) => {}
-                                    .Err(e) => {
-                                        if meta_is_verbose(h) {
-                                            emit_stderr_line("warning: DXGI present blit failed: ${std.text.show(e)}")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let d3d12_box: std.sync.Shared<std.sync.Mutex<Option<win32_d3d12_com.D3d12ComState>>> =
-                std.sync.Shared.new_mutex(.Some(move d3d12_st))
-            let res = provide {
-                RunnerDxgiSurfaceHook(share_runner_handle(h)),
-                RunnerDxgiResourceHook(std.sync.Shared.share(d3d12_box)),
-            } {
-                win32_dxgi.dispatch_va(mut dxgi_st, mut be.dev, va, args)
-            }
-            if blitted_sc is .Some(sc_id) {
-                if !(res is .Some(0u64)) {
-                    let _ = (try be.dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
-                }
-            }
-            if res is .Some(0u64) {
-                let fac_create_sc_va = win32_dxgi.com_slot_va(.Factory, 10u64)
-                let fac_create_sc_hwnd_va = win32_dxgi.com_slot_va(.Factory, 15u64)
-                let pp_sc_va: u64 = if va == fac_create_sc_va {
-                    r9
-                } else if va == fac_create_sc_hwnd_va {
-                    x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
-                } else {
-                    0u64
-                }
-                if pp_sc_va != 0u64 {
-                    let sc_va = (try port_guest_mem.rd_u64(pp_sc_va)).ok() ?? 0u64
-                    if sc_va != 0u64 {
-                        if dxgi_st.swapchain_id(sc_va) is .Some(sc_id) {
-                            if dxgi_st.swapchain_queue_and_hwnd(sc_va) is .Some((_q_va, hwnd)) {
-                                let layer_raw = lookup_host_window_layer(h, hwnd)
-                                if layer_raw != 0u64 {
-                                    if (try be.dev.swapchain_attach_layer(sc_id, layer_raw)) is .Err(e) {
-                                        if meta_is_verbose(h) {
-                                            emit_stderr_line("warning: swapchain_attach_layer failed: ${std.text.show(e)}")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
-            close_d3d12_com_box(move d3d12_box)
-            if move back_st_opt is .Some(back_st) {
-                back_st.backend = .Some(move be)
-                put_lazy_with(h, move back_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
-            } else {
-                be.cmd.destroy()
-                be.psos.destroy()
-                be.dev.destroy()
-                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d12) }
-            }
-            put_lazy_with(h, move dxgi_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dxgi, sg_h) }
-            if meta_trace_gpu(h) {
-                if va == sc_present_va || va == sc_present1_va {
-                    let n = std.sync.Shared.with(h.inner) { ri =>
-                        ri.atomics.gpu_presents.fetch_add(1u64, .Relaxed) + 1u64
-                    }
-                    if n <= 15u64 || (n % 30u64) == 0u64 {
-                        emit_stderr_line("[gpu] DXGI Present #$n hr=${win32_abi_core.format_hex_u64(res ?? 0u64)}")
-                    }
-                } else if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
-                    let off = (va - win32_dxgi.DISPATCH_BASE) / win32_dxgi.DISPATCH_STRIDE
-                    log_gpu_err_once(h, "dxgi#$off", v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)}")
-                }
-            }
-            finish_opt_u64(h, target, res)
-        }
-        .D3d12(va) => {
-            if va == win32_d3d12_com.com_slot_va(.Fence, 9u64) {
-                return dispatch_d3d12_set_event_on_completion(h, rcx, rdx, r8)
-            }
-            if va == win32_d3d12_com.com_slot_va(.Device, 11u64) {
-                return dispatch_d3d12_create_pso_unlocked(h, va, .Compute, rcx, rdx, r8, r9, cpu.rip)
-            }
-            if va == win32_d3d12_com.com_slot_va(.Device, 10u64) {
-                return dispatch_d3d12_create_pso_unlocked(h, va, .Graphics, rcx, rdx, r8, r9, cpu.rip)
-            }
-            if va == win32_d3d12_com.com_slot_va(.Device, 47u64) {
-                return dispatch_d3d12_create_pso_unlocked(h, va, .Stream, rcx, rdx, r8, r9, cpu.rip)
-            }
-            let .Some(st) = take_or_init_d3d12_com(h) else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
-            }
-            let args = win32_d3d12_com.Win64Args.from_host_call_xmm(
-                rcx, rdx, r8, r9, rsp,
-                low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
-            )
-            let trace = meta_trace_gpu(h)
-            let is_pso = va == win32_d3d12_com.com_slot_va(.Device, 10u64)
-                || va == win32_d3d12_com.com_slot_va(.Device, 11u64)
-                || va == win32_d3d12_com.com_slot_va(.Device, 47u64)
-            let pso_t0 = if trace && is_pso { std.sys.Clock.now() } else { 0u64 }
-            let res = win32_d3d12_com.dispatch_va(mut st, va, args)
-            let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
-            let err_msg = if trace && is_err && !st.last_error_msg.is_empty() {
-                let m = st.last_error_msg.clone()
-                st.last_error_msg = ""
-                m
-            } else {
-                ""
-            }
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d12, sg_h) }
-            if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
-                wake_fence_watcher(h)
-            }
-            if trace {
-                let is_exec = va == win32_d3d12_com.com_slot_va(.Queue, 10u64)
-                if is_exec {
-                    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.gpu_exec_lists.fetch_add(1u64, .Relaxed) }
-                }
-                if is_pso {
-                    let ok = res is .Some(0u64)
-                    let cnt = std.sync.Shared.with(h.inner) { ri =>
-                        if ok {
-                            let _ = ri.atomics.gpu_pso_ok.fetch_add(1u64, .Relaxed)
-                        } else {
-                            let _ = ri.atomics.gpu_pso_err.fetch_add(1u64, .Relaxed)
-                        }
-                        ri.atomics.gpu_pso_ok.load(.Relaxed) + ri.atomics.gpu_pso_err.load(.Relaxed)
-                    }
-                    let elapsed_ms = (std.sys.Clock.now() - pso_t0) / 1_000_000u64
-                    if elapsed_ms >= 100u64 {
-                        emit_stderr_line("[gpu-pso] #$cnt kind=stream ${elapsed_ms}ms ok=$ok")
-                    }
-                }
-                if res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64 {
-                    let msg_part = if err_msg.is_empty() { "" } else { "msg=\"$err_msg\" " }
-                    log_gpu_err_once(h, d3d12_va_label(va), v, cpu.rip, "${msg_part}rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)} r9=${win32_abi_core.format_hex_u64(r9)}")
-                }
-            }
-            finish_opt_u64(h, target, res)
-        }
-        .D3d11(va) => {
-            let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d11) }) {
-                .Ready(s) => move s
-                .Init => {
-                    let .Ok(s) = try win32_d3d11.D3d11State.new() else {
-                        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d11) }
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d11 state init failed" })
-                    }
-                    move s
-                }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d11" })
-            }
-            let args = win32_d3d11.Win64Args {
-                rcx, rdx, r8, r9, rsp
-                xmm0: low_u32_bits(x0)
-                xmm1: low_u32_bits(x1)
-                xmm2: low_u32_bits(x2)
-                xmm3: low_u32_bits(x3)
-            }
-            let res = win32_d3d11.dispatch_va(mut st, va, args)
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d11, sg_h) }
-            finish_opt_u64(h, target, res)
-        }
-        .Vulkan(va) => {
-            let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.vulkan) }) {
-                .Ready(s) => move s
-                .Init => win32_vulkan.VulkanBridgeState.new()
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-vulkan" })
-            }
-            let args = win32_vulkan.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let res = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
-                win32_vulkan.dispatch_va(mut st, va, args)
-            }
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.vulkan, sg_h) }
-            finish_opt_u64(h, target, res)
-        }
-        .D3d9(va) => {
-            let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.d3d9) }) {
-                .Ready(s) => move s
-                .Init => {
-                    let .Ok(s) = try win32_d3d9.D3d9State.new() else {
-                        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.d3d9) }
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d9 state init failed" })
-                    }
-                    move s
-                }
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d9" })
-            }
-            let args = win32_d3d9.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let res = provide {
-                std.sys.Env.Empty,
-                sm13_metal.Sm13ArtifactStore.Unavailable,
-                win32_d3d9.D3d9PresentHook.Headless,
-            } {
-                win32_d3d9.dispatch_va(mut st, va, args)
-            }
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.d3d9, sg_h) }
-            finish_opt_u64(h, target, res)
-        }
-        .OpenGl32(va) => {
-            let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.opengl32) }) {
-                .Ready(s) => move s
-                .Init => win32_opengl32.OpenGl32State.new()
-                .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-opengl32" })
-            }
-            let args = win32_opengl32.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-            let res = provide { win32_opengl32.WglPresentHook.Headless } {
-                win32_opengl32.dispatch_va(mut st, va, args)
-            }
-            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.opengl32, sg_h) }
-            finish_opt_u64(h, target, res)
-        }
+        .Dxgi(va) => dispatch_ext_dxgi(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .D3d12(va) => dispatch_ext_d3d12(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .D3d11(va) => dispatch_ext_d3d11(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .Vulkan(va) => dispatch_ext_vulkan(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .D3d9(va) => dispatch_ext_d3d9(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .OpenGl32(va) => dispatch_ext_opengl32(h, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         _ => finish_opt_u64(h, target, .None)
     }
 }

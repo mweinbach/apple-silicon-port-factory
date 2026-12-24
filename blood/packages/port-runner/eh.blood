@@ -412,6 +412,8 @@ priv fn dispatch_guest_exception_at(
         reserved: 0u32
         information: args
     }
+    let orig_noncontinuable = (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32
+    let status_noncontinuable = win32_abi_core.STATUS_NONCONTINUABLE_EXCEPTION.cast_unsigned()
     let orig_ctx = cpu_to_context(cpu)
     let _ = (try x86_eh.write_context_raw(orig_ctx_va, orig_ctx)).is_ok()
     let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
@@ -419,6 +421,9 @@ priv fn dispatch_guest_exception_at(
     let tf = get_thread_frame(h)
     let prev_rsp = tf.active_rsp
     set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
+    let search_bridges = eh_snapshot_bridges(h)
+    let search_bridge_rem = search_bridges.len()
+    let search_bridge_floor: u64 = 0u64
     eh_push_bridge(h, orig_ctx_va)
     defer {
         eh_pop_bridge(h)
@@ -472,7 +477,19 @@ priv fn dispatch_guest_exception_at(
                         orig_ctx = updated_ctx
                     }
                     if (rax & 0xFFFF_FFFFu64).to_u32() == cont_exec {
-                        if (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                        if orig_noncontinuable || (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                            if code != status_noncontinuable {
+                                let nc_args: [u64; 15] = [0u64; 15]
+                                return dispatch_guest_exception_at(
+                                    h,
+                                    mut cpu,
+                                    status_noncontinuable,
+                                    win32_abi_core.EXCEPTION_NONCONTINUABLE,
+                                    0u32,
+                                    nc_args,
+                                    exc.address,
+                                )
+                            }
                             break
                         }
                         run_vch_handlers(h, exc_ptrs_va)
@@ -494,7 +511,25 @@ priv fn dispatch_guest_exception_at(
     let nested_frame: u64 = 0u64
     let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
 
-    while steps < EH_MAX_FRAMES && walk_ctx.rip != 0u64 && walk_ctx.rip != sentinel {
+    while steps < EH_MAX_FRAMES {
+        if walk_ctx.rip == 0u64 || walk_ctx.rip == sentinel {
+            let bridged = false
+            while search_bridge_rem > 0u64 {
+                search_bridge_rem -= 1u64
+                let bva = search_bridges[search_bridge_rem]
+                if (try x86_eh.read_context_raw(bva)) is .Ok(bctx) {
+                    let brsp = bctx.gpr[win32_abi_core.RSP]
+                    if brsp >= search_bridge_floor && brsp >= walk_ctx.gpr[win32_abi_core.RSP] {
+                        search_bridge_floor = brsp
+                        walk_ctx = bctx
+                        bridged = true
+                        break
+                    }
+                }
+            }
+            if bridged { continue }
+            break
+        }
         steps += 1u64
         let frame_pc = walk_ctx.rip
         let frame_sp = walk_ctx.gpr[win32_abi_core.RSP]
@@ -564,7 +599,19 @@ priv fn dispatch_guest_exception_at(
                             }
                             let disp = (rax & 0xFFFF_FFFFu64).to_u32()
                             if disp == win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP {
-                                if (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                                if orig_noncontinuable || (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) != 0u32 {
+                                    if code != status_noncontinuable {
+                                        let nc_args: [u64; 15] = [0u64; 15]
+                                        return dispatch_guest_exception_at(
+                                            h,
+                                            mut cpu,
+                                            status_noncontinuable,
+                                            win32_abi_core.EXCEPTION_NONCONTINUABLE,
+                                            0u32,
+                                            nc_args,
+                                            exc.address,
+                                        )
+                                    }
                                     break
                                 }
                                 run_vch_handlers(h, exc_ptrs_va)
@@ -678,6 +725,8 @@ priv fn runner_rtl_unwind_ex(
     let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
     let steps: u64 = 0u64
 
+    let target_caller_ctx = cur_ctx.clone()
+    let has_target_caller = false
     while steps < EH_MAX_FRAMES {
         if cur_ctx.rip == 0u64 || cur_ctx.rip == sentinel {
             if bridge_rem == 0u64 {
@@ -774,6 +823,8 @@ priv fn runner_rtl_unwind_ex(
                     }
                 }
                 if is_target {
+                    target_caller_ctx = next_ctx
+                    has_target_caller = true
                     break
                 }
                 cur_ctx = next_ctx
@@ -784,14 +835,31 @@ priv fn runner_rtl_unwind_ex(
     let consolidate_code = win32_abi_core.STATUS_UNWIND_CONSOLIDATE.cast_unsigned()
     if exc.code == consolidate_code && exc.number_parameters >= 1u32 && exc.information[0] != 0u64 {
         let cb_va = exc.information[0]
+        // Snapshot the consolidated target frame BEFORE replacing `rip` with
+        // `target_ip` so rethrows from the catch funclet resume walking the
+        // enclosing function's frame (skipping already-unwound inner frames).
+        let bridge_ctx = if has_target_caller && cb_va == runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB) {
+            target_caller_ctx
+        } else {
+            cur_ctx
+        }
+        let _ = (try x86_eh.write_context_raw(cons_ctx_va, bridge_ctx)).is_ok()
         if target_ip != 0u64 {
             cur_ctx.rip = target_ip
         }
         cur_ctx.gpr[win32_abi_core.RAX] = return_value
-        let _ = (try x86_eh.write_context_raw(cons_ctx_va, cur_ctx)).is_ok()
         let _ = (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
         eh_push_bridge(h, cons_ctx_va)
-        let cb_res = invoke_guest_callback_eh(h, cb_va, exc_va, 0u64, 0u64, 0u64)
+        let cb_res: EhCallbackResult = if cb_va == runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB) {
+            match runner_cxx_consolidate_cb(h, exc_va) {
+                .Continue { rax } => .Returned { rax }
+                .Stop(.Unwind { target }) => .Unwind { target }
+                .Stop(stop) => .Stopped { stop }
+                .ContinueCpu => .Returned { rax: 0u64 }
+            }
+        } else {
+            invoke_guest_callback_eh(h, cb_va, exc_va, 0u64, 0u64, 0u64)
+        }
         eh_pop_bridge(h)
         match cb_res {
             .Returned { rax } => {
@@ -830,4 +898,226 @@ priv fn runner_rtl_unwind_ex(
             context_va: out_ctx_va
         }
     })
+}
+
+/// Resolve the loaded PE image base containing `addr` (first via `CrtState`'s
+/// registered module ranges, then via `ImageMapper`).
+priv fn eh_resolve_module_base_for_addr(
+    h: RunnerHandle,
+    addr: u64,
+    crt_resolved: u64,
+) -> u64 {
+    if crt_resolved != 0u64 || addr == 0u64 {
+        return crt_resolved
+    }
+    with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            let mods = m.modules()
+            for i in 0u64..mods.len() {
+                let lm = mods[i]
+                let sz = lm.size_of_image.to_u64()
+                if addr >= lm.base && sz > 0u64 && (addr - lm.base) < sz {
+                    return lm.base
+                }
+            }
+        }
+        0u64
+    }
+}
+
+priv fn eh_pop_and_destroy_active_cxx(
+    h: RunnerHandle,
+) needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    let popped: Option<(win32_crt.ActiveCxxException, bool)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let out: Option<(win32_crt.ActiveCxxException, bool)> = match win32_crt.crt_cxx_pop_active_exception(mut crt) {
+            .Some(entry) => {
+                let do_destroy = !entry.rethrown
+                    && entry.exc_obj_va != 0u64
+                    && win32_crt.crt_is_exception_object_to_be_destroyed(crt, entry.exc_obj_va) != 0i32
+                .Some((entry, do_destroy))
+            }
+            .None => .None
+        }
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        out
+    } else {
+        .None
+    }
+    if popped is .Some((entry, do_destroy)) && do_destroy {
+        win32_crt.crt_cxx_destroy_exception_object(entry.exc_obj_va, entry.throw_info_va, entry.throw_image_base)
+    }
+}
+
+/// Synthetic `STATUS_UNWIND_CONSOLIDATE` callback invoked at target-frame
+/// consolidation for FH3/FH4 catches: constructs the catch object, pushes the
+/// active C++ exception, runs the catch funclet, pops/destroys on exit, and
+/// returns the continuation RIP.
+priv fn runner_cxx_consolidate_cb(
+    h: RunnerHandle,
+    cons_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    let plan_opt = with_meta(h) { mut m => m.eh_catch_plans.remove(cons_va) }
+    let .Some(plan) = move plan_opt else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "missing FH3/FH4 catch plan" })
+    }
+    let _ = win32_crt.crt_cxx_build_catch_object(plan)
+    let pushed = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        win32_crt.crt_cxx_push_active_exception(
+            mut crt,
+            plan.exc_obj_va,
+            plan.throw_info_va,
+            plan.throw_image_base,
+            plan.exc_rec_va,
+            plan.ctx_va,
+        )
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        true
+    } else {
+        false
+    }
+    defer {
+        if pushed {
+            eh_pop_and_destroy_active_cxx(h)
+        }
+    }
+    match invoke_guest_callback_eh(h, plan.handler_va, plan.handler_va, plan.primary_frame, x86_eh.NLG_CATCH_ENTER, 0u64) {
+        .Returned { rax } => .Continue { rax }
+        .Unwind { target } => .Stop(.Unwind { target })
+        .Stopped { stop } => .Stop(stop)
+    }
+}
+
+priv fn eh_inc_processing_throw(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let _ = win32_crt.crt_cxx_inc_processing_throw(mut crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    }
+}
+
+priv fn eh_peek_active_and_base(
+    h: RunnerHandle,
+    ti_va: u64,
+) -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let act = win32_crt.crt_cxx_peek_active_exception(crt)
+        let fb = if ti_va != 0u64 { win32_crt.crt_resolve_module_base(crt, ti_va) } else { 0u64 }
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        match act {
+            .Some(a) => (a.exc_obj_va, a.throw_info_va, a.throw_image_base, fb)
+            .None => (0u64, 0u64, 0u64, fb)
+        }
+    } else {
+        (0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+/// Lock-free MSVC `__CxxFrameHandler{,2,3,4}` dispatch outside `SLOT_CRT`.
+priv fn runner_cxx_frame_handler(
+    h: RunnerHandle,
+    cpu: x86_cpu.Cpu,
+    is_fh4: bool,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    let cont_search = win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP.to_u64()
+    if exc_rec_va == 0u64 || disp_ctx_va == 0u64 {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else {
+        return .Continue { rax: cont_search }
+    }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else {
+        return .Continue { rax: cont_search }
+    }
+    let ti_va: u64 = if exc.number_parameters >= 3u32 { exc.information[2] } else { 0u64 }
+    let (active_obj, active_ti, active_base, crt_base) = eh_peek_active_and_base(h, ti_va)
+    let fallback_base = eh_resolve_module_base_for_addr(h, ti_va, crt_base)
+    let action = if is_fh4 {
+        win32_crt.crt_cxx_frame_handler4_stateless_with_active(
+            exc_rec_va,
+            establisher_frame,
+            ctx_va,
+            disp_ctx_va,
+            active_obj,
+            active_ti,
+            active_base,
+            fallback_base,
+        )
+    } else {
+        win32_crt.crt_cxx_frame_handler3_stateless_with_active(
+            exc_rec_va,
+            establisher_frame,
+            ctx_va,
+            disp_ctx_va,
+            active_obj,
+            active_ti,
+            active_base,
+            fallback_base,
+        )
+    }
+    match move action {
+        .ContinueSearch => .Continue { rax: cont_search }
+        .Terminate(code) => {
+            mark_process_exiting(h)
+            .Stop(.Exit { code, reason: "cxx_terminate($code)" })
+        }
+        .UnwindToCatch(plan) => {
+            let ps = host_page_bytes()
+            let .Ok(cons_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "FH3/FH4 consolidate page alloc failed" })
+            }
+            defer {
+                with_meta(h) { mut m =>
+                    let _ = m.eh_catch_plans.remove(cons_va)
+                }
+                let _ = (try port_guest_mem.vm_free(cons_va, ps)).is_ok()
+            }
+            let target_frame = plan.target_frame
+            let handler_va = plan.handler_va
+            let exc_obj_va = plan.exc_obj_va
+            let synth_cb_va = runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB)
+            if !win32_crt.crt_cxx_write_consolidate_record(cons_va, plan, synth_cb_va) {
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "FH3/FH4 consolidate record write failed" })
+            }
+            let plan_box = std.sync.Mutex.new(Option.Some(move plan))
+            with_meta(h) { mut m =>
+                if (plan_box.with { mut pb => std.mem.take(mut pb) }) is .Some(p) {
+                    m.eh_catch_plans.insert(cons_va, move p)
+                }
+            }
+            let _ = std.sync.Mutex.into_inner(move plan_box)
+            runner_rtl_unwind_ex(h, cpu, target_frame, handler_va, cons_va, exc_obj_va, 0u64, dc.history_table)
+        }
+    }
+}
+
+/// Checked `RtlRestoreContext` handling both direct restores and
+/// `STATUS_UNWIND_CONSOLIDATE` (`0x8000_0029`).
+priv fn runner_rtl_restore_context(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    ctx_va: u64,
+    exc_rec_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+    match win32_ntdll.rtl_restore_context_checked(ctx_va, exc_rec_va) {
+        .Unwind(ut) => {
+            apply_unwind_target(mut cpu, ut)
+            .ContinueCpu
+        }
+        .Consolidate(c) => {
+            runner_rtl_unwind_ex(
+                h,
+                cpu,
+                c.target_frame,
+                c.rip,
+                c.exception_record_va,
+                c.return_value,
+                c.context_va,
+                0u64,
+            )
+        }
+        .Invalid => .Continue { rax: 0u64 }
+    }
 }

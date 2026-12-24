@@ -399,6 +399,7 @@ test "synthetic PE32+ executes ExitProcess(42) and returns exit code 42" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -446,6 +447,7 @@ test "synthetic PE32+ calls ucrtbase!strlen then kernel32!ExitProcess" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -510,6 +512,7 @@ test "synthetic PE32+ ops-report --no-run and honest unimplemented import failur
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -559,6 +562,7 @@ test "synthetic PE32+ hardware SIGSEGV is caught cleanly by port_signals fault t
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -595,6 +599,7 @@ test "run_args handles help, version, usage error, report-json, and mapper share
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -857,6 +862,7 @@ test "mid-burst SIGSEGV preserves exact faulting RIP, registers, and step count"
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -999,6 +1005,7 @@ test "guest DLL loading stays strictly inside VFS and rejects symlinks, search_p
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1129,6 +1136,7 @@ test "synthetic PE32+ XMM0 dispatch (sqrt and VarI4FromR8) works in interp and -
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1265,6 +1273,7 @@ test "prewarm-aot and aot-only round-trip on synthetic PE" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1522,6 +1531,7 @@ test "PORT_CHILD_PROCESS=1 disables disk AOT reads and skips prewarm writes" {
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1575,6 +1585,7 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1621,11 +1632,10 @@ test "secur32/sspicli SSPI mirrors, uxtheme #17 removal, strict builtin data RVA
             assert mapper.resolve_export(sp_base, .Name(sym))?.is_some()
         }
 
-        // `uxtheme.dll!#17` is no longer hardcoded to `TRAP_HANDLER_VA` in the PE EAT;
-        // it remains a `WineStub` in `DllRegistry`.
+        // `uxtheme.dll!#17` is now a concrete `win32-shell-misc` export (`.FnPtr`).
         let ux_idx = mapper.load_builtin(win32_shell_misc.DLL_UXTHEME)?
-        assert mapper.resolve_export(mapper.modules()[ux_idx].base, .Ordinal(win32_shell_misc.ORD_UXTHEME_NONAME_17))?.is_none()
-        assert (try mapper.registry.resolve_ordinal(win32_shell_misc.DLL_UXTHEME, win32_shell_misc.ORD_UXTHEME_NONAME_17)) is .Ok(.WineStub { .. })
+        assert mapper.resolve_export(mapper.modules()[ux_idx].base, .Ordinal(win32_shell_misc.ORD_UXTHEME_NONAME_17))?.is_some()
+        assert (try mapper.registry.resolve_ordinal(win32_shell_misc.DLL_UXTHEME, win32_shell_misc.ORD_UXTHEME_NONAME_17)) is .Ok(.FnPtr(_))
 
         // Missing TSV files in explicit `repo_root` silently fall back to embedded tables;
         // a corrupt explicit override warns and still falls back cleanly.
@@ -1712,6 +1722,7 @@ test "DONT_RESOLVE_DLL_REFERENCES skips DllMain and builtin d3d12 beats bundled 
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1810,6 +1821,7 @@ test "wave 3 DLL bands, fixed ordinals, ntdll SSN hooks, and BUILTIN_DLL_NAMES" 
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -1889,6 +1901,7 @@ test "wave 3 CLI flags, removable mount prefix, CPU topology, PE32 skip, AOT str
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -2158,6 +2171,7 @@ test "wait_single_unlocked concurrent wakeup, slot handoff, open_guest_thread, a
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -2300,7 +2314,7 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
     let non_syscall_mod = "gdi32.dll"
     assert non_syscall_mod == "gdi32.dll"
 
-    // Fast thunk mapping: all 19 kernel32/kernelbase exports + 7 void/BOOL ntdll exports.
+    // Fast thunk mapping: all 20 kernel32/kernelbase exports + 10 ntdll exports (23 distinct kinds).
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_CURRENT_THREAD_ID.to_u64() * BAND_STRIDE) == .Some(.GetCurrentThreadId)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_QUERY_PERF_FREQUENCY.to_u64() * BAND_STRIDE) == .Some(.QueryPerformanceFrequency)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT64.to_u64() * BAND_STRIDE) == .Some(.GetTickCount64)
@@ -2309,14 +2323,13 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_ENTER_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.EnterCriticalSection)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_LEAVE_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.LeaveCriticalSection)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_SWITCH_TO_THREAD.to_u64() * BAND_STRIDE) == .Some(.SwitchToThread)
-    assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT.to_u64() * BAND_STRIDE).is_none()
+    assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT.to_u64() * BAND_STRIDE) == .Some(.GetTickCount)
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_TRY_ENTER_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.TryEnterCriticalSection)
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ACQUIRE_SRW_EXCL.to_u64() * BAND_STRIDE) == .Some(.AcquireSRWLockExclusive)
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_RELEASE_SRW_SHARED.to_u64() * BAND_STRIDE) == .Some(.ReleaseSRWLockShared)
-    // NTSTATUS-returning ntdll exports must remain excluded.
-    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE).is_none()
-    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_LEAVE_CRITSEC.to_u64() * BAND_STRIDE).is_none()
-    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_NT_YIELD_EXECUTION.to_u64() * BAND_STRIDE).is_none()
+    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.RtlEnterCriticalSection)
+    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_LEAVE_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.RtlLeaveCriticalSection)
+    assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_NT_YIELD_EXECUTION.to_u64() * BAND_STRIDE) == .Some(.NtYieldExecution)
 
     provide {
         std.sys.SystemFs,
@@ -2331,6 +2344,7 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -2564,6 +2578,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -2858,6 +2873,7 @@ test "PortStaticExeBase bundle plist parsing, validation, CLI override, and laun
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -2985,6 +3001,7 @@ test "ops-report --no-run --report-json matches unresolved list and excludes Win
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -3153,6 +3170,7 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -3358,8 +3376,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             assert l.jit_regs.is_empty() && l.static_regs.is_empty()
         }
 
-        // 4. `aot_only` with valid `rw_bank0` registers 19 k32 + 7 ntdll + alias via `register_static_fast_thunk`
-        //    (zero `register_fast_thunk`, zero `MAP_JIT`, exact `#408` ntdll exclusions, pid/qpc_freq/tls_mask=0).
+        // 4. `aot_only` with valid `rw_bank0` registers 20 k32 + 10 ntdll + alias via `register_static_fast_thunk`
+        //    (zero `register_fast_thunk`, zero `MAP_JIT`, all 23 `FastThunkKind`s, pid/qpc_freq/tls_mask=0).
         with_meta(h) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
         sync_runner_meta_flags_to_atomics(h)
         let log_on = std.sync.Shared.new_mutex(TestJitObsLog {})
@@ -3367,26 +3385,21 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
         provide { TestJitObsRecorder(std.sync.Shared.share(log_on)) } {
             let cfg_on = configure_runner_jit_obs_fast_thunks(h, true)
             assert cfg_on.enabled && cfg_on.aot_only && cfg_on.static_base == rw_bank0
-            assert cfg_on.synced == 1u64 && cfg_on.registered_count == 27u64
+            assert cfg_on.synced == 1u64 && cfg_on.registered_count == 31u64
         }
         std.sync.Shared.with_mutex(log_on) { mut l =>
             assert l.jit_regs.is_empty()
-            assert l.static_regs.len() == 27u64
+            assert l.static_regs.len() == 31u64
             assert l.pid == 0x1337u32 && l.pid_calls == 1u64
             assert l.qpc_freq == exp_freq && l.qpc_freq_calls == 1u64
             assert l.tls_mask == 0u64 && l.tls_mask_calls == 1u64
             let k32_cnt: u64 = 0u64
             let nt_cnt: u64 = 0u64
             let alias_cnt: u64 = 0u64
-            let excl_enter = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE
-            let excl_leave = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_LEAVE_CRITSEC.to_u64() * BAND_STRIDE
-            let excl_yield = BAND_NTDLL_BASE + win32_ntdll.EXP_NT_YIELD_EXECUTION.to_u64() * BAND_STRIDE
-            let excl_tick32 = BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT.to_u64() * BAND_STRIDE
             for rec in l.static_regs {
                 let gva = rec.0
                 let hva = rec.1
                 let kind = rec.2
-                assert gva != excl_enter && gva != excl_leave && gva != excl_yield && gva != excl_tick32
                 let want_hva = x86_jit.read_static_fast_thunk_addr(rw_bank0, kind)
                 assert want_hva != 0u64 && hva == want_hva
                 assert hva >= rw_bank0 + 1108u64 && hva < rw_bank0 + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
@@ -3402,14 +3415,14 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
                     assert false
                 }
             }
-            assert k32_cnt == 19u64 && nt_cnt == 7u64 && alias_cnt == 1u64
+            assert k32_cnt == 20u64 && nt_cnt == 10u64 && alias_cnt == 1u64
         }
 
         // Real `JitExecState` in `aot_only` mode stays at zero `JitArena` / `MAP_JIT` allocation.
         let st_rw = make_runner_jit_state(true, 2048u32, false)
         st_rw.set_aot_only(true)
         let ft_rw = configure_runner_jit_fast_thunks(h, st_rw, true)
-        assert ft_rw.enabled && ft_rw.aot_only && ft_rw.registered_count == 27u64 && ft_rw.synced == 1u64
+        assert ft_rw.enabled && ft_rw.aot_only && ft_rw.registered_count == 31u64 && ft_rw.synced == 1u64
         let obs_rw = st_rw.share()
         defer obs_rw.release()
         let obs_rw_arg = obs_rw.share()
@@ -3459,8 +3472,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             }
             std.sync.Shared.with_mutex(log_late) { mut l =>
                 assert l.jit_regs.is_empty()
-                assert l.static_regs.len() == 28u64
-                let last = l.static_regs[27u64]
+                assert l.static_regs.len() == 32u64
+                let last = l.static_regs[31u64]
                 assert last.0 == lazy_va
                 assert last.1 == x86_jit.read_static_fast_thunk_addr(rw_bank0, .GetLastError)
                 assert last.2 == .GetLastError
@@ -3520,7 +3533,7 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             let st_exec = make_runner_jit_state(true, 2048u32, false)
             st_exec.set_aot_only(true)
             st_exec.set_aot_table(move tbl)
-            assert configure_runner_jit_fast_thunks(h, st_exec, true).registered_count == 27u64
+            assert configure_runner_jit_fast_thunks(h, st_exec, true).registered_count == 31u64
             let obs_exec = st_exec.share()
             defer obs_exec.release()
             let obs_exec_arg = obs_exec.share()
@@ -3736,6 +3749,7 @@ test "hashed CV wake bucket: 16-waiter wake-one, wake-all, collision isolation, 
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -3919,6 +3933,7 @@ test "RunnerAtomics visibility, single-Shared RunnerHandle, fast-leaf histogram,
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,
         win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
         win32_steam.SteamBridgeSys,
         win32_audio.CoreAudioSys,
         port_zlib.Zlib,
@@ -4056,4 +4071,135 @@ test "AOT prewarm filter skips mode=builtin, disabled, and aliased-to-builtin DL
     // When builtin overrides are globally disabled (`"0"`), guest DLL is prewarmed.
     let routing_off = manifest.routing_table([], .Some("0"))
     assert !should_skip_aot_prewarm_module(routing_off, empty_skip, true, false, false, true, "custom_mw.dll")
+}
+
+test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXCore, 23 fast thunks, pcmap, strict" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        // 1. New builtin DLLs and bands (d3d12core, vendor, legacy MSVCP/MSVCR).
+        for dll in [
+            "d3d12core.dll",
+            "amd_fidelityfx_loader_dx12.dll",
+            "sl.interposer.dll",
+            "nvapi64.dll",
+            "msvcp_win.dll",
+            "msvcp120.dll",
+            "msvcr120.dll",
+        ] {
+            assert is_wired_builtin_dll(dll)
+        }
+        assert resolve_dispatch_va(win32_system_misc.VTBL_IDXCORE_FACTORY_BASE) is .Some(.SystemMisc(_))
+        assert resolve_dispatch_va(win32_system_misc.VTBL_IDXCORE_LIST_BASE) is .Some(.SystemMisc(_))
+        assert resolve_dispatch_va(win32_system_misc.VTBL_IDXCORE_ADAPTER_BASE) is .Some(.SystemMisc(_))
+        assert resolve_dispatch_va(win32_msvcp.THUNK_VTABLE_BASE) is .Some(.Msvcp(_))
+        assert resolve_dispatch_va(win32_msvcp.LEGACY_DISPATCH_BASE) is .Some(.Msvcp(_))
+        assert resolve_dispatch_va(runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB)) == .Some(.RunnerSynth(SYNTH_CXX_CONSOLIDATE_CB))
+        assert resolve_dispatch_va(runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)) == .Some(.RunnerSynth(SYNTH_MSVCRT_RT_TYPEID))
+
+        // 2. All 23 FastThunkKind variants are mapped across k32 + ntdll.
+        assert fast_thunk_kind_for_k32(win32_kernel32.EXP_GET_TICK_COUNT) == .Some(.GetTickCount)
+        assert fast_thunk_kind_for_ntdll(win32_ntdll.EXP_RTL_ENTER_CRITSEC) == .Some(.RtlEnterCriticalSection)
+        assert fast_thunk_kind_for_ntdll(win32_ntdll.EXP_RTL_LEAVE_CRITSEC) == .Some(.RtlLeaveCriticalSection)
+        assert fast_thunk_kind_for_ntdll(win32_ntdll.EXP_NT_YIELD_EXECUTION) == .Some(.NtYieldExecution)
+        let seen_ft: Set<u32> = Set.new()
+        for i in 0u32..win32_kernel32.KERNEL32_EXPORT_COUNT {
+            if fast_thunk_kind_for_k32(i) is .Some(k) { let _ = seen_ft.insert(k.to_index()) }
+        }
+        for i in 0u32..win32_ntdll.NTDLL_EXPORT_COUNT {
+            if fast_thunk_kind_for_ntdll(i) is .Some(k) { let _ = seen_ft.insert(k.to_index()) }
+        }
+        assert seen_ft.len() == x86_jit.FAST_THUNK_COUNT.to_u64()
+
+        // 3. Full DllRegistry + synthesized PE EAT (d3d12core, Zw aliases, CRT/MSVCP data, legacy MSVCP, msvcrt RTTI).
+        let routing = port_manifest.manifest.GameManifest.new().routing_table([], .None)
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        let mapper = port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())?
+        defer { let _ = (try mapper.unload_all()).is_ok() }
+        let pa = mapper.placement_arena_range()
+        let crt = create_crt_state_above_arena(pa, ["t.exe"], [])?
+        defer crt.destroy()
+        let crt_data = win32_crt.crt_data_exports(crt)
+        assert crt_data.len() >= 20u64
+        let msvcp = create_msvcp_state_above_arena(pa)?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let sdk_pg = create_sdk_version_page_above_arena(pa)
+        defer sdk_pg.free()
+        assert sdk_pg.va() != 0u64
+        let _ = register_builtin_bands_full(mut mapper.registry, crt.fmode_va(), msvcp.byte_reverse_table(), crt_data.view_of(), sdk_pg.va())?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
+        register_mapper_builtin_exports_full(mut mapper, crt.fmode_va(), msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), sdk_pg.va(), true)
+        assert (try mapper.registry.resolve_ordinal("d3d12core.dll", win32_d3d12_com.D3D12CORE_ORD_GET_INTERFACE)) is .Ok(.FnPtr(_))
+        assert (try mapper.registry.resolve_ordinal("d3d12core.dll", win32_d3d12_com.D3D12CORE_ORD_SDK_VERSION)) == .Ok(.DataPtr(sdk_pg.va()))
+        assert (try mapper.registry.resolve_name("msvcrt.dll", "__RTtypeid")) == .Ok(.FnPtr(runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)))
+        assert (try mapper.registry.resolve_name("amd_fidelityfx_loader_dx12.dll", win32_gpu_vendor.FFX_EXPORT_NAMES[0])) is .Ok(.FnPtr(_))
+        assert (try mapper.registry.resolve_name("nvapi64.dll", win32_gpu_vendor.NVAPI_EXPORT_NAMES[0])) is .Ok(.FnPtr(_))
+        assert (try mapper.registry.resolve_name("sl.interposer.dll", win32_gpu_vendor.STREAMLINE_EXPORT_NAMES[0])) is .Ok(.FnPtr(_))
+        let nt_idx = mapper.load_builtin("ntdll.dll")?
+        let nt_base = mapper.modules()[nt_idx].base
+        let nt_close_va = mapper.resolve_export(nt_base, .Name("NtClose"))?
+        let zw_close_va = mapper.resolve_export(nt_base, .Name("ZwClose"))?
+        assert nt_close_va.is_some() && zw_close_va.is_some()
+        assert (try mapper.registry.resolve_name("ntdll.dll", "ZwClose")) == (try mapper.registry.resolve_name("ntdll.dll", "NtClose"))
+        let d12c_idx = mapper.load_builtin("d3d12core.dll")?
+        let d12c_base = mapper.modules()[d12c_idx].base
+        assert mapper.resolve_export(d12c_base, .Name("D3D12SDKVersion"))?.is_some()
+        let m120_idx = mapper.load_builtin("msvcp120.dll")?
+        assert mapper.modules()[m120_idx].base != 0u64
+
+        // 4. `PORT_AOT_STRICT` parsing & `PORT_AOT_PCMAP` sidecar emission.
+        assert parse_aot_strict_mode(.Some("report")) == AOT_STRICT_REPORT
+        assert parse_aot_strict_mode(.Some("warn")) == AOT_STRICT_REPORT
+        assert parse_aot_strict_mode(.Some("fail")) == AOT_STRICT_FAIL
+        assert parse_aot_strict_mode(.Some("strict")) == AOT_STRICT_FAIL
+        assert parse_aot_strict_mode(.Some("2")) == AOT_STRICT_FAIL
+        assert parse_aot_strict_mode(.None) == AOT_STRICT_OFF
+        let plist_xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.example.customgame</string>
+            </dict></plist>
+        """
+        assert factory_bundle.extract_plist_string(plist_xml, "CFBundleIdentifier") == .Some("com.example.customgame")
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-g2-pcmap-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let dc = std.path.join(tmp.path(), "dc")
+        let aot_dir = std.path.join(tmp.path(), "aot")
+        let (ret_pe, _) = build_synthetic_pe([0x31u8, 0xC0u8, 0xC3u8], [], [])
+        let pe_file = std.path.join(tmp.path(), "tiny.exe")
+        std.sys.Fs.write(pe_file, ret_pe)?
+        let pw_out = run_args(
+            ["--pe", pe_file, "--drive-c", dc, "--aot-dir", aot_dir.clone(), "--prewarm-aot"],
+            RunnerEnv { aot_pcmap: true },
+        )
+        assert pw_out.exit_code == EXIT_OK
+        let pcmap_dir = std.path.join(aot_dir, x86_aot_cache.PCMAP_SUBDIR)
+        let has_pcmap = for ent in std.sys.Fs.list(pcmap_dir)? {
+            if ent.name.ends_with(".pcmap") { break true }
+        } else {
+            false
+        }
+        assert has_pcmap
+    }
 }

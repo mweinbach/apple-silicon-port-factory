@@ -21,6 +21,7 @@ priv enum HostWinCmd {
     Create { id: u64, hwnd: u64, title: str, w: u32, h: u32 }
     Destroy { id: u64, raw: u64 }
     SetFullscreen { id: u64, raw: u64, fullscreen: bool }
+    Resize { id: u64, raw: u64, w: u32, h: u32 }
 }
 
 priv fn lookup_host_window(h: RunnerHandle, hwnd: u64) -> Option<u64> {
@@ -183,6 +184,18 @@ priv fn exec_win_cmd_on_main(
                 (id, 0u64)
             }
         }
+        .Resize { id, raw, w, h: ht } => {
+            let ok = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
+            if ok {
+                let hwnd_opt = with_meta(h) { mut m => m.win_to_hwnd.lookup(raw) }
+                if hwnd_opt is .Some(hwnd) {
+                    refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+                }
+                (id, 1u64)
+            } else {
+                (id, 0u64)
+            }
+        }
     }
     with_meta(h) { mut m =>
         m.win_cmd_results.insert(id, result)
@@ -260,6 +273,27 @@ priv fn maybe_destroy_host_window(
             let _ = submit_win_cmd(h, id, .Destroy { id, raw })
         }
     }
+}
+
+priv fn maybe_resize_host_window(
+    h: RunnerHandle,
+    hwnd: u64,
+    w: u32,
+    ht: u32,
+) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if hwnd == 0u64 || w == 0u32 || ht == 0u32 { return }
+    let .Some(raw) = lookup_host_window(h, hwnd) else { return }
+    if win32_window.is_main_thread() {
+        let ok = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
+        if ok {
+            refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+        }
+        return
+    }
+    let pump_active = with_meta(h) { mut m => m.win_pump_active }
+    if !pump_active { return }
+    let id = alloc_win_cmd_id(h)
+    let _ = submit_win_cmd(h, id, .Resize { id, raw, w, h: ht })
 }
 
 priv fn destroy_all_host_windows(

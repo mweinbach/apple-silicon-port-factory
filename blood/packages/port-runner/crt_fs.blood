@@ -683,7 +683,7 @@ priv fn do_path_stat(
         if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
         if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
-        let ok = win32_kernel32.get_file_attributes_ex_w(nt, scratch + CRT_SCRATCH_P1, 0u32, scratch + CRT_SCRATCH_OUT)
+        let ok = win32_kernel32.get_file_attributes_ex_w_cached(mut nt, scratch + CRT_SCRATCH_P1, 0u32, scratch + CRT_SCRATCH_OUT)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 { return (-1i32, err) }
@@ -925,6 +925,14 @@ priv fn try_dispatch_crt_fs(
     }
 
     // Stat family.
+    try_dispatch_crt_fs_path(h, id, args)
+}
+
+priv fn try_dispatch_crt_fs_path(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_crt.Win64Args,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
     if id == win32_crt.EXP_STAT64 || id == win32_crt.EXP_STAT64I32 || id == win32_crt.EXP_STAT32I64
         || id == win32_crt.EXP_WSTAT64 || id == win32_crt.EXP_WSTAT64I32
     {
@@ -964,7 +972,7 @@ priv fn try_dispatch_crt_fs(
             if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
             let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
-            let attrs = win32_kernel32.get_file_attributes_w(nt, scratch + CRT_SCRATCH_P1)
+            let attrs = win32_kernel32.get_file_attributes_w_cached(mut nt, scratch + CRT_SCRATCH_P1)
             let e = if attrs == W32_INVALID_ATTRS { last_win32_errno() } else { 0i32 }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if attrs == W32_INVALID_ATTRS { return (-1i32, e) }
@@ -988,6 +996,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, err)
             return .Some(rax_i32(-1i32))
         }
+        bump_vfs_gen(h)
         return .Some(0u64)
     }
     if id == win32_crt.EXP_WGETCWD {
@@ -1045,7 +1054,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
         }
-        let ok = win32_kernel32.create_directory_w(nt, args.rcx, 0u64)
+        let ok = win32_kernel32.create_directory_w_cached(mut nt, args.rcx, 0u64)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 {
@@ -1059,7 +1068,7 @@ priv fn try_dispatch_crt_fs(
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
         }
-        let ok = win32_kernel32.remove_directory_w(nt, args.rcx)
+        let ok = win32_kernel32.remove_directory_w_cached(mut nt, args.rcx)
         let err = if ok == 0u32 { last_win32_errno() } else { 0i32 }
         put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
         if ok == 0u32 {
@@ -1079,7 +1088,7 @@ priv fn try_dispatch_crt_fs(
             if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, path) { return (-1i32, win32_crt.EINVAL) }
             let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
-            let ok = win32_kernel32.delete_file_w(nt, scratch + CRT_SCRATCH_P1)
+            let ok = win32_kernel32.delete_file_w_cached(mut nt, scratch + CRT_SCRATCH_P1)
             let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
@@ -1104,7 +1113,7 @@ priv fn try_dispatch_crt_fs(
                 return (-1i32, win32_crt.EINVAL)
             }
             let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
-            let ok = win32_kernel32.move_file_ex_w(nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, 0u32)
+            let ok = win32_kernel32.move_file_ex_w_cached(mut nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, 0u32)
             let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
@@ -1113,6 +1122,15 @@ priv fn try_dispatch_crt_fs(
         return .Some(rax_i32(rc))
     }
 
+    // Managed `FILE*` operations (split to stay within Blood 0.0.20 lowering budget).
+    try_dispatch_crt_fs_stream(h, id, args)
+}
+
+priv fn try_dispatch_crt_fs_stream(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_crt.Win64Args,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
     // Managed `FILE*` operations (fall through to `win32_crt` for sentinel streams).
     if id == win32_crt.EXP_FCLOSE {
         let fp = args.rcx
@@ -1351,6 +1369,14 @@ priv fn try_dispatch_crt_fs(
         if rc < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(rc))
     }
+    try_dispatch_crt_fs_stream_char(h, id, args)
+}
+
+priv fn try_dispatch_crt_fs_stream_char(
+    h: RunnerHandle,
+    id: u32,
+    args: win32_crt.Win64Args,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
     if id == win32_crt.EXP_FGETC || id == win32_crt.EXP_GETC {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }

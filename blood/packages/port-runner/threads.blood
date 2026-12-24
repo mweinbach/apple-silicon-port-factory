@@ -137,6 +137,9 @@ priv struct RunnerAtomics {
     fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 8]
     cpu_count: u32
     interp_loops: bool
+    interp_arm64: bool
+    msvcp_meta_lo: u64
+    msvcp_meta_hi: u64
     max_steps: u64
     has_deadline: bool
     deadline_ns: u64
@@ -241,6 +244,9 @@ priv fn new_runner_atomics(
         fast_crt_counts: new_atomic_u64_64()
         cpu_count
         interp_loops
+        interp_arm64: meta.interp_arm64
+        msvcp_meta_lo: meta.msvcp_meta_lo
+        msvcp_meta_hi: meta.msvcp_meta_hi
         max_steps: limits.max_steps
         has_deadline: has_dl
         deadline_ns: dl_ns
@@ -250,6 +256,10 @@ priv fn new_runner_atomics(
         kuser_is_direct: meta.kuser_is_direct
         guest_pid: std.sync.Atomic.new(meta.guest_pid)
     }
+}
+
+priv fn runner_interp_arm64(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.interp_arm64 }
 }
 
 priv linear struct WakeWaiter {
@@ -1064,15 +1074,18 @@ priv fn run_dll_thread_notify(
 }
 
 priv fn resolve_wait_handle(h: RunnerHandle, raw_h: u64) -> Option<u64> {
-    if !is_thread_handle(raw_h) {
-        return .Some(raw_h)
-    }
-    with_meta(h) { mut m =>
-        match m.threads.get_cloned(raw_h) {
-            .Some(info) => .Some(info.done_event)
-            .None => .None
+    if is_thread_handle(raw_h) {
+        return with_meta(h) { mut m =>
+            match m.threads.get_cloned(raw_h) {
+                .Some(info) => .Some(info.done_event)
+                .None => .None
+            }
         }
     }
+    if win32_dxgi.is_waitable_handle(raw_h) {
+        return with_meta(h) { mut m => m.dxgi_waitables.lookup(raw_h) }
+    }
+    .Some(raw_h)
 }
 
 @derive(Copy, Eq)
@@ -2063,6 +2076,29 @@ priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { port_guest_m
     found
 }
 
+priv fn duplicate_guest_thread_handle(
+    h: RunnerHandle,
+    th: u64,
+    close_source: bool,
+) -> Option<u64> {
+    with_meta(h) { mut m =>
+        match m.threads.get_cloned(th) {
+            .Some(info) => {
+                if info.closed {
+                    return .None
+                }
+                if !close_source {
+                    let ni = info
+                    ni.refcount += 1u32
+                    m.threads.insert(th, ni)
+                }
+                .Some(th)
+            }
+            .None => .None
+        }
+    }
+}
+
 priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostServices } {
     let unreg_k32 = false
     let cleanup_events: Option<(u64, u64)> = .None
@@ -2177,6 +2213,7 @@ priv fn run_worker_task(
         run_fence_watcher(h)
         return
     }
+    let _ = port_metal4.set_thread_qos(port_metal4.QOS_CLASS_USER_INITIATED, 0i32)
     let _ = (try port_signals.install_altstack(0u64)).is_ok()
     let main_teb = with_meta(h) { mut m => m.teb_va }
     let (tid, req_stack): (u32, u64) = match msg {
@@ -2298,6 +2335,7 @@ priv fn run_worker_task(
             let ft_cfg = configure_runner_jit_fast_thunks(h, w_jit, aot_only)
             let w_obs = w_jit.share()
             defer w_obs.release()
+            defer w_obs.restore_host_fpcr()
             let w_obs_arg = w_obs.share()
             let fallback_interp = provide { x86_jit_exec.JitRunnerLiveTrapped(move w_jit), RunnerJitObsLive(move w_obs_arg, aot_only) } {
                 match (try make_runner_jit_engine(h, teb_va, decode_cap)) {
