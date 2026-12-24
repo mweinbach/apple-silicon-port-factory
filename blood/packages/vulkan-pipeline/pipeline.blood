@@ -100,6 +100,21 @@ pub struct DepthStencilStateInfo {
     pub max_depth_bounds: f32 = 1.0f32
 }
 
+/// Create a copy of `DepthStencilStateInfo`.
+pub fn clone_depth_stencil_info(d: DepthStencilStateInfo) -> DepthStencilStateInfo {
+    DepthStencilStateInfo {
+        depth_test_enable: d.depth_test_enable
+        depth_write_enable: d.depth_write_enable
+        depth_compare_op: d.depth_compare_op
+        depth_bounds_test_enable: d.depth_bounds_test_enable
+        stencil_test_enable: d.stencil_test_enable
+        front: d.front
+        back: d.back
+        min_depth_bounds: d.min_depth_bounds
+        max_depth_bounds: d.max_depth_bounds
+    }
+}
+
 /// Typed `VkPipelineColorBlendStateCreateInfo`.
 pub struct ColorBlendState {
     pub logic_op_enable: bool = false
@@ -257,6 +272,11 @@ pub struct GraphicsPipelineObj {
     pub front_stencil_ref: u32
     pub back_stencil_ref: u32
     pub dynamic_mask: u64
+    pub depth_stencil_info: Option<DepthStencilStateInfo> = .None
+    pub is_mesh: bool = false
+    pub object_tg_size: [u32; 3] = [1, 1, 1]
+    pub mesh_tg_size: [u32; 3] = [1, 1, 1]
+    pub object_tg_mem_bytes: u32 = 0
 }
 
 pub enum PipelineObj {
@@ -388,7 +408,7 @@ priv fn dynamic_state_to_bit(ds: u32) -> u64 fails { vulkan_types.VkError } {
         2 => vulkan_types.DYN_LINE_WIDTH
         3 => vulkan_types.DYN_DEPTH_BIAS
         4 => vulkan_types.DYN_BLEND_CONSTANTS
-        5 | 1_000_267_009 | 1_000_377_000 => fail vulkan_resources.err_feature_not_present()
+        5 => vulkan_types.DYN_DEPTH_BOUNDS
         6 => 1u64 << 22 // stencil compare mask
         7 => 1u64 << 23 // stencil write mask
         8 => vulkan_types.DYN_STENCIL_REFERENCE
@@ -401,8 +421,10 @@ priv fn dynamic_state_to_bit(ds: u32) -> u64 fails { vulkan_types.VkError } {
         1_000_267_006 => vulkan_types.DYN_DEPTH_TEST_ENABLE
         1_000_267_007 => vulkan_types.DYN_DEPTH_WRITE_ENABLE
         1_000_267_008 => vulkan_types.DYN_DEPTH_COMPARE_OP
+        1_000_267_009 => vulkan_types.DYN_DEPTH_BOUNDS_TEST_ENABLE
         1_000_267_010 => vulkan_types.DYN_STENCIL_TEST_ENABLE
         1_000_267_011 => vulkan_types.DYN_STENCIL_OP
+        1_000_377_000 => vulkan_types.DYN_PATCH_CONTROL_POINTS
         1_000_377_001 => vulkan_types.DYN_RASTERIZER_DISCARD_ENABLE
         1_000_377_002 => vulkan_types.DYN_DEPTH_BIAS_ENABLE
         1_000_377_004 => 1u64 << 25 // primitive restart enable
@@ -1503,6 +1525,10 @@ pub fn vk_create_graphics_pipelines(
                 }
             }
         }
+        let ds_info_copy: Option<DepthStencilStateInfo> = match info.depth_stencil {
+            .Some(d) => .Some(clone_depth_stencil_info(d))
+            .None => .None
+        }
         let obj = PipelineObj.Graphics(GraphicsPipelineObj {
             pso: pso
             depth_stencil: dss_cached.retain()
@@ -1520,6 +1546,11 @@ pub fn vk_create_graphics_pipelines(
             front_stencil_ref: front_ref
             back_stencil_ref: back_ref
             dynamic_mask: dyn_mask
+            depth_stencil_info: move ds_info_copy
+            is_mesh: false
+            object_tg_size: [1, 1, 1]
+            mesh_tg_size: [1, 1, 1]
+            object_tg_mem_bytes: 0
         })
         match (try state.pipelines.insert(move obj)) {
             .Ok(h) => created.push(vulkan_types.VkPipeline { raw: h })
@@ -1576,4 +1607,375 @@ pub fn vk_create_ray_tracing_pipelines_khr(
 ) fails { vulkan_types.VkError } {
     ensure_state_device(state, dev)?
     fail vulkan_resources.err_extension_not_present()
+}
+
+/// Compile or retrieve a retained `MTLLibrary` and effective content hash for a
+/// shader module stage (exposed for `vulkan_ext` v4 RT pipeline linking).
+pub fn compile_shader_module_library(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    module: vulkan_types.VkShaderModule,
+    entry: str,
+    stage: u32,
+    math_mode: i32,
+    lib_label: str,
+) -> (port_metal4.Library, shader_types.Hash128) needs { port_metal4.Metal4Ffi, SpirvTranslator } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    validate_math_mode(math_mode)?
+    compile_stage_library(mut state, dev, module, entry, stage, math_mode, lib_label)?
+}
+
+/// Snapshot a `VkPipelineLayout` for external pipeline consumers (e.g. `vulkan_ext`).
+pub fn snapshot_pipeline_layout_pub(
+    dev: vulkan_resources.VulkanDevice,
+    layout: vulkan_types.VkPipelineLayout,
+) -> PipelineLayoutSnapshot fails { vulkan_types.VkError } {
+    snapshot_pipeline_layout(dev, layout)?
+}
+
+/// `vkGetRenderAreaGranularity`: Metal 4 imposes no coarse tile alignment on renderArea.
+pub fn vk_get_render_area_granularity(
+    state: VulkanPipelineState,
+    render_pass: vulkan_types.VkRenderPass,
+) -> vulkan_types.VkExtent2D fails { vulkan_types.VkError } {
+    ensure_state_alive(state)?
+    let _ = state.render_passes.validate(render_pass.raw)?
+    vulkan_types.VkExtent2D { width: 1, height: 1 }
+}
+
+/// Single `MTLFunctionConstantValues` entry for `port_metal4` v4 specialized PSO creation.
+pub struct SpecConstantValue {
+    pub index: u32
+    pub data_type: u32
+    pub bytes: Vec<u8>
+}
+
+/// Create compute pipelines using `port_metal4` v4 `FunctionConstants` +
+/// `FunctionDescriptor.specialized` + `ComputePipeline.new_v4`.
+pub fn vk_create_compute_pipelines_v4(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [ComputePipelineCreateInfo],
+    spec_constants: [Vec<SpecConstantValue>],
+) -> Vec<vulkan_types.VkPipeline> needs { port_metal4.Metal4Ffi, SpirvTranslator } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if !spec_constants.is_empty() && spec_constants.len() != infos.len() {
+        fail .InvalidArgument
+    }
+    if cache.raw != vulkan_types.VK_NULL_HANDLE {
+        let _ = state.pipeline_caches.validate(cache.raw)?
+    }
+    let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(infos.len())
+    let max_wg = dev.mtl.dev.max_threads_per_threadgroup()
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        let prep_res: Result<(PipelineLayoutSnapshot, u64), vulkan_types.VkError> = try {
+            validate_shader_stage_support(info.stage.stage)?
+            if info.stage.stage != vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT || info.stage.flags != 0 {
+                fail .InvalidArgument
+            }
+            validate_math_mode(info.math_mode)?
+            let tx = info.local_size[0]
+            let ty = info.local_size[1]
+            let tz = info.local_size[2]
+            if tx == 0 || ty == 0 || tz == 0 || tx > max_wg.x || ty > max_wg.y || tz > max_wg.z {
+                fail .InvalidArgument
+            }
+            let total_t = checked_mul_u64(checked_mul_u64(tx.to_u64(), ty.to_u64())?, tz.to_u64())?
+            let layout = snapshot_pipeline_layout(dev, info.layout)?
+            if layout.total_buffers > MAX_GENERAL_BUFFERS
+                || layout.total_textures > vulkan_resources.MAX_ARG_TABLE_TEXTURES
+                || layout.total_samplers > vulkan_resources.MAX_ARG_TABLE_SAMPLERS {
+                fail .InvalidArgument
+            }
+            (move layout, total_t)
+        }
+        let (layout, total_threads) = match prep_res {
+            .Ok(v) => v
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let (lib, _sh_hash) = match (try compile_stage_library(
+            mut state, dev, info.stage.module, info.stage.entry,
+            info.stage.stage, info.math_mode, "vk-cs-v4-lib",
+        )) {
+            .Ok(v) => v
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let has_specs = i < spec_constants.len() && !spec_constants[i].is_empty()
+        let fn_desc_res: Result<port_metal4.FunctionDescriptor, port_metal4.MetalError> = if has_specs {
+            try {
+                let fc = port_metal4.FunctionConstants.new()?
+                defer port_metal4.release(fc.handle())
+                let specs = spec_constants[i]
+                for si in 0u64..specs.len() {
+                    fc.set_at_index(specs[si].bytes, specs[si].data_type, specs[si].index)?
+                }
+                port_metal4.FunctionDescriptor.specialized(lib, info.stage.entry, "", fc)?
+            }
+        } else {
+            try port_metal4.FunctionDescriptor.library(lib, info.stage.entry)
+        }
+        let fn_desc = match fn_desc_res {
+            .Ok(fd) => fd
+            .Err(_) => {
+                port_metal4.release(lib.handle())
+                rollback_pipelines(mut state, created)
+                fail err_invalid_shader()
+            }
+        }
+        let lbl = non_empty_label(info.label, "vk-compute-v4-pso")
+        let compiled = try port_metal4.ComputePipeline.new_v4(
+            state.compiler,
+            [],
+            port_metal4.PipelineSerializer.null(),
+            fn_desc,
+            port_metal4.StaticLinkingDescriptor.null(),
+            port_metal4.ComputePipelineOpts.defaults(),
+            lbl,
+        )
+        port_metal4.release(fn_desc.handle())
+        port_metal4.release(lib.handle())
+        let pso = match compiled {
+            .Ok(p) => p
+            .Err(_) => {
+                rollback_pipelines(mut state, created)
+                fail err_invalid_shader()
+            }
+        }
+        let pso_max_tg = pso.max_threads_per_threadgroup()
+        if pso_max_tg > 0 && total_threads > pso_max_tg {
+            port_metal4.release(pso.handle())
+            rollback_pipelines(mut state, created)
+            fail .InvalidArgument
+        }
+        let obj = PipelineObj.Compute(ComputePipelineObj {
+            pso: pso
+            layout: move layout
+            local_size: info.local_size
+            max_threads_per_tg: pso_max_tg
+        })
+        match (try state.pipelines.insert(move obj)) {
+            .Ok(h) => created.push(vulkan_types.VkPipeline { raw: h })
+            .Err(e) => {
+                rollback_pipelines(mut state, created)
+                fail e
+            }
+        }
+    }
+    created
+}
+
+/// Typed `VK_EXT_mesh_shader` graphics pipeline create info backed by `MTL4MeshRenderPipelineDescriptor`.
+pub struct MeshPipelineCreateInfo {
+    pub flags: u32 = 0
+    pub task_stage: Option<ShaderStageCreateInfo> = .None
+    pub mesh_stage: ShaderStageCreateInfo = ShaderStageCreateInfo {
+        stage: vulkan_types.VK_SHADER_STAGE_MESH_BIT_EXT
+    }
+    pub fragment_stage: Option<ShaderStageCreateInfo> = .None
+    pub object_tg_size: [u32; 3] = [1, 1, 1]
+    pub mesh_tg_size: [u32; 3] = [1, 1, 1]
+    pub object_tg_mem_bytes: u32 = 0
+    pub payload_memory_length: u32 = 0
+    pub max_total_tgs_per_mesh_grid: u32 = 0
+    pub viewport_state: Option<ViewportState> = .None
+    pub rasterization: RasterizationState = RasterizationState {}
+    pub multisample: MultisampleState = MultisampleState {}
+    pub depth_stencil: Option<DepthStencilStateInfo> = .None
+    pub color_blend: ColorBlendState = ColorBlendState {}
+    pub dynamic_states: Vec<u32> = []
+    pub layout: vulkan_types.VkPipelineLayout = vulkan_types.VkPipelineLayout { raw: 0 }
+    pub render_pass: vulkan_types.VkRenderPass = vulkan_types.VkRenderPass { raw: 0 }
+    pub subpass: u32 = 0
+    pub rendering: Option<PipelineRenderingInfo> = .None
+    pub math_mode: i32 = port_metal4.MATH_MODE_SAFE
+    pub label: str = "vk-mesh-pso"
+}
+
+/// Create mesh-shader pipelines via `port_metal4.MeshRenderPipeline.new`.
+pub fn vk_create_mesh_pipelines(
+    mut state: VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [MeshPipelineCreateInfo],
+) -> Vec<vulkan_types.VkPipeline> needs { port_metal4.Metal4Ffi, SpirvTranslator } fails { vulkan_types.VkError } {
+    ensure_state_device(state, dev)?
+    if cache.raw != vulkan_types.VK_NULL_HANDLE {
+        let _ = state.pipeline_caches.validate(cache.raw)?
+    }
+    let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(infos.len())
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        if (try validate_math_mode(info.math_mode)) is .Err(e) {
+            rollback_pipelines(mut state, created); fail e
+        }
+        if info.mesh_stage.stage != vulkan_types.VK_SHADER_STAGE_MESH_BIT_EXT || info.mesh_stage.flags != 0 {
+            rollback_pipelines(mut state, created); fail .InvalidArgument
+        }
+        if info.object_tg_size[0] == 0 || info.object_tg_size[1] == 0 || info.object_tg_size[2] == 0
+            || info.mesh_tg_size[0] == 0 || info.mesh_tg_size[1] == 0 || info.mesh_tg_size[2] == 0 {
+            rollback_pipelines(mut state, created); fail .InvalidArgument
+        }
+        if (info.object_tg_mem_bytes % 16) != 0 {
+            rollback_pipelines(mut state, created); fail .InvalidAlignment
+        }
+        let samples = match (try validate_samples(dev, info.multisample.rasterization_samples)) {
+            .Ok(s) => s
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let dyn_mask: u64 = 0
+        for di in 0u64..info.dynamic_states.len() {
+            match (try dynamic_state_to_bit(info.dynamic_states[di])) {
+                .Ok(bit) => dyn_mask |= bit
+                .Err(e) => { rollback_pipelines(mut state, created); fail e }
+            }
+        }
+        let dummy_gfx = GraphicsPipelineCreateInfo {
+            render_pass: info.render_pass
+            subpass: info.subpass
+            rendering: match info.rendering {
+                .Some(r) => .Some(PipelineRenderingInfo {
+                    view_mask: r.view_mask
+                    color_attachment_formats: r.color_attachment_formats.clone()
+                    depth_attachment_format: r.depth_attachment_format
+                    stencil_attachment_format: r.stencil_attachment_format
+                })
+                .None => .None
+            }
+        }
+        let (color_formats, depth_fmt, stencil_fmt) = match (try resolve_graphics_attachment_formats(state, dev, dummy_gfx)) {
+            .Ok(v) => v
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let layout = match (try snapshot_pipeline_layout(dev, info.layout)) {
+            .Ok(l) => l
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        if layout.total_buffers > MAX_GENERAL_BUFFERS
+            || layout.total_textures > vulkan_resources.MAX_ARG_TABLE_TEXTURES
+            || layout.total_samplers > vulkan_resources.MAX_ARG_TABLE_SAMPLERS {
+            rollback_pipelines(mut state, created); fail .InvalidArgument
+        }
+        let rast = info.rasterization
+        let mtl_colors = match (try build_color_attachments(dev, color_formats, info.color_blend, rast.rasterizer_discard_enable)) {
+            .Ok(c) => c
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let (ds_desc, front_ref, back_ref) = match (try build_depth_stencil_desc(info.depth_stencil)) {
+            .Ok(v) => v
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let dss_cached = match (try get_or_create_depth_stencil_state(mut state, dev, ds_desc)) {
+            .Ok(d) => d
+            .Err(e) => { rollback_pipelines(mut state, created); fail e }
+        }
+        let (obj_lib, obj_entry): (port_metal4.Library, str) = match info.task_stage {
+            .Some(ts) => {
+                if ts.stage != vulkan_types.VK_SHADER_STAGE_TASK_BIT_EXT || ts.flags != 0 {
+                    rollback_pipelines(mut state, created); fail .InvalidArgument
+                }
+                match (try compile_stage_library(mut state, dev, ts.module, ts.entry, ts.stage, info.math_mode, "vk-ts-lib")) {
+                    .Ok(p) => (p.0, ts.entry.clone())
+                    .Err(e) => { rollback_pipelines(mut state, created); fail e }
+                }
+            }
+            .None => (port_metal4.Library.null(), "")
+        }
+        let (mesh_lib, _mh) = match (try compile_stage_library(
+            mut state, dev, info.mesh_stage.module, info.mesh_stage.entry,
+            info.mesh_stage.stage, info.math_mode, "vk-ms-lib",
+        )) {
+            .Ok(p) => p
+            .Err(e) => {
+                if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+                rollback_pipelines(mut state, created); fail e
+            }
+        }
+        let (fs_lib, fs_entry): (port_metal4.Library, str) = if rast.rasterizer_discard_enable {
+            (port_metal4.Library.null(), "")
+        } else if info.fragment_stage is .Some(fs) {
+            match (try compile_stage_library(mut state, dev, fs.module, fs.entry, fs.stage, info.math_mode, "vk-mfs-lib")) {
+                .Ok(p) => (p.0, fs.entry.clone())
+                .Err(e) => {
+                    if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+                    port_metal4.release(mesh_lib.handle())
+                    rollback_pipelines(mut state, created); fail e
+                }
+            }
+        } else {
+            (port_metal4.Library.null(), "")
+        }
+        let mopts = port_metal4.MeshRenderPipelineOpts.defaults()
+        mopts.raster_sample_count = samples
+        mopts.alpha_to_coverage = if info.multisample.alpha_to_coverage_enable {
+            port_metal4.ALPHA_TO_COVERAGE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_COVERAGE_DISABLED
+        }
+        mopts.rasterization_enabled = if rast.rasterizer_discard_enable { 0 } else { 1 }
+        mopts.payload_memory_length = info.payload_memory_length
+        mopts.max_total_tgs_per_mesh_grid = info.max_total_tgs_per_mesh_grid
+        let lbl = non_empty_label(info.label, "vk-mesh-pso")
+        let compiled = try port_metal4.MeshRenderPipeline.new(
+            state.compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            obj_lib, obj_entry,
+            mesh_lib, info.mesh_stage.entry,
+            fs_lib, fs_entry,
+            mtl_colors, mopts, lbl,
+        )
+        if !obj_lib.is_null() { port_metal4.release(obj_lib.handle()) }
+        port_metal4.release(mesh_lib.handle())
+        if !fs_lib.is_null() { port_metal4.release(fs_lib.handle()) }
+        let pso = match compiled {
+            .Ok(p) => p
+            .Err(_) => {
+                rollback_pipelines(mut state, created)
+                fail err_invalid_shader()
+            }
+        }
+        let static_vps: Vec<vulkan_types.VkViewport> = []
+        let static_scs: Vec<vulkan_types.VkRect2D> = []
+        if info.viewport_state is .Some(vp_st) {
+            for vi in 0u64..vp_st.viewports.len() { static_vps.push(vp_st.viewports[vi]) }
+            for si in 0u64..vp_st.scissors.len() { static_scs.push(vp_st.scissors[si]) }
+        }
+        let ds_info_copy: Option<DepthStencilStateInfo> = match info.depth_stencil {
+            .Some(d) => .Some(clone_depth_stencil_info(d))
+            .None => .None
+        }
+        let obj = PipelineObj.Graphics(GraphicsPipelineObj {
+            pso: pso
+            depth_stencil: dss_cached.retain()
+            layout: move layout
+            vertex_slots: []
+            color_formats: move color_formats
+            depth_format: depth_fmt
+            stencil_format: stencil_fmt
+            sample_count: samples
+            topology: vulkan_types.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+            rasterization: rast
+            viewports: move static_vps
+            scissors: move static_scs
+            blend_constants: info.color_blend.blend_constants
+            front_stencil_ref: front_ref
+            back_stencil_ref: back_ref
+            dynamic_mask: dyn_mask
+            depth_stencil_info: move ds_info_copy
+            is_mesh: true
+            object_tg_size: info.object_tg_size
+            mesh_tg_size: info.mesh_tg_size
+            object_tg_mem_bytes: info.object_tg_mem_bytes
+        })
+        match (try state.pipelines.insert(move obj)) {
+            .Ok(h) => created.push(vulkan_types.VkPipeline { raw: h })
+            .Err(e) => {
+                rollback_pipelines(mut state, created)
+                fail e
+            }
+        }
+    }
+    created
 }

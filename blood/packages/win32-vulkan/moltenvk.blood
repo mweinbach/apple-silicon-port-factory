@@ -1,0 +1,259 @@
+/// Optional external Vulkan ICD (`PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`)
+/// POSIX `dlopen` forwarding hook backed by `native/moltenvk_bridge.c`.
+///
+/// OFF by default — native `vulkan-metal` (`VulkanBridgeState.new()`) stays the
+/// default backend. Zero `port_metal4`, `Metal`, or Objective-C imports.
+namespace win32_vulkan
+
+/// Selected Vulkan runtime backend mode.
+@derive(Copy, Eq, Show)
+pub enum VulkanBackendMode {
+    /// Default native `vulkan-metal` backend (`vulkan_resources`/`vulkan_pipeline`/`vulkan_ext`).
+    Native
+    /// Explicit opt-in external ICD (`libMoltenVK.dylib` / `libvulkan.1.dylib`).
+    MoltenVk
+}
+
+/// Errors produced when loading or querying an optional external Vulkan ICD.
+@derive(Eq, Show)
+pub enum MoltenVkError {
+    Disabled
+    NotFound { message: str }
+    OpenFailed { path: str, message: str }
+    InvalidHandle
+}
+
+/// Flat C-ABI service wrapping `native/moltenvk_bridge.c` (`dlopen`/`dlsym`/`dlclose`).
+pub shareable extern service MoltenVkSys {
+    fn open_dylib(
+        @ptr target_path: [u8],
+        path_len: u64,
+        @ptr mut err_buf: [u8],
+        err_cap: u64,
+        mut out_err_len: u64,
+    ) -> u64 = "aspf_mvk_dlopen"
+
+    fn close_dylib(raw_handle: u64) -> i32 = "aspf_mvk_dlclose"
+
+    fn dlsym_ptr(
+        raw_handle: u64,
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> u64 = "aspf_mvk_dlsym"
+
+    fn get_instance_proc_addr(
+        raw_handle: u64,
+        instance: u64,
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> u64 = "aspf_mvk_get_instance_proc_addr"
+
+    fn get_device_proc_addr(
+        raw_handle: u64,
+        device: u64,
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> u64 = "aspf_mvk_get_device_proc_addr"
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+/// Resolve the requested Vulkan backend mode from `PORT_VULKAN_BACKEND` and
+/// `PORT_VULKAN_DYLIB` values. Defaults to `.Native`.
+pub fn resolve_vulkan_backend_mode(
+    backend_env: Option<str>,
+    dylib_env: Option<str>,
+) -> VulkanBackendMode {
+    if backend_env is .Some(raw) {
+        let norm = ascii_lower_str(raw.trim())
+        if norm == "native" || norm == "vulkan-metal" || norm == "metal4" || norm == "metal" || norm == "auto" || norm.is_empty() {
+            if norm == "native" || norm == "vulkan-metal" || norm == "metal4" || norm == "metal" {
+                return .Native
+            }
+        } else if norm == "moltenvk" || norm == "mvk" || norm == "icd" || norm == "dylib" {
+            return .MoltenVk
+        }
+    }
+    if dylib_env is .Some(dp) {
+        if !dp.trim().is_empty() {
+            return .MoltenVk
+        }
+    }
+    .Native
+}
+
+/// Resolve the requested Vulkan backend mode from process environment variables.
+pub fn resolve_vulkan_backend_mode_env() -> VulkanBackendMode needs { std.sys.Env } {
+    resolve_vulkan_backend_mode(
+        std.sys.Env.var("PORT_VULKAN_BACKEND"),
+        std.sys.Env.var("PORT_VULKAN_DYLIB"),
+    )
+}
+
+priv fn push_unique_candidate(mut out: Vec<str>, mut seen: Set<str>, cand: str) {
+    let trimmed = cand.trim()
+    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+        out.push(trimmed)
+    }
+}
+
+/// Build the ordered list of MoltenVK / macOS Vulkan loader dylib candidates,
+/// matching `crates/win32-rt/src/misc/vulkan_1.rs::build_loader_candidates`.
+pub fn build_moltenvk_candidates(
+    env_port_vulkan: Option<str>,
+    env_moltenvk: Option<str>,
+    env_port_moltenvk: Option<str>,
+    exe_dir: Option<str>,
+    vulkan_sdk: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(16u64)
+    let seen: Set<str> = Set.new()
+    if env_port_vulkan is .Some(s) { push_unique_candidate(mut out, mut seen, s) }
+    if env_port_moltenvk is .Some(s) { push_unique_candidate(mut out, mut seen, s) }
+    if env_moltenvk is .Some(s) { push_unique_candidate(mut out, mut seen, s) }
+    if exe_dir is .Some(dir) {
+        let d = dir.trim()
+        if !d.is_empty() {
+            push_unique_candidate(mut out, mut seen, "$d/../Frameworks/libMoltenVK.dylib")
+        }
+    }
+    push_unique_candidate(mut out, mut seen, "@executable_path/../Frameworks/libMoltenVK.dylib")
+    push_unique_candidate(mut out, mut seen, "/opt/homebrew/lib/libMoltenVK.dylib")
+    push_unique_candidate(mut out, mut seen, "/usr/local/lib/libMoltenVK.dylib")
+    if vulkan_sdk is .Some(sdk) {
+        let s = sdk.trim()
+        if !s.is_empty() {
+            push_unique_candidate(mut out, mut seen, "$s/lib/libMoltenVK.dylib")
+        }
+    }
+    push_unique_candidate(mut out, mut seen, "libMoltenVK.dylib")
+    if exe_dir is .Some(dir) {
+        let d = dir.trim()
+        if !d.is_empty() {
+            push_unique_candidate(mut out, mut seen, "$d/../Frameworks/libvulkan.1.dylib")
+        }
+    }
+    push_unique_candidate(mut out, mut seen, "@executable_path/../Frameworks/libvulkan.1.dylib")
+    push_unique_candidate(mut out, mut seen, "/opt/homebrew/lib/libvulkan.1.dylib")
+    push_unique_candidate(mut out, mut seen, "/usr/local/lib/libvulkan.1.dylib")
+    if vulkan_sdk is .Some(sdk) {
+        let s = sdk.trim()
+        if !s.is_empty() {
+            push_unique_candidate(mut out, mut seen, "$s/lib/libvulkan.1.dylib")
+        }
+    }
+    push_unique_candidate(mut out, mut seen, "libvulkan.1.dylib")
+    push_unique_candidate(mut out, mut seen, "libvulkan.dylib")
+    out
+}
+
+/// Owned handle to a dynamically opened external Vulkan ICD (`libMoltenVK.dylib`).
+/// Call `.close()` when finished.
+@derive(Eq, Show)
+pub struct MoltenVkDriver {
+    priv raw_handle: u64
+    pub loaded_path: str
+}
+
+/// Open a specific Vulkan ICD dynamic library at `dylib_path`.
+pub fn MoltenVkDriver.open_path(
+    dylib_path: str,
+) -> MoltenVkDriver needs { MoltenVkSys } fails { MoltenVkError } {
+    let pbytes = std.bytes.of_str(dylib_path)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: u64 = 0u64
+    let h = MoltenVkSys.open_dylib(pbytes, pbytes.len(), mut err_buf, 512u64, mut err_len)
+    if h == 0u64 {
+        let msg = if err_len > 0u64 && err_len <= 512u64 {
+            (try std.text.from_utf8_slice(err_buf[0..err_len])).ok() ?? "dlopen failed"
+        } else {
+            "dlopen failed"
+        }
+        fail .OpenFailed { path: dylib_path.clone(), message: msg }
+    }
+    MoltenVkDriver { raw_handle: h, loaded_path: dylib_path.clone() }
+}
+
+/// Try loading the first available Vulkan ICD from `candidates`.
+pub fn MoltenVkDriver.open_first(
+    candidates: [str],
+) -> MoltenVkDriver needs { MoltenVkSys } fails { MoltenVkError } {
+    let last_err: str = "no Vulkan ICD candidates supplied"
+    for i in 0u64..candidates.len() {
+        let r = try MoltenVkDriver.open_path(candidates[i])
+        match move r {
+            .Ok(drv) => return drv
+            .Err(e) => match move e {
+                .OpenFailed { message, .. } => last_err = message
+                other => fail other
+            }
+        }
+    }
+    fail .NotFound { message: last_err }
+}
+
+/// Load MoltenVK / external Vulkan ICD when `PORT_VULKAN_BACKEND=moltenvk` or
+/// `PORT_VULKAN_DYLIB` is configured; returns `.Disabled` when running native.
+pub fn MoltenVkDriver.try_load_from_env() -> MoltenVkDriver needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
+    let backend = std.sys.Env.var("PORT_VULKAN_BACKEND")
+    let dylib = std.sys.Env.var("PORT_VULKAN_DYLIB")
+    if resolve_vulkan_backend_mode(backend, dylib) != .MoltenVk {
+        fail .Disabled
+    }
+    let cands = build_moltenvk_candidates(
+        dylib,
+        std.sys.Env.var("MOLTENVK_DYLIB"),
+        std.sys.Env.var("PORT_MOLTENVK_DYLIB"),
+        .None,
+        std.sys.Env.var("VULKAN_SDK"),
+    )
+    MoltenVkDriver.open_first(cands)?
+}
+
+/// Look up a raw exported symbol in `drv` via `dlsym`.
+pub fn MoltenVkDriver.dlsym(drv: MoltenVkDriver, name: str) -> u64 needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 { return 0u64 }
+    let nb = std.bytes.of_str(name)
+    MoltenVkSys.dlsym_ptr(drv.raw_handle, nb, nb.len())
+}
+
+/// Forward `vkGetInstanceProcAddr` to the loaded ICD.
+pub fn MoltenVkDriver.get_instance_proc_addr(
+    drv: MoltenVkDriver,
+    instance: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 { return 0u64 }
+    let nb = std.bytes.of_str(name)
+    MoltenVkSys.get_instance_proc_addr(drv.raw_handle, instance, nb, nb.len())
+}
+
+/// Forward `vkGetDeviceProcAddr` to the loaded ICD.
+pub fn MoltenVkDriver.get_device_proc_addr(
+    drv: MoltenVkDriver,
+    device: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 { return 0u64 }
+    let nb = std.bytes.of_str(name)
+    MoltenVkSys.get_device_proc_addr(drv.raw_handle, device, nb, nb.len())
+}
+
+/// Close the opened ICD handle idempotently.
+pub fn MoltenVkDriver.close(mut drv: MoltenVkDriver) needs { MoltenVkSys } {
+    if drv.raw_handle != 0u64 {
+        let _ = MoltenVkSys.close_dylib(drv.raw_handle)
+        drv.raw_handle = 0u64
+    }
+}

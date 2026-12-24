@@ -30,6 +30,7 @@ pub struct DeviceConfig {
     pub enable_view_min_lod: bool = false
     pub enable_rgb32_texel_buffers: bool = false
     pub enable_texture_view_pool: bool = true
+    pub descriptor_indexing: bool = true
     pub is_ios: bool = false
     pub use_singleton_metal_device: bool = false
 }
@@ -41,6 +42,7 @@ pub fn DeviceConfig.default_for(mtl: metal_core.device.Device) -> DeviceConfig n
         enable_view_min_lod: mtl.apple10 && port_metal4.supports_tex_view_min_lod()
         enable_rgb32_texel_buffers: mtl.apple10 && port_metal4.runtime_supports_msl41()
         enable_texture_view_pool: mtl.dev.supports_tex_view_pool()
+        descriptor_indexing: true
         is_ios: false
         use_singleton_metal_device: false
     }
@@ -58,6 +60,7 @@ pub fn DeviceConfig.from_env(
         enable_view_min_lod: mtl.supports_texture_view_min_lod()
         enable_rgb32_texel_buffers: mtl.supports_rgb32_texture_buffer()
         enable_texture_view_pool: mtl.dev.supports_tex_view_pool()
+        descriptor_indexing: true
         is_ios: false
         use_singleton_metal_device: false
     }
@@ -88,7 +91,7 @@ pub struct DeviceCreateOptions {
     pub config_override: Option<DeviceConfig> = .None
     pub timeline_semaphore: bool = true
     pub buffer_device_address: bool = true
-    pub descriptor_indexing: bool = false
+    pub descriptor_indexing: bool = true
     pub synchronization2: bool = true
     pub dynamic_rendering: bool = true
 }
@@ -169,6 +172,9 @@ pub struct VulkanDevice {
     pub semaphores: vulkan_types.HandleTable<SemaphoreObj>
     pub events: vulkan_types.HandleTable<EventObj>
     pub swapchains: vulkan_types.HandleTable<SwapchainObj>
+    pub update_templates: vulkan_types.HandleTable<DescriptorUpdateTemplateObj>
+    pub deferred_operations: vulkan_types.HandleTable<DeferredOperationObj>
+    pub ycbcr_conversions: vulkan_types.HandleTable<SamplerYcbcrConversionObj>
     pub view_pool: Option<TextureViewPoolAllocator>
     priv owns_metal_device: bool
 }
@@ -228,11 +234,14 @@ pub fn supported_device_extensions(
         ExtensionInfo { name: "VK_EXT_extended_dynamic_state2", spec_version: 1 }
         ExtensionInfo { name: "VK_EXT_extended_dynamic_state3", spec_version: 1 }
         ExtensionInfo { name: "VK_EXT_scalar_block_layout", spec_version: 1 }
-        ExtensionInfo { name: "VK_EXT_descriptor_indexing", spec_version: 2 }
         ExtensionInfo { name: "VK_KHR_buffer_device_address", spec_version: 1 }
         ExtensionInfo { name: "VK_KHR_descriptor_update_template", spec_version: 1 }
         ExtensionInfo { name: "VK_KHR_map_memory2", spec_version: 1 }
+        ExtensionInfo { name: "VK_KHR_deferred_host_operations", spec_version: 4 }
     ]
+    if config.descriptor_indexing {
+        out.push(ExtensionInfo { name: "VK_EXT_descriptor_indexing", spec_version: 2 })
+    }
     if mtl.profile.sampler_minmax {
         out.push(ExtensionInfo { name: "VK_EXT_sampler_filter_minmax", spec_version: 2 })
     }
@@ -289,6 +298,15 @@ priv fn open_metal_device(
 pub fn vk_create_instance(
     opts: InstanceCreateOptions,
 ) -> VulkanInstance needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    vk_create_instance_with_extra_extensions(opts, [])?
+}
+
+/// Create a Vulkan instance accepting `extra_allowed` extension names provided
+/// by higher layers (such as `VK_EXT_debug_utils` in `vulkan_ext`).
+pub fn vk_create_instance_with_extra_extensions(
+    opts: InstanceCreateOptions,
+    extra_allowed: [str],
+) -> VulkanInstance needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let allowed_flags = vulkan_types.VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
     if (opts.flags & (std.u32.MAX ^ allowed_flags)) != 0 {
         fail .InvalidArgument
@@ -297,6 +315,11 @@ pub fn vk_create_instance(
         fail err_layer_not_present()
     }
     let avail = vk_enumerate_instance_extension_properties()
+    for i in 0u64..extra_allowed.len() {
+        if !has_extension(avail, extra_allowed[i]) {
+            avail.push(ExtensionInfo { name: extra_allowed[i].clone(), spec_version: 1u32 })
+        }
+    }
     let enabled_extensions = validate_extensions(opts.enabled_extensions, avail)?
     let .Some(inst_raw) = vulkan_types.pack_handle(vulkan_types.HANDLE_TAG_INSTANCE, 1, 0) else {
         fail err_init_failed()
@@ -678,6 +701,7 @@ priv fn create_device_from_metal(
     owns_mtl: bool,
     config: DeviceConfig,
     opts: DeviceCreateOptions,
+    extra_allowed: [str],
 ) -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let queue_count = match (try parse_requested_queue_count(opts.queues)) {
         .Ok(n) => n
@@ -691,6 +715,11 @@ priv fn create_device_from_metal(
         fail .InvalidArgument
     }
     let avail_exts = supported_device_extensions(mtl, config)
+    for i in 0u64..extra_allowed.len() {
+        if !has_extension(avail_exts, extra_allowed[i]) {
+            avail_exts.push(ExtensionInfo { name: extra_allowed[i].clone(), spec_version: 1u32 })
+        }
+    }
     let enabled_extensions = match (try validate_extensions(opts.enabled_extensions, avail_exts)) {
         .Ok(v) => v
         .Err(e) => {
@@ -766,6 +795,9 @@ priv fn create_device_from_metal(
         semaphores: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SEMAPHORE)
         events: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_EVENT)
         swapchains: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SWAPCHAIN)
+        update_templates: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_UPDATE_TEMPLATE)
+        deferred_operations: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_DEFERRED_OPERATION)
+        ycbcr_conversions: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_YCBCR_CONVERSION)
         view_pool: move view_pool
         owns_metal_device: owns_mtl
     }
@@ -776,6 +808,17 @@ pub fn vk_create_device(
     mut inst: VulkanInstance,
     pd: vulkan_types.VkPhysicalDevice,
     opts: DeviceCreateOptions,
+) -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    vk_create_device_with_extra_extensions(mut inst, pd, opts, [])?
+}
+
+/// Create a logical `VulkanDevice` accepting `extra_allowed` extension names
+/// provided by higher layers (such as `vulkan_ext` or `vulkan_pipeline`).
+pub fn vk_create_device_with_extra_extensions(
+    mut inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    opts: DeviceCreateOptions,
+    extra_allowed: [str],
 ) -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let base_config = {
         let p = inst.physical_devices.get_checked_view(pd.raw)?
@@ -788,14 +831,14 @@ pub fn vk_create_device(
     }
     let (mtl, owns_mtl) = open_metal_device(config.use_singleton_metal_device)?
     inst.next_device_id = dev_idx + 1
-    create_device_from_metal(dev_idx, move mtl, owns_mtl, config, opts)?
+    create_device_from_metal(dev_idx, move mtl, owns_mtl, config, opts, extra_allowed)?
 }
 
 /// Open a standalone isolated `VulkanDevice` on the default Metal 4 GPU with one queue.
 pub fn VulkanDevice.open_default() -> VulkanDevice needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let (mtl, owns_mtl) = open_metal_device(false)?
     let config = DeviceConfig.default_for(mtl)
-    create_device_from_metal(0, move mtl, owns_mtl, config, DeviceCreateOptions {})?
+    create_device_from_metal(0, move mtl, owns_mtl, config, DeviceCreateOptions {}, [])?
 }
 
 /// Retrieve queue `(queue_family_index, queue_index)` from `dev`.
@@ -981,6 +1024,9 @@ pub fn VulkanDevice.destroy(
         }
     }
     dev.events.clear()
+    dev.update_templates.clear()
+    dev.deferred_operations.clear()
+    dev.ycbcr_conversions.clear()
     drain_queues_table(mut dev.queues)
     if dev.view_pool is .Some(vp) {
         vp.destroy()

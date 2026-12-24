@@ -173,9 +173,18 @@ pub fn api_cmd_bind_pipeline(
     let _ = (try {
         let cref = resolve_cb(st, cb_raw)?
         let de = checkout_device(mut st, cref.device)?
-        let res = try vulkan_pipeline.vk_cmd_bind_pipeline(
-            mut de.pipeline, cref.backend_cb, bind_point, vulkan_types.VkPipeline { raw: pipeline },
-        )
+        let res: Result<(), vulkan_types.VkError> = if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR {
+            match (try vulkan_ext.vk_cmd_bind_rt_pipeline_khr(
+                mut de.ext, de.pipeline, de.dev, cref.backend_cb, vulkan_types.VkPipeline { raw: pipeline },
+            )) {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(vulkan_resources.err_code(e.to_vk_result()))
+            }
+        } else {
+            try vulkan_pipeline.vk_cmd_bind_pipeline(
+                mut de.pipeline, cref.backend_cb, bind_point, vulkan_types.VkPipeline { raw: pipeline },
+            )
+        }
         checkin_device(mut st, cref.device, move de)
         res?
     }).ok()

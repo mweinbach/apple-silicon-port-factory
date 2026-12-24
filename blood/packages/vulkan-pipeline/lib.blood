@@ -29,6 +29,8 @@ pub const MAX_VIEWPORTS: u32 = 16
 pub const MAX_SCISSORS: u32 = 16
 pub const MAX_FRAMEBUFFER_DIM: u32 = 16384
 pub const MAX_FRAMEBUFFER_LAYERS: u32 = 2048
+/// Maximum idle Metal 4 objects retained in `VulkanPipelineState`'s `LowerCtx` pools.
+pub const LOWER_POOL_MAX: u64 = 16
 
 // ---------------------------------------------------------------------------
 // Supplementary Vulkan 1.0-1.3 constants (not present in `vulkan_types`)
@@ -418,8 +420,59 @@ pub struct VulkanPipelineState {
     pub command_buffers: vulkan_types.HandleTable<CommandBufferObj>
     pub depth_stencil_cache: Map<DepthStencilKey, port_metal4.DepthStencilState>
     pub blit_cache: BlitCache
+    priv free_allocators: Vec<port_metal4.CommandAllocator> = []
+    priv free_cbs: Vec<port_metal4.CommandBuffer> = []
+    priv free_push_scratch: Vec<Vec<u8>> = []
+    priv free_render_arg_tables: Vec<port_metal4.ArgumentTable> = []
+    priv free_compute_arg_tables: Vec<port_metal4.ArgumentTable> = []
+    pub pool_alloc_reuses: u64 = 0
+    pub pool_cb_reuses: u64 = 0
+    pub pool_arg_table_reuses: u64 = 0
+    pub pool_scratch_reuses: u64 = 0
     priv mtl: metal_core.device.Device
     priv destroyed: bool
+}
+
+/// Return cumulative reuse counts `(allocators, command_buffers, arg_tables, push_scratch)`.
+pub fn lower_pool_stats(state: VulkanPipelineState) -> (u64, u64, u64, u64) {
+    (
+        state.pool_alloc_reuses,
+        state.pool_cb_reuses,
+        state.pool_arg_table_reuses,
+        state.pool_scratch_reuses,
+    )
+}
+
+/// Return current idle pool sizes `(allocators, command_buffers, render_arg_tables, compute_arg_tables, push_scratch)`.
+pub fn lower_pool_free_counts(state: VulkanPipelineState) -> (u64, u64, u64, u64, u64) {
+    (
+        state.free_allocators.len(),
+        state.free_cbs.len(),
+        state.free_render_arg_tables.len(),
+        state.free_compute_arg_tables.len(),
+        state.free_push_scratch.len(),
+    )
+}
+
+/// Release all idle pooled `LowerCtx` objects (used by `vk_trim_command_pool` and `destroy`).
+pub fn drain_lower_pools(mut state: VulkanPipelineState) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..state.free_allocators.len() {
+        port_metal4.release(state.free_allocators[i].handle())
+    }
+    state.free_allocators = []
+    for i in 0u64..state.free_cbs.len() {
+        port_metal4.release(state.free_cbs[i].handle())
+    }
+    state.free_cbs = []
+    for i in 0u64..state.free_render_arg_tables.len() {
+        port_metal4.release(state.free_render_arg_tables[i].handle())
+    }
+    state.free_render_arg_tables = []
+    for i in 0u64..state.free_compute_arg_tables.len() {
+        port_metal4.release(state.free_compute_arg_tables[i].handle())
+    }
+    state.free_compute_arg_tables = []
+    state.free_push_scratch = []
 }
 
 /// Create a fresh `VulkanPipelineState` bound to `dev`.
@@ -441,6 +494,15 @@ pub fn VulkanPipelineState.new(
         command_buffers: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_COMMAND_BUFFER)
         depth_stencil_cache: Map.new()
         blit_cache: BlitCache.empty()
+        free_allocators: []
+        free_cbs: []
+        free_push_scratch: []
+        free_render_arg_tables: []
+        free_compute_arg_tables: []
+        pool_alloc_reuses: 0
+        pool_cb_reuses: 0
+        pool_arg_table_reuses: 0
+        pool_scratch_reuses: 0
         mtl: dev.mtl.clone()
         destroyed: false
     }
@@ -526,6 +588,8 @@ pub fn VulkanPipelineState.destroy(
 
     let bc = std.mem.replace(mut state.blit_cache, BlitCache.empty())
     release_blit_cache(move bc)
+
+    drain_lower_pools(mut state)
 
     if !state.compiler.is_null() {
         port_metal4.release(state.compiler.handle())

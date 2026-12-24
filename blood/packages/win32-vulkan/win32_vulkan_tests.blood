@@ -10,11 +10,17 @@ priv const SPV_BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28u32
 
 priv layer TestCustomSurfaceHook: Win32SurfaceHook {
     fn metal_layer_for_hwnd(hwnd: u64) -> u64 {
-        if hwnd == 0x1000_2000u64 { 0x0000_0000_1234_5678u64 } else { 0u64 }
+        // Deliberately unaligned non-zero pointer so auto-bind rejects it safely.
+        if hwnd == 0x1000_2000u64 { 0x0000_0000_1234_5679u64 } else { 0u64 }
     }
     fn window_extent(hwnd: u64) -> (u32, u32) {
         if hwnd == 0x1000_2000u64 { (800u32, 600u32) } else { (0u32, 0u32) }
     }
+}
+
+priv layer TestOwnedMetalLayerHook(raw_layer: u64): Win32SurfaceHook {
+    fn metal_layer_for_hwnd(_hwnd: u64) -> u64 { raw_layer }
+    fn window_extent(_hwnd: u64) -> (u32, u32) { (64u32, 64u32) }
 }
 
 priv fn alloc_scratch(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
@@ -547,8 +553,9 @@ test "abi constants copy struct sizes and serialized byte lengths" {
     assert ABI_VERSION == 1u32
     assert DISPATCH_BASE == 0xFFFF_564B_3100_0000u64
     assert DISPATCH_STRIDE == 16u64
-    assert VULKAN_EXPORT_COUNT == 147u64
-    assert DISPATCH_END == DISPATCH_BASE + 147u64 * 16u64
+    assert VULKAN_EXPORT_COUNT == 243u64
+    assert VULKAN_LOOKUP_COUNT == 307u64
+    assert DISPATCH_END == DISPATCH_BASE + 243u64 * 16u64
     assert VULKAN_INSTANCE_API_VERSION == vulkan_types.VK_API_VERSION_1_3
 
     assert std.mem.size_of<DeviceHandle>() == 8
@@ -1517,7 +1524,7 @@ test "win32 surface headless swapchain lifecycle and custom hook" {
         let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkDestroySurfaceKHR"), inst, surf, 0u64, 0u64)
         assert st.surface_metal_layer(inst, surf).is_none()
 
-        // Custom hook supplying a non-zero layer pointer produces PendingMetalLayer.
+        // Unaligned non-zero layer pointer stays PendingMetalLayer and fails cleanly.
         provide { TestCustomSurfaceHook } {
             port_guest_mem.GuestMemSys.wr_u64(p_sci + 32u64, 0x1000_2000u64)
             let p_surf2 = g.alloc(8u64)
@@ -1525,17 +1532,52 @@ test "win32 surface headless swapchain lifecycle and custom hook" {
                 == vulkan_types.VK_SUCCESS
             let surf2 = port_guest_mem.GuestMemSys.rd_u64(p_surf2)
             assert !st.surface_is_headless(inst, surf2)
-            assert st.surface_metal_layer(inst, surf2) == .Some(0x0000_0000_1234_5678u64)
+            assert st.surface_metal_layer(inst, surf2) == .Some(0x0000_0000_1234_5679u64)
+            assert !st.ensure_backend_surface(inst, surf2)
 
             assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"), pd, surf2, p_caps, 0u64)
-                == vulkan_types.VK_SUCCESS
-            assert port_guest_mem.GuestMemSys.rd_u32(p_caps + 8u64) == 800u32
-            assert port_guest_mem.GuestMemSys.rd_u32(p_caps + 12u64) == 600u32
+                == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
 
             port_guest_mem.GuestMemSys.wr_u64(p_swci + 24u64, surf2)
             port_guest_mem.GuestMemSys.wr_u64(p_swci + 96u64, 0u64)
             assert vk_res4(mut st, fn_csw, dev, p_swci, 0u64, p_sw2) == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
             let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkDestroySurfaceKHR"), inst, surf2, 0u64, 0u64)
+        }
+
+        // Real CAMetalLayer pointer: lazy auto-bind in vkCreateSwapchainKHR + eager ensure_backend_surface.
+        let owned_layer = match (try vulkan_resources.OwnedMetalLayer.new()) {
+            .Ok(l) => l
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        defer owned_layer.destroy()
+        provide { TestOwnedMetalLayerHook(owned_layer.raw_ptr()) } {
+            port_guest_mem.GuestMemSys.wr_u64(p_sci + 32u64, 0x1000_3000u64)
+            let p_surf3 = g.alloc(8u64)
+            assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkCreateWin32SurfaceKHR"), inst, p_sci, 0u64, p_surf3)
+                == vulkan_types.VK_SUCCESS
+            let surf3 = port_guest_mem.GuestMemSys.rd_u64(p_surf3)
+            assert !st.surface_is_headless(inst, surf3)
+            port_guest_mem.GuestMemSys.wr_u64(p_swci + 24u64, surf3)
+            port_guest_mem.GuestMemSys.wr_u64(p_swci + 96u64, 0u64)
+            assert vk_res4(mut st, fn_csw, dev, p_swci, 0u64, p_sw2) == vulkan_types.VK_SUCCESS
+            let sw3 = port_guest_mem.GuestMemSys.rd_u64(p_sw2)
+            assert sw3 != 0u64
+            let _ = call4(mut st, fn_dsw, dev, sw3, 0u64, 0u64)
+            let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkDestroySurfaceKHR"), inst, surf3, 0u64, 0u64)
+
+            // Eager bind path.
+            let p_surf4 = g.alloc(8u64)
+            assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkCreateWin32SurfaceKHR"), inst, p_sci, 0u64, p_surf4)
+                == vulkan_types.VK_SUCCESS
+            let surf4 = port_guest_mem.GuestMemSys.rd_u64(p_surf4)
+            assert st.ensure_backend_surface(inst, surf4)
+            assert st.ensure_backend_surface(inst, surf4)
+            assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"), pd, surf4, p_caps, 0u64)
+                == vulkan_types.VK_SUCCESS
+            let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkDestroySurfaceKHR"), inst, surf4, 0u64, 0u64)
         }
     }
 }
@@ -1657,5 +1699,871 @@ test "properties2 queries events and timeline semaphores" {
         let p_buf = g.alloc(8u64)
         assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateBuffer"), dev, p_bci, 0u64, p_buf)
             == vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Sorted proc binary search, all 31 vulkan-ext procs, and extension gating
+// ---------------------------------------------------------------------------
+
+test "sorted proc lookup binary search all 31 vulkan ext procs and gating" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        // Strictly ascending ASCII byte order, no duplicates, valid slot bounds.
+        assert SORTED_PROC_NAMES.len() == VULKAN_LOOKUP_COUNT
+        assert SORTED_PROC_SLOTS.len() == VULKAN_LOOKUP_COUNT
+        for i in 0u64..VULKAN_LOOKUP_COUNT {
+            assert SORTED_PROC_SLOTS[i].to_u64() < VULKAN_EXPORT_COUNT
+            if i > 0u64 {
+                let prev = SORTED_PROC_NAMES[i - 1u64]
+                let cur = SORTED_PROC_NAMES[i]
+                let lim = std.num.min(prev.len(), cur.len())
+                let cmp: i32 = 0i32
+                for k in 0u64..lim {
+                    if prev.byte(k) < cur.byte(k) { cmp = -1i32; break }
+                    if prev.byte(k) > cur.byte(k) { cmp = 1i32; break }
+                }
+                if cmp == 0i32 {
+                    cmp = if prev.len() < cur.len() { -1i32 } else if prev.len() > cur.len() { 1i32 } else { 0i32 }
+                }
+                assert cmp < 0i32
+            }
+        }
+        // Every canonical slot resolves to its exact index.
+        for i in 0u64..VULKAN_EXPORT_COUNT {
+            assert proc_slot_by_name(VULKAN_EXPORT_NAMES[i]) == .Some(i)
+        }
+        assert proc_slot_by_name("").is_none()
+        assert proc_slot_by_name("vkDoesNotExistKHR").is_none()
+        assert proc_slot_by_name("vkCreateMetalSurfaceEXT").is_none()
+
+        // All 31 vulkan-ext backed procs are wired.
+        let ext_procs = vulkan_ext.ext_proc_names()
+        assert ext_procs.len() == 31u64
+        for i in 0u64..ext_procs.len() {
+            assert proc_slot_by_name(ext_procs[i]).is_some()
+        }
+        // Spot-check alias equivalence.
+        assert proc_slot_by_name("vkResetQueryPoolEXT") == proc_slot_by_name("vkResetQueryPool")
+        assert proc_slot_by_name("vkCmdCopyBuffer2KHR") == proc_slot_by_name("vkCmdCopyBuffer2")
+        assert proc_slot_by_name("vkCreateRenderPass2KHR") == proc_slot_by_name("vkCreateRenderPass2")
+        assert proc_slot_by_name("vkCmdSetEvent2KHR") == proc_slot_by_name("vkCmdSetEvent2")
+        assert proc_slot_by_name("vkCmdSetViewportWithCountEXT") == proc_slot_by_name("vkCmdSetViewportWithCount")
+
+        let (base, len) = alloc_scratch(4u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = GuestBump.new(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        // Minimal instance/device without extensions.
+        let (rc_i, inst0) = create_instance_guest(mut st, mut g, [])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd0 = pick_first_pd_guest(mut st, mut g, inst0)
+        let (rc_d, dev0) = create_device_guest(mut st, mut g, inst0, pd0, [])
+        assert rc_d == vulkan_types.VK_SUCCESS
+
+        assert vk_get_instance_proc_addr(st, inst0, "vkSetDebugUtilsObjectNameEXT") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkSetDebugUtilsObjectNameEXT") == 0u64
+        assert vk_get_instance_proc_addr(st, inst0, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdPushDescriptorSetKHR") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkResetQueryPoolEXT") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkResetQueryPool") != 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCreateDeferredOperationKHR") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawMeshTasksEXT") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCreateRayTracingPipelinesKHR") == 0u64
+        // Instance commands must return 0 from vkGetDeviceProcAddr.
+        assert vk_get_device_proc_addr(st, dev0, "vkEnumeratePhysicalDeviceGroups") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkGetPhysicalDeviceImageFormatProperties2") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0u64
+
+        // With debug_utils + surface_caps2 enabled.
+        let (rc_i2, inst1) = create_instance_guest(mut st, mut g, [
+            EXT_KHR_SURFACE,
+            EXT_KHR_WIN32_SURFACE,
+            "VK_KHR_get_surface_capabilities2",
+            "VK_EXT_debug_utils",
+        ])
+        assert rc_i2 == vulkan_types.VK_SUCCESS
+        let pd1 = pick_first_pd_guest(mut st, mut g, inst1)
+        let (rc_d2, dev1) = create_device_guest(mut st, mut g, inst1, pd1, [
+            "VK_EXT_host_query_reset",
+            "VK_KHR_push_descriptor",
+            "VK_KHR_deferred_host_operations",
+        ])
+        assert rc_d2 == vulkan_types.VK_SUCCESS
+        assert vk_get_instance_proc_addr(st, inst1, "vkSetDebugUtilsObjectNameEXT") != 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkSetDebugUtilsObjectNameEXT") != 0u64
+        assert vk_get_instance_proc_addr(st, inst1, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") != 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkCmdPushDescriptorSetKHR") != 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkResetQueryPoolEXT") != 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkCreateDeferredOperationKHR") != 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkCmdDrawMeshTasksEXT") == 0u64
+        assert vk_get_device_proc_addr(st, dev1, "vkCreateRayTracingPipelinesKHR") == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Extension-advertisement <-> vkGetDeviceProcAddr non-null invariant
+// ---------------------------------------------------------------------------
+
+test "advertised device extensions all have non null required device procs" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = GuestBump.new(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let inst_ext_infos = advertised_instance_extensions()
+        let inst_ext_names: Vec<str> = Vec.with_capacity(inst_ext_infos.len())
+        for i in 0u64..inst_ext_infos.len() { inst_ext_names.push(inst_ext_infos[i].name.clone()) }
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, inst_ext_names)
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+
+        let fn_enum = vk_get_instance_proc_addr(st, inst, "vkEnumerateDeviceExtensionProperties")
+        let p_cnt = g.alloc(4u64)
+        assert vk_res4(mut st, fn_enum, pd, 0u64, p_cnt, 0u64) == vulkan_types.VK_SUCCESS
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(p_cnt).to_u64()
+        assert cnt >= 30u64
+        let p_props = g.alloc(cnt * 260u64)
+        assert vk_res4(mut st, fn_enum, pd, 0u64, p_cnt, p_props) == vulkan_types.VK_SUCCESS
+
+        let names: Vec<str> = Vec.with_capacity(cnt)
+        let has_di = false
+        let has_hqr = false
+        let has_push = false
+        let has_def = false
+        let has_rt_pipe = false
+        let has_mesh = false
+        let has_xfb = false
+        for i in 0u64..cnt {
+            let n = read_fixed_cstr(p_props + i * 260u64, 256u64)
+            if n == "VK_EXT_descriptor_indexing" { has_di = true }
+            if n == "VK_EXT_host_query_reset" { has_hqr = true }
+            if n == "VK_KHR_push_descriptor" { has_push = true }
+            if n == "VK_KHR_deferred_host_operations" { has_def = true }
+            if n == "VK_KHR_ray_tracing_pipeline" { has_rt_pipe = true }
+            if n == "VK_EXT_mesh_shader" { has_mesh = true }
+            if n == "VK_EXT_transform_feedback" { has_xfb = true }
+            names.push(move n)
+        }
+        assert has_di
+        assert has_hqr
+        assert has_push
+        assert has_def
+        assert !has_rt_pipe
+        assert !has_mesh
+        assert !has_xfb
+        assert !device_extension_commands_all_wired("VK_EXT_transform_feedback")
+        assert !device_extension_commands_all_wired("VK_KHR_ray_tracing_pipeline")
+
+        let (rc_d, dev) = create_device_guest(mut st, mut g, inst, pd, names)
+        assert rc_d == vulkan_types.VK_SUCCESS
+
+        // Every required command of every advertised extension MUST be non-null.
+        for i in 0u64..names.len() {
+            let cmds = required_commands_for_device_extension(names[i])
+            for k in 0u64..cmds.len() {
+                assert vk_get_device_proc_addr(st, dev, cmds[k]) != 0u64
+            }
+        }
+        // Enabling an unadvertised extension is rejected honestly.
+        let (rc_bad, _) = create_device_guest(mut st, mut g, inst, pd, ["VK_EXT_mesh_shader"])
+        assert rc_bad == vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Vulkan 1.2/1.3 commands, vulkan-ext, EDS1-3, xmm0..3, and secondary CBs
+// ---------------------------------------------------------------------------
+
+test "vulkan 1.2 1.3 cmds query pools debug utils templates eds secondary cb and xmm" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = GuestBump.new(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, [
+            EXT_KHR_SURFACE,
+            EXT_KHR_WIN32_SURFACE,
+            "VK_KHR_get_surface_capabilities2",
+            "VK_EXT_debug_utils",
+        ])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+
+        // Device groups.
+        let fn_grp = vk_get_instance_proc_addr(st, inst, "vkEnumeratePhysicalDeviceGroups")
+        let p_gcnt = g.alloc(4u64)
+        assert vk_res4(mut st, fn_grp, inst, p_gcnt, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_gcnt) == 1u32
+        let p_grp = g.alloc(288u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_grp, STYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES)
+        assert vk_res4(mut st, fn_grp, inst, p_gcnt, p_grp, 0u64) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_grp + 16u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u64(p_grp + 24u64) == pd
+
+        // Image format properties 1 & 2, device layers, tool properties.
+        let fn_ifp = vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceImageFormatProperties")
+        let p_ifp = g.alloc(32u64)
+        assert vk_res_stack(
+            mut st, g.rsp, fn_ifp, pd,
+            vulkan_types.VK_FORMAT_R8G8B8A8_UNORM.to_u64(),
+            vulkan_types.VK_IMAGE_TYPE_2D.to_u64(),
+            vulkan_types.VK_IMAGE_TILING_OPTIMAL.to_u64(),
+            [vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT.to_u64(), 0u64, p_ifp],
+        ) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ifp) >= 4096u32
+        assert vk_res_stack(
+            mut st, g.rsp, fn_ifp, pd,
+            vulkan_types.VK_FORMAT_UNDEFINED.to_u64(),
+            vulkan_types.VK_IMAGE_TYPE_2D.to_u64(),
+            vulkan_types.VK_IMAGE_TILING_OPTIMAL.to_u64(),
+            [vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT.to_u64(), 0u64, p_ifp],
+        ) == vulkan_types.VK_ERROR_FORMAT_NOT_SUPPORTED
+
+        let p_ifpi2 = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifpi2, STYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifpi2 + 16u64, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifpi2 + 20u64, vulkan_types.VK_IMAGE_TYPE_2D)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifpi2 + 24u64, vulkan_types.VK_IMAGE_TILING_OPTIMAL)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifpi2 + 28u64, vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+        let p_ifp2 = g.alloc(48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ifp2, STYPE_IMAGE_FORMAT_PROPERTIES_2)
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceImageFormatProperties2"), pd, p_ifpi2, p_ifp2, 0u64)
+            == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ifp2 + 16u64) >= 4096u32
+
+        let p_zero = g.alloc(4u64)
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkEnumerateDeviceLayerProperties"), pd, p_zero, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_zero) == 0u32
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceToolPropertiesEXT"), pd, p_zero, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_zero) == 0u32
+
+        // Surface capabilities2 & formats2 on headless surface.
+        let p_sci = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sci, STYPE_WIN32_SURFACE_CREATE_INFO_KHR)
+        let p_surf = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkCreateWin32SurfaceKHR"), inst, p_sci, 0u64, p_surf) == vulkan_types.VK_SUCCESS
+        let surf = port_guest_mem.GuestMemSys.rd_u64(p_surf)
+        let p_si2 = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_si2, STYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR)
+        port_guest_mem.GuestMemSys.wr_u64(p_si2 + 16u64, surf)
+        let p_sc2 = g.alloc(72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sc2, STYPE_SURFACE_CAPABILITIES_2_KHR)
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"), pd, p_si2, p_sc2, 0u64)
+            == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sc2 + 16u64) >= 2u32
+        let p_fcnt = g.alloc(4u64)
+        assert vk_res4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceSurfaceFormats2KHR"), pd, p_si2, p_fcnt, 0u64)
+            == vulkan_types.VK_SUCCESS
+        let fcnt = port_guest_mem.GuestMemSys.rd_u32(p_fcnt).to_u64()
+        assert fcnt >= 1u64
+        let p_sf2 = g.alloc(fcnt * 24u64)
+        for i in 0u64..fcnt { port_guest_mem.GuestMemSys.wr_u32(p_sf2 + i * 24u64, STYPE_SURFACE_FORMAT_2_KHR) }
+        assert vk_res_stack(mut st, g.rsp, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceSurfaceFormats2KHR"), pd, p_si2, p_fcnt, p_sf2, [])
+            == vulkan_types.VK_SUCCESS
+
+        let p_mp = g.alloc(520u64)
+        let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceMemoryProperties"), pd, p_mp, 0u64, 0u64)
+
+        let (rc_d, dev) = create_device_guest(mut st, mut g, inst, pd, [
+            "VK_EXT_host_query_reset",
+            "VK_KHR_push_descriptor",
+            "VK_KHR_deferred_host_operations",
+        ])
+        assert rc_d == vulkan_types.VK_SUCCESS
+
+        // Queue2, empty bind sparse, peer memory features, YCbCr conversion.
+        let p_qi2 = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_qi2, STYPE_DEVICE_QUEUE_INFO_2)
+        let p_q = g.alloc(8u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceQueue2"), dev, p_qi2, p_q, 0u64)
+        let q = port_guest_mem.GuestMemSys.rd_u64(p_q)
+        assert q != 0u64
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueBindSparse"), q, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let p_peer = g.alloc(4u64)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetDeviceGroupPeerMemoryFeatures"), dev, 0u64, 0u64, 0u64, [p_peer])
+        assert port_guest_mem.GuestMemSys.rd_u32(p_peer) == vulkan_resources.VK_PEER_MEMORY_FEATURE_ALL_LOCAL
+
+        let p_yci = g.alloc(64u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_yci, vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO)
+        let p_yc = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateSamplerYcbcrConversion"), dev, p_yci, 0u64, p_yc) == vulkan_types.VK_SUCCESS
+        let yc = port_guest_mem.GuestMemSys.rd_u64(p_yc)
+        assert yc != 0u64
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkDestroySamplerYcbcrConversion"), dev, yc, 0u64, 0u64)
+
+        // Deferred host operations.
+        let p_dop = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDeferredOperationKHR"), dev, 0u64, p_dop, 0u64) == vulkan_types.VK_SUCCESS
+        let dop = port_guest_mem.GuestMemSys.rd_u64(p_dop)
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeferredOperationMaxConcurrencyKHR"), dev, dop, 0u64, 0u64) == 0u64
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeferredOperationResultKHR"), dev, dop, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkDeferredOperationJoinKHR"), dev, dop, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkDestroyDeferredOperationKHR"), dev, dop, 0u64, 0u64)
+
+        // DSL support + descriptor update template.
+        let p_b = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 0u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 4u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 12u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        let p_dci = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dci + 24u64, p_b)
+        let p_sup = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sup, STYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDescriptorSetLayoutSupport"), dev, p_dci, p_sup, 0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sup + 16u64) == vulkan_types.VK_TRUE
+
+        let p_dsl = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorSetLayout"), dev, p_dci, 0u64, p_dsl) == vulkan_types.VK_SUCCESS
+        let dsl = port_guest_mem.GuestMemSys.rd_u64(p_dsl)
+        let p_dps = g.alloc(8u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dps, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_dps + 4u64, 1u32)
+        let p_dpci = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dpci + 32u64, p_dps)
+        let p_dp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorPool"), dev, p_dpci, 0u64, p_dp) == vulkan_types.VK_SUCCESS
+        let dp = port_guest_mem.GuestMemSys.rd_u64(p_dp)
+        let p_dsai = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 16u64, dp)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 32u64, p_dsl)
+        let p_ds = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateDescriptorSets"), dev, p_dsai, p_ds, 0u64) == vulkan_types.VK_SUCCESS
+        let ds = port_guest_mem.GuestMemSys.rd_u64(p_ds)
+
+        let p_te = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_te + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_te + 12u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(p_te + 24u64, 24u64)
+        let p_tci = g.alloc(72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 24u64, p_te)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 40u64, dsl)
+        let p_tmpl = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorUpdateTemplate"), dev, p_tci, 0u64, p_tmpl) == vulkan_types.VK_SUCCESS
+        let tmpl = port_guest_mem.GuestMemSys.rd_u64(p_tmpl)
+
+        let usage_rw = vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | vulkan_types.VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT
+        let (buf_a, mem_a) = create_host_buffer_guest(mut st, mut g, dev, p_mp, 64u64, usage_rw)
+        let (buf_b, mem_b) = create_host_buffer_guest(mut st, mut g, dev, p_mp, 64u64, usage_rw)
+        let p_dbi = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_dbi, buf_a)
+        port_guest_mem.GuestMemSys.wr_u64(p_dbi + 16u64, 64u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkUpdateDescriptorSetWithTemplate"), dev, ds, tmpl, p_dbi)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkDestroyDescriptorUpdateTemplate"), dev, tmpl, 0u64, 0u64)
+
+        // RenderPass2 + granularity.
+        let p_sp2 = g.alloc(88u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sp2, STYPE_SUBPASS_DESCRIPTION_2)
+        let p_rpci2 = g.alloc(80u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_rpci2, STYPE_RENDER_PASS_CREATE_INFO_2)
+        port_guest_mem.GuestMemSys.wr_u32(p_rpci2 + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_rpci2 + 40u64, p_sp2)
+        let p_rp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateRenderPass2"), dev, p_rpci2, 0u64, p_rp) == vulkan_types.VK_SUCCESS
+        let rp = port_guest_mem.GuestMemSys.rd_u64(p_rp)
+        let p_gran = g.alloc(8u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetRenderAreaGranularity"), dev, rp, p_gran, 0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_gran) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(p_gran + 4u64) == 1u32
+
+        // Query pool.
+        let p_qpci = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_qpci, vulkan_types.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_qpci + 20u64, 0u32) // OCCLUSION
+        port_guest_mem.GuestMemSys.wr_u32(p_qpci + 24u64, 4u32)
+        let p_qp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateQueryPool"), dev, p_qpci, 0u64, p_qp) == vulkan_types.VK_SUCCESS
+        let qp = port_guest_mem.GuestMemSys.rd_u64(p_qp)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkResetQueryPoolEXT"), dev, qp, 0u64, 4u64)
+        let p_qres = g.alloc(8u64)
+        assert vk_res_stack(
+            mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetQueryPoolResults"),
+            dev, qp, 0u64, 1u64, [8u64, p_qres, 8u64, vulkan_types.VK_QUERY_RESULT_64_BIT.to_u64()],
+        ) == vulkan_types.VK_NOT_READY
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkDestroyQueryPool"), dev, qp, 0u64, 0u64)
+
+        // Command pool + primary & secondary CB + debug utils object names (guest handle remap).
+        let p_cpci = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 16u64, vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+        let p_cp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateCommandPool"), dev, p_cpci, 0u64, p_cp) == vulkan_types.VK_SUCCESS
+        let cp = port_guest_mem.GuestMemSys.rd_u64(p_cp)
+
+        let p_cbai = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbai + 16u64, cp)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 24u64, vulkan_types.VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 28u64, 1u32)
+        let p_pri = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateCommandBuffers"), dev, p_cbai, p_pri, 0u64) == vulkan_types.VK_SUCCESS
+        let pri = port_guest_mem.GuestMemSys.rd_u64(p_pri)
+
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 24u64, vulkan_types.VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+        let p_sec = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateCommandBuffers"), dev, p_cbai, p_sec, 0u64) == vulkan_types.VK_SUCCESS
+        let sec = port_guest_mem.GuestMemSys.rd_u64(p_sec)
+
+        let fn_dbg = vk_get_device_proc_addr(st, dev, "vkSetDebugUtilsObjectNameEXT")
+        let p_ni = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ni, STYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT)
+        port_guest_mem.GuestMemSys.wr_u32(p_ni + 16u64, vulkan_ext.VK_OBJECT_TYPE_QUEUE)
+        port_guest_mem.GuestMemSys.wr_u64(p_ni + 24u64, q)
+        port_guest_mem.GuestMemSys.wr_u64(p_ni + 32u64, g.cstr("main-queue"))
+        assert vk_res4(mut st, fn_dbg, dev, p_ni, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u32(p_ni + 16u64, vulkan_ext.VK_OBJECT_TYPE_COMMAND_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(p_ni + 24u64, pri)
+        port_guest_mem.GuestMemSys.wr_u64(p_ni + 32u64, g.cstr("primary-cb"))
+        assert vk_res4(mut st, fn_dbg, dev, p_ni, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        // Seed buf_a via map_memory.
+        let p_ptr = g.alloc(8u64)
+        let fn_map = vk_get_device_proc_addr(st, dev, "vkMapMemory")
+        let fn_unmap = vk_get_device_proc_addr(st, dev, "vkUnmapMemory")
+        assert vk_res_stack(mut st, g.rsp, fn_map, dev, mem_a, 0u64, 64u64, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+        let va_a = port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+        port_guest_mem.GuestMemSys.wr_u32(va_a, 0xCAFE_BABEu32)
+        let _ = call4(mut st, fn_unmap, dev, mem_a, 0u64, 0u64)
+
+        // Record vkCmdCopyBuffer2 + EDS1-3 + xmm floats inside secondary CB.
+        let p_inh = g.alloc(56u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_inh, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO)
+        let p_bi = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bi, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_bi + 24u64, p_inh)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBeginCommandBuffer"), sec, p_bi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let p_bc2 = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bc2, STYPE_BUFFER_COPY_2)
+        port_guest_mem.GuestMemSys.wr_u64(p_bc2 + 32u64, 64u64)
+        let p_cbi2 = g.alloc(48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbi2, STYPE_COPY_BUFFER_INFO_2)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbi2 + 16u64, buf_a)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbi2 + 24u64, buf_b)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbi2 + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbi2 + 40u64, p_bc2)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdCopyBuffer2"), sec, p_cbi2, 0u64, 0u64)
+
+        // xmm0..xmm3 float forwarding for vkCmdSetLineWidth / DepthBias / DepthBounds.
+        let _ = dispatch_va(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetLineWidth"),
+            Win64Args.from_host_call_xmm(sec, 0u64, 0u64, 0u64, 0u64, 0u32, std.f32.to_bits(1.0f32), 0u32, 0u32))
+        let _ = dispatch_va(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthBias"),
+            Win64Args.from_host_call_xmm(sec, 0u64, 0u64, 0u64, 0u64, 0u32, std.f32.to_bits(1.5f32), std.f32.to_bits(0.5f32), std.f32.to_bits(2.0f32)))
+        let _ = dispatch_va(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthBounds"),
+            Win64Args.from_host_call_xmm(sec, 0u64, 0u64, 0u64, 0u64, 0u32, std.f32.to_bits(0.1f32), std.f32.to_bits(0.9f32), 0u32))
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthTestEnable"), sec, 1u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthWriteEnable"), sec, 1u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetPolygonModeEXT"), sec, 0u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthClampEnableEXT"), sec, 0u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDepthClipEnableEXT"), sec, 1u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetRasterizerDiscardEnable"), sec, 0u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetPrimitiveRestartEnable"), sec, 0u64, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetDeviceMask"), sec, 1u64, 0u64, 0u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkEndCommandBuffer"), sec, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        // Primary CB executes secondary CB, debug utils label, and sync2 events.
+        let p_eci = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_eci, vulkan_types.VK_STRUCTURE_TYPE_EVENT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_eci + 16u64, 1u32) // DEVICE_ONLY_BIT
+        let p_ev = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateEvent"), dev, p_eci, 0u64, p_ev) == vulkan_types.VK_SUCCESS
+        let ev = port_guest_mem.GuestMemSys.rd_u64(p_ev)
+        let p_dep = g.alloc(64u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dep, STYPE_DEPENDENCY_INFO)
+
+        port_guest_mem.GuestMemSys.wr_u64(p_bi + 24u64, 0u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBeginCommandBuffer"), pri, p_bi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let p_lbl = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_lbl, STYPE_DEBUG_UTILS_LABEL_EXT)
+        port_guest_mem.GuestMemSys.wr_u64(p_lbl + 16u64, g.cstr("sec-copy"))
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBeginDebugUtilsLabelEXT"), pri, p_lbl, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdExecuteCommands"), pri, 1u64, p_sec, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdSetEvent2"), pri, ev, p_dep, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdWaitEvents2"), pri, 1u64, p_ev, p_dep)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdResetEvent2"), pri, ev, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdEndDebugUtilsLabelEXT"), pri, 0u64, 0u64, 0u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkEndCommandBuffer"), pri, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        let p_sub = g.alloc(72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sub, vulkan_types.VK_STRUCTURE_TYPE_SUBMIT_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_sub + 40u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_sub + 48u64, p_pri)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueSubmit"), q, 1u64, p_sub, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueWaitIdle"), q, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+
+        assert vk_res_stack(mut st, g.rsp, fn_map, dev, mem_b, 0u64, 64u64, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+        let va_b = port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+        assert port_guest_mem.GuestMemSys.rd_u32(va_b) == 0xCAFE_BABEu32
+        let _ = call4(mut st, fn_unmap, dev, mem_b, 0u64, 0u64)
+
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkTrimCommandPool"), dev, cp, 0u64, 0u64)
+        let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkDestroySurfaceKHR"), inst, surf, 0u64, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Unlocked waits, shader-hub spec constants + ASPFVK01 cache, and MoltenVK
+// ---------------------------------------------------------------------------
+
+priv fn build_u32_spec_add_compute_spirv() -> Vec<u32> {
+    let b = SpvBuilder.new()
+    let t_void = b.id()
+    let t_fn = b.id()
+    let t_u32 = b.id()
+    let t_uvec3 = b.id()
+    let t_rta = b.id()
+    let t_buf = b.id()
+    let p_buf = b.id()
+    let p_in_uvec3 = b.id()
+    let p_in_u32 = b.id()
+    let p_sb_u32 = b.id()
+    let c_0 = b.id()
+    let c_k = b.id()
+    let v_in = b.id()
+    let v_out = b.id()
+    let v_gid = b.id()
+    let f_main = b.id()
+    let lbl = b.id()
+    let gx_ptr = b.id()
+    let gx = b.id()
+    let in_ptr = b.id()
+    let in_val = b.id()
+    let sum = b.id()
+    let out_ptr = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], "main", [v_gid])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [f_main, spirv_decode.ExecutionMode.LOCAL_SIZE, 4, 1, 1])
+
+    b.inst(spirv_decode.Op.DECORATE, [t_rta, spirv_decode.Decoration.ARRAY_STRIDE, 4])
+    b.inst(spirv_decode.Op.DECORATE, [t_buf, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_buf, 0, spirv_decode.Decoration.OFFSET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [c_k, spirv_decode.Decoration.SPEC_ID, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.BINDING, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_in, spirv_decode.Decoration.NON_WRITABLE])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.BINDING, 1])
+    b.inst(spirv_decode.Op.DECORATE, [v_gid, spirv_decode.Decoration.BUILT_IN, SPV_BUILTIN_GLOBAL_INVOCATION_ID])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [t_void])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [t_fn, t_void])
+    b.inst(spirv_decode.Op.TYPE_INT, [t_u32, 32, 0])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [t_uvec3, t_u32, 3])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta, t_u32])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_buf, t_rta])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_buf, spirv_decode.StorageClass.STORAGE_BUFFER, t_buf])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_uvec3, spirv_decode.StorageClass.INPUT, t_uvec3])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_u32, spirv_decode.StorageClass.INPUT, t_u32])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_u32, spirv_decode.StorageClass.STORAGE_BUFFER, t_u32])
+
+    b.inst(spirv_decode.Op.CONSTANT, [t_u32, c_0, 0])
+    b.inst(spirv_decode.Op.SPEC_CONSTANT, [t_u32, c_k, 5])
+
+    b.inst(spirv_decode.Op.VARIABLE, [p_buf, v_in, spirv_decode.StorageClass.STORAGE_BUFFER])
+    b.inst(spirv_decode.Op.VARIABLE, [p_buf, v_out, spirv_decode.StorageClass.STORAGE_BUFFER])
+    b.inst(spirv_decode.Op.VARIABLE, [p_in_uvec3, v_gid, spirv_decode.StorageClass.INPUT])
+
+    b.inst(spirv_decode.Op.FUNCTION, [t_void, f_main, 0, t_fn])
+    b.inst(spirv_decode.Op.LABEL, [lbl])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_in_u32, gx_ptr, v_gid, c_0])
+    b.inst(spirv_decode.Op.LOAD, [t_u32, gx, gx_ptr])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_u32, in_ptr, v_in, c_0, gx])
+    b.inst(spirv_decode.Op.LOAD, [t_u32, in_val, in_ptr])
+    b.inst(spirv_decode.Op.I_ADD, [t_u32, sum, in_val, c_k])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_u32, out_ptr, v_out, c_0, gx])
+    b.inst(spirv_decode.Op.STORE, [out_ptr, sum])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.words
+}
+
+test "unlocked wait helpers shader hub spec constants aspfvk01 cache and moltenvk" {
+    // MoltenVK backend resolution & candidate deduplication.
+    assert resolve_vulkan_backend_mode(.None, .None) == .Native
+    assert resolve_vulkan_backend_mode(.Some("native"), .Some("/tmp/libMoltenVK.dylib")) == .Native
+    assert resolve_vulkan_backend_mode(.Some("moltenvk"), .None) == .MoltenVk
+    assert resolve_vulkan_backend_mode(.None, .Some("/tmp/libMoltenVK.dylib")) == .MoltenVk
+    let cands = build_moltenvk_candidates(.Some("/a/mvk.dylib"), .Some("/a/mvk.dylib"), .Some("/b/mvk.dylib"), .None, .None)
+    assert cands.len() >= 2u64
+    assert cands[0] == "/a/mvk.dylib"
+    assert cands[1] == "/b/mvk.dylib"
+
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+        assert (try MoltenVkDriver.open_path("/nonexistent/path/libMoltenVK.dylib")) is .Err(.OpenFailed { .. })
+
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = GuestBump.new(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, [])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+        let (rc_d, dev) = create_device_guest(mut st, mut g, inst, pd, [])
+        assert rc_d == vulkan_types.VK_SUCCESS
+        let p_q = g.alloc(8u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceQueue"), dev, 0u64, 0u64, p_q)
+        let q = port_guest_mem.GuestMemSys.rd_u64(p_q)
+
+        // Unlocked fence & idle waits.
+        let p_fci = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_fci, vulkan_types.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_fci + 16u64, vulkan_types.VK_FENCE_CREATE_SIGNALED_BIT)
+        let p_f = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateFence"), dev, p_fci, 0u64, p_f) == vulkan_types.VK_SUCCESS
+        let fence = port_guest_mem.GuestMemSys.rd_u64(p_f)
+        let fw = match (try take_fence_wait_targets(mut st, dev, [fence], true)) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let fh = fw.handles()
+        assert wait_fences_unlocked(move fw, 1_000_000_000u64) == vulkan_types.VK_SUCCESS
+        finish_fence_wait(mut st, dev, fh)
+
+        let qw = match (try take_queue_wait_idle_target(mut st, q)) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let qh = qw.queues()
+        assert wait_idle_unlocked(move qw, 1_000_000_000u64) == vulkan_types.VK_SUCCESS
+        finish_idle_wait(mut st, dev, qh)
+
+        let dw = match (try take_device_wait_idle_targets(mut st, dev)) {
+            .Ok(w) => w
+            .Err(_) => { assert false; return }
+        }
+        let dh = dw.queues()
+        assert wait_idle_unlocked(move dw, 1_000_000_000u64) == vulkan_types.VK_SUCCESS
+        finish_idle_wait(mut st, dev, dh)
+
+        // Shader-hub specialization constants + ASPFVK01 pipeline cache round-trip + live dispatch.
+        let spv = build_u32_spec_add_compute_spirv()
+        let p_code = g.u32_array(spv)
+        let p_smci_full = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_smci_full, vulkan_types.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_smci_full + 24u64, spv.len() * 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_smci_full + 32u64, p_code)
+        let p_sm = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateShaderModule"), dev, p_smci_full, 0u64, p_sm) == vulkan_types.VK_SUCCESS
+        let sm = port_guest_mem.GuestMemSys.rd_u64(p_sm)
+
+        let p_bs = g.alloc(48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 0u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 4u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 12u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 28u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_bs + 36u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        let p_dslci = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 20u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dslci + 24u64, p_bs)
+        let p_dsl = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorSetLayout"), dev, p_dslci, 0u64, p_dsl) == vulkan_types.VK_SUCCESS
+        let p_plci = g.alloc(48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_plci + 24u64, p_dsl)
+        let p_pl = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePipelineLayout"), dev, p_plci, 0u64, p_pl) == vulkan_types.VK_SUCCESS
+        let pl = port_guest_mem.GuestMemSys.rd_u64(p_pl)
+
+        let p_pcci = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_pcci, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO)
+        let p_pc1 = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePipelineCache"), dev, p_pcci, 0u64, p_pc1) == vulkan_types.VK_SUCCESS
+        let pc1 = port_guest_mem.GuestMemSys.rd_u64(p_pc1)
+
+        let p_me = g.alloc(16u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_me + 8u64, 4u64)
+        let p_k1 = g.alloc(4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_k1, 10u32)
+        let p_spec1 = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_spec1, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec1 + 8u64, p_me)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec1 + 16u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec1 + 24u64, p_k1)
+
+        let p_k2 = g.alloc(4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_k2, 99u32)
+        let p_spec2 = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_spec2, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec2 + 8u64, p_me)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec2 + 16u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_spec2 + 24u64, p_k2)
+
+        let p_entry = g.cstr("main")
+        let p_cpci = g.alloc(96u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci, vulkan_types.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 24u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 44u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 48u64, sm)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 56u64, p_entry)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 64u64, p_spec1)
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 72u64, pl)
+        let p_p1 = g.alloc(8u64)
+        let fn_ccp = vk_get_device_proc_addr(st, dev, "vkCreateComputePipelines")
+        assert vk_res_stack(mut st, g.rsp, fn_ccp, dev, pc1, 1u64, p_cpci, [0u64, p_p1]) == vulkan_types.VK_SUCCESS
+        let p1 = port_guest_mem.GuestMemSys.rd_u64(p_p1)
+        assert p1 != 0u64
+
+        port_guest_mem.GuestMemSys.wr_u64(p_cpci + 64u64, p_spec2)
+        let p_p2 = g.alloc(8u64)
+        assert vk_res_stack(mut st, g.rsp, fn_ccp, dev, pc1, 1u64, p_cpci, [0u64, p_p2]) == vulkan_types.VK_SUCCESS
+        let p2 = port_guest_mem.GuestMemSys.rd_u64(p_p2)
+        assert p2 != 0u64 && p2 != p1
+
+        // Serialize pc1 and verify ASPFVK01 magic at offset 32..40 with 2 entries at offset 48.
+        let p_csz = g.alloc(8u64)
+        let fn_gcd = vk_get_device_proc_addr(st, dev, "vkGetPipelineCacheData")
+        assert vk_res4(mut st, fn_gcd, dev, pc1, p_csz, 0u64) == vulkan_types.VK_SUCCESS
+        let csz = port_guest_mem.GuestMemSys.rd_u64(p_csz)
+        assert csz > 64u64
+        let p_blob = g.alloc(csz)
+        assert vk_res4(mut st, fn_gcd, dev, pc1, p_csz, p_blob) == vulkan_types.VK_SUCCESS
+        let magic = b"ASPFVK01"
+        for i in 0u64..8u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(p_blob + 32u64 + i) == magic[i]
+        }
+        assert port_guest_mem.GuestMemSys.rd_u32(p_blob + 48u64) == 2u32
+
+        // Reload blob into pc2 and compile from cache, plus merge into pc3.
+        port_guest_mem.GuestMemSys.wr_u64(p_pcci + 24u64, csz)
+        port_guest_mem.GuestMemSys.wr_u64(p_pcci + 32u64, p_blob)
+        let p_pc2 = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePipelineCache"), dev, p_pcci, 0u64, p_pc2) == vulkan_types.VK_SUCCESS
+        let pc2 = port_guest_mem.GuestMemSys.rd_u64(p_pc2)
+        let p_p3 = g.alloc(8u64)
+        assert vk_res_stack(mut st, g.rsp, fn_ccp, dev, pc2, 1u64, p_cpci, [0u64, p_p3]) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u64(p_p3) != 0u64
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkMergePipelineCaches"), dev, pc2, 1u64, p_pc1) == vulkan_types.VK_SUCCESS
+
+        // Dispatch p1 (+10) and p2 (+99) on live GPU to prove spec constants took effect.
+        let p_mp = g.alloc(520u64)
+        let _ = call4(mut st, vk_get_instance_proc_addr(st, inst, "vkGetPhysicalDeviceMemoryProperties"), pd, p_mp, 0u64, 0u64)
+        let (bin, min) = create_host_buffer_guest(mut st, mut g, dev, p_mp, 16u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        let (bout, mout) = create_host_buffer_guest(mut st, mut g, dev, p_mp, 16u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        let p_ptr = g.alloc(8u64)
+        let fn_map = vk_get_device_proc_addr(st, dev, "vkMapMemory")
+        let fn_unmap = vk_get_device_proc_addr(st, dev, "vkUnmapMemory")
+        assert vk_res_stack(mut st, g.rsp, fn_map, dev, min, 0u64, 16u64, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+        let vin = port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+        for i in 0u32..4u32 { port_guest_mem.GuestMemSys.wr_u32(vin + i.to_u64() * 4u64, 100u32 + i) }
+        let _ = call4(mut st, fn_unmap, dev, min, 0u64, 0u64)
+
+        let p_dps = g.alloc(8u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dps, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_dps + 4u64, 2u32)
+        let p_dpci = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_dpci + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dpci + 32u64, p_dps)
+        let p_dp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorPool"), dev, p_dpci, 0u64, p_dp) == vulkan_types.VK_SUCCESS
+        let dp = port_guest_mem.GuestMemSys.rd_u64(p_dp)
+        let p_dsai = g.alloc(40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 16u64, dp)
+        port_guest_mem.GuestMemSys.wr_u32(p_dsai + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dsai + 32u64, p_dsl)
+        let p_ds = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateDescriptorSets"), dev, p_dsai, p_ds, 0u64) == vulkan_types.VK_SUCCESS
+        let ds = port_guest_mem.GuestMemSys.rd_u64(p_ds)
+        let p_bi_in = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_bi_in, bin)
+        port_guest_mem.GuestMemSys.wr_u64(p_bi_in + 16u64, 16u64)
+        let p_bi_out = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_bi_out, bout)
+        port_guest_mem.GuestMemSys.wr_u64(p_bi_out + 16u64, 16u64)
+        let p_ws = g.alloc(128u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+        port_guest_mem.GuestMemSys.wr_u64(p_ws + 16u64, ds)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 24u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 36u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(p_ws + 48u64, p_bi_in)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 64u64, vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+        port_guest_mem.GuestMemSys.wr_u64(p_ws + 80u64, ds)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 88u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 96u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ws + 100u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(p_ws + 112u64, p_bi_out)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkUpdateDescriptorSets"), dev, 2u64, p_ws, 0u64, [0u64])
+
+        let p_cmdpci = g.alloc(24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cmdpci, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cmdpci + 16u64, vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+        let p_cmdp = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateCommandPool"), dev, p_cmdpci, 0u64, p_cmdp) == vulkan_types.VK_SUCCESS
+        let p_cbai = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbai + 16u64, port_guest_mem.GuestMemSys.rd_u64(p_cmdp))
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 28u64, 1u32)
+        let p_cb = g.alloc(8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkAllocateCommandBuffers"), dev, p_cbai, p_cb, 0u64) == vulkan_types.VK_SUCCESS
+        let cb = port_guest_mem.GuestMemSys.rd_u64(p_cb)
+        let p_cbbi = g.alloc(32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbbi, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        let p_sub = g.alloc(72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sub, vulkan_types.VK_STRUCTURE_TYPE_SUBMIT_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_sub + 40u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_sub + 48u64, p_cb)
+
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBeginCommandBuffer"), cb, p_cbbi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBindPipeline"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), p1, 0u64)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdBindDescriptorSets"),
+            cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), pl, 0u64, [1u64, p_ds, 0u64, 0u64])
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdDispatch"), cb, 1u64, 1u64, 1u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkEndCommandBuffer"), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueSubmit"), q, 1u64, p_sub, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueWaitIdle"), q, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res_stack(mut st, g.rsp, fn_map, dev, mout, 0u64, 16u64, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+        let vout1 = port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+        assert port_guest_mem.GuestMemSys.rd_u32(vout1) == 110u32
+        assert port_guest_mem.GuestMemSys.rd_u32(vout1 + 12u64) == 113u32
+        let _ = call4(mut st, fn_unmap, dev, mout, 0u64, 0u64)
+
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkResetCommandBuffer"), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkBeginCommandBuffer"), cb, p_cbbi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdBindPipeline"), cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), p2, 0u64)
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdBindDescriptorSets"),
+            cb, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE.to_u64(), pl, 0u64, [1u64, p_ds, 0u64, 0u64])
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkCmdDispatch"), cb, 1u64, 1u64, 1u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkEndCommandBuffer"), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueSubmit"), q, 1u64, p_sub, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkQueueWaitIdle"), q, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert vk_res_stack(mut st, g.rsp, fn_map, dev, mout, 0u64, 16u64, [0u64, p_ptr]) == vulkan_types.VK_SUCCESS
+        let vout2 = port_guest_mem.GuestMemSys.rd_u64(p_ptr)
+        assert port_guest_mem.GuestMemSys.rd_u32(vout2) == 199u32
+        assert port_guest_mem.GuestMemSys.rd_u32(vout2 + 12u64) == 202u32
+        let _ = call4(mut st, fn_unmap, dev, mout, 0u64, 0u64)
     }
 }

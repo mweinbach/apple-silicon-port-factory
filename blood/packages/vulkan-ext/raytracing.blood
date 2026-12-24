@@ -1235,6 +1235,15 @@ pub fn VkVisibleFunctionTable.create_for_render(
     VkVisibleFunctionTable { mtl: raw, destroyed: false }
 }
 
+pub fn VkVisibleFunctionTable.set_function(
+    t: VkVisibleFunctionTable,
+    fh: port_metal4.FunctionHandle,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_function(fh, index)? } catch { e => fail .Metal(e) }
+}
+
 pub fn VkVisibleFunctionTable.mtl(t: VkVisibleFunctionTable) -> port_metal4.VisibleFunctionTable { t.mtl }
 pub fn VkVisibleFunctionTable.handle(t: VkVisibleFunctionTable) -> port_metal4.MtlHandle { t.mtl.handle() }
 pub fn VkVisibleFunctionTable.is_destroyed(t: VkVisibleFunctionTable) -> bool { t.destroyed }
@@ -1292,6 +1301,67 @@ pub fn VkIntersectionFunctionTable.set_opaque_triangle(
 ) needs { port_metal4.Metal4Ffi } fails { ExtError } {
     if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
     try { t.mtl.set_opaque_triangle(signature, index)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIntersectionFunctionTable.set_function(
+    t: VkIntersectionFunctionTable,
+    fh: port_metal4.FunctionHandle,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_function(fh, index)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIntersectionFunctionTable.set_buffer(
+    t: VkIntersectionFunctionTable,
+    buf: port_metal4.Buffer,
+    offset: u64,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_buffer(buf, offset, index)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIntersectionFunctionTable.set_visible_function_table(
+    t: VkIntersectionFunctionTable,
+    vft: VkVisibleFunctionTable,
+    buffer_index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() || vft.destroyed || vft.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_visible_function_table(vft.mtl, buffer_index)? } catch { e => fail .Metal(e) }
+}
+
+pub fn VkIntersectionFunctionTable.set_opaque_curve(
+    t: VkIntersectionFunctionTable,
+    signature: u32,
+    index: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if t.destroyed || t.mtl.is_null() { fail .Vk(.InvalidHandle) }
+    try { t.mtl.set_opaque_curve(signature, index)? } catch { e => fail .Metal(e) }
+}
+
+/// Owned `VK_KHR_ray_tracing_pipeline` compiled via `port_metal4` v4 static
+/// linking (`MTL4StaticLinkingDescriptor` + `ComputePipeline.new_v4` + VFT/IFT).
+pub struct RayTracingPipelineObj {
+    pub pso: port_metal4.ComputePipeline
+    pub vft: Option<VkVisibleFunctionTable>
+    pub ift: Option<VkIntersectionFunctionTable>
+    pub group_count: u32
+    pub layout: vulkan_pipeline.PipelineLayoutSnapshot
+}
+
+priv fn release_rt_pipeline_obj(move obj: RayTracingPipelineObj) needs { port_metal4.Metal4Ffi } {
+    if obj.vft is .Some(v) {
+        let mut_v = v
+        mut_v.destroy()
+    }
+    if obj.ift is .Some(it) {
+        let mut_it = it
+        mut_it.destroy()
+    }
+    if !obj.pso.is_null() {
+        port_metal4.release(obj.pso.handle())
+    }
 }
 
 pub fn VkIntersectionFunctionTable.mtl(t: VkIntersectionFunctionTable) -> port_metal4.IntersectionFunctionTable { t.mtl }
@@ -1359,7 +1429,8 @@ pub fn vk_cmd_trace_rays_khr(
     validate_sbt_region(miss_sbt, false)?
     validate_sbt_region(hit_sbt, false)?
     validate_sbt_region(callable_sbt, false)?
-    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
+    // Legacy signature lacks `mut ext`; use `vk_cmd_trace_rays_khr_v4`.
+    fail .Vk(vulkan_resources.err_feature_not_present())
 }
 
 /// `vkCreateRayTracingPipelinesKHR`.
@@ -1409,7 +1480,8 @@ pub fn vk_create_ray_tracing_pipelines_khr(
             check_rt_shader_index(g.intersection_shader, sc)?
         }
     }
-    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
+    // Legacy signature lacks `mut ext` / `mut pstate` / `Metal4Ffi`; use `vk_create_ray_tracing_pipelines_khr_v4`.
+    fail .Vk(vulkan_resources.err_feature_not_present())
 }
 
 /// `vkGetRayTracingShaderGroupHandlesKHR`.
@@ -1431,7 +1503,344 @@ pub fn vk_get_ray_tracing_shader_group_handles_khr(
     if data.len() < need {
         fail .Vk(.InvalidArgument)
     }
-    fail .UnsupportedBridge(SEL_RT_PIPELINE_DISPATCH)
+    // Legacy signature takes immutable `data`; use `vk_get_ray_tracing_shader_group_handles_khr_v4`.
+    fail .Vk(vulkan_resources.err_feature_not_present())
+}
+
+priv fn release_rt_stage_libs(libs: [port_metal4.Library]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..libs.len() {
+        if !libs[i].is_null() {
+            port_metal4.release(libs[i].handle())
+        }
+    }
+}
+
+priv fn release_rt_fn_descs(descs: [port_metal4.FunctionDescriptor]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..descs.len() {
+        if !descs[i].is_null() {
+            port_metal4.release(descs[i].handle())
+        }
+    }
+}
+
+priv fn rollback_rt_pipelines(
+    mut ext: VulkanExtState,
+    created: [vulkan_types.VkPipeline],
+) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..created.len() {
+        if ext.rt_pipelines.remove(created[i].raw) is .Some(obj) {
+            release_rt_pipeline_obj(move obj)
+        }
+    }
+}
+
+/// Live `vkCreateRayTracingPipelinesKHR` backed by `port_metal4` v4
+/// `MTL4StaticLinkingDescriptor`, `ComputePipeline.new_v4`,
+/// `function_handle_by_name`, `VisibleFunctionTable`, and `IntersectionFunctionTable`.
+pub fn vk_create_ray_tracing_pipelines_khr_v4(
+    mut ext: VulkanExtState,
+    mut pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    infos: [RayTracingPipelineCreateInfo],
+) -> Vec<vulkan_types.VkPipeline> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    if !dev.mtl.dev.supports_raytracing() {
+        fail .Vk(vulkan_resources.err_feature_not_present())
+    }
+    if infos.is_empty() {
+        fail .Vk(.InvalidArgument)
+    }
+    let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(infos.len())
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        let layout = match (try vulkan_pipeline.snapshot_pipeline_layout_pub(dev, info.layout)) {
+            .Ok(l) => l
+            .Err(e) => { rollback_rt_pipelines(mut ext, created); fail .Vk(e) }
+        }
+        if info.stages.is_empty() || info.groups.is_empty()
+            || info.max_pipeline_ray_recursion_depth > RT_MAX_RAY_RECURSION_DEPTH {
+            rollback_rt_pipelines(mut ext, created)
+            fail .Vk(.InvalidArgument)
+        }
+        let sc = info.stages.len()
+        for gi in 0u64..info.groups.len() {
+            let g = info.groups[gi]
+            if g.ty > vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR {
+                rollback_rt_pipelines(mut ext, created)
+                fail .Vk(.InvalidArgument)
+            }
+            if (try check_rt_shader_index(g.general_shader, sc)).is_err()
+                || (try check_rt_shader_index(g.closest_hit_shader, sc)).is_err()
+                || (try check_rt_shader_index(g.any_hit_shader, sc)).is_err()
+                || (try check_rt_shader_index(g.intersection_shader, sc)).is_err() {
+                rollback_rt_pipelines(mut ext, created)
+                fail .Vk(.InvalidArgument)
+            }
+        }
+        let libs: Vec<port_metal4.Library> = Vec.with_capacity(sc)
+        let rgen_idx: Option<u64> = .None
+        for si in 0u64..sc {
+            let st = info.stages[si]
+            if std.u32.popcount(st.stage) != 1 || (st.stage & (std.u32.MAX ^ ALL_RT_SHADER_STAGES)) != 0 || st.entry.is_empty() {
+                release_rt_stage_libs(libs)
+                rollback_rt_pipelines(mut ext, created)
+                fail .Vk(.InvalidArgument)
+            }
+            if st.stage == vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR && rgen_idx.is_none() {
+                rgen_idx = .Some(si)
+            }
+            match (try vulkan_pipeline.compile_shader_module_library(
+                mut pstate, dev, st.module, st.entry, st.stage, port_metal4.MATH_MODE_SAFE, "vk-rt-lib",
+            )) {
+                .Ok(pair) => libs.push(pair.0)
+                .Err(e) => {
+                    release_rt_stage_libs(libs)
+                    rollback_rt_pipelines(mut ext, created)
+                    fail .Vk(e)
+                }
+            }
+        }
+        let .Some(ri) = rgen_idx else {
+            release_rt_stage_libs(libs)
+            rollback_rt_pipelines(mut ext, created)
+            fail .Vk(.InvalidArgument)
+        }
+        let rgen_fd = match (try port_metal4.FunctionDescriptor.library(libs[ri], info.stages[ri].entry)) {
+            .Ok(fd) => fd
+            .Err(e) => {
+                release_rt_stage_libs(libs)
+                rollback_rt_pipelines(mut ext, created)
+                fail .Metal(e)
+            }
+        }
+        let linked_fds: Vec<port_metal4.FunctionDescriptor> = []
+        for si in 0u64..sc {
+            if si == ri { continue }
+            match (try port_metal4.FunctionDescriptor.library(libs[si], info.stages[si].entry)) {
+                .Ok(fd) => linked_fds.push(fd)
+                .Err(e) => {
+                    port_metal4.release(rgen_fd.handle())
+                    release_rt_fn_descs(linked_fds)
+                    release_rt_stage_libs(libs)
+                    rollback_rt_pipelines(mut ext, created)
+                    fail .Metal(e)
+                }
+            }
+        }
+        let static_link = if linked_fds.is_empty() {
+            port_metal4.StaticLinkingDescriptor.null()
+        } else {
+            match (try port_metal4.StaticLinkingDescriptor.new(linked_fds, [])) {
+                .Ok(sl) => sl
+                .Err(e) => {
+                    port_metal4.release(rgen_fd.handle())
+                    release_rt_fn_descs(linked_fds)
+                    release_rt_stage_libs(libs)
+                    rollback_rt_pipelines(mut ext, created)
+                    fail .Metal(e)
+                }
+            }
+        }
+        let pso_res = try port_metal4.ComputePipeline.new_v4(
+            ext.compiler,
+            [],
+            port_metal4.PipelineSerializer.null(),
+            rgen_fd,
+            static_link,
+            port_metal4.ComputePipelineOpts.defaults(),
+            "vk-rt-pso",
+        )
+        if !static_link.is_null() { port_metal4.release(static_link.handle()) }
+        port_metal4.release(rgen_fd.handle())
+        release_rt_fn_descs(linked_fds)
+        release_rt_stage_libs(libs)
+        let pso = match pso_res {
+            .Ok(p) => p
+            .Err(e) => {
+                rollback_rt_pipelines(mut ext, created)
+                fail .Metal(e)
+            }
+        }
+        let gcount = info.groups.len().to_u32()
+        let vft_opt: Option<VkVisibleFunctionTable> = .None
+        let ift_opt: Option<VkIntersectionFunctionTable> = .None
+        if !linked_fds.is_empty() {
+            if (try VkVisibleFunctionTable.create(pso, gcount, "vk-rt-vft")) is .Ok(vft) {
+                for gi in 0u64..info.groups.len() {
+                    let g = info.groups[gi]
+                    let sidx = if g.general_shader != vulkan_types.VK_SHADER_UNUSED_KHR {
+                        g.general_shader
+                    } else if g.closest_hit_shader != vulkan_types.VK_SHADER_UNUSED_KHR {
+                        g.closest_hit_shader
+                    } else {
+                        vulkan_types.VK_SHADER_UNUSED_KHR
+                    }
+                    if sidx != vulkan_types.VK_SHADER_UNUSED_KHR && sidx.to_u64() != ri {
+                        if (try pso.function_handle_by_name(info.stages[sidx.to_u64()].entry)) is .Ok(fh) {
+                            let _ = (try vft.set_function(fh, gi.to_u32())).ok()
+                            port_metal4.release(fh.handle())
+                        }
+                    }
+                }
+                vft_opt = .Some(vft)
+            }
+            if (try VkIntersectionFunctionTable.create(pso, gcount, "vk-rt-ift")) is .Ok(ift) {
+                for gi in 0u64..info.groups.len() {
+                    let g = info.groups[gi]
+                    if g.intersection_shader != vulkan_types.VK_SHADER_UNUSED_KHR {
+                        if (try pso.function_handle_by_name(info.stages[g.intersection_shader.to_u64()].entry)) is .Ok(fh) {
+                            let _ = (try ift.set_function(fh, gi.to_u32())).ok()
+                            port_metal4.release(fh.handle())
+                        }
+                    } else if g.ty == vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR {
+                        let _ = (try ift.set_opaque_triangle(port_metal4.IFT_SIG_NONE, gi.to_u32())).ok()
+                    }
+                }
+                if vft_opt is .Some(vft) {
+                    let _ = (try ift.set_visible_function_table(vft, 0u32)).ok()
+                }
+                ift_opt = .Some(ift)
+            }
+        }
+        let obj = RayTracingPipelineObj {
+            pso: pso
+            vft: vft_opt
+            ift: ift_opt
+            group_count: gcount
+            layout: move layout
+        }
+        match (try ext.rt_pipelines.insert(move obj)) {
+            .Ok(h) => created.push(vulkan_types.VkPipeline { raw: h })
+            .Err(e) => {
+                rollback_rt_pipelines(mut ext, created)
+                fail .Vk(e)
+            }
+        }
+    }
+    created
+}
+
+/// Destroy an RT pipeline created by `vk_create_ray_tracing_pipelines_khr_v4`.
+/// Returns `true` if `pipeline` belonged to `ext.rt_pipelines` and was destroyed.
+pub fn vk_destroy_rt_pipeline_khr(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    pipeline: vulkan_types.VkPipeline,
+) -> bool needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    if pipeline.raw == vulkan_types.VK_NULL_HANDLE {
+        return false
+    }
+    if ext.rt_pipelines.remove(pipeline.raw) is .Some(obj) {
+        release_rt_pipeline_obj(move obj)
+        return true
+    }
+    false
+}
+
+/// Live `vkGetRayTracingShaderGroupHandlesKHR` writing 32-byte `"PFRT"` handles.
+pub fn vk_get_ray_tracing_shader_group_handles_khr_v4(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    pipeline: vulkan_types.VkPipeline,
+    first_group: u32,
+    group_count: u32,
+    mut data: [u8],
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    if pipeline.raw == vulkan_types.VK_NULL_HANDLE {
+        fail .Vk(.NullHandle)
+    }
+    let total = {
+        let rp = try { ext.rt_pipelines.get_checked_view(pipeline.raw)? } catch { e => fail .Vk(e) }
+        rp.group_count
+    }
+    let end = checked_add_u32(first_group, group_count)?
+    if end > total {
+        fail .Vk(.InvalidArgument)
+    }
+    let need = checked_mul_u64(group_count.to_u64(), RT_SHADER_GROUP_HANDLE_SIZE)?
+    if data.len() < need {
+        fail .Vk(.InvalidArgument)
+    }
+    for i in 0u32..group_count {
+        let h = encode_ray_group_handle(pipeline.raw, first_group + i)
+        let base = i.to_u64() * RT_SHADER_GROUP_HANDLE_SIZE
+        for b in 0u64..RT_SHADER_GROUP_HANDLE_SIZE {
+            data[base + b] = h[b]
+        }
+    }
+}
+
+/// Bind an RT pipeline created by `vk_create_ray_tracing_pipelines_khr_v4` on `cb`.
+pub fn vk_cmd_bind_rt_pipeline_khr(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    pipeline: vulkan_types.VkPipeline,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let _ = try { ext.rt_pipelines.validate(pipeline.raw)? } catch { e => fail .Vk(e) }
+    let (cb_st, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.commands.len())
+    }
+    if cb_st != .Recording {
+        fail .Vk(.InvalidArgument)
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.bound_rt_pipeline = .Some(pipeline.raw)
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Live `vkCmdTraceRaysKHR` backed by `ComputeEncoder.dispatch_rays` + VFT/IFT.
+pub fn vk_cmd_trace_rays_khr_v4(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    raygen_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    miss_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    hit_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    callable_sbt: vulkan_types.VkStridedDeviceAddressRegionKHR,
+    width: u32,
+    height: u32,
+    depth: u32,
+) fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    validate_sbt_region(raygen_sbt, true)?
+    validate_sbt_region(miss_sbt, false)?
+    validate_sbt_region(hit_sbt, false)?
+    validate_sbt_region(callable_sbt, false)?
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    let .Some(rp_raw) = st.bound_rt_pipeline else {
+        ext.cb_states.insert(cb.raw, move st)
+        fail .Vk(.InvalidArgument)
+    }
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .TraceRays {
+            pipeline: vulkan_types.VkPipeline { raw: rp_raw }
+            width
+            height
+            depth
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
 }
 
 /// Historical v2 list of 11 missing `port_metal4` RT selectors (kept at fixed

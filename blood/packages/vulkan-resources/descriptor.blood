@@ -263,8 +263,12 @@ priv fn descriptor_type_is_texel(dt: u32) -> bool {
         || dt == vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
 }
 
-priv fn validate_descriptor_type(dt: u32) fails { vulkan_types.VkError } {
+/// Validate whether `dt` is a supported descriptor type on `dev`.
+pub fn validate_descriptor_type_for(dev: VulkanDevice, dt: u32) fails { vulkan_types.VkError } {
     if dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR {
+        if dev_has_extension(dev, "VK_KHR_acceleration_structure") {
+            return ()
+        }
         fail err_extension_not_present()
     }
     if dt > vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT {
@@ -347,7 +351,7 @@ pub fn vk_create_descriptor_set_layout(
     let bindings: Vec<LayoutBinding> = Vec.with_capacity(specs.len())
     for i in 0u64..specs.len() {
         let s = specs[i]
-        if (try validate_descriptor_type(s.descriptor_type)) is .Err(e) {
+        if (try validate_descriptor_type_for(dev, s.descriptor_type)) is .Err(e) {
             release_layout_bindings(move bindings)
             fail e
         }
@@ -534,7 +538,7 @@ pub fn vk_create_descriptor_pool(
     let merged: Vec<VkDescriptorPoolSize> = []
     for i in 0u64..pool_sizes.len() {
         let ps = pool_sizes[i]
-        validate_descriptor_type(ps.descriptor_type)?
+        validate_descriptor_type_for(dev, ps.descriptor_type)?
         if ps.descriptor_count == 0 {
             fail .InvalidArgument
         }
@@ -966,7 +970,7 @@ pub fn vk_update_descriptor_sets(
 ) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
     for wi in 0u64..writes.len() {
         let w = writes[wi]
-        validate_descriptor_type(w.descriptor_type)?
+        validate_descriptor_type_for(dev, w.descriptor_type)?
         let count_u64: u64 = if descriptor_type_is_buffer(w.descriptor_type) {
             w.buffers.len()
         } else if descriptor_type_is_image(w.descriptor_type) {

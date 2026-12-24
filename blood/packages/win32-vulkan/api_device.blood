@@ -815,8 +815,10 @@ pub fn api_create_event(
         let pn = check_struct_header(p_info, 24u64, vulkan_types.VK_STRUCTURE_TYPE_EVENT_CREATE_INFO)?
         reject_deferred_pnext(pn)?
         let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        // `VK_EVENT_CREATE_DEVICE_ONLY_BIT` (`0x1`) from synchronization2/1.3 is accepted.
+        if (flags & (std.u32.MAX ^ 1u32)) != 0u32 { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
-        let res = try vulkan_resources.vk_create_event(mut de.dev, flags)
+        let res = try vulkan_resources.vk_create_event(mut de.dev, 0u32)
         checkin_device(mut st, device, move de)
         wr_u64_checked(p_event, res?.raw)?
         vulkan_types.VK_SUCCESS
@@ -968,9 +970,12 @@ pub fn api_create_descriptor_set_layout(
             })
         }
         let de = checkout_device(mut st, device)?
-        let res = try vulkan_resources.vk_create_descriptor_set_layout(mut de.dev, flags, specs)
+        let res = try vulkan_ext.vk_create_descriptor_set_layout_ext(mut de.ext, mut de.dev, flags, specs)
         checkin_device(mut st, device, move de)
-        wr_u64_checked(p_layout, res?.raw)?
+        match res {
+            .Ok(h) => wr_u64_checked(p_layout, h.raw)?
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
         vulkan_types.VK_SUCCESS
     })
 }
@@ -983,7 +988,7 @@ pub fn api_destroy_descriptor_set_layout(
 ) needs { vulkan_resources.GpuSys } {
     if layout == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
-    let _ = (try vulkan_resources.vk_destroy_descriptor_set_layout(mut de.dev, vulkan_types.VkDescriptorSetLayout { raw: layout })).ok()
+    let _ = (try vulkan_ext.vk_destroy_descriptor_set_layout_ext(mut de.ext, mut de.dev, vulkan_types.VkDescriptorSetLayout { raw: layout })).ok()
     checkin_device(mut st, device, move de)
 }
 
@@ -1453,10 +1458,29 @@ pub fn api_create_pipeline_cache(
         let de = checkout_device(mut st, device)?
         let res = try vulkan_pipeline.vk_create_pipeline_cache(
             mut de.pipeline, de.dev,
-            vulkan_pipeline.PipelineCacheCreateInfo { flags: flags, initial_data: move init },
+            vulkan_pipeline.PipelineCacheCreateInfo { flags: flags, initial_data: [] },
         )
+        let ch = match res {
+            .Ok(h) => {
+                // Decode optional `ASPFVK01` initial blob; ignore corrupt/mismatched data per Vulkan spec.
+                let store = if !init.is_empty() {
+                    match (try vulkan_shader_hub.PipelineCacheStore.decode(init, de.cache_header)) {
+                        .Ok(s) => s
+                        .Err(_) => vulkan_shader_hub.PipelineCacheStore.new(de.cache_header)
+                    }
+                } else {
+                    vulkan_shader_hub.PipelineCacheStore.new(de.cache_header)
+                }
+                de.shader_caches.insert(h.raw, move store)
+                h.raw
+            }
+            .Err(e) => {
+                checkin_device(mut st, device, move de)
+                fail e
+            }
+        }
         checkin_device(mut st, device, move de)
-        wr_u64_checked(p_cache, res?.raw)?
+        wr_u64_checked(p_cache, ch)?
         vulkan_types.VK_SUCCESS
     })
 }
@@ -1469,6 +1493,7 @@ pub fn api_destroy_pipeline_cache(
 ) needs { vulkan_resources.GpuSys } {
     if cache == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    let _ = de.shader_caches.remove(cache)
     let _ = (try vulkan_pipeline.vk_destroy_pipeline_cache(mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })).ok()
     checkin_device(mut st, device, move de)
 }
@@ -1483,7 +1508,13 @@ pub fn api_get_pipeline_cache_data(
     ok_or_vk_dev(try {
         if !guest_range_ok(p_data_size, 8u64) { fail vulkan_types.VkError.InvalidArgument }
         let de = checkout_device(mut st, device)?
-        let res = try vulkan_pipeline.vk_get_pipeline_cache_data(de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })
+        let res: Result<Vec<u8>, vulkan_types.VkError> = try {
+            let _ = de.pipeline.pipeline_caches.validate(cache)?
+            match de.shader_caches.get_view(cache) {
+                .Some(store) => store.encode()
+                .None => vulkan_pipeline.vk_get_pipeline_cache_data(de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache })?
+            }
+        }
         checkin_device(mut st, device, move de)
         let data = res?
         let total = data.len()
@@ -1514,15 +1545,58 @@ pub fn api_merge_pipeline_caches(
         let res = try vulkan_pipeline.vk_merge_pipeline_caches(
             mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: dst_cache }, srcs,
         )
+        if res.is_ok() {
+            if de.shader_caches.remove(dst_cache) is .Some(dst_store) {
+                for i in 0u64..raw.len() {
+                    if de.shader_caches.get_view(raw[i]) is .Some(src_store) {
+                        let _ = (try dst_store.merge(src_store)).ok()
+                    }
+                }
+                de.shader_caches.insert(dst_cache, move dst_store)
+            }
+        }
         checkin_device(mut st, device, move de)
         res?
         vulkan_types.VK_SUCCESS
     })
 }
 
+priv fn rd_specialization_info(
+    p_spec: u64,
+) -> vulkan_shader_hub.SpecializationInfo needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if p_spec == 0u64 {
+        return vulkan_shader_hub.SpecializationInfo.empty()
+    }
+    if !guest_range_ok(p_spec, 32u64) {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    let map_cnt = port_guest_mem.GuestMemSys.rd_u32(p_spec)
+    let p_entries = port_guest_mem.GuestMemSys.rd_u64(p_spec + 8u64)
+    let data_sz = port_guest_mem.GuestMemSys.rd_u64(p_spec + 16u64)
+    let p_data = port_guest_mem.GuestMemSys.rd_u64(p_spec + 24u64)
+    if map_cnt == 0u32 {
+        return vulkan_shader_hub.SpecializationInfo.empty()
+    }
+    if map_cnt.to_u64() > vulkan_shader_hub.MAX_SPEC_MAP_ENTRIES || data_sz > MAX_SHADER_CODE_BYTES {
+        fail vulkan_types.VkError.InvalidArgument
+    }
+    check_guest_array(p_entries, map_cnt.to_u64(), 16u64)?
+    let entries: Vec<vulkan_shader_hub.SpecMapEntry> = Vec.with_capacity(map_cnt.to_u64())
+    for i in 0u64..map_cnt.to_u64() {
+        let ea = p_entries + i * 16u64
+        entries.push(vulkan_shader_hub.SpecMapEntry {
+            constant_id: port_guest_mem.GuestMemSys.rd_u32(ea)
+            offset: port_guest_mem.GuestMemSys.rd_u32(ea + 4u64)
+            size: port_guest_mem.GuestMemSys.rd_u64(ea + 8u64)
+        })
+    }
+    let data = if data_sz > 0u64 { rd_bytes_checked(p_data, data_sz)? } else { [] }
+    vulkan_shader_hub.SpecializationInfo { entries: move entries, data: move data }
+}
+
 priv fn rd_shader_stage(
     addr: u64,
-) -> (vulkan_pipeline.ShaderStageCreateInfo, str) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+) -> (vulkan_pipeline.ShaderStageCreateInfo, str, vulkan_shader_hub.SpecializationInfo) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let pn = check_struct_header(addr, 48u64, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)?
     reject_deferred_pnext(pn)?
     let flags = port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
@@ -1530,12 +1604,7 @@ priv fn rd_shader_stage(
     let module = port_guest_mem.GuestMemSys.rd_u64(addr + 24u64)
     let p_name = port_guest_mem.GuestMemSys.rd_u64(addr + 32u64)
     let p_spec = port_guest_mem.GuestMemSys.rd_u64(addr + 40u64)
-    if p_spec != 0u64 {
-        let map_cnt = rd_u32_checked(p_spec)?
-        if map_cnt > 0u32 {
-            fail vulkan_resources.err_feature_not_present()
-        }
-    }
+    let spec = rd_specialization_info(p_spec)?
     let raw_entry = rd_cstr_checked(p_name)?
     if raw_entry.is_empty() {
         fail vulkan_types.VkError.InvalidArgument
@@ -1548,26 +1617,89 @@ priv fn rd_shader_stage(
             entry: raw_entry.clone()
         },
         move raw_entry,
+        move spec,
     )
 }
 
-priv fn prepare_stage_for_msl(
-    pstate: vulkan_pipeline.VulkanPipelineState,
+priv fn prepare_stage_with_hub(
+    mut de: DeviceEntry,
+    cache_raw: u64,
     mut stage_info: vulkan_pipeline.ShaderStageCreateInfo,
     raw_entry: str,
-) -> [u32; 3] fails { vulkan_types.VkError } {
-    let sm = pstate.shader_modules.get_checked_view(stage_info.module.raw)?
-    match sm.payload {
-        .Spirv(words) => {
-            let .Some(pair) = resolve_exact_spirv_entry(words, raw_entry, stage_info.stage) else {
-                fail vulkan_pipeline.err_invalid_shader()
-            }
-            let (msl_entry, local_size) = pair
-            stage_info.entry = move msl_entry
-            local_size
+    spec: vulkan_shader_hub.SpecializationInfo,
+    binding_map: [spirv_msl.BindingMapEntry],
+    mut overrides: Vec<PretranslatedStage>,
+) -> ([u32; 3], bool) fails { vulkan_types.VkError } {
+    let (is_spirv, words_copy, words_hash): (bool, Vec<u32>, shader_types.Hash128) = {
+        let sm = de.pipeline.shader_modules.get_checked_view(stage_info.module.raw)?
+        match sm.payload {
+            .Spirv(w) => (true, w.clone(), sm.hash)
+            _ => (false, [], sm.hash)
         }
-        _ => [1u32, 1u32, 1u32]
     }
+    if !is_spirv {
+        return ([1u32, 1u32, 1u32], false)
+    }
+    let has_spec = !spec.entries.is_empty()
+    let has_cache = cache_raw != vulkan_types.VK_NULL_HANDLE && de.shader_caches.contains(cache_raw)
+    if !has_spec && !has_cache {
+        let .Some(pair) = resolve_exact_spirv_entry(words_copy, raw_entry, stage_info.stage) else {
+            fail vulkan_pipeline.err_invalid_shader()
+        }
+        stage_info.entry = pair.0
+        return (pair.1, false)
+    }
+    let key = compute_stage_cache_key(words_hash, raw_entry, stage_info.stage, spec, binding_map)
+    if has_cache {
+        if de.shader_caches.get_view(cache_raw) is .Some(store) {
+            if store.get(key) is .Some(hit) {
+                if hit.msl is .Some(cached_msl) {
+                    let msl_entry = hit.entry_point.clone()
+                    let ls_words: Vec<u32> = if has_spec {
+                        match (try vulkan_shader_hub.apply_spec_constants(words_copy, spec.entries, spec.data)) {
+                            .Ok(w) => w
+                            .Err(_) => words_copy.clone()
+                        }
+                    } else {
+                        words_copy.clone()
+                    }
+                    let ls = match resolve_exact_spirv_entry(ls_words, raw_entry, stage_info.stage) {
+                        .Some(p) => p.1
+                        .None => [1u32, 1u32, 1u32]
+                    }
+                    stage_info.entry = msl_entry.clone()
+                    overrides.push(PretranslatedStage {
+                        stage: stage_info.stage
+                        msl_entry: move msl_entry
+                        msl: cached_msl.clone()
+                    })
+                    return (ls, true)
+                }
+            }
+        }
+    }
+    let (translated, local_size) = match translate_spirv_with_spec(words_copy, raw_entry, stage_info.stage, spec, binding_map) {
+        .Ok(v) => v
+        .Err(_) => fail vulkan_pipeline.err_invalid_shader()
+    }
+    let msl_entry = translated.entry_point.clone()
+    let msl_src = translated.msl.clone()
+    if has_cache {
+        if vk_stage_to_shader_stage(stage_info.stage) is .Some(ss) {
+            if de.shader_caches.remove(cache_raw) is .Some(store) {
+                let ent = vulkan_shader_hub.PipelineCacheEntry.spirv_msl(key, ss, msl_entry, msl_src)
+                let _ = (try store.put(move ent)).ok()
+                de.shader_caches.insert(cache_raw, move store)
+            }
+        }
+    }
+    stage_info.entry = msl_entry.clone()
+    overrides.push(PretranslatedStage {
+        stage: stage_info.stage
+        msl_entry: move msl_entry
+        msl: move msl_src
+    })
+    (local_size, true)
 }
 
 priv fn zero_guest_u64_array(addr: u64, count: u64) needs { port_guest_mem.GuestMemSys } {
@@ -1592,13 +1724,13 @@ pub fn api_create_compute_pipelines(
         check_guest_array(p_pipelines, n, 8u64)?
         zero_guest_u64_array(p_pipelines, n)
 
-        let raw_infos: Vec<(vulkan_pipeline.ComputePipelineCreateInfo, str)> = Vec.with_capacity(n)
+        let raw_infos: Vec<(vulkan_pipeline.ComputePipelineCreateInfo, str, vulkan_shader_hub.SpecializationInfo)> = Vec.with_capacity(n)
         for i in 0u64..n {
             let va = p_infos + i * 96u64
             let pn = check_struct_header(va, 96u64, vulkan_types.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)?
             reject_deferred_pnext(pn)?
             let flags = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
-            let (stage_info, raw_entry) = rd_shader_stage(va + 24u64)?
+            let (stage_info, raw_entry, spec) = rd_shader_stage(va + 24u64)?
             let layout = port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
             raw_infos.push((
                 vulkan_pipeline.ComputePipelineCreateInfo {
@@ -1607,6 +1739,7 @@ pub fn api_create_compute_pipelines(
                     layout: vulkan_types.VkPipelineLayout { raw: layout }
                 },
                 move raw_entry,
+                move spec,
             ))
         }
 
@@ -1614,22 +1747,27 @@ pub fn api_create_compute_pipelines(
         let res: Result<Vec<vulkan_types.VkPipeline>, vulkan_types.VkError> = try {
             let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(n)
             for i in 0u64..n {
-                let (ci, raw_entry) = (
-                    vulkan_pipeline.ComputePipelineCreateInfo {
-                        flags: raw_infos[i].0.flags
-                        stage: vulkan_pipeline.ShaderStageCreateInfo {
-                            flags: raw_infos[i].0.stage.flags
-                            stage: raw_infos[i].0.stage.stage
-                            module: raw_infos[i].0.stage.module
-                            entry: raw_infos[i].0.stage.entry.clone()
-                        }
-                        layout: raw_infos[i].0.layout
-                    },
-                    raw_infos[i].1.clone(),
-                )
-                let ls_res = try prepare_stage_for_msl(de.pipeline, mut ci.stage, raw_entry)
-                match ls_res {
-                    .Ok(ls) => ci.local_size = ls
+                let ci = vulkan_pipeline.ComputePipelineCreateInfo {
+                    flags: raw_infos[i].0.flags
+                    stage: vulkan_pipeline.ShaderStageCreateInfo {
+                        flags: raw_infos[i].0.stage.flags
+                        stage: raw_infos[i].0.stage.stage
+                        module: raw_infos[i].0.stage.module
+                        entry: raw_infos[i].0.stage.entry.clone()
+                    }
+                    layout: raw_infos[i].0.layout
+                }
+                let raw_entry = raw_infos[i].1.clone()
+                let spec = vulkan_shader_hub.SpecializationInfo {
+                    entries: raw_infos[i].2.entries.clone()
+                    data: raw_infos[i].2.data.clone()
+                }
+                let has_spec = !spec.entries.is_empty()
+                let bmap = build_layout_binding_map(de.dev, ci.layout)
+                let overrides: Vec<PretranslatedStage> = []
+                let ls_res = try prepare_stage_with_hub(mut de, cache, mut ci.stage, raw_entry, spec, bmap, mut overrides)
+                let use_hub = match ls_res {
+                    .Ok(pair) => { ci.local_size = pair.0; pair.1 }
                     .Err(e) => {
                         for k in 0u64..created.len() {
                             let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
@@ -1637,10 +1775,16 @@ pub fn api_create_compute_pipelines(
                         fail e
                     }
                 }
-                let bmap = build_layout_binding_map(de.dev, ci.layout)
-                let one = try create_compute_pipelines_with_msl(
-                    mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache }, [move ci], move bmap,
-                )
+                let eff_cache = if has_spec { 0u64 } else { cache }
+                let one = if use_hub {
+                    try create_compute_pipelines_with_hub(
+                        mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: eff_cache }, [move ci], move overrides, move bmap,
+                    )
+                } else {
+                    try create_compute_pipelines_with_msl(
+                        mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: eff_cache }, [move ci], move bmap,
+                    )
+                }
                 match one {
                     .Ok(ps) => {
                         for k in 0u64..ps.len() { created.push(ps[k]) }
@@ -1666,7 +1810,7 @@ pub fn api_create_compute_pipelines(
 
 priv fn rd_graphics_pipeline_info(
     va: u64,
-) -> (vulkan_pipeline.GraphicsPipelineCreateInfo, Vec<str>) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+) -> (vulkan_pipeline.GraphicsPipelineCreateInfo, Vec<str>, Vec<vulkan_shader_hub.SpecializationInfo>) needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
     let p_next = check_struct_header(va, 144u64, vulkan_types.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO)?
     let rendering_opt: Option<vulkan_pipeline.PipelineRenderingInfo> = .None
     let cur = p_next
@@ -1715,10 +1859,12 @@ priv fn rd_graphics_pipeline_info(
     check_guest_array(p_stages, stage_cnt.to_u64(), 48u64)?
     let stages: Vec<vulkan_pipeline.ShaderStageCreateInfo> = Vec.with_capacity(stage_cnt.to_u64())
     let raw_entries: Vec<str> = Vec.with_capacity(stage_cnt.to_u64())
+    let specs: Vec<vulkan_shader_hub.SpecializationInfo> = Vec.with_capacity(stage_cnt.to_u64())
     for i in 0u64..stage_cnt.to_u64() {
-        let (si, re) = rd_shader_stage(p_stages + i * 48u64)?
+        let (si, re, sp) = rd_shader_stage(p_stages + i * 48u64)?
         stages.push(move si)
         raw_entries.push(move re)
+        specs.push(move sp)
     }
 
     let vi = vulkan_pipeline.VertexInputState {}
@@ -1898,6 +2044,7 @@ priv fn rd_graphics_pipeline_info(
             rendering: move rendering_opt
         },
         move raw_entries,
+        move specs,
     )
 }
 
@@ -1922,7 +2069,7 @@ pub fn api_create_graphics_pipelines(
             let created: Vec<vulkan_types.VkPipeline> = Vec.with_capacity(n)
             for i in 0u64..n {
                 let parsed = try rd_graphics_pipeline_info(p_infos + i * 144u64)
-                let (gi, raw_entries) = match parsed {
+                let (gi, raw_entries, specs) = match parsed {
                     .Ok(v) => v
                     .Err(e) => {
                         for k in 0u64..created.len() {
@@ -1931,18 +2078,32 @@ pub fn api_create_graphics_pipelines(
                         fail e
                     }
                 }
+                let bmap = build_layout_binding_map(de.dev, gi.layout)
+                let overrides: Vec<PretranslatedStage> = []
+                let use_hub = false
+                let any_spec = false
                 for si in 0u64..gi.stages.len() {
-                    if (try prepare_stage_for_msl(de.pipeline, mut gi.stages[si], raw_entries[si])) is .Err(e) {
-                        for k in 0u64..created.len() {
-                            let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                    if !specs[si].entries.is_empty() { any_spec = true }
+                    match (try prepare_stage_with_hub(mut de, cache, mut gi.stages[si], raw_entries[si], specs[si], bmap, mut overrides)) {
+                        .Ok(pair) => if pair.1 { use_hub = true }
+                        .Err(e) => {
+                            for k in 0u64..created.len() {
+                                let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, created[k])).ok()
+                            }
+                            fail e
                         }
-                        fail e
                     }
                 }
-                let bmap = build_layout_binding_map(de.dev, gi.layout)
-                let one = try create_graphics_pipelines_with_msl(
-                    mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: cache }, [move gi], move bmap,
-                )
+                let eff_cache = if any_spec { 0u64 } else { cache }
+                let one = if use_hub {
+                    try create_graphics_pipelines_with_hub(
+                        mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: eff_cache }, [move gi], move overrides, move bmap,
+                    )
+                } else {
+                    try create_graphics_pipelines_with_msl(
+                        mut de.pipeline, de.dev, vulkan_types.VkPipelineCache { raw: eff_cache }, [move gi], move bmap,
+                    )
+                }
                 match one {
                     .Ok(ps) => {
                         for k in 0u64..ps.len() { created.push(ps[k]) }
@@ -1974,7 +2135,10 @@ pub fn api_destroy_pipeline(
 ) needs { vulkan_resources.GpuSys } {
     if pipeline == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
-    let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, vulkan_types.VkPipeline { raw: pipeline })).ok()
+    let removed_rt = (try vulkan_ext.vk_destroy_rt_pipeline_khr(mut de.ext, de.dev, vulkan_types.VkPipeline { raw: pipeline })).ok() ?? false
+    if !removed_rt {
+        let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut de.pipeline, de.dev, vulkan_types.VkPipeline { raw: pipeline })).ok()
+    }
     checkin_device(mut st, device, move de)
 }
 
@@ -2013,7 +2177,7 @@ pub fn api_destroy_command_pool(
 ) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pool == vulkan_types.VK_NULL_HANDLE { return }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
-    let res = try vulkan_pipeline.vk_destroy_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool })
+    let res = try vulkan_ext.vk_destroy_command_pool_ext(mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool })
     checkin_device(mut st, device, move de)
     if res.is_ok() {
         let all = st.command_buffers.handles()
@@ -2037,10 +2201,12 @@ pub fn api_reset_command_pool(
 ) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
         let de = checkout_device(mut st, device)?
-        let res = try vulkan_pipeline.vk_reset_command_pool(mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, flags)
+        let res = try vulkan_ext.vk_reset_command_pool_ext(mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool }, flags)
         checkin_device(mut st, device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 
@@ -2118,8 +2284,8 @@ pub fn api_free_command_buffers(
         }
     }
     let .Ok(de) = (try checkout_device(mut st, device)) else { return }
-    let res = try vulkan_pipeline.vk_free_command_buffers(
-        mut de.pipeline, de.dev, vulkan_types.VkCommandPool { raw: pool }, backend,
+    let res = try vulkan_ext.vk_free_command_buffers_ext(
+        mut de.ext, mut de.pipeline, mut de.dev, vulkan_types.VkCommandPool { raw: pool }, backend,
     )
     checkin_device(mut st, device, move de)
     if res.is_ok() {
@@ -2140,13 +2306,15 @@ pub fn api_begin_command_buffer(
         let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
-        let res = try vulkan_pipeline.vk_begin_command_buffer(
-            mut de.pipeline, de.dev, cref.backend_cb,
+        let res = try vulkan_ext.vk_begin_command_buffer_ext(
+            mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
             vulkan_pipeline.CommandBufferBeginInfo { flags: flags },
         )
         checkin_device(mut st, cref.device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 
@@ -2157,10 +2325,12 @@ pub fn api_end_command_buffer(
     ok_or_vk_dev(try {
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
-        let res = try vulkan_pipeline.vk_end_command_buffer(mut de.pipeline, de.dev, cref.backend_cb)
+        let res = try vulkan_ext.vk_end_command_buffer_ext(mut de.ext, mut de.pipeline, de.dev, cref.backend_cb)
         checkin_device(mut st, cref.device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 
@@ -2172,10 +2342,12 @@ pub fn api_reset_command_buffer(
     ok_or_vk_dev(try {
         let cref = st.command_buffers.get_checked_view(cb_raw)?.to_owned()
         let de = checkout_device(mut st, cref.device)?
-        let res = try vulkan_pipeline.vk_reset_command_buffer(mut de.pipeline, de.dev, cref.backend_cb, flags)
+        let res = try vulkan_ext.vk_reset_command_buffer_ext(mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb, flags)
         checkin_device(mut st, cref.device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 
@@ -2283,10 +2455,10 @@ pub fn api_create_swapchain_khr(
             if !de.swapchain_enabled {
                 fail vulkan_resources.err_extension_not_present()
             }
-            let bs = ie.surfaces.get_checked_view(info.surface)?.to_owned()
+            let bsurf_opt = ensure_surface_bound_in_instance(mut ie, info.surface)?
             let old_guest = info.old_swapchain
-            let entry: BridgeSwapchain = match bs.backing {
-                .Backend { surface: bsurf, .. } => {
+            let entry: BridgeSwapchain = match bsurf_opt {
+                .Some(bsurf) => {
                     if old_guest != vulkan_types.VK_NULL_HANDLE {
                         let old_entry = de.swapchains.get_checked_view(old_guest)?
                         match old_entry {
@@ -2298,16 +2470,12 @@ pub fn api_create_swapchain_khr(
                     let bsc = vulkan_resources.vk_create_swapchain_khr(mut de.dev, ie.inst, info)?
                     .Backend(bsc)
                 }
-                .Headless => {
+                .None => {
                     if old_guest != vulkan_types.VK_NULL_HANDLE {
                         let _ = de.swapchains.validate(old_guest)?
                     }
                     let hs = create_headless_swapchain(mut de.dev, info)?
                     .Headless(move hs)
-                }
-                .PendingMetalLayer { .. } => {
-                    // Honest failure: caller must attach a live backend surface via `bind_backend_surface`.
-                    fail vulkan_resources.err_init_failed()
                 }
             }
             if old_guest != vulkan_types.VK_NULL_HANDLE {
@@ -2569,24 +2737,26 @@ pub fn api_queue_submit(
 
         let fence = vulkan_types.VkFence { raw: fence_raw }
         let de = checkout_device(mut st, qref.device)?
-        let res: Result<(), vulkan_types.VkError> = try {
+        let res: Result<(), vulkan_ext.ExtError> = try {
             if batches.is_empty() {
-                vulkan_pipeline.vk_queue_submit_command_buffers(
-                    mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
+                vulkan_ext.vk_queue_submit_ext(
+                    mut de.ext, mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
                 )?
             } else {
                 for bi in 0u64..batches.len() {
                     let b = batches[bi]
                     let bf = if bi + 1u64 == batches.len() { fence } else { vulkan_types.VkFence { raw: 0u64 } }
-                    vulkan_pipeline.vk_queue_submit_command_buffers(
-                        mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
+                    vulkan_ext.vk_queue_submit_ext(
+                        mut de.ext, mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
                     )?
                 }
             }
         }
         checkin_device(mut st, qref.device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 
@@ -2652,24 +2822,26 @@ pub fn api_queue_submit2(
 
         let fence = vulkan_types.VkFence { raw: fence_raw }
         let de = checkout_device(mut st, qref.device)?
-        let res: Result<(), vulkan_types.VkError> = try {
+        let res: Result<(), vulkan_ext.ExtError> = try {
             if batches.is_empty() {
-                vulkan_pipeline.vk_queue_submit_command_buffers(
-                    mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
+                vulkan_ext.vk_queue_submit_ext(
+                    mut de.ext, mut de.pipeline, mut de.dev, qref.backend_queue, [], [], [], fence,
                 )?
             } else {
                 for bi in 0u64..batches.len() {
                     let b = batches[bi]
                     let bf = if bi + 1u64 == batches.len() { fence } else { vulkan_types.VkFence { raw: 0u64 } }
-                    vulkan_pipeline.vk_queue_submit_command_buffers(
-                        mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
+                    vulkan_ext.vk_queue_submit_ext(
+                        mut de.ext, mut de.pipeline, mut de.dev, qref.backend_queue, b.waits, b.cbs, b.signals, bf,
                     )?
                 }
             }
         }
         checkin_device(mut st, qref.device, move de)
-        res?
-        vulkan_types.VK_SUCCESS
+        match res {
+            .Ok(_) => vulkan_types.VK_SUCCESS
+            .Err(e) => fail vulkan_resources.err_code(e.to_vk_result())
+        }
     })
 }
 

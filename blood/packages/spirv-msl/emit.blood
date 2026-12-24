@@ -16,9 +16,13 @@ priv struct PtrExpr {
     builtin_cast: Option<str>
     root_var: u32
     sampled_image_smp: Option<str>
+    rq_state_expr: Option<str>
     is_depth_image: bool
     is_stage_struct: bool
     is_helper_invocation: bool
+    subgroup_mask_kind: u8
+    desc_array_mode: u8
+    is_desc_array_elem: bool
     last_struct_id: u32
     last_member_idx: u32
 }
@@ -38,11 +42,17 @@ priv struct ResourceInfo {
     binding: u32
     storage_class: u32
     pointee_ty: u32
+    elem_ty: u32
+    desc_array_mode: u8
+    is_runtime_array: bool
+    array_len: u32
     kind: BindingKind
     msl_index: u32
     sampler_index: Option<u32>
     is_depth: bool
     is_ssbo: bool
+    is_input_attachment: bool
+    is_acceleration_structure: bool
     read_only: bool
     non_readable: bool
     is_push_constant: bool
@@ -64,6 +74,7 @@ priv struct StageField {
     builtin_cast: Option<str>
     read_only: bool
     is_helper_invocation: bool
+    subgroup_mask_kind: u8
     debug_name: str
 }
 
@@ -141,6 +152,10 @@ priv struct EmitCtx {
     helpers: HelperFlags
     uses_buffer_sizes: bool
     buffer_sizes_slot: u32
+    needs_sg_lane: bool
+    needs_sg_size: bool
+    needs_frag_coord: bool
+    uses_ray_query: bool
     push_constant_size: u32
 }
 
@@ -167,6 +182,58 @@ priv fn alloc_slot(cursor: u32, used: Set<u32>) -> (u32, u32) {
         s += 1
     }
     (s, s + 1)
+}
+
+priv fn alloc_slot_range(cursor: u32, count: u32, used: Set<u32>) -> (u32, u32) {
+    let n = if count == 0u32 { 1u32 } else { count }
+    let s = cursor
+    let found = false
+    while !found {
+        let ok = true
+        let k: u32 = 0u32
+        while k < n {
+            if used.contains(s + k) {
+                s = s + k + 1u32
+                ok = false
+                break
+            }
+            k += 1u32
+        }
+        if ok {
+            found = true
+        }
+    }
+    (s, s + n)
+}
+
+priv fn reserve_slot_range(start: u32, count: u32, mut used: Set<u32>) {
+    let n = if count == 0u32 { 1u32 } else { count }
+    let k: u32 = 0u32
+    while k < n {
+        let _ = used.insert(start + k)
+        k += 1u32
+    }
+}
+
+priv fn classify_resource_desc(m: SpvModule, g: VarDef) -> (u32, u8, bool, u32) fails { SpirvMslError } {
+    let pt = pointee_type_of(m, g.ptr_ty)?
+    let pti = get_type_idx(m, pt)?
+    let (elem_ty, is_arr, is_rt, arr_len): (u32, bool, bool, u32) = match m.types[pti].kind {
+        .Array { elem, .. } => (elem, true, false, map_get_u32(m.array_lens, pt) ?? 1u32)
+        .RuntimeArray { elem } => (elem, true, true, 0u32)
+        _ => (pt, false, false, 0u32)
+    }
+    if !is_arr {
+        return (elem_ty, 0u8, false, 0u32)
+    }
+    if g.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
+        let eti = get_type_idx(m, elem_ty)?
+        if (m.types[eti].kind is .AccelerationStructureKHR) || is_rt || arr_len > 1024u32 {
+            return (elem_ty, 2u8, is_rt, arr_len)
+        }
+        return (elem_ty, 1u8, false, arr_len)
+    }
+    (elem_ty, 3u8, is_rt, arr_len)
 }
 
 priv fn is_int_or_bool_type(m: SpvModule, tid: u32) -> bool {
@@ -234,6 +301,96 @@ priv fn resolve_builtin_field(
     debug_name: str,
 ) -> StageField fails { SpirvMslError } {
     let spv_signed = int_shape(m, spv_type)? is .Some((_, true, _))
+    let sg_mask: u8 = if bi == SpvBuiltIn.SUBGROUP_EQ_MASK {
+        1u8
+    } else if bi == SpvBuiltIn.SUBGROUP_GE_MASK {
+        2u8
+    } else if bi == SpvBuiltIn.SUBGROUP_GT_MASK {
+        3u8
+    } else if bi == SpvBuiltIn.SUBGROUP_LE_MASK {
+        4u8
+    } else if bi == SpvBuiltIn.SUBGROUP_LT_MASK {
+        5u8
+    } else {
+        0u8
+    }
+    if is_input && sg_mask != 0u8 {
+        if stage != .Compute && stage != .Fragment {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "subgroup mask BuiltIn $bi is not supported in vertex stage")
+        }
+        let cast4: Option<str> = if spv_signed { .Some("int4") } else { .None }
+        return StageField {
+            var_id
+            member_idx
+            field_name: "spv_sg_mask_$bi"
+            msl_type: "uint4"
+            spv_type
+            location: .None
+            built_in: .Some(bi)
+            attr: ""
+            is_input: true
+            in_struct: false
+            builtin_cast: cast4
+            read_only: true
+            is_helper_invocation: false
+            subgroup_mask_kind: sg_mask
+            debug_name: debug_name.clone()
+        }
+    }
+    if is_input && (bi == SpvBuiltIn.SUBGROUP_SIZE || bi == SpvBuiltIn.SUBGROUP_LOCAL_INVOCATION_ID) {
+        if stage != .Compute && stage != .Fragment {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "subgroup BuiltIn $bi is not supported in vertex stage")
+        }
+        let (fnm, atr): (str, str) = if bi == SpvBuiltIn.SUBGROUP_SIZE {
+            ("spv_sg_size", "[[threads_per_simdgroup]]")
+        } else {
+            ("spv_sg_lane", "[[thread_index_in_simdgroup]]")
+        }
+        return StageField {
+            var_id
+            member_idx
+            field_name: fnm
+            msl_type: "uint"
+            spv_type
+            location: .None
+            built_in: .Some(bi)
+            attr: atr
+            is_input: true
+            in_struct: false
+            builtin_cast: if spv_signed { .Some("int") } else { .None }
+            read_only: true
+            is_helper_invocation: false
+            subgroup_mask_kind: 0u8
+            debug_name: debug_name.clone()
+        }
+    }
+    if is_input && (bi == SpvBuiltIn.NUM_SUBGROUPS || bi == SpvBuiltIn.SUBGROUP_ID) {
+        if stage != .Compute {
+            fail err_unsupported(spirv_decode.Op.DECORATE, "subgroup BuiltIn $bi is only supported in compute shaders in MSL")
+        }
+        let (fnm, atr): (str, str) = if bi == SpvBuiltIn.NUM_SUBGROUPS {
+            ("spv_num_sg", "[[simdgroups_per_threadgroup]]")
+        } else {
+            ("spv_sg_id", "[[simdgroup_index_in_threadgroup]]")
+        }
+        return StageField {
+            var_id
+            member_idx
+            field_name: fnm
+            msl_type: "uint"
+            spv_type
+            location: .None
+            built_in: .Some(bi)
+            attr: atr
+            is_input: true
+            in_struct: false
+            builtin_cast: if spv_signed { .Some("int") } else { .None }
+            read_only: true
+            is_helper_invocation: false
+            subgroup_mask_kind: 0u8
+            debug_name: debug_name.clone()
+        }
+    }
     let (fname, msl_ty, attr, in_struct, cast_opt, is_helper): (str, str, str, bool, Option<str>, bool) = if stage == .Vertex && is_input {
         if bi == SpvBuiltIn.VERTEX_INDEX || bi == SpvBuiltIn.VERTEX_ID {
             ("spv_vid", "uint", "[[vertex_id]]", false, if spv_signed { .Some("int") } else { .None }, false)
@@ -326,6 +483,7 @@ priv fn resolve_builtin_field(
         builtin_cast: cast_opt
         read_only: is_input
         is_helper_invocation: is_helper
+        subgroup_mask_kind: 0u8
         debug_name: debug_name.clone()
     }
 }
@@ -411,7 +569,11 @@ priv fn plan_resources_and_io(
     }
     // Reserve buffer_sizes slot if OpArrayLength is used anywhere.
     if ctx.uses_buffer_sizes {
-        let slot: u32 = if opts.push_constant_buffer_index == 29u32 { 28u32 } else { 29u32 }
+        let slot: u32 = if opts.push_constant_buffer_index == SIZES_BUFFER_INDEX {
+            SIZES_BUFFER_INDEX - 1u32
+        } else {
+            SIZES_BUFFER_INDEX
+        }
         ctx.buffer_sizes_slot = slot
         let _ = used_buf_slots.insert(slot)
     }
@@ -420,16 +582,21 @@ priv fn plan_resources_and_io(
         let g = m.globals[res_vars[i]]
         let (set, binding, _) = var_binding_key(m, g.id)
         if lookup_binding_map(opts.binding_map, set, binding) is .Some(slot) {
-            let pt = pointee_type_of(m, g.ptr_ty)?
-            let pti = get_type_idx(m, pt)?
-            match m.types[pti].kind {
-                .Image { .. } => { let _ = used_tex_slots.insert(slot) }
-                .Sampler => { let _ = used_smp_slots.insert(slot) }
-                .SampledImage { .. } => {
-                    let _ = used_tex_slots.insert(slot)
-                    let _ = used_smp_slots.insert(slot)
+            let (elem_ty, mode, _, arr_len) = classify_resource_desc(m, g)?
+            if mode == 2u8 || mode == 3u8 {
+                let _ = used_buf_slots.insert(slot)
+            } else {
+                let count = if mode == 1u8 { arr_len } else { 1u32 }
+                let eti = get_type_idx(m, elem_ty)?
+                match m.types[eti].kind {
+                    .Image { .. } => reserve_slot_range(slot, count, mut used_tex_slots)
+                    .Sampler => reserve_slot_range(slot, count, mut used_smp_slots)
+                    .SampledImage { .. } => {
+                        reserve_slot_range(slot, count, mut used_tex_slots)
+                        reserve_slot_range(slot, count, mut used_smp_slots)
+                    }
+                    _ => { let _ = used_buf_slots.insert(slot) }
                 }
-                _ => { let _ = used_buf_slots.insert(slot) }
             }
         }
     }
@@ -443,7 +610,8 @@ priv fn plan_resources_and_io(
         let g = m.globals[res_vars[i]]
         let (set, binding, _) = var_binding_key(m, g.id)
         let pt = pointee_type_of(m, g.ptr_ty)?
-        let pti = get_type_idx(m, pt)?
+        let (elem_ty, mode, is_rt, arr_len) = classify_resource_desc(m, g)?
+        let eti = get_type_idx(m, elem_ty)?
         let dname = map_get_str(m.names, g.id) ?? "v_${g.id}"
         let non_writable = match get_deco_opt(m, g.id) {
             .Some(di) => m.decos[di].non_writable
@@ -453,18 +621,47 @@ priv fn plan_resources_and_io(
             .Some(di) => m.decos[di].non_readable
             .None => false
         }
+        let ia_index: Option<u32> = match get_deco_opt(m, g.id) {
+            .Some(di) => m.decos[di].input_attachment_index
+            .None => .None
+        }
         let mapped = lookup_binding_map(opts.binding_map, set, binding)
         if g.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
-            match m.types[pti].kind {
-                .Image { sampled, depth, .. } => {
-                    let (slot, nb) = match mapped {
-                        .Some(s) => (s, next_tex)
-                        .None => alloc_slot(next_tex, used_tex_slots)
+            match m.types[eti].kind {
+                .Image { dim, sampled, depth, .. } => {
+                    let is_ia = dim == spirv_decode.Dim.SUBPASS_DATA
+                    if is_ia {
+                        if ctx.stage != .Fragment {
+                            fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "SubpassData input attachments are only valid in fragment shaders")
+                        }
+                        ctx.needs_frag_coord = true
                     }
-                    next_tex = nb
-                    let _ = used_tex_slots.insert(slot)
-                    let kind = if sampled == 2u32 { BindingKind.StorageTexture } else { BindingKind.Texture }
-                    let is_depth = depth == 1u32 || cg.depth_compared_vars.contains(g.id)
+                    let slot: u32 = if mode == 2u8 {
+                        let (s, nb) = match mapped {
+                            .Some(ms) => (ms, next_buf)
+                            .None => alloc_slot(next_buf, used_buf_slots)
+                        }
+                        next_buf = nb
+                        let _ = used_buf_slots.insert(s)
+                        s
+                    } else {
+                        let cnt = if mode == 1u8 { arr_len } else { 1u32 }
+                        let (s, nt) = match mapped {
+                            .Some(ms) => (ms, next_tex)
+                            .None => alloc_slot_range(next_tex, cnt, used_tex_slots)
+                        }
+                        next_tex = nt
+                        reserve_slot_range(s, cnt, mut used_tex_slots)
+                        s
+                    }
+                    let kind = if is_ia {
+                        BindingKind.Texture
+                    } else if sampled == 2u32 {
+                        BindingKind.StorageTexture
+                    } else {
+                        BindingKind.Texture
+                    }
+                    let is_depth = !is_ia && (depth == 1u32 || cg.depth_compared_vars.contains(g.id))
                     let idx = ctx.resources.len()
                     ctx.resources.push(ResourceInfo {
                         var_id: g.id
@@ -472,26 +669,55 @@ priv fn plan_resources_and_io(
                         binding
                         storage_class: g.storage_class
                         pointee_ty: pt
+                        elem_ty
+                        desc_array_mode: mode
+                        is_runtime_array: is_rt
+                        array_len: arr_len
                         kind
                         msl_index: slot
                         sampler_index: .None
                         is_depth
                         is_ssbo: false
+                        is_input_attachment: is_ia
+                        is_acceleration_structure: false
                         read_only: true
                         non_readable
                         is_push_constant: false
                         debug_name: dname.clone()
                     })
                     ctx.resource_idx.insert(g.id, idx)
-                    reflected.push(ReflectedBinding { set, binding, kind, msl_index: slot, name: dname })
+                    reflected.push(ReflectedBinding {
+                        set
+                        binding
+                        kind
+                        msl_index: slot
+                        name: dname
+                        is_input_attachment: is_ia
+                        is_acceleration_structure: false
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                        input_attachment_index: if is_ia { ia_index } else { .None }
+                    })
                 }
                 .Sampler => {
-                    let (slot, ns) = match mapped {
-                        .Some(s) => (s, next_smp)
-                        .None => alloc_slot(next_smp, used_smp_slots)
+                    let slot: u32 = if mode == 2u8 {
+                        let (s, nb) = match mapped {
+                            .Some(ms) => (ms, next_buf)
+                            .None => alloc_slot(next_buf, used_buf_slots)
+                        }
+                        next_buf = nb
+                        let _ = used_buf_slots.insert(s)
+                        s
+                    } else {
+                        let cnt = if mode == 1u8 { arr_len } else { 1u32 }
+                        let (s, ns) = match mapped {
+                            .Some(ms) => (ms, next_smp)
+                            .None => alloc_slot_range(next_smp, cnt, used_smp_slots)
+                        }
+                        next_smp = ns
+                        reserve_slot_range(s, cnt, mut used_smp_slots)
+                        s
                     }
-                    next_smp = ns
-                    let _ = used_smp_slots.insert(slot)
                     let idx = ctx.resources.len()
                     ctx.resources.push(ResourceInfo {
                         var_id: g.id
@@ -499,32 +725,58 @@ priv fn plan_resources_and_io(
                         binding
                         storage_class: g.storage_class
                         pointee_ty: pt
+                        elem_ty
+                        desc_array_mode: mode
+                        is_runtime_array: is_rt
+                        array_len: arr_len
                         kind: .Sampler
                         msl_index: slot
                         sampler_index: .None
                         is_depth: false
                         is_ssbo: false
+                        is_input_attachment: false
+                        is_acceleration_structure: false
                         read_only: true
                         non_readable: false
                         is_push_constant: false
                         debug_name: dname.clone()
                     })
                     ctx.resource_idx.insert(g.id, idx)
-                    reflected.push(ReflectedBinding { set, binding, kind: .Sampler, msl_index: slot, name: dname })
+                    reflected.push(ReflectedBinding {
+                        set
+                        binding
+                        kind: .Sampler
+                        msl_index: slot
+                        name: dname
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                    })
                 }
                 .SampledImage { image_type } => {
-                    let (tslot, nt) = match mapped {
-                        .Some(s) => (s, next_tex)
-                        .None => alloc_slot(next_tex, used_tex_slots)
+                    let (tslot, sslot): (u32, u32) = if mode == 2u8 {
+                        let (s, nb) = match mapped {
+                            .Some(ms) => (ms, next_buf)
+                            .None => alloc_slot(next_buf, used_buf_slots)
+                        }
+                        next_buf = nb
+                        let _ = used_buf_slots.insert(s)
+                        (s, s)
+                    } else {
+                        let cnt = if mode == 1u8 { arr_len } else { 1u32 }
+                        let (ts, nt) = match mapped {
+                            .Some(ms) => (ms, next_tex)
+                            .None => alloc_slot_range(next_tex, cnt, used_tex_slots)
+                        }
+                        next_tex = nt
+                        reserve_slot_range(ts, cnt, mut used_tex_slots)
+                        let (ss, ns) = match mapped {
+                            .Some(ms) => (ms, next_smp)
+                            .None => alloc_slot_range(next_smp, cnt, used_smp_slots)
+                        }
+                        next_smp = ns
+                        reserve_slot_range(ss, cnt, mut used_smp_slots)
+                        (ts, ss)
                     }
-                    next_tex = nt
-                    let _ = used_tex_slots.insert(tslot)
-                    let (sslot, ns) = match mapped {
-                        .Some(s) => (s, next_smp)
-                        .None => alloc_slot(next_smp, used_smp_slots)
-                    }
-                    next_smp = ns
-                    let _ = used_smp_slots.insert(sslot)
                     let is_depth = image_type_is_depth(m, image_type) || cg.depth_compared_vars.contains(g.id)
                     let idx = ctx.resources.len()
                     ctx.resources.push(ResourceInfo {
@@ -533,23 +785,91 @@ priv fn plan_resources_and_io(
                         binding
                         storage_class: g.storage_class
                         pointee_ty: pt
+                        elem_ty
+                        desc_array_mode: mode
+                        is_runtime_array: is_rt
+                        array_len: arr_len
                         kind: .Texture
                         msl_index: tslot
                         sampler_index: .Some(sslot)
                         is_depth
                         is_ssbo: false
+                        is_input_attachment: false
+                        is_acceleration_structure: false
                         read_only: true
                         non_readable: false
                         is_push_constant: false
                         debug_name: dname.clone()
                     })
                     ctx.resource_idx.insert(g.id, idx)
-                    reflected.push(ReflectedBinding { set, binding, kind: .Texture, msl_index: tslot, name: dname.clone() })
-                    reflected.push(ReflectedBinding { set, binding, kind: .Sampler, msl_index: sslot, name: "${dname}_sampler" })
+                    reflected.push(ReflectedBinding {
+                        set
+                        binding
+                        kind: .Texture
+                        msl_index: tslot
+                        name: dname.clone()
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                    })
+                    reflected.push(ReflectedBinding {
+                        set
+                        binding
+                        kind: .Sampler
+                        msl_index: sslot
+                        name: "${dname}_sampler"
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                    })
+                }
+                .AccelerationStructureKHR => {
+                    ctx.uses_ray_query = true
+                    let (slot, nb) = match mapped {
+                        .Some(ms) => (ms, next_buf)
+                        .None => alloc_slot(next_buf, used_buf_slots)
+                    }
+                    next_buf = nb
+                    let _ = used_buf_slots.insert(slot)
+                    let idx = ctx.resources.len()
+                    ctx.resources.push(ResourceInfo {
+                        var_id: g.id
+                        set
+                        binding
+                        storage_class: g.storage_class
+                        pointee_ty: pt
+                        elem_ty
+                        desc_array_mode: mode
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                        kind: .StorageBuffer
+                        msl_index: slot
+                        sampler_index: .None
+                        is_depth: false
+                        is_ssbo: false
+                        is_input_attachment: false
+                        is_acceleration_structure: true
+                        read_only: true
+                        non_readable: false
+                        is_push_constant: false
+                        debug_name: dname.clone()
+                    })
+                    ctx.resource_idx.insert(g.id, idx)
+                    reflected.push(ReflectedBinding {
+                        set
+                        binding
+                        kind: .StorageBuffer
+                        msl_index: slot
+                        name: dname
+                        is_acceleration_structure: true
+                        is_runtime_array: is_rt
+                        array_len: arr_len
+                    })
                 }
                 _ => fail err_unsupported(spirv_decode.Op.VARIABLE, "unsupported UniformConstant variable type %$pt")
             }
         } else {
+            if mode == 3u8 && !(m.types[eti].kind is .Struct { .. }) {
+                fail err_unsupported(spirv_decode.Op.VARIABLE, "buffer descriptor array %${g.id} element must be a struct")
+            }
             let is_ssbo = is_buffer_block_var(m, g)?
             let (slot, nb) = match mapped {
                 .Some(s) => (s, next_buf)
@@ -566,18 +886,32 @@ priv fn plan_resources_and_io(
                 binding
                 storage_class: g.storage_class
                 pointee_ty: pt
+                elem_ty
+                desc_array_mode: mode
+                is_runtime_array: is_rt
+                array_len: arr_len
                 kind
                 msl_index: slot
                 sampler_index: .None
                 is_depth: false
                 is_ssbo
+                is_input_attachment: false
+                is_acceleration_structure: false
                 read_only: ro
                 non_readable
                 is_push_constant: false
                 debug_name: dname.clone()
             })
             ctx.resource_idx.insert(g.id, idx)
-            reflected.push(ReflectedBinding { set, binding, kind, msl_index: slot, name: dname })
+            reflected.push(ReflectedBinding {
+                set
+                binding
+                kind
+                msl_index: slot
+                name: dname
+                is_runtime_array: is_rt
+                array_len: arr_len
+            })
         }
     }
 
@@ -603,11 +937,17 @@ priv fn plan_resources_and_io(
             binding: 0u32
             storage_class: g.storage_class
             pointee_ty: pt
+            elem_ty: pt
+            desc_array_mode: 0u8
+            is_runtime_array: false
+            array_len: 0u32
             kind: .UniformBuffer
             msl_index: opts.push_constant_buffer_index
             sampler_index: .None
             is_depth: false
             is_ssbo: false
+            is_input_attachment: false
+            is_acceleration_structure: false
             read_only: true
             non_readable: false
             is_push_constant: true
@@ -671,6 +1011,9 @@ priv fn plan_resources_and_io(
                             if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
                             if !is_input && bi == SpvBuiltIn.POSITION { ctx.has_pos_out = true }
                         }
+                        if sf.subgroup_mask_kind != 0u8 {
+                            ctx.needs_sg_lane = true
+                        }
                         let sfi = ctx.stage_fields.len()
                         ctx.stage_fields.push(sf)
                         ctx.stage_member_idx.insert(key, sfi)
@@ -700,6 +1043,7 @@ priv fn plan_resources_and_io(
                             builtin_cast: .None
                             read_only: is_input
                             is_helper_invocation: false
+                            subgroup_mask_kind: 0u8
                             debug_name: mname.clone()
                         }
                         if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
@@ -746,6 +1090,9 @@ priv fn plan_resources_and_io(
                         if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
                         if !is_input && bi == SpvBuiltIn.POSITION { ctx.has_pos_out = true }
                     }
+                    if sf.subgroup_mask_kind != 0u8 {
+                        ctx.needs_sg_lane = true
+                    }
                     let sfi = ctx.stage_fields.len()
                     ctx.stage_fields.push(sf)
                     ctx.stage_var_idx.insert(g.id, sfi)
@@ -775,6 +1122,7 @@ priv fn plan_resources_and_io(
                         builtin_cast: .None
                         read_only: is_input
                         is_helper_invocation: false
+                        subgroup_mask_kind: 0u8
                         debug_name: dname.clone()
                     }
                     if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
@@ -882,20 +1230,30 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
     let g = m.globals[gi]
     if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
         let r = ctx.resources[ri]
-        let pti = get_type_idx(m, r.pointee_ty)?
+        if r.desc_array_mode == 2u8 || r.desc_array_mode == 3u8 {
+            let attr = if with_attr { " [[buffer(${r.msl_index})]]" } else { "" }
+            return "constant spv_desc_$gid* v_$gid$attr"
+        }
+        let eti = get_type_idx(m, r.elem_ty)?
         if r.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
             let nw = match get_deco_opt(m, gid) {
                 .Some(di) => m.decos[di].non_writable
                 .None => false
             }
-            match m.types[pti].kind {
+            match m.types[eti].kind {
                 .Image { .. } => {
-                    let it = format_image_type(m, r.pointee_ty, r.is_depth, nw, r.non_readable)?
+                    let it = format_image_type(m, r.elem_ty, r.is_depth, nw, r.non_readable)?
                     let attr = if with_attr { " [[texture(${r.msl_index})]]" } else { "" }
+                    if r.desc_array_mode == 1u8 {
+                        return "array<$it, ${r.array_len}> v_$gid$attr"
+                    }
                     return "$it v_$gid$attr"
                 }
                 .Sampler => {
                     let attr = if with_attr { " [[sampler(${r.msl_index})]]" } else { "" }
+                    if r.desc_array_mode == 1u8 {
+                        return "array<sampler, ${r.array_len}> v_$gid$attr"
+                    }
                     return "sampler v_$gid$attr"
                 }
                 .SampledImage { image_type } => {
@@ -903,7 +1261,14 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
                     let ta = if with_attr { " [[texture(${r.msl_index})]]" } else { "" }
                     let si = r.sampler_index ?? 0u32
                     let sa = if with_attr { " [[sampler($si)]]" } else { "" }
+                    if r.desc_array_mode == 1u8 {
+                        return "array<$it, ${r.array_len}> v_$gid$ta, array<sampler, ${r.array_len}> v_${gid}_smp$sa"
+                    }
                     return "$it v_$gid$ta, sampler v_${gid}_smp$sa"
+                }
+                .AccelerationStructureKHR => {
+                    let attr = if with_attr { " [[buffer(${r.msl_index})]]" } else { "" }
+                    return "metal::raytracing::instance_acceleration_structure v_$gid$attr"
                 }
                 _ => fail err_unsupported(0u32, "unsupported UniformConstant %$gid")
             }
@@ -915,6 +1280,9 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
     }
     if g.storage_class == spirv_decode.StorageClass.PRIVATE {
         let pt = pointee_type_of(m, g.ptr_ty)?
+        if is_ray_query_type(m, pt) {
+            return "thread $RQ_MSL_TYPE& v_$gid, thread spv_rq_state& v_${gid}_st"
+        }
         return "thread ${format_msl_type(m, ctx.regs, pt)?}& v_$gid"
     }
     if g.storage_class == spirv_decode.StorageClass.WORKGROUP {
@@ -924,7 +1292,7 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
     // Stage Input/Output passed into a helper function.
     if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
         let sf = ctx.stage_fields[sfi]
-        if sf.is_helper_invocation {
+        if sf.is_helper_invocation || sf.subgroup_mask_kind != 0u8 {
             return ""
         }
         let qual = if sf.read_only { "const thread" } else { "thread" }
@@ -943,14 +1311,15 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
 
 priv fn global_forward_arg(m: SpvModule, ctx: EmitCtx, gid: u32, is_entry: bool) -> str {
     if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
-        if ctx.resources[ri].sampler_index.is_some() {
+        let r = ctx.resources[ri]
+        if r.sampler_index.is_some() && r.desc_array_mode != 2u8 {
             return "v_$gid, v_${gid}_smp"
         }
         return "v_$gid"
     }
     if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
         let sf = ctx.stage_fields[sfi]
-        if sf.is_helper_invocation {
+        if sf.is_helper_invocation || sf.subgroup_mask_kind != 0u8 {
             return ""
         }
         if !is_entry {
@@ -963,6 +1332,13 @@ priv fn global_forward_arg(m: SpvModule, ctx: EmitCtx, gid: u32, is_entry: bool)
     }
     let gi = map_get_u64(m.global_idx, gid) ?? 0u64
     let g = m.globals[gi]
+    if g.storage_class == spirv_decode.StorageClass.PRIVATE {
+        if map_get_u64(m.type_idx, g.ptr_ty) is .Some(ti) {
+            if m.types[ti].kind is .Pointer { pointee, .. } && is_ray_query_type(m, pointee) {
+                return "v_$gid, v_${gid}_st"
+            }
+        }
+    }
     if g.storage_class == spirv_decode.StorageClass.INPUT { return "spv_in" }
     if g.storage_class == spirv_decode.StorageClass.OUTPUT { return "spv_out" }
     "v_$gid"
@@ -977,7 +1353,7 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
         let pt = pointee_type_of(m, g.ptr_ty)?
         if map_get_u64(ctx.resource_idx, gid) is .Some(ri) {
             let r = ctx.resources[ri]
-            let smp_opt: Option<str> = if r.sampler_index.is_some() {
+            let smp_opt: Option<str> = if r.sampler_index.is_some() && r.desc_array_mode != 2u8 {
                 .Some("v_${gid}_smp")
             } else {
                 .None
@@ -993,15 +1369,20 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
                 builtin_cast: .None
                 root_var: gid
                 sampled_image_smp: smp_opt
+                rq_state_expr: .None
                 is_depth_image: r.is_depth
                 is_stage_struct: false
                 is_helper_invocation: false
+                subgroup_mask_kind: 0u8
+                desc_array_mode: r.desc_array_mode
+                is_desc_array_elem: false
                 last_struct_id: 0u32
                 last_member_idx: 0u32
             })
         } else if g.storage_class == spirv_decode.StorageClass.PRIVATE
             || g.storage_class == spirv_decode.StorageClass.WORKGROUP
         {
+            let rq_st: Option<str> = if is_ray_query_type(m, pt) { .Some("v_${gid}_st") } else { .None }
             set_ptr(mut fs, gid, PtrExpr {
                 expr: "v_$gid"
                 storage_class: g.storage_class
@@ -1013,15 +1394,19 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
                 builtin_cast: .None
                 root_var: gid
                 sampled_image_smp: .None
+                rq_state_expr: rq_st
                 is_depth_image: false
                 is_stage_struct: false
                 is_helper_invocation: false
+                subgroup_mask_kind: 0u8
+                desc_array_mode: 0u8
+                is_desc_array_elem: false
                 last_struct_id: 0u32
                 last_member_idx: 0u32
             })
         } else if map_get_u64(ctx.stage_var_idx, gid) is .Some(sfi) {
             let sf = ctx.stage_fields[sfi]
-            let expr = if !is_entry && !sf.is_helper_invocation {
+            let expr = if !is_entry && !sf.is_helper_invocation && sf.subgroup_mask_kind == 0u8 {
                 "v_$gid"
             } else if sf.in_struct {
                 if sf.is_input { "spv_in.${sf.field_name}" } else { "spv_out.${sf.field_name}" }
@@ -1039,9 +1424,13 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
                 builtin_cast: sf.builtin_cast.clone()
                 root_var: gid
                 sampled_image_smp: .None
+                rq_state_expr: .None
                 is_depth_image: false
                 is_stage_struct: false
                 is_helper_invocation: sf.is_helper_invocation
+                subgroup_mask_kind: sf.subgroup_mask_kind
+                desc_array_mode: 0u8
+                is_desc_array_elem: false
                 last_struct_id: 0u32
                 last_member_idx: 0u32
             })
@@ -1059,9 +1448,13 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
                 builtin_cast: .None
                 root_var: gid
                 sampled_image_smp: .None
+                rq_state_expr: .None
                 is_depth_image: false
                 is_stage_struct: true
                 is_helper_invocation: false
+                subgroup_mask_kind: 0u8
+                desc_array_mode: 0u8
+                is_desc_array_elem: false
                 last_struct_id: 0u32
                 last_member_idx: 0u32
             })
@@ -1073,31 +1466,40 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
         let pti = get_type_idx(m, p.ty)?
         match m.types[pti].kind {
             .Pointer { storage_class, pointee } => {
-                set_ptr(mut fs, p.id, PtrExpr {
-                    expr: "v_${p.id}"
-                    storage_class
-                    pointee_ty: pointee
-                    is_packed: false
-                    is_row_major: false
-                    rm_col: .None
-                    read_only: storage_class == spirv_decode.StorageClass.UNIFORM
-                        || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
-                        || storage_class == spirv_decode.StorageClass.INPUT
-                    builtin_cast: .None
-                    root_var: 0u32
-                    sampled_image_smp: .None
-                    is_depth_image: false
-                    is_stage_struct: false
-                    is_helper_invocation: false
-                    last_struct_id: 0u32
-                    last_member_idx: 0u32
-                })
+                if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER {
+                    set_ptr(mut fs, p.id, make_bda_ptr("(*v_${p.id})", pointee, false))
+                } else {
+                    let rq_st: Option<str> = if is_ray_query_type(m, pointee) { .Some("v_${p.id}_st") } else { .None }
+                    set_ptr(mut fs, p.id, PtrExpr {
+                        expr: "v_${p.id}"
+                        storage_class
+                        pointee_ty: pointee
+                        is_packed: false
+                        is_row_major: false
+                        rm_col: .None
+                        read_only: storage_class == spirv_decode.StorageClass.UNIFORM
+                            || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
+                            || storage_class == spirv_decode.StorageClass.INPUT
+                        builtin_cast: .None
+                        root_var: 0u32
+                        sampled_image_smp: .None
+                        rq_state_expr: rq_st
+                        is_depth_image: false
+                        is_stage_struct: false
+                        is_helper_invocation: false
+                        subgroup_mask_kind: 0u8
+                        desc_array_mode: 0u8
+                        is_desc_array_elem: false
+                        last_struct_id: 0u32
+                        last_member_idx: 0u32
+                    })
+                }
             }
             .Image { depth, .. } => {
                 fs.image_exprs.insert(p.id, "v_${p.id}")
                 if depth == 1u32 { let _ = fs.image_is_depth.insert(p.id) }
             }
-            .Sampler => {
+            .Sampler | .AccelerationStructureKHR => {
                 fs.image_exprs.insert(p.id, "v_${p.id}")
             }
             .SampledImage { image_type } => {
@@ -1117,6 +1519,7 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
     for li in 0u64..m.funcs[fi].locals.len() {
         let lv = m.funcs[fi].locals[li]
         let pt = pointee_type_of(m, lv.ptr_ty)?
+        let rq_st: Option<str> = if is_ray_query_type(m, pt) { .Some("v_${lv.id}_st") } else { .None }
         set_ptr(mut fs, lv.id, PtrExpr {
             expr: "v_${lv.id}"
             storage_class: spirv_decode.StorageClass.FUNCTION
@@ -1128,9 +1531,13 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
             builtin_cast: .None
             root_var: lv.id
             sampled_image_smp: .None
+            rq_state_expr: rq_st
             is_depth_image: false
             is_stage_struct: false
             is_helper_invocation: false
+            subgroup_mask_kind: 0u8
+            desc_array_mode: 0u8
+            is_desc_array_elem: false
             last_struct_id: 0u32
             last_member_idx: 0u32
         })
@@ -1139,7 +1546,10 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
 
 priv fn is_value_declarable_type(m: SpvModule, tid: u32) -> bool {
     if map_get_u64(m.type_idx, tid) is .Some(ti) {
-        return !(m.types[ti].kind is .Void | .Pointer { .. } | .Image { .. } | .Sampler | .SampledImage { .. } | .RuntimeArray { .. } | .Function { .. })
+        if m.types[ti].kind is .Pointer { storage_class, .. } {
+            return storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+        }
+        return !(m.types[ti].kind is .Void | .Image { .. } | .Sampler | .SampledImage { .. } | .RuntimeArray { .. } | .Function { .. } | .RayQueryKHR | .AccelerationStructureKHR)
     }
     false
 }
@@ -1169,7 +1579,11 @@ priv fn analyze_func_uses(m: SpvModule, fi: u64) -> (Set<u32>, Set<u32>, Vec<(u3
         }
         for ii in 0u64..blk.insts.len() {
             let inst = blk.insts[ii]
-            if block_inst_has_result(inst.op) && inst.words.len() >= 3 {
+            let is_ac = inst.op == spirv_decode.Op.ACCESS_CHAIN
+                || inst.op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+                || inst.op == SpvOp.PTR_ACCESS_CHAIN
+                || inst.op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+            if block_inst_has_result(inst.op) && inst.words.len() >= 3 && !is_ac {
                 def_block.insert(inst.words[2], blk.label)
                 def_order.push((inst.words[2], inst.words[1]))
             }
@@ -1229,6 +1643,12 @@ priv fn analyze_func_uses(m: SpvModule, fi: u64) -> (Set<u32>, Set<u32>, Vec<(u3
                 note_use(w[1], lbl, def_block, mut used, mut pre)
                 note_use(w[2], lbl, def_block, mut used, mut pre)
                 note_use(w[3], lbl, def_block, mut used, mut pre)
+            } else if (op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                || (op >= SpvOp.GROUP_NON_UNIFORM_I_ADD && op <= SpvOp.GROUP_NON_UNIFORM_LOGICAL_XOR))
+                && w.len() >= 6
+            {
+                note_use(w[3], lbl, def_block, mut used, mut pre)
+                note_use(w[5], lbl, def_block, mut used, mut pre)
             } else {
                 for ai in start..w.len() {
                     note_use(w[ai], lbl, def_block, mut used, mut pre)
@@ -1312,7 +1732,8 @@ priv fn emit_phi_copies(
     fs.tmp_counter += 1
     for i in 0u64..dst_ids.len() {
         let mt = format_msl_type(m, ctx.regs, dst_tys[i])?
-        fs.body.push("${indent}const $mt spv_phi_${seq}_$i = ${src_exprs[i]};\n")
+        let kw = if mt.ends_with("*") { "" } else { "const " }
+        fs.body.push("${indent}${kw}$mt spv_phi_${seq}_$i = ${src_exprs[i]};\n")
     }
     for i in 0u64..dst_ids.len() {
         fs.body.push("${indent}v_${dst_ids[i]} = spv_phi_${seq}_$i;\n")
@@ -1995,7 +2416,7 @@ priv fn emit_function(
         let emitted_builtins: Set<str> = Set.new()
         for i in 0u64..ctx.stage_fields.len() {
             let sf = ctx.stage_fields[i]
-            if sf.in_struct || sf.is_helper_invocation {
+            if sf.in_struct || sf.is_helper_invocation || sf.subgroup_mask_kind != 0u8 {
                 continue
             }
             if !emitted_builtins.insert(sf.field_name.clone()) {
@@ -2003,6 +2424,27 @@ priv fn emit_function(
             }
             if !first { out.push(", ") }
             out.push("${sf.msl_type} ${sf.field_name} ${sf.attr}")
+            first = false
+        }
+        if ctx.needs_sg_lane && emitted_builtins.insert("spv_sg_lane") {
+            if ctx.stage != .Compute && ctx.stage != .Fragment {
+                fail err_unsupported(0u32, "thread_index_in_simdgroup is not supported in vertex stage")
+            }
+            if !first { out.push(", ") }
+            out.push("uint spv_sg_lane [[thread_index_in_simdgroup]]")
+            first = false
+        }
+        if ctx.needs_sg_size && emitted_builtins.insert("spv_sg_size") {
+            if ctx.stage != .Compute && ctx.stage != .Fragment {
+                fail err_unsupported(0u32, "threads_per_simdgroup is not supported in vertex stage")
+            }
+            if !first { out.push(", ") }
+            out.push("uint spv_sg_size [[threads_per_simdgroup]]")
+            first = false
+        }
+        if ctx.needs_frag_coord && emitted_builtins.insert("spv_frag_coord") {
+            if !first { out.push(", ") }
+            out.push("float4 spv_frag_coord [[position]]")
             first = false
         }
         // Descriptor-set resources and push constants.
@@ -2028,10 +2470,21 @@ priv fn emit_function(
             let g = m.globals[gidx]
             if g.storage_class == spirv_decode.StorageClass.PRIVATE {
                 let pt = pointee_type_of(m, g.ptr_ty)?
-                let mt = format_msl_type(m, ctx.regs, pt)?
-                match g.init {
-                    .Some(iid) => out.push("    thread $mt v_$gid = ${format_const_id(m, ctx.regs, iid)?};\n")
-                    .None => out.push("    thread $mt v_$gid{};\n")
+                if is_ray_query_type(m, pt) {
+                    ctx.uses_ray_query = true
+                    ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 1u8
+                    out.push("    thread $RQ_MSL_TYPE v_$gid;\n")
+                    out.push("    thread spv_rq_state v_${gid}_st{};\n")
+                } else {
+                    let pti = get_type_idx(m, pt)?
+                    if m.types[pti].kind is .Array { elem, .. } && is_ray_query_type(m, elem) {
+                        fail err_unsupported(spirv_decode.Op.VARIABLE, "arrays of OpTypeRayQueryKHR are not supported")
+                    }
+                    let mt = format_msl_type(m, ctx.regs, pt)?
+                    match g.init {
+                        .Some(iid) => out.push("    thread $mt v_$gid = ${format_const_id(m, ctx.regs, iid)?};\n")
+                        .None => out.push("    thread $mt v_$gid{};\n")
+                    }
                 }
             } else if g.storage_class == spirv_decode.StorageClass.WORKGROUP {
                 if ctx.stage != .Compute {
@@ -2052,13 +2505,21 @@ priv fn emit_function(
             if !first { out.push(", ") }
             match m.types[pti].kind {
                 .Pointer { storage_class, pointee } => {
-                    let is_ssbo = storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
-                    let ro = storage_class == spirv_decode.StorageClass.UNIFORM
-                        || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
-                        || storage_class == spirv_decode.StorageClass.INPUT
-                    let aspace = msl_address_space(storage_class, is_ssbo, ro)?
-                    let pt = format_msl_type(m, ctx.regs, pointee)?
-                    out.push("$aspace $pt& v_${p.id}")
+                    if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER {
+                        out.push("${format_msl_type(m, ctx.regs, p.ty)?} v_${p.id}")
+                    } else if is_ray_query_type(m, pointee) {
+                        ctx.uses_ray_query = true
+                        ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 1u8
+                        out.push("thread $RQ_MSL_TYPE& v_${p.id}, thread spv_rq_state& v_${p.id}_st")
+                    } else {
+                        let is_ssbo = storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
+                        let ro = storage_class == spirv_decode.StorageClass.UNIFORM
+                            || storage_class == spirv_decode.StorageClass.PUSH_CONSTANT
+                            || storage_class == spirv_decode.StorageClass.INPUT
+                        let aspace = msl_address_space(storage_class, is_ssbo, ro)?
+                        let pt = format_msl_type(m, ctx.regs, pointee)?
+                        out.push("$aspace $pt& v_${p.id}")
+                    }
                 }
                 .SampledImage { image_type } => {
                     let it = format_image_type(m, image_type, false, true, false)?
@@ -2093,6 +2554,21 @@ priv fn emit_function(
         if ctx.uses_buffer_sizes {
             if !first { out.push(", ") }
             out.push("constant uint* spv_buf_sizes")
+            first = false
+        }
+        if ctx.needs_sg_lane {
+            if !first { out.push(", ") }
+            out.push("uint spv_sg_lane")
+            first = false
+        }
+        if ctx.needs_sg_size {
+            if !first { out.push(", ") }
+            out.push("uint spv_sg_size")
+            first = false
+        }
+        if ctx.needs_frag_coord {
+            if !first { out.push(", ") }
+            out.push("float4 spv_frag_coord")
         }
         out.push(") {\n")
     }
@@ -2101,13 +2577,28 @@ priv fn emit_function(
     for li in 0u64..m.funcs[fi].locals.len() {
         let lv = m.funcs[fi].locals[li]
         let pt = pointee_type_of(m, lv.ptr_ty)?
-        let mt = format_msl_type(m, ctx.regs, pt)?
-        match lv.init {
-            .Some(iid) => out.push("    $mt v_${lv.id} = ${format_const_id(m, ctx.regs, iid)?};\n")
-            .None => out.push("    $mt v_${lv.id}{};\n")
-        }
-        if !fs.used_ids.contains(lv.id) {
-            out.push("    (void)v_${lv.id};\n")
+        if is_ray_query_type(m, pt) {
+            ctx.uses_ray_query = true
+            ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 1u8
+            out.push("    $RQ_MSL_TYPE v_${lv.id};\n")
+            out.push("    spv_rq_state v_${lv.id}_st{};\n")
+            if !fs.used_ids.contains(lv.id) {
+                out.push("    (void)v_${lv.id};\n")
+                out.push("    (void)v_${lv.id}_st;\n")
+            }
+        } else {
+            let pti = get_type_idx(m, pt)?
+            if m.types[pti].kind is .Array { elem, .. } && is_ray_query_type(m, elem) {
+                fail err_unsupported(spirv_decode.Op.VARIABLE, "arrays of OpTypeRayQueryKHR are not supported")
+            }
+            let mt = format_msl_type(m, ctx.regs, pt)?
+            match lv.init {
+                .Some(iid) => out.push("    $mt v_${lv.id} = ${format_const_id(m, ctx.regs, iid)?};\n")
+                .None => out.push("    $mt v_${lv.id}{};\n")
+            }
+            if !fs.used_ids.contains(lv.id) {
+                out.push("    (void)v_${lv.id};\n")
+            }
         }
     }
 
@@ -2157,25 +2648,100 @@ priv fn emit_stage_structs(m: SpvModule, ctx: EmitCtx, mut out: str) {
     }
 }
 
-priv fn scan_uses_array_length(m: SpvModule, cg: CallGraph, ep_fi: u64) -> bool {
-    for bi in 0u64..m.funcs[ep_fi].blocks.len() {
-        for ii in 0u64..m.funcs[ep_fi].blocks[bi].insts.len() {
-            if m.funcs[ep_fi].blocks[bi].insts[ii].op == spirv_decode.Op.ARRAY_LENGTH {
-                return true
+@derive(Copy, Eq)
+priv struct EntryReqs {
+    uses_buffer_sizes: bool
+    needs_sg_lane: bool
+    needs_sg_size: bool
+    uses_ray_query: bool
+}
+
+priv fn scan_func_reqs(m: SpvModule, fi: u64, mut reqs: EntryReqs) {
+    for li in 0u64..m.funcs[fi].locals.len() {
+        if map_get_u64(m.type_idx, m.funcs[fi].locals[li].ptr_ty) is .Some(ti) {
+            if m.types[ti].kind is .Pointer { pointee, .. } && is_ray_query_type(m, pointee) {
+                reqs.uses_ray_query = true
             }
         }
     }
-    for hi in 0u64..cg.helpers.len() {
-        let fi = cg.helpers[hi]
-        for bi in 0u64..m.funcs[fi].blocks.len() {
-            for ii in 0u64..m.funcs[fi].blocks[bi].insts.len() {
-                if m.funcs[fi].blocks[bi].insts[ii].op == spirv_decode.Op.ARRAY_LENGTH {
-                    return true
+    for bi in 0u64..m.funcs[fi].blocks.len() {
+        for ii in 0u64..m.funcs[fi].blocks[bi].insts.len() {
+            let inst = m.funcs[fi].blocks[bi].insts[ii]
+            let op = inst.op
+            if op == spirv_decode.Op.ARRAY_LENGTH {
+                reqs.uses_buffer_sizes = true
+            } else if op == SpvOp.GROUP_NON_UNIFORM_INVERSE_BALLOT {
+                reqs.needs_sg_lane = true
+            } else if op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_COUNT && inst.words.len() >= 5 {
+                let g_op = inst.words[4]
+                if g_op == SpvGroupOp.REDUCE {
+                    reqs.needs_sg_size = true
+                } else if g_op == SpvGroupOp.INCLUSIVE_SCAN || g_op == SpvGroupOp.EXCLUSIVE_SCAN {
+                    reqs.needs_sg_lane = true
                 }
+            } else if is_ray_query_op(op) {
+                reqs.uses_ray_query = true
             }
         }
     }
-    false
+}
+
+priv fn scan_entry_requirements(m: SpvModule, cg: CallGraph, ep_fi: u64) -> EntryReqs {
+    let reqs = EntryReqs {
+        uses_buffer_sizes: false
+        needs_sg_lane: false
+        needs_sg_size: false
+        uses_ray_query: false
+    }
+    for ti in 0u64..m.types.len() {
+        if m.types[ti].kind is .RayQueryKHR | .AccelerationStructureKHR {
+            reqs.uses_ray_query = true
+        }
+    }
+    scan_func_reqs(m, ep_fi, mut reqs)
+    for hi in 0u64..cg.helpers.len() {
+        scan_func_reqs(m, cg.helpers[hi], mut reqs)
+    }
+    reqs
+}
+
+priv fn emit_desc_array_structs(m: SpvModule, ctx: EmitCtx, mut out: str) fails { SpirvMslError } {
+    for i in 0u64..ctx.resources.len() {
+        let r = ctx.resources[i]
+        if r.desc_array_mode == 2u8 {
+            let eti = get_type_idx(m, r.elem_ty)?
+            let nw = match get_deco_opt(m, r.var_id) {
+                .Some(di) => m.decos[di].non_writable
+                .None => false
+            }
+            out.push("struct spv_desc_${r.var_id} {\n")
+            match m.types[eti].kind {
+                .Image { .. } => {
+                    let it = format_image_type(m, r.elem_ty, r.is_depth, nw, r.non_readable)?
+                    out.push("    $it val;\n")
+                }
+                .Sampler => {
+                    out.push("    sampler val;\n")
+                }
+                .SampledImage { image_type } => {
+                    let it = format_image_type(m, image_type, r.is_depth, true, false)?
+                    out.push("    $it val;\n")
+                    out.push("    sampler smp;\n")
+                }
+                .AccelerationStructureKHR => {
+                    out.push("    metal::raytracing::instance_acceleration_structure val;\n")
+                }
+                _ => fail err_unsupported(0u32, "unsupported descriptor array element %${r.elem_ty}")
+            }
+            out.push("};\n\n")
+        } else if r.desc_array_mode == 3u8 {
+            let aspace = msl_address_space(r.storage_class, r.is_ssbo, r.read_only)?
+            let ety = format_msl_type(m, ctx.regs, r.elem_ty)?
+            out.push("struct spv_desc_${r.var_id} {\n")
+            out.push("    $aspace $ety* ptr;\n")
+            out.push("};\n\n")
+        }
+    }
 }
 
 priv fn emit_module(
@@ -2196,7 +2762,7 @@ priv fn emit_module(
     let ep_msl_name = sanitize_entry_point(ep.name)
     let regs = build_type_registry(m)?
     let cg = build_call_graph(m, ep_idx)?
-    let uses_arr_len = scan_uses_array_length(m, cg, ep_fi)
+    let reqs = scan_entry_requirements(m, cg, ep_fi)
 
     // Copy call-graph global sets into EmitCtx so emit_ops can forward arguments.
     let fn_g_idx: Map<u32, u64> = Map.new()
@@ -2234,8 +2800,12 @@ priv fn emit_module(
         fn_globals_idx: fn_g_idx
         fn_globals_sets: fn_g_sets
         helpers: empty_helper_flags()
-        uses_buffer_sizes: uses_arr_len
-        buffer_sizes_slot: 29u32
+        uses_buffer_sizes: reqs.uses_buffer_sizes
+        buffer_sizes_slot: SIZES_BUFFER_INDEX
+        needs_sg_lane: reqs.needs_sg_lane
+        needs_sg_size: reqs.needs_sg_size
+        needs_frag_coord: false
+        uses_ray_query: reqs.uses_ray_query
         push_constant_size: 0u32
     }
 
@@ -2250,8 +2820,12 @@ priv fn emit_module(
 
     let out: str = "// Generated by spirv_msl (SPIR-V ${m.version_major}.${m.version_minor} -> MSL $msl_maj.$msl_min)\n"
     out.push("#include <metal_stdlib>\n")
+    if ctx.uses_ray_query || ctx.helpers.need_rq_bits != 0u8 {
+        out.push("#include <metal_raytracing>\n")
+    }
     out.push("using namespace metal;\n\n")
     emit_type_declarations(m, ctx.regs, mut out)?
+    emit_desc_array_structs(m, ctx, mut out)?
     emit_spec_constants(m, ctx.regs, mut out)?
     emit_helpers(ctx.helpers, mut out)
     emit_stage_structs(m, ctx, mut out)

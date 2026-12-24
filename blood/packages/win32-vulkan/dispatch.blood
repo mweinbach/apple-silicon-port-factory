@@ -1,6 +1,7 @@
 /// `vulkan-1.dll` export table (`VULKAN_EXPORT_NAMES`), `DllRegistry`
-/// registration, deterministic `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`
-/// lookup, and Win64 ABI dispatch in `[dispatch_base, dispatch_end)`.
+/// registration, `O(log N)` binary-search `vkGetInstanceProcAddr` /
+/// `vkGetDeviceProcAddr` lookup with strict extension gating, and Win64 ABI
+/// dispatch in `[dispatch_base, dispatch_end)`.
 ///
 /// Every resolved function pointer is a synthetic non-guest VA at
 /// `dispatch_base + index * 16` (`DISPATCH_STRIDE = 16`); zero `PROT_EXEC`
@@ -8,7 +9,11 @@
 namespace win32_vulkan
 
 /// Exact number of canonical `vulkan-1.dll` entrypoints wired by `win32_vulkan`.
-pub const VULKAN_EXPORT_COUNT: u64 = 147
+/// Slots `0..147` preserve their original indices; slots `147..243` are appended.
+pub const VULKAN_EXPORT_COUNT: u64 = 243
+
+/// Total number of `vk*` lookup names (canonical + promoted KHR/EXT aliases).
+pub const VULKAN_LOOKUP_COUNT: u64 = 307
 
 /// Exclusive upper bound of the default dispatch VA band.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (VULKAN_EXPORT_COUNT * DISPATCH_STRIDE)
@@ -21,18 +26,13 @@ pub enum RegisterError {
     AddressOverflow
 }
 
-/// Canonical `vulkan-1.dll` export names in exact dispatch-slot order (`0..147`).
-/// Only genuinely implemented entrypoints are listed; deferred RT, mesh, query,
-/// sparse, YCbCr, indirect, and `VK_EXT_metal_surface` procs are omitted.
-pub const VULKAN_EXPORT_NAMES: [str; 147] = [
-    // Global (0..5)
+/// Canonical `vulkan-1.dll` export names in exact dispatch-slot order (`0..243`).
+pub const VULKAN_EXPORT_NAMES: [str; 243] = [
     "vkGetInstanceProcAddr",
     "vkEnumerateInstanceVersion",
     "vkEnumerateInstanceExtensionProperties",
     "vkEnumerateInstanceLayerProperties",
     "vkCreateInstance",
-
-    // Instance (5..27)
     "vkDestroyInstance",
     "vkEnumeratePhysicalDevices",
     "vkGetPhysicalDeviceProperties",
@@ -55,16 +55,12 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
     "vkGetPhysicalDeviceSurfaceFormatsKHR",
     "vkGetPhysicalDeviceSurfacePresentModesKHR",
-
-    // Device & queue (27..33)
     "vkDestroyDevice",
     "vkDeviceWaitIdle",
     "vkGetDeviceQueue",
     "vkQueueWaitIdle",
     "vkQueueSubmit",
     "vkQueueSubmit2",
-
-    // Memory (33..42)
     "vkAllocateMemory",
     "vkFreeMemory",
     "vkMapMemory",
@@ -74,8 +70,6 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkFlushMappedMemoryRanges",
     "vkInvalidateMappedMemoryRanges",
     "vkGetDeviceMemoryCommitment",
-
-    // Buffers, images, views, samplers (42..64)
     "vkCreateBuffer",
     "vkDestroyBuffer",
     "vkGetBufferMemoryRequirements",
@@ -98,8 +92,6 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkDestroyImageView",
     "vkCreateSampler",
     "vkDestroySampler",
-
-    // Descriptors & pipeline layouts (64..74)
     "vkCreateDescriptorSetLayout",
     "vkDestroyDescriptorSetLayout",
     "vkCreatePipelineLayout",
@@ -110,8 +102,6 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkAllocateDescriptorSets",
     "vkFreeDescriptorSets",
     "vkUpdateDescriptorSets",
-
-    // Sync (74..89)
     "vkCreateFence",
     "vkDestroyFence",
     "vkResetFences",
@@ -127,8 +117,6 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkGetEventStatus",
     "vkSetEvent",
     "vkResetEvent",
-
-    // Shaders, caches, render passes, framebuffers, pipelines (89..102)
     "vkCreateShaderModule",
     "vkDestroyShaderModule",
     "vkCreatePipelineCache",
@@ -142,8 +130,6 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkCreateComputePipelines",
     "vkCreateGraphicsPipelines",
     "vkDestroyPipeline",
-
-    // Command pools & command buffers (102..110)
     "vkCreateCommandPool",
     "vkDestroyCommandPool",
     "vkResetCommandPool",
@@ -152,16 +138,12 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkBeginCommandBuffer",
     "vkEndCommandBuffer",
     "vkResetCommandBuffer",
-
-    // Swapchain (110..116)
     "vkCreateSwapchainKHR",
     "vkDestroySwapchainKHR",
     "vkGetSwapchainImagesKHR",
     "vkAcquireNextImageKHR",
     "vkAcquireNextImage2KHR",
     "vkQueuePresentKHR",
-
-    // Command recording (116..147)
     "vkCmdBeginRenderPass",
     "vkCmdNextSubpass",
     "vkCmdEndRenderPass",
@@ -193,6 +175,444 @@ pub const VULKAN_EXPORT_NAMES: [str; 147] = [
     "vkCmdClearDepthStencilImage",
     "vkCmdPipelineBarrier",
     "vkCmdPipelineBarrier2",
+    "vkEnumeratePhysicalDeviceGroups",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkGetPhysicalDeviceImageFormatProperties2",
+    "vkEnumerateDeviceLayerProperties",
+    "vkGetPhysicalDeviceToolProperties",
+    "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+    "vkGetPhysicalDeviceSurfaceFormats2KHR",
+    "vkGetDeviceQueue2",
+    "vkQueueBindSparse",
+    "vkGetImageSparseMemoryRequirements",
+    "vkGetImageSparseMemoryRequirements2",
+    "vkCreateSamplerYcbcrConversion",
+    "vkDestroySamplerYcbcrConversion",
+    "vkGetDescriptorSetLayoutSupport",
+    "vkCreateDescriptorUpdateTemplate",
+    "vkDestroyDescriptorUpdateTemplate",
+    "vkUpdateDescriptorSetWithTemplate",
+    "vkCreateRenderPass2",
+    "vkGetRenderAreaGranularity",
+    "vkTrimCommandPool",
+    "vkGetDeviceGroupPeerMemoryFeatures",
+    "vkCreateQueryPool",
+    "vkDestroyQueryPool",
+    "vkResetQueryPool",
+    "vkGetQueryPoolResults",
+    "vkSetDebugUtilsObjectNameEXT",
+    "vkGetAccelerationStructureBuildSizesKHR",
+    "vkCreateAccelerationStructureKHR",
+    "vkDestroyAccelerationStructureKHR",
+    "vkGetAccelerationStructureDeviceAddressKHR",
+    "vkCreateDeferredOperationKHR",
+    "vkDestroyDeferredOperationKHR",
+    "vkGetDeferredOperationMaxConcurrencyKHR",
+    "vkGetDeferredOperationResultKHR",
+    "vkDeferredOperationJoinKHR",
+    "vkCreateRayTracingPipelinesKHR",
+    "vkGetRayTracingShaderGroupHandlesKHR",
+    "vkCmdResetQueryPool",
+    "vkCmdBeginQuery",
+    "vkCmdEndQuery",
+    "vkCmdWriteTimestamp",
+    "vkCmdWriteTimestamp2",
+    "vkCmdCopyQueryPoolResults",
+    "vkCmdBeginDebugUtilsLabelEXT",
+    "vkCmdEndDebugUtilsLabelEXT",
+    "vkCmdInsertDebugUtilsLabelEXT",
+    "vkCmdPushDescriptorSetKHR",
+    "vkCmdResolveImage",
+    "vkCmdDrawIndirect",
+    "vkCmdDrawIndexedIndirect",
+    "vkCmdDispatchIndirect",
+    "vkCmdBuildAccelerationStructuresKHR",
+    "vkCmdCopyAccelerationStructureKHR",
+    "vkCmdWriteAccelerationStructuresPropertiesKHR",
+    "vkCmdDrawMeshTasksEXT",
+    "vkCmdDrawMeshTasksIndirectEXT",
+    "vkCmdDrawMeshTasksIndirectCountEXT",
+    "vkCmdTraceRaysKHR",
+    "vkCmdBindVertexBuffers2",
+    "vkCmdSetViewportWithCount",
+    "vkCmdSetScissorWithCount",
+    "vkCmdSetLineWidth",
+    "vkCmdSetDepthBias",
+    "vkCmdSetDepthBiasEnable",
+    "vkCmdSetDepthBounds",
+    "vkCmdSetDepthBoundsTestEnable",
+    "vkCmdSetDepthTestEnable",
+    "vkCmdSetDepthWriteEnable",
+    "vkCmdSetDepthCompareOp",
+    "vkCmdSetStencilTestEnable",
+    "vkCmdSetStencilOp",
+    "vkCmdSetStencilCompareMask",
+    "vkCmdSetStencilWriteMask",
+    "vkCmdSetRasterizerDiscardEnable",
+    "vkCmdSetPrimitiveRestartEnable",
+    "vkCmdSetPolygonModeEXT",
+    "vkCmdSetDepthClampEnableEXT",
+    "vkCmdSetDepthClipEnableEXT",
+    "vkCmdSetPatchControlPointsEXT",
+    "vkCmdSetDeviceMask",
+    "vkCmdBeginRenderPass2",
+    "vkCmdNextSubpass2",
+    "vkCmdEndRenderPass2",
+    "vkCmdCopyBuffer2",
+    "vkCmdCopyImage2",
+    "vkCmdCopyBufferToImage2",
+    "vkCmdCopyImageToBuffer2",
+    "vkCmdBlitImage2",
+    "vkCmdResolveImage2",
+    "vkCmdSetEvent",
+    "vkCmdSetEvent2",
+    "vkCmdResetEvent",
+    "vkCmdResetEvent2",
+    "vkCmdWaitEvents",
+    "vkCmdWaitEvents2",
+    "vkCmdExecuteCommands",
+]
+
+/// Statically ASCII-sorted canonical + promoted KHR/EXT alias lookup table for
+/// `O(log N)` binary search in `proc_slot_by_name`.
+pub const SORTED_PROC_NAMES: [str; 307] = [
+    "vkAcquireNextImage2KHR",
+    "vkAcquireNextImageKHR",
+    "vkAllocateCommandBuffers",
+    "vkAllocateDescriptorSets",
+    "vkAllocateMemory",
+    "vkBeginCommandBuffer",
+    "vkBindBufferMemory",
+    "vkBindBufferMemory2",
+    "vkBindBufferMemory2KHR",
+    "vkBindImageMemory",
+    "vkBindImageMemory2",
+    "vkBindImageMemory2KHR",
+    "vkCmdBeginDebugUtilsLabelEXT",
+    "vkCmdBeginQuery",
+    "vkCmdBeginRenderPass",
+    "vkCmdBeginRenderPass2",
+    "vkCmdBeginRenderPass2KHR",
+    "vkCmdBeginRendering",
+    "vkCmdBeginRenderingKHR",
+    "vkCmdBindDescriptorSets",
+    "vkCmdBindIndexBuffer",
+    "vkCmdBindPipeline",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindVertexBuffers2",
+    "vkCmdBindVertexBuffers2EXT",
+    "vkCmdBlitImage",
+    "vkCmdBlitImage2",
+    "vkCmdBlitImage2KHR",
+    "vkCmdBuildAccelerationStructuresKHR",
+    "vkCmdClearColorImage",
+    "vkCmdClearDepthStencilImage",
+    "vkCmdCopyAccelerationStructureKHR",
+    "vkCmdCopyBuffer",
+    "vkCmdCopyBuffer2",
+    "vkCmdCopyBuffer2KHR",
+    "vkCmdCopyBufferToImage",
+    "vkCmdCopyBufferToImage2",
+    "vkCmdCopyBufferToImage2KHR",
+    "vkCmdCopyImage",
+    "vkCmdCopyImage2",
+    "vkCmdCopyImage2KHR",
+    "vkCmdCopyImageToBuffer",
+    "vkCmdCopyImageToBuffer2",
+    "vkCmdCopyImageToBuffer2KHR",
+    "vkCmdCopyQueryPoolResults",
+    "vkCmdDispatch",
+    "vkCmdDispatchIndirect",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
+    "vkCmdDrawIndexedIndirect",
+    "vkCmdDrawIndirect",
+    "vkCmdDrawMeshTasksEXT",
+    "vkCmdDrawMeshTasksIndirectCountEXT",
+    "vkCmdDrawMeshTasksIndirectEXT",
+    "vkCmdEndDebugUtilsLabelEXT",
+    "vkCmdEndQuery",
+    "vkCmdEndRenderPass",
+    "vkCmdEndRenderPass2",
+    "vkCmdEndRenderPass2KHR",
+    "vkCmdEndRendering",
+    "vkCmdEndRenderingKHR",
+    "vkCmdExecuteCommands",
+    "vkCmdFillBuffer",
+    "vkCmdInsertDebugUtilsLabelEXT",
+    "vkCmdNextSubpass",
+    "vkCmdNextSubpass2",
+    "vkCmdNextSubpass2KHR",
+    "vkCmdPipelineBarrier",
+    "vkCmdPipelineBarrier2",
+    "vkCmdPipelineBarrier2KHR",
+    "vkCmdPushConstants",
+    "vkCmdPushDescriptorSetKHR",
+    "vkCmdResetEvent",
+    "vkCmdResetEvent2",
+    "vkCmdResetEvent2KHR",
+    "vkCmdResetQueryPool",
+    "vkCmdResolveImage",
+    "vkCmdResolveImage2",
+    "vkCmdResolveImage2KHR",
+    "vkCmdSetBlendConstants",
+    "vkCmdSetCullMode",
+    "vkCmdSetCullModeEXT",
+    "vkCmdSetDepthBias",
+    "vkCmdSetDepthBiasEnable",
+    "vkCmdSetDepthBiasEnableEXT",
+    "vkCmdSetDepthBounds",
+    "vkCmdSetDepthBoundsTestEnable",
+    "vkCmdSetDepthBoundsTestEnableEXT",
+    "vkCmdSetDepthClampEnableEXT",
+    "vkCmdSetDepthClipEnableEXT",
+    "vkCmdSetDepthCompareOp",
+    "vkCmdSetDepthCompareOpEXT",
+    "vkCmdSetDepthTestEnable",
+    "vkCmdSetDepthTestEnableEXT",
+    "vkCmdSetDepthWriteEnable",
+    "vkCmdSetDepthWriteEnableEXT",
+    "vkCmdSetDeviceMask",
+    "vkCmdSetDeviceMaskKHR",
+    "vkCmdSetEvent",
+    "vkCmdSetEvent2",
+    "vkCmdSetEvent2KHR",
+    "vkCmdSetFrontFace",
+    "vkCmdSetFrontFaceEXT",
+    "vkCmdSetLineWidth",
+    "vkCmdSetPatchControlPointsEXT",
+    "vkCmdSetPolygonModeEXT",
+    "vkCmdSetPrimitiveRestartEnable",
+    "vkCmdSetPrimitiveRestartEnableEXT",
+    "vkCmdSetPrimitiveTopology",
+    "vkCmdSetPrimitiveTopologyEXT",
+    "vkCmdSetRasterizerDiscardEnable",
+    "vkCmdSetRasterizerDiscardEnableEXT",
+    "vkCmdSetScissor",
+    "vkCmdSetScissorWithCount",
+    "vkCmdSetScissorWithCountEXT",
+    "vkCmdSetStencilCompareMask",
+    "vkCmdSetStencilOp",
+    "vkCmdSetStencilOpEXT",
+    "vkCmdSetStencilReference",
+    "vkCmdSetStencilTestEnable",
+    "vkCmdSetStencilTestEnableEXT",
+    "vkCmdSetStencilWriteMask",
+    "vkCmdSetViewport",
+    "vkCmdSetViewportWithCount",
+    "vkCmdSetViewportWithCountEXT",
+    "vkCmdTraceRaysKHR",
+    "vkCmdUpdateBuffer",
+    "vkCmdWaitEvents",
+    "vkCmdWaitEvents2",
+    "vkCmdWaitEvents2KHR",
+    "vkCmdWriteAccelerationStructuresPropertiesKHR",
+    "vkCmdWriteTimestamp",
+    "vkCmdWriteTimestamp2",
+    "vkCmdWriteTimestamp2KHR",
+    "vkCreateAccelerationStructureKHR",
+    "vkCreateBuffer",
+    "vkCreateBufferView",
+    "vkCreateCommandPool",
+    "vkCreateComputePipelines",
+    "vkCreateDeferredOperationKHR",
+    "vkCreateDescriptorPool",
+    "vkCreateDescriptorSetLayout",
+    "vkCreateDescriptorUpdateTemplate",
+    "vkCreateDescriptorUpdateTemplateKHR",
+    "vkCreateDevice",
+    "vkCreateEvent",
+    "vkCreateFence",
+    "vkCreateFramebuffer",
+    "vkCreateGraphicsPipelines",
+    "vkCreateImage",
+    "vkCreateImageView",
+    "vkCreateInstance",
+    "vkCreatePipelineCache",
+    "vkCreatePipelineLayout",
+    "vkCreateQueryPool",
+    "vkCreateRayTracingPipelinesKHR",
+    "vkCreateRenderPass",
+    "vkCreateRenderPass2",
+    "vkCreateRenderPass2KHR",
+    "vkCreateSampler",
+    "vkCreateSamplerYcbcrConversion",
+    "vkCreateSamplerYcbcrConversionKHR",
+    "vkCreateSemaphore",
+    "vkCreateShaderModule",
+    "vkCreateSwapchainKHR",
+    "vkCreateWin32SurfaceKHR",
+    "vkDeferredOperationJoinKHR",
+    "vkDestroyAccelerationStructureKHR",
+    "vkDestroyBuffer",
+    "vkDestroyBufferView",
+    "vkDestroyCommandPool",
+    "vkDestroyDeferredOperationKHR",
+    "vkDestroyDescriptorPool",
+    "vkDestroyDescriptorSetLayout",
+    "vkDestroyDescriptorUpdateTemplate",
+    "vkDestroyDescriptorUpdateTemplateKHR",
+    "vkDestroyDevice",
+    "vkDestroyEvent",
+    "vkDestroyFence",
+    "vkDestroyFramebuffer",
+    "vkDestroyImage",
+    "vkDestroyImageView",
+    "vkDestroyInstance",
+    "vkDestroyPipeline",
+    "vkDestroyPipelineCache",
+    "vkDestroyPipelineLayout",
+    "vkDestroyQueryPool",
+    "vkDestroyRenderPass",
+    "vkDestroySampler",
+    "vkDestroySamplerYcbcrConversion",
+    "vkDestroySamplerYcbcrConversionKHR",
+    "vkDestroySemaphore",
+    "vkDestroyShaderModule",
+    "vkDestroySurfaceKHR",
+    "vkDestroySwapchainKHR",
+    "vkDeviceWaitIdle",
+    "vkEndCommandBuffer",
+    "vkEnumerateDeviceExtensionProperties",
+    "vkEnumerateDeviceLayerProperties",
+    "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateInstanceLayerProperties",
+    "vkEnumerateInstanceVersion",
+    "vkEnumeratePhysicalDeviceGroups",
+    "vkEnumeratePhysicalDeviceGroupsKHR",
+    "vkEnumeratePhysicalDevices",
+    "vkFlushMappedMemoryRanges",
+    "vkFreeCommandBuffers",
+    "vkFreeDescriptorSets",
+    "vkFreeMemory",
+    "vkGetAccelerationStructureBuildSizesKHR",
+    "vkGetAccelerationStructureDeviceAddressKHR",
+    "vkGetBufferDeviceAddress",
+    "vkGetBufferDeviceAddressKHR",
+    "vkGetBufferMemoryRequirements",
+    "vkGetBufferMemoryRequirements2",
+    "vkGetBufferMemoryRequirements2KHR",
+    "vkGetDeferredOperationMaxConcurrencyKHR",
+    "vkGetDeferredOperationResultKHR",
+    "vkGetDescriptorSetLayoutSupport",
+    "vkGetDescriptorSetLayoutSupportKHR",
+    "vkGetDeviceBufferMemoryRequirements",
+    "vkGetDeviceBufferMemoryRequirementsKHR",
+    "vkGetDeviceGroupPeerMemoryFeatures",
+    "vkGetDeviceGroupPeerMemoryFeaturesKHR",
+    "vkGetDeviceImageMemoryRequirements",
+    "vkGetDeviceImageMemoryRequirementsKHR",
+    "vkGetDeviceMemoryCommitment",
+    "vkGetDeviceProcAddr",
+    "vkGetDeviceQueue",
+    "vkGetDeviceQueue2",
+    "vkGetEventStatus",
+    "vkGetFenceStatus",
+    "vkGetImageMemoryRequirements",
+    "vkGetImageMemoryRequirements2",
+    "vkGetImageMemoryRequirements2KHR",
+    "vkGetImageSparseMemoryRequirements",
+    "vkGetImageSparseMemoryRequirements2",
+    "vkGetImageSparseMemoryRequirements2KHR",
+    "vkGetImageSubresourceLayout",
+    "vkGetInstanceProcAddr",
+    "vkGetPhysicalDeviceFeatures",
+    "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceFeatures2KHR",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceFormatProperties2",
+    "vkGetPhysicalDeviceFormatProperties2KHR",
+    "vkGetPhysicalDeviceImageFormatProperties",
+    "vkGetPhysicalDeviceImageFormatProperties2",
+    "vkGetPhysicalDeviceImageFormatProperties2KHR",
+    "vkGetPhysicalDeviceMemoryProperties",
+    "vkGetPhysicalDeviceMemoryProperties2",
+    "vkGetPhysicalDeviceMemoryProperties2KHR",
+    "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceProperties2",
+    "vkGetPhysicalDeviceProperties2KHR",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties2",
+    "vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+    "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    "vkGetPhysicalDeviceSurfaceFormats2KHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPhysicalDeviceSurfacePresentModesKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR",
+    "vkGetPhysicalDeviceToolProperties",
+    "vkGetPhysicalDeviceToolPropertiesEXT",
+    "vkGetPhysicalDeviceWin32PresentationSupportKHR",
+    "vkGetPipelineCacheData",
+    "vkGetQueryPoolResults",
+    "vkGetRayTracingShaderGroupHandlesKHR",
+    "vkGetRenderAreaGranularity",
+    "vkGetSemaphoreCounterValue",
+    "vkGetSemaphoreCounterValueKHR",
+    "vkGetSwapchainImagesKHR",
+    "vkInvalidateMappedMemoryRanges",
+    "vkMapMemory",
+    "vkMapMemory2",
+    "vkMapMemory2KHR",
+    "vkMergePipelineCaches",
+    "vkQueueBindSparse",
+    "vkQueuePresentKHR",
+    "vkQueueSubmit",
+    "vkQueueSubmit2",
+    "vkQueueSubmit2KHR",
+    "vkQueueWaitIdle",
+    "vkResetCommandBuffer",
+    "vkResetCommandPool",
+    "vkResetDescriptorPool",
+    "vkResetEvent",
+    "vkResetFences",
+    "vkResetQueryPool",
+    "vkResetQueryPoolEXT",
+    "vkSetDebugUtilsObjectNameEXT",
+    "vkSetEvent",
+    "vkSignalSemaphore",
+    "vkSignalSemaphoreKHR",
+    "vkTrimCommandPool",
+    "vkTrimCommandPoolKHR",
+    "vkUnmapMemory",
+    "vkUnmapMemory2",
+    "vkUnmapMemory2KHR",
+    "vkUpdateDescriptorSetWithTemplate",
+    "vkUpdateDescriptorSetWithTemplateKHR",
+    "vkUpdateDescriptorSets",
+    "vkWaitForFences",
+    "vkWaitSemaphores",
+    "vkWaitSemaphoresKHR",
+]
+
+/// Parallel canonical slot index (`0..VULKAN_EXPORT_COUNT`) for `SORTED_PROC_NAMES`.
+pub const SORTED_PROC_SLOTS: [u16; 307] = [
+    114u16, 113u16, 105u16, 71u16, 33u16, 107u16, 47u16, 48u16, 48u16, 55u16, 56u16, 56u16,
+    190u16, 185u16, 116u16, 227u16, 227u16, 119u16, 119u16, 122u16, 125u16, 121u16, 124u16, 205u16,
+    205u16, 140u16, 234u16, 234u16, 198u16, 143u16, 144u16, 199u16, 136u16, 230u16, 230u16, 138u16,
+    232u16, 232u16, 137u16, 231u16, 231u16, 139u16, 233u16, 233u16, 189u16, 135u16, 197u16, 133u16,
+    134u16, 196u16, 195u16, 201u16, 203u16, 202u16, 191u16, 186u16, 118u16, 229u16, 229u16, 120u16,
+    120u16, 242u16, 141u16, 192u16, 117u16, 228u16, 228u16, 145u16, 146u16, 146u16, 123u16, 193u16,
+    238u16, 239u16, 239u16, 184u16, 194u16, 235u16, 235u16, 128u16, 130u16, 130u16, 209u16, 210u16,
+    210u16, 211u16, 212u16, 212u16, 223u16, 224u16, 215u16, 215u16, 213u16, 213u16, 214u16, 214u16,
+    226u16, 226u16, 236u16, 237u16, 237u16, 131u16, 131u16, 208u16, 225u16, 222u16, 221u16, 221u16,
+    132u16, 132u16, 220u16, 220u16, 127u16, 207u16, 207u16, 218u16, 217u16, 217u16, 129u16, 216u16,
+    216u16, 219u16, 126u16, 206u16, 206u16, 204u16, 142u16, 240u16, 241u16, 241u16, 200u16, 187u16,
+    188u16, 188u16, 174u16, 42u16, 58u16, 102u16, 99u16, 177u16, 68u16, 64u16, 161u16, 161u16,
+    18u16, 84u16, 74u16, 97u16, 100u16, 50u16, 60u16, 4u16, 91u16, 66u16, 168u16, 182u16,
+    95u16, 164u16, 164u16, 62u16, 158u16, 158u16, 79u16, 89u16, 110u16, 20u16, 181u16, 175u16,
+    43u16, 59u16, 103u16, 178u16, 69u16, 65u16, 162u16, 162u16, 27u16, 85u16, 75u16, 98u16,
+    51u16, 61u16, 5u16, 101u16, 92u16, 67u16, 169u16, 96u16, 63u16, 159u16, 159u16, 80u16,
+    90u16, 22u16, 111u16, 28u16, 108u16, 17u16, 150u16, 2u16, 3u16, 1u16, 147u16, 147u16,
+    6u16, 39u16, 106u16, 72u16, 34u16, 173u16, 176u16, 49u16, 49u16, 44u16, 45u16, 45u16,
+    179u16, 180u16, 160u16, 160u16, 46u16, 46u16, 167u16, 167u16, 54u16, 54u16, 41u16, 19u16,
+    29u16, 154u16, 86u16, 77u16, 52u16, 53u16, 53u16, 156u16, 157u16, 157u16, 57u16, 0u16,
+    9u16, 10u16, 10u16, 15u16, 16u16, 16u16, 148u16, 149u16, 149u16, 11u16, 12u16, 12u16,
+    7u16, 8u16, 8u16, 13u16, 14u16, 14u16, 152u16, 24u16, 153u16, 25u16, 26u16, 23u16,
+    151u16, 151u16, 21u16, 93u16, 171u16, 183u16, 165u16, 81u16, 81u16, 112u16, 40u16, 35u16,
+    36u16, 36u16, 94u16, 155u16, 115u16, 31u16, 32u16, 32u16, 30u16, 109u16, 104u16, 70u16,
+    88u16, 76u16, 170u16, 170u16, 172u16, 87u16, 82u16, 82u16, 166u16, 166u16, 37u16, 38u16,
+    38u16, 163u16, 163u16, 73u16, 78u16, 83u16, 83u16,
 ]
 
 priv const FIRST_INSTANCE_SLOT: u64 = 5
@@ -203,6 +623,12 @@ priv const SLOT_DESTROY_SURFACE: u64 = 22
 priv const SLOT_SURFACE_PRESENT_MODES: u64 = 26
 priv const SLOT_CREATE_SWAPCHAIN: u64 = 110
 priv const SLOT_QUEUE_PRESENT: u64 = 115
+priv const FIRST_EXT_INSTANCE_SLOT: u64 = 147
+priv const FIRST_EXT_DEVICE_SLOT: u64 = 154
+priv const SLOT_SURFACE_CAPS2: u64 = 152
+priv const SLOT_SURFACE_FORMATS2: u64 = 153
+priv const SLOT_SET_DEBUG_UTILS_NAME: u64 = 172
+priv const FIRST_EXT_CMD_SLOT: u64 = 184
 
 /// Return the synthetic thunk VA for canonical export slot `index` at `DISPATCH_BASE`.
 pub fn export_va(index: u64) -> u64 {
@@ -236,41 +662,213 @@ priv fn is_vulkan_va_at(va: u64, base: u64) -> bool {
     ((va - base) & (DISPATCH_STRIDE - 1u64)) == 0u64
 }
 
-/// Resolve a canonical Vulkan entrypoint name (or promoted KHR/EXT alias) to its slot index.
-pub fn proc_slot_by_name(name: str) -> Option<u64> {
-    let canonical: str = match name {
-        "vkGetPhysicalDeviceProperties2KHR" => "vkGetPhysicalDeviceProperties2"
-        "vkGetPhysicalDeviceFeatures2KHR" => "vkGetPhysicalDeviceFeatures2"
-        "vkGetPhysicalDeviceMemoryProperties2KHR" => "vkGetPhysicalDeviceMemoryProperties2"
-        "vkGetPhysicalDeviceQueueFamilyProperties2KHR" => "vkGetPhysicalDeviceQueueFamilyProperties2"
-        "vkGetPhysicalDeviceFormatProperties2KHR" => "vkGetPhysicalDeviceFormatProperties2"
-        "vkQueueSubmit2KHR" => "vkQueueSubmit2"
-        "vkMapMemory2KHR" => "vkMapMemory2"
-        "vkUnmapMemory2KHR" => "vkUnmapMemory2"
-        "vkGetBufferMemoryRequirements2KHR" => "vkGetBufferMemoryRequirements2"
-        "vkGetDeviceBufferMemoryRequirementsKHR" => "vkGetDeviceBufferMemoryRequirements"
-        "vkBindBufferMemory2KHR" => "vkBindBufferMemory2"
-        "vkGetBufferDeviceAddressKHR" => "vkGetBufferDeviceAddress"
-        "vkGetImageMemoryRequirements2KHR" => "vkGetImageMemoryRequirements2"
-        "vkGetDeviceImageMemoryRequirementsKHR" => "vkGetDeviceImageMemoryRequirements"
-        "vkBindImageMemory2KHR" => "vkBindImageMemory2"
-        "vkGetSemaphoreCounterValueKHR" => "vkGetSemaphoreCounterValue"
-        "vkSignalSemaphoreKHR" => "vkSignalSemaphore"
-        "vkWaitSemaphoresKHR" => "vkWaitSemaphores"
-        "vkCmdBeginRenderingKHR" => "vkCmdBeginRendering"
-        "vkCmdEndRenderingKHR" => "vkCmdEndRendering"
-        "vkCmdSetCullModeEXT" => "vkCmdSetCullMode"
-        "vkCmdSetFrontFaceEXT" => "vkCmdSetFrontFace"
-        "vkCmdSetPrimitiveTopologyEXT" => "vkCmdSetPrimitiveTopology"
-        "vkCmdPipelineBarrier2KHR" => "vkCmdPipelineBarrier2"
-        _ => name
+priv fn cmp_str_bytes(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
     }
-    for i in 0u64..VULKAN_EXPORT_COUNT {
-        if VULKAN_EXPORT_NAMES[i] == canonical {
-            return .Some(i)
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}
+
+/// Resolve a canonical Vulkan entrypoint name (or promoted KHR/EXT alias) to its
+/// canonical slot index via `O(log N)` binary search over `SORTED_PROC_NAMES`.
+pub fn proc_slot_by_name(name: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = VULKAN_LOOKUP_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let c = cmp_str_bytes(SORTED_PROC_NAMES[mid], name)
+        if c == 0i32 {
+            return .Some(SORTED_PROC_SLOTS[mid].to_u64())
+        }
+        if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
     }
     .None
+}
+
+priv fn slot_is_instance_only(slot: u64) -> bool {
+    (slot >= FIRST_INSTANCE_SLOT && slot < FIRST_DEVICE_SLOT)
+        || (slot >= FIRST_EXT_INSTANCE_SLOT && slot < FIRST_EXT_DEVICE_SLOT)
+}
+
+priv fn slot_is_debug_utils(slot: u64) -> bool {
+    slot == SLOT_SET_DEBUG_UTILS_NAME || (slot >= 190u64 && slot <= 192u64)
+}
+
+priv fn slot_required_device_ext(slot: u64) -> str {
+    if (slot >= 173u64 && slot <= 176u64) || (slot >= 198u64 && slot <= 200u64) {
+        "VK_KHR_acceleration_structure"
+    } else if slot >= 177u64 && slot <= 181u64 {
+        "VK_KHR_deferred_host_operations"
+    } else if slot == 182u64 || slot == 183u64 || slot == 204u64 {
+        "VK_KHR_ray_tracing_pipeline"
+    } else if slot == 193u64 {
+        "VK_KHR_push_descriptor"
+    } else if slot >= 201u64 && slot <= 203u64 {
+        "VK_EXT_mesh_shader"
+    } else {
+        ""
+    }
+}
+
+/// Return the device-level commands required for `ext` to be honestly advertised.
+/// Extensions that only add enums/features/SPIR-V capabilities return `[]`.
+/// For `VK_EXT_extended_dynamic_state2` and `VK_EXT_extended_dynamic_state3`,
+/// optional feature-gated commands remain omitted matching their reported feature bits.
+pub fn required_commands_for_device_extension(ext: str) -> Vec<str> {
+    match ext {
+        "VK_KHR_swapchain" => [
+            "vkCreateSwapchainKHR",
+            "vkDestroySwapchainKHR",
+            "vkGetSwapchainImagesKHR",
+            "vkAcquireNextImageKHR",
+            "vkAcquireNextImage2KHR",
+            "vkQueuePresentKHR",
+        ]
+        "VK_KHR_dynamic_rendering" => [
+            "vkCmdBeginRenderingKHR",
+            "vkCmdEndRenderingKHR",
+        ]
+        "VK_KHR_synchronization2" => [
+            "vkCmdSetEvent2KHR",
+            "vkCmdResetEvent2KHR",
+            "vkCmdWaitEvents2KHR",
+            "vkCmdPipelineBarrier2KHR",
+            "vkCmdWriteTimestamp2KHR",
+            "vkQueueSubmit2KHR",
+        ]
+        "VK_KHR_timeline_semaphore" => [
+            "vkGetSemaphoreCounterValueKHR",
+            "vkSignalSemaphoreKHR",
+            "vkWaitSemaphoresKHR",
+        ]
+        "VK_KHR_copy_commands2" => [
+            "vkCmdCopyBuffer2KHR",
+            "vkCmdCopyImage2KHR",
+            "vkCmdCopyBufferToImage2KHR",
+            "vkCmdCopyImageToBuffer2KHR",
+            "vkCmdBlitImage2KHR",
+            "vkCmdResolveImage2KHR",
+        ]
+        "VK_KHR_create_renderpass2" => [
+            "vkCreateRenderPass2KHR",
+            "vkCmdBeginRenderPass2KHR",
+            "vkCmdNextSubpass2KHR",
+            "vkCmdEndRenderPass2KHR",
+        ]
+        "VK_KHR_maintenance1" => ["vkTrimCommandPoolKHR"]
+        "VK_KHR_maintenance3" => ["vkGetDescriptorSetLayoutSupportKHR"]
+        "VK_KHR_maintenance4" => [
+            "vkGetDeviceBufferMemoryRequirementsKHR",
+            "vkGetDeviceImageMemoryRequirementsKHR",
+        ]
+        "VK_KHR_get_memory_requirements2" => [
+            "vkGetBufferMemoryRequirements2KHR",
+            "vkGetImageMemoryRequirements2KHR",
+            "vkGetImageSparseMemoryRequirements2KHR",
+        ]
+        "VK_KHR_bind_memory2" => [
+            "vkBindBufferMemory2KHR",
+            "vkBindImageMemory2KHR",
+        ]
+        "VK_KHR_device_group" => [
+            "vkGetDeviceGroupPeerMemoryFeaturesKHR",
+            "vkCmdSetDeviceMaskKHR",
+        ]
+        "VK_EXT_extended_dynamic_state" => [
+            "vkCmdSetCullModeEXT",
+            "vkCmdSetFrontFaceEXT",
+            "vkCmdSetPrimitiveTopologyEXT",
+            "vkCmdSetViewportWithCountEXT",
+            "vkCmdSetScissorWithCountEXT",
+            "vkCmdBindVertexBuffers2EXT",
+            "vkCmdSetDepthTestEnableEXT",
+            "vkCmdSetDepthWriteEnableEXT",
+            "vkCmdSetDepthCompareOpEXT",
+            "vkCmdSetDepthBoundsTestEnableEXT",
+            "vkCmdSetStencilTestEnableEXT",
+            "vkCmdSetStencilOpEXT",
+        ]
+        "VK_EXT_extended_dynamic_state2" => [
+            "vkCmdSetPatchControlPointsEXT",
+            "vkCmdSetRasterizerDiscardEnableEXT",
+            "vkCmdSetDepthBiasEnableEXT",
+            "vkCmdSetPrimitiveRestartEnableEXT",
+        ]
+        "VK_EXT_extended_dynamic_state3" => [
+            "vkCmdSetPolygonModeEXT",
+            "vkCmdSetDepthClampEnableEXT",
+            "vkCmdSetDepthClipEnableEXT",
+        ]
+        "VK_KHR_buffer_device_address" => ["vkGetBufferDeviceAddressKHR"]
+        "VK_KHR_descriptor_update_template" => [
+            "vkCreateDescriptorUpdateTemplateKHR",
+            "vkDestroyDescriptorUpdateTemplateKHR",
+            "vkUpdateDescriptorSetWithTemplateKHR",
+        ]
+        "VK_KHR_map_memory2" => [
+            "vkMapMemory2KHR",
+            "vkUnmapMemory2KHR",
+        ]
+        "VK_KHR_deferred_host_operations" => [
+            "vkCreateDeferredOperationKHR",
+            "vkDestroyDeferredOperationKHR",
+            "vkGetDeferredOperationMaxConcurrencyKHR",
+            "vkGetDeferredOperationResultKHR",
+            "vkDeferredOperationJoinKHR",
+        ]
+        "VK_EXT_host_query_reset" => ["vkResetQueryPoolEXT"]
+        "VK_KHR_push_descriptor" => ["vkCmdPushDescriptorSetKHR"]
+        "VK_KHR_acceleration_structure" => [
+            "vkGetAccelerationStructureBuildSizesKHR",
+            "vkCreateAccelerationStructureKHR",
+            "vkDestroyAccelerationStructureKHR",
+            "vkGetAccelerationStructureDeviceAddressKHR",
+            "vkCmdBuildAccelerationStructuresKHR",
+            "vkCmdCopyAccelerationStructureKHR",
+            "vkCmdWriteAccelerationStructuresPropertiesKHR",
+        ]
+        "VK_KHR_sampler_ycbcr_conversion" => [
+            "vkCreateSamplerYcbcrConversionKHR",
+            "vkDestroySamplerYcbcrConversionKHR",
+        ]
+        "VK_EXT_mesh_shader" => [
+            "vkCmdDrawMeshTasksEXT",
+            "vkCmdDrawMeshTasksIndirectEXT",
+            "vkCmdDrawMeshTasksIndirectCountEXT",
+        ]
+        "VK_KHR_ray_tracing_pipeline" => [
+            "vkCreateRayTracingPipelinesKHR",
+            "vkGetRayTracingShaderGroupHandlesKHR",
+            "vkCmdTraceRaysKHR",
+            "vkCmdTraceRaysIndirectKHR",
+            "vkGetRayTracingShaderGroupStackSizeKHR",
+            "vkCmdSetRayTracingPipelineStackSizeKHR",
+        ]
+        "VK_EXT_transform_feedback" => ["vkCmdBindTransformFeedbackBuffersEXT"]
+        _ => []
+    }
+}
+
+/// Return `true` iff every required command for device extension `ext` resolves
+/// to a non-null slot in `win32_vulkan`'s dispatch table.
+pub fn device_extension_commands_all_wired(ext: str) -> bool {
+    let cmds = required_commands_for_device_extension(ext)
+    for i in 0u64..cmds.len() {
+        if proc_slot_by_name(cmds[i]).is_none() {
+            return false
+        }
+    }
+    true
 }
 
 /// Register all `VULKAN_EXPORT_NAMES` on `vulkan-1.dll` in `reg` at `DISPATCH_BASE`.
@@ -307,11 +905,6 @@ pub fn register_exports_at(
 }
 
 /// Resolve `name` via `vkGetInstanceProcAddr` semantics against `st`.
-///
-/// - When `instance == 0`, only global commands (`0..5`) resolve.
-/// - When `instance != 0`, validates `instance` is live, resolves global,
-///   enabled-extension instance commands, and dispatchable device commands.
-/// - Unknown or deferred entrypoints return `0`.
 pub fn vk_get_instance_proc_addr(
     st: VulkanBridgeState,
     instance: u64,
@@ -337,15 +930,23 @@ pub fn vk_get_instance_proc_addr(
         if !ie.surface_enabled && !ie.win32_surface_enabled {
             return 0u64
         }
+    } else if slot == SLOT_SURFACE_CAPS2 || slot == SLOT_SURFACE_FORMATS2 {
+        if !ie.surface_caps2_enabled {
+            return 0u64
+        }
+    } else if slot_is_debug_utils(slot) {
+        if !ie.debug_utils_enabled {
+            return 0u64
+        }
+    }
+    let req_dev = slot_required_device_ext(slot)
+    if req_dev == "VK_KHR_ray_tracing_pipeline" || req_dev == "VK_EXT_mesh_shader" {
+        return 0u64
     }
     st.slot_va(slot)
 }
 
 /// Resolve `name` via `vkGetDeviceProcAddr` semantics against `st`.
-///
-/// - Returns `0` when `device == 0` or stale, for global/instance commands, for
-///   swapchain commands when `VK_KHR_swapchain` was not enabled, or for any
-///   unknown/deferred entrypoint.
 pub fn vk_get_device_proc_addr(
     st: VulkanBridgeState,
     device: u64,
@@ -357,13 +958,29 @@ pub fn vk_get_device_proc_addr(
     let .Some(slot) = proc_slot_by_name(name) else {
         return 0u64
     }
-    if slot < FIRST_DEVICE_SLOT {
+    if slot < FIRST_DEVICE_SLOT || slot_is_instance_only(slot) {
         return 0u64
     }
     let .Some(.Some(de)) = st.devices.get_view(device) else {
         return 0u64
     }
     if slot >= SLOT_CREATE_SWAPCHAIN && slot <= SLOT_QUEUE_PRESENT && !de.swapchain_enabled {
+        return 0u64
+    }
+    if name == "vkResetQueryPoolEXT" && !device_has_ext(de, "VK_EXT_host_query_reset") {
+        return 0u64
+    }
+    if slot_is_debug_utils(slot) {
+        let dbg_ok = match st.instances.get_view(de.instance) {
+            .Some(.Some(ie)) => ie.debug_utils_enabled
+            _ => false
+        }
+        if !dbg_ok {
+            return 0u64
+        }
+    }
+    let req_ext = slot_required_device_ext(slot)
+    if !req_ext.is_empty() && !device_has_ext(de, req_ext) {
         return 0u64
     }
     st.slot_va(slot)
@@ -436,6 +1053,79 @@ priv fn dispatch_cmd_slot(
             a.u32(4), a.arg(5), a.u32(6), a.arg(7), a.u32(8), a.arg(9),
         )
         146 => api_cmd_pipeline_barrier2(mut st, a.rcx, a.rdx)
+
+        184 => api_cmd_reset_query_pool(mut st, a.rcx, a.rdx, a.u32(2), a.u32(3))
+        185 => api_cmd_begin_query(mut st, a.rcx, a.rdx, a.u32(2), a.u32(3))
+        186 => api_cmd_end_query(mut st, a.rcx, a.rdx, a.u32(2))
+        187 => api_cmd_write_timestamp(mut st, a.rcx, a.u32(1), a.r8, a.u32(3))
+        188 => api_cmd_write_timestamp2(mut st, a.rcx, a.rdx, a.r8, a.u32(3))
+        189 => api_cmd_copy_query_pool_results(
+            mut st, a.rcx, a.rdx, a.u32(2), a.u32(3), a.arg(4), a.arg(5), a.arg(6), a.u32(7),
+        )
+        190 => api_cmd_begin_debug_utils_label_ext(mut st, a.rcx, a.rdx)
+        191 => api_cmd_end_debug_utils_label_ext(mut st, a.rcx)
+        192 => api_cmd_insert_debug_utils_label_ext(mut st, a.rcx, a.rdx)
+        193 => api_cmd_push_descriptor_set_khr(mut st, a.rcx, a.u32(1), a.r8, a.u32(3), a.u32(4), a.arg(5))
+        194 => api_cmd_resolve_image(mut st, a.rcx, a.rdx, a.u32(2), a.r9, a.u32(4), a.u32(5), a.arg(6))
+        195 => api_cmd_draw_indirect(mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.u32(4))
+        196 => api_cmd_draw_indexed_indirect(mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.u32(4))
+        197 => api_cmd_dispatch_indirect(mut st, a.rcx, a.rdx, a.r8)
+        198 => api_cmd_build_acceleration_structures_khr(mut st, a.rcx, a.u32(1), a.r8, a.r9)
+        199 => api_cmd_copy_acceleration_structure_khr(mut st, a.rcx, a.rdx)
+        200 => api_cmd_write_acceleration_structures_properties_khr(
+            mut st, a.rcx, a.u32(1), a.r8, a.u32(3), a.arg(4), a.u32(5),
+        )
+        201 => api_cmd_draw_mesh_tasks_ext(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3))
+        202 => api_cmd_draw_mesh_tasks_indirect_ext(mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.u32(4))
+        203 => api_cmd_draw_mesh_tasks_indirect_count_ext(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4), a.u32(5), a.u32(6),
+        )
+        204 => api_cmd_trace_rays_khr(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4), a.u32(5), a.u32(6), a.u32(7),
+        )
+        205 => api_cmd_bind_vertex_buffers2(
+            mut st, a.rcx, a.u32(1), a.u32(2), a.r9, a.arg(4), a.arg(5), a.arg(6),
+        )
+        206 => api_cmd_set_viewport_with_count(mut st, a.rcx, a.u32(1), a.r8)
+        207 => api_cmd_set_scissor_with_count(mut st, a.rcx, a.u32(1), a.r8)
+        208 => api_cmd_set_line_width(mut st, a.rcx, a.f32(1))
+        209 => api_cmd_set_depth_bias(mut st, a.rcx, a.f32(1), a.f32(2), a.f32(3))
+        210 => api_cmd_set_depth_bias_enable(mut st, a.rcx, a.u32(1))
+        211 => api_cmd_set_depth_bounds(mut st, a.rcx, a.f32(1), a.f32(2))
+        212 => api_cmd_set_depth_bounds_test_enable(mut st, a.rcx, a.u32(1))
+        213 => api_cmd_set_depth_test_enable(mut st, a.rcx, a.u32(1))
+        214 => api_cmd_set_depth_write_enable(mut st, a.rcx, a.u32(1))
+        215 => api_cmd_set_depth_compare_op(mut st, a.rcx, a.u32(1))
+        216 => api_cmd_set_stencil_test_enable(mut st, a.rcx, a.u32(1))
+        217 => api_cmd_set_stencil_op(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3), a.u32(4), a.u32(5))
+        218 => api_cmd_set_stencil_compare_mask(mut st, a.rcx, a.u32(1), a.u32(2))
+        219 => api_cmd_set_stencil_write_mask(mut st, a.rcx, a.u32(1), a.u32(2))
+        220 => api_cmd_set_rasterizer_discard_enable(mut st, a.rcx, a.u32(1))
+        221 => api_cmd_set_primitive_restart_enable(mut st, a.rcx, a.u32(1))
+        222 => api_cmd_set_polygon_mode_ext(mut st, a.rcx, a.u32(1))
+        223 => api_cmd_set_depth_clamp_enable_ext(mut st, a.rcx, a.u32(1))
+        224 => api_cmd_set_depth_clip_enable_ext(mut st, a.rcx, a.u32(1))
+        225 => api_cmd_set_patch_control_points_ext(mut st, a.rcx, a.u32(1))
+        226 => api_cmd_set_device_mask(mut st, a.rcx, a.u32(1))
+        227 => api_cmd_begin_render_pass2(mut st, a.rcx, a.rdx, a.r8)
+        228 => api_cmd_next_subpass2(mut st, a.rcx, a.rdx, a.r8)
+        229 => api_cmd_end_render_pass2(mut st, a.rcx, a.rdx)
+        230 => api_cmd_copy_buffer2(mut st, a.rcx, a.rdx)
+        231 => api_cmd_copy_image2(mut st, a.rcx, a.rdx)
+        232 => api_cmd_copy_buffer_to_image2(mut st, a.rcx, a.rdx)
+        233 => api_cmd_copy_image_to_buffer2(mut st, a.rcx, a.rdx)
+        234 => api_cmd_blit_image2(mut st, a.rcx, a.rdx)
+        235 => api_cmd_resolve_image2(mut st, a.rcx, a.rdx)
+        236 => api_cmd_set_event(mut st, a.rcx, a.rdx, a.u32(2))
+        237 => api_cmd_set_event2(mut st, a.rcx, a.rdx, a.r8)
+        238 => api_cmd_reset_event(mut st, a.rcx, a.rdx, a.u32(2))
+        239 => api_cmd_reset_event2(mut st, a.rcx, a.rdx, a.r8)
+        240 => api_cmd_wait_events(
+            mut st, a.rcx, a.u32(1), a.r8, a.u32(3), a.u32(4),
+            a.u32(5), a.arg(6), a.u32(7), a.arg(8), a.u32(9), a.arg(10),
+        )
+        241 => api_cmd_wait_events2(mut st, a.rcx, a.u32(1), a.r8, a.r9)
+        242 => api_cmd_execute_commands(mut st, a.rcx, a.u32(1), a.r8)
         _ => {}
     }
 }
@@ -543,12 +1233,49 @@ priv fn dispatch_device_slot(
         114 => vk_ret(api_acquire_next_image2_khr(mut st, a.rcx, a.rdx, a.r8))
         115 => vk_ret(api_queue_present_khr(mut st, a.rcx, a.rdx))
 
+        154 => { api_get_device_queue2(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        155 => vk_ret(api_queue_bind_sparse(mut st, a.rcx, a.u32(1), a.r8, a.r9))
+        156 => { api_get_image_sparse_memory_requirements(mut st, a.rcx, a.rdx, a.r8, a.r9); 0u64 }
+        157 => { api_get_image_sparse_memory_requirements2(mut st, a.rcx, a.rdx, a.r8, a.r9); 0u64 }
+        158 => vk_ret(api_create_sampler_ycbcr_conversion(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        159 => { api_destroy_sampler_ycbcr_conversion(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        160 => { api_get_descriptor_set_layout_support(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        161 => vk_ret(api_create_descriptor_update_template(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        162 => { api_destroy_descriptor_update_template(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        163 => { api_update_descriptor_set_with_template(mut st, a.rcx, a.rdx, a.r8, a.r9); 0u64 }
+        164 => vk_ret(api_create_render_pass2(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        165 => { api_get_render_area_granularity(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        166 => { api_trim_command_pool(mut st, a.rcx, a.rdx, a.u32(2)); 0u64 }
+        167 => { api_get_device_group_peer_memory_features(mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3), a.arg(4)); 0u64 }
+        168 => vk_ret(api_create_query_pool(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        169 => { api_destroy_query_pool(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        170 => { api_reset_query_pool(mut st, a.rcx, a.rdx, a.u32(2), a.u32(3)); 0u64 }
+        171 => vk_ret(api_get_query_pool_results(
+            mut st, a.rcx, a.rdx, a.u32(2), a.u32(3), a.arg(4), a.arg(5), a.arg(6), a.u32(7),
+        ))
+        172 => vk_ret(api_set_debug_utils_object_name_ext(mut st, a.rcx, a.rdx))
+        173 => { api_get_acceleration_structure_build_sizes_khr(mut st, a.rcx, a.u32(1), a.r8, a.r9, a.arg(4)); 0u64 }
+        174 => vk_ret(api_create_acceleration_structure_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        175 => { api_destroy_acceleration_structure_khr(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        176 => api_get_acceleration_structure_device_address_khr(mut st, a.rcx, a.rdx)
+        177 => vk_ret(api_create_deferred_operation_khr(mut st, a.rcx, a.rdx, a.r8))
+        178 => { api_destroy_deferred_operation_khr(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        179 => api_get_deferred_operation_max_concurrency_khr(mut st, a.rcx, a.rdx).to_u64()
+        180 => vk_ret(api_get_deferred_operation_result_khr(mut st, a.rcx, a.rdx))
+        181 => vk_ret(api_deferred_operation_join_khr(mut st, a.rcx, a.rdx))
+        182 => vk_ret(api_create_ray_tracing_pipelines_khr(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.arg(4), a.arg(5), a.arg(6),
+        ))
+        183 => vk_ret(api_get_ray_tracing_shader_group_handles_khr(
+            mut st, a.rcx, a.rdx, a.u32(2), a.u32(3), a.arg(4), a.arg(5),
+        ))
+
         _ => vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
     }
 }
 
 /// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`
-/// (`rcx..r9`, stack args at `[rsp + 0x20 + k*8]`).
+/// (`rcx..r9`, stack args at `[rsp + 0x20 + k*8]`, `xmm0..xmm3` for floats).
 /// Returns `.None` iff `va` is not a `DISPATCH_STRIDE`-aligned slot in `st`'s band.
 pub fn dispatch_va(
     mut st: VulkanBridgeState,
@@ -559,11 +1286,11 @@ pub fn dispatch_va(
         return .None
     }
     let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
-    if slot >= 116u64 {
+    if (slot >= 116u64 && slot < FIRST_EXT_INSTANCE_SLOT) || slot >= FIRST_EXT_CMD_SLOT {
         dispatch_cmd_slot(mut st, slot, a)
         return .Some(0u64)
     }
-    if slot >= FIRST_DEVICE_SLOT {
+    if (slot >= FIRST_DEVICE_SLOT && slot < 116u64) || (slot >= FIRST_EXT_DEVICE_SLOT && slot < FIRST_EXT_CMD_SLOT) {
         return .Some(dispatch_device_slot(mut st, slot, a))
     }
     let ret: u64 = match slot {
@@ -595,6 +1322,16 @@ pub fn dispatch_va(
         24 => vk_ret(api_get_physical_device_surface_capabilities_khr(mut st, a.rcx, a.rdx, a.r8))
         25 => vk_ret(api_get_physical_device_surface_formats_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
         26 => vk_ret(api_get_physical_device_surface_present_modes_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
+
+        147 => vk_ret(api_enumerate_physical_device_groups(mut st, a.rcx, a.rdx, a.r8))
+        148 => vk_ret(api_get_physical_device_image_format_properties(
+            mut st, a.rcx, a.u32(1), a.u32(2), a.u32(3), a.u32(4), a.u32(5), a.arg(6),
+        ))
+        149 => vk_ret(api_get_physical_device_image_format_properties2(mut st, a.rcx, a.rdx, a.r8))
+        150 => vk_ret(api_enumerate_device_layer_properties(st, a.rcx, a.rdx, a.r8))
+        151 => vk_ret(api_get_physical_device_tool_properties(mut st, a.rcx, a.rdx, a.r8))
+        152 => vk_ret(api_get_physical_device_surface_capabilities2_khr(mut st, a.rcx, a.rdx, a.r8))
+        153 => vk_ret(api_get_physical_device_surface_formats2_khr(mut st, a.rcx, a.rdx, a.r8, a.r9))
         _ => vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
     }
     .Some(ret)

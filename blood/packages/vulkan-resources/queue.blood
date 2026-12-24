@@ -576,6 +576,344 @@ pub fn vk_queue_submit_trivial(
     }
 }
 
+/// Snapshot and retain `queue`'s timeline event so the caller can release the
+/// device/bridge mutex before awaiting `wait_idle_unlocked`.
+pub fn take_queue_wait_idle_target(
+    dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+) -> IdleWaitBatch needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let q = dev.queues.get_checked_view(queue.raw)?
+    let items: Vec<FenceWaitTarget> = if !q.device_lost && q.next_seq > 0u64 {
+        [FenceWaitTarget { event: q.timeline.share(), target: q.next_seq, armed: true }]
+    } else {
+        []
+    }
+    IdleWaitBatch {
+        items: move items
+        queues: [queue]
+        device_lost: q.device_lost
+    }
+}
+
+/// Snapshot and retain timeline events for every queue on `dev` so the caller
+/// can release the device/bridge mutex before awaiting `wait_idle_unlocked`.
+pub fn take_device_wait_idle_targets(
+    dev: VulkanDevice,
+) -> IdleWaitBatch needs { port_metal4.Metal4Ffi } {
+    let qhs = dev.queues.handles()
+    let items: Vec<FenceWaitTarget> = []
+    let queues: Vec<vulkan_types.VkQueue> = Vec.with_capacity(qhs.len())
+    let any_lost = false
+    for i in 0u64..qhs.len() {
+        let qh = vulkan_types.VkQueue { raw: qhs[i] }
+        queues.push(qh)
+        if dev.queues.get_view(qhs[i]) is .Some(q) {
+            if q.device_lost {
+                any_lost = true
+            } else if q.next_seq > 0u64 {
+                items.push(FenceWaitTarget { event: q.timeline.share(), target: q.next_seq, armed: true })
+            }
+        }
+    }
+    IdleWaitBatch {
+        items: move items
+        queues: move queues
+        device_lost: any_lost
+    }
+}
+
+/// Reclaim completed in-flight submissions on `queues` after `wait_idle_unlocked`
+/// finishes and the caller re-acquires the device lock.
+pub fn finish_idle_wait(
+    mut dev: VulkanDevice,
+    queues: [vulkan_types.VkQueue],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..queues.len() {
+        reclaim_queue(mut dev, queues[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sparse resource mapping (`port_metal4` v4 `update{Texture,Buffer}Mappings`)
+// ---------------------------------------------------------------------------
+
+/// Update placement-sparse texture tile mappings on `queue` using `port_metal4` v4.
+pub fn vk_queue_update_sparse_texture_mappings(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    image: vulkan_types.VkImage,
+    memory: vulkan_types.VkDeviceMemory,
+    ops: [port_metal4.SparseTextureUpdateOp],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let q_mtl = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        if q.device_lost { fail err_device_lost() }
+        q.mtl
+    }
+    let (tex, page_size) = {
+        let img = dev.images.get_checked_view(image.raw)?
+        if !img.is_sparse { fail .InvalidArgument }
+        let .Some(t) = img.texture else { fail .InvalidArgument }
+        (t, img.sparse_page_size)
+    }
+    if ops.is_empty() {
+        return
+    }
+    let heap = ensure_memory_sparse_heap(mut dev, memory, page_size)?
+    dev.mtl.commit_residency()
+    try { q_mtl.update_texture_mappings(tex, heap, ops)? } catch {
+        _ => fail err_feature_not_present()
+    }
+}
+
+/// Copy placement-sparse texture tile mappings between two sparse `VkImage`s on `queue`.
+pub fn vk_queue_copy_sparse_texture_mappings(
+    dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    src_image: vulkan_types.VkImage,
+    dst_image: vulkan_types.VkImage,
+    ops: [port_metal4.SparseTextureCopyOp],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let q_mtl = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        if q.device_lost { fail err_device_lost() }
+        q.mtl
+    }
+    let src_tex = {
+        let img = dev.images.get_checked_view(src_image.raw)?
+        if !img.is_sparse { fail .InvalidArgument }
+        let .Some(t) = img.texture else { fail .InvalidArgument }
+        t
+    }
+    let dst_tex = {
+        let img = dev.images.get_checked_view(dst_image.raw)?
+        if !img.is_sparse { fail .InvalidArgument }
+        let .Some(t) = img.texture else { fail .InvalidArgument }
+        t
+    }
+    if ops.is_empty() {
+        return
+    }
+    try { q_mtl.copy_texture_mappings(src_tex, dst_tex, ops)? } catch {
+        _ => fail err_feature_not_present()
+    }
+}
+
+/// Update placement-sparse buffer page mappings on `queue` using `port_metal4` v4.
+pub fn vk_queue_update_sparse_buffer_mappings(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    buffer: vulkan_types.VkBuffer,
+    memory: vulkan_types.VkDeviceMemory,
+    ops: [port_metal4.SparseBufferUpdateOp],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let q_mtl = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        if q.device_lost { fail err_device_lost() }
+        q.mtl
+    }
+    let (buf, page_size) = {
+        let b = dev.buffers.get_checked_view(buffer.raw)?
+        if !b.is_sparse { fail .InvalidArgument }
+        let .Some(mb) = b.mtl else { fail .InvalidArgument }
+        (mb, b.sparse_page_size)
+    }
+    if ops.is_empty() {
+        return
+    }
+    let heap = ensure_memory_sparse_heap(mut dev, memory, page_size)?
+    dev.mtl.commit_residency()
+    try { q_mtl.update_buffer_mappings(buf, heap, ops)? } catch {
+        _ => fail err_feature_not_present()
+    }
+}
+
+/// Copy placement-sparse buffer page mappings between two sparse `VkBuffer`s on `queue`.
+pub fn vk_queue_copy_sparse_buffer_mappings(
+    dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    src_buffer: vulkan_types.VkBuffer,
+    dst_buffer: vulkan_types.VkBuffer,
+    ops: [port_metal4.SparseBufferCopyOp],
+) needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let q_mtl = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        if q.device_lost { fail err_device_lost() }
+        q.mtl
+    }
+    let src_buf = {
+        let b = dev.buffers.get_checked_view(src_buffer.raw)?
+        if !b.is_sparse { fail .InvalidArgument }
+        let .Some(mb) = b.mtl else { fail .InvalidArgument }
+        mb
+    }
+    let dst_buf = {
+        let b = dev.buffers.get_checked_view(dst_buffer.raw)?
+        if !b.is_sparse { fail .InvalidArgument }
+        let .Some(mb) = b.mtl else { fail .InvalidArgument }
+        mb
+    }
+    if ops.is_empty() {
+        return
+    }
+    try { q_mtl.copy_buffer_mappings(src_buf, dst_buf, ops)? } catch {
+        _ => fail err_feature_not_present()
+    }
+}
+
+/// Safe pointer-free `VkSparseMemoryBind` (32 B).
+@derive(Copy, Default, Eq, Show)
+pub struct SparseMemoryBind {
+    pub resource_offset: u64 = 0
+    pub size: u64 = 0
+    pub memory: vulkan_types.VkDeviceMemory = vulkan_types.VkDeviceMemory { raw: 0 }
+    pub memory_offset: u64 = 0
+    pub flags: u32 = 0
+}
+
+/// Safe pointer-free `VkSparseBufferMemoryBindInfo`.
+pub struct SparseBufferBindInfo {
+    pub buffer: vulkan_types.VkBuffer = vulkan_types.VkBuffer { raw: 0 }
+    pub binds: Vec<SparseMemoryBind> = []
+}
+
+/// Safe pointer-free `VkSparseImageMemoryBindInfo`.
+pub struct SparseImageBindInfo {
+    pub image: vulkan_types.VkImage = vulkan_types.VkImage { raw: 0 }
+    pub binds: Vec<vulkan_types.VkSparseImageMemoryBind> = []
+}
+
+/// Safe pointer-free `VkBindSparseInfo`.
+pub struct BindSparseInfo {
+    pub waits: Vec<vulkan_types.VkSemaphore> = []
+    pub buffer_binds: Vec<SparseBufferBindInfo> = []
+    pub has_opaque_image_binds: bool = false
+    pub image_binds: Vec<SparseImageBindInfo> = []
+    pub signals: Vec<vulkan_types.VkSemaphore> = []
+}
+
+/// Execute `vkQueueBindSparse` using `port_metal4` v4 sparse mapping selectors.
+/// Handles semaphore waits/signals and `fence`; rejects opaque image binds and
+/// non-sparse resources honestly.
+pub fn vk_queue_bind_sparse_info(
+    mut dev: VulkanDevice,
+    queue: vulkan_types.VkQueue,
+    infos: [BindSparseInfo],
+    fence: vulkan_types.VkFence,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let (q_mtl, q_timeline, lost) = {
+        let q = dev.queues.get_checked_view(queue.raw)?
+        (q.mtl, q.timeline, q.device_lost)
+    }
+    if lost { fail err_device_lost() }
+    if fence.raw != vulkan_types.VK_NULL_HANDLE {
+        let _ = dev.fences.validate(fence.raw)?
+    }
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        if info.has_opaque_image_binds {
+            fail err_feature_not_present()
+        }
+        for wi in 0u64..info.waits.len() {
+            let _ = dev.semaphores.validate(info.waits[wi].raw)?
+        }
+        for si in 0u64..info.signals.len() {
+            let _ = dev.semaphores.validate(info.signals[si].raw)?
+        }
+        for bi in 0u64..info.buffer_binds.len() {
+            let b = dev.buffers.get_checked_view(info.buffer_binds[bi].buffer.raw)?
+            if !b.is_sparse || b.mtl.is_none() { fail .InvalidArgument }
+        }
+        for ii in 0u64..info.image_binds.len() {
+            let im = dev.images.get_checked_view(info.image_binds[ii].image.raw)?
+            if !im.is_sparse || im.texture.is_none() { fail .InvalidArgument }
+        }
+    }
+    for i in 0u64..infos.len() {
+        let info = infos[i]
+        for wi in 0u64..info.waits.len() {
+            semaphore_enqueue_wait(mut dev, info.waits[wi], q_mtl, 0u64)?
+        }
+        for bi in 0u64..info.buffer_binds.len() {
+            let bb = info.buffer_binds[bi]
+            let (mtl_buf, ps) = {
+                let b = dev.buffers.get_checked_view(bb.buffer.raw)?
+                let .Some(mb) = b.mtl else { fail .InvalidArgument }
+                (mb, b.sparse_page_size)
+            }
+            for k in 0u64..bb.binds.len() {
+                let bnd = bb.binds[k]
+                let is_unmap = bnd.memory.raw == vulkan_types.VK_NULL_HANDLE
+                let op = port_metal4.SparseBufferUpdateOp {
+                    mode: if is_unmap { port_metal4.SPARSE_MAPPING_UNMAP } else { port_metal4.SPARSE_MAPPING_MAP }
+                    _pad: 0u32
+                    range_loc: bnd.resource_offset
+                    range_len: bnd.size
+                    heap_offset: if is_unmap { 0u64 } else { bnd.memory_offset }
+                }
+                let heap = if is_unmap {
+                    port_metal4.Heap.null()
+                } else {
+                    let h = ensure_memory_sparse_heap(mut dev, bnd.memory, ps)?
+                    dev.mtl.commit_residency()
+                    h
+                }
+                try { q_mtl.update_buffer_mappings(mtl_buf, heap, [op])? } catch {
+                    _ => fail err_feature_not_present()
+                }
+            }
+        }
+        for ii in 0u64..info.image_binds.len() {
+            let ib = info.image_binds[ii]
+            let (mtl_tex, ps) = {
+                let im = dev.images.get_checked_view(ib.image.raw)?
+                let .Some(t) = im.texture else { fail .InvalidArgument }
+                (t, im.sparse_page_size)
+            }
+            for k in 0u64..ib.binds.len() {
+                let bnd = ib.binds[k]
+                if bnd.offset.x < 0 || bnd.offset.y < 0 || bnd.offset.z < 0 {
+                    fail .InvalidArgument
+                }
+                let is_unmap = bnd.memory == vulkan_types.VK_NULL_HANDLE
+                let op = port_metal4.SparseTextureUpdateOp {
+                    mode: if is_unmap { port_metal4.SPARSE_MAPPING_UNMAP } else { port_metal4.SPARSE_MAPPING_MAP }
+                    level: bnd.subresource.mip_level
+                    slice: bnd.subresource.array_layer
+                    x: bnd.offset.x.to_u32()
+                    y: bnd.offset.y.to_u32()
+                    z: bnd.offset.z.to_u32()
+                    w: bnd.extent.width
+                    h: bnd.extent.height
+                    d: bnd.extent.depth
+                    _pad: 0u32
+                    heap_offset: if is_unmap { 0u64 } else { bnd.memory_offset }
+                }
+                let heap = if is_unmap {
+                    port_metal4.Heap.null()
+                } else {
+                    let h = ensure_memory_sparse_heap(mut dev, vulkan_types.VkDeviceMemory { raw: bnd.memory }, ps)?
+                    dev.mtl.commit_residency()
+                    h
+                }
+                try { q_mtl.update_texture_mappings(mtl_tex, heap, [op])? } catch {
+                    _ => fail err_feature_not_present()
+                }
+            }
+        }
+        for si in 0u64..info.signals.len() {
+            semaphore_enqueue_signal(mut dev, info.signals[si], q_mtl, 0u64)?
+        }
+    }
+    if fence.raw != vulkan_types.VK_NULL_HANDLE {
+        fence_enqueue_signal(mut dev, fence, q_mtl)?
+    }
+    if !infos.is_empty() || fence.raw != vulkan_types.VK_NULL_HANDLE {
+        let seq = allocate_queue_seq(mut dev, queue)?
+        q_timeline.signal_gpu(q_mtl, seq)
+    }
+}
+
 /// Wait until all submissions previously sent to `queue` finish and reclaim resources.
 pub fn vk_queue_wait_idle(
     mut dev: VulkanDevice,

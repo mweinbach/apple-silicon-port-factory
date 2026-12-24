@@ -56,6 +56,8 @@ pub struct DeviceMemoryObj {
     pub heap: Option<port_metal4.Heap>
     pub buffer_resident: bool
     pub heap_resident: bool
+    pub sparse_heap: Option<port_metal4.Heap> = .None
+    pub sparse_heap_page_size: u32 = 0
 }
 
 /// Compute the UMA `VkPhysicalDeviceMemoryProperties` for `(mtl, config)`.
@@ -146,6 +148,10 @@ priv fn release_memory_obj(
             mtl.remove_resident(h.handle())
         }
         port_metal4.release(h.handle())
+    }
+    if mem.sparse_heap is .Some(sh) {
+        mtl.remove_resident(sh.handle())
+        port_metal4.release(sh.handle())
     }
 }
 
@@ -266,6 +272,47 @@ priv fn ensure_memory_heap(
         m.heap_resident = true
     }
     (heap, opts)
+}
+
+/// Ensure `memory` has a materialized, resident sparse `MTLHeap` supporting
+/// `page_size` (`port_metal4.SPARSE_PAGE_SIZE_*`) for `port_metal4` v4
+/// `update{Texture,Buffer}Mappings`.
+priv fn ensure_memory_sparse_heap(
+    mut dev: VulkanDevice,
+    memory: vulkan_types.VkDeviceMemory,
+    page_size: u32,
+) -> port_metal4.Heap needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let eff_page = if page_size == 0u32 { port_metal4.SPARSE_PAGE_SIZE_64 } else { page_size }
+    let (existing, existing_ps, size, host_visible, lazy) = {
+        let m = dev.memories.get_checked_view(memory.raw)?
+        (m.sparse_heap, m.sparse_heap_page_size, m.size, m.host_visible, m.lazily_allocated)
+    }
+    if lazy || host_visible {
+        fail .InvalidArgument
+    }
+    if existing is .Some(sh) {
+        if existing_ps == eff_page {
+            return sh
+        }
+        fail .InvalidArgument
+    }
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let desc = port_metal4.HeapDesc {
+        size: size
+        heap_type: port_metal4.HEAP_TYPE_SPARSE
+        resource_options: opts
+        max_sparse_page_size: eff_page
+        _pad: 0
+    }
+    let heap = try { port_metal4.Heap.new(dev.mtl.dev, desc, "vk-mem-sparse-heap")? } catch {
+        _ => fail err_out_of_device_memory()
+    }
+    dev.mtl.add_resident(heap.handle())
+    let _ = dev.memories.with_mut(memory.raw) { mut m =>
+        m.sparse_heap = .Some(heap)
+        m.sparse_heap_page_size = eff_page
+    }
+    heap
 }
 
 priv fn resolve_memory_range(total: u64, offset: u64, size: u64) -> u64 fails { vulkan_types.VkError } {

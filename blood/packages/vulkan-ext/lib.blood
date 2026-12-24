@@ -201,12 +201,17 @@ pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
     },
 ]
 
-/// Current remaining `port_metal4` gaps after `port_metal4` v3 (`5` entries).
+/// Current remaining `port_metal4` gaps after `port_metal4` v4 (`5` entries).
 ///
-/// Note: `ComputeEncoder.dispatch_rays` (`SEL_RT_PIPELINE_DISPATCH`) is now
-/// compute-dispatch-backed via `MTL4ArgumentTable.setResource` + `dispatchThreads`
-/// (Metal 4 has no native SBT/`dispatchRays:` selector; full Vulkan
-/// `VK_KHR_ray_tracing_pipeline` SPIR-V/SBT lowering remains unimplemented).
+/// Note: `port_metal4` v4 additionally landed `FunctionConstants`,
+/// `FunctionDescriptor.{library,specialized}`, `StaticLinkingDescriptor`,
+/// `{Compute,Render,MeshRender}Pipeline.new_v4`, `function_handle_by_{name,binary}`,
+/// `VisibleFunctionTable.set_function`, `IntersectionFunctionTable.{set_function,set_buffer,set_visible_function_table,set_opaque_curve}`,
+/// `RenderEncoder.set_object_threadgroup_memory_length`,
+/// `{Render,Compute}Encoder.execute_commands_indirect`,
+/// `ComputeEncoder.dispatch_threads_indirect`, `{Texture,Buffer}.new_sparse`,
+/// `CommandQueue.{update,copy}_{texture,buffer}_mappings`, and `Device.sample_timestamps`.
+/// None of the 5 items below have native selectors in `MacOSX27.3.sdk` / `port_metal4` v4.
 pub const REMAINING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 5] = [
     BridgeSelectorGap {
         selector: SEL_CB_INSERT_DEBUG_SIGNPOST
@@ -247,6 +252,11 @@ pub fn missing_port_metal4_selectors_v3() -> Vec<BridgeSelectorGap> {
         })
     }
     out
+}
+
+/// Return the remaining `port_metal4` v4 selector gaps as a `Vec<BridgeSelectorGap>`.
+pub fn missing_port_metal4_selectors_v4() -> Vec<BridgeSelectorGap> {
+    missing_port_metal4_selectors_v3()
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +458,12 @@ pub enum ExtCmd {
     InsertDebugLabel {
         label: str
     }
+    TraceRays {
+        pipeline: vulkan_types.VkPipeline
+        width: u32
+        height: u32
+        depth: u32
+    }
 }
 
 /// Extension command anchored immediately before `commands[at_index]`.
@@ -489,6 +505,7 @@ pub struct ExtCbState {
     pub touched_pools: Vec<u64> = []
     pub current_push_sets: Map<PushSetSlotKey, vulkan_types.VkDescriptorSet> = Map.new()
     pub owned_push_sets: Vec<OwnedPushSet> = []
+    pub bound_rt_pipeline: Option<u64> = .None
 }
 
 /// Lazily compiled internal MSL utility pipelines owned by `VulkanExtState`.
@@ -551,6 +568,7 @@ pub struct VulkanExtState {
     pub acceleration_structures: vulkan_types.HandleTable<AccelerationStructureObj>
     /// Non-owning typed `AccelerationStructure` handle mirror (keeps `AccelerationStructureObj` <= 64 B `Copy` with zero `Unsafe`).
     priv as_handles: Map<u64, port_metal4.AccelerationStructure>
+    pub rt_pipelines: vulkan_types.HandleTable<RayTracingPipelineObj>
     pub push_descriptor_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>>
     pub push_descriptor_pools: Vec<vulkan_types.VkDescriptorPool>
     pub cb_states: Map<u64, ExtCbState>
@@ -594,6 +612,7 @@ pub fn VulkanExtState.new(
             vulkan_types.HANDLE_TAG_ACCELERATION_STRUCTURE,
         )
         as_handles: Map.new()
+        rt_pipelines: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_PIPELINE)
         push_descriptor_layouts: Map.new()
         push_descriptor_pools: []
         cb_states: Map.new()
@@ -682,6 +701,13 @@ pub fn VulkanExtState.destroy(
     }
     let empty_as_handles: Map<u64, port_metal4.AccelerationStructure> = Map.new()
     ext.as_handles = move empty_as_handles
+
+    let rths = ext.rt_pipelines.handles()
+    for i in 0u64..rths.len() {
+        if ext.rt_pipelines.remove(rths[i]) is .Some(rp) {
+            release_rt_pipeline_obj(move rp)
+        }
+    }
 
     let empty_layouts: Map<u64, Vec<vulkan_resources.VkDescriptorPoolSize>> = Map.new()
     ext.push_descriptor_layouts = move empty_layouts

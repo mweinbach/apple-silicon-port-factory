@@ -1168,9 +1168,9 @@ test "raytracing instance 64-byte bitfields sbt alignment and unsupported bridge
             ),
             .InvalidArgument,
         )
-        assert_unsupported(
+        assert_vk_err(
             try vk_cmd_trace_rays_khr(ext, pstate, dev, cb, good_rg, empty_r, good_hit, empty_r, 8, 8, 1),
-            SEL_RT_PIPELINE_DISPATCH,
+            vulkan_resources.err_feature_not_present(),
         )
 
         let pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])? } catch { e => fail ExtError.Vk(e) }
@@ -1179,7 +1179,7 @@ test "raytracing instance 64-byte bitfields sbt alignment and unsupported bridge
         } catch {
             e => fail ExtError.Vk(e)
         }
-        assert_unsupported(
+        assert_vk_err(
             try vk_create_ray_tracing_pipelines_khr(ext, pstate, dev, [RayTracingPipelineCreateInfo {
                 stages: [vulkan_pipeline.ShaderStageCreateInfo {
                     stage: vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR, module: sm, entry: "rgen",
@@ -1187,19 +1187,20 @@ test "raytracing instance 64-byte bitfields sbt alignment and unsupported bridge
                 groups: [RayTracingShaderGroupInfo { general_shader: 0 }]
                 layout: pl
             }]),
-            SEL_RT_PIPELINE_DISPATCH,
+            vulkan_resources.err_feature_not_present(),
         )
         let hbuf: [u8; 32] = [0; 32]
-        assert_unsupported(
+        assert_vk_err(
             try vk_get_ray_tracing_shader_group_handles_khr(
                 ext, pstate, dev, vulkan_types.VkPipeline { raw: 1 }, 0, 1, hbuf,
             ),
-            SEL_RT_PIPELINE_DISPATCH,
+            vulkan_resources.err_feature_not_present(),
         )
         assert RT_MISSING_SELECTORS.len() == 11
         assert MISSING_PORT_METAL4_SELECTORS.len() == 21
         assert REMAINING_PORT_METAL4_SELECTORS.len() == 5
         assert missing_port_metal4_selectors_v3().len() == 5
+        assert missing_port_metal4_selectors_v4().len() == 5
 
         ext.destroy()
         pstate.destroy()
@@ -1258,7 +1259,7 @@ test "cross-device rejection extension registry honesty and idempotent destroy" 
         assert has_ext(dexts, "VK_KHR_acceleration_structure") == vk_device_supports_raytracing(dev1)
         assert !has_ext(dexts, "VK_KHR_ray_tracing_pipeline")
         assert !has_ext(dexts, "VK_KHR_ray_query")
-        assert !has_ext(dexts, "VK_KHR_deferred_host_operations")
+        assert has_ext(dexts, "VK_KHR_deferred_host_operations")
         assert !has_ext(dexts, "VK_EXT_mesh_shader")
         assert !has_ext(dexts, "VK_EXT_transform_feedback")
         assert !has_ext(iexts, "VK_EXT_mesh_shader")
@@ -1685,5 +1686,78 @@ test "fill buffer and copy query overflow fail before allocating argument table"
         ext.destroy()
         pstate.destroy()
         dev.destroy()
+    }
+}
+
+test "ray tracing pipeline v4 create group handles bind trace and destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        defer {
+            let _ = (try ext.destroy_with_device(mut dev)).ok()
+            pstate.destroy()
+            dev.destroy()
+        }
+        if !vk_device_supports_raytracing(dev) {
+            return
+        }
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void rgen_main(uint2 tid [[thread_position_in_grid]]) {
+    (void)tid;
+}
+[[visible]] uint miss_fn(uint x) {
+    return x + 1u;
+}
+"""
+        let sm = try { vulkan_pipeline.vk_create_shader_module(mut pstate, dev, .Msl(msl))? } catch { e => fail ExtError.Vk(e) }
+        let pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])? } catch { e => fail ExtError.Vk(e) }
+        let psos = vk_create_ray_tracing_pipelines_khr_v4(mut ext, mut pstate, dev, [
+            RayTracingPipelineCreateInfo {
+                stages: [
+                    vulkan_pipeline.ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_RAYGEN_BIT_KHR
+                        module: sm
+                        entry: "rgen_main"
+                    },
+                    vulkan_pipeline.ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_MISS_BIT_KHR
+                        module: sm
+                        entry: "miss_fn"
+                    },
+                ]
+                groups: [
+                    RayTracingShaderGroupInfo {
+                        ty: vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                        general_shader: 0u32
+                    },
+                    RayTracingShaderGroupInfo {
+                        ty: vulkan_types.VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                        general_shader: 1u32
+                    },
+                ]
+                max_pipeline_ray_recursion_depth: 1u32
+                layout: pl
+            }
+        ])?
+        assert psos.len() == 1u64
+        let rt_pso = psos[0]
+        let handles = Vec.zeroed_u8(64u64)
+        vk_get_ray_tracing_shader_group_handles_khr_v4(ext, pstate, dev, rt_pso, 0u32, 2u32, mut handles.view_of_mut())?
+        assert decode_ray_group_handle(handles.view_of()[0..32]) == .Some((rt_pso.raw, 0u32))
+        assert decode_ray_group_handle(handles.view_of()[32..64]) == .Some((rt_pso.raw, 1u32))
+
+        let cp = try { vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {})? } catch { e => fail ExtError.Vk(e) }
+        let cbs = try { vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo { command_pool: cp, command_buffer_count: 1 })? } catch { e => fail ExtError.Vk(e) }
+        let cb = cbs[0]
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_bind_rt_pipeline_khr(mut ext, pstate, dev, cb, rt_pso)?
+        let empty_sbt = vulkan_types.VkStridedDeviceAddressRegionKHR {}
+        vk_cmd_trace_rays_khr_v4(mut ext, pstate, dev, cb, empty_sbt, empty_sbt, empty_sbt, empty_sbt, 4u32, 4u32, 1u32)?
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        assert vk_destroy_rt_pipeline_khr(mut ext, dev, rt_pso)?
+        assert !vk_destroy_rt_pipeline_khr(mut ext, dev, rt_pso)?
     }
 }

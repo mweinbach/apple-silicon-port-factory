@@ -1234,3 +1234,93 @@ test "linear buffer-backed image heap commitment pool reuse and strict errors" {
         assert pres[1].raw == vulkan_types.VK_SUCCESS || pres[1].raw == vulkan_types.VK_SUBOPTIMAL_KHR
     }
 }
+
+test "owned metal layer unlocked waits descriptor indexing toggle and ext ops" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let inst = vk_create_instance(InstanceCreateOptions {
+            enabled_extensions: ["VK_KHR_surface", "VK_EXT_metal_surface"]
+        })?
+        defer inst.destroy()
+        let pds = vk_enumerate_physical_devices(inst)
+        let pd = pds[0]
+
+        // OwnedMetalLayer + raw surface creation (and unaligned rejection).
+        let ol = OwnedMetalLayer.new()?
+        defer ol.destroy()
+        let raw_ptr = ol.raw_ptr()
+        assert raw_ptr != 0u64
+        let surf = vk_create_metal_surface_from_raw(mut inst, raw_ptr)?
+        vk_destroy_surface_khr(mut inst, surf)?
+        assert_err_code(
+            try vk_create_metal_surface_from_raw(mut inst, raw_ptr | 1u64),
+            vulkan_types.VK_ERROR_INITIALIZATION_FAILED,
+        )
+
+        // DeviceConfig.descriptor_indexing toggles VK_EXT_descriptor_indexing honestly.
+        let dev_on = vk_create_device(mut inst, pd, DeviceCreateOptions { descriptor_indexing: true })?
+        defer dev_on.destroy()
+        let exts_on = supported_device_extensions(dev_on.mtl, DeviceConfig { descriptor_indexing: true })
+        let exts_off = supported_device_extensions(dev_on.mtl, DeviceConfig { descriptor_indexing: false })
+        let saw_on = false
+        for i in 0u64..exts_on.len() { if exts_on[i].name == "VK_EXT_descriptor_indexing" { saw_on = true } }
+        let saw_off = false
+        for i in 0u64..exts_off.len() { if exts_off[i].name == "VK_EXT_descriptor_indexing" { saw_off = true } }
+        assert saw_on
+        assert !saw_off
+
+        // Unlocked fence & queue/device idle waits.
+        let q = dev_on.get_queue(0, 0)?
+        let fence = vk_create_fence(mut dev_on, vulkan_types.VkFenceCreateInfo { flags: vulkan_types.VK_FENCE_CREATE_SIGNALED_BIT })?
+        let fb = take_fence_wait_targets(dev_on, [fence], true)?
+        assert !fb.is_empty()
+        assert wait_fences_unlocked(move fb, 1_000_000_000u64)?.raw == vulkan_types.VK_SUCCESS
+        finish_fence_wait(mut dev_on, [fence])
+
+        let qb = take_queue_wait_idle_target(dev_on, q)?
+        assert wait_idle_unlocked(move qb, 1_000_000_000u64)?.raw == vulkan_types.VK_SUCCESS
+        finish_idle_wait(mut dev_on, [q])
+
+        let db = take_device_wait_idle_targets(dev_on)
+        assert wait_idle_unlocked(move db, 1_000_000_000u64)?.raw == vulkan_types.VK_SUCCESS
+        finish_idle_wait(mut dev_on, [q])
+
+        // ext_ops: layout support, template, deferred op, YCbCr, device group, image format props, tools, sparse.
+        let (sup, max_var) = vk_get_descriptor_set_layout_support(dev_on, 0u32, [
+            LayoutBindingSpec {
+                binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+                binding_flags: vulkan_types.VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT
+            }
+        ])
+        assert sup
+        assert max_var > 0u32
+
+        let tmpl = vk_create_descriptor_update_template(mut dev_on, DescriptorUpdateTemplateCreateInfo {})?
+        vk_destroy_descriptor_update_template(mut dev_on, tmpl)?
+
+        let dop = vk_create_deferred_operation_khr(mut dev_on)?
+        assert vk_get_deferred_operation_max_concurrency_khr(dev_on, dop)? == 0u32
+        assert vk_get_deferred_operation_result_khr(dev_on, dop)?.raw == vulkan_types.VK_SUCCESS
+        assert vk_deferred_operation_join_khr(dev_on, dop)?.raw == vulkan_types.VK_SUCCESS
+        vk_destroy_deferred_operation_khr(mut dev_on, dop)?
+
+        let yc = vk_create_sampler_ycbcr_conversion(mut dev_on, vulkan_types.VkSamplerYcbcrConversionCreateInfo {})?
+        vk_destroy_sampler_ycbcr_conversion(mut dev_on, yc)?
+
+        assert vk_get_device_group_peer_memory_features(dev_on, 0, 0, 0)? == VK_PEER_MEMORY_FEATURE_ALL_LOCAL
+        let groups = vk_enumerate_physical_device_groups(inst)
+        assert groups.len() == 1u64
+        let ifp = vk_get_physical_device_image_format_properties(
+            inst, pd,
+            vulkan_types.VK_FORMAT_R8G8B8A8_UNORM,
+            vulkan_types.VK_IMAGE_TYPE_2D,
+            vulkan_types.VK_IMAGE_TILING_OPTIMAL,
+            vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT,
+            0u32,
+        )?
+        assert ifp.max_extent.width >= 4096u32
+        assert vk_get_physical_device_tool_properties(inst, pd)?.is_empty()
+        vk_queue_bind_sparse_info(mut dev_on, q, [], vulkan_types.VkFence { raw: 0 })?
+    }
+}

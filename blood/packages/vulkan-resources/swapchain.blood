@@ -32,6 +32,55 @@ pub fn vk_create_metal_surface_ext(
     vulkan_types.VkSurfaceKHR { raw }
 }
 
+/// Create a `VkSurfaceKHR` directly from an unretained raw `CAMetalLayer *`
+/// pointer (retaining it once via `port_metal4.MetalLayer.retain_raw`).
+/// Keeps `win32_vulkan` free of `port_metal4` imports and handles.
+/// Returns `VK_ERROR_INITIALIZATION_FAILED` when `raw_layer` is null or unaligned.
+pub fn vk_create_metal_surface_from_raw(
+    mut inst: VulkanInstance,
+    raw_layer: u64,
+) -> vulkan_types.VkSurfaceKHR needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let .Some(retained) = port_metal4.MetalLayer.retain_raw(raw_layer) else {
+        fail err_init_failed()
+    }
+    let raw = match (try inst.surfaces.insert(SurfaceObj { layer: retained })) {
+        .Ok(h) => h
+        .Err(e) => {
+            port_metal4.release(retained.handle())
+            fail e
+        }
+    }
+    vulkan_types.VkSurfaceKHR { raw }
+}
+
+/// Opaque retained `CAMetalLayer` handle usable by downstream crates and tests
+/// (such as `win32_vulkan`) without importing `port_metal4` directly.
+/// Call `.destroy()` once when done.
+@derive(Copy, Eq)
+pub struct OwnedMetalLayer {
+    priv layer: port_metal4.MetalLayer
+}
+
+/// Allocate a detached `CAMetalLayer` wrapped in `OwnedMetalLayer`.
+pub fn OwnedMetalLayer.new() -> OwnedMetalLayer needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let layer = try { port_metal4.MetalLayer.new()? } catch {
+        _ => fail err_init_failed()
+    }
+    OwnedMetalLayer { layer: layer }
+}
+
+/// Return the raw unretained `CAMetalLayer *` address bits (for `Win32SurfaceHook`).
+pub fn OwnedMetalLayer.raw_ptr(l: OwnedMetalLayer) -> u64 {
+    l.layer.handle().bits()
+}
+
+/// Release the retained `CAMetalLayer` (no-op when already null).
+pub fn OwnedMetalLayer.destroy(move l: OwnedMetalLayer) needs { port_metal4.Metal4Ffi } {
+    if !l.layer.is_null() {
+        port_metal4.release(l.layer.handle())
+    }
+}
+
 /// Destroy `surface` (`VK_NULL_HANDLE` is a valid no-op).
 pub fn vk_destroy_surface_khr(
     mut inst: VulkanInstance,

@@ -35,6 +35,7 @@ priv struct Decorations {
     array_stride: Option<u32>
     matrix_stride: Option<u32>
     spec_id: Option<u32>
+    input_attachment_index: Option<u32>
     is_block: bool
     is_buffer_block: bool
     col_major: bool
@@ -46,6 +47,7 @@ priv struct Decorations {
     invariant: bool
     non_writable: bool
     non_readable: bool
+    non_uniform: bool
 }
 
 priv fn Decorations.empty() -> Decorations {
@@ -60,6 +62,7 @@ priv fn Decorations.empty() -> Decorations {
         array_stride: .None
         matrix_stride: .None
         spec_id: .None
+        input_attachment_index: .None
         is_block: false
         is_buffer_block: false
         col_major: false
@@ -71,6 +74,7 @@ priv fn Decorations.empty() -> Decorations {
         invariant: false
         non_writable: false
         non_readable: false
+        non_uniform: false
     }
 }
 
@@ -104,6 +108,8 @@ priv enum TypeKind {
     }
     Sampler
     SampledImage { image_type: u32 }
+    RayQueryKHR
+    AccelerationStructureKHR
 }
 
 priv struct TypeDef {
@@ -211,6 +217,7 @@ priv struct SpvModule {
     func_idx: Map<u32, u64>
     val_types: Map<u32, u32>
     defined_ids: Set<u32>
+    forward_ptrs: Map<u32, u32>
     workgroup_size_builtin: Option<[u32; 3]>
 }
 
@@ -239,6 +246,7 @@ priv fn SpvModule.empty(ver_maj: u32, ver_min: u32, bound: u32) -> SpvModule {
         func_idx: Map.new()
         val_types: Map.new()
         defined_ids: Set.new()
+        forward_ptrs: Map.new()
         workgroup_size_builtin: .None
     }
 }
@@ -364,9 +372,16 @@ priv fn apply_decoration(mut d: Decorations, kind: u32, args: [u32], op: u32) fa
     } else if kind == spirv_decode.Decoration.SPEC_ID {
         if args.len() != 1 { fail err_invalid("SpecId decoration requires 1 operand") }
         d.spec_id = .Some(args[0])
+    } else if kind == SpvDeco.INPUT_ATTACHMENT_INDEX {
+        if args.len() != 1 { fail err_invalid("InputAttachmentIndex decoration requires 1 operand") }
+        d.input_attachment_index = .Some(args[0])
+    } else if kind == SpvDeco.NON_UNIFORM {
+        d.non_uniform = true
     } else if kind == spirv_decode.Decoration.RELAXED_PRECISION
         || kind == spirv_decode.Decoration.RESTRICT
         || kind == SpvDeco.ALIASED
+        || kind == SpvDeco.RESTRICT_POINTER
+        || kind == SpvDeco.ALIASED_POINTER
         || kind == spirv_decode.Decoration.COHERENT
         || kind == spirv_decode.Decoration.NO_SIGNED_WRAP
         || kind == spirv_decode.Decoration.NO_UNSIGNED_WRAP
@@ -408,6 +423,10 @@ priv fn block_inst_has_result(op: u32) -> bool {
         || op == spirv_decode.Op.MEMORY_BARRIER
         || op == spirv_decode.Op.ATOMIC_STORE
         || op == SpvOp.DEMOTE_TO_HELPER_INVOCATION
+        || op == SpvOp.RAY_QUERY_INITIALIZE_KHR
+        || op == SpvOp.RAY_QUERY_TERMINATE_KHR
+        || op == SpvOp.RAY_QUERY_GENERATE_INTERSECTION_KHR
+        || op == SpvOp.RAY_QUERY_CONFIRM_INTERSECTION_KHR
         || op == SpvOp.SELECTION_MERGE
         || op == SpvOp.LOOP_MERGE
         || is_terminator_op(op)
@@ -515,6 +534,12 @@ priv fn parse_type_inst(mut m: SpvModule, op: u32, w: [u32]) fails { SpirvMslErr
     } else if op == spirv_decode.Op.TYPE_SAMPLED_IMAGE {
         req_exact(w, 3, op)?
         .SampledImage { image_type: check_id(m.bound, w[2], op)? }
+    } else if op == SpvOp.TYPE_RAY_QUERY_KHR {
+        req_exact(w, 2, op)?
+        .RayQueryKHR
+    } else if op == SpvOp.TYPE_ACCELERATION_STRUCTURE_KHR {
+        req_exact(w, 2, op)?
+        .AccelerationStructureKHR
     } else {
         fail err_unsupported(op, "unsupported type instruction op $op")
     }
@@ -693,7 +718,9 @@ priv fn parse_module(stream: [u32]) -> SpvModule fails { SpirvMslError } {
                 }
                 let addr = w[1]
                 let model = w[2]
-                if addr != spirv_decode.AddressingModel.LOGICAL {
+                if addr != spirv_decode.AddressingModel.LOGICAL
+                    && addr != spirv_decode.AddressingModel.PHYSICAL_STORAGE_BUFFER_64
+                {
                     fail err_unsupported(op, "unsupported addressing model $addr")
                 }
                 if model != spirv_decode.MemoryModel.GLSL450
@@ -813,6 +840,14 @@ priv fn parse_module(stream: [u32]) -> SpvModule fails { SpirvMslError } {
                 if kind != SpvDeco.HLSL_SEMANTIC_GOOGLE && kind != SpvDeco.USER_TYPE_GOOGLE {
                     fail err_unsupported(op, "unsupported string decoration $kind")
                 }
+            } else if op == SpvOp.TYPE_FORWARD_POINTER {
+                req_exact(w, 3, op)?
+                let pid = check_id(bound, w[1], op)?
+                let sc = w[2]
+                if sc != SpvStorageClass.PHYSICAL_STORAGE_BUFFER {
+                    fail err_unsupported(op, "OpTypeForwardPointer is only supported for PhysicalStorageBuffer (got $sc)")
+                }
+                m.forward_ptrs.insert(pid, sc)
             } else if spirv_decode.Op.is_type(op) {
                 parse_type_inst(mut m, op, w)?
             } else if op == spirv_decode.Op.CONSTANT_TRUE
@@ -1113,12 +1148,27 @@ priv fn check_struct_acyclic(
                 }
             }
         }
-        .Array { elem, .. } | .RuntimeArray { elem } | .Pointer { pointee: elem, .. } => {
+        .Array { elem, .. } | .RuntimeArray { elem } => {
             let ch = check_struct_acyclic(m, elem, depth + 1u32, mut state, mut height)?
             if ch >= MAX_TYPE_DEPTH {
                 fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
             }
             max_h = ch + 1u32
+        }
+        .Pointer { storage_class, pointee } => {
+            let pti = get_type_idx(m, pointee)?
+            if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+                && (m.types[pti].kind is .Struct { .. })
+            {
+                // PhysicalStorageBuffer pointers to structs break by-value cycles.
+                max_h = 1u32
+            } else {
+                let ch = check_struct_acyclic(m, pointee, depth + 1u32, mut state, mut height)?
+                if ch >= MAX_TYPE_DEPTH {
+                    fail err_unsupported(0u32, "type nesting exceeds maximum depth $MAX_TYPE_DEPTH")
+                }
+                max_h = ch + 1u32
+            }
         }
         _ => {}
     }
@@ -1203,6 +1253,16 @@ priv fn validate_module(mut m: SpvModule) fails { SpirvMslError } {
                 }
             }
             _ => {}
+        }
+    }
+    let fwd_keys = m.forward_ptrs.keys_view()
+    for fi in 0u64..fwd_keys.len() {
+        let pid = fwd_keys[fi]
+        let want_sc = map_get_u32(m.forward_ptrs, pid) ?? 0u32
+        let pti = get_type_idx(m, pid)?
+        match m.types[pti].kind {
+            .Pointer { storage_class, .. } if storage_class == want_sc => {}
+            _ => fail err_invalid("OpTypeForwardPointer %$pid does not resolve to matching OpTypePointer")
         }
     }
     let visit: Map<u32, u32> = Map.new()
@@ -1489,6 +1549,8 @@ priv fn visit_call_dfs(
                 }
             } else if op == spirv_decode.Op.ACCESS_CHAIN
                 || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+                || op == SpvOp.PTR_ACCESS_CHAIN
+                || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
             {
                 req_min(w, 4, op)?
                 let base = w[3]
@@ -1500,7 +1562,8 @@ priv fn visit_call_dfs(
                 }
                 if root is .Some(rv) {
                     origin_var.insert(w[2], rv)
-                    if m.global_idx.contains(base) && w.len() >= 5 {
+                    let is_ptr_ac = op == SpvOp.PTR_ACCESS_CHAIN || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+                    if !is_ptr_ac && m.global_idx.contains(base) && w.len() >= 5 {
                         if (try const_u32_val(m, w[4])).ok() is .Some(mi) {
                             let _ = cg.accessed_iface_members.insert(pack_pair(rv, mi))
                         }
@@ -1573,6 +1636,13 @@ priv fn visit_call_dfs(
                 for ai in 5u64..w.len() {
                     record_id_if_global(m, w[ai], mut used)
                 }
+            } else if (op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                || (op >= SpvOp.GROUP_NON_UNIFORM_I_ADD && op <= SpvOp.GROUP_NON_UNIFORM_LOGICAL_XOR))
+                && w.len() >= 6
+            {
+                // w[4] is a literal GroupOperation enumerant, not an SSA ID.
+                record_id_if_global(m, w[3], mut used)
+                record_id_if_global(m, w[5], mut used)
             } else {
                 for ai in start..w.len() {
                     record_id_if_global(m, w[ai], mut used)

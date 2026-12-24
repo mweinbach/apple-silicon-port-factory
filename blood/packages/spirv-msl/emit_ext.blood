@@ -1,0 +1,861 @@
+/// Lowering helpers for BufferDeviceAddress (`PhysicalStorageBuffer`), SPIR-V 1.3+
+/// `GroupNonUniform` subgroup/quad operations, and `SPV_KHR_ray_query` inline ray queries.
+namespace spirv_msl
+
+priv const RQ_MSL_TYPE: str = "metal::raytracing::intersection_query<metal::raytracing::triangle_data, metal::raytracing::instancing>"
+
+/// Return `Some(pointee)` iff `tid` is an `OpTypePointer` in `PhysicalStorageBuffer`.
+priv fn bda_pointee_of(m: SpvModule, tid: u32) -> Option<u32> {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        if m.types[ti].kind is .Pointer { storage_class, pointee }
+            && storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+        {
+            return .Some(pointee)
+        }
+    }
+    .None
+}
+
+/// True iff `tid` is `OpTypeRayQueryKHR`.
+priv fn is_ray_query_type(m: SpvModule, tid: u32) -> bool {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        return m.types[ti].kind is .RayQueryKHR
+    }
+    false
+}
+
+/// Construct a default `PtrExpr` backed by a `PhysicalStorageBuffer` lvalue expression.
+priv fn make_bda_ptr(expr: str, pointee_ty: u32, read_only: bool) -> PtrExpr {
+    PtrExpr {
+        expr: expr.clone()
+        storage_class: SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+        pointee_ty
+        is_packed: false
+        is_row_major: false
+        rm_col: .None
+        read_only
+        builtin_cast: .None
+        root_var: 0u32
+        sampled_image_smp: .None
+        rq_state_expr: .None
+        is_depth_image: false
+        is_stage_struct: false
+        is_helper_invocation: false
+        subgroup_mask_kind: 0u8
+        desc_array_mode: 0u8
+        is_desc_array_elem: false
+        last_struct_id: 0u32
+        last_member_idx: 0u32
+    }
+}
+
+/// Return the raw pointer address expression (`device T*`) for a `PhysicalStorageBuffer` SSA ID.
+priv fn bda_addr_expr(id: u32, p: PtrExpr) -> str {
+    if p.expr == "(*v_$id)" {
+        return "v_$id"
+    }
+    if p.expr == "(*nullptr)" {
+        return "nullptr"
+    }
+    "(&(${p.expr}))"
+}
+
+/// Lower `OpConvertUToPtr`, `OpConvertPtrToU`, `OpPtrEqual`, `OpPtrNotEqual`, and pointer `OpBitcast`.
+priv fn lower_bda_op(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    op: u32,
+    w: [u32],
+) fails { SpirvMslError } {
+    if op == SpvOp.CONVERT_U_TO_PTR {
+        req_exact(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let src_id = check_id(m.bound, w[3], op)?
+        let .Some(pointee) = bda_pointee_of(m, res_ty) else {
+            fail err_unsupported(op, "OpConvertUToPtr requires PhysicalStorageBuffer pointer result")
+        }
+        let src_ty = val_type_of(m, src_id, op)?
+        let src_raw = val_expr(m, ctx, fs, src_id, op)?
+        let u_expr = match int_shape(m, src_ty)? {
+            .Some((64u32, false, 1u32)) => src_raw
+            .Some((64u32, true, 1u32)) => "as_type<ulong>($src_raw)"
+            .Some((_, false, 1u32)) => "static_cast<ulong>($src_raw)"
+            .Some((bw, true, 1u32)) => "static_cast<ulong>(as_type<${format_int_shape(bw, false, 1u32)}>($src_raw))"
+            _ => fail err_invalid("OpConvertUToPtr requires scalar integer operand")
+        }
+        let ptr_ty_str = format_msl_type(m, ctx.regs, res_ty)?
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "reinterpret_cast<$ptr_ty_str>($u_expr)", false)?
+        set_ptr(mut fs, res_id, make_bda_ptr("(*v_$res_id)", pointee, false))
+        return
+    }
+    if op == SpvOp.CONVERT_PTR_TO_U {
+        req_exact(w, 4, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let src_id = check_id(m.bound, w[3], op)?
+        let src_ty = val_type_of(m, src_id, op)?
+        if bda_pointee_of(m, src_ty).is_none() {
+            fail err_unsupported(op, "OpConvertPtrToU requires PhysicalStorageBuffer pointer operand")
+        }
+        let p = get_ptr(m, fs, src_id, op)?
+        let pe = bda_addr_expr(src_id, p)
+        let raw_u = "reinterpret_cast<ulong>($pe)"
+        let out_expr = match int_shape(m, res_ty)? {
+            .Some((64u32, false, 1u32)) => raw_u
+            .Some((64u32, true, 1u32)) => "as_type<long>($raw_u)"
+            .Some((bw, s, 1u32)) => "static_cast<${format_int_shape(bw, s, 1u32)}>($raw_u)"
+            _ => fail err_invalid("OpConvertPtrToU requires scalar integer result")
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, out_expr, false)?
+        return
+    }
+    if op == SpvOp.PTR_EQUAL || op == SpvOp.PTR_NOT_EQUAL {
+        req_exact(w, 5, op)?
+        let res_ty = w[1]
+        let res_id = w[2]
+        let a_id = check_id(m.bound, w[3], op)?
+        let b_id = check_id(m.bound, w[4], op)?
+        let pa = get_ptr(m, fs, a_id, op)?
+        let pb = get_ptr(m, fs, b_id, op)?
+        if pa.storage_class != SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+            || pb.storage_class != SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+        {
+            fail err_unsupported(op, "OpPtrEqual/OpPtrNotEqual require PhysicalStorageBuffer pointers")
+        }
+        let sym = if op == SpvOp.PTR_EQUAL { "==" } else { "!=" }
+        let ae = "reinterpret_cast<ulong>(${bda_addr_expr(a_id, pa)})"
+        let be = "reinterpret_cast<ulong>(${bda_addr_expr(b_id, pb)})"
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "($ae $sym $be)", false)?
+        return
+    }
+    // OpBitcast involving at least one pointer type.
+    req_exact(w, 4, op)?
+    let res_ty = w[1]
+    let res_id = w[2]
+    let src_id = check_id(m.bound, w[3], op)?
+    let src_ty = val_type_of(m, src_id, op)?
+    let sti = get_type_idx(m, src_ty)?
+    let rti = get_type_idx(m, res_ty)?
+    let src_is_ptr = m.types[sti].kind is .Pointer { .. }
+    let dst_is_ptr = m.types[rti].kind is .Pointer { .. }
+    if src_is_ptr && bda_pointee_of(m, src_ty).is_none() {
+        fail err_unsupported(op, "OpBitcast from non-PhysicalStorageBuffer pointer")
+    }
+    if dst_is_ptr && bda_pointee_of(m, res_ty).is_none() {
+        fail err_unsupported(op, "OpBitcast to non-PhysicalStorageBuffer pointer")
+    }
+    let dst_msl = format_msl_type(m, ctx.regs, res_ty)?
+    if src_is_ptr && dst_is_ptr {
+        let p = get_ptr(m, fs, src_id, op)?
+        let pe = bda_addr_expr(src_id, p)
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "reinterpret_cast<$dst_msl>($pe)", false)?
+        if bda_pointee_of(m, res_ty) is .Some(pt) {
+            set_ptr(mut fs, res_id, make_bda_ptr("(*v_$res_id)", pt, false))
+        }
+    } else if dst_is_ptr {
+        let src_e = val_expr(m, ctx, fs, src_id, op)?
+        let bits64 = match int_shape(m, src_ty)? {
+            .Some((64u32, false, 1u32)) => src_e
+            .Some((64u32, true, 1u32)) => "as_type<ulong>($src_e)"
+            .Some((32u32, _, 2u32)) => "as_type<ulong>($src_e)"
+            _ => fail err_unsupported(op, "OpBitcast to PhysicalStorageBuffer pointer requires 64-bit integer or uvec2")
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "reinterpret_cast<$dst_msl>($bits64)", false)?
+        if bda_pointee_of(m, res_ty) is .Some(pt) {
+            set_ptr(mut fs, res_id, make_bda_ptr("(*v_$res_id)", pt, false))
+        }
+    } else {
+        let p = get_ptr(m, fs, src_id, op)?
+        let pe = bda_addr_expr(src_id, p)
+        let raw_u = "reinterpret_cast<ulong>($pe)"
+        let out_expr = match int_shape(m, res_ty)? {
+            .Some((64u32, false, 1u32)) => raw_u
+            .Some((64u32, true, 1u32)) => "as_type<long>($raw_u)"
+            .Some((32u32, _, 2u32)) => "as_type<$dst_msl>($raw_u)"
+            _ => fail err_unsupported(op, "OpBitcast from PhysicalStorageBuffer pointer requires 64-bit integer or uvec2")
+        }
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, out_expr, false)?
+    }
+}
+
+/// Apply an `OpPtrAccessChain` element offset in place with optional explicit `ArrayStride`.
+priv fn apply_ptr_element_offset(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut cur: PtrExpr,
+    base_ty: u32,
+    elem_e: str,
+    op: u32,
+) fails { SpirvMslError } {
+    if cur.storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER {
+        let stride_opt: Option<u32> = match get_deco_opt(m, base_ty) {
+            .Some(di) => m.decos[di].array_stride
+            .None => .None
+        }
+        if stride_opt is .Some(stride) {
+            if stride == 0u32 {
+                fail err_invalid("ArrayStride 0 on pointer type %$base_ty")
+            }
+            let pti = get_type_idx(m, cur.pointee_ty)?
+            if m.types[pti].kind is .Vector { elem, count: 3u32 } {
+                let ei = get_type_idx(m, elem)?
+                let es = scalar_size_bytes(m.types[ei].kind, op)?
+                if stride == es * 3u32 {
+                    let pty = vec_msl_name(m, elem, 3u32, true)?
+                    let ro_kw = if cur.read_only { "const device" } else { "device" }
+                    cur.expr = "(*reinterpret_cast<$ro_kw $pty*>(reinterpret_cast<$ro_kw uchar*>(&(${cur.expr})) + long($elem_e) * ${stride}l))"
+                    cur.is_packed = true
+                    return
+                }
+            }
+            let nat_size = ptr_pointee_natural_size(m, ctx.regs, cur.pointee_ty)?
+            if nat_size != stride {
+                let pty = format_msl_type(m, ctx.regs, cur.pointee_ty)?
+                let ro_kw = if cur.read_only { "const device" } else { "device" }
+                cur.expr = "(*reinterpret_cast<$ro_kw $pty*>(reinterpret_cast<$ro_kw uchar*>(&(${cur.expr})) + long($elem_e) * ${stride}l))"
+                return
+            }
+        }
+    }
+    cur.expr = "((&(${cur.expr}))[$elem_e])"
+}
+
+priv fn ptr_pointee_natural_size(m: SpvModule, regs: TypeRegistry, tid: u32) -> u32 fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Bool | .Int { .. } | .Float { .. } => scalar_size_bytes(m.types[ti].kind, 0u32)?
+        .Vector { elem, count } => {
+            let ei = get_type_idx(m, elem)?
+            let es = scalar_size_bytes(m.types[ei].kind, 0u32)?
+            let (sz, _) = vec_natural_layout(es, count)
+            sz
+        }
+        .Struct { .. } => {
+            match map_get_u64(regs.struct_layout_idx, tid) {
+                .Some(sli) => regs.struct_layouts[sli].size
+                .None => 0u32
+            }
+        }
+        .Pointer { storage_class, .. } if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER => 8u32
+        _ => 0u32
+    }
+}
+
+// --- Subgroups (`GroupNonUniform`) ---
+
+priv fn is_subgroup_op(op: u32) -> bool {
+    op >= SpvOp.GROUP_NON_UNIFORM_ELECT && op <= SpvOp.GROUP_NON_UNIFORM_QUAD_SWAP
+}
+
+priv fn is_bool_scalar_or_vec(m: SpvModule, tid: u32) -> Option<u32> {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        match m.types[ti].kind {
+            .Bool => return .Some(1u32)
+            .Vector { elem, count } => {
+                if map_get_u64(m.type_idx, elem) is .Some(ei) && (m.types[ei].kind is .Bool) {
+                    return .Some(count)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn float_width_of(m: SpvModule, tid: u32) -> Option<(u32, u32)> {
+    if map_get_u64(m.type_idx, tid) is .Some(ti) {
+        match m.types[ti].kind {
+            .Float { width } => return .Some((width, 1u32))
+            .Vector { elem, count } => {
+                if map_get_u64(m.type_idx, elem) is .Some(ei) {
+                    if m.types[ei].kind is .Float { width } {
+                        return .Some((width, count))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Emit a simd/quad data-movement call (`broadcast`, `shuffle`, `quad_*`), adapting
+/// `bool`/`boolN` via `uchar`/`ucharN` and scalar 64-bit ints via `as_type<uint2>`.
+priv fn wrap_simd_move(
+    m: SpvModule,
+    tid: u32,
+    fn_name: str,
+    val_e: str,
+    arg_opt: Option<str>,
+    op: u32,
+) -> str fails { SpirvMslError } {
+    let suffix = match arg_opt {
+        .Some(a) => ", $a"
+        .None => ""
+    }
+    if is_bool_scalar_or_vec(m, tid) is .Some(cnt) {
+        if cnt == 1u32 {
+            return "($fn_name(uchar($val_e)$suffix) != uchar(0u))"
+        }
+        return "($fn_name(uchar$cnt($val_e)$suffix) != uchar$cnt(0u))"
+    }
+    if int_shape(m, tid)? is .Some((width, signed, cnt)) {
+        if width == 64u32 {
+            if cnt != 1u32 {
+                fail err_unsupported(op, "64-bit vector subgroup movement is not supported in MSL")
+            }
+            let dst = if signed { "long" } else { "ulong" }
+            return "as_type<$dst>($fn_name(as_type<uint2>($val_e)$suffix))"
+        }
+        return "$fn_name($val_e$suffix)"
+    }
+    if float_width_of(m, tid) is .Some((width, _)) {
+        if width == 64u32 {
+            fail err_unsupported(op, "64-bit float subgroup op is not supported in MSL")
+        }
+        return "$fn_name($val_e$suffix)"
+    }
+    fail err_unsupported(op, "unsupported value type %$tid in subgroup op $op")
+}
+
+priv fn subgroup_bool_ty(cnt: u32, prefix: str) -> str {
+    if cnt == 1u32 { prefix.clone() } else { "$prefix$cnt" }
+}
+
+priv fn coerce_ballot_u4(m: SpvModule, expr: str, tid: u32) -> str fails { SpirvMslError } {
+    if int_shape(m, tid)? is .Some((32u32, true, 4u32)) {
+        return "as_type<uint4>($expr)"
+    }
+    expr.clone()
+}
+
+priv fn lower_subgroup_op(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    fs: FuncEmitState,
+    op: u32,
+    w: [u32],
+) -> str fails { SpirvMslError } {
+    req_min(w, 4, op)?
+    if ctx.stage != .Compute && ctx.stage != .Fragment {
+        fail err_unsupported(op, "subgroup operations are only supported in compute and fragment shaders in MSL")
+    }
+    let res_ty = w[1]
+    let exec = const_u32_val(m, check_id(m.bound, w[3], op)?)?
+    if exec != spirv_decode.Scope.SUBGROUP {
+        fail err_unsupported(op, "OpGroupNonUniform* requires Subgroup execution scope (got $exec)")
+    }
+
+    if op == SpvOp.GROUP_NON_UNIFORM_ELECT {
+        req_exact(w, 4, op)?
+        return "simd_is_first()"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_ALL {
+        req_exact(w, 5, op)?
+        return "simd_all(${val_expr(m, ctx, fs, w[4], op)?})"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_ANY {
+        req_exact(w, 5, op)?
+        return "simd_any(${val_expr(m, ctx, fs, w[4], op)?})"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_ALL_EQUAL {
+        req_exact(w, 5, op)?
+        let v_id = w[4]
+        let v_ty = val_type_of(m, v_id, op)?
+        let v_e = val_expr(m, ctx, fs, v_id, op)?
+        if is_bool_scalar_or_vec(m, v_ty) is .Some(1u32) {
+            return "(simd_all($v_e) || !simd_any($v_e))"
+        }
+        let first_e = wrap_simd_move(m, v_ty, "simd_broadcast_first", v_e, .None, op)?
+        let cnt = vec_count_of(m, v_ty)?
+        if cnt == 1u32 {
+            return "simd_all($v_e == $first_e)"
+        }
+        return "simd_all(all($v_e == $first_e))"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BROADCAST {
+        req_exact(w, 6, op)?
+        let v_e = val_expr(m, ctx, fs, w[4], op)?
+        let id_e = val_expr(m, ctx, fs, w[5], op)?
+        return wrap_simd_move(m, res_ty, "simd_broadcast", v_e, .Some("ushort($id_e)"), op)?
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BROADCAST_FIRST {
+        req_exact(w, 5, op)?
+        let v_e = val_expr(m, ctx, fs, w[4], op)?
+        return wrap_simd_move(m, res_ty, "simd_broadcast_first", v_e, .None, op)?
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BALLOT {
+        req_exact(w, 5, op)?
+        ctx.helpers.need_sg_ballot = true
+        let raw = "spv_sg_ballot(${val_expr(m, ctx, fs, w[4], op)?})"
+        return if int_shape(m, res_ty)? is .Some((_, true, _)) { "as_type<int4>($raw)" } else { raw }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_INVERSE_BALLOT {
+        req_exact(w, 5, op)?
+        ctx.helpers.need_sg_ballot_extract = true
+        ctx.needs_sg_lane = true
+        let v_u4 = coerce_ballot_u4(m, val_expr(m, ctx, fs, w[4], op)?, val_type_of(m, w[4], op)?)?
+        return "spv_sg_ballot_extract($v_u4, spv_sg_lane)"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT {
+        req_exact(w, 6, op)?
+        ctx.helpers.need_sg_ballot_extract = true
+        let v_u4 = coerce_ballot_u4(m, val_expr(m, ctx, fs, w[4], op)?, val_type_of(m, w[4], op)?)?
+        let idx_e = val_expr(m, ctx, fs, w[5], op)?
+        return "spv_sg_ballot_extract($v_u4, uint($idx_e))"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_COUNT {
+        req_exact(w, 6, op)?
+        let g_op = w[4]
+        let v_u4 = coerce_ballot_u4(m, val_expr(m, ctx, fs, w[5], op)?, val_type_of(m, w[5], op)?)?
+        ctx.helpers.need_sg_ballot_count = true
+        let raw = if g_op == SpvGroupOp.REDUCE {
+            ctx.needs_sg_size = true
+            ctx.helpers.need_sg_mask_bits = ctx.helpers.need_sg_mask_bits | 2u8
+            "spv_sg_ballot_popcount($v_u4 & spv_sg_lt_mask(spv_sg_size))"
+        } else if g_op == SpvGroupOp.INCLUSIVE_SCAN {
+            ctx.needs_sg_lane = true
+            ctx.helpers.need_sg_mask_bits = ctx.helpers.need_sg_mask_bits | 4u8
+            "spv_sg_ballot_popcount($v_u4 & spv_sg_le_mask(spv_sg_lane))"
+        } else if g_op == SpvGroupOp.EXCLUSIVE_SCAN {
+            ctx.needs_sg_lane = true
+            ctx.helpers.need_sg_mask_bits = ctx.helpers.need_sg_mask_bits | 2u8
+            "spv_sg_ballot_popcount($v_u4 & spv_sg_lt_mask(spv_sg_lane))"
+        } else {
+            fail err_unsupported(op, "unsupported GroupOperation $g_op for OpGroupNonUniformBallotBitCount")
+        }
+        return if int_shape(m, res_ty)? is .Some((_, true, _)) { "int($raw)" } else { raw }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BALLOT_FIND_LSB {
+        req_exact(w, 5, op)?
+        ctx.helpers.need_sg_ballot_lsb = true
+        let v_u4 = coerce_ballot_u4(m, val_expr(m, ctx, fs, w[4], op)?, val_type_of(m, w[4], op)?)?
+        let raw = "spv_sg_ballot_find_lsb($v_u4)"
+        return if int_shape(m, res_ty)? is .Some((_, true, _)) { "int($raw)" } else { raw }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BALLOT_FIND_MSB {
+        req_exact(w, 5, op)?
+        ctx.helpers.need_sg_ballot_msb = true
+        let v_u4 = coerce_ballot_u4(m, val_expr(m, ctx, fs, w[4], op)?, val_type_of(m, w[4], op)?)?
+        let raw = "spv_sg_ballot_find_msb($v_u4)"
+        return if int_shape(m, res_ty)? is .Some((_, true, _)) { "int($raw)" } else { raw }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE
+        || op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE_XOR
+        || op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE_UP
+        || op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE_DOWN
+    {
+        req_exact(w, 6, op)?
+        let v_e = val_expr(m, ctx, fs, w[4], op)?
+        let arg_e = val_expr(m, ctx, fs, w[5], op)?
+        let fn_name = if op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE {
+            "simd_shuffle"
+        } else if op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE_XOR {
+            "simd_shuffle_xor"
+        } else if op == SpvOp.GROUP_NON_UNIFORM_SHUFFLE_UP {
+            "simd_shuffle_up"
+        } else {
+            "simd_shuffle_down"
+        }
+        return wrap_simd_move(m, res_ty, fn_name, v_e, .Some("ushort($arg_e)"), op)?
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_QUAD_BROADCAST {
+        req_exact(w, 6, op)?
+        let v_e = val_expr(m, ctx, fs, w[4], op)?
+        let id_e = val_expr(m, ctx, fs, w[5], op)?
+        return wrap_simd_move(m, res_ty, "quad_broadcast", v_e, .Some("ushort($id_e)"), op)?
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_QUAD_SWAP {
+        req_exact(w, 6, op)?
+        let v_e = val_expr(m, ctx, fs, w[4], op)?
+        let dir = const_u32_val(m, check_id(m.bound, w[5], op)?)?
+        let mask: u32 = match dir {
+            0u32 => 1u32
+            1u32 => 2u32
+            2u32 => 3u32
+            _ => fail err_invalid("OpGroupNonUniformQuadSwap direction $dir out of range 0..=2")
+        }
+        return wrap_simd_move(m, res_ty, "quad_shuffle_xor", v_e, .Some("ushort(${mask}u)"), op)?
+    }
+
+    // Arithmetic / bitwise / logical (349..=364): w[4] is literal GroupOperation, w[5] is Value.
+    req_min(w, 6, op)?
+    let g_op = w[4]
+    if w.len() > 6 || (g_op != SpvGroupOp.REDUCE && g_op != SpvGroupOp.INCLUSIVE_SCAN && g_op != SpvGroupOp.EXCLUSIVE_SCAN) {
+        fail err_unsupported(op, "unsupported GroupOperation $g_op in subgroup op $op")
+    }
+    let v_id = w[5]
+    let v_ty = val_type_of(m, v_id, op)?
+    let v_raw = val_expr(m, ctx, fs, v_id, op)?
+
+    if op == SpvOp.GROUP_NON_UNIFORM_F_ADD || op == SpvOp.GROUP_NON_UNIFORM_F_MUL {
+        let is_add = op == SpvOp.GROUP_NON_UNIFORM_F_ADD
+        let fn_name = match (is_add, g_op) {
+            (true, 0u32) => "simd_sum"
+            (true, 1u32) => "simd_prefix_inclusive_sum"
+            (true, 2u32) => "simd_prefix_exclusive_sum"
+            (false, 0u32) => "simd_product"
+            (false, 1u32) => "simd_prefix_inclusive_product"
+            _ => "simd_prefix_exclusive_product"
+        }
+        return "$fn_name($v_raw)"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_I_ADD || op == SpvOp.GROUP_NON_UNIFORM_I_MUL {
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("integer subgroup op $op requires integer type")
+        }
+        if width == 64u32 {
+            fail err_unsupported(op, "64-bit integer subgroup arithmetic is not supported in MSL")
+        }
+        let is_add = op == SpvOp.GROUP_NON_UNIFORM_I_ADD
+        let fn_name = match (is_add, g_op) {
+            (true, 0u32) => "simd_sum"
+            (true, 1u32) => "simd_prefix_inclusive_sum"
+            (true, 2u32) => "simd_prefix_exclusive_sum"
+            (false, 0u32) => "simd_product"
+            (false, 1u32) => "simd_prefix_inclusive_product"
+            _ => "simd_prefix_exclusive_product"
+        }
+        let u_e = coerce_int_sign(m, v_raw, v_ty, width, false)?
+        let expr = "$fn_name($u_e)"
+        return if signed { "as_type<${format_int_shape(width, true, cnt)}>($expr)" } else { expr }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_F_MIN || op == SpvOp.GROUP_NON_UNIFORM_F_MAX {
+        if g_op != SpvGroupOp.REDUCE {
+            fail err_unsupported(op, "MSL does not support prefix scan for subgroup min/max (GroupOperation $g_op)")
+        }
+        let fn_name = if op == SpvOp.GROUP_NON_UNIFORM_F_MIN { "simd_min" } else { "simd_max" }
+        return "$fn_name($v_raw)"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_S_MIN
+        || op == SpvOp.GROUP_NON_UNIFORM_U_MIN
+        || op == SpvOp.GROUP_NON_UNIFORM_S_MAX
+        || op == SpvOp.GROUP_NON_UNIFORM_U_MAX
+    {
+        if g_op != SpvGroupOp.REDUCE {
+            fail err_unsupported(op, "MSL does not support prefix scan for subgroup min/max (GroupOperation $g_op)")
+        }
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("integer subgroup min/max requires integer type")
+        }
+        if width == 64u32 {
+            fail err_unsupported(op, "64-bit integer subgroup min/max is not supported in MSL")
+        }
+        let want_s = op == SpvOp.GROUP_NON_UNIFORM_S_MIN || op == SpvOp.GROUP_NON_UNIFORM_S_MAX
+        let fn_name = if op == SpvOp.GROUP_NON_UNIFORM_S_MIN || op == SpvOp.GROUP_NON_UNIFORM_U_MIN {
+            "simd_min"
+        } else {
+            "simd_max"
+        }
+        let arg = coerce_int_sign(m, v_raw, v_ty, width, want_s)?
+        let expr = "$fn_name($arg)"
+        return if signed != want_s { "as_type<${format_int_shape(width, signed, cnt)}>($expr)" } else { expr }
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_BITWISE_AND
+        || op == SpvOp.GROUP_NON_UNIFORM_BITWISE_OR
+        || op == SpvOp.GROUP_NON_UNIFORM_BITWISE_XOR
+    {
+        if g_op != SpvGroupOp.REDUCE {
+            fail err_unsupported(op, "MSL does not support prefix scan for subgroup bitwise op (GroupOperation $g_op)")
+        }
+        let fn_name = if op == SpvOp.GROUP_NON_UNIFORM_BITWISE_AND {
+            "simd_and"
+        } else if op == SpvOp.GROUP_NON_UNIFORM_BITWISE_OR {
+            "simd_or"
+        } else {
+            "simd_xor"
+        }
+        let (width, signed, cnt) = match int_shape(m, res_ty)? {
+            .Some(sh) => sh
+            .None => fail err_invalid("bitwise subgroup op requires integer type")
+        }
+        let coerced = coerce_int_sign(m, v_raw, v_ty, width, signed)?
+        if width == 64u32 {
+            if cnt != 1u32 {
+                fail err_unsupported(op, "64-bit vector subgroup bitwise op is not supported in MSL")
+            }
+            let dst = if signed { "long" } else { "ulong" }
+            return "as_type<$dst>($fn_name(as_type<uint2>($coerced)))"
+        }
+        return "$fn_name($coerced)"
+    }
+
+    // LogicalAnd / LogicalOr / LogicalXor
+    let .Some(cnt) = is_bool_scalar_or_vec(m, res_ty) else {
+        fail err_invalid("logical subgroup op $op requires bool scalar or vector")
+    }
+    let uc = subgroup_bool_ty(cnt, "uchar")
+    let ui = subgroup_bool_ty(cnt, "uint")
+    let z_uc = "$uc(0u)"
+    let z_ui = "$ui(0u)"
+    if op == SpvOp.GROUP_NON_UNIFORM_LOGICAL_AND {
+        if g_op == SpvGroupOp.REDUCE {
+            return if cnt == 1u32 { "simd_all($v_raw)" } else { "(simd_and($uc($v_raw)) != $z_uc)" }
+        }
+        let pfn = if g_op == SpvGroupOp.INCLUSIVE_SCAN {
+            "simd_prefix_inclusive_sum"
+        } else {
+            "simd_prefix_exclusive_sum"
+        }
+        return "($pfn($ui(!($v_raw))) == $z_ui)"
+    }
+    if op == SpvOp.GROUP_NON_UNIFORM_LOGICAL_OR {
+        if g_op == SpvGroupOp.REDUCE {
+            return if cnt == 1u32 { "simd_any($v_raw)" } else { "(simd_or($uc($v_raw)) != $z_uc)" }
+        }
+        let pfn = if g_op == SpvGroupOp.INCLUSIVE_SCAN {
+            "simd_prefix_inclusive_sum"
+        } else {
+            "simd_prefix_exclusive_sum"
+        }
+        return "($pfn($ui($v_raw)) != $z_ui)"
+    }
+    // LogicalXor
+    if g_op == SpvGroupOp.REDUCE {
+        return "(simd_xor($uc($v_raw)) != $z_uc)"
+    }
+    let pfn = if g_op == SpvGroupOp.INCLUSIVE_SCAN {
+        "simd_prefix_inclusive_sum"
+    } else {
+        "simd_prefix_exclusive_sum"
+    }
+    "(($pfn($ui($v_raw)) & $ui(1u)) != $z_ui)"
+}
+
+// --- Inline Ray Queries (`SPV_KHR_ray_query`) ---
+
+priv fn is_ray_query_op(op: u32) -> bool {
+    (op >= SpvOp.RAY_QUERY_INITIALIZE_KHR && op <= SpvOp.RAY_QUERY_PROCEED_KHR)
+        || op == SpvOp.RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+        || (op >= SpvOp.RAY_QUERY_GET_RAY_T_MIN_KHR && op <= SpvOp.RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR)
+}
+
+priv fn emit_ray_query_helpers(bits: u8, mut out: str) {
+    out.push("struct spv_rq_state {\n")
+    out.push("    uint flags;\n")
+    out.push("    float tmax;\n")
+    out.push("    bool terminated;\n")
+    out.push("};\n\n")
+    if (bits & 2u8) != 0u8 {
+        out.push("static inline metal::raytracing::intersection_params spv_rq_params(uint flags) {\n")
+        out.push("    metal::raytracing::intersection_params p;\n")
+        out.push("    p.set_triangle_front_facing_winding(metal::winding::clockwise);\n")
+        out.push("    p.force_opacity((flags & 1u) != 0u ? metal::raytracing::forced_opacity::opaque :\n")
+        out.push("                    ((flags & 2u) != 0u ? metal::raytracing::forced_opacity::non_opaque :\n")
+        out.push("                                          metal::raytracing::forced_opacity::none));\n")
+        out.push("    p.accept_any_intersection((flags & 4u) != 0u);\n")
+        out.push("    p.set_triangle_cull_mode((flags & 16u) != 0u ? metal::raytracing::triangle_cull_mode::back :\n")
+        out.push("                             ((flags & 32u) != 0u ? metal::raytracing::triangle_cull_mode::front :\n")
+        out.push("                                                    metal::raytracing::triangle_cull_mode::none));\n")
+        out.push("    p.set_opacity_cull_mode((flags & 64u) != 0u ? metal::raytracing::opacity_cull_mode::opaque :\n")
+        out.push("                            ((flags & 128u) != 0u ? metal::raytracing::opacity_cull_mode::non_opaque :\n")
+        out.push("                                                    metal::raytracing::opacity_cull_mode::none));\n")
+        out.push("    if ((flags & 768u) == 768u) {\n")
+        out.push("        p.set_geometry_cull_mode(static_cast<metal::raytracing::geometry_cull_mode>(\n")
+        out.push("            static_cast<uint>(metal::raytracing::geometry_cull_mode::triangle) |\n")
+        out.push("            static_cast<uint>(metal::raytracing::geometry_cull_mode::bounding_box)));\n")
+        out.push("    } else if ((flags & 256u) != 0u) {\n")
+        out.push("        p.set_geometry_cull_mode(metal::raytracing::geometry_cull_mode::triangle);\n")
+        out.push("    } else if ((flags & 512u) != 0u) {\n")
+        out.push("        p.set_geometry_cull_mode(metal::raytracing::geometry_cull_mode::bounding_box);\n")
+        out.push("    } else {\n")
+        out.push("        p.set_geometry_cull_mode(metal::raytracing::geometry_cull_mode::none);\n")
+        out.push("    }\n")
+        out.push("    return p;\n")
+        out.push("}\n\n")
+        out.push("static inline void spv_rq_init(thread $RQ_MSL_TYPE& q, thread spv_rq_state& st, metal::raytracing::instance_acceleration_structure as, uint flags, uint mask, float3 origin, float tmin, float3 dir, float tmax) {\n")
+        out.push("    st.flags = flags;\n")
+        out.push("    st.tmax = tmax;\n")
+        out.push("    st.terminated = false;\n")
+        out.push("    q.reset(metal::raytracing::ray(origin, dir, tmin, tmax), as, mask & 0xffu, spv_rq_params(flags));\n")
+        out.push("}\n\n")
+    }
+    if (bits & 4u8) != 0u8 {
+        out.push("static inline bool spv_rq_proceed(thread $RQ_MSL_TYPE& q, thread spv_rq_state& st) {\n")
+        out.push("    if (st.terminated) { return false; }\n")
+        out.push("    if (q.next()) { return true; }\n")
+        out.push("    st.terminated = true;\n")
+        out.push("    return false;\n")
+        out.push("}\n\n")
+    }
+    if (bits & 0x48u8) != 0u8 {
+        out.push("static inline float spv_rq_committed_t(const thread $RQ_MSL_TYPE& q, const thread spv_rq_state& st) {\n")
+        out.push("    return (q.get_committed_intersection_type() == metal::raytracing::intersection_type::none) ? st.tmax : q.get_committed_distance();\n")
+        out.push("}\n\n")
+    }
+    if (bits & 16u8) != 0u8 {
+        out.push("static inline uint spv_rq_candidate_type(const thread $RQ_MSL_TYPE& q) {\n")
+        out.push("    return (q.get_candidate_intersection_type() == metal::raytracing::intersection_type::bounding_box) ? 1u : 0u;\n")
+        out.push("}\n\n")
+    }
+    if (bits & 32u8) != 0u8 {
+        out.push("static inline uint spv_rq_committed_type(const thread $RQ_MSL_TYPE& q) {\n")
+        out.push("    metal::raytracing::intersection_type t = q.get_committed_intersection_type();\n")
+        out.push("    if (t == metal::raytracing::intersection_type::triangle) { return 1u; }\n")
+        out.push("    return (t == metal::raytracing::intersection_type::bounding_box) ? 2u : 0u;\n")
+        out.push("}\n\n")
+    }
+    if (bits & 64u8) != 0u8 {
+        out.push("static inline void spv_rq_generate(thread $RQ_MSL_TYPE& q, const thread spv_rq_state& st, float hit_t) {\n")
+        out.push("    if (hit_t >= q.get_ray_min_distance() && hit_t <= spv_rq_committed_t(q, st)) {\n")
+        out.push("        q.commit_bounding_box_intersection(hit_t);\n")
+        out.push("    }\n")
+        out.push("}\n\n")
+    }
+}
+
+priv fn get_rq_pair(m: SpvModule, fs: FuncEmitState, ptr_id: u32, op: u32) -> (str, str) fails { SpirvMslError } {
+    let p = get_ptr(m, fs, ptr_id, op)?
+    if !is_ray_query_type(m, p.pointee_ty) {
+        fail err_invalid("operand %$ptr_id in op $op is not a pointer to OpTypeRayQueryKHR")
+    }
+    let .Some(st) = p.rq_state_expr else {
+        fail err_invalid("ray query pointer %$ptr_id lacks companion state variable")
+    }
+    (p.expr, st)
+}
+
+priv fn cast_rq_uint(m: SpvModule, res_ty: u32, expr: str) -> str fails { SpirvMslError } {
+    if int_shape(m, res_ty)? is .Some((_, true, _)) {
+        return "as_type<int>($expr)"
+    }
+    expr.clone()
+}
+
+priv fn parse_rq_isect(m: SpvModule, id: u32, op: u32) -> bool fails { SpirvMslError } {
+    let kind = const_u32_val(m, check_id(m.bound, id, op)?)?
+    if kind == SpvRayQueryIntersection.CANDIDATE {
+        return false
+    }
+    if kind == SpvRayQueryIntersection.COMMITTED {
+        return true
+    }
+    fail err_invalid("invalid RayQueryIntersection $kind in op $op")
+}
+
+priv fn lower_ray_query_op(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    op: u32,
+    w: [u32],
+) fails { SpirvMslError } {
+    ctx.uses_ray_query = true
+    ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 1u8
+
+    if op == SpvOp.RAY_QUERY_INITIALIZE_KHR {
+        req_exact(w, 9, op)?
+        ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 2u8
+        let (qe, ste) = get_rq_pair(m, fs, check_id(m.bound, w[1], op)?, op)?
+        let as_e = val_expr(m, ctx, fs, w[2], op)?
+        let flags_e = val_expr(m, ctx, fs, w[3], op)?
+        let mask_e = val_expr(m, ctx, fs, w[4], op)?
+        let orig_e = val_expr(m, ctx, fs, w[5], op)?
+        let tmin_e = val_expr(m, ctx, fs, w[6], op)?
+        let dir_e = val_expr(m, ctx, fs, w[7], op)?
+        let tmax_e = val_expr(m, ctx, fs, w[8], op)?
+        fs.body.push("${indent}spv_rq_init($qe, $ste, $as_e, uint($flags_e), uint($mask_e), $orig_e, $tmin_e, $dir_e, $tmax_e);\n")
+        return
+    }
+    if op == SpvOp.RAY_QUERY_TERMINATE_KHR {
+        req_exact(w, 2, op)?
+        let (qe, ste) = get_rq_pair(m, fs, check_id(m.bound, w[1], op)?, op)?
+        fs.body.push("${indent}$ste.terminated = true;\n${indent}$qe.abort();\n")
+        return
+    }
+    if op == SpvOp.RAY_QUERY_GENERATE_INTERSECTION_KHR {
+        req_exact(w, 3, op)?
+        ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 64u8
+        let (qe, ste) = get_rq_pair(m, fs, check_id(m.bound, w[1], op)?, op)?
+        let hit_t = val_expr(m, ctx, fs, w[2], op)?
+        fs.body.push("${indent}spv_rq_generate($qe, $ste, $hit_t);\n")
+        return
+    }
+    if op == SpvOp.RAY_QUERY_CONFIRM_INTERSECTION_KHR {
+        req_exact(w, 2, op)?
+        let (qe, _) = get_rq_pair(m, fs, check_id(m.bound, w[1], op)?, op)?
+        fs.body.push("${indent}$qe.commit_triangle_intersection();\n")
+        return
+    }
+
+    req_min(w, 4, op)?
+    let res_ty = w[1]
+    let res_id = w[2]
+    let (qe, ste) = get_rq_pair(m, fs, check_id(m.bound, w[3], op)?, op)?
+
+    let expr: str = if op == SpvOp.RAY_QUERY_PROCEED_KHR {
+        req_exact(w, 4, op)?
+        ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 4u8
+        "spv_rq_proceed($qe, $ste)"
+    } else if op == SpvOp.RAY_QUERY_GET_RAY_T_MIN_KHR {
+        req_exact(w, 4, op)?
+        "$qe.get_ray_min_distance()"
+    } else if op == SpvOp.RAY_QUERY_GET_RAY_FLAGS_KHR {
+        req_exact(w, 4, op)?
+        cast_rq_uint(m, res_ty, "$ste.flags")?
+    } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR {
+        req_exact(w, 4, op)?
+        "(!$qe.is_candidate_non_opaque_bounding_box())"
+    } else if op == SpvOp.RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR {
+        req_exact(w, 4, op)?
+        "$qe.get_world_space_ray_direction()"
+    } else if op == SpvOp.RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR {
+        req_exact(w, 4, op)?
+        "$qe.get_world_space_ray_origin()"
+    } else {
+        req_exact(w, 5, op)?
+        let committed = parse_rq_isect(m, w[4], op)?
+        if op == SpvOp.RAY_QUERY_GET_INTERSECTION_TYPE_KHR {
+            let raw = if committed {
+                ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 32u8
+                "spv_rq_committed_type($qe)"
+            } else {
+                ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 16u8
+                "spv_rq_candidate_type($qe)"
+            }
+            cast_rq_uint(m, res_ty, raw)?
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_T_KHR {
+            if committed {
+                ctx.helpers.need_rq_bits = ctx.helpers.need_rq_bits | 8u8
+                "spv_rq_committed_t($qe, $ste)"
+            } else {
+                "$qe.get_candidate_triangle_distance()"
+            }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR {
+            let raw = if committed { "$qe.get_committed_user_instance_id()" } else { "$qe.get_candidate_user_instance_id()" }
+            cast_rq_uint(m, res_ty, raw)?
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR {
+            let raw = if committed { "$qe.get_committed_instance_id()" } else { "$qe.get_candidate_instance_id()" }
+            cast_rq_uint(m, res_ty, raw)?
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_OFFSET_KHR {
+            fail err_unsupported(op, "Metal intersection_query does not expose instance SBT record offset without a sideband buffer")
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR {
+            let raw = if committed { "$qe.get_committed_geometry_id()" } else { "$qe.get_candidate_geometry_id()" }
+            cast_rq_uint(m, res_ty, raw)?
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR {
+            let raw = if committed { "$qe.get_committed_primitive_id()" } else { "$qe.get_candidate_primitive_id()" }
+            cast_rq_uint(m, res_ty, raw)?
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR {
+            if committed { "$qe.get_committed_triangle_barycentric_coord()" } else { "$qe.get_candidate_triangle_barycentric_coord()" }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR {
+            if committed { "$qe.is_committed_triangle_front_facing()" } else { "$qe.is_candidate_triangle_front_facing()" }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR {
+            if committed { "$qe.get_committed_ray_direction()" } else { "$qe.get_candidate_ray_direction()" }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR {
+            if committed { "$qe.get_committed_ray_origin()" } else { "$qe.get_candidate_ray_origin()" }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR {
+            if committed { "$qe.get_committed_object_to_world_transform()" } else { "$qe.get_candidate_object_to_world_transform()" }
+        } else if op == SpvOp.RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR {
+            if committed { "$qe.get_committed_world_to_object_transform()" } else { "$qe.get_candidate_world_to_object_transform()" }
+        } else {
+            fail err_unsupported(op, "unsupported RayQueryKHR opcode $op")
+        }
+    }
+    emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+}

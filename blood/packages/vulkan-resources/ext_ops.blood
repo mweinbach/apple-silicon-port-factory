@@ -1,0 +1,366 @@
+/// Vulkan 1.1-1.3 descriptor update templates, deferred host operations,
+/// sampler YCbCr conversion objects, descriptor-set layout support, device-group
+/// peer memory queries, image format properties, and tool properties.
+namespace vulkan_resources
+
+/// `VkPeerMemoryFeatureFlagBits` bitmask for single-GPU self-access (copy + generic R/W).
+pub const VK_PEER_MEMORY_FEATURE_ALL_LOCAL: u32 = 0x0000_000Fu32
+
+/// `VkDescriptorUpdateTemplateType` constants.
+pub const VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET: u32 = 0u32
+pub const VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR: u32 = 1u32
+
+/// `VkDescriptorSetLayoutCreateFlagBits::PUSH_DESCRIPTOR_BIT_KHR`.
+priv const DSL_PUSH_DESCRIPTOR_BIT: u32 = 0x0000_0001u32
+
+// ---------------------------------------------------------------------------
+// `VK_KHR_maintenance3` / Vulkan 1.1 `vkGetDescriptorSetLayoutSupport`
+// ---------------------------------------------------------------------------
+
+/// Return `(supported, max_variable_descriptor_count)` for a descriptor set layout spec.
+pub fn vk_get_descriptor_set_layout_support(
+    dev: VulkanDevice,
+    flags: u32,
+    specs: [LayoutBindingSpec],
+) -> (bool, u32) {
+    let allowed = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT | DSL_PUSH_DESCRIPTOR_BIT
+    if (flags & (std.u32.MAX ^ allowed)) != 0u32 {
+        return (false, 0u32)
+    }
+    let has_as = dev_has_extension(dev, "VK_KHR_acceleration_structure")
+    let max_var: u32 = 0u32
+    let is_push = (flags & DSL_PUSH_DESCRIPTOR_BIT) != 0u32
+    let total_push: u32 = 0u32
+    for i in 0u64..specs.len() {
+        let s = specs[i]
+        let dt = s.descriptor_type
+        if dt == vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR {
+            if !has_as {
+                return (false, 0u32)
+            }
+        } else if dt > vulkan_types.VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT {
+            return (false, 0u32)
+        }
+        if is_push {
+            total_push = std.u32.saturating_add(total_push, s.descriptor_count)
+            if total_push > 32u32 {
+                return (false, 0u32)
+            }
+        }
+        if (s.binding_flags & vulkan_types.VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0u32 {
+            max_var = if descriptor_type_is_buffer(dt) {
+                MAX_ARG_TABLE_BUFFERS
+            } else if descriptor_type_is_sampler(dt) {
+                MAX_ARG_TABLE_SAMPLERS
+            } else {
+                MAX_ARG_TABLE_TEXTURES
+            }
+        }
+    }
+    (true, max_var)
+}
+
+priv fn dev_has_extension(dev: VulkanDevice, needle: str) -> bool {
+    for i in 0u64..dev.enabled_extensions.len() {
+        if dev.enabled_extensions[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// `VK_KHR_descriptor_update_template` / Vulkan 1.1
+// ---------------------------------------------------------------------------
+
+/// Owned `VkDescriptorUpdateTemplate` record.
+pub struct DescriptorUpdateTemplateObj {
+    pub entries: Vec<vulkan_types.VkDescriptorUpdateTemplateEntry>
+    pub template_type: u32
+    pub descriptor_set_layout: vulkan_types.VkDescriptorSetLayout
+    pub pipeline_bind_point: u32
+    pub pipeline_layout: vulkan_types.VkPipelineLayout
+    pub set: u32
+}
+
+/// Safe pointer-free creation descriptor for `vk_create_descriptor_update_template`.
+pub struct DescriptorUpdateTemplateCreateInfo {
+    pub flags: u32 = 0
+    pub entries: Vec<vulkan_types.VkDescriptorUpdateTemplateEntry> = []
+    pub template_type: u32 = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET
+    pub descriptor_set_layout: vulkan_types.VkDescriptorSetLayout = vulkan_types.VkDescriptorSetLayout { raw: 0 }
+    pub pipeline_bind_point: u32 = vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS
+    pub pipeline_layout: vulkan_types.VkPipelineLayout = vulkan_types.VkPipelineLayout { raw: 0 }
+    pub set: u32 = 0
+}
+
+pub fn vk_create_descriptor_update_template(
+    mut dev: VulkanDevice,
+    info: DescriptorUpdateTemplateCreateInfo,
+) -> vulkan_types.VkDescriptorUpdateTemplate fails { vulkan_types.VkError } {
+    if info.flags != 0u32 {
+        fail .InvalidArgument
+    }
+    if info.template_type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET {
+        if info.descriptor_set_layout.raw != vulkan_types.VK_NULL_HANDLE {
+            let _ = dev.set_layouts.validate(info.descriptor_set_layout.raw)?
+        }
+    } else if info.template_type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR {
+        let _ = dev.pipeline_layouts.validate(info.pipeline_layout.raw)?
+    } else {
+        fail .InvalidArgument
+    }
+    let copied: Vec<vulkan_types.VkDescriptorUpdateTemplateEntry> = Vec.with_capacity(info.entries.len())
+    for i in 0u64..info.entries.len() {
+        copied.push(info.entries[i])
+    }
+    let raw = dev.update_templates.insert(DescriptorUpdateTemplateObj {
+        entries: move copied
+        template_type: info.template_type
+        descriptor_set_layout: info.descriptor_set_layout
+        pipeline_bind_point: info.pipeline_bind_point
+        pipeline_layout: info.pipeline_layout
+        set: info.set
+    })?
+    vulkan_types.VkDescriptorUpdateTemplate { raw }
+}
+
+pub fn vk_destroy_descriptor_update_template(
+    mut dev: VulkanDevice,
+    template: vulkan_types.VkDescriptorUpdateTemplate,
+) fails { vulkan_types.VkError } {
+    if template.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.update_templates.remove_checked(template.raw)?
+}
+
+// ---------------------------------------------------------------------------
+// `VK_KHR_deferred_host_operations` (synchronous completion semantics)
+// ---------------------------------------------------------------------------
+
+/// Owned `VkDeferredOperationKHR` record (all operations complete synchronously).
+@derive(Copy, Default, Eq, Show)
+pub struct DeferredOperationObj {
+    pub completed: bool = true
+    pub result: i32 = vulkan_types.VK_SUCCESS
+}
+
+pub fn vk_create_deferred_operation_khr(
+    mut dev: VulkanDevice,
+) -> vulkan_types.VkDeferredOperationKHR fails { vulkan_types.VkError } {
+    let raw = dev.deferred_operations.insert(DeferredOperationObj {
+        completed: true
+        result: vulkan_types.VK_SUCCESS
+    })?
+    vulkan_types.VkDeferredOperationKHR { raw }
+}
+
+pub fn vk_destroy_deferred_operation_khr(
+    mut dev: VulkanDevice,
+    op: vulkan_types.VkDeferredOperationKHR,
+) fails { vulkan_types.VkError } {
+    if op.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.deferred_operations.remove_checked(op.raw)?
+}
+
+/// Return `0` when the deferred operation is complete (no further worker threads needed).
+pub fn vk_get_deferred_operation_max_concurrency_khr(
+    dev: VulkanDevice,
+    op: vulkan_types.VkDeferredOperationKHR,
+) -> u32 fails { vulkan_types.VkError } {
+    let o = dev.deferred_operations.get_checked_view(op.raw)?
+    if o.completed { 0u32 } else { 1u32 }
+}
+
+/// Return `VK_SUCCESS` (or recorded result) once complete, else `VK_NOT_READY`.
+pub fn vk_get_deferred_operation_result_khr(
+    dev: VulkanDevice,
+    op: vulkan_types.VkDeferredOperationKHR,
+) -> vulkan_types.VkResult fails { vulkan_types.VkError } {
+    let o = dev.deferred_operations.get_checked_view(op.raw)?
+    if o.completed { vk_result(o.result) } else { vk_result(vulkan_types.VK_NOT_READY) }
+}
+
+/// Join a deferred operation; returns `VK_SUCCESS` immediately since operations complete synchronously.
+pub fn vk_deferred_operation_join_khr(
+    dev: VulkanDevice,
+    op: vulkan_types.VkDeferredOperationKHR,
+) -> vulkan_types.VkResult fails { vulkan_types.VkError } {
+    let _ = dev.deferred_operations.validate(op.raw)?
+    vk_success()
+}
+
+// ---------------------------------------------------------------------------
+// `VK_KHR_sampler_ycbcr_conversion` / Vulkan 1.1
+// ---------------------------------------------------------------------------
+
+/// Owned `VkSamplerYcbcrConversion` metadata record (48 B, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct SamplerYcbcrConversionObj {
+    pub format: u32 = 0
+    pub ycbcr_model: u32 = 0
+    pub ycbcr_range: u32 = 0
+    pub x_chroma_offset: u32 = 0
+    pub y_chroma_offset: u32 = 0
+    pub chroma_filter: u32 = 0
+    pub force_explicit_reconstruction: bool = false
+}
+
+pub fn vk_create_sampler_ycbcr_conversion(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkSamplerYcbcrConversionCreateInfo,
+) -> vulkan_types.VkSamplerYcbcrConversion fails { vulkan_types.VkError } {
+    let raw = dev.ycbcr_conversions.insert(SamplerYcbcrConversionObj {
+        format: info.format
+        ycbcr_model: info.ycbcr_model
+        ycbcr_range: info.ycbcr_range
+        x_chroma_offset: info.x_chroma_offset
+        y_chroma_offset: info.y_chroma_offset
+        chroma_filter: info.chroma_filter
+        force_explicit_reconstruction: info.force_explicit_reconstruction != 0u32
+    })?
+    vulkan_types.VkSamplerYcbcrConversion { raw }
+}
+
+pub fn vk_destroy_sampler_ycbcr_conversion(
+    mut dev: VulkanDevice,
+    conversion: vulkan_types.VkSamplerYcbcrConversion,
+) fails { vulkan_types.VkError } {
+    if conversion.raw == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let _ = dev.ycbcr_conversions.remove_checked(conversion.raw)?
+}
+
+// ---------------------------------------------------------------------------
+// Device group, image format properties, and tool properties
+// ---------------------------------------------------------------------------
+
+/// `VK_KHR_device_group` / Vulkan 1.1 `vkGetDeviceGroupPeerMemoryFeatures`.
+pub fn vk_get_device_group_peer_memory_features(
+    _dev: VulkanDevice,
+    heap_index: u32,
+    local_device_index: u32,
+    remote_device_index: u32,
+) -> u32 fails { vulkan_types.VkError } {
+    if heap_index != 0u32 || local_device_index != 0u32 || remote_device_index != 0u32 {
+        fail .InvalidArgument
+    }
+    VK_PEER_MEMORY_FEATURE_ALL_LOCAL
+}
+
+/// Safe pointer-free `VkPhysicalDeviceGroupProperties` entry.
+pub struct PhysicalDeviceGroupInfo {
+    pub physical_devices: Vec<vulkan_types.VkPhysicalDevice>
+    pub subset_allocation: bool
+}
+
+/// `vkEnumeratePhysicalDeviceGroups`: reports one single-device group for physical device 0.
+pub fn vk_enumerate_physical_device_groups(inst: VulkanInstance) -> Vec<PhysicalDeviceGroupInfo> {
+    let pds = vk_enumerate_physical_devices(inst)
+    if pds.is_empty() {
+        return []
+    }
+    [
+        PhysicalDeviceGroupInfo {
+            physical_devices: [pds[0]]
+            subset_allocation: false
+        }
+    ]
+}
+
+/// `vkGetPhysicalDeviceImageFormatProperties` (returns `VK_ERROR_FORMAT_NOT_SUPPORTED`
+/// when `format` cannot back `(image_type, tiling, usage, flags)` on `pd`).
+pub fn vk_get_physical_device_image_format_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+    format: u32,
+    image_type: u32,
+    tiling: u32,
+    usage: u32,
+    flags: u32,
+) -> vulkan_types.VkImageFormatProperties needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    let fp = build_format_properties(p.mtl, p.config, format)
+    let feats = if tiling == vulkan_types.VK_IMAGE_TILING_LINEAR {
+        fp.linear_tiling_features
+    } else if tiling == vulkan_types.VK_IMAGE_TILING_OPTIMAL {
+        fp.optimal_tiling_features
+    } else {
+        fail err_format_not_supported()
+    }
+    if feats == 0u32 {
+        fail err_format_not_supported()
+    }
+    if (flags & vulkan_types.VK_IMAGE_CREATE_DISJOINT_BIT) != 0u32 {
+        fail err_format_not_supported()
+    }
+    if (usage & vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT) != 0u32
+        && (feats & vulkan_types.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0u32 {
+        fail err_format_not_supported()
+    }
+    if (usage & vulkan_types.VK_IMAGE_USAGE_STORAGE_BIT) != 0u32
+        && (feats & vulkan_types.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0u32 {
+        fail err_format_not_supported()
+    }
+    if (usage & vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u32
+        && (feats & vulkan_types.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0u32 {
+        fail err_format_not_supported()
+    }
+    if (usage & vulkan_types.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u32
+        && (feats & vulkan_types.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u32 {
+        fail err_format_not_supported()
+    }
+    let props = build_physical_device_properties(p.mtl)
+    let (ext, mips, layers, samples): (vulkan_types.VkExtent3D, u32, u32, u32) = match image_type {
+        0 => (
+            vulkan_types.VkExtent3D { width: props.limits.max_image_dimension_1d, height: 1u32, depth: 1u32 },
+            15u32, props.limits.max_image_array_layers, vulkan_types.VK_SAMPLE_COUNT_1_BIT,
+        )
+        1 => {
+            let sm = if tiling == vulkan_types.VK_IMAGE_TILING_OPTIMAL
+                && !vulkan_types.vk_is_compressed(format)
+                && (flags & vulkan_types.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0u32 {
+                props.limits.sampled_image_color_sample_counts
+            } else {
+                vulkan_types.VK_SAMPLE_COUNT_1_BIT
+            }
+            (
+                vulkan_types.VkExtent3D {
+                    width: props.limits.max_image_dimension_2d
+                    height: props.limits.max_image_dimension_2d
+                    depth: 1u32
+                },
+                15u32, props.limits.max_image_array_layers, sm,
+            )
+        }
+        2 => (
+            vulkan_types.VkExtent3D {
+                width: props.limits.max_image_dimension_3d
+                height: props.limits.max_image_dimension_3d
+                depth: props.limits.max_image_dimension_3d
+            },
+            12u32, 1u32, vulkan_types.VK_SAMPLE_COUNT_1_BIT,
+        )
+        _ => fail .InvalidArgument
+    }
+    vulkan_types.VkImageFormatProperties {
+        max_extent: ext
+        max_mip_levels: mips
+        max_array_layers: layers
+        sample_counts: samples
+        max_resource_size: p.mtl.dev.max_buffer_length()
+    }
+}
+
+/// `vkGetPhysicalDeviceToolProperties`: no profiling/validation layers attached (empty list).
+pub fn vk_get_physical_device_tool_properties(
+    inst: VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> Vec<str> fails { vulkan_types.VkError } {
+    let _ = inst.physical_devices.validate(pd.raw)?
+    []
+}

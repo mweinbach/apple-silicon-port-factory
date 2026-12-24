@@ -28,6 +28,11 @@ priv fn val_expr(m: SpvModule, ctx: EmitCtx, fs: FuncEmitState, id: u32, op: u32
     if map_get_str(fs.image_exprs, valid) is .Some(ie) {
         return ie
     }
+    if map_get_u32(m.val_types, valid) is .Some(vtid) && bda_pointee_of(m, vtid).is_some() {
+        if map_get_u64(fs.ptr_idx, valid) is .Some(pi) {
+            return bda_addr_expr(valid, fs.ptrs[pi])
+        }
+    }
     if m.const_idx.contains(valid) {
         let lit = format_const_id(m, ctx.regs, valid)?
         if lit.starts_with("-") {
@@ -126,7 +131,7 @@ priv fn emit_def(
         fs.body.push("${indent}v_$id = $expr;\n")
     } else {
         let msl_ty = format_msl_type(m, ctx.regs, ty)?
-        let kw = if is_mut { "" } else { "const " }
+        let kw = if is_mut || msl_ty.ends_with("*") { "" } else { "const " }
         fs.body.push("${indent}${kw}${msl_ty} v_$id = $expr;\n")
         if !fs.used_ids.contains(id) {
             fs.body.push("${indent}(void)v_$id;\n")
@@ -134,11 +139,17 @@ priv fn emit_def(
     }
 }
 
-priv fn get_ptr(fs: FuncEmitState, id: u32, op: u32) -> PtrExpr fails { SpirvMslError } {
-    match map_get_u64(fs.ptr_idx, id) {
-        .Some(pi) => clone_ptr(fs.ptrs[pi])
-        .None => fail err_invalid("operand %$id in op $op is not a known pointer")
+priv fn get_ptr(m: SpvModule, fs: FuncEmitState, id: u32, op: u32) -> PtrExpr fails { SpirvMslError } {
+    if map_get_u64(fs.ptr_idx, id) is .Some(pi) {
+        return clone_ptr(fs.ptrs[pi])
     }
+    if map_get_u32(m.val_types, id) is .Some(tid) {
+        if bda_pointee_of(m, tid) is .Some(pointee) {
+            let base_e = if m.const_idx.contains(id) { "nullptr" } else { "v_$id" }
+            return make_bda_ptr("(*$base_e)", pointee, false)
+        }
+    }
+    fail err_invalid("operand %$id in op $op is not a known pointer")
 }
 
 priv fn clone_ptr(p: PtrExpr) -> PtrExpr {
@@ -153,9 +164,13 @@ priv fn clone_ptr(p: PtrExpr) -> PtrExpr {
         builtin_cast: p.builtin_cast.clone()
         root_var: p.root_var
         sampled_image_smp: p.sampled_image_smp.clone()
+        rq_state_expr: p.rq_state_expr.clone()
         is_depth_image: p.is_depth_image
         is_stage_struct: p.is_stage_struct
         is_helper_invocation: p.is_helper_invocation
+        subgroup_mask_kind: p.subgroup_mask_kind
+        desc_array_mode: p.desc_array_mode
+        is_desc_array_elem: p.is_desc_array_elem
         last_struct_id: p.last_struct_id
         last_member_idx: p.last_member_idx
     }
@@ -222,11 +237,30 @@ priv fn lower_inst(
         let res_id = w[2]
         let ptr_id = check_id(m.bound, w[3], op)?
         validate_memory_access(w, 4, op)?
-        let p = get_ptr(fs, ptr_id, op)?
+        let p = get_ptr(m, fs, ptr_id, op)?
         let pti = get_type_idx(m, res_ty)?
         if p.is_helper_invocation {
             emit_def(m, ctx, mut fs, indent, res_id, res_ty, "simd_is_helper_thread()", false)?
             return
+        }
+        if p.subgroup_mask_kind != 0u8 {
+            let (bit, call): (u8, str) = match p.subgroup_mask_kind {
+                1u8 => (1u8, "spv_sg_eq_mask(spv_sg_lane)")
+                2u8 => (8u8, "spv_sg_ge_mask(spv_sg_lane)")
+                3u8 => (16u8, "spv_sg_gt_mask(spv_sg_lane)")
+                4u8 => (4u8, "spv_sg_le_mask(spv_sg_lane)")
+                _ => (2u8, "spv_sg_lt_mask(spv_sg_lane)")
+            }
+            ctx.helpers.need_sg_mask_bits = ctx.helpers.need_sg_mask_bits | bit
+            let expr = match p.builtin_cast {
+                .Some(cast_ty) => "$cast_ty($call)"
+                .None => call
+            }
+            emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+            return
+        }
+        if m.types[pti].kind is .RayQueryKHR {
+            fail err_unsupported(op, "OpLoad of OpTypeRayQueryKHR is not allowed")
         }
         if m.types[pti].kind is .SampledImage { image_type } {
             let .Some(smp) = p.sampled_image_smp else {
@@ -242,7 +276,7 @@ priv fn lower_inst(
             fs.sampled_img_idx.insert(res_id, si)
             return
         }
-        if m.types[pti].kind is .Image { .. } | .Sampler {
+        if m.types[pti].kind is .Image { .. } | .Sampler | .AccelerationStructureKHR {
             fs.image_exprs.insert(res_id, p.expr)
             if p.is_depth_image {
                 let _ = fs.image_is_depth.insert(res_id)
@@ -273,6 +307,9 @@ priv fn lower_inst(
             p.expr
         }
         emit_def(m, ctx, mut fs, indent, res_id, res_ty, expr, false)?
+        if bda_pointee_of(m, res_ty) is .Some(pt) {
+            set_ptr(mut fs, res_id, make_bda_ptr("(*v_$res_id)", pt, false))
+        }
         return
     }
 
@@ -281,7 +318,10 @@ priv fn lower_inst(
         let ptr_id = check_id(m.bound, w[1], op)?
         let val_id = check_id(m.bound, w[2], op)?
         validate_memory_access(w, 3, op)?
-        let p = get_ptr(fs, ptr_id, op)?
+        let p = get_ptr(m, fs, ptr_id, op)?
+        if is_ray_query_type(m, p.pointee_ty) {
+            fail err_unsupported(op, "OpStore to OpTypeRayQueryKHR is not allowed")
+        }
         if p.read_only {
             fail err_invalid("OpStore to read-only pointer %$ptr_id")
         }
@@ -311,13 +351,25 @@ priv fn lower_inst(
         return
     }
 
-    if op == spirv_decode.Op.ACCESS_CHAIN || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN {
-        req_min(w, 4, op)?
+    if op == spirv_decode.Op.ACCESS_CHAIN
+        || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+        || op == SpvOp.PTR_ACCESS_CHAIN
+        || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+    {
+        let is_ptr_ac = op == SpvOp.PTR_ACCESS_CHAIN || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+        req_min(w, if is_ptr_ac { 5u64 } else { 4u64 }, op)?
         let res_id = w[2]
         let base_id = check_id(m.bound, w[3], op)?
-        let cur = get_ptr(fs, base_id, op)?
+        let cur = get_ptr(m, fs, base_id, op)?
         let host_shared = is_host_shared_sc(cur.storage_class)
-        for ai in 4u64..w.len() {
+        let first_idx: u64 = if is_ptr_ac { 5u64 } else { 4u64 }
+        if is_ptr_ac {
+            let elem_id = check_id(m.bound, w[4], op)?
+            let elem_e = val_expr(m, ctx, fs, elem_id, op)?
+            let base_ty = val_type_of(m, base_id, op)?
+            apply_ptr_element_offset(m, ctx, mut cur, base_ty, elem_e, op)?
+        }
+        for ai in first_idx..w.len() {
             let idx_id = check_id(m.bound, w[ai], op)?
             let cti = get_type_idx(m, cur.pointee_ty)?
             match m.types[cti].kind {
@@ -365,15 +417,35 @@ priv fn lower_inst(
                 .Array { elem, .. } | .RuntimeArray { elem } => {
                     let ie = val_expr(m, ctx, fs, idx_id, op)?
                     let arr_ty = cur.pointee_ty
-                    cur.expr.push("[$ie]")
                     let elem_packed = false
-                    if host_shared {
-                        if map_get_u64(ctx.regs.strided_array_idx, arr_ty) is .Some(sai) {
-                            let info = ctx.regs.strided_arrays[sai]
-                            if info.needs_wrapper {
-                                cur.expr.push(".val")
+                    if cur.desc_array_mode == 1u8 {
+                        cur.expr.push("[$ie]")
+                        if cur.sampled_image_smp is .Some(smp_base) {
+                            cur.sampled_image_smp = .Some("$smp_base[$ie]")
+                        }
+                        cur.desc_array_mode = 0u8
+                    } else if cur.desc_array_mode == 2u8 {
+                        let base_expr = cur.expr.clone()
+                        cur.expr = "$base_expr[$ie].val"
+                        let eti = get_type_idx(m, elem)?
+                        if m.types[eti].kind is .SampledImage { .. } {
+                            cur.sampled_image_smp = .Some("$base_expr[$ie].smp")
+                        }
+                        cur.desc_array_mode = 0u8
+                    } else if cur.desc_array_mode == 3u8 {
+                        cur.expr = "(*${cur.expr}[$ie].ptr)"
+                        cur.desc_array_mode = 0u8
+                        cur.is_desc_array_elem = true
+                    } else {
+                        cur.expr.push("[$ie]")
+                        if host_shared {
+                            if map_get_u64(ctx.regs.strided_array_idx, arr_ty) is .Some(sai) {
+                                let info = ctx.regs.strided_arrays[sai]
+                                if info.needs_wrapper {
+                                    cur.expr.push(".val")
+                                }
+                                elem_packed = info.elem_packed
                             }
-                            elem_packed = info.elem_packed
                         }
                     }
                     cur.pointee_ty = elem
@@ -418,7 +490,10 @@ priv fn lower_inst(
         let res_id = w[2]
         let ptr_id = check_id(m.bound, w[3], op)?
         let member_idx = w[4]
-        let p = get_ptr(fs, ptr_id, op)?
+        let p = get_ptr(m, fs, ptr_id, op)?
+        if p.is_desc_array_elem {
+            fail err_unsupported(op, "OpArrayLength on a descriptor-array SSBO requires per-descriptor buffer sizes")
+        }
         let .Some(ri) = map_get_u64(ctx.resource_idx, p.root_var) else {
             fail err_unsupported(op, "OpArrayLength requires a direct storage buffer struct pointer")
         }
@@ -495,17 +570,55 @@ priv fn lower_inst(
         return
     }
 
+    if op == SpvOp.CONVERT_U_TO_PTR
+        || op == SpvOp.CONVERT_PTR_TO_U
+        || op == SpvOp.PTR_EQUAL
+        || op == SpvOp.PTR_NOT_EQUAL
+    {
+        lower_bda_op(m, ctx, mut fs, indent, op, w)?
+        return
+    }
+
+    if op == spirv_decode.Op.BITCAST && w.len() >= 4 {
+        let src_ty = val_type_of(m, check_id(m.bound, w[3], op)?, op)?
+        let res_ty = w[1]
+        let sti = get_type_idx(m, src_ty)?
+        let rti = get_type_idx(m, res_ty)?
+        if (m.types[sti].kind is .Pointer { .. }) || (m.types[rti].kind is .Pointer { .. }) {
+            lower_bda_op(m, ctx, mut fs, indent, op, w)?
+            return
+        }
+    }
+
+    if is_subgroup_op(op) {
+        let expr = lower_subgroup_op(m, mut ctx, fs, op, w)?
+        emit_def(m, ctx, mut fs, indent, w[2], w[1], expr, false)?
+        return
+    }
+
+    if is_ray_query_op(op) {
+        lower_ray_query_op(m, mut ctx, mut fs, indent, op, w)?
+        return
+    }
+
     if op == spirv_decode.Op.CONTROL_BARRIER {
         req_exact(w, 4, op)?
         let exec = const_u32_val(m, check_id(m.bound, w[1], op)?)?
         let _mem = const_u32_val(m, check_id(m.bound, w[2], op)?)?
         let sem = const_u32_val(m, check_id(m.bound, w[3], op)?)?
-        if exec != spirv_decode.Scope.WORKGROUP {
-            fail err_unsupported(op, "OpControlBarrier requires Workgroup execution scope (got $exec)")
-        }
         let flags = format_spv_mem_flags(sem)
-        fs.body.push("${indent}threadgroup_barrier($flags);\n")
-        return
+        if exec == spirv_decode.Scope.WORKGROUP {
+            fs.body.push("${indent}threadgroup_barrier($flags);\n")
+            return
+        }
+        if exec == spirv_decode.Scope.SUBGROUP {
+            if ctx.stage != .Compute && ctx.stage != .Fragment {
+                fail err_unsupported(op, "Subgroup OpControlBarrier is only supported in compute and fragment shaders in MSL")
+            }
+            fs.body.push("${indent}simdgroup_barrier($flags);\n")
+            return
+        }
+        fail err_unsupported(op, "OpControlBarrier requires Workgroup or Subgroup execution scope (got $exec)")
     }
 
     if op == spirv_decode.Op.MEMORY_BARRIER {
@@ -545,10 +658,20 @@ priv fn lower_inst(
             if !first { call.push(", ") }
             if map_get_u64(fs.ptr_idx, aid) is .Some(pi) {
                 let p = fs.ptrs[pi]
-                if p.is_packed || p.is_row_major || p.is_stage_struct {
-                    fail err_unsupported(op, "passing packed/row-major/stage-block pointer %$aid to helper function")
+                if p.storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER {
+                    if p.is_packed || p.is_row_major {
+                        fail err_unsupported(op, "passing packed/row-major BDA pointer %$aid to helper function")
+                    }
+                    call.push(bda_addr_expr(aid, p))
+                } else {
+                    if p.is_packed || p.is_row_major || p.is_stage_struct {
+                        fail err_unsupported(op, "passing packed/row-major/stage-block pointer %$aid to helper function")
+                    }
+                    call.push(p.expr)
+                    if p.rq_state_expr is .Some(st) {
+                        call.push(", $st")
+                    }
                 }
-                call.push(p.expr)
             } else {
                 call.push(val_expr(m, ctx, fs, aid, op)?)
             }
@@ -582,6 +705,21 @@ priv fn lower_inst(
         if ctx.uses_buffer_sizes {
             if !first { call.push(", ") }
             call.push("spv_buf_sizes")
+            first = false
+        }
+        if ctx.needs_sg_lane {
+            if !first { call.push(", ") }
+            call.push("spv_sg_lane")
+            first = false
+        }
+        if ctx.needs_sg_size {
+            if !first { call.push(", ") }
+            call.push("spv_sg_size")
+            first = false
+        }
+        if ctx.needs_frag_coord {
+            if !first { call.push(", ") }
+            call.push("spv_frag_coord")
         }
         call.push(")")
         let rti = get_type_idx(m, res_ty)?
@@ -878,7 +1016,7 @@ priv fn image_type_is_depth(m: SpvModule, img_ty: u32) -> bool {
 
 priv fn coord_dim_count(dim: u32) -> u32 fails { SpirvMslError } {
     if dim == spirv_decode.Dim.DIM_1D || dim == spirv_decode.Dim.BUFFER { return 1u32 }
-    if dim == spirv_decode.Dim.DIM_2D { return 2u32 }
+    if dim == spirv_decode.Dim.DIM_2D || dim == spirv_decode.Dim.SUBPASS_DATA { return 2u32 }
     if dim == spirv_decode.Dim.DIM_3D || dim == spirv_decode.Dim.CUBE { return 3u32 }
     fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported image dimension $dim")
 }
@@ -1145,11 +1283,30 @@ priv fn lower_image_op(
         let img_e = val_expr(m, ctx, fs, img_id, op)?
         let img_ty = val_type_of(m, img_id, op)?
         let iti = get_type_idx(m, img_ty)?
-        let (dim, arrayed, is_depth) = match m.types[iti].kind {
-            .Image { dim, arrayed, depth, .. } => (dim, arrayed, depth == 1u32 || fs.image_is_depth.contains(img_id))
+        let (dim, arrayed, ms, is_depth) = match m.types[iti].kind {
+            .Image { dim, arrayed, ms, depth, .. } => (dim, arrayed, ms, depth == 1u32 || fs.image_is_depth.contains(img_id))
             _ => fail err_invalid("image operand %$img_id is not OpTypeImage")
         }
-        let (coord_e, layer_opt) = split_coord(m, ctx, fs, w[4], dim, arrayed, true, op)?
+        let is_subpass = dim == spirv_decode.Dim.SUBPASS_DATA
+        if is_subpass && op != spirv_decode.Op.IMAGE_READ {
+            fail err_unsupported(op, "SubpassData input attachments only support OpImageRead")
+        }
+        let (coord_e, layer_opt): (str, Option<str>) = if is_subpass {
+            let ce = val_expr(m, ctx, fs, w[4], op)?
+            let total_n = vec_count_of(m, val_type_of(m, w[4], op)?)?
+            let rel_raw = if total_n == 2u32 { ce.clone() } else { "$ce.xy" }
+            let lyr: Option<str> = if arrayed {
+                if total_n <= 2u32 {
+                    fail err_invalid("arrayed SubpassData coordinate lacks layer component in op $op")
+                }
+                .Some("uint($ce.z)")
+            } else {
+                .None
+            }
+            ("uint2(int2(spv_frag_coord.xy) + int2($rel_raw))", lyr)
+        } else {
+            split_coord(m, ctx, fs, w[4], dim, arrayed, true, op)?
+        }
         let mask = if w.len() > 5 { w[5] } else { 0u32 }
         let pos: u64 = 6
         let lod_opt: Option<str> = .None
@@ -1170,7 +1327,13 @@ priv fn lower_image_op(
         }
         let call = "$img_e.read($coord_e"
         if layer_opt is .Some(l) { call.push(", $l") }
-        if dim != spirv_decode.Dim.DIM_1D && dim != spirv_decode.Dim.BUFFER {
+        if is_subpass && ms {
+            let s_arg = match sample_opt {
+                .Some(s) => "uint($s)"
+                .None => "0u"
+            }
+            call.push(", $s_arg")
+        } else if dim != spirv_decode.Dim.DIM_1D && dim != spirv_decode.Dim.BUFFER {
             if lod_opt is .Some(l) { call.push(", uint($l)") }
             if sample_opt is .Some(s) { call.push(", uint($s)") }
         }
@@ -1189,6 +1352,9 @@ priv fn lower_image_op(
         let (sampled_type, dim, arrayed) = match m.types[iti].kind {
             .Image { sampled_type, dim, arrayed, .. } => (sampled_type, dim, arrayed)
             _ => fail err_invalid("OpImageWrite operand %$img_id is not OpTypeImage")
+        }
+        if dim == spirv_decode.Dim.SUBPASS_DATA {
+            fail err_unsupported(op, "SubpassData input attachments are read-only")
         }
         if w.len() > 4 && w[4] != 0u32 {
             fail err_unsupported(op, "OpImageWrite with non-zero ImageOperands ${w[4]}")
@@ -1281,7 +1447,7 @@ priv fn lower_atomic_op(
     if (sem & ordering_mask) != 0u32 {
         fail err_unsupported(op, "MSL atomics only support memory_order_relaxed (semantics $sem)")
     }
-    let p = get_ptr(fs, ptr_id, op)?
+    let p = get_ptr(m, fs, ptr_id, op)?
     if p.read_only && !is_load {
         fail err_invalid("atomic write to read-only pointer %$ptr_id")
     }
@@ -1289,6 +1455,7 @@ priv fn lower_atomic_op(
         "threadgroup"
     } else if p.storage_class == spirv_decode.StorageClass.STORAGE_BUFFER
         || p.storage_class == spirv_decode.StorageClass.UNIFORM
+        || p.storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
     {
         "device"
     } else {

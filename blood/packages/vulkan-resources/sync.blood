@@ -329,6 +329,200 @@ pub fn vk_wait_for_fences(
 }
 
 // ---------------------------------------------------------------------------
+// Unlocked wait helpers (retain `SharedEvent` handles so caller can drop mutex)
+// ---------------------------------------------------------------------------
+
+/// Retained wait target referencing a GPU `SharedEvent` snapshot safe to await
+/// after releasing the `VulkanDevice` / `VulkanBridgeState` mutex.
+pub struct FenceWaitTarget {
+    priv event: metal_core.sync.SharedEvent
+    pub target: u64
+    pub armed: bool
+}
+
+/// Batch of retained `VkFence` (or timeline semaphore) wait targets extracted
+/// under lock via `take_fence_wait_targets` and consumed unlocked via
+/// `wait_fences_unlocked` (or discarded via `.close()`).
+pub struct FenceWaitBatch {
+    priv items: Vec<FenceWaitTarget>
+    pub fences: Vec<vulkan_types.VkFence>
+    pub wait_all: bool
+    pub has_unarmed: bool
+}
+
+pub fn FenceWaitBatch.is_empty(b: FenceWaitBatch) -> bool {
+    b.items.is_empty()
+}
+
+pub fn FenceWaitBatch.len(b: FenceWaitBatch) -> u64 {
+    b.items.len()
+}
+
+/// Release all retained `SharedEvent` handles inside `b` without waiting.
+pub fn FenceWaitBatch.close(move b: FenceWaitBatch) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..b.items.len() {
+        metal_core.sync.SharedEvent.close(move b.items[i].event)
+    }
+}
+
+/// Snapshot and retain `SharedEvent` wait targets for `fences` so the caller
+/// can drop its mutex around `wait_fences_unlocked`. Pair a successful wait
+/// with `finish_fence_wait` after re-acquiring the device lock to resolve any
+/// deferred swapchain-acquire dependencies.
+pub fn take_fence_wait_targets(
+    dev: VulkanDevice,
+    fences: [vulkan_types.VkFence],
+    wait_all: bool,
+) -> FenceWaitBatch needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    let items: Vec<FenceWaitTarget> = Vec.with_capacity(fences.len())
+    let handles: Vec<vulkan_types.VkFence> = Vec.with_capacity(fences.len())
+    let has_unarmed = false
+    for i in 0u64..fences.len() {
+        let fh = fences[i]
+        let f_res = try dev.fences.get_checked_view(fh.raw)
+        match f_res {
+            .Ok(f) => {
+                if !f.submitted {
+                    has_unarmed = true
+                    items.push(FenceWaitTarget { event: f.mtl.share(), target: 0u64, armed: false })
+                } else if f.pending_dep is .Some(dep) {
+                    items.push(FenceWaitTarget { event: dep.event.share(), target: dep.target, armed: true })
+                } else {
+                    items.push(FenceWaitTarget { event: f.mtl.share(), target: f.target, armed: true })
+                }
+                handles.push(fh)
+            }
+            .Err(e) => {
+                for k in 0u64..items.len() {
+                    metal_core.sync.SharedEvent.close(move items[k].event)
+                }
+                fail e
+            }
+        }
+    }
+    FenceWaitBatch {
+        items: move items
+        fences: move handles
+        wait_all: wait_all
+        has_unarmed: has_unarmed
+    }
+}
+
+/// Await a `FenceWaitBatch` without holding `VulkanDevice`, releasing all
+/// retained `SharedEvent` handles before returning (even on error or timeout).
+pub fn wait_fences_unlocked(
+    move batch: FenceWaitBatch,
+    timeout_ns: u64,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let wait_all = batch.wait_all
+    let raw_items: Vec<WaitItem> = Vec.with_capacity(batch.items.len())
+    for i in 0u64..batch.items.len() {
+        let it = batch.items[i]
+        raw_items.push(WaitItem { event: it.event, target: it.target, armed: it.armed })
+    }
+    let res = try wait_on_items(raw_items, wait_all, timeout_ns)
+    batch.close()
+    res?
+}
+
+/// Resolve any deferred swapchain-acquire dependencies on `fences` after
+/// `wait_fences_unlocked` succeeds (ignores handles already destroyed).
+pub fn finish_fence_wait(
+    mut dev: VulkanDevice,
+    fences: [vulkan_types.VkFence],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..fences.len() {
+        let _ = (try fence_poll_and_resolve(mut dev, fences[i])).ok()
+    }
+}
+
+/// Snapshot and retain timeline-semaphore wait targets for unlocked waiting.
+pub fn take_semaphore_wait_targets(
+    dev: VulkanDevice,
+    semaphores: [vulkan_types.VkSemaphore],
+    values: [u64],
+    flags: u32,
+) -> FenceWaitBatch needs { port_metal4.Metal4Ffi } fails { vulkan_types.VkError } {
+    if (flags & (std.u32.MAX ^ vulkan_types.VK_SEMAPHORE_WAIT_ANY_BIT)) != 0 {
+        fail .InvalidArgument
+    }
+    if semaphores.len() != values.len() {
+        fail .InvalidArgument
+    }
+    let items: Vec<FenceWaitTarget> = Vec.with_capacity(semaphores.len())
+    for i in 0u64..semaphores.len() {
+        let s_res = try dev.semaphores.get_checked_view(semaphores[i].raw)
+        match s_res {
+            .Ok(s) => {
+                if !s.is_timeline {
+                    for k in 0u64..items.len() {
+                        metal_core.sync.SharedEvent.close(move items[k].event)
+                    }
+                    fail .InvalidArgument
+                }
+                items.push(FenceWaitTarget { event: s.mtl.share(), target: values[i], armed: true })
+            }
+            .Err(e) => {
+                for k in 0u64..items.len() {
+                    metal_core.sync.SharedEvent.close(move items[k].event)
+                }
+                fail e
+            }
+        }
+    }
+    FenceWaitBatch {
+        items: move items
+        fences: []
+        wait_all: (flags & vulkan_types.VK_SEMAPHORE_WAIT_ANY_BIT) == 0
+        has_unarmed: false
+    }
+}
+
+/// Batch of retained queue-timeline wait targets for unlocked `vkQueueWaitIdle`
+/// or `vkDeviceWaitIdle`.
+pub struct IdleWaitBatch {
+    priv items: Vec<FenceWaitTarget>
+    pub queues: Vec<vulkan_types.VkQueue>
+    pub device_lost: bool
+}
+
+pub fn IdleWaitBatch.is_empty(b: IdleWaitBatch) -> bool {
+    b.items.is_empty()
+}
+
+pub fn IdleWaitBatch.len(b: IdleWaitBatch) -> u64 {
+    b.items.len()
+}
+
+/// Release all retained `SharedEvent` handles inside `b` without waiting.
+pub fn IdleWaitBatch.close(move b: IdleWaitBatch) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..b.items.len() {
+        metal_core.sync.SharedEvent.close(move b.items[i].event)
+    }
+}
+
+/// Wait unlocked until every queue timeline in `batch` reaches its captured
+/// sequence number (or `timeout_ns` expires). Releases all retained handles
+/// before returning. Returns `VK_ERROR_DEVICE_LOST` if any queue was lost.
+pub fn wait_idle_unlocked(
+    move batch: IdleWaitBatch,
+    timeout_ns: u64,
+) -> vulkan_types.VkResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if batch.device_lost {
+        batch.close()
+        fail err_device_lost()
+    }
+    let raw_items: Vec<WaitItem> = Vec.with_capacity(batch.items.len())
+    for i in 0u64..batch.items.len() {
+        let it = batch.items[i]
+        raw_items.push(WaitItem { event: it.event, target: it.target, armed: it.armed })
+    }
+    let res = try wait_on_items(raw_items, true, timeout_ns)
+    batch.close()
+    res?
+}
+
+// ---------------------------------------------------------------------------
 // Binary and timeline `VkSemaphore`
 // ---------------------------------------------------------------------------
 

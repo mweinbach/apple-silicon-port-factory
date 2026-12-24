@@ -337,6 +337,131 @@ pub fn build_layout_binding_map(
     out
 }
 
+/// Build a deterministic `shader_types.Hash128` cache key for a translated
+/// SPIR-V stage `(words_hash, entry, stage, spec, binding_map)`.
+pub fn compute_stage_cache_key(
+    words_hash: shader_types.Hash128,
+    entry: str,
+    stage: u32,
+    spec: vulkan_shader_hub.SpecializationInfo,
+    binding_map: [spirv_msl.BindingMapEntry],
+) -> shader_types.Hash128 {
+    let kh = shader_types.KeyHasher.new("win32-vk-stage-v1")
+    kh.hash128(words_hash)
+    kh.str(entry)
+    kh.u32(stage)
+    kh.u32(DEFAULT_MSL_VERSION)
+    if (try vulkan_shader_hub.SpecializationInfo.hash_into(spec, mut kh)).is_err() {
+        kh.u32(spec.entries.len().to_u32())
+        kh.bytes(spec.data)
+    }
+    kh.u32(binding_map.len().to_u32())
+    for i in 0u64..binding_map.len() {
+        kh.u32(binding_map[i].set)
+        kh.u32(binding_map[i].binding)
+        kh.u32(binding_map[i].msl_index)
+    }
+    kh.finish()
+}
+
+/// Apply `vulkan_shader_hub` specialization constants, reflect updated workgroup
+/// size (`LocalSize` / `WorkgroupSize`), and translate to MSL 4.0.
+pub fn translate_spirv_with_spec(
+    words: [u32],
+    entry: str,
+    stage: u32,
+    spec: vulkan_shader_hub.SpecializationInfo,
+    binding_map: [spirv_msl.BindingMapEntry],
+) -> Result<(spirv_msl.MslTranslation, [u32; 3]), str> {
+    let patched: Vec<u32> = if spec.entries.is_empty() {
+        let copy: Vec<u32> = Vec.with_capacity(words.len())
+        for i in 0u64..words.len() { copy.push(words[i]) }
+        copy
+    } else {
+        match (try vulkan_shader_hub.apply_spec_constants(words, spec.entries, spec.data)) {
+            .Ok(w) => w
+            .Err(e) => return .Err(e.message())
+        }
+    }
+    let translated = translate_with_binding_map(patched, entry, stage, true, binding_map)?
+    let local_size = match resolve_exact_spirv_entry(patched, entry, stage) {
+        .Some(pair) => pair.1
+        .None => match (try vulkan_shader_hub.reflect_entry_point(patched, entry)) {
+            .Ok(ep) => ep.local_size ?? [1u32, 1u32, 1u32]
+            .Err(_) => [1u32, 1u32, 1u32]
+        }
+    }
+    .Ok((move translated, local_size))
+}
+
+/// Single pre-translated `(stage, entry) -> msl` override backed by
+/// `vulkan_shader_hub` (avoids double-translating on `ASPFVK01` cache hits or
+/// after specialization-constant patching).
+pub struct PretranslatedStage {
+    pub stage: u32
+    pub msl_entry: str
+    pub msl: str
+}
+
+priv layer SpirvHubPretranslatedLayer(
+    overrides: Vec<PretranslatedStage>,
+    binding_map: Vec<spirv_msl.BindingMapEntry>,
+): vulkan_pipeline.SpirvTranslator {
+    fn translate(words: [u32], entry: str, stage: u32) -> Result<str, str> {
+        for i in 0u64..overrides.len() {
+            if overrides[i].stage == stage && overrides[i].msl_entry == entry {
+                return .Ok(overrides[i].msl.clone())
+            }
+        }
+        match translate_with_binding_map(words, entry, stage, true, binding_map) {
+            .Ok(t) => .Ok(t.msl)
+            .Err(msg) => .Err(msg)
+        }
+    }
+}
+
+/// Compile compute pipelines using pre-translated `vulkan_shader_hub` MSL overrides.
+pub fn create_compute_pipelines_with_hub(
+    mut state: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [vulkan_pipeline.ComputePipelineCreateInfo],
+    move overrides: Vec<PretranslatedStage>,
+    move binding_map: Vec<spirv_msl.BindingMapEntry>,
+) -> Vec<vulkan_types.VkPipeline> needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    provide { SpirvHubPretranslatedLayer(overrides, binding_map) } {
+        vulkan_pipeline.vk_create_compute_pipelines(mut state, dev, cache, infos)?
+    }
+}
+
+/// Compile graphics pipelines using pre-translated `vulkan_shader_hub` MSL overrides.
+pub fn create_graphics_pipelines_with_hub(
+    mut state: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [vulkan_pipeline.GraphicsPipelineCreateInfo],
+    move overrides: Vec<PretranslatedStage>,
+    move binding_map: Vec<spirv_msl.BindingMapEntry>,
+) -> Vec<vulkan_types.VkPipeline> needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    provide { SpirvHubPretranslatedLayer(overrides, binding_map) } {
+        vulkan_pipeline.vk_create_graphics_pipelines(mut state, dev, cache, infos)?
+    }
+}
+
+/// Compile mesh pipelines using pre-translated `vulkan_shader_hub` MSL overrides.
+pub fn create_mesh_pipelines_with_hub(
+    mut state: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cache: vulkan_types.VkPipelineCache,
+    infos: [vulkan_pipeline.MeshPipelineCreateInfo],
+    move overrides: Vec<PretranslatedStage>,
+    move binding_map: Vec<spirv_msl.BindingMapEntry>,
+) -> Vec<vulkan_types.VkPipeline> needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    provide { SpirvHubPretranslatedLayer(overrides, binding_map) } {
+        vulkan_pipeline.vk_create_mesh_pipelines(mut state, dev, cache, infos)?
+    }
+}
+
 /// Compile compute pipelines using `SpirvMslLayer` (or `SpirvMslMappedLayer`
 /// when `binding_map` is non-empty).
 pub fn create_compute_pipelines_with_msl(

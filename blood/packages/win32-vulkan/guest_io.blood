@@ -52,13 +52,59 @@ pub const STYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_SPEC: u32 = 1_000_314
 pub const STYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS: u32 = 1_000_413_002
 pub const STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS: u32 = 1_000_413_003
 pub const STYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = vulkan_types.VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR
+pub const STYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2: u32 = 1_000_059_003
+pub const STYPE_IMAGE_FORMAT_PROPERTIES_2: u32 = 1_000_059_004
+pub const STYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES: u32 = 1_000_070_000
+pub const STYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT: u32 = 1_000_168_001
+pub const STYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR: u32 = 1_000_119_000
+pub const STYPE_SURFACE_CAPABILITIES_2_KHR: u32 = 1_000_119_001
+pub const STYPE_SURFACE_FORMAT_2_KHR: u32 = 1_000_119_002
+pub const STYPE_DEVICE_QUEUE_INFO_2: u32 = 1_000_145_003
+pub const STYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_002
+pub const STYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_004
+pub const STYPE_ATTACHMENT_DESCRIPTION_2: u32 = 1_000_109_000
+pub const STYPE_ATTACHMENT_REFERENCE_2: u32 = 1_000_109_001
+pub const STYPE_SUBPASS_DESCRIPTION_2: u32 = 1_000_109_002
+pub const STYPE_SUBPASS_DEPENDENCY_2: u32 = 1_000_109_003
+pub const STYPE_RENDER_PASS_CREATE_INFO_2: u32 = 1_000_109_004
+pub const STYPE_SUBPASS_BEGIN_INFO: u32 = 1_000_109_005
+pub const STYPE_SUBPASS_END_INFO: u32 = 1_000_109_006
+pub const STYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT: u32 = 1_000_128_000
+pub const STYPE_DEBUG_UTILS_LABEL_EXT: u32 = 1_000_128_002
+pub const STYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES: u32 = 1_000_245_000
+pub const STYPE_COPY_BUFFER_INFO_2: u32 = 1_000_337_000
+pub const STYPE_COPY_IMAGE_INFO_2: u32 = 1_000_337_001
+pub const STYPE_COPY_BUFFER_TO_IMAGE_INFO_2: u32 = 1_000_337_002
+pub const STYPE_COPY_IMAGE_TO_BUFFER_INFO_2: u32 = 1_000_337_003
+pub const STYPE_BLIT_IMAGE_INFO_2: u32 = 1_000_337_004
+pub const STYPE_RESOLVE_IMAGE_INFO_2: u32 = 1_000_337_005
+pub const STYPE_BUFFER_COPY_2: u32 = 1_000_337_006
+pub const STYPE_IMAGE_COPY_2: u32 = 1_000_337_007
+pub const STYPE_IMAGE_BLIT_2: u32 = 1_000_337_008
+pub const STYPE_BUFFER_IMAGE_COPY_2: u32 = 1_000_337_009
+pub const STYPE_IMAGE_RESOLVE_2: u32 = 1_000_337_010
+pub const STYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: u32 = 1_000_150_005
+pub const STYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: u32 = 1_000_150_006
+pub const STYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020
+pub const STYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002
+pub const STYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR: u32 = 1_000_150_010
+pub const STYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: u32 = 1_000_150_003
+pub const STYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: u32 = 1_000_150_004
+pub const STYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_VAR_COUNT_SUPPORT: u32 = 1_000_161_004
+pub const STYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: u32 = 49u32
+pub const STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51u32
+pub const STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53u32
+pub const STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: u32 = 1_000_267_000
+pub const STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: u32 = 1_000_377_000
+pub const STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: u32 = 1_000_455_000
 
 // ---------------------------------------------------------------------------
 // Win64 argument frame & VkResult return conversion
 // ---------------------------------------------------------------------------
 
-/// Win64 integer/pointer argument frame (`rcx`, `rdx`, `r8`, `r9`, plus `rsp`
-/// pointing to the 32-byte shadow space so 5th+ args live at `[rsp + 0x20 + k*8]`).
+/// Win64 integer/pointer/scalar-float argument frame (`rcx`, `rdx`, `r8`, `r9`,
+/// `rsp` pointing to the 32-byte shadow space so 5th+ args live at `[rsp + 0x20 + k*8]`,
+/// plus raw `f32` bits of `xmm0..xmm3` for Win64 floating-point arguments). 56 bytes.
 @derive(Copy, Default, Eq, Show)
 pub struct Win64Args {
     pub rcx: u64 = 0
@@ -66,11 +112,31 @@ pub struct Win64Args {
     pub r8: u64 = 0
     pub r9: u64 = 0
     pub rsp: u64 = 0
+    pub xmm0: u32 = 0
+    pub xmm1: u32 = 0
+    pub xmm2: u32 = 0
+    pub xmm3: u32 = 0
 }
 
 /// Construct `Win64Args` from an `InterpStop.HostCall` state (`[rsp + 0x20 + k*8]`).
 pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
-    Win64Args { rcx, rdx, r8, r9, rsp }
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0, xmm1: 0, xmm2: 0, xmm3: 0 }
+}
+
+/// Construct `Win64Args` from an `InterpStop.HostCall` state including low-32-bit
+/// `xmm0..xmm3` IEEE-754 float lanes (for Win64 Vulkan exports taking `float`).
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u32,
+    xmm1: u32,
+    xmm2: u32,
+    xmm3: u32,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
 }
 
 /// Construct `Win64Args` from a raw Win64 callee entry frame (`[rsp + 0x28 + k*8]`).
@@ -124,6 +190,19 @@ pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.Gue
 /// Read the low 32 bits of the 0-based Win64 argument as signed `i32`.
 pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     a.u32(index).cast_signed()
+}
+
+/// Read the 0-based Win64 scalar `float` argument (`0..3` from `xmm0..xmm3`,
+/// `4 + k` from the low 32 bits of `[rsp + 0x20 + k*8]`).
+pub fn Win64Args.f32(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits: u32 = match index {
+        0 => a.xmm0
+        1 => a.xmm1
+        2 => a.xmm2
+        3 => a.xmm3
+        _ => a.u32(index)
+    }
+    std.f32.from_bits(bits)
 }
 
 /// Zero-extend a 32-bit `VkResult` (`i32`) into a Win64 `RAX` return value.
@@ -325,31 +404,15 @@ pub fn check_struct_header(
 
 /// Return an honest `VkError` for an unexpected or deferred `VkStructureType`.
 pub fn classify_unexpected_stype(stype: u32) -> vulkan_types.VkError {
-    if stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
+    if stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
         || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
         || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
         || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
         || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO
         || stype == vulkan_types.VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK
         || stype == vulkan_types.VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT
     {
         return vulkan_resources.err_extension_not_present()
-    }
-    if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_SPARSE_INFO
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
-        || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
-    {
-        return vulkan_resources.err_feature_not_present()
     }
     vulkan_resources.err_feature_not_present()
 }
@@ -366,20 +429,13 @@ pub fn reject_deferred_pnext(
             fail .InvalidArgument
         }
         let stype = port_guest_mem.GuestMemSys.rd_u32(cur)
-        if stype == vulkan_types.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR
             || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO
             || stype == vulkan_types.VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO
         {
             fail vulkan_resources.err_extension_not_present()
         }
-        if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_BIND_SPARSE_INFO
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
-        {
+        if stype == vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO {
             fail vulkan_resources.err_feature_not_present()
         }
         cur = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)

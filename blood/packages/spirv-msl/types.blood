@@ -51,6 +51,7 @@ priv struct StridedArrayInfo {
 priv struct TypeRegistry {
     host_shared_structs: Set<u32>
     iface_only_structs: Set<u32>
+    fwd_structs: Set<u32>
     struct_layouts: Vec<StructLayout>
     struct_layout_idx: Map<u32, u64>
     struct_order: Vec<u32>
@@ -73,6 +74,13 @@ priv struct HelperFlags {
     need_find_umsb: bool
     need_find_smsb_mask: u8
     need_refract_scalar: bool
+    need_sg_ballot: bool
+    need_sg_ballot_extract: bool
+    need_sg_ballot_count: bool
+    need_sg_ballot_lsb: bool
+    need_sg_ballot_msb: bool
+    need_sg_mask_bits: u8
+    need_rq_bits: u8
 }
 
 priv fn empty_helper_flags() -> HelperFlags {
@@ -89,6 +97,13 @@ priv fn empty_helper_flags() -> HelperFlags {
         need_find_umsb: false
         need_find_smsb_mask: 0u8
         need_refract_scalar: false
+        need_sg_ballot: false
+        need_sg_ballot_extract: false
+        need_sg_ballot_count: false
+        need_sg_ballot_lsb: false
+        need_sg_ballot_msb: false
+        need_sg_mask_bits: 0u8
+        need_rq_bits: 0u8
     }
 }
 
@@ -96,6 +111,7 @@ priv fn is_host_shared_sc(sc: u32) -> bool {
     sc == spirv_decode.StorageClass.UNIFORM
         || sc == spirv_decode.StorageClass.STORAGE_BUFFER
         || sc == spirv_decode.StorageClass.PUSH_CONSTANT
+        || sc == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
 }
 
 priv fn is_buffer_block_var(m: SpvModule, v: VarDef) -> bool fails { SpirvMslError } {
@@ -104,7 +120,12 @@ priv fn is_buffer_block_var(m: SpvModule, v: VarDef) -> bool fails { SpirvMslErr
     }
     if v.storage_class == spirv_decode.StorageClass.UNIFORM {
         let pt = pointee_type_of(m, v.ptr_ty)?
-        if get_deco_opt(m, pt) is .Some(di) {
+        let pti = get_type_idx(m, pt)?
+        let inner = match m.types[pti].kind {
+            .Array { elem, .. } | .RuntimeArray { elem } => elem
+            _ => pt
+        }
+        if get_deco_opt(m, inner) is .Some(di) {
             if m.decos[di].is_buffer_block {
                 return true
             }
@@ -124,7 +145,9 @@ priv fn msl_address_space(sc: u32, is_ssbo: bool, read_only: bool) -> str fails 
         }
         return "constant"
     }
-    if sc == spirv_decode.StorageClass.STORAGE_BUFFER {
+    if sc == spirv_decode.StorageClass.STORAGE_BUFFER
+        || sc == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+    {
         return if read_only { "const device" } else { "device" }
     }
     if sc == spirv_decode.StorageClass.WORKGROUP {
@@ -212,8 +235,16 @@ priv fn format_image_type(
             if sampled == 0u32 {
                 fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "runtime-sampled OpTypeImage (Sampled=0)")
             }
-            if dim == spirv_decode.Dim.RECT || dim == spirv_decode.Dim.SUBPASS_DATA {
+            if dim == spirv_decode.Dim.RECT {
                 fail err_unsupported(spirv_decode.Op.TYPE_IMAGE, "unsupported image dimension $dim")
+            }
+            if dim == spirv_decode.Dim.SUBPASS_DATA {
+                let sub_stem = if ms {
+                    if arrayed { "texture2d_ms_array" } else { "texture2d_ms" }
+                } else {
+                    if arrayed { "texture2d_array" } else { "texture2d" }
+                }
+                return "$sub_stem<$st_name, access::read>"
             }
             let is_depth = (depth == 1u32 || force_depth) && sampled == 1u32
             let stem = if is_depth {
@@ -305,6 +336,9 @@ priv fn mark_host_shared_rec(
         .Array { elem, .. } | .RuntimeArray { elem } => {
             mark_host_shared_rec(m, elem, depth + 1u32, mut set)?
         }
+        .Pointer { storage_class, pointee } if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER => {
+            mark_host_shared_rec(m, pointee, depth + 1u32, mut set)?
+        }
         _ => {}
     }
 }
@@ -344,6 +378,7 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
     let regs = TypeRegistry {
         host_shared_structs: Set.new()
         iface_only_structs: Set.new()
+        fwd_structs: Set.new()
         struct_layouts: []
         struct_layout_idx: Map.new()
         struct_order: []
@@ -378,6 +413,18 @@ priv fn build_type_registry(m: SpvModule) -> TypeRegistry fails { SpirvMslError 
         for li in 0u64..m.funcs[fi].locals.len() {
             let pt = pointee_type_of(m, m.funcs[fi].locals[li].ptr_ty)?
             mark_used_structs_rec(m, pt, 0u32, mut used_seen, mut non_iface_structs)?
+        }
+    }
+    for ti in 0u64..m.types.len() {
+        if m.types[ti].kind is .Pointer { storage_class, pointee }
+            && storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER
+        {
+            mark_host_shared_rec(m, pointee, 0u32, mut regs.host_shared_structs)?
+            mark_used_structs_rec(m, pointee, 0u32, mut used_seen, mut non_iface_structs)?
+            let pti = get_type_idx(m, pointee)?
+            if m.types[pti].kind is .Struct { .. } {
+                let _ = regs.fwd_structs.insert(pointee)
+            }
         }
     }
     let iface_items = iface_structs.items_view()
@@ -607,6 +654,9 @@ priv fn compute_type_layout(
             let si = map_get_u64(regs.struct_layout_idx, tid) ?? 0u64
             let sl = regs.struct_layouts[si]
             LayoutInfo { size: sl.size, align: sl.align, has_runtime_array: sl.has_runtime_array }
+        }
+        .Pointer { storage_class, .. } if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER => {
+            LayoutInfo { size: 8u32, align: 8u32, has_runtime_array: false }
         }
         _ => fail err_unsupported(0u32, "opaque type %$tid cannot have a byte layout")
     }
@@ -847,8 +897,18 @@ priv fn format_msl_type_rec(
         .Struct { .. } => "s_$tid"
         .Sampler => "sampler"
         .Image { .. } => format_image_type(m, tid, false, false, false)?
+        .RayQueryKHR => "metal::raytracing::intersection_query<metal::raytracing::triangle_data, metal::raytracing::instancing>"
+        .AccelerationStructureKHR => "metal::raytracing::instance_acceleration_structure"
         .RuntimeArray { .. } => {
             fail err_unsupported(spirv_decode.Op.TYPE_RUNTIME_ARRAY, "RuntimeArray is only valid as a buffer struct tail member")
+        }
+        .Pointer { storage_class, pointee } if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER => {
+            let pti = get_type_idx(m, pointee)?
+            let inner = match m.types[pti].kind {
+                .RuntimeArray { elem } => format_array_elem_type(m, regs, pointee, elem, true)?
+                _ => format_msl_type_rec(m, regs, pointee, depth + 1u32)?
+            }
+            "device $inner*"
         }
         .Pointer { .. } => {
             fail err_unsupported(spirv_decode.Op.TYPE_POINTER, "cannot format raw pointer type %$tid as a value")
@@ -912,6 +972,17 @@ priv fn format_array_elem_type(
 
 /// Emit strided-array wrapper structs and struct declarations in topological order.
 priv fn emit_type_declarations(m: SpvModule, regs: TypeRegistry, mut out: str) fails { SpirvMslError } {
+    let emitted_any_fwd = false
+    for oi in 0u64..regs.struct_order.len() {
+        let sid = regs.struct_order[oi]
+        if regs.fwd_structs.contains(sid) {
+            out.push("struct s_$sid;\n")
+            emitted_any_fwd = true
+        }
+    }
+    if emitted_any_fwd {
+        out.push("\n")
+    }
     let emitted_wrappers: Set<u32> = Set.new()
     for oi in 0u64..regs.struct_order.len() {
         let sid = regs.struct_order[oi]
@@ -1039,6 +1110,7 @@ priv fn fmt_zero_value(m: SpvModule, regs: TypeRegistry, tid: u32) -> str fails 
         .Float { width: 64u32 } => {
             fail err_unsupported(0u32, "64-bit float (double) is not supported in MSL")
         }
+        .Pointer { storage_class, .. } if storage_class == SpvStorageClass.PHYSICAL_STORAGE_BUFFER => "nullptr"
         _ => "${format_msl_type(m, regs, tid)?}{}"
     }
 }
@@ -1330,5 +1402,72 @@ priv fn emit_helpers(h: HelperFlags, mut out: str) {
         out.push("    T k = T(1.0f) - eta * eta * (T(1.0f) - ndi * ndi);\n")
         out.push("    return (k < T(0.0f)) ? T(0.0f) : (eta * i - (eta * ndi + sqrt(k)) * n);\n")
         out.push("}\n\n")
+    }
+    if h.need_sg_ballot {
+        out.push("static inline uint4 spv_sg_ballot(bool pred) {\n")
+        out.push("    ulong m = ulong(simd_vote::vote_t(simd_ballot(pred)));\n")
+        out.push("    return uint4(uint(m), uint(m >> 32u), 0u, 0u);\n")
+        out.push("}\n\n")
+    }
+    if h.need_sg_ballot_extract {
+        out.push("static inline bool spv_sg_ballot_extract(uint4 v, uint bit) {\n")
+        out.push("    return (bit < 128u) && (((v[bit >> 5u] >> (bit & 31u)) & 1u) != 0u);\n")
+        out.push("}\n\n")
+    }
+    let mb = h.need_sg_mask_bits
+    if (mb & 1u8) != 0u8 {
+        out.push("static inline uint4 spv_sg_eq_mask(uint lane) {\n")
+        out.push("    if (lane >= 64u) { return uint4(0u, 0u, 0u, 0u); }\n")
+        out.push("    ulong m = 1ul << lane;\n")
+        out.push("    return uint4(uint(m), uint(m >> 32u), 0u, 0u);\n")
+        out.push("}\n\n")
+    }
+    if (mb & 0x0au8) != 0u8 {
+        out.push("static inline uint4 spv_sg_lt_mask(uint lane) {\n")
+        out.push("    if (lane >= 64u) { return uint4(0xffffffffu, 0xffffffffu, 0u, 0u); }\n")
+        out.push("    ulong m = (1ul << lane) - 1ul;\n")
+        out.push("    return uint4(uint(m), uint(m >> 32u), 0u, 0u);\n")
+        out.push("}\n\n")
+    }
+    if (mb & 0x14u8) != 0u8 {
+        out.push("static inline uint4 spv_sg_le_mask(uint lane) {\n")
+        out.push("    if (lane >= 64u) { return uint4(0xffffffffu, 0xffffffffu, 0u, 0u); }\n")
+        out.push("    ulong m = (lane == 63u) ? ~0ul : ((1ul << (lane + 1u)) - 1ul);\n")
+        out.push("    return uint4(uint(m), uint(m >> 32u), 0u, 0u);\n")
+        out.push("}\n\n")
+    }
+    if (mb & 8u8) != 0u8 {
+        out.push("static inline uint4 spv_sg_ge_mask(uint lane) {\n")
+        out.push("    return ~spv_sg_lt_mask(lane);\n")
+        out.push("}\n\n")
+    }
+    if (mb & 16u8) != 0u8 {
+        out.push("static inline uint4 spv_sg_gt_mask(uint lane) {\n")
+        out.push("    return ~spv_sg_le_mask(lane);\n")
+        out.push("}\n\n")
+    }
+    if h.need_sg_ballot_count {
+        out.push("static inline uint spv_sg_ballot_popcount(uint4 v) {\n")
+        out.push("    return popcount(v.x) + popcount(v.y) + popcount(v.z) + popcount(v.w);\n")
+        out.push("}\n\n")
+    }
+    if h.need_sg_ballot_lsb {
+        out.push("static inline uint spv_sg_ballot_find_lsb(uint4 v) {\n")
+        out.push("    if (v.x != 0u) { return ctz(v.x); }\n")
+        out.push("    if (v.y != 0u) { return 32u + ctz(v.y); }\n")
+        out.push("    if (v.z != 0u) { return 64u + ctz(v.z); }\n")
+        out.push("    return (v.w != 0u) ? (96u + ctz(v.w)) : 0u;\n")
+        out.push("}\n\n")
+    }
+    if h.need_sg_ballot_msb {
+        out.push("static inline uint spv_sg_ballot_find_msb(uint4 v) {\n")
+        out.push("    if (v.w != 0u) { return 127u - clz(v.w); }\n")
+        out.push("    if (v.z != 0u) { return 95u - clz(v.z); }\n")
+        out.push("    if (v.y != 0u) { return 63u - clz(v.y); }\n")
+        out.push("    return (v.x != 0u) ? (31u - clz(v.x)) : 0u;\n")
+        out.push("}\n\n")
+    }
+    if h.need_rq_bits != 0u8 {
+        emit_ray_query_helpers(h.need_rq_bits, mut out)
     }
 }

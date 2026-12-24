@@ -1126,12 +1126,36 @@ test "deferred stages validation command buffer state machine and teardown" {
         let pool_reset = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {
             flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
         })?
-        // Secondary command buffers rejected honestly.
-        assert_err_code(try vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+        // Secondary command buffers are now supported (allocated, recorded, executed via `vk_cmd_execute_commands`).
+        let sec_cb = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
             command_pool: pool_reset
             level: vulkan_types.VK_COMMAND_BUFFER_LEVEL_SECONDARY
             command_buffer_count: 1
-        }), vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT)
+        })?[0]
+        vk_begin_command_buffer(mut state, dev, sec_cb, CommandBufferBeginInfo {
+            flags: VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+        })?
+        vk_cmd_set_line_width(mut state, sec_cb, 1.0f32)?
+        vk_cmd_set_depth_bias(mut state, sec_cb, 1.0f32, 0.0f32, 1.0f32)?
+        vk_cmd_set_depth_bias_enable(mut state, sec_cb, false)?
+        vk_cmd_set_depth_test_enable(mut state, sec_cb, true)?
+        vk_cmd_set_depth_write_enable(mut state, sec_cb, true)?
+        vk_cmd_set_depth_compare_op(mut state, sec_cb, vulkan_types.VK_COMPARE_OP_LESS)?
+        vk_cmd_set_stencil_test_enable(mut state, sec_cb, false)?
+        vk_cmd_set_stencil_op(mut state, sec_cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0, 0, 0, vulkan_types.VK_COMPARE_OP_ALWAYS)?
+        vk_cmd_set_stencil_compare_mask(mut state, sec_cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF)?
+        vk_cmd_set_stencil_write_mask(mut state, sec_cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF)?
+        vk_cmd_set_rasterizer_discard_enable(mut state, sec_cb, false)?
+        vk_cmd_set_primitive_restart_enable(mut state, sec_cb, false)?
+        vk_cmd_set_polygon_mode_ext(mut state, sec_cb, vulkan_types.VK_POLYGON_MODE_FILL)?
+        vk_cmd_set_depth_clamp_enable_ext(mut state, sec_cb, false)?
+        vk_cmd_set_depth_clip_enable_ext(mut state, sec_cb, true)?
+        vk_cmd_set_patch_control_points_ext(mut state, sec_cb, 3)?
+        vk_cmd_set_device_mask(mut state, sec_cb, 1)?
+        vk_end_command_buffer(mut state, dev, sec_cb)?
+        assert vk_command_buffer_state(mut state, dev, sec_cb)? == .Executable
+        // Submitting a secondary CB directly to a queue is rejected.
+        assert_err(try vk_command_buffer_submit_info(mut state, dev, sec_cb))
 
         let cb_nr = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
             command_pool: pool_no_reset, command_buffer_count: 1
@@ -1296,9 +1320,17 @@ test "deferred stages validation command buffer state machine and teardown" {
         assert vk_get_device_proc_name(dev.handle, ["VK_KHR_swapchain"], "vkCreateSwapchainKHR") == .Some(.CreateSwapchainKhr)
         assert vk_get_device_proc_name(dev.handle, [], "vkCmdTraceRaysKHR") == .None
         assert vk_get_device_proc_name(dev.handle, [], "vkCmdDrawMeshTasksEXT") == .None
-        assert vk_get_device_proc_name(dev.handle, [], "vkCreateQueryPool") == .None
-        assert vk_get_device_proc_name(dev.handle, [], "vkQueueBindSparse") == .None
-        assert vk_get_device_proc_name(dev.handle, [], "vkCreateSamplerYcbcrConversion") == .None
+        assert vk_get_device_proc_name(dev.handle, ["VK_EXT_mesh_shader"], "vkCmdDrawMeshTasksEXT") == .Some(.CmdDrawMeshTasksExt)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateQueryPool") == .Some(.CreateQueryPool)
+        assert vk_get_device_proc_name(dev.handle, [], "vkQueueBindSparse") == .Some(.QueueBindSparse)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateSamplerYcbcrConversion") == .Some(.CreateSamplerYcbcrConversion)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdCopyBuffer2KHR") == .Some(.CmdCopyBuffer2)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateRenderPass2KHR") == .Some(.CreateRenderPass2)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdExecuteCommands") == .Some(.CmdExecuteCommands)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCmdPushDescriptorSetKHR") == .None
+        assert vk_get_device_proc_name(dev.handle, ["VK_KHR_push_descriptor"], "vkCmdPushDescriptorSetKHR") == .Some(.CmdPushDescriptorSetKhr)
+        assert vk_get_device_proc_name(dev.handle, [], "vkCreateDeferredOperationKHR") == .None
+        assert vk_get_device_proc_name(dev.handle, ["VK_KHR_deferred_host_operations"], "vkCreateDeferredOperationKHR") == .Some(.CreateDeferredOperationKhr)
         // Every entry in `VULKAN_CORE_PROC_NAMES` resolves with full instance extensions.
         for i in 0u64..VULKAN_CORE_PROC_NAMES.len() {
             let nm = VULKAN_CORE_PROC_NAMES[i]
@@ -1379,5 +1411,118 @@ test "single-commit MTL4CommandBuffer rejects simultaneous use, duplicate batch,
         vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
         vk_end_command_buffer(mut state, dev, cb)?
         submit_and_wait(mut state, mut dev, queue, cb)?
+    }
+}
+
+test "lower ctx pool reuse trim command pool secondary cb events and v4 specialized pso" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, SpirvTranslator.Unavailable } {
+        let dev = vulkan_resources.VulkanDevice.open_default()?
+        let state = VulkanPipelineState.new(dev)?
+        let queue = dev.get_queue(0, 0)?
+        defer {
+            state.destroy()
+            dev.destroy()
+        }
+
+        let pool = vk_create_command_pool(mut state, dev, CommandPoolCreateInfo {
+            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        })?
+        let cbs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool
+            command_buffer_count: 1
+        })?
+        let cb = cbs[0]
+        let (a0, _, _, s0) = lower_pool_stats(state)
+        assert a0 == 0u64
+
+        // Record, reset (without RELEASE_RESOURCES), re-record -> allocator recycled & reused.
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_end_command_buffer(mut state, dev, cb)?
+        vk_reset_command_buffer(mut state, dev, cb, 0)?
+        let (fa1, _, _, _, _) = lower_pool_free_counts(state)
+        assert fa1 >= 1u64
+
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_end_command_buffer(mut state, dev, cb)?
+        let (a1, _, _, s1) = lower_pool_stats(state)
+        assert a1 >= 1u64
+        assert s1 >= s0
+        submit_and_wait(mut state, mut dev, queue, cb)?
+
+        // Trim drains idle pools after reset.
+        vk_reset_command_buffer(mut state, dev, cb, 0)?
+        vk_trim_command_pool(mut state, dev, pool, 0)?
+        let (fa2, fcb2, fr2, fc2, fs2) = lower_pool_free_counts(state)
+        assert fa2 == 0u64 && fcb2 == 0u64 && fr2 == 0u64 && fc2 == 0u64 && fs2 == 0u64
+
+        // Secondary CB executes a live buffer fill inside primary CB + sync2 events.
+        let (buf, _mem) = alloc_host_buffer(
+            mut dev, 16,
+            vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        )?
+        let secs = vk_allocate_command_buffers(mut state, dev, CommandBufferAllocateInfo {
+            command_pool: pool
+            level: vulkan_types.VK_COMMAND_BUFFER_LEVEL_SECONDARY
+            command_buffer_count: 1
+        })?
+        let sec = secs[0]
+        vk_begin_command_buffer(mut state, dev, sec, CommandBufferBeginInfo {
+            flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+        })?
+        vk_cmd_fill_buffer(mut state, dev, sec, buf, 0, 16, 0x1122_3344u32)?
+        vk_end_command_buffer(mut state, dev, sec)?
+
+        // Direct submit of a secondary CB is rejected honestly.
+        assert (try vk_queue_submit_command_buffers(mut state, mut dev, queue, [], [sec], [], vulkan_types.VkFence { raw: 0 })).is_err()
+
+        let ev = vulkan_resources.vk_create_event(mut dev, 0)?
+        vk_begin_command_buffer(mut state, dev, cb, CommandBufferBeginInfo {})?
+        vk_cmd_execute_commands(mut state, dev, cb, [sec])?
+        vk_cmd_set_event(mut state, mut dev, cb, ev, 0x1000u64)?
+        vk_cmd_wait_events(mut state, dev, cb, [ev], 0x1000u64, 0x1000u64)?
+        vk_cmd_reset_event(mut state, mut dev, cb, ev, 0x1000u64)?
+        vk_end_command_buffer(mut state, dev, cb)?
+        submit_and_wait(mut state, mut dev, queue, cb)?
+        let got = Vec.zeroed_u8(4u64)
+        vulkan_resources.vk_read_buffer(dev, buf, 0, mut got)?
+        assert got[0] == 0x44u8 && got[1] == 0x33u8 && got[2] == 0x22u8 && got[3] == 0x11u8
+
+        // v4 specialized compute PSO via port_metal4 FunctionConstants.
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+constant uint K_VAL [[function_constant(0)]];
+kernel void cs_spec(device uint* dst [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    dst[gid] = K_VAL + gid;
+}
+"""
+        let sm = vk_create_shader_module(mut state, dev, .Msl(msl))?
+        let dsl = vulkan_resources.vk_create_descriptor_set_layout(mut dev, 0, [
+            vulkan_resources.LayoutBindingSpec {
+                binding: 0
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }
+        ])?
+        let pl = vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [dsl], [])?
+        let cinfo = ComputePipelineCreateInfo {
+            stage: ShaderStageCreateInfo {
+                stage: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+                module: sm
+                entry: "cs_spec"
+            }
+            layout: pl
+            local_size: [4, 1, 1]
+        }
+        let kval_bytes: Vec<u8> = []
+        pack_u32_le(mut kval_bytes, 77u32)
+        let psos = vk_create_compute_pipelines_v4(
+            mut state, dev, vulkan_types.VkPipelineCache { raw: 0 },
+            [cinfo],
+            [[SpecConstantValue { index: 0u32, data_type: port_metal4.DATA_TYPE_UINT, bytes: move kval_bytes }]],
+        )?
+        assert psos.len() == 1u64
+        vk_destroy_pipeline(mut state, dev, psos[0])?
     }
 }

@@ -128,17 +128,24 @@ pub fn api_create_instance(
         }
         let req_exts = rd_cstr_array(pp_exts, ext_count)?
         let translated = win32_surface_ext_translate(req_exts)?
-        let inst = vulkan_resources.vk_create_instance(vulkan_resources.InstanceCreateOptions {
-            flags: flags
-            enabled_layers: move layers
-            enabled_extensions: translated.backend_extensions.clone()
-            use_singleton_metal_device: st.use_singleton_metal_device
-        })?
+        let debug_utils_en = str_vec_contains(req_exts, "VK_EXT_debug_utils")
+        let surface_caps2_en = str_vec_contains(req_exts, "VK_KHR_get_surface_capabilities2")
+        let inst = vulkan_resources.vk_create_instance_with_extra_extensions(
+            vulkan_resources.InstanceCreateOptions {
+                flags: flags
+                enabled_layers: move layers
+                enabled_extensions: translated.backend_extensions.clone()
+                use_singleton_metal_device: st.use_singleton_metal_device
+            },
+            ["VK_EXT_debug_utils"],
+        )?
         let backend_pds = vulkan_resources.vk_enumerate_physical_devices(inst)
         let entry = InstanceEntry {
             inst: move inst
             surface_enabled: translated.surface_enabled
             win32_surface_enabled: translated.win32_surface_enabled
+            debug_utils_enabled: debug_utils_en
+            surface_caps2_enabled: surface_caps2_en
             enabled_extensions: move translated.backend_extensions
             physical_device_handles: []
             surfaces: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SURFACE)
@@ -450,6 +457,30 @@ pub fn api_get_physical_device_format_properties2(
     }).ok()
 }
 
+/// Return the device extensions honestly advertised to Windows guests for `pd`.
+/// Combines `vulkan_ext.supported_device_extensions` (with `VK_EXT_mesh_shader`
+/// omitted until SPIR-V `MeshShadingEXT` lowering is enabled in `spirv_msl`) and
+/// filters strictly so EVERY required command of EVERY advertised extension is
+/// wired in `win32_vulkan`'s dispatch table.
+pub fn advertised_device_extensions(
+    inst: vulkan_resources.VulkanInstance,
+    pd: vulkan_types.VkPhysicalDevice,
+) -> Vec<vulkan_resources.ExtensionInfo> needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    let p = inst.physical_devices.get_checked_view(pd.raw)?
+    let raw = vulkan_ext.supported_device_extensions(p.mtl, p.config)
+    let out: Vec<vulkan_resources.ExtensionInfo> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let e = raw[i]
+        if device_extension_commands_all_wired(e.name) {
+            out.push(vulkan_resources.ExtensionInfo {
+                name: e.name.clone()
+                spec_version: e.spec_version
+            })
+        }
+    }
+    out
+}
+
 /// `vkEnumerateDeviceExtensionProperties(pd, pLayerName, pPropertyCount, pProperties)`.
 pub fn api_enumerate_device_extension_properties(
     mut st: VulkanBridgeState,
@@ -463,7 +494,7 @@ pub fn api_enumerate_device_extension_properties(
         let pref = resolve_pd(st, pd_raw)?
         let ie = checkout_instance(mut st, pref.instance)?
         let res: Result<i32, vulkan_types.VkError> = try {
-            let exts = vulkan_resources.vk_enumerate_device_extension_properties(ie.inst, pref.backend_pd)?
+            let exts = advertised_device_extensions(ie.inst, pref.backend_pd)?
             let (to_write, status) = write_two_call_header(p_count, p_props, exts.len(), 260u64)?
             for i in 0u64..to_write {
                 write_extension_properties(p_props + i * 260u64, exts[i])?
@@ -613,14 +644,15 @@ pub fn api_get_physical_device_surface_capabilities_khr(
         let pref = resolve_pd(st, pd_raw)?
         let ie = checkout_instance(mut st, pref.instance)?
         let res: Result<i32, vulkan_types.VkError> = try {
-            let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
-            let caps = match bs.backing {
-                .Backend { surface: bsurf, .. } => {
+            let bsurf_opt = ensure_surface_bound_in_instance(mut ie, surface)?
+            let caps = match bsurf_opt {
+                .Some(bsurf) => {
                     vulkan_resources.vk_get_physical_device_surface_capabilities_khr(
                         ie.inst, pref.backend_pd, bsurf,
                     )?
                 }
-                .Headless | .PendingMetalLayer { .. } => {
+                .None => {
+                    let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
                     let ext = resolve_surface_extent(bs.hwnd, bs.width, bs.height)
                     vulkan_types.VkSurfaceCapabilitiesKHR {
                         min_image_count: 2u32
@@ -752,20 +784,46 @@ priv fn parse_device_pnext(
             }
         } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES {
             opts.descriptor_indexing = true
-        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES {
+            // Supported by `vulkan_ext`.
+            let _ = rd_u32_checked(cur + 16u64)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR {
+            let _ = rd_u32_checked(cur + 16u64)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES {
+            let _ = rd_u32_checked(cur + 16u64)?
+        } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR
             || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT
         {
             if any_u32_nonzero(cur + 16u64, 1u64)? {
                 fail vulkan_resources.err_feature_not_present()
             }
         } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES
-            || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES
             || stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES
         {
             if rd_u32_checked(cur + 16u64)? != 0u32 {
                 fail vulkan_resources.err_feature_not_present()
+            }
+        } else if stype == STYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+            || stype == STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+            || stype == STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES
+            || stype == STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT
+            || stype == STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT
+            || stype == STYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT
+        {
+            if stype == STYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES && guest_range_ok(cur, 196u64) {
+                if port_guest_mem.GuestMemSys.rd_u32(cur + 156u64) != 0u32 {
+                    opts.timeline_semaphore = true
+                }
+                if port_guest_mem.GuestMemSys.rd_u32(cur + 160u64) != 0u32 {
+                    opts.buffer_device_address = true
+                }
+            } else if stype == STYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES && guest_range_ok(cur, 76u64) {
+                if port_guest_mem.GuestMemSys.rd_u32(cur + 36u64) != 0u32 {
+                    opts.synchronization2 = true
+                }
+                if port_guest_mem.GuestMemSys.rd_u32(cur + 44u64) != 0u32 {
+                    opts.dynamic_rendering = true
+                }
             }
         } else if stype == vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 {
             let feats = read_physical_device_features(cur + 16u64)?
@@ -828,7 +886,19 @@ pub fn api_create_device(
 
         let pref = resolve_pd(st, pd_raw)?
         let ie = checkout_instance(mut st, pref.instance)?
-        let dev_res = try vulkan_resources.vk_create_device(mut ie.inst, pref.backend_pd, opts)
+        let dev_res: Result<vulkan_resources.VulkanDevice, vulkan_types.VkError> = try {
+            let adv = advertised_device_extensions(ie.inst, pref.backend_pd)?
+            let extra_names: Vec<str> = Vec.with_capacity(adv.len())
+            for ai in 0u64..adv.len() { extra_names.push(adv[ai].name.clone()) }
+            for ei in 0u64..exts.len() {
+                if !str_vec_contains(extra_names, exts[ei]) {
+                    fail vulkan_resources.err_extension_not_present()
+                }
+            }
+            vulkan_resources.vk_create_device_with_extra_extensions(
+                mut ie.inst, pref.backend_pd, opts, extra_names,
+            )?
+        }
         checkin_instance(mut st, pref.instance, move ie)
         let dev = dev_res?
 
@@ -839,6 +909,18 @@ pub fn api_create_device(
                 fail e
             }
         }
+        let ext_state = match (try vulkan_ext.VulkanExtState.new(dev)) {
+            .Ok(es) => es
+            .Err(e) => {
+                pipeline.destroy()
+                dev.destroy()
+                fail vulkan_resources.err_code(e.to_vk_result())
+            }
+        }
+        let pd_props = vulkan_resources.build_physical_device_properties(dev.mtl)
+        let cache_hdr = vulkan_shader_hub.PipelineCacheHeader.new(
+            pd_props.vendor_id, pd_props.device_id, pd_props.pipeline_cache_uuid,
+        )
         let backend_queues = dev.queue_handles.clone()
         let entry = DeviceEntry {
             handle: DeviceHandle.null()
@@ -846,10 +928,13 @@ pub fn api_create_device(
             physical_device: pd_raw
             dev: move dev
             pipeline: move pipeline
+            ext: move ext_state
             swapchain_enabled: swapchain_en
             enabled_extensions: move exts
             queue_handles: []
             swapchains: vulkan_types.HandleTable.with_tag(vulkan_types.HANDLE_TAG_SWAPCHAIN)
+            cache_header: cache_hdr
+            shader_caches: Map.new()
         }
         let dev_raw = match (try st.devices.insert(.Some(move entry))) {
             .Ok(h) => h

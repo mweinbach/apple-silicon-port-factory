@@ -105,14 +105,23 @@ pub fn advertised_instance_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
             }
         } else if e.name == "VK_KHR_surface"
             || e.name == "VK_EXT_swapchain_colorspace"
+            || e.name == "VK_KHR_get_surface_capabilities2"
             || e.name == "VK_KHR_get_physical_device_properties2"
             || e.name == "VK_KHR_portability_enumeration"
+            || e.name == "VK_KHR_device_group_creation"
         {
             out.push(vulkan_resources.ExtensionInfo {
                 name: e.name.clone()
                 spec_version: e.spec_version
             })
         }
+    }
+    let ext_inst = vulkan_ext.ext_instance_extensions()
+    for i in 0u64..ext_inst.len() {
+        out.push(vulkan_resources.ExtensionInfo {
+            name: ext_inst[i].name.clone()
+            spec_version: ext_inst[i].spec_version
+        })
     }
     if !saw_win32 {
         out.push(vulkan_resources.ExtensionInfo {
@@ -213,6 +222,8 @@ pub struct InstanceEntry {
     pub inst: vulkan_resources.VulkanInstance
     pub surface_enabled: bool
     pub win32_surface_enabled: bool
+    pub debug_utils_enabled: bool = false
+    pub surface_caps2_enabled: bool = false
     pub enabled_extensions: Vec<str>
     pub physical_device_handles: Vec<u64>
     pub surfaces: vulkan_types.HandleTable<BridgeSurface>
@@ -226,17 +237,26 @@ pub struct PhysicalDeviceRef {
 }
 
 /// Owned `VkDevice` entry combining `VulkanDevice`, `VulkanPipelineState`,
-/// its `DeviceHandle`, queue handles, and swapchain table.
+/// `VulkanExtState`, `DeviceHandle`, queue handles, `ASPFVK01` shader caches,
+/// and swapchain table.
 pub struct DeviceEntry {
     pub handle: DeviceHandle
     pub instance: u64
     pub physical_device: u64
     pub dev: vulkan_resources.VulkanDevice
     pub pipeline: vulkan_pipeline.VulkanPipelineState
+    pub ext: vulkan_ext.VulkanExtState
     pub swapchain_enabled: bool
     pub enabled_extensions: Vec<str>
     pub queue_handles: Vec<u64>
     pub swapchains: vulkan_types.HandleTable<BridgeSwapchain>
+    pub cache_header: vulkan_shader_hub.PipelineCacheHeader
+    pub shader_caches: Map<u64, vulkan_shader_hub.PipelineCacheStore>
+}
+
+/// Return `true` iff `de` enabled the named device extension.
+pub fn device_has_ext(de: DeviceEntry, needle: str) -> bool {
+    str_vec_contains(de.enabled_extensions, needle)
 }
 
 /// Dispatchable `VkQueue` -> owning `(device, backend_queue)` reference.
@@ -403,6 +423,157 @@ pub fn VulkanBridgeState.surface_is_headless(
     bs.backing is .Headless
 }
 
+/// Convert a `.PendingMetalLayer` bridge surface inside `ie` into a live
+/// `.Backend` `vulkan_resources.VkSurfaceKHR` via `vk_create_metal_surface_from_raw`.
+/// Returns `Ok(.Some(backend_surface))` for `.Backend` (including newly bound),
+/// `Ok(.None)` for `.Headless`, or `Err(VK_ERROR_INITIALIZATION_FAILED)` if the
+/// raw `CAMetalLayer*` pointer is rejected or null.
+pub fn ensure_surface_bound_in_instance(
+    mut ie: InstanceEntry,
+    surface: u64,
+) -> Option<vulkan_types.VkSurfaceKHR> needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    let bs = ie.surfaces.get_checked_view(surface)?.to_owned()
+    match bs.backing {
+        .Headless => .None
+        .Backend { surface: bsurf, .. } => .Some(bsurf)
+        .PendingMetalLayer { raw_layer } => {
+            if raw_layer == 0u64 || (raw_layer & 7u64) != 0u64 {
+                fail vulkan_resources.err_init_failed()
+            }
+            let bsurf = vulkan_resources.vk_create_metal_surface_from_raw(mut ie.inst, raw_layer)?
+            let _ = ie.surfaces.with_mut(surface) { mut s =>
+                s.backing = .Backend { surface: bsurf, raw_layer: raw_layer }
+            }
+            .Some(bsurf)
+        }
+    }
+}
+
+/// Eagerly bind a `.PendingMetalLayer` surface created by `vkCreateWin32SurfaceKHR`
+/// into a live backend Metal surface without waiting for `vkCreateSwapchainKHR`.
+/// Returns `true` if the surface is now `.Backend` (or was already `.Backend`).
+pub fn VulkanBridgeState.ensure_backend_surface(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    surface: u64,
+) -> bool needs { vulkan_resources.GpuSys } {
+    let .Ok(ie) = (try checkout_instance(mut st, instance)) else {
+        return false
+    }
+    let ok = match (try ensure_surface_bound_in_instance(mut ie, surface)) {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+    checkin_instance(mut st, instance, move ie)
+    ok
+}
+
+/// Opaque unlocked fence wait batch returned by `take_fence_wait_targets`.
+/// Drop the `VulkanBridgeState` mutex before calling `wait_fences_unlocked`,
+/// then re-acquire and call `finish_fence_wait` on `VK_SUCCESS`.
+pub struct BridgeFenceWait {
+    pub device: u64
+    priv batch: vulkan_resources.FenceWaitBatch
+}
+
+pub fn BridgeFenceWait.is_empty(w: BridgeFenceWait) -> bool { w.batch.is_empty() }
+pub fn BridgeFenceWait.len(w: BridgeFenceWait) -> u64 { w.batch.len() }
+pub fn BridgeFenceWait.handles(w: BridgeFenceWait) -> Vec<vulkan_types.VkFence> { w.batch.fences.clone() }
+pub fn BridgeFenceWait.close(move w: BridgeFenceWait) needs { vulkan_resources.GpuSys } { w.batch.close() }
+
+/// Snapshot retained fence wait targets under the bridge lock.
+pub fn take_fence_wait_targets(
+    mut st: VulkanBridgeState,
+    device: u64,
+    fences: [u64],
+    wait_all: bool,
+) -> BridgeFenceWait needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    let fh: Vec<vulkan_types.VkFence> = Vec.with_capacity(fences.len())
+    for i in 0u64..fences.len() { fh.push(vulkan_types.VkFence { raw: fences[i] }) }
+    let de = checkout_device(mut st, device)?
+    let res = try vulkan_resources.take_fence_wait_targets(de.dev, fh, wait_all)
+    checkin_device(mut st, device, move de)
+    BridgeFenceWait { device, batch: res? }
+}
+
+/// Await a `BridgeFenceWait` with the `VulkanBridgeState` mutex unlocked.
+pub fn wait_fences_unlocked(
+    move w: BridgeFenceWait,
+    timeout_ns: u64,
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    match (try vulkan_resources.wait_fences_unlocked(move w.batch, timeout_ns)) {
+        .Ok(r) => r.raw
+        .Err(e) => e.to_vk_result()
+    }
+}
+
+/// Resolve deferred swapchain-acquire dependencies after `wait_fences_unlocked`.
+pub fn finish_fence_wait(
+    mut st: VulkanBridgeState,
+    device: u64,
+    fences: [vulkan_types.VkFence],
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    vulkan_resources.finish_fence_wait(mut de.dev, fences)
+    checkin_device(mut st, device, move de)
+}
+
+/// Opaque unlocked queue/device wait-idle batch.
+pub struct BridgeIdleWait {
+    pub device: u64
+    priv batch: vulkan_resources.IdleWaitBatch
+}
+
+pub fn BridgeIdleWait.is_empty(w: BridgeIdleWait) -> bool { w.batch.is_empty() }
+pub fn BridgeIdleWait.len(w: BridgeIdleWait) -> u64 { w.batch.len() }
+pub fn BridgeIdleWait.queues(w: BridgeIdleWait) -> Vec<vulkan_types.VkQueue> { w.batch.queues.clone() }
+pub fn BridgeIdleWait.close(move w: BridgeIdleWait) needs { vulkan_resources.GpuSys } { w.batch.close() }
+
+/// Snapshot retained wait target for `vkQueueWaitIdle` under the bridge lock.
+pub fn take_queue_wait_idle_target(
+    mut st: VulkanBridgeState,
+    queue_raw: u64,
+) -> BridgeIdleWait needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    let qref = st.queues.get_checked_view(queue_raw)?.to_owned()
+    let de = checkout_device(mut st, qref.device)?
+    let res = try vulkan_resources.take_queue_wait_idle_target(de.dev, qref.backend_queue)
+    checkin_device(mut st, qref.device, move de)
+    BridgeIdleWait { device: qref.device, batch: res? }
+}
+
+/// Snapshot retained wait targets for `vkDeviceWaitIdle` under the bridge lock.
+pub fn take_device_wait_idle_targets(
+    mut st: VulkanBridgeState,
+    device: u64,
+) -> BridgeIdleWait needs { vulkan_resources.GpuSys } fails { vulkan_types.VkError } {
+    let de = checkout_device(mut st, device)?
+    let batch = vulkan_resources.take_device_wait_idle_targets(de.dev)
+    checkin_device(mut st, device, move de)
+    BridgeIdleWait { device, batch: move batch }
+}
+
+/// Await a `BridgeIdleWait` with the `VulkanBridgeState` mutex unlocked.
+pub fn wait_idle_unlocked(
+    move w: BridgeIdleWait,
+    timeout_ns: u64,
+) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    match (try vulkan_resources.wait_idle_unlocked(move w.batch, timeout_ns)) {
+        .Ok(r) => r.raw
+        .Err(e) => e.to_vk_result()
+    }
+}
+
+/// Reclaim completed queue submissions after `wait_idle_unlocked`.
+pub fn finish_idle_wait(
+    mut st: VulkanBridgeState,
+    device: u64,
+    queues: [vulkan_types.VkQueue],
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Ok(de) = (try checkout_device(mut st, device)) else { return }
+    vulkan_resources.finish_idle_wait(mut de.dev, queues)
+    checkin_device(mut st, device, move de)
+}
+
 /// Attach a backend-created `vulkan_resources.VkSurfaceKHR` (created by a host
 /// holding a `CAMetalLayer`) to an existing bridge surface. Keeps `win32_vulkan`
 /// completely free of `port_metal4` types and calls.
@@ -519,7 +690,8 @@ pub fn destroy_device_handle(
             }
         }
     }
-    // `VulkanPipelineState.destroy` must run strictly before `VulkanDevice.destroy`.
+    // `VulkanExtState.destroy_with_device` -> `VulkanPipelineState.destroy` -> `VulkanDevice.destroy`.
+    let _ = (try entry.ext.destroy_with_device(mut entry.dev)).ok()
     entry.pipeline.destroy()
     entry.dev.destroy()
 }

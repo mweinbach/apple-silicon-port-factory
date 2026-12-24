@@ -142,6 +142,8 @@ pub struct BufferObj {
     pub owns_residency: bool
     pub host_visible: bool
     pub gpu_address: u64
+    pub is_sparse: bool = false
+    pub sparse_page_size: u32 = 0
 }
 
 priv fn release_buffer_obj(
@@ -215,6 +217,70 @@ pub fn vk_create_buffer(
         gpu_address: 0
     }
     let raw = dev.buffers.insert(move obj)?
+    vulkan_types.VkBuffer { raw }
+}
+
+priv fn sparse_page_size_bytes(page_size_enum: u32) -> u64 {
+    if page_size_enum == port_metal4.SPARSE_PAGE_SIZE_16 {
+        16384u64
+    } else if page_size_enum == port_metal4.SPARSE_PAGE_SIZE_256 {
+        262144u64
+    } else {
+        65536u64
+    }
+}
+
+/// Create a placement-sparse `VkBuffer` backed by `port_metal4.Buffer.new_sparse` (v4).
+/// `page_size_enum` uses `port_metal4.SPARSE_PAGE_SIZE_{16,64,256}` (`0` defaults to 64 KiB).
+pub fn vk_create_sparse_buffer(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkBufferCreateInfo,
+    page_size_enum: u32,
+) -> vulkan_types.VkBuffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    if info.size == 0 || info.usage == 0 || info.sharing_mode > vulkan_types.VK_SHARING_MODE_CONCURRENT {
+        fail .InvalidArgument
+    }
+    let eff_ps = if page_size_enum == 0u32 { port_metal4.SPARSE_PAGE_SIZE_64 } else { page_size_enum }
+    if eff_ps != port_metal4.SPARSE_PAGE_SIZE_16
+        && eff_ps != port_metal4.SPARSE_PAGE_SIZE_64
+        && eff_ps != port_metal4.SPARSE_PAGE_SIZE_256 {
+        fail .InvalidArgument
+    }
+    let page_bytes = sparse_page_size_bytes(eff_ps)
+    let aligned_size = align_up_u64(info.size, page_bytes)?
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let mb = try { port_metal4.Buffer.new_sparse(dev.mtl.dev, aligned_size, opts, eff_ps, "vk-sparse-buf")? } catch {
+        _ => fail err_feature_not_present()
+    }
+    let gpu_addr = mb.gpu_address()
+    dev.mtl.add_resident(mb.handle())
+    let obj = BufferObj {
+        size: info.size
+        usage: info.usage
+        flags: info.flags | vulkan_types.VK_BUFFER_CREATE_SPARSE_BINDING_BIT
+        sharing_mode: info.sharing_mode
+        required_size: aligned_size
+        alignment: page_bytes
+        memory_type_bits: 1u32 << MEM_TYPE_PRIVATE
+        memory: vulkan_types.VkDeviceMemory { raw: 0 }
+        memory_offset: 0
+        mtl: .Some(mb)
+        mtl_offset: 0
+        heap_placed: false
+        owns_residency: true
+        host_visible: false
+        gpu_address: gpu_addr
+        is_sparse: true
+        sparse_page_size: eff_ps
+    }
+    let raw = match (try dev.buffers.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            dev.mtl.remove_resident(mb.handle())
+            port_metal4.release(mb.handle())
+            fail e
+        }
+    }
     vulkan_types.VkBuffer { raw }
 }
 
@@ -481,6 +547,8 @@ pub struct ImageObj {
     pub owns_residency: bool
     pub is_swapchain_image: bool
     pub buffer_backed_linear: bool
+    pub is_sparse: bool = false
+    pub sparse_page_size: u32 = 0
 }
 
 priv fn release_image_obj(
@@ -676,6 +744,100 @@ priv fn build_texture_desc(
         has_swizzle: 0
     }
     (desc, pf)
+}
+
+/// Create a placement-sparse `VkImage` backed by `port_metal4.Texture.new_sparse` (v4).
+pub fn vk_create_sparse_image(
+    mut dev: VulkanDevice,
+    info: vulkan_types.VkImageCreateInfo,
+    page_size_enum: u32,
+) -> vulkan_types.VkImage needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let eff_ps = if page_size_enum == 0u32 { port_metal4.SPARSE_PAGE_SIZE_64 } else { page_size_enum }
+    if eff_ps != port_metal4.SPARSE_PAGE_SIZE_16
+        && eff_ps != port_metal4.SPARSE_PAGE_SIZE_64
+        && eff_ps != port_metal4.SPARSE_PAGE_SIZE_256 {
+        fail .InvalidArgument
+    }
+    let stripped = info
+    stripped.flags = info.flags & (std.u32.MAX ^ IMAGE_SPARSE_FLAGS)
+    let (desc, pf) = build_texture_desc(dev.mtl, dev.config, stripped, port_metal4.STORAGE_MODE_PRIVATE, false)?
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let tex = try { port_metal4.Texture.new_sparse(dev.mtl.dev, desc, opts, eff_ps, "vk-sparse-img")? } catch {
+        _ => fail err_feature_not_present()
+    }
+    let page_bytes = sparse_page_size_bytes(eff_ps)
+    dev.mtl.add_resident(tex.handle())
+    let samples = if info.samples == 0u32 { 1u32 } else { info.samples }
+    let obj = ImageObj {
+        flags: info.flags | vulkan_types.VK_IMAGE_CREATE_SPARSE_BINDING_BIT
+        image_type: info.image_type
+        format: info.format
+        mtl_format: pf
+        mtl_texture_type: desc.texture_type
+        extent: info.extent
+        mip_levels: info.mip_levels
+        array_layers: info.array_layers
+        samples: samples
+        tiling: info.tiling
+        usage: info.usage
+        initial_layout: info.initial_layout
+        required_size: page_bytes
+        alignment: page_bytes
+        memory_type_bits: 1u32 << MEM_TYPE_PRIVATE
+        memory: vulkan_types.VkDeviceMemory { raw: 0 }
+        memory_offset: 0
+        texture: .Some(tex)
+        storage_mode: port_metal4.STORAGE_MODE_PRIVATE
+        heap_placed: false
+        owns_residency: true
+        is_swapchain_image: false
+        buffer_backed_linear: false
+        is_sparse: true
+        sparse_page_size: eff_ps
+    }
+    let raw = match (try dev.images.insert(move obj)) {
+        .Ok(h) => h
+        .Err(e) => {
+            dev.mtl.remove_resident(tex.handle())
+            port_metal4.release(tex.handle())
+            fail e
+        }
+    }
+    vulkan_types.VkImage { raw }
+}
+
+/// Query sparse memory requirements for `image` (empty for non-sparse images;
+/// returns one 128x128/page-aligned tile requirement for placement-sparse images).
+pub fn vk_get_image_sparse_memory_requirements(
+    dev: VulkanDevice,
+    image: vulkan_types.VkImage,
+) -> Vec<vulkan_types.VkSparseImageMemoryRequirements> fails { vulkan_types.VkError } {
+    let img = dev.images.get_checked_view(image.raw)?
+    if !img.is_sparse {
+        return []
+    }
+    let page_bytes = sparse_page_size_bytes(img.sparse_page_size)
+    let aspect = vulkan_types.vk_format_aspect_flags(img.format)
+    let gran = if img.image_type == vulkan_types.VK_IMAGE_TYPE_3D {
+        vulkan_types.VkExtent3D { width: 16u32, height: 16u32, depth: 16u32 }
+    } else if img.image_type == vulkan_types.VK_IMAGE_TYPE_1D {
+        vulkan_types.VkExtent3D { width: 16384u32, height: 1u32, depth: 1u32 }
+    } else {
+        vulkan_types.VkExtent3D { width: 128u32, height: 128u32, depth: 1u32 }
+    }
+    [
+        vulkan_types.VkSparseImageMemoryRequirements {
+            format_properties: vulkan_types.VkSparseImageFormatProperties {
+                aspect_mask: aspect
+                image_granularity: gran
+                flags: 0u32
+            }
+            image_mip_tail_first_lod: img.mip_levels
+            image_mip_tail_size: page_bytes
+            image_mip_tail_offset: 0u64
+            image_mip_tail_stride: 0u64
+        }
+    ]
 }
 
 priv fn image_create_info_from_obj(img: ImageObj) -> vulkan_types.VkImageCreateInfo {
