@@ -1,0 +1,384 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/trace.rs & diagnostic.rs.
+/// Classic ETW provider (`EnableTracing`, `DisableTracing`, `_GetConcRTTraceInfo`,
+/// `_Trace_ppl_function`, `_Trace_agents`, plus VC10 helpers) and legacy ConcRT
+/// diagnostics (`_ConcRT_Trace`, `_ConcRT_CoreAssert`).
+namespace win32_concrt
+
+priv const WMI_ENABLE_EVENTS: u32 = 4
+priv const WMI_DISABLE_EVENTS: u32 = 5
+priv const WNODE_FLAG_TRACED_GUID: u32 = 0x20000
+priv const ETW_INFO_LEVEL: u8 = 4
+priv const ETW_FLAG_PPL: u32 = 0x10
+priv const ETW_FLAG_AGENTS: u32 = 0x20
+priv const ETW_CLASS_COUNT: u32 = 7
+priv const DIAG_CAPACITY: u64 = 1024
+
+@derive(Copy, Eq, Show)
+priv struct TraceState {
+    session: u64
+    registration: u64
+    legacy_session: u64
+    legacy_refs: u32
+    legacy_registration: u64
+}
+
+priv fn trace_state_new() -> TraceState {
+    TraceState {
+        session: 0u64
+        registration: 0u64
+        legacy_session: 0u64
+        legacy_refs: 0u32
+        legacy_registration: 0u64
+    }
+}
+
+priv fn write_guid_le(
+    va: u64,
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4_hi: u32,
+    d4_lo: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(va + 0u64, d1)
+    let _ = guest_wr_u16(va + 4u64, d2)
+    let _ = guest_wr_u16(va + 6u64, d3)
+    // d4 bytes are stored in big-endian display order.
+    let _ = guest_wr_u8(va + 8u64, ((d4_hi >> 24u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 9u64, ((d4_hi >> 16u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 10u64, ((d4_hi >> 8u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 11u64, (d4_hi & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 12u64, ((d4_lo >> 24u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 13u64, ((d4_lo >> 16u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 14u64, ((d4_lo >> 8u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(va + 15u64, (d4_lo & 0xFFu32).to_u8())
+}
+
+priv fn trace_write_guids(base: u64) needs { port_guest_mem.GuestMemSys } {
+    // Provider: {f7b697a3-4db5-4d3b-be71-c4d284e6592f}
+    write_guid_le(base + SLAB_OFF_ETW_PROVIDER, 0xF7B6_97A3u32, 0x4DB5u16, 0x4D3Bu16, 0xBE71_C4D2u32, 0x84E6_592Fu32)
+    let c = base + SLAB_OFF_ETW_CLASSES
+    write_guid_le(c + 0u64, 0x72B1_4A7Du32, 0x704Cu16, 0x423Eu16, 0x92F8_7E6Du32, 0x64BC_B92Au32)
+    write_guid_le(c + 16u64, 0xE209_1F8Au32, 0x1E0Au16, 0x4731u16, 0x84A2_0DD5u32, 0x7C8A_5261u32)
+    write_guid_le(c + 32u64, 0xE8A3_BF1Fu32, 0xA86Bu16, 0x4390u16, 0x9C60_5390u32, 0xB969_D22Cu32)
+    write_guid_le(c + 48u64, 0x5727_A00Fu32, 0x50BEu16, 0x4519u16, 0x8256_F769u32, 0x9871_FECBu32)
+    write_guid_le(c + 64u64, 0x7E85_4EC7u32, 0xCDC4u16, 0x405Au16, 0xB5B2_AAF7u32, 0xC9E7_D40Cu32)
+    write_guid_le(c + 80u64, 0x79A6_0DC6u32, 0x5FC8u16, 0x4952u16, 0xA41C_1163u32, 0xAEEC_5EB8u32)
+    write_guid_le(c + 96u64, 0x2718_D25Bu32, 0x5BF5u16, 0x4479u16, 0x8E88_BABCu32, 0x64BD_BFCAu32)
+}
+
+priv fn trace_control(
+    mut state: ConcrtState,
+    vc10: bool,
+    request: u32,
+    node_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let (session, flags, level) = match request {
+        WMI_ENABLE_EVENTS => {
+            let (logger, raw_f, raw_l) = ConcrtHost.etw_query_node(node_va)
+            if logger == std.u64.MAX { return win32_abi_core.ERROR_INVALID_HANDLE }
+            (
+                logger,
+                if raw_f == 0u32 { std.u32.MAX } else { raw_f },
+                if raw_l == 0u8 { ETW_INFO_LEVEL } else { raw_l },
+            )
+        }
+        WMI_DISABLE_EVENTS => (0u64, 0u32, 0u8)
+        _ => return win32_abi_core.ERROR_INVALID_PARAMETER
+    }
+    let info_va = if vc10 {
+        state.trace.legacy_session = session
+        state.meta.base + SLAB_OFF_LEGACY_TRACE_INFO
+    } else {
+        state.trace.session = session
+        state.meta.base + SLAB_OFF_TRACE_INFO
+    }
+    let _ = guest_wr_u32(info_va + 0u64, flags)
+    let _ = guest_wr_u8(info_va + 4u64, level)
+    0u32
+}
+
+priv fn trace_ensure_provider(mut state: ConcrtState) needs { ConcrtHost } {
+    if state.trace.registration != 0u64 || !state.meta.ready { return }
+    let ctrl = state_vtable_token(state, VT_ETW_CTRL)
+    let reg = ConcrtHost.etw_register(
+        ctrl,
+        state.meta.base + SLAB_OFF_ETW_PROVIDER,
+        state.meta.base + SLAB_OFF_ETW_CLASSES,
+        ETW_CLASS_COUNT,
+    )
+    if reg != 0u64 {
+        state.trace.registration = reg
+    }
+}
+
+priv fn trace_info(mut state: ConcrtState) -> u64 needs { ConcrtHost } {
+    trace_ensure_provider(mut state)
+    if !state.meta.ready { return 0u64 }
+    state.meta.base + SLAB_OFF_TRACE_INFO
+}
+
+priv fn trace_deprecated_toggle() -> i32 {
+    // Per MSVC 14.16 Trace.cpp:376-393, VC11+ Enable/DisableTracing return S_OK.
+    win32_abi_core.S_OK
+}
+
+priv fn trace_logger(
+    mut state: ConcrtState,
+    flag: u32,
+    level: u8,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    trace_ensure_provider(mut state)
+    let sess = state.trace.session
+    if sess == 0u64 || !state.meta.ready { return .None }
+    let info_va = state.meta.base + SLAB_OFF_TRACE_INFO
+    let cur_flags = guest_rd_u32(info_va + 0u64) ?? 0u32
+    let cur_level = guest_rd_u8(info_va + 4u64) ?? 0u8
+    if level <= cur_level && (cur_flags & flag) != 0u32 {
+        .Some(sess)
+    } else {
+        .None
+    }
+}
+
+priv fn trace_ppl(
+    mut state: ConcrtState,
+    guid_va: u64,
+    level: u8,
+    opcode: i32,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(sess) = trace_logger(mut state, ETW_FLAG_PPL, level) else { return }
+    if guid_va == 0u64 { return }
+    let .Some(rec) = state_alloc(mut state, 64u64, true) else { return }
+    let _ = guest_wr_u16(rec + 0u64, 64u16)
+    let _ = guest_wr_u8(rec + 4u64, (opcode & 0xFFi32).to_u8())
+    let _ = guest_wr_u8(rec + 5u64, level)
+    let _ = guest_copy(rec + 24u64, guid_va, 16u64)
+    let _ = guest_wr_u32(rec + 44u64, WNODE_FLAG_TRACED_GUID)
+    ConcrtHost.etw_trace_event(sess, rec, 64u64)
+    state_free(mut state, rec)
+}
+
+priv fn trace_agents(
+    mut state: ConcrtState,
+    opcode: i32,
+    id: i64,
+    extra: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(sess) = trace_logger(mut state, ETW_FLAG_AGENTS, ETW_INFO_LEVEL) else { return }
+    let .Some(rec) = state_alloc(mut state, 120u64, true) else { return }
+    let _ = guest_wr_u16(rec + 0u64, 120u16)
+    let _ = guest_wr_u8(rec + 4u64, (opcode & 0xFFi32).to_u8())
+    let _ = guest_wr_u8(rec + 5u64, ETW_INFO_LEVEL)
+    // AGENT_EVENT: {b9b5b78c-0713-4898-a21a-c67949dced07}
+    write_guid_le(rec + 24u64, 0xB9B5_B78Cu32, 0x0713u16, 0x4898u16, 0xA21A_C679u32, 0x49DC_ED07u32)
+    let _ = guest_wr_u32(rec + 44u64, WNODE_FLAG_TRACED_GUID)
+    let _ = guest_wr_u64(rec + 48u64, id.cast_unsigned())
+    if opcode == 0i32 || opcode == 5i32 || opcode == 6i32 {
+        let _ = guest_wr_u64(rec + 56u64, extra)
+    } else if opcode == 2i32 {
+        let _ = guest_wr_u32(rec + 56u64, low_u32(extra))
+    } else if opcode == 7i32 && extra != 0u64 {
+        for i in 0u64..31u64 {
+            let ch = guest_rd_u16(extra + i * 2u64) ?? 0u16
+            if ch == 0u16 { break }
+            let _ = guest_wr_u16(rec + 56u64 + i * 2u64, ch)
+        }
+    }
+    ConcrtHost.etw_trace_event(sess, rec, 120u64)
+    state_free(mut state, rec)
+}
+
+/// VC10 `EnableTracing` helper (explicit reference-counted registration).
+pub fn trace_vc10_enable(mut state: ConcrtState) -> i32 needs { ConcrtHost } {
+    if state.trace.legacy_refs == 0u32 {
+        if !state.meta.ready { return win32_abi_core.E_FAIL }
+        let ctrl = state_vtable_token(state, VT_ETW_CTRL_VC10)
+        let reg = ConcrtHost.etw_register(
+            ctrl,
+            state.meta.base + SLAB_OFF_ETW_PROVIDER,
+            state.meta.base + SLAB_OFF_ETW_CLASSES,
+            ETW_CLASS_COUNT,
+        )
+        if reg == 0u64 { return win32_abi_core.E_FAIL }
+        state.trace.legacy_registration = reg
+    }
+    if state.trace.legacy_refs == std.u32.MAX {
+        return (0x8007_0000u32 | 534u32).cast_signed()
+    }
+    state.trace.legacy_refs += 1u32
+    win32_abi_core.S_OK
+}
+
+/// VC10 `DisableTracing` helper.
+pub fn trace_vc10_disable(mut state: ConcrtState) -> i32 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.trace.legacy_refs == 0u32 { return win32_abi_core.S_OK }
+    state.trace.legacy_refs -= 1u32
+    if state.trace.legacy_refs != 0u32 { return win32_abi_core.S_OK }
+    let reg = state.trace.legacy_registration
+    state.trace.legacy_registration = 0u64
+    let rc = ConcrtHost.etw_unregister(reg)
+    let _ = trace_control(mut state, true, WMI_DISABLE_EVENTS, 0u64)
+    if rc == 0u32 { win32_abi_core.S_OK } else { (0x8007_0000u32 | (rc & 0xFFFFu32)).cast_signed() }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy diagnostics: `_ConcRT_Trace` & `_ConcRT_CoreAssert`
+// ---------------------------------------------------------------------------
+
+priv fn push_wstr_ascii(mut out: Vec<u16>, text: str, cap: u64) -> bool {
+    let raw = std.bytes.of_str(text)
+    if out.len() + raw.len() > cap { return false }
+    for i in 0u64..raw.len() {
+        out.push(raw[i].to_u16())
+    }
+    true
+}
+
+priv fn push_wstr_hex(mut out: Vec<u16>, val: u64, upper: bool, cap: u64) -> bool {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let raw = std.bytes.of_str(digits)
+    if val == 0u64 {
+        if out.len() + 1u64 > cap { return false }
+        out.push(48u16)
+        return true
+    }
+    let tmp: Vec<u16> = Vec.with_capacity(16u64)
+    let v = val
+    while v != 0u64 {
+        tmp.push(raw[v & 0xFu64].to_u16())
+        v = v >> 4u64
+    }
+    if out.len() + tmp.len() > cap { return false }
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(tmp[i])
+    }
+    true
+}
+
+priv fn diag_format_wide(
+    fmt_va: u64,
+    a: win32_msvcp.Win64Args,
+    first_arg_idx: u64,
+    move buf: Vec<u16>,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if fmt_va == 0u64 { return .None }
+    let pos: u64 = 0u64
+    let arg_i = first_arg_idx
+    loop {
+        let ch = guest_rd_u16(fmt_va + pos * 2u64) ?? 0u16
+        if ch == 0u16 { break }
+        pos += 1u64
+        if ch != 37u16 {
+            if buf.len() >= DIAG_CAPACITY { return .None }
+            buf.push(ch)
+            continue
+        }
+        let spec = guest_rd_u16(fmt_va + pos * 2u64) ?? 0u16
+        if spec == 0u16 { break }
+        pos += 1u64
+        if spec == 37u16 {
+            if buf.len() >= DIAG_CAPACITY { return .None }
+            buf.push(37u16)
+            continue
+        }
+        let is_i64 = false
+        if spec == 73u16 {
+            let n1 = guest_rd_u16(fmt_va + pos * 2u64) ?? 0u16
+            let n2 = guest_rd_u16(fmt_va + (pos + 1u64) * 2u64) ?? 0u16
+            if n1 == 54u16 && n2 == 52u16 {
+                is_i64 = true
+                pos += 2u64
+                spec = guest_rd_u16(fmt_va + pos * 2u64) ?? 0u16
+                pos += 1u64
+            }
+        }
+        let raw_arg = a.arg(arg_i)
+        arg_i += 1u64
+        if spec == 100u16 || spec == 105u16 {
+            let sv = if is_i64 { raw_arg.cast_signed() } else { low_u32(raw_arg).cast_signed().to_i64() }
+            if !push_wstr_ascii(mut buf, "$sv", DIAG_CAPACITY) { return .None }
+        } else if spec == 117u16 {
+            let uv = if is_i64 { raw_arg } else { low_u32(raw_arg).to_u64() }
+            if !push_wstr_ascii(mut buf, "$uv", DIAG_CAPACITY) { return .None }
+        } else if spec == 120u16 || spec == 88u16 || spec == 112u16 {
+            let uv = if is_i64 || spec == 112u16 { raw_arg } else { low_u32(raw_arg).to_u64() }
+            if !push_wstr_hex(mut buf, uv, spec == 88u16 || spec == 112u16, DIAG_CAPACITY) { return .None }
+        } else if spec == 115u16 {
+            let s_va = raw_arg
+            if s_va == 0u64 {
+                if !push_wstr_ascii(mut buf, "(null)", DIAG_CAPACITY) { return .None }
+            } else {
+                let si: u64 = 0u64
+                loop {
+                    let wc = guest_rd_u16(s_va + si * 2u64) ?? 0u16
+                    if wc == 0u16 { break }
+                    if buf.len() >= DIAG_CAPACITY { return .None }
+                    buf.push(wc)
+                    si += 1u64
+                }
+            }
+        } else if spec == 83u16 {
+            let s_va = raw_arg
+            if s_va == 0u64 {
+                if !push_wstr_ascii(mut buf, "(null)", DIAG_CAPACITY) { return .None }
+            } else {
+                let bytes = read_guest_cstr_bytes(s_va, DIAG_CAPACITY)
+                if buf.len() + bytes.len() > DIAG_CAPACITY { return .None }
+                for bi in 0u64..bytes.len() { buf.push(bytes[bi].to_u16()) }
+            }
+        } else {
+            if buf.len() + 2u64 > DIAG_CAPACITY { return .None }
+            buf.push(37u16)
+            buf.push(spec)
+        }
+    }
+    if !buf.is_empty() && buf[buf.len() - 1u64] != 10u16 {
+        if buf.len() == DIAG_CAPACITY {
+            let _ = (try buf.replace(DIAG_CAPACITY - 1u64, 10u16)).is_ok()
+        } else {
+            buf.push(10u16)
+        }
+    }
+    buf.push(0u16)
+    .Some(move buf)
+}
+
+priv fn diag_concrt_trace(
+    mut state: ConcrtState,
+    a: win32_msvcp.Win64Args,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    // A disabled trace must not inspect varargs (matching Rust diagnostic.rs).
+    if (a.u32(0u64) & state.diag_trace_flags) == 0u32 { return }
+    let buf: Vec<u16> = Vec.with_capacity(128u64)
+    if try_get_current_context(state) is .Some(ctx) {
+        let vp = ext_ctx_get_vproc_id(state, ctx)
+        if vp != std.u32.MAX {
+            let pfx = "[${vp.cast_signed()}:${ext_ctx_get_id(state, ctx).cast_signed()}:${ext_ctx_get_sched_group_id(state, ctx).cast_signed()}:${current_scheduler_id(state).cast_signed()}(${current_tid_u32().cast_signed()})] "
+            if !push_wstr_ascii(mut buf, pfx, DIAG_CAPACITY) { return }
+        }
+    }
+    let .Some(out) = diag_format_wide(a.rdx, a, 2u64, move buf) else { return }
+    let .Some(wva) = state_alloc(mut state, out.len() * 2u64, false) else { return }
+    for i in 0u64..out.len() {
+        let _ = guest_wr_u16(wva + i * 2u64, out[i])
+    }
+    ConcrtHost.output_debug_string_w(wva)
+    state_free(mut state, wva)
+}
+
+priv fn diag_core_assert(
+    mut state: ConcrtState,
+    export_va: u64,
+    expr_va: u64,
+    file_va: u64,
+    line_no: i32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    let eb = read_guest_cstr_bytes(expr_va, 256u64)
+    let fb = read_guest_cstr_bytes(file_va, 256u64)
+    let es = (try std.text.from_utf8_slice(eb.view_of())).ok() ?? ""
+    let fs = (try std.text.from_utf8_slice(fb.view_of())).ok() ?? ""
+    throw_breakpoint(mut state, export_va, "ConcRT CoreAssert($es) at $fs:$line_no")
+}

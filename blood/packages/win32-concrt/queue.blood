@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/{concrt140,msvcp90}/details.c,
+// Copyright 2010 Piotr Caban for CodeWeavers (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140/queue.rs.
+/// `_Concurrent_queue_base_v4` (32-byte 8-stripe Win64 ABI, VC11+ 6-slot &
+/// VC10 5-slot vtables) and `_Concurrent_queue_iterator_base_v4` (16-byte
+/// `{ rep, item }`).
+///
+/// The 10 base `_Concurrent_queue_base_v4` symbols are currently registered by
+/// `win32_msvcp`; `win32_concrt` registers the 4 missing iterator exports and
+/// exposes the full 8-stripe v4 helpers as `pub fn`s for direct use and future
+/// delegation.
+namespace win32_concrt
+
+priv const Q_STRIPES: u64 = 8
+priv const Q_TICKET_MASK: u64 = std.u64.MAX / Q_STRIPES
+priv const Q_PAGE_HDR_SIZE: u64 = 16
+
+priv struct QueueStripe {
+    pages: Vec<u64>
+    page_head: u64
+    read_ticket: u64
+    write_ticket: u64
+}
+
+priv fn stripe_new() -> QueueStripe {
+    QueueStripe { pages: Vec.new(), page_head: 0u64, read_ticket: 0u64, write_ticket: 0u64 }
+}
+
+priv fn stripe_len(s: QueueStripe) -> u64 {
+    s.pages.len() - s.page_head
+}
+
+priv fn stripe_front(s: QueueStripe) -> u64 {
+    if s.page_head < s.pages.len() { s.pages[s.page_head] } else { 0u64 }
+}
+
+priv fn stripe_back(s: QueueStripe) -> u64 {
+    if s.page_head < s.pages.len() { s.pages[s.pages.len() - 1u64] } else { 0u64 }
+}
+
+priv fn stripe_pop_front(mut s: QueueStripe) {
+    if s.page_head < s.pages.len() {
+        s.page_head += 1u64
+        if s.page_head == s.pages.len() {
+            s.pages.clear()
+            s.page_head = 0u64
+        } else if s.page_head >= 64u64 && s.page_head * 2u64 >= s.pages.len() {
+            let trimmed: Vec<u64> = Vec.with_capacity(s.pages.len() - s.page_head)
+            for i in s.page_head..s.pages.len() {
+                trimmed.push(s.pages[i])
+            }
+            s.pages = move trimmed
+            s.page_head = 0u64
+        }
+    }
+}
+
+priv struct QueueDataRecord {
+    legacy_vtable: bool
+    head: u64
+    tail: u64
+    stripes: Vec<QueueStripe>
+}
+
+@derive(Copy, Eq, Show)
+priv struct QueueCursor {
+    data_va: u64
+    alloc_count: u64
+    item_size: u64
+    next: u64
+    tail: u64
+}
+
+priv fn queue_data_new(legacy: bool) -> QueueDataRecord {
+    let stripes: Vec<QueueStripe> = Vec.with_capacity(Q_STRIPES)
+    for _i in 0u64..Q_STRIPES {
+        stripes.push(stripe_new())
+    }
+    QueueDataRecord { legacy_vtable: legacy, head: 0u64, tail: 0u64, stripes: move stripes }
+}
+
+priv fn queue_alloc_count(item_size: u64) -> u64 {
+    if item_size <= 8u64 {
+        32u64
+    } else if item_size <= 16u64 {
+        16u64
+    } else if item_size <= 32u64 {
+        8u64
+    } else if item_size <= 64u64 {
+        4u64
+    } else if item_size <= 128u64 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+priv fn queue_method(
+    state: ConcrtState,
+    this_va: u64,
+    legacy: bool,
+    slot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if legacy && slot == 0u64 { return 0u64 }
+    let idx = if legacy { slot - 1u64 } else { slot }
+    read_virtual_method(state, this_va, idx)
+}
+
+priv fn queue_construct(
+    mut state: ConcrtState,
+    this_va: u64,
+    item_size: u64,
+    legacy: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return 0u64 }
+    // Allocate a 64-byte-aligned sentinel matching MSVC's NFS cache-line ABI.
+    let .Some(data_va) = cache_try_allocate(mut state, 1u64, CONCRT_CACHE_LINE) else {
+        return this_va
+    }
+    let _ = guest_zero(data_va, CONCRT_CACHE_LINE)
+    let vt = if legacy { state.meta.vt_queue10 } else { state.meta.vt_queue }
+    let _ = guest_wr_u64(this_va + 0u64, vt)
+    let _ = guest_wr_u64(this_va + 8u64, data_va)
+    let _ = guest_wr_u64(this_va + 16u64, queue_alloc_count(item_size))
+    let _ = guest_wr_u64(this_va + 24u64, item_size)
+    state.queues.insert(data_va, queue_data_new(legacy))
+    this_va
+}
+
+/// Construct a VC11+/14 `_Concurrent_queue_base_v4` (6-slot vtable).
+pub fn queue_ctor(
+    mut state: ConcrtState,
+    this_va: u64,
+    item_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    queue_construct(mut state, this_va, item_size, false)
+}
+
+/// Construct a VC10 `_Concurrent_queue_base_v4` (5-slot vtable).
+pub fn queue_ctor_100(
+    mut state: ConcrtState,
+    this_va: u64,
+    item_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    queue_construct(mut state, this_va, item_size, true)
+}
+
+/// Destroy `_Concurrent_queue_base_v4`'s owned `QueueData`.
+pub fn queue_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    if data_va != 0u64 {
+        let _ = guest_wr_u64(this_va + 8u64, 0u64)
+        if state.queues.remove(data_va).is_some() {
+            cache_free(mut state, data_va)
+        }
+    }
+}
+
+priv fn queue_deleting_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    queue_dtor(mut state, this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 {
+        host_free(mut state, this_va)
+    }
+    this_va
+}
+
+@overflow(wrap)
+pub fn queue_size(state: ConcrtState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    match state.queues.get_view(data_va) {
+        .Some(q) => q.tail - q.head
+        .None => 0u64
+    }
+}
+
+pub fn queue_empty(state: ConcrtState, this_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    queue_size(state, this_va) == 0u64
+}
+
+pub fn queue_swap(
+    mut state: ConcrtState,
+    this_va: u64,
+    other_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || other_va == 0u64 || this_va == other_va { return .Return(0u64) }
+    let ld = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let lac = guest_rd_u64(this_va + 16u64) ?? 0u64
+    let lis = guest_rd_u64(this_va + 24u64) ?? 0u64
+    let rd = guest_rd_u64(other_va + 8u64) ?? 0u64
+    let rac = guest_rd_u64(other_va + 16u64) ?? 0u64
+    let ris = guest_rd_u64(other_va + 24u64) ?? 0u64
+    if lis != ris || lac != rac {
+        return throw_ex_str(mut state, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_queue: incompatible element types in swap", true, 0i32)
+    }
+    let _ = guest_wr_u64(this_va + 8u64, rd)
+    let _ = guest_wr_u64(other_va + 8u64, ld)
+    .Return(0u64)
+}
+
+@overflow(wrap)
+priv fn queue_next_ticket(ticket: u64) -> u64 {
+    (ticket + 1u64) & Q_TICKET_MASK
+}
+
+@overflow(wrap)
+priv fn queue_push_item(
+    mut state: ConcrtState,
+    this_va: u64,
+    src_va: u64,
+    slot: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || src_va == 0u64 {
+        return throw_ex_str(mut state, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_queue: invalid push argument", true, 0i32)
+    }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let alloc_count = guest_rd_u64(this_va + 16u64) ?? 0u64
+    if alloc_count == 0u64 { return .Return(0u64) }
+    let .Some(q) = state.queues.remove(data_va) else {
+        return throw_ex_str(mut state, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_queue: invalid push argument", true, 0i32)
+    }
+    let legacy = q.legacy_vtable
+    let pos = q.tail
+    q.tail = pos + 1u64
+    let stripe_idx = pos % Q_STRIPES
+    let ticket = pos / Q_STRIPES
+    let index = ticket & (alloc_count - 1u64)
+    let page = if index == 0u64 {
+        0u64
+    } else {
+        match q.stripes.get_view(stripe_idx) {
+            .Some(st) => stripe_back(st)
+            .None => 0u64
+        }
+    }
+    state.queues.insert(data_va, move q)
+    let new_page = page == 0u64
+    if new_page {
+        let alloc_fn = queue_method(state, this_va, legacy, 4u64)
+        if alloc_fn != 0u64 {
+            page = (invoke_callback(mut state, alloc_fn, this_va, 0u64, 0u64, 0u64)).ok() ?? 0u64
+        }
+        if page != 0u64 {
+            let _ = guest_wr_u64(page + 0u64, 0u64)
+            let _ = guest_wr_u64(page + 8u64, 0u64)
+        }
+    }
+    if page != 0u64 {
+        let ctor_fn = queue_method(state, this_va, legacy, slot)
+        if ctor_fn != 0u64 {
+            let _ = (invoke_callback(mut state, ctor_fn, this_va, page, index, src_va)).is_ok()
+        }
+    }
+    if state.queues.remove(data_va) is .Some(q2) {
+        if (try q2.stripes.replace(stripe_idx, stripe_new())) is .Ok(lane) {
+            if index == 0u64 {
+                lane.pages.push(page)
+            } else if lane.page_head < lane.pages.len() {
+                let last_i = lane.pages.len() - 1u64
+                let _ = (try lane.pages.replace(last_i, page)).is_ok()
+            }
+            if page != 0u64 {
+                let active = stripe_len(lane)
+                if new_page && active > 1u64 {
+                    let prev_page = lane.pages[lane.pages.len() - 2u64]
+                    if prev_page != 0u64 {
+                        let _ = guest_wr_u64(prev_page + 0u64, page)
+                    }
+                }
+                let mask = guest_rd_u64(page + 8u64) ?? 0u64
+                let _ = guest_wr_u64(page + 8u64, mask | (1u64 << index))
+            }
+            lane.write_ticket = queue_next_ticket(ticket)
+            let _ = (try q2.stripes.replace(stripe_idx, move lane)).is_ok()
+        }
+        state.queues.insert(data_va, move q2)
+    }
+    if page == 0u64 {
+        return throw_bad_alloc(mut state)
+    }
+    .Return(0u64)
+}
+
+pub fn queue_push(
+    mut state: ConcrtState,
+    this_va: u64,
+    src_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    queue_push_item(mut state, this_va, src_va, 1u64)
+}
+
+pub fn queue_move_push(
+    mut state: ConcrtState,
+    this_va: u64,
+    src_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    queue_push_item(mut state, this_va, src_va, 0u64)
+}
+
+@overflow(wrap)
+pub fn queue_pop_if_present(
+    mut state: ConcrtState,
+    this_va: u64,
+    dst_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || dst_va == 0u64 { return false }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let alloc_count = guest_rd_u64(this_va + 16u64) ?? 0u64
+    if alloc_count == 0u64 { return false }
+    loop {
+        let .Some(q) = state.queues.remove(data_va) else { return false }
+        let legacy = q.legacy_vtable
+        if q.head == q.tail {
+            state.queues.insert(data_va, move q)
+            return false
+        }
+        let pos = q.head
+        q.head = pos + 1u64
+        let stripe_idx = pos % Q_STRIPES
+        let ticket = pos / Q_STRIPES
+        let page = match q.stripes.get_view(stripe_idx) {
+            .Some(st) => stripe_front(st)
+            .None => 0u64
+        }
+        let index = ticket & (alloc_count - 1u64)
+        let present = page != 0u64 && ((guest_rd_u64(page + 8u64) ?? 0u64) & (1u64 << index)) != 0u64
+        state.queues.insert(data_va, move q)
+        if present {
+            let take_fn = queue_method(state, this_va, legacy, 2u64)
+            if take_fn != 0u64 {
+                let _ = (invoke_callback(mut state, take_fn, this_va, dst_va, page, index)).is_ok()
+            }
+        }
+        let exhausted = index + 1u64 == alloc_count
+        if state.queues.remove(data_va) is .Some(q2) {
+            if (try q2.stripes.replace(stripe_idx, stripe_new())) is .Ok(lane) {
+                if exhausted {
+                    stripe_pop_front(mut lane)
+                }
+                lane.read_ticket = queue_next_ticket(ticket)
+                let _ = (try q2.stripes.replace(stripe_idx, move lane)).is_ok()
+            }
+            state.queues.insert(data_va, move q2)
+        }
+        if exhausted && page != 0u64 {
+            let dealloc_fn = queue_method(state, this_va, legacy, 5u64)
+            if dealloc_fn != 0u64 {
+                let _ = (invoke_callback(mut state, dealloc_fn, this_va, page, 0u64, 0u64)).is_ok()
+            }
+        }
+        if present { return true }
+    }
+}
+
+pub fn queue_finish_clear(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let data_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let .Some(q) = state.queues.remove(data_va) else { return }
+    let legacy = q.legacy_vtable
+    state.queues.insert(data_va, queue_data_new(legacy))
+    let dealloc_fn = queue_method(state, this_va, legacy, 5u64)
+    if dealloc_fn == 0u64 { return }
+    for si in 0u64..q.stripes.len() {
+        if q.stripes.get_view(si) is .Some(lane) {
+            for pi in lane.page_head..lane.pages.len() {
+                let page = lane.pages[pi]
+                if page != 0u64 {
+                    let _ = (invoke_callback(mut state, dealloc_fn, this_va, page, 0u64, 0u64)).is_ok()
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `_Concurrent_queue_iterator_base_v4` (`{ rep: u64 (+0), item: u64 (+8) }`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn cursor_next_item(
+    state: ConcrtState,
+    mut c: QueueCursor,
+) -> (QueueCursor, u64) needs { port_guest_mem.GuestMemSys } {
+    if c.alloc_count == 0u64 { return (c, 0u64) }
+    let .Some(q) = state.queues.get_view(c.data_va) else { return (c, 0u64) }
+    while c.next != c.tail {
+        let pos = c.next
+        c.next = pos + 1u64
+        let stripe_idx = pos % Q_STRIPES
+        let ticket = pos / Q_STRIPES
+        let .Some(lane) = q.stripes.get_view(stripe_idx) else { continue }
+        let dist = (ticket - lane.read_ticket) & Q_TICKET_MASK
+        let offset = (lane.read_ticket % c.alloc_count) + dist
+        let rel_page = offset / c.alloc_count
+        if rel_page >= stripe_len(lane) { continue }
+        let page = lane.pages[lane.page_head + rel_page]
+        let index = offset % c.alloc_count
+        if page == 0u64 || ((guest_rd_u64(page + 8u64) ?? 0u64) & (1u64 << index)) == 0u64 {
+            continue
+        }
+        let .Some(bytes) = checked_mul64(index, c.item_size) else { return (c, 0u64) }
+        return (c, page + Q_PAGE_HDR_SIZE + bytes)
+    }
+    (c, 0u64)
+}
+
+priv fn queue_iter_ctor(
+    mut state: ConcrtState,
+    this_va: u64,
+    src_queue_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(this_va + 0u64, 0u64)
+    let _ = guest_wr_u64(this_va + 8u64, 0u64)
+    if src_queue_va == 0u64 { return this_va }
+    let data_va = guest_rd_u64(src_queue_va + 8u64) ?? 0u64
+    let alloc_count = guest_rd_u64(src_queue_va + 16u64) ?? 0u64
+    let item_size = guest_rd_u64(src_queue_va + 24u64) ?? 0u64
+    let (head, tail) = match state.queues.get_view(data_va) {
+        .Some(q) => (q.head, q.tail)
+        .None => return this_va
+    }
+    let init_c = QueueCursor { data_va, alloc_count, item_size, next: head, tail }
+    let (next_c, item_va) = cursor_next_item(state, mut init_c)
+    if item_va != 0u64 {
+        let rep = state.next_cursor_id
+        state.next_cursor_id += 1u64
+        state.queue_cursors.insert(rep, next_c)
+        let _ = guest_wr_u64(this_va + 0u64, rep)
+        let _ = guest_wr_u64(this_va + 8u64, item_va)
+    }
+    this_va
+}
+
+priv fn queue_iter_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let rep = guest_rd_u64(this_va + 0u64) ?? 0u64
+    let _ = guest_wr_u64(this_va + 0u64, 0u64)
+    let _ = guest_wr_u64(this_va + 8u64, 0u64)
+    if rep != 0u64 {
+        let _ = state.queue_cursors.remove(rep)
+    }
+}
+
+priv fn queue_iter_assign(
+    mut state: ConcrtState,
+    this_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || src_va == 0u64 || this_va == src_va { return }
+    let src_rep = guest_rd_u64(src_va + 0u64) ?? 0u64
+    let src_item = guest_rd_u64(src_va + 8u64) ?? 0u64
+    let new_rep: u64 = 0u64
+    if src_rep != 0u64 {
+        if state.queue_cursors.get_cloned(src_rep) is .Some(c) {
+            new_rep = state.next_cursor_id
+            state.next_cursor_id += 1u64
+            state.queue_cursors.insert(new_rep, c)
+        }
+    }
+    queue_iter_dtor(mut state, this_va)
+    let _ = guest_wr_u64(this_va + 0u64, new_rep)
+    let _ = guest_wr_u64(this_va + 8u64, src_item)
+}
+
+priv fn queue_iter_advance(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let rep = guest_rd_u64(this_va + 0u64) ?? 0u64
+    if rep == 0u64 { return }
+    let .Some(c) = state.queue_cursors.get_cloned(rep) else { return }
+    let (next_c, item_va) = cursor_next_item(state, mut c)
+    if item_va == 0u64 {
+        queue_iter_dtor(mut state, this_va)
+    } else {
+        state.queue_cursors.insert(rep, next_c)
+        let _ = guest_wr_u64(this_va + 8u64, item_va)
+    }
+}

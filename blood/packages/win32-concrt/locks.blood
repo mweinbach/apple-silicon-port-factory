@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Wine 12.0-rc2 dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban
+// (LGPL-2.1-or-later). The reader/writer ABI and writer preference follow
+// MSVC 14.16.27023 include/concrt.h, details::_ReaderWriterLock.
+// Upstream: crates/win32-rt/src/misc/concrt140/locks.rs & concrt140.rs.
+/// Unaligned-safe `details::_ReaderWriterLock` (8 B), `details::_SpinLock`
+/// (8 B RAII guard), `details::_ReentrantLock` (8 B recursive spin lock), and
+/// `Concurrency::event` / `event::wait_for_multiple`.
+namespace win32_concrt
+
+priv const REENTRANT_UNOWNED: u32 = std.u32.MAX
+
+// ---------------------------------------------------------------------------
+// `details::_ReaderWriterLock` (`{ state: i32 (+0), writers: i32 (+4) }`)
+// ---------------------------------------------------------------------------
+
+priv fn details_rwl_ctor(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_i32(this_va + 0u64, 0i32)
+        let _ = guest_wr_i32(this_va + 4u64, 0i32)
+    }
+    this_va
+}
+
+priv fn details_rwl_acquire_read(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag)
+    loop {
+        let g = srw_gate_acquire(state.lock_gates_va, this_va)
+        let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+        let wr = guest_rd_i32(this_va + 4u64) ?? 0i32
+        if wr == 0i32 && st >= 0i32 && st < std.i32.MAX {
+            let _ = guest_wr_i32(this_va + 0u64, st + 1i32)
+            srw_gate_release(g)
+            return
+        }
+        srw_gate_release(g)
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut flag)
+        spin += 1u32
+    }
+}
+
+priv fn details_rwl_acquire_write(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let flag: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut flag)
+    // Announce the writer before waiting for readers to drain.
+    loop {
+        let g = srw_gate_acquire(state.lock_gates_va, this_va)
+        let wr = guest_rd_i32(this_va + 4u64) ?? 0i32
+        if wr < std.i32.MAX {
+            let _ = guest_wr_i32(this_va + 4u64, wr + 1i32)
+            let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+            if st == 0i32 {
+                let _ = guest_wr_i32(this_va + 0u64, -1i32)
+                srw_gate_release(g)
+                return
+            }
+            srw_gate_release(g)
+            break
+        }
+        srw_gate_release(g)
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut flag)
+        spin += 1u32
+    }
+    loop {
+        let g = srw_gate_acquire(state.lock_gates_va, this_va)
+        let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+        if st == 0i32 {
+            let _ = guest_wr_i32(this_va + 0u64, -1i32)
+            srw_gate_release(g)
+            return
+        }
+        srw_gate_release(g)
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut flag)
+        spin += 1u32
+    }
+}
+
+priv fn details_rwl_try_acquire_write(
+    state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return false }
+    let g = srw_gate_acquire(state.lock_gates_va, this_va)
+    let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+    let wr = guest_rd_i32(this_va + 4u64) ?? 0i32
+    if st != 0i32 || wr == std.i32.MAX {
+        srw_gate_release(g)
+        return false
+    }
+    let _ = guest_wr_i32(this_va + 4u64, wr + 1i32)
+    let _ = guest_wr_i32(this_va + 0u64, -1i32)
+    srw_gate_release(g)
+    true
+}
+
+priv fn details_rwl_release_read(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let g = srw_gate_acquire(state.lock_gates_va, this_va)
+    let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+    if st > 0i32 {
+        let _ = guest_wr_i32(this_va + 0u64, st - 1i32)
+    }
+    srw_gate_release(g)
+}
+
+priv fn details_rwl_release_write(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let g = srw_gate_acquire(state.lock_gates_va, this_va)
+    let st = guest_rd_i32(this_va + 0u64) ?? 0i32
+    let wr = guest_rd_i32(this_va + 4u64) ?? 0i32
+    if st == -1i32 && wr > 0i32 {
+        let _ = guest_wr_i32(this_va + 0u64, 0i32)
+        let _ = guest_wr_i32(this_va + 4u64, wr - 1i32)
+    }
+    srw_gate_release(g)
+}
+
+// ---------------------------------------------------------------------------
+// `details::_SpinLock` & `details::_ReentrantLock`
+// ---------------------------------------------------------------------------
+
+priv fn claim_word_u32(
+    gates_va: u64,
+    word_va: u64,
+    free_val: u32,
+    new_val: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (word_va & 3u64) == 0u64 {
+        if (try port_guest_mem.atomic_cas_u32(word_va, free_val, new_val, .Acquire, .Relaxed)) is .Ok(res) {
+            return res.previous
+        }
+    }
+    let g = srw_gate_acquire(gates_va, word_va)
+    let prior = guest_rd_u32(word_va) ?? free_val
+    if prior == free_val {
+        let _ = guest_wr_u32(word_va, new_val)
+    }
+    srw_gate_release(g)
+    prior
+}
+
+priv fn release_word_u32(
+    gates_va: u64,
+    word_va: u64,
+    val: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if (word_va & 3u64) == 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u32(word_va, val, .Release)).is_ok()
+        return
+    }
+    let g = srw_gate_acquire(gates_va, word_va)
+    let _ = guest_wr_u32(word_va, val)
+    srw_gate_release(g)
+}
+
+priv fn spin_lock_ctor(
+    state: ConcrtState,
+    this_va: u64,
+    flag_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || flag_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(this_va, flag_va)
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    while claim_word_u32(state.lock_gates_va, flag_va, 0u32, 1u32) != 0u32 {
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut wf)
+        spin += 1u32
+    }
+    this_va
+}
+
+priv fn spin_lock_dtor(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let flag_va = guest_rd_u64(this_va) ?? 0u64
+    if flag_va != 0u64 {
+        let _ = guest_wr_u64(this_va, 0u64)
+        release_word_u32(state.lock_gates_va, flag_va, 0u32)
+    }
+}
+
+priv fn reentrant_lock_ctor(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_u32(this_va + 0u64, 0u32)
+        let _ = guest_wr_u32(this_va + 4u64, REENTRANT_UNOWNED)
+    }
+    this_va
+}
+
+@overflow(wrap)
+priv fn take_reentrant_lock(
+    gates_va: u64,
+    this_va: u64,
+    tid: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let prior = claim_word_u32(gates_va, this_va + 4u64, REENTRANT_UNOWNED, tid)
+    if prior != REENTRANT_UNOWNED && prior != tid {
+        return false
+    }
+    let cnt = guest_rd_u32(this_va + 0u64) ?? 0u32
+    let _ = guest_wr_u32(this_va + 0u64, cnt + 1u32)
+    true
+}
+
+priv fn reentrant_lock_acquire(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let tid = current_tid_u32()
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    while !take_reentrant_lock(state.lock_gates_va, this_va, tid) {
+        let _ = wait_backoff(has_dl, dl, freq, spin, mut wf)
+        spin += 1u32
+    }
+}
+
+priv fn reentrant_lock_try_acquire(
+    state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return false }
+    take_reentrant_lock(state.lock_gates_va, this_va, current_tid_u32())
+}
+
+@overflow(wrap)
+priv fn reentrant_lock_release(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let tid = current_tid_u32()
+    let owner_va = this_va + 4u64
+    if claim_word_u32(state.lock_gates_va, owner_va, tid, tid) != tid {
+        return
+    }
+    let cnt = guest_rd_u32(this_va + 0u64) ?? 0u32
+    let rem = cnt - 1u32
+    let _ = guest_wr_u32(this_va + 0u64, rem)
+    if rem == 0u32 {
+        release_word_u32(state.lock_gates_va, owner_va, REENTRANT_UNOWNED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Concurrency::event` local helpers & `event::wait_for_multiple`
+// ---------------------------------------------------------------------------
+
+/// Construct a local manual-reset `Concurrency::event` tracked by `ConcrtState`
+/// (used by `_CancellationTokenState` and `event::wait_for_multiple` fallback).
+pub fn concrt_event_ctor(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0u64 { return this_va }
+    if state.events.remove(this_va) is .Some(prev) {
+        state_free(mut state, prev.addr)
+    }
+    let .Some(slot_va) = state_alloc(mut state, win32_rt_base.EVENT_STATE_SIZE, true) else {
+        let _ = guest_wr_u64(this_va, 0u64)
+        return this_va
+    }
+    let .Ok(ev) = (try win32_rt_base.Event.init_at(slot_va, .Manual, false)) else {
+        state_free(mut state, slot_va)
+        let _ = guest_wr_u64(this_va, 0u64)
+        return this_va
+    }
+    let _ = guest_wr_u64(this_va, slot_va)
+    state.events.insert(this_va, ev)
+    this_va
+}
+
+/// Destroy a local `Concurrency::event`.
+pub fn concrt_event_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0u64 { return }
+    if state.events.remove(this_va) is .Some(ev) {
+        state_free(mut state, ev.addr)
+    }
+    let _ = guest_wr_u64(this_va, 0u64)
+}
+
+/// Signal a local `Concurrency::event`.
+pub fn concrt_event_set(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0u64 { return }
+    if state.events.get_cloned(this_va) is .Some(ev) {
+        let _ = (try ev.set()).is_ok()
+    }
+}
+
+/// Reset a local `Concurrency::event`.
+pub fn concrt_event_reset(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || this_va == 0u64 { return }
+    if state.events.get_cloned(this_va) is .Some(ev) {
+        let _ = (try ev.reset()).is_ok()
+    }
+}
+
+/// `Concurrency::event::wait_for_multiple(event**, size_t, bool, unsigned int)`.
+/// Delegates to `ConcrtHost.wait_multiple_events` first so `port-runner` can
+/// wait on `win32_msvcp`-owned events; otherwise checks `state.events` (and
+/// returns `COOPERATIVE_WAIT_TIMEOUT` honestly for unknown events).
+pub fn event_wait_for_multiple(
+    state: ConcrtState,
+    events_va: u64,
+    count: u64,
+    wait_all: bool,
+    timeout_ms: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if count == 0u64 { return 0u64 }
+    if events_va == 0u64 { return COOPERATIVE_WAIT_TIMEOUT }
+    if ConcrtHost.wait_multiple_events(events_va, count, wait_all, timeout_ms) is .Some(res) {
+        return res
+    }
+    let .Some(span) = checked_mul64(count, 8u64) else { return COOPERATIVE_WAIT_TIMEOUT }
+    if !ConcrtHost.is_accessible(events_va, span, false) { return COOPERATIVE_WAIT_TIMEOUT }
+    let evs: Vec<win32_rt_base.Event> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let ptr = guest_rd_u64(events_va + i * 8u64) ?? 0u64
+        if ptr == 0u64 { return COOPERATIVE_WAIT_TIMEOUT }
+        let .Some(ev) = state.events.get_cloned(ptr) else {
+            return COOPERATIVE_WAIT_TIMEOUT
+        }
+        evs.push(ev)
+    }
+    let (has_dl, dl, freq) = make_deadline(timeout_ms)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let signaled: u64 = 0u64
+        for i in 0u64..count {
+            let is_sig = (try evs[i].is_signaled()).ok() ?? false
+            if is_sig {
+                if !wait_all { return i }
+                signaled += 1u64
+            }
+        }
+        if wait_all && signaled == count {
+            return 0u64
+        }
+        if timeout_ms == 0u32 {
+            return COOPERATIVE_WAIT_TIMEOUT
+        }
+        if !wait_backoff(has_dl, dl, freq, spin, mut wf) {
+            return COOPERATIVE_WAIT_TIMEOUT
+        }
+        spin += 1u32
+    }
+}

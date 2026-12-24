@@ -1,0 +1,156 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/resources.rs.
+/// Processor selection (`set_task_execution_resources`), active resource-manager
+/// lease counting, and scalar hardware/OS queries (`GetProcessorNodeCount`,
+/// `GetOSVersion`, `_GetConcurrency`, `_GetCombinableSize`, `Log2`).
+namespace win32_concrt
+
+priv const COMBINABLE_PRIMES: [u64; 7] = [11u64, 19u64, 37u64, 67u64, 73u64, 151u64, 281u64]
+priv const GROUP_AFFINITY_SIZE: u64 = 16
+
+priv fn default_cpu_mask(num_cpus: u32) -> u64 {
+    if num_cpus >= 64u32 { return std.u64.MAX }
+    if num_cpus == 0u32 { return 1u64 }
+    (1u64 << num_cpus.to_u64()) - 1u64
+}
+
+priv fn host_active_mask(state: ConcrtState) -> u64 needs { ConcrtHost } {
+    let m = ConcrtHost.active_processor_mask()
+    if m == 0u64 { default_cpu_mask(state.config.num_cpus) } else { m }
+}
+
+priv fn host_process_mask(state: ConcrtState) -> u64 needs { ConcrtHost } {
+    let m = ConcrtHost.process_affinity_mask()
+    if m == 0u64 { host_active_mask(state) } else { m }
+}
+
+priv fn effective_mask(state: ConcrtState, configured: u64) -> u64 needs { ConcrtHost } {
+    let allowed = host_process_mask(state)
+    let restricted = configured & allowed
+    if restricted == 0u64 { allowed } else { restricted }
+}
+
+/// Return the effective guest processor affinity bitmask for ConcRT workers.
+pub fn allowed_processors(state: ConcrtState) -> u64 needs { ConcrtHost } {
+    effective_mask(state, state.res_configured)
+}
+
+priv fn resources_acquire_lease(mut state: ConcrtState) -> u64 {
+    state.res_live += 1u64
+    state.res_configured
+}
+
+priv fn resources_release_lease(mut state: ConcrtState) {
+    if state.res_live > 0u64 {
+        state.res_live -= 1u64
+    }
+}
+
+priv fn resources_capacity(state: ConcrtState, lease_mask: u64) -> u32 needs { ConcrtHost } {
+    let n = popcount64(effective_mask(state, lease_mask))
+    if n == 0u32 { 1u32 } else { n }
+}
+
+@overflow(wrap)
+priv fn resources_worker_index(state: ConcrtState, lease_mask: u64) -> u64 needs { ConcrtHost } {
+    let cpu = ConcrtHost.current_processor()
+    let lower = if cpu >= 64u32 {
+        std.u64.MAX
+    } else {
+        (1u64 << cpu.to_u64()) - 1u64
+    }
+    popcount64(effective_mask(state, lease_mask) & lower).to_u64()
+}
+
+priv fn validate_group_mask(
+    count: u16,
+    groups_va: u64,
+) -> Result<u64, str> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if count == 0u16 {
+        return .Err("count")
+    }
+    let span = count.to_u64() * GROUP_AFFINITY_SIZE
+    if groups_va == 0u64 || !ConcrtHost.is_accessible(groups_va, span, false) {
+        return .Err("pGroupAffinity")
+    }
+    if count > 1u16 {
+        let seen: Vec<u16> = Vec.with_capacity(count.to_u64())
+        for i in 0u64..count.to_u64() {
+            let grp = guest_rd_u16(groups_va + i * GROUP_AFFINITY_SIZE + 8u64) ?? 0xFFFFu16
+            if seen.contains(grp) {
+                return .Err("pGroupAffinity")
+            }
+            seen.push(grp)
+        }
+        return .Err("count")
+    }
+    let grp = guest_rd_u16(groups_va + 8u64) ?? 0xFFFFu16
+    if grp != 0u16 {
+        return .Err("pGroupAffinity")
+    }
+    .Ok(guest_rd_u64(groups_va) ?? 0u64)
+}
+
+/// `Concurrency::set_task_execution_resources(uintptr_t)` helper.
+pub fn resources_set_mask(
+    mut state: ConcrtState,
+    mask: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.res_live != 0u64 {
+        return throw_invalid_op(mut state)
+    }
+    let filtered = mask & host_active_mask(state)
+    if filtered == 0u64 || !ConcrtHost.expand_process_affinity(filtered) {
+        return throw_invalid_arg(mut state, "dwAffinityMask")
+    }
+    state.res_configured = filtered
+    .Return(0u64)
+}
+
+/// `Concurrency::set_task_execution_resources(unsigned short, PGROUP_AFFINITY)` helper.
+pub fn resources_set_groups(
+    mut state: ConcrtState,
+    count: u16,
+    groups_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.res_live != 0u64 {
+        return throw_invalid_op(mut state)
+    }
+    let requested = match validate_group_mask(count, groups_va) {
+        .Ok(m) => m
+        .Err(param) => return throw_invalid_arg(mut state, param)
+    }
+    let filtered = requested & host_active_mask(state)
+    if filtered == 0u64 || !ConcrtHost.expand_process_affinity(filtered) {
+        return throw_invalid_arg(mut state, "pGroupAffinity")
+    }
+    state.res_configured = filtered
+    .Return(0u64)
+}
+
+priv fn get_processor_count(state: ConcrtState) -> u32 needs { ConcrtHost } {
+    let n = popcount64(allowed_processors(state))
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn get_processor_node_count() -> u32 { 1u32 }
+
+priv fn get_os_version() -> i32 { CONCRT_OS_VERSION_WIN8 }
+
+priv fn details_log2(value: u64) -> u32 {
+    ilog2_u64(value).to_u32()
+}
+
+priv fn combinable_buckets(processors: u32) -> u64 {
+    if processors == std.u32.MAX { return 11u64 }
+    let limit = processors.to_u64() * 2u64
+    for i in 0u64..7u64 {
+        if COMBINABLE_PRIMES[i] > limit {
+            return COMBINABLE_PRIMES[i]
+        }
+    }
+    281u64
+}
+
+priv fn get_combinable_size(state: ConcrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    combinable_buckets(current_scheduler_get_num_vprocs(state))
+}

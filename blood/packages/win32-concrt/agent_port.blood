@@ -1,0 +1,420 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/agent/port.rs.
+/// `ISource<agent_status>` view of `agent`'s embedded `overwrite_buffer` at
+/// `agent + 8` and 40-byte `message<agent_status>` guest objects.
+namespace win32_concrt
+
+priv const MSG_SIZE: u64 = 40
+
+priv struct PortRecord {
+    link_slot: u64
+    closing: bool
+    refs: u64
+    revision: u64
+    targets: Vec<u64>
+    msg_va: u64
+    msg_id: i32
+    msg_phase: i32
+    res_owner: u64
+    res_msg_va: u64
+    res_msg_id: i32
+    res_msg_phase: i32
+}
+
+priv fn msg_alloc(
+    mut state: ConcrtState,
+    phase: i32,
+    refs: i32,
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(va) = host_alloc(mut state, MSG_SIZE, true) else { return (0u64, 0i32) }
+    let id = next_runtime_object_id(mut state)
+    let _ = guest_wr_u64(va + 0u64, state.meta.vt_message)
+    let _ = guest_wr_i32(va + 8u64, id)
+    let _ = guest_wr_i32(va + 16u64, phase)
+    let _ = guest_wr_i32(va + 32u64, refs)
+    (va, id)
+}
+
+priv fn msg_get_id(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0i32 }
+    guest_rd_i32(this_va + 8u64) ?? 0i32
+}
+
+priv fn msg_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if (flags & 1u32) != 0u32 && this_va != 0u64 {
+        host_free(mut state, this_va)
+    }
+    this_va
+}
+
+priv fn msg_release_borrowed(
+    mut state: ConcrtState,
+    msg_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if msg_va == 0u64 { return }
+    let cur = guest_rd_i32(msg_va + 32u64) ?? 0i32
+    let next = cur - 1i32
+    let _ = guest_wr_i32(msg_va + 32u64, next)
+    if next <= 0i32 {
+        host_free(mut state, msg_va)
+    }
+}
+
+priv fn port_get(
+    mut state: ConcrtState,
+    agent_va: u64,
+    vc10: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(rec) = state.agents.get_cloned(agent_va) else { return 0u64 }
+    let src_va = agent_va + 8u64
+    if !rec.has_port {
+        let _ = guest_wr_u64(src_va, state.meta.vt_source)
+        let (msg_va, msg_id) = msg_alloc(mut state, rec.phase, 1i32)
+        state.ports.insert(src_va, PortRecord {
+            link_slot: if vc10 { 3u64 } else { 4u64 }
+            closing: false
+            refs: 0u64
+            revision: rec.revision
+            targets: Vec.new()
+            msg_va
+            msg_id
+            msg_phase: rec.phase
+            res_owner: 0u64
+            res_msg_va: 0u64
+            res_msg_id: 0i32
+            res_msg_phase: 0i32
+        })
+        state.agents.insert(agent_va, AgentRecord {
+            ident_id: rec.ident_id
+            phase: rec.phase
+            revision: rec.revision
+            has_port: true
+        })
+    }
+    src_va
+}
+
+priv fn port_notify(
+    mut state: ConcrtState,
+    src_va: u64,
+    target_va: u64,
+    slot: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let cb = read_virtual_method(state, target_va, slot)
+    if cb != 0u64 {
+        let _ = (invoke_callback(mut state, cb, target_va, src_va, 0u64, 0u64)).is_ok()
+    }
+}
+
+priv fn port_offer(
+    mut state: ConcrtState,
+    src_va: u64,
+    target_va: u64,
+    msg_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let ok = match state.ports.get_view(src_va) {
+        .Some(p) => !p.closing && p.msg_va == msg_va && p.targets.contains(target_va)
+        .None => false
+    }
+    if !ok { return }
+    let prop = read_virtual_method(state, target_va, 1u64)
+    if prop != 0u64 {
+        let _ = (invoke_callback(mut state, prop, target_va, msg_va, src_va, 0u64)).is_ok()
+    }
+}
+
+priv fn port_publish(
+    mut state: ConcrtState,
+    src_va: u64,
+    revision: u64,
+    phase: i32,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return
+    }
+    if p.closing || p.revision >= revision {
+        state.ports.insert(src_va, move p)
+        return
+    }
+    let old_msg = p.msg_va
+    let (new_msg, new_id) = msg_alloc(mut state, phase, 1i32)
+    let targets_copy: Vec<u64> = Vec.with_capacity(p.targets.len())
+    for i in 0u64..p.targets.len() {
+        targets_copy.push(p.targets[i])
+    }
+    state.ports.insert(src_va, PortRecord {
+        link_slot: p.link_slot
+        closing: p.closing
+        refs: p.refs
+        revision
+        targets: move p.targets
+        msg_va: new_msg
+        msg_id: new_id
+        msg_phase: phase
+        res_owner: p.res_owner
+        res_msg_va: p.res_msg_va
+        res_msg_id: p.res_msg_id
+        res_msg_phase: p.res_msg_phase
+    })
+    msg_release_borrowed(mut state, old_msg)
+    for i in 0u64..targets_copy.len() {
+        port_offer(mut state, src_va, targets_copy[i], new_msg)
+    }
+}
+
+priv fn port_disconnect(
+    mut state: ConcrtState,
+    src_va: u64,
+    target_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return
+    }
+    let kept: Vec<u64> = Vec.with_capacity(p.targets.len())
+    let found = false
+    for i in 0u64..p.targets.len() {
+        if !found && p.targets[i] == target_va {
+            found = true
+        } else {
+            kept.push(p.targets[i])
+        }
+    }
+    let unlink_slot = p.link_slot + 1u64
+    state.ports.insert(src_va, PortRecord {
+        link_slot: p.link_slot
+        closing: p.closing
+        refs: p.refs
+        revision: p.revision
+        targets: move kept
+        msg_va: p.msg_va
+        msg_id: p.msg_id
+        msg_phase: p.msg_phase
+        res_owner: p.res_owner
+        res_msg_va: p.res_msg_va
+        res_msg_id: p.res_msg_id
+        res_msg_phase: p.res_msg_phase
+    })
+    if found {
+        port_notify(mut state, src_va, target_va, unlink_slot)
+    }
+}
+
+priv fn port_disconnect_all(
+    mut state: ConcrtState,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let copy: Vec<u64> = match state.ports.get_view(src_va) {
+        .Some(p) => {
+            let v: Vec<u64> = Vec.with_capacity(p.targets.len())
+            for i in 0u64..p.targets.len() { v.push(p.targets[i]) }
+            v
+        }
+        .None => return
+    }
+    for i in 0u64..copy.len() {
+        port_disconnect(mut state, src_va, copy[i])
+    }
+}
+
+priv fn port_shutdown(
+    mut state: ConcrtState,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return
+    }
+    if p.closing {
+        state.ports.insert(src_va, move p)
+        return
+    }
+    let mut_p = move p
+    mut_p.closing = true
+    state.ports.insert(src_va, move mut_p)
+    port_disconnect_all(mut state, src_va)
+    if state.ports.remove(src_va) is .Some(raw) {
+        let p2 = move raw
+        let rmsg = p2.res_msg_va
+        p2.res_owner = 0u64
+        p2.res_msg_va = 0u64
+        let cmsg = p2.msg_va
+        p2.msg_va = 0u64
+        state.ports.insert(src_va, move p2)
+        msg_release_borrowed(mut state, rmsg)
+        msg_release_borrowed(mut state, cmsg)
+    }
+}
+
+priv fn port_link(
+    mut state: ConcrtState,
+    src_va: u64,
+    target_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if target_va == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return .Return(0u64)
+    }
+    if p.closing {
+        state.ports.insert(src_va, move p)
+        return .Return(0u64)
+    }
+    if p.targets.contains(target_va) {
+        state.ports.insert(src_va, move p)
+        return throw_ex_str(mut state, EX_INVALID_LINK_TARGET, "Concurrency::invalid_link_target", "_Link", true, 0i32)
+    }
+    let mut_p = move p
+    mut_p.targets.push(target_va)
+    let msg_va = mut_p.msg_va
+    let link_slot = mut_p.link_slot
+    state.ports.insert(src_va, move mut_p)
+    port_notify(mut state, src_va, target_va, link_slot)
+    port_offer(mut state, src_va, target_va, msg_va)
+    .Return(0u64)
+}
+
+priv fn port_accept(
+    mut state: ConcrtState,
+    src_va: u64,
+    id: i32,
+    target_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if target_va == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+    let ph_opt: Option<i32> = match state.ports.get_view(src_va) {
+        .Some(p) => if !p.closing && p.msg_id == id { .Some(p.msg_phase) } else { .None }
+        .None => .None
+    }
+    let .Some(ph) = ph_opt else { return .Return(0u64) }
+    let (va, _nid) = msg_alloc(mut state, ph, 0i32)
+    .Return(va)
+}
+
+priv fn port_reserve(
+    mut state: ConcrtState,
+    src_va: u64,
+    id: i32,
+    target_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if target_va == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return .Return(0u64)
+    }
+    if p.res_owner != 0u64 || p.closing || p.msg_id != id {
+        state.ports.insert(src_va, move p)
+        return .Return(0u64)
+    }
+    let mut_p = move p
+    mut_p.res_owner = target_va
+    mut_p.res_msg_va = mut_p.msg_va
+    mut_p.res_msg_id = mut_p.msg_id
+    mut_p.res_msg_phase = mut_p.msg_phase
+    if mut_p.msg_va != 0u64 {
+        let cur = guest_rd_i32(mut_p.msg_va + 32u64) ?? 0i32
+        let _ = guest_wr_i32(mut_p.msg_va + 32u64, cur + 1i32)
+    }
+    state.ports.insert(src_va, move mut_p)
+    .Return(1u64)
+}
+
+priv fn port_relinquish(
+    mut state: ConcrtState,
+    src_va: u64,
+    id: i32,
+    target_va: u64,
+) -> Result<Option<i32>, bool> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let p = match state.ports.remove(src_va) {
+        .Some(r) => move r
+        .None => return .Err(true)
+    }
+    if p.res_owner == 0u64 || p.res_owner != target_va {
+        state.ports.insert(src_va, move p)
+        return .Err(true)
+    }
+    if p.res_msg_id != id {
+        state.ports.insert(src_va, move p)
+        return .Ok(.None)
+    }
+    let mut_p = move p
+    let ph = mut_p.res_msg_phase
+    let rmsg = mut_p.res_msg_va
+    mut_p.res_owner = 0u64
+    mut_p.res_msg_va = 0u64
+    state.ports.insert(src_va, move mut_p)
+    msg_release_borrowed(mut state, rmsg)
+    .Ok(.Some(ph))
+}
+
+priv fn dispatch_source_vtable(
+    mut state: ConcrtState,
+    slot: u32,
+    a: win32_msvcp.Win64Args,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match slot {
+        0u32 => {
+            port_shutdown(mut state, a.rcx)
+            .Return(a.rcx)
+        }
+        1u32 => port_link(mut state, a.rcx, a.rdx)
+        2u32 => {
+            if a.rdx == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+            port_disconnect(mut state, a.rcx, a.rdx)
+            .Return(0u64)
+        }
+        3u32 => {
+            port_disconnect_all(mut state, a.rcx)
+            .Return(0u64)
+        }
+        4u32 => port_accept(mut state, a.rcx, a.i32(1u64), a.r8)
+        5u32 => port_reserve(mut state, a.rcx, a.i32(1u64), a.r8)
+        6u32 => {
+            if a.r8 == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+            match port_relinquish(mut state, a.rcx, a.i32(1u64), a.r8) {
+                .Ok(.Some(ph)) => {
+                    let (va, _nid) = msg_alloc(mut state, ph, 0i32)
+                    .Return(va)
+                }
+                .Ok(.None) => .Return(0u64)
+                .Err(_) => throw_ex_str(mut state, EX_BAD_TARGET, "Concurrency::bad_target", "Unknown exception", false, 0i32)
+            }
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return throw_invalid_arg(mut state, "_PTarget") }
+            match port_relinquish(mut state, a.rcx, a.i32(1u64), a.r8) {
+                .Ok(.Some(_)) => .Return(0u64)
+                .Ok(.None) => throw_ex_str(mut state, EX_MESSAGE_NOT_FOUND, "Concurrency::message_not_found", "Unknown exception", false, 0i32)
+                .Err(_) => throw_ex_str(mut state, EX_BAD_TARGET, "Concurrency::bad_target", "Unknown exception", false, 0i32)
+            }
+        }
+        8u32 => {
+            if state.ports.remove(a.rcx) is .Some(raw) {
+                let p = move raw
+                if !p.closing { p.refs += 1u64 }
+                state.ports.insert(a.rcx, move p)
+            }
+            .Return(0u64)
+        }
+        _ => {
+            if state.ports.remove(a.rcx) is .Some(raw) {
+                let p = move raw
+                let rmsg: u64 = if p.res_owner == a.rdx {
+                    let m = p.res_msg_va
+                    p.res_owner = 0u64
+                    p.res_msg_va = 0u64
+                    m
+                } else {
+                    0u64
+                }
+                if p.refs > 0u64 { p.refs -= 1u64 }
+                state.ports.insert(a.rcx, move p)
+                msg_release_borrowed(mut state, rmsg)
+            }
+            .Return(0u64)
+        }
+    }
+}

@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/msvcr100/tests/msvcr100.c (Copyright 2012 Dan Kegel),
+// dlls/msvcp120/tests/msvcp120.c (Copyright 2014 Yifu Wang for ESRI), and
+// dlls/msvcrt/concurrency.c (Copyright 2017 Piotr Caban).
+// Upstream: crates/win32-rt/src/misc/concrt140.rs & concrt140/*.rs.
+/// Focused unit tests for `win32_concrt` (`concrt140.dll`).
+namespace win32_concrt
+
+priv const CB_VEC_ALLOC: u64 = 0x1000_1000
+priv const CB_VEC_FILL: u64 = 0x1000_1010
+priv const CB_VEC_COPY: u64 = 0x1000_1020
+priv const CB_VEC_ASSIGN: u64 = 0x1000_1030
+priv const CB_VEC_DESTROY: u64 = 0x1000_1040
+priv const CB_Q_ALLOC: u64 = 0x1000_2000
+priv const CB_Q_DEALLOC: u64 = 0x1000_2010
+priv const CB_Q_COPY: u64 = 0x1000_2020
+priv const CB_Q_MOVE: u64 = 0x1000_2030
+priv const CB_Q_TAKE: u64 = 0x1000_2040
+priv const CB_COUNT_INC: u64 = 0x1000_3000
+priv const CB_SPIN_YIELD: u64 = 0x1000_3010
+priv const CB_TASK_MARK: u64 = 0x1000_3020
+priv const CB_SCHED_SAVE: u64 = 0x1000_3030
+priv const CB_AGENT_RUN: u64 = 0x1000_3040
+priv const CB_SINK_LINK: u64 = 0x1000_3050
+priv const CB_SINK_UNLINK: u64 = 0x1000_3060
+priv const CB_SINK_PROP: u64 = 0x1000_3070
+priv const CB_RM_GET_POL: u64 = 0x1000_4000
+priv const CB_RM_ADD_ROOTS: u64 = 0x1000_4010
+priv const CB_RM_OBS_REM: u64 = 0x1000_4020
+priv const CB_RM_OBS_NOT: u64 = 0x1000_4030
+priv const CB_TIMER_CB: u64 = 0x1000_4040
+
+/// Scratchpad layout at `scratch_va` (4 KiB RW):
+/// - `+0`: bump cursor for guest test allocations (starts at `scratch_va + 256`)
+/// - `+8`: yield/cancel counter (`u64`)
+/// - `+16`: saved event handle (`u64`)
+/// - `+24`: saved ETW event count (`u64`)
+/// - `+32`: saved ETW last opcode (`u64`)
+/// - `+40`: saved debug string first 4 u16s (`u64`)
+/// - `+48`: inline policy container VA for `CB_RM_GET_POL` (`u64`)
+/// - `+56`: `CB_RM_ADD_ROOTS` root count (`u64`)
+/// - `+64`: `CB_RM_ADD_ROOTS` first root VA (`u64`)
+/// - `+72`: `CB_RM_OBS_REM` count (`u64`)
+/// - `+80`: `CB_RM_OBS_NOT` count (`u64`)
+/// - `+88`: `CB_VEC_DESTROY` call count (`u64`)
+/// - `+96`: `CB_Q_ALLOC` count (`u64`)
+/// - `+104`: `CB_Q_DEALLOC` count (`u64`)
+/// - `+112`: `CB_TASK_MARK` last arg (`u64`)
+/// - `+120`: `CB_AGENT_RUN` target VA (`u64`)
+/// - `+128`: work submit mode (`0`=Unavailable, `1`=RunInline)
+/// - `+136`: timer queue handle (`u64`)
+/// - `+144`: timer close count (`u64`)
+/// - `+152`: ETW logger/flags/level packed (`u64`)
+priv fn scratch_bump(scratch_va: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(scratch_va)
+    port_guest_mem.GuestMemSys.wr_u64(scratch_va, cur + bytes)
+    cur
+}
+
+priv layer TestConcrtHost(scratch_va: u64): ConcrtHost needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+    ) -> u64 fails { win32_msvcp.CallbackError } {
+        match fn_va {
+            CB_VEC_ALLOC => {
+                // Intentionally unaligned (+1) to verify align-1 safety.
+                let raw = scratch_bump(scratch_va, 1u64 + rdx * 4u64)
+                port_guest_mem.GuestMemSys.zero(raw, 1u64 + rdx * 4u64)
+                raw + 1u64
+            }
+            CB_VEC_FILL => {
+                let val = port_guest_mem.GuestMemSys.rd_u32(rdx)
+                for i in 0u64..r8 {
+                    port_guest_mem.GuestMemSys.wr_u32(rcx + i * 4u64, val)
+                }
+                0u64
+            }
+            CB_VEC_COPY => {
+                for i in 0u64..r8 {
+                    let v = port_guest_mem.GuestMemSys.rd_u32(rdx + i * 4u64)
+                    port_guest_mem.GuestMemSys.wr_u32(rcx + i * 4u64, v)
+                }
+                0u64
+            }
+            CB_VEC_ASSIGN => {
+                for i in 0u64..r8 {
+                    let v = port_guest_mem.GuestMemSys.rd_u32(rdx + i * 4u64)
+                    port_guest_mem.GuestMemSys.wr_u32(rcx + i * 4u64, v + 100u32)
+                }
+                0u64
+            }
+            CB_VEC_DESTROY => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 88u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 88u64, c + rdx)
+                0u64
+            }
+            CB_Q_ALLOC => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 96u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 96u64, c + 1u64)
+                let raw = scratch_bump(scratch_va, 1u64 + 16u64 + 32u64 * 8u64)
+                port_guest_mem.GuestMemSys.zero(raw, 1u64 + 16u64 + 32u64 * 8u64)
+                raw + 1u64
+            }
+            CB_Q_DEALLOC => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 104u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 104u64, c + 1u64)
+                0u64
+            }
+            CB_Q_COPY => {
+                let v = port_guest_mem.GuestMemSys.rd_u64(r9)
+                port_guest_mem.GuestMemSys.wr_u64(rdx + 16u64 + r8 * 8u64, v)
+                0u64
+            }
+            CB_Q_MOVE => {
+                let v = port_guest_mem.GuestMemSys.rd_u64(r9)
+                port_guest_mem.GuestMemSys.wr_u64(rdx + 16u64 + r8 * 8u64, v)
+                port_guest_mem.GuestMemSys.wr_u64(r9, 0u64)
+                0u64
+            }
+            CB_Q_TAKE => {
+                let v = port_guest_mem.GuestMemSys.rd_u64(r8 + 16u64 + r9 * 8u64)
+                port_guest_mem.GuestMemSys.wr_u64(rdx, v)
+                0u64
+            }
+            CB_COUNT_INC | CB_SPIN_YIELD => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 8u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 8u64, c + 1u64)
+                0u64
+            }
+            CB_TASK_MARK => {
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 112u64, rcx)
+                0u64
+            }
+            CB_SCHED_SAVE => {
+                port_guest_mem.GuestMemSys.wr_u64(rcx + 8u64, rdx)
+                port_guest_mem.GuestMemSys.wr_u64(rcx + 16u64, r8)
+                0u64
+            }
+            CB_AGENT_RUN => {
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 120u64, rcx)
+                0u64
+            }
+            CB_SINK_LINK => {
+                port_guest_mem.GuestMemSys.wr_u64(rcx + 8u64, rdx)
+                0u64
+            }
+            CB_SINK_UNLINK => {
+                port_guest_mem.GuestMemSys.wr_u64(rcx + 8u64, 0u64)
+                0u64
+            }
+            CB_SINK_PROP => {
+                let mid = port_guest_mem.GuestMemSys.rd_u32(rdx + 8u64)
+                let mph = port_guest_mem.GuestMemSys.rd_u32(rdx + 16u64)
+                port_guest_mem.GuestMemSys.wr_u32(rcx + 16u64, mid)
+                port_guest_mem.GuestMemSys.wr_u32(rcx + 20u64, mph)
+                1u64
+            }
+            CB_RM_GET_POL => {
+                let bag = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 48u64)
+                port_guest_mem.GuestMemSys.wr_u64(rdx, bag)
+                rdx
+            }
+            CB_RM_ADD_ROOTS => {
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 56u64, r8)
+                if r8 > 0u64 {
+                    let first = port_guest_mem.GuestMemSys.rd_u64(rdx)
+                    port_guest_mem.GuestMemSys.wr_u64(scratch_va + 64u64, first)
+                }
+                0u64
+            }
+            CB_RM_OBS_REM => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 72u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 72u64, c + r8)
+                0u64
+            }
+            CB_RM_OBS_NOT => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 80u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 80u64, c + r8)
+                0u64
+            }
+            CB_TIMER_CB => {
+                let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 8u64)
+                port_guest_mem.GuestMemSys.wr_u64(scratch_va + 8u64, c + 10u64)
+                0u64
+            }
+            _ => fail .Unavailable
+        }
+    }
+    fn is_callable(va: u64) -> bool { va != 0u64 }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn queue_work(_proc_va: u64, _data_va: u64) -> WorkSubmit {
+        if port_guest_mem.GuestMemSys.rd_u64(scratch_va + 128u64) == 1u64 {
+            .RunInline
+        } else {
+            .Unavailable
+        }
+    }
+    fn spawn_worker(_entry_va: u64, _arg: u64, _stack_size: u64) -> bool { false }
+    fn set_event(handle: u64) -> bool {
+        port_guest_mem.GuestMemSys.wr_u64(scratch_va + 16u64, handle)
+        true
+    }
+    fn wait_multiple_events(_events_va: u64, _count: u64, _wait_all: bool, _timeout_ms: u32) -> Option<u64> {
+        .None
+    }
+    fn create_timer_queue() -> u64 {
+        port_guest_mem.GuestMemSys.rd_u64(scratch_va + 136u64)
+    }
+    fn create_timer(_cb_va: u64, _ctx_va: u64) -> u64 { 0xCAFE_1234u64 }
+    fn set_timer(_timer: u64, _elapse_ms: u32, _period_ms: u32) -> bool { true }
+    fn close_timer(_timer: u64) {
+        let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 144u64)
+        port_guest_mem.GuestMemSys.wr_u64(scratch_va + 144u64, c + 1u64)
+    }
+    fn etw_register(_ctrl_va: u64, _provider_va: u64, _classes_va: u64, _class_count: u32) -> u64 {
+        0x7777u64
+    }
+    fn etw_unregister(_reg_handle: u64) -> u32 { 0u32 }
+    fn etw_trace_event(_session: u64, record_va: u64, _len: u64) {
+        let c = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 24u64)
+        port_guest_mem.GuestMemSys.wr_u64(scratch_va + 24u64, c + 1u64)
+        let op = port_guest_mem.GuestMemSys.rd_u8(record_va + 4u64).to_u64()
+        port_guest_mem.GuestMemSys.wr_u64(scratch_va + 32u64, op)
+    }
+    fn etw_query_node(_node_va: u64) -> (u64, u32, u8) {
+        let packed = port_guest_mem.GuestMemSys.rd_u64(scratch_va + 152u64)
+        if packed == 0u64 { return (std.u64.MAX, 0u32, 0u8) }
+        (packed & 0xFFFFu64, ((packed >> 16u64) & 0xFFFFu64).to_u32(), ((packed >> 32u64) & 0xFFu64).to_u8())
+    }
+    fn output_debug_string_w(wstr_va: u64) {
+        let w = port_guest_mem.GuestMemSys.rd_u64(wstr_va)
+        port_guest_mem.GuestMemSys.wr_u64(scratch_va + 40u64, w)
+    }
+    fn current_processor() -> u32 { 0u32 }
+    fn active_processor_mask() -> u64 { 0u64 }
+    fn process_affinity_mask() -> u64 { 0u64 }
+    fn expand_process_affinity(_mask: u64) -> bool { true }
+    fn get_thread_affinity() -> u64 { 0u64 }
+    fn set_thread_affinity(_mask: u64) {}
+    fn yield_thread() {}
+    fn flush_write_buffers() {}
+}
+
+priv fn make_scratch() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let len = 128u64 * 1024u64
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    port_guest_mem.GuestMemSys.wr_u64(va, va + 256u64)
+    (va, len)
+}
+
+priv fn call_export(
+    mut state: ConcrtState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unsupported { symbol: name.clone() }
+    }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    let a = win32_msvcp.Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+    match dispatch_by_id_with_host(mut state, id, va, a) {
+        .Some(o) => move o
+        .None => .Unsupported { symbol: name.clone() }
+    }
+}
+
+priv fn call_vt(
+    mut state: ConcrtState,
+    obj_va: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let vt = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let tok = port_guest_mem.GuestMemSys.rd_u64(vt + slot * 8u64)
+    let a = win32_msvcp.Win64Args.from_regs(obj_va, rdx, r8, r9, 0u64)
+    match dispatch_token_with_host(mut state, tok, a) {
+        .Some(o) => move o
+        .None => .Unsupported { symbol: "vtable" }
+    }
+}
+
+test "registration has 166 unique exports and zero overlap with win32_msvcp" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(msvcp) = try win32_msvcp.MsvcpState.default_new() else {
+            assert false // msvcp init
+            return
+        }
+        defer msvcp.destroy()
+        let .Ok(concrt) = try ConcrtState.new() else {
+            assert false // concrt init
+            return
+        }
+        defer concrt.destroy()
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_msvcp.register_exports(mut reg, msvcp)
+        // Verify none of our 166 exports already exist on concrt140.dll in win32_msvcp.
+        assert EXPORT_COUNT == 166u64
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert false // missing id
+            return
+        }
+            assert !reg.contains_direct(CONCRT140_DLL, .Name(name.clone()))
+            assert export_id_by_name(name) == .Some(i.to_u32())
+        }
+        assert export_name_by_id(166u32).is_none()
+        // Reject invalid bounds before mutating.
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        register_exports(mut reg)
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(name) = export_name_by_id(i.to_u32()) else {
+            assert false // missing
+            return
+        }
+            let .Some(tok) = export_token(i.to_u32()) else {
+            assert false // tok
+            return
+        }
+            assert is_dispatch_va(tok)
+            assert reg.contains_direct(CONCRT140_DLL, .Name(name))
+        }
+        // Idempotent destroy.
+        concrt.destroy()
+        assert concrt.is_destroyed()
+        concrt.destroy()
+    }
+}
+
+test "concurrent_vector grows, copies, assigns, compacts, swaps unaligned" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            assert call_export(mut st, "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z", 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z", 2u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_export(mut st, "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z", 4u64, 0u64, 0u64, 0u64) == .Return(2u64)
+            assert call_export(mut st, "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z", 8u64, 0u64, 0u64, 0u64) == .Return(3u64)
+
+            let v1 = scratch_bump(sc, 64u64) + 1u64
+            let v2 = scratch_bump(sc, 64u64) + 1u64
+            port_guest_mem.GuestMemSys.zero(v1, 56u64)
+            port_guest_mem.GuestMemSys.zero(v2, 56u64)
+            port_guest_mem.GuestMemSys.wr_u64(v1, CB_VEC_ALLOC)
+            port_guest_mem.GuestMemSys.wr_u64(v1 + 48u64, v1 + 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(v2, CB_VEC_ALLOC)
+            port_guest_mem.GuestMemSys.wr_u64(v2 + 48u64, v2 + 8u64)
+
+            // Reserve past inline 3 segments (9 elems -> capacity 16, expanded 64B-aligned table).
+            assert call_export(mut st, "?_Internal_reserve@_Concurrent_vector_base_v4@details@Concurrency@@IEAAX_K00@Z", v1, 9u64, 4u64, 100u64) == .Return(0u64)
+            assert call_export(mut st, "?_Internal_capacity@_Concurrent_vector_base_v4@details@Concurrency@@IEBA_KXZ", v1, 0u64, 0u64, 0u64) == .Return(16u64)
+            let seg = port_guest_mem.GuestMemSys.rd_u64(v1 + 48u64)
+            assert seg != v1 + 8u64 && (seg % 64u64) == 0u64
+
+            // push_back writes index and returns unaligned element slot.
+            let idx_va = scratch_bump(sc, 16u64) + 1u64
+            let p_out = call_export(mut st, "?_Internal_push_back@_Concurrent_vector_base_v4@details@Concurrency@@IEAAPEAX_KAEA_K@Z", v1, 4u64, idx_va, 0u64)
+            let .Return(elem0) = p_out else {
+            assert false // push
+            return
+        }
+            assert elem0 != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(idx_va) == 0u64
+            port_guest_mem.GuestMemSys.wr_u32(elem0, 42u32)
+
+            // grow_by with stack arg `value`.
+            let fill_val = scratch_bump(sc, 8u64)
+            port_guest_mem.GuestMemSys.wr_u32(fill_val, 7u32)
+            let sargs = scratch_bump(sc, 32u64)
+            port_guest_mem.GuestMemSys.wr_u64(sargs, fill_val)
+            let .Some(gb_id) = export_id_by_name("?_Internal_grow_by@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_K_K0P6AXPEAXPEBX0@Z2@Z") else {
+            assert false // gb
+            return
+        }
+            let gb_a = win32_msvcp.Win64Args.from_regs(v1, 4u64, 4u64, CB_VEC_FILL, sargs)
+            assert dispatch_by_id_with_host(mut st, gb_id, DISPATCH_BASE + gb_id.to_u64() * 16u64, gb_a) == .Some(.Return(1u64))
+            assert port_guest_mem.GuestMemSys.rd_u64(v1 + 40u64) == 5u64
+
+            // Copy v1 -> v2, then swap, then clear & dtor.
+            assert call_export(mut st, "?_Internal_copy@_Concurrent_vector_base_v4@details@Concurrency@@IEAAXAEBV123@_KP6AXPEAXPEBX1@Z@Z", v2, v1, 4u64, CB_VEC_COPY) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(v2 + 40u64) == 5u64
+            assert call_export(mut st, "?_Internal_swap@_Concurrent_vector_base_v4@details@Concurrency@@IEAAXAEAV123@@Z", v1, v2, 0u64, 0u64) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(v2 + 48u64) == seg
+            assert call_export(mut st, "?_Internal_clear@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_KP6AXPEAX_K@Z@Z", v1, CB_VEC_DESTROY, 0u64, 0u64) == .Return(3u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 88u64) == 5u64
+            assert call_export(mut st, "??1_Concurrent_vector_base_v4@details@Concurrency@@IEAA@XZ", v1, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "??1_Concurrent_vector_base_v4@details@Concurrency@@IEAA@XZ", v2, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(v2 + 48u64) == v2 + 8u64
+        }
+    }
+}
+
+test "concurrent_queue 8-stripe push/pop and iterator_base_v4 advance/assign" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let vt = scratch_bump(sc, 64u64)
+            port_guest_mem.GuestMemSys.wr_u64(vt + 0u64, CB_Q_MOVE)
+            port_guest_mem.GuestMemSys.wr_u64(vt + 8u64, CB_Q_COPY)
+            port_guest_mem.GuestMemSys.wr_u64(vt + 16u64, CB_Q_TAKE)
+            port_guest_mem.GuestMemSys.wr_u64(vt + 32u64, CB_Q_ALLOC)
+            port_guest_mem.GuestMemSys.wr_u64(vt + 40u64, CB_Q_DEALLOC)
+
+            let q = scratch_bump(sc, 40u64) + 1u64
+            assert queue_ctor(mut st, q, 8u64) == q
+            assert (port_guest_mem.GuestMemSys.rd_u64(q + 8u64) % 64u64) == 0u64
+            port_guest_mem.GuestMemSys.wr_u64(q, vt)
+            let tmp = scratch_bump(sc, 16u64) + 1u64
+            for i in 1u64..=20u64 {
+                port_guest_mem.GuestMemSys.wr_u64(tmp, i * 10u64)
+                if (i % 2u64) == 1u64 {
+                    assert queue_move_push(mut st, q, tmp) == .Return(0u64)
+                    assert port_guest_mem.GuestMemSys.rd_u64(tmp) == 0u64
+                } else {
+                    assert queue_push(mut st, q, tmp) == .Return(0u64)
+                    assert port_guest_mem.GuestMemSys.rd_u64(tmp) == i * 10u64
+                }
+            }
+            assert queue_size(st, q) == 20u64
+            // Iterate via exported `_Concurrent_queue_iterator_base_v4`.
+            let it1 = scratch_bump(sc, 24u64) + 1u64
+            let it2 = scratch_bump(sc, 24u64) + 1u64
+            assert call_export(mut st, "??0_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAA@AEBV_Concurrent_queue_base_v4@12@@Z", it1, q, 0u64, 0u64) == .Return(it1)
+            assert call_export(mut st, "??0_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAA@AEBV_Concurrent_queue_base_v4@12@@Z", it2, 0u64, 0u64, 0u64) == .Return(it2)
+            assert call_export(mut st, "?_Assign@_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAAXAEBV123@@Z", it2, it1, 0u64, 0u64) == .Return(0u64)
+            let seen: u64 = 0u64
+            let sum: u64 = 0u64
+            while port_guest_mem.GuestMemSys.rd_u64(it1 + 8u64) != 0u64 {
+                let item_va = port_guest_mem.GuestMemSys.rd_u64(it1 + 8u64)
+                sum += port_guest_mem.GuestMemSys.rd_u64(item_va)
+                seen += 1u64
+                let _ = call_export(mut st, "?_Advance@_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAAXXZ", it1, 0u64, 0u64, 0u64)
+            }
+            assert seen == 20u64 && sum == 2100u64
+            // Cloned iterator still points at first element (10).
+            assert port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(it2 + 8u64)) == 10u64
+            let _ = call_export(mut st, "??1_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAA@XZ", it2, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(it2) == 0u64
+
+            for i in 1u64..=20u64 {
+                assert queue_pop_if_present(mut st, q, tmp)
+                assert port_guest_mem.GuestMemSys.rd_u64(tmp) == i * 10u64
+            }
+            assert queue_empty(st, q)
+            queue_finish_clear(mut st, q)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 104u64) == port_guest_mem.GuestMemSys.rd_u64(sc + 96u64)
+            queue_dtor(mut st, q)
+        }
+    }
+}
+
+test "cancellation token, beacon, and async task collection lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let tok = cancel_token_new(mut st)
+            assert tok != 0u64
+            let r1 = cancel_token_register_callback(mut st, tok, CB_COUNT_INC, 1u64, 1i32)
+            let r2 = cancel_token_register_callback(mut st, tok, CB_COUNT_INC, 2u64, 1i32)
+            assert r1 != 0u64 && r2 != 0u64
+            cancel_token_deregister(mut st, tok, r2)
+            cancel_token_release(mut st, r2)
+
+            let .Return(ac) = call_export(mut st, "?_NewCollection@_AsyncTaskCollection@details@Concurrency@@SAPEAV123@PEAV_CancellationTokenState@23@@Z", tok, 0u64, 0u64, 0u64) else {
+            assert false // ac
+            return
+        }
+            assert ac != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(tok + 8u64) == 2u32
+
+            let coll = scratch_bump(sc, 64u64)
+            port_guest_mem.GuestMemSys.zero(coll, 64u64)
+            push_active_collection(mut st, coll)
+            let beacon = scratch_bump(sc, 16u64) + 1u64
+            assert call_export(mut st, "??0_Cancellation_beacon@details@Concurrency@@QEAA@XZ", beacon, 0u64, 0u64, 0u64) == .Return(beacon)
+            assert call_export(mut st, "?_Confirm_cancel@_Cancellation_beacon@details@Concurrency@@QEAA_NXZ", beacon, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?is_current_task_group_canceling@Concurrency@@YA_NXZ", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            mark_collection_cancelled(mut st, coll)
+            assert call_export(mut st, "?_Confirm_cancel@_Cancellation_beacon@details@Concurrency@@QEAA_NXZ", beacon, 0u64, 0u64, 0u64) == .Return(1u64)
+            let _ = call_export(mut st, "??1_Cancellation_beacon@details@Concurrency@@QEAA@XZ", beacon, 0u64, 0u64, 0u64)
+            pop_active_collection(mut st)
+
+            cancel_token_cancel(mut st, tok)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 8u64) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(tok + 16u64) == 2u32
+            // Release async collection refcount and destroy.
+            cancel_token_release(mut st, r1)
+            port_guest_mem.GuestMemSys.wr_u32(ac + 8u64, 0u32)
+            let _ = call_export(mut st, "?_Destroy@_AsyncTaskCollection@details@Concurrency@@EEAAXXZ", ac, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(tok + 8u64) == 1u32
+            cancel_token_release(mut st, tok)
+        }
+    }
+}
+
+test "locks (_ReaderWriterLock, _ReentrantLock, _SpinLock) and event wait_for_multiple" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let rwl = scratch_bump(sc, 16u64) + 1u64
+            assert call_export(mut st, "??0_ReaderWriterLock@details@Concurrency@@QEAA@XZ", rwl, 0u64, 0u64, 0u64) == .Return(rwl)
+            let _ = call_export(mut st, "?_AcquireRead@_ReaderWriterLock@details@Concurrency@@QEAAXXZ", rwl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rwl) == 1u32
+            assert call_export(mut st, "?_TryAcquireWrite@_ReaderWriterLock@details@Concurrency@@QEAA_NXZ", rwl, 0u64, 0u64, 0u64) == .Return(0u64)
+            let _ = call_export(mut st, "?_ReleaseRead@_ReaderWriterLock@details@Concurrency@@QEAAXXZ", rwl, 0u64, 0u64, 0u64)
+            assert call_export(mut st, "?_TryAcquireWrite@_ReaderWriterLock@details@Concurrency@@QEAA_NXZ", rwl, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rwl) == 0xFFFF_FFFFu32
+            assert port_guest_mem.GuestMemSys.rd_u32(rwl + 4u64) == 1u32
+            let _ = call_export(mut st, "?_ReleaseWrite@_ReaderWriterLock@details@Concurrency@@QEAAXXZ", rwl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rwl) == 0u32
+
+            let rl = scratch_bump(sc, 16u64) + 1u64
+            assert call_export(mut st, "??0_ReentrantLock@details@Concurrency@@QEAA@XZ", rl, 0u64, 0u64, 0u64) == .Return(rl)
+            assert call_export(mut st, "?_TryAcquire@_ReentrantLock@details@Concurrency@@QEAA_NXZ", rl, 0u64, 0u64, 0u64) == .Return(1u64)
+            let _ = call_export(mut st, "?_Acquire@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rl) == 2u32
+            let _ = call_export(mut st, "?_Release@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            let _ = call_export(mut st, "?_Release@_ReentrantLock@details@Concurrency@@QEAAXXZ", rl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(rl + 4u64) == std.u32.MAX
+
+            let flag = scratch_bump(sc, 8u64) + 1u64
+            let sl = scratch_bump(sc, 16u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u32(flag, 0u32)
+            assert call_export(mut st, "??0_SpinLock@details@Concurrency@@QEAA@AECJ@Z", sl, flag, 0u64, 0u64) == .Return(sl)
+            assert port_guest_mem.GuestMemSys.rd_u32(flag) == 1u32
+            let _ = call_export(mut st, "??1_SpinLock@details@Concurrency@@QEAA@XZ", sl, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(flag) == 0u32
+
+            let e0 = scratch_bump(sc, 8u64)
+            let e1 = scratch_bump(sc, 8u64)
+            let arr = scratch_bump(sc, 16u64)
+            let _ = concrt_event_ctor(mut st, e0)
+            let _ = concrt_event_ctor(mut st, e1)
+            port_guest_mem.GuestMemSys.wr_u64(arr, e0)
+            port_guest_mem.GuestMemSys.wr_u64(arr + 8u64, e1)
+            assert call_export(mut st, "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z", arr, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z", arr, 2u64, 0u64, 0u64) == .Return(COOPERATIVE_WAIT_TIMEOUT)
+            concrt_event_set(st, e1)
+            assert call_export(mut st, "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z", arr, 2u64, 0u64, 0u64) == .Return(1u64)
+            assert call_export(mut st, "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z", arr, 2u64, 1u64, 0u64) == .Return(COOPERATIVE_WAIT_TIMEOUT)
+            concrt_event_set(st, e0)
+            assert call_export(mut st, "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z", arr, 2u64, 1u64, 0u64) == .Return(0u64)
+            concrt_event_dtor(mut st, e0)
+            concrt_event_dtor(mut st, e1)
+        }
+    }
+}
+
+test "SpinWait, Runtime_object, Timer, and SchedulerPolicy variadic ctor" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            assert call_export(mut st, "?_Value@_SpinCount@details@Concurrency@@SAIXZ", 0u64, 0u64, 0u64, 0u64) == .Return(4000u64)
+            let sw = scratch_bump(sc, 32u64) + 1u64
+            let _ = call_export(mut st, r#"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z"#, sw, CB_SPIN_YIELD, 0u64, 0u64)
+            let _ = call_export(mut st, r#"?_SetSpinCount@?$_SpinWait@$00@details@Concurrency@@QEAAXI@Z"#, sw, 1u64, 0u64, 0u64)
+            assert call_export(mut st, r#"?_SpinOnce@?$_SpinWait@$00@details@Concurrency@@QEAA_NXZ"#, sw, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_export(mut st, r#"?_SpinOnce@?$_SpinWait@$00@details@Concurrency@@QEAA_NXZ"#, sw, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 8u64) == 1u64
+            assert call_export(mut st, r#"?_SpinOnce@?$_SpinWait@$00@details@Concurrency@@QEAA_NXZ"#, sw, 0u64, 0u64, 0u64) == .Return(0u64)
+
+            let ro = scratch_bump(sc, 16u64) + 1u64
+            let _ = call_export(mut st, "??0_Runtime_object@details@Concurrency@@QEAA@H@Z", ro, 42u64, 0u64, 0u64)
+            assert call_vt(mut st, ro, 0u64, 0u64, 0u64, 0u64) == .Return(42u64)
+
+            port_guest_mem.GuestMemSys.wr_u64(sc + 136u64, 0xABCDu64)
+            assert call_export(mut st, "?GetSharedTimerQueue@details@Concurrency@@YAPEAXXZ", 0u64, 0u64, 0u64, 0u64) == .Return(0xABCDu64)
+            let tm = scratch_bump(sc, 32u64)
+            let _ = call_export(mut st, "??0_Timer@details@Concurrency@@IEAA@I_N@Z", tm, 50u64, 1u64, 0u64)
+            let _ = call_export(mut st, "?_Start@_Timer@details@Concurrency@@IEAAXXZ", tm, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(tm + 8u64) == 0xCAFE_1234u64
+            let _ = call_export(mut st, "??1_Timer@details@Concurrency@@MEAA@XZ", tm, 0u64, 0u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 144u64) == 1u64
+
+            // SchedulerPolicy(2, MinConcurrency=2, MaxConcurrency=4).
+            let pol = scratch_bump(sc, 16u64)
+            let sargs = scratch_bump(sc, 32u64)
+            port_guest_mem.GuestMemSys.wr_u64(sargs + 0u64, POLICY_MAX_CONCURRENCY.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(sargs + 8u64, 4u64)
+            let .Some(pid) = export_id_by_name("??0SchedulerPolicy@Concurrency@@QEAA@_KZZ") else {
+            assert false // pid
+            return
+        }
+            let pa = win32_msvcp.Win64Args.from_regs(pol, 2u64, POLICY_MIN_CONCURRENCY.to_u64(), 2u64, sargs)
+            assert dispatch_by_id_with_host(mut st, pid, DISPATCH_BASE + pid.to_u64() * 16u64, pa) == .Some(.Return(pol))
+            let bag = port_guest_mem.GuestMemSys.rd_u64(pol)
+            assert port_guest_mem.GuestMemSys.rd_u32(bag + 4u64) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(bag + 8u64) == 2u32
+            policy_dtor(mut st, pol)
+
+            // Invalid key throws.
+            let bad = win32_msvcp.Win64Args.from_regs(pol, 1u64, 99u64, 1u64, 0u64)
+            assert dispatch_by_id_with_host(mut st, pid, DISPATCH_BASE + pid.to_u64() * 16u64, bad) is .Some(.Throw { .. })
+            assert take_pending_exception(mut st).is_some()
+        }
+    }
+}
+
+test "scheduler, CurrentScheduler, Context, ScheduleGroup, and location" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            // Unattached queries do not attach a scheduler.
+            assert call_export(mut st, "?Id@CurrentScheduler@Concurrency@@SAIXZ", 0u64, 0u64, 0u64, 0u64) == .Return(std.u32.MAX.to_u64())
+            assert call_export(mut st, "?_GetCombinableSize@details@Concurrency@@YA_KXZ", 0u64, 0u64, 0u64, 0u64) == .Return(11u64)
+            assert call_export(mut st, "?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ", 0u64, 0u64, 0u64, 0u64) == .Return(6u64)
+            assert call_export(mut st, "?GetProcessorNodeCount@Concurrency@@YAIXZ", 0u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_export(mut st, "?Log2@details@Concurrency@@YAK_K@Z", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?Log2@details@Concurrency@@YAK_K@Z", 16u64, 0u64, 0u64, 0u64) == .Return(4u64)
+
+            let loc = scratch_bump(sc, 32u64) + 1u64
+            assert call_export(mut st, "?_Current_node@location@Concurrency@@SA?AV12@XZ", loc, 0u64, 0u64, 0u64) == .Return(loc)
+            assert port_guest_mem.GuestMemSys.rd_u32(loc) == LOC_SCHEDULING_NODE
+            assert call_export(mut st, "?IsAvailableLocation@CurrentScheduler@Concurrency@@SA_NAEBVlocation@2@@Z", loc, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?current@location@Concurrency@@SA?AV12@XZ", loc, 0u64, 0u64, 0u64) == .Return(loc)
+            assert port_guest_mem.GuestMemSys.rd_u32(loc) == LOC_EXECUTION_RESOURCE
+
+            // Create custom scheduler, register shutdown event, attach, schedule inline task, detach.
+            let .Return(s) = call_export(mut st, "?Create@Scheduler@Concurrency@@SAPEAV12@AEBVSchedulerPolicy@2@@Z", 0u64, 0u64, 0u64, 0u64) else {
+            assert false // sched
+            return
+        }
+            assert s != 0u64
+            let _ = call_vt(mut st, s, 6u64, 0xBEEFu64, 0u64, 0u64)
+            assert call_vt(mut st, s, 7u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?IsAvailableLocation@CurrentScheduler@Concurrency@@SA_NAEBVlocation@2@@Z", loc, 0u64, 0u64, 0u64) == .Return(1u64)
+            // Schedule fails honestly when queue_work returns Unavailable.
+            assert call_export(mut st, "?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0@Z", CB_TASK_MARK, 123u64, 0u64, 0u64) is .Throw { .. }
+            let _ = take_pending_exception(mut st)
+            // Enable inline execution.
+            port_guest_mem.GuestMemSys.wr_u64(sc + 128u64, 1u64)
+            assert call_export(mut st, "?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0@Z", CB_TASK_MARK, 123u64, 0u64, 0u64) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 112u64) == 123u64
+
+            let .Return(grp) = call_export(mut st, "?CreateScheduleGroup@CurrentScheduler@Concurrency@@SAPEAVScheduleGroup@2@XZ", 0u64, 0u64, 0u64, 0u64) else {
+            assert false // grp
+            return
+        }
+            assert grp != 0u64
+            assert call_vt(mut st, grp, 2u64, 0u64, 0u64, 0u64) == .Return(2u64)
+            assert call_vt(mut st, grp, 3u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_vt(mut st, grp, 3u64, 0u64, 0u64, 0u64) == .Return(0u64)
+
+            // Context Block consumes early unblock credit.
+            let cwrap = scratch_bump(sc, 16u64)
+            let _ = call_export(mut st, "?_CurrentContext@_Context@details@Concurrency@@SA?AV123@XZ", cwrap, 0u64, 0u64, 0u64)
+            let ctx_va = port_guest_mem.GuestMemSys.rd_u64(cwrap)
+            assert context_post_early_unblock(st, ctx_va)
+            assert call_export(mut st, "?Block@Context@Concurrency@@SAXXZ", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?_IsSynchronouslyBlocked@_Context@details@Concurrency@@QEBA_NXZ", cwrap, 0u64, 0u64, 0u64) == .Return(0u64)
+            let .Return(depth_va) = call_export(mut st, "?_GetCurrentInlineDepth@_StackGuard@details@Concurrency@@CAAEA_KXZ", 0u64, 0u64, 0u64, 0u64) else {
+            assert false // depth
+            return
+        }
+            assert depth_va == ctx_va + 8u64
+
+            // Detach and release fires shutdown event 0xBEEF.
+            assert current_scheduler_detach(mut st) == .Return(0u64)
+            assert call_vt(mut st, s, 5u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) == 0xBEEFu64
+
+            // Invalid NUMA location returns unavailable.
+            let _ = call_export(mut st, "?from_numa_node@location@Concurrency@@SA?AV12@G@Z", loc, 5u64, 0u64, 0u64)
+            assert call_export(mut st, "?IsAvailableLocation@CurrentScheduler@Concurrency@@SA_NAEBVlocation@2@@Z", loc, 0u64, 0u64, 0u64) == .Return(0u64)
+        }
+    }
+}
+
+test "CreateResourceManager topology, proxy registration, and notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let .Return(rm) = call_export(mut st, "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", 0u64, 0u64, 0u64, 0u64) else {
+            assert false // rm
+            return
+        }
+            assert rm != 0u64
+            assert call_export(mut st, "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ", 0u64, 0u64, 0u64, 0u64) == .Return(rm)
+            assert call_vt(mut st, rm, 3u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            let .Return(node) = call_vt(mut st, rm, 4u64, 0u64, 0u64, 0u64) else {
+            assert false // node
+            return
+        }
+            assert call_vt(mut st, node, 3u64, 0u64, 0u64, 0u64) == .Return(8u64)
+            let .Return(core0) = call_vt(mut st, node, 4u64, 0u64, 0u64, 0u64) else {
+            assert false // core0
+            return
+        }
+            assert call_vt(mut st, core0, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
+
+            // Register a fixed-concurrency scheduler (min=2, max=2).
+            let svt = scratch_bump(sc, 64u64)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 16u64, CB_RM_GET_POL)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 24u64, CB_RM_ADD_ROOTS)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 40u64, CB_RM_OBS_REM)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 48u64, CB_RM_OBS_NOT)
+            let gsched = scratch_bump(sc, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(gsched, svt)
+
+            let bag = allocate_policy(mut st, PolicyValues {
+                p0: 0u32, p1: 2u32, p2: 2u32, p3: 1u32, p4: 8u32,
+                p5: 0u32, p6: 0u32, p7: 0u32, p8: 1u32, p9: 0u32,
+            })
+            port_guest_mem.GuestMemSys.wr_u64(sc + 48u64, bag)
+            let .Return(proxy) = call_vt(mut st, rm, 2u64, gsched, RM_VERSION_1.to_u64(), 0u64) else {
+            assert false // proxy
+            return
+        }
+            assert proxy != 0u64
+            let .Return(sub) = call_vt(mut st, proxy, 0u64, 1u64, 0u64, 0u64) else {
+            assert false // req
+            return
+        }
+            assert sub != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 56u64) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 72u64) == 2u64
+            assert call_vt(mut st, sub, 3u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_vt(mut st, sub, 2u64, gsched, 0u64, 0u64) == .Return(0u64)
+            assert call_vt(mut st, proxy, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_vt(mut st, rm, 1u64, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_vt(mut st, rm, 1u64, 0u64, 0u64, 0u64) == .Return(0u64)
+        }
+    }
+}
+
+test "agent lifecycle and status_port overwrite_buffer reservation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let gvt = scratch_bump(sc, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(gvt, CB_SCHED_SAVE)
+            let grp = scratch_bump(sc, 32u64)
+            port_guest_mem.GuestMemSys.wr_u64(grp, gvt)
+
+            let avt = scratch_bump(sc, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(avt + 8u64, CB_AGENT_RUN)
+            let ag = scratch_bump(sc, 32u64) + 1u64
+            assert call_export(mut st, "??0agent@Concurrency@@QEAA@AEAVScheduleGroup@1@@Z", ag, grp, 0u64, 0u64) == .Return(ag)
+            port_guest_mem.GuestMemSys.wr_u64(ag, avt)
+            assert call_export(mut st, "?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ", ag, 0u64, 0u64, 0u64) == .Return(0u64)
+
+            let .Return(src) = call_export(mut st, r#"?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ"#, ag, 0u64, 0u64, 0u64) else {
+            assert false // port
+            return
+        }
+            assert src == ag + 8u64
+            let svt = scratch_bump(sc, 64u64)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 8u64, CB_SINK_PROP)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 32u64, CB_SINK_LINK)
+            port_guest_mem.GuestMemSys.wr_u64(svt + 40u64, CB_SINK_UNLINK)
+            let sink = scratch_bump(sc, 32u64)
+            port_guest_mem.GuestMemSys.wr_u64(sink, svt)
+            assert call_vt(mut st, src, 1u64, sink, 0u64, 0u64) == .Return(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sink + 8u64) == src
+            let first_id = port_guest_mem.GuestMemSys.rd_u32(sink + 16u64).to_u64()
+            assert call_vt(mut st, src, 5u64, first_id, sink, 0u64) == .Return(1u64)
+            assert call_export(mut st, "?start@agent@Concurrency@@QEAA_NXZ", ag, 0u64, 0u64, 0u64) == .Return(1u64)
+            let proc = port_guest_mem.GuestMemSys.rd_u64(grp + 8u64)
+            let data = port_guest_mem.GuestMemSys.rd_u64(grp + 16u64)
+            let _ = dispatch_token_with_host(mut st, proc, win32_msvcp.Win64Args.from_regs(data, 0u64, 0u64, 0u64, 0u64))
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 120u64) == ag
+            assert call_export(mut st, "?done@agent@Concurrency@@IEAA_NXZ", ag, 0u64, 0u64, 0u64) == .Return(1u64)
+            assert call_export(mut st, "?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ", ag, 0u64, 0u64, 0u64) == .Return(3u64)
+            let .Return(msg) = call_vt(mut st, src, 6u64, first_id, sink, 0u64) else {
+            assert false // consume
+            return
+        }
+            assert msg != 0u64 && port_guest_mem.GuestMemSys.rd_u32(msg + 16u64) == 0u32
+            let _ = call_vt(mut st, msg, 1u64, 1u64, 0u64, 0u64)
+            agent_dtor(mut st, ag)
+            assert port_guest_mem.GuestMemSys.rd_u64(sink + 8u64) == 0u64
+        }
+    }
+}
+
+test "exceptions publish RTTI, what(), error code, and trace/diagnostics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((sc, sclen)) = try make_scratch() else {
+            assert false // scratch
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc, sclen)).is_ok() }
+        let .Ok(st) = try ConcrtState.new() else {
+            assert false // init
+            return
+        }
+        defer st.destroy()
+        provide { TestConcrtHost(sc) } {
+            let names: [str; 4] = ["bad_target", "improper_lock", "missing_wait", "unsupported_os"]
+            let obj = scratch_bump(sc, 40u64) + 1u64
+            let msg = scratch_bump(sc, 16u64)
+            let raw = std.bytes.of_str("boom")
+            port_guest_mem.GuestMemSys.write_from(msg, raw.view_of(), raw.len())
+            port_guest_mem.GuestMemSys.wr_u8(msg + 4u64, 0u8)
+            for i in 0u64..4u64 {
+                let n = names[i]
+                assert call_export(mut st, "??0${n}@Concurrency@@QEAA@XZ", obj, 0u64, 0u64, 0u64) == .Return(obj)
+                let .Return(w1) = call_vt(mut st, obj, 1u64, 0u64, 0u64, 0u64) else {
+            assert false // what
+            return
+        }
+                assert port_guest_mem.GuestMemSys.rd_u8(w1) == 85u8 // 'U' ("Unknown exception")
+                let _ = call_vt(mut st, obj, 0u64, 0u64, 0u64, 0u64)
+                assert call_export(mut st, "??0${n}@Concurrency@@QEAA@PEBD@Z", obj, msg, 0u64, 0u64) == .Return(obj)
+                let .Return(w2) = call_vt(mut st, obj, 1u64, 0u64, 0u64, 0u64) else {
+            assert false // what2
+            return
+        }
+                assert w2 != msg && port_guest_mem.GuestMemSys.rd_u8(w2) == 98u8 // 'b'
+                let _ = call_vt(mut st, obj, 0u64, 0u64, 0u64, 0u64)
+            }
+            let hr = 0x8007_000Eu64
+            let _ = call_export(mut st, "??0scheduler_worker_creation_error@Concurrency@@QEAA@PEBDJ@Z", obj, msg, hr, 0u64)
+            assert call_export(mut st, "?get_error_code@scheduler_resource_allocation_error@Concurrency@@QEBAJXZ", obj, 0u64, 0u64, 0u64) == .Return(hr)
+            // Verify RTTI COL & TypeDescriptor at vptr - 8.
+            let (slab_base, _) = st.meta_slab_span()
+            let vptr = port_guest_mem.GuestMemSys.rd_u64(obj)
+            let col = port_guest_mem.GuestMemSys.rd_u64(vptr - 8u64)
+            let td_rva = port_guest_mem.GuestMemSys.rd_u32(col + 12u64).to_u64()
+            assert slab_base + td_rva == exception_type_descriptor(st, EX_SCHED_WORKER_CREATE)
+            let _ = call_vt(mut st, obj, 0u64, 0u64, 0u64, 0u64)
+
+            // Trace & diagnostics.
+            assert call_export(mut st, "?EnableTracing@Concurrency@@YAJXZ", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            assert call_export(mut st, "?DisableTracing@Concurrency@@YAJXZ", 0u64, 0u64, 0u64, 0u64) == .Return(0u64)
+            let .Return(tinfo) = call_export(mut st, "?_GetConcRTTraceInfo@Concurrency@@YAPEBU_CONCRT_TRACE_INFO@details@1@XZ", 0u64, 0u64, 0u64, 0u64) else {
+            assert false // tinfo
+            return
+        }
+            assert tinfo == slab_base
+            port_guest_mem.GuestMemSys.wr_u64(sc + 152u64, 1u64 | (0x30u64 << 16u64) | (4u64 << 32u64))
+            let ctrl = state_vtable_token(st, VT_ETW_CTRL)
+            assert dispatch_token_with_host(mut st, ctrl, win32_msvcp.Win64Args.from_regs(4u64, 0u64, 0u64, 0x123u64, 0u64)) == .Some(.Return(0u64))
+            let _ = call_export(mut st, "?_Trace_agents@Concurrency@@YAXW4Agents_EventType@1@_JZZ", 5u64, 11u64, 22u64, 0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 24u64) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(sc + 32u64) == 5u64
+
+            assert call_export(mut st, "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z", msg, msg, 7u64, 0u64) is .Throw { .. }
+            let .Some(bp) = take_pending_exception(mut st) else {
+            assert false // bp
+            return
+        }
+            assert bp.code == 0x8000_0003u32
+        }
+    }
+}

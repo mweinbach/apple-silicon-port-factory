@@ -1,0 +1,81 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/location.rs.
+/// `Concurrency::location` 24-byte Win64 placement hints (`current`,
+/// `_Current_node`, `from_numa_node`, and availability checks).
+namespace win32_concrt
+
+pub const LOC_SYSTEM: u32 = 0
+pub const LOC_NUMA_NODE: u32 = 1
+pub const LOC_SCHEDULING_NODE: u32 = 2
+pub const LOC_EXECUTION_RESOURCE: u32 = 3
+
+priv fn location_write(
+    out_va: u64,
+    kind: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u32(out_va + 0u64, kind)
+        let _ = guest_wr_u32(out_va + 4u64, 0u32)
+        let _ = guest_wr_u64(out_va + 8u64, id.to_u64())
+        let _ = guest_wr_u64(out_va + 16u64, 0u64)
+    }
+    out_va
+}
+
+/// `Concurrency::location::from_numa_node(unsigned short)` (sret in `out_va`).
+pub fn location_from_numa_node(
+    out_va: u64,
+    node: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    location_write(out_va, LOC_NUMA_NODE, node.to_u32())
+}
+
+/// VC11/12 strict `from_numa_node`: rejects `node > 0` before touching `out_va`.
+pub fn location_legacy_from_numa_node(
+    mut state: ConcrtState,
+    out_va: u64,
+    node: u16,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if node != 0u16 {
+        return throw_invalid_op(mut state)
+    }
+    .Return(location_from_numa_node(out_va, node))
+}
+
+/// `Concurrency::location::_Current_node()` (sret in `out_va`).
+pub fn location_current_node(
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    location_write(out_va, LOC_SCHEDULING_NODE, 0u32)
+}
+
+/// `Concurrency::location::current()` (sret in `out_va`).
+pub fn location_current(
+    state: ConcrtState,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let cpu = ConcrtHost.current_processor()
+    let clamped = if cpu >= state.config.num_cpus && ConcrtHost.active_processor_mask() == 0u64 {
+        0u32
+    } else {
+        cpu
+    }
+    location_write(out_va, LOC_EXECUTION_RESOURCE, clamped)
+}
+
+/// True iff `placement_va` refers to an execution resource in `allowed_processors`.
+pub fn location_available(
+    state: ConcrtState,
+    placement_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if placement_va == 0u64 { return false }
+    let kind = (guest_rd_u32(placement_va + 0u64) ?? std.u32.MAX) & 0x0FFF_FFFFu32
+    if kind == LOC_SYSTEM { return true }
+    let id = guest_rd_u32(placement_va + 8u64) ?? std.u32.MAX
+    let mask = allowed_processors(state)
+    match kind {
+        LOC_NUMA_NODE | LOC_SCHEDULING_NODE => id == 0u32 && mask != 0u64
+        LOC_EXECUTION_RESOURCE => id < 64u32 && (mask & (1u64 << id.to_u64())) != 0u64
+        _ => false
+    }
+}

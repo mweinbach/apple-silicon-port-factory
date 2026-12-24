@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Based on Wine 12.0-rc2 dlls/msvcrt/{concurrency.c,cppexcept.h},
+// Copyright 2017 Piotr Caban, LGPL-2.1-or-later.
+// Upstream: crates/win32-rt/src/misc/concrt140/exceptions.rs.
+/// ConcRT exception object constructors, `what()`, deleting destructor, copy
+/// constructor, and `scheduler_resource_allocation_error::get_error_code()`.
+namespace win32_concrt
+
+priv fn exc_copy_string(
+    mut state: ConcrtState,
+    msg_va: u64,
+) -> (u64, u32) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if msg_va == 0u64 { return (0u64, 0u32) }
+    let raw = read_guest_cstr_bytes(msg_va, MAX_CSTR_SCAN)
+    let .Some(buf) = host_alloc(mut state, raw.len() + 1u64, false) else {
+        return (0u64, 0u32)
+    }
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(buf, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(buf + raw.len(), 0u8)
+    (buf, 1u32)
+}
+
+priv fn exc_construct(
+    mut state: ConcrtState,
+    this_va: u64,
+    cid: u32,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || !state.meta.ready || cid >= EX_COUNT {
+        return this_va
+    }
+    let vptr = state.meta.classes[cid.to_u64()].vptr_va
+    let _ = guest_wr_u64(this_va, vptr)
+    let (what_va, do_free) = exc_copy_string(mut state, msg_va)
+    let _ = guest_wr_u64(this_va + 8u64, what_va)
+    // Clear the full 32-bit `do_free` slot so VC12 (`int`) and VC14 (`bool`) agree.
+    let _ = guest_wr_u32(this_va + 16u64, do_free)
+    this_va
+}
+
+priv fn exc_resource_ctor(
+    mut state: ConcrtState,
+    this_va: u64,
+    cid: u32,
+    msg_va: u64,
+    hr: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return 0u64 }
+    let _ = exc_construct(mut state, this_va, cid, msg_va)
+    let _ = guest_wr_i32(this_va + 24u64, hr)
+    this_va
+}
+
+priv fn exc_destroy_data(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let what_va = guest_rd_u64(this_va + 8u64) ?? 0u64
+    let do_free = guest_rd_u8(this_va + 16u64) ?? 0u8
+    if do_free != 0u8 && what_va != 0u64 {
+        host_free(mut state, what_va)
+    }
+    let _ = guest_wr_u64(this_va + 8u64, 0u64)
+    let _ = guest_wr_u32(this_va + 16u64, 0u32)
+}
+
+priv fn exc_deleting_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return 0u64 }
+    exc_destroy_data(mut state, this_va)
+    if (flags & 1u32) != 0u32 {
+        host_free(mut state, this_va)
+    }
+    this_va
+}
+
+priv fn exc_copy_ctor(
+    mut state: ConcrtState,
+    cid: u32,
+    dst_va: u64,
+    src_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if dst_va == 0u64 || src_va == 0u64 { return dst_va }
+    let src_what = guest_rd_u64(src_va + 8u64) ?? 0u64
+    let _ = exc_construct(mut state, dst_va, cid, src_what)
+    if ex_obj_size(cid) >= 32u32 {
+        let hr = guest_rd_i32(src_va + 24u64) ?? 0i32
+        let _ = guest_wr_i32(dst_va + 24u64, hr)
+    }
+    dst_va
+}
+
+priv fn exc_what(
+    state: ConcrtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let msg = guest_rd_u64(this_va + 8u64) ?? 0u64
+        if msg != 0u64 { return msg }
+    }
+    state.meta.str_unknown
+}
+
+priv fn exc_get_error_code(
+    this_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0i32 }
+    guest_rd_i32(this_va + 24u64) ?? 0i32
+}
+
+/// Public helper returning the `TypeDescriptor` VA for an exception class `cid`.
+pub fn exception_type_descriptor(state: ConcrtState, cid: u32) -> u64 {
+    if !state.meta.ready || cid >= EX_COUNT { return 0u64 }
+    state.meta.classes[cid.to_u64()].td_va
+}

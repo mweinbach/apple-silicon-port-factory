@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/concrt140/ & dlls/msvcrt/concurrency.c (LGPL-2.1-or-later)
+// Additional ABI contracts from Wine 12.0-rc2 dlls/concrt140/concrt140.spec and
+// dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140.rs.
+/// `details::_SpinCount`, `details::_SpinWait<0/1>`, `details::_Runtime_object`,
+/// `details::_Timer`, and `details::GetSharedTimerQueue`.
+namespace win32_concrt
+
+priv const SPINWAIT_INIT: u32 = 0
+priv const SPINWAIT_SPIN: u32 = 1
+priv const SPINWAIT_YIELD: u32 = 2
+priv const SPINWAIT_DONE: u32 = 3
+
+// ---------------------------------------------------------------------------
+// `_SpinCount` & `_SpinWait<0/1>` (24 B: spin+0, yield_enabled+4, state+8, pad+12, yield_func+16)
+// ---------------------------------------------------------------------------
+
+priv fn spin_count_value(state: ConcrtState) -> u32 {
+    if state.config.num_cpus > 1u32 { 4000u32 } else { 0u32 }
+}
+
+priv fn spin_wait_ctor(
+    this_va: u64,
+    yield_enabled: u32,
+    yield_func: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_u32(this_va + 0u64, 0u32)
+        let _ = guest_wr_u32(this_va + 4u64, yield_enabled)
+        let _ = guest_wr_u32(this_va + 8u64, SPINWAIT_INIT)
+        let _ = guest_wr_u32(this_va + 12u64, 0u32)
+        let _ = guest_wr_u64(this_va + 16u64, yield_func)
+    }
+    this_va
+}
+
+priv fn spin_wait_default_ctor(
+    state: ConcrtState,
+    this_va: u64,
+    yield_enabled: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    spin_wait_ctor(this_va, yield_enabled, state_vtable_token(state, VT_CONTEXT_YIELD))
+}
+
+priv fn spin_wait_assign(
+    this_va: u64,
+    rhs_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 && rhs_va != 0u64 {
+        let _ = guest_copy(this_va, rhs_va, 24u64)
+    }
+    this_va
+}
+
+priv fn spin_wait_do_yield(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let enabled = guest_rd_u32(this_va + 4u64) ?? 0u32
+    let yf = guest_rd_u64(this_va + 16u64) ?? 0u64
+    if enabled != 0u32 && yf != 0u64 {
+        let _ = (invoke_callback(mut state, yf, 0u64, 0u64, 0u64, 0u64)).is_ok()
+    }
+}
+
+priv fn spin_wait_number_of_spins() -> u32 { 1u32 }
+
+priv fn spin_wait_set_spin_count(
+    this_va: u64,
+    spin: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let _ = guest_wr_u32(this_va + 0u64, spin)
+    let _ = guest_wr_u32(this_va + 8u64, if spin != 0u32 { SPINWAIT_SPIN } else { SPINWAIT_YIELD })
+}
+
+priv fn spin_wait_reset(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    spin_wait_set_spin_count(this_va, spin_count_value(state))
+}
+
+@overflow(wrap)
+priv fn spin_wait_should_spin_again(
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return false }
+    let cur = guest_rd_u32(this_va + 0u64) ?? 0u32
+    let rem = cur - 1u32
+    let _ = guest_wr_u32(this_va + 0u64, rem)
+    rem > 0u32
+}
+
+@overflow(wrap)
+priv fn spin_wait_spin_once(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return false }
+    let st = guest_rd_u32(this_va + 8u64) ?? SPINWAIT_INIT
+    if st == SPINWAIT_INIT {
+        spin_wait_reset(state, this_va)
+        st = guest_rd_u32(this_va + 8u64) ?? SPINWAIT_DONE
+    }
+    match st {
+        SPINWAIT_SPIN => {
+            port_guest_mem.fence(.Acquire)
+            let cur = guest_rd_u32(this_va + 0u64) ?? 0u32
+            let rem = cur - 1u32
+            let _ = guest_wr_u32(this_va + 0u64, rem)
+            if rem == 0u32 {
+                let enabled = guest_rd_u32(this_va + 4u64) ?? 0u32
+                let _ = guest_wr_u32(this_va + 8u64, if enabled != 0u32 { SPINWAIT_YIELD } else { SPINWAIT_DONE })
+            }
+            true
+        }
+        SPINWAIT_YIELD => {
+            let _ = guest_wr_u32(this_va + 8u64, SPINWAIT_DONE)
+            spin_wait_do_yield(mut state, this_va)
+            true
+        }
+        _ => {
+            spin_wait_reset(state, this_va)
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `_Runtime_object` (`{ vtbl: u64 (+0), id: i32 (+8) }`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_runtime_object_id(mut state: ConcrtState) -> i32 {
+    let id = state.next_runtime_obj_id
+    state.next_runtime_obj_id = id + 2i32
+    id
+}
+
+priv fn runtime_object_get_id(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0i32 }
+    guest_rd_i32(this_va + 8u64) ?? 0i32
+}
+
+priv fn runtime_object_ctor_id(
+    state: ConcrtState,
+    this_va: u64,
+    id: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_u64(this_va + 0u64, state.meta.vt_rtobj)
+        let _ = guest_wr_i32(this_va + 8u64, id)
+    }
+    this_va
+}
+
+priv fn runtime_object_ctor(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = next_runtime_object_id(mut state)
+    runtime_object_ctor_id(state, this_va, id)
+}
+
+// ---------------------------------------------------------------------------
+// `_Timer` (`{ vtbl: u64 (+0), timer: u64 (+8), elapse: u32 (+16), repeat: u8 (+20) }`)
+// ---------------------------------------------------------------------------
+
+priv fn shared_timer_queue(mut state: ConcrtState) -> u64 needs { ConcrtHost } {
+    if state.shared_timer_queue != 0u64 {
+        return state.shared_timer_queue
+    }
+    let h = ConcrtHost.create_timer_queue()
+    if h != 0u64 {
+        state.shared_timer_queue = h
+    }
+    h
+}
+
+priv fn timer_ctor(
+    state: ConcrtState,
+    this_va: u64,
+    elapse: u32,
+    repeat: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        let _ = guest_wr_u64(this_va + 0u64, state.meta.vt_timer)
+        let _ = guest_wr_u64(this_va + 8u64, 0u64)
+        let _ = guest_wr_u32(this_va + 16u64, elapse)
+        let _ = guest_wr_u8(this_va + 20u64, repeat)
+    }
+    this_va
+}
+
+priv fn timer_tp_cb(
+    mut state: ConcrtState,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if ctx_va == 0u64 { return }
+    let cb = read_virtual_method(state, ctx_va, 1u64)
+    if cb != 0u64 {
+        let _ = (invoke_callback(mut state, cb, ctx_va, 0u64, 0u64, 0u64)).is_ok()
+    }
+}
+
+priv fn timer_start(
+    state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let prev = guest_rd_u64(this_va + 8u64) ?? 0u64
+    if prev != 0u64 {
+        timer_stop(this_va)
+    }
+    let cb_tok = state_vtable_token(state, VT_TIMER_TP_CB)
+    let handle = ConcrtHost.create_timer(cb_tok, this_va)
+    if handle == 0u64 { return }
+    let _ = guest_wr_u64(this_va + 8u64, handle)
+    let elapse = guest_rd_u32(this_va + 16u64) ?? 0u32
+    let repeat = (guest_rd_u8(this_va + 20u64) ?? 0u8) != 0u8
+    let _ = ConcrtHost.set_timer(handle, elapse, if repeat { elapse } else { 0u32 })
+}
+
+priv fn timer_stop(
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let handle = guest_rd_u64(this_va + 8u64) ?? 0u64
+    if handle != 0u64 {
+        ConcrtHost.close_timer(handle)
+        let _ = guest_wr_u64(this_va + 8u64, 0u64)
+    }
+}
+
+priv fn timer_vector_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    timer_stop(this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 {
+        host_free(mut state, this_va)
+    }
+    this_va
+}

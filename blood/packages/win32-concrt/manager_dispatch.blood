@@ -1,0 +1,515 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/manager/dispatch.rs.
+/// Non-UMS `IThreadProxy` / `IExecutionContext` binding, activation,
+/// deactivation, cooperative context switching, and proxy shutdown.
+namespace win32_concrt
+
+priv const SWITCH_IDLE: u32 = 0
+priv const SWITCH_BLOCKING: u32 = 1
+priv const SWITCH_NESTING: u32 = 2
+
+@derive(Copy, Eq, Show)
+priv enum WorkerMode {
+    Bound
+    Starting
+    Running
+    Paused
+    Blocked
+    Nested
+    Returning
+}
+
+@derive(Copy, Eq, Show)
+priv struct ExecCtxInfo {
+    object_va: u64
+    current_proxy: u64
+    set_fn: u64
+    dispatch_fn: u64
+    scheduler_va: u64
+}
+
+@derive(Eq, Show)
+priv struct RmWorker {
+    proxy_va: u64
+    id: u32
+    ctx: ExecCtxInfo
+    tid: u64
+    root_va: u64
+    mode: WorkerMode
+}
+
+@derive(Copy, Eq, Show)
+priv struct WorkerStart {
+    worker_va: u64
+    root_va: u64
+    stack: u64
+    prev_worker: u64
+}
+
+priv fn rm_inspect_ctx(
+    mut state: ConcrtState,
+    obj_va: u64,
+) -> Option<ExecCtxInfo> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let get_s = read_virtual_method(state, obj_va, 1u64)
+    let get_p = read_virtual_method(state, obj_va, 2u64)
+    let set_p = read_virtual_method(state, obj_va, 3u64)
+    let disp = read_virtual_method(state, obj_va, 4u64)
+    if get_s == 0u64 || get_p == 0u64 || set_p == 0u64 || disp == 0u64 {
+        return .None
+    }
+    let sched = (invoke_callback(mut state, get_s, obj_va, 0u64, 0u64, 0u64)).ok() ?? 0u64
+    let cur = (invoke_callback(mut state, get_p, obj_va, 0u64, 0u64, 0u64)).ok() ?? 0u64
+    .Some(ExecCtxInfo {
+        object_va: obj_va
+        current_proxy: cur
+        set_fn: set_p
+        dispatch_fn: disp
+        scheduler_va: sched
+    })
+}
+
+priv fn rm_existing_worker(
+    state: ConcrtState,
+    proxy_va: u64,
+    ctx: ExecCtxInfo,
+) -> Result<u64, bool> {
+    let .Some(p) = state.rm_proxies.get_view(proxy_va) else { return .Err(true) }
+    if ctx.scheduler_va != p.scheduler_va { return .Err(true) }
+    if ctx.current_proxy != 0u64 {
+        if state.rm_workers.get_view(ctx.current_proxy) is .Some(w) {
+            if w.proxy_va == proxy_va && w.ctx.object_va == ctx.object_va && !(w.mode is .Returning) {
+                return .Ok(ctx.current_proxy)
+            }
+        }
+        return .Err(true)
+    }
+    let keys = state.rm_workers.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.rm_workers.get_view(k) is .Some(w) {
+            if w.proxy_va == proxy_va && w.ctx.object_va == ctx.object_va && !(w.mode is .Returning) {
+                return .Ok(k)
+            }
+        }
+    }
+    .Ok(0u64)
+}
+
+priv fn rm_new_worker(
+    mut state: ConcrtState,
+    proxy_va: u64,
+    ctx: ExecCtxInfo,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = next_nonzero_id(mut state.next_worker_id)
+    let .Some(va) = rm_alloc_iface(mut state, state.meta.vt_thread_proxy, id) else { return 0u64 }
+    state.rm_workers.insert(va, RmWorker {
+        proxy_va
+        id
+        ctx
+        tid: 0u64
+        root_va: 0u64
+        mode: .Bound
+    })
+    va
+}
+
+priv fn rm_active_root(state: ConcrtState, thr_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let w = state.rm_workers.get_cloned(thr_va)?
+    if w.tid != current_tid() || !(w.mode is .Running) || w.root_va == 0u64 {
+        return .None
+    }
+    .Some(w.root_va)
+}
+
+priv fn rm_detach_root(
+    mut state: ConcrtState,
+    root_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return }
+    if r.retiring {
+        let _ = state.rm_resources.remove(root_va)
+        state_free(mut state, root_va)
+    } else {
+        state.rm_resources.insert(root_va, RmResource {
+            proxy_va: r.proxy_va
+            processor: r.processor
+            kind: r.kind
+            worker_va: 0u64
+            subscribed: false
+            wake_pending: false
+            retiring: false
+            observed: r.observed
+        })
+    }
+}
+
+priv fn rm_transfer(
+    mut state: ConcrtState,
+    root_va: u64,
+    ctx: ExecCtxInfo,
+    has_switch: bool,
+    prev_thr: u64,
+    sw_mode: u32,
+) -> Result<Option<WorkerStart>, bool> needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return .Err(true) }
+    if !(r.kind is .Root(_)) || r.retiring { return .Err(true) }
+    let existing = rm_existing_worker(state, r.proxy_va, ctx)?
+    if has_switch {
+        let .Some(ar) = rm_active_root(state, prev_thr) else { return .Err(true) }
+        if ar != root_va || r.worker_va != prev_thr || r.wake_pending || existing == prev_thr || sw_mode > SWITCH_NESTING {
+            return .Err(true)
+        }
+    } else if r.worker_va != 0u64 {
+        if existing != r.worker_va { return .Err(true) }
+        let .Some(w) = state.rm_workers.get_cloned(r.worker_va) else { return .Err(true) }
+        match w.mode {
+            .Paused => {
+                state.rm_workers.insert(r.worker_va, RmWorker {
+                    proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: w.root_va, mode: .Running
+                })
+                state.rm_resources.insert(root_va, RmResource {
+                    proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
+                    subscribed: true, wake_pending: r.wake_pending, retiring: r.retiring, observed: r.observed
+                })
+                return .Ok(.None)
+            }
+            .Running | .Starting => {
+                if r.wake_pending { return .Err(true) }
+                state.rm_resources.insert(root_va, RmResource {
+                    proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
+                    subscribed: r.subscribed, wake_pending: true, retiring: r.retiring, observed: r.observed
+                })
+                return .Ok(.None)
+            }
+            _ => return .Err(true)
+        }
+    }
+    let target = if existing != 0u64 { existing } else { rm_new_worker(mut state, r.proxy_va, ctx) }
+    if target == 0u64 { return .Err(true) }
+    let .Some(tw) = state.rm_workers.get_cloned(target) else { return .Err(true) }
+    if tw.root_va != 0u64 { return .Err(true) }
+    let stack = match state.rm_proxies.get_view(r.proxy_va) {
+        .Some(p) => p.limits.stack
+        .None => return .Err(true)
+    }
+    let (next_mode, launch): (WorkerMode, Option<WorkerStart>) = match tw.mode {
+        .Bound => (.Starting, .Some(WorkerStart {
+            worker_va: target, root_va, stack, prev_worker: if has_switch { prev_thr } else { 0u64 }
+        }))
+        .Blocked => (.Running, .None)
+        .Nested => (.Nested, .None)
+        _ => return .Err(true)
+    }
+    state.rm_workers.insert(target, RmWorker {
+        proxy_va: tw.proxy_va, id: tw.id, ctx: tw.ctx, tid: tw.tid, root_va, mode: next_mode
+    })
+    state.rm_resources.insert(root_va, RmResource {
+        proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: target,
+        subscribed: true, wake_pending: r.wake_pending, retiring: r.retiring, observed: r.observed
+    })
+    if has_switch {
+        if state.rm_workers.get_cloned(prev_thr) is .Some(cw) {
+            let cm: WorkerMode = match sw_mode {
+                SWITCH_IDLE => .Returning
+                SWITCH_BLOCKING => .Blocked
+                _ => .Nested
+            }
+            state.rm_workers.insert(prev_thr, RmWorker {
+                proxy_va: cw.proxy_va, id: cw.id, ctx: cw.ctx, tid: cw.tid, root_va: 0u64, mode: cm
+            })
+        }
+    }
+    .Ok(launch)
+}
+
+priv fn rm_start_worker(
+    mut state: ConcrtState,
+    work_opt: Option<WorkerStart>,
+) -> bool needs { ConcrtHost } {
+    let .Some(work) = work_opt else { return true }
+    let entry = state_vtable_token(state, VT_WORKER_RUN)
+    if ConcrtHost.spawn_worker(entry, work.worker_va, work.stack) {
+        return true
+    }
+    if state.rm_resources.get_cloned(work.root_va) is .Some(r) {
+        state.rm_resources.insert(work.root_va, RmResource {
+            proxy_va: r.proxy_va, processor: r.processor, kind: r.kind,
+            worker_va: work.prev_worker, subscribed: work.prev_worker != 0u64,
+            wake_pending: false, retiring: r.retiring, observed: r.observed
+        })
+    }
+    if work.prev_worker != 0u64 {
+        if state.rm_workers.get_cloned(work.prev_worker) is .Some(cw) {
+            state.rm_workers.insert(work.prev_worker, RmWorker {
+                proxy_va: cw.proxy_va, id: cw.id, ctx: cw.ctx, tid: cw.tid,
+                root_va: work.root_va, mode: .Running
+            })
+        }
+    }
+    if state.rm_workers.get_cloned(work.worker_va) is .Some(tw) {
+        state.rm_workers.insert(work.worker_va, RmWorker {
+            proxy_va: tw.proxy_va, id: tw.id, ctx: tw.ctx, tid: tw.tid,
+            root_va: 0u64, mode: .Bound
+        })
+    }
+    false
+}
+
+priv fn rm_worker_run(
+    mut state: ConcrtState,
+    worker_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(w) = state.rm_workers.get_cloned(worker_va) else { return }
+    state.rm_workers.insert(worker_va, RmWorker {
+        proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: current_tid(),
+        root_va: w.root_va, mode: .Running
+    })
+    if w.root_va != 0u64 {
+        if state.rm_resources.get_cloned(w.root_va) is .Some(r) {
+            let allowed = host_process_mask(state)
+            ConcrtHost.set_thread_affinity((1u64 << r.processor.to_u64()) & allowed)
+        }
+    }
+    let _ = (invoke_callback(mut state, w.ctx.set_fn, w.ctx.object_va, worker_va, 0u64, 0u64)).is_ok()
+    rm_publish_notifications(mut state)
+    if state_alloc(mut state, 8u64, true) is .Some(ds) {
+        let _ = guest_wr_u32(ds + 0u64, 8u32)
+        let _ = guest_wr_u32(ds + 4u64, 0u32)
+        let _ = (invoke_callback(mut state, w.ctx.dispatch_fn, w.ctx.object_va, ds, 0u64, 0u64)).is_ok()
+        state_free(mut state, ds)
+    }
+    if state.rm_workers.remove(worker_va) is .Some(done_w) {
+        if done_w.root_va != 0u64 {
+            rm_detach_root(mut state, done_w.root_va)
+        }
+        state_free(mut state, worker_va)
+    }
+    rm_publish_notifications(mut state)
+}
+
+priv fn rm_proxy_shutdown(
+    mut state: ConcrtState,
+    proxy_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(p) = state.rm_proxies.get_cloned(proxy_va) else { return throw_invalid_op(mut state) }
+    if p.delivering_tid != 0u64 { return throw_invalid_op(mut state) }
+    let wkeys = state.rm_workers.keys_view()
+    for i in 0u64..wkeys.len() {
+        if state.rm_workers.get_cloned(wkeys[i]) is .Some(w) && w.proxy_va == proxy_va {
+            return throw_invalid_op(mut state)
+        }
+    }
+    let rkeys = state.rm_resources.keys_view()
+    let drop_res: Vec<u64> = Vec.new()
+    for i in 0u64..rkeys.len() {
+        let k = rkeys[i]
+        if state.rm_resources.get_cloned(k) is .Some(r) && r.proxy_va == proxy_va {
+            if r.kind is .External(_) { return throw_invalid_op(mut state) }
+            drop_res.push(k)
+        }
+    }
+    for i in 0u64..drop_res.len() {
+        let _ = state.rm_resources.remove(drop_res[i])
+        state_free(mut state, drop_res[i])
+    }
+    let _ = state.rm_proxies.remove(proxy_va)
+    if state.rm_managers.remove(p.manager_va) is .Some(raw) {
+        let m = move raw
+        let _ = m.proxies.remove(proxy_va)
+        state.rm_managers.insert(p.manager_va, move m)
+    }
+    state_free(mut state, proxy_va)
+    let _ = rm_release(mut state, p.manager_va)
+    .Return(0u64)
+}
+
+priv fn rm_bind_context(
+    mut state: ConcrtState,
+    proxy_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ctx) = rm_inspect_ctx(mut state, obj_va) else {
+        return throw_invalid_arg(mut state, "pContext")
+    }
+    let existing = match rm_existing_worker(state, proxy_va, ctx) {
+        .Ok(e) => e
+        .Err(_) => return throw_invalid_op(mut state)
+    }
+    if existing == 0u64 {
+        let wva = rm_new_worker(mut state, proxy_va, ctx)
+        if wva != 0u64 {
+            let _ = (invoke_callback(mut state, ctx.set_fn, ctx.object_va, wva, 0u64, 0u64)).is_ok()
+        }
+    }
+    .Return(0u64)
+}
+
+priv fn rm_unbind_context(
+    mut state: ConcrtState,
+    proxy_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ctx) = rm_inspect_ctx(mut state, obj_va) else {
+        return throw_invalid_arg(mut state, "pContext")
+    }
+    let existing = match rm_existing_worker(state, proxy_va, ctx) {
+        .Ok(e) => e
+        .Err(_) => return throw_invalid_op(mut state)
+    }
+    if existing == 0u64 { return throw_invalid_op(mut state) }
+    let .Some(w) = state.rm_workers.get_cloned(existing) else { return throw_invalid_op(mut state) }
+    if !(w.mode is .Bound) { return throw_invalid_op(mut state) }
+    let _ = state.rm_workers.remove(existing)
+    state_free(mut state, existing)
+    .Return(0u64)
+}
+
+priv fn rm_activate(
+    mut state: ConcrtState,
+    root_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ctx) = rm_inspect_ctx(mut state, obj_va) else {
+        return throw_invalid_arg(mut state, "pContext")
+    }
+    let launch = match rm_transfer(mut state, root_va, ctx, false, 0u64, 0u32) {
+        .Ok(l) => l
+        .Err(_) => return throw_invalid_op(mut state)
+    }
+    if !rm_start_worker(mut state, launch) {
+        return throw_bad_alloc(mut state)
+    }
+    rm_publish_notifications(mut state)
+    .Return(0u64)
+}
+
+priv fn rm_executing(
+    state: ConcrtState,
+    root_va: u64,
+    obj_va: u64,
+) -> Result<u64, u8> needs { port_guest_mem.GuestMemSys } {
+    if obj_va == 0u64 { return .Err(1u8) }
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return .Err(2u8) }
+    if r.worker_va == 0u64 || r.retiring { return .Err(2u8) }
+    let .Some(ar) = rm_active_root(state, r.worker_va) else { return .Err(2u8) }
+    let .Some(w) = state.rm_workers.get_view(r.worker_va) else { return .Err(2u8) }
+    if ar != root_va || w.ctx.object_va != obj_va { return .Err(2u8) }
+    .Ok(r.worker_va)
+}
+
+priv fn rm_deactivate(
+    mut state: ConcrtState,
+    root_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let wva = match rm_executing(state, root_va, obj_va) {
+        .Ok(w) => w
+        .Err(1u8) => return throw_invalid_arg(mut state, "pContext")
+        .Err(_) => return throw_invalid_op(mut state)
+    }
+    let .Some(r) = state.rm_resources.get_cloned(root_va) else { return throw_invalid_op(mut state) }
+    if r.wake_pending {
+        state.rm_resources.insert(root_va, RmResource {
+            proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
+            subscribed: r.subscribed, wake_pending: false, retiring: r.retiring, observed: r.observed
+        })
+        return .Return(1u64)
+    }
+    state.rm_resources.insert(root_va, RmResource {
+        proxy_va: r.proxy_va, processor: r.processor, kind: r.kind, worker_va: r.worker_va,
+        subscribed: false, wake_pending: false, retiring: r.retiring, observed: r.observed
+    })
+    if state.rm_workers.get_cloned(wva) is .Some(w) {
+        state.rm_workers.insert(wva, RmWorker {
+            proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: w.root_va, mode: .Paused
+        })
+    }
+    rm_publish_notifications(mut state)
+    // Without a second thread waking `ConcrtState` while paused, return `0`
+    // honestly if the root was retired during notifications, else `1` if resumed.
+    let .Some(r2) = state.rm_resources.get_cloned(root_va) else { return .Return(0u64) }
+    if r2.retiring {
+        if state.rm_workers.get_cloned(wva) is .Some(w) {
+            state.rm_workers.insert(wva, RmWorker {
+                proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: w.root_va, mode: .Running
+            })
+        }
+        return .Return(0u64)
+    }
+    .Return(1u64)
+}
+
+priv fn rm_ensure_visible(
+    mut state: ConcrtState,
+    root_va: u64,
+    obj_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match rm_executing(state, root_va, obj_va) {
+        .Ok(_) => {
+            port_guest_mem.fence(.SeqCst)
+            ConcrtHost.flush_write_buffers()
+            .Return(0u64)
+        }
+        .Err(1u8) => throw_invalid_arg(mut state, "pContext")
+        .Err(_) => throw_invalid_op(mut state)
+    }
+}
+
+priv fn dispatch_thread_proxy_vtable(
+    mut state: ConcrtState,
+    slot: u32,
+    a: win32_msvcp.Win64Args,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match slot {
+        0u32 => {
+            let id = match state.rm_workers.get_view(a.rcx) {
+                .Some(w) => w.id
+                .None => std.u32.MAX
+            }
+            ret_u32(id)
+        }
+        1u32 => {
+            let .Some(ctx) = rm_inspect_ctx(mut state, a.rdx) else {
+                return throw_invalid_arg(mut state, "pContext")
+            }
+            let .Some(root) = rm_active_root(state, a.rcx) else { return throw_invalid_op(mut state) }
+            let launch = match rm_transfer(mut state, root, ctx, true, a.rcx, low_u32(a.r8)) {
+                .Ok(l) => l
+                .Err(_) => return throw_invalid_op(mut state)
+            }
+            if !rm_start_worker(mut state, launch) { return throw_bad_alloc(mut state) }
+            .Return(0u64)
+        }
+        2u32 => {
+            let mode = low_u32(a.rdx)
+            if mode != SWITCH_BLOCKING && mode != SWITCH_NESTING {
+                return throw_invalid_arg(mut state, "switchState")
+            }
+            let .Some(w) = state.rm_workers.get_cloned(a.rcx) else { return throw_invalid_op(mut state) }
+            if w.tid != current_tid() { return throw_invalid_op(mut state) }
+            match w.mode {
+                .Nested => {
+                    if mode != SWITCH_BLOCKING { return throw_invalid_op(mut state) }
+                    let nm: WorkerMode = if w.root_va != 0u64 { .Running } else { .Blocked }
+                    state.rm_workers.insert(a.rcx, RmWorker {
+                        proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: w.root_va, mode: nm
+                    })
+                }
+                .Running => {
+                    if w.root_va == 0u64 { return throw_invalid_op(mut state) }
+                    let nm: WorkerMode = if mode == SWITCH_BLOCKING { .Blocked } else { .Nested }
+                    state.rm_workers.insert(a.rcx, RmWorker {
+                        proxy_va: w.proxy_va, id: w.id, ctx: w.ctx, tid: w.tid, root_va: 0u64, mode: nm
+                    })
+                    rm_detach_root(mut state, w.root_va)
+                }
+                _ => return throw_invalid_op(mut state)
+            }
+            rm_publish_notifications(mut state)
+            .Return(0u64)
+        }
+        _ => {
+            ConcrtHost.yield_thread()
+            .Return(0u64)
+        }
+    }
+}

@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine 12.0-rc2 dlls/{concrt140,msvcp90}/details.c,
+// Copyright 2010 Piotr Caban for CodeWeavers (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140/vector.rs.
+/// `_Concurrent_vector_base_v4` (56-byte Win64 unaligned-safe ABI, 3 inline
+/// segment pointers promoting to a 64-entry 64-byte-aligned segment table).
+namespace win32_concrt
+
+priv const VEC_INLINE: u64 = 3
+priv const VEC_SEGMENTS: u64 = 64
+priv const VEC_ALLOCATING: u64 = 1
+priv const VEC_OFF_ALLOCATOR: u64 = 0
+priv const VEC_OFF_STORAGE: u64 = 8
+priv const VEC_OFF_FIRST_BLOCK: u64 = 32
+priv const VEC_OFF_EARLY_SIZE: u64 = 40
+priv const VEC_OFF_SEGMENT: u64 = 48
+priv const VEC_SIZE: u64 = 56
+
+@derive(Copy, Eq, Show)
+priv enum VecErr {
+    Bounds
+    Table
+    Allocation
+    TableAllocation
+    Callback
+}
+
+priv fn vec_raise(
+    mut state: ConcrtState,
+    err: VecErr,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match err {
+        .Bounds => throw_ex_str(mut state, EX_STD_OUT_OF_RANGE, "std::out_of_range", "Index out of range", true, 0i32)
+        .Table => throw_ex_str(mut state, EX_STD_OUT_OF_RANGE, "std::out_of_range", "Index out of segments table range", true, 0i32)
+        .Allocation => throw_ex_str(mut state, EX_STD_RANGE_ERROR, "std::range_error", "Index is inside segment which failed to be allocated", true, 0i32)
+        .TableAllocation => throw_bad_alloc(mut state)
+        .Callback => throw_ex_str(mut state, EX_STD_RUNTIME_ERROR, "std::runtime_error", "concurrent_vector: missing element callback", true, 0i32)
+    }
+}
+
+priv fn vec_segment_index(index: u64) -> u64 {
+    ilog2_u64(index | 1u64)
+}
+
+priv fn vec_block_count(len: u64) -> u64 {
+    if len == 0u64 { 0u64 } else { ilog2_u64((len - 1u64) | 1u64) + 1u64 }
+}
+
+priv fn vec_block_start(block: u64) -> u64 {
+    if block >= 64u64 { return 0u64 }
+    (1u64 << block) & (std.u64.MAX ^ 1u64)
+}
+
+priv fn vec_block_end(block: u64) -> u64 {
+    if block + 1u64 >= 64u64 { std.u64.MAX } else { 1u64 << (block + 1u64) }
+}
+
+priv fn vec_checked_blocks(len: u64, width: u64, max_len: u64) -> Result<u64, VecErr> {
+    if width == 0u64 || len > max_len { return .Err(.Bounds) }
+    let required = vec_block_count(len)
+    if required >= 64u64 { return .Err(.Table) }
+    let cap = 1u64 << required
+    if len != 0u64 && cap > (std.i64.MAX.cast_unsigned() / width) {
+        return .Err(.Bounds)
+    }
+    .Ok(required)
+}
+
+priv fn vec_inline_va(this_va: u64) -> u64 {
+    this_va + VEC_OFF_STORAGE
+}
+
+priv fn vec_allocated(this_va: u64, seg_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if seg_va == 0u64 { return 0u64 }
+    let limit = if seg_va == vec_inline_va(this_va) { VEC_INLINE } else { VEC_SEGMENTS }
+    for i in 0u64..limit {
+        let entry = guest_rd_u64(seg_va + i * 8u64) ?? 0u64
+        if entry <= VEC_ALLOCATING { return i }
+    }
+    limit
+}
+
+priv fn vec_elem_addr(seg_va: u64, idx: u64, width: u64) -> Result<u64, VecErr> needs { port_guest_mem.GuestMemSys } {
+    let block = vec_segment_index(idx)
+    let entry = guest_rd_u64(seg_va + block * 8u64) ?? 0u64
+    if entry <= VEC_ALLOCATING { return .Err(.Allocation) }
+    let .Some(off) = checked_mul64(idx - vec_block_start(block), width) else { return .Err(.Bounds) }
+    let .Some(addr) = checked_add64(entry, off) else { return .Err(.Bounds) }
+    .Ok(addr)
+}
+
+priv fn vec_capacity(state: ConcrtState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let g = srw_gate_acquire(state.vec_gates_va, this_va)
+    let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    let blocks = vec_allocated(this_va, seg_va)
+    srw_gate_release(g)
+    if blocks == 0u64 {
+        0u64
+    } else if blocks >= 64u64 {
+        std.u64.MAX
+    } else {
+        1u64 << blocks
+    }
+}
+
+priv fn vec_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let owned = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    let inl = vec_inline_va(this_va)
+    if owned != 0u64 && owned != inl {
+        let _ = guest_wr_u64(this_va + VEC_OFF_SEGMENT, inl)
+        cache_free(mut state, owned)
+    }
+}
+
+priv fn vec_reserve_inner(
+    mut state: ConcrtState,
+    this_va: u64,
+    len: u64,
+    width: u64,
+    max_len: u64,
+) -> Result<(), VecErr> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let required = vec_checked_blocks(len, width, max_len)?
+    if this_va == 0u64 { return .Err(.Table) }
+    let (has_dl, dl, freq) = make_deadline(COOPERATIVE_TIMEOUT_INFINITE)
+    let spin: u32 = 0u32
+    let wf: Option<std.sync.WaitFlag> = .None
+    defer close_wait_flag(mut wf)
+    loop {
+        let g = srw_gate_acquire(state.vec_gates_va, this_va)
+        let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+        if seg_va == 0u64 {
+            srw_gate_release(g)
+            return .Err(.Table)
+        }
+        let index = vec_allocated(this_va, seg_va)
+        if index >= required {
+            srw_gate_release(g)
+            return .Ok(())
+        }
+        let inl = vec_inline_va(this_va)
+        if index == VEC_INLINE && seg_va == inl {
+            let .Some(table) = cache_try_allocate(mut state, VEC_SEGMENTS, 8u64) else {
+                srw_gate_release(g)
+                return .Err(.TableAllocation)
+            }
+            let _ = guest_zero(table, VEC_SEGMENTS * 8u64)
+            let _ = guest_copy(table, inl, VEC_INLINE * 8u64)
+            let _ = guest_wr_u64(this_va + VEC_OFF_SEGMENT, table)
+            srw_gate_release(g)
+            continue
+        }
+        let entry_va = seg_va + index * 8u64
+        if (guest_rd_u64(entry_va) ?? 0u64) == VEC_ALLOCATING {
+            srw_gate_release(g)
+            let _ = wait_backoff(has_dl, dl, freq, spin, mut wf)
+            spin += 1u32
+            continue
+        }
+        let first_block = guest_rd_u64(this_va + VEC_OFF_FIRST_BLOCK) ?? 0u64
+        if index != 0u64 && index < first_block {
+            let .Some(off) = checked_mul64(vec_block_start(index), width) else {
+                srw_gate_release(g)
+                return .Err(.Bounds)
+            }
+            let base = guest_rd_u64(seg_va) ?? 0u64
+            let .Some(ptr) = checked_add64(base, off) else {
+                srw_gate_release(g)
+                return .Err(.Bounds)
+            }
+            let _ = guest_wr_u64(entry_va, ptr)
+            srw_gate_release(g)
+            continue
+        }
+        let alloc_fn = guest_rd_u64(this_va + VEC_OFF_ALLOCATOR) ?? 0u64
+        if alloc_fn == 0u64 {
+            srw_gate_release(g)
+            return .Err(.Callback)
+        }
+        let power = if index == 0u64 {
+            let _ = guest_wr_u64(this_va + VEC_OFF_FIRST_BLOCK, required)
+            required
+        } else {
+            index
+        }
+        let _ = guest_wr_u64(entry_va, VEC_ALLOCATING)
+        srw_gate_release(g)
+        let block = (invoke_callback(mut state, alloc_fn, this_va, 1u64 << power, 0u64, 0u64)).ok() ?? 0u64
+        let g2 = srw_gate_acquire(state.vec_gates_va, this_va)
+        if block <= VEC_ALLOCATING {
+            let _ = guest_wr_u64(entry_va, 0u64)
+            if index == 0u64 {
+                let _ = guest_wr_u64(this_va + VEC_OFF_FIRST_BLOCK, 0u64)
+            }
+            srw_gate_release(g2)
+            return .Err(.Allocation)
+        }
+        let _ = guest_wr_u64(entry_va, block)
+        srw_gate_release(g2)
+    }
+}
+
+priv fn vec_reserve(
+    mut state: ConcrtState,
+    this_va: u64,
+    count: u64,
+    width: u64,
+    max_len: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match vec_reserve_inner(mut state, this_va, count, width, max_len) {
+        .Ok(()) => .Return(0u64)
+        .Err(e) => vec_raise(mut state, e)
+    }
+}
+
+priv fn vec_claim(
+    mut state: ConcrtState,
+    this_va: u64,
+    by_mode: bool,
+    n: u64,
+    width: u64,
+) -> Result<(u64, u64, u64), VecErr> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return .Err(.Table) }
+    loop {
+        let g = srw_gate_acquire(state.vec_gates_va, this_va)
+        let early = guest_rd_u64(this_va + VEC_OFF_EARLY_SIZE) ?? 0u64
+        let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+        let end = if by_mode {
+            let .Some(s) = checked_add64(early, n) else {
+                srw_gate_release(g)
+                return .Err(.Bounds)
+            }
+            s
+        } else {
+            if n > early { n } else { early }
+        }
+        if end == early {
+            srw_gate_release(g)
+            return .Ok((early, end, seg_va))
+        }
+        let needed = match vec_checked_blocks(end, width, std.u64.MAX) {
+            .Ok(b) => b
+            .Err(e) => {
+                srw_gate_release(g)
+                return .Err(e)
+            }
+        }
+        if vec_allocated(this_va, seg_va) >= needed {
+            let _ = guest_wr_u64(this_va + VEC_OFF_EARLY_SIZE, end)
+            srw_gate_release(g)
+            return .Ok((early, end, seg_va))
+        }
+        srw_gate_release(g)
+        vec_reserve_inner(mut state, this_va, end, width, std.u64.MAX)?
+    }
+}
+
+priv fn vec_push_back(
+    mut state: ConcrtState,
+    this_va: u64,
+    width: u64,
+    idx_out_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || idx_out_va == 0u64 { return .Return(0u64) }
+    let (old, _end, seg_va) = match vec_claim(mut state, this_va, true, 1u64, width) {
+        .Ok(t) => t
+        .Err(e) => return vec_raise(mut state, e)
+    }
+    let data = match vec_elem_addr(seg_va, old, width) {
+        .Ok(p) => p
+        .Err(e) => return vec_raise(mut state, e)
+    }
+    let _ = guest_wr_u64(idx_out_va, old)
+    .Return(data)
+}
+
+priv fn vec_copy_range(
+    mut state: ConcrtState,
+    dst_seg: u64,
+    src_seg: u64,
+    start: u64,
+    end: u64,
+    width: u64,
+    cb_va: u64,
+) -> Result<(), VecErr> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if start < end && cb_va == 0u64 { return .Err(.Callback) }
+    let nb = vec_block_count(end)
+    for b in 0u64..nb {
+        let bs = vec_block_start(b)
+        let be = vec_block_end(b)
+        let lo = if bs > start { bs } else { start }
+        let hi = if be < end { be } else { end }
+        if lo < hi {
+            let out = vec_elem_addr(dst_seg, lo, width)?
+            let inp = vec_elem_addr(src_seg, lo, width)?
+            let _ = (invoke_callback(mut state, cb_va, out, inp, hi - lo, 0u64)).is_ok()
+        }
+    }
+    .Ok(())
+}
+
+priv fn vec_grow(
+    mut state: ConcrtState,
+    this_va: u64,
+    by_mode: bool,
+    count: u64,
+    width: u64,
+    cb_va: u64,
+    val_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if cb_va == 0u64 && count != 0u64 {
+        return vec_raise(mut state, .Callback)
+    }
+    let (old, end, seg_va) = match vec_claim(mut state, this_va, by_mode, count, width) {
+        .Ok(t) => t
+        .Err(e) => return vec_raise(mut state, e)
+    }
+    let nb = vec_block_count(end)
+    for b in 0u64..nb {
+        let bs = vec_block_start(b)
+        let be = vec_block_end(b)
+        let lo = if bs > old { bs } else { old }
+        let hi = if be < end { be } else { end }
+        if lo < hi {
+            let out = match vec_elem_addr(seg_va, lo, width) {
+                .Ok(p) => p
+                .Err(e) => return vec_raise(mut state, e)
+            }
+            let _ = (invoke_callback(mut state, cb_va, out, val_va, hi - lo, 0u64)).is_ok()
+        }
+    }
+    .Return(old)
+}
+
+priv fn vec_shrink(
+    mut state: ConcrtState,
+    this_va: u64,
+    seg_va: u64,
+    early: u64,
+    new_len: u64,
+    width: u64,
+    destroy_va: u64,
+) -> Result<(), VecErr> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if new_len < early && destroy_va == 0u64 { return .Err(.Callback) }
+    let b = vec_block_count(early)
+    while b > 0u64 {
+        b -= 1u64
+        let bs = vec_block_start(b)
+        let be = vec_block_end(b)
+        let lo = if bs > new_len { bs } else { new_len }
+        let hi = if be < early { be } else { early }
+        if lo < hi {
+            let addr = vec_elem_addr(seg_va, lo, width)?
+            let _ = (invoke_callback(mut state, destroy_va, addr, hi - lo, 0u64, 0u64)).is_ok()
+            let _ = guest_wr_u64(this_va + VEC_OFF_EARLY_SIZE, lo)
+        }
+    }
+    .Ok(())
+}
+
+priv fn vec_clear(
+    mut state: ConcrtState,
+    this_va: u64,
+    destroy_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return .Return(0u64) }
+    let early = guest_rd_u64(this_va + VEC_OFF_EARLY_SIZE) ?? 0u64
+    let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    if vec_shrink(mut state, this_va, seg_va, early, 0u64, 0u64, destroy_va) is .Err(e) {
+        return vec_raise(mut state, e)
+    }
+    .Return(vec_allocated(this_va, seg_va))
+}
+
+priv fn vec_resize(
+    mut state: ConcrtState,
+    this_va: u64,
+    new_len: u64,
+    width: u64,
+    max_len: u64,
+    destroy_va: u64,
+    cb_va: u64,
+    val_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return .Return(0u64) }
+    if vec_checked_blocks(new_len, width, max_len) is .Err(e) {
+        return vec_raise(mut state, e)
+    }
+    let early = guest_rd_u64(this_va + VEC_OFF_EARLY_SIZE) ?? 0u64
+    if new_len > early {
+        let out = vec_grow(mut state, this_va, false, new_len, width, cb_va, val_va)
+        return match move out {
+            .Throw { kind, msg } => .Throw { kind, msg }
+            _ => .Return(0u64)
+        }
+    }
+    let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    if vec_shrink(mut state, this_va, seg_va, early, new_len, width, destroy_va) is .Err(e) {
+        return vec_raise(mut state, e)
+    }
+    .Return(0u64)
+}
+
+priv fn vec_transfer(
+    mut state: ConcrtState,
+    this_va: u64,
+    other_va: u64,
+    width: u64,
+    destroy_va: u64,
+    assign_va: u64,
+    copy_va: u64,
+    constructing: bool,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || other_va == 0u64 || this_va == other_va {
+        return .Return(0u64)
+    }
+    let src_early = guest_rd_u64(other_va + VEC_OFF_EARLY_SIZE) ?? 0u64
+    let src_seg = guest_rd_u64(other_va + VEC_OFF_SEGMENT) ?? 0u64
+    let old = if constructing { 0u64 } else { guest_rd_u64(this_va + VEC_OFF_EARLY_SIZE) ?? 0u64 }
+    let overlap = if old < src_early { old } else { src_early }
+    if vec_reserve_inner(mut state, this_va, src_early, width, std.u64.MAX) is .Err(e) {
+        return vec_raise(mut state, e)
+    }
+    let dst_seg = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    if vec_copy_range(mut state, dst_seg, src_seg, 0u64, overlap, width, assign_va) is .Err(e) {
+        return vec_raise(mut state, e)
+    }
+    if old > src_early {
+        if vec_shrink(mut state, this_va, dst_seg, old, src_early, width, destroy_va) is .Err(e) {
+            return vec_raise(mut state, e)
+        }
+    } else {
+        if vec_copy_range(mut state, dst_seg, src_seg, old, src_early, width, copy_va) is .Err(e) {
+            return vec_raise(mut state, e)
+        }
+        let _ = guest_wr_u64(this_va + VEC_OFF_EARLY_SIZE, src_early)
+    }
+    .Return(0u64)
+}
+
+priv fn vec_swap(this_va: u64, other_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 || other_va == 0u64 || this_va == other_va { return }
+    let l: [u64; 7] = [0u64; 7]
+    let r: [u64; 7] = [0u64; 7]
+    for i in 0u64..7u64 {
+        l[i] = guest_rd_u64(this_va + i * 8u64) ?? 0u64
+        r[i] = guest_rd_u64(other_va + i * 8u64) ?? 0u64
+    }
+    if l[6u64] == vec_inline_va(this_va) { l[6u64] = vec_inline_va(other_va) }
+    if r[6u64] == vec_inline_va(other_va) { r[6u64] = vec_inline_va(this_va) }
+    for i in 0u64..7u64 {
+        let _ = guest_wr_u64(this_va + i * 8u64, r[i])
+        let _ = guest_wr_u64(other_va + i * 8u64, l[i])
+    }
+}
+
+priv fn vec_compact(
+    mut state: ConcrtState,
+    this_va: u64,
+    width: u64,
+    out_va: u64,
+    destroy_va: u64,
+    copy_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 || out_va == 0u64 { return .Return(0u64) }
+    let alloc_fn = guest_rd_u64(this_va + VEC_OFF_ALLOCATOR) ?? 0u64
+    let first_block = guest_rd_u64(this_va + VEC_OFF_FIRST_BLOCK) ?? 0u64
+    let early = guest_rd_u64(this_va + VEC_OFF_EARLY_SIZE) ?? 0u64
+    let seg_va = guest_rd_u64(this_va + VEC_OFF_SEGMENT) ?? 0u64
+    let used = match vec_checked_blocks(early, width, std.u64.MAX) {
+        .Ok(u) => u
+        .Err(e) => return vec_raise(mut state, e)
+    }
+    let allocated = vec_allocated(this_va, seg_va)
+    if allocated == 0u64 || (allocated == used && used == first_block) {
+        return .Return(0u64)
+    }
+    if used > allocated {
+        return vec_raise(mut state, .Table)
+    }
+    let .Some(prior_va) = state_alloc(mut state, 8u64 + VEC_SEGMENTS * 8u64, true) else {
+        return vec_raise(mut state, .TableAllocation)
+    }
+    let _ = guest_wr_u64(prior_va, first_block)
+    let keep = if first_block == used { used } else { 0u64 }
+    for i in keep..allocated {
+        let entry = guest_rd_u64(seg_va + i * 8u64) ?? 0u64
+        let _ = guest_wr_u64(prior_va + 8u64 + i * 8u64, entry)
+    }
+    if used > 0u64 && keep == 0u64 {
+        if alloc_fn == 0u64 || destroy_va == 0u64 || copy_va == 0u64 {
+            state_free(mut state, prior_va)
+            return vec_raise(mut state, .Callback)
+        }
+        let base = (invoke_callback(mut state, alloc_fn, this_va, 1u64 << used, 0u64, 0u64)).ok() ?? 0u64
+        if base <= VEC_ALLOCATING {
+            state_free(mut state, prior_va)
+            return vec_raise(mut state, .Allocation)
+        }
+        for blk in 0u64..used {
+            let .Some(off) = checked_mul64(vec_block_start(blk), width) else {
+                state_free(mut state, prior_va)
+                return vec_raise(mut state, .Bounds)
+            }
+            let .Some(ptr) = checked_add64(base, off) else {
+                state_free(mut state, prior_va)
+                return vec_raise(mut state, .Bounds)
+            }
+            let _ = guest_wr_u64(seg_va + blk * 8u64, ptr)
+        }
+        let _ = guest_wr_u64(this_va + VEC_OFF_FIRST_BLOCK, used)
+        if vec_copy_range(mut state, seg_va, prior_va + 8u64, 0u64, early, width, copy_va) is .Err(e) {
+            state_free(mut state, prior_va)
+            return vec_raise(mut state, e)
+        }
+        let nb = vec_block_count(early)
+        for blk in 0u64..nb {
+            let lo = vec_block_start(blk)
+            let be = vec_block_end(blk)
+            let hi = if be < early { be } else { early }
+            if lo < hi {
+                let src = match vec_elem_addr(prior_va + 8u64, lo, width) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        state_free(mut state, prior_va)
+                        return vec_raise(mut state, e)
+                    }
+                }
+                let _ = (invoke_callback(mut state, destroy_va, src, hi - lo, 0u64, 0u64)).is_ok()
+            }
+        }
+    } else if used == 0u64 {
+        let _ = guest_wr_u64(this_va + VEC_OFF_FIRST_BLOCK, 0u64)
+    }
+    for blk in used..allocated {
+        let _ = guest_wr_u64(seg_va + blk * 8u64, 0u64)
+    }
+    let _ = guest_copy(out_va, prior_va, 8u64 + VEC_SEGMENTS * 8u64)
+    state_free(mut state, prior_va)
+    .Return(out_va)
+}

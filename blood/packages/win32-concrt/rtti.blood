@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Based on Wine 12.0-rc2 dlls/msvcrt/{concurrency.c,cppexcept.h},
+// Copyright 2017 Piotr Caban (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140/exceptions.rs.
+/// Contiguous writable Win64 MSVC RTTI, `ThrowInfo`, `TraceInfo`, GUID, and
+/// synthetic vtable slab owned by `ConcrtState` (strict W^X: always `PROT_RW`,
+/// never `PROT_EXEC`).
+namespace win32_concrt
+
+/// Fixed slab offsets for `TraceInfo`, `LegacyTraceInfo`, and ETW GUIDs.
+pub const SLAB_OFF_TRACE_INFO: u64 = 0x0000
+pub const SLAB_OFF_LEGACY_TRACE_INFO: u64 = 0x0008
+pub const SLAB_OFF_ETW_PROVIDER: u64 = 0x0010
+pub const SLAB_OFF_ETW_CLASSES: u64 = 0x0020
+
+/// Reserved 32-bit-RVA `META_THUNK` slots for `ThrowInfo.dtor` & `CatchableType.copy_ctor`.
+pub const META_THUNK_OFFSET: u64 = 0x0100
+pub const META_THUNK_STRIDE: u64 = 16
+pub const META_THUNK_COUNT: u64 = 64
+priv const META_BUMP_START: u64 = META_THUNK_OFFSET + META_THUNK_COUNT * META_THUNK_STRIDE
+
+/// MSVC C++ EH magic parameter (`params[0]` for `0xE06D_7363`).
+pub const CXX_EH_MAGIC: u64 = win32_msvcp.CXX_EH_MAGIC_NUMBER1
+
+// Exception class IDs (`0..EX_COUNT`).
+pub const EX_STD_EXCEPTION: u32 = 0
+pub const EX_STD_BAD_ALLOC: u32 = 1
+pub const EX_STD_INVALID_ARG: u32 = 2
+pub const EX_STD_OUT_OF_RANGE: u32 = 3
+pub const EX_STD_RANGE_ERROR: u32 = 4
+pub const EX_STD_LOGIC_ERROR: u32 = 5
+pub const EX_STD_RUNTIME_ERROR: u32 = 6
+pub const EX_BAD_TARGET: u32 = 7
+pub const EX_CTX_SELF_UNBLOCK: u32 = 8
+pub const EX_CTX_UNBLOCK_UNBAL: u32 = 9
+pub const EX_DEF_SCHED_EXISTS: u32 = 10
+pub const EX_IMPROPER_LOCK: u32 = 11
+pub const EX_IMPROPER_SCHED_ATTACH: u32 = 12
+pub const EX_IMPROPER_SCHED_DETACH: u32 = 13
+pub const EX_IMPROPER_SCHED_REF: u32 = 14
+pub const EX_INVALID_LINK_TARGET: u32 = 15
+pub const EX_INVALID_MULT_SCHED: u32 = 16
+pub const EX_INVALID_OP: u32 = 17
+pub const EX_INVALID_OVERSUB: u32 = 18
+pub const EX_INVALID_POLICY_KEY: u32 = 19
+pub const EX_INVALID_POLICY_THREAD: u32 = 20
+pub const EX_INVALID_POLICY_VAL: u32 = 21
+pub const EX_MESSAGE_NOT_FOUND: u32 = 22
+pub const EX_MISSING_WAIT: u32 = 23
+pub const EX_NESTED_SCHED_DETACH: u32 = 24
+pub const EX_OP_TIMED_OUT: u32 = 25
+pub const EX_SCHED_NOT_ATTACHED: u32 = 26
+pub const EX_UNSUPPORTED_OS: u32 = 27
+pub const EX_SCHED_RES_ALLOC: u32 = 28
+pub const EX_SCHED_WORKER_CREATE: u32 = 29
+pub const EX_TASK_CANCELED: u32 = 30
+pub const EX_COUNT: u32 = 31
+
+@derive(Copy, Default, Eq, Show)
+priv struct ExMeta {
+    size: u32 = 0
+    td_va: u64 = 0
+    vptr_va: u64 = 0
+    throw_info_va: u64 = 0
+}
+
+priv struct ConcrtMeta {
+    base: u64
+    len: u64
+    ready: bool
+    type_info_vftable: u64
+    str_unknown: u64
+    classes: Vec<ExMeta>
+    type_desc_vas: Vec<u64>
+    vt_scheduler: u64
+    vt_scheduler10: u64
+    vt_group: u64
+    vt_context: u64
+    vt_rtobj: u64
+    vt_timer: u64
+    vt_agent: u64
+    vt_source: u64
+    vt_message: u64
+    vt_queue: u64
+    vt_queue10: u64
+    vt_cancel_tok: u64
+    vt_cancel_reg: u64
+    vt_async_coll: u64
+    vt_rm10: u64
+    vt_rm: u64
+    vt_node: u64
+    vt_core: u64
+    vt_proxy: u64
+    vt_exec_res: u64
+    vt_root: u64
+    vt_thread_proxy: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct SlabBump {
+    base: u64
+    cursor: u64
+    cap: u64
+}
+
+priv fn SlabBump.alloc(mut b: SlabBump, size: u64, align: u64) -> Option<u64> {
+    let eff = if align == 0u64 { 1u64 } else { align }
+    let mask = eff - 1u64
+    let aligned = (b.cursor + mask) & (std.u64.MAX ^ mask)
+    if aligned + size > b.cap { return .None }
+    b.cursor = aligned + size
+    .Some(b.base + aligned)
+}
+
+priv fn SlabBump.rva(b: SlabBump, va: u64) -> u32 {
+    if va < b.base { return 0u32 }
+    (va - b.base).to_u32()
+}
+
+priv fn slab_write_cstr(mut b: SlabBump, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = b.alloc(raw.len() + 1u64, 1u64)?
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn slab_type_desc(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    decorated: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(decorated)
+    let va = b.alloc(16u64 + raw.len() + 1u64, 8u64)?
+    port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, 0u64)
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va + 16u64, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + 16u64 + raw.len(), 0u8)
+    tds.push(va)
+    .Some(va)
+}
+
+priv fn slab_vtable_rtti(
+    mut b: SlabBump,
+    mut tds: Vec<u64>,
+    td_names: [str],
+    slots: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = td_names.len()
+    let bcds: Vec<u64> = Vec.with_capacity(n)
+    let first_td: u64 = 0u64
+    for i in 0u64..n {
+        let td = slab_type_desc(mut b, mut tds, td_names[i])?
+        if i == 0u64 { first_td = td }
+        let bcd = b.alloc(28u64, 4u64)?
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 0u64, b.rva(td))
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 4u64, (n - 1u64 - i).to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 12u64, (-1i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 16u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 20u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 24u64, 0u32)
+        bcds.push(bcd)
+    }
+    let col = slab_emit_col(mut b, first_td, bcds.view_of())?
+    slab_emit_vt_slots(mut b, col, slots)
+}
+
+priv fn slab_vtable_for_tds(
+    mut b: SlabBump,
+    td_chain: [u64],
+    slots: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = td_chain.len()
+    let bcds: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let bcd = b.alloc(28u64, 4u64)?
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 0u64, b.rva(td_chain[i]))
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 4u64, (n - 1u64 - i).to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 12u64, (-1i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 16u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 20u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 24u64, 0u32)
+        bcds.push(bcd)
+    }
+    let col = slab_emit_col(mut b, td_chain[0u64], bcds.view_of())?
+    slab_emit_vt_slots(mut b, col, slots)
+}
+
+priv fn slab_emit_col(
+    mut b: SlabBump,
+    first_td: u64,
+    bcds: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = bcds.len()
+    let bca = b.alloc(n * 4u64, 4u64)?
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(bca + i * 4u64, b.rva(bcds[i]))
+    }
+    let chd = b.alloc(16u64, 4u64)?
+    port_guest_mem.GuestMemSys.wr_u32(chd + 0u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(chd + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(chd + 8u64, n.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(chd + 12u64, b.rva(bca))
+    let col = b.alloc(24u64, 4u64)?
+    port_guest_mem.GuestMemSys.wr_u32(col + 0u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 12u64, b.rva(first_td))
+    port_guest_mem.GuestMemSys.wr_u32(col + 16u64, b.rva(chd))
+    port_guest_mem.GuestMemSys.wr_u32(col + 20u64, b.rva(col))
+    .Some(col)
+}
+
+priv fn slab_emit_vt_slots(
+    mut b: SlabBump,
+    col: u64,
+    slots: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = b.alloc((slots.len() + 1u64) * 8u64, 8u64)?
+    port_guest_mem.GuestMemSys.wr_u64(raw, col)
+    for i in 0u64..slots.len() {
+        port_guest_mem.GuestMemSys.wr_u64(raw + (i + 1u64) * 8u64, slots[i])
+    }
+    .Some(raw + 8u64)
+}
+
+priv fn meta_thunk_rva(slot: u32) -> u32 {
+    (META_THUNK_OFFSET + slot.to_u64() * META_THUNK_STRIDE).to_u32()
+}
+
+/// Decode a `META_THUNK` VA relative to `state`'s metadata slab (`0..META_THUNK_COUNT`).
+pub fn meta_thunk_id_from_va(state: ConcrtState, va: u64) -> Option<u32> {
+    if state.destroyed || !state.meta.ready { return .None }
+    let lo = state.meta.base + META_THUNK_OFFSET
+    let hi = lo + META_THUNK_COUNT * META_THUNK_STRIDE
+    if va < lo || va >= hi { return .None }
+    let off = va - lo
+    if (off % META_THUNK_STRIDE) != 0u64 { return .None }
+    .Some((off / META_THUNK_STRIDE).to_u32())
+}
+
+priv fn slab_throw_info(
+    mut b: SlabBump,
+    dtor_rva: u32,
+    classes: Vec<ExMeta>,
+    chain: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = chain.len()
+    let cts: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let cid = chain[i]
+        let info = classes[cid.to_u64()]
+        let copy_rva = meta_thunk_rva(cid * 2u32 + 1u32)
+        let ct = b.alloc(28u64, 4u64)?
+        port_guest_mem.GuestMemSys.wr_u32(ct + 0u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 4u64, b.rva(info.td_va))
+        port_guest_mem.GuestMemSys.wr_u32(ct + 8u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 12u64, (-1i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(ct + 16u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 20u64, info.size)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 24u64, copy_rva)
+        cts.push(ct)
+    }
+    let cta = b.alloc(4u64 + n * 4u64, 4u64)?
+    port_guest_mem.GuestMemSys.wr_u32(cta, n.to_u32())
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(cta + 4u64 + i * 4u64, b.rva(cts[i]))
+    }
+    let ti = b.alloc(16u64, 4u64)?
+    port_guest_mem.GuestMemSys.wr_u32(ti + 0u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 4u64, dtor_rva)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 12u64, b.rva(cta))
+    .Some(ti)
+}
+
+priv fn ex_decorated_name(cid: u32) -> str {
+    match cid {
+        EX_STD_EXCEPTION => ".?AVexception@std@@"
+        EX_STD_BAD_ALLOC => ".?AVbad_alloc@std@@"
+        EX_STD_INVALID_ARG => ".?AVinvalid_argument@std@@"
+        EX_STD_OUT_OF_RANGE => ".?AVout_of_range@std@@"
+        EX_STD_RANGE_ERROR => ".?AVrange_error@std@@"
+        EX_STD_LOGIC_ERROR => ".?AVlogic_error@std@@"
+        EX_STD_RUNTIME_ERROR => ".?AVruntime_error@std@@"
+        EX_BAD_TARGET => ".?AVbad_target@Concurrency@@"
+        EX_CTX_SELF_UNBLOCK => ".?AVcontext_self_unblock@Concurrency@@"
+        EX_CTX_UNBLOCK_UNBAL => ".?AVcontext_unblock_unbalanced@Concurrency@@"
+        EX_DEF_SCHED_EXISTS => ".?AVdefault_scheduler_exists@Concurrency@@"
+        EX_IMPROPER_LOCK => ".?AVimproper_lock@Concurrency@@"
+        EX_IMPROPER_SCHED_ATTACH => ".?AVimproper_scheduler_attach@Concurrency@@"
+        EX_IMPROPER_SCHED_DETACH => ".?AVimproper_scheduler_detach@Concurrency@@"
+        EX_IMPROPER_SCHED_REF => ".?AVimproper_scheduler_reference@Concurrency@@"
+        EX_INVALID_LINK_TARGET => ".?AVinvalid_link_target@Concurrency@@"
+        EX_INVALID_MULT_SCHED => ".?AVinvalid_multiple_scheduling@Concurrency@@"
+        EX_INVALID_OP => ".?AVinvalid_operation@Concurrency@@"
+        EX_INVALID_OVERSUB => ".?AVinvalid_oversubscribe_operation@Concurrency@@"
+        EX_INVALID_POLICY_KEY => ".?AVinvalid_scheduler_policy_key@Concurrency@@"
+        EX_INVALID_POLICY_THREAD => ".?AVinvalid_scheduler_policy_thread_specification@Concurrency@@"
+        EX_INVALID_POLICY_VAL => ".?AVinvalid_scheduler_policy_value@Concurrency@@"
+        EX_MESSAGE_NOT_FOUND => ".?AVmessage_not_found@Concurrency@@"
+        EX_MISSING_WAIT => ".?AVmissing_wait@Concurrency@@"
+        EX_NESTED_SCHED_DETACH => ".?AVnested_scheduler_missing_detach@Concurrency@@"
+        EX_OP_TIMED_OUT => ".?AVoperation_timed_out@Concurrency@@"
+        EX_SCHED_NOT_ATTACHED => ".?AVscheduler_not_attached@Concurrency@@"
+        EX_UNSUPPORTED_OS => ".?AVunsupported_os@Concurrency@@"
+        EX_SCHED_RES_ALLOC => ".?AVscheduler_resource_allocation_error@Concurrency@@"
+        EX_SCHED_WORKER_CREATE => ".?AVscheduler_worker_creation_error@Concurrency@@"
+        _ => ".?AVtask_canceled@Concurrency@@"
+    }
+}
+
+priv fn ex_obj_size(cid: u32) -> u32 {
+    if cid == EX_SCHED_RES_ALLOC || cid == EX_SCHED_WORKER_CREATE { 32u32 } else { 24u32 }
+}
+
+priv fn concrt_meta_init(
+    dbase: u64,
+    dstride: u64,
+) -> ConcrtMeta needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { 4096u64 } else { ps }
+    let mask = eff_ps - 1u64
+    let slab_len = (META_SLAB_BYTES + mask) & (std.u64.MAX ^ mask)
+    let base = try {
+        port_guest_mem.vm_alloc(0u64, slab_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+    port_guest_mem.GuestMemSys.zero(base, slab_len)
+    trace_write_guids(base)
+    let .Some(m) = build_meta_tables(base, slab_len, dbase, dstride) else {
+        let _ = (try port_guest_mem.vm_free(base, slab_len)).is_ok()
+        fail .MetaInitFailed
+    }
+    move m
+}
+
+priv fn build_seq_tokens(dbase: u64, dstride: u64, start: u32, count: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        out.push(vtable_token(dbase, dstride, start + i))
+    }
+    out
+}
+
+priv fn build_meta_tables(
+    base: u64,
+    slab_len: u64,
+    dbase: u64,
+    dstride: u64,
+) -> Option<ConcrtMeta> needs { port_guest_mem.GuestMemSys } {
+    let b = SlabBump { base, cursor: META_BUMP_START, cap: slab_len }
+    let tds: Vec<u64> = Vec.with_capacity(64u64)
+    let str_unknown = slab_write_cstr(mut b, "Unknown exception")?
+    let classes: Vec<ExMeta> = Vec.with_capacity(EX_COUNT.to_u64())
+    for cid in 0u32..EX_COUNT {
+        let td = slab_type_desc(mut b, mut tds, ex_decorated_name(cid))?
+        classes.push(ExMeta { size: ex_obj_size(cid), td_va: td, vptr_va: 0u64, throw_info_va: 0u64 })
+    }
+    let exc_slots = [vtable_token(dbase, dstride, VT_EXC_DTOR), vtable_token(dbase, dstride, VT_EXC_WHAT)]
+    let td_std = classes[EX_STD_EXCEPTION.to_u64()].td_va
+    let td_logic = classes[EX_STD_LOGIC_ERROR.to_u64()].td_va
+    let td_rt = classes[EX_STD_RUNTIME_ERROR.to_u64()].td_va
+    let td_res = classes[EX_SCHED_RES_ALLOC.to_u64()].td_va
+    for cid in 0u32..EX_COUNT {
+        let td = classes[cid.to_u64()].td_va
+        let vptr = match cid {
+            EX_STD_EXCEPTION => slab_vtable_for_tds(mut b, [td], exc_slots)?
+            EX_STD_INVALID_ARG | EX_STD_OUT_OF_RANGE => {
+                slab_vtable_for_tds(mut b, [td, td_logic, td_std], exc_slots)?
+            }
+            EX_STD_RANGE_ERROR => slab_vtable_for_tds(mut b, [td, td_rt, td_std], exc_slots)?
+            EX_SCHED_WORKER_CREATE => slab_vtable_for_tds(mut b, [td, td_res, td_std], exc_slots)?
+            _ => slab_vtable_for_tds(mut b, [td, td_std], exc_slots)?
+        }
+        let dtor_rva = meta_thunk_rva(cid * 2u32)
+        let ti = match cid {
+            EX_STD_EXCEPTION => slab_throw_info(mut b, dtor_rva, classes, [cid])?
+            EX_STD_INVALID_ARG | EX_STD_OUT_OF_RANGE => {
+                slab_throw_info(mut b, dtor_rva, classes, [cid, EX_STD_LOGIC_ERROR, EX_STD_EXCEPTION])?
+            }
+            EX_STD_RANGE_ERROR => {
+                slab_throw_info(mut b, dtor_rva, classes, [cid, EX_STD_RUNTIME_ERROR, EX_STD_EXCEPTION])?
+            }
+            EX_SCHED_WORKER_CREATE => {
+                slab_throw_info(mut b, dtor_rva, classes, [cid, EX_SCHED_RES_ALLOC, EX_STD_EXCEPTION])?
+            }
+            _ => slab_throw_info(mut b, dtor_rva, classes, [cid, EX_STD_EXCEPTION])?
+        }
+        let prev = classes[cid.to_u64()]
+        let _ = (try classes.replace(cid.to_u64(), ExMeta {
+            size: prev.size
+            td_va: prev.td_va
+            vptr_va: vptr
+            throw_info_va: ti
+        })).is_ok()
+    }
+    let sched_toks = build_seq_tokens(dbase, dstride, VT_SCHED_BASE, VT_SCHED_COUNT)
+    let vt_scheduler = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AVThreadScheduler@details@Concurrency@@", ".?AVSchedulerBase@details@Concurrency@@", ".?AVScheduler@Concurrency@@"],
+        sched_toks.view_of(),
+    )?
+    let s10_toks = build_seq_tokens(dbase, dstride, VT_SCHED10_BASE, VT_SCHED10_COUNT)
+    let vt_scheduler10 = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AVThreadScheduler@details@Concurrency@@", ".?AVSchedulerBase@details@Concurrency@@", ".?AVScheduler@Concurrency@@"],
+        s10_toks.view_of(),
+    )?
+    let grp_toks = build_seq_tokens(dbase, dstride, VT_GROUP_BASE, VT_GROUP_COUNT)
+    let vt_group = slab_vtable_rtti(mut b, mut tds, [".?AVScheduleGroup@Concurrency@@"], grp_toks.view_of())?
+    let ctx_toks = build_seq_tokens(dbase, dstride, VT_CTX_BASE, VT_CTX_COUNT)
+    let vt_context = slab_vtable_rtti(mut b, mut tds, [".?AVContext@Concurrency@@"], ctx_toks.view_of())?
+    let vt_rtobj = slab_vtable_rtti(
+        mut b, mut tds, [".?AV_Runtime_object@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_RTOBJ_GET_ID)],
+    )?
+    let vt_timer = slab_vtable_rtti(
+        mut b, mut tds, [".?AV_Timer@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_TIMER_DTOR), 0u64],
+    )?
+    let pure = vtable_token(dbase, dstride, VT_PURECALL)
+    let vt_agent = slab_vtable_rtti(
+        mut b, mut tds, [".?AVagent@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_AGENT_DTOR), pure],
+    )?
+    let src_toks = build_seq_tokens(dbase, dstride, VT_SOURCE_BASE, VT_SOURCE_COUNT)
+    let vt_source = slab_vtable_rtti(
+        mut b, mut tds,
+        [r#".?AV?$overwrite_buffer@W4agent_status@Concurrency@@@Concurrency@@"#, r#".?AV?$ISource@W4agent_status@Concurrency@@@Concurrency@@"#],
+        src_toks.view_of(),
+    )?
+    let vt_message = slab_vtable_rtti(
+        mut b, mut tds,
+        [r#".?AV?$message@W4agent_status@Concurrency@@@Concurrency@@"#, ".?AV_Runtime_object@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_MSG_GET_ID), vtable_token(dbase, dstride, VT_MSG_DTOR)],
+    )?
+    let qd = vtable_token(dbase, dstride, VT_QUEUE_DTOR)
+    let vt_queue = slab_vtable_rtti(
+        mut b, mut tds, [".?AV_Concurrent_queue_base_v4@details@Concurrency@@"],
+        [pure, pure, pure, qd, pure, pure],
+    )?
+    let vt_queue10 = slab_vtable_rtti(
+        mut b, mut tds, [".?AV_Concurrent_queue_base_v4@details@Concurrency@@"],
+        [pure, pure, qd, pure, pure],
+    )?
+    let vt_cancel_tok = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AV_CancellationTokenState@details@Concurrency@@", ".?AV_RefCounterBase@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_CANCEL_TOK_DELETE), vtable_token(dbase, dstride, VT_CANCEL_DESTROY)],
+    )?
+    let vt_cancel_reg = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AVCancellationTokenRegistration_TaskProc@@", ".?AV_CancellationTokenRegistration@details@Concurrency@@", ".?AV_RefCounterBase@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_CANCEL_REG_DELETE), vtable_token(dbase, dstride, VT_CANCEL_DESTROY), vtable_token(dbase, dstride, VT_CANCEL_REG_EXEC)],
+    )?
+    let vt_async_coll = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AV_AsyncTaskCollection@details@Concurrency@@", ".?AV_RefCounterBase@details@Concurrency@@"],
+        [vtable_token(dbase, dstride, VT_ASYNC_DTOR), vtable_token(dbase, dstride, VT_ASYNC_DESTROY)],
+    )?
+    let rm_toks = build_seq_tokens(dbase, dstride, VT_RM_BASE, VT_RM_COUNT)
+    let rm10_toks = [rm_toks[0u64], rm_toks[1u64], rm_toks[2u64], rm_toks[5u64]]
+    let vt_rm10 = slab_vtable_rtti(
+        mut b, mut tds, [".?AVResourceManager@details@Concurrency@@", ".?AUIResourceManager@Concurrency@@"], rm10_toks,
+    )?
+    let vt_rm = slab_vtable_rtti(
+        mut b, mut tds, [".?AVResourceManager@details@Concurrency@@", ".?AUIResourceManager@Concurrency@@"], rm_toks.view_of(),
+    )?
+    let node_toks = build_seq_tokens(dbase, dstride, VT_NODE_BASE, VT_NODE_COUNT)
+    let vt_node = slab_vtable_rtti(
+        mut b, mut tds, [".?AUTopologyObject@GlobalNode@details@Concurrency@@", ".?AUITopologyNode@Concurrency@@"], node_toks.view_of(),
+    )?
+    let core_toks = build_seq_tokens(dbase, dstride, VT_CORE_BASE, VT_CORE_COUNT)
+    let vt_core = slab_vtable_rtti(
+        mut b, mut tds, [".?AUTopologyObject@GlobalCore@details@Concurrency@@", ".?AUITopologyExecutionResource@Concurrency@@"], core_toks.view_of(),
+    )?
+    let proxy_toks = build_seq_tokens(dbase, dstride, VT_PROXY_BASE, VT_PROXY_COUNT)
+    let vt_proxy = slab_vtable_rtti(
+        mut b, mut tds, [".?AVSchedulerProxy@details@Concurrency@@", ".?AUISchedulerProxy@Concurrency@@"], proxy_toks.view_of(),
+    )?
+    let res_toks = build_seq_tokens(dbase, dstride, VT_RES_BASE, 4u32)
+    let vt_exec_res = slab_vtable_rtti(
+        mut b, mut tds, [".?AVExecutionResource@details@Concurrency@@", ".?AUIExecutionResource@Concurrency@@"], res_toks.view_of(),
+    )?
+    let root_toks = build_seq_tokens(dbase, dstride, VT_RES_BASE, VT_RES_COUNT)
+    let vt_root = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AVFreeVirtualProcessorRoot@details@Concurrency@@", ".?AVVirtualProcessorRoot@details@Concurrency@@", ".?AUIVirtualProcessorRoot@Concurrency@@", ".?AUIExecutionResource@Concurrency@@"],
+        root_toks.view_of(),
+    )?
+    let thr_toks = build_seq_tokens(dbase, dstride, VT_THR_BASE, VT_THR_COUNT)
+    let vt_thread_proxy = slab_vtable_rtti(
+        mut b, mut tds,
+        [".?AVFreeThreadProxy@details@Concurrency@@", ".?AVThreadProxy@details@Concurrency@@", ".?AUIThreadProxy@Concurrency@@"],
+        thr_toks.view_of(),
+    )?
+    .Some(ConcrtMeta {
+        base
+        len: slab_len
+        ready: true
+        type_info_vftable: 0u64
+        str_unknown
+        classes: move classes
+        type_desc_vas: move tds
+        vt_scheduler
+        vt_scheduler10
+        vt_group
+        vt_context
+        vt_rtobj
+        vt_timer
+        vt_agent
+        vt_source
+        vt_message
+        vt_queue
+        vt_queue10
+        vt_cancel_tok
+        vt_cancel_reg
+        vt_async_coll
+        vt_rm10
+        vt_rm
+        vt_node
+        vt_core
+        vt_proxy
+        vt_exec_res
+        vt_root
+        vt_thread_proxy
+    })
+}
+
+priv fn concrt_meta_destroy(mut m: ConcrtMeta) needs { port_guest_mem.GuestMemSys } {
+    if m.ready && m.base != 0u64 && m.len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(m.base, m.len)).is_ok()
+    }
+    m.base = 0u64
+    m.len = 0u64
+    m.ready = false
+    m.classes.clear()
+    m.type_desc_vas.clear()
+}
+
+priv fn throw_ex_str(
+    mut state: ConcrtState,
+    cid: u32,
+    kind: str,
+    msg: str,
+    own_msg: bool,
+    hr: i32,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.meta.ready && cid < EX_COUNT {
+        let info = state.meta.classes[cid.to_u64()]
+        if host_alloc(mut state, info.size.to_u64(), true) is .Some(obj) {
+            let _ = guest_wr_u64(obj, info.vptr_va)
+            if own_msg {
+                let raw = std.bytes.of_str(msg)
+                if host_alloc(mut state, raw.len() + 1u64, false) is .Some(mb) {
+                    if raw.len() > 0u64 {
+                        port_guest_mem.GuestMemSys.write_from(mb, raw.view_of(), raw.len())
+                    }
+                    port_guest_mem.GuestMemSys.wr_u8(mb + raw.len(), 0u8)
+                    let _ = guest_wr_u64(obj + 8u64, mb)
+                    let _ = guest_wr_u64(obj + 16u64, 1u64)
+                } else {
+                    let _ = guest_wr_u64(obj + 8u64, 0u64)
+                    let _ = guest_wr_u64(obj + 16u64, 0u64)
+                }
+            } else {
+                let _ = guest_wr_u64(obj + 8u64, 0u64)
+                let _ = guest_wr_u64(obj + 16u64, 0u64)
+            }
+            if info.size >= 32u32 {
+                let _ = guest_wr_i32(obj + 24u64, hr)
+            }
+            state.pending_exception = .Some(win32_msvcp.MsvcpPendingException {
+                code: win32_abi_core.CXX_EXCEPTION
+                flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+                address: 0u64
+                num_params: 4u32
+                param0: CXX_EH_MAGIC
+                object_va: obj
+                throw_info_va: info.throw_info_va
+                image_base: state.meta.base
+                owns_object: true
+                kind: kind.clone()
+                msg: msg.clone()
+            })
+        }
+    }
+    .Throw { kind: kind.clone(), msg: msg.clone() }
+}
+
+priv fn throw_bad_alloc(
+    mut state: ConcrtState,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    throw_ex_str(mut state, EX_STD_BAD_ALLOC, "std::bad_alloc", "bad allocation", true, 0i32)
+}
+
+priv fn throw_invalid_arg(
+    mut state: ConcrtState,
+    param: str,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    throw_ex_str(mut state, EX_STD_INVALID_ARG, "std::invalid_argument", param, true, 0i32)
+}
+
+priv fn throw_invalid_op(
+    mut state: ConcrtState,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    throw_ex_str(mut state, EX_INVALID_OP, "Concurrency::invalid_operation", "Unknown exception", false, 0i32)
+}
+
+priv fn throw_breakpoint(
+    mut state: ConcrtState,
+    address: u64,
+    msg: str,
+) -> win32_msvcp.MsvcpOutcome {
+    state.pending_exception = .Some(win32_msvcp.MsvcpPendingException {
+        code: win32_abi_core.STATUS_BREAKPOINT.cast_unsigned()
+        flags: 0u32
+        address
+        num_params: 0u32
+        param0: 0u64
+        object_va: 0u64
+        throw_info_va: 0u64
+        image_base: 0u64
+        owns_object: false
+        kind: "STATUS_BREAKPOINT"
+        msg: msg.clone()
+    })
+    .Throw { kind: "STATUS_BREAKPOINT", msg: msg.clone() }
+}
+
+priv fn dispatch_meta_thunk(
+    mut state: ConcrtState,
+    slot: u32,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let cid = slot / 2u32
+    let op = slot % 2u32
+    if cid >= EX_COUNT { return .None }
+    if op == 0u32 {
+        exc_destroy_data(mut state, a.rcx)
+        return .Some(.Return(0u64))
+    }
+    .Some(.Return(exc_copy_ctor(mut state, cid, a.rcx, a.rdx)))
+}

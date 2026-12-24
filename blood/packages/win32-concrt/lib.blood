@@ -1,0 +1,1043 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/concrt140/ & dlls/msvcrt/concurrency.c (LGPL-2.1-or-later)
+// Additional ABI contracts from Wine 12.0-rc2 dlls/concrt140/concrt140.spec and
+// dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140.rs.
+/// Core state, `ConcrtHost` service hook, dispatch-band constants, owned
+/// heap/slab lifetime, unaligned-safe guest-memory helpers, and backoff/timing
+/// utilities for `win32_concrt` (`concrt140.dll`).
+namespace win32_concrt
+
+/// Package ABI contract version for `win32_concrt`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered into `DllRegistry`.
+pub const CONCRT140_DLL: str = "concrt140.dll"
+
+/// Default synthetic `FnPtr` dispatch base (ASCII `"CON"` in bits `47..24`,
+/// unique top 40 bits inside `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_434F_4E00_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Starting token index for synthetic vtable method slots & internal trampolines.
+pub const VTABLE_BASE_INDEX: u64 = 0x100
+
+// Synthetic vtable & trampoline slot indices (`0..VT_COUNT`).
+pub const VT_SCHED_BASE: u32 = 0
+pub const VT_SCHED_COUNT: u32 = 13
+pub const VT_SCHED10_BASE: u32 = 13
+pub const VT_SCHED10_COUNT: u32 = 10
+pub const VT_GROUP_BASE: u32 = 23
+pub const VT_GROUP_COUNT: u32 = 5
+pub const VT_CTX_BASE: u32 = 28
+pub const VT_CTX_COUNT: u32 = 18
+pub const VT_RTOBJ_GET_ID: u32 = 46
+pub const VT_TIMER_DTOR: u32 = 47
+pub const VT_PURECALL: u32 = 48
+pub const VT_EXC_DTOR: u32 = 49
+pub const VT_EXC_WHAT: u32 = 50
+pub const VT_AGENT_DTOR: u32 = 51
+pub const VT_AGENT_DISPATCH: u32 = 52
+pub const VT_SOURCE_BASE: u32 = 53
+pub const VT_SOURCE_COUNT: u32 = 10
+pub const VT_MSG_GET_ID: u32 = 63
+pub const VT_MSG_DTOR: u32 = 64
+pub const VT_QUEUE_DTOR: u32 = 65
+pub const VT_CANCEL_TOK_DELETE: u32 = 66
+pub const VT_CANCEL_DESTROY: u32 = 67
+pub const VT_CANCEL_REG_DELETE: u32 = 68
+pub const VT_CANCEL_REG_EXEC: u32 = 69
+pub const VT_CANCEL_COLL_CB: u32 = 70
+pub const VT_ASYNC_DTOR: u32 = 71
+pub const VT_ASYNC_DESTROY: u32 = 72
+pub const VT_ASYNC_NOTIFY: u32 = 73
+pub const VT_TIMER_TP_CB: u32 = 74
+pub const VT_CONTEXT_YIELD: u32 = 75
+pub const VT_ETW_CTRL: u32 = 76
+pub const VT_ETW_CTRL_VC10: u32 = 77
+pub const VT_RM_BASE: u32 = 78
+pub const VT_RM_COUNT: u32 = 6
+pub const VT_NODE_BASE: u32 = 84
+pub const VT_NODE_COUNT: u32 = 5
+pub const VT_CORE_BASE: u32 = 89
+pub const VT_CORE_COUNT: u32 = 2
+pub const VT_PROXY_BASE: u32 = 91
+pub const VT_PROXY_COUNT: u32 = 6
+pub const VT_RES_BASE: u32 = 97
+pub const VT_RES_COUNT: u32 = 8
+pub const VT_THR_BASE: u32 = 105
+pub const VT_THR_COUNT: u32 = 4
+pub const VT_WORKER_RUN: u32 = 109
+pub const VT_COUNT: u64 = 110
+
+/// Exclusive upper bound token index across exports and vtable slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VT_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+/// `Concurrency::COOPERATIVE_TIMEOUT_INFINITE`.
+pub const COOPERATIVE_TIMEOUT_INFINITE: u32 = win32_abi_core.INFINITE
+/// `Concurrency::COOPERATIVE_WAIT_TIMEOUT` (`usize::MAX` on Win64).
+pub const COOPERATIVE_WAIT_TIMEOUT: u64 = std.u64.MAX
+/// `IResourceManager::OSVersion::Win8OrLater` (`concrtrm.h`).
+pub const CONCRT_OS_VERSION_WIN8: i32 = 6
+/// Default 64-byte ConcRT cache line (`cds_cache_aligned_allocator.cpp`).
+pub const CONCRT_CACHE_LINE: u64 = 64
+/// Default physical memory bound (16 GiB) when `ConcrtHost` is unavailable.
+pub const DEFAULT_PHYSICAL_MEMORY: u64 = 16u64 * 1024u64 * 1024u64 * 1024u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 256 * 1024
+priv const META_SLAB_BYTES: u64 = 64 * 1024
+priv const LOCK_GATE_COUNT: u64 = 64
+priv const MAX_CSTR_SCAN: u64 = 64 * 1024
+priv const MAX_ALLOC_BYTES: u64 = 0x7FFF_FFFF
+priv const SPIN_ITERS_BEFORE_SLEEP: u32 = 64
+priv const MAX_SLEEP_SLICE_NS: u64 = 200_000
+priv const MAX_CALL_DEPTH: u32 = 64
+
+/// Configuration for `ConcrtState.with_config`.
+@derive(Copy, Eq, Show)
+pub struct ConcrtConfig {
+    /// Logical processor count exposed to `GetProcessorCount`, `_GetConcurrency`,
+    /// `_SpinCount::_Value`, and topology queries (`1..=64`).
+    pub num_cpus: u32
+    /// Total physical memory in bytes reported to `RequestInitialVirtualProcessors`.
+    pub physical_memory: u64
+    /// Default dispatch VA base for synthetic vtable/trampoline tokens.
+    pub dispatch_base: u64
+    /// Stride between synthetic dispatch tokens.
+    pub dispatch_stride: u64
+}
+
+impl std.Default for ConcrtConfig {
+    fn default() -> ConcrtConfig {
+        ConcrtConfig {
+            num_cpus: 8u32
+            physical_memory: DEFAULT_PHYSICAL_MEMORY
+            dispatch_base: DISPATCH_BASE
+            dispatch_stride: DISPATCH_STRIDE
+        }
+    }
+}
+
+/// Errors returned when constructing `ConcrtState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+    MetaInitFailed
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Result of submitting a deferred ConcRT work item via `ConcrtHost.queue_work`.
+@derive(Copy, Eq, Show)
+pub enum WorkSubmit {
+    /// Queued onto a host/guest worker threadpool (`proc_va(data_va)` will run).
+    Queued
+    /// Caller should invoke `proc_va(data_va)` synchronously inline before returning.
+    RunInline
+    /// No worker queue is wired (callers must report failure honestly).
+    Unavailable
+}
+
+/// Optional host hooks connecting `win32_concrt` to `port-runner` (guest
+/// callbacks, allocator, threadpool, timers, Win32 events, ETW, diagnostics,
+/// and processor affinity).
+///
+/// The default `.Unavailable` layer fails closed without faking success:
+/// allocations fall back to `ConcrtState.heap`, callbacks fail with
+/// `.Unavailable`, work/timer/thread/event/ETW/affinity ops report unavailable.
+pub service ConcrtHost default ConcrtHost.Unavailable {
+    /// Allocate `bytes` from the guest process heap (`0` = fallback to `state.heap`).
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    /// Free `ptr` returned by `heap_alloc`. Returns `true` if handled.
+    fn heap_free(ptr: u64) -> bool
+    /// Invoke a Win64 guest function `(rcx, rdx, r8, r9) -> rax`.
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+    ) -> u64 fails { win32_msvcp.CallbackError }
+    /// Return `true` iff `va` is considered a valid guest-callable code address.
+    fn is_callable(va: u64) -> bool
+    /// Return `true` iff `[addr, addr + len)` is safely accessible (`write` = writable).
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Submit a deferred task `(proc_va, data_va)` to the host threadpool.
+    fn queue_work(proc_va: u64, data_va: u64) -> WorkSubmit
+    /// Spawn a dedicated guest worker thread executing `entry_va(arg)` (`stack_size` in bytes).
+    fn spawn_worker(entry_va: u64, arg: u64, stack_size: u64) -> bool
+    /// Signal a Win32 event `HANDLE` (used by `Scheduler::RegisterShutdownEvent`).
+    fn set_event(handle: u64) -> bool
+    /// Optional hook to wait on an array of `Concurrency::event*` managed outside `win32_concrt`
+    /// (e.g. `win32_msvcp`). Return `.Some(idx_or_timeout)` if handled, `.None` to use local table.
+    fn wait_multiple_events(
+        events_va: u64,
+        count: u64,
+        wait_all: bool,
+        timeout_ms: u32,
+    ) -> Option<u64>
+    /// Create a shared Win32 timer queue (`0` when unavailable).
+    fn create_timer_queue() -> u64
+    /// Create a threadpool timer invoking `cb_va(0, ctx_va, timer)` (`0` when unavailable).
+    fn create_timer(cb_va: u64, ctx_va: u64) -> u64
+    /// Arm/update `timer` with relative delay `elapse_ms` and `period_ms` (`0` = one-shot).
+    fn set_timer(timer: u64, elapse_ms: u32, period_ms: u32) -> bool
+    /// Disarm, drain callbacks, and close `timer`.
+    fn close_timer(timer: u64)
+    /// Register a classic ETW provider control callback (`0` = failed/unavailable).
+    fn etw_register(ctrl_va: u64, provider_va: u64, classes_va: u64, class_count: u32) -> u64
+    /// Unregister a classic ETW provider handle (`0` = `ERROR_SUCCESS`).
+    fn etw_unregister(reg_handle: u64) -> u32
+    /// Emit a classic ETW `EVENT_TRACE_HEADER` buffer (`len` bytes) to `session`.
+    fn etw_trace_event(session: u64, record_va: u64, len: u64)
+    /// Query `(logger_handle, flags, level)` from a WMI control node buffer.
+    fn etw_query_node(node_va: u64) -> (u64, u32, u8)
+    /// Deliver a NUL-terminated UTF-16 diagnostic line (`OutputDebugStringW`).
+    fn output_debug_string_w(wstr_va: u64)
+    /// Return the guest's current processor number.
+    fn current_processor() -> u32
+    /// Return the guest's active processor mask (`0` = compute from `config.num_cpus`).
+    fn active_processor_mask() -> u64
+    /// Return the guest's current process affinity mask (`0` = compute from `config.num_cpus`).
+    fn process_affinity_mask() -> u64
+    /// Attempt to expand/validate process affinity against `mask`.
+    fn expand_process_affinity(mask: u64) -> bool
+    /// Return the calling thread's current affinity mask (`0` = inherits process mask).
+    fn get_thread_affinity() -> u64
+    /// Set the calling thread's affinity mask (no-op when unavailable).
+    fn set_thread_affinity(mask: u64)
+    /// Yield the current OS thread.
+    fn yield_thread()
+    /// Flush process write buffers (`FlushProcessWriteBuffers`).
+    fn flush_write_buffers()
+}
+
+/// Fail-closed default `ConcrtHost` layer when no execution engine is wired.
+pub layer ConcrtHost.Unavailable: ConcrtHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn call_guest(
+        _fn_va: u64,
+        _rcx: u64,
+        _rdx: u64,
+        _r8: u64,
+        _r9: u64,
+    ) -> u64 fails { win32_msvcp.CallbackError } {
+        fail .Unavailable
+    }
+    fn is_callable(va: u64) -> bool { va != 0u64 }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn queue_work(_proc_va: u64, _data_va: u64) -> WorkSubmit { .Unavailable }
+    fn spawn_worker(_entry_va: u64, _arg: u64, _stack_size: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn wait_multiple_events(
+        _events_va: u64,
+        _count: u64,
+        _wait_all: bool,
+        _timeout_ms: u32,
+    ) -> Option<u64> {
+        .None
+    }
+    fn create_timer_queue() -> u64 { 0u64 }
+    fn create_timer(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn set_timer(_timer: u64, _elapse_ms: u32, _period_ms: u32) -> bool { false }
+    fn close_timer(_timer: u64) {}
+    fn etw_register(_ctrl_va: u64, _provider_va: u64, _classes_va: u64, _class_count: u32) -> u64 {
+        0u64
+    }
+    fn etw_unregister(_reg_handle: u64) -> u32 { 0u32 }
+    fn etw_trace_event(_session: u64, _record_va: u64, _len: u64) {}
+    fn etw_query_node(_node_va: u64) -> (u64, u32, u8) { (std.u64.MAX, 0u32, 0u8) }
+    fn output_debug_string_w(_wstr_va: u64) {}
+    fn current_processor() -> u32 { 0u32 }
+    fn active_processor_mask() -> u64 { 0u64 }
+    fn process_affinity_mask() -> u64 { 0u64 }
+    fn expand_process_affinity(_mask: u64) -> bool { true }
+    fn get_thread_affinity() -> u64 { 0u64 }
+    fn set_thread_affinity(_mask: u64) {}
+    fn yield_thread() {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_timeout(1u64)
+        flag.close()
+    }
+    fn flush_write_buffers() {}
+}
+
+/// Adapter layer reusing `win32_msvcp.MsvcpHostHooks` and `win32_crt.CrtAllocator`
+/// for heap allocation and guest Win64 callback invocation, failing closed on
+/// threadpool/timer/event/ETW/affinity hooks not provided by `MsvcpHostHooks`.
+pub layer ConcrtHost.FromMsvcpAndCrt: ConcrtHost needs {
+    win32_msvcp.MsvcpHostHooks,
+    win32_crt.CrtAllocator,
+} {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 {
+        let p = win32_crt.CrtAllocator.alloc(bytes, zero)
+        if p != 0u64 { return p }
+        win32_msvcp.MsvcpHostHooks.heap_alloc(bytes, zero)
+    }
+    fn heap_free(ptr: u64) -> bool {
+        if win32_crt.CrtAllocator.free(ptr) { return true }
+        win32_msvcp.MsvcpHostHooks.heap_free(ptr)
+    }
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+    ) -> u64 fails { win32_msvcp.CallbackError } {
+        win32_msvcp.MsvcpHostHooks.call_guest(fn_va, rcx, rdx, r8, r9)?
+    }
+    fn is_callable(va: u64) -> bool { va != 0u64 }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn queue_work(_proc_va: u64, _data_va: u64) -> WorkSubmit { .Unavailable }
+    fn spawn_worker(_entry_va: u64, _arg: u64, _stack_size: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn wait_multiple_events(
+        _events_va: u64,
+        _count: u64,
+        _wait_all: bool,
+        _timeout_ms: u32,
+    ) -> Option<u64> {
+        .None
+    }
+    fn create_timer_queue() -> u64 { 0u64 }
+    fn create_timer(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn set_timer(_timer: u64, _elapse_ms: u32, _period_ms: u32) -> bool { false }
+    fn close_timer(_timer: u64) {}
+    fn etw_register(_ctrl_va: u64, _provider_va: u64, _classes_va: u64, _class_count: u32) -> u64 {
+        0u64
+    }
+    fn etw_unregister(_reg_handle: u64) -> u32 { 0u32 }
+    fn etw_trace_event(_session: u64, _record_va: u64, _len: u64) {}
+    fn etw_query_node(_node_va: u64) -> (u64, u32, u8) { (std.u64.MAX, 0u32, 0u8) }
+    fn output_debug_string_w(_wstr_va: u64) {}
+    fn current_processor() -> u32 { 0u32 }
+    fn active_processor_mask() -> u64 { 0u64 }
+    fn process_affinity_mask() -> u64 { 0u64 }
+    fn expand_process_affinity(_mask: u64) -> bool { true }
+    fn get_thread_affinity() -> u64 { 0u64 }
+    fn set_thread_affinity(_mask: u64) {}
+    fn yield_thread() {
+        let flag = std.sync.WaitFlag.new()
+        let _ = flag.wait_timeout(1u64)
+        flag.close()
+    }
+    fn flush_write_buffers() {}
+}
+
+/// Owned, global-free `concrt140.dll` runtime state for one guest process.
+///
+/// Dispose with `ConcrtState.destroy()` (idempotent) to release the owned
+/// `GuestHeap` and `meta_slab_va`. Claims zero TLS or process-global slots.
+pub struct ConcrtState {
+    pub config: ConcrtConfig
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv host_heap_ptrs: Set<u64>
+    priv aligned_allocs: Map<u64, u64>
+    priv lock_gates_va: u64
+    priv vec_gates_va: u64
+    priv meta: ConcrtMeta
+    priv pending_exception: Option<win32_msvcp.MsvcpPendingException>
+    priv call_depth: u32
+    // Monotonic ID counters
+    priv next_context_id: u32
+    priv next_scheduler_id: u32
+    priv next_vproc_id: u32
+    priv next_group_id: u32
+    priv next_runtime_obj_id: i32
+    priv next_worker_id: u32
+    priv next_agent_ident: u64
+    priv next_cursor_id: u64
+    priv next_queue_id: u64
+    priv next_job_ticket: u64
+    // Shared timer queue handle
+    priv shared_timer_queue: u64
+    // Resource affinity domain
+    priv res_configured: u64
+    priv res_live: u64
+    // Policies, schedulers, groups, contexts
+    priv owned_policies: Set<u64>
+    priv default_policy: PolicyValues
+    priv default_scheduler_va: u64
+    priv schedulers: Map<u64, SchedulerRecord>
+    priv vc10_to_sched: Map<u64, u64>
+    priv groups: Map<u64, GroupRecord>
+    priv contexts: Map<u64, ContextRecord>
+    priv thread_context: Map<u64, u64>
+    // Local `Concurrency::event` table (keyed by guest `event*`)
+    priv events: Map<u64, win32_rt_base.Event>
+    // Concurrent queue v4
+    priv queues: Map<u64, QueueDataRecord>
+    priv queue_cursors: Map<u64, QueueCursor>
+    // Cancellation & task collections
+    priv cancel_tokens: Map<u64, CancelTokenRecord>
+    priv cancel_regs: Map<u64, CancelRegRecord>
+    priv beacons: Map<u64, BeaconRecord>
+    priv async_collections: Map<u64, AsyncCollectionRecord>
+    priv active_collections: Map<u64, Vec<u64>>
+    priv cancelled_collections: Set<u64>
+    priv chore_owners: Map<u64, u64>
+    // Agents & ISource ports
+    priv agents: Map<u64, AgentRecord>
+    priv agent_idents: Map<u64, AgentIdentity>
+    priv ports: Map<u64, PortRecord>
+    // Resource manager
+    priv rm_managers: Map<u64, RmManager>
+    priv rm_proxies: Map<u64, RmProxy>
+    priv rm_resources: Map<u64, RmResource>
+    priv rm_workers: Map<u64, RmWorker>
+    priv rm_subs: Map<u64, Vec<RmSubEntry>>
+    // ETW tracing & diagnostics
+    priv trace: TraceState
+    priv diag_trace_flags: u32
+    priv destroyed: bool
+}
+
+/// Create a `ConcrtState` using default configuration (`DISPATCH_BASE`, stride 16).
+pub fn ConcrtState.new() -> ConcrtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    ConcrtState.with_config(ConcrtConfig.default())?
+}
+
+/// Create a `ConcrtState` using explicit `(dispatch_base, dispatch_stride)`.
+pub fn ConcrtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> ConcrtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let cfg = ConcrtConfig.default()
+    ConcrtState.with_config(ConcrtConfig {
+        num_cpus: cfg.num_cpus
+        physical_memory: cfg.physical_memory
+        dispatch_base
+        dispatch_stride
+    })?
+}
+
+/// Create a `ConcrtState` with explicit `ConcrtConfig`.
+pub fn ConcrtState.with_config(
+    cfg: ConcrtConfig,
+) -> ConcrtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if cfg.dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if cfg.dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, cfg.dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(cfg.dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+    let cpus = if cfg.num_cpus == 0u32 {
+        1u32
+    } else if cfg.num_cpus > 64u32 {
+        64u32
+    } else {
+        cfg.num_cpus
+    }
+    let eff_cfg = ConcrtConfig {
+        num_cpus: cpus
+        physical_memory: if cfg.physical_memory == 0u64 { DEFAULT_PHYSICAL_MEMORY } else { cfg.physical_memory }
+        dispatch_base: cfg.dispatch_base
+        dispatch_stride: cfg.dispatch_stride
+    }
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let gate_bytes = LOCK_GATE_COUNT * win32_rt_base.SRWLOCK_SIZE
+    let lock_gates_va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, gate_bytes)) {
+        .Ok(va) => va
+        .Err(e) => {
+            let _ = (try heap.destroy()).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let vec_gates_va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, gate_bytes)) {
+        .Ok(va) => va
+        .Err(e) => {
+            let _ = (try heap.destroy()).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let meta = match (try concrt_meta_init(eff_cfg.dispatch_base, eff_cfg.dispatch_stride)) {
+        .Ok(m) => move m
+        .Err(e) => {
+            let _ = (try heap.destroy()).is_ok()
+            fail move e
+        }
+    }
+    ConcrtState {
+        config: eff_cfg
+        dispatch_base: eff_cfg.dispatch_base
+        dispatch_stride: eff_cfg.dispatch_stride
+        heap: move heap
+        host_heap_ptrs: Set.new()
+        aligned_allocs: Map.new()
+        lock_gates_va
+        vec_gates_va
+        meta: move meta
+        pending_exception: .None
+        call_depth: 0u32
+        next_context_id: 1u32
+        next_scheduler_id: 1u32
+        next_vproc_id: 1u32
+        next_group_id: 1u32
+        next_runtime_obj_id: 0i32
+        next_worker_id: 1u32
+        next_agent_ident: 1u64
+        next_cursor_id: 1u64
+        next_queue_id: 1u64
+        next_job_ticket: 1u64
+        shared_timer_queue: 0u64
+        res_configured: 0u64
+        res_live: 0u64
+        owned_policies: Set.new()
+        default_policy: policy_values_default()
+        default_scheduler_va: 0u64
+        schedulers: Map.new()
+        vc10_to_sched: Map.new()
+        groups: Map.new()
+        contexts: Map.new()
+        thread_context: Map.new()
+        events: Map.new()
+        queues: Map.new()
+        queue_cursors: Map.new()
+        cancel_tokens: Map.new()
+        cancel_regs: Map.new()
+        beacons: Map.new()
+        async_collections: Map.new()
+        active_collections: Map.new()
+        cancelled_collections: Set.new()
+        chore_owners: Map.new()
+        agents: Map.new()
+        agent_idents: Map.new()
+        ports: Map.new()
+        rm_managers: Map.new()
+        rm_proxies: Map.new()
+        rm_resources: Map.new()
+        rm_workers: Map.new()
+        rm_subs: Map.new()
+        trace: trace_state_new()
+        diag_trace_flags: 0u32
+        destroyed: false
+    }
+}
+
+/// Idempotently destroy `state`, releasing all tracked mappings and heap pages.
+pub fn ConcrtState.destroy(
+    mut state: ConcrtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.pending_exception = .None
+    state.host_heap_ptrs.clear()
+    state.aligned_allocs.clear()
+    state.owned_policies.clear()
+    state.schedulers.clear()
+    state.vc10_to_sched.clear()
+    state.groups.clear()
+    state.contexts.clear()
+    state.thread_context.clear()
+    state.events.clear()
+    state.queues.clear()
+    state.queue_cursors.clear()
+    state.cancel_tokens.clear()
+    state.cancel_regs.clear()
+    state.beacons.clear()
+    state.async_collections.clear()
+    state.active_collections.clear()
+    state.cancelled_collections.clear()
+    state.chore_owners.clear()
+    state.agents.clear()
+    state.agent_idents.clear()
+    state.ports.clear()
+    state.rm_managers.clear()
+    state.rm_proxies.clear()
+    state.rm_resources.clear()
+    state.rm_workers.clear()
+    state.rm_subs.clear()
+    state.default_scheduler_va = 0u64
+    state.shared_timer_queue = 0u64
+    state.res_live = 0u64
+    state.res_configured = 0u64
+    state.lock_gates_va = 0u64
+    state.vec_gates_va = 0u64
+    concrt_meta_destroy(mut state.meta)
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// True iff `state.destroy()` has already been called.
+pub fn ConcrtState.is_destroyed(state: ConcrtState) -> bool {
+    state.destroyed
+}
+
+/// Return `(base, len)` of the contiguous RTTI/vtable/TraceInfo metadata slab.
+pub fn ConcrtState.meta_slab_span(state: ConcrtState) -> (u64, u64) {
+    if state.destroyed || !state.meta.ready { return (0u64, 0u64) }
+    (state.meta.base, state.meta.len)
+}
+
+/// Return `(lo, hi)` of the reserved 32-bit-RVA `META_THUNK` range inside the slab.
+pub fn ConcrtState.meta_thunk_range(state: ConcrtState) -> (u64, u64) {
+    if state.destroyed || !state.meta.ready { return (0u64, 0u64) }
+    let lo = state.meta.base + META_THUNK_OFFSET
+    (lo, lo + META_THUNK_COUNT * META_THUNK_STRIDE)
+}
+
+/// Patch every emitted `TypeDescriptor::pVFTable` to `vftable_va` (e.g. `??_7type_info@@6B@`).
+pub fn ConcrtState.set_type_info_vftable(
+    mut state: ConcrtState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !state.meta.ready { return }
+    state.meta.type_info_vftable = vftable_va
+    for i in 0u64..state.meta.type_desc_vas.len() {
+        let _ = guest_wr_u64(state.meta.type_desc_vas[i], vftable_va)
+    }
+}
+
+/// Enable or update the private `_ConcRT_Trace` diagnostic flag mask.
+pub fn ConcrtState.set_diag_trace_flags(mut state: ConcrtState, flags: u32) {
+    state.diag_trace_flags = flags
+}
+
+/// Take and clear the pending Win64 `EXCEPTION_RECORD` payload recorded by a `.Throw`.
+pub fn take_pending_exception(
+    mut state: ConcrtState,
+) -> Option<win32_msvcp.MsvcpPendingException> {
+    std.mem.replace(mut state.pending_exception, .None)
+}
+
+/// Borrow/clone the pending exception metadata without clearing it.
+pub fn peek_pending_exception(
+    state: ConcrtState,
+) -> Option<win32_msvcp.MsvcpPendingException> {
+    match state.pending_exception {
+        .Some(pe) => .Some(win32_msvcp.MsvcpPendingException {
+            code: pe.code
+            flags: pe.flags
+            address: pe.address
+            num_params: pe.num_params
+            param0: pe.param0
+            object_va: pe.object_va
+            throw_info_va: pe.throw_info_va
+            image_base: pe.image_base
+            owns_object: pe.owns_object
+            kind: pe.kind.clone()
+            msg: pe.msg.clone()
+        })
+        .None => .None
+    }
+}
+
+/// Return the synthetic vtable/trampoline token for slot `slot` (`0..VT_COUNT`).
+pub fn vtable_token(base: u64, stride: u64, slot: u32) -> u64 {
+    base + (VTABLE_BASE_INDEX + slot.to_u64()) * stride
+}
+
+/// Return the synthetic vtable/trampoline token using `state`'s configured base/stride.
+pub fn state_vtable_token(state: ConcrtState, slot: u32) -> u64 {
+    vtable_token(state.dispatch_base, state.dispatch_stride, slot)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: checked math, bit ops, unaligned guest memory, timing
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn ret_bool(b: bool) -> win32_msvcp.MsvcpOutcome {
+    .Return(if b { 1u64 } else { 0u64 })
+}
+
+priv fn ret_u32(v: u32) -> win32_msvcp.MsvcpOutcome {
+    .Return(v.to_u64())
+}
+
+priv fn ret_i32(v: i32) -> win32_msvcp.MsvcpOutcome {
+    .Return(v.cast_unsigned().to_u64())
+}
+
+priv fn popcount64(x: u64) -> u32 {
+    let v = x
+    let c: u32 = 0u32
+    while v != 0u64 {
+        v = v & (v - 1u64)
+        c += 1u32
+    }
+    c
+}
+
+priv fn ilog2_u64(x: u64) -> u64 {
+    if x == 0u64 { return 0u64 }
+    let r: u64 = 0u64
+    let v = x
+    if (v >> 32u64) != 0u64 {
+        v = v >> 32u64
+        r += 32u64
+    }
+    if (v >> 16u64) != 0u64 {
+        v = v >> 16u64
+        r += 16u64
+    }
+    if (v >> 8u64) != 0u64 {
+        v = v >> 8u64
+        r += 8u64
+    }
+    if (v >> 4u64) != 0u64 {
+        v = v >> 4u64
+        r += 4u64
+    }
+    if (v >> 2u64) != 0u64 {
+        v = v >> 2u64
+        r += 2u64
+    }
+    if (v >> 1u64) != 0u64 {
+        r += 1u64
+    }
+    r
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    port_guest_mem.GuestMemSys.copy(dst, src, len)
+    true
+}
+
+priv fn read_guest_cstr_bytes(
+    addr: u64,
+    max_len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    if addr == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < max_len {
+        let .Some(va) = checked_add64(addr, i) else { break }
+        let b = port_guest_mem.GuestMemSys.rd_u8(va)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn state_alloc(
+    mut state: ConcrtState,
+    bytes: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .None }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try state.heap.alloc(flags, req)).ok()
+}
+
+priv fn state_free(
+    mut state: ConcrtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || ptr == 0u64 { return }
+    let _ = (try state.heap.free(ptr)).is_ok()
+}
+
+priv fn host_alloc(
+    mut state: ConcrtState,
+    bytes: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.destroyed || bytes > MAX_ALLOC_BYTES { return .None }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let ext = ConcrtHost.heap_alloc(req, zero)
+    if ext != 0u64 {
+        if zero { let _ = guest_zero(ext, req) }
+        let _ = state.host_heap_ptrs.insert(ext)
+        return .Some(ext)
+    }
+    state_alloc(mut state, req, zero)
+}
+
+priv fn host_free(
+    mut state: ConcrtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.destroyed || ptr == 0u64 { return }
+    if state.host_heap_ptrs.remove(ptr) {
+        if ConcrtHost.heap_free(ptr) { return }
+    }
+    if ConcrtHost.heap_free(ptr) { return }
+    state_free(mut state, ptr)
+}
+
+priv fn concrt_alloc(
+    mut state: ConcrtState,
+    bytes: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ptr) = host_alloc(mut state, bytes, false) else {
+        return throw_bad_alloc(mut state)
+    }
+    .Return(ptr)
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let lo = low_u32(current_tid())
+    if lo == 0u32 { 1u32 } else { lo }
+}
+
+@overflow(wrap)
+priv fn next_nonzero_id(mut counter: u32) -> u32 {
+    loop {
+        let id = counter
+        counter = counter + 1u32
+        if id != 0u32 && id != std.u32.MAX {
+            return id
+        }
+    }
+}
+
+priv fn is_own_callable(state: ConcrtState, va: u64) -> bool {
+    if va == 0u64 { return false }
+    if export_id_from_va(state.dispatch_base, state.dispatch_stride, va).is_some() {
+        return true
+    }
+    if vtable_slot_from_va(state.dispatch_base, state.dispatch_stride, va).is_some() {
+        return true
+    }
+    meta_thunk_id_from_va(state, va).is_some()
+}
+
+priv fn is_valid_callable(state: ConcrtState, va: u64) -> bool needs { ConcrtHost } {
+    if va == 0u64 { return false }
+    if is_own_callable(state, va) { return true }
+    ConcrtHost.is_callable(va)
+}
+
+priv fn read_virtual_method(
+    state: ConcrtState,
+    obj_va: u64,
+    slot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if obj_va == 0u64 || !ConcrtHost.is_accessible(obj_va, 8u64, false) { return 0u64 }
+    let vt = guest_rd_u64(obj_va) ?? 0u64
+    if vt == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return 0u64 }
+    let .Some(entry_va) = checked_add64(vt, off) else { return 0u64 }
+    if !ConcrtHost.is_accessible(entry_va, 8u64, false) { return 0u64 }
+    let fn_va = guest_rd_u64(entry_va) ?? 0u64
+    if fn_va == 0u64 || !is_valid_callable(state, fn_va) { return 0u64 }
+    fn_va
+}
+
+/// Invoke `fn_va(rcx, rdx, r8, r9)`: dispatches our own synthetic tokens
+/// directly to avoid bouncing through `ConcrtHost.call_guest`.
+priv fn invoke_callback(
+    mut state: ConcrtState,
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Result<u64, win32_msvcp.CallbackError> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if fn_va == 0u64 { return .Err(.NullTarget) }
+    if state.call_depth >= MAX_CALL_DEPTH { return .Err(.Fault { code: 0xC000_00FDu64 }) }
+    if is_own_callable(state, fn_va) {
+        state.call_depth += 1u32
+        let a = win32_msvcp.Win64Args.from_regs(rcx, rdx, r8, r9, 0u64)
+        let res = dispatch_va_with_host(mut state, state.dispatch_base, state.dispatch_stride, fn_va, a)
+        state.call_depth -= 1u32
+        return match move res {
+            .Some(.Return(v)) => .Ok(v)
+            _ => .Err(.Fault { code: 1u64 })
+        }
+    }
+    state.call_depth += 1u32
+    let r = try ConcrtHost.call_guest(fn_va, rcx, rdx, r8, r9)
+    state.call_depth -= 1u32
+    move r
+}
+
+@overflow(wrap)
+priv fn make_deadline(timeout_ms: u32) -> (bool, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if timeout_ms == COOPERATIVE_TIMEOUT_INFINITE {
+        return (false, 0u64, port_guest_mem.cntfrq())
+    }
+    let freq = port_guest_mem.cntfrq()
+    let now = port_guest_mem.cntvct_ordered()
+    if freq == 0u64 { return (true, now, 1u64) }
+    let ms = timeout_ms.to_u64()
+    let secs = ms / 1000u64
+    let rem_ms = ms % 1000u64
+    let delta = (secs * freq) + (((rem_ms * freq) + 999u64) / 1000u64)
+    (true, now + delta, freq)
+}
+
+@overflow(wrap)
+priv fn remaining_ns(has_deadline: bool, deadline: u64, freq: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !has_deadline { return .Some(MAX_SLEEP_SLICE_NS) }
+    let now = port_guest_mem.cntvct_ordered()
+    let diff = deadline.cast_signed() - now.cast_signed()
+    if diff <= 0i64 { return .None }
+    let ticks = diff.cast_unsigned()
+    let whole_s = ticks / freq
+    let rem_t = ticks % freq
+    if whole_s > 10_000_000u64 { return .Some(MAX_SLEEP_SLICE_NS) }
+    let ns = (whole_s * 1_000_000_000u64) + ((rem_t * 1_000_000_000u64) / freq)
+    .Some(if ns == 0u64 { 1u64 } else { ns })
+}
+
+priv fn close_wait_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
+    let taken = std.mem.replace(mut flag_opt, .None)
+    if move taken is .Some(flag) {
+        flag.close()
+    }
+}
+
+priv fn wait_backoff(
+    has_deadline: bool,
+    deadline: u64,
+    freq: u64,
+    spin: u32,
+    mut flag_opt: Option<std.sync.WaitFlag>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(rem) = remaining_ns(has_deadline, deadline, freq) else {
+        return false
+    }
+    if spin < SPIN_ITERS_BEFORE_SLEEP {
+        port_guest_mem.fence(.Acquire)
+        return true
+    }
+    let slice = if rem < MAX_SLEEP_SLICE_NS { rem } else { MAX_SLEEP_SLICE_NS }
+    let taken = std.mem.replace(mut flag_opt, .None)
+    let flag = match move taken {
+        .Some(f) => move f
+        .None => std.sync.WaitFlag.new()
+    }
+    let _ = flag.wait_timeout(slice)
+    flag_opt = .Some(move flag)
+    true
+}
+
+priv fn srw_gate_acquire(
+    base_va: u64,
+    addr: u64,
+) -> Option<win32_rt_base.SrwLock> needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return .None }
+    let idx = (addr >> 3u64) % LOCK_GATE_COUNT
+    let .Ok(srw) = (try win32_rt_base.SrwLock.from_addr(base_va + idx * win32_rt_base.SRWLOCK_SIZE)) else {
+        return .None
+    }
+    let _ = (try srw.acquire_exclusive()).is_ok()
+    .Some(srw)
+}
+
+priv fn srw_gate_release(
+    gate_opt: Option<win32_rt_base.SrwLock>,
+) needs { port_guest_mem.GuestMemSys } {
+    if gate_opt is .Some(srw) {
+        let _ = (try srw.release_exclusive()).is_ok()
+    }
+}

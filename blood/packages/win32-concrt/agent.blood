@@ -1,0 +1,322 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/agent.rs.
+/// `Concurrency::agent` lifecycle (`ctor`, `ctor_scheduler`, `ctor_group`,
+/// `dtor`, `deleting_dtor`, `status`, `status_port`, `start`, `cancel`, `done`,
+/// `wait`, `wait_for_all`, `wait_for_one`).
+///
+/// `win32_msvcp` registers `??0agent@@QEAA@XZ`, `??1agent@@UEAA@XZ`, `cancel`,
+/// `wait`, `wait_for_all`, and `wait_for_one`; `win32_concrt` registers the 6
+/// missing `agent` exports and exposes the complete set as `pub fn`s.
+namespace win32_concrt
+
+pub const AGENT_CREATED: i32 = 0
+pub const AGENT_RUNNABLE: i32 = 1
+pub const AGENT_STARTED: i32 = 2
+pub const AGENT_DONE: i32 = 3
+pub const AGENT_CANCELED: i32 = 4
+
+@derive(Copy, Eq, Show)
+priv enum AgentTarget {
+    Default
+    Scheduler(u64, u64)
+    Group(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct AgentIdentity {
+    address: u64
+    target: AgentTarget
+}
+
+@derive(Copy, Eq, Show)
+priv struct AgentRecord {
+    ident_id: u64
+    phase: i32
+    revision: u64
+    has_port: bool
+}
+
+priv fn agent_is_terminal(phase: i32) -> bool {
+    phase == AGENT_DONE || phase == AGENT_CANCELED
+}
+
+priv fn agent_create(
+    mut state: ConcrtState,
+    this_va: u64,
+    target: AgentTarget,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(this_va, state.meta.vt_agent)
+    let ident_id = state.next_agent_ident
+    state.next_agent_ident += 1u64
+    state.agent_idents.insert(ident_id, AgentIdentity { address: this_va, target })
+    state.agents.insert(this_va, AgentRecord {
+        ident_id
+        phase: AGENT_CREATED
+        revision: 0u64
+        has_port: false
+    })
+    this_va
+}
+
+pub fn agent_ctor(mut state: ConcrtState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    agent_create(mut state, this_va, .Default)
+}
+
+pub fn agent_ctor_scheduler(
+    mut state: ConcrtState,
+    this_va: u64,
+    sched_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    agent_create(mut state, this_va, .Scheduler(sched_va, 11u64))
+}
+
+pub fn agent_vc10_ctor_scheduler(
+    mut state: ConcrtState,
+    this_va: u64,
+    sched_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    agent_create(mut state, this_va, .Scheduler(sched_va, 9u64))
+}
+
+pub fn agent_ctor_group(
+    mut state: ConcrtState,
+    this_va: u64,
+    grp_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    agent_create(mut state, this_va, .Group(grp_va))
+}
+
+pub fn agent_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if this_va == 0u64 { return }
+    let .Some(rec) = state.agents.get_cloned(this_va) else {
+        let _ = guest_wr_u64(this_va, state.meta.vt_agent)
+        return
+    }
+    if rec.has_port {
+        port_shutdown(mut state, this_va + 8u64)
+        let .Some(cur) = state.agents.get_cloned(this_va) else { return }
+        if cur.ident_id != rec.ident_id { return }
+    }
+    let _ = state.agents.remove(this_va)
+    let _ = state.ports.remove(this_va + 8u64)
+    let _ = guest_wr_u64(this_va, state.meta.vt_agent)
+}
+
+priv fn agent_deleting_dtor(
+    mut state: ConcrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    agent_dtor(mut state, this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 {
+        host_free(mut state, this_va)
+    }
+    this_va
+}
+
+pub fn agent_status(state: ConcrtState, this_va: u64) -> i32 {
+    match state.agents.get_cloned(this_va) {
+        .Some(r) => r.phase
+        .None => -1i32
+    }
+}
+
+pub fn agent_status_port(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    port_get(mut state, this_va, false)
+}
+
+pub fn agent_vc10_status_port(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    port_get(mut state, this_va, true)
+}
+
+priv fn agent_transition(
+    mut state: ConcrtState,
+    this_va: u64,
+    phase: i32,
+) -> Option<(u64, u64, i32)> {
+    let .Some(rec) = state.agents.get_cloned(this_va) else { return .None }
+    let rev = rec.revision + 1u64
+    state.agents.insert(this_va, AgentRecord {
+        ident_id: rec.ident_id
+        phase
+        revision: rev
+        has_port: rec.has_port
+    })
+    if rec.has_port { .Some((this_va + 8u64, rev, phase)) } else { .None }
+}
+
+priv fn agent_dispatch(
+    mut state: ConcrtState,
+    ident_id: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ident) = state.agent_idents.remove(ident_id) else { return }
+    let addr = ident.address
+    let .Some(rec) = state.agents.get_cloned(addr) else { return }
+    if rec.ident_id != ident_id || rec.phase != AGENT_RUNNABLE { return }
+    let upd = agent_transition(mut state, addr, AGENT_STARTED)
+    if upd is .Some((src_va, rev, ph)) {
+        port_publish(mut state, src_va, rev, ph)
+    }
+    let .Some(cur) = state.agents.get_cloned(addr) else { return }
+    if cur.ident_id != ident_id || cur.phase != AGENT_STARTED { return }
+    let run_fn = read_virtual_method(state, addr, 1u64)
+    if run_fn == 0u64 { return }
+    let _ = (invoke_callback(mut state, run_fn, addr, 0u64, 0u64, 0u64)).is_ok()
+}
+
+priv fn agent_submit(
+    mut state: ConcrtState,
+    target: AgentTarget,
+    ident_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let proc = state_vtable_token(state, VT_AGENT_DISPATCH)
+    let (obj_va, slot) = match target {
+        .Default => {
+            let sched = get_current_scheduler(mut state)
+            return enqueue_task(mut state, sched, proc, ident_id, 0u64)
+        }
+        .Scheduler(s, sl) => (s, sl)
+        .Group(g) => (g, 0u64)
+    }
+    let sched_fn = read_virtual_method(state, obj_va, slot)
+    if sched_fn == 0u64 { return false }
+    (invoke_callback(mut state, sched_fn, obj_va, proc, ident_id, 0u64)).is_ok()
+}
+
+pub fn agent_start(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(rec) = state.agents.get_cloned(this_va) else { return false }
+    if rec.phase != AGENT_CREATED { return false }
+    let .Some(ident) = state.agent_idents.get_cloned(rec.ident_id) else { return false }
+    let upd = agent_transition(mut state, this_va, AGENT_RUNNABLE)
+    if upd is .Some((src_va, rev, ph)) {
+        port_publish(mut state, src_va, rev, ph)
+    }
+    if agent_submit(mut state, ident.target, rec.ident_id) {
+        return true
+    }
+    if state.agents.get_cloned(this_va) is .Some(cur) {
+        if cur.ident_id == rec.ident_id && cur.phase == AGENT_RUNNABLE {
+            let rev_upd = agent_transition(mut state, this_va, AGENT_CREATED)
+            if rev_upd is .Some((src_va, rev, ph)) {
+                port_publish(mut state, src_va, rev, ph)
+            }
+        }
+    }
+    false
+}
+
+priv fn agent_finish(
+    mut state: ConcrtState,
+    this_va: u64,
+    dest: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(rec) = state.agents.get_cloned(this_va) else { return false }
+    if agent_is_terminal(rec.phase) || (dest == AGENT_CANCELED && rec.phase == AGENT_STARTED) {
+        return false
+    }
+    let upd = agent_transition(mut state, this_va, dest)
+    if upd is .Some((src_va, rev, ph)) {
+        port_publish(mut state, src_va, rev, ph)
+    }
+    true
+}
+
+pub fn agent_cancel(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    agent_finish(mut state, this_va, AGENT_CANCELED)
+}
+
+pub fn agent_done(
+    mut state: ConcrtState,
+    this_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    agent_finish(mut state, this_va, AGENT_DONE)
+}
+
+pub fn agent_wait(
+    mut state: ConcrtState,
+    agent_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if agent_va == 0u64 { return throw_invalid_arg(mut state, "pAgent") }
+    let .Some(rec) = state.agents.get_cloned(agent_va) else {
+        return throw_invalid_arg(mut state, "pAgent")
+    }
+    if agent_is_terminal(rec.phase) { return ret_i32(rec.phase) }
+    throw_ex_str(mut state, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+}
+
+pub fn agent_wait_for_all(
+    mut state: ConcrtState,
+    count: u64,
+    list_va: u64,
+    out_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if list_va == 0u64 { return throw_invalid_arg(mut state, "pAgents") }
+    let .Some(span) = checked_mul64(count, 8u64) else { return throw_invalid_arg(mut state, "pAgents") }
+    if !ConcrtHost.is_accessible(list_va, span, false) { return throw_invalid_arg(mut state, "pAgents") }
+    if out_va != 0u64 {
+        let .Some(ospan) = checked_mul64(count, 4u64) else { return throw_invalid_arg(mut state, "pAgents") }
+        if !ConcrtHost.is_accessible(out_va, ospan, true) { return throw_invalid_arg(mut state, "pAgents") }
+    }
+    let phases: Vec<i32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let a = guest_rd_u64(list_va + i * 8u64) ?? 0u64
+        let .Some(rec) = state.agents.get_cloned(a) else {
+            return throw_invalid_arg(mut state, "pAgents")
+        }
+        if !agent_is_terminal(rec.phase) {
+            return throw_ex_str(mut state, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+        }
+        phases.push(rec.phase)
+    }
+    if out_va != 0u64 {
+        for i in 0u64..count {
+            let _ = guest_wr_i32(out_va + i * 4u64, phases[i])
+        }
+    }
+    .Return(0u64)
+}
+
+pub fn agent_wait_for_one(
+    mut state: ConcrtState,
+    count: u64,
+    list_va: u64,
+    out_status_va: u64,
+    out_index_va: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if count == 0u64 || list_va == 0u64 || out_status_va == 0u64 || out_index_va == 0u64 {
+        return throw_invalid_arg(mut state, "pAgents")
+    }
+    let .Some(span) = checked_mul64(count, 8u64) else { return throw_invalid_arg(mut state, "pAgents") }
+    if !ConcrtHost.is_accessible(list_va, span, false) { return throw_invalid_arg(mut state, "pAgents") }
+    let found: Option<(u64, i32)> = .None
+    for i in 0u64..count {
+        let a = guest_rd_u64(list_va + i * 8u64) ?? 0u64
+        let .Some(rec) = state.agents.get_cloned(a) else {
+            return throw_invalid_arg(mut state, "pAgents")
+        }
+        if found.is_none() && agent_is_terminal(rec.phase) {
+            found = .Some((i, rec.phase))
+        }
+    }
+    let .Some((idx, ph)) = found else {
+        return throw_ex_str(mut state, EX_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0i32)
+    }
+    let _ = guest_wr_i32(out_status_va, ph)
+    let _ = guest_wr_u64(out_index_va, idx)
+    .Return(0u64)
+}

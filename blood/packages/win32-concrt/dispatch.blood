@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/concrt140/ & dlls/msvcrt/concurrency.c (LGPL-2.1-or-later)
+// Additional ABI contracts from Wine 12.0-rc2 dlls/concrt140/concrt140.spec and
+// dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban (LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/concrt140.rs (EXTRA_EXPORTS).
+/// `DllRegistry` registration and Win64 ABI dispatch for all 166 `concrt140.dll`
+/// exports not already registered by `win32_msvcp`, plus synthetic vtable/
+/// trampoline slots (`0..VT_COUNT`) and RVA `META_THUNK` slots.
+namespace win32_concrt
+
+/// Total unique `concrt140.dll` export slots registered by `win32_concrt`.
+pub const EXPORT_COUNT: u64 = 166
+/// Exclusive upper bound of the default export token range.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exact sorted `concrt140.dll` export names (`0..166`), disjoint from `win32_msvcp`.
+pub const CONCRT_EXPORT_NAMES: [str; 166] = [
+    r#"??0?$_SpinWait@$00@details@Concurrency@@QEAA@P6AXXZ@Z"#
+    r#"??0?$_SpinWait@$0A@@details@Concurrency@@QEAA@P6AXXZ@Z"#
+    "??0SchedulerPolicy@Concurrency@@QEAA@_KZZ"
+    "??0_Cancellation_beacon@details@Concurrency@@QEAA@XZ"
+    "??0_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAA@AEBV_Concurrent_queue_base_v4@12@@Z"
+    "??0_Context@details@Concurrency@@QEAA@PEAVContext@2@@Z"
+    "??0_ReaderWriterLock@details@Concurrency@@QEAA@XZ"
+    "??0_ReentrantLock@details@Concurrency@@QEAA@XZ"
+    "??0_Runtime_object@details@Concurrency@@QEAA@H@Z"
+    "??0_Runtime_object@details@Concurrency@@QEAA@XZ"
+    "??0_Scheduler@details@Concurrency@@QEAA@PEAVScheduler@2@@Z"
+    "??0_SpinLock@details@Concurrency@@QEAA@AECJ@Z"
+    "??0_Timer@details@Concurrency@@IEAA@I_N@Z"
+    "??0agent@Concurrency@@QEAA@AEAVScheduleGroup@1@@Z"
+    "??0agent@Concurrency@@QEAA@AEAVScheduler@1@@Z"
+    "??0bad_target@Concurrency@@QEAA@PEBD@Z"
+    "??0bad_target@Concurrency@@QEAA@XZ"
+    "??0context_self_unblock@Concurrency@@QEAA@PEBD@Z"
+    "??0context_self_unblock@Concurrency@@QEAA@XZ"
+    "??0context_unblock_unbalanced@Concurrency@@QEAA@PEBD@Z"
+    "??0context_unblock_unbalanced@Concurrency@@QEAA@XZ"
+    "??0default_scheduler_exists@Concurrency@@QEAA@PEBD@Z"
+    "??0default_scheduler_exists@Concurrency@@QEAA@XZ"
+    "??0improper_lock@Concurrency@@QEAA@PEBD@Z"
+    "??0improper_lock@Concurrency@@QEAA@XZ"
+    "??0improper_scheduler_attach@Concurrency@@QEAA@PEBD@Z"
+    "??0improper_scheduler_attach@Concurrency@@QEAA@XZ"
+    "??0improper_scheduler_detach@Concurrency@@QEAA@PEBD@Z"
+    "??0improper_scheduler_detach@Concurrency@@QEAA@XZ"
+    "??0improper_scheduler_reference@Concurrency@@QEAA@PEBD@Z"
+    "??0improper_scheduler_reference@Concurrency@@QEAA@XZ"
+    "??0invalid_link_target@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_link_target@Concurrency@@QEAA@XZ"
+    "??0invalid_multiple_scheduling@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_multiple_scheduling@Concurrency@@QEAA@XZ"
+    "??0invalid_oversubscribe_operation@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_oversubscribe_operation@Concurrency@@QEAA@XZ"
+    "??0invalid_scheduler_policy_key@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_scheduler_policy_key@Concurrency@@QEAA@XZ"
+    "??0invalid_scheduler_policy_thread_specification@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_scheduler_policy_thread_specification@Concurrency@@QEAA@XZ"
+    "??0invalid_scheduler_policy_value@Concurrency@@QEAA@PEBD@Z"
+    "??0invalid_scheduler_policy_value@Concurrency@@QEAA@XZ"
+    "??0message_not_found@Concurrency@@QEAA@PEBD@Z"
+    "??0message_not_found@Concurrency@@QEAA@XZ"
+    "??0missing_wait@Concurrency@@QEAA@PEBD@Z"
+    "??0missing_wait@Concurrency@@QEAA@XZ"
+    "??0nested_scheduler_missing_detach@Concurrency@@QEAA@PEBD@Z"
+    "??0nested_scheduler_missing_detach@Concurrency@@QEAA@XZ"
+    "??0operation_timed_out@Concurrency@@QEAA@PEBD@Z"
+    "??0operation_timed_out@Concurrency@@QEAA@XZ"
+    "??0scheduler_not_attached@Concurrency@@QEAA@PEBD@Z"
+    "??0scheduler_not_attached@Concurrency@@QEAA@XZ"
+    "??0scheduler_resource_allocation_error@Concurrency@@QEAA@J@Z"
+    "??0scheduler_resource_allocation_error@Concurrency@@QEAA@PEBDJ@Z"
+    "??0scheduler_worker_creation_error@Concurrency@@QEAA@J@Z"
+    "??0scheduler_worker_creation_error@Concurrency@@QEAA@PEBDJ@Z"
+    "??0unsupported_os@Concurrency@@QEAA@PEBD@Z"
+    "??0unsupported_os@Concurrency@@QEAA@XZ"
+    "??1_Cancellation_beacon@details@Concurrency@@QEAA@XZ"
+    "??1_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAA@XZ"
+    "??1_Concurrent_vector_base_v4@details@Concurrency@@IEAA@XZ"
+    "??1_SpinLock@details@Concurrency@@QEAA@XZ"
+    "??1_Timer@details@Concurrency@@MEAA@XZ"
+    r#"??4?$_SpinWait@$00@details@Concurrency@@QEAAAEAV012@$$QEAV012@@Z"#
+    r#"??4?$_SpinWait@$00@details@Concurrency@@QEAAAEAV012@AEBV012@@Z"#
+    r#"??4?$_SpinWait@$0A@@details@Concurrency@@QEAAAEAV012@$$QEAV012@@Z"#
+    r#"??4?$_SpinWait@$0A@@details@Concurrency@@QEAAAEAV012@AEBV012@@Z"#
+    r#"??_F?$_SpinWait@$00@details@Concurrency@@QEAAXXZ"#
+    r#"??_F?$_SpinWait@$0A@@details@Concurrency@@QEAAXXZ"#
+    "??_F_Context@details@Concurrency@@QEAAXXZ"
+    "??_F_Scheduler@details@Concurrency@@QEAAXXZ"
+    "?Block@Context@Concurrency@@SAXXZ"
+    "?Create@CurrentScheduler@Concurrency@@SAXAEBVSchedulerPolicy@2@@Z"
+    "?Create@Scheduler@Concurrency@@SAPEAV12@AEBVSchedulerPolicy@2@@Z"
+    "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ"
+    "?CreateScheduleGroup@CurrentScheduler@Concurrency@@SAPEAVScheduleGroup@2@AEAVlocation@2@@Z"
+    "?CreateScheduleGroup@CurrentScheduler@Concurrency@@SAPEAVScheduleGroup@2@XZ"
+    "?DisableTracing@Concurrency@@YAJXZ"
+    "?EnableTracing@Concurrency@@YAJXZ"
+    "?GetExecutionContextId@Concurrency@@YAIXZ"
+    "?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ"
+    "?GetPolicy@CurrentScheduler@Concurrency@@SA?AVSchedulerPolicy@2@XZ"
+    "?GetProcessorNodeCount@Concurrency@@YAIXZ"
+    "?GetSchedulerId@Concurrency@@YAIXZ"
+    "?GetSharedTimerQueue@details@Concurrency@@YAPEAXXZ"
+    "?Id@CurrentScheduler@Concurrency@@SAIXZ"
+    "?IsAvailableLocation@CurrentScheduler@Concurrency@@SA_NAEBVlocation@2@@Z"
+    "?IsCurrentTaskCollectionCanceling@Context@Concurrency@@SA_NXZ"
+    "?Log2@details@Concurrency@@YAK_K@Z"
+    "?RegisterShutdownEvent@CurrentScheduler@Concurrency@@SAXPEAX@Z"
+    "?ResetDefaultSchedulerPolicy@Scheduler@Concurrency@@SAXXZ"
+    "?ScheduleGroupId@Context@Concurrency@@SAIXZ"
+    "?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0@Z"
+    "?ScheduleTask@CurrentScheduler@Concurrency@@SAXP6AXPEAX@Z0AEAVlocation@2@@Z"
+    "?VirtualProcessorId@Context@Concurrency@@SAIXZ"
+    "?_Acquire@_ReentrantLock@details@Concurrency@@QEAAXXZ"
+    "?_AcquireRead@_ReaderWriterLock@details@Concurrency@@QEAAXXZ"
+    "?_AcquireWrite@_ReaderWriterLock@details@Concurrency@@QEAAXXZ"
+    "?_Advance@_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAAXXZ"
+    "?_Assign@_Concurrent_queue_iterator_base_v4@details@Concurrency@@IEAAXAEBV123@@Z"
+    "?_CheckTaskCollection@_UnrealizedChore@details@Concurrency@@IEAAXXZ"
+    "?_ConcRT_CoreAssert@details@Concurrency@@YAXPEBD0H@Z"
+    "?_ConcRT_Trace@details@Concurrency@@YAXHPEB_WZZ"
+    "?_Confirm_cancel@_Cancellation_beacon@details@Concurrency@@QEAA_NXZ"
+    "?_CurrentContext@_Context@details@Concurrency@@SA?AV123@XZ"
+    "?_Current_node@location@Concurrency@@SA?AV12@XZ"
+    "?_Destroy@_AsyncTaskCollection@details@Concurrency@@EEAAXXZ"
+    r#"?_DoYield@?$_SpinWait@$00@details@Concurrency@@IEAAXXZ"#
+    r#"?_DoYield@?$_SpinWait@$0A@@details@Concurrency@@IEAAXXZ"#
+    "?_Get@_CurrentScheduler@details@Concurrency@@SA?AV_Scheduler@23@XZ"
+    "?_GetCombinableSize@details@Concurrency@@YA_KXZ"
+    "?_GetConcRTTraceInfo@Concurrency@@YAPEBU_CONCRT_TRACE_INFO@details@1@XZ"
+    "?_GetConcurrency@details@Concurrency@@YAIXZ"
+    "?_GetCurrentInlineDepth@_StackGuard@details@Concurrency@@CAAEA_KXZ"
+    "?_GetScheduler@_Scheduler@details@Concurrency@@QEAAPEAVScheduler@3@XZ"
+    "?_Id@_CurrentScheduler@details@Concurrency@@SAIXZ"
+    "?_Internal_assign@_Concurrent_vector_base_v4@details@Concurrency@@IEAAXAEBV123@_KP6AXPEAX1@ZP6AX2PEBX1@Z5@Z"
+    "?_Internal_capacity@_Concurrent_vector_base_v4@details@Concurrency@@IEBA_KXZ"
+    "?_Internal_clear@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_KP6AXPEAX_K@Z@Z"
+    "?_Internal_compact@_Concurrent_vector_base_v4@details@Concurrency@@IEAAPEAX_KPEAXP6AX10@ZP6AX1PEBX0@Z@Z"
+    "?_Internal_copy@_Concurrent_vector_base_v4@details@Concurrency@@IEAAXAEBV123@_KP6AXPEAXPEBX1@Z@Z"
+    "?_Internal_grow_by@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_K_K0P6AXPEAXPEBX0@Z2@Z"
+    "?_Internal_grow_to_at_least_with_result@_Concurrent_vector_base_v4@details@Concurrency@@IEAA_K_K0P6AXPEAXPEBX0@Z2@Z"
+    "?_Internal_push_back@_Concurrent_vector_base_v4@details@Concurrency@@IEAAPEAX_KAEA_K@Z"
+    "?_Internal_reserve@_Concurrent_vector_base_v4@details@Concurrency@@IEAAX_K00@Z"
+    "?_Internal_resize@_Concurrent_vector_base_v4@details@Concurrency@@IEAAX_K00P6AXPEAX0@ZP6AX1PEBX0@Z3@Z"
+    "?_Internal_swap@_Concurrent_vector_base_v4@details@Concurrency@@IEAAXAEAV123@@Z"
+    "?_IsSynchronouslyBlocked@_Context@details@Concurrency@@QEBA_NXZ"
+    "?_NewCollection@_AsyncTaskCollection@details@Concurrency@@SAPEAV123@PEAV_CancellationTokenState@23@@Z"
+    r#"?_NumberOfSpins@?$_SpinWait@$00@details@Concurrency@@IEAAKXZ"#
+    r#"?_NumberOfSpins@?$_SpinWait@$0A@@details@Concurrency@@IEAAKXZ"#
+    "?_Oversubscribe@_Context@details@Concurrency@@SAX_N@Z"
+    "?_Reference@_Scheduler@details@Concurrency@@QEAAIXZ"
+    "?_Release@_ReentrantLock@details@Concurrency@@QEAAXXZ"
+    "?_Release@_Scheduler@details@Concurrency@@QEAAIXZ"
+    "?_ReleaseRead@_ReaderWriterLock@details@Concurrency@@QEAAXXZ"
+    "?_ReleaseWrite@_ReaderWriterLock@details@Concurrency@@QEAAXXZ"
+    r#"?_Reset@?$_SpinWait@$00@details@Concurrency@@IEAAXXZ"#
+    r#"?_Reset@?$_SpinWait@$0A@@details@Concurrency@@IEAAXXZ"#
+    "?_ScheduleTask@_CurrentScheduler@details@Concurrency@@SAXP6AXPEAX@Z0@Z"
+    "?_Segment_index_of@_Concurrent_vector_base_v4@details@Concurrency@@KA_K_K@Z"
+    r#"?_SetSpinCount@?$_SpinWait@$00@details@Concurrency@@QEAAXI@Z"#
+    r#"?_SetSpinCount@?$_SpinWait@$0A@@details@Concurrency@@QEAAXI@Z"#
+    r#"?_ShouldSpinAgain@?$_SpinWait@$00@details@Concurrency@@IEAA_NXZ"#
+    r#"?_ShouldSpinAgain@?$_SpinWait@$0A@@details@Concurrency@@IEAA_NXZ"#
+    r#"?_SpinOnce@?$_SpinWait@$00@details@Concurrency@@QEAA_NXZ"#
+    r#"?_SpinOnce@?$_SpinWait@$0A@@details@Concurrency@@QEAA_NXZ"#
+    "?_Start@_Timer@details@Concurrency@@IEAAXXZ"
+    "?_Stop@_Timer@details@Concurrency@@IEAAXXZ"
+    "?_Trace_agents@Concurrency@@YAXW4Agents_EventType@1@_JZZ"
+    "?_Trace_ppl_function@Concurrency@@YAXAEBU_GUID@@EW4ConcRT_EventType@1@@Z"
+    "?_TryAcquire@_ReentrantLock@details@Concurrency@@QEAA_NXZ"
+    "?_TryAcquireWrite@_ReaderWriterLock@details@Concurrency@@QEAA_NXZ"
+    "?_UnderlyingYield@details@Concurrency@@YAXXZ"
+    "?_Value@_SpinCount@details@Concurrency@@SAIXZ"
+    "?_Yield@_Context@details@Concurrency@@SAXXZ"
+    "?current@location@Concurrency@@SA?AV12@XZ"
+    "?done@agent@Concurrency@@IEAA_NXZ"
+    "?from_numa_node@location@Concurrency@@SA?AV12@G@Z"
+    "?get_error_code@scheduler_resource_allocation_error@Concurrency@@QEBAJXZ"
+    "?is_current_task_group_canceling@Concurrency@@YA_NXZ"
+    "?start@agent@Concurrency@@QEAA_NXZ"
+    "?status@agent@Concurrency@@QEAA?AW4agent_status@2@XZ"
+    r#"?status_port@agent@Concurrency@@QEAAPEAV?$ISource@W4agent_status@Concurrency@@@2@XZ"#
+    "?wait_for_multiple@event@Concurrency@@SA_KPEAPEAV12@_K_NI@Z"
+]
+
+/// Return the exact symbol name for dense slot `id` (`0..166`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(CONCRT_EXPORT_NAMES[idx])
+}
+
+/// Look up the dense slot `id` (`0..166`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if CONCRT_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..166`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` back into its dense ID (`0..166`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a synthetic vtable/trampoline VA relative to `(base, stride)` (`0..VT_COUNT`).
+pub fn vtable_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= VTABLE_BASE_INDEX && idx < VTABLE_END_INDEX {
+        return .Some((idx - VTABLE_BASE_INDEX).to_u32())
+    }
+    .None
+}
+
+/// True iff `va` falls in the default export or vtable/trampoline dispatch range.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || vtable_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Register all 166 `concrt140.dll` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 166 `concrt140.dll` exports at `(base, stride)`, validating bounds first.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(CONCRT140_DLL, .Name(CONCRT_EXPORT_NAMES[i]), .FnPtr(va))
+    }
+}
+
+priv fn dispatch_export_lo(
+    mut state: ConcrtState,
+    id: u32,
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let _ = va
+    match id {
+        0u32 => .Some(.Return(spin_wait_ctor(a.rcx, 1u32, a.rdx)))
+        1u32 => .Some(.Return(spin_wait_ctor(a.rcx, 0u32, a.rdx)))
+        2u32 => .Some(scheduler_policy_ctor_policies(mut state, a))
+        3u32 => .Some(.Return(cancel_beacon_ctor(mut state, a.rcx)))
+        4u32 => .Some(.Return(queue_iter_ctor(mut state, a.rcx, a.rdx)))
+        5u32 => .Some(.Return(details_context_ctor(a.rcx, a.rdx)))
+        6u32 => .Some(.Return(details_rwl_ctor(a.rcx)))
+        7u32 => .Some(.Return(reentrant_lock_ctor(a.rcx)))
+        8u32 => .Some(.Return(runtime_object_ctor_id(state, a.rcx, a.i32(1u64))))
+        9u32 => .Some(.Return(runtime_object_ctor(mut state, a.rcx)))
+        10u32 => .Some(.Return(details_scheduler_ctor(a.rcx, a.rdx)))
+        11u32 => .Some(.Return(spin_lock_ctor(state, a.rcx, a.rdx)))
+        12u32 => .Some(.Return(timer_ctor(state, a.rcx, a.u32(1u64), a.u8(2u64))))
+        13u32 => .Some(.Return(agent_ctor_group(mut state, a.rcx, a.rdx)))
+        14u32 => .Some(.Return(agent_ctor_scheduler(mut state, a.rcx, a.rdx)))
+        15u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_BAD_TARGET, a.rdx)))
+        16u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_BAD_TARGET, 0u64)))
+        17u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_CTX_SELF_UNBLOCK, a.rdx)))
+        18u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_CTX_SELF_UNBLOCK, 0u64)))
+        19u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_CTX_UNBLOCK_UNBAL, a.rdx)))
+        20u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_CTX_UNBLOCK_UNBAL, 0u64)))
+        21u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_DEF_SCHED_EXISTS, a.rdx)))
+        22u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_DEF_SCHED_EXISTS, 0u64)))
+        23u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_LOCK, a.rdx)))
+        24u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_LOCK, 0u64)))
+        25u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_ATTACH, a.rdx)))
+        26u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_ATTACH, 0u64)))
+        27u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_DETACH, a.rdx)))
+        28u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_DETACH, 0u64)))
+        29u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_REF, a.rdx)))
+        30u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_IMPROPER_SCHED_REF, 0u64)))
+        31u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_LINK_TARGET, a.rdx)))
+        32u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_LINK_TARGET, 0u64)))
+        33u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_MULT_SCHED, a.rdx)))
+        34u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_MULT_SCHED, 0u64)))
+        35u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_OVERSUB, a.rdx)))
+        36u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_OVERSUB, 0u64)))
+        37u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_KEY, a.rdx)))
+        38u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_KEY, 0u64)))
+        39u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_THREAD, a.rdx)))
+        40u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_THREAD, 0u64)))
+        41u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_VAL, a.rdx)))
+        42u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_INVALID_POLICY_VAL, 0u64)))
+        43u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_MESSAGE_NOT_FOUND, a.rdx)))
+        44u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_MESSAGE_NOT_FOUND, 0u64)))
+        45u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_MISSING_WAIT, a.rdx)))
+        46u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_MISSING_WAIT, 0u64)))
+        47u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_NESTED_SCHED_DETACH, a.rdx)))
+        48u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_NESTED_SCHED_DETACH, 0u64)))
+        49u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_OP_TIMED_OUT, a.rdx)))
+        50u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_OP_TIMED_OUT, 0u64)))
+        51u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_SCHED_NOT_ATTACHED, a.rdx)))
+        52u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_SCHED_NOT_ATTACHED, 0u64)))
+        53u32 => .Some(.Return(exc_resource_ctor(mut state, a.rcx, EX_SCHED_RES_ALLOC, 0u64, a.i32(1u64))))
+        54u32 => .Some(.Return(exc_resource_ctor(mut state, a.rcx, EX_SCHED_RES_ALLOC, a.rdx, a.i32(2u64))))
+        55u32 => .Some(.Return(exc_resource_ctor(mut state, a.rcx, EX_SCHED_WORKER_CREATE, 0u64, a.i32(1u64))))
+        56u32 => .Some(.Return(exc_resource_ctor(mut state, a.rcx, EX_SCHED_WORKER_CREATE, a.rdx, a.i32(2u64))))
+        57u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_UNSUPPORTED_OS, a.rdx)))
+        58u32 => .Some(.Return(exc_construct(mut state, a.rcx, EX_UNSUPPORTED_OS, 0u64)))
+        59u32 => .Some({
+            cancel_beacon_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        60u32 => .Some({
+            queue_iter_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        61u32 => .Some({
+            vec_dtor(mut state, a.rcx)
+            .Return(0u64)
+        })
+        62u32 => .Some({
+            spin_lock_dtor(state, a.rcx)
+            .Return(0u64)
+        })
+        63u32 => .Some({
+            timer_stop(a.rcx)
+            .Return(0u64)
+        })
+        64u32 => .Some(.Return(spin_wait_assign(a.rcx, a.rdx)))
+        65u32 => .Some(.Return(spin_wait_assign(a.rcx, a.rdx)))
+        66u32 => .Some(.Return(spin_wait_assign(a.rcx, a.rdx)))
+        67u32 => .Some(.Return(spin_wait_assign(a.rcx, a.rdx)))
+        68u32 => .Some(.Return(spin_wait_default_ctor(state, a.rcx, 1u32)))
+        69u32 => .Some(.Return(spin_wait_default_ctor(state, a.rcx, 0u32)))
+        70u32 => .Some(.Return(details_context_ctor(a.rcx, 0u64)))
+        71u32 => .Some(.Return(details_scheduler_ctor(a.rcx, 0u64)))
+        72u32 => .Some({
+            let ctx = get_current_context(mut state)
+            ext_ctx_block(state, ctx)
+            .Return(0u64)
+        })
+        73u32 => .Some(current_scheduler_create(mut state, a.rcx))
+        74u32 => .Some(.Return(scheduler_create(mut state, a.rcx)))
+        75u32 => .Some(.Return(manager_create_vc14(mut state)))
+        76u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            .Return(new_schedule_group(mut state, s))
+        })
+        77u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            .Return(new_schedule_group(mut state, s))
+        })
+        78u32 => .Some(ret_i32(trace_deprecated_toggle()))
+        79u32 => .Some(ret_i32(trace_deprecated_toggle()))
+        80u32 => .Some(ret_u32(next_nonzero_id(mut state.next_context_id)))
+        81u32 => .Some(ret_i32(get_os_version()))
+        82u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            .Return(scheduler_get_policy(mut state, s, a.rcx))
+        })
+        _ => .None
+    }
+}
+
+priv fn dispatch_export_hi(
+    mut state: ConcrtState,
+    id: u32,
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    match id {
+        83u32 => .Some(ret_u32(get_processor_node_count()))
+        84u32 => .Some(ret_u32(next_nonzero_id(mut state.next_scheduler_id)))
+        85u32 => .Some(.Return(shared_timer_queue(mut state)))
+        86u32 => .Some(ret_u32(current_scheduler_id(state)))
+        87u32 => .Some(ret_bool(current_scheduler_is_available_location(state, a.rcx)))
+        88u32 => .Some(ret_bool(is_current_task_group_canceling(state)))
+        89u32 => .Some(ret_u32(details_log2(a.rcx)))
+        90u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            scheduler_register_shutdown_event(mut state, s, a.rcx)
+            .Return(0u64)
+        })
+        91u32 => .Some({
+            scheduler_reset_default_policy(mut state)
+            .Return(0u64)
+        })
+        92u32 => .Some({
+            let v = match try_get_current_context(state) {
+                .Some(c) => ext_ctx_get_sched_group_id(state, c)
+                .None => std.u32.MAX
+            }
+            ret_u32(v)
+        })
+        93u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            scheduler_schedule_task(mut state, s, a.rcx, a.rdx)
+        })
+        94u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            scheduler_schedule_task(mut state, s, a.rcx, a.rdx)
+        })
+        95u32 => .Some({
+            let v = match try_get_current_context(state) {
+                .Some(c) => ext_ctx_get_vproc_id(state, c)
+                .None => std.u32.MAX
+            }
+            ret_u32(v)
+        })
+        96u32 => .Some({
+            reentrant_lock_acquire(state, a.rcx)
+            .Return(0u64)
+        })
+        97u32 => .Some({
+            details_rwl_acquire_read(state, a.rcx)
+            .Return(0u64)
+        })
+        98u32 => .Some({
+            details_rwl_acquire_write(state, a.rcx)
+            .Return(0u64)
+        })
+        99u32 => .Some({
+            queue_iter_advance(mut state, a.rcx)
+            .Return(0u64)
+        })
+        100u32 => .Some({
+            queue_iter_assign(mut state, a.rcx, a.rdx)
+            .Return(0u64)
+        })
+        101u32 => .Some({
+            chore_check_task_collection(mut state, a.rcx)
+            .Return(0u64)
+        })
+        102u32 => .Some(diag_core_assert(mut state, va, a.rcx, a.rdx, a.i32(2u64)))
+        103u32 => .Some({
+            diag_concrt_trace(mut state, a)
+            .Return(0u64)
+        })
+        104u32 => .Some(ret_bool(cancel_beacon_confirm(state, a.rcx)))
+        105u32 => .Some({
+            let ctx = get_current_context(mut state)
+            .Return(details_context_ctor(a.rcx, ctx))
+        })
+        106u32 => .Some(.Return(location_current_node(a.rcx)))
+        107u32 => .Some({
+            let _ = async_collection_dtor(mut state, a.rcx, 1u32)
+            .Return(0u64)
+        })
+        108u32 => .Some({
+            spin_wait_do_yield(mut state, a.rcx)
+            .Return(0u64)
+        })
+        109u32 => .Some({
+            spin_wait_do_yield(mut state, a.rcx)
+            .Return(0u64)
+        })
+        110u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            .Return(details_scheduler_ctor(a.rcx, s))
+        })
+        111u32 => .Some(.Return(get_combinable_size(state)))
+        112u32 => .Some(.Return(trace_info(mut state)))
+        113u32 => .Some(ret_u32(get_processor_count(state)))
+        114u32 => .Some(.Return(current_inline_depth(mut state)))
+        115u32 => .Some(.Return(details_scheduler_get(a.rcx)))
+        116u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            ret_u32(scheduler_id(state, s))
+        })
+        117u32 => .Some(vec_transfer(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), false))
+        118u32 => .Some(.Return(vec_capacity(state, a.rcx)))
+        119u32 => .Some(vec_clear(mut state, a.rcx, a.rdx))
+        120u32 => .Some(vec_compact(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        121u32 => .Some(vec_transfer(mut state, a.rcx, a.rdx, a.r8, 0u64, 0u64, a.r9, true))
+        122u32 => .Some(vec_grow(mut state, a.rcx, true, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        123u32 => .Some(vec_grow(mut state, a.rcx, false, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        124u32 => .Some(vec_push_back(mut state, a.rcx, a.rdx, a.r8))
+        125u32 => .Some(vec_reserve(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        126u32 => .Some(vec_resize(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        127u32 => .Some({
+            vec_swap(a.rcx, a.rdx)
+            .Return(0u64)
+        })
+        128u32 => .Some(ret_bool(details_context_is_sync_blocked(mut state, a.rcx)))
+        129u32 => .Some(.Return(async_collection_new(mut state, a.rcx)))
+        130u32 => .Some(ret_u32(spin_wait_number_of_spins()))
+        131u32 => .Some(ret_u32(spin_wait_number_of_spins()))
+        132u32 => .Some({
+            let ctx = get_current_context(mut state)
+            ext_ctx_oversubscribe(mut state, ctx, (a.rcx & 0xFFu64) != 0u64)
+        })
+        133u32 => .Some(ret_u32(details_scheduler_virtual_ref(mut state, a.rcx, 4u64)))
+        134u32 => .Some({
+            reentrant_lock_release(state, a.rcx)
+            .Return(0u64)
+        })
+        135u32 => .Some(ret_u32(details_scheduler_virtual_ref(mut state, a.rcx, 5u64)))
+        136u32 => .Some({
+            details_rwl_release_read(state, a.rcx)
+            .Return(0u64)
+        })
+        137u32 => .Some({
+            details_rwl_release_write(state, a.rcx)
+            .Return(0u64)
+        })
+        138u32 => .Some({
+            spin_wait_reset(state, a.rcx)
+            .Return(0u64)
+        })
+        139u32 => .Some({
+            spin_wait_reset(state, a.rcx)
+            .Return(0u64)
+        })
+        140u32 => .Some({
+            let s = get_current_scheduler(mut state)
+            scheduler_schedule_task(mut state, s, a.rcx, a.rdx)
+        })
+        141u32 => .Some(.Return(vec_segment_index(a.rcx)))
+        142u32 => .Some({
+            spin_wait_set_spin_count(a.rcx, a.u32(1u64))
+            .Return(0u64)
+        })
+        143u32 => .Some({
+            spin_wait_set_spin_count(a.rcx, a.u32(1u64))
+            .Return(0u64)
+        })
+        144u32 => .Some(ret_bool(spin_wait_should_spin_again(a.rcx)))
+        145u32 => .Some(ret_bool(spin_wait_should_spin_again(a.rcx)))
+        146u32 => .Some(ret_bool(spin_wait_spin_once(mut state, a.rcx)))
+        147u32 => .Some(ret_bool(spin_wait_spin_once(mut state, a.rcx)))
+        148u32 => .Some({
+            timer_start(state, a.rcx)
+            .Return(0u64)
+        })
+        149u32 => .Some({
+            timer_stop(a.rcx)
+            .Return(0u64)
+        })
+        150u32 => .Some({
+            trace_agents(mut state, a.i32(0u64), a.rdx.cast_signed(), a.r8)
+            .Return(0u64)
+        })
+        151u32 => .Some({
+            trace_ppl(mut state, a.rcx, a.u8(1u64), a.i32(2u64))
+            .Return(0u64)
+        })
+        152u32 => .Some(ret_bool(reentrant_lock_try_acquire(state, a.rcx)))
+        153u32 => .Some(ret_bool(details_rwl_try_acquire_write(state, a.rcx)))
+        154u32 => .Some({
+            ConcrtHost.yield_thread()
+            .Return(0u64)
+        })
+        155u32 => .Some(ret_u32(spin_count_value(state)))
+        156u32 => .Some({
+            ConcrtHost.yield_thread()
+            .Return(0u64)
+        })
+        157u32 => .Some(.Return(location_current(state, a.rcx)))
+        158u32 => .Some(ret_bool(agent_done(mut state, a.rcx)))
+        159u32 => .Some(.Return(location_from_numa_node(a.rcx, (a.rdx & 0xFFFFu64).to_u16())))
+        160u32 => .Some(ret_i32(exc_get_error_code(a.rcx)))
+        161u32 => .Some(ret_bool(is_current_task_group_canceling(state)))
+        162u32 => .Some(ret_bool(agent_start(mut state, a.rcx)))
+        163u32 => .Some(ret_i32(agent_status(state, a.rcx)))
+        164u32 => .Some(.Return(agent_status_port(mut state, a.rcx)))
+        165u32 => .Some(.Return(event_wait_for_multiple(state, a.rcx, a.rdx, (a.r8 & 0xFFu64) != 0u64, a.u32(3u64))))
+        _ => .None
+    }
+}
+
+/// Dispatch an export by dense slot `id` (`0..166`) with active `ConcrtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: ConcrtState,
+    id: u32,
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if id < 83u32 {
+        dispatch_export_lo(mut state, id, va, a)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_export_hi(mut state, id, va, a)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch an export by dense slot `id` (`0..166`) using fail-closed `ConcrtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: ConcrtState,
+    id: u32,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys } {
+    let va = state.dispatch_base + id.to_u64() * state.dispatch_stride
+    provide { ConcrtHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, va, a)
+    }
+}
+
+priv fn dispatch_vtable_slot(
+    mut state: ConcrtState,
+    slot: u32,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if slot < VT_SCHED_BASE + VT_SCHED_COUNT {
+        return .Some(dispatch_scheduler_vtable(mut state, slot - VT_SCHED_BASE, a))
+    }
+    if slot < VT_SCHED10_BASE + VT_SCHED10_COUNT {
+        return .Some(dispatch_scheduler10_vtable(mut state, slot - VT_SCHED10_BASE, a))
+    }
+    if slot < VT_GROUP_BASE + VT_GROUP_COUNT {
+        let gslot = slot - VT_GROUP_BASE
+        return .Some(match gslot {
+            0u32 => group_schedule(mut state, a.rcx, a.rdx, a.r8)
+            1u32 => ret_u32(group_id(state, a.rcx))
+            2u32 => ret_u32(group_reference(mut state, a.rcx))
+            3u32 => ret_u32(group_release(mut state, a.rcx))
+            _ => .Return(group_dtor(mut state, a.rcx, a.u32(1u64)))
+        })
+    }
+    if slot < VT_CTX_BASE + VT_CTX_COUNT {
+        return .Some(dispatch_context_vtable(mut state, slot - VT_CTX_BASE, a))
+    }
+    if slot >= VT_SOURCE_BASE && slot < VT_SOURCE_BASE + VT_SOURCE_COUNT {
+        return .Some(dispatch_source_vtable(mut state, slot - VT_SOURCE_BASE, a))
+    }
+    if slot >= VT_RM_BASE && slot < VT_RM_BASE + VT_RM_COUNT {
+        return .Some(dispatch_rm_vtable(mut state, slot - VT_RM_BASE, a))
+    }
+    if slot >= VT_NODE_BASE && slot < VT_NODE_BASE + VT_NODE_COUNT {
+        return .Some(dispatch_node_core_vtable(state, false, slot - VT_NODE_BASE, a))
+    }
+    if slot >= VT_CORE_BASE && slot < VT_CORE_BASE + VT_CORE_COUNT {
+        return .Some(dispatch_node_core_vtable(state, true, slot - VT_CORE_BASE, a))
+    }
+    if slot >= VT_PROXY_BASE && slot < VT_PROXY_BASE + VT_PROXY_COUNT {
+        return .Some(dispatch_proxy_vtable(mut state, slot - VT_PROXY_BASE, a))
+    }
+    if slot >= VT_RES_BASE && slot < VT_RES_BASE + VT_RES_COUNT {
+        return .Some(dispatch_res_vtable(mut state, slot - VT_RES_BASE, a))
+    }
+    if slot >= VT_THR_BASE && slot < VT_THR_BASE + VT_THR_COUNT {
+        return .Some(dispatch_thread_proxy_vtable(mut state, slot - VT_THR_BASE, a))
+    }
+    match slot {
+        VT_RTOBJ_GET_ID => .Some(ret_i32(runtime_object_get_id(a.rcx)))
+        VT_TIMER_DTOR => .Some(.Return(timer_vector_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_PURECALL => .Some(throw_ex_str(mut state, EX_STD_RUNTIME_ERROR, "std::runtime_error", "pure virtual function call", true, 0i32))
+        VT_EXC_DTOR => .Some(.Return(exc_deleting_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_EXC_WHAT => .Some(.Return(exc_what(state, a.rcx)))
+        VT_AGENT_DTOR => .Some(.Return(agent_deleting_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_AGENT_DISPATCH => .Some({
+            agent_dispatch(mut state, a.rcx)
+            .Return(0u64)
+        })
+        VT_MSG_GET_ID => .Some(ret_i32(msg_get_id(a.rcx)))
+        VT_MSG_DTOR => .Some(.Return(msg_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_QUEUE_DTOR => .Some(.Return(queue_deleting_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_CANCEL_TOK_DELETE => .Some(.Return(cancel_delete_state(mut state, a.rcx, a.u32(1u64))))
+        VT_CANCEL_DESTROY => .Some({
+            cancel_destroy(mut state, a.rcx)
+            .Return(0u64)
+        })
+        VT_CANCEL_REG_DELETE => .Some(.Return(cancel_delete_reg(mut state, a.rcx, a.u32(1u64))))
+        VT_CANCEL_REG_EXEC => .Some({
+            cancel_reg_execute(mut state, a.rcx)
+            .Return(0u64)
+        })
+        VT_CANCEL_COLL_CB => .Some({
+            mark_collection_cancelled(mut state, a.rcx)
+            .Return(0u64)
+        })
+        VT_ASYNC_DTOR => .Some(.Return(async_collection_dtor(mut state, a.rcx, a.u32(1u64))))
+        VT_ASYNC_DESTROY => .Some({
+            let _ = async_collection_dtor(mut state, a.rcx, 1u32)
+            .Return(0u64)
+        })
+        VT_ASYNC_NOTIFY => .Some({
+            async_collection_notify(mut state, a.rcx)
+            .Return(0u64)
+        })
+        VT_TIMER_TP_CB => .Some({
+            timer_tp_cb(mut state, a.rdx)
+            .Return(0u64)
+        })
+        VT_CONTEXT_YIELD => .Some({
+            ConcrtHost.yield_thread()
+            .Return(0u64)
+        })
+        VT_ETW_CTRL => .Some(ret_u32(trace_control(mut state, false, a.u32(0u64), a.r9)))
+        VT_ETW_CTRL_VC10 => .Some(ret_u32(trace_control(mut state, true, a.u32(0u64), a.r9)))
+        VT_WORKER_RUN => .Some({
+            rm_worker_run(mut state, a.rcx)
+            .Return(0u64)
+        })
+        _ => .None
+    }
+}
+
+/// Dispatch an export, vtable/trampoline slot, or `META_THUNK` VA with active `ConcrtHost`.
+pub fn dispatch_va_with_host(
+    mut state: ConcrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, va, a)
+    }
+    if vtable_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_vtable_slot(mut state, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va(state.dispatch_base, state.dispatch_stride, va) is .Some(slot) {
+            return dispatch_vtable_slot(mut state, slot, a)
+        }
+    }
+    if meta_thunk_id_from_va(state, va) is .Some(mslot) {
+        return dispatch_meta_thunk(mut state, mslot, a)
+    }
+    .None
+}
+
+/// Dispatch an export, vtable/trampoline slot, or `META_THUNK` VA using `ConcrtHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: ConcrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { ConcrtHost.Unavailable } {
+        dispatch_va_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and `ConcrtHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: ConcrtState,
+    token: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `ConcrtHost`.
+pub fn dispatch_token_with_host(
+    mut state: ConcrtState,
+    token: u64,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name using `ConcrtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: ConcrtState,
+    name: str,
+    a: win32_msvcp.Win64Args,
+) -> Option<win32_msvcp.MsvcpOutcome> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, a)
+}
+

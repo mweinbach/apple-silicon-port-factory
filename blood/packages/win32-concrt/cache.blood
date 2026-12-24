@@ -1,0 +1,54 @@
+// Upstream: crates/win32-rt/src/misc/concrt140/cache.rs.
+/// Internal 64-byte cache-line-aligned allocator (`NFS_Allocate` / `NFS_Free` /
+/// `NFS_GetLineSize`) used by `_Concurrent_vector_base_v4` and exported as
+/// reusable helpers (the `concrt140.dll` exports themselves are registered by
+/// `win32_msvcp`).
+namespace win32_concrt
+
+/// Return the fixed x64 ConcRT cache-line size (64 bytes).
+pub fn cache_line_size() -> u64 {
+    CONCRT_CACHE_LINE
+}
+
+/// Allocate `count * width` bytes aligned to `CONCRT_CACHE_LINE` (64 bytes).
+/// Zero-byte requests return a distinct, freeable 1-byte block.
+pub fn cache_try_allocate(
+    mut state: ConcrtState,
+    count: u64,
+    width: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.destroyed { return .None }
+    let .Some(bytes) = checked_mul64(count, width) else { return .None }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Some(total) = checked_add64(req, CONCRT_CACHE_LINE) else { return .None }
+    let .Some(raw) = host_alloc(mut state, total, false) else { return .None }
+    let mask = CONCRT_CACHE_LINE - 1u64
+    let aligned = (raw + mask) & (std.u64.MAX ^ mask)
+    state.aligned_allocs.insert(aligned, raw)
+    .Some(aligned)
+}
+
+/// Allocate `count * width` bytes aligned to 64 bytes, or throw `std::bad_alloc`.
+pub fn cache_allocate(
+    mut state: ConcrtState,
+    count: u64,
+    width: u64,
+) -> win32_msvcp.MsvcpOutcome needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    let .Some(ptr) = cache_try_allocate(mut state, count, width) else {
+        return throw_bad_alloc(mut state)
+    }
+    .Return(ptr)
+}
+
+/// Free a block returned by `cache_try_allocate` / `cache_allocate` (null is a no-op).
+pub fn cache_free(
+    mut state: ConcrtState,
+    block: u64,
+) needs { port_guest_mem.GuestMemSys, ConcrtHost } {
+    if state.destroyed || block == 0u64 { return }
+    if state.aligned_allocs.remove(block) is .Some(raw) {
+        host_free(mut state, raw)
+        return
+    }
+    host_free(mut state, block)
+}
