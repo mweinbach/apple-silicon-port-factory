@@ -352,15 +352,34 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       0 `+1024..2632` for the `19` `kernel32` + `7` `ntdll` inline fast thunks) and standalone
       `tools/blood_guest_corpus.py` (`os` `24/24` across `interp`/`jit`/`aot`/`aot` +
       `PORT_AOT_OPT=1`; `stubs` `1/1` [`965/965` rows]).
-- [ ] Close the remaining Blood guest corpus export tail (`tools/blood_guest_corpus.py`): `abi`
-      (`0/25`, incl. `__CxxFrameHandler3`, `__RTtypeid`, `__RTDynamicCast`, `msvcp90`) and `wine`
-      (`0/100` sample, `91` `ERROR_PROC_NOT_FOUND` on deep Rust-only Win32 exports).
-- [ ] Implement `user32.dll!RegisterClassA` in `blood/packages/win32-user-gdi-advapi` (and track a
-      swapchain-clear fixture if needed alongside `crates/port-loader/tests/d3d12/triangle_compute.c`).
-- [ ] Link a single-binary static `libport_runner.a` (macOS/iOS) once `blood` `--emit staticlib`
-      supports `-l`/`-framework` passthrough, removing the `Contents/Frameworks/libaot_*.dylib`
-      workaround.
-- [ ] Investigate `Static.app` warm-`MTL4Archive` headless `lib` latency spike (`126`–`163` PSOs
-      `> 1,000 ms`, `max 4,372–4,528 ms` on `6a`/`6a2` vs `0` slow PSOs in `--window` and cold-PSO)
-      and `Static.app` present-count variance vs disk `.aot` (plus single-worker bailouts in
-      `--aot-only`).
+- [x] Close the non-Wine Blood guest corpus suites (`tools/blood_guest_corpus.py`, release
+      `port-runner`, default `8176` KiB stack): **`65/65`** unique non-Wine PASS (`os` `24/24`,
+      `stubs` `1/1`, `abi` `25/25`, `gpu` `8/8`, `e2e` `7/7`), including clean-room MSVC FH3/RTTI,
+      `__CxxFrameHandler{,2,3}`, `__RTtypeid`, `__RTDynamicCast`, and `msvcr80–120` / `msvcp`.
+- [x] Reach `125` Blood packages (adding `win32-d3d10` and `win32-eos`; `156` `BUILTIN_DLL_NAMES`,
+      `30` inline ARM64 `APFT` fast thunks incl. 7 FP CRT ops, `942/942` `db/isa_coverage.tsv`
+      `Arm64` mnemonics verified by `port-factory doctor --repo .` `11/11`, `647` EVEX + `467/467`
+      decoded VEX + `34` `fast_loops` kernels, `83` ported `port-factory` commands, `native-dxil`
+      `371/392` live Metal 4, `x86-verify` `92/92`).
+- [x] Implement `user32.dll!RegisterClassA` in `blood/packages/win32-user-gdi-advapi` (`user32.blood`,
+      `ext_boot.blood`, unit-tested) and track/pass the `gpu` (`8/8`) and `e2e` (`7/7`) suites.
+- [x] Eliminate warm-`MTL4Archive` `CompileLimiter` latency spikes (`arc=1 slow: 0` on clean disk
+      `.app` and `Static.app` warm runs) and worker bailouts (`108.32M → 0`; `aot_only_w_30s`
+      `1,583` presents / `52.77 FPS` at `cf393eff3`), box `RunnerJitSlot`, shard `record_call_count`,
+      and cut 16T AW2 prewarm RSS from `63.87 GiB` to `2.71 GiB` (`6.14s`) with warm 45s headless
+      AW2 reaching `4,608` presents (`102.40 FPS`, `inc 30→45s 117.20 FPS`) at `cc86cd425`.
+- [ ] Expand clean-room Win32 coverage against `wine --limit 100` (`0/100` at `540b2396b`, `91`
+      missing exports `err=127`; Rust's `crates/win32-rt/src/` is `3.48M` LOC across `625` DLLs,
+      `68.2%` Wine-derived copyleft, while `blood/packages/win32-*` remains clean-room
+      `MIT OR Apache-2.0`).
+- [ ] Link a single-binary static `libport_runner.a` (macOS/`ios/PortHost`) once `blood`
+      `--emit staticlib` and `ld_flags` support `-l`/`-framework` passthrough, removing the
+      `Contents/Frameworks/libaot_*.dylib` workaround.
+- [ ] Close the remaining `Static.app` 30s present-count gap vs. disk `.app` (`5` cold / `688` warm
+      `Static.app` vs. `908` cold / `1,918` warm disk `.app` at `cf393eff3`).
+- [ ] Implement deferred runtime/tool items when needed: `d3dcompiler_47` `D3DCompile*`, opt-in
+      `PORT_DXR` (`RS_LOCAL_ROOT_SIGNATURE` / full `DispatchRays`), binary `PORT_D3D12_TRACE`
+      writer, `cubin`/PTX/framegen ML runtimes, `CreateProcess{A,W}` (`port-runner` intentionally
+      omits `.Process`), and (only if replacing Rust `crates/`) the `7` Rust-crate-only
+      `port-factory` commands (`aot`, `aot-crate`, `cubin-audit`, `launcher`, `launcher-app`,
+      `scaffold-op`, `scaffold-dll`).
