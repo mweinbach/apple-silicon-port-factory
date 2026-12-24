@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/integer.rs and Wine 12.0-rc2
+// dlls/msvcrt/{string,wcs,errno}.c, Copyright 1996,1998 Marcus Meissner,
+// 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes, 1999 Alexandre Julliard,
+// 2000 Jon Griffiths, LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// Win64 pre-UCRT integer conversion (`strtol`, `_strtoi64`, `strtoul`,
+/// `_strtoui64`, wide variants, legacy wrapping `atoi`/`atol`, and
+/// `_itoa`/`_ltoa`/`_ultoa`/`_i64toa`/`_ui64toa` + `_s` + wide variants).
+namespace win32_msvcrt_ext
+
+/// Legacy `msvcrt.dll` `atoi` / `atol`: accumulate modulo 2^32 without setting `ERANGE`.
+priv fn op_atoi_legacy(input_va: u64) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if input_va == 0u64 {
+        return res_i32(0)
+    }
+    let idx = 0u64
+    let b: u8 = 0u8
+    loop {
+        let .Some(ch) = g_rd_u8(input_va + idx) else { return res_i32(0) }
+        if !ascii_is_space(ch) {
+            b = ch
+            break
+        }
+        idx += 1u64
+    }
+    let neg = false
+    if b == 43u8 || b == 45u8 {
+        neg = b == 45u8
+        idx += 1u64
+    }
+    let val: u32 = 0u32
+    loop {
+        let .Some(ch) = g_rd_u8(input_va + idx) else { break }
+        if !ascii_is_digit(ch) { break }
+        val = std.u32.wrapping_add(std.u32.wrapping_mul(val, 10u32), (ch - 48u8).to_u32())
+        idx += 1u64
+    }
+    let out = if neg {
+        std.u32.wrapping_sub(0u32, val)
+    } else {
+        val
+    }
+    res_u32(out)
+}
+
+priv fn digit_value(ch: u32) -> i32 {
+    if ch >= 48u32 && ch <= 57u32 { return (ch - 48u32).to_i32() }
+    if ch >= 65u32 && ch <= 90u32 { return (ch - 55u32).to_i32() }
+    if ch >= 97u32 && ch <= 122u32 { return (ch - 87u32).to_i32() }
+    -1
+}
+
+priv fn read_unit(addr: u64, idx: u64, wide: bool) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let step = if wide { 2u64 } else { 1u64 }
+    let .Some(off) = checked_mul64(idx, step) else { return .None }
+    let .Some(p) = checked_add64(addr, off) else { return .None }
+    if wide {
+        let .Some(u) = g_rd_u16(p) else { return .None }
+        .Some(u.to_u32())
+    } else {
+        let .Some(b) = g_rd_u8(p) else { return .None }
+        .Some(b.to_u32())
+    }
+}
+
+priv fn is_unit_space(ch: u32) -> bool {
+    ch == 32u32 || (ch >= 9u32 && ch <= 13u32)
+}
+
+priv fn write_endptr(end_va: u64, base_va: u64, idx: u64, wide: bool) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if end_va == 0u64 { return }
+    if base_va == 0u64 {
+        let _ = g_wr_u64(end_va, 0u64)
+        return
+    }
+    let step = if wide { 2u64 } else { 1u64 }
+    let _ = g_wr_u64(end_va, base_va + idx * step)
+}
+
+/// Shared legacy/VC120 integer parser (`flags`: bit0=vc, bit1=wide, bit2=signed, bit3=64bit, bit4=has_locale).
+priv fn parse_int_common(
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    wide: bool,
+    is_signed: bool,
+    is_64: bool,
+    input_va: u64,
+    end_va: u64,
+    base_in: i32,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if end_va != 0u64 {
+        let _ = g_wr_u64(end_va, input_va)
+    }
+    if input_va == 0u64 || (base_in != 0 && (base_in < 2 || base_in > 36)) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return if is_64 { res_u64(0u64) } else { res_u32(0u32) }
+    }
+
+    let idx = 0u64
+    let cur = 0u32
+    loop {
+        let .Some(c) = read_unit(input_va, idx, wide) else {
+            return if is_64 { res_u64(0u64) } else { res_u32(0u32) }
+        }
+        if !is_unit_space(c) {
+            cur = c
+            break
+        }
+        idx += 1u64
+    }
+    let neg = false
+    if cur == 43u32 || cur == 45u32 {
+        neg = cur == 45u32
+        idx += 1u64
+        cur = read_unit(input_va, idx, wide) ?? 0u32
+    }
+
+    let base = base_in
+    if base == 0 {
+        if cur == 48u32 {
+            let nxt = read_unit(input_va, idx + 1u64, wide) ?? 0u32
+            if nxt == 88u32 || nxt == 120u32 {
+                let d2 = read_unit(input_va, idx + 2u64, wide) ?? 0u32
+                if digit_value(d2) >= 0 && digit_value(d2) < 16 {
+                    base = 16
+                    idx += 2u64
+                } else {
+                    base = 8
+                }
+            } else {
+                base = 8
+            }
+        } else {
+            base = 10
+        }
+    } else if base == 16 && cur == 48u32 {
+        let nxt = read_unit(input_va, idx + 1u64, wide) ?? 0u32
+        if nxt == 88u32 || nxt == 120u32 {
+            let d2 = read_unit(input_va, idx + 2u64, wide) ?? 0u32
+            if digit_value(d2) >= 0 && digit_value(d2) < 16 {
+                idx += 2u64
+            }
+        }
+    }
+
+    let base_u = base.to_u64()
+    let max_u: u64 = if is_64 { std.u64.MAX } else { 0xFFFF_FFFFu64 }
+    let cutoff = max_u / base_u
+    let cutlim = max_u % base_u
+    let acc = 0u64
+    let any = false
+    let overflow = false
+    loop {
+        let .Some(c) = read_unit(input_va, idx, wide) else { break }
+        let d = digit_value(c)
+        if d < 0 || d >= base { break }
+        let du = d.to_u64()
+        any = true
+        if overflow || acc > cutoff || (acc == cutoff && du > cutlim) {
+            overflow = true
+        } else {
+            acc = acc * base_u + du
+        }
+        idx += 1u64
+    }
+
+    if !any {
+        write_endptr(end_va, input_va, 0u64, wide)
+        return if is_64 { res_u64(0u64) } else { res_u32(0u32) }
+    }
+    write_endptr(end_va, input_va, idx, wide)
+
+    if is_signed {
+        let pos_max: u64 = if is_64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { 0x7FFF_FFFFu64 }
+        let neg_max: u64 = if is_64 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000u64 }
+        if neg {
+            if overflow || acc >= neg_max {
+                if overflow || acc > neg_max {
+                    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+                }
+                return if is_64 { res_u64(neg_max) } else { res_u32(0x8000_0000u32) }
+            }
+            let signed_bits = std.u64.wrapping_sub(0u64, acc)
+            return if is_64 { res_u64(signed_bits) } else { res_u32(low_u32(signed_bits)) }
+        }
+        if overflow || acc > pos_max {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+            return if is_64 { res_u64(pos_max) } else { res_u32(0x7FFF_FFFFu32) }
+        }
+        return if is_64 { res_u64(acc) } else { res_u32(low_u32(acc)) }
+    }
+
+    // Unsigned
+    if overflow {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        return if is_64 { res_u64(std.u64.MAX) } else { res_u32(0xFFFF_FFFFu32) }
+    }
+    let out_u = if neg {
+        std.u64.wrapping_sub(0u64, acc) & max_u
+    } else {
+        acc
+    }
+    if is_64 { res_u64(out_u) } else { res_u32(low_u32(out_u)) }
+}
+
+priv fn op_int_parse(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    input_va: u64,
+    end_va: u64,
+    base: i32,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let is_signed = (flags & 4u32) != 0u32
+    let is_64 = (flags & 8u32) != 0u32
+    parse_int_common(mut crt, vc, wide, is_signed, is_64, input_va, end_va, base)
+}
+
+priv fn op_int_dec(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    input_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let is_64 = (flags & 8u32) != 0u32
+    parse_int_common(mut crt, vc, wide, true, is_64, input_va, 0u64, 10)
+}
+
+priv fn write_unit(addr: u64, idx: u64, wide: bool, v: u8) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if wide {
+        let _ = g_wr_u16(addr + idx * 2u64, v.to_u16())
+    } else {
+        let _ = g_wr_u8(addr + idx, v)
+    }
+}
+
+/// Format integer into narrow or wide guest buffer (`flags`: bit0=vc, bit1=wide, bit2=signed, bit3=64bit, bit4=secure).
+priv fn op_int_fmt(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let is_signed = (flags & 4u32) != 0u32
+    let is_64 = (flags & 8u32) != 0u32
+    let secure = (flags & 16u32) != 0u32
+
+    let raw_val = a.rcx
+    let buf_va = a.rdx
+    let cap = if secure { a.r8 } else { std.u64.MAX }
+    let base = if secure { low_i32(a.r9) } else { low_i32(a.r8) }
+
+    if buf_va == 0u64 || cap == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
+    }
+    if base < 2 || base > 36 {
+        write_unit(buf_va, 0u64, wide, 0u8)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
+    }
+
+    let neg = false
+    let mag: u64 = if is_64 {
+        if is_signed && base == 10 && raw_val.cast_signed() < 0i64 {
+            neg = true
+            std.u64.wrapping_sub(0u64, raw_val)
+        } else {
+            raw_val
+        }
+    } else {
+        let v32 = low_u32(raw_val)
+        if is_signed && base == 10 && v32.cast_signed() < 0 {
+            neg = true
+            std.u32.wrapping_sub(0u32, v32).to_u64()
+        } else {
+            v32.to_u64()
+        }
+    }
+
+    let digits: [u8; 65] = [0u8; 65]
+    let dlen = 0u64
+    if mag == 0u64 {
+        digits[0] = 48u8
+        dlen = 1u64
+    } else {
+        let base_u = base.to_u64()
+        let rem_val = mag
+        while rem_val > 0u64 {
+            let d = (rem_val % base_u).to_u8()
+            digits[dlen] = if d < 10u8 { 48u8 + d } else { 87u8 + d }
+            dlen += 1u64
+            rem_val = rem_val / base_u
+        }
+    }
+    let need = dlen + (if neg { 1u64 } else { 0u64 }) + 1u64
+    if need > cap {
+        write_unit(buf_va, 0u64, wide, 0u8)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return if secure { res_i32(win32_crt.ERANGE) } else { res_u64(0u64) }
+    }
+    let pos = 0u64
+    if neg {
+        write_unit(buf_va, pos, wide, 45u8)
+        pos += 1u64
+    }
+    for i in 0u64..dlen {
+        write_unit(buf_va, pos, wide, digits[dlen - 1u64 - i])
+        pos += 1u64
+    }
+    write_unit(buf_va, pos, wide, 0u8)
+    if secure { res_i32(0) } else { res_u64(buf_va) }
+}

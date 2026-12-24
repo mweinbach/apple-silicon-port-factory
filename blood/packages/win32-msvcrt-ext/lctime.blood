@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/lctime.rs and Wine 12.0-rc2
+// dlls/msvcrt/{msvcrt.h,locale.c,time.c} and dlls/msvcrt/tests/{locale,time}.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000, 2004 Uwe Bonnes, 2000, 2001 Jon Griffiths,
+// 2004 Hans Leidekker, 2004 Dimitrie O. Paun,
+// 2010 Piotr Caban for CodeWeavers and the Wine project authors.
+/// Win64 pre-UCRT `LC_TIME` snapshots (`__lc_time_data`: 356B VC8/9, 704B
+/// MSVCRT/VC10, 352B VC11+ wide offset) and Windows picture-letter time
+/// formatter (`_Gettnames`, `_Strftime`, `_Wcsftime`, `strftime*`, `wcsftime*`).
+namespace win32_msvcrt_ext
+
+priv const LCT_NAMES: u64 = 43u64
+priv const LCT_NARROW_DATA: u64 = 356u64
+priv const LCT_WIDE_TABLE: u64 = 360u64
+priv const LCT_VC110_WIDE_TABLE: u64 = 352u64
+priv const LCT_EXTENDED_DATA: u64 = 704u64
+
+priv fn c_time_name(i: u64) -> str {
+    let names: [str; 43] = [
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+        "AM", "PM",
+        "MM/dd/yy", "dddd, MMMM dd, yyyy", "HH:mm:ss",
+    ]
+    if i < 43u64 { names[i].clone() } else { "" }
+}
+
+/// Build a C-locale `__lc_time_data` snapshot (`version`: `0`, `80`, `90`, `100`, `110`, `120`).
+priv fn build_c_time_snapshot(
+    mut st: MsvcrtExtState,
+    version: u16,
+    use_ext_heap: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let is_vc11 = version >= 110u16
+    let has_wide = version == 0u16 || version >= 100u16
+    let wide_off = if is_vc11 { LCT_VC110_WIDE_TABLE } else { LCT_WIDE_TABLE }
+    let data_off = if is_vc11 {
+        LCT_VC110_WIDE_TABLE + LCT_NAMES * 8u64 + 8u64
+    } else if has_wide {
+        LCT_EXTENDED_DATA
+    } else {
+        LCT_NARROW_DATA
+    }
+    let header = align_up64(data_off + 1u64, 8u64) ?? (data_off + 8u64)
+    let total = header
+    for i in 0u64..LCT_NAMES {
+        let s: [u8] = c_time_name(i)
+        total = total + s.len() + 1u64
+    }
+    let block = if use_ext_heap {
+        ext_heap_alloc(mut st, total, true)
+    } else {
+        crt_or_ext_alloc(mut st, total, true)
+    }
+    if block == 0u64 { return 0u64 }
+    let cursor = block + data_off
+    for i in 0u64..LCT_NAMES {
+        let s = c_time_name(i)
+        let raw: [u8] = s
+        let _ = g_wr_u64(block + i * 8u64, cursor)
+        let _ = g_write_cstr(cursor, s)
+        cursor = cursor + raw.len() + 1u64
+    }
+    if is_vc11 {
+        let _ = g_wr_i32(block + 344u64, 1)  // is_dst/calendar
+        let _ = g_wr_i32(block + 348u64, -1) // refs
+        let _ = g_wr_u64(block + wide_off + LCT_NAMES * 8u64, st.cxx.c_locale_wstr_va)
+    } else {
+        let _ = g_wr_u32(block + 344u64, 9u32) // MAKELCID(LANG_ENGLISH, SORT_DEFAULT)
+        let _ = g_wr_i32(block + 348u64, 1)    // calendar
+        let _ = g_wr_i32(block + 352u64, -1)   // refs
+    }
+    if has_wide {
+        for i in 0u64..LCT_NAMES {
+            let _ = g_wr_u64(block + wide_off + i * 8u64, st.cxx.c_time_wide_va[i])
+        }
+    }
+    block
+}
+
+priv fn lct_field_text(
+    version: u16,
+    table_va: u64,
+    i: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if table_va == 0u64 {
+        return .Some(c_time_name(i).clone())
+    }
+    if version >= 100u16 {
+        let off = if version >= 110u16 { LCT_VC110_WIDE_TABLE } else { LCT_WIDE_TABLE }
+        let p = g_rd_u64(table_va + off + i * 8u64) ?? 0u64
+        if p == 0u64 { return .None }
+        return g_read_wstr_lossy(p, 512u64)
+    }
+    let p = g_rd_u64(table_va + i * 8u64) ?? 0u64
+    if p == 0u64 { return .None }
+    g_read_cstr_lossy(p, 512u64)
+}
+
+priv fn fmt_int_pad(v: i32, width: u64, zero_pad: bool) -> str {
+    let neg = v < 0
+    let mag: u64 = if neg { std.i32.wrapping_neg(v).cast_unsigned().to_u64() } else { v.cast_unsigned().to_u64() }
+    let digits = ""
+    std.text.push_u64(mut digits, mag)
+    let out = if neg { "-" } else { "" }
+    let pad_ch = if zero_pad { "0" } else { " " }
+    let cur = out.len() + digits.len()
+    while cur < width {
+        out.push(pad_ch)
+        cur = cur + 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn lct_part(
+    version: u16,
+    table_va: u64,
+    tm_va: u64,
+    spec: u8,
+    alt: bool,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let sec = g_rd_i32(tm_va + 0u64) ?? 0
+    let min = g_rd_i32(tm_va + 4u64) ?? 0
+    let hour = g_rd_i32(tm_va + 8u64) ?? 0
+    let mday = g_rd_i32(tm_va + 12u64) ?? 0
+    let mon = g_rd_i32(tm_va + 16u64) ?? 0
+    let year = g_rd_i32(tm_va + 20u64) ?? 0
+    let wday = g_rd_i32(tm_va + 24u64) ?? 0
+    let yday = g_rd_i32(tm_va + 28u64) ?? 0
+    let pad = !alt
+    match spec {
+        97u8 => if wday >= 0 && wday <= 6 { lct_field_text(version, table_va, wday.cast_unsigned().to_u64()) } else { .None }
+        65u8 => if wday >= 0 && wday <= 6 { lct_field_text(version, table_va, 7u64 + wday.cast_unsigned().to_u64()) } else { .None }
+        98u8 => if mon >= 0 && mon <= 11 { lct_field_text(version, table_va, 14u64 + mon.cast_unsigned().to_u64()) } else { .None }
+        66u8 => if mon >= 0 && mon <= 11 { lct_field_text(version, table_va, 26u64 + mon.cast_unsigned().to_u64()) } else { .None }
+        100u8 => if mday >= 1 && mday <= 31 { .Some(fmt_int_pad(mday, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        72u8 => if hour >= 0 && hour <= 23 { .Some(fmt_int_pad(hour, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        73u8 => {
+            if hour < 0 || hour > 23 { return .None }
+            let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+            .Some(fmt_int_pad(h12, if pad { 2u64 } else { 1u64 }, true))
+        }
+        106u8 => if yday >= 0 && yday <= 365 { .Some(fmt_int_pad(yday + 1, if pad { 3u64 } else { 1u64 }, true)) } else { .None }
+        109u8 => if mon >= 0 && mon <= 11 { .Some(fmt_int_pad(mon + 1, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        77u8 => if min >= 0 && min <= 59 { .Some(fmt_int_pad(min, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        112u8 => if hour >= 0 && hour <= 23 { lct_field_text(version, table_va, if hour >= 12 { 39u64 } else { 38u64 }) } else { .None }
+        83u8 => if sec >= 0 && sec <= 59 { .Some(fmt_int_pad(sec, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        85u8 => if yday >= 0 && yday <= 365 && wday >= 0 && wday <= 6 {
+            .Some(fmt_int_pad((yday + 7 - wday) / 7, if pad { 2u64 } else { 1u64 }, true))
+        } else { .None }
+        87u8 => if yday >= 0 && yday <= 365 && wday >= 0 && wday <= 6 {
+            let wm = (wday + 6) % 7
+            .Some(fmt_int_pad((yday + 7 - wm) / 7, if pad { 2u64 } else { 1u64 }, true))
+        } else { .None }
+        119u8 => if wday >= 0 && wday <= 6 { .Some(fmt_int_pad(wday, 1u64, true)) } else { .None }
+        121u8 => if year >= 0 { .Some(fmt_int_pad(year % 100, if pad { 2u64 } else { 1u64 }, true)) } else { .None }
+        89u8 => if year >= -1900 && year <= 8099 { .Some(fmt_int_pad(year + 1900, if pad { 4u64 } else { 1u64 }, true)) } else { .None }
+        37u8 => .Some("%")
+        122u8 | 90u8 => .Some("UTC")
+        _ => .None
+    }
+}
+
+priv fn push_bounded(mut out: str, text: str, max_len: u64) {
+    let n = text.len()
+    let i = 0u64
+    while i < n && out.len() < max_len {
+        let next = i + 1u64
+        while next < n && !text.is_char_boundary(next) { next = next + 1u64 }
+        out.push(text[i..next])
+        i = next
+    }
+}
+
+priv fn lct_picture(
+    version: u16,
+    table_va: u64,
+    tm_va: u64,
+    slot: u64,
+    mut out: str,
+    max_len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if out.len() >= max_len { return true }
+    let .Some(pat) = lct_field_text(version, table_va, slot) else { return false }
+    let n = pat.len()
+    let i = 0u64
+    while i < n && out.len() < max_len {
+        let ch = pat.byte(i)
+        let count = 1u64
+        while i + count < n && pat.byte(i + count) == ch { count = count + 1u64 }
+        i = i + count
+        if ch == 39u8 { // '\''
+            if (count % 2u64) != 0u64 {
+                while i < n && out.len() < max_len {
+                    let b = pat.byte(i)
+                    i = i + 1u64
+                    if b == 39u8 { break }
+                    let s = std.text.from_utf8_lossy([b])
+                    out.push(s)
+                }
+            }
+            continue
+        }
+        let spec: u8 = 0u8
+        let used = 0u64
+        let unpadded = false
+        if ch == 100u8 { // 'd'
+            if count <= 2u64 {
+                spec = 100u8
+                used = count
+                unpadded = count == 1u64
+            } else if count == 3u64 {
+                spec = 97u8
+                used = 3u64
+            } else {
+                spec = 65u8
+                used = 4u64
+            }
+        } else if ch == 77u8 { // 'M'
+            if count <= 2u64 {
+                spec = 109u8
+                used = count
+                unpadded = count == 1u64
+            } else if count == 3u64 {
+                spec = 98u8
+                used = 3u64
+            } else {
+                spec = 66u8
+                used = 4u64
+            }
+        } else if ch == 121u8 && count >= 2u64 { // 'y'
+            if (g_rd_i32(tm_va + 20u64) ?? -1) < 0 { return false }
+            if count <= 3u64 {
+                spec = 121u8
+                used = 2u64
+            } else {
+                spec = 89u8
+                used = 4u64
+            }
+        } else if ch == 104u8 || ch == 72u8 || ch == 109u8 || ch == 115u8 { // h/H/m/s
+            spec = if ch == 104u8 { 73u8 } else if ch == 72u8 { 72u8 } else if ch == 109u8 { 77u8 } else { 83u8 }
+            used = if count < 2u64 { count } else { 2u64 }
+            unpadded = count == 1u64
+        } else if ch == 116u8 || ch == 97u8 || ch == 65u8 {
+            let .Some(ap) = lct_part(version, table_va, tm_va, 112u8, false) else { return false }
+            if ch == 116u8 && count == 1u64 && ap.len() > 0u64 {
+                push_bounded(mut out, ap[0..1], max_len)
+            } else {
+                push_bounded(mut out, ap, max_len)
+            }
+            continue
+        }
+        let extra = count - used
+        for _ in 0u64..extra {
+            if out.len() >= max_len { break }
+            out.push(std.text.from_utf8_lossy([ch]))
+        }
+        if spec != 0u8 && out.len() < max_len {
+            let .Some(part) = lct_part(version, table_va, tm_va, spec, unpadded) else { return false }
+            push_bounded(mut out, part, max_len)
+        }
+    }
+    true
+}
+
+priv fn lct_render(
+    version: u16,
+    table_va: u64,
+    tm_va: u64,
+    fmt: str,
+    max_len: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let out = ""
+    let n = fmt.len()
+    let i = 0u64
+    while i < n && out.len() < max_len {
+        let ch = fmt.byte(i)
+        if ch != 37u8 { // '%'
+            let next = i + 1u64
+            while next < n && !fmt.is_char_boundary(next) { next = next + 1u64 }
+            out.push(fmt[i..next])
+            i = next
+            continue
+        }
+        if tm_va == 0u64 { return .None }
+        i = i + 1u64
+        if i >= n { return .None }
+        let alt = false
+        if fmt.byte(i) == 35u8 { // '#'
+            alt = true
+            i = i + 1u64
+            if i >= n { return .None }
+        }
+        let spec = fmt.byte(i)
+        i = i + 1u64
+        if spec == 120u8 { // 'x'
+            if !lct_picture(version, table_va, tm_va, if alt { 41u64 } else { 40u64 }, mut out, max_len) { return .None }
+        } else if spec == 88u8 { // 'X'
+            if !lct_picture(version, table_va, tm_va, 42u64, mut out, max_len) { return .None }
+        } else if spec == 99u8 { // 'c'
+            if !lct_picture(version, table_va, tm_va, if alt { 41u64 } else { 40u64 }, mut out, max_len) { return .None }
+            if out.len() < max_len { out.push(" ") }
+            if !lct_picture(version, table_va, tm_va, 42u64, mut out, max_len) { return .None }
+        } else {
+            let .Some(part) = lct_part(version, table_va, tm_va, spec, alt) else { return .None }
+            push_bounded(mut out, part, max_len)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn op_gettnames(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let version = (flags & 0xFFu32).to_u16()
+    let p = build_c_time_snapshot(mut st, version, false)
+    if p == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
+    }
+    res_u64(p)
+}
+
+priv fn op_strftime(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    wide: bool,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let version = (flags & 0xFFu32).to_u16()
+    let has_table = (flags & 0x100u32) != 0u32
+    let out_va = a.rcx
+    let max_units = a.rdx
+    let fmt_va = a.r8
+    let tm_va = a.r9
+    let table_va = if has_table { win64_arg(a, 4u64) } else { 0u64 }
+    let wide_engine = version >= 100u16
+    if out_va != 0u64 && max_units != 0u64 {
+        if wide { let _ = g_wr_u16(out_va, 0u16) } else { let _ = g_wr_u8(out_va, 0u8) }
+    }
+    if out_va == 0u64 || fmt_va == 0u64 || max_units == 0u64 {
+        if !wide && wide_engine {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            if dispatch_invalid_param(crt, version != 0u16, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+                return res_ok(o)
+            }
+            return res_u64(0u64)
+        }
+        let code = if out_va == 0u64 || fmt_va == 0u64 { win32_crt.EINVAL } else { win32_crt.ERANGE }
+        let _ = win32_crt.crt_set_errno(mut crt, code)
+        return res_u64(0u64)
+    }
+    let fmt_opt = if wide { g_read_wstr_lossy(fmt_va, 65536u64) } else { g_read_cstr_lossy(fmt_va, 65536u64) }
+    let .Some(fmt) = fmt_opt else {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return res_u64(0u64)
+    }
+    let .Some(rendered) = lct_render(version, table_va, tm_va, fmt, max_units) else {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, version != 0u16, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+        return res_u64(0u64)
+    }
+    if wide {
+        let u16_bytes = win32_rt_base.utf8_to_utf16le(rendered)
+        let units = u16_bytes.len() / 2u64
+        if units >= max_units {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+            return res_u64(0u64)
+        }
+        let _ = g_write_bytes(out_va, u16_bytes.view_of())
+        let _ = g_wr_u16(out_va + units * 2u64, 0u16)
+        return res_u64(units)
+    }
+    let raw: [u8] = rendered
+    if raw.len() >= max_units {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        return res_u64(0u64)
+    }
+    let _ = g_write_bytes(out_va, raw)
+    let _ = g_wr_u8(out_va + raw.len(), 0u8)
+    res_u64(raw.len())
+}

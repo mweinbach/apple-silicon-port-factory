@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/ioinfo.rs and Wine 12.0-rc2
+// dlls/msvcrt/file.c and dlls/msvcr80/tests/msvcr80.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Eric Pouech,
+// 2004 Juan Lang and the Wine project authors.
+/// Legacy low-level descriptor data imports (`__pioinfo` and `__badioinfo`):
+/// 56-byte `Base` (`msvcrt.dll`) and 88-byte `Versioned` (`msvcr80..120.dll`).
+namespace win32_msvcrt_ext
+
+priv const IOINFO_BLOCK: u64 = 32u64
+priv const IOINFO_BLOCKS: u64 = 64u64
+priv const IOINFO_BASE_SIZE: u64 = 56u64
+priv const IOINFO_VC_SIZE: u64 = 88u64
+priv const IOINFO_OPEN: u8 = 0x01u8
+priv const IOINFO_TEXT: u8 = 0x80u8
+
+priv fn init_ioinfo_entry(base_va: u64, flags: u8) needs { port_guest_mem.GuestMemSys } {
+    let _ = g_wr_u64(base_va + 0u64, std.u64.MAX) // handle = -1
+    let _ = g_wr_u8(base_va + 8u64, flags)
+}
+
+priv fn init_ioinfo_tables(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    st.old_pioinfo_va = arena_alloc(mut st, IOINFO_BLOCKS * 8u64, 8u64)
+    st.vc_pioinfo_va = arena_alloc(mut st, IOINFO_BLOCKS * 8u64, 8u64)
+    st.old_badioinfo_va = arena_alloc(mut st, IOINFO_BASE_SIZE, 8u64)
+    st.vc_badioinfo_va = arena_alloc(mut st, IOINFO_VC_SIZE, 8u64)
+    init_ioinfo_entry(st.old_badioinfo_va, IOINFO_TEXT)
+    init_ioinfo_entry(st.vc_badioinfo_va, IOINFO_TEXT)
+}
+
+priv fn update_ioinfo_base(
+    entry_va: u64,
+    handle: i64,
+    flags: u8,
+    mode: i32,
+    is_versioned: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let prev = g_rd_u8(entry_va + 8u64) ?? 0u8
+    if (flags & IOINFO_OPEN) != 0u8 {
+        let new_file = (prev & IOINFO_OPEN) == 0u8
+        let old_extra = g_rd_u32(entry_va + 12u64) ?? 0u32
+        if old_extra == 0u32 {
+            let _ = g_wr_u64(entry_va + 16u64, std.u64.MAX)
+            let _ = g_wr_u64(entry_va + 24u64, std.u32.MAX.to_u64())
+        }
+        if new_file {
+            let _ = g_wr_u8(entry_va + 9u64, 10u8)
+            let _ = g_wr_u8(entry_va + 10u64, 10u8)
+            let _ = g_wr_u8(entry_va + 11u64, 10u8)
+        }
+        let enc: u8 = if mode == O_U8TEXT {
+            1u8
+        } else if mode == O_U16TEXT || mode == O_WTEXT {
+            2u8
+        } else {
+            0u8
+        }
+        if is_versioned {
+            let prev_text = g_rd_u8(entry_va + 56u64) ?? 0u8
+            let wide: u8 = if new_file {
+                if mode == O_WTEXT { 0x80u8 } else { 0u8 }
+            } else {
+                prev_text & 0x80u8
+            }
+            let _ = g_wr_u8(entry_va + 56u64, wide | enc)
+            let _ = g_wr_u32(entry_va + 12u64, 1u32)
+        } else {
+            let wide: u32 = if new_file {
+                if mode == O_WTEXT { 8u32 } else { 0u32 }
+            } else {
+                old_extra & 8u32
+            }
+            let _ = g_wr_u32(entry_va + 12u64, 4u32 | wide | enc.to_u32())
+        }
+    }
+    let _ = g_wr_i64(entry_va + 0u64, handle)
+    let _ = g_wr_u8(entry_va + 8u64, flags)
+}
+
+/// Publish a low-level file descriptor's handle, flags, and translation mode
+/// into both legacy (56B) and versioned (88B) `__pioinfo` arrays.
+pub fn publish_ioinfo(
+    mut st: MsvcrtExtState,
+    fd: i32,
+    handle: i64,
+    flags: u8,
+    mode: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || fd < 0 || fd >= 2048 { return }
+    let fdu = fd.cast_unsigned().to_u64()
+    let block = fdu / IOINFO_BLOCK
+    let index = fdu % IOINFO_BLOCK
+    let old_blk = g_rd_u64(st.old_pioinfo_va + block * 8u64) ?? 0u64
+    let vc_blk = g_rd_u64(st.vc_pioinfo_va + block * 8u64) ?? 0u64
+    if old_blk == 0u64 {
+        old_blk = arena_alloc(mut st, IOINFO_BLOCK * IOINFO_BASE_SIZE, 8u64)
+        for i in 0u64..IOINFO_BLOCK {
+            init_ioinfo_entry(old_blk + i * IOINFO_BASE_SIZE, 0u8)
+        }
+        let _ = g_wr_u64(st.old_pioinfo_va + block * 8u64, old_blk)
+    }
+    if vc_blk == 0u64 {
+        vc_blk = arena_alloc(mut st, IOINFO_BLOCK * IOINFO_VC_SIZE, 8u64)
+        for i in 0u64..IOINFO_BLOCK {
+            init_ioinfo_entry(vc_blk + i * IOINFO_VC_SIZE, 0u8)
+        }
+        let _ = g_wr_u64(st.vc_pioinfo_va + block * 8u64, vc_blk)
+    }
+    update_ioinfo_base(old_blk + index * IOINFO_BASE_SIZE, handle, flags, mode, false)
+    update_ioinfo_base(vc_blk + index * IOINFO_VC_SIZE, handle, flags, mode, true)
+}

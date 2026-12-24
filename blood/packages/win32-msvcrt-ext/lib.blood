@@ -1,0 +1,1441 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/{msvcrt.rs,msvcrt/*.rs,misc/msvcr*.rs}
+// and Wine 12.0-rc2 dlls/{msvcrt,msvcr80,msvcr90,msvcr100,msvcr110,msvcr120}/
+// (Copyright 1996-2017 the Wine project authors; see THIRD_PARTY_NOTICES.md).
+/// Core state, `MsvcrtExtHost` service, sealed static RTTI/string page,
+/// owned `GuestHeap` arena, invalid-parameter policy, and unaligned-safe
+/// guest-memory helpers for `win32_msvcrt_ext`.
+namespace win32_msvcrt_ext
+
+/// Package ABI contract version for `win32_msvcrt_ext`.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names covered by this package.
+pub const MSVCRT_DLL: str = "msvcrt.dll"
+pub const MSVCR80_DLL: str = "msvcr80.dll"
+pub const MSVCR90_DLL: str = "msvcr90.dll"
+pub const MSVCR100_DLL: str = "msvcr100.dll"
+pub const MSVCR110_DLL: str = "msvcr110.dll"
+pub const MSVCR120_DLL: str = "msvcr120.dll"
+pub const MSVCR120_APP_DLL: str = "msvcr120_app.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`"MSR"` in bits `47..24`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4D53_5200_0000u64
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (THUNK_END_INDEX * DISPATCH_STRIDE)
+
+/// Windows / CRT status and error constants.
+pub const STATUS_INVALID_CRUNTIME_PARAMETER: u32 = 0xC000_0417u32
+pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409u32
+pub const STATUS_FATAL_APP_EXIT: u32 = 0x4000_0015u32
+pub const STATUS_BREAKPOINT: u32 = 0x8000_0003u32
+pub const FAST_FAIL_STACK_COOKIE: u64 = 2u64
+pub const FAST_FAIL_INVALID_ARG: u64 = 5u64
+pub const FAST_FAIL_FATAL_APP_EXIT: u64 = 7u64
+pub const EXCEPTION_NONCONTINUABLE: u32 = 0x1u32
+pub const STILL_ACTIVE: u32 = 259u32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const SW_SHOWDEFAULT: i32 = 10
+pub const O_TEXT: i32 = 0x4000
+pub const O_BINARY: i32 = 0x8000
+pub const O_WTEXT: i32 = 0x10000
+pub const O_U16TEXT: i32 = 0x20000
+pub const O_U8TEXT: i32 = 0x40000
+pub const SH_DENYNO: i32 = 0x40
+pub const SH_SECURE: i32 = 0x80
+pub const WEOF_U16: u16 = 0xFFFFu16
+pub const ENOSPC: i32 = 28
+pub const E2BIG: i32 = 7
+pub const EMFILE: i32 = 24
+pub const MAX_VA_SCRATCH_SLOTS: u64 = 128u64
+
+/// MSVC `ctypes.h` classification bit flags.
+pub const CT_UPPER: u16 = 0x0001u16
+pub const CT_LOWER: u16 = 0x0002u16
+pub const CT_DIGIT: u16 = 0x0004u16
+pub const CT_SPACE: u16 = 0x0008u16
+pub const CT_PUNCT: u16 = 0x0010u16
+pub const CT_CONTROL: u16 = 0x0020u16
+pub const CT_BLANK: u16 = 0x0040u16
+pub const CT_HEX: u16 = 0x0080u16
+pub const CT_ALPHA: u16 = 0x0100u16
+pub const CT_LEADBYTE: u16 = 0x8000u16
+
+/// Default Windows 10.0.19045 version constants from `win32_abi_core`.
+pub const WIN_OS_PLATFORM: u32 = win32_abi_core.OS_PLATFORM_WIN32_NT
+pub const WIN_OS_MAJOR: u32 = win32_abi_core.OS_MAJOR
+pub const WIN_OS_MINOR: u32 = win32_abi_core.OS_MINOR
+pub const WIN_OS_BUILD: u32 = win32_abi_core.OS_BUILD
+pub const WIN_OS_VER: u32 = (WIN_OS_MAJOR << 8) | WIN_OS_MINOR
+
+/// Errors returned when constructing `MsvcrtExtState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Per-category registration counters returned by `register_exports*`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Decoupled host OS/thread/FS/NLS/FLS/capture/CSPRNG hook service.
+///
+/// Defaults to `MsvcrtExtHost.Unavailable`, returning honest failure codes
+/// (never fabricating handles, filesystem entries, or CSPRNG output).
+pub service MsvcrtExtHost default MsvcrtExtHost.Unavailable {
+    fn current_thread_id() -> u32
+    fn get_last_error() -> Option<u32>
+    fn set_last_error(code: u32) -> bool
+    fn sleep_ms(ms: u32)
+    fn now_unix_millis() -> i64
+    fn tz_offset_seconds() -> i32
+    fn is_dst() -> bool
+    fn fma3_available() -> bool
+    fn sse2_available() -> bool
+    fn numa_highest_node() -> Option<u32>
+    fn get_show_window_mode() -> i32
+    fn clear_unhandled_exception_filter()
+    fn unhandled_exception_filter(ep_va: u64) -> i32
+    fn output_debug_w(text_va: u64)
+    fn encode_pointer(ptr: u64) -> Option<u64>
+    fn fls_alloc() -> Option<u32>
+    fn fls_get(slot: u32) -> Option<u64>
+    fn fls_set(slot: u32, val: u64) -> bool
+    fn fs_open(path_va: u64, wide: bool, flags: i32, share: i32, mode: i32) -> Result<i32, i32>
+    fn fs_fopen(path_va: u64, mode_va: u64, wide: bool, share: i32) -> Result<u64, i32>
+    fn fs_freopen(path_va: u64, mode_va: u64, stream_va: u64, wide: bool) -> Result<u64, i32>
+    fn fs_commit(fd: i32) -> i32
+    fn fs_setmode(fd: i32, mode: i32) -> Result<i32, i32>
+    fn fs_isatty(fd: i32) -> bool
+    fn fs_access(path_va: u64, wide: bool, mode: i32) -> i32
+    fn fs_chdir(path_va: u64, wide: bool) -> i32
+    fn fs_pclose(stream_va: u64) -> Result<i32, i32>
+    fn fs_file_exists(path: str) -> bool
+    fn fs_setmaxstdio(limit: i32) -> Option<i32>
+    fn console_read_line(wide: bool, max_chars: u64) -> Option<Vec<u8>>
+    fn console_write(bytes: [u8]) -> Option<bool>
+    fn stdin_read_line(max_chars: u64) -> Option<Vec<u8>>
+    fn spawn_process(mode: i32, name: str, argv: [str], has_env: bool, envp: [str], use_path: bool) -> Result<i64, i32>
+    fn spawn_thread(entry_va: u64, arg_va: u64, stack_size: u32, suspended: bool) -> Result<(u64, u32), u32>
+    fn close_handle(handle: u64) -> bool
+    fn wait_handle(handle: u64, timeout_ms: u32) -> u32
+    fn thread_exit_code(handle: u64) -> Option<u32>
+    fn capture_previous_context(out_ctx_va: u64) -> bool
+    fn capture_callstack(out_va: u64, skip: u32, count: u32) -> u16
+    fn nls_get_string_type_w(info: u32, src_va: u64, count: i32, out_va: u64) -> i32
+    fn nls_lc_map_string_w(lcid: u32, flags: u32, src_va: u64, src_len: i32, dst_va: u64, dst_len: i32) -> i32
+    fn nls_enum_system_locales_ex(cb_va: u64, flags: u32, param: u64) -> i32
+    fn nls_get_date_format_ex(loc_va: u64, flags: u32, st_va: u64, fmt_va: u64, out_va: u64, cap: i32) -> i32
+    fn nls_compare_string_ex(loc_va: u64, flags: u32, a_va: u64, a_len: i32, b_va: u64, b_len: i32) -> i32
+    fn nls_lc_map_string_ex(loc_va: u64, flags: u32, src_va: u64, src_len: i32, dst_va: u64, dst_len: i32) -> i32
+    fn undname(mangled: str, flags: u32) -> Option<str>
+    fn random_u32() -> Option<u32>
+    fn etw_register_vc10() -> Result<u64, u32>
+    fn etw_unregister_vc10(handle: u64) -> u32
+    fn etw_trace_vc10(guid_va: u64, level: u8, opcode: i32)
+    fn schedule_chore(proc_va: u64, ticket: u64, placement_va: u64) -> bool
+    fn task_context() -> u64
+    fn task_scheduler() -> u64
+    fn call_guest5(target_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64>
+    fn set_terminate_handler(handler: u64) -> Option<u64>
+    fn set_unexpected_handler(handler: u64) -> Option<u64>
+    fn set_se_translator(handler: u64) -> Option<u64>
+    fn get_mxcsr() -> Option<u32>
+    fn set_mxcsr(val: u32) -> bool
+    fn get_env(name: str) -> Option<str>
+    fn set_env(name: str, value: str) -> Option<i32>
+    fn unset_env(name: str) -> Option<i32>
+    fn wide_ctype1(wc: u16) -> Option<u16>
+}
+
+/// Fail-closed default `MsvcrtExtHost` layer when no host OS backend is wired.
+pub layer MsvcrtExtHost.Unavailable: MsvcrtExtHost {
+    fn current_thread_id() -> u32 { 1u32 }
+    fn get_last_error() -> Option<u32> { .None }
+    fn set_last_error(_code: u32) -> bool { false }
+    fn sleep_ms(_ms: u32) {}
+    fn now_unix_millis() -> i64 { 0i64 }
+    fn tz_offset_seconds() -> i32 { 0 }
+    fn is_dst() -> bool { false }
+    fn fma3_available() -> bool { false }
+    fn sse2_available() -> bool { true }
+    fn numa_highest_node() -> Option<u32> { .Some(0u32) }
+    fn get_show_window_mode() -> i32 { SW_SHOWDEFAULT }
+    fn clear_unhandled_exception_filter() {}
+    fn unhandled_exception_filter(_ep_va: u64) -> i32 { 1 }
+    fn output_debug_w(_text_va: u64) {}
+    fn encode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn fls_alloc() -> Option<u32> { .None }
+    fn fls_get(_slot: u32) -> Option<u64> { .None }
+    fn fls_set(_slot: u32, _val: u64) -> bool { false }
+    fn fs_open(_p: u64, _w: bool, _f: i32, _s: i32, _m: i32) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_fopen(_p: u64, _m: u64, _w: bool, _s: i32) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_freopen(_p: u64, _m: u64, _st: u64, _w: bool) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_commit(_fd: i32) -> i32 { -win32_crt.ENOSYS }
+    fn fs_setmode(_fd: i32, _mode: i32) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_isatty(_fd: i32) -> bool { false }
+    fn fs_access(_p: u64, _w: bool, _m: i32) -> i32 { win32_crt.ENOSYS }
+    fn fs_chdir(_p: u64, _w: bool) -> i32 { win32_crt.ENOSYS }
+    fn fs_pclose(_st: u64) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_file_exists(_path: str) -> bool { false }
+    fn fs_setmaxstdio(_limit: i32) -> Option<i32> { .None }
+    fn console_read_line(_w: bool, _m: u64) -> Option<Vec<u8>> { .None }
+    fn console_write(_b: [u8]) -> Option<bool> { .None }
+    fn stdin_read_line(_m: u64) -> Option<Vec<u8>> { .None }
+    fn spawn_process(_m: i32, _n: str, _a: [str], _he: bool, _e: [str], _p: bool) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn spawn_thread(_e: u64, _a: u64, _s: u32, _su: bool) -> Result<(u64, u32), u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn close_handle(_h: u64) -> bool { false }
+    fn wait_handle(_h: u64, _t: u32) -> u32 { WAIT_FAILED }
+    fn thread_exit_code(_h: u64) -> Option<u32> { .None }
+    fn capture_previous_context(_o: u64) -> bool { false }
+    fn capture_callstack(_o: u64, _s: u32, _c: u32) -> u16 { 0u16 }
+    fn nls_get_string_type_w(_i: u32, _s: u64, _c: i32, _o: u64) -> i32 { 0 }
+    fn nls_lc_map_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn nls_enum_system_locales_ex(_c: u64, _f: u32, _p: u64) -> i32 { 0 }
+    fn nls_get_date_format_ex(_l: u64, _f: u32, _st: u64, _fm: u64, _o: u64, _c: i32) -> i32 { 0 }
+    fn nls_compare_string_ex(_l: u64, _f: u32, _a: u64, _al: i32, _b: u64, _bl: i32) -> i32 { 0 }
+    fn nls_lc_map_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn undname(_m: str, _f: u32) -> Option<str> { .None }
+    fn random_u32() -> Option<u32> { .None }
+    fn etw_register_vc10() -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn etw_unregister_vc10(_h: u64) -> u32 { 0u32 }
+    fn etw_trace_vc10(_g: u64, _l: u8, _o: i32) {}
+    fn schedule_chore(_p: u64, _t: u64, _pl: u64) -> bool { false }
+    fn task_context() -> u64 { 1u64 }
+    fn task_scheduler() -> u64 { 1u64 }
+    fn call_guest5(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+    fn set_terminate_handler(_h: u64) -> Option<u64> { .None }
+    fn set_unexpected_handler(_h: u64) -> Option<u64> { .None }
+    fn set_se_translator(_h: u64) -> Option<u64> { .None }
+    fn get_mxcsr() -> Option<u32> { .None }
+    fn set_mxcsr(_v: u32) -> bool { false }
+    fn get_env(_n: str) -> Option<str> { .None }
+    fn set_env(_n: str, _v: str) -> Option<i32> { .None }
+    fn unset_env(_n: str) -> Option<i32> { .None }
+    fn wide_ctype1(_wc: u16) -> Option<u16> { .None }
+}
+
+/// One allocated `PROT_RW` virtual-memory slab owned by `MsvcrtExtState`.
+@derive(Copy)
+priv struct VmSlab {
+    va: u64
+    len: u64
+}
+
+/// Owned, global-free per-thread local locale slots (mirrors `locale.rs` TLS).
+@derive(Copy)
+priv struct LocalLocaleView {
+    handles_va: u64
+    max_va: u64
+    pctype_va: u64
+}
+
+/// One tracked `type_info` name node entry (`typeinfo.rs`).
+@derive(Copy)
+priv struct TypeInfoEntry {
+    root: u64
+    previous: u64
+    slot: u64
+    name_va: u64
+    next_va: u64
+}
+
+/// One tracked `_initptd` external allocation (`ptd.rs`).
+@derive(Copy)
+priv struct ExternalPtd {
+    locinfo_va: u64
+    mbcinfo_va: u64
+    faults_va: u64
+}
+
+/// One tracked `_CancellationTokenState` (`cancellation.rs`).
+priv struct CancelTokenRec {
+    owned: bool
+    phase: u32
+    queue: Vec<u64>
+    event_signaled: bool
+}
+
+/// One tracked `_CancellationTokenRegistration` (`cancellation.rs`).
+@derive(Copy)
+priv struct CancelRegRec {
+    token: u64
+    /// `0 = Queued, 1 = Detached, 2 = Skipped, 3 = Running`
+    dispatch_kind: u8
+    owner_tid: u32
+}
+
+/// One tracked scheduled structured chore job (`tasks.rs`).
+@derive(Copy)
+priv struct TaskJob {
+    is_vc10: bool
+    collection: u64
+    chore: u64
+    scheduler: u64
+    started: bool
+}
+
+/// One tracked active task group for cancellation propagation (`tasks.rs`).
+priv struct TaskGroupRec {
+    is_vc10: bool
+    parents: Vec<u64>
+    users: u64
+}
+
+/// One tracked `_TaskCollection` (VC10 constructor).
+@derive(Copy)
+priv struct UnstructuredGroup {
+    is_vc10: bool
+    token: u64
+    token_cancelled: bool
+}
+
+/// One tracked `_Cancellation_beacon` (`tasks.rs`).
+@derive(Copy)
+priv struct BeaconRec {
+    collection: u64
+    signal_va: u64
+}
+
+/// One tracked `msvcr120_app` WinRT `WorkItem` (`msvcr120_app.rs`).
+@derive(Copy)
+priv struct WinRtWorker {
+    item_va: u64
+    backend_handle: u64
+    id: u32
+    code: u32
+    finished: bool
+}
+
+/// One tracked aligned heap block with optional non-zero offset (`utility.rs`).
+@derive(Copy)
+priv struct AlignedOffsetRec {
+    raw_va: u64
+    size: u64
+    align: u64
+    offset: u64
+}
+
+/// Static RTTI vtable & `ThrowInfo` guest addresses on the sealed `PROT_READ` page.
+priv struct CxxStaticAddrs {
+    // 0..4: legacy exception, bad_cast, bad_typeid, __non_rtti_object
+    // 4..8: std::exception, std::bad_cast, std::bad_typeid, std::__non_rtti_object
+    // 8..12: invalid_operation, vc10 details::task_canceled, _Interruption_exception, task_canceled
+    // 12: _CancellationTokenState, 13: CancellationTokenRegistration_TaskProc
+    // 14: missing_wait, 15: invalid_multiple_scheduling
+    vtables: [u64; 16]
+    type_descs: [u64; 18]
+    throw_invalid_op: u64
+    throw_task_canceled: u64
+    throw_missing_wait: u64
+    throw_invalid_multi: u64
+    str_unknown_exc: u64
+    str_empty: u64
+    str_bad_cast: u64
+    str_bad_typeid: u64
+    str_multi_sched: u64
+    str_missing_wait: u64
+    // Math function name C-strings on the sealed page
+    math_names_va: [u64; 12]
+    // Shared C-locale `_wctype` interned wide time strings (43 entries)
+    c_time_wide_va: [u64; 43]
+    c_locale_str_va: u64
+    c_locale_wstr_va: u64
+    empty_wstr_va: u64
+    ctype_base_va: u64
+}
+
+priv fn zero_cxx_addrs() -> CxxStaticAddrs {
+    CxxStaticAddrs {
+        vtables: [0u64; 16]
+        type_descs: [0u64; 18]
+        throw_invalid_op: 0u64
+        throw_task_canceled: 0u64
+        throw_missing_wait: 0u64
+        throw_invalid_multi: 0u64
+        str_unknown_exc: 0u64
+        str_empty: 0u64
+        str_bad_cast: 0u64
+        str_bad_typeid: 0u64
+        str_multi_sched: 0u64
+        str_missing_wait: 0u64
+        math_names_va: [0u64; 12]
+        c_time_wide_va: [0u64; 43]
+        c_locale_str_va: 0u64
+        c_locale_wstr_va: 0u64
+        empty_wstr_va: 0u64
+        ctype_base_va: 0u64
+    }
+}
+
+/// Owned, global-free state for `win32_msvcrt_ext`.
+///
+/// Always dispose with `MsvcrtExtState.destroy()` (idempotent) to release all
+/// mapped guest pages, the owned `GuestHeap`, and any lazy fallback `CrtState`.
+pub struct MsvcrtExtState {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv static_page_sealed: bool
+    priv heap: win32_rt_base.GuestHeap
+    priv slabs: Vec<VmSlab>
+    priv slab_cursor: u64
+    priv slab_end: u64
+    priv fallback_crt: Option<win32_crt.CrtState>
+    priv destroyed: bool
+
+    // Cached decoded slot tables
+    priv fn_slots_cache: Vec<FnSlotSpec>
+    priv ovr_slots_cache: Vec<FnSlotSpec>
+
+    // Static page metadata & scratch buffers
+    priv cxx: CxxStaticAddrs
+    priv va_scratch_va: u64
+    priv math_err_buf_va: u64
+    priv gcvt_fmt_va: u64
+    priv gcvt_va_va: u64
+    priv wasctime_buf_va: u64
+    priv strerror_buf_va: u64
+    priv wcserror_buf_va: u64
+
+    // Fallback host-free OS cells
+    priv last_error_fallback: u32
+    priv mxcsr_fallback: u32
+    priv encode_cookie: u64
+    priv next_fls_slot: u32
+    priv fls_values: Map<u64, u64>
+    priv terminate_fallback: u64
+    priv unexpected_fallback: u64
+    priv translator_fallback: u64
+    priv maxstdio: i32
+    priv error_mode: i32
+    priv umask_val: i32
+
+    // Per-DLL data export addresses in guest `PROT_RW` memory
+    priv aexit_rtn_va: [u64; 3]       // 0=msvcrt, 1=msvcr80, 2=msvcr90
+    priv amblksiz_va: [u64; 2]        // 0=msvcr80, 1=msvcr90
+    priv msvcrt_ver_va: [u64; 5]      // osplatform, osver, winmajor, winminor, winver
+    priv msvcr80_ver_va: [u64; 5]     // independent VC8 snapshots
+    priv lc_codepage_va: u64
+    priv lc_collate_cp_va: u64
+    priv lc_handle_va: u64
+    priv mb_cur_max_va: u64
+    priv setlc_active_va: u64
+    priv unguarded_readlc_va: u64
+    priv pctype_slot_va: u64
+    priv mbctype_va: u64
+    priv initenv_va: u64
+    priv winitenv_va: u64
+    priv wenviron_va: u64
+    priv latest_wide_env_va: u64
+    priv pgmptr_va: u64
+    priv wpgmptr_va: u64
+    priv dstbias_va: u64
+    priv tzname_va: u64
+    priv sys_errlist_va: u64
+    priv wctype_words_va: [u64; 6]    // msvcrt, msvcr80..120 (each 257 * u16 = 514B)
+    priv pwctype_slot_va: [u64; 6]    // each 8B pointer initially -> &words[1]
+    priv old_pioinfo_va: u64          // 64 * 8 = 512B
+    priv vc_pioinfo_va: u64           // 64 * 8 = 512B
+    priv old_badioinfo_va: u64        // 56B
+    priv vc_badioinfo_va: u64         // 88B
+
+    // Subsystem runtime state
+    priv max_wait: [u32; 5]           // VC8..VC12 *_crt max wait ms
+    priv sse2_enabled: [bool; 4]      // msvcrt, vc80, vc90, vc100
+    priv fma3_enabled: i32
+    priv user_matherr: [u64; 6]       // msvcrt, vc80..vc120
+    priv abort_behavior: [u32; 5]     // vc80..vc120
+    priv unobserved: [u64; 2]         // vc11, vc12
+    priv output_format: u32
+    priv locks: [u32; 36]
+    priv abnormal_term: i32
+    priv image_base: u64
+    priv throw_image_base: u64
+    priv per_thread_locale: Map<u32, bool>
+    priv local_locale: Map<u32, LocalLocaleView>
+    priv ptd_fls_indices: [u32; 5]    // VC8..VC12 FLS indices (0xFFFF_FFFF = uninit)
+    priv ptd_by_tid: Map<u32, (u64, u64, u16)> // tid -> (ptd_va, faults_va, version)
+    priv ptd_external: Map<u64, ExternalPtd>
+    priv active_wcstok: Map<u32, u64>
+    priv owned_locales: Set<u64>
+    priv owned_c_time_tables: [u64; 6]
+    priv lconv_va: u64
+    priv ti_by_slot: Map<u64, u64>
+    priv ti_nodes: Map<u64, TypeInfoEntry>
+    priv ti_direct_names: Set<u64>
+    priv env_extra: Map<str, str>
+    priv env_buf_cache: Map<str, u64>
+    priv wenv_buf_cache: Map<str, u64>
+    priv aligned_ext: Map<u64, AlignedOffsetRec>
+    priv fd_modes: Map<i32, i32>
+
+    // Tasks, cancellation tokens, VC10 ETW, VC11 spinlock, msvcr120_app workers
+    priv task_seq: u64
+    priv task_jobs: Map<u64, TaskJob>
+    priv task_by_chore: Map<u64, u64>
+    priv task_retained: Map<u64, u64>
+    priv task_groups: Map<u64, TaskGroupRec>
+    priv task_unstructured: Map<u64, UnstructuredGroup>
+    priv task_beacons: Map<u64, BeaconRec>
+    priv task_active_stack: Vec<(u64, u64)>
+    priv cancel_tokens: Map<u64, CancelTokenRec>
+    priv cancel_regs: Map<u64, CancelRegRec>
+    priv vc10_etw_refs: u32
+    priv vc10_etw_handle: u64
+    priv vc11_spinlock: bool
+    priv next_winrt_id: u32
+    priv winrt_open: Map<u64, WinRtWorker>
+    priv winrt_active: Map<u32, u64>
+}
+
+priv const STATIC_PAGE_BYTES: u64 = 16384u64
+priv const ARENA_SLAB_BYTES: u64 = 65536u64
+
+/// Create an `MsvcrtExtState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn MsvcrtExtState.new() -> MsvcrtExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    MsvcrtExtState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Create an `MsvcrtExtState` with C++ vtable tokens rooted at `(dispatch_base, dispatch_stride)`.
+pub fn MsvcrtExtState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> MsvcrtExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(THUNK_END_INDEX, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let static_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let static_va = try {
+        port_guest_mem.vm_alloc(0u64, static_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz * 4u64, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(static_va, static_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let slab_len = try {
+        port_bytes.align_up_u64(ARENA_SLAB_BYTES, page_sz)?
+    } catch {
+        _ => {
+            let _ = (try heap.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(static_va, static_len)).is_ok()
+            fail .DispatchOverflow
+        }
+    }
+    let slab_va = try {
+        port_guest_mem.vm_alloc(0u64, slab_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => {
+            let _ = (try heap.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(static_va, static_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    let slabs: Vec<VmSlab> = Vec.new()
+    slabs.push(VmSlab { va: slab_va, len: slab_len })
+
+    let st = MsvcrtExtState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: static_va
+        static_page_len: static_len
+        static_page_sealed: false
+        heap: move heap
+        slabs: move slabs
+        slab_cursor: slab_va
+        slab_end: slab_va + slab_len
+        fallback_crt: .None
+        destroyed: false
+        fn_slots_cache: Vec.new()
+        ovr_slots_cache: Vec.new()
+        cxx: zero_cxx_addrs()
+        va_scratch_va: 0u64
+        math_err_buf_va: 0u64
+        gcvt_fmt_va: 0u64
+        gcvt_va_va: 0u64
+        wasctime_buf_va: 0u64
+        strerror_buf_va: 0u64
+        wcserror_buf_va: 0u64
+        last_error_fallback: 0u32
+        mxcsr_fallback: 0x1F80u32
+        encode_cookie: 0x5A3C_96F0_1E7B_4D2Au64
+        next_fls_slot: 1u32
+        fls_values: Map.new()
+        terminate_fallback: 0u64
+        unexpected_fallback: 0u64
+        translator_fallback: 0u64
+        maxstdio: 512
+        error_mode: 0
+        umask_val: 0
+        aexit_rtn_va: [0u64; 3]
+        amblksiz_va: [0u64; 2]
+        msvcrt_ver_va: [0u64; 5]
+        msvcr80_ver_va: [0u64; 5]
+        lc_codepage_va: 0u64
+        lc_collate_cp_va: 0u64
+        lc_handle_va: 0u64
+        mb_cur_max_va: 0u64
+        setlc_active_va: 0u64
+        unguarded_readlc_va: 0u64
+        pctype_slot_va: 0u64
+        mbctype_va: 0u64
+        initenv_va: 0u64
+        winitenv_va: 0u64
+        wenviron_va: 0u64
+        latest_wide_env_va: 0u64
+        pgmptr_va: 0u64
+        wpgmptr_va: 0u64
+        dstbias_va: 0u64
+        tzname_va: 0u64
+        sys_errlist_va: 0u64
+        wctype_words_va: [0u64; 6]
+        pwctype_slot_va: [0u64; 6]
+        old_pioinfo_va: 0u64
+        vc_pioinfo_va: 0u64
+        old_badioinfo_va: 0u64
+        vc_badioinfo_va: 0u64
+        max_wait: [0u32; 5]
+        sse2_enabled: [false, true, true, true]
+        fma3_enabled: 0
+        user_matherr: [0u64; 6]
+        abort_behavior: [3u32, 3u32, 3u32, 3u32, 3u32]
+        unobserved: [0u64; 2]
+        output_format: 0u32
+        locks: [0u32; 36]
+        abnormal_term: 0
+        image_base: 0u64
+        throw_image_base: 0u64
+        per_thread_locale: Map.new()
+        local_locale: Map.new()
+        ptd_fls_indices: [win32_abi_core.TLS_OUT_OF_INDEXES; 5]
+        ptd_by_tid: Map.new()
+        ptd_external: Map.new()
+        active_wcstok: Map.new()
+        owned_locales: Set.new()
+        owned_c_time_tables: [0u64; 6]
+        lconv_va: 0u64
+        ti_by_slot: Map.new()
+        ti_nodes: Map.new()
+        ti_direct_names: Set.new()
+        env_extra: Map.new()
+        env_buf_cache: Map.new()
+        wenv_buf_cache: Map.new()
+        aligned_ext: Map.new()
+        fd_modes: Map.new()
+        task_seq: 0u64
+        task_jobs: Map.new()
+        task_by_chore: Map.new()
+        task_retained: Map.new()
+        task_groups: Map.new()
+        task_unstructured: Map.new()
+        task_beacons: Map.new()
+        task_active_stack: Vec.new()
+        cancel_tokens: Map.new()
+        cancel_regs: Map.new()
+        vc10_etw_refs: 0u32
+        vc10_etw_handle: 0u64
+        vc11_spinlock: false
+        next_winrt_id: 1u32
+        winrt_open: Map.new()
+        winrt_active: Map.new()
+    }
+
+    init_static_page(mut st)
+    init_rw_data_globals(mut st)
+    st.static_page_sealed = (try port_guest_mem.vm_protect(static_va, static_len, port_guest_mem.PROT_READ)).is_ok()
+    st
+}
+
+/// Return `true` after `destroy()` has been called.
+pub fn MsvcrtExtState.is_destroyed(st: MsvcrtExtState) -> bool {
+    st.destroyed
+}
+
+/// Return `true` iff the static RTTI/vtable/string page is sealed `PROT_READ`.
+pub fn MsvcrtExtState.is_static_page_sealed(st: MsvcrtExtState) -> bool {
+    !st.destroyed && st.static_page_sealed
+}
+
+/// Return configured dispatch base VA.
+pub fn MsvcrtExtState.dispatch_base(st: MsvcrtExtState) -> u64 {
+    st.dispatch_base
+}
+
+/// Return configured dispatch stride.
+pub fn MsvcrtExtState.dispatch_stride(st: MsvcrtExtState) -> u64 {
+    st.dispatch_stride
+}
+
+/// Release all guest mappings, the owned `GuestHeap`, and any lazy fallback
+/// `CrtState`. Idempotent.
+pub fn MsvcrtExtState.destroy(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    if std.mem.take(mut st.fallback_crt) is .Some(crt) {
+        crt.destroy()
+    }
+    st.fn_slots_cache.clear()
+    st.ovr_slots_cache.clear()
+    st.fls_values.clear()
+    st.per_thread_locale.clear()
+    st.local_locale.clear()
+    st.ptd_by_tid.clear()
+    st.ptd_external.clear()
+    st.active_wcstok.clear()
+    st.owned_locales.clear()
+    st.ti_by_slot.clear()
+    st.ti_nodes.clear()
+    st.ti_direct_names.clear()
+    st.env_extra.clear()
+    st.env_buf_cache.clear()
+    st.wenv_buf_cache.clear()
+    st.aligned_ext.clear()
+    st.fd_modes.clear()
+    st.task_jobs.clear()
+    st.task_by_chore.clear()
+    st.task_retained.clear()
+    st.task_groups.clear()
+    st.task_unstructured.clear()
+    st.task_beacons.clear()
+    st.task_active_stack.clear()
+    st.cancel_tokens.clear()
+    st.cancel_regs.clear()
+    st.winrt_open.clear()
+    st.winrt_active.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+    for i in 0u64..st.slabs.len() {
+        let s = st.slabs[i]
+        if s.va != 0u64 && s.len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(s.va, s.len)).is_ok()
+        }
+    }
+    st.slabs.clear()
+    st.slab_cursor = 0u64
+    st.slab_end = 0u64
+    if st.static_page_va != 0u64 && st.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.static_page_va, st.static_page_len)).is_ok()
+    }
+    st.static_page_va = 0u64
+    st.static_page_len = 0u64
+    st.static_page_sealed = false
+}
+
+/// Bind `st`'s fallback pointer-valued globals (`_aexit_rtn`, `__initenv`,
+/// `_wenviron`, `_pgmptr`, `_wpgmptr`, `_tzname`, `_sys_errlist`) to match
+/// the caller's live `CrtState` and `_exit` dispatch VA (optional helper for
+/// `port-runner` wiring).
+pub fn MsvcrtExtState.sync_with_crt(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    exit_fn_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    if exit_fn_va != 0u64 {
+        for i in 0u64..3u64 {
+            if st.aexit_rtn_va[i] != 0u64 {
+                let _ = g_wr_u64(st.aexit_rtn_va[i], exit_fn_va)
+            }
+        }
+    }
+    let env_ptr = g_rd_u64(win32_crt.crt_p_environ(crt)) ?? 0u64
+    if env_ptr != 0u64 {
+        let _ = g_wr_u64(st.initenv_va, env_ptr)
+    }
+    let wenv_ptr = g_rd_u64(win32_crt.crt_p_wenviron(crt)) ?? 0u64
+    if wenv_ptr != 0u64 {
+        st.latest_wide_env_va = wenv_ptr
+    }
+    let argv_ptr = g_rd_u64(win32_crt.crt_p_argv(crt)) ?? 0u64
+    if argv_ptr != 0u64 {
+        let arg0 = g_rd_u64(argv_ptr) ?? 0u64
+        if arg0 != 0u64 { let _ = g_wr_u64(st.pgmptr_va, arg0) }
+    }
+    let wargv_ptr = g_rd_u64(win32_crt.crt_p_wargv(crt)) ?? 0u64
+    if wargv_ptr != 0u64 {
+        let warg0 = g_rd_u64(wargv_ptr) ?? 0u64
+        if warg0 != 0u64 { let _ = g_wr_u64(st.wpgmptr_va, warg0) }
+    }
+    let crt_tz = win32_crt.crt_tzname(mut crt)
+    if crt_tz != 0u64 {
+        let s0 = g_rd_u64(crt_tz) ?? 0u64
+        let s1 = g_rd_u64(crt_tz + 8u64) ?? 0u64
+        if s0 != 0u64 { let _ = g_wr_u64(st.tzname_va, s0) }
+        if s1 != 0u64 { let _ = g_wr_u64(st.tzname_va + 8u64, s1) }
+    }
+    let crt_el = win32_crt.crt_sys_errlist(mut crt)
+    if crt_el != 0u64 {
+        for i in 0u64..43u64 {
+            let p = g_rd_u64(crt_el + i * 8u64) ?? 0u64
+            let _ = g_wr_u64(st.sys_errlist_va + i * 8u64, p)
+        }
+    }
+}
+
+/// Return the synthetic VA for an internal thunk slot (`THUNK_*`).
+pub fn thunk_token(base: u64, stride: u64, slot: u64) -> u64 {
+    base + (THUNK_BASE_INDEX + slot) * stride
+}
+
+/// Allocate `size` bytes (aligned to `align`, power of 2 >= 1) from `st`'s
+/// owned `PROT_RW` arena slabs (zero-initialized by `vm_alloc`). Returns `0` on failure.
+priv fn arena_alloc(mut st: MsvcrtExtState, size: u64, align: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let a = if align == 0u64 { 1u64 } else { align }
+    let n = if size == 0u64 { 1u64 } else { size }
+    let .Some(aligned) = align_up64(st.slab_cursor, a) else { return 0u64 }
+    let .Some(end) = checked_add64(aligned, n) else { return 0u64 }
+    if end <= st.slab_end {
+        st.slab_cursor = end
+        return aligned
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let need = if n > ARENA_SLAB_BYTES { n } else { ARENA_SLAB_BYTES }
+    let .Some(slab_len) = align_up64(need, page_sz) else { return 0u64 }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, slab_len, port_guest_mem.PROT_RW, false) else {
+        return 0u64
+    }
+    st.slabs.push(VmSlab { va, len: slab_len })
+    st.slab_cursor = va + n
+    st.slab_end = va + slab_len
+    va
+}
+
+/// Allocate `size` bytes from `st`'s owned freeable `GuestHeap` (zeroed).
+priv fn ext_heap_alloc(mut st: MsvcrtExtState, size: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    (try st.heap.alloc(flags, if size == 0u64 { 1u64 } else { size })).ok() ?? 0u64
+}
+
+/// Free a block previously allocated by `ext_heap_alloc`.
+priv fn ext_heap_free(mut st: MsvcrtExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+/// Allocate from `CrtAllocator` if wired, else `st`'s owned `GuestHeap`.
+priv fn crt_or_ext_alloc(mut st: MsvcrtExtState, size: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let p = win32_crt.CrtAllocator.alloc(if size == 0u64 { 1u64 } else { size }, zero)
+    if p != 0u64 { return p }
+    ext_heap_alloc(mut st, size, zero)
+}
+
+/// Free via `CrtAllocator` if it owns `ptr`, else `st`'s `GuestHeap`.
+priv fn crt_or_ext_free(mut st: MsvcrtExtState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if ptr == 0u64 { return }
+    if win32_crt.CrtAllocator.size(ptr).is_some() {
+        let _ = win32_crt.CrtAllocator.free(ptr)
+        return
+    }
+    ext_heap_free(mut st, ptr)
+}
+
+/// Query allocation size via `CrtAllocator` or `st`'s `GuestHeap`.
+priv fn crt_or_ext_size(st: MsvcrtExtState, ptr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if ptr == 0u64 { return .None }
+    if win32_crt.CrtAllocator.size(ptr) is .Some(n) { return .Some(n) }
+    if st.destroyed { return .None }
+    (try st.heap.size(ptr)).ok()
+}
+
+priv fn init_rw_data_globals(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    st.va_scratch_va = arena_alloc(mut st, MAX_VA_SCRATCH_SLOTS * 8u64, 16u64)
+    st.math_err_buf_va = arena_alloc(mut st, 40u64, 8u64)
+    st.gcvt_fmt_va = arena_alloc(mut st, 8u64, 1u64)
+    let _ = g_write_cstr(st.gcvt_fmt_va, "%.*g")
+    st.gcvt_va_va = arena_alloc(mut st, 16u64, 8u64)
+    st.wasctime_buf_va = arena_alloc(mut st, 64u64, 2u64)
+    st.strerror_buf_va = arena_alloc(mut st, 256u64, 1u64)
+    st.wcserror_buf_va = arena_alloc(mut st, 512u64, 2u64)
+
+    for i in 0u64..3u64 {
+        st.aexit_rtn_va[i] = arena_alloc(mut st, 8u64, 8u64)
+    }
+    for i in 0u64..2u64 {
+        let p = arena_alloc(mut st, 4u64, 4u64)
+        st.amblksiz_va[i] = p
+        let _ = g_wr_u32(p, 16u32)
+    }
+    let vers: [u32; 5] = [WIN_OS_PLATFORM, WIN_OS_BUILD, WIN_OS_MAJOR, WIN_OS_MINOR, WIN_OS_VER]
+    for i in 0u64..5u64 {
+        let pm = arena_alloc(mut st, 4u64, 4u64)
+        let p8 = arena_alloc(mut st, 4u64, 4u64)
+        st.msvcrt_ver_va[i] = pm
+        st.msvcr80_ver_va[i] = p8
+        let _ = g_wr_u32(pm, vers[i])
+        let _ = g_wr_u32(p8, vers[i])
+    }
+
+    st.lc_codepage_va = arena_alloc(mut st, 4u64, 4u64)
+    st.lc_collate_cp_va = arena_alloc(mut st, 4u64, 4u64)
+    st.lc_handle_va = arena_alloc(mut st, 24u64, 4u64)
+    st.mb_cur_max_va = arena_alloc(mut st, 4u64, 4u64)
+    let _ = g_wr_i32(st.mb_cur_max_va, 1)
+    st.setlc_active_va = arena_alloc(mut st, 4u64, 4u64)
+    st.unguarded_readlc_va = arena_alloc(mut st, 4u64, 4u64)
+    st.pctype_slot_va = arena_alloc(mut st, 8u64, 8u64)
+    let _ = g_wr_u64(st.pctype_slot_va, st.cxx.ctype_base_va + 2u64)
+    st.mbctype_va = arena_alloc(mut st, 257u64, 1u64)
+
+    let empty_env = arena_alloc(mut st, 8u64, 8u64)
+    st.initenv_va = arena_alloc(mut st, 8u64, 8u64)
+    let _ = g_wr_u64(st.initenv_va, empty_env)
+    st.winitenv_va = arena_alloc(mut st, 8u64, 8u64)
+    st.wenviron_va = arena_alloc(mut st, 8u64, 8u64)
+    st.latest_wide_env_va = empty_env
+    st.pgmptr_va = arena_alloc(mut st, 8u64, 8u64)
+    let _ = g_wr_u64(st.pgmptr_va, st.cxx.str_empty)
+    st.wpgmptr_va = arena_alloc(mut st, 8u64, 8u64)
+    let _ = g_wr_u64(st.wpgmptr_va, st.cxx.empty_wstr_va)
+    st.dstbias_va = arena_alloc(mut st, 4u64, 4u64)
+    st.tzname_va = arena_alloc(mut st, 16u64, 8u64)
+    let _ = g_wr_u64(st.tzname_va, st.cxx.str_empty)
+    let _ = g_wr_u64(st.tzname_va + 8u64, st.cxx.str_empty)
+    st.sys_errlist_va = arena_alloc(mut st, 43u64 * 8u64, 8u64)
+    for i in 0u64..43u64 {
+        let s = errno_message(i.to_i32())
+        let raw: [u8] = s
+        let sva = arena_alloc(mut st, raw.len() + 1u64, 1u64)
+        let _ = g_write_cstr(sva, s)
+        let _ = g_wr_u64(st.sys_errlist_va + i * 8u64, sva)
+    }
+
+    init_wctype_tables(mut st)
+    init_ioinfo_tables(mut st)
+    init_lconv_default(mut st)
+}
+
+priv fn init_lconv_default(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    // Win64 `struct lconv` (152 bytes in MSVCRT/VC12); point C-locale fields safely.
+    let va = arena_alloc(mut st, 160u64, 8u64)
+    st.lconv_va = va
+    let dot = arena_alloc(mut st, 2u64, 1u64)
+    let _ = g_write_cstr(dot, ".")
+    let wdot = arena_alloc(mut st, 4u64, 2u64)
+    let _ = g_wr_u16(wdot, 46u16)
+    let _ = g_wr_u64(va + 0u64, dot) // decimal_point
+    for i in 1u64..10u64 {
+        let _ = g_wr_u64(va + i * 8u64, st.cxx.str_empty)
+    }
+    for i in 0u64..8u64 {
+        let _ = g_wr_u8(va + 80u64 + i, 127u8) // CHAR_MAX
+    }
+    let _ = g_wr_u64(va + 88u64, wdot) // _W_decimal_point
+    for i in 1u64..8u64 {
+        let _ = g_wr_u64(va + 88u64 + i * 8u64, st.cxx.empty_wstr_va)
+    }
+}
+
+/// Return ASCII C-locale `CTYPE` bits matching `ucrt/string.rs` (note: tab `9`
+/// is `CT_CONTROL | CT_SPACE = 0x28`, without `CT_BLANK`).
+priv fn ascii_ctype_bits(ch: u64) -> u16 {
+    if ch > 127u64 { return 0u16 }
+    if ch >= 65u64 && ch <= 70u64 { return CT_UPPER | CT_HEX | CT_ALPHA }
+    if ch >= 71u64 && ch <= 90u64 { return CT_UPPER | CT_ALPHA }
+    if ch >= 97u64 && ch <= 102u64 { return CT_LOWER | CT_HEX | CT_ALPHA }
+    if ch >= 103u64 && ch <= 122u64 { return CT_LOWER | CT_ALPHA }
+    if ch >= 48u64 && ch <= 57u64 { return CT_DIGIT | CT_HEX }
+    if ch == 32u64 { return CT_SPACE | CT_BLANK }
+    if ch >= 9u64 && ch <= 13u64 { return CT_SPACE | CT_CONTROL }
+    if ch < 32u64 || ch == 127u64 { return CT_CONTROL }
+    CT_PUNCT
+}
+
+// ---------------------------------------------------------------------------
+// Invalid-parameter dispatch & `CrtDispatchResult` builders
+// ---------------------------------------------------------------------------
+
+priv fn host_get_last_error(st: MsvcrtExtState) -> u32 needs { MsvcrtExtHost } {
+    MsvcrtExtHost.get_last_error() ?? st.last_error_fallback
+}
+
+priv fn host_set_last_error(mut st: MsvcrtExtState, code: u32) needs { MsvcrtExtHost } {
+    if !MsvcrtExtHost.set_last_error(code) {
+        st.last_error_fallback = code
+    }
+}
+
+priv fn host_get_mxcsr(st: MsvcrtExtState) -> u32 needs { MsvcrtExtHost } {
+    MsvcrtExtHost.get_mxcsr() ?? st.mxcsr_fallback
+}
+
+priv fn host_set_mxcsr(mut st: MsvcrtExtState, val: u32) needs { MsvcrtExtHost } {
+    let masked = val & 0xFFFFu32
+    if !MsvcrtExtHost.set_mxcsr(masked) {
+        st.mxcsr_fallback = masked
+    }
+}
+
+/// Invoke a guest callback with up to 5 Win64 integer arguments.
+priv fn call_guest5(
+    target_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if target_va == 0u64 { return .None }
+    if MsvcrtExtHost.call_guest5(target_va, a0, a1, a2, a3, a4) is .Some(v) {
+        return .Some(v)
+    }
+    (try x86_eh.GuestDispatch.call_guest4(target_va, a0, a1, a2, a3)).ok()
+}
+
+/// Dispatch the process-wide invalid-parameter handler.
+/// - `vc120 == false` (`msvcrt.dll` pre-VC80): calls installed process handler
+///   if non-null; returns `.None` (non-fatal) when none is installed.
+/// - `vc120 == true` (`msvcr80..120`): calls installed process handler if
+///   non-null (ignoring UCRT's per-thread override); otherwise returns
+///   `.Some(.ExitProcess(STATUS_INVALID_CRUNTIME_PARAMETER))`.
+priv fn dispatch_invalid_param(
+    crt: win32_crt.CrtState,
+    vc120: bool,
+    expr: u64,
+    func: u64,
+    file: u64,
+    line: u32,
+    reserved: u64,
+) -> Option<win32_crt.CrtCallOutcome> needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let handler = win32_crt.crt_get_invalid_parameter_handler(crt)
+    if handler != 0u64 {
+        let _ = call_guest5(handler, expr, func, file, line.to_u64(), reserved)
+        return .None
+    }
+    if vc120 {
+        return .Some(.ExitProcess(STATUS_INVALID_CRUNTIME_PARAMETER))
+    }
+    .None
+}
+
+priv fn raise_fast_fail(reason: u64) -> win32_crt.CrtCallOutcome {
+    .RaiseException(win32_crt.RaiseTarget {
+        code: STATUS_STACK_BUFFER_OVERRUN
+        flags: EXCEPTION_NONCONTINUABLE
+        param_count: 1u32
+        param0: reason
+    })
+}
+
+priv fn raise_breakpoint() -> win32_crt.CrtCallOutcome {
+    .RaiseException(win32_crt.RaiseTarget {
+        code: STATUS_BREAKPOINT
+        flags: 0u32
+        param_count: 0u32
+    })
+}
+
+priv fn res_ok(outcome: win32_crt.CrtCallOutcome) -> win32_crt.CrtDispatchResult {
+    win32_crt.CrtDispatchResult { outcome, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn res_i32(v: i32) -> win32_crt.CrtDispatchResult {
+    res_ok(.Return(v.cast_unsigned()))
+}
+
+priv fn res_u32(v: u32) -> win32_crt.CrtDispatchResult {
+    res_ok(.Return(v))
+}
+
+priv fn res_u64(v: u64) -> win32_crt.CrtDispatchResult {
+    res_ok(.Return64(v))
+}
+
+priv fn res_f64(v: f64) -> win32_crt.CrtDispatchResult {
+    win32_crt.CrtDispatchResult { outcome: .Return64(0u64), xmm0: std.f64.to_bits(v), returns_xmm0: true }
+}
+
+priv fn res_f32(v: f32) -> win32_crt.CrtDispatchResult {
+    win32_crt.CrtDispatchResult { outcome: .Return64(0u64), xmm0: std.f32.to_bits(v).to_u64(), returns_xmm0: true }
+}
+
+priv fn res_void() -> win32_crt.CrtDispatchResult {
+    res_u64(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & unaligned-safe guest-memory helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn align_up64(v: u64, a: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(v, a)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+priv fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+priv fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+priv fn is_valid_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn g_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 1u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn g_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn g_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn g_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = g_rd_u32(addr) else { return .None }
+    .Some(v.cast_signed())
+}
+
+priv fn g_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn g_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = g_rd_u64(addr) else { return .None }
+    .Some(v.cast_signed())
+}
+
+priv fn g_rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = g_rd_u64(addr) else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+priv fn g_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn g_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn g_wr_i16(addr: u64, v: i16) -> bool needs { port_guest_mem.GuestMemSys } {
+    g_wr_u16(addr, (v.to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+}
+
+priv fn g_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn g_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    g_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn g_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn g_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    g_wr_u64(addr, v.cast_unsigned())
+}
+
+priv fn g_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    g_wr_u32(addr, std.f32.to_bits(v))
+}
+
+priv fn g_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    g_wr_u64(addr, std.f64.to_bits(v))
+}
+
+priv fn g_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_span(addr, len) { return false }
+    for i in 0u64..len {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, 0u8)
+    }
+    true
+}
+
+priv fn g_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn g_write_cstr(addr: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = text
+    let .Some(tot) = checked_add64(raw.len(), 1u64) else { return false }
+    if !is_valid_span(addr, tot) { return false }
+    if raw.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, raw, raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + raw.len(), 0u8)
+    true
+}
+
+priv fn g_write_wstr(addr: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    g_write_bytes(addr, raw.view_of())
+}
+
+priv fn g_read_cstr_bytes(addr: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_cstr_bytes(addr, max_len)).ok()
+}
+
+priv fn g_read_cstr_lossy(addr: u64, max_len: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = g_read_cstr_bytes(addr, max_len) else { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn g_read_wstr_units(addr: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { break }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Some(move out)
+}
+
+priv fn g_read_wstr_lossy(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_is_space(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn ascii_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Materialize `slots` contiguous 8-byte Win64 variadic arguments starting at
+/// `first_index` into `st.va_scratch_va` without over-reading caller memory.
+priv fn materialize_va(
+    st: MsvcrtExtState,
+    a: win32_crt.Win64Args,
+    first_index: u64,
+    slots: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = if slots > MAX_VA_SCRATCH_SLOTS { MAX_VA_SCRATCH_SLOTS } else { slots }
+    for k in 0u64..n {
+        let idx = first_index + k
+        let v = if idx == 0u64 {
+            a.rcx
+        } else if idx == 1u64 {
+            a.rdx
+        } else if idx == 2u64 {
+            a.r8
+        } else if idx == 3u64 {
+            a.r9
+        } else if a.stack_args_va != 0u64 {
+            g_rd_u64(a.stack_args_va + (idx - 4u64) * 8u64) ?? 0u64
+        } else {
+            0u64
+        }
+        let _ = g_wr_u64(st.va_scratch_va + k * 8u64, v)
+    }
+    st.va_scratch_va
+}
+
+/// Read argument `index` safely (returning `0` when stack pointer is absent).
+priv fn win64_arg(a: win32_crt.Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if index == 0u64 { return a.rcx }
+    if index == 1u64 { return a.rdx }
+    if index == 2u64 { return a.r8 }
+    if index == 3u64 { return a.r9 }
+    if a.stack_args_va == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+    let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+    g_rd_u64(va) ?? 0u64
+}
+
+/// Safe errno text table matching MSVC CRT `_sys_errlist[0..43]`.
+priv fn errno_message(code: i32) -> str {
+    match code {
+        0 => "No error"
+        1 => "Operation not permitted"
+        2 => "No such file or directory"
+        3 => "No such process"
+        4 => "Interrupted function call"
+        5 => "Input/output error"
+        6 => "No such device or address"
+        7 => "Arg list too long"
+        8 => "Exec format error"
+        9 => "Bad file descriptor"
+        10 => "No child processes"
+        11 => "Resource temporarily unavailable"
+        12 => "Not enough space"
+        13 => "Permission denied"
+        14 => "Bad address"
+        16 => "Resource device"
+        17 => "File exists"
+        18 => "Improper link"
+        19 => "No such device"
+        20 => "Not a directory"
+        21 => "Is a directory"
+        22 => "Invalid argument"
+        23 => "Too many open files in system"
+        24 => "Too many open files"
+        25 => "Inappropriate I/O control operation"
+        27 => "File too large"
+        28 => "No space left on device"
+        29 => "Invalid seek"
+        30 => "Read-only file system"
+        31 => "Too many links"
+        32 => "Broken pipe"
+        33 => "Domain error"
+        34 => "Result too large"
+        36 => "Resource deadlock avoided"
+        38 => "Filename too long"
+        39 => "No locks available"
+        40 => "Function not implemented"
+        41 => "Directory not empty"
+        42 => "Illegal byte sequence"
+        _ => "Unknown error"
+    }
+}
+
+/// Map a Win32 error code to a CRT `errno` value (`_dosmaperr`).
+priv fn dos_to_errno(code: u32) -> i32 {
+    match code {
+        0u32 => 0
+        2u32 | 3u32 | 15u32 | 53u32 | 67u32 | 161u32 => win32_crt.ENOENT
+        4u32 => EMFILE
+        5u32 | 19u32 | 32u32 | 33u32 | 82u32 => win32_crt.EACCES
+        6u32 => win32_crt.EBADF
+        8u32 | 14u32 => win32_crt.ENOMEM
+        17u32 => 18
+        50u32 => win32_crt.ENOSYS
+        80u32 | 183u32 => win32_crt.EEXIST
+        112u32 => ENOSPC
+        145u32 => 41
+        188u32 | 189u32 | 190u32 | 191u32 | 192u32 | 193u32 => 8
+        215u32 => E2BIG
+        _ => win32_crt.EINVAL
+    }
+}
+
+/// Static page bump writer used strictly during `MsvcrtExtState.with_dispatch_base`.
+@derive(Copy)
+priv struct StaticWriter {
+    base: u64
+    cursor: u64
+    limit: u64
+}
+
+priv fn sw_alloc(mut w: StaticWriter, size: u64, align: u64) -> u64 {
+    let a = if align == 0u64 { 1u64 } else { align }
+    let aligned = align_up64(w.cursor, a) ?? w.cursor
+    if aligned + size > w.limit { return 0u64 }
+    w.cursor = aligned + size
+    w.base + aligned
+}
+
+priv fn sw_cstr(mut w: StaticWriter, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    let va = sw_alloc(mut w, raw.len() + 1u64, 1u64)
+    if va != 0u64 { let _ = g_write_cstr(va, s) }
+    va
+}
+
+priv fn sw_wstr(mut w: StaticWriter, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let va = sw_alloc(mut w, raw.len(), 2u64)
+    if va != 0u64 { let _ = g_write_bytes(va, raw.view_of()) }
+    va
+}

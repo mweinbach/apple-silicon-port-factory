@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/cxx.rs and Wine 12.0-rc2
+// dlls/msvcrt/{cpp.c,cppexcept.h}.
+// Copyright 2000 Jon Griffiths and 2002-2004 Alexandre Julliard.
+/// Win64 legacy & `std::` exception classes (`MsvcException` 24B), Concurrency
+/// exception metadata, sealed `PROT_READ` RTTI/vtable/string page layout, and
+/// `type_info` raw name and comparison helpers.
+namespace win32_msvcrt_ext
+
+priv const EXC_SIZE: u64 = 24u64
+priv const EXC_OFF_VTABLE: u64 = 0u64
+priv const EXC_OFF_WHAT: u64 = 8u64
+priv const EXC_OFF_DO_FREE: u64 = 16u64
+
+priv fn write_type_desc(mut w: StaticWriter, mangled: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = mangled
+    let va = sw_alloc(mut w, 16u64 + raw.len() + 1u64, 8u64)
+    if va != 0u64 {
+        let _ = g_wr_u64(va + 0u64, 0u64)
+        let _ = g_wr_u64(va + 8u64, 0u64)
+        let _ = g_write_cstr(va + 16u64, mangled)
+    }
+    va
+}
+
+priv fn write_vtable_rtti(
+    mut w: StaticWriter,
+    bases: [u64],
+    slots: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let nb = bases.len()
+    let bcd_rvas: Vec<u32> = Vec.with_capacity(nb)
+    for i in 0u64..nb {
+        let bcd = sw_alloc(mut w, 28u64, 4u64)
+        let td_rva = (bases[i] - w.base).to_u32()
+        let _ = g_wr_u32(bcd + 0u64, td_rva)
+        let _ = g_wr_u32(bcd + 4u64, (nb - 1u64 - i).to_u32())
+        let _ = g_wr_i32(bcd + 8u64, 0)
+        let _ = g_wr_i32(bcd + 12u64, -1)
+        let _ = g_wr_i32(bcd + 16u64, 0)
+        let _ = g_wr_u32(bcd + 20u64, 0u32)
+        bcd_rvas.push((bcd - w.base).to_u32())
+    }
+    let bca = sw_alloc(mut w, (nb + 1u64) * 4u64, 4u64)
+    for i in 0u64..nb {
+        let _ = g_wr_u32(bca + i * 4u64, bcd_rvas[i])
+    }
+    let _ = g_wr_u32(bca + nb * 4u64, 0u32)
+    let chd = sw_alloc(mut w, 16u64, 4u64)
+    let _ = g_wr_u32(chd + 0u64, 0u32)
+    let _ = g_wr_u32(chd + 4u64, 0u32)
+    let _ = g_wr_u32(chd + 8u64, nb.to_u32())
+    let _ = g_wr_u32(chd + 12u64, (bca - w.base).to_u32())
+    let chd_rva = (chd - w.base).to_u32()
+    for i in 0u64..nb {
+        let bcd_va = w.base + bcd_rvas[i].to_u64()
+        let _ = g_wr_u32(bcd_va + 24u64, chd_rva)
+    }
+    let col = sw_alloc(mut w, 24u64, 8u64)
+    let _ = g_wr_u32(col + 0u64, 1u32) // COL_SIG_REV1 (x64 RVA-based)
+    let _ = g_wr_u32(col + 4u64, 0u32)
+    let _ = g_wr_u32(col + 8u64, 0u32)
+    let _ = g_wr_u32(col + 12u64, (bases[0] - w.base).to_u32())
+    let _ = g_wr_u32(col + 16u64, chd_rva)
+    let _ = g_wr_u32(col + 20u64, (col - w.base).to_u32())
+    let ns = slots.len()
+    let raw_vt = sw_alloc(mut w, (ns + 1u64) * 8u64, 8u64)
+    let _ = g_wr_u64(raw_vt, col)
+    let vt = raw_vt + 8u64
+    for i in 0u64..ns {
+        let _ = g_wr_u64(vt + i * 8u64, slots[i])
+    }
+    vt
+}
+
+priv fn write_throw_info(
+    mut w: StaticWriter,
+    bases: [u64],
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let nb = bases.len()
+    let ct_rvas: Vec<u32> = Vec.with_capacity(nb)
+    for i in 0u64..nb {
+        let ct = sw_alloc(mut w, 28u64, 4u64)
+        let _ = g_wr_u32(ct + 0u64, 0u32)
+        let _ = g_wr_u32(ct + 4u64, (bases[i] - w.base).to_u32())
+        let _ = g_wr_i32(ct + 8u64, 0)
+        let _ = g_wr_i32(ct + 12u64, -1)
+        let _ = g_wr_i32(ct + 16u64, 0)
+        let _ = g_wr_u32(ct + 20u64, size)
+        let _ = g_wr_u32(ct + 24u64, 0u32)
+        ct_rvas.push((ct - w.base).to_u32())
+    }
+    let cta = sw_alloc(mut w, 4u64 + nb * 4u64, 4u64)
+    let _ = g_wr_u32(cta + 0u64, nb.to_u32())
+    for i in 0u64..nb {
+        let _ = g_wr_u32(cta + 4u64 + i * 4u64, ct_rvas[i])
+    }
+    let ti = sw_alloc(mut w, 16u64, 4u64)
+    let _ = g_wr_u32(ti + 0u64, 0u32)
+    let _ = g_wr_u32(ti + 4u64, 0u32)
+    let _ = g_wr_u32(ti + 8u64, 0u32)
+    let _ = g_wr_u32(ti + 12u64, (cta - w.base).to_u32())
+    ti
+}
+
+/// Populate `st.static_page_va` before sealing it `PROT_READ`.
+priv fn init_static_page(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    let w = StaticWriter { base: st.static_page_va, cursor: 16u64, limit: st.static_page_len }
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+
+    let td_names: [str; 18] = [
+        ".?AVexception@@"
+        ".?AVbad_cast@@"
+        ".?AVbad_typeid@@"
+        ".?AV__non_rtti_object@@"
+        ".?AVexception@std@@"
+        ".?AVbad_cast@std@@"
+        ".?AVbad_typeid@std@@"
+        ".?AV__non_rtti_object@std@@"
+        ".?AVinvalid_operation@Concurrency@@"
+        ".?AVtask_canceled@details@Concurrency@@"
+        ".?AV_Interruption_exception@details@Concurrency@@"
+        ".?AVtask_canceled@Concurrency@@"
+        ".?AV_CancellationTokenState@details@Concurrency@@"
+        ".?AV_RefCounterBase@details@Concurrency@@"
+        ".?AVCancellationTokenRegistration_TaskProc@@"
+        ".?AV_CancellationTokenRegistration@details@Concurrency@@"
+        ".?AVmissing_wait@Concurrency@@"
+        ".?AVinvalid_multiple_scheduling@Concurrency@@"
+    ]
+    for i in 0u64..18u64 {
+        st.cxx.type_descs[i] = write_type_desc(mut w, td_names[i])
+    }
+    let td = st.cxx.type_descs
+    let exc_slots: [u64; 2] = [
+        thunk_token(base, stride, THUNK_EXC_DEL_DTOR)
+        thunk_token(base, stride, THUNK_EXC_WHAT)
+    ]
+    let b0: [u64; 1] = [td[0]]
+    let b1: [u64; 2] = [td[1], td[0]]
+    let b2: [u64; 2] = [td[2], td[0]]
+    let b3: [u64; 3] = [td[3], td[2], td[0]]
+    let b4: [u64; 1] = [td[4]]
+    let b5: [u64; 2] = [td[5], td[4]]
+    let b6: [u64; 2] = [td[6], td[4]]
+    let b7: [u64; 3] = [td[7], td[6], td[4]]
+    let b8: [u64; 2] = [td[8], td[4]]
+    let b9: [u64; 2] = [td[9], td[4]]
+    let b10: [u64; 2] = [td[10], td[4]]
+    let b11: [u64; 2] = [td[11], td[4]]
+    let b12: [u64; 2] = [td[12], td[13]]
+    let b13: [u64; 3] = [td[14], td[15], td[13]]
+    let b14: [u64; 2] = [td[16], td[4]]
+    let b15: [u64; 2] = [td[17], td[4]]
+    let ct_slots: [u64; 2] = [
+        thunk_token(base, stride, THUNK_CANCEL_STATE_DEL_DTOR)
+        thunk_token(base, stride, THUNK_CANCEL_STATE_DESTROY)
+    ]
+    let cr_slots: [u64; 3] = [
+        thunk_token(base, stride, THUNK_CANCEL_REG_DEL_DTOR)
+        thunk_token(base, stride, THUNK_CANCEL_STATE_DESTROY)
+        thunk_token(base, stride, THUNK_CANCEL_REG_EXEC)
+    ]
+    st.cxx.vtables[0] = write_vtable_rtti(mut w, b0, exc_slots)
+    st.cxx.vtables[1] = write_vtable_rtti(mut w, b1, exc_slots)
+    st.cxx.vtables[2] = write_vtable_rtti(mut w, b2, exc_slots)
+    st.cxx.vtables[3] = write_vtable_rtti(mut w, b3, exc_slots)
+    st.cxx.vtables[4] = write_vtable_rtti(mut w, b4, exc_slots)
+    st.cxx.vtables[5] = write_vtable_rtti(mut w, b5, exc_slots)
+    st.cxx.vtables[6] = write_vtable_rtti(mut w, b6, exc_slots)
+    st.cxx.vtables[7] = write_vtable_rtti(mut w, b7, exc_slots)
+    st.cxx.vtables[8] = write_vtable_rtti(mut w, b8, exc_slots)
+    st.cxx.vtables[9] = write_vtable_rtti(mut w, b9, exc_slots)
+    st.cxx.vtables[10] = write_vtable_rtti(mut w, b10, exc_slots)
+    st.cxx.vtables[11] = write_vtable_rtti(mut w, b11, exc_slots)
+    st.cxx.vtables[12] = write_vtable_rtti(mut w, b12, ct_slots)
+    st.cxx.vtables[13] = write_vtable_rtti(mut w, b13, cr_slots)
+    st.cxx.vtables[14] = write_vtable_rtti(mut w, b14, exc_slots)
+    st.cxx.vtables[15] = write_vtable_rtti(mut w, b15, exc_slots)
+
+    st.cxx.throw_invalid_op = write_throw_info(mut w, b8, 24u32)
+    st.cxx.throw_task_canceled = write_throw_info(mut w, b11, 24u32)
+    st.cxx.throw_missing_wait = write_throw_info(mut w, b14, 24u32)
+    st.cxx.throw_invalid_multi = write_throw_info(mut w, b15, 24u32)
+
+    st.cxx.str_unknown_exc = sw_cstr(mut w, "Unknown exception")
+    st.cxx.str_empty = sw_cstr(mut w, "")
+    st.cxx.str_bad_cast = sw_cstr(mut w, "bad cast")
+    st.cxx.str_bad_typeid = sw_cstr(mut w, "bad typeid")
+    st.cxx.str_multi_sched = sw_cstr(mut w, "Chore scheduled multiple times")
+    st.cxx.str_missing_wait = sw_cstr(mut w, "Missing call to _RunAndWait")
+    st.cxx.c_locale_str_va = sw_cstr(mut w, "C")
+    st.cxx.c_locale_wstr_va = sw_wstr(mut w, "C")
+    st.cxx.empty_wstr_va = sw_wstr(mut w, "")
+
+    let mnames: [str; 12] = [
+        "exp", "expf", "_logb", "tanh", "tanhf", "atan",
+        "atanf", "ldexp", "_j0", "_j1", "_jn", "_y0",
+    ]
+    for i in 0u64..12u64 {
+        st.cxx.math_names_va[i] = sw_cstr(mut w, mnames[i])
+    }
+
+    for i in 0u64..43u64 {
+        st.cxx.c_time_wide_va[i] = sw_wstr(mut w, c_time_name(i))
+    }
+
+    let ctype_va = sw_alloc(mut w, 257u64 * 2u64, 2u64)
+    st.cxx.ctype_base_va = ctype_va
+    let _ = g_wr_u16(ctype_va, 0u16)
+    for ch in 0u64..256u64 {
+        let _ = g_wr_u16(ctype_va + (ch + 1u64) * 2u64, ascii_ctype_bits(ch))
+    }
+}
+
+priv fn cxx_vtable_va(st: MsvcrtExtState, class_id: u32, legacy: bool) -> u64 {
+    let idx: u64 = match class_id {
+        0u32 => if legacy { 0u64 } else { 4u64 }
+        1u32 => if legacy { 1u64 } else { 5u64 }
+        2u32 => if legacy { 2u64 } else { 6u64 }
+        3u32 => if legacy { 3u64 } else { 7u64 }
+        4u32 => 8u64
+        5u32 => 9u64
+        6u32 => 10u64
+        7u32 => 11u64
+        14u32 => 14u64
+        15u32 => 15u64
+        _ => 4u64
+    }
+    st.cxx.vtables[idx]
+}
+
+priv fn cxx_make_message(
+    mut st: MsvcrtExtState,
+    msg_va: u64,
+    own: bool,
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if !own || msg_va == 0u64 {
+        return (msg_va, 0)
+    }
+    let len = win32_crt.crt_strlen(msg_va)
+    let .Some(total) = checked_add64(len, 1u64) else { return (0u64, 0) }
+    let dst = crt_or_ext_alloc(mut st, total, false)
+    if dst == 0u64 { return (0u64, 0) }
+    let _ = win32_crt.crt_memcpy(dst, msg_va, total)
+    (dst, 1)
+}
+
+priv fn cxx_set_message(this_va: u64, msg_va: u64, owned: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = g_wr_u64(this_va + EXC_OFF_WHAT, msg_va)
+    let _ = g_wr_i32(this_va + EXC_OFF_DO_FREE, owned)
+}
+
+priv fn cxx_read_message(other_va: u64) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if other_va == 0u64 { return (0u64, false) }
+    let msg = g_rd_u64(other_va + EXC_OFF_WHAT) ?? 0u64
+    let own = (g_rd_i32(other_va + EXC_OFF_DO_FREE) ?? 0) != 0
+    (msg, own)
+}
+
+priv fn cxx_construct(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+    class_id: u32,
+    legacy: bool,
+    msg_va: u64,
+    copy: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va == 0u64 { return 0u64 }
+    let (m, own) = cxx_make_message(mut st, msg_va, copy)
+    let _ = g_wr_u64(this_va + EXC_OFF_VTABLE, cxx_vtable_va(st, class_id, legacy))
+    cxx_set_message(this_va, m, own)
+    this_va
+}
+
+priv fn cxx_exc_dtor(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va == 0u64 { return }
+    let (msg, owned) = cxx_read_message(this_va)
+    cxx_set_message(this_va, 0u64, 0)
+    if owned && msg != 0u64 {
+        crt_or_ext_free(mut st, msg)
+    }
+}
+
+priv fn cxx_exc_deleting_dtor(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+    del_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    cxx_exc_dtor(mut st, this_va)
+    if (del_flags & 1u32) != 0u32 && this_va != 0u64 {
+        crt_or_ext_free(mut st, this_va)
+    }
+    this_va
+}
+
+priv fn cxx_exc_what(st: MsvcrtExtState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let msg = if this_va == 0u64 { 0u64 } else { g_rd_u64(this_va + EXC_OFF_WHAT) ?? 0u64 }
+    if msg == 0u64 { st.cxx.str_unknown_exc } else { msg }
+}
+
+priv fn op_exc_ctor_default(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    this_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let class_id = flags & 0xFu32
+    let legacy = (flags & 0x10u32) != 0u32
+    let (msg, copy) = match class_id {
+        1u32 => (st.cxx.str_bad_cast, true)
+        2u32 => (st.cxx.str_bad_typeid, true)
+        5u32 => (st.cxx.str_empty, true) // VC10 details::task_canceled owns ""
+        _ => (0u64, false)
+    }
+    res_u64(cxx_construct(mut st, this_va, class_id, legacy, msg, copy))
+}
+
+priv fn op_exc_ctor_indirect(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    this_va: u64,
+    pmsg_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let class_id = flags & 0xFu32
+    let legacy = (flags & 0x10u32) != 0u32
+    let copy = (flags & 0x100u32) == 0u32
+    let msg = if pmsg_va == 0u64 { 0u64 } else { g_rd_u64(pmsg_va) ?? 0u64 }
+    res_u64(cxx_construct(mut st, this_va, class_id, legacy, msg, copy))
+}
+
+priv fn op_exc_ctor_cstr(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    this_va: u64,
+    msg_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let class_id = flags & 0xFu32
+    let legacy = (flags & 0x10u32) != 0u32
+    res_u64(cxx_construct(mut st, this_va, class_id, legacy, msg_va, true))
+}
+
+priv fn op_exc_ctor_copy(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    this_va: u64,
+    other_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let class_id = flags & 0xFu32
+    let legacy = (flags & 0x10u32) != 0u32
+    let (msg, own) = cxx_read_message(other_va)
+    res_u64(cxx_construct(mut st, this_va, class_id, legacy, msg, own))
+}
+
+priv fn op_exc_opequals(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+    other_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va != 0u64 && other_va != 0u64 && this_va != other_va {
+        let (msg, own) = cxx_read_message(other_va)
+        let (nm, nown) = cxx_make_message(mut st, msg, own)
+        cxx_exc_dtor(mut st, this_va)
+        cxx_set_message(this_va, nm, nown)
+    }
+    res_u64(this_va)
+}
+
+priv fn op_exc_copy_str(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+    text_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va != 0u64 {
+        let (m, own) = cxx_make_message(mut st, text_va, true)
+        cxx_set_message(this_va, m, own)
+    }
+    res_void()
+}
+
+priv fn op_ti_raw_name(st: MsvcrtExtState, this_va: u64) -> win32_crt.CrtDispatchResult {
+    if this_va == 0u64 { res_u64(st.cxx.str_empty) } else { res_u64(this_va + 16u64) }
+}
+
+priv fn op_ti_cmp(flags: u32, a_va: u64, b_va: u64) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    let kind = flags & 3u32 // 0=eq, 1=ne, 2=before
+    let cmp: Option<i32> = if a_va == b_va {
+        .Some(0)
+    } else if a_va == 0u64 || b_va == 0u64 {
+        .None
+    } else {
+        // Skip decoration marker byte at +16; compare from +17.
+        .Some(win32_crt.crt_strcmp(a_va + 17u64, b_va + 17u64))
+    }
+    let matched = match kind {
+        0u32 => cmp == .Some(0)
+        1u32 => cmp != .Some(0)
+        _ => match cmp {
+            .Some(r) => r < 0
+            .None => false
+        }
+    }
+    res_i32(if matched { 1 } else { 0 })
+}
+
+/// Construct and raise a typed Concurrency C++ exception (`_CxxThrowException`).
+priv fn throw_concurrency_exc(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    class_id: u32,
+    throw_info_va: u64,
+    msg_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let obj_va = crt_or_ext_alloc(mut st, EXC_SIZE, true)
+    if obj_va != 0u64 {
+        let _ = cxx_construct(mut st, obj_va, class_id, false, msg_va, msg_va != 0u64)
+    }
+    win32_crt.crt_cxx_throw_exception_with_base(mut crt, obj_va, throw_info_va, st.static_page_va)
+}

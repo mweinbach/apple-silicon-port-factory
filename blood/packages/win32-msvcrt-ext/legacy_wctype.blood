@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/legacy_wctype.rs and Wine 12.0-rc2
+// dlls/msvcrt/ctype.c and wcs.c.
+// Copyright 1999 Alexandre Julliard and 2000 Jon Griffiths.
+/// Per-DLL writable 257-word `_wctype` tables, `_pwctype` pointer slots, and
+/// wide-character classification (`msvcrt`, `msvcr80..120`).
+namespace win32_msvcrt_ext
+
+priv const WCT_ALPHA: u16 = CT_ALPHA | CT_LOWER | CT_UPPER
+priv const WCT_ALNUM: u16 = WCT_ALPHA | CT_DIGIT
+
+priv fn latin1_wctype_bits(ch: u64, vc120: bool) -> u16 {
+    if ch == 9u64 && !vc120 { return CT_CONTROL | CT_SPACE | CT_BLANK }
+    if ch <= 127u64 { return ascii_ctype_bits(ch) }
+    if ch >= 0x80u64 && ch <= 0x9Fu64 { return CT_CONTROL }
+    if ch == 0xA0u64 {
+        return if vc120 { CT_SPACE } else { CT_SPACE | CT_BLANK }
+    }
+    if (ch == 0xB2u64 || ch == 0xB3u64 || ch == 0xB9u64) && !vc120 {
+        return CT_PUNCT | CT_DIGIT
+    }
+    if ch == 0xD7u64 || ch == 0xF7u64 { return CT_PUNCT }
+    if ch >= 0xC0u64 && ch <= 0xDEu64 { return CT_UPPER | CT_ALPHA }
+    if ch >= 0xDFu64 && ch <= 0xFFu64 { return CT_LOWER | CT_ALPHA }
+    CT_PUNCT
+}
+
+priv fn init_wctype_tables(mut st: MsvcrtExtState) needs { port_guest_mem.GuestMemSys } {
+    for di in 0u64..6u64 {
+        let vc120 = di == 5u64
+        let words_va = arena_alloc(mut st, 257u64 * 2u64, 2u64)
+        let slot_va = arena_alloc(mut st, 8u64, 8u64)
+        st.wctype_words_va[di] = words_va
+        st.pwctype_slot_va[di] = slot_va
+        let _ = g_wr_u16(words_va, 0u16)
+        for ch in 0u64..256u64 {
+            let _ = g_wr_u16(words_va + (ch + 1u64) * 2u64, latin1_wctype_bits(ch, vc120))
+        }
+        let _ = g_wr_u64(slot_va, words_va + 2u64)
+    }
+}
+
+priv fn default_wide_ctype1(wc: u16) -> u16 {
+    if wc == 0x3000u16 || (wc >= 0x2000u16 && wc <= 0x200Au16) || wc == 0x1680u16 || wc == 0x205Fu16 {
+        return CT_SPACE | CT_BLANK
+    }
+    if wc == 0x2028u16 || wc == 0x2029u16 || wc == 0x0085u16 {
+        return CT_SPACE
+    }
+    if wc == 0x00A0u16 || wc == 0x202Fu16 {
+        return CT_SPACE | CT_BLANK
+    }
+    0u16
+}
+
+priv fn wctype_classify(
+    st: MsvcrtExtState,
+    dll_idx: u64,
+    wc: u16,
+    mask: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if wc == 0xFFFFu16 || dll_idx >= 6u64 { return 0 }
+    let bits = if wc <= 255u16 {
+        let base = g_rd_u64(st.pwctype_slot_va[dll_idx]) ?? 0u64
+        if base == 0u64 { 0u16 } else { g_rd_u16(base + wc.to_u64() * 2u64) ?? 0u16 }
+    } else {
+        MsvcrtExtHost.wide_ctype1(wc) ?? default_wide_ctype1(wc)
+    }
+    (bits & mask).to_u32().cast_signed()
+}
+
+priv fn op_wctype_test(
+    st: MsvcrtExtState,
+    flags: u32,
+    wc: u16,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let di = (flags >> 16).to_u64()
+    let mask = (flags & 0xFFFFu32).to_u16()
+    res_i32(wctype_classify(st, di, wc, mask))
+}
+
+priv fn op_wctype_mask(
+    st: MsvcrtExtState,
+    flags: u32,
+    wc: u16,
+    mask: u16,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    res_i32(wctype_classify(st, flags.to_u64(), wc, mask))
+}
+
+priv fn op_wctype_sym(
+    st: MsvcrtExtState,
+    flags: u32,
+    wc: u16,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let di = (flags & 0xFu32).to_u64()
+    let first_only = (flags & 0x10u32) != 0u32
+    let mask = if first_only { WCT_ALPHA } else { WCT_ALNUM }
+    let ok = wc == 95u16 || wctype_classify(st, di, wc, mask) != 0
+    res_i32(if ok { 1 } else { 0 })
+}
+
+priv fn op_wctype_blank(
+    st: MsvcrtExtState,
+    flags: u32,
+    wc: u16,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let di = flags.to_u64()
+    let ok = wc == 9u16 || wctype_classify(st, di, wc, CT_BLANK) != 0
+    res_i32(if ok { 1 } else { 0 })
+}
+
+priv fn op_pwctype_func(st: MsvcrtExtState, flags: u32) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    let di = flags.to_u64()
+    if di >= 6u64 { return res_u64(0u64) }
+    res_u64(g_rd_u64(st.pwctype_slot_va[di]) ?? 0u64)
+}
+
+priv fn op_p_pwctype(st: MsvcrtExtState, flags: u32) -> win32_crt.CrtDispatchResult {
+    let di = flags.to_u64()
+    if di >= 6u64 { return res_u64(0u64) }
+    res_u64(st.pwctype_slot_va[di])
+}

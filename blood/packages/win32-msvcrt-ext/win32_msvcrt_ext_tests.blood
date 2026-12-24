@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/{msvcrt.rs,msvcrt/*.rs,misc/msvcr*.rs}
+// (Copyright 1996-2017 the Wine project authors; see THIRD_PARTY_NOTICES.md).
+
+/// Focused unit tests for `win32_msvcrt_ext`: registration, `DataPtr`s,
+/// idempotent `.destroy()`, `msvcr120_app` isolation from desktop `msvcr120`,
+/// PTD, `legacy_wctype`, `lctime`, `decimal`, `scan`/`print`, `integer`,
+/// `numeric`, `calendar`, `validation`, `tasks`, `cancellation`, `cxx`,
+/// `msvcr80..120`, and `msvcr120_app` `WorkItem` / PTD+`0x468` helpers.
+namespace win32_msvcrt_ext
+
+priv fn check(cond: bool, msg: str) {
+    if !cond {
+        dbg(msg.clone())
+        assert false
+    }
+}
+
+priv fn args0() -> win32_crt.Win64Args {
+    win32_crt.Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn args1(a0: u64) -> win32_crt.Win64Args {
+    win32_crt.Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn args2(a0: u64, a1: u64) -> win32_crt.Win64Args {
+    win32_crt.Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64)
+}
+
+priv fn args3(a0: u64, a1: u64, a2: u64) -> win32_crt.Win64Args {
+    win32_crt.Win64Args.from_regs(a0, a1, a2, 0u64, 0u64)
+}
+
+priv fn args4(a0: u64, a1: u64, a2: u64, a3: u64) -> win32_crt.Win64Args {
+    win32_crt.Win64Args.from_regs(a0, a1, a2, a3, 0u64)
+}
+
+priv fn xmm0() -> win32_crt.Win64XmmArgs {
+    win32_crt.Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)?
+}
+
+priv fn free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, 16384u64)).is_ok()
+}
+
+priv fn expect_rax(res: Option<win32_crt.CrtDispatchResult>, label: str) -> u64 {
+    let .Some(r) = res else {
+        dbg("missing dispatch result: $label")
+        assert false
+        return 0u64
+    }
+    let .Some(v) = r.outcome.to_rax() else {
+        dbg("non-return outcome: $label")
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn resolve_fn(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> u64 {
+    let .Ok(t) = try reg.resolve_name(dll, name) else {
+        dbg("failed to resolve $dll!$name")
+        assert false
+        return 0u64
+    }
+    match t {
+        .FnPtr(va) => va
+        _ => {
+            dbg("expected FnPtr for $dll!$name")
+            assert false
+            0u64
+        }
+    }
+}
+
+priv layer StubHost: MsvcrtExtHost {
+    fn current_thread_id() -> u32 { 7u32 }
+    fn get_last_error() -> Option<u32> { .None }
+    fn set_last_error(_code: u32) -> bool { false }
+    fn sleep_ms(_ms: u32) {}
+    fn now_unix_millis() -> i64 { 0i64 }
+    fn tz_offset_seconds() -> i32 { 0 }
+    fn is_dst() -> bool { false }
+    fn fma3_available() -> bool { true }
+    fn sse2_available() -> bool { true }
+    fn numa_highest_node() -> Option<u32> { .Some(0u32) }
+    fn get_show_window_mode() -> i32 { SW_SHOWDEFAULT }
+    fn clear_unhandled_exception_filter() {}
+    fn unhandled_exception_filter(_ep_va: u64) -> i32 { 1 }
+    fn output_debug_w(_text_va: u64) {}
+    fn encode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn fls_alloc() -> Option<u32> { .None }
+    fn fls_get(_slot: u32) -> Option<u64> { .None }
+    fn fls_set(_slot: u32, _val: u64) -> bool { false }
+    fn fs_open(_p: u64, _w: bool, _f: i32, _s: i32, _m: i32) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_fopen(_p: u64, _m: u64, _w: bool, _s: i32) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_freopen(_p: u64, _m: u64, _st: u64, _w: bool) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_commit(_fd: i32) -> i32 { -win32_crt.ENOSYS }
+    fn fs_setmode(_fd: i32, _mode: i32) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_isatty(_fd: i32) -> bool { false }
+    fn fs_access(_p: u64, _w: bool, _m: i32) -> i32 { win32_crt.ENOSYS }
+    fn fs_chdir(_p: u64, _w: bool) -> i32 { win32_crt.ENOSYS }
+    fn fs_pclose(_st: u64) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_file_exists(_path: str) -> bool { false }
+    fn fs_setmaxstdio(_limit: i32) -> Option<i32> { .None }
+    fn console_read_line(_w: bool, _m: u64) -> Option<Vec<u8>> { .None }
+    fn console_write(_b: [u8]) -> Option<bool> { .None }
+    fn stdin_read_line(_m: u64) -> Option<Vec<u8>> { .None }
+    fn spawn_process(_m: i32, _n: str, _a: [str], _he: bool, _e: [str], _p: bool) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn spawn_thread(_e: u64, _a: u64, _s: u32, _su: bool) -> Result<(u64, u32), u32> { .Ok((0x1234u64, 99u32)) }
+    fn close_handle(_h: u64) -> bool { true }
+    fn wait_handle(_h: u64, _t: u32) -> u32 { 0u32 }
+    fn thread_exit_code(_h: u64) -> Option<u32> { .None }
+    fn capture_previous_context(_o: u64) -> bool { false }
+    fn capture_callstack(_o: u64, _s: u32, _c: u32) -> u16 { 0u16 }
+    fn nls_get_string_type_w(_i: u32, _s: u64, _c: i32, _o: u64) -> i32 { 0 }
+    fn nls_lc_map_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn nls_enum_system_locales_ex(_c: u64, _f: u32, _p: u64) -> i32 { 0 }
+    fn nls_get_date_format_ex(_l: u64, _f: u32, _st: u64, _fm: u64, _o: u64, _c: i32) -> i32 { 0 }
+    fn nls_compare_string_ex(_l: u64, _f: u32, _a: u64, _al: i32, _b: u64, _bl: i32) -> i32 { 0 }
+    fn nls_lc_map_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn undname(_m: str, _f: u32) -> Option<str> { .None }
+    fn random_u32() -> Option<u32> { .Some(0xCAFE_BABEu32) }
+    fn etw_register_vc10() -> Result<u64, u32> { .Ok(0x55u64) }
+    fn etw_unregister_vc10(_h: u64) -> u32 { 0u32 }
+    fn etw_trace_vc10(_g: u64, _l: u8, _o: i32) {}
+    fn schedule_chore(_p: u64, _t: u64, _pl: u64) -> bool { false }
+    fn task_context() -> u64 { 1u64 }
+    fn task_scheduler() -> u64 { 1u64 }
+    fn call_guest5(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+    fn set_terminate_handler(_h: u64) -> Option<u64> { .None }
+    fn set_unexpected_handler(_h: u64) -> Option<u64> { .None }
+    fn set_se_translator(_h: u64) -> Option<u64> { .None }
+    fn get_mxcsr() -> Option<u32> { .None }
+    fn set_mxcsr(_v: u32) -> bool { false }
+    fn get_env(_n: str) -> Option<str> { .None }
+    fn set_env(_n: str, _v: str) -> Option<i32> { .None }
+    fn unset_env(_n: str) -> Option<i32> { .None }
+    fn wide_ctype1(_wc: u16) -> Option<u16> { .None }
+}
+
+test "registration_counts_and_msvcr120_app_isolation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        check(st.is_static_page_sealed(), "static page should be sealed PROT_READ")
+        let reg = win32_abi_core.DllRegistry.new()
+        let stats = register_exports(mut reg, st)
+        check(stats.fn_added == TOTAL_NEW_FN_ENTRIES, "fn_added=${stats.fn_added} expected $TOTAL_NEW_FN_ENTRIES")
+        check(stats.data_added == TOTAL_NEW_DATA_ENTRIES, "data_added=${stats.data_added} expected $TOTAL_NEW_DATA_ENTRIES")
+        check(stats.fwd_added == TOTAL_NEW_FWD_ENTRIES, "fwd_added=${stats.fwd_added} expected $TOTAL_NEW_FWD_ENTRIES")
+        check(stats.skipped_existing == 0u64, "skipped_existing should be 0 on empty registry")
+
+        // Exact 8 Store-only exports exist on msvcr120_app.dll and NOT on desktop msvcr120.dll.
+        let store_only: [str; 8] = [
+            "?CaptureCallstack@platform@details@Concurrency@@YAIPAPAXII@Z"
+            "_exit_app"
+            "__crtCloseWinRTThreadHandle"
+            "__crtCreateWinRTThread"
+            "__crtGetCurrentWinRTThread"
+            "__crtGetCurrentWinRTThreadId"
+            "__crtGetExitCodeWinRTThread"
+            "__crtWaitForWinRTThreadExit"
+        ]
+        for i in 0u64..8u64 {
+            let sym = store_only[i]
+            check(reg.contains_direct(MSVCR120_APP_DLL, .Name(sym.clone())), "missing app-only $sym")
+            check(!reg.contains_direct(MSVCR120_DLL, .Name(sym.clone())), "app-only leaked to msvcr120: $sym")
+        }
+
+        // Forwarder on msvcr120_app resolves through msvcr120 to concrete FnPtr.
+        let i10_sym = r"$I10_OUTPUT"
+        let app_i10 = resolve_fn(reg, MSVCR120_APP_DLL, i10_sym)
+        let m120_i10 = resolve_fn(reg, MSVCR120_DLL, i10_sym)
+        check(app_i10 == m120_i10 && is_dispatch_va(app_i10), "msvcr120_app i10 should forward to msvcr120")
+
+        // Omitted 5 concrt140 COM-view factories must remain absent (never faked).
+        check(!reg.contains_direct(MSVCR100_DLL, .Name("?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")), "omitted msvcr100 CreateResourceManager")
+        check(!reg.contains_direct(MSVCR110_DLL, .Name("?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")), "omitted msvcr110 CreateResourceManager")
+        check(!reg.contains_direct(MSVCR120_DLL, .Name("?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")), "omitted msvcr120 CreateResourceManager")
+        check(!reg.contains_direct(MSVCR100_DLL, .Name("?Create@Scheduler@Concurrency@@SAPEAV12@AEBVSchedulerPolicy@2@@Z")), "omitted msvcr100 Scheduler::Create")
+        check(!reg.contains_direct(MSVCR100_DLL, .Name("?Get@CurrentScheduler@Concurrency@@SAPEAVScheduler@2@XZ")), "omitted msvcr100 CurrentScheduler::Get")
+
+        // Re-registering does not duplicate concrete FnPtr/DataPtr entries.
+        let stats2 = register_exports(mut reg, st)
+        check(stats2.fn_added == 0u64 && stats2.data_added == 0u64 && stats2.fwd_added == 0u64, "re-register should be idempotent")
+
+        // Token round-trips and slot names.
+        check(export_name_by_id(0u32) == .Some(r"$I10_OUTPUT"), "slot 0 should be i10_output")
+        check(export_id_by_name(i10_sym) == .Some(0u32), "id for i10_output should be 0")
+        check(export_name_by_id(EXPORT_COUNT.to_u32()).is_none(), "oob id should be None")
+        check(export_token(0u32) == .Some(DISPATCH_BASE), "slot 0 token")
+        check(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 16u64) == .Some(1u32), "slot 1 decode")
+        check(export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + 1u64).is_none(), "unaligned decode")
+
+        // Idempotent destroy.
+        st.destroy()
+        check(st.is_destroyed(), "destroyed flag")
+        check(!st.is_static_page_sealed(), "sealed false after destroy")
+        st.destroy()
+        check(st.is_destroyed(), "second destroy is idempotent")
+    }
+}
+
+test "registration_preserves_win32_crt_concrete_exports" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_crt.register_exports_table(mut reg, 0xFFFF_4352_5400_0000u64, 16u64)
+        let _ = win32_crt.register_msvcr_legacy_data_exports(mut reg, crt)
+        let malloc_before = resolve_fn(reg, MSVCRT_DLL, "malloc")
+        let stats = register_exports(mut reg, st)
+        let malloc_after = resolve_fn(reg, MSVCRT_DLL, "malloc")
+        check(malloc_before == malloc_after, "win32-crt malloc must not be overwritten by default register_exports")
+        check(stats.data_added == TOTAL_NEW_DATA_ENTRIES, "all 58 missing DataPtrs added alongside win32-crt")
+        check(stats.fn_added == TOTAL_NEW_FN_ENTRIES, "all default FnPtrs are disjoint from win32-crt")
+
+        let .Ok(.DataPtr(errlist_va)) = try reg.resolve_name(MSVCRT_DLL, "_sys_errlist") else {
+            assert false
+            return
+        }
+        let msg0_va = g_rd_u64(errlist_va) ?? 0u64
+        check(g_read_cstr_lossy(msg0_va, 64u64) == .Some("No error"), "_sys_errlist[0]")
+        let .Ok(.DataPtr(plat_va)) = try reg.resolve_name(MSVCRT_DLL, "_osplatform") else {
+            assert false
+            return
+        }
+        check((g_rd_u32(plat_va) ?? 0u32) == WIN_OS_PLATFORM, "_osplatform == VER_PLATFORM_WIN32_NT")
+
+        crt.destroy()
+        st.destroy()
+    }
+}
+
+test "data_ptrs_and_legacy_wctype" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let dlist = data_exports(st)
+        check(dlist.len() == 58u64, "exact 58 data exports")
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let .Ok(.DataPtr(wc_old)) = try reg.resolve_name(MSVCRT_DLL, "_wctype") else {
+            assert false
+            return
+        }
+        let .Ok(.DataPtr(wc_120)) = try reg.resolve_name(MSVCR120_DLL, "_wctype") else {
+            assert false
+            return
+        }
+        check(wc_old != wc_120, "distinct _wctype tables")
+        // Index 0 is WEOF; char c sits at index c + 1.
+        let tab_old = g_rd_u16(wc_old + 10u64 * 2u64) ?? 0u16
+        let tab_120 = g_rd_u16(wc_120 + 10u64 * 2u64) ?? 0u16
+        check((tab_old & CT_BLANK) != 0u16, "msvcrt tab has CT_BLANK")
+        check((tab_120 & CT_BLANK) == 0u16, "msvcr120 tab omits CT_BLANK")
+
+        let fn_blank = resolve_fn(reg, MSVCR120_DLL, "iswblank")
+        check(expect_rax(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, fn_blank, args1(9u64)), "iswblank tab") != 0u64, "tab is blank")
+        check(expect_rax(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, fn_blank, args1(32u64)), "iswblank sp") != 0u64, "space is blank")
+        check(expect_rax(dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, fn_blank, args1(65u64)), "iswblank A") == 0u64, "A not blank")
+
+        st.destroy()
+    }
+}
+
+test "decimal_i10_output_and_numeric" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        // 1.5 in x87 80-bit extended: mantissa = 0xC000_0000_0000_0000, exp = 16383 (0x3FFF)
+        let _ = g_wr_u64(page, 0xC000_0000_0000_0000u64)
+        let _ = g_wr_u16(page + 8u64, 0x3FFFu16)
+        let out_va = page + 64u64
+        let rc = i10_output(page, 6, 0, out_va)
+        check(rc == 1, "i10_output finite returns 1")
+        let decpt = g_rd_u16(out_va) ?? 0u16
+        let sign = g_rd_u8(out_va + 2u64) ?? 0u8
+        let dlen = g_rd_u8(out_va + 3u64) ?? 0u8
+        let digits = g_read_cstr_lossy(out_va + 4u64, 32u64) ?? ""
+        check(decpt == 1u16 && sign == 32u8 && dlen == 2u8 && digits == "15", "i10 1.5 got decpt=$decpt len=$dlen digits=$digits")
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+        let s1 = page + 256u64
+        let end1 = page + 320u64
+        let _ = g_write_cstr(s1, "2.5D2")
+        let fn_strtod = resolve_fn(reg, MSVCRT_DLL, "strtod")
+        let .Some(r1) = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_strtod, args2(s1, end1), xmm0()) else {
+            assert false
+            return
+        }
+        check(r1.returns_xmm0 && std.f64.from_bits(r1.xmm0) == 250.0, "2.5D2 == 250.0")
+        check((g_rd_u64(end1) ?? 0u64) == s1 + 5u64, "consumed 5 chars")
+
+        let _ = g_write_cstr(s1, "0x10")
+        let .Some(r2) = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_strtod, args2(s1, end1), xmm0()) else {
+            assert false
+            return
+        }
+        check(std.f64.from_bits(r2.xmm0) == 0.0 && (g_rd_u64(end1) ?? 0u64) == s1 + 1u64, "stops at x in 0x10")
+
+        let fn_stld = resolve_fn(reg, MSVCRT_DLL, "__STRINGTOLD")
+        let ld_out = page + 384u64
+        let _ = g_write_cstr(s1, "1.25")
+        let bad = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_stld, args4(ld_out, end1, s1, 1u64), xmm0()), "stld flags")
+        check(bad == 4u64, "__STRINGTOLD nonzero flags -> 4")
+
+        free_page(page)
+        crt.destroy()
+        st.destroy()
+    }
+}
+
+test "ptd_and_lctime_and_calendar" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+
+        let fn_ptd10 = resolve_fn(reg, MSVCR100_DLL, "_getptd")
+        let fn_ptd11 = resolve_fn(reg, MSVCR110_DLL, "_getptd")
+        let p10 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ptd10, args0(), xmm0()), "getptd 100")
+        check(p10 != 0u64, "ptd10 non-null")
+        check((g_rd_u8(p10 + 0x174u64) ?? 0u8) == 67u8, "vc10 ptd marker 'C' at 0x174")
+        let p11 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ptd11, args0(), xmm0()), "getptd 110")
+        check(p11 != 0u64, "ptd11 non-null")
+        check((g_rd_u16(p11 + 0x164u64) ?? 0u16) == 67u16, "vc11 ptd marker L'C' at 0x164")
+
+        // 1970-01-05 = Mon Jan 05 1970
+        let tm_va = page + 64u64
+        let _ = g_wr_i32(tm_va + 0u64, 9)
+        let _ = g_wr_i32(tm_va + 4u64, 8)
+        let _ = g_wr_i32(tm_va + 8u64, 7)
+        let _ = g_wr_i32(tm_va + 12u64, 5)
+        let _ = g_wr_i32(tm_va + 16u64, 0)
+        let _ = g_wr_i32(tm_va + 20u64, 70)
+        let _ = g_wr_i32(tm_va + 24u64, 1)
+        let _ = g_wr_i32(tm_va + 28u64, 4)
+        let out_va = page + 128u64
+        let fmt_va = page + 256u64
+        let _ = g_write_cstr(fmt_va, "%Y-%m-%d %a")
+        let fn_gt = resolve_fn(reg, MSVCR100_DLL, "_Gettnames")
+        let fn_sf = resolve_fn(reg, MSVCR100_DLL, "_Strftime")
+        let tbl = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_gt, args0(), xmm0()), "Gettnames")
+        check(tbl != 0u64, "Gettnames non-null")
+        let stack = page + 512u64
+        let _ = g_wr_u64(stack, tbl)
+        let sa = win32_crt.Win64Args.from_regs(out_va, 64u64, fmt_va, tm_va, stack)
+        let slen = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_sf, sa, xmm0()), "Strftime")
+        check(slen == 14u64 && g_read_cstr_lossy(out_va, 64u64) == .Some("1970-01-05 Mon"), "Strftime output")
+
+        let fn_asc = resolve_fn(reg, MSVCRT_DLL, "asctime_s")
+        let arc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_asc, args3(out_va, 64u64, tm_va), xmm0()), "asctime_s")
+        check(arc == 0u64 && g_read_cstr_lossy(out_va, 64u64) == .Some("Mon Jan 05 07:08:09 1970\n"), "legacy zero-padded asctime")
+
+        free_page(page)
+        crt.destroy()
+        st.destroy()
+    }
+}
+
+test "print_scan_and_validation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+
+        let out_va = page
+        let fmt_va = page + 128u64
+        let str_va = page + 256u64
+        let stack = page + 384u64
+        let _ = g_write_cstr(fmt_va, r"%2$s=%1$d")
+        let _ = g_write_cstr(str_va, "ans")
+        let _ = g_wr_u64(stack, str_va)
+        let fn_sp = resolve_fn(reg, MSVCR120_DLL, "_sprintf_p")
+        let pa = win32_crt.Win64Args.from_regs(out_va, 64u64, fmt_va, 42u64, stack)
+        let plen = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_sp, pa, xmm0()), "_sprintf_p")
+        check(plen == 6u64 && g_read_cstr_lossy(out_va, 64u64) == .Some("ans=42"), "_sprintf_p output")
+
+        let src_va = page + 512u64
+        let sfmt = page + 576u64
+        let iv_va = page + 640u64
+        let _ = g_write_cstr(src_va, "v=123")
+        let _ = g_write_cstr(sfmt, "v=%d")
+        let fn_sc = resolve_fn(reg, MSVCRT_DLL, "sscanf")
+        let sc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_sc, args3(src_va, sfmt, iv_va), xmm0()), "sscanf")
+        check(sc == 1u64 && (g_rd_i32(iv_va) ?? 0) == 123, "sscanf parsed 123")
+
+        let path_va = page + 1024u64
+        let drv = page + 1152u64
+        let dir = page + 1200u64
+        let fname = page + 1328u64
+        let ext = page + 1456u64
+        let _ = g_write_cstr(path_va, r"C:\dir\sub\file.txt")
+        let sstack = page + 1600u64
+        let _ = g_wr_u64(sstack + 0u64, 64u64)
+        let _ = g_wr_u64(sstack + 8u64, fname)
+        let _ = g_wr_u64(sstack + 16u64, 64u64)
+        let _ = g_wr_u64(sstack + 24u64, ext)
+        let _ = g_wr_u64(sstack + 32u64, 16u64)
+        let fn_split = resolve_fn(reg, MSVCRT_DLL, "_splitpath_s")
+        let spa = win32_crt.Win64Args.from_regs(path_va, drv, 8u64, dir, sstack)
+        let sprc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_split, spa, xmm0()), "_splitpath_s")
+        check(sprc == 0u64, "_splitpath_s rc=0")
+        check(g_read_cstr_lossy(drv, 8u64) == .Some("C:"), "drv")
+        check(g_read_cstr_lossy(dir, 64u64) == .Some(r"\dir\sub\"), "dir")
+        check(g_read_cstr_lossy(fname, 64u64) == .Some("file"), "fname")
+        check(g_read_cstr_lossy(ext, 16u64) == .Some(".txt"), "ext")
+
+        let joined = page + 1700u64
+        let mstack = page + 1850u64
+        let _ = g_wr_u64(mstack + 0u64, fname)
+        let _ = g_wr_u64(mstack + 8u64, ext)
+        let fn_make = resolve_fn(reg, MSVCRT_DLL, "_makepath_s")
+        let mpa = win32_crt.Win64Args.from_regs(joined, 128u64, drv, dir, mstack)
+        let mprc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_make, mpa, xmm0()), "_makepath_s")
+        check(mprc == 0u64 && g_read_cstr_lossy(joined, 128u64) == .Some(r"C:\dir\sub\file.txt"), "_makepath_s round trip")
+
+        let fn_rand = resolve_fn(reg, MSVCRT_DLL, "rand_s")
+        let r_rc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_rand, args1(iv_va), xmm0()), "rand_s")
+        check(r_rc == win32_crt.ENOSYS.to_u64(), "rand_s without host returns ENOSYS")
+
+        free_page(page)
+        crt.destroy()
+        st.destroy()
+    }
+}
+
+test "tasks_cancellation_and_msvcr120_and_app_specifics" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        MsvcrtExtHost.Unavailable,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+
+        let tok_va = page
+        let stc_va = page + 256u64
+        let fn_tok_new = resolve_fn(reg, MSVCR110_DLL, "??0_CancellationTokenState@details@Concurrency@@AEAA@XZ")
+        let fn_tok_cancel = resolve_fn(reg, MSVCR110_DLL, "?_Cancel@_CancellationTokenState@details@Concurrency@@QEAAXXZ")
+        let fn_tok_dtor = resolve_fn(reg, MSVCR110_DLL, "??1_CancellationTokenState@details@Concurrency@@UEAA@XZ")
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_tok_new, args1(tok_va), xmm0()), "tok ctor")
+        check((g_rd_i32(tok_va + 8u64) ?? 0) == 1, "tok refcount 1")
+
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+        let fn_stc_ctor = resolve_fn(reg, MSVCR120_DLL, "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z")
+        let fn_stc_isc = resolve_fn(reg, MSVCR120_DLL, "?_IsCanceling@_StructuredTaskCollection@details@Concurrency@@QEAA_NXZ")
+        let fn_stc_dtor = resolve_fn(reg, MSVCR120_DLL, "??1_StructuredTaskCollection@details@Concurrency@@QEAA@XZ")
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_stc_ctor, args2(stc_va, tok_va), xmm0()), "stc ctor")
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_stc_isc, args1(stc_va), xmm0()), "stc not canceling") == 0u64, "not canceling")
+        let _ = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_tok_cancel, args1(tok_va), xmm0())
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_stc_isc, args1(stc_va), xmm0()), "stc canceling") == 1u64, "canceled via token")
+        let _ = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_stc_dtor, args1(stc_va), xmm0())
+        let _ = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_tok_dtor, args1(tok_va), xmm0())
+
+        let fn_fma = resolve_fn(reg, MSVCR120_DLL, "_set_FMA3_enable")
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_fma, args1(1u64), xmm0()), "set_fma3") == 0u64, "fma3 unavailable -> 0")
+        let fn_pkg = resolve_fn(reg, MSVCR120_DLL, "__crtIsPackagedApp")
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_pkg, args0(), xmm0()), "is_packaged") == 0u64, "not packaged")
+        let fn_osv = resolve_fn(reg, MSVCR100_DLL, "?GetOSVersion@Concurrency@@YA?AW4OSVersion@IResourceManager@1@XZ")
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_osv, args0(), xmm0()), "vc10 osver") == 5u64, "vc10 osver == 5")
+
+        let fn_exit_app = resolve_fn(reg, MSVCR120_APP_DLL, "_exit_app")
+        let .Some(er) = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_exit_app, args0(), xmm0()) else {
+            assert false
+            return
+        }
+        check(er.outcome == .ExitProcess(0u32), "_exit_app -> ExitProcess(0)")
+
+        let s_big = page + 1024u64
+        let _ = g_write_cstr(s_big, "4294967297")
+        let fn_atoi = resolve_fn(reg, MSVCRT_DLL, "atoi")
+        let av = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_atoi, args1(s_big), xmm0()), "legacy atoi")
+        check(av == 1u64, "legacy atoi wraps 2^32+1 -> 1")
+
+        let exc_va = page + 1152u64
+        let fn_ector = resolve_fn(reg, MSVCR120_DLL, "??0exception@std@@QEAA@XZ")
+        let fn_ewhat = resolve_fn(reg, MSVCR120_DLL, "?what@exception@std@@UEBAPEBDXZ")
+        let _ = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ector, args1(exc_va), xmm0()), "exc ctor")
+        let what_va = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ewhat, args1(exc_va), xmm0()), "exc what")
+        check(g_read_cstr_lossy(what_va, 64u64) == .Some("Unknown exception"), "std::exception::what()")
+
+        // msvcr120_app WinRT WorkItem + PTD+0x468 + StubHost FMA3=1.
+        provide { StubHost } {
+            check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_fma, args1(1u64), xmm0()), "fma3 stub") == 1u64, "fma3 enabled via host")
+            let fn_create = resolve_fn(reg, MSVCR120_APP_DLL, "__crtCreateWinRTThread")
+            let fn_cur = resolve_fn(reg, MSVCR120_APP_DLL, "__crtGetCurrentWinRTThread")
+            let fn_cid = resolve_fn(reg, MSVCR120_APP_DLL, "__crtGetCurrentWinRTThreadId")
+            let fn_ec = resolve_fn(reg, MSVCR120_APP_DLL, "__crtGetExitCodeWinRTThread")
+            let fn_close = resolve_fn(reg, MSVCR120_APP_DLL, "__crtCloseWinRTThreadHandle")
+            let fn_ptd12 = resolve_fn(reg, MSVCR120_DLL, "_getptd")
+            let id_out = page + 1400u64
+            let code_out = page + 1408u64
+            let h = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_create, args3(0x401000u64, 0u64, id_out), xmm0()), "winrt create")
+            check(h != 0u64 && (g_rd_u32(id_out) ?? 0u32) == 1u32, "winrt handle and id=1")
+            set_current_winrt_thread(mut st, h)
+            check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_cur, args0(), xmm0()), "winrt cur") == h, "current handle")
+            check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_cid, args0(), xmm0()), "winrt cid") == 1u64, "current id")
+            let p12 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ptd12, args0(), xmm0()), "ptd12")
+            check((g_rd_u64(p12 + 0x468u64) ?? 0u64) == h, "PTD+0x468 mirrors active WorkItem")
+            finish_winrt_thread(mut st, h, 42u32)
+            check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_ec, args2(h, code_out), xmm0()), "winrt ec") == 1u64, "exit code ok")
+            check((g_rd_u32(code_out) ?? 0u32) == 42u32, "exit code == 42")
+            check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, fn_close, args1(h), xmm0()), "winrt close") == 1u64, "close ok")
+        }
+
+        free_page(page)
+        crt.destroy()
+        st.destroy()
+    }
+}

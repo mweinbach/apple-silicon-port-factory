@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/handlers.rs,
+// crates/win32-rt/src/misc/msvcr120.rs, and Wine 12.0-rc2 dlls/msvcrt/except.c
+// (Copyright 2000 Jon Griffiths and the Wine project authors; see THIRD_PARTY_NOTICES.md).
+/// C++ runtime integer-0 handler reset overloads, VC11/VC12 unobserved
+/// exception hooks, `_ValidateRead`/`Write`/`Execute`, `__CxxCallUnwind*`,
+/// `_abnormal_termination`, image-base cells, and `__DestructExceptionObject`.
+namespace win32_msvcrt_ext
+
+priv fn op_set_unobserved(mut st: MsvcrtExtState, slot: u32, handler: u64) -> win32_crt.CrtDispatchResult {
+    let idx = if slot == 0u32 { 0u64 } else { 1u64 }
+    st.unobserved[idx] = handler
+    res_void()
+}
+
+priv fn op_report_unobserved(
+    st: MsvcrtExtState,
+    slot: u32,
+) -> win32_crt.CrtDispatchResult needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let idx = if slot == 0u32 { 0u64 } else { 1u64 }
+    let handler = st.unobserved[idx]
+    if handler != 0u64 {
+        let _ = call_guest5(handler, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    res_ok(raise_fast_fail(FAST_FAIL_INVALID_ARG))
+}
+
+priv fn op_reset_new_int(mut crt: win32_crt.CrtState) -> win32_crt.CrtDispatchResult {
+    res_u64(win32_crt.crt_set_new_handler(mut crt, 0u64))
+}
+
+priv fn op_reset_term_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if literal != 0 { return res_u64(0u64) }
+    if MsvcrtExtHost.set_terminate_handler(0u64) is .Some(prev) { return res_u64(prev) }
+    let prev = st.terminate_fallback
+    st.terminate_fallback = 0u64
+    res_u64(prev)
+}
+
+priv fn op_reset_unexp_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if literal != 0 { return res_u64(0u64) }
+    if MsvcrtExtHost.set_unexpected_handler(0u64) is .Some(prev) { return res_u64(prev) }
+    let prev = st.unexpected_fallback
+    st.unexpected_fallback = 0u64
+    res_u64(prev)
+}
+
+priv fn op_reset_trans_int(mut st: MsvcrtExtState, literal: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if literal != 0 { return res_u64(0u64) }
+    if MsvcrtExtHost.set_se_translator(0u64) is .Some(prev) { return res_u64(prev) }
+    let prev = st.translator_fallback
+    st.translator_fallback = 0u64
+    res_u64(prev)
+}
+
+priv fn op_validate_ptr(ptr: u64) -> win32_crt.CrtDispatchResult {
+    res_i32(if ptr != 0u64 { 1 } else { 0 })
+}
+
+priv fn op_unwind_dtor(
+    cb_va: u64,
+    obj_va: u64,
+) -> win32_crt.CrtDispatchResult needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let _ = call_guest5(cb_va, obj_va, 0u64, 0u64, 0u64, 0u64)
+    res_void()
+}
+
+priv fn op_unwind_vec(
+    cb_va: u64,
+    obj_va: u64,
+    stride: u64,
+    count: u32,
+    dtor_va: u64,
+) -> win32_crt.CrtDispatchResult needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let _ = call_guest5(cb_va, obj_va, stride, count.to_u64(), dtor_va, 0u64)
+    res_void()
+}
+
+priv fn op_abnormal_term(st: MsvcrtExtState) -> win32_crt.CrtDispatchResult {
+    res_i32(st.abnormal_term)
+}
+
+priv fn op_image_base(mut st: MsvcrtExtState, flags: u32, val: u64) -> win32_crt.CrtDispatchResult {
+    match flags {
+        0u32 => res_u64(st.image_base)
+        1u32 => {
+            st.image_base = val
+            res_void()
+        }
+        2u32 => res_u64(st.throw_image_base)
+        _ => {
+            st.throw_image_base = val
+            res_void()
+        }
+    }
+}
+
+priv fn op_destruct_exc_obj(
+    rec_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if rec_va == 0u64 { return res_void() }
+    let code = g_rd_u32(rec_va + 0u64) ?? 0u32
+    let nparams = g_rd_u32(rec_va + 24u64) ?? 0u32
+    if code == 0xE06D_7363u32 && nparams >= 3u32 {
+        let obj_va = g_rd_u64(rec_va + 40u64) ?? 0u64
+        let ti_va = g_rd_u64(rec_va + 48u64) ?? 0u64
+        let base_va = if nparams >= 4u32 { g_rd_u64(rec_va + 56u64) ?? 0u64 } else { 0u64 }
+        win32_crt.crt_cxx_destroy_exception_object(obj_va, ti_va, base_va)
+    }
+    res_void()
+}

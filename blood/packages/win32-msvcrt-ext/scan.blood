@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/scan.rs and Wine 12.0-rc2
+// dlls/msvcrt/scanf.c and scanf.h.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000, 2003 Uwe Bonnes, 2000 Jon Griffiths, 2002 Daniel Gudbjartsson.
+/// Unified Win64 `scanf` dispatcher covering all `pre80` and `vc120` narrow/wide
+/// variants (incl. `pre80` wide `%s`/`%S`, `_s`, `_l`, `_sn*scanf`, `_c*scanf`,
+/// and `v*scanf*`), reusing `win32_crt.crt_stdio_common_vsscanf`/`vswscanf`.
+namespace win32_msvcrt_ext
+
+priv fn op_scan(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let pre80 = (flags & 1u32) != 0u32
+    let vc120 = !pre80
+    let wide = (flags & 2u32) != 0u32
+    let is_va = (flags & 4u32) != 0u32
+    let src_kind = (flags >> 3) & 7u32 // 0=str, 1=strn, 2=stream, 3=stdin, 4=console
+    let secure = (flags & (1u32 << 6)) != 0u32
+    let has_locale = (flags & (1u32 << 7)) != 0u32
+
+    let idx = 0u64
+    let buf_va = 0u64
+    let buf_count = std.u64.MAX
+    let fp_va = 0u64
+    if src_kind == 0u32 {
+        buf_va = win64_arg(a, idx)
+        idx = idx + 1u64
+    } else if src_kind == 1u32 {
+        buf_va = win64_arg(a, idx)
+        buf_count = win64_arg(a, idx + 1u64)
+        idx = idx + 2u64
+    } else if src_kind == 2u32 {
+        fp_va = win64_arg(a, idx)
+        idx = idx + 1u64
+    } else if src_kind == 3u32 {
+        fp_va = win32_crt.crt_acrt_iob_func(mut crt, 0u32)
+    }
+    let fmt_va = win64_arg(a, idx)
+    idx = idx + 1u64
+    let loc_va = 0u64
+    if has_locale {
+        loc_va = win64_arg(a, idx)
+        idx = idx + 1u64
+    }
+    if fmt_va == 0u64 || ((src_kind == 0u32 || src_kind == 1u32) && buf_va == 0u64) || (src_kind == 2u32 && fp_va == 0u64) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+        return res_i32(-1)
+    }
+    let va_ptr = if is_va {
+        win64_arg(a, idx)
+    } else {
+        let fmt_opt = if wide { g_read_wstr_lossy(fmt_va, 65536u64) } else { g_read_cstr_lossy(fmt_va, 65536u64) }
+        let slots = match fmt_opt {
+            .Some(fs) => {
+                let n = estimate_fmt_slots(fs)
+                if secure { n * 2u64 } else { n }
+            }
+            .None => 0u64
+        }
+        materialize_va(st, a, idx, slots)
+    }
+    let opts = 0u64
+    if wide { opts = opts | win32_crt.CRT_SCANF_LEGACY_WIDE_SPECIFIERS }
+    if secure { opts = opts | win32_crt.CRT_SCANF_SECURECRT }
+
+    if src_kind == 2u32 || src_kind == 3u32 || src_kind == 4u32 {
+        let line_opt = if src_kind == 4u32 {
+            MsvcrtExtHost.console_read_line(wide, 4096u64)
+        } else {
+            if win32_crt.resolve_stream_id(crt, fp_va) != .Some(win32_crt.STREAM_STDIN) {
+                let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EBADF)
+                return res_i32(-1)
+            }
+            MsvcrtExtHost.stdin_read_line(4096u64)
+        }
+        let .Some(line) = line_opt else { return res_i32(-1) }
+        let tmp = ext_heap_alloc(mut st, line.len() + 2u64, true)
+        if tmp == 0u64 { return res_i32(-1) }
+        let _ = g_write_bytes(tmp, line.view_of())
+        let rc = if wide {
+            win32_crt.crt_stdio_common_vswscanf(mut crt, opts, tmp, line.len() / 2u64, fmt_va, loc_va, va_ptr)
+        } else {
+            win32_crt.crt_stdio_common_vsscanf(mut crt, opts, tmp, line.len(), fmt_va, loc_va, va_ptr)
+        }
+        ext_heap_free(mut st, tmp)
+        return res_i32(rc)
+    }
+
+    let rc = if wide {
+        win32_crt.crt_stdio_common_vswscanf(mut crt, opts, buf_va, buf_count, fmt_va, loc_va, va_ptr)
+    } else {
+        win32_crt.crt_stdio_common_vsscanf(mut crt, opts, buf_va, buf_count, fmt_va, loc_va, va_ptr)
+    }
+    res_i32(rc)
+}

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/alloc.rs and Wine 12.0-rc2
+// dlls/msvcrt/heap.c, Copyright 2000 Jon Griffiths.
+/// Pre-UCRT C++ allocation (`operator new`/`delete`), `_freea`, per-DLL
+/// `*_crt` retry-with-wait allocators (`MAX_WAIT[5]`), `_heapused`, and
+/// VC8/VC9 `_amblksiz`.
+namespace win32_msvcrt_ext
+
+priv fn op_reset_new_handler(mut crt: win32_crt.CrtState) -> win32_crt.CrtDispatchResult {
+    let _ = win32_crt.crt_set_new_handler(mut crt, 0u64)
+    res_u64(0u64)
+}
+
+priv fn op_operator_new(
+    mut crt: win32_crt.CrtState,
+    size: u64,
+    throwing: bool,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+} {
+    let out = if throwing {
+        win32_crt.crt_operator_new_throwing(mut crt, size)
+    } else {
+        win32_crt.crt_operator_new_msvcrt(mut crt, size)
+    }
+    res_ok(out)
+}
+
+priv fn op_vc_operator_delete_dbg(ptr: u64) -> win32_crt.CrtDispatchResult needs { win32_crt.CrtAllocator } {
+    win32_crt.crt_operator_delete(ptr)
+    res_void()
+}
+
+priv fn op_freea(ptr: u64) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if ptr == 0u64 || ptr < 16u64 {
+        return res_void()
+    }
+    let prefix = ptr - 16u64
+    let marker = g_rd_u32(prefix) ?? 0u32
+    if marker == 0xDDDDu32 {
+        win32_crt.crt_free(prefix)
+    }
+    res_void()
+}
+
+priv fn op_set_max_wait(mut st: MsvcrtExtState, slot: u32, wait: u32) -> win32_crt.CrtDispatchResult {
+    let idx = slot.to_u64()
+    if idx >= 5u64 { return res_u32(0u32) }
+    let prev = st.max_wait[idx]
+    st.max_wait[idx] = wait
+    res_u32(prev)
+}
+
+priv fn retry_crt_alloc(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    slot: u32,
+    kind: u8,
+    p: u64,
+    count: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, MsvcrtExtHost } {
+    let limit = if slot.to_u64() < 5u64 { st.max_wait[slot.to_u64()] } else { 0u32 }
+    if (kind == 2u8 && size == 0u64) || (kind == 3u8 && (count == 0u64 || size == 0u64)) {
+        return if kind == 2u8 {
+            win32_crt.crt_realloc(mut crt, p, size)
+        } else {
+            win32_crt.crt_recalloc(mut crt, p, count, size)
+        }
+    }
+    let delay = 0u32
+    loop {
+        let res = match kind {
+            0u8 => win32_crt.crt_malloc(mut crt, size)
+            1u8 => win32_crt.crt_calloc(mut crt, count, size)
+            2u8 => win32_crt.crt_realloc(mut crt, p, size)
+            _ => win32_crt.crt_recalloc(mut crt, p, count, size)
+        }
+        if res != 0u64 || limit == 0u32 {
+            return res
+        }
+        MsvcrtExtHost.sleep_ms(delay)
+        if delay > std.u32.MAX - 1000u32 {
+            return res
+        }
+        let next = delay + 1000u32
+        if next > limit {
+            return res
+        }
+        delay = next
+    }
+}
+
+priv fn op_heapused(mut crt: win32_crt.CrtState) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOSYS)
+    res_u64(0u64)
+}
+
+priv fn op_p_amblksiz(st: MsvcrtExtState, slot: u32) -> win32_crt.CrtDispatchResult {
+    let idx = if slot == 0u32 { 0u64 } else { 1u64 }
+    res_u64(st.amblksiz_va[idx])
+}
+
+priv fn op_get_amblksiz(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    slot: u32,
+    out_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if out_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let idx = if slot == 0u32 { 0u64 } else { 1u64 }
+    let v = g_rd_u32(st.amblksiz_va[idx]) ?? 16u32
+    let _ = g_wr_u64(out_va, v.to_u64())
+    res_i32(0)
+}
+
+priv fn op_set_amblksiz(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    slot: u32,
+    size: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if size == 0u64 || size > std.u32.MAX.to_u64() {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let idx = if slot == 0u32 { 0u64 } else { 1u64 }
+    let _ = g_wr_u32(st.amblksiz_va[idx], size.to_u32())
+    res_i32(0)
+}

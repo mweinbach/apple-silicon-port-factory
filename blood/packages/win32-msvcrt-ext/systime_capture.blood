@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/{systime,capture}.rs and
+// Wine 12.0-rc2 include/msvcrt/time.h (Copyright 2000 Francois Gouget),
+// dlls/msvcrt/{misc,errno,process}.c (Copyright 1996-2007 Marcus Meissner,
+// Jukka Iivonen, Uwe Bonnes, Jon Griffiths, Hans Leidekker), and
+// dlls/msvcrt/except_x86_64.c (Copyright 2011 Alexandre Julliard).
+// LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// `_getsystime`, MSVCR120 `__crt*` OS/NLS wrappers, `__crtCapturePreviousContext`,
+/// and desktop/Store `Concurrency::details::platform::CaptureCallstack`.
+namespace win32_msvcrt_ext
+
+priv fn op_getsystime(
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    out_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if out_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return res_u32(0u32)
+    }
+    let ms_total = MsvcrtExtHost.now_unix_millis()
+    let secs = ms_total / 1000i64 - MsvcrtExtHost.tz_offset_seconds().to_i64()
+    let dst = if MsvcrtExtHost.is_dst() { 1 } else { 0 }
+    if !unix_to_tm(if secs < 0i64 { 0i64 } else { secs }, true, dst, out_va) {
+        return res_u32(0u32)
+    }
+    let ms = if ms_total >= 0i64 { (ms_total % 1000i64).to_u32() } else { 0u32 }
+    res_u32(ms)
+}
+
+priv fn op_crt_show_window() -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    res_i32(MsvcrtExtHost.get_show_window_mode())
+}
+
+priv fn op_crt_terminate_proc(code: u32) -> win32_crt.CrtDispatchResult {
+    res_ok(.ExitProcess(code))
+}
+
+priv fn op_crt_unhandled_exc(ep_va: u64) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    // Explicitly remove top-level filter before asking the OS (never restores).
+    MsvcrtExtHost.clear_unhandled_exception_filter()
+    res_i32(MsvcrtExtHost.unhandled_exception_filter(ep_va))
+}
+
+priv fn op_crt_enum_locales_ex(cb_va: u64, flags: u32, param: u64) -> win32_crt.CrtDispatchResult needs {
+    MsvcrtExtHost,
+} {
+    res_i32(MsvcrtExtHost.nls_enum_system_locales_ex(cb_va, flags, param))
+}
+
+priv fn op_crt_get_date_fmt_ex(a: win32_crt.Win64Args) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    let loc = a.rcx
+    let flags = low_u32(a.rdx)
+    let st_va = a.r8
+    let fmt = a.r9
+    let out = win64_arg(a, 4u64)
+    let cap = low_i32(win64_arg(a, 5u64))
+    res_i32(MsvcrtExtHost.nls_get_date_format_ex(loc, flags, st_va, fmt, out, cap))
+}
+
+priv fn op_crt_compare_str_ex(a: win32_crt.Win64Args) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    let loc = a.rcx
+    let flags = low_u32(a.rdx)
+    let lhs = a.r8
+    let lhs_len = low_i32(a.r9)
+    let rhs = win64_arg(a, 4u64)
+    let rhs_len = low_i32(win64_arg(a, 5u64))
+    res_i32(MsvcrtExtHost.nls_compare_string_ex(loc, flags, lhs, lhs_len, rhs, rhs_len))
+}
+
+priv fn op_crt_lc_map_str_ex(a: win32_crt.Win64Args) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    let loc = a.rcx
+    let flags = low_u32(a.rdx)
+    let src = a.r8
+    let src_len = low_i32(a.r9)
+    let dst = win64_arg(a, 4u64)
+    let dst_len = low_i32(win64_arg(a, 5u64))
+    res_i32(MsvcrtExtHost.nls_lc_map_string_ex(loc, flags, src, src_len, dst, dst_len))
+}
+
+priv fn op_capture_prev_ctx(out_ctx_va: u64) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if out_ctx_va != 0u64 {
+        let _ = MsvcrtExtHost.capture_previous_context(out_ctx_va)
+    }
+    res_u64(0u64)
+}
+
+/// Desktop (`flags == 0`, returns `u64` widened from `u16`) and Store
+/// (`flags == 1`, returns `u32` widened from `u16`) PPL `CaptureCallstack`.
+priv fn op_capture_callstack(
+    flags: u32,
+    out_va: u64,
+    skip_raw: u64,
+    count_raw: u64,
+) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    let skip = low_u32(skip_raw)
+    let count = low_u32(count_raw)
+    if out_va == 0u64 || count == 0u32 {
+        return if flags != 0u32 { res_u32(0u32) } else { res_u64(0u64) }
+    }
+    let n = MsvcrtExtHost.capture_callstack(out_va, skip, count)
+    if flags != 0u32 { res_u32(n.to_u32()) } else { res_u64(n.to_u64()) }
+}

@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/validation.rs and Wine 12.0-rc2
+// dlls/msvcrt/{dir,errno,file,process}.c, Copyright 1996, 1998 Marcus
+// Meissner, 1996 Jukka Iivonen, 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths,
+// 2004 Eric Pouech, 2004 Juan Lang, 2007 Hans Leidekker and the Wine
+// project authors. See THIRD_PARTY_NOTICES.md.
+
+/// Win64 legacy CRT stream, open, path (`_splitpath*`, `_makepath*`,
+/// `_access*`, `_searchenv*`), `_umask_s`, `fread_s`, `gets*`, `puts*`,
+/// `fputc*`, `fputs*`, and secure error-message (`strerror_s`, `_strerror_s`,
+/// `_wcserror_s`, `__wcserror_s`) validation and implementations.
+namespace win32_msvcrt_ext
+
+priv fn val_bad(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    err: i32,
+) -> Option<win32_crt.CrtCallOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let _ = win32_crt.crt_set_errno(mut crt, err)
+    dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64)
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=_commit,1=_setmode,2=fclose,3=_pclose,4=setvbuf,5=setbuf,6=fflush.
+priv fn op_val_stream(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    if sub == 0u32 { // _commit
+        let fd = low_i32(a.rcx)
+        if fd < 0 {
+            if val_bad(mut crt, vc, win32_crt.EBADF) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        let rc = MsvcrtExtHost.fs_commit(fd)
+        if rc < 0 {
+            let _ = win32_crt.crt_set_errno(mut crt, -rc)
+            return res_i32(-1)
+        }
+        return res_i32(0)
+    }
+    if sub == 1u32 { // _setmode
+        let fd = low_i32(a.rcx)
+        let mode = low_i32(a.rdx)
+        let ok_mode = mode == O_TEXT || mode == O_BINARY || mode == O_WTEXT || mode == O_U16TEXT || mode == O_U8TEXT
+        if fd < 0 || !ok_mode {
+            let err = if fd < 0 { win32_crt.EBADF } else { win32_crt.EINVAL }
+            if val_bad(mut crt, vc, err) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        match MsvcrtExtHost.fs_setmode(fd, mode) {
+            .Ok(old) => {
+                // Legacy CRTs report O_WTEXT for all Unicode translations.
+                let mapped = if old == O_U8TEXT || old == O_U16TEXT { O_WTEXT } else { old }
+                return res_i32(mapped)
+            }
+            .Err(err) => {
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_i32(-1)
+            }
+        }
+    }
+    if sub == 2u32 { // fclose
+        let stream = a.rcx
+        if stream == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        return res_i32(win32_crt.crt_fclose(mut crt, stream))
+    }
+    if sub == 3u32 { // _pclose
+        let stream = a.rcx
+        if stream == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        match MsvcrtExtHost.fs_pclose(stream) {
+            .Ok(rc) => return res_i32(rc)
+            .Err(err) => {
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_i32(-1)
+            }
+        }
+    }
+    if sub == 4u32 || sub == 5u32 { // setvbuf / setbuf
+        let stream = a.rcx
+        let buf = a.rdx
+        let mode = if sub == 5u32 { if buf == 0u64 { 4 } else { 0 } } else { low_i32(a.r8) }
+        let size = if sub == 5u32 { if buf == 0u64 { 0u64 } else { 512u64 } } else { a.r9 }
+        if stream == 0u64 || (mode != 0 && mode != 4 && mode != 64) {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return if sub == 5u32 { res_void() } else { res_i32(-1) }
+        }
+        let rc = win32_crt.crt_setvbuf(mut crt, stream, buf, mode, size)
+        return if sub == 5u32 { res_void() } else { res_i32(rc) }
+    }
+    // sub == 6: fflush
+    let _ = st.maxstdio
+    res_i32(win32_crt.crt_fflush(mut crt, a.rcx))
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=_sopen_s,1=_wsopen_s,2=_fsopen,3=_wfsopen,
+/// 4=fopen,5=_wfopen,6=fopen_s,7=_wfopen_s,8=freopen,9=_wfreopen,10=freopen_s,11=_wfreopen_s.
+priv fn op_val_open(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    let wide = (sub & 1u32) != 0u32
+    if sub == 0u32 || sub == 1u32 { // _sopen_s / _wsopen_s
+        let fd_out = a.rcx
+        let p_va = a.rdx
+        let oflags = low_i32(a.r8)
+        let share = low_i32(a.r9)
+        let pmode = low_i32(win64_arg(a, 4u64))
+        if fd_out != 0u64 { let _ = g_wr_i32(fd_out, -1) }
+        if fd_out == 0u64 || p_va == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(win32_crt.EINVAL)
+        }
+        match MsvcrtExtHost.fs_open(p_va, wide, oflags, share, pmode) {
+            .Ok(fd) => {
+                let _ = g_wr_i32(fd_out, fd)
+                return res_i32(0)
+            }
+            .Err(err) => {
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_i32(err)
+            }
+        }
+    }
+    if sub == 2u32 || sub == 3u32 || sub == 4u32 || sub == 5u32 { // _fsopen / fopen
+        let p_va = a.rcx
+        let m_va = a.rdx
+        let share = if sub <= 3u32 { low_i32(a.r8) } else { SH_DENYNO }
+        if p_va == 0u64 || m_va == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_u64(0u64)
+        }
+        match MsvcrtExtHost.fs_fopen(p_va, m_va, wide, share) {
+            .Ok(f) => return res_u64(f)
+            .Err(err) => {
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_u64(0u64)
+            }
+        }
+    }
+    if sub == 6u32 || sub == 7u32 { // fopen_s / _wfopen_s
+        let out_va = a.rcx
+        let p_va = a.rdx
+        let m_va = a.r8
+        if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(win32_crt.EINVAL)
+        }
+        match MsvcrtExtHost.fs_fopen(p_va, m_va, wide, SH_SECURE) {
+            .Ok(f) => {
+                let _ = g_wr_u64(out_va, f)
+                return res_i32(0)
+            }
+            .Err(err) => {
+                let _ = g_wr_u64(out_va, 0u64)
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_i32(err)
+            }
+        }
+    }
+    if sub == 8u32 || sub == 9u32 { // freopen / _wfreopen
+        let p_va = a.rcx
+        let m_va = a.rdx
+        let st_va = a.r8
+        if p_va == 0u64 || m_va == 0u64 || st_va == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_u64(0u64)
+        }
+        match MsvcrtExtHost.fs_freopen(p_va, m_va, st_va, wide) {
+            .Ok(f) => return res_u64(f)
+            .Err(err) => {
+                let _ = win32_crt.crt_set_errno(mut crt, err)
+                return res_u64(0u64)
+            }
+        }
+    }
+    // 10/11: freopen_s / _wfreopen_s
+    let out_va = a.rcx
+    let p_va = a.rdx
+    let m_va = a.r8
+    let st_va = a.r9
+    let empty_path = p_va != 0u64 && sec_rd_u(p_va, 0u64, wide) == 0u16
+    if out_va == 0u64 || p_va == 0u64 || m_va == 0u64 || st_va == 0u64 || empty_path {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    match MsvcrtExtHost.fs_freopen(p_va, m_va, st_va, wide) {
+        .Ok(f) => {
+            let _ = g_wr_u64(out_va, f)
+            return res_i32(0)
+        }
+        .Err(err) => {
+            let _ = g_wr_u64(out_va, 0u64)
+            let _ = win32_crt.crt_set_errno(mut crt, err)
+            return res_i32(err)
+        }
+    }
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=puts,1=_putws,2=fputc,3=fputwc,4=fputs,5=fputws.
+priv fn op_val_put(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    if sub == 0u32 { // puts
+        if a.rcx == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        return res_i32(win32_crt.crt_puts(mut crt, a.rcx))
+    }
+    if sub == 1u32 { // _putws
+        if a.rcx == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(WEOF_U16.to_i32())
+        }
+        let s = g_read_wstr_lossy(a.rcx, win32_crt.MAX_STR_SCAN) ?? ""
+        let raw: [u8] = s
+        let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, raw)
+        let nl: [u8; 1] = [10u8]
+        let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, nl)
+        return res_i32(0)
+    }
+    if sub == 2u32 { // fputc
+        if a.rdx == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        return res_i32(win32_crt.crt_fputc(mut crt, low_i32(a.rcx), a.rdx))
+    }
+    if sub == 3u32 { // fputwc
+        if a.rdx == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_u32(WEOF_U16.to_u32())
+        }
+        return res_u32(win32_crt.crt_fputwc(mut crt, low_u16(a.rcx), a.rdx).to_u32())
+    }
+    if sub == 4u32 { // fputs
+        if a.rcx == 0u64 || a.rdx == 0u64 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(-1)
+        }
+        return res_i32(win32_crt.crt_fputs(mut crt, a.rcx, a.rdx))
+    }
+    // fputws
+    if a.rcx == 0u64 || a.rdx == 0u64 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_i32(-1)
+    }
+    let s = g_read_wstr_lossy(a.rcx, win32_crt.MAX_STR_SCAN) ?? ""
+    let .Some(sid) = win32_crt.resolve_stream_id(crt, a.rdx) else {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_i32(-1)
+    }
+    let raw: [u8] = s
+    let _ = win32_crt.CrtStdio.write(sid, raw)
+    res_i32(0)
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=gets,1=gets_s,2=_getws,3=_getws_s.
+priv fn op_val_gets(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    buf_va: u64,
+    size_in: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    let secure = (sub & 1u32) != 0u32
+    let wide = sub >= 2u32
+    let cap = if secure { size_in } else { std.u64.MAX }
+    if buf_va == 0u64 || cap == 0u64 || (secure && cap > 0x7FFF_FFFFu64) {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_u64(0u64)
+    }
+    let .Some(line) = MsvcrtExtHost.stdin_read_line(if cap > 65536u64 { 65536u64 } else { cap }) else {
+        return res_u64(0u64)
+    }
+    let n = line.len()
+    if n >= cap {
+        sec_write_zero_unit(buf_va, wide)
+        if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+        return res_u64(0u64)
+    }
+    for i in 0u64..n {
+        sec_wr_u(buf_va, i, wide, line[i].to_u16())
+    }
+    sec_wr_u(buf_va, n, wide, 0u16)
+    res_u64(buf_va)
+}
+
+priv fn op_val_fread_s(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let dst = a.rcx
+    let cap = a.rdx
+    let size = a.r8
+    let count = a.r9
+    let stream = win64_arg(a, 4u64)
+    if size == 0u64 || count == 0u64 { return res_u64(0u64) }
+    if dst == 0u64 || stream == 0u64 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_u64(0u64)
+    }
+    let .Some(total) = checked_mul64(size, count) else {
+        let _ = g_zero(dst, if cap > 0x1000_0000u64 { 0u64 } else { cap })
+        if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+        return res_u64(0u64)
+    }
+    if total > cap {
+        let _ = g_zero(dst, cap)
+        if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+        return res_u64(0u64)
+    }
+    res_u64(win32_crt.crt_fread(mut crt, dst, size, count, stream))
+}
+
+priv fn op_val_umask_s(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    mask: i32,
+    old_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if old_va == 0u64 || (mask.cast_unsigned() & (0xFFFF_FFFFu32 ^ 0x180u32)) != 0u32 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let _ = g_wr_i32(old_va, st.umask_val)
+    st.umask_val = mask & 0x180
+    res_i32(0)
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=_access,1=_access_s,2=_waccess,3=_waccess_s,
+/// 4=_searchenv,5=_searchenv_s,6=_wsearchenv,7=_wsearchenv_s.
+priv fn op_val_path(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    if sub <= 3u32 {
+        let wide = sub >= 2u32
+        let secure = (sub & 1u32) != 0u32
+        let name_va = a.rcx
+        let mode = low_i32(a.rdx)
+        if name_va == 0u64 || (mode.cast_unsigned() & (0xFFFF_FFFFu32 ^ 6u32)) != 0u32 {
+            if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+            return res_i32(if secure { win32_crt.EINVAL } else { -1 })
+        }
+        let err = MsvcrtExtHost.fs_access(name_va, wide, mode)
+        if err == 0 { return res_i32(0) }
+        let _ = win32_crt.crt_set_errno(mut crt, err)
+        return res_i32(if secure { err } else { -1 })
+    }
+    // _searchenv*
+    let wide = sub >= 6u32
+    let secure = (sub & 1u32) != 0u32
+    let file_va = a.rcx
+    let key_va = a.rdx
+    let out_va = a.r8
+    let cap = if secure { a.r9 } else { 260u64 }
+    if file_va == 0u64 || out_va == 0u64 || cap == 0u64 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return if secure { res_i32(win32_crt.EINVAL) } else { res_void() }
+    }
+    sec_write_zero_unit(out_va, wide)
+    let fname = if wide {
+        g_read_wstr_lossy(file_va, 32768u64) ?? ""
+    } else {
+        g_read_cstr_lossy(file_va, 32768u64) ?? ""
+    }
+    if fname.is_empty() {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOENT)
+        return if secure { res_i32(win32_crt.ENOENT) } else { res_void() }
+    }
+    let found: Option<str> = if MsvcrtExtHost.fs_file_exists(fname) {
+        .Some(fname.clone())
+    } else {
+        if wide { ensure_wide_env_init(mut st) }
+        let kname = if key_va == 0u64 {
+            ""
+        } else if wide {
+            g_read_wstr_lossy(key_va, 4096u64) ?? ""
+        } else {
+            g_read_cstr_lossy(key_va, 4096u64) ?? ""
+        }
+        let hit: Option<str> = .None
+        if !kname.is_empty() {
+            if lookup_env_str(st, mut crt, kname) is .Some(plist) {
+                let parts = plist.split(";")
+                for i in 0u64..parts.len() {
+                    let dir = parts[i]
+                    if dir.is_empty() { continue }
+                    let cand = dir.clone()
+                    if !cand.ends_with("\\") && !cand.ends_with("/") { cand.push("\\") }
+                    cand.push(fname)
+                    if MsvcrtExtHost.fs_file_exists(cand) {
+                        hit = .Some(move cand)
+                        break
+                    }
+                }
+            }
+        }
+        move hit
+    }
+    let .Some(res_path) = found else {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOENT)
+        return if secure { res_i32(win32_crt.ENOENT) } else { res_void() }
+    }
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16le_z(res_path)
+        if units.len() / 2u64 > cap {
+            if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+            return if secure { res_i32(win32_crt.ERANGE) } else { res_void() }
+        }
+        let _ = g_write_bytes(out_va, units.view_of())
+    } else {
+        let raw: [u8] = res_path
+        if raw.len() + 1u64 > cap {
+            if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+            return if secure { res_i32(win32_crt.ERANGE) } else { res_void() }
+        }
+        let _ = g_write_cstr(out_va, res_path)
+    }
+    if secure { res_i32(0) } else { res_void() }
+}
+
+priv fn splitpath_write_part(dst: u64, cap: u64, wide: bool, src: [u16], start: u64, end: u64, truncate: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if dst == 0u64 { return true }
+    let n = end - start
+    let write_n = if n >= cap {
+        if truncate { if cap > 0u64 { cap - 1u64 } else { 0u64 } } else { return false }
+    } else {
+        n
+    }
+    for i in 0u64..write_n {
+        sec_wr_u(dst, i, wide, src[start + i])
+    }
+    if cap > 0u64 { sec_wr_u(dst, write_n, wide, 0u16) }
+    true
+}
+
+/// `_splitpath*` (`flags`: bit0=vc, bit1=wide, bit2=secure).
+priv fn op_val_splitpath(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let secure = (flags & 4u32) != 0u32
+    let p_va = a.rcx
+    let d_va = a.rdx
+    let d_cap = if secure { a.r8 } else { 3u64 }
+    let dir_va = if secure { a.r9 } else { a.r8 }
+    let dir_cap = if secure { win64_arg(a, 4u64) } else { 256u64 }
+    let fn_va = if secure { win64_arg(a, 5u64) } else { a.r9 }
+    let fn_cap = if secure { win64_arg(a, 6u64) } else { 256u64 }
+    let ext_va = if secure { win64_arg(a, 7u64) } else { win64_arg(a, 4u64) }
+    let ext_cap = if secure { win64_arg(a, 8u64) } else { 256u64 }
+
+    if secure {
+        let bad = p_va == 0u64
+            || (d_va != 0u64 && d_cap == 0u64) || (d_va == 0u64 && d_cap != 0u64)
+            || (dir_va != 0u64 && dir_cap == 0u64) || (dir_va == 0u64 && dir_cap != 0u64)
+            || (fn_va != 0u64 && fn_cap == 0u64) || (fn_va == 0u64 && fn_cap != 0u64)
+            || (ext_va != 0u64 && ext_cap == 0u64) || (ext_va == 0u64 && ext_cap != 0u64)
+        if bad {
+            if d_va != 0u64 && d_cap > 0u64 { sec_write_zero_unit(d_va, wide) }
+            if dir_va != 0u64 && dir_cap > 0u64 { sec_write_zero_unit(dir_va, wide) }
+            if fn_va != 0u64 && fn_cap > 0u64 { sec_write_zero_unit(fn_va, wide) }
+            if ext_va != 0u64 && ext_cap > 0u64 { sec_write_zero_unit(ext_va, wide) }
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            if vc {
+                if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                    return res_ok(out)
+                }
+            }
+            return res_i32(win32_crt.EINVAL)
+        }
+    } else if p_va == 0u64 {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return res_void()
+    }
+
+    let units: Vec<u16> = Vec.new()
+    let i = 0u64
+    loop {
+        let u = sec_rd_u(p_va, i, wide)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+        if i > 65536u64 { break }
+    }
+    let len = units.len()
+    let drv_end = if len >= 2u64 && units[1] == 58u16 { 2u64 } else { 0u64 }
+    let dir_end = drv_end
+    for k in drv_end..len {
+        let c = units[k]
+        if c == 92u16 || c == 47u16 { dir_end = k + 1u64 }
+    }
+    let ext_start = len
+    let k = len
+    while k > dir_end {
+        k -= 1u64
+        if units[k] == 46u16 {
+            ext_start = k
+            break
+        }
+    }
+    let view = units.view_of()
+    let ok = splitpath_write_part(d_va, d_cap, wide, view, 0u64, drv_end, !secure)
+        && splitpath_write_part(dir_va, dir_cap, wide, view, drv_end, dir_end, !secure)
+        && splitpath_write_part(fn_va, fn_cap, wide, view, dir_end, ext_start, !secure)
+        && splitpath_write_part(ext_va, ext_cap, wide, view, ext_start, len, !secure)
+    if !ok {
+        if d_va != 0u64 && d_cap > 0u64 { sec_write_zero_unit(d_va, wide) }
+        if dir_va != 0u64 && dir_cap > 0u64 { sec_write_zero_unit(dir_va, wide) }
+        if fn_va != 0u64 && fn_cap > 0u64 { sec_write_zero_unit(fn_va, wide) }
+        if ext_va != 0u64 && ext_cap > 0u64 { sec_write_zero_unit(ext_va, wide) }
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        if vc {
+            if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+        }
+        return res_i32(win32_crt.ERANGE)
+    }
+    if secure { res_i32(0) } else { res_void() }
+}
+
+priv fn append_guest_units(mut out: Vec<u16>, va: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let i = 0u64
+    loop {
+        let u = sec_rd_u(va, i, wide)
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+        if i > 65536u64 { break }
+    }
+}
+
+/// `_makepath*` (`flags`: bit0=vc, bit1=wide, bit2=secure).
+priv fn op_val_makepath(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let secure = (flags & 4u32) != 0u32
+    let out_va = a.rcx
+    let cap = if secure { a.rdx } else { std.u64.MAX }
+    let drv_va = if secure { a.r8 } else { a.rdx }
+    let dir_va = if secure { a.r9 } else { a.r8 }
+    let fn_va = if secure { win64_arg(a, 4u64) } else { a.r9 }
+    let ext_va = if secure { win64_arg(a, 5u64) } else { win64_arg(a, 4u64) }
+
+    if out_va == 0u64 || (secure && cap == 0u64) {
+        if val_bad(mut crt, vc, win32_crt.EINVAL) is .Some(out) { return res_ok(out) }
+        return if secure { res_i32(win32_crt.EINVAL) } else { res_void() }
+    }
+    let buf: Vec<u16> = Vec.new()
+    if drv_va != 0u64 {
+        let d0 = sec_rd_u(drv_va, 0u64, wide)
+        if d0 != 0u16 {
+            buf.push(d0)
+            buf.push(58u16) // ':'
+        }
+    }
+    if dir_va != 0u64 {
+        let before = buf.len()
+        append_guest_units(mut buf, dir_va, wide)
+        if buf.len() > before {
+            let last = buf[buf.len() - 1u64]
+            if last != 92u16 && last != 47u16 {
+                buf.push(92u16) // '\\'
+            }
+        }
+    }
+    append_guest_units(mut buf, fn_va, wide)
+    if ext_va != 0u64 {
+        let e0 = sec_rd_u(ext_va, 0u64, wide)
+        if e0 != 0u16 {
+            if e0 != 46u16 { buf.push(46u16) } // '.'
+            append_guest_units(mut buf, ext_va, wide)
+        }
+    }
+    if buf.len() + 1u64 > cap {
+        sec_write_zero_unit(out_va, wide)
+        if val_bad(mut crt, vc, win32_crt.ERANGE) is .Some(out) { return res_ok(out) }
+        return if secure { res_i32(win32_crt.ERANGE) } else { res_void() }
+    }
+    for i in 0u64..buf.len() {
+        sec_wr_u(out_va, i, wide, buf[i])
+    }
+    sec_wr_u(out_va, buf.len(), wide, 0u16)
+    if secure { res_i32(0) } else { res_void() }
+}
+
+priv fn write_trunc_str(out_va: u64, cap: u64, wide: bool, text: str) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || cap == 0u64 { return }
+    let raw: [u8] = text
+    let n = if raw.len() >= cap { cap - 1u64 } else { raw.len() }
+    for i in 0u64..n {
+        sec_wr_u(out_va, i, wide, raw[i].to_u16())
+    }
+    sec_wr_u(out_va, n, wide, 0u16)
+}
+
+/// `flags`: bit0=vc, sub=(flags>>1): 0=strerror_s,1=_wcserror_s,2=__wcserror_s,3=_strerror_s.
+priv fn op_val_errstr(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    out_va: u64,
+    size: u64,
+    arg3: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let sub = flags >> 1u32
+    let wide = sub == 1u32 || sub == 2u32
+    if out_va == 0u64 || size == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if vc || sub != 0u32 {
+            if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+                return res_ok(out)
+            }
+        }
+        return res_i32(win32_crt.EINVAL)
+    }
+    if sub == 0u32 || sub == 1u32 {
+        let msg = errno_message(low_i32(arg3))
+        write_trunc_str(out_va, size, wide, msg)
+        return res_i32(0)
+    }
+    // _strerror_s / __wcserror_s: optional prefix (max 94 chars) read BEFORE writing.
+    let prefix = if arg3 == 0u64 {
+        ""
+    } else if wide {
+        g_read_wstr_lossy(arg3, 94u64) ?? ""
+    } else {
+        g_read_cstr_lossy(arg3, 94u64) ?? ""
+    }
+    let err_va = win32_crt.crt_errno(mut crt)
+    let cur_err = g_rd_i32(err_va) ?? 0
+    let msg = errno_message(cur_err)
+    let full = if prefix.is_empty() {
+        "$msg\n"
+    } else {
+        "$prefix: $msg\n"
+    }
+    write_trunc_str(out_va, size, wide, full)
+    res_i32(0)
+}

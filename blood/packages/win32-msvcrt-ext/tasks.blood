@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/tasks.rs and Wine 12.0-rc2
+// dlls/msvcrt/concurrency.c, Copyright 2017 Piotr Caban, and
+// dlls/msvcr120/tests/msvcr120.c, Copyright 2014 Yifu Wang for ESRI.
+// LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// `_StructuredTaskCollection` (VC10 & VC11/12 layouts), `_Cancellation_beacon`,
+/// `_UnrealizedChore::_CheckTaskCollection`, and VC10 `_TaskCollection` ctor.
+namespace win32_msvcrt_ext
+
+priv const TASK_CANCELLED_BIT: u64 = 2u64
+priv const TASK_INITIAL: i32 = -0x7FFF_FFFF - 1
+priv const TASK_COMPLETED: i32 = 1
+priv const TASK_CANCELED: i32 = 2
+priv const COLLECTION_SIZE: u64 = 56u64
+priv const VC10_TC_SIZE: u64 = 192u64
+
+priv fn progress_off(is_vc10: bool) -> u64 {
+    if is_vc10 { 16u64 } else { 24u64 }
+}
+
+priv fn task_current(st: MsvcrtExtState) -> u64 {
+    let n = st.task_active_stack.len()
+    if n == 0u64 { return 0u64 }
+    let (c, _) = st.task_active_stack[n - 1u64]
+    c
+}
+
+priv fn task_on_stack(st: MsvcrtExtState, coll: u64) -> bool {
+    for i in 0u64..st.task_active_stack.len() {
+        let (c, _) = st.task_active_stack[i]
+        if c == coll { return true }
+    }
+    false
+}
+
+priv fn task_is_vc10(st: MsvcrtExtState, coll: u64) -> bool {
+    if st.task_unstructured.lookup(coll) is .Some(g) { return g.is_vc10 }
+    if st.task_groups.get_view(coll) is .Some(g) { return g.is_vc10 }
+    false
+}
+
+priv fn task_cancelled_at(is_vc10: bool, coll: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if coll == 0u64 { return false }
+    let p = coll + progress_off(is_vc10)
+    ((g_rd_u64(p + 16u64) ?? 0u64) & TASK_CANCELLED_BIT) != 0u64
+}
+
+priv fn task_set_context_once(is_vc10: bool, coll: u64, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    let p = coll + progress_off(is_vc10)
+    if (g_rd_u64(p) ?? 0u64) == 0u64 {
+        let _ = g_wr_u64(p, ctx)
+    }
+}
+
+priv fn vec_contains_u64(xs: [u64], v: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn vec_remove_u64(move xs: Vec<u64>, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..xs.len() {
+        if xs[i] != v { out.push(xs[i]) }
+    }
+    move out
+}
+
+priv fn task_retire_group(mut st: MsvcrtExtState, key: u64) {
+    if st.task_groups.remove(key).is_none() { return }
+    let keys: Vec<u64> = Vec.new()
+    let kv = st.task_groups.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.task_groups.remove(k) is .Some(g) {
+            let np = vec_remove_u64(move g.parents, key)
+            st.task_groups.insert(k, TaskGroupRec { is_vc10: g.is_vc10, parents: move np, users: g.users })
+        }
+    }
+}
+
+priv fn task_leave_group(mut st: MsvcrtExtState, key: u64) {
+    if st.task_groups.remove(key) is .Some(g) {
+        if g.users > 1u64 {
+            st.task_groups.insert(key, TaskGroupRec { is_vc10: g.is_vc10, parents: move g.parents, users: g.users - 1u64 })
+        } else {
+            let keys: Vec<u64> = Vec.new()
+            let kv = st.task_groups.keys_view()
+            for i in 0u64..kv.len() { keys.push(kv[i]) }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if st.task_groups.remove(k) is .Some(ch) {
+                    let np = vec_remove_u64(move ch.parents, key)
+                    st.task_groups.insert(k, TaskGroupRec { is_vc10: ch.is_vc10, parents: move np, users: ch.users })
+                }
+            }
+        }
+    }
+}
+
+priv fn task_finish_job(mut st: MsvcrtExtState, job: TaskJob) needs { port_guest_mem.GuestMemSys } {
+    if job.chore != 0u64 {
+        let _ = st.task_by_chore.remove(job.chore)
+        let _ = g_wr_u64(job.chore + 16u64, 0u64)
+    }
+    let p = job.collection + progress_off(job.is_vc10)
+    let done = g_rd_i32(p + 12u64) ?? 0
+    let next = if done == TASK_INITIAL { 1 } else if done < 0x7FFF_FFFF { done + 1 } else { done }
+    let _ = g_wr_i32(p + 12u64, next)
+}
+
+priv fn task_cancel_at(
+    mut st: MsvcrtExtState,
+    coll: u64,
+    ctx: u64,
+    is_vc10: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    task_set_context_once(is_vc10, coll, ctx)
+    let affected: Vec<u64> = Vec.new()
+    affected.push(coll)
+    loop {
+        let before = affected.len()
+        let kv = st.task_groups.keys_view()
+        for i in 0u64..kv.len() {
+            let k = kv[i]
+            if vec_contains_u64(affected.view_of(), k) { continue }
+            if st.task_groups.get_view(k) is .Some(g) {
+                for j in 0u64..g.parents.len() {
+                    if vec_contains_u64(affected.view_of(), g.parents[j]) {
+                        affected.push(k)
+                        break
+                    }
+                }
+            }
+        }
+        if affected.len() == before { break }
+    }
+    for i in 0u64..affected.len() {
+        let key = affected[i]
+        let member_vc10 = if key == coll { is_vc10 } else { task_is_vc10(st, key) }
+        let p = key + progress_off(member_vc10)
+        let bits = g_rd_u64(p + 16u64) ?? 0u64
+        if (bits & TASK_CANCELLED_BIT) == 0u64 {
+            let _ = g_wr_u64(p + 16u64, bits | TASK_CANCELLED_BIT)
+            let bkeys: Vec<u64> = Vec.new()
+            let bv = st.task_beacons.keys_view()
+            for bi in 0u64..bv.len() { bkeys.push(bv[bi]) }
+            for bi in 0u64..bkeys.len() {
+                if st.task_beacons.lookup(bkeys[bi]) is .Some(brec) {
+                    if brec.collection == key && brec.signal_va != 0u64 {
+                        let cur = g_rd_i32(brec.signal_va) ?? 0
+                        let _ = g_wr_i32(brec.signal_va, cur + 1)
+                    }
+                }
+            }
+        }
+    }
+    // Retire unstarted queued jobs in affected collections.
+    let jkeys: Vec<u64> = Vec.new()
+    let jv = st.task_jobs.keys_view()
+    for i in 0u64..jv.len() { jkeys.push(jv[i]) }
+    for i in 0u64..jkeys.len() {
+        let ticket = jkeys[i]
+        if st.task_jobs.lookup(ticket) is .Some(job) {
+            if !job.started && vec_contains_u64(affected.view_of(), job.collection) {
+                let _ = st.task_jobs.remove(ticket)
+                task_finish_job(mut st, job)
+                task_leave_group(mut st, job.collection)
+            }
+        }
+    }
+}
+
+priv fn tasks_cancel_from_token(mut st: MsvcrtExtState, token: u64) needs { port_guest_mem.GuestMemSys } {
+    let keys: Vec<u64> = Vec.new()
+    let uv = st.task_unstructured.keys_view()
+    for i in 0u64..uv.len() { keys.push(uv[i]) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.task_unstructured.lookup(k) is .Some(g) {
+            if g.token == token {
+                st.task_unstructured.insert(k, UnstructuredGroup {
+                    is_vc10: g.is_vc10
+                    token: g.token
+                    token_cancelled: true
+                })
+                task_cancel_at(mut st, k, 0u64, g.is_vc10)
+            }
+        }
+    }
+}
+
+priv fn task_enter_group(
+    mut st: MsvcrtExtState,
+    coll: u64,
+    ctx: u64,
+    is_vc10: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if task_cancelled_at(is_vc10, coll) { return false }
+    let outer = task_current(st)
+    let inherit = outer != 0u64
+        && outer != coll
+        && st.task_groups.contains(outer)
+        && (is_vc10 || (g_rd_u64(coll + 16u64) ?? 0u64) == 0u64)
+    if inherit && task_cancelled_at(task_is_vc10(st, outer), outer) {
+        task_cancel_at(mut st, coll, ctx, is_vc10)
+        return false
+    }
+    if st.task_groups.remove(coll) is .Some(g) {
+        let ps = move g.parents
+        if inherit && !vec_contains_u64(ps.view_of(), outer) { ps.push(outer) }
+        st.task_groups.insert(coll, TaskGroupRec { is_vc10, parents: move ps, users: g.users + 1u64 })
+    } else {
+        let ps: Vec<u64> = Vec.new()
+        if inherit { ps.push(outer) }
+        st.task_groups.insert(coll, TaskGroupRec { is_vc10, parents: move ps, users: 1u64 })
+    }
+    true
+}
+
+priv fn task_chore_owned(st: MsvcrtExtState, chore: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    st.task_by_chore.contains(chore)
+        || st.task_retained.contains(chore)
+        || (g_rd_u64(chore + 16u64) ?? 0u64) != 0u64
+}
+
+priv fn task_execute(
+    mut st: MsvcrtExtState,
+    coll: u64,
+    chore: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let proc_va = g_rd_u64(chore + 8u64) ?? 0u64
+    if proc_va == 0u64 { return }
+    st.task_active_stack.push((coll, chore))
+    let _ = call_guest5(proc_va, chore, 0u64, 0u64, 0u64, 0u64)
+    let _ = (try st.task_active_stack.pop()).is_ok()
+}
+
+priv fn task_dispatch_ticket(
+    mut st: MsvcrtExtState,
+    ticket: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let .Some(job) = st.task_jobs.lookup(ticket) else { return }
+    if job.started { return }
+    let started_job = TaskJob {
+        is_vc10: job.is_vc10
+        collection: job.collection
+        chore: job.chore
+        scheduler: job.scheduler
+        started: true
+    }
+    st.task_jobs.insert(ticket, started_job)
+    let run = !task_cancelled_at(job.is_vc10, job.collection)
+    if run && job.chore != 0u64 {
+        task_execute(mut st, job.collection, job.chore)
+    }
+    if st.task_jobs.remove(ticket) is .Some(done_job) {
+        task_finish_job(mut st, done_job)
+        task_leave_group(mut st, done_job.collection)
+    }
+}
+
+priv fn task_chore_wrapper_thunk(
+    mut st: MsvcrtExtState,
+    chore: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if st.task_by_chore.lookup(chore) is .Some(ticket) {
+        task_dispatch_ticket(mut st, ticket)
+    }
+}
+
+priv fn task_wait(
+    mut st: MsvcrtExtState,
+    coll: u64,
+    joined: bool,
+    is_vc10: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let sched = MsvcrtExtHost.task_scheduler()
+    let ctx = MsvcrtExtHost.task_context()
+    let guard_iters = 0u64
+    while guard_iters < 1_000_000u64 {
+        guard_iters += 1u64
+        let next_ticket: Option<u64> = .None
+        let jv = st.task_jobs.keys_view()
+        let k = jv.len()
+        while k > 0u64 {
+            k -= 1u64
+            let t = jv[k]
+            if st.task_jobs.lookup(t) is .Some(job) {
+                if job.collection == coll && job.scheduler == sched && !job.started {
+                    next_ticket = .Some(t)
+                    break
+                }
+            }
+        }
+        if next_ticket is .Some(t) {
+            task_dispatch_ticket(mut st, t)
+            continue
+        }
+        let p = coll + progress_off(is_vc10)
+        // Waiter slot sits immediately after 24-byte Progress (VC10: +40, VC11+: +48).
+        let _ = g_wr_u64(p + 24u64, ctx)
+        let total = g_rd_i32(p + 8u64) ?? 0
+        let done = g_rd_i32(p + 12u64) ?? 0
+        let _ = g_wr_i32(p + 8u64, 0)
+        let delta = if done == TASK_INITIAL { 0 } else { done }
+        let outstanding = 0u64
+        let jv2 = st.task_jobs.keys_view()
+        for i in 0u64..jv2.len() {
+            if st.task_jobs.lookup(jv2[i]) is .Some(j) {
+                if j.collection == coll { outstanding += 1u64 }
+            }
+        }
+        let balance = -(if outstanding > 0x7FFF_FFFFu64 { 0x7FFF_FFFF } else { outstanding.to_i32() })
+        let _ = g_wr_i32(p + 12u64, balance)
+        if delta - total != balance {
+            task_cancel_at(mut st, coll, ctx, is_vc10)
+            continue
+        }
+        if balance == 0 {
+            if joined { task_leave_group(mut st, coll) }
+            return if task_cancelled_at(is_vc10, coll) { TASK_CANCELED } else { TASK_COMPLETED }
+        }
+        break
+    }
+    if joined { task_leave_group(mut st, coll) }
+    if task_cancelled_at(is_vc10, coll) { TASK_CANCELED } else { TASK_COMPLETED }
+}
+
+priv fn task_stc_cancel(mut st: MsvcrtExtState, coll: u64, is_vc10: bool) needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    if coll == 0u64 { return }
+    let ctx = MsvcrtExtHost.task_context()
+    task_cancel_at(mut st, coll, ctx, is_vc10)
+}
+
+/// `flags`: bit3=is_vc10, sub=(flags&7): 0=ctor,1=dtor,2=abort,3=cancel,
+/// 4=is_canceling,5=schedule,6=schedule_loc,7=run_and_wait.
+priv fn op_task_stc(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    this_va: u64,
+    arg1: u64,
+    arg2: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let is_vc10 = (flags & 8u32) != 0u32
+    let sub = flags & 7u32
+    if sub == 0u32 { // ctor (WithToken)
+        if this_va != 0u64 {
+            let _ = g_zero(this_va, COLLECTION_SIZE)
+            let _ = g_wr_u32(this_va + 8u64, 0x1FFF_FFFFu32)
+            let _ = g_wr_i32(this_va + 36u64, TASK_INITIAL)
+            let token = arg1
+            if token != 0u64 {
+                let _ = g_wr_u64(this_va + 24u64, MsvcrtExtHost.task_context())
+            }
+            if token == 0u64 || token == 2u64 {
+                let _ = g_wr_u64(this_va + 16u64, token)
+            } else if cancel_attach(mut st, this_va, token) is .Some(tagged) {
+                let _ = g_wr_u64(this_va + 16u64, tagged)
+            } else {
+                let _ = g_wr_u64(this_va + 40u64, TASK_CANCELLED_BIT)
+            }
+        }
+        return res_u64(this_va)
+    }
+    if sub == 1u32 { // dtor (WithToken)
+        if this_va == 0u64 { return res_void() }
+        let missing = (g_rd_i32(this_va + 32u64) ?? 0) != 0
+        if missing {
+            task_stc_cancel(mut st, this_va, false)
+            if !task_on_stack(st, this_va) {
+                let _ = task_wait(mut st, this_va, false, false)
+            }
+        }
+        cancel_cleanup(mut st, this_va)
+        if missing {
+            return res_ok(throw_concurrency_exc(mut st, mut crt, 14u32, st.cxx.throw_missing_wait, st.cxx.str_missing_wait))
+        }
+        return res_void()
+    }
+    if sub == 2u32 { // abort
+        if this_va != 0u64 {
+            task_stc_cancel(mut st, this_va, is_vc10)
+            if !task_on_stack(st, this_va) {
+                let _ = task_wait(mut st, this_va, false, is_vc10)
+            }
+        }
+        return res_void()
+    }
+    if sub == 3u32 { // cancel
+        let kind = if is_vc10 { true } else { task_is_vc10(st, this_va) }
+        task_stc_cancel(mut st, this_va, kind)
+        return res_void()
+    }
+    if sub == 4u32 { // is_canceling
+        if this_va == 0u64 { return res_u32(0u32) }
+        if is_vc10 {
+            task_set_context_once(true, this_va, MsvcrtExtHost.task_context())
+            return res_u32(if task_cancelled_at(true, this_va) { 1u32 } else { 0u32 })
+        }
+        return res_u32(if task_cancelled_at(task_is_vc10(st, this_va), this_va) { 1u32 } else { 0u32 })
+    }
+    if sub == 5u32 || sub == 6u32 { // schedule / schedule_loc
+        let chore = arg1
+        let placement = if sub == 6u32 { arg2 } else { 0u64 }
+        if this_va == 0u64 || chore == 0u64 { return res_void() }
+        if task_chore_owned(st, chore) {
+            return res_ok(throw_concurrency_exc(mut st, mut crt, 15u32, st.cxx.throw_invalid_multi, st.cxx.str_multi_sched))
+        }
+        let ctx = MsvcrtExtHost.task_context()
+        let sched = MsvcrtExtHost.task_scheduler()
+        let p = this_va + progress_off(is_vc10)
+        let cur_cnt = g_rd_i32(p + 8u64) ?? 0
+        if cur_cnt == 0x7FFF_FFFF || st.task_seq == std.u64.MAX {
+            task_cancel_at(mut st, this_va, ctx, is_vc10)
+            return res_void()
+        }
+        if !task_enter_group(mut st, this_va, ctx, is_vc10) { return res_void() }
+        st.task_seq = st.task_seq + 1u64
+        let ticket = st.task_seq
+        let wrapper = thunk_token(st.dispatch_base, st.dispatch_stride, THUNK_CHORE_WRAPPER)
+        task_set_context_once(is_vc10, this_va, ctx)
+        let _ = g_wr_u64(chore + 16u64, this_va)
+        let _ = g_wr_u64(chore + 24u64, wrapper)
+        let _ = g_wr_i32(p + 8u64, cur_cnt + 1)
+        st.task_by_chore.insert(chore, ticket)
+        st.task_jobs.insert(ticket, TaskJob {
+            is_vc10
+            collection: this_va
+            chore
+            scheduler: sched
+            started: false
+        })
+        if !MsvcrtExtHost.schedule_chore(wrapper, ticket, placement) {
+            task_dispatch_ticket(mut st, ticket)
+        }
+        return res_void()
+    }
+    // sub == 7: run_and_wait
+    let chore = arg1
+    if this_va == 0u64 || task_on_stack(st, this_va) { return res_i32(0) }
+    if chore != 0u64 && task_chore_owned(st, chore) {
+        return res_ok(throw_concurrency_exc(mut st, mut crt, 15u32, st.cxx.throw_invalid_multi, st.cxx.str_multi_sched))
+    }
+    let ctx = MsvcrtExtHost.task_context()
+    let joined = task_enter_group(mut st, this_va, ctx, is_vc10)
+    if joined && chore != 0u64 {
+        task_execute(mut st, this_va, chore)
+    }
+    res_i32(task_wait(mut st, this_va, joined, is_vc10))
+}
+
+priv fn op_task_beacon(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    this_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if flags == 0u32 { // ctor
+        if this_va != 0u64 {
+            let coll = task_current(st)
+            let sig_va = ext_heap_alloc(mut st, 4u64, true)
+            let init = if coll != 0u64 && task_cancelled_at(task_is_vc10(st, coll), coll) { 1 } else { 0 }
+            let _ = g_wr_i32(sig_va, init)
+            let _ = g_wr_u64(this_va, sig_va)
+            st.task_beacons.insert(this_va, BeaconRec { collection: coll, signal_va: sig_va })
+        }
+        return res_u64(this_va)
+    }
+    if flags == 1u32 { // dtor
+        if this_va != 0u64 {
+            if st.task_beacons.remove(this_va) is .Some(rec) {
+                let _ = g_wr_u64(this_va, 0u64)
+                ext_heap_free(mut st, rec.signal_va)
+            }
+        }
+        return res_void()
+    }
+    // confirm
+    let .Some(rec) = st.task_beacons.lookup(this_va) else { return res_u32(0u32) }
+    let coll = task_current(st)
+    if coll != 0u64 && task_cancelled_at(task_is_vc10(st, coll), coll) {
+        return res_u32(1u32)
+    }
+    if rec.signal_va != 0u64 {
+        let cur = g_rd_i32(rec.signal_va) ?? 0
+        let _ = g_wr_i32(rec.signal_va, cur - 1)
+    }
+    res_u32(0u32)
+}
+
+priv fn op_task_chore_check(
+    mut st: MsvcrtExtState,
+    chore: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if chore == 0u64 { return res_void() }
+    if st.task_retained.remove(chore).is_some() { return res_void() }
+    let .Some(ticket) = st.task_by_chore.lookup(chore) else { return res_void() }
+    if st.task_jobs.lookup(ticket) is .Some(job) {
+        task_cancel_at(mut st, job.collection, MsvcrtExtHost.task_context(), job.is_vc10)
+    }
+    let _ = st.task_by_chore.remove(chore)
+    if st.task_jobs.lookup(ticket) is .Some(j) {
+        st.task_jobs.insert(ticket, TaskJob {
+            is_vc10: j.is_vc10
+            collection: j.collection
+            chore: 0u64
+            scheduler: j.scheduler
+            started: j.started
+        })
+        let _ = g_wr_u64(chore + 16u64, 0u64)
+    }
+    let _ = st.task_retained.remove(chore)
+    res_void()
+}
+
+priv fn op_task_tc_vc10(
+    mut st: MsvcrtExtState,
+    this_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if this_va == 0u64 { return res_u64(0u64) }
+    if st.task_unstructured.contains(this_va) || st.task_groups.contains(this_va) {
+        return res_u64(0u64)
+    }
+    let _ = g_zero(this_va, VC10_TC_SIZE)
+    let _ = g_wr_u64(this_va, task_current(st))
+    let _ = g_wr_u32(this_va + 8u64, 0x0FFF_FFFFu32)
+    let _ = g_wr_u64(this_va + 16u64, MsvcrtExtHost.task_context())
+    let _ = g_wr_i32(this_va + 28u64, TASK_INITIAL)
+    let _ = g_wr_u32(this_va + 0x78u64, 2u32)
+    let _ = g_wr_u64(this_va + 0x90u64, this_va)
+    st.task_unstructured.insert(this_va, UnstructuredGroup {
+        is_vc10: true
+        token: 0u64
+        token_cancelled: false
+    })
+    res_u64(this_va)
+}

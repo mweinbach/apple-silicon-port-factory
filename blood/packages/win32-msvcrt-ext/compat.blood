@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/compat.rs and Wine 12.0-rc2
+// dlls/msvcrt/{heap,locale,misc}.c and printf.h.
+// Copyright 2000 Jon Griffiths and the Wine project authors.
+/// Shared Win64 pre-UCRT compatibility entry points (`_invalid_parameter*`,
+/// `signal`/`raise`, `_isatty`, `_get_output_format`/`_set_output_format`,
+/// `_setmaxstdio`, `_get_sbh_threshold`, `_heapadd`, `__crtGetStringTypeW`,
+/// `__crtLCMapString{A,W}`, `_dosmaperr`).
+namespace win32_msvcrt_ext
+
+priv const TWO_DIGIT_EXPONENT: u32 = 1u32
+
+priv fn exponent_flags(st: MsvcrtExtState) -> u64 {
+    if st.output_format == TWO_DIGIT_EXPONENT {
+        0u64
+    } else {
+        win32_crt.CRT_PRINTF_LEGACY_THREE_DIGIT_EXPONENTS
+    }
+}
+
+priv fn op_invalid_param(
+    crt: win32_crt.CrtState,
+    vc120: bool,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if dispatch_invalid_param(crt, vc120, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64)) is .Some(o) {
+        return res_ok(o)
+    }
+    res_void()
+}
+
+priv fn op_invalid_param_noinfo(
+    crt: win32_crt.CrtState,
+    vc120: bool,
+) -> win32_crt.CrtDispatchResult needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+        return res_ok(o)
+    }
+    res_void()
+}
+
+priv fn op_invalid_param_noret(
+    crt: win32_crt.CrtState,
+) -> win32_crt.CrtDispatchResult needs { x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let _ = dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64)
+    res_ok(.ExitProcess(STATUS_INVALID_CRUNTIME_PARAMETER))
+}
+
+priv fn op_signal(
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    sig: i32,
+    handler: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let old = win32_crt.crt_signal(mut crt, sig, handler)
+    if vc120 && old == win32_crt.SIG_ERR {
+        if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+    }
+    res_u64(old)
+}
+
+priv fn op_raise(
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    sig: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let out = win32_crt.crt_raise(mut crt, sig)
+    if vc120 {
+        if out is .Return(v) {
+            if v == 0xFFFF_FFFFu32 {
+                if dispatch_invalid_param(crt, true, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+                    return res_ok(o)
+                }
+            }
+        }
+    }
+    res_ok(out)
+}
+
+priv fn op_isatty(fd: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if fd < 0 { return res_i32(0) }
+    res_i32(if MsvcrtExtHost.fs_isatty(fd) { 1 } else { 0 })
+}
+
+priv fn op_set_output_format(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    mode: u32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if mode > TWO_DIGIT_EXPONENT {
+        let old = st.output_format
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+        return res_u32(old)
+    }
+    let old = st.output_format
+    st.output_format = mode
+    res_u32(old)
+}
+
+priv fn op_setmaxstdio(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    vc120: bool,
+    limit: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if limit < 20 || limit > 2048 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) {
+            return res_ok(o)
+        }
+        return res_i32(-1)
+    }
+    if MsvcrtExtHost.fs_setmaxstdio(limit) is .Some(v) {
+        if v >= 20 { st.maxstdio = v }
+        return res_i32(v)
+    }
+    st.maxstdio = limit
+    res_i32(limit)
+}
+
+priv fn op_heapadd(mut crt: win32_crt.CrtState) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOSYS)
+    res_i32(-1)
+}
+
+priv fn op_crt_get_string_type_w(
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let info = low_u32(a.rdx)
+    let src = a.r8
+    let count = low_i32(a.r9)
+    let out = win64_arg(a, 4u64)
+    res_i32(MsvcrtExtHost.nls_get_string_type_w(info, src, count, out))
+}
+
+priv fn op_crt_lc_map_string_w(
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    res_i32(MsvcrtExtHost.nls_lc_map_string_w(
+        low_u32(a.rcx), low_u32(a.rdx), a.r8, low_i32(a.r9), win64_arg(a, 4u64), low_i32(win64_arg(a, 5u64)),
+    ))
+}
+
+priv fn op_crt_lc_map_string_a(
+    mut st: MsvcrtExtState,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let src = a.r8
+    let src_len = low_i32(a.r9)
+    let dst = win64_arg(a, 4u64)
+    let dst_len = low_i32(win64_arg(a, 5u64))
+    if src == 0u64 || src_len == 0 || dst_len < 0 || (dst_len > 0 && dst == 0u64) {
+        host_set_last_error(mut st, ERROR_INVALID_PARAMETER)
+        return res_i32(0)
+    }
+    let n = if src_len < 0 { win32_crt.crt_strlen(src) + 1u64 } else { src_len.cast_unsigned().to_u64() }
+    let wsrc = ext_heap_alloc(mut st, n * 2u64, false)
+    if wsrc == 0u64 {
+        host_set_last_error(mut st, ERROR_NOT_ENOUGH_MEMORY)
+        return res_i32(0)
+    }
+    for i in 0u64..n {
+        let b = g_rd_u8(src + i) ?? 0u8
+        let _ = g_wr_u16(wsrc + i * 2u64, b.to_u16())
+    }
+    let lcid = low_u32(a.rcx)
+    let fl = low_u32(a.rdx)
+    let ni = n.to_u32().cast_signed()
+    if (fl & (0x400u32 | 0x40000u32)) != 0u32 {
+        let r = MsvcrtExtHost.nls_lc_map_string_w(lcid, fl, wsrc, ni, dst, dst_len)
+        ext_heap_free(mut st, wsrc)
+        return res_i32(r)
+    }
+    let need = MsvcrtExtHost.nls_lc_map_string_w(lcid, fl, wsrc, ni, 0u64, 0)
+    if need <= 0 {
+        ext_heap_free(mut st, wsrc)
+        return res_i32(0)
+    }
+    let need_u = need.cast_unsigned().to_u64()
+    if dst_len == 0 {
+        ext_heap_free(mut st, wsrc)
+        return res_i32(need)
+    }
+    if need_u > dst_len.cast_unsigned().to_u64() {
+        ext_heap_free(mut st, wsrc)
+        host_set_last_error(mut st, 122u32) // ERROR_INSUFFICIENT_BUFFER
+        return res_i32(0)
+    }
+    let wdst = ext_heap_alloc(mut st, need_u * 2u64, false)
+    if wdst == 0u64 {
+        ext_heap_free(mut st, wsrc)
+        host_set_last_error(mut st, ERROR_NOT_ENOUGH_MEMORY)
+        return res_i32(0)
+    }
+    let written = MsvcrtExtHost.nls_lc_map_string_w(lcid, fl, wsrc, ni, wdst, need)
+    ext_heap_free(mut st, wsrc)
+    if written <= 0 {
+        ext_heap_free(mut st, wdst)
+        return res_i32(0)
+    }
+    let wu = written.cast_unsigned().to_u64()
+    for i in 0u64..wu {
+        let u = g_rd_u16(wdst + i * 2u64) ?? 0u16
+        let _ = g_wr_u8(dst + i, if u <= 0xFFu16 { u.to_u8() } else { 63u8 })
+    }
+    ext_heap_free(mut st, wdst)
+    res_i32(written)
+}
+
+priv fn op_dosmaperr(
+    mut crt: win32_crt.CrtState,
+    code: u32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_crt.crt_set_doserrno(mut crt, code)
+    let _ = win32_crt.crt_set_errno(mut crt, dos_to_errno(code))
+    res_void()
+}

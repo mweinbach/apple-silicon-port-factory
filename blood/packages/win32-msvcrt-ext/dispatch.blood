@@ -1,0 +1,946 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/{msvcrt.rs,msvcrt/*.rs,misc/msvcr*.rs}
+// and Wine 12.0-rc2 dlls/{msvcrt,msvcr80,msvcr90,msvcr100,msvcr110,msvcr120}/
+// (Copyright 1996-2017 the Wine project authors; see THIRD_PARTY_NOTICES.md).
+
+/// Table decoder, `DllRegistry` registration (`.FnPtr`, 58 `.DataPtr`s, and
+/// 2,530 `.Forward`ers), optional versioned overrides, token helpers, and
+/// range-split Win64 dispatchers (every `match` has `<= 65` arms).
+namespace win32_msvcrt_ext
+
+priv const ALL_DLLS: [str; 7] = [
+    MSVCRT_DLL
+    MSVCR80_DLL
+    MSVCR90_DLL
+    MSVCR100_DLL
+    MSVCR110_DLL
+    MSVCR120_DLL
+    MSVCR120_APP_DLL
+]
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let raw: [u8] = s
+    let acc = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return acc
+        }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+priv fn parse_dec_u64(s: str) -> u64 {
+    let raw: [u8] = s
+    let acc = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 { return acc }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+/// Decode a packed `hex_mask:dec_op:hex_flags:symbol` table (`FN_SLOTS_DATA` / `OVR_SLOTS_DATA`).
+pub fn decode_slots_data(raw: str) -> Vec<FnSlotSpec> {
+    let out: Vec<FnSlotSpec> = Vec.new()
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let .Ok(c1) = try line.find(":") else { continue }
+        let .Ok(c2) = try line.find_from(":", c1 + 1u64) else { continue }
+        let .Ok(c3) = try line.find_from(":", c2 + 1u64) else { continue }
+        let mask = (parse_hex_u64(line[0..c1]) & 0xFFu64).to_u8()
+        let op = (parse_dec_u64(line[c1 + 1u64..c2]) & 0xFFFFu64).to_u16()
+        let flags = low_u32(parse_hex_u64(line[c2 + 1u64..c3]))
+        let name = line[c3 + 1u64..line.len()].clone()
+        out.push(FnSlotSpec { dll_mask: mask, op, flags, name: move name })
+    }
+    move out
+}
+
+priv fn ensure_fn_cache(mut st: MsvcrtExtState) {
+    if st.fn_slots_cache.is_empty() {
+        st.fn_slots_cache = decode_slots_data(FN_SLOTS_DATA)
+    }
+}
+
+priv fn ensure_ovr_cache(mut st: MsvcrtExtState) {
+    if st.ovr_slots_cache.is_empty() {
+        st.ovr_slots_cache = decode_slots_data(OVR_SLOTS_DATA)
+    }
+}
+
+/// Return the symbol name for default dispatch slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let target = id.to_u64()
+    if target >= EXPORT_COUNT { return .None }
+    let lines = FN_SLOTS_DATA.lines()
+    if target >= lines.len() { return .None }
+    let line = lines[target]
+    let .Ok(c1) = try line.find(":") else { return .None }
+    let .Ok(c2) = try line.find_from(":", c1 + 1u64) else { return .None }
+    let .Ok(c3) = try line.find_from(":", c2 + 1u64) else { return .None }
+    .Some(line[c3 + 1u64..line.len()].clone())
+}
+
+/// Return the first default dispatch slot ID matching `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lines = FN_SLOTS_DATA.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let .Ok(c1) = try line.find(":") else { continue }
+        let .Ok(c2) = try line.find_from(":", c1 + 1u64) else { continue }
+        let .Ok(c3) = try line.find_from(":", c2 + 1u64) else { continue }
+        if line[c3 + 1u64..line.len()] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the first default dispatch slot ID matching `(dll, name)`.
+pub fn export_id_for_dll_name(dll: str, name: str) -> Option<u32> {
+    let bit: u8 = match dll {
+        "msvcrt.dll" => DLL_MASK_MSVCRT
+        "msvcr80.dll" => DLL_MASK_MSVCR80
+        "msvcr90.dll" => DLL_MASK_MSVCR90
+        "msvcr100.dll" => DLL_MASK_MSVCR100
+        "msvcr110.dll" => DLL_MASK_MSVCR110
+        "msvcr120.dll" => DLL_MASK_MSVCR120
+        "msvcr120_app.dll" => DLL_MASK_MSVCR120_APP
+        _ => return .None
+    }
+    let slots = decode_slots_data(FN_SLOTS_DATA)
+    for i in 0u64..slots.len() {
+        if (slots[i].dll_mask & bit) != 0u8 && slots[i].name == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Compute the default dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a default export slot ID (`0..EXPORT_COUNT`) from `(base, stride, va)`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(idx.to_u32()) } else { .None }
+}
+
+/// Decode an optional override slot ID (`0..OVERRIDE_COUNT`) from `(base, stride, va)`.
+pub fn override_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= OVERRIDE_BASE_INDEX && idx < OVERRIDE_END_INDEX {
+        .Some((idx - OVERRIDE_BASE_INDEX).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Decode an internal C++ vtable/callback thunk slot (`0..THUNK_COUNT`).
+pub fn thunk_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= THUNK_BASE_INDEX && idx < THUNK_END_INDEX {
+        .Some(idx - THUNK_BASE_INDEX)
+    } else {
+        .None
+    }
+}
+
+/// Return `true` iff `va` falls on an aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || override_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || thunk_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn push_data(mut out: Vec<win32_crt.CrtDataExport>, dll: str, name: str, va: u64, size: u64) {
+    out.push(win32_crt.CrtDataExport { dll: dll.clone(), name: name.clone(), va, size })
+}
+
+/// Return the exact 58 legacy `.DataPtr` exports not already registered by `win32_crt`.
+pub fn data_exports(st: MsvcrtExtState) -> Vec<win32_crt.CrtDataExport> {
+    let out: Vec<win32_crt.CrtDataExport> = Vec.with_capacity(58u64)
+    if st.destroyed { return move out }
+
+    // msvcrt.dll (24)
+    push_data(mut out, MSVCRT_DLL, "??_7__non_rtti_object@@6B@", st.cxx.vtables[3], 16u64)
+    push_data(mut out, MSVCRT_DLL, "??_7bad_cast@@6B@", st.cxx.vtables[1], 16u64)
+    push_data(mut out, MSVCRT_DLL, "??_7bad_typeid@@6B@", st.cxx.vtables[2], 16u64)
+    push_data(mut out, MSVCRT_DLL, "??_7exception@@6B@", st.cxx.vtables[0], 16u64)
+    push_data(mut out, MSVCRT_DLL, "__badioinfo", st.old_badioinfo_va, 56u64)
+    push_data(mut out, MSVCRT_DLL, "__initenv", st.initenv_va, 8u64)
+    push_data(mut out, MSVCRT_DLL, "__lc_codepage", st.lc_codepage_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "__lc_collate_cp", st.lc_collate_cp_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "__lc_handle", st.lc_handle_va, 24u64)
+    push_data(mut out, MSVCRT_DLL, "__mb_cur_max", st.mb_cur_max_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "__pioinfo", st.old_pioinfo_va, 512u64)
+    push_data(mut out, MSVCRT_DLL, "__setlc_active", st.setlc_active_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "__unguarded_readlc_active", st.unguarded_readlc_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "__winitenv", st.winitenv_va, 8u64)
+    push_data(mut out, MSVCRT_DLL, "_aexit_rtn", st.aexit_rtn_va[0], 8u64)
+    push_data(mut out, MSVCRT_DLL, "_ctype", st.cxx.ctype_base_va, 514u64)
+    push_data(mut out, MSVCRT_DLL, "_dstbias", st.dstbias_va, 4u64)
+    push_data(mut out, MSVCRT_DLL, "_mbctype", st.mbctype_va, 257u64)
+    push_data(mut out, MSVCRT_DLL, "_osplatform", st.msvcrt_ver_va[0], 4u64)
+    push_data(mut out, MSVCRT_DLL, "_pgmptr", st.pgmptr_va, 8u64)
+    push_data(mut out, MSVCRT_DLL, "_sys_errlist", st.sys_errlist_va, 344u64)
+    push_data(mut out, MSVCRT_DLL, "_tzname", st.tzname_va, 16u64)
+    push_data(mut out, MSVCRT_DLL, "_wctype", st.wctype_words_va[0], 514u64)
+    push_data(mut out, MSVCRT_DLL, "_wpgmptr", st.wpgmptr_va, 8u64)
+
+    // msvcr80.dll (7)
+    push_data(mut out, MSVCR80_DLL, "??_7exception@@6B@", st.cxx.vtables[0], 16u64)
+    push_data(mut out, MSVCR80_DLL, "__lc_codepage", st.lc_codepage_va, 4u64)
+    push_data(mut out, MSVCR80_DLL, "__lc_collate_cp", st.lc_collate_cp_va, 4u64)
+    push_data(mut out, MSVCR80_DLL, "__lc_handle", st.lc_handle_va, 24u64)
+    push_data(mut out, MSVCR80_DLL, "_aexit_rtn", st.aexit_rtn_va[1], 8u64)
+    push_data(mut out, MSVCR80_DLL, "_osplatform", st.msvcr80_ver_va[0], 4u64)
+    push_data(mut out, MSVCR80_DLL, "_wctype", st.wctype_words_va[1], 514u64)
+
+    // msvcr90.dll (6)
+    push_data(mut out, MSVCR90_DLL, "??_7exception@@6B@", st.cxx.vtables[0], 16u64)
+    push_data(mut out, MSVCR90_DLL, "__lc_codepage", st.lc_codepage_va, 4u64)
+    push_data(mut out, MSVCR90_DLL, "__lc_collate_cp", st.lc_collate_cp_va, 4u64)
+    push_data(mut out, MSVCR90_DLL, "__lc_handle", st.lc_handle_va, 24u64)
+    push_data(mut out, MSVCR90_DLL, "_aexit_rtn", st.aexit_rtn_va[2], 8u64)
+    push_data(mut out, MSVCR90_DLL, "_wctype", st.wctype_words_va[2], 514u64)
+
+    // msvcr100.dll (2)
+    push_data(mut out, MSVCR100_DLL, "??_7exception@@6B@", st.cxx.vtables[0], 16u64)
+    push_data(mut out, MSVCR100_DLL, "_wctype", st.wctype_words_va[3], 514u64)
+
+    // msvcr110.dll (1)
+    push_data(mut out, MSVCR110_DLL, "_wctype", st.wctype_words_va[4], 514u64)
+
+    // msvcr120.dll (18) — msvcr120_app.dll forwards all 18 to msvcr120.dll
+    push_data(mut out, MSVCR120_DLL, "??_7__non_rtti_object@std@@6B@", st.cxx.vtables[7], 16u64)
+    push_data(mut out, MSVCR120_DLL, "??_7bad_cast@std@@6B@", st.cxx.vtables[5], 16u64)
+    push_data(mut out, MSVCR120_DLL, "??_7bad_typeid@std@@6B@", st.cxx.vtables[6], 16u64)
+    push_data(mut out, MSVCR120_DLL, "??_7exception@std@@6B@", st.cxx.vtables[4], 16u64)
+    push_data(mut out, MSVCR120_DLL, "__badioinfo", st.vc_badioinfo_va, 88u64)
+    push_data(mut out, MSVCR120_DLL, "__initenv", st.initenv_va, 8u64)
+    push_data(mut out, MSVCR120_DLL, "__mb_cur_max", st.mb_cur_max_va, 4u64)
+    push_data(mut out, MSVCR120_DLL, "__pioinfo", st.vc_pioinfo_va, 512u64)
+    push_data(mut out, MSVCR120_DLL, "__setlc_active", st.setlc_active_va, 4u64)
+    push_data(mut out, MSVCR120_DLL, "__unguarded_readlc_active", st.unguarded_readlc_va, 4u64)
+    push_data(mut out, MSVCR120_DLL, "__winitenv", st.winitenv_va, 8u64)
+    push_data(mut out, MSVCR120_DLL, "_dstbias", st.dstbias_va, 4u64)
+    push_data(mut out, MSVCR120_DLL, "_mbctype", st.mbctype_va, 257u64)
+    push_data(mut out, MSVCR120_DLL, "_pgmptr", st.pgmptr_va, 8u64)
+    push_data(mut out, MSVCR120_DLL, "_sys_errlist", st.sys_errlist_va, 344u64)
+    push_data(mut out, MSVCR120_DLL, "_tzname", st.tzname_va, 16u64)
+    push_data(mut out, MSVCR120_DLL, "_wctype", st.wctype_words_va[5], 514u64)
+    push_data(mut out, MSVCR120_DLL, "_wpgmptr", st.wpgmptr_va, 8u64)
+    move out
+}
+
+/// True if `(dll, name)` already holds a direct concrete `.FnPtr` or `.DataPtr`.
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) => true
+        .DataPtr(_) => true
+        _ => false
+    }
+}
+
+/// True if `(dll, name)` already holds any direct non-`WineStub` entry.
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return true }
+    if res.hops != 0u64 { return true }
+    match res.target {
+        .WineStub { .. } => false
+        _ => true
+    }
+}
+
+priv fn validate_range(base: u64, stride: u64) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(THUNK_END_INDEX, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+}
+
+priv fn register_with_slots(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    st: MsvcrtExtState,
+    slots: [FnSlotSpec],
+) -> RegisterStats {
+    let stats = RegisterStats {}
+    // 1. Concrete `.FnPtr` exports (never overwrite existing direct concrete).
+    for i in 0u64..slots.len() {
+        let mask = slots[i].dll_mask
+        let name = slots[i].name
+        let va = base + i * stride
+        for b in 0u64..7u64 {
+            let bit: u8 = (1u64 << b).to_u8()
+            if (mask & bit) != 0u8 {
+                let dll = ALL_DLLS[b]
+                if has_direct_concrete(reg, dll, name) {
+                    stats.skipped_existing += 1u64
+                } else {
+                    reg.register_export(dll, .Name(name.clone()), .FnPtr(va))
+                    stats.fn_added += 1u64
+                }
+            }
+        }
+    }
+    // 2. Concrete `.DataPtr` exports (58 missing legacy globals).
+    let dlist = data_exports(st)
+    for i in 0u64..dlist.len() {
+        let d = dlist[i]
+        if d.va == 0u64 { continue }
+        if has_direct_concrete(reg, d.dll, d.name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(d.dll, .Name(d.name.clone()), .DataPtr(d.va))
+            stats.data_added += 1u64
+        }
+    }
+    // 3. `.Forward` batches (never overwrite existing concrete or direct forward).
+    for bi in 0u64..18u64 {
+        let batch = FWD_BATCHES[bi]
+        let lines = batch.data.lines()
+        for li in 0u64..lines.len() {
+            let toks = lines[li].split(" ")
+            for ti in 0u64..toks.len() {
+                let tok = toks[ti]
+                if tok.is_empty() { continue }
+                let (sym, target_sym) = match try tok.find(">") {
+                    .Ok(pos) => (tok[0..pos].clone(), tok[pos + 1u64..tok.len()].clone())
+                    .Err(_) => (tok.clone(), tok.clone())
+                }
+                if has_direct_non_stub(reg, batch.dll, sym) {
+                    stats.skipped_existing += 1u64
+                } else {
+                    reg.register_forward(batch.dll, .Name(move sym), batch.target_dll, .Name(move target_sym))
+                    stats.fwd_added += 1u64
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Register all missing `.FnPtr`, `.DataPtr`, and `.Forward` entries for
+/// `msvcrt.dll` and `msvcr{80,90,100,110,120,120_app}.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    st: MsvcrtExtState,
+) -> RegisterStats {
+    let slots = decode_slots_data(FN_SLOTS_DATA)
+    register_with_slots(mut reg, DISPATCH_BASE, DISPATCH_STRIDE, st, slots.view_of())
+}
+
+/// Register all missing entries using a custom `(base, stride)` range.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    st: MsvcrtExtState,
+) -> RegisterStats fails { RegisterError } {
+    validate_range(base, stride)?
+    let slots = decode_slots_data(FN_SLOTS_DATA)
+    register_with_slots(mut reg, base, stride, st, slots.view_of())
+}
+
+/// Register using `st`'s own configured `(dispatch_base, dispatch_stride)` and
+/// warm `st.fn_slots_cache`.
+pub fn register_exports_with_state(
+    mut reg: win32_abi_core.DllRegistry,
+    mut st: MsvcrtExtState,
+) -> RegisterStats {
+    ensure_fn_cache(mut st)
+    let slots = decode_slots_data(FN_SLOTS_DATA)
+    register_with_slots(mut reg, st.dispatch_base, st.dispatch_stride, st, slots.view_of())
+}
+
+/// Register the 359 optional version-specific override `.FnPtr` slots into
+/// `reg` (at `base + (OVERRIDE_BASE_INDEX + id) * stride`), replacing generic
+/// `win32_crt` / `win32_msvcp` builtin entries on `msvcrt.dll` and
+/// `msvcr{80..120}.dll` when exact legacy invalid-parameter/formatting
+/// semantics are desired (e.g. wrapping `msvcrt!atoi`, legacy `asctime`).
+pub fn register_versioned_overrides_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    validate_range(base, stride)?
+    let slots = decode_slots_data(OVR_SLOTS_DATA)
+    let added = 0u64
+    for i in 0u64..slots.len() {
+        let mask = slots[i].dll_mask
+        let name = slots[i].name
+        let va = base + (OVERRIDE_BASE_INDEX + i) * stride
+        for b in 0u64..7u64 {
+            let bit: u8 = (1u64 << b).to_u8()
+            if (mask & bit) != 0u8 {
+                reg.register_export(ALL_DLLS[b], .Name(name.clone()), .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+// ---------------------------------------------------------------------------
+// Range-split op dispatchers (each `match` <= 65 arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_op_0_63(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    op: u16,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    match op {
+        0u16 => op_reset_new_handler(mut crt)
+        1u16 => op_operator_new(mut crt, a.rcx, flags != 0u32)
+        2u16 => op_vc_operator_delete_dbg(a.rcx)
+        3u16 => op_freea(a.rcx)
+        4u16 => res_u64(retry_crt_alloc(st, mut crt, flags, 0u8, 0u64, 0u64, a.rcx))
+        5u16 => res_u64(retry_crt_alloc(st, mut crt, flags, 1u8, 0u64, a.rcx, a.rdx))
+        6u16 => res_u64(retry_crt_alloc(st, mut crt, flags, 2u8, a.rcx, 0u64, a.rdx))
+        7u16 => res_u64(retry_crt_alloc(st, mut crt, flags, 3u8, a.rcx, a.rdx, a.r8))
+        8u16 => op_set_max_wait(mut st, flags, low_u32(a.rcx))
+        9u16 => op_heapused(mut crt)
+        10u16 => op_p_amblksiz(st, flags)
+        11u16 => op_get_amblksiz(st, mut crt, flags, a.rcx)
+        12u16 => op_set_amblksiz(st, mut crt, flags, a.rcx)
+        13u16 => res_i32(i10_output(a.rcx, low_i32(a.rdx), low_i32(a.r8), a.r9))
+        14u16 => op_wctype_test(st, flags, low_u16(a.rcx))
+        15u16 => op_wctype_mask(st, flags, low_u16(a.rcx), low_u16(a.rdx))
+        16u16 => op_wctype_sym(st, flags, low_u16(a.rcx))
+        17u16 => op_wctype_blank(st, flags, low_u16(a.rcx))
+        18u16 => op_pwctype_func(st, flags)
+        19u16 => op_p_pwctype(st, flags)
+        20u16 => op_lc_handle_func(mut st)
+        21u16 => op_setlc_active_func(st)
+        22u16 => op_unguarded_readlc_func(st)
+        23u16 => op_p_pctype(mut st)
+        24u16 => op_p_mb_cur_max(mut st)
+        25u16 => op_create_locale(mut st, mut crt, flags, low_i32(a.rcx), a.rdx)
+        26u16 => op_get_current_locale(mut st, mut crt, flags)
+        27u16 => op_ptd_get(mut st, low_u16(flags.to_u64()))
+        28u16 => op_ptd_index(mut st, low_u16(flags.to_u64()))
+        29u16 => op_ptd_bind_fls(mut st, low_u16(flags.to_u64()))
+        30u16 => op_ptd_init(mut st, mut crt, low_u16(flags.to_u64()), a.rcx, a.rdx)
+        31u16 => op_ptd_free(mut st, low_u16(flags.to_u64()), a.rcx)
+        32u16 => op_exc_ctor_default(mut st, flags, a.rcx)
+        33u16 => op_exc_ctor_indirect(mut st, flags, a.rcx, a.rdx)
+        34u16 => op_exc_ctor_cstr(mut st, flags, a.rcx, a.rdx)
+        35u16 => op_exc_ctor_copy(mut st, flags, a.rcx, a.rdx)
+        36u16 => { cxx_exc_dtor(mut st, a.rcx)
+            res_void() }
+        37u16 => op_exc_opequals(mut st, a.rcx, a.rdx)
+        38u16 => res_u64(cxx_exc_what(st, a.rcx))
+        39u16 => op_exc_copy_str(mut st, a.rcx, a.rdx)
+        40u16 => res_u64(ti_get(mut st, a.rcx, 0u64))
+        41u16 => res_u64(ti_get(mut st, a.rcx, a.rdx))
+        42u16 => op_ti_dtor(mut st, a.rcx)
+        43u16 => op_ti_clean(mut st, a.rcx)
+        44u16 => op_ti_raw_name(st, a.rcx)
+        45u16 => op_ti_cmp(flags, a.rcx, a.rdx)
+        46u16 => op_set_unobserved(mut st, flags, a.rcx)
+        47u16 => op_report_unobserved(st, flags)
+        48u16 => op_reset_new_int(mut crt)
+        49u16 => op_reset_term_int(mut st, low_i32(a.rcx))
+        50u16 => op_reset_unexp_int(mut st, low_i32(a.rcx))
+        51u16 => op_reset_trans_int(mut st, low_i32(a.rcx))
+        52u16 => op_validate_ptr(a.rcx)
+        53u16 => op_unwind_dtor(a.rcx, a.rdx)
+        54u16 => op_unwind_vec(a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64))
+        55u16 => op_abnormal_term(st)
+        56u16 => op_image_base(mut st, flags, a.rcx)
+        57u16 => op_destruct_exc_obj(a.rcx)
+        58u16 => op_invalid_param(crt, flags != 0u32, a)
+        59u16 => op_invalid_param_noinfo(crt, flags != 0u32)
+        60u16 => op_invalid_param_noret(crt)
+        61u16 => op_signal(mut crt, flags != 0u32, low_i32(a.rcx), a.rdx)
+        62u16 => op_raise(mut crt, flags != 0u32, low_i32(a.rcx))
+        63u16 => op_isatty(low_i32(a.rcx))
+        _ => res_ok(.Unimplemented)
+    }
+}
+
+priv fn dispatch_op_64_127(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    op: u16,
+    flags: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    match op {
+        64u16 => res_u32(st.output_format)
+        65u16 => op_set_output_format(mut st, mut crt, flags != 0u32, low_u32(a.rcx))
+        66u16 => op_setmaxstdio(mut st, mut crt, flags != 0u32, low_i32(a.rcx))
+        67u16 => res_u64(0u64) // _get_sbh_threshold
+        68u16 => op_heapadd(mut crt)
+        69u16 => op_crt_get_string_type_w(a)
+        70u16 => op_crt_lc_map_string_a(mut st, a)
+        71u16 => op_crt_lc_map_string_w(a)
+        72u16 => op_dosmaperr(mut crt, low_u32(a.rcx))
+        73u16 => op_gettnames(mut st, mut crt, flags)
+        74u16 => op_strftime(mut crt, flags, false, a)
+        75u16 => op_strftime(mut crt, flags, true, a)
+        76u16 => op_set_sse2(mut st, flags, low_i32(a.rcx))
+        77u16 => op_setusermatherr(mut st, flags, a.rcx)
+        78u16 => op_math_unary(mut st, mut crt, flags, xmm)
+        79u16 => op_math_scalb(mut st, mut crt, flags, low_i32(a.rdx), xmm)
+        80u16 => op_math_bessel(mut st, mut crt, flags, xmm)
+        81u16 => op_math_bessel_n(mut st, mut crt, flags, low_i32(a.rcx), xmm)
+        82u16 => op_math_remainder(mut crt, flags != 0u32, xmm)
+        83u16 => op_cbuild(a.rcx, xmm)
+        84u16 => op_fcbuild(xmm)
+        85u16 => op_creal(flags != 0u32, a.rcx)
+        86u16 => op_cimag(flags != 0u32, a.rcx)
+        87u16 => op_carg(flags != 0u32, a.rcx)
+        88u16 => op_cexp(mut crt, a.rcx, a.rdx)
+        89u16 => {
+            let bits = std.f32.to_bits(xmm.f32(0u64)) ^ 0x8000_0000u32
+            res_f32(std.f32.from_bits(bits))
+        }
+        90u16 => op_m120_float1(flags, xmm)
+        91u16 => {
+            let x = xmm.f32(0u64)
+            let y = xmm.f32(1u64)
+            if std.f32.is_nan(x) || std.f32.is_nan(y) {
+                res_f32(x + y)
+            } else if x > y {
+                res_f32(x - y)
+            } else {
+                res_f32(0.0f32)
+            }
+        }
+        92u16 => {
+            let x = xmm.f32(0u64)
+            let y = xmm.f64(1u64)
+            if std.f32.is_nan(x) || std.f64.is_nan(y) {
+                res_f32(f32_nan())
+            } else if x.to_f64() == y {
+                res_f32(y.to_f32())
+            } else if x.to_f64() < y {
+                res_f32(pure_nextafterf(x, f32_inf()))
+            } else {
+                res_f32(pure_nextafterf(x, f32_ninf()))
+            }
+        }
+        93u16 => op_remquo(mut crt, flags != 0u32, a.r8, xmm)
+        94u16 => op_fenv(mut st, flags, a.rcx, low_i32(a.rdx))
+        95u16 => op_print(mut st, mut crt, flags, a)
+        96u16 => op_scan(mut st, mut crt, flags, a)
+        97u16 => op_int_parse(mut crt, flags, a.rcx, a.rdx, low_i32(a.r8))
+        98u16 => op_int_dec(mut crt, flags, a.rcx)
+        99u16 => op_int_fmt(mut crt, flags, a)
+        100u16 => op_atoi_legacy(a.rcx)
+        101u16 => op_float_parse(mut crt, flags, a.rcx, a.rdx)
+        102u16 => op_atodbl(mut crt, flags, a.rcx, a.rdx)
+        103u16 => op_atoldbl(mut crt, flags != 0u32, a.rcx, a.rdx)
+        104u16 => op_stringtold(mut crt, flags != 0u32, a.rcx, a.rdx, a.r8, low_i32(a.r9))
+        105u16 => op_gcvt(st, mut crt, low_i32(a.rdx), a.r8, xmm)
+        106u16 => op_gcvt_s(st, mut crt, a.rcx, a.rdx, low_i32(a.r9), xmm)
+        107u16 => op_str_assign_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
+        108u16 => op_strtok_s(mut crt, flags, a.rcx, a.rdx, a.r8)
+        109u16 => op_strtok(mut crt, flags != 0u32, a.rcx, a.rdx)
+        110u16 => op_strset_s(mut crt, flags, a.rcx, a.rdx, low_u16(a.r8), a.r9)
+        111u16 => op_strcase(mut crt, flags, a.rcx, a.rdx)
+        112u16 => op_memcpy_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
+        113u16 => op_memicmp(mut crt, flags != 0u32, a.rcx, a.rdx, a.r8)
+        114u16 => op_stricmp(mut crt, flags, a.rcx, a.rdx, a.r8)
+        115u16 => op_coll(mut crt, flags, a.rcx, a.rdx, a.r8)
+        116u16 => op_xfrm(mut crt, flags, a.rcx, a.rdx, a.r8)
+        117u16 => op_mbcoll(mut crt, flags, a.rcx, a.rdx, a.r8)
+        118u16 => op_mbpos(st, mut crt, flags, a.rcx, a.rdx)
+        119u16 => op_mbsbtype(st, mut crt, flags != 0u32, a.rcx, a.rdx)
+        120u16 => op_configthreadlocale(mut st, mut crt, flags != 0u32, low_i32(a.rcx))
+        121u16 => op_mb_conv_s(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64))
+        122u16 => op_mb_rconv(mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
+        123u16 => op_mb_rconv_s(mut crt, flags, a)
+        124u16 => op_wctomb_s(mut crt, flags != 0u32, a.rcx, a.rdx, a.r8, low_u16(a.r9))
+        125u16 => op_wcrtomb_s(mut crt, flags != 0u32, a)
+        126u16 => op_spawn(mut crt, flags, a)
+        127u16 => op_difftime(flags != 0u32, a.rcx, a.rdx)
+        _ => res_ok(.Unimplemented)
+    }
+}
+
+priv fn dispatch_op_128_191(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    op: u16,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    match op {
+        128u16 => op_mktime(mut crt, flags, a.rcx)
+        129u16 => op_caltime_s(mut crt, flags, a.rcx, a.rdx)
+        130u16 => op_caltime(mut st, mut crt, flags, a.rcx)
+        131u16 => op_ftime(mut crt, flags, a.rcx)
+        132u16 => op_get_tzname(st, mut crt, flags != 0u32, a.rcx, a.rdx, a.r8, low_i32(a.r9))
+        133u16 => op_fixed_time(mut st, mut crt, flags, a.rcx, a.rdx)
+        134u16 => op_asctime(mut st, mut crt, flags, a.rcx)
+        135u16 => op_asctime_s(mut crt, flags, a.rcx, a.rdx, a.r8)
+        136u16 => op_ctime(mut st, mut crt, flags, a.rcx)
+        137u16 => op_ctime_s(mut st, mut crt, flags, a.rcx, a.rdx, a.r8)
+        138u16 => op_get_tz_field(st, mut crt, flags, a.rcx)
+        139u16 => op_getsystime(mut crt, flags != 0u32, a.rcx)
+        140u16 => op_crt_show_window()
+        141u16 => op_crt_terminate_proc(low_u32(a.rcx))
+        142u16 => op_crt_unhandled_exc(a.rcx)
+        143u16 => op_crt_enum_locales_ex(a.rcx, low_u32(a.rdx), a.r8)
+        144u16 => op_crt_get_date_fmt_ex(a)
+        145u16 => op_crt_compare_str_ex(a)
+        146u16 => op_crt_lc_map_str_ex(a)
+        147u16 => op_capture_prev_ctx(a.rcx)
+        148u16 => op_capture_callstack(flags, a.rcx, a.rdx, a.r8)
+        149u16 => op_startup_version_ptr(st, flags)
+        150u16 => op_startup_version_get(st, mut crt, flags, a.rcx)
+        151u16 => op_fmode(mut crt, flags, a.rcx)
+        152u16 => op_pgmptr_get(st, mut crt, flags, a.rcx)
+        153u16 => op_set_new_mode(mut crt, flags != 0u32, low_i32(a.rcx))
+        154u16 => op_controlfp_s(mut crt, flags != 0u32, a.rcx, low_u32(a.rdx), low_u32(a.r8))
+        155u16 => op_conio_read(mut crt, flags, a.rcx, a.rdx, a.r8)
+        156u16 => op_conio_puts(mut crt, flags, a.rcx)
+        157u16 => op_beginthread(mut crt, flags, a)
+        158u16 => op_env_ptr(st, flags)
+        159u16 => op_env_get_ptr(st, mut crt, flags != 0u32, a.rcx)
+        160u16 => op_getenv(mut st, mut crt, flags, a.rcx)
+        161u16 => op_getenv_s(mut st, mut crt, flags, a.rcx, a.rdx, a.r8, a.r9)
+        162u16 => op_dupenv_s(mut st, mut crt, flags, a.rcx, a.rdx, a.r8)
+        163u16 => op_putenv_s(mut st, mut crt, flags, a.rcx, a.rdx)
+        164u16 => op_wputenv(mut st, mut crt, a.rcx)
+        165u16 => op_getmainargs(mut st, mut crt, flags, a)
+        166u16 => op_abort(st, mut crt, flags)
+        167u16 => op_set_abort_behavior(mut st, flags, low_u32(a.rcx), low_u32(a.rdx))
+        168u16 => op_assert(st, mut crt, flags, a.rcx, a.rdx, low_u32(a.r8))
+        169u16 => res_ok(raise_fast_fail(FAST_FAIL_STACK_COOKIE))
+        170u16 => op_amsg_exit(st, flags, low_i32(a.rcx))
+        171u16 => op_purecall(st, crt, flags)
+        172u16 => op_undname_common(mut st, a.rcx, a.rdx, low_i32(a.r8), a.r9, low_u16(win64_arg(a, 6u64)).to_u32())
+        173u16 => op_undname_common(mut st, a.rcx, a.rdx, low_i32(a.r8), a.r9, 0x2800u32)
+        174u16 => res_u64(win32_crt.crt_iob_func(crt))
+        175u16 => res_u64(win32_crt.crt_onexit(mut crt, a.rcx))
+        176u16 => op_dllonexit(mut st, a.rcx, a.rdx, a.r8)
+        177u16 => op_lock(mut st, flags != 0u32, low_i32(a.rcx))
+        178u16 => op_val_stream(mut st, mut crt, flags, a)
+        179u16 => op_val_open(mut crt, flags, a)
+        180u16 => op_val_put(mut crt, flags, a)
+        181u16 => op_val_path(mut st, mut crt, flags, a)
+        182u16 => op_val_splitpath(mut crt, flags, a)
+        183u16 => op_val_makepath(mut crt, flags, a)
+        184u16 => op_val_errstr(mut crt, flags, a.rcx, a.rdx, a.r8)
+        185u16 => op_val_umask_s(mut st, mut crt, flags != 0u32, low_i32(a.rcx), a.rdx)
+        186u16 => op_val_fread_s(mut crt, flags != 0u32, a)
+        187u16 => op_val_gets(mut crt, flags, a.rcx, a.rdx)
+        188u16 => op_util_rand_s(mut crt, flags != 0u32, a.rcx)
+        189u16 => op_util_qsort(mut crt, flags, a)
+        190u16 => op_util_bsearch(mut crt, flags, a)
+        191u16 => op_util_lfind(mut crt, flags, a)
+        _ => res_ok(.Unimplemented)
+    }
+}
+
+priv fn dispatch_op_192_207(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    op: u16,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    match op {
+        192u16 => op_util_heap(st, mut crt, flags, a.rcx, a.rdx)
+        193u16 => op_util_aligned(mut st, mut crt, flags, a)
+        194u16 => op_util_chdir(mut crt, flags, a.rcx)
+        195u16 => op_util_set_error_mode(mut st, mut crt, flags != 0u32, low_i32(a.rcx))
+        196u16 => op_task_stc(mut st, mut crt, flags, a.rcx, a.rdx, a.r8)
+        197u16 => op_task_beacon(mut st, flags, a.rcx)
+        198u16 => op_task_chore_check(mut st, a.rcx)
+        199u16 => op_task_tc_vc10(mut st, a.rcx)
+        200u16 => op_cancel_token(mut st, flags, a)
+        201u16 => op_concrt_diag(mut st, flags, a)
+        202u16 => op_concrt_trace_vc10(mut st, flags, a)
+        203u16 => op_concrt_numa(mut st, mut crt, a.rcx, low_u16(a.rdx))
+        204u16 => op_m120_misc(mut st, flags, a)
+        205u16 => op_m110_spinlock(mut st, flags != 0u32)
+        206u16 => op_encoded_null(st)
+        207u16 => op_app_winrt_thread(mut st, mut crt, flags, a)
+        _ => res_ok(.Unimplemented)
+    }
+}
+
+priv fn dispatch_op(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    op: u16,
+    flags: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if st.destroyed { return res_ok(.Unimplemented) }
+    if op < 64u16 {
+        dispatch_op_0_63(mut st, mut crt, op, flags, a)
+    } else if op < 128u16 {
+        dispatch_op_64_127(mut st, mut crt, op, flags, a, xmm)
+    } else if op < 192u16 {
+        dispatch_op_128_191(mut st, mut crt, op, flags, a)
+    } else {
+        dispatch_op_192_207(mut st, mut crt, op, flags, a)
+    }
+}
+
+/// Dispatch an internal C++ vtable or callback thunk slot (`0..THUNK_COUNT`).
+pub fn dispatch_thunk(
+    mut st: MsvcrtExtState,
+    slot: u64,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if st.destroyed { return res_ok(.Unimplemented) }
+    match slot {
+        0u64 => res_u64(cxx_exc_deleting_dtor(mut st, a.rcx, low_u32(a.rdx)))
+        1u64 => res_u64(cxx_exc_what(st, a.rcx))
+        2u64 => res_u64(cancel_delete_state(mut st, a.rcx, low_u32(a.rdx)))
+        3u64 => {
+            cancel_destroy(mut st, a.rcx)
+            res_void()
+        }
+        4u64 => res_u64(cancel_delete_reg(mut st, a.rcx, low_u32(a.rdx)))
+        5u64 => {
+            cancel_exec_reg(mut st, a.rcx)
+            res_void()
+        }
+        6u64 => {
+            task_stc_cancel(mut st, a.rcx, task_is_vc10(st, a.rcx))
+            res_void()
+        }
+        7u64 => {
+            task_chore_wrapper_thunk(mut st, a.rcx)
+            res_void()
+        }
+        _ => res_ok(.Unimplemented)
+    }
+}
+
+/// Dispatch a default export slot ID (`0..EXPORT_COUNT`) with explicit `CrtState` and `MsvcrtExtHost`.
+pub fn dispatch_by_id_with_crt_and_host(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    ensure_fn_cache(mut st)
+    let idx = id.to_u64()
+    if idx >= st.fn_slots_cache.len() { return .None }
+    let op = st.fn_slots_cache[idx].op
+    let flags = st.fn_slots_cache[idx].flags
+    .Some(dispatch_op(mut st, mut crt, op, flags, args, xmm))
+}
+
+/// Dispatch an optional versioned override slot ID (`0..OVERRIDE_COUNT`).
+pub fn dispatch_override_by_id(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    ovr_id: u32,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    ensure_ovr_cache(mut st)
+    let idx = ovr_id.to_u64()
+    if idx >= st.ovr_slots_cache.len() { return .None }
+    let op = st.ovr_slots_cache[idx].op
+    let flags = st.ovr_slots_cache[idx].flags
+    .Some(dispatch_op(mut st, mut crt, op, flags, args, xmm))
+}
+
+/// Dispatch any VA in `[base, base + THUNK_END_INDEX * stride)` with explicit `CrtState` and XMM args.
+pub fn dispatch_va_with_crt_and_host(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_crt_and_host(mut st, mut crt, id, args, xmm)
+    }
+    if override_id_from_va(base, stride, va) is .Some(oid) {
+        return dispatch_override_by_id(mut st, mut crt, oid, args, xmm)
+    }
+    if thunk_slot_from_va(base, stride, va) is .Some(ts) {
+        return .Some(dispatch_thunk(mut st, ts, args))
+    }
+    .None
+}
+
+/// Dispatch any VA using `st`'s lazy internal fallback `CrtState` (released in `st.destroy()`).
+pub fn dispatch_va_xmm(
+    mut st: MsvcrtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if st.destroyed { return .None }
+    let crt = match std.mem.take(mut st.fallback_crt) {
+        .Some(c) => move c
+        .None => match try win32_crt.CrtState.default_state() {
+            .Ok(c) => move c
+            .Err(_) => return .None
+        }
+    }
+    let out = dispatch_va_with_crt_and_host(mut st, mut crt, base, stride, va, args, xmm)
+    st.fallback_crt = .Some(move crt)
+    out
+}
+
+/// Dispatch any VA with zeroed XMM registers using `st`'s fallback `CrtState`.
+pub fn dispatch_va(
+    mut st: MsvcrtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: win32_crt.Win64Args,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let xmm = win32_crt.Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64)
+    dispatch_va_xmm(mut st, base, stride, va, args, xmm)
+}
+
+/// Dispatch a synthetic token rooted at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_token(
+    mut st: MsvcrtExtState,
+    token: u64,
+    args: win32_crt.Win64Args,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
+}
+
+/// Dispatch a default export by symbol name using `st`'s fallback `CrtState`.
+pub fn dispatch_by_name(
+    mut st: MsvcrtExtState,
+    name: str,
+    args: win32_crt.Win64Args,
+) -> Option<win32_crt.CrtDispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let .Some(tok) = export_token(id) else { return .None }
+    dispatch_token(mut st, tok, args)
+}

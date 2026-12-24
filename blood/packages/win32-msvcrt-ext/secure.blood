@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/secure.rs and Wine 12.0-rc2
+// dlls/msvcrt/{msvcrt.h,errno.c,string.c,wcs.c}, copyright 1996 Marcus
+// Meissner, 1996 Jukka Iivonen, 2000 Jon Griffiths, LGPL-2.1-or-later.
+// See THIRD_PARTY_NOTICES.md.
+
+/// Win64 legacy/VC120 secure string and memory adapters (`strcpy_s`, `strcat_s`,
+/// `strncpy_s`, `strncat_s`, `strtok_s`, `strtok`, `_strset_s`, `_strnset_s`,
+/// `_strlwr*`, `_strupr*`, `memcpy_s`, `memmove_s`, `_memicmp*`, `_stricmp*`,
+/// and wide equivalents) using the exporting CRT's process invalid-parameter policy.
+namespace win32_msvcrt_ext
+
+priv fn sec_fail_err(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    err: i32,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let _ = win32_crt.crt_set_errno(mut crt, err)
+    if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+        return res_ok(out)
+    }
+    res_i32(err)
+}
+
+priv fn sec_write_zero_unit(addr: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return }
+    if wide {
+        let _ = g_wr_u16(addr, 0u16)
+    } else {
+        let _ = g_wr_u8(addr, 0u8)
+    }
+}
+
+priv fn sec_rd_u(addr: u64, idx: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        g_rd_u16(addr + idx * 2u64) ?? 0u16
+    } else {
+        (g_rd_u8(addr + idx) ?? 0u8).to_u16()
+    }
+}
+
+priv fn sec_wr_u(addr: u64, idx: u64, wide: bool, v: u16) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let _ = g_wr_u16(addr + idx * 2u64, v)
+    } else {
+        let _ = g_wr_u8(addr + idx, low_u8(v.to_u64()))
+    }
+}
+
+priv fn sec_len_bounded(addr: u64, max_u: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i = 0u64
+    while i < max_u {
+        if sec_rd_u(addr, i, wide) == 0u16 { break }
+        i += 1u64
+    }
+    i
+}
+
+/// `flags`: bit0=vc, bit1=wide, bits2..3=(0=cpy,1=cat,2=ncpy,3=ncat).
+priv fn op_str_assign_s(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    dst: u64,
+    dst_sz: u64,
+    src: u64,
+    count: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let kind = (flags >> 2u32) & 3u32
+
+    if dst == 0u64 || dst_sz == 0u64 {
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    let trunc = count == win32_crt.CRT_TRUNCATE
+    if kind == 2u32 && src == 0u64 && count == 0u64 {
+        sec_write_zero_unit(dst, wide)
+        return res_i32(0)
+    }
+    if src == 0u64 {
+        if !(kind == 3u32 && count == 0u64) {
+            sec_write_zero_unit(dst, wide)
+            return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+        }
+    }
+
+    let start = 0u64
+    if kind == 1u32 || kind == 3u32 {
+        start = sec_len_bounded(dst, dst_sz, wide)
+        if start == dst_sz {
+            sec_write_zero_unit(dst, wide)
+            return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+        }
+        if kind == 3u32 && src == 0u64 && count == 0u64 {
+            return res_i32(0)
+        }
+    }
+    let avail = dst_sz - start - 1u64
+    let is_n = kind == 2u32 || kind == 3u32
+    let limit = if is_n && !trunc { count } else { avail + 1u64 }
+    let src_len = sec_len_bounded(src, if limit < avail + 1u64 { limit } else { avail + 1u64 }, wide)
+
+    let truncated = false
+    let copy_n = src_len
+    if src_len > avail {
+        if is_n && trunc {
+            copy_n = avail
+            truncated = true
+        } else {
+            sec_write_zero_unit(dst, wide)
+            return sec_fail_err(mut crt, vc, win32_crt.ERANGE)
+        }
+    }
+    // Copy via temporary buffer to stay safe on any overlap
+    let tmp: Vec<u16> = Vec.with_capacity(copy_n)
+    for i in 0u64..copy_n {
+        tmp.push(sec_rd_u(src, i, wide))
+    }
+    for i in 0u64..copy_n {
+        sec_wr_u(dst, start + i, wide, tmp[i])
+    }
+    sec_wr_u(dst, start + copy_n, wide, 0u16)
+    if truncated { res_i32(win32_crt.STRUNCATE) } else { res_i32(0) }
+}
+
+priv fn unit_in_delim(ch: u16, delims: [u16]) -> bool {
+    for i in 0u64..delims.len() {
+        if delims[i] == ch { return true }
+    }
+    false
+}
+
+priv fn strtok_core(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    wide: bool,
+    s_in: u64,
+    delim_va: u64,
+    saved: u64,
+) -> (Option<win32_crt.CrtCallOutcome>, u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if delim_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        let out = dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64)
+        return (out, 0u64, saved)
+    }
+    let cur = if s_in != 0u64 { s_in } else { saved }
+    if cur == 0u64 {
+        return (.None, 0u64, 0u64)
+    }
+    let delims: Vec<u16> = Vec.new()
+    let di = 0u64
+    loop {
+        let d = sec_rd_u(delim_va, di, wide)
+        if d == 0u16 { break }
+        delims.push(d)
+        di += 1u64
+        if di > 65536u64 { break }
+    }
+    let step = if wide { 2u64 } else { 1u64 }
+    let i = 0u64
+    loop {
+        let c = sec_rd_u(cur, i, wide)
+        if c == 0u16 {
+            return (.None, 0u64, cur + i * step)
+        }
+        if !unit_in_delim(c, delims.view_of()) { break }
+        i += 1u64
+    }
+    let tok = cur + i * step
+    loop {
+        let c = sec_rd_u(cur, i, wide)
+        if c == 0u16 {
+            return (.None, tok, cur + i * step)
+        }
+        if unit_in_delim(c, delims.view_of()) {
+            sec_wr_u(cur, i, wide, 0u16)
+            return (.None, tok, cur + (i + 1u64) * step)
+        }
+        i += 1u64
+    }
+}
+
+priv fn op_strtok_s(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    s_va: u64,
+    delim_va: u64,
+    ctx_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    if ctx_va == 0u64 || delim_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return res_u64(0u64)
+    }
+    let saved = g_rd_u64(ctx_va) ?? 0u64
+    let (out_opt, tok, next) = strtok_core(mut crt, vc, wide, s_va, delim_va, saved)
+    let _ = g_wr_u64(ctx_va, next)
+    if out_opt is .Some(out) { return res_ok(out) }
+    res_u64(tok)
+}
+
+priv fn op_strtok(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    s_va: u64,
+    delim_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if delim_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return res_u64(0u64)
+    }
+    res_u64(win32_crt.crt_strtok(mut crt, s_va, delim_va))
+}
+
+/// `flags`: bit0=vc, bit1=wide, bit2=counted.
+priv fn op_strset_s(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    dst: u64,
+    dst_sz: u64,
+    ch: u16,
+    count_in: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let counted = (flags & 4u32) != 0u32
+    let count = if counted { count_in } else { std.u64.MAX }
+    if dst == 0u64 {
+        if counted && count == 0u64 && dst_sz == 0u64 { return res_i32(0) }
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    if dst_sz == 0u64 {
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    let len = sec_len_bounded(dst, dst_sz, wide)
+    if len == dst_sz {
+        sec_write_zero_unit(dst, wide)
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    let n = if count < len { count } else { len }
+    for i in 0u64..n {
+        sec_wr_u(dst, i, wide, ch)
+    }
+    res_i32(0)
+}
+
+/// `flags`: bit0=vc, bit1=wide, bit2=upper, bit3=secure.
+priv fn op_strcase(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    s_va: u64,
+    size_in: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let upper = (flags & 4u32) != 0u32
+    let secure = (flags & 8u32) != 0u32
+    let cap = if secure { size_in } else { win32_crt.MAX_STR_SCAN }
+    if s_va == 0u64 || (secure && cap == 0u64) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return if secure { res_i32(win32_crt.EINVAL) } else { res_u64(0u64) }
+    }
+    let len = sec_len_bounded(s_va, cap, wide)
+    if secure && len == cap {
+        sec_write_zero_unit(s_va, wide)
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    for i in 0u64..len {
+        let c = sec_rd_u(s_va, i, wide)
+        let nc = if c < 128u16 {
+            let b = c.to_u8()
+            (if upper { ascii_upper_byte(b) } else { ascii_lower_byte(b) }).to_u16()
+        } else {
+            c
+        }
+        if nc != c {
+            sec_wr_u(s_va, i, wide, nc)
+        }
+    }
+    if secure { res_i32(0) } else { res_u64(s_va) }
+}
+
+/// `flags`: bit0=vc, bit1=wide, bit2=no_overlap.
+priv fn op_memcpy_s(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    count_units: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let no_overlap = (flags & 4u32) != 0u32
+    let unit_sz = if wide { 2u64 } else { 1u64 }
+    if count_units == 0u64 { return res_i32(0) }
+    if dst == 0u64 {
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    let .Some(dst_bytes) = checked_mul64(dst_units, unit_sz) else {
+        return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+    }
+    let .Some(cnt_bytes) = checked_mul64(count_units, unit_sz) else {
+        if no_overlap { let _ = g_zero(dst, dst_bytes) }
+        return sec_fail_err(mut crt, vc, win32_crt.ERANGE)
+    }
+    if src == 0u64 || count_units > dst_units {
+        if no_overlap { let _ = g_zero(dst, dst_bytes) }
+        let err = if src == 0u64 { win32_crt.EINVAL } else { win32_crt.ERANGE }
+        return sec_fail_err(mut crt, vc, err)
+    }
+    if no_overlap {
+        let d_end = dst + cnt_bytes
+        let s_end = src + cnt_bytes
+        if (dst >= src && dst < s_end) || (src >= dst && src < d_end) {
+            let _ = g_zero(dst, dst_bytes)
+            return sec_fail_err(mut crt, vc, win32_crt.EINVAL)
+        }
+    }
+    let _ = win32_crt.crt_memmove(dst, src, cnt_bytes)
+    res_i32(0)
+}
+
+priv fn op_memicmp(
+    mut crt: win32_crt.CrtState,
+    vc: bool,
+    a_va: u64,
+    b_va: u64,
+    n: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if a_va == 0u64 || b_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return res_i32(0x7FFF) // _NLSCMPERROR
+    }
+    for i in 0u64..n {
+        let ca = ascii_lower_byte(g_rd_u8(a_va + i) ?? 0u8).to_i32()
+        let cb = ascii_lower_byte(g_rd_u8(b_va + i) ?? 0u8).to_i32()
+        if ca != cb { return res_i32(ca - cb) }
+    }
+    res_i32(0)
+}
+
+/// `flags`: bit0=vc, bit1=wide, bit2=counted.
+priv fn op_stricmp(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a_va: u64,
+    b_va: u64,
+    n_in: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let vc = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let counted = (flags & 4u32) != 0u32
+    let n = if counted { n_in } else { if wide { std.u64.MAX } else { 0x7FFF_FFFFu64 } }
+    if a_va == 0u64 || b_va == 0u64 || (counted && !wide && n_in > 0x7FFF_FFFFu64) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(out) {
+            return res_ok(out)
+        }
+        return res_i32(0x7FFF) // _NLSCMPERROR
+    }
+    if counted && n == 0u64 { return res_i32(0) }
+    let i = 0u64
+    while i < n {
+        let ca = sec_rd_u(a_va, i, wide)
+        let cb = sec_rd_u(b_va, i, wide)
+        let la = if ca < 128u16 { ascii_lower_byte(ca.to_u8()).to_i32() } else { ca.to_i32() }
+        let lb = if cb < 128u16 { ascii_lower_byte(cb.to_u8()).to_i32() } else { cb.to_i32() }
+        if la != lb { return res_i32(la - lb) }
+        if ca == 0u16 { return res_i32(0) }
+        i += 1u64
+    }
+    res_i32(0)
+}

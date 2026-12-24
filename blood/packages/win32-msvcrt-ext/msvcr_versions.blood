@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/{msvcr80,msvcr90,msvcr100,msvcr110,
+// msvcr120,msvcr120_app}.rs and concrt140/{diagnostic,trace,location}.rs,
+// Wine 12.0-rc2 dlls/msvcrt/{concurrency,locale,misc,lock}.c,
+// Copyright 2000 Jon Griffiths, 2002 TransGaming Technologies Inc.,
+// 2017 Piotr Caban. LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// Version-specific `msvcr80..120` & `msvcr120_app` helpers: ConcRT diagnostics,
+/// VC10 ETW tracing, VC11/12 `location::from_numa_node`, `_set_FMA3_enable`,
+/// `__crtIsPackagedApp`, `_vacopy`, `_CRT_RTC_INIT`, VC11 `shared_ptr` spinlock,
+/// `_encoded_null`, and `msvcr120_app` WinRT `WorkItem` + `_exit_app`.
+namespace win32_msvcrt_ext
+
+priv const WORK_ITEM_SIZE: u64 = 0x48u64 // code@0x40, id@0x44
+
+priv fn win32_to_hresult(code: u32) -> i32 {
+    if code == 0u32 { return 0 }
+    ((code & 0xFFFFu32) | 0x8007_0000u32).cast_signed()
+}
+
+/// `flags`: 0=core_assert, 1=assertion, 2=dump_message.
+priv fn op_concrt_diag(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    MsvcrtExtHost,
+} {
+    if flags == 2u32 { // _ConcRT_DumpMessage
+        if a.rcx != 0u64 { MsvcrtExtHost.output_debug_w(a.rcx) }
+        return res_void()
+    }
+    if flags == 1u32 { // _ConcRT_Assert
+        let tid = MsvcrtExtHost.current_thread_id()
+        let expr = g_read_cstr_lossy(a.rcx, 512u64) ?? ""
+        let path = g_read_cstr_lossy(a.rdx, 512u64) ?? ""
+        let line = low_i32(a.r8)
+        let msg = "[$tid] $expr: !!!!!!!Assert Failed($path: $line)\n"
+        let raw = win32_rt_base.utf8_to_utf16le_z(msg)
+        let buf = ext_heap_alloc(mut st, raw.len(), false)
+        if buf != 0u64 {
+            let _ = g_write_bytes(buf, raw.view_of())
+            MsvcrtExtHost.output_debug_w(buf)
+            ext_heap_free(mut st, buf)
+        }
+    }
+    res_ok(raise_breakpoint())
+}
+
+/// `flags`: 0=vc10_enable, 1=vc10_disable, 2=vc10_ppl.
+priv fn op_concrt_trace_vc10(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    if flags == 0u32 {
+        if st.vc10_etw_refs == 0u32 {
+            match MsvcrtExtHost.etw_register_vc10() {
+                .Ok(h) => st.vc10_etw_handle = h
+                .Err(rc) => return res_i32(win32_to_hresult(rc))
+            }
+        }
+        if st.vc10_etw_refs == 0xFFFF_FFFFu32 {
+            return res_i32(win32_to_hresult(534u32)) // ERROR_ARITHMETIC_OVERFLOW
+        }
+        st.vc10_etw_refs = st.vc10_etw_refs + 1u32
+        return res_i32(0)
+    }
+    if flags == 1u32 {
+        if st.vc10_etw_refs == 0u32 { return res_i32(0) }
+        st.vc10_etw_refs = st.vc10_etw_refs - 1u32
+        if st.vc10_etw_refs != 0u32 { return res_i32(0) }
+        let h = st.vc10_etw_handle
+        st.vc10_etw_handle = 0u64
+        return res_i32(win32_to_hresult(MsvcrtExtHost.etw_unregister_vc10(h)))
+    }
+    if st.vc10_etw_refs != 0u32 && a.rcx != 0u64 {
+        MsvcrtExtHost.etw_trace_vc10(a.rcx, low_u8(a.rdx), low_i32(a.r8))
+    }
+    res_void()
+}
+
+/// VC11/12 `location::from_numa_node(out, node)` (24B `Location`, throws `invalid_operation`).
+priv fn op_concrt_numa(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    node: u16,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    MsvcrtExtHost,
+} {
+    let highest = MsvcrtExtHost.numa_highest_node()
+    let bad = match highest {
+        .Some(h) => node.to_u32() > h
+        .None => true
+    }
+    if bad {
+        return res_ok(throw_concurrency_exc(mut st, mut crt, 4u32, st.cxx.throw_invalid_op, 0u64))
+    }
+    if out_va != 0u64 {
+        let _ = g_wr_u32(out_va + 0u64, 1u32) // NUMA_NODE
+        let _ = g_wr_u32(out_va + 4u64, 0u32)
+        let _ = g_wr_u64(out_va + 8u64, node.to_u64())
+        let _ = g_wr_u64(out_va + 16u64, 0u64)
+    }
+    res_u64(out_va)
+}
+
+/// `flags`: 0=set_fma3, 1=get_fma3, 2=is_packaged_app, 3=debugger_hook,
+/// 4=rtc_init, 5=vacopy, 6=concrt_tid, 7=get_os_version (VC10 -> 5).
+priv fn op_m120_misc(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    match flags {
+        0u32 => {
+            let v = if low_i32(a.rcx) != 0 && MsvcrtExtHost.fma3_available() { 1 } else { 0 }
+            st.fma3_enabled = v
+            res_i32(v)
+        }
+        1u32 => res_i32(st.fma3_enabled)
+        2u32 => res_i32(0)
+        3u32 => res_void()
+        4u32 => res_u64(0u64)
+        5u32 => {
+            if a.rcx != 0u64 { let _ = g_wr_u64(a.rcx, a.rdx) }
+            res_void()
+        }
+        6u32 => res_i32(MsvcrtExtHost.current_thread_id().cast_signed())
+        7u32 => res_i32(5)
+        _ => res_void()
+    }
+}
+
+priv fn op_m110_spinlock(mut st: MsvcrtExtState, unlock: bool) -> win32_crt.CrtDispatchResult {
+    st.vc11_spinlock = !unlock
+    res_void()
+}
+
+priv fn op_encoded_null(st: MsvcrtExtState) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    res_u64(MsvcrtExtHost.encode_pointer(0u64) ?? st.encode_cookie)
+}
+
+priv fn find_winrt_worker(st: MsvcrtExtState, handle: u64) -> Option<WinRtWorker> needs { MsvcrtExtHost } {
+    if st.winrt_open.lookup(handle) is .Some(w) { return .Some(w) }
+    let tid = MsvcrtExtHost.current_thread_id()
+    if st.winrt_active.lookup(tid) is .Some(active_h) {
+        if active_h == handle {
+            return st.winrt_open.lookup(active_h)
+        }
+    }
+    .None
+}
+
+/// Bind/unbind a `msvcr120_app` WinRT work-item handle as active on the
+/// current thread and mirror it at PTD+`0x468` (for host thread runners).
+pub fn set_current_winrt_thread(
+    mut st: MsvcrtExtState,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    if handle == 0u64 {
+        let _ = st.winrt_active.remove(tid)
+    } else {
+        st.winrt_active.insert(tid, handle)
+    }
+    ptd_set_store_thread(mut st, handle)
+}
+
+/// Record completion of a `msvcr120_app` WinRT work item (writes `code` at `+0x40`).
+pub fn finish_winrt_thread(
+    mut st: MsvcrtExtState,
+    handle: u64,
+    code: u32,
+) needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if st.winrt_open.lookup(handle) is .Some(w) {
+        let _ = g_wr_u32(w.item_va + 0x40u64, code)
+        st.winrt_open.insert(handle, WinRtWorker {
+            item_va: w.item_va
+            backend_handle: w.backend_handle
+            id: w.id
+            code
+            finished: true
+        })
+    }
+    set_current_winrt_thread(mut st, 0u64)
+}
+
+/// `msvcr120_app.dll`-only helpers (`flags`: 0=_exit_app, 1=create, 2=close,
+/// 3=current, 4=current_id, 5=exit_code, 6=wait).
+priv fn op_app_winrt_thread(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    MsvcrtExtHost,
+} {
+    if flags == 0u32 { // _exit_app -> exit(0)
+        return res_ok(win32_crt.crt_exit(mut crt, 0))
+    }
+    if flags == 1u32 { // __crtCreateWinRTThread(entry, arg, id_out)
+        let entry = a.rcx
+        let arg = a.rdx
+        let id_out = a.r8
+        if id_out != 0u64 { let _ = g_wr_u32(id_out, 0u32) }
+        if entry == 0u64 {
+            host_set_last_error(mut st, ERROR_INVALID_PARAMETER)
+            return res_u64(0u64)
+        }
+        let wid = st.next_winrt_id
+        st.next_winrt_id = if wid == 0xFFFF_FFFFu32 { 1u32 } else { wid + 1u32 }
+        let item_va = ext_heap_alloc(mut st, WORK_ITEM_SIZE, true)
+        if item_va == 0u64 {
+            host_set_last_error(mut st, ERROR_NOT_ENOUGH_MEMORY)
+            return res_u64(0u64)
+        }
+        let _ = g_wr_u64(item_va + 0x28u64, entry)
+        let _ = g_wr_u64(item_va + 0x30u64, arg)
+        let _ = g_wr_u32(item_va + 0x40u64, STILL_ACTIVE)
+        let _ = g_wr_u32(item_va + 0x44u64, wid)
+        match MsvcrtExtHost.spawn_thread(entry, arg, 0u32, false) {
+            .Ok((backend, _)) => {
+                let _ = g_wr_u64(item_va + 0x38u64, backend)
+                st.winrt_open.insert(item_va, WinRtWorker {
+                    item_va
+                    backend_handle: backend
+                    id: wid
+                    code: STILL_ACTIVE
+                    finished: false
+                })
+                if id_out != 0u64 { let _ = g_wr_u32(id_out, wid) }
+                return res_u64(item_va)
+            }
+            .Err(werr) => {
+                ext_heap_free(mut st, item_va)
+                host_set_last_error(mut st, werr)
+                return res_u64(0u64)
+            }
+        }
+    }
+    if flags == 2u32 { // __crtCloseWinRTThreadHandle
+        let handle = a.rcx
+        let .Some(w) = st.winrt_open.remove(handle) else {
+            host_set_last_error(mut st, ERROR_INVALID_HANDLE)
+            return res_i32(0)
+        }
+        if w.backend_handle != 0u64 {
+            let _ = MsvcrtExtHost.close_handle(w.backend_handle)
+        }
+        ext_heap_free(mut st, w.item_va)
+        return res_i32(1)
+    }
+    if flags == 3u32 { // __crtGetCurrentWinRTThread
+        let tid = MsvcrtExtHost.current_thread_id()
+        return res_u64(st.winrt_active.lookup(tid) ?? 0u64)
+    }
+    if flags == 4u32 { // __crtGetCurrentWinRTThreadId
+        let tid = MsvcrtExtHost.current_thread_id()
+        let .Some(h) = st.winrt_active.lookup(tid) else { return res_u32(0u32) }
+        return res_u32(g_rd_u32(h + 0x44u64) ?? 0u32)
+    }
+    if flags == 5u32 { // __crtGetExitCodeWinRTThread
+        let handle = a.rcx
+        let code_out = a.rdx
+        let .Some(w) = find_winrt_worker(st, handle) else {
+            host_set_last_error(mut st, ERROR_INVALID_HANDLE)
+            return res_i32(0)
+        }
+        if code_out == 0u64 {
+            host_set_last_error(mut st, ERROR_INVALID_PARAMETER)
+            return res_i32(0)
+        }
+        let code = if w.finished {
+            w.code
+        } else {
+            MsvcrtExtHost.thread_exit_code(w.backend_handle) ?? (g_rd_u32(w.item_va + 0x40u64) ?? STILL_ACTIVE)
+        }
+        let _ = g_wr_u32(code_out, code)
+        return res_i32(1)
+    }
+    // flags == 6: __crtWaitForWinRTThreadExit
+    let handle = a.rcx
+    let timeout = low_u32(a.rdx)
+    let .Some(w) = find_winrt_worker(st, handle) else {
+        host_set_last_error(mut st, ERROR_INVALID_HANDLE)
+        return res_u32(WAIT_FAILED)
+    }
+    res_u32(MsvcrtExtHost.wait_handle(w.backend_handle, timeout))
+}

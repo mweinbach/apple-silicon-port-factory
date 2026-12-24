@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/ptd.rs and Wine 12.0-rc2
+// dlls/msvcrt/{msvcrt.h,thread.c}.
+// Copyright 2000-2001 Jon Griffiths, 2004 Dimitrie O. Paun.
+/// Win64 legacy CRT per-thread data (`_ptiddata`, `0x478` bytes) and per-DLL
+/// FLS indices for `msvcr80.dll`..`msvcr120.dll`.
+namespace win32_msvcrt_ext
+
+priv const PTD_SIZE_VC11: u64 = 0x478u64
+priv const PTD_SIZE_VC8: u64 = 0x1F8u64
+priv const PTD_OFF_STORE_THREAD: u64 = 0x468u64
+priv const FAULT_ENTRY_SIZE: u64 = 16u64
+priv const FAULT_TABLE_SIZE: u64 = 12u64 * FAULT_ENTRY_SIZE
+
+priv const DEFAULT_FAULT_STATUS: [u32; 12] = [
+    0xC000_0005u32
+    0xC000_001Du32
+    0xC000_0096u32
+    0xC000_008Du32
+    0xC000_008Eu32
+    0xC000_008Fu32
+    0xC000_0090u32
+    0xC000_0091u32
+    0xC000_0092u32
+    0xC000_0093u32
+    0xC000_02B4u32
+    0xC000_02B5u32
+]
+
+priv const DEFAULT_FAULT_SIGNAL: [i32; 12] = [11, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8]
+
+priv fn write_default_faults(va: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..12u64 {
+        let e = va + i * FAULT_ENTRY_SIZE
+        let _ = g_wr_u32(e + 0u64, DEFAULT_FAULT_STATUS[i])
+        let _ = g_wr_i32(e + 4u64, DEFAULT_FAULT_SIGNAL[i])
+        let _ = g_wr_u64(e + 8u64, 0u64)
+    }
+}
+
+priv fn fls_slot_key(tid: u32, slot: u32) -> u64 {
+    (tid.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn host_fls_alloc(mut st: MsvcrtExtState) -> u32 needs { MsvcrtExtHost } {
+    if MsvcrtExtHost.fls_alloc() is .Some(idx) {
+        return idx
+    }
+    let idx = st.next_fls_slot
+    if idx == win32_abi_core.TLS_OUT_OF_INDEXES {
+        return win32_abi_core.TLS_OUT_OF_INDEXES
+    }
+    st.next_fls_slot = idx + 1u32
+    idx
+}
+
+priv fn host_fls_get(st: MsvcrtExtState, tid: u32, slot: u32) -> u64 needs { MsvcrtExtHost } {
+    if MsvcrtExtHost.fls_get(slot) is .Some(v) {
+        return v
+    }
+    st.fls_values.lookup(fls_slot_key(tid, slot)) ?? 0u64
+}
+
+priv fn host_fls_set(mut st: MsvcrtExtState, tid: u32, slot: u32, val: u64) needs { MsvcrtExtHost } {
+    if MsvcrtExtHost.fls_set(slot, val) {
+        return
+    }
+    st.fls_values.insert(fls_slot_key(tid, slot), val)
+}
+
+priv fn ptd_version_slot(version: u16) -> u64 {
+    if version < 80u16 { return 0u64 }
+    let s = ((version / 10u16) - 8u16).to_u64()
+    if s >= 5u64 { 4u64 } else { s }
+}
+
+priv fn ptd_index(mut st: MsvcrtExtState, version: u16) -> u32 needs { MsvcrtExtHost } {
+    let idx = ptd_version_slot(version)
+    let cur = st.ptd_fls_indices[idx]
+    if cur != win32_abi_core.TLS_OUT_OF_INDEXES {
+        return cur
+    }
+    let allocated = host_fls_alloc(mut st)
+    st.ptd_fls_indices[idx] = allocated
+    allocated
+}
+
+priv fn ptd_init_cache(base_va: u64, version: u16) needs { port_guest_mem.GuestMemSys } {
+    if version < 110u16 {
+        let _ = g_wr_u8(base_va + 0x174u64, 67u8) // 'C'
+        let _ = g_wr_u8(base_va + 0x1F7u64, 67u8)
+    } else {
+        let _ = g_wr_u16(base_va + 0x164u64, 67u16)
+        let _ = g_wr_u16(base_va + 0x26Au64, 67u16)
+        let _ = g_wr_u64(base_va + 0x470u64, 0u64)
+    }
+}
+
+priv fn ensure_thread_ptd(mut st: MsvcrtExtState, tid: u32) -> (u64, u64, u16) needs { port_guest_mem.GuestMemSys } {
+    if st.ptd_by_tid.lookup(tid) is .Some(rec) {
+        return rec
+    }
+    let ptd_va = arena_alloc(mut st, PTD_SIZE_VC11, 16u64)
+    let faults_va = arena_alloc(mut st, FAULT_TABLE_SIZE, 8u64)
+    write_default_faults(faults_va)
+    let _ = g_wr_u32(ptd_va + 0x00u64, tid)
+    let _ = g_wr_u64(ptd_va + 0x08u64, std.u64.MAX) // handle = -1
+    let _ = g_wr_u32(ptd_va + 0x1Cu64, 1u32)        // seed = 1
+    let _ = g_wr_u64(ptd_va + 0xA0u64, faults_va)   // action_table
+    let _ = g_wr_i32(ptd_va + 0xC8u64, 1)           // locale_flags = 1
+    let rec = (ptd_va, faults_va, 0u16)
+    st.ptd_by_tid.insert(tid, rec)
+    rec
+}
+
+priv fn ptd_set_store_thread(mut st: MsvcrtExtState, value: u64) needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    let tid = MsvcrtExtHost.current_thread_id()
+    let (ptd_va, _, _) = ensure_thread_ptd(mut st, tid)
+    if ptd_va != 0u64 {
+        let _ = g_wr_u64(ptd_va + PTD_OFF_STORE_THREAD, value)
+    }
+}
+
+priv fn op_ptd_index(mut st: MsvcrtExtState, version: u16) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    res_u32(ptd_index(mut st, version))
+}
+
+priv fn op_ptd_bind_fls(mut st: MsvcrtExtState, version: u16) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    let _ = ptd_index(mut st, version)
+    res_u64(0u64)
+}
+
+priv fn op_ptd_get(
+    mut st: MsvcrtExtState,
+    version: u16,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    MsvcrtExtHost,
+} {
+    let saved_err = host_get_last_error(st)
+    let tid = MsvcrtExtHost.current_thread_id()
+    let slot = ptd_index(mut st, version)
+    if slot == win32_abi_core.TLS_OUT_OF_INDEXES {
+        host_set_last_error(mut st, saved_err)
+        return res_ok(.ExitProcess(255u32))
+    }
+    let stored = host_fls_get(st, tid, slot)
+    let (local_va, faults_va, active_ver) = ensure_thread_ptd(mut st, tid)
+    if stored != 0u64 && stored != local_va {
+        host_set_last_error(mut st, saved_err)
+        return res_u64(stored)
+    }
+    if active_ver != version {
+        let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else {
+            host_set_last_error(mut st, saved_err)
+            return res_ok(.ExitProcess(255u32))
+        }
+        let _ = g_wr_u64(local_va + 0xB8u64, mb_va)
+        let _ = g_wr_u64(local_va + 0xC0u64, loc_va)
+        ptd_init_cache(local_va, version)
+        st.ptd_by_tid.insert(tid, (local_va, faults_va, version))
+    }
+    if stored == 0u64 {
+        let _ = g_wr_u32(local_va + 0x00u64, tid)
+        let _ = g_wr_u64(local_va + 0xA0u64, faults_va)
+        let _ = g_wr_i32(local_va + 0xC8u64, if is_per_thread_locale(st, tid) { 3 } else { 1 })
+        host_fls_set(mut st, tid, slot, local_va)
+    }
+    host_set_last_error(mut st, saved_err)
+    res_u64(local_va)
+}
+
+priv fn op_ptd_init(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    version: u16,
+    base_va: u64,
+    locinfo_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let required = if version < 110u16 { PTD_SIZE_VC8 } else { PTD_SIZE_VC11 }
+    if base_va == 0u64 || !is_valid_span(base_va, required) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return res_void()
+    }
+    if crt_or_ext_size(st, base_va) is .Some(sz) {
+        if sz < required {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            return res_void()
+        }
+    }
+    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return res_void()
+    }
+    let use_loc = if locinfo_va != 0u64 { locinfo_va } else { loc_va }
+    let faults_va = ext_heap_alloc(mut st, FAULT_TABLE_SIZE, true)
+    if faults_va == 0u64 {
+        ext_heap_free(mut st, loc_va)
+        ext_heap_free(mut st, mb_va)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
+        return res_void()
+    }
+    write_default_faults(faults_va)
+    st.ptd_external.insert(base_va, ExternalPtd { locinfo_va: loc_va, mbcinfo_va: mb_va, faults_va })
+    if version >= 100u16 {
+        let _ = g_wr_i32(base_va + 0x10u64, 0)
+    }
+    let _ = g_wr_u32(base_va + 0x1Cu64, 1u32)
+    let _ = g_wr_u64(base_va + 0xA0u64, faults_va)
+    let _ = g_wr_u64(base_va + 0xB8u64, mb_va)
+    let _ = g_wr_u64(base_va + 0xC0u64, use_loc)
+    let _ = g_wr_i32(base_va + 0xC8u64, 1)
+    ptd_init_cache(base_va, version)
+    res_void()
+}
+
+priv fn op_ptd_free(
+    mut st: MsvcrtExtState,
+    version: u16,
+    base_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    MsvcrtExtHost,
+} {
+    if base_va == 0u64 { return res_void() }
+    let tid = MsvcrtExtHost.current_thread_id()
+    let slot = ptd_index(mut st, version)
+    if slot != win32_abi_core.TLS_OUT_OF_INDEXES && host_fls_get(st, tid, slot) == base_va {
+        host_fls_set(mut st, tid, slot, 0u64)
+    }
+    if st.ptd_by_tid.lookup(tid) is .Some((local_va, _, _)) {
+        if base_va == local_va {
+            return res_void()
+        }
+    }
+    let .Some(ext) = st.ptd_external.remove(base_va) else {
+        return res_void()
+    }
+    ext_heap_free(mut st, ext.locinfo_va)
+    ext_heap_free(mut st, ext.mbcinfo_va)
+    ext_heap_free(mut st, ext.faults_va)
+    crt_or_ext_free(mut st, base_va)
+    res_void()
+}

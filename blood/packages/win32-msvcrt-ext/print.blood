@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/print.rs and Wine 12.0-rc2
+// dlls/msvcrt/{wcs.c,printf.h,file.c,console.c,errno.c} and include/msvcrt/{stdio.h,corecrt_wstdio.h}.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes,
+// 1999 Alexandre Julliard, 2000 Jon Griffiths, 2004 Eric Pouech, 2004 Juan Lang,
+// 2011 Piotr Caban for CodeWeavers.
+/// Unified Win64 `printf` dispatcher covering all `pre80` and `vc120` narrow/wide
+/// variants (buffer, stream, stdout, console, count, `_s`, `_c`, `_p` positional
+/// `%n$`, `_l`, and legacy `?swprintf`/`?vswprintf`), reusing `win32_crt`.
+namespace win32_msvcrt_ext
+
+priv fn estimate_fmt_slots(fmt: str) -> u64 {
+    let n = fmt.len()
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        let b = fmt.byte(i)
+        if b == 37u8 { // '%'
+            if i + 1u64 < n && fmt.byte(i + 1u64) == 37u8 {
+                i = i + 2u64
+                continue
+            }
+            count = count + 3u64 // conservative for value + * width + * prec
+        }
+        i = i + 1u64
+    }
+    if count > MAX_VA_SCRATCH_SLOTS { MAX_VA_SCRATCH_SLOTS } else { count }
+}
+
+priv fn parse_pos_index(fmt: str, start: u64) -> Option<(u64, u64)> {
+    let n = fmt.len()
+    let i = start
+    let val = 0u64
+    while i < n && ascii_is_digit(fmt.byte(i)) {
+        val = val * 10u64 + (fmt.byte(i) - 48u8).to_u64()
+        if val > MAX_VA_SCRATCH_SLOTS { return .None }
+        i = i + 1u64
+    }
+    if i == start || i >= n || fmt.byte(i) != 36u8 || val == 0u64 { return .None }
+    .Some((val, i + 1u64))
+}
+
+/// Rewrite MSVC positional `%n$` format directives into sequential `%` and
+/// return `(rewritten_fmt, 1-based slot indices to read)` or `.None` on error.
+priv fn rewrite_positional_fmt(fmt: str) -> Option<(str, Vec<u64>)> {
+    let out = ""
+    let order: Vec<u64> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    let saw_pos = false
+    let saw_seq = false
+    let n = fmt.len()
+    let i = 0u64
+    while i < n {
+        let b = fmt.byte(i)
+        if b != 37u8 {
+            let next = i + 1u64
+            while next < n && !fmt.is_char_boundary(next) { next = next + 1u64 }
+            out.push(fmt[i..next])
+            i = next
+            continue
+        }
+        if i + 1u64 < n && fmt.byte(i + 1u64) == 37u8 {
+            out.push("%%")
+            i = i + 2u64
+            continue
+        }
+        out.push("%")
+        i = i + 1u64
+        if i >= n { return .None }
+        let main_idx: u64 = 0u64
+        if parse_pos_index(fmt, i) is .Some((idx, after)) {
+            saw_pos = true
+            main_idx = idx
+            i = after
+        } else {
+            saw_seq = true
+        }
+        if saw_pos && saw_seq { return .None }
+        // Flags
+        while i < n {
+            let fb = fmt.byte(i)
+            if fb == 45u8 || fb == 43u8 || fb == 32u8 || fb == 35u8 || fb == 48u8 {
+                out.push(fmt[i..(i + 1u64)])
+                i = i + 1u64
+            } else { break }
+        }
+        // Width
+        if i < n && fmt.byte(i) == 42u8 { // '*'
+            out.push("*")
+            i = i + 1u64
+            if saw_pos {
+                let .Some((wi, after)) = parse_pos_index(fmt, i) else { return .None }
+                order.push(wi)
+                mark_used(mut used, wi)
+                i = after
+            }
+        } else {
+            while i < n && ascii_is_digit(fmt.byte(i)) {
+                out.push(fmt[i..(i + 1u64)])
+                i = i + 1u64
+            }
+        }
+        // Precision
+        if i < n && fmt.byte(i) == 46u8 { // '.'
+            out.push(".")
+            i = i + 1u64
+            if i < n && fmt.byte(i) == 42u8 {
+                out.push("*")
+                i = i + 1u64
+                if saw_pos {
+                    let .Some((pi, after)) = parse_pos_index(fmt, i) else { return .None }
+                    order.push(pi)
+                    mark_used(mut used, pi)
+                    i = after
+                }
+            } else {
+                while i < n && ascii_is_digit(fmt.byte(i)) {
+                    out.push(fmt[i..(i + 1u64)])
+                    i = i + 1u64
+                }
+            }
+        }
+        // Length modifiers
+        while i < n {
+            let lb = fmt.byte(i)
+            if lb == 104u8 || lb == 108u8 || lb == 76u8 || lb == 122u8 || lb == 106u8 || lb == 116u8 || lb == 119u8 {
+                out.push(fmt[i..(i + 1u64)])
+                i = i + 1u64
+            } else if lb == 73u8 { // 'I', 'I32', 'I64'
+                out.push("I")
+                i = i + 1u64
+                if i + 1u64 < n && fmt.byte(i) == 54u8 && fmt.byte(i + 1u64) == 52u8 {
+                    out.push("64")
+                    i = i + 2u64
+                } else if i + 1u64 < n && fmt.byte(i) == 51u8 && fmt.byte(i + 1u64) == 50u8 {
+                    out.push("32")
+                    i = i + 2u64
+                }
+            } else { break }
+        }
+        if i >= n { return .None }
+        let spec = fmt.byte(i)
+        if spec == 110u8 { return .None } // reject %n
+        out.push(fmt[i..(i + 1u64)])
+        i = i + 1u64
+        if saw_pos {
+            order.push(main_idx)
+            mark_used(mut used, main_idx)
+        }
+    }
+    if saw_pos {
+        for u in 1u64..used.len() {
+            if !used[u] { return .None } // gap in positional indices
+        }
+    }
+    .Some((move out, move order))
+}
+
+priv fn mark_used(mut used: Vec<bool>, idx: u64) {
+    let need = idx + 1u64
+    if used.len() < need {
+        used.reserve(need - used.len())
+        while used.len() < need {
+            used.push(false)
+        }
+    }
+    let _ = (try used.replace(idx, true)).is_ok()
+}
+
+priv fn render_legacy_printf(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    wide: bool,
+    indexed: bool,
+    fmt_va: u64,
+    is_va: bool,
+    va_ptr_in: u64,
+    a: win32_crt.Win64Args,
+    first_vararg: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if fmt_va == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return .None
+    }
+    let fmt_opt = if wide { g_read_wstr_lossy(fmt_va, 65536u64) } else { g_read_cstr_lossy(fmt_va, 65536u64) }
+    let .Some(fmt_str) = fmt_opt else {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return .None
+    }
+    let opts = win32_crt.CRT_PRINTF_LEGACY_WIDE_SPECIFIERS
+        | win32_crt.CRT_PRINTF_LEGACY_MSVCRT_COMPATIBILITY
+        | exponent_flags(st)
+    if indexed {
+        let .Some((rewritten, order)) = rewrite_positional_fmt(fmt_str) else {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            return .None
+        }
+        let max_pos = 0u64
+        for k in 0u64..order.len() {
+            if order[k] > max_pos { max_pos = order[k] }
+        }
+        let orig_vals: Vec<u64> = Vec.with_capacity(max_pos)
+        for p in 0u64..max_pos {
+            let v = if is_va {
+                if va_ptr_in == 0u64 { 0u64 } else { g_rd_u64(va_ptr_in + p * 8u64) ?? 0u64 }
+            } else {
+                win64_arg(a, first_vararg + p)
+            }
+            orig_vals.push(v)
+        }
+        let tmp_va = if order.is_empty() {
+            if is_va { va_ptr_in } else { materialize_va(st, a, first_vararg, estimate_fmt_slots(rewritten)) }
+        } else {
+            for k in 0u64..order.len() {
+                if k >= MAX_VA_SCRATCH_SLOTS { break }
+                let _ = g_wr_u64(st.va_scratch_va + k * 8u64, orig_vals[order[k] - 1u64])
+            }
+            st.va_scratch_va
+        }
+        return render_fmt_str(mut st, mut crt, wide, rewritten, tmp_va, opts)
+    }
+    let va_ptr = if is_va {
+        va_ptr_in
+    } else {
+        materialize_va(st, a, first_vararg, estimate_fmt_slots(fmt_str))
+    }
+    render_fmt_str(mut st, mut crt, wide, fmt_str, va_ptr, opts)
+}
+
+priv fn render_fmt_str(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    wide: bool,
+    fmt_str: str,
+    va_ptr: u64,
+    opts: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = fmt_str
+    let tmp = ext_heap_alloc(mut st, if wide { (raw.len() + 1u64) * 4u64 } else { raw.len() + 1u64 }, true)
+    if tmp == 0u64 { return .None }
+    let out = if wide {
+        let _ = g_write_wstr(tmp, fmt_str)
+        win32_crt.format_wprintf_bytes(mut crt, tmp, va_ptr, opts)
+    } else {
+        let _ = g_write_cstr(tmp, fmt_str)
+        let cur = win32_crt.PrintfArgs.from_va_list(va_ptr)
+        win32_crt.format_printf_for_host(mut crt, tmp, mut cur, opts)
+    }
+    ext_heap_free(mut st, tmp)
+    out
+}
+
+priv fn op_print(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    a: win32_crt.Win64Args,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let pre80 = (flags & 1u32) != 0u32
+    let vc120 = !pre80
+    let wide = (flags & 2u32) != 0u32
+    let is_va = (flags & 4u32) != 0u32
+    let sink = (flags >> 3) & 7u32 // 0=buf, 1=stream, 2=stdout, 3=console, 4=count
+    let has_size = (flags & (1u32 << 6)) != 0u32
+    let has_count = (flags & (1u32 << 7)) != 0u32
+    let size_u32 = (flags & (1u32 << 8)) != 0u32
+    let has_locale = (flags & (1u32 << 9)) != 0u32
+    let mode = (flags >> 10) & 3u32 // 0=plain, 1=secure, 2=indexed, 3=checked_c
+    let indexed = mode == 2u32
+    let checked = mode == 1u32 || mode == 3u32
+
+    let idx = 0u64
+    let dst_or_fp = 0u64
+    let size = 0x7FFF_FFFFu64
+    let count = std.u64.MAX
+    let have_count = false
+    if sink == 0u32 {
+        dst_or_fp = win64_arg(a, idx)
+        idx = idx + 1u64
+        if has_size {
+            let raw_sz = win64_arg(a, idx)
+            size = if size_u32 { low_u32(raw_sz).to_u64() } else { raw_sz }
+            idx = idx + 1u64
+        }
+        if has_count {
+            count = win64_arg(a, idx)
+            have_count = true
+            idx = idx + 1u64
+        } else if mode == 3u32 {
+            count = std.u64.MAX
+            have_count = true
+        }
+    } else if sink == 1u32 {
+        dst_or_fp = win64_arg(a, idx)
+        idx = idx + 1u64
+    } else if sink == 2u32 {
+        dst_or_fp = win32_crt.crt_acrt_iob_func(mut crt, 1u32)
+    }
+    let fmt_va = win64_arg(a, idx)
+    idx = idx + 1u64
+    if has_locale {
+        idx = idx + 1u64
+    }
+    let va_ptr = if is_va { win64_arg(a, idx) } else { 0u64 }
+
+    if sink == 1u32 && dst_or_fp == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+        return res_i32(-1)
+    }
+    if sink == 0u32 && checked {
+        if fmt_va == 0u64 {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+            return res_i32(-1)
+        }
+        if dst_or_fp == 0u64 && size == 0u64 && have_count && count == 0u64 {
+            return res_i32(0)
+        }
+        if dst_or_fp == 0u64 || size == 0u64 {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+            if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+            return res_i32(-1)
+        }
+    }
+
+    let .Some(rendered) = render_legacy_printf(mut st, mut crt, wide, indexed, fmt_va, is_va, va_ptr, a, idx) else {
+        if sink == 0u32 && checked && dst_or_fp != 0u64 && size != 0u64 {
+            if wide { let _ = g_wr_u16(dst_or_fp, 0u16) } else { let _ = g_wr_u8(dst_or_fp, 0u8) }
+        }
+        if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+        return res_i32(-1)
+    }
+
+    if sink == 1u32 || sink == 2u32 {
+        let .Some(sid) = win32_crt.resolve_stream_id(crt, dst_or_fp) else {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EBADF)
+            return res_i32(-1)
+        }
+        if sid == win32_crt.STREAM_STDIN {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EBADF)
+            return res_i32(-1)
+        }
+        let written = win32_crt.CrtStdio.write(sid, rendered.view_of())
+        return res_i32(if written == rendered.len() { rendered.len().to_u32().cast_signed() } else { -1 })
+    }
+    if sink == 3u32 {
+        if MsvcrtExtHost.console_write(rendered.view_of()) is .Some(ok) {
+            return res_i32(if ok { rendered.len().to_u32().cast_signed() } else { -1 })
+        }
+        let written = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, rendered.view_of())
+        return res_i32(if written == rendered.len() { rendered.len().to_u32().cast_signed() } else { -1 })
+    }
+
+    let u16_bytes: Vec<u8> = if wide {
+        let s = std.text.from_utf8_lossy(rendered.view_of())
+        win32_rt_base.utf8_to_utf16le(s)
+    } else {
+        Vec.new()
+    }
+    let total_units = if wide { u16_bytes.len() / 2u64 } else { rendered.len() }
+    if total_units > 0x7FFF_FFFFu64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        return res_i32(-1)
+    }
+    if sink == 4u32 || dst_or_fp == 0u64 {
+        return res_i32(total_units.to_u32().cast_signed())
+    }
+    if checked {
+        let (cap, allow_clip) = if have_count && count == std.u64.MAX {
+            (size, true)
+        } else if have_count && count < size {
+            (count + 1u64, true)
+        } else {
+            (size, false)
+        }
+        if !allow_clip && total_units >= size {
+            if wide { let _ = g_wr_u16(dst_or_fp, 0u16) } else { let _ = g_wr_u8(dst_or_fp, 0u8) }
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+            if dispatch_invalid_param(crt, vc120, 0u64, 0u64, 0u64, 0u32, 0u64) is .Some(o) { return res_ok(o) }
+            return res_i32(-1)
+        }
+        let max_copy = if cap > 0u64 { cap - 1u64 } else { 0u64 }
+        let copy_n = if total_units < max_copy { total_units } else { max_copy }
+        if wide {
+            let _ = g_write_bytes(dst_or_fp, u16_bytes[0..(copy_n * 2u64)])
+            if cap > 0u64 { let _ = g_wr_u16(dst_or_fp + copy_n * 2u64, 0u16) }
+        } else {
+            let _ = g_write_bytes(dst_or_fp, rendered[0..copy_n])
+            if cap > 0u64 { let _ = g_wr_u8(dst_or_fp + copy_n, 0u8) }
+        }
+        return res_i32(if total_units >= cap { -1 } else { total_units.to_u32().cast_signed() })
+    }
+    // Plain / indexed bounded write: exact fill succeeds without trailing NUL (legacy semantics).
+    if size == 0u64 {
+        return res_i32(if total_units == 0u64 { 0 } else { -1 })
+    }
+    let copy_n = if total_units < size { total_units } else { size }
+    if wide {
+        let _ = g_write_bytes(dst_or_fp, u16_bytes[0..(copy_n * 2u64)])
+        if total_units < size { let _ = g_wr_u16(dst_or_fp + total_units * 2u64, 0u16) }
+    } else {
+        let _ = g_write_bytes(dst_or_fp, rendered[0..copy_n])
+        if total_units < size { let _ = g_wr_u8(dst_or_fp + total_units, 0u8) }
+    }
+    res_i32(if total_units > size { -1 } else { total_units.to_u32().cast_signed() })
+}

@@ -1,0 +1,856 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/math.rs, crates/win32-rt/src/ucrt/{math,runtime}.rs,
+// crates/win32-rt/src/misc/msvcr120.rs, and Wine 12.0-rc2 dlls/msvcrt/math.c.
+// Copyright 2000 Jon Griffiths, 2010 Andrew Nguyen, 2014 Yifu Wang for ESRI.
+/// Legacy CRT math entry points (`_set_SSE2_enable`, 6-version `__setusermatherr`,
+/// `exp*`, `_logb`, `_scalb*`, `tanh*`, `atan*`, Bessel `_j0`/`_j1`/`_jn`/`_y0`/`_y1`/`_yn`,
+/// `vc120_remainder*`), MSVCR120 C99 complex/float math, and MSVCR120 `fenv`.
+namespace win32_msvcrt_ext
+
+priv const ME_DOMAIN: i32 = 1
+priv const ME_SING: i32 = 2
+priv const ME_OVERFLOW: i32 = 3
+priv const ME_UNDERFLOW: i32 = 4
+
+priv const F64_POS_INF: u64 = 0x7FF0_0000_0000_0000u64
+priv const F64_NEG_INF: u64 = 0xFFF0_0000_0000_0000u64
+priv const F64_QNAN: u64 = 0x7FF8_0000_0000_0000u64
+priv const F64_MIN_POS: f64 = 2.2250738585072014e-308
+priv const F32_QNAN: u32 = 0x7FC0_0000u32
+priv const F32_POS_INF: u32 = 0x7F80_0000u32
+priv const F32_NEG_INF: u32 = 0xFF80_0000u32
+priv const PI: f64 = 3.14159265358979323846
+priv const TWO_OVER_PI: f64 = 0.63661977236758134308
+priv const EULER_GAMMA: f64 = 0.57721566490153286061
+
+priv fn f64_inf() -> f64 { std.f64.from_bits(F64_POS_INF) }
+priv fn f64_ninf() -> f64 { std.f64.from_bits(F64_NEG_INF) }
+priv fn f64_nan() -> f64 { std.f64.from_bits(F64_QNAN) }
+priv fn f32_nan() -> f32 { std.f32.from_bits(F32_QNAN) }
+priv fn f32_inf() -> f32 { std.f32.from_bits(F32_POS_INF) }
+priv fn f32_ninf() -> f32 { std.f32.from_bits(F32_NEG_INF) }
+
+priv fn op_set_sse2(mut st: MsvcrtExtState, slot: u32, flag: i32) -> win32_crt.CrtDispatchResult needs { MsvcrtExtHost } {
+    let idx = if slot.to_u64() < 4u64 { slot.to_u64() } else { 0u64 }
+    let en = flag != 0 && MsvcrtExtHost.sse2_available()
+    st.sse2_enabled[idx] = en
+    res_i32(if en { 1 } else { 0 })
+}
+
+priv fn op_setusermatherr(mut st: MsvcrtExtState, slot: u32, handler: u64) -> win32_crt.CrtDispatchResult {
+    let idx = if slot.to_u64() < 6u64 { slot.to_u64() } else { 0u64 }
+    st.user_matherr[idx] = handler
+    res_void()
+}
+
+priv fn invoke_matherr(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    crt_slot: u64,
+    kind: i32,
+    name_idx: u64,
+    arg1: f64,
+    arg2: f64,
+    proposed: f64,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let handler = if crt_slot < 6u64 { st.user_matherr[crt_slot] } else { 0u64 }
+    let buf = st.math_err_buf_va
+    let handled = false
+    let retval = proposed
+    if handler != 0u64 && buf != 0u64 {
+        let name_va = if name_idx < 12u64 { st.cxx.math_names_va[name_idx] } else { st.cxx.str_empty }
+        let _ = g_wr_i32(buf + 0u64, kind)
+        let _ = g_wr_u32(buf + 4u64, 0u32)
+        let _ = g_wr_u64(buf + 8u64, name_va)
+        let _ = g_wr_f64(buf + 16u64, arg1)
+        let _ = g_wr_f64(buf + 24u64, arg2)
+        let _ = g_wr_f64(buf + 32u64, proposed)
+        if call_guest5(handler, buf, 0u64, 0u64, 0u64, 0u64) is .Some(ax) {
+            handled = low_i32(ax) != 0
+        }
+        retval = g_rd_f64(buf + 32u64) ?? proposed
+    }
+    if !handled {
+        if kind == ME_DOMAIN {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+        } else if kind == ME_SING || kind == ME_OVERFLOW {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        }
+    }
+    retval
+}
+
+priv fn math_range(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    cs: u64,
+    x: f64,
+    y: f64,
+    name_idx: u64,
+    result: f64,
+    underflow: bool,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if std.f64.is_finite(x) {
+        if std.f64.is_infinite(result) {
+            host_set_mxcsr(mut st, host_get_mxcsr(st) | 0x28u32)
+            return invoke_matherr(st, mut crt, cs, ME_OVERFLOW, name_idx, x, y, result)
+        }
+        if underflow {
+            host_set_mxcsr(mut st, host_get_mxcsr(st) | 0x30u32)
+            return invoke_matherr(st, mut crt, cs, ME_UNDERFLOW, name_idx, x, y, result)
+        }
+    }
+    result
+}
+
+priv fn pure_logb(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if std.f64.is_infinite(x) { return f64_inf() }
+    let bits = std.f64.to_bits(std.f64.abs(x))
+    if bits == 0u64 { return f64_ninf() }
+    let exp = ((bits >> 52) & 0x7FFu64).to_u32().cast_signed()
+    if exp == 0 {
+        let frac = bits & ((1u64 << 52) - 1u64)
+        let lz = std.u64.leading_zeros(frac).to_u32().cast_signed() - 11
+        return (-1022 - lz).to_f64()
+    }
+    (exp - 1023).to_f64()
+}
+
+priv fn pure_logbf(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return x }
+    if std.f32.is_infinite(x) { return f32_inf() }
+    let bits = std.f32.to_bits(std.f32.abs(x))
+    if bits == 0u32 { return f32_ninf() }
+    let exp = ((bits >> 23) & 0xFFu32).cast_signed()
+    if exp == 0 {
+        let frac = (bits & ((1u32 << 23) - 1u32)).to_u64()
+        let lz = std.u64.leading_zeros(frac).to_u32().cast_signed() - 40
+        return (-126 - lz).to_f32()
+    }
+    (exp - 127).to_f32()
+}
+
+priv fn pure_scalbn(mut crt: win32_crt.CrtState, x: f64, n: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    win32_crt.crt_ldexp(mut crt, x, n)
+}
+
+priv fn pure_remainder(mut crt: win32_crt.CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_infinite(x) || y == 0.0 {
+        return f64_nan()
+    }
+    if std.f64.is_infinite(y) { return x }
+    let ay = std.f64.abs(y)
+    let r = win32_crt.crt_fmod(mut crt, x, ay)
+    let ar = std.f64.abs(r)
+    let half = ay * 0.5
+    if ar > half {
+        if r > 0.0 { r - ay } else { r + ay }
+    } else if ar == half {
+        // Ties to even: check quotient parity using exact mantissa division.
+        let q = quotient_parity(x, ay)
+        if (q & 1u32) != 0u32 {
+            if r > 0.0 { r - ay } else { r + ay }
+        } else {
+            r
+        }
+    } else {
+        r
+    }
+}
+
+priv fn f64_parts(v: f64) -> (u64, i32) {
+    let bits = std.f64.to_bits(std.f64.abs(v))
+    let exp = (bits >> 52).to_u32().cast_signed()
+    let frac = bits & ((1u64 << 52) - 1u64)
+    if exp == 0 { (frac, 1) } else { (frac | (1u64 << 52), exp) }
+}
+
+priv fn quotient_parity(x: f64, y: f64) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x == 0.0 || y == 0.0 { return 0u32 }
+    let (a, ea) = f64_parts(x)
+    let (b, eb) = f64_parts(y)
+    if b == 0u64 { return 0u32 }
+    let q = 0u32
+    if ea >= eb {
+        q = (a / b).to_u32()
+        let rem = a % b
+        let steps = (ea - eb).cast_unsigned().to_u64()
+        for _ in 0u64..steps {
+            rem = rem << 1
+            q = q << 1
+            if rem >= b {
+                rem = rem - b
+                q = q | 1u32
+            }
+        }
+    }
+    q
+}
+
+priv fn quotient_bits(x: f64, y: f64, rem: f64) -> i32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x == 0.0 || y == 0.0 { return 0 }
+    let q = quotient_parity(x, y)
+    let x_neg = (std.f64.to_bits(x) >> 63) != 0u64
+    let y_neg = (std.f64.to_bits(y) >> 63) != 0u64
+    let r_neg = (std.f64.to_bits(rem) >> 63) != 0u64
+    if rem != 0.0 && r_neg != x_neg {
+        q = std.u32.wrapping_add(q, 1u32)
+    }
+    let low = (q & 0x7FFFFFFFu32).cast_signed()
+    if x_neg != y_neg { std.i32.wrapping_neg(low) } else { low }
+}
+
+priv fn pure_nextafterf(x: f32, y: f32) -> f32 {
+    if std.f32.is_nan(x) || std.f32.is_nan(y) { return x + y }
+    if x == y { return y }
+    let bx = std.f32.to_bits(x)
+    if x == 0.0f32 {
+        return std.f32.from_bits(if y > 0.0f32 { 1u32 } else { 0x8000_0001u32 })
+    }
+    let next = if (x > 0.0f32) == (y > x) { bx + 1u32 } else { bx - 1u32 }
+    std.f32.from_bits(next)
+}
+
+priv fn pure_nexttowardf(x: f32, toward: f64) -> f32 {
+    if std.f32.is_nan(x) || std.f64.is_nan(toward) {
+        return (x.to_f64() + toward).to_f32()
+    }
+    let x64 = x.to_f64()
+    if x64 == toward { return toward.to_f32() }
+    pure_nextafterf(x, if toward > x64 { f32_inf() } else { f32_ninf() })
+}
+
+priv fn pure_acosh(x: f64) -> f64 {
+    if x < 1.0 { return f64_nan() }
+    if x == 1.0 { return 0.0 }
+    if x > 1.0e8 { return std.f64.ln(x) + 0.6931471805599453 }
+    let t = x - 1.0
+    std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+}
+
+priv fn pure_asinh(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    let r = if ax > 1.0e8 {
+        std.f64.ln(ax) + 0.6931471805599453
+    } else if ax < 1.0e-4 {
+        ax - (ax * ax * ax) / 6.0
+    } else {
+        std.f64.log1p(ax + (ax * ax) / (1.0 + std.f64.sqrt(1.0 + ax * ax)))
+    }
+    std.f64.copysign(r, x)
+}
+
+priv fn pure_atanh(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax > 1.0 { return f64_nan() }
+    if ax == 1.0 { return std.f64.copysign(f64_inf(), x) }
+    std.f64.copysign(0.5 * std.f64.log1p((2.0 * ax) / (1.0 - ax)), x)
+}
+
+/// Lanczos `lgamma(x)` for positive and non-integer negative `x`.
+priv fn pure_lgamma(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if std.f64.is_infinite(x) { return f64_inf() }
+    let c: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ]
+    if x < 0.5 {
+        let s = std.f64.sin(PI * x)
+        if s == 0.0 { return f64_inf() }
+        return std.f64.ln(PI / std.f64.abs(s)) - pure_lgamma(1.0 - x)
+    }
+    let z = x - 1.0
+    let acc = c[0]
+    for i in 1u64..9u64 {
+        acc = acc + c[i] / (z + i.to_f64())
+    }
+    let t = z + 7.5
+    0.91893853320467274 + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(acc)
+}
+
+priv fn pure_tgamma(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x == 0.0 { return std.f64.copysign(f64_inf(), x) }
+    if x < 0.0 && std.f64.floor(x) == x { return f64_nan() }
+    if x < 0.5 {
+        let s = std.f64.sin(PI * x)
+        return PI / (s * pure_tgamma(1.0 - x))
+    }
+    std.f64.exp(pure_lgamma(x))
+}
+
+/// Pure-Blood Bessel `J0(x)`, `J1(x)`, `Y0(x)`, `Y1(x)`, `Jn(n, x)`, `Yn(n, x)`.
+priv fn bessel_j0(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if std.f64.is_infinite(ax) { return 0.0 }
+    if ax < 8.0 {
+        let term = 1.0
+        let sum = 1.0
+        let x2 = -0.25 * ax * ax
+        for k in 1u64..40u64 {
+            let kf = k.to_f64()
+            term = term * x2 / (kf * kf)
+            sum = sum + term
+            if std.f64.abs(term) < 1.0e-16 * std.f64.abs(sum) { break }
+        }
+        return sum
+    }
+    let z = 8.0 / ax
+    let y = z * z
+    let xx = ax - 0.7853981633974483
+    let p = 1.0 + y * (-0.001098628627 + y * (0.00002734510407 + y * (-0.000002073370639 + y * 0.0000002093887211)))
+    let q = -0.01562499995 + y * (0.0001430488765 + y * (-0.000006911147651 + y * (0.0000007621095161 - y * 0.0000000934945152)))
+    std.f64.sqrt(TWO_OVER_PI / ax) * (std.f64.cos(xx) * p - z * std.f64.sin(xx) * q)
+}
+
+priv fn bessel_j1(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if std.f64.is_infinite(ax) { return 0.0 }
+    let ans = if ax < 8.0 {
+        let term = 0.5 * ax
+        let sum = term
+        let x2 = -0.25 * ax * ax
+        for k in 1u64..40u64 {
+            let kf = k.to_f64()
+            term = term * x2 / (kf * (kf + 1.0))
+            sum = sum + term
+            if std.f64.abs(term) < 1.0e-16 * std.f64.abs(sum) { break }
+        }
+        sum
+    } else {
+        let z = 8.0 / ax
+        let y = z * z
+        let xx = ax - 2.356194490192345
+        let p = 1.0 + y * (0.00183105 + y * (-0.00003516396496 + y * (0.000002457520174 + y * (-0.000000240337019))))
+        let q = 0.04687499995 + y * (-0.0002002690873 + y * (0.000008449199096 + y * (-0.00000088228987 + y * 0.000000105787412)))
+        std.f64.sqrt(TWO_OVER_PI / ax) * (std.f64.cos(xx) * p - z * std.f64.sin(xx) * q)
+    }
+    if x < 0.0 { -ans } else { ans }
+}
+
+priv fn bessel_y0(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x < 8.0 {
+        let x2 = -0.25 * x * x
+        let term = 1.0
+        let sum = 0.0
+        let h = 0.0
+        for k in 1u64..40u64 {
+            let kf = k.to_f64()
+            term = term * x2 / (kf * kf)
+            h = h + 1.0 / kf
+            sum = sum + term * h
+            if std.f64.abs(term * h) < 1.0e-16 { break }
+        }
+        return TWO_OVER_PI * ((std.f64.ln(0.5 * x) + EULER_GAMMA) * bessel_j0(x) - sum)
+    }
+    let z = 8.0 / x
+    let y = z * z
+    let xx = x - 0.7853981633974483
+    let p = 1.0 + y * (-0.001098628627 + y * (0.00002734510407 + y * (-0.000002073370639 + y * 0.0000002093887211)))
+    let q = -0.01562499995 + y * (0.0001430488765 + y * (-0.000006911147651 + y * (0.0000007621095161 - y * 0.0000000934945152)))
+    std.f64.sqrt(TWO_OVER_PI / x) * (std.f64.sin(xx) * p + z * std.f64.cos(xx) * q)
+}
+
+priv fn bessel_y1(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x < 8.0 {
+        let half = 0.5 * x
+        let x2 = -half * half
+        let term = half
+        let hk = 0.0
+        let sum = term * 1.0
+        for k in 1u64..40u64 {
+            let kf = k.to_f64()
+            term = term * x2 / (kf * (kf + 1.0))
+            hk = hk + 1.0 / kf
+            let contrib = term * (2.0 * hk + 1.0 / (kf + 1.0))
+            sum = sum + contrib
+            if std.f64.abs(contrib) < 1.0e-16 * (1.0 + std.f64.abs(sum)) { break }
+        }
+        return TWO_OVER_PI * ((std.f64.ln(half) + EULER_GAMMA) * bessel_j1(x) - 1.0 / x - 0.5 * sum)
+    }
+    let z = 8.0 / x
+    let y = z * z
+    let xx = x - 2.356194490192345
+    let p = 1.0 + y * (0.00183105 + y * (-0.00003516396496 + y * (0.000002457520174 + y * (-0.000000240337019))))
+    let q = 0.04687499995 + y * (-0.0002002690873 + y * (0.000008449199096 + y * (-0.00000088228987 + y * 0.000000105787412)))
+    std.f64.sqrt(TWO_OVER_PI / x) * (std.f64.sin(xx) * p + z * std.f64.cos(xx) * q)
+}
+
+priv fn bessel_jn(n_in: i32, x_in: f64) -> f64 {
+    let sign: f64 = 1.0
+    let n = n_in
+    if n < 0 {
+        if (n & 1) != 0 { sign = -1.0 }
+        n = std.i32.wrapping_neg(n)
+    }
+    if n == 0 { return bessel_j0(x_in) }
+    if n == 1 { return sign * bessel_j1(x_in) }
+    let x = std.f64.abs(x_in)
+    if x_in < 0.0 && (n & 1) != 0 { sign = -sign }
+    if x == 0.0 || std.f64.is_infinite(x) { return 0.0 }
+    if x > n.to_f64() {
+        let bjm = bessel_j0(x)
+        let bj = bessel_j1(x)
+        for j in 1..n {
+            let bjp = (2 * j).to_f64() / x * bj - bjm
+            bjm = bj
+            bj = bjp
+        }
+        return sign * bj
+    }
+    // Downward Miller recurrence for stability when n >= x.
+    let m = 2 * ((n + std.f64.sqrt((40 * n).to_f64()).to_i32()) / 2)
+    let jsum = false
+    let bjp: f64 = 0.0
+    let sum: f64 = 0.0
+    let bj: f64 = 1.0
+    let ans: f64 = 0.0
+    let j = m
+    while j > 0 {
+        let bjm = (2 * j).to_f64() / x * bj - bjp
+        bjp = bj
+        bj = bjm
+        if std.f64.abs(bj) > 1.0e10 {
+            bj = bj * 1.0e-10
+            bjp = bjp * 1.0e-10
+            ans = ans * 1.0e-10
+            sum = sum * 1.0e-10
+        }
+        if jsum { sum = sum + bj }
+        jsum = !jsum
+        if j == n { ans = bjp }
+        j = j - 1
+    }
+    sum = 2.0 * sum - bj
+    if sum == 0.0 { 0.0 } else { sign * ans / sum }
+}
+
+priv fn bessel_yn(n_in: i32, x: f64) -> f64 {
+    let sign: f64 = 1.0
+    let n = n_in
+    if n < 0 {
+        if (n & 1) != 0 { sign = -1.0 }
+        n = std.i32.wrapping_neg(n)
+    }
+    if n == 0 { return bessel_y0(x) }
+    if n == 1 { return sign * bessel_y1(x) }
+    let bym = bessel_y0(x)
+    let by = bessel_y1(x)
+    for j in 1..n {
+        if std.f64.is_infinite(by) { break }
+        let byp = (2 * j).to_f64() / x * by - bym
+        bym = by
+        by = byp
+    }
+    sign * by
+}
+
+priv fn op_math_unary(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let cs = (flags >> 4).to_u64()
+    let kind = flags & 0xFu32
+    let pre80 = cs == 0u64
+    match kind {
+        0u32 => { // exp
+            let x = xmm.f64(0u64)
+            if std.f64.is_nan(x) {
+                if !pre80 {
+                    return res_f64(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 0u64, x, 0.0, x))
+                }
+                let q = std.f64.from_bits(std.f64.to_bits(x) | (1u64 << 51))
+                if std.f64.to_bits(x) != std.f64.to_bits(q) {
+                    host_set_mxcsr(mut st, host_get_mxcsr(st) | 1u32)
+                }
+                return res_f64(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 0u64, x, 0.0, q))
+            }
+            let r = std.f64.exp(x)
+            res_f64(math_range(mut st, mut crt, cs, x, 0.0, 0u64, r, r < F64_MIN_POS))
+        }
+        1u32 => { // expf
+            let x = xmm.f32(0u64)
+            let r = std.f32.exp(x)
+            res_f32(math_range(mut st, mut crt, cs, x.to_f64(), 0.0, 1u64, r.to_f64(), r == 0.0f32).to_f32())
+        }
+        2u32 => { // _logb
+            let x = xmm.f64(0u64)
+            if x == 0.0 {
+                host_set_mxcsr(mut st, host_get_mxcsr(st) | 4u32)
+                return res_f64(invoke_matherr(st, mut crt, cs, ME_SING, 2u64, x, 0.0, f64_ninf()))
+            }
+            if std.f64.is_nan(x) {
+                let q = std.f64.from_bits(std.f64.to_bits(x) | (1u64 << 51))
+                return res_f64(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 2u64, x, 0.0, q))
+            }
+            res_f64(pure_logb(x))
+        }
+        3u32 => { // tanh
+            let x = xmm.f64(0u64)
+            if std.f64.is_nan(x) {
+                let q = std.f64.from_bits(std.f64.to_bits(x) | (1u64 << 51))
+                return res_f64(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 3u64, q, 0.0, q))
+            }
+            res_f64(std.f64.tanh(x))
+        }
+        4u32 => { // tanhf
+            let x = xmm.f32(0u64)
+            if std.f32.is_nan(x) {
+                let q = std.f32.from_bits(std.f32.to_bits(x) | (1u32 << 22)).to_f64()
+                return res_f32(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 4u64, q, 0.0, q).to_f32())
+            }
+            res_f32(std.f32.tanh(x))
+        }
+        5u32 => { // atan (msvcrt)
+            let x = xmm.f64(0u64)
+            if std.f64.is_nan(x) {
+                return res_f64(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 5u64, x, 0.0, x))
+            }
+            res_f64(std.f64.atan(x))
+        }
+        _ => { // atanf (msvcrt)
+            let x = xmm.f32(0u64)
+            if std.f32.is_nan(x) {
+                return res_f32(invoke_matherr(st, mut crt, cs, ME_DOMAIN, 6u64, x.to_f64(), 0.0, x.to_f64()).to_f32())
+            }
+            res_f32(std.f32.atan(x))
+        }
+    }
+}
+
+priv fn op_math_scalb(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    power: i32,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let cs = (flags >> 4).to_u64()
+    let is_f32 = (flags & 1u32) != 0u32
+    let x = if is_f32 { xmm.f32(0u64).to_f64() } else { xmm.f64(0u64) }
+    let r = pure_scalbn(mut crt, x, power)
+    let out = math_range(mut st, mut crt, cs, x, power.to_f64(), 7u64, r, x != 0.0 && r == 0.0)
+    if is_f32 { res_f32(out.to_f32()) } else { res_f64(out) }
+}
+
+priv fn eval_bessel(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    cs: u64,
+    second_kind: bool,
+    has_order: bool,
+    n: i32,
+    x: f64,
+    name_idx: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    if std.f64.is_nan(x) {
+        host_set_mxcsr(mut st, host_get_mxcsr(st) | 1u32)
+        let q = std.f64.from_bits(std.f64.to_bits(x) | (1u64 << 51))
+        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, x, 0.0, q)
+    }
+    if second_kind && x < 0.0 {
+        host_set_mxcsr(mut st, host_get_mxcsr(st) | 1u32)
+        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, x, 0.0, f64_inf())
+    }
+    if second_kind && x == 0.0 {
+        host_set_mxcsr(mut st, host_get_mxcsr(st) | 4u32)
+        let flip = has_order && n < 0 && (n & 1) != 0
+        return invoke_matherr(st, mut crt, cs, ME_SING, name_idx, x, 0.0, if flip { f64_inf() } else { f64_ninf() })
+    }
+    let r = if !second_kind {
+        if has_order { bessel_jn(n, x) } else if n == 0 { bessel_j0(x) } else { bessel_j1(x) }
+    } else {
+        if has_order { bessel_yn(n, x) } else if n == 0 { bessel_y0(x) } else { bessel_y1(x) }
+    }
+    if std.f64.is_infinite(r) {
+        host_set_mxcsr(mut st, host_get_mxcsr(st) | 0x28u32)
+        return invoke_matherr(st, mut crt, cs, ME_OVERFLOW, name_idx, x, 0.0, r)
+    }
+    r
+}
+
+priv fn op_math_bessel(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let cs = (flags >> 4).to_u64()
+    let k = flags & 0xFu32 // 0=j0, 1=j1, 2=y0, 3=y1
+    let x = xmm.f64(0u64)
+    let second = k >= 2u32
+    let n = if (k & 1u32) != 0u32 { 1 } else { 0 }
+    let ni = if k == 0u32 { 8u64 } else if k == 1u32 { 9u64 } else { 11u64 }
+    res_f64(eval_bessel(mut st, mut crt, cs, second, false, n, x, ni))
+}
+
+priv fn op_math_bessel_n(
+    mut st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    n: i32,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let cs = (flags >> 4).to_u64()
+    let second = (flags & 1u32) != 0u32
+    let x = xmm.f64(1u64)
+    res_f64(eval_bessel(mut st, mut crt, cs, second, true, n, x, 10u64))
+}
+
+priv fn op_math_remainder(
+    mut crt: win32_crt.CrtState,
+    is_f32: bool,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 {
+        let x = xmm.f32(0u64)
+        let y = xmm.f32(1u64)
+        if std.f32.is_nan(x) || std.f32.is_nan(y) {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+            return res_f32(f32_nan())
+        }
+        return res_f32(pure_remainder(mut crt, x.to_f64(), y.to_f64()).to_f32())
+    }
+    let x = xmm.f64(0u64)
+    let y = xmm.f64(1u64)
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+        return res_f64(f64_nan())
+    }
+    res_f64(pure_remainder(mut crt, x, y))
+}
+
+priv fn op_cbuild(out_va: u64, xmm: win32_crt.Win64XmmArgs) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = g_wr_f64(out_va + 0u64, xmm.f64(1u64))
+        let _ = g_wr_f64(out_va + 8u64, xmm.f64(2u64))
+    }
+    res_u64(out_va)
+}
+
+priv fn op_fcbuild(xmm: win32_crt.Win64XmmArgs) -> win32_crt.CrtDispatchResult {
+    let r = std.f32.to_bits(xmm.f32(0u64)).to_u64()
+    let i = std.f32.to_bits(xmm.f32(1u64)).to_u64()
+    res_u64(r | (i << 32))
+}
+
+priv fn op_creal(is_f32: bool, z_arg: u64) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 { return res_f32(std.f32.from_bits(low_u32(z_arg))) }
+    if z_arg == 0u64 { return res_f64(0.0) }
+    res_f64(g_rd_f64(z_arg) ?? 0.0)
+}
+
+priv fn op_cimag(is_f32: bool, z_arg: u64) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 { return res_f32(std.f32.from_bits(low_u32(z_arg >> 32))) }
+    if z_arg == 0u64 { return res_f64(0.0) }
+    res_f64(g_rd_f64(z_arg + 8u64) ?? 0.0)
+}
+
+priv fn op_carg(is_f32: bool, z_arg: u64) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 {
+        let r = std.f32.from_bits(low_u32(z_arg))
+        let i = std.f32.from_bits(low_u32(z_arg >> 32))
+        return res_f32(std.f32.atan2(i, r))
+    }
+    if z_arg == 0u64 { return res_f64(0.0) }
+    let r = g_rd_f64(z_arg) ?? 0.0
+    let i = g_rd_f64(z_arg + 8u64) ?? 0.0
+    res_f64(std.f64.atan2(i, r))
+}
+
+priv fn op_cexp(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    z_va: u64,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || z_va == 0u64 { return res_u64(0u64) }
+    let x = g_rd_f64(z_va) ?? 0.0
+    let y = g_rd_f64(z_va + 8u64) ?? 0.0
+    let (re, im): (f64, f64) = if !std.f64.is_finite(y) {
+        if x == f64_ninf() {
+            (0.0f64, std.f64.copysign(0.0f64, y))
+        } else {
+            if std.f64.is_infinite(y) && !std.f64.is_nan(x) {
+                let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+            }
+            (if x == f64_inf() { x } else { f64_nan() }, f64_nan())
+        }
+    } else if y == 0.0 {
+        (std.f64.exp(x), y)
+    } else {
+        let ex = std.f64.exp(x)
+        let (s, c) = std.f64.sin_cos(y)
+        (ex * c, ex * s)
+    }
+    let _ = g_wr_f64(out_va + 0u64, re)
+    let _ = g_wr_f64(out_va + 8u64, im)
+    res_u64(out_va)
+}
+
+priv fn op_m120_float1(flags: u32, xmm: win32_crt.Win64XmmArgs) -> win32_crt.CrtDispatchResult {
+    let x = xmm.f32(0u64)
+    match flags {
+        0u32 => res_f32(pure_acosh(x.to_f64()).to_f32())
+        1u32 => res_f32(pure_asinh(x.to_f64()).to_f32())
+        2u32 => res_f32(pure_atanh(x.to_f64()).to_f32())
+        3u32 => res_f32(std.f32.erf(x))
+        4u32 => res_f32(std.f32.erfc(x))
+        5u32 => res_f32(pure_lgamma(x.to_f64()).to_f32())
+        6u32 => res_f32(pure_tgamma(x.to_f64()).to_f32())
+        _ => res_f32(pure_logbf(x))
+    }
+}
+
+priv fn op_remquo(
+    mut crt: win32_crt.CrtState,
+    is_f32: bool,
+    quo_va: u64,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if is_f32 {
+        let x = xmm.f32(0u64)
+        let y = xmm.f32(1u64)
+        let r = pure_remainder(mut crt, x.to_f64(), y.to_f64()).to_f32()
+        if quo_va != 0u64 {
+            let _ = g_wr_i32(quo_va, quotient_bits(x.to_f64(), y.to_f64(), r.to_f64()))
+        }
+        return res_f32(r)
+    }
+    let x = xmm.f64(0u64)
+    let y = xmm.f64(1u64)
+    let r = pure_remainder(mut crt, x, y)
+    if quo_va != 0u64 {
+        let _ = g_wr_i32(quo_va, quotient_bits(x, y, r))
+    }
+    res_f64(r)
+}
+
+// ---------------------------------------------------------------------------
+// MSVCR120 `fenv` (unmirrored `fenv_t` with bit `0x20` denormal encoding)
+// ---------------------------------------------------------------------------
+
+priv const FE_ALL: u32 = 0x1Fu32
+priv const M120_FENV_CONTROL: u32 = FE_ALL | win32_crt.CRT_MCW_RC
+
+priv fn mxcsr_status_to_cw(m: u32) -> u32 {
+    let s = 0u32
+    if (m & 0x01u32) != 0u32 { s = s | 0x10u32 }
+    if (m & 0x02u32) != 0u32 { s = s | 0x80000u32 }
+    if (m & 0x04u32) != 0u32 { s = s | 0x08u32 }
+    if (m & 0x08u32) != 0u32 { s = s | 0x04u32 }
+    if (m & 0x10u32) != 0u32 { s = s | 0x02u32 }
+    if (m & 0x20u32) != 0u32 { s = s | 0x01u32 }
+    s
+}
+
+priv fn cw_status_to_mxcsr(s: u32) -> u32 {
+    ((s & 0x10u32) >> 4)
+        | ((s & 0x80000u32) >> 18)
+        | ((s & 0x08u32) >> 1)
+        | ((s & 0x04u32) << 1)
+        | ((s & 0x02u32) << 3)
+        | ((s & 0x01u32) << 5)
+}
+
+priv fn mxcsr_to_cw(m: u32) -> u32 {
+    let cw = mxcsr_status_to_cw(m >> 7) | ((m >> 5) & win32_crt.CRT_MCW_RC)
+    let daz = (m & 0x0040u32) != 0u32
+    let ftz = (m & 0x8000u32) != 0u32
+    if ftz && daz { cw | 0x0100_0000u32 }
+    else if daz { cw | 0x0200_0000u32 }
+    else if ftz { cw | 0x0300_0000u32 }
+    else { cw }
+}
+
+priv fn cw_to_mxcsr(cw: u32) -> u32 {
+    let m = (cw_status_to_mxcsr(cw) << 7) | ((cw & win32_crt.CRT_MCW_RC) << 5)
+    match cw & win32_crt.CRT_MCW_DN {
+        0x0100_0000u32 => m | 0x8040u32
+        0x0200_0000u32 => m | 0x0040u32
+        0x0300_0000u32 => m | 0x8000u32
+        _ => m
+    }
+}
+
+priv fn fenv_set_exc(mut st: MsvcrtExtState, mask: u32, val: u32) needs { MsvcrtExtHost } {
+    let bits = cw_status_to_mxcsr(mask & FE_ALL)
+    let cur = host_get_mxcsr(st)
+    host_set_mxcsr(mut st, (cur & (0xFFFFu32 ^ bits)) | (cw_status_to_mxcsr(val) & bits))
+}
+
+priv fn fenv_set_env(mut st: MsvcrtExtState, env_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    if env_va == 0u64 { return 1 }
+    let ctrl = g_rd_u32(env_va + 0u64) ?? 0u32
+    let stat = g_rd_u32(env_va + 4u64) ?? 0u32
+    if ctrl == 0u32 && stat == 0u32 {
+        host_set_mxcsr(mut st, 0x1F80u32)
+        return 0
+    }
+    let cur_cw = mxcsr_to_cw(host_get_mxcsr(st))
+    let cw = (cur_cw & (0xFFFF_FFFFu32 ^ M120_FENV_CONTROL)) | (ctrl & M120_FENV_CONTROL)
+    let sw = stat | ((stat & 0x20u32) << 14)
+    host_set_mxcsr(mut st, cw_to_mxcsr(cw) | cw_status_to_mxcsr(sw))
+    0
+}
+
+priv fn op_fenv(
+    mut st: MsvcrtExtState,
+    flags: u32,
+    p_va: u64,
+    excepts: i32,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, MsvcrtExtHost } {
+    match flags {
+        0u32 => { // fegetenv
+            if p_va == 0u64 { return res_i32(1) }
+            let m = host_get_mxcsr(st)
+            let _ = g_wr_u32(p_va + 0u64, mxcsr_to_cw(m) & M120_FENV_CONTROL)
+            let _ = g_wr_u32(p_va + 4u64, mxcsr_status_to_cw(m))
+            res_i32(0)
+        }
+        1u32 => res_i32(fenv_set_env(mut st, p_va))
+        2u32 => { // feholdexcept
+            if p_va == 0u64 { return res_i32(1) }
+            let m = host_get_mxcsr(st)
+            let _ = g_wr_u32(p_va + 0u64, mxcsr_to_cw(m) & M120_FENV_CONTROL)
+            let _ = g_wr_u32(p_va + 4u64, mxcsr_status_to_cw(m))
+            host_set_mxcsr(mut st, (m & (0xFFFFu32 ^ 0x3Fu32)) | cw_to_mxcsr(FE_ALL))
+            res_i32(0)
+        }
+        3u32 => { // fegetexceptflag
+            if p_va == 0u64 { return res_i32(1) }
+            let sw = mxcsr_status_to_cw(host_get_mxcsr(st)) & excepts.cast_unsigned()
+            let _ = g_wr_u32(p_va, (sw & FE_ALL) | ((sw & 0x80000u32) >> 14))
+            res_i32(0)
+        }
+        4u32 => { // fesetexceptflag
+            let mask = excepts.cast_unsigned() & FE_ALL
+            if mask == 0u32 { return res_i32(0) }
+            if p_va == 0u64 { return res_i32(1) }
+            fenv_set_exc(mut st, mask, g_rd_u32(p_va) ?? 0u32)
+            res_i32(0)
+        }
+        5u32 => { // feraiseexcept
+            fenv_set_exc(mut st, p_va.to_u32(), FE_ALL)
+            res_i32(0)
+        }
+        _ => { // feupdateenv
+            let pending = mxcsr_status_to_cw(host_get_mxcsr(st)) & FE_ALL
+            if fenv_set_env(mut st, p_va) != 0 { return res_i32(1) }
+            fenv_set_exc(mut st, pending, FE_ALL)
+            res_i32(0)
+        }
+    }
+}

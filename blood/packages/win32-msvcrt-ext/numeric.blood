@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/msvcrt/numeric.rs and Wine 12.0-rc2
+// dlls/msvcrt/{string,wcs,math}.c, copyright 1996,1998 Marcus Meissner,
+// 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes, 1999 Alexandre Julliard,
+// 2000 Jon Griffiths, LGPL-2.1-or-later. See THIRD_PARTY_NOTICES.md.
+
+/// Pre-UCRT floating-point conversions (`strtod`, `strtof`, `wcstod`, `wcstof`,
+/// `atof`, `_wtof`, `_atodbl`, `_atoflt`, `_atoldbl`, `__STRINGTOLD*`,
+/// `_gcvt`, `_gcvt_s`).
+namespace win32_msvcrt_ext
+
+priv const CRT_FLOAT_OVERFLOW: i32 = 3
+priv const CRT_FLOAT_UNDERFLOW: i32 = 4
+
+priv fn num_invalid(
+    mut crt: win32_crt.CrtState,
+    old: bool,
+) -> Option<win32_crt.CrtCallOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+    dispatch_invalid_param(crt, !old, 0u64, 0u64, 0u64, 0u32, 0u64)
+}
+
+/// Scan a pre-140 decimal float (accepts Fortran `D`/`d` exponent, stops at
+/// `0x`/`inf`/`nan`). Returns `(value, consumed_units, range_flag, is_underflow)`.
+priv fn scan_legacy_decimal(
+    input_va: u64,
+    wide: bool,
+) -> (f64, u64, bool, bool) needs { port_guest_mem.GuestMemSys } {
+    let i = 0u64
+    let ch = 0u32
+    loop {
+        let .Some(c) = read_unit(input_va, i, wide) else { return (0.0, 0u64, false, false) }
+        if !is_unit_space(c) {
+            ch = c
+            break
+        }
+        i += 1u64
+    }
+    let buf: Vec<u8> = Vec.new()
+    let neg = false
+    if ch == 43u32 || ch == 45u32 {
+        neg = ch == 45u32
+        buf.push(ch.to_u8())
+        i += 1u64
+        ch = read_unit(input_va, i, wide) ?? 0u32
+    }
+    let has_digits = false
+    let has_nonzero = false
+    while ch >= 48u32 && ch <= 57u32 {
+        has_digits = true
+        if ch != 48u32 { has_nonzero = true }
+        buf.push(ch.to_u8())
+        i += 1u64
+        ch = read_unit(input_va, i, wide) ?? 0u32
+    }
+    if ch == 46u32 { // '.'
+        buf.push(46u8)
+        i += 1u64
+        ch = read_unit(input_va, i, wide) ?? 0u32
+        while ch >= 48u32 && ch <= 57u32 {
+            has_digits = true
+            if ch != 48u32 { has_nonzero = true }
+            buf.push(ch.to_u8())
+            i += 1u64
+            ch = read_unit(input_va, i, wide) ?? 0u32
+        }
+    }
+    if !has_digits {
+        return (0.0, 0u64, false, false)
+    }
+    let consumed = i
+    // Exponent: E, e, D, d
+    if ch == 69u32 || ch == 101u32 || ch == 68u32 || ch == 100u32 {
+        let j = i + 1u64
+        let ec = read_unit(input_va, j, wide) ?? 0u32
+        let exp_neg = false
+        let has_sign = false
+        if ec == 43u32 || ec == 45u32 {
+            exp_neg = ec == 45u32
+            has_sign = true
+            j += 1u64
+            ec = read_unit(input_va, j, wide) ?? 0u32
+        }
+        let exp_digits_start = j
+        let exp_val = 0i64
+        while ec >= 48u32 && ec <= 57u32 {
+            if exp_val < 1_000_000i64 {
+                exp_val = exp_val * 10i64 + (ec - 48u32).to_i64()
+            }
+            j += 1u64
+            ec = read_unit(input_va, j, wide) ?? 0u32
+        }
+        if j > exp_digits_start {
+            buf.push(101u8) // 'e'
+            if has_sign { buf.push(if exp_neg { 45u8 } else { 43u8 }) }
+            for k in exp_digits_start..j {
+                buf.push((read_unit(input_va, k, wide) ?? 48u32).to_u8())
+            }
+            consumed = j
+            if has_nonzero && !exp_neg && exp_val > 400i64 {
+                return (if neg { f64_ninf() } else { f64_inf() }, consumed, true, false)
+            }
+            if has_nonzero && exp_neg && exp_val > 400i64 {
+                return (if neg { -0.0 } else { 0.0 }, consumed, true, true)
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let val = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => if neg { -0.0 } else { 0.0 }
+    }
+    if std.f64.is_infinite(val) {
+        return (val, consumed, true, false)
+    }
+    let min_pos = std.f64.from_bits(0x0010_0000_0000_0000u64)
+    if has_nonzero && std.f64.abs(val) < min_pos {
+        return (val, consumed, true, true)
+    }
+    (val, consumed, false, false)
+}
+
+/// Write an IEEE binary64 value as an 80-bit x87 extended `_LDOUBLE` (10 bytes).
+priv fn write_x87_from_f64(out_va: u64, val: f64) needs { port_guest_mem.GuestMemSys } {
+    let bits = std.f64.to_bits(val)
+    let sign: u16 = if (bits >> 63u64) != 0u64 { 0x8000u16 } else { 0u16 }
+    let exp = ((bits >> 52u64) & 0x7FFu64).to_u32()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let mant: u64 = 0u64
+    let xexp: u16 = 0u16
+    if exp == 0u32 {
+        if frac == 0u64 {
+            mant = 0u64
+            xexp = sign
+        } else {
+            // Normalize binary64 subnormal into normal x87 extended.
+            let f = frac
+            let e: i32 = 16383 - 1022
+            while (f & 0x0010_0000_0000_0000u64) == 0u64 {
+                f = f << 1u64
+                e -= 1
+            }
+            mant = f << 11u64
+            xexp = sign | e.to_u16()
+        }
+    } else if exp == 0x7FFu32 {
+        xexp = sign | 0x7FFFu16
+        mant = 0x8000_0000_0000_0000u64 | (frac << 11u64)
+    } else {
+        xexp = sign | (exp + (16383u32 - 1023u32)).to_u16()
+        mant = 0x8000_0000_0000_0000u64 | (frac << 11u64)
+    }
+    let _ = g_wr_u64(out_va, mant)
+    let _ = g_wr_u16(out_va + 8u64, xexp)
+}
+
+/// `flags`: bit0=old, bit1=wide, bit2=f32, bit3=has_end.
+priv fn op_float_parse(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    input_va: u64,
+    end_va_in: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let old = (flags & 1u32) != 0u32
+    let wide = (flags & 2u32) != 0u32
+    let is_f32 = (flags & 4u32) != 0u32
+    let has_end = (flags & 8u32) != 0u32
+    let end_va = if has_end { end_va_in } else { 0u64 }
+
+    // Pre-80 narrow entry points clear errno before parsing.
+    if old && !wide {
+        let _ = win32_crt.crt_set_errno(mut crt, 0)
+    }
+    if input_va == 0u64 {
+        if end_va != 0u64 { let _ = g_wr_u64(end_va, 0u64) }
+        if num_invalid(mut crt, old) is .Some(out) { return res_ok(out) }
+        return if is_f32 { res_f32(0.0f32) } else { res_f64(0.0) }
+    }
+    let (val, consumed, range, _) = scan_legacy_decimal(input_va, wide)
+    write_endptr(end_va, input_va, consumed, wide)
+    if range {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+    }
+    if is_f32 {
+        let fv = val.to_f32()
+        if val != 0.0 && !std.f64.is_infinite(val) && !std.f64.is_nan(val) && (fv == 0.0f32 || std.f32.is_infinite(fv)) {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+        }
+        return res_f32(fv)
+    }
+    res_f64(val)
+}
+
+/// `_atodbl{,_l}` (`is_f32 == false`) and `_atoflt{,_l}` (`is_f32 == true`).
+priv fn op_atodbl(
+    mut crt: win32_crt.CrtState,
+    flags: u32,
+    out_va: u64,
+    s_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    let old = (flags & 1u32) != 0u32
+    let is_f32 = (flags & 2u32) != 0u32
+    if out_va == 0u64 || s_va == 0u64 {
+        if num_invalid(mut crt, old) is .Some(out) { return res_ok(out) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let (num, _, range, _) = scan_legacy_decimal(s_va, false)
+    if is_f32 {
+        let fv = num.to_f32()
+        let _ = g_wr_f32(out_va, fv)
+        if std.f32.is_infinite(fv) { return res_i32(CRT_FLOAT_OVERFLOW) }
+        let min_pos_f = std.f32.from_bits(0x0080_0000u32)
+        if (num != 0.0 || range) && std.f32.abs(fv) < min_pos_f {
+            return res_i32(CRT_FLOAT_UNDERFLOW)
+        }
+        return res_i32(0)
+    }
+    let _ = g_wr_f64(out_va, num)
+    if std.f64.is_infinite(num) { return res_i32(CRT_FLOAT_OVERFLOW) }
+    let min_pos = std.f64.from_bits(0x0010_0000_0000_0000u64)
+    if (num != 0.0 || range) && std.f64.abs(num) < min_pos {
+        return res_i32(CRT_FLOAT_UNDERFLOW)
+    }
+    res_i32(0)
+}
+
+priv fn op_atoldbl(
+    mut crt: win32_crt.CrtState,
+    old: bool,
+    out_va: u64,
+    s_va: u64,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if out_va == 0u64 || s_va == 0u64 {
+        if num_invalid(mut crt, old) is .Some(out) { return res_ok(out) }
+        return res_i32(win32_crt.EINVAL)
+    }
+    let (num, _, range, is_under) = scan_legacy_decimal(s_va, false)
+    write_x87_from_f64(out_va, num)
+    if std.f64.is_infinite(num) { return res_i32(CRT_FLOAT_OVERFLOW) }
+    if range && is_under { return res_i32(CRT_FLOAT_UNDERFLOW) }
+    res_i32(0)
+}
+
+/// `__STRINGTOLD` / `__STRINGTOLD_L`: status `0` ok, `1` underflow, `2` overflow, `4` error/no-digits.
+priv fn op_stringtold(
+    mut crt: win32_crt.CrtState,
+    old: bool,
+    out_va: u64,
+    end_va: u64,
+    s_va: u64,
+    cvt_flags: i32,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    x86_eh.GuestDispatch,
+    MsvcrtExtHost,
+} {
+    if end_va != 0u64 { let _ = g_wr_u64(end_va, s_va) }
+    if out_va == 0u64 || s_va == 0u64 {
+        if num_invalid(mut crt, old) is .Some(out) { return res_ok(out) }
+        return res_i32(4)
+    }
+    if cvt_flags != 0 {
+        // Reject unsupported nonzero flags honestly (never silently ignore).
+        let _ = g_zero(out_va, 10u64)
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return res_i32(4)
+    }
+    let (num, consumed, range, is_under) = scan_legacy_decimal(s_va, false)
+    write_x87_from_f64(out_va, num)
+    if end_va != 0u64 { let _ = g_wr_u64(end_va, s_va + consumed) }
+    if range && is_under { return res_i32(1) }
+    if std.f64.is_infinite(num) { return res_i32(2) }
+    if consumed == 0u64 { return res_i32(4) }
+    res_i32(0)
+}
+
+priv fn gcvt_s_inner(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    dst: u64,
+    size: u64,
+    val_bits: u64,
+    digits: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
+        return win32_crt.EINVAL
+    }
+    if digits >= 0 && digits.to_u64() < size {
+        let _ = g_wr_u64(st.gcvt_va_va, digits.to_u64())
+        let _ = g_wr_u64(st.gcvt_va_va + 8u64, val_bits)
+        let opts = win32_crt.CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
+            | win32_crt.CRT_PRINTF_LEGACY_MSVCRT_COMPATIBILITY
+            | exponent_flags(st)
+        let len = win32_crt.crt_stdio_common_vsprintf(
+            mut crt,
+            opts,
+            dst,
+            size,
+            st.gcvt_fmt_va,
+            0u64,
+            st.gcvt_va_va,
+        )
+        if len >= 0 && len.to_u64() < size {
+            return 0
+        }
+    }
+    if size != 0u64 {
+        let _ = g_wr_u8(dst, 0u8)
+    }
+    let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ERANGE)
+    win32_crt.ERANGE
+}
+
+priv fn op_gcvt(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    digits: i32,
+    dst: u64,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || digits < 0 {
+        let _ = win32_crt.crt_set_errno(mut crt, if dst == 0u64 { win32_crt.EINVAL } else { win32_crt.ERANGE })
+        return res_u64(0u64)
+    }
+    if gcvt_s_inner(st, mut crt, dst, 0x1000_0000u64, xmm.bits(0u64), digits) == 0 {
+        res_u64(dst)
+    } else {
+        res_u64(0u64)
+    }
+}
+
+priv fn op_gcvt_s(
+    st: MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+    dst: u64,
+    size: u64,
+    digits: i32,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys } {
+    res_i32(gcvt_s_inner(st, mut crt, dst, size, xmm.bits(2u64), digits))
+}
