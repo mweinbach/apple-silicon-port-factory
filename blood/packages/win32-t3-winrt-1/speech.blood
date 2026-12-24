@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_media_speech.rs
+// (excluding test module).
+// Derived from Wine 11.23 dlls/windows.media.speech/
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `windows_media_speech.dll` (3 exports, dual-registered `@1..@3`):
+/// `VoiceInformation` (`Microsoft Zira`, `Microsoft David`),
+/// `SpeechSynthesizerOptions` (`1..3`, XMM1 `f64` volume/rate/pitch setters),
+/// `SpeechSynthesisStream`, `SpeechSynthesizer`, `IInstalledVoicesStatic`,
+/// `SpeechRecognitionListConstraint`, `SpeechRecognitionCompilationResult`,
+/// and `SpeechRecognizer`.
+namespace win32_t3_winrt_1
+
+priv fn create_voice(
+    mut st: Winrt1State,
+    move info: VoiceInfoRecord,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_obj(mut st, OKIND_VOICE_INFO, [VT_VI])
+    if obj == 0u64 { return 0u64 }
+    st.voice_infos.insert(obj, move info)
+    obj
+}
+
+priv fn create_default_voice(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_voice(
+        mut st,
+        VoiceInfoRecord {
+            display_name: "Microsoft Zira"
+            id: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices\\Tokens\\MSTTS_V110_enUS_ZiraM"
+            language: "en-US"
+            description: "Microsoft Zira - English (United States)"
+            gender: VOICE_GENDER_FEMALE
+        },
+    )
+}
+
+priv fn create_david_voice(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_voice(
+        mut st,
+        VoiceInfoRecord {
+            display_name: "Microsoft David"
+            id: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices\\Tokens\\MSTTS_V110_enUS_DavidM"
+            language: "en-US"
+            description: "Microsoft David - English (United States)"
+            gender: VOICE_GENDER_MALE
+        },
+    )
+}
+
+pub fn vi_display_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VOICE_INFO)
+    let .Some(v) = st.voice_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = v.display_name.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn vi_id(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VOICE_INFO)
+    let .Some(v) = st.voice_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = v.id.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn vi_language(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VOICE_INFO)
+    let .Some(v) = st.voice_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = v.language.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn vi_description(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_VOICE_INFO)
+    let .Some(v) = st.voice_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = v.description.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn vi_gender(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_VOICE_INFO)
+    let .Some(v) = st.voice_infos.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, v.gender)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `ISpeechSynthesizerOptions` / `2` / `3`
+// ---------------------------------------------------------------------------
+
+pub fn sopt_get_wb(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, if o.word_boundary { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_wb(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    o.word_boundary = low_u8(a.rdx) != 0u8
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_sb(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, if o.sentence_boundary { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_sb(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    o.sentence_boundary = low_u8(a.rdx) != 0u8
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_vol(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u64(a.rdx, o.audio_volume_bits)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_vol(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if !f64_bits_in_nonneg_range(a.xmm1, F64_BITS_0, F64_BITS_1) { return ret_i32(E_INVALIDARG) }
+    o.audio_volume_bits = a.xmm1
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_rate(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u64(a.rdx, o.speaking_rate_bits)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_rate(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if !f64_bits_in_nonneg_range(a.xmm1, F64_BITS_HALF, F64_BITS_6) { return ret_i32(E_INVALIDARG) }
+    o.speaking_rate_bits = a.xmm1
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_pitch(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u64(a.rdx, o.audio_pitch_bits)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_pitch(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if !f64_bits_in_nonneg_range(a.xmm1, F64_BITS_0, F64_BITS_2) { return ret_i32(E_INVALIDARG) }
+    o.audio_pitch_bits = a.xmm1
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_app(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, o.appended_silence)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_app(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    o.appended_silence = low_u32(a.rdx).cast_signed()
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_get_punct(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, o.punctuation_silence)
+    ret_i32(S_OK)
+}
+
+pub fn sopt_put_punct(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SYNTH_OPTIONS)
+    let .Some(o) = st.synth_options.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    o.punctuation_silence = low_u32(a.rdx).cast_signed()
+    st.synth_options.insert(base, o)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `SpeechSynthesisStream`, `SpeechSynthesizer`, `IInstalledVoicesStatic`
+// ---------------------------------------------------------------------------
+
+pub fn sstm_get_markers(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let view = create_obj_vector_view(
+        mut st,
+        IID_IVECTOR_VIEW_MEDIA_MARKER,
+        IID_IITERABLE_MEDIA_MARKER,
+        IID_IITERATOR_MEDIA_MARKER,
+        "Windows.Foundation.Collections.IVectorView`1<Windows.Media.IMediaMarker>",
+        [],
+    )
+    if view == 0u64 {
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(a.rdx, view)
+    ret_i32(S_OK)
+}
+
+pub fn syn_synth_async(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    let stm = alloc_obj(mut st, OKIND_SYNTH_STREAM, [VT_SSTM, VT_CLOSABLE])
+    if stm == 0u64 {
+        wr_u64(a.r8, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    let op = create_completed_async_obj(
+        mut st,
+        IID_IASYNC_OP_SPEECH_STREAM,
+        "Windows.Foundation.IAsyncOperation`1<Windows.Media.SpeechSynthesis.SpeechSynthesisStream>",
+        stm,
+    )
+    if op == 0u64 {
+        let _ = obj_release(mut st, stm)
+        wr_u64(a.r8, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(a.r8, op)
+    ret_i32(S_OK)
+}
+
+pub fn syn_put_voice(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_SYNTH)
+    let .Some(ss) = st.speech_synths.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let _ = com_add_ref(mut st, a.rdx)
+    let old = ss.voice
+    st.speech_synths.insert(base, SpeechSynthRecord { voice: a.rdx, options: ss.options })
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn syn_get_voice(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_SYNTH)
+    let .Some(ss) = st.speech_synths.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    if ss.voice != 0u64 {
+        let _ = com_add_ref(mut st, ss.voice)
+        wr_u64(a.rdx, ss.voice)
+    } else {
+        wr_u64(a.rdx, 0u64)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn syn_get_options(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_SYNTH)
+    let .Some(ss) = st.speech_synths.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let _ = obj_add_ref(mut st, ss.options)
+    wr_u64(a.rdx, ss.options)
+    ret_i32(S_OK)
+}
+
+pub fn synf_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let voice = create_default_voice(mut st)
+    if voice == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let opts = alloc_obj(mut st, OKIND_SYNTH_OPTIONS, [VT_SOPT1, VT_SOPT2, VT_SOPT3])
+    if opts == 0u64 {
+        let _ = obj_release(mut st, voice)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.synth_options.insert(opts, SynthOptionsRecord {
+        word_boundary: false
+        sentence_boundary: false
+        audio_volume_bits: F64_BITS_1
+        speaking_rate_bits: F64_BITS_1
+        audio_pitch_bits: F64_BITS_1
+        appended_silence: 0i32
+        punctuation_silence: 0i32
+    })
+    let obj = alloc_obj(mut st, OKIND_SPEECH_SYNTH, [VT_SYN1, VT_SYN2, VT_CLOSABLE])
+    if obj == 0u64 {
+        let _ = obj_release(mut st, opts)
+        let _ = obj_release(mut st, voice)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.speech_synths.insert(obj, SpeechSynthRecord { voice, options: opts })
+    wr_u64(a.rdx, obj)
+    ret_i32(S_OK)
+}
+
+pub fn ivs_all_voices(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let zira = create_default_voice(mut st)
+    let david = create_david_voice(mut st)
+    let items: Vec<u64> = []
+    if zira != 0u64 { items.push(zira) }
+    if david != 0u64 { items.push(david) }
+    let view = create_obj_vector_view(
+        mut st,
+        IID_IVECTOR_VIEW_VOICE_INFO,
+        IID_IITERABLE_VOICE_INFO,
+        IID_IITERATOR_VOICE_INFO,
+        "Windows.Foundation.Collections.IVectorView`1<Windows.Media.SpeechSynthesis.VoiceInformation>",
+        move items,
+    )
+    wr_u64(a.rdx, view)
+    ret_i32(if view == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+pub fn ivs_default_voice(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let v = create_default_voice(mut st)
+    wr_u64(a.rdx, v)
+    ret_i32(if v == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// ---------------------------------------------------------------------------
+// `SpeechRecognitionListConstraint`, `CompilationResult`, `SpeechRecognizer`
+// ---------------------------------------------------------------------------
+
+pub fn lc_get_commands(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let p = lc.commands
+    let _ = com_add_ref(mut st, p)
+    wr_u64(a.rdx, p)
+    ret_i32(S_OK)
+}
+
+pub fn lc_get_enabled(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, if lc.is_enabled { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn lc_put_enabled(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.remove(base) else { return ret_i32(E_INVALIDARG) }
+    lc.is_enabled = low_u8(a.rdx) != 0u8
+    st.list_constraints.insert(base, move lc)
+    ret_i32(S_OK)
+}
+
+pub fn lc_get_tag(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = lc.tag.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn lc_put_tag(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let s = hstring_to_str(a.rdx)
+    let .Some(lc) = st.list_constraints.remove(base) else { return ret_i32(E_INVALIDARG) }
+    lc.tag = move s
+    st.list_constraints.insert(base, move lc)
+    ret_i32(S_OK)
+}
+
+pub fn lc_get_prob(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, lc.probability)
+    ret_i32(S_OK)
+}
+
+pub fn lc_put_prob(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_LIST_CONSTRAINT)
+    let .Some(lc) = st.list_constraints.remove(base) else { return ret_i32(E_INVALIDARG) }
+    lc.probability = low_u32(a.rdx).cast_signed()
+    st.list_constraints.insert(base, move lc)
+    ret_i32(S_OK)
+}
+
+priv fn lcf_create_common(
+    mut st: Winrt1State,
+    commands: u64,
+    tag_hs: u64,
+    out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if commands == 0u64 { return ret_i32(E_INVALIDARG) }
+    let list = match collect_iterable_hstrings(mut st, commands) {
+        .Ok(v) => move v
+        .Err(hr) => return ret_i32(hr)
+    }
+    let tag_s = hstring_to_str(tag_hs)
+    let vec_ptr = create_hstring_vector(mut st, move list)
+    if vec_ptr == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let obj = alloc_obj(mut st, OKIND_LIST_CONSTRAINT, [VT_LC_LIST, VT_LC_CONST])
+    if obj == 0u64 {
+        let _ = obj_release(mut st, vec_ptr)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.list_constraints.insert(obj, ListConstraintRecord {
+        commands: vec_ptr
+        is_enabled: true
+        tag: move tag_s
+        probability: 0i32
+    })
+    wr_u64(out, obj)
+    ret_i32(S_OK)
+}
+
+pub fn lcf_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    lcf_create_common(mut st, a.rdx, 0u64, a.r8)
+}
+
+pub fn lcf_create_with_tag(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    lcf_create_common(mut st, a.rdx, a.r8, a.r9)
+}
+
+pub fn cr_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_COMP_RESULT)
+    let .Some(status) = st.comp_results.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, status)
+    ret_i32(S_OK)
+}
+
+pub fn rec_compile_async(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let res = alloc_obj(mut st, OKIND_COMP_RESULT, [VT_CR])
+    if res == 0u64 {
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.comp_results.insert(res, 0i32)
+    let op = create_completed_async_obj(
+        mut st,
+        IID_IASYNC_OP_SPEECH_COMP_RES,
+        "Windows.Foundation.IAsyncOperation`1<Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult>",
+        res,
+    )
+    if op == 0u64 {
+        let _ = obj_release(mut st, res)
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(a.rdx, op)
+    ret_i32(S_OK)
+}
+
+pub fn rec_add_event(
+    mut st: Winrt1State,
+    a: Win64Args,
+    which: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_REC)
+    let .Some(r) = st.speech_recs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let hr: i32 = if which == 0u8 {
+        let (next, res) = append_event_req(mut st, move r.ev_degrade, a.rdx, a.r8)
+        r.ev_degrade = move next
+        res
+    } else if which == 1u8 {
+        let (next, res) = append_event_req(mut st, move r.ev_state, a.rdx, a.r8)
+        r.ev_state = move next
+        res
+    } else {
+        let (next, res) = append_event_req(mut st, move r.ev_hyp, a.rdx, a.r8)
+        r.ev_hyp = move next
+        res
+    }
+    st.speech_recs.insert(base, move r)
+    ret_i32(hr)
+}
+
+pub fn rec_rem_event(
+    mut st: Winrt1State,
+    a: Win64Args,
+    which: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_REC)
+    let .Some(r) = st.speech_recs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let tok = a.rdx.cast_signed()
+    let removed: u64 = if which == 0u8 {
+        let (next, p) = event_list_remove(move r.ev_degrade, tok)
+        r.ev_degrade = move next
+        p
+    } else if which == 1u8 {
+        let (next, p) = event_list_remove(move r.ev_state, tok)
+        r.ev_state = move next
+        p
+    } else {
+        let (next, p) = event_list_remove(move r.ev_hyp, tok)
+        r.ev_hyp = move next
+        p
+    }
+    st.speech_recs.insert(base, move r)
+    if removed != 0u64 { let _ = com_release(mut st, removed) }
+    ret_i32(S_OK)
+}
+
+pub fn rec_get_state(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_SPEECH_REC)
+    let .Some(r) = st.speech_recs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, r.state)
+    ret_i32(S_OK)
+}
+
+pub fn rec_stop_async(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let op = create_completed_async_action(mut st, S_OK)
+    wr_u64(a.rdx, op)
+    ret_i32(if op == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+priv fn create_recognizer(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let obj = alloc_obj(mut st, OKIND_SPEECH_REC, [VT_REC1, VT_REC2, VT_CLOSABLE])
+    if obj == 0u64 { return 0u64 }
+    st.speech_recs.insert(obj, SpeechRecRecord { state: 0i32, ev_degrade: [], ev_state: [], ev_hyp: [] })
+    obj
+}
+
+pub fn recf_activate(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let obj = create_recognizer(mut st)
+    wr_u64(a.rdx, obj)
+    ret_i32(if obj == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+pub fn recst2_try_set_lang(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    let op = create_completed_async_bool(
+        mut st,
+        IID_IASYNC_OP_BOOL,
+        "Windows.Foundation.IAsyncOperation`1<Boolean>",
+        false,
+    )
+    wr_u64(a.r8, op)
+    ret_i32(if op == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+pub fn reccr_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    let obj = create_recognizer(mut st)
+    wr_u64(a.r8, obj)
+    ret_i32(if obj == 0u64 { E_OUTOFMEMORY } else { S_OK })
+}
+
+// ---------------------------------------------------------------------------
+// DLL exports (`@1..@3`)
+// ---------------------------------------------------------------------------
+
+pub fn speech_dll_can_unload_now(st: Winrt1State) -> u64 {
+    ret_i32(if st.live_speech == 0u32 { S_OK } else { S_FALSE })
+}
+
+pub fn speech_dll_get_activation_factory(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let name = hstring_to_str(a.rcx)
+    if name == RC_SPEECH_SYNTHESIZER {
+        let obj = alloc_obj(mut st, OKIND_SYNTH_FACTORY, [VT_SYN_FAC, VT_IVS])
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    if name == RC_LIST_CONSTRAINT {
+        let obj = alloc_obj(mut st, OKIND_LIST_CONSTRAINT_FACTORY, [VT_FAC_NOTIMPL, VT_LC_CREATE])
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    if name == RC_SPEECH_RECOGNIZER {
+        let obj = alloc_obj(
+            mut st,
+            OKIND_REC_FACTORY,
+            [VT_REC_FAC, VT_REC_ST1, VT_REC_ST2, VT_REC_CREATE],
+        )
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}

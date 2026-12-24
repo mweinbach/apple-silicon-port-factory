@@ -1,0 +1,1049 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ WinRT domain modules (12 DLLs).
+// Derived from Wine 11.23 WinRT DLLs (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// `Win64Args`, uniform public error/descriptor types, caller-owned
+/// `Winrt1State` (zero globals, zero new TLS slots, idempotent `.destroy()`),
+/// internal `GuestHeap` / `CoTaskMem` fallback allocation, and COM vtable
+/// allocation/registration for `win32_t3_winrt_1`.
+namespace win32_t3_winrt_1
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + `HostCall` stack + XMM0..XMM3 low 64b)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` at `x86_interp.HostCall` (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct from raw callee-entry registers where `[rsp]` holds the return address (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+priv fn read_flt_save_u64(flt: [u8; 512], off: u64) -> u64 {
+    flt[off].to_u64()
+        | (flt[off + 1u64].to_u64() << 8u64)
+        | (flt[off + 2u64].to_u64() << 16u64)
+        | (flt[off + 3u64].to_u64() << 24u64)
+        | (flt[off + 4u64].to_u64() << 32u64)
+        | (flt[off + 5u64].to_u64() << 40u64)
+        | (flt[off + 6u64].to_u64() << 48u64)
+        | (flt[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: read_flt_save_u64(ctx.flt_save, 0xA0u64)
+        xmm1: read_flt_save_u64(ctx.flt_save, 0xB0u64)
+        xmm2: read_flt_save_u64(ctx.flt_save, 0xC0u64)
+        xmm3: read_flt_save_u64(ctx.flt_save, 0xD0u64)
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !is_valid_guest_span(va, 8u64) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Dense vtable table indices (`0..VT_COUNT`)
+// ---------------------------------------------------------------------------
+
+pub const VT_FAC_NOTIMPL: u64 = 0u64
+pub const VT_DX_MGR: u64 = 1u64
+pub const VT_DX_STAT: u64 = 2u64
+pub const VT_DX_INTEROP: u64 = 3u64
+pub const VT_GEO_WR: u64 = 4u64
+pub const VT_GEO: u64 = 5u64
+pub const VT_GEO_WSRC: u64 = 6u64
+pub const VT_GEO_FAC: u64 = 7u64
+pub const VT_GB_STAT: u64 = 8u64
+pub const VT_CC_STAT: u64 = 9u64
+pub const VT_MT1: u64 = 10u64
+pub const VT_MT2: u64 = 11u64
+pub const VT_MT_FAC: u64 = 12u64
+pub const VT_UCV_STAT: u64 = 13u64
+pub const VT_TN: u64 = 14u64
+pub const VT_TH: u64 = 15u64
+pub const VT_TM_S1: u64 = 16u64
+pub const VT_TM_S2: u64 = 17u64
+pub const VT_TNF_NF: u64 = 18u64
+pub const VT_HN: u64 = 19u64
+pub const VT_HN_STR: u64 = 20u64
+pub const VT_HN_CREATE: u64 = 21u64
+pub const VT_HN_STAT: u64 = 22u64
+pub const VT_EP: u64 = 23u64
+pub const VT_EP_CREATE: u64 = 24u64
+pub const VT_PSET_MAP: u64 = 25u64
+pub const VT_PSET_PSET: u64 = 26u64
+pub const VT_MV: u64 = 27u64
+pub const VT_CNT: u64 = 28u64
+pub const VT_AD: u64 = 29u64
+pub const VT_AD_STAT: u64 = 30u64
+pub const VT_AI_STAT: u64 = 31u64
+pub const VT_PSS: u64 = 32u64
+pub const VT_TI_WR: u64 = 33u64
+pub const VT_OCC_ITER: u64 = 34u64
+pub const VT_OCC_VEC: u64 = 35u64
+pub const VT_OCC_ITERABLE: u64 = 36u64
+pub const VT_CIV1: u64 = 37u64
+pub const VT_CIV2: u64 = 38u64
+pub const VT_CIV3: u64 = 39u64
+pub const VT_CIV4: u64 = 40u64
+pub const VT_CIV_WSRC: u64 = 41u64
+pub const VT_EC: u64 = 42u64
+pub const VT_SM: u64 = 43u64
+pub const VT_SF_STAT: u64 = 44u64
+pub const VT_DI: u64 = 45u64
+pub const VT_DW: u64 = 46u64
+pub const VT_DIS: u64 = 47u64
+pub const VT_DIS2: u64 = 48u64
+pub const VT_DA: u64 = 49u64
+pub const VT_DAS: u64 = 50u64
+pub const VT_VI: u64 = 51u64
+pub const VT_SOPT1: u64 = 52u64
+pub const VT_SOPT2: u64 = 53u64
+pub const VT_SOPT3: u64 = 54u64
+pub const VT_SSTM: u64 = 55u64
+pub const VT_CLOSABLE: u64 = 56u64
+pub const VT_SYN1: u64 = 57u64
+pub const VT_SYN2: u64 = 58u64
+pub const VT_SYN_FAC: u64 = 59u64
+pub const VT_IVS: u64 = 60u64
+pub const VT_LC_LIST: u64 = 61u64
+pub const VT_LC_CONST: u64 = 62u64
+pub const VT_LC_CREATE: u64 = 63u64
+pub const VT_CR: u64 = 64u64
+pub const VT_REC1: u64 = 65u64
+pub const VT_REC2: u64 = 66u64
+pub const VT_REC_FAC: u64 = 67u64
+pub const VT_REC_ST1: u64 = 68u64
+pub const VT_REC_ST2: u64 = 69u64
+pub const VT_REC_CREATE: u64 = 70u64
+pub const VT_ASYNC_OP: u64 = 71u64
+pub const VT_ASYNC_INFO: u64 = 72u64
+pub const VT_OVV: u64 = 73u64
+pub const VT_OVI: u64 = 74u64
+pub const VT_OIT: u64 = 75u64
+pub const VT_HVV: u64 = 76u64
+pub const VT_HVI: u64 = 77u64
+pub const VT_HV: u64 = 78u64
+pub const VT_HVEC_I: u64 = 79u64
+pub const VT_HIT: u64 = 80u64
+pub const VT_PMAP: u64 = 81u64
+pub const VT_PMAP_I: u64 = 82u64
+pub const VT_PMI: u64 = 83u64
+pub const VT_PKVP: u64 = 84u64
+pub const VT_REF_U8: u64 = 85u64
+pub const VT_BUF: u64 = 86u64
+pub const VT_BBA: u64 = 87u64
+pub const VT_PV: u64 = 88u64
+pub const VT_COUNT: u64 = 89u64
+
+// ---------------------------------------------------------------------------
+// Internal owned object records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ObjHeader {
+    pub kind: u8
+    pub iface_count: u8
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct IfaceEntry {
+    pub base: u64
+    pub kind: u8
+}
+
+@derive(Eq, Show)
+pub struct DxManagerData {
+    pub hwnd: u64
+    pub concurrent: bool
+    pub handlers: Vec<EventEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GeoWeakRefData {
+    pub object: u64
+    pub ref_strong: u32
+}
+
+@derive(Eq, Show)
+pub struct GeolocatorData {
+    pub weak_ref: u64
+    pub desired_accuracy: i32
+    pub movement_threshold_bits: u64
+    pub report_interval: u32
+    pub pos_handlers: Vec<EventEntry>
+    pub status_handlers: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct MediaTranscoderData {
+    pub trim_start: i64
+    pub trim_stop: i64
+    pub always_reencode: bool
+    pub hw_accel: bool
+    pub video_algo: i32
+    pub audio_effects: Vec<str>
+    pub video_effects: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct HostNameData {
+    pub raw_name: str
+    pub display_name: str
+    pub canonical_name: str
+    pub kind: i32
+    pub ip_info: u64
+}
+
+@derive(Eq, Show)
+pub struct EndpointPairData {
+    pub local_host: u64
+    pub local_service: str
+    pub remote_host: u64
+    pub remote_service: str
+}
+
+/// Ownership mode for `PropertySet` / `MapView` (`0 = Agile`, `1 = Apartment`, `2 = Thread`).
+@derive(Copy, Eq, Show)
+pub struct PropOwner {
+    pub mode: u8
+    pub id: u64
+}
+
+@derive(Eq, Show)
+pub struct PropSetRecord {
+    pub owner: PropOwner
+    pub entries: Map<str, u64> // 0 = null value; otherwise owned COM ref
+}
+
+@derive(Eq, Show)
+pub struct AppDataContainerRecord {
+    pub name: str
+    pub locality: i32
+    pub values_ptr: u64
+    pub containers: Map<str, u64>
+}
+
+@derive(Eq, Show)
+pub struct AppDataRecord {
+    pub version: u32
+    pub next_token: i64
+    pub handlers: Vec<EventEntry>
+    pub local_settings: u64
+    pub roaming_settings: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TiWeakCtrl {
+    pub strong: u32
+    pub target: u64
+}
+
+@derive(Eq, Show)
+pub struct CoreInputViewRecord {
+    pub ctrl_id: u32
+    pub events: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct EditContextRecord {
+    pub name: str
+    pub input_scope: i32
+    pub is_read_only: bool
+    pub display_policy: i32
+    pub events: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct TextSvcMgrRecord {
+    pub events: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct DeviceInfoRecord {
+    pub id: str
+    pub name: str
+    pub is_enabled: bool
+    pub is_default: bool
+}
+
+@derive(Eq, Show)
+pub struct DeviceWatcherRecord {
+    pub filter: str
+    pub status: i32
+    pub added: Vec<EventEntry>
+    pub updated: Vec<EventEntry>
+    pub removed: Vec<EventEntry>
+    pub enum_completed: Vec<EventEntry>
+    pub stopped: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct DeviceAccessRecord {
+    pub target_id: str
+    pub events: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct VoiceInfoRecord {
+    pub display_name: str
+    pub id: str
+    pub language: str
+    pub description: str
+    pub gender: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SynthOptionsRecord {
+    pub word_boundary: bool
+    pub sentence_boundary: bool
+    pub audio_volume_bits: u64
+    pub speaking_rate_bits: u64
+    pub audio_pitch_bits: u64
+    pub appended_silence: i32
+    pub punctuation_silence: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpeechSynthRecord {
+    pub voice: u64
+    pub options: u64
+}
+
+@derive(Eq, Show)
+pub struct ListConstraintRecord {
+    pub commands: u64
+    pub is_enabled: bool
+    pub tag: str
+    pub probability: i32
+}
+
+@derive(Eq, Show)
+pub struct SpeechRecRecord {
+    pub state: i32
+    pub ev_degrade: Vec<EventEntry>
+    pub ev_state: Vec<EventEntry>
+    pub ev_hyp: Vec<EventEntry>
+}
+
+@derive(Eq, Show)
+pub struct AsyncOpRecord {
+    /// `0 = obj`, `1 = u32`, `2 = bool`, `3 = action`.
+    pub payload_kind: u8
+    pub id: u32
+    pub op_iid: Guid
+    pub class_name: str
+    pub status: i32
+    pub error_code: i32
+    pub closed: bool
+    pub handler_set: bool
+    pub handler: u64
+    pub result_u64: u64
+}
+
+@derive(Eq, Show)
+pub struct ObjVecViewRecord {
+    pub view_iid: Guid
+    pub iterable_iid: Guid
+    pub iterator_iid: Guid
+    pub class_name: str
+    pub items: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ObjVecIterRecord {
+    pub iterator_iid: Guid
+    pub view: u64
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct HstrIterRecord {
+    pub items: Vec<str>
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct PropMapEntry {
+    pub key: str
+    pub val: u64
+}
+
+@derive(Eq, Show)
+pub struct PropMapViewRecord {
+    pub entries: Vec<PropMapEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub struct PropMapIterRecord {
+    pub map: u64
+    pub index: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BufferRecord {
+    pub capacity: u32
+    pub length: u32
+    pub data_va: u64
+}
+
+@derive(Eq, Show)
+pub struct PropValRecord {
+    pub kind: u32
+    pub raw: Vec<u8>
+    pub strings: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `Winrt1State` (zero globals, zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct Winrt1State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub vtables_init: bool
+    pub vtables: Vec<u64>
+    pub com_depth: u32
+    pub next_event_token: i64
+    pub next_async_id: u32
+    pub next_weak_ctrl_id: u32
+
+    pub local_hstrings: Set<u64>
+    pub local_cotask_sizes: Map<u64, u64>
+
+    // Per-DLL live object counters for `DllCanUnloadNow`
+    pub live_dataexchange: u32
+    pub live_geolocation: u32
+    pub live_dev_enum: u32
+    pub live_media: u32
+    pub live_speech: u32
+    pub live_hostname: u32
+    pub live_ucv: u32
+    pub live_wpnapps: u32
+
+    // Unified COM identity tables
+    pub objs: Map<u64, ObjHeader>
+    pub iface_to_obj: Map<u64, IfaceEntry>
+
+    // Process-scoped singletons (owned by this state, never global)
+    pub appdata_factory: u64
+    pub appdata_current: u64
+    pub civ_factory: u64
+    pub ctsm_factory: u64
+    pub gb_vis_handlers: Vec<EventEntry>
+    pub gb_inp_handlers: Vec<EventEntry>
+
+    // Per-kind payload maps (keyed by object `base` VA)
+    pub dx_managers: Map<u64, DxManagerData>
+    pub geo_weak_refs: Map<u64, GeoWeakRefData>
+    pub geolocators: Map<u64, GeolocatorData>
+    pub transcoders: Map<u64, MediaTranscoderData>
+    pub toast_notifiers: Map<u64, str>
+    pub host_names: Map<u64, HostNameData>
+    pub endpoint_pairs: Map<u64, EndpointPairData>
+    pub prop_sets: Map<u64, PropSetRecord>
+    pub map_views: Map<u64, PropSetRecord>
+    pub containers: Map<u64, AppDataContainerRecord>
+    pub app_datas: Map<u64, AppDataRecord>
+    pub ti_weak_ctrls: Map<u32, TiWeakCtrl>
+    pub ti_weak_refs: Map<u64, u32>
+    pub civs: Map<u64, CoreInputViewRecord>
+    pub edit_contexts: Map<u64, EditContextRecord>
+    pub text_svc_mgrs: Map<u64, TextSvcMgrRecord>
+    pub dev_infos: Map<u64, DeviceInfoRecord>
+    pub dev_watchers: Map<u64, DeviceWatcherRecord>
+    pub dev_accesses: Map<u64, DeviceAccessRecord>
+    pub voice_infos: Map<u64, VoiceInfoRecord>
+    pub synth_options: Map<u64, SynthOptionsRecord>
+    pub speech_synths: Map<u64, SpeechSynthRecord>
+    pub list_constraints: Map<u64, ListConstraintRecord>
+    pub comp_results: Map<u64, i32>
+    pub speech_recs: Map<u64, SpeechRecRecord>
+    pub async_ops: Map<u64, AsyncOpRecord>
+    pub obj_vec_views: Map<u64, ObjVecViewRecord>
+    pub obj_vec_iters: Map<u64, ObjVecIterRecord>
+    pub hstr_vecs: Map<u64, Vec<str>>
+    pub hstr_iters: Map<u64, HstrIterRecord>
+    pub prop_map_views: Map<u64, PropMapViewRecord>
+    pub prop_map_iters: Map<u64, PropMapIterRecord>
+    pub prop_kvps: Map<u64, PropMapEntry>
+    pub ref_u8s: Map<u64, u8>
+    pub buffers: Map<u64, BufferRecord>
+    pub prop_vals: Map<u64, PropValRecord>
+}
+
+pub fn Winrt1State.new() -> Winrt1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Winrt1State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn Winrt1State.with_band(
+    base: u64,
+    stride: u64,
+) -> Winrt1State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    Winrt1State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        vtables_init: false
+        vtables: []
+        com_depth: 0u32
+        next_event_token: 1i64
+        next_async_id: 1u32
+        next_weak_ctrl_id: 1u32
+        local_hstrings: Set.new()
+        local_cotask_sizes: Map.new()
+        live_dataexchange: 0u32
+        live_geolocation: 0u32
+        live_dev_enum: 0u32
+        live_media: 0u32
+        live_speech: 0u32
+        live_hostname: 0u32
+        live_ucv: 0u32
+        live_wpnapps: 0u32
+        objs: Map.new()
+        iface_to_obj: Map.new()
+        appdata_factory: 0u64
+        appdata_current: 0u64
+        civ_factory: 0u64
+        ctsm_factory: 0u64
+        gb_vis_handlers: []
+        gb_inp_handlers: []
+        dx_managers: Map.new()
+        geo_weak_refs: Map.new()
+        geolocators: Map.new()
+        transcoders: Map.new()
+        toast_notifiers: Map.new()
+        host_names: Map.new()
+        endpoint_pairs: Map.new()
+        prop_sets: Map.new()
+        map_views: Map.new()
+        containers: Map.new()
+        app_datas: Map.new()
+        ti_weak_ctrls: Map.new()
+        ti_weak_refs: Map.new()
+        civs: Map.new()
+        edit_contexts: Map.new()
+        text_svc_mgrs: Map.new()
+        dev_infos: Map.new()
+        dev_watchers: Map.new()
+        dev_accesses: Map.new()
+        voice_infos: Map.new()
+        synth_options: Map.new()
+        speech_synths: Map.new()
+        list_constraints: Map.new()
+        comp_results: Map.new()
+        speech_recs: Map.new()
+        async_ops: Map.new()
+        obj_vec_views: Map.new()
+        obj_vec_iters: Map.new()
+        hstr_vecs: Map.new()
+        hstr_iters: Map.new()
+        prop_map_views: Map.new()
+        prop_map_iters: Map.new()
+        prop_kvps: Map.new()
+        ref_u8s: Map.new()
+        buffers: Map.new()
+        prop_vals: Map.new()
+    }
+}
+
+pub fn Winrt1State.is_destroyed(st: Winrt1State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, releasing all owned allocations and clearing state.
+pub fn Winrt1State.destroy_with_host(
+    mut st: Winrt1State,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.vtables_init = false
+    st.vtables.clear()
+    st.local_hstrings.clear()
+    st.local_cotask_sizes.clear()
+    st.objs.clear()
+    st.iface_to_obj.clear()
+    st.appdata_factory = 0u64
+    st.appdata_current = 0u64
+    st.civ_factory = 0u64
+    st.ctsm_factory = 0u64
+    st.gb_vis_handlers.clear()
+    st.gb_inp_handlers.clear()
+    st.dx_managers.clear()
+    st.geo_weak_refs.clear()
+    st.geolocators.clear()
+    st.transcoders.clear()
+    st.toast_notifiers.clear()
+    st.host_names.clear()
+    st.endpoint_pairs.clear()
+    st.prop_sets.clear()
+    st.map_views.clear()
+    st.containers.clear()
+    st.app_datas.clear()
+    st.ti_weak_ctrls.clear()
+    st.ti_weak_refs.clear()
+    st.civs.clear()
+    st.edit_contexts.clear()
+    st.text_svc_mgrs.clear()
+    st.dev_infos.clear()
+    st.dev_watchers.clear()
+    st.dev_accesses.clear()
+    st.voice_infos.clear()
+    st.synth_options.clear()
+    st.speech_synths.clear()
+    st.list_constraints.clear()
+    st.comp_results.clear()
+    st.speech_recs.clear()
+    st.async_ops.clear()
+    st.obj_vec_views.clear()
+    st.obj_vec_iters.clear()
+    st.hstr_vecs.clear()
+    st.hstr_iters.clear()
+    st.prop_map_views.clear()
+    st.prop_map_iters.clear()
+    st.prop_kvps.clear()
+    st.ref_u8s.clear()
+    st.buffers.clear()
+    st.prop_vals.clear()
+    st.live_dataexchange = 0u32
+    st.live_geolocation = 0u32
+    st.live_dev_enum = 0u32
+    st.live_media = 0u32
+    st.live_speech = 0u32
+    st.live_hostname = 0u32
+    st.live_ucv = 0u32
+    st.live_wpnapps = 0u32
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotently destroy `st`.
+pub fn Winrt1State.destroy(mut st: Winrt1State) needs { port_guest_mem.GuestMemSys } {
+    st.destroy_with_host()
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap & fallback CoTaskMemAlloc
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(mut st: Winrt1State, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(mut st: Winrt1State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_co_task(mut st: Winrt1State, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let p = Winrt1Host.co_task_mem_alloc(bytes)
+    if p != 0u64 { return p }
+    let va = state_heap_alloc(mut st, bytes, false)
+    if va != 0u64 {
+        st.local_cotask_sizes.insert(va, bytes)
+    }
+    va
+}
+
+pub fn free_co_task(mut st: Winrt1State, ptr: u64) needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if ptr == 0u64 { return }
+    if st.local_cotask_sizes.remove(ptr).is_some() {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    if Winrt1Host.co_task_mem_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn co_task_extent(st: Winrt1State, ptr: u64) -> Option<u64> needs { Winrt1Host } {
+    if ptr == 0u64 { return .None }
+    if st.local_cotask_sizes.lookup(ptr) is .Some(sz) { return .Some(sz) }
+    Winrt1Host.co_task_mem_extent(ptr)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable initialization & object allocation
+// ---------------------------------------------------------------------------
+
+pub fn internal_com_token(st: Winrt1State, slot: u32) -> u64 {
+    st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+priv fn write_iunk_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let total = 3u64 + extra.len()
+    let va = state_heap_alloc(mut st, total * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va + 0u64, internal_com_token(st, COM_QI))
+    wr_u64(va + 8u64, internal_com_token(st, COM_ADD_REF))
+    wr_u64(va + 16u64, internal_com_token(st, COM_RELEASE))
+    for i in 0u64..extra.len() {
+        wr_u64(va + (3u64 + i) * 8u64, internal_com_token(st, extra[i]))
+    }
+    va
+}
+
+priv fn write_insp_vtbl(mut st: Winrt1State, extra: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let total = 6u64 + extra.len()
+    let va = state_heap_alloc(mut st, total * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va + 0u64, internal_com_token(st, COM_QI))
+    wr_u64(va + 8u64, internal_com_token(st, COM_ADD_REF))
+    wr_u64(va + 16u64, internal_com_token(st, COM_RELEASE))
+    wr_u64(va + 24u64, internal_com_token(st, COM_GET_IIDS))
+    wr_u64(va + 32u64, internal_com_token(st, COM_GET_RCN))
+    wr_u64(va + 40u64, internal_com_token(st, COM_GET_TRUST))
+    for i in 0u64..extra.len() {
+        wr_u64(va + (6u64 + i) * 8u64, internal_com_token(st, extra[i]))
+    }
+    va
+}
+
+priv fn build_pv_vtbl(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let extra: Vec<u32> = Vec.with_capacity(39u64)
+    extra.push(COM_PV_GET_TYPE)
+    extra.push(COM_PV_GET_IS_NUMERIC)
+    for i in 0u32..18u32 { extra.push(COM_PV_SCALAR_BASE + i) }
+    for i in 0u32..19u32 { extra.push(COM_PV_ARRAY_BASE + i) }
+    write_insp_vtbl(mut st, extra.view_of())
+}
+
+pub fn ensure_vtables(mut st: Winrt1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables_init { return true }
+    if st.destroyed { return false }
+    let v: Vec<u64> = Vec.with_capacity(VT_COUNT)
+    for _ in 0u64..VT_COUNT { v.push(0u64) }
+    v[VT_FAC_NOTIMPL] = write_insp_vtbl(mut st, [COM_ACTIVATE_NOTIMPL])
+    v[VT_DX_MGR] = write_insp_vtbl(mut st, [COM_DX_ADD_TARGET, COM_DX_REM_TARGET, COM_DX_GET_CONC, COM_DX_PUT_CONC])
+    v[VT_DX_STAT] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT1])
+    v[VT_DX_INTEROP] = write_insp_vtbl(mut st, [COM_DX_GET_FOR_WINDOW])
+    v[VT_GEO_WR] = write_iunk_vtbl(mut st, [COM_GEO_WR_RESOLVE])
+    v[VT_GEO] = write_insp_vtbl(mut st, [
+        COM_GEO_GET_ACC, COM_GEO_PUT_ACC, COM_GEO_GET_THRESH, COM_GEO_PUT_THRESH,
+        COM_GEO_GET_INTERVAL, COM_GEO_PUT_INTERVAL, COM_GEO_GET_STATUS,
+        COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT3,
+        COM_GEO_ADD_POS, COM_GEO_REM_POS, COM_GEO_ADD_STAT, COM_GEO_REM_STAT,
+    ])
+    v[VT_GEO_WSRC] = write_iunk_vtbl(mut st, [COM_GEO_GET_WEAK_REF])
+    v[VT_GEO_FAC] = write_insp_vtbl(mut st, [COM_GEO_ACTIVATE])
+    v[VT_GB_STAT] = write_insp_vtbl(mut st, [
+        COM_GB_ADD_VIS, COM_GB_REM_VIS, COM_GB_ADD_INP, COM_GB_REM_INP,
+        COM_RET_U8_ZERO, COM_RET_U8_ZERO,
+    ])
+    v[VT_CC_STAT] = write_insp_vtbl(mut st, [
+        COM_RET_I32_ZERO, COM_CC_FONT_COLOR, COM_RET_I32_ZERO, COM_RET_I32_ZERO,
+        COM_RET_I32_ZERO, COM_RET_I32_ZERO, COM_RET_I32_ZERO, COM_CC_BG_COLOR,
+        COM_RET_I32_ZERO, COM_RET_I32_ZERO, COM_CC_REGION_COLOR, COM_RET_I32_ZERO,
+    ])
+    v[VT_MT1] = write_insp_vtbl(mut st, [
+        COM_MT_PUT_TRIM_START, COM_MT_GET_TRIM_START, COM_MT_PUT_TRIM_STOP, COM_MT_GET_TRIM_STOP,
+        COM_MT_PUT_REENCODE, COM_MT_GET_REENCODE, COM_MT_PUT_HW_ACCEL, COM_MT_GET_HW_ACCEL,
+        COM_MT_ADD_AUDIO_FX, COM_MT_ADD_AUDIO_FX, COM_MT_ADD_VIDEO_FX, COM_MT_ADD_VIDEO_FX,
+        COM_MT_CLEAR_FX, COM_NOTIMPL_OUT4, COM_NOTIMPL_OUT4,
+    ])
+    v[VT_MT2] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT4, COM_MT_PUT_ALGO, COM_MT_GET_ALGO])
+    v[VT_MT_FAC] = write_insp_vtbl(mut st, [COM_MT_ACTIVATE])
+    v[VT_UCV_STAT] = write_insp_vtbl(mut st, [COM_UCV_CHECK_AVAIL, COM_UCV_REQ_VERIFY])
+    v[VT_TN] = write_insp_vtbl(mut st, [
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_TN_GET_SETTING,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_NOTIMPL_OUT1,
+    ])
+    v[VT_TH] = write_insp_vtbl(mut st, [
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+        COM_RET_NOTIMPL, COM_RET_NOTIMPL, COM_RET_NOTIMPL,
+    ])
+    v[VT_TM_S1] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT1, COM_TM_CREATE_NOTIFIER_ID, COM_NOTIMPL_OUT2])
+    v[VT_TM_S2] = write_insp_vtbl(mut st, [COM_TM_GET_HISTORY])
+    v[VT_TNF_NF] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT2])
+    v[VT_HN] = write_insp_vtbl(mut st, [
+        COM_HN_GET_IP_INFO, COM_HN_GET_RAW, COM_HN_GET_DISPLAY,
+        COM_HN_GET_CANON, COM_HN_GET_TYPE, COM_HN_IS_EQUAL,
+    ])
+    v[VT_HN_STR] = write_insp_vtbl(mut st, [COM_HN_GET_DISPLAY])
+    v[VT_HN_CREATE] = write_insp_vtbl(mut st, [COM_HN_CREATE])
+    v[VT_HN_STAT] = write_insp_vtbl(mut st, [COM_HN_COMPARE])
+    v[VT_EP] = write_insp_vtbl(mut st, [
+        COM_EP_GET_LH, COM_EP_PUT_LH, COM_EP_GET_LS, COM_EP_PUT_LS,
+        COM_EP_GET_RH, COM_EP_PUT_RH, COM_EP_GET_RS, COM_EP_PUT_RS,
+    ])
+    v[VT_EP_CREATE] = write_insp_vtbl(mut st, [COM_EP_CREATE])
+    v[VT_PSET_MAP] = write_insp_vtbl(mut st, [
+        COM_PSET_LOOKUP, COM_PSET_GET_SIZE, COM_PSET_HAS_KEY, COM_PSET_GET_VIEW,
+        COM_PSET_INSERT, COM_PSET_REMOVE, COM_PSET_CLEAR,
+    ])
+    v[VT_PSET_PSET] = write_insp_vtbl(mut st, [])
+    v[VT_MV] = write_insp_vtbl(mut st, [COM_MV_LOOKUP, COM_MV_GET_SIZE, COM_MV_HAS_KEY, COM_MV_SPLIT])
+    v[VT_CNT] = write_insp_vtbl(mut st, [
+        COM_CNT_GET_NAME, COM_CNT_GET_LOCALITY, COM_CNT_GET_VALUES,
+        COM_NOTIMPL_OUT1, COM_CNT_CREATE, COM_CNT_DELETE,
+    ])
+    v[VT_AD] = write_insp_vtbl(mut st, [
+        COM_AD_GET_VERSION, COM_NOTIMPL_OUT3, COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT2,
+        COM_AD_GET_LOCAL_SETTINGS, COM_AD_GET_ROAMING_SETTINGS,
+        COM_AD_GET_LOCAL_FOLDER, COM_AD_GET_ROAMING_FOLDER, COM_AD_GET_TEMP_FOLDER,
+        COM_AD_ADD_CHANGED, COM_AD_REM_CHANGED, COM_RET_OK, COM_AD_GET_QUOTA,
+    ])
+    v[VT_AD_STAT] = write_insp_vtbl(mut st, [COM_AD_GET_CURRENT])
+    v[VT_AI_STAT] = write_insp_vtbl(mut st, [
+        COM_AI_IS_TYPE, COM_AI_IS_MEMBER_FALSE, COM_AI_IS_METHOD_ARITY,
+        COM_AI_IS_MEMBER_FALSE, COM_AI_IS_MEMBER_FALSE, COM_AI_IS_MEMBER_FALSE,
+        COM_AI_IS_MEMBER_FALSE, COM_AI_IS_MEMBER_FALSE,
+        COM_AI_IS_CONTRACT_MAJOR, COM_AI_IS_CONTRACT_MAJOR_MINOR,
+    ])
+    v[VT_PSS] = write_insp_vtbl(mut st, [COM_PSS_SERIALIZE, COM_PSS_DESERIALIZE])
+    v[VT_TI_WR] = write_iunk_vtbl(mut st, [COM_TI_WR_RESOLVE])
+    v[VT_OCC_ITER] = write_insp_vtbl(mut st, [COM_OCC_ITER_CUR, COM_RET_U8_ZERO, COM_RET_U8_ZERO, COM_OCC_ITER_GET_MANY])
+    v[VT_OCC_VEC] = write_insp_vtbl(mut st, [COM_OCC_VEC_GET_AT, COM_RET_I32_ZERO, COM_OCC_VEC_INDEX_OF, COM_OCC_VEC_GET_MANY])
+    v[VT_OCC_ITERABLE] = write_insp_vtbl(mut st, [COM_OCC_ITERABLE_FIRST])
+    v[VT_CIV1] = write_insp_vtbl(mut st, [COM_CIV_ADD_EVENT, COM_CIV_REM_EVENT, COM_CIV_GET_OCCLUSIONS, COM_RET_U8_ZERO, COM_RET_U8_ONE])
+    v[VT_CIV2] = write_insp_vtbl(mut st, [COM_CIV_ADD_EVENT, COM_CIV_REM_EVENT, COM_CIV_ADD_EVENT, COM_CIV_REM_EVENT, COM_CIV_TRY_TRANSFER_XY])
+    v[VT_CIV3] = write_insp_vtbl(mut st, [COM_RET_U8_ZERO, COM_CIV_TRY_SHOW_KIND, COM_RET_U8_ONE])
+    v[VT_CIV4] = write_insp_vtbl(mut st, [COM_CIV_ADD_EVENT, COM_CIV_REM_EVENT, COM_CIV_ADD_EVENT, COM_CIV_REM_EVENT])
+    v[VT_CIV_WSRC] = write_iunk_vtbl(mut st, [COM_CIV_GET_WEAK_REF])
+    v[VT_EC] = write_insp_vtbl(mut st, [
+        COM_EC_GET_NAME, COM_EC_PUT_NAME, COM_EC_GET_SCOPE, COM_EC_PUT_SCOPE,
+        COM_EC_GET_RO, COM_EC_PUT_RO, COM_EC_GET_POLICY, COM_EC_PUT_POLICY,
+        COM_EC_ADD_EVENT, COM_EC_REM_EVENT, COM_EC_ADD_EVENT, COM_EC_REM_EVENT,
+        COM_EC_ADD_EVENT, COM_EC_REM_EVENT, COM_EC_ADD_EVENT, COM_EC_REM_EVENT,
+        COM_EC_ADD_EVENT, COM_EC_REM_EVENT, COM_EC_ADD_EVENT, COM_EC_REM_EVENT,
+        COM_EC_ADD_EVENT, COM_EC_REM_EVENT, COM_EC_ADD_EVENT, COM_EC_REM_EVENT,
+        COM_EC_ADD_EVENT, COM_EC_REM_EVENT,
+        COM_RET_OK, COM_RET_OK, COM_RET_OK, COM_RET_OK, COM_RET_OK,
+    ])
+    v[VT_SM] = write_insp_vtbl(mut st, [COM_SM_GET_INPUT_LANG, COM_SM_ADD_LANG_CHANGED, COM_SM_REM_LANG_CHANGED, COM_SM_CREATE_EDIT_CTX])
+    v[VT_SF_STAT] = write_insp_vtbl(mut st, [COM_SF_GET_FOR_CURRENT_VIEW])
+    v[VT_DI] = write_insp_vtbl(mut st, [
+        COM_DI_GET_ID, COM_DI_GET_NAME, COM_DI_GET_ENABLED, COM_DI_GET_DEFAULT,
+        COM_DI_GET_ENCLOSURE, COM_DI_GET_PROPS, COM_DI_UPDATE,
+        COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1,
+    ])
+    v[VT_DW] = write_insp_vtbl(mut st, [
+        COM_DW_ADD_ADDED, COM_DW_REM_ADDED, COM_DW_ADD_UPDATED, COM_DW_REM_UPDATED,
+        COM_DW_ADD_REMOVED, COM_DW_REM_REMOVED, COM_DW_ADD_ENUM_DONE, COM_DW_REM_ENUM_DONE,
+        COM_DW_ADD_STOPPED, COM_DW_REM_STOPPED, COM_DW_GET_STATUS, COM_DW_START, COM_DW_STOP,
+    ])
+    v[VT_DIS] = write_insp_vtbl(mut st, [
+        COM_DIS_CREATE_FROM_ID, COM_DIS_CREATE_FROM_ID_PROPS,
+        COM_DIS_FIND_ALL, COM_DIS_FIND_ALL_CLASS, COM_DIS_FIND_ALL_AQS, COM_DIS_FIND_ALL_AQS_PROPS,
+        COM_DIS_CREATE_WATCHER, COM_DIS_CREATE_WATCHER_CLASS, COM_DIS_CREATE_WATCHER_AQS, COM_DIS_CREATE_WATCHER_AQS_PROPS,
+    ])
+    v[VT_DIS2] = write_insp_vtbl(mut st, [
+        COM_DIS2_GET_AQS, COM_DIS2_CREATE_FROM_ID_KIND, COM_DIS2_FIND_ALL_KIND, COM_DIS2_CREATE_WATCHER_KIND,
+    ])
+    v[VT_DA] = write_insp_vtbl(mut st, [COM_DA_ADD_CHANGED, COM_DA_REM_CHANGED, COM_DA_CURRENT_STATUS])
+    v[VT_DAS] = write_insp_vtbl(mut st, [COM_DAS_FROM_ID, COM_DAS_FROM_CLASS_ID, COM_DAS_FROM_CLASS])
+    v[VT_VI] = write_insp_vtbl(mut st, [COM_VI_DISPLAY_NAME, COM_VI_ID, COM_VI_LANGUAGE, COM_VI_DESCRIPTION, COM_VI_GENDER])
+    v[VT_SOPT1] = write_insp_vtbl(mut st, [COM_SOPT_GET_WB, COM_SOPT_PUT_WB, COM_SOPT_GET_SB, COM_SOPT_PUT_SB])
+    v[VT_SOPT2] = write_insp_vtbl(mut st, [
+        COM_SOPT_GET_VOL, COM_SOPT_PUT_VOL, COM_SOPT_GET_RATE, COM_SOPT_PUT_RATE,
+        COM_SOPT_GET_PITCH, COM_SOPT_PUT_PITCH,
+    ])
+    v[VT_SOPT3] = write_insp_vtbl(mut st, [COM_SOPT_GET_APP, COM_SOPT_PUT_APP, COM_SOPT_GET_PUNCT, COM_SOPT_PUT_PUNCT])
+    v[VT_SSTM] = write_insp_vtbl(mut st, [COM_SSTM_GET_MARKERS])
+    v[VT_CLOSABLE] = write_insp_vtbl(mut st, [COM_RET_OK])
+    v[VT_SYN1] = write_insp_vtbl(mut st, [COM_SYN_SYNTH_ASYNC, COM_SYN_SYNTH_ASYNC, COM_SYN_PUT_VOICE, COM_SYN_GET_VOICE])
+    v[VT_SYN2] = write_insp_vtbl(mut st, [COM_SYN_GET_OPTIONS])
+    v[VT_SYN_FAC] = write_insp_vtbl(mut st, [COM_SYNF_ACTIVATE])
+    v[VT_IVS] = write_insp_vtbl(mut st, [COM_IVS_ALL_VOICES, COM_IVS_DEFAULT_VOICE])
+    v[VT_LC_LIST] = write_insp_vtbl(mut st, [COM_LC_GET_COMMANDS])
+    v[VT_LC_CONST] = write_insp_vtbl(mut st, [
+        COM_LC_GET_ENABLED, COM_LC_PUT_ENABLED, COM_LC_GET_TAG, COM_LC_PUT_TAG,
+        COM_LC_GET_TYPE, COM_LC_GET_PROB, COM_LC_PUT_PROB,
+    ])
+    v[VT_LC_CREATE] = write_insp_vtbl(mut st, [COM_LCF_CREATE, COM_LCF_CREATE_WITH_TAG])
+    v[VT_CR] = write_insp_vtbl(mut st, [COM_CR_GET_STATUS])
+    v[VT_REC1] = write_insp_vtbl(mut st, [
+        COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1,
+        COM_REC_COMPILE_ASYNC, COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1,
+        COM_REC_ADD_DEG, COM_REC_REM_DEG, COM_REC_ADD_ST, COM_REC_REM_ST,
+    ])
+    v[VT_REC2] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT1, COM_REC_GET_STATE, COM_REC_STOP_ASYNC, COM_REC_ADD_HYP, COM_REC_REM_HYP])
+    v[VT_REC_FAC] = write_insp_vtbl(mut st, [COM_RECF_ACTIVATE])
+    v[VT_REC_ST1] = write_insp_vtbl(mut st, [COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1, COM_NOTIMPL_OUT1])
+    v[VT_REC_ST2] = write_insp_vtbl(mut st, [COM_RECST2_TRY_SET_LANG])
+    v[VT_REC_CREATE] = write_insp_vtbl(mut st, [COM_RECCR_CREATE])
+    v[VT_ASYNC_OP] = write_insp_vtbl(mut st, [COM_ASYNC_PUT_COMPLETED, COM_ASYNC_GET_COMPLETED, COM_ASYNC_GET_RESULTS])
+    v[VT_ASYNC_INFO] = write_insp_vtbl(mut st, [
+        COM_ASYNC_GET_ID, COM_ASYNC_GET_STATUS, COM_ASYNC_GET_ERROR, COM_ASYNC_CANCEL, COM_ASYNC_CLOSE,
+    ])
+    v[VT_OVV] = write_insp_vtbl(mut st, [COM_OVV_GET_AT, COM_OVV_GET_SIZE, COM_OVV_INDEX_OF, COM_OVV_GET_MANY])
+    v[VT_OVI] = write_insp_vtbl(mut st, [COM_OVV_FIRST])
+    v[VT_OIT] = write_insp_vtbl(mut st, [COM_OIT_CURRENT, COM_OIT_HAS_CURRENT, COM_OIT_MOVE_NEXT, COM_OIT_GET_MANY])
+    v[VT_HVV] = write_insp_vtbl(mut st, [COM_HVV_GET_AT, COM_HVV_GET_SIZE, COM_HVV_INDEX_OF, COM_HVV_GET_MANY])
+    v[VT_HVI] = write_insp_vtbl(mut st, [COM_HVV_FIRST])
+    v[VT_HV] = write_insp_vtbl(mut st, [
+        COM_HV_GET_AT, COM_HV_GET_SIZE, COM_HV_GET_VIEW, COM_HV_INDEX_OF,
+        COM_HV_SET_AT, COM_HV_INSERT_AT, COM_HV_REMOVE_AT, COM_HV_APPEND,
+        COM_HV_REMOVE_AT_END, COM_HV_CLEAR, COM_HV_GET_MANY, COM_HV_REPLACE_ALL,
+    ])
+    v[VT_HVEC_I] = write_insp_vtbl(mut st, [COM_HV_FIRST])
+    v[VT_HIT] = write_insp_vtbl(mut st, [COM_HIT_CURRENT, COM_HIT_HAS_CURRENT, COM_HIT_MOVE_NEXT, COM_HIT_GET_MANY])
+    v[VT_PMAP] = write_insp_vtbl(mut st, [COM_PMAP_LOOKUP, COM_PMAP_SIZE, COM_PMAP_HAS_KEY, COM_PMAP_SPLIT])
+    v[VT_PMAP_I] = write_insp_vtbl(mut st, [COM_PMAP_FIRST])
+    v[VT_PMI] = write_insp_vtbl(mut st, [COM_PMI_CURRENT, COM_PMI_HAS_CURRENT, COM_PMI_MOVE_NEXT, COM_PMI_GET_MANY])
+    v[VT_PKVP] = write_insp_vtbl(mut st, [COM_PKVP_GET_KEY, COM_PKVP_GET_VAL])
+    v[VT_REF_U8] = write_insp_vtbl(mut st, [COM_REF_U8_GET_VALUE])
+    v[VT_BUF] = write_insp_vtbl(mut st, [COM_BUF_GET_CAPACITY, COM_BUF_GET_LENGTH, COM_BUF_PUT_LENGTH])
+    v[VT_BBA] = write_iunk_vtbl(mut st, [COM_BBA_BUFFER])
+    v[VT_PV] = build_pv_vtbl(mut st)
+    for i in 0u64..VT_COUNT {
+        if v[i] == 0u64 { return false }
+    }
+    st.vtables = move v
+    st.vtables_init = true
+    true
+}
+
+/// Allocate a guest COM object holding `vt_ids.len()` adjacent vtable pointers
+/// and register it in `st.objs` and `st.iface_to_obj` with initial `refs = 1`.
+pub fn alloc_obj(mut st: Winrt1State, kind: u8, vt_ids: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let n = vt_ids.len()
+    let base = state_heap_alloc(mut st, n * 8u64, true)
+    if base == 0u64 { return 0u64 }
+    for i in 0u64..n {
+        wr_u64(base + i * 8u64, st.vtables[vt_ids[i]])
+        st.iface_to_obj.insert(base + i * 8u64, IfaceEntry { base, kind })
+    }
+    st.objs.insert(base, ObjHeader { kind, iface_count: low_u8(n), refs: 1u32 })
+    bump_live(mut st, kind, true)
+    base
+}
+
+pub fn unregister_and_free_obj(mut st: Winrt1State, base: u64, hdr: ObjHeader) needs { port_guest_mem.GuestMemSys } {
+    let n = hdr.iface_count.to_u64()
+    for i in 0u64..n {
+        let _ = st.iface_to_obj.remove(base + i * 8u64)
+    }
+    bump_live(mut st, hdr.kind, false)
+    state_heap_free(mut st, base)
+}
+
+pub fn resolve_obj_base(st: Winrt1State, iface: u64, expected_kind: u8) -> u64 {
+    if iface == 0u64 { return 0u64 }
+    let .Some(e) = st.iface_to_obj.lookup(iface) else { return 0u64 }
+    if e.kind == expected_kind { e.base } else { 0u64 }
+}

@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ WinRT domain modules (12 DLLs).
+// Derived from Wine 11.23 WinRT DLLs (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Fail-closed host bridge service `Winrt1Host` (default `Winrt1Host.Unavailable`)
+/// decoupling `win32_t3_winrt_1` from guest memory probing, guest COM callback
+/// invocation, `CoTaskMemAlloc`/`CoTaskMemFree`, `combase` `HSTRING`/apartment
+/// APIs, `user32` window queries, `mmdevapi` audio endpoints, VFS storage
+/// folders, `windows_globalization` `Language`, `windows_networking_connectivity`,
+/// and cross-package `IBuffer`/`IPropertyValue` factories.
+namespace win32_t3_winrt_1
+
+/// Error carrying a raw Win32/WinRT `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// Optional host-handled result distinguishing handled vs `.Unavailable`.
+@derive(Eq, Show)
+pub enum HostResult<T> {
+    Handled(T)
+    Unavailable
+}
+
+/// Audio endpoint snapshot reported by `Winrt1Host.audio_endpoints`.
+@derive(Eq, Show)
+pub struct AudioEndpointInfo {
+    pub id: str
+    pub name: str
+    pub is_default: bool
+}
+
+/// Host hook service for `win32_t3_winrt_1`.
+pub service Winrt1Host default Winrt1Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Guest memory validation, allocators, and COM/callback invocation
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    /// True iff `addr` is a validated executable guest code address (not host text).
+    fn is_valid_com_method(addr: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn co_task_mem_extent(ptr: u64) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // `combase` HSTRING, apartment identity, and activation fallback
+    // -----------------------------------------------------------------------
+    fn create_hstring(text: str) -> HostResult<Result<u64, i32>>
+    fn delete_hstring(hs: u64) -> bool
+    fn hstring_is_tracked(hs: u64) -> bool
+    /// Current COM apartment identifier (`0` = no initialized apartment -> use thread ID).
+    fn current_apartment_id() -> u64
+    /// Fallback for `wintypes.dll!DllGetActivationFactory` unknown classes
+    /// (`combase::RoGetActivationFactory(class_id, &IID_IActivationFactory, out)`).
+    fn ro_get_activation_factory(class_id: u64, out_va: u64) -> i32
+
+    // -----------------------------------------------------------------------
+    // Cross-DLL OS/WinRT dependencies
+    // -----------------------------------------------------------------------
+    /// `user32!IsWindow(hwnd)` for `IDragDropManagerInterop::GetForWindow`.
+    fn is_window(hwnd: u64) -> bool
+    /// `user32!GetDesktopWindow()` for `IDragDropManagerInterop::GetForWindow`.
+    fn get_desktop_window() -> u64
+    /// `mmdevapi` audio endpoints (`capture == false` for render, `true` for capture).
+    fn audio_endpoints(capture: bool) -> Vec<AudioEndpointInfo>
+    /// Base Windows user VFS directory (e.g. `C:\users\player`), empty if unavailable.
+    fn user_vfs_base() -> Option<str>
+    /// Create all directories for `win_path` on the VFS (best-effort).
+    fn ensure_vfs_dir(win_path: str)
+    /// Remove all entries inside `win_path` for `CleanupTemporaryState`.
+    fn cleanup_vfs_dir(win_path: str) -> i32
+    /// `windows_storage::create_storage_folder(win_path)` -> owning `IStorageFolder*` or `0`.
+    fn create_storage_folder(win_path: str) -> HostResult<Result<u64, i32>>
+    /// `windows_globalization::system_locale_tag()` (e.g. `"en-US"`).
+    fn system_locale_tag() -> Option<str>
+    /// `windows_globalization::create_language(tag)` -> owning `ILanguage*` or error.
+    fn create_language(tag: str) -> HostResult<Result<u64, i32>>
+    /// `windows_networking_connectivity::build_host_names_vector_view()`.
+    fn get_all_host_names() -> HostResult<Result<u64, i32>>
+    /// `windows_storage::create_buffer(capacity, initial)` for `IPropertySetSerializer`.
+    fn create_buffer(capacity: u32, initial: [u8]) -> HostResult<Result<u64, i32>>
+    /// `combase::interface::buffer::read_buffer(buffer_va)` for `IPropertySetSerializer`.
+    fn read_buffer(buffer_va: u64) -> HostResult<Result<Vec<u8>, i32>>
+    /// `ole32::new_prop_val` for `IPropertySetSerializer::Deserialize`.
+    fn create_property_value(
+        kind: u32,
+        count: u32,
+        raw: [u8],
+        strings: [str],
+    ) -> HostResult<Result<u64, i32>>
+}
+
+/// Fail-closed default `Winrt1Host` layer when no host is wired.
+pub layer Winrt1Host.Unavailable: Winrt1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+
+    fn create_hstring(_text: str) -> HostResult<Result<u64, i32>> { .Unavailable }
+    fn delete_hstring(_hs: u64) -> bool { false }
+    fn hstring_is_tracked(_hs: u64) -> bool { false }
+    fn current_apartment_id() -> u64 { 0u64 }
+    fn ro_get_activation_factory(_class_id: u64, _out_va: u64) -> i32 {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn audio_endpoints(_capture: bool) -> Vec<AudioEndpointInfo> { [] }
+    fn user_vfs_base() -> Option<str> { .None }
+    fn ensure_vfs_dir(_win_path: str) {}
+    fn cleanup_vfs_dir(_win_path: str) -> i32 { S_OK }
+    fn create_storage_folder(_win_path: str) -> HostResult<Result<u64, i32>> { .Unavailable }
+    fn system_locale_tag() -> Option<str> { .None }
+    fn create_language(_tag: str) -> HostResult<Result<u64, i32>> { .Unavailable }
+    fn get_all_host_names() -> HostResult<Result<u64, i32>> { .Unavailable }
+    fn create_buffer(_capacity: u32, _initial: [u8]) -> HostResult<Result<u64, i32>> { .Unavailable }
+    fn read_buffer(_buffer_va: u64) -> HostResult<Result<Vec<u8>, i32>> { .Unavailable }
+    fn create_property_value(
+        _kind: u32,
+        _count: u32,
+        _raw: [u8],
+        _strings: [str],
+    ) -> HostResult<Result<u64, i32>> {
+        .Unavailable
+    }
+}

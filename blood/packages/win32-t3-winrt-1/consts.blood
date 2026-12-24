@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/com.rs and the 12 WinRT domain modules in
+// crates/win32-rt/src/misc/ (excluding test modules).
+// Derived from Wine 11.23 WinRT DLLs and IDL headers (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Band constants, canonical DLL lists, HRESULTs, verified WinRT/COM GUIDs,
+/// enum values, object kind IDs, and internal COM vtable slot indices for
+/// `win32_t3_winrt_1` (Wave W5 slot `0x8B`).
+namespace win32_t3_winrt_1
+
+// ---------------------------------------------------------------------------
+// ABI version, dispatch band, and canonical DLL catalog
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0x8B`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_8B00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x8B` band.
+pub const BAND_END: u64 = 0xFFFF_4000_8C00_0000u64
+
+/// Number of concrete public `.FnPtr` exports owned by this package (`0..50`).
+pub const EXPORT_COUNT: u64 = 50u64
+/// Number of dual-registered fixed PE32+ ordinals (`geolocation.dll` @1..@3,
+/// `windows_media_speech.dll` @1..@3). Zero ordinal-only exports.
+pub const ORDINAL_COUNT: u64 = 6u64
+/// Exclusive upper bound of public export dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal COM/WinRT vtable method tokens.
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM/WinRT vtable method tokens.
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Offset from `x86_interp.HostCall` `rsp` to the 5th Win64 argument (`0x20`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+/// Re-entrancy guard ceiling for direct in-package COM dispatch.
+pub const MAX_COM_DEPTH: u32 = 32u32
+
+// Canonical lowercase DLL names matching `port_manifest.dll_map` and `db/win32_apis.tsv`.
+pub const DLL_DATAEXCHANGE: str = "dataexchange.dll"
+pub const DLL_GEOLOCATION: str = "geolocation.dll"
+pub const DLL_DEV_ENUM: str = "windows_devices_enumeration.dll"
+pub const DLL_GAMEBAR: str = "windows_gaming_ui_gamebar.dll"
+pub const DLL_MEDIA: str = "windows_media.dll"
+pub const DLL_SPEECH: str = "windows_media_speech.dll"
+pub const DLL_HOSTNAME: str = "windows_networking_hostname.dll"
+pub const DLL_UCV: str = "windows_security_credentials_ui_userconsentverifier.dll"
+pub const DLL_APPDATA: str = "windows_storage_applicationdata.dll"
+pub const DLL_TEXTINPUT: str = "windows_ui_core_textinput.dll"
+pub const DLL_WINTYPES: str = "wintypes.dll"
+pub const DLL_WPNAPPS: str = "wpnapps.dll"
+
+/// All 12 canonical DLLs covered by Wave W5 slice `0x8B` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 12] = [
+    "dataexchange.dll"
+    "geolocation.dll"
+    "windows_devices_enumeration.dll"
+    "windows_gaming_ui_gamebar.dll"
+    "windows_media.dll"
+    "windows_media_speech.dll"
+    "windows_networking_hostname.dll"
+    "windows_security_credentials_ui_userconsentverifier.dll"
+    "windows_storage_applicationdata.dll"
+    "windows_ui_core_textinput.dll"
+    "wintypes.dll"
+    "wpnapps.dll"
+]
+
+/// The 11 canonical DLL names not yet present in `port-runner`'s
+/// `BUILTIN_DLL_NAMES` (`wintypes.dll` is already listed).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 11] = [
+    "dataexchange.dll"
+    "geolocation.dll"
+    "windows_devices_enumeration.dll"
+    "windows_gaming_ui_gamebar.dll"
+    "windows_media.dll"
+    "windows_media_speech.dll"
+    "windows_networking_hostname.dll"
+    "windows_security_credentials_ui_userconsentverifier.dll"
+    "windows_storage_applicationdata.dll"
+    "windows_ui_core_textinput.dll"
+    "wpnapps.dll"
+]
+
+// ---------------------------------------------------------------------------
+// HRESULTs and Win32 / WinRT enum constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_BOUNDS: i32 = -2147483637i32                      // 0x8000000B
+pub const E_CHANGED_STATE: i32 = -2147483636i32               // 0x8000000C
+pub const E_ILLEGAL_STATE_CHANGE: i32 = -2147483635i32        // 0x8000000D
+pub const E_ILLEGAL_METHOD_CALL: i32 = -2147483634i32         // 0x8000000E
+pub const RO_E_CLOSED: i32 = -2147483629i32                   // 0x80000013
+pub const E_ILLEGAL_DELEGATE_ASSIGNMENT: i32 = -2147483624i32 // 0x80000018
+pub const E_NOTIMPL: i32 = -2147467263i32                     // 0x80004001
+pub const E_NOINTERFACE: i32 = -2147467262i32                 // 0x80004002
+pub const E_POINTER: i32 = -2147467261i32                     // 0x80004003
+pub const E_FAIL: i32 = -2147467259i32                        // 0x80004005
+pub const RPC_E_WRONG_THREAD: i32 = -2147417842i32            // 0x8001010E
+pub const TYPE_E_TYPEMISMATCH: i32 = -2147316576i32           // 0x80028CA0
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231i32     // 0x80040111
+pub const HR_FILE_NOT_FOUND: i32 = -2147024894i32             // 0x80070002
+pub const E_ACCESSDENIED: i32 = -2147024891i32                // 0x80070005
+pub const E_HANDLE: i32 = -2147024890i32                      // 0x80070006
+pub const E_OUTOFMEMORY: i32 = -2147024882i32                 // 0x8007000E
+pub const E_INVALIDARG: i32 = -2147024809i32                  // 0x80070057
+pub const HR_INVALID_WINDOW_HANDLE: i32 = -2147023496i32      // 0x80070578
+
+pub const ASYNC_STATUS_STARTED: i32 = 0i32
+pub const ASYNC_STATUS_COMPLETED: i32 = 1i32
+pub const ASYNC_STATUS_CANCELED: i32 = 2i32
+pub const ASYNC_STATUS_ERROR: i32 = 3i32
+
+pub const POSITION_ACCURACY_DEFAULT: i32 = 0i32
+pub const POSITION_ACCURACY_HIGH: i32 = 1i32
+pub const POSITION_STATUS_READY: i32 = 0i32
+pub const POSITION_STATUS_INITIALIZING: i32 = 1i32
+pub const POSITION_STATUS_NO_DATA: i32 = 2i32
+pub const POSITION_STATUS_DISABLED: i32 = 3i32
+pub const POSITION_STATUS_NOT_INITIALIZED: i32 = 4i32
+pub const POSITION_STATUS_NOT_AVAILABLE: i32 = 5i32
+
+pub const NOTIFICATION_SETTING_ENABLED: i32 = 0i32
+pub const NOTIFICATION_SETTING_DISABLED_FOR_APPLICATION: i32 = 1i32
+pub const NOTIFICATION_SETTING_DISABLED_FOR_USER: i32 = 2i32
+pub const NOTIFICATION_SETTING_DISABLED_BY_GROUP_POLICY: i32 = 3i32
+pub const NOTIFICATION_SETTING_DISABLED_BY_MANIFEST: i32 = 4i32
+
+pub const HOST_NAME_TYPE_DOMAIN_NAME: i32 = 0i32
+pub const HOST_NAME_TYPE_IPV4: i32 = 1i32
+pub const HOST_NAME_TYPE_IPV6: i32 = 2i32
+pub const HOST_NAME_TYPE_BLUETOOTH: i32 = 3i32
+
+pub const LOCALITY_LOCAL: i32 = 0i32
+pub const LOCALITY_ROAMING: i32 = 1i32
+pub const CREATE_DISPOSITION_EXISTING: i32 = 1i32
+pub const ROAMING_STORAGE_QUOTA_KB: u64 = 100u64
+
+pub const DEVICE_CLASS_ALL: i32 = 0i32
+pub const DEVICE_CLASS_AUDIO_CAPTURE: i32 = 1i32
+pub const DEVICE_CLASS_AUDIO_RENDER: i32 = 2i32
+pub const DEVICE_CLASS_PORTABLE_STORAGE: i32 = 3i32
+pub const DEVICE_CLASS_VIDEO_CAPTURE: i32 = 4i32
+pub const DEVICE_CLASS_IMAGE_SCANNER: i32 = 5i32
+pub const DEVICE_CLASS_LOCATION: i32 = 6i32
+
+pub const WATCHER_STATUS_CREATED: i32 = 0i32
+pub const WATCHER_STATUS_STARTED: i32 = 1i32
+pub const WATCHER_STATUS_ENUMERATION_COMPLETED: i32 = 2i32
+pub const WATCHER_STATUS_STOPPING: i32 = 3i32
+pub const WATCHER_STATUS_STOPPED: i32 = 4i32
+
+pub const DEVICE_ACCESS_ALLOWED: i32 = 1i32
+pub const VOICE_GENDER_MALE: i32 = 0i32
+pub const VOICE_GENDER_FEMALE: i32 = 1i32
+pub const UCV_DEVICE_NOT_PRESENT: u32 = 1u32
+
+// IEEE-754 `f64` bit constants for XMM1 range checks.
+pub const F64_BITS_0: u64 = 0x0000_0000_0000_0000u64
+pub const F64_BITS_HALF: u64 = 0x3FE0_0000_0000_0000u64
+pub const F64_BITS_1: u64 = 0x3FF0_0000_0000_0000u64
+pub const F64_BITS_2: u64 = 0x4000_0000_0000_0000u64
+pub const F64_BITS_6: u64 = 0x4018_0000_0000_0000u64
+
+// HSTRING Win64 ABI (matches `win32_com_shell` / `win32_combase_core` / `win32_media_extra`).
+pub const HSTRING_HEADER_SIZE: u64 = 24u64
+pub const HSTRING_REFERENCE_FLAG: u32 = 1u32
+pub const HSTRING_MAGIC: u32 = 0x4853_5452u32
+pub const HSTRING_OFF_FLAGS: u64 = 0u64
+pub const HSTRING_OFF_LENGTH: u64 = 4u64
+pub const HSTRING_OFF_PADDING1: u64 = 8u64
+pub const HSTRING_OFF_BUFFER: u64 = 16u64
+pub const HSTRING_OFF_REFCOUNT: u64 = 24u64
+pub const HSTRING_OFF_INLINE_DATA: u64 = 28u64
+pub const MAX_HSTRING_UNITS: u64 = 16u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// 128-bit Windows GUID (`lo`/`hi` raw little-endian halves)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub const IID_IUNKNOWN: Guid = Guid { lo: 0x0000000000000000u64, hi: 0x46000000000000C0u64 } // 00000000-0000-0000-c000-000000000046
+pub const IID_IINSPECTABLE: Guid = Guid { lo: 0x4C6AB12DAF86E2E0u64, hi: 0x901E1065AAD75A9Cu64 } // af86e2e0-b12d-4c6a-9c5a-d7aa65101e90
+pub const IID_IAGILE_OBJECT: Guid = Guid { lo: 0x49E0E9CC94EA2B94u64, hi: 0x905B8FCA64EEFFC0u64 } // 94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90
+pub const IID_IACTIVATION_FACTORY: Guid = Guid { lo: 0x0000000000000035u64, hi: 0x46000000000000C0u64 } // 00000035-0000-0000-c000-000000000046
+pub const IID_IASYNC_INFO: Guid = Guid { lo: 0x0000000000000036u64, hi: 0x46000000000000C0u64 } // 00000036-0000-0000-c000-000000000046
+pub const IID_IWEAK_REFERENCE: Guid = Guid { lo: 0x0000000000000037u64, hi: 0x46000000000000C0u64 } // 00000037-0000-0000-c000-000000000046
+pub const IID_IWEAK_REFERENCE_SOURCE: Guid = Guid { lo: 0x0000000000000038u64, hi: 0x46000000000000C0u64 } // 00000038-0000-0000-c000-000000000046
+pub const IID_ICLOSABLE: Guid = Guid { lo: 0x40267FA430D5A829u64, hi: 0x9EA94EAE5BD7BB83u64 } // 30d5a829-7fa4-4026-83bb-d75bae4ea99e
+pub const IID_ISTRINGABLE: Guid = Guid { lo: 0x48F08EB696369F54u64, hi: 0xC327E611B2C1CEABu64 } // 96369f54-8eb6-48f0-abce-c1b211e627c3
+pub const IID_IASYNC_ACTION: Guid = Guid { lo: 0x4DA9843A5A648006u64, hi: 0x7BADDFE5269D5B86u64 } // 5a648006-843a-4da9-865b-9d26e5dfad7b
+pub const IID_IPROPERTY_VALUE: Guid = Guid { lo: 0x40E975544BD682DDu64, hi: 0x627EDE4E65829B9Au64 } // 4bd682dd-7554-40e9-9a9b-82654ede7e62
+pub const IID_IBUFFER: Guid = Guid { lo: 0x11DFBC53905A0FE0u64, hi: 0xDA86C64F1E00498Cu64 } // 905a0fe0-bc53-11df-8c49-001e4fc686da
+pub const IID_IBUFFER_BYTE_ACCESS: Guid = Guid { lo: 0x11DFBC53905A0FEFu64, hi: 0xDA86C64F1E00498Cu64 } // 905a0fef-bc53-11df-8c49-001e4fc686da
+pub const IID_ISTORAGE_FOLDER: Guid = Guid { lo: 0x4F75B3EF72D1CB78u64, hi: 0x4B94E2DAD96F0BA8u64 } // 72d1cb78-b3ef-4f75-a80b-6fd9dae2944b
+pub const IID_IVECTOR_VIEW_HSTRING: Guid = Guid { lo: 0x5F69A03A2F13C006u64, hi: 0x3E42333EA47590B0u64 } // 2f13c006-a03a-5f69-b090-75a43e33423e
+pub const IID_IVECTOR_HSTRING: Guid = Guid { lo: 0x532E4B5698B9ACC1u64, hi: 0x90CA1C29D50373ACu64 } // 98b9acc1-4b56-532e-ac73-03d5291cca90
+pub const IID_IITERABLE_HSTRING: Guid = Guid { lo: 0x5A0B3BFCE2FCC7C1u64, hi: 0x7ECBD169E772B0B2u64 } // e2fcc7c1-3bfc-5a0b-b2b0-72e769d1cb7e
+pub const IID_IITERATOR_HSTRING: Guid = Guid { lo: 0x50A466158C304EBBu64, hi: 0x363244CD9E872988u64 } // 8c304ebb-6615-50a4-8829-879ecd443236
+pub const IID_IMAP_HSTRING_OBJ: Guid = Guid { lo: 0x5EC208771B0D3570u64, hi: 0xCA6A5039953B2C8Au64 } // 1b0d3570-0877-5ec2-8a2c-3b9539506aca
+pub const IID_IMAP_VIEW_HSTRING_OBJ: Guid = Guid { lo: 0x54FAF79DBB78502Au64, hi: 0x7EDF9F03C590C992u64 } // bb78502a-f79d-54fa-92c9-90c5039fdf7e
+pub const IID_IKVP_HSTRING_OBJ: Guid = Guid { lo: 0x5A266C6B09335560u64, hi: 0x202B1381B7974893u64 } // 09335560-6c6b-5a26-9348-97b781132b20
+pub const IID_IITERABLE_KVP_HSTRING_OBJ: Guid = Guid { lo: 0x54995D47FE2F3D47u64, hi: 0x0402DA7C0C437483u64 } // fe2f3d47-5d47-5499-8374-430c7cda0204
+pub const IID_IITERATOR_KVP_HSTRING_OBJ: Guid = Guid { lo: 0x5849707C5DB5FA32u64, hi: 0xE8109DEBC8916BA0u64 } // 5db5fa32-707c-5849-a06b-91c8eb9d10e8
+pub const IID_IREFERENCE_U8: Guid = Guid { lo: 0x55F52873E5198CC8u64, hi: 0x62AD4A9EFF84A1B0u64 } // e5198cc8-2873-55f5-b0a1-84ff9e4aad62
+pub const IID_IPROPERTY_SET: Guid = Guid { lo: 0x4421F4E68A43ED9Fu64, hi: 0x0C828629AB1DF9ACu64 } // 8a43ed9f-f4e6-4421-acf9-1dab2986820c
+pub const IID_IPROPERTY_SET_SERIALIZER: Guid = Guid { lo: 0x4376EF3D6E8EBF1Cu64, hi: 0x77ACAE38E65B0EB2u64 } // 6e8ebf1c-ef3d-4376-b20e-5be638aeac77
+pub const IID_IAPI_INFORMATION_STATICS: Guid = Guid { lo: 0x4A11F681997439FEu64, hi: 0x36BAE8473AC116B4u64 } // 997439fe-f681-4a11-b416-c13a47e8ba36
+
+pub const IID_ICORE_DRAG_DROP_MANAGER: Guid = Guid { lo: 0x4FAF84647D56D344u64, hi: 0xD17B2D6EEA3749AAu64 } // 7d56d344-8464-4faf-aa49-37ea6e2d7bd1
+pub const IID_ICORE_DRAG_DROP_MANAGER_STATICS: Guid = Guid { lo: 0x4C1CDA129542FDCAu64, hi: 0xC33397B21D04068Du64 } // 9542fdca-da12-4c1c-8d06-041db29733c3
+pub const IID_IDRAG_DROP_MANAGER_INTEROP: Guid = Guid { lo: 0x4DAC4C015AD8CBA7u64, hi: 0x632D299478827490u64 } // 5ad8cba7-4c01-4dac-9074-827894292d63
+pub const IID_IGEOLOCATOR: Guid = Guid { lo: 0x49894524A9C3BF62u64, hi: 0x1F552E9D01DEA98Au64 } // a9c3bf62-4524-4989-8aa9-de019d2e551f
+pub const IID_IGAME_BAR_STATICS: Guid = Guid { lo: 0x4173CC781DB9A292u64, hi: 0xA73E28671EB645BEu64 } // 1db9a292-cc78-4173-be45-b61e67283ea7
+pub const IID_ICLOSED_CAPTION_PROPERTIES_STATICS: Guid = Guid { lo: 0x4141CC3010AA1F84u64, hi: 0x200C9E28725203B5u64 } // 10aa1f84-cc30-4141-b503-5272289e0c20
+pub const IID_IMEDIA_TRANSCODER: Guid = Guid { lo: 0x4D34A0AA190C99D2u64, hi: 0x5B2F2CB1D1EEBC86u64 } // 190c99d2-a0aa-4d34-86bc-eed1b12c2f5b
+pub const IID_IMEDIA_TRANSCODER2: Guid = Guid { lo: 0x4F0435E040531D74u64, hi: 0x82A0E5C48BCA7485u64 } // 40531d74-35e0-4f04-8574-ca8bc4e5a082
+pub const IID_IUSER_CONSENT_VERIFIER_STATICS: Guid = Guid { lo: 0x4DDC564CAF4F3F91u64, hi: 0x657C62473497B5B8u64 } // af4f3f91-564c-4ddc-b8b5-973447627c65
+pub const IID_IASYNC_OP_UCV_AVAIL: Guid = Guid { lo: 0x5D83D818DDD384F3u64, hi: 0x7C58289C11324BABu64 } // ddd384f3-d818-5d83-ab4b-32119c28587c
+pub const IID_IASYNC_OP_UCV_RESULT: Guid = Guid { lo: 0x558F2318FD596FFDu64, hi: 0xA56437F41DD2BE9Du64 } // fd596ffd-2318-558f-9dbe-d21df43764a5
+pub const IID_ITOAST_NOTIFICATION_MANAGER_STATICS: Guid = Guid { lo: 0x4598D23550AC103Fu64, hi: 0xD43A1A4DFE98EFBBu64 } // 50ac103f-d235-4598-bbef-98fe4d1a3ad4
+pub const IID_ITOAST_NOTIFICATION_MANAGER_STATICS2: Guid = Guid { lo: 0x47500E487AB93C52u64, hi: 0x47189813411A9DBAu64 } // 7ab93c52-0e48-4750-ba9d-1a4113981847
+pub const IID_ITOAST_NOTIFICATION_FACTORY: Guid = Guid { lo: 0x422982C604124B20u64, hi: 0x532B66D49EFD09B1u64 } // 04124b20-82c6-4229-b109-fd9ed4662b53
+pub const IID_ITOAST_NOTIFIER: Guid = Guid { lo: 0x41EC03F375927B93u64, hi: 0xE7381BAC5B6ED391u64 } // 75927b93-03f3-41ec-91d3-6e5bac1b38e7
+pub const IID_ITOAST_NOTIFICATION_HISTORY: Guid = Guid { lo: 0x4C9701D35CADDC63u64, hi: 0x14EE3F4833056F98u64 } // 5caddc63-01d3-4c97-986f-0533483fee14
+
+pub const IID_IHOST_NAME: Guid = Guid { lo: 0x49A7ED96BF8ECAADu64, hi: 0xCB8DE8CA16D48490u64 } // bf8ecaad-ed96-49a7-9084-d416cae88dcb
+pub const IID_IHOST_NAME_FACTORY: Guid = Guid { lo: 0x4576712F458C23EDu64, hi: 0x5835642C0BC2F1ADu64 } // 458c23ed-712f-4576-adf1-c20b2c643558
+pub const IID_IHOST_NAME_STATICS: Guid = Guid { lo: 0x4E8BA388F68CD4BFu64, hi: 0xC001D96DDD54EA91u64 } // f68cd4bf-a388-4e8b-91ea-54dd6dd901c0
+pub const IID_IENDPOINT_PAIR: Guid = Guid { lo: 0x4B30F8FA33A0AA36u64, hi: 0x6DD03B7C517656B8u64 } // 33a0aa36-f8fa-4b30-b856-76517c3bd06d
+pub const IID_IENDPOINT_PAIR_FACTORY: Guid = Guid { lo: 0x442B64E0B609D971u64, hi: 0x781F188F8CCC6FAAu64 } // b609d971-64e0-442b-aa6f-cc8c8f181f78
+pub const IID_IVECTOR_VIEW_HOST_NAME: Guid = Guid { lo: 0x527055A3F4706AB1u64, hi: 0x2782FE882973B2AFu64 } // f4706ab1-55a3-5270-afb2-732988fe8227
+pub const IID_IITERABLE_HOST_NAME: Guid = Guid { lo: 0x5D38CF1C9E5F3ED0u64, hi: 0x5CBF6461EAAC2C83u64 } // 9e5f3ed0-cf1c-5d38-832c-acea6164bf5c
+pub const IID_IITERATOR_HOST_NAME: Guid = Guid { lo: 0x5DBDA428557BF83Cu64, hi: 0x453D54EEF605FEA0u64 } // 557bf83c-a428-5dbd-a0fe-05f6ee543d45
+
+pub const IID_IAPPLICATION_DATA_STATICS: Guid = Guid { lo: 0x45E3E8435612147Bu64, hi: 0x178E3C9E1606D894u64 } // 5612147b-e843-45e3-94d8-06169e3c8e17
+pub const IID_IAPPLICATION_DATA: Guid = Guid { lo: 0x4B45B744C3DA6FB7u64, hi: 0xDCD038093A22B8B0u64 } // c3da6fb7-b744-4b45-b0b8-223a0938d0dc
+pub const IID_IAPPLICATION_DATA_CONTAINER: Guid = Guid { lo: 0x40BAF467C5AEFD1Eu64, hi: 0x1D1E440A64AB6685u64 } // c5aefd1e-f467-40ba-8566-ab640a441e1d
+
+pub const IID_ICORE_INPUT_VIEW_STATICS: Guid = Guid { lo: 0x49CFEDBE7D9B97CDu64, hi: 0x7F9052E07D334FA5u64 } // 7d9b97cd-edbe-49cf-a54f-337de052907f
+pub const IID_ICORE_INPUT_VIEW: Guid = Guid { lo: 0x4C327001C770CD7Au64, hi: 0xF1CB54F5C12594BFu64 } // c770cd7a-7001-4c32-bf94-25c1f554cbf1
+pub const IID_ICORE_INPUT_VIEW2: Guid = Guid { lo: 0x4AE8E09A0ED726C1u64, hi: 0x011A7D85A4DFDFAEu64 } // 0ed726c1-e09a-4ae8-aedf-dfa4857d1a01
+pub const IID_ICORE_INPUT_VIEW3: Guid = Guid { lo: 0x48493AB9BC941653u64, hi: 0xFC3C35F0E746588Fu64 } // bc941653-3ab9-4849-8f58-46e7f0353cfc
+pub const IID_ICORE_INPUT_VIEW4: Guid = Guid { lo: 0x57EBD9EF002863D6u64, hi: 0xE77E1BCEF677EF8Cu64 } // 002863d6-d9ef-57eb-8cef-77f6ce1b7ee7
+pub const IID_ICORE_TEXT_SERVICES_MANAGER_STATICS: Guid = Guid { lo: 0x4D65E2CF1520A388u64, hi: 0xB939FE862DB3B9AEu64 } // 1520a388-e2cf-4d65-aeb9-b32d86fe39b9
+pub const IID_ICORE_TEXT_SERVICES_MANAGER: Guid = Guid { lo: 0x4A8A6E0AC2507D83u64, hi: 0xBA5448874819F8BDu64 } // c2507d83-6e0a-4a8a-bdf8-1948874854ba
+pub const IID_ICORE_TEXT_EDIT_CONTEXT: Guid = Guid { lo: 0x47C34041BF6608AFu64, hi: 0xF2AE5EEB18A963B2u64 } // bf6608af-4041-47c3-b263-a918eb5eaef2
+pub const IID_IVECTOR_VIEW_OCCLUSION: Guid = Guid { lo: 0x5680A246E0963578u64, hi: 0x12E223945127D186u64 } // e0963578-a246-5680-86d1-27519423e212
+pub const IID_IITERABLE_OCCLUSION: Guid = Guid { lo: 0x556663DA0A11958Bu64, hi: 0x6AD2DA5005183A91u64 } // 0a11958b-63da-5566-913a-180550dad26a
+pub const IID_IITERATOR_OCCLUSION: Guid = Guid { lo: 0x5EF34F405BB57354u64, hi: 0xA105F949606AD1A5u64 } // 5bb57354-4f40-5ef3-a5d1-6a6049f905a1
+
+pub const IID_IDEVICE_INFORMATION: Guid = Guid { lo: 0x489D4398ABA0FB95u64, hi: 0x1F01270913E6448Eu64 } // aba0fb95-4398-489d-8e44-e6130927011f
+pub const IID_IDEVICE_WATCHER: Guid = Guid { lo: 0x4F968F6BC9EAB97Du64, hi: 0x7122E214C8ABF4A9u64 } // c9eab97d-8f6b-4f96-a9f4-abc814e22271
+pub const IID_IDEVICE_INFORMATION_STATICS: Guid = Guid { lo: 0x4A783A46C17F100Eu64, hi: 0x9073B9C99D761380u64 } // c17f100e-3a46-4a78-8013-769dc9b97390
+pub const IID_IDEVICE_INFORMATION_STATICS2: Guid = Guid { lo: 0x45FDA84F493B4F34u64, hi: 0xF9D11BCBD1156791u64 } // 493b4f34-a84f-45fd-9167-15d1cb1bd1f9
+pub const IID_IDEVICE_ACCESS_INFORMATION: Guid = Guid { lo: 0x49156DE50BAA9A73u64, hi: 0x45F5A654059ADD8Du64 } // 0baa9a73-6de5-4915-8ddd-9a0554a6f545
+pub const IID_IDEVICE_ACCESS_INFORMATION_STATICS: Guid = Guid { lo: 0x45CD5F30574BD3D3u64, hi: 0x843097E54F72948Au64 } // 574bd3d3-5f30-45cd-8a94-724fe5973084
+pub const IID_IVECTOR_VIEW_DEV_INFO: Guid = Guid { lo: 0x5BF63495E170688Fu64, hi: 0x0FF1E017AC9CB5AAu64 } // e170688f-3495-5bf6-aab5-9cac17e0f10f
+pub const IID_IITERABLE_DEV_INFO: Guid = Guid { lo: 0x5F4BEC98DD9F8A5Du64, hi: 0x4B3CD55A8B9CEAA3u64 } // dd9f8a5d-ec98-5f4b-a3ea-9c8b5ad53c4b
+pub const IID_IITERATOR_DEV_INFO: Guid = Guid { lo: 0x5B46E8AB6F85D843u64, hi: 0x1287D1587C32D785u64 } // 6f85d843-e8ab-5b46-85d7-327c58d18712
+pub const IID_IASYNC_OP_DEV_INFO: Guid = Guid { lo: 0x5CBAEB2F07FAA053u64, hi: 0x5F71E67BD5D95BB2u64 } // 07faa053-eb2f-5cba-b25b-d9d57be6715f
+pub const IID_IASYNC_OP_DEV_INFO_COLL: Guid = Guid { lo: 0x5274082E45180254u64, hi: 0x074DF41705ACE7B2u64 } // 45180254-082e-5274-b2e7-ac0517f44d07
+
+pub const IID_ISPEECH_SYNTHESIS_STREAM: Guid = Guid { lo: 0x4622244C83E46E93u64, hi: 0x5DD6D0C429620BBAu64 } // 83e46e93-244c-4622-ba0b-6229c4d0d65d
+pub const IID_ISPEECH_SYNTHESIZER: Guid = Guid { lo: 0x4CED97F4CE9F7C76u64, hi: 0xC6458E451CD568ADu64 } // ce9f7c76-97f4-4ced-ad68-d51c458e45c6
+pub const IID_ISPEECH_SYNTHESIZER2: Guid = Guid { lo: 0x4D6A4339A7C5ECB2u64, hi: 0x2E4C54F1A4C7F8BBu64 } // a7c5ecb2-4339-4d6a-bbf8-c7a4f1544c2e
+pub const IID_IVOICE_INFORMATION: Guid = Guid { lo: 0x46041291B127D6A4u64, hi: 0x2C35834013839CAAu64 } // b127d6a4-1291-4604-aa9c-83134083352c
+pub const IID_ISPEECH_SYNTHESIZER_OPTIONS: Guid = Guid { lo: 0x43C9CC3DA0E23871u64, hi: 0x3DD8245318EEB191u64 } // a0e23871-cc3d-43c9-91b1-ee185324d83d
+pub const IID_ISPEECH_SYNTHESIZER_OPTIONS2: Guid = Guid { lo: 0x4BED119C1CBEF60Eu64, hi: 0x9357A2C350D218B1u64 } // 1cbef60e-119c-4bed-b118-d250c3a25793
+pub const IID_ISPEECH_SYNTHESIZER_OPTIONS3: Guid = Guid { lo: 0x4814902C401ED877u64, hi: 0xA89F76C0D0A582A5u64 } // 401ed877-902c-4814-a582-a5d0c0769fa8
+pub const IID_IINSTALLED_VOICES_STATIC: Guid = Guid { lo: 0x4C3F75337D526ECCu64, hi: 0xDCEBAE2B8C88BE85u64 } // 7d526ecc-7533-4c3f-85be-888c2baeebdc
+pub const IID_ISPEECH_RECOGNIZER: Guid = Guid { lo: 0x40F2C26A0BC3C9CBu64, hi: 0x7380E4B29680B5AEu64 } // 0bc3c9cb-c26a-40f2-aeb5-8096b2e48073
+pub const IID_ISPEECH_RECOGNIZER2: Guid = Guid { lo: 0x4EA491E363C9BAF1u64, hi: 0xA684D067387CA186u64 } // 63c9baf1-91e3-4ea4-86a1-7c3867d084a6
+pub const IID_ISPEECH_RECOGNIZER_FACTORY: Guid = Guid { lo: 0x40337FB860C488DDu64, hi: 0xE11848F646D070ACu64 } // 60c488dd-7fb8-4033-ac70-d046f64818e1
+pub const IID_ISPEECH_RECOGNIZER_STATICS: Guid = Guid { lo: 0x4B0BA7DC87A35EACu64, hi: 0xBF7E0B7CF424C9BCu64 } // 87a35eac-a7dc-4b0b-bcc9-24f47c0b7ebf
+pub const IID_ISPEECH_RECOGNIZER_STATICS2: Guid = Guid { lo: 0x4EF975651D1B0D95u64, hi: 0xCF962A1615BAF3A2u64 } // 1d1b0d95-7565-4ef9-a2f3-ba15162a96cf
+pub const IID_ISPEECH_RECOGNITION_COMPILATION_RESULT: Guid = Guid { lo: 0x4DA46AC7407E6C5Du64, hi: 0x8974CF32CE2FC19Cu64 } // 407e6c5d-6ac7-4da4-9cc1-2fce32cf7489
+pub const IID_ISPEECH_RECOGNITION_CONSTRAINT: Guid = Guid { lo: 0x43C44D6879AC1628u64, hi: 0x5BB50141DC401189u64 } // 79ac1628-4d68-43c4-8911-40dc4101b55b
+pub const IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT: Guid = Guid { lo: 0x4526E4AD09C487E9u64, hi: 0x981D48FB4649F281u64 } // 09c487e9-e4ad-4526-81f2-4946fb481d98
+pub const IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT_FACTORY: Guid = Guid { lo: 0x426A562A40F3CDC7u64, hi: 0xD5E12B284E3B3B9Fu64 } // 40f3cdc7-562a-426a-9f3b-3b4e282be1d5
+pub const IID_IVECTOR_VIEW_VOICE_INFO: Guid = Guid { lo: 0x598451ACEE8D63CEu64, hi: 0x53647FFA32D21B89u64 } // ee8d63ce-51ac-5984-891b-d232fa7f6453
+pub const IID_IITERABLE_VOICE_INFO: Guid = Guid { lo: 0x5C8CBD983C33BB52u64, hi: 0xFC8E62A08DEEEEADu64 } // 3c33bb52-bd98-5c8c-adee-ee8da0628efc
+pub const IID_IITERATOR_VOICE_INFO: Guid = Guid { lo: 0x5FB0AE8D12D40A27u64, hi: 0xABC6595D1600ED8Fu64 } // 12d40a27-ae8d-5fb0-8fed-00165d59c6ab
+pub const IID_IVECTOR_VIEW_MEDIA_MARKER: Guid = Guid { lo: 0x582402B1B543562Cu64, hi: 0xDDDA0C135498A880u64 } // b543562c-02b1-5824-80a8-9854130cdadd
+pub const IID_IITERABLE_MEDIA_MARKER: Guid = Guid { lo: 0x5E4C0364A1C0A397u64, hi: 0x14D11B01D77CCA9Du64 } // a1c0a397-0364-5e4c-9dca-7cd7011bd114
+pub const IID_IITERATOR_MEDIA_MARKER: Guid = Guid { lo: 0x5CEA88BCF464661Eu64, hi: 0x58D2173F120CCD93u64 } // f464661e-88bc-5cea-93cd-0c123f17d258
+pub const IID_IASYNC_OP_SPEECH_STREAM: Guid = Guid { lo: 0x560C9CEADF9D48ADu64, hi: 0xE355CB5288CBDC9Eu64 } // df9d48ad-9cea-560c-9edc-cb8852cb55e3
+pub const IID_IASYNC_OP_SPEECH_COMP_RES: Guid = Guid { lo: 0x564AE28AA392249Au64, hi: 0x3C64CA63DA1D739Eu64 } // a392249a-e28a-564a-9e73-1dda63ca643c
+pub const IID_IASYNC_OP_BOOL: Guid = Guid { lo: 0x509D5788CDB5EFB3u64, hi: 0x2A36A3B8CC71E19Bu64 } // cdb5efb3-5788-509d-9be1-71ccb8a3362a
+
+// ---------------------------------------------------------------------------
+// WinRT runtime class names
+// ---------------------------------------------------------------------------
+
+pub const RC_CORE_DRAG_DROP_MANAGER: str = "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager"
+pub const RC_GEOLOCATOR: str = "Windows.Devices.Geolocation.Geolocator"
+pub const RC_GAMEBAR: str = "Windows.Gaming.UI.GameBar"
+pub const RC_CLOSED_CAPTIONS: str = "Windows.Media.ClosedCaptioning.ClosedCaptionProperties"
+pub const RC_MEDIA_TRANSCODER: str = "Windows.Media.Transcoding.MediaTranscoder"
+pub const RC_USER_CONSENT_VERIFIER: str = "Windows.Security.Credentials.UI.UserConsentVerifier"
+pub const RC_TOAST_MANAGER: str = "Windows.UI.Notifications.ToastNotificationManager"
+pub const RC_TOAST_NOTIFICATION: str = "Windows.UI.Notifications.ToastNotification"
+pub const RC_TOAST_NOTIFIER: str = "Windows.UI.Notifications.ToastNotifier"
+pub const RC_TOAST_HISTORY: str = "Windows.UI.Notifications.ToastNotificationHistory"
+pub const RC_HOST_NAME: str = "Windows.Networking.HostName"
+pub const RC_ENDPOINT_PAIR: str = "Windows.Networking.EndpointPair"
+pub const RC_APPLICATION_DATA: str = "Windows.Storage.ApplicationData"
+pub const RC_APPLICATION_DATA_CONTAINER: str = "Windows.Storage.ApplicationDataContainer"
+pub const RC_PROPERTY_SET: str = "Windows.Foundation.Collections.PropertySet"
+pub const RC_API_INFORMATION: str = "Windows.Foundation.Metadata.ApiInformation"
+pub const RC_CORE_INPUT_VIEW: str = "Windows.UI.ViewManagement.Core.CoreInputView"
+pub const RC_CORE_TEXT_SERVICES_MANAGER: str = "Windows.UI.Text.Core.CoreTextServicesManager"
+pub const RC_CORE_TEXT_EDIT_CONTEXT: str = "Windows.UI.Text.Core.CoreTextEditContext"
+pub const RC_DEVICE_INFORMATION: str = "Windows.Devices.Enumeration.DeviceInformation"
+pub const RC_DEVICE_ACCESS_INFORMATION: str = "Windows.Devices.Enumeration.DeviceAccessInformation"
+pub const RC_DEVICE_WATCHER: str = "Windows.Devices.Enumeration.DeviceWatcher"
+pub const RC_SPEECH_SYNTHESIZER: str = "Windows.Media.SpeechSynthesis.SpeechSynthesizer"
+pub const RC_VOICE_INFORMATION: str = "Windows.Media.SpeechSynthesis.VoiceInformation"
+pub const RC_SYNTH_OPTIONS: str = "Windows.Media.SpeechSynthesis.SpeechSynthesizerOptions"
+pub const RC_SYNTH_STREAM: str = "Windows.Media.SpeechSynthesis.SpeechSynthesisStream"
+pub const RC_SPEECH_RECOGNIZER: str = "Windows.Media.SpeechRecognition.SpeechRecognizer"
+pub const RC_LIST_CONSTRAINT: str = "Windows.Media.SpeechRecognition.SpeechRecognitionListConstraint"
+pub const RC_COMP_RESULT: str = "Windows.Media.SpeechRecognition.SpeechRecognitionCompilationResult"
+pub const RC_BUFFER: str = "Windows.Storage.Streams.Buffer"
+pub const RC_PROPERTY_VALUE: str = "Windows.Foundation.PropertyValue"
+
+// ---------------------------------------------------------------------------
+// Dense object kind IDs (`u8`, 1..=60)
+// ---------------------------------------------------------------------------
+
+pub const OKIND_DX_MANAGER: u8 = 1u8
+pub const OKIND_DX_FACTORY: u8 = 2u8
+pub const OKIND_GEO_WEAK_REF: u8 = 3u8
+pub const OKIND_GEOLOCATOR: u8 = 4u8
+pub const OKIND_GEO_FACTORY: u8 = 5u8
+pub const OKIND_GAMEBAR_FACTORY: u8 = 6u8
+pub const OKIND_CC_FACTORY: u8 = 7u8
+pub const OKIND_MEDIA_TRANSCODER: u8 = 8u8
+pub const OKIND_MEDIA_TRANSCODER_FACTORY: u8 = 9u8
+pub const OKIND_UCV_FACTORY: u8 = 10u8
+pub const OKIND_TOAST_NOTIFIER: u8 = 11u8
+pub const OKIND_TOAST_HISTORY: u8 = 12u8
+pub const OKIND_TOAST_MGR_FACTORY: u8 = 13u8
+pub const OKIND_TOAST_NOTIF_FACTORY: u8 = 14u8
+pub const OKIND_HOST_NAME: u8 = 15u8
+pub const OKIND_HOST_NAME_FACTORY: u8 = 16u8
+pub const OKIND_ENDPOINT_PAIR: u8 = 17u8
+pub const OKIND_ENDPOINT_PAIR_FACTORY: u8 = 18u8
+pub const OKIND_PROPERTY_SET: u8 = 19u8
+pub const OKIND_MAP_VIEW: u8 = 20u8
+pub const OKIND_APP_DATA_CONTAINER: u8 = 21u8
+pub const OKIND_APP_DATA: u8 = 22u8
+pub const OKIND_APP_DATA_FACTORY: u8 = 23u8
+pub const OKIND_API_INFO_FACTORY: u8 = 24u8
+pub const OKIND_PROP_SET_SERIALIZER: u8 = 25u8
+pub const OKIND_TI_WEAK_REF: u8 = 26u8
+pub const OKIND_OCC_ITER: u8 = 27u8
+pub const OKIND_OCC_VEC: u8 = 28u8
+pub const OKIND_CORE_INPUT_VIEW: u8 = 29u8
+pub const OKIND_EDIT_CONTEXT: u8 = 30u8
+pub const OKIND_TEXT_SVC_MGR: u8 = 31u8
+pub const OKIND_CIV_FACTORY: u8 = 32u8
+pub const OKIND_CTSM_FACTORY: u8 = 33u8
+pub const OKIND_DEV_INFO: u8 = 34u8
+pub const OKIND_DEV_WATCHER: u8 = 35u8
+pub const OKIND_DEV_INFO_FACTORY: u8 = 36u8
+pub const OKIND_DEV_ACCESS: u8 = 37u8
+pub const OKIND_DEV_ACCESS_FACTORY: u8 = 38u8
+pub const OKIND_VOICE_INFO: u8 = 39u8
+pub const OKIND_SYNTH_OPTIONS: u8 = 40u8
+pub const OKIND_SYNTH_STREAM: u8 = 41u8
+pub const OKIND_SPEECH_SYNTH: u8 = 42u8
+pub const OKIND_SYNTH_FACTORY: u8 = 43u8
+pub const OKIND_LIST_CONSTRAINT: u8 = 44u8
+pub const OKIND_LIST_CONSTRAINT_FACTORY: u8 = 45u8
+pub const OKIND_COMP_RESULT: u8 = 46u8
+pub const OKIND_SPEECH_REC: u8 = 47u8
+pub const OKIND_REC_FACTORY: u8 = 48u8
+pub const OKIND_ASYNC_OP: u8 = 49u8
+pub const OKIND_OBJ_VEC_VIEW: u8 = 50u8
+pub const OKIND_OBJ_VEC_ITER: u8 = 51u8
+pub const OKIND_HSTR_VEC_VIEW: u8 = 52u8
+pub const OKIND_HSTR_VEC: u8 = 53u8
+pub const OKIND_HSTR_ITER: u8 = 54u8
+pub const OKIND_PROP_MAP_VIEW: u8 = 55u8
+pub const OKIND_PROP_MAP_ITER: u8 = 56u8
+pub const OKIND_PROP_KVP: u8 = 57u8
+pub const OKIND_REF_U8: u8 = 58u8
+pub const OKIND_BUFFER: u8 = 59u8
+pub const OKIND_PROP_VAL: u8 = 60u8
+
+// ---------------------------------------------------------------------------
+// Dense internal COM vtable method slots (`0..COM_METHOD_COUNT`)
+// ---------------------------------------------------------------------------
+
+// Shared IUnknown / IInspectable / generic no-op / stub slots (0..12)
+pub const COM_QI: u32 = 0u32
+pub const COM_ADD_REF: u32 = 1u32
+pub const COM_RELEASE: u32 = 2u32
+pub const COM_GET_IIDS: u32 = 3u32
+pub const COM_GET_RCN: u32 = 4u32
+pub const COM_GET_TRUST: u32 = 5u32
+pub const COM_ACTIVATE_NOTIMPL: u32 = 6u32
+pub const COM_NOTIMPL_OUT1: u32 = 7u32 // (this, out) -> *out=0, E_NOTIMPL
+pub const COM_NOTIMPL_OUT2: u32 = 8u32 // (this, a1, out) -> *out=0, E_NOTIMPL
+pub const COM_NOTIMPL_OUT3: u32 = 9u32 // (this, a1, a2, out) -> *out=0, E_NOTIMPL
+pub const COM_NOTIMPL_OUT4: u32 = 10u32 // (this, a1, a2, a3, out) -> *out=0, E_NOTIMPL
+pub const COM_RET_NOTIMPL: u32 = 11u32
+pub const COM_RET_OK: u32 = 12u32
+
+// dataexchange (13..18)
+pub const COM_DX_ADD_TARGET: u32 = 13u32
+pub const COM_DX_REM_TARGET: u32 = 14u32
+pub const COM_DX_GET_CONC: u32 = 15u32
+pub const COM_DX_PUT_CONC: u32 = 16u32
+pub const COM_DX_GET_FOR_WINDOW: u32 = 17u32
+
+// geolocation (18..33)
+pub const COM_GEO_WR_RESOLVE: u32 = 18u32
+pub const COM_GEO_GET_ACC: u32 = 19u32
+pub const COM_GEO_PUT_ACC: u32 = 20u32
+pub const COM_GEO_GET_THRESH: u32 = 21u32
+pub const COM_GEO_PUT_THRESH: u32 = 22u32 // XMM1 f64
+pub const COM_GEO_GET_INTERVAL: u32 = 23u32
+pub const COM_GEO_PUT_INTERVAL: u32 = 24u32
+pub const COM_GEO_GET_STATUS: u32 = 25u32
+pub const COM_GEO_ADD_POS: u32 = 26u32
+pub const COM_GEO_REM_POS: u32 = 27u32
+pub const COM_GEO_ADD_STAT: u32 = 28u32
+pub const COM_GEO_REM_STAT: u32 = 29u32
+pub const COM_GEO_GET_WEAK_REF: u32 = 30u32
+pub const COM_GEO_ACTIVATE: u32 = 31u32
+
+// gamebar (32..37)
+pub const COM_GB_ADD_VIS: u32 = 32u32
+pub const COM_GB_REM_VIS: u32 = 33u32
+pub const COM_GB_ADD_INP: u32 = 34u32
+pub const COM_GB_REM_INP: u32 = 35u32
+pub const COM_RET_U8_ZERO: u32 = 36u32
+pub const COM_RET_U8_ONE: u32 = 37u32
+
+// windows.media (38..56)
+pub const COM_RET_I32_ZERO: u32 = 38u32
+pub const COM_CC_FONT_COLOR: u32 = 39u32
+pub const COM_CC_BG_COLOR: u32 = 40u32
+pub const COM_CC_REGION_COLOR: u32 = 41u32
+pub const COM_MT_PUT_TRIM_START: u32 = 42u32
+pub const COM_MT_GET_TRIM_START: u32 = 43u32
+pub const COM_MT_PUT_TRIM_STOP: u32 = 44u32
+pub const COM_MT_GET_TRIM_STOP: u32 = 45u32
+pub const COM_MT_PUT_REENCODE: u32 = 46u32
+pub const COM_MT_GET_REENCODE: u32 = 47u32
+pub const COM_MT_PUT_HW_ACCEL: u32 = 48u32
+pub const COM_MT_GET_HW_ACCEL: u32 = 49u32
+pub const COM_MT_ADD_AUDIO_FX: u32 = 50u32
+pub const COM_MT_ADD_VIDEO_FX: u32 = 51u32
+pub const COM_MT_CLEAR_FX: u32 = 52u32
+pub const COM_MT_PUT_ALGO: u32 = 53u32
+pub const COM_MT_GET_ALGO: u32 = 54u32
+pub const COM_MT_ACTIVATE: u32 = 55u32
+
+// userconsentverifier (56..58)
+pub const COM_UCV_CHECK_AVAIL: u32 = 56u32
+pub const COM_UCV_REQ_VERIFY: u32 = 57u32
+
+// wpnapps (58..61)
+pub const COM_TN_GET_SETTING: u32 = 58u32
+pub const COM_TM_CREATE_NOTIFIER_ID: u32 = 59u32
+pub const COM_TM_GET_HISTORY: u32 = 60u32
+
+// hostname (61..78)
+pub const COM_HN_GET_IP_INFO: u32 = 61u32
+pub const COM_HN_GET_RAW: u32 = 62u32
+pub const COM_HN_GET_DISPLAY: u32 = 63u32
+pub const COM_HN_GET_CANON: u32 = 64u32
+pub const COM_HN_GET_TYPE: u32 = 65u32
+pub const COM_HN_IS_EQUAL: u32 = 66u32
+pub const COM_HN_CREATE: u32 = 67u32
+pub const COM_HN_COMPARE: u32 = 68u32
+pub const COM_EP_GET_LH: u32 = 69u32
+pub const COM_EP_PUT_LH: u32 = 70u32
+pub const COM_EP_GET_LS: u32 = 71u32
+pub const COM_EP_PUT_LS: u32 = 72u32
+pub const COM_EP_GET_RH: u32 = 73u32
+pub const COM_EP_PUT_RH: u32 = 74u32
+pub const COM_EP_GET_RS: u32 = 75u32
+pub const COM_EP_PUT_RS: u32 = 76u32
+pub const COM_EP_CREATE: u32 = 77u32 // 6 args
+
+// applicationdata (78..105)
+pub const COM_PSET_LOOKUP: u32 = 78u32
+pub const COM_PSET_GET_SIZE: u32 = 79u32
+pub const COM_PSET_HAS_KEY: u32 = 80u32
+pub const COM_PSET_GET_VIEW: u32 = 81u32
+pub const COM_PSET_INSERT: u32 = 82u32
+pub const COM_PSET_REMOVE: u32 = 83u32
+pub const COM_PSET_CLEAR: u32 = 84u32
+pub const COM_MV_LOOKUP: u32 = 85u32
+pub const COM_MV_GET_SIZE: u32 = 86u32
+pub const COM_MV_HAS_KEY: u32 = 87u32
+pub const COM_MV_SPLIT: u32 = 88u32
+pub const COM_CNT_GET_NAME: u32 = 89u32
+pub const COM_CNT_GET_LOCALITY: u32 = 90u32
+pub const COM_CNT_GET_VALUES: u32 = 91u32
+pub const COM_CNT_CREATE: u32 = 92u32
+pub const COM_CNT_DELETE: u32 = 93u32
+pub const COM_AD_GET_VERSION: u32 = 94u32
+pub const COM_AD_GET_LOCAL_SETTINGS: u32 = 95u32
+pub const COM_AD_GET_ROAMING_SETTINGS: u32 = 96u32
+pub const COM_AD_GET_LOCAL_FOLDER: u32 = 97u32
+pub const COM_AD_GET_ROAMING_FOLDER: u32 = 98u32
+pub const COM_AD_GET_TEMP_FOLDER: u32 = 99u32
+pub const COM_AD_ADD_CHANGED: u32 = 100u32
+pub const COM_AD_REM_CHANGED: u32 = 101u32
+pub const COM_AD_GET_QUOTA: u32 = 102u32
+pub const COM_AD_GET_CURRENT: u32 = 103u32
+
+// wintypes (104..111)
+pub const COM_AI_IS_TYPE: u32 = 104u32
+pub const COM_AI_IS_MEMBER_FALSE: u32 = 105u32
+pub const COM_AI_IS_METHOD_ARITY: u32 = 106u32 // 5 args
+pub const COM_AI_IS_CONTRACT_MAJOR: u32 = 107u32
+pub const COM_AI_IS_CONTRACT_MAJOR_MINOR: u32 = 108u32 // 5 args
+pub const COM_PSS_SERIALIZE: u32 = 109u32
+pub const COM_PSS_DESERIALIZE: u32 = 110u32
+
+// textinput (111..136)
+pub const COM_TI_WR_RESOLVE: u32 = 111u32
+pub const COM_OCC_ITER_CUR: u32 = 112u32
+pub const COM_OCC_ITER_GET_MANY: u32 = 113u32
+pub const COM_OCC_VEC_GET_AT: u32 = 114u32
+pub const COM_OCC_VEC_INDEX_OF: u32 = 115u32
+pub const COM_OCC_VEC_GET_MANY: u32 = 116u32 // 5 args
+pub const COM_OCC_ITERABLE_FIRST: u32 = 117u32
+pub const COM_CIV_ADD_EVENT: u32 = 118u32
+pub const COM_CIV_REM_EVENT: u32 = 119u32
+pub const COM_CIV_GET_OCCLUSIONS: u32 = 120u32
+pub const COM_CIV_TRY_TRANSFER_XY: u32 = 121u32
+pub const COM_CIV_TRY_SHOW_KIND: u32 = 122u32
+pub const COM_CIV_GET_WEAK_REF: u32 = 123u32
+pub const COM_EC_GET_NAME: u32 = 124u32
+pub const COM_EC_PUT_NAME: u32 = 125u32
+pub const COM_EC_GET_SCOPE: u32 = 126u32
+pub const COM_EC_PUT_SCOPE: u32 = 127u32
+pub const COM_EC_GET_RO: u32 = 128u32
+pub const COM_EC_PUT_RO: u32 = 129u32
+pub const COM_EC_GET_POLICY: u32 = 130u32
+pub const COM_EC_PUT_POLICY: u32 = 131u32
+pub const COM_EC_ADD_EVENT: u32 = 132u32
+pub const COM_EC_REM_EVENT: u32 = 133u32
+pub const COM_SM_GET_INPUT_LANG: u32 = 134u32
+pub const COM_SM_ADD_LANG_CHANGED: u32 = 135u32
+pub const COM_SM_REM_LANG_CHANGED: u32 = 136u32
+pub const COM_SM_CREATE_EDIT_CTX: u32 = 137u32
+pub const COM_SF_GET_FOR_CURRENT_VIEW: u32 = 138u32
+
+// devices.enumeration (139..176)
+pub const COM_DI_GET_ID: u32 = 139u32
+pub const COM_DI_GET_NAME: u32 = 140u32
+pub const COM_DI_GET_ENABLED: u32 = 141u32
+pub const COM_DI_GET_DEFAULT: u32 = 142u32
+pub const COM_DI_GET_ENCLOSURE: u32 = 143u32
+pub const COM_DI_GET_PROPS: u32 = 144u32
+pub const COM_DI_UPDATE: u32 = 145u32
+pub const COM_DW_ADD_ADDED: u32 = 146u32
+pub const COM_DW_REM_ADDED: u32 = 147u32
+pub const COM_DW_ADD_UPDATED: u32 = 148u32
+pub const COM_DW_REM_UPDATED: u32 = 149u32
+pub const COM_DW_ADD_REMOVED: u32 = 150u32
+pub const COM_DW_REM_REMOVED: u32 = 151u32
+pub const COM_DW_ADD_ENUM_DONE: u32 = 152u32
+pub const COM_DW_REM_ENUM_DONE: u32 = 153u32
+pub const COM_DW_ADD_STOPPED: u32 = 154u32
+pub const COM_DW_REM_STOPPED: u32 = 155u32
+pub const COM_DW_GET_STATUS: u32 = 156u32
+pub const COM_DW_START: u32 = 157u32
+pub const COM_DW_STOP: u32 = 158u32
+pub const COM_DIS_CREATE_FROM_ID: u32 = 159u32
+pub const COM_DIS_CREATE_FROM_ID_PROPS: u32 = 160u32
+pub const COM_DIS_FIND_ALL: u32 = 161u32
+pub const COM_DIS_FIND_ALL_CLASS: u32 = 162u32
+pub const COM_DIS_FIND_ALL_AQS: u32 = 163u32
+pub const COM_DIS_FIND_ALL_AQS_PROPS: u32 = 164u32
+pub const COM_DIS_CREATE_WATCHER: u32 = 165u32
+pub const COM_DIS_CREATE_WATCHER_CLASS: u32 = 166u32
+pub const COM_DIS_CREATE_WATCHER_AQS: u32 = 167u32
+pub const COM_DIS_CREATE_WATCHER_AQS_PROPS: u32 = 168u32
+pub const COM_DIS2_GET_AQS: u32 = 169u32
+pub const COM_DIS2_CREATE_FROM_ID_KIND: u32 = 170u32 // 5 args
+pub const COM_DIS2_FIND_ALL_KIND: u32 = 171u32       // 5 args
+pub const COM_DIS2_CREATE_WATCHER_KIND: u32 = 172u32 // 5 args
+pub const COM_DA_ADD_CHANGED: u32 = 173u32
+pub const COM_DA_REM_CHANGED: u32 = 174u32
+pub const COM_DA_CURRENT_STATUS: u32 = 175u32
+pub const COM_DAS_FROM_ID: u32 = 176u32
+pub const COM_DAS_FROM_CLASS_ID: u32 = 177u32
+pub const COM_DAS_FROM_CLASS: u32 = 178u32
+
+// media.speech (179..222)
+pub const COM_VI_DISPLAY_NAME: u32 = 179u32
+pub const COM_VI_ID: u32 = 180u32
+pub const COM_VI_LANGUAGE: u32 = 181u32
+pub const COM_VI_DESCRIPTION: u32 = 182u32
+pub const COM_VI_GENDER: u32 = 183u32
+pub const COM_SOPT_GET_WB: u32 = 184u32
+pub const COM_SOPT_PUT_WB: u32 = 185u32
+pub const COM_SOPT_GET_SB: u32 = 186u32
+pub const COM_SOPT_PUT_SB: u32 = 187u32
+pub const COM_SOPT_GET_VOL: u32 = 188u32
+pub const COM_SOPT_PUT_VOL: u32 = 189u32   // XMM1 f64
+pub const COM_SOPT_GET_RATE: u32 = 190u32
+pub const COM_SOPT_PUT_RATE: u32 = 191u32  // XMM1 f64
+pub const COM_SOPT_GET_PITCH: u32 = 192u32
+pub const COM_SOPT_PUT_PITCH: u32 = 193u32 // XMM1 f64
+pub const COM_SOPT_GET_APP: u32 = 194u32
+pub const COM_SOPT_PUT_APP: u32 = 195u32
+pub const COM_SOPT_GET_PUNCT: u32 = 196u32
+pub const COM_SOPT_PUT_PUNCT: u32 = 197u32
+pub const COM_SSTM_GET_MARKERS: u32 = 198u32
+pub const COM_SYN_SYNTH_ASYNC: u32 = 199u32
+pub const COM_SYN_PUT_VOICE: u32 = 200u32
+pub const COM_SYN_GET_VOICE: u32 = 201u32
+pub const COM_SYN_GET_OPTIONS: u32 = 202u32
+pub const COM_SYNF_ACTIVATE: u32 = 203u32
+pub const COM_IVS_ALL_VOICES: u32 = 204u32
+pub const COM_IVS_DEFAULT_VOICE: u32 = 205u32
+pub const COM_LC_GET_COMMANDS: u32 = 206u32
+pub const COM_LC_GET_ENABLED: u32 = 207u32
+pub const COM_LC_PUT_ENABLED: u32 = 208u32
+pub const COM_LC_GET_TAG: u32 = 209u32
+pub const COM_LC_PUT_TAG: u32 = 210u32
+pub const COM_LC_GET_TYPE: u32 = 211u32
+pub const COM_LC_GET_PROB: u32 = 212u32
+pub const COM_LC_PUT_PROB: u32 = 213u32
+pub const COM_LCF_CREATE: u32 = 214u32
+pub const COM_LCF_CREATE_WITH_TAG: u32 = 215u32
+pub const COM_CR_GET_STATUS: u32 = 216u32
+pub const COM_REC_COMPILE_ASYNC: u32 = 217u32
+pub const COM_REC_ADD_DEG: u32 = 218u32
+pub const COM_REC_REM_DEG: u32 = 219u32
+pub const COM_REC_ADD_ST: u32 = 220u32
+pub const COM_REC_REM_ST: u32 = 221u32
+pub const COM_REC_GET_STATE: u32 = 222u32
+pub const COM_REC_STOP_ASYNC: u32 = 223u32
+pub const COM_REC_ADD_HYP: u32 = 224u32
+pub const COM_REC_REM_HYP: u32 = 225u32
+pub const COM_RECF_ACTIVATE: u32 = 226u32
+pub const COM_RECST2_TRY_SET_LANG: u32 = 227u32
+pub const COM_RECCR_CREATE: u32 = 228u32
+
+// rt_common: AsyncOp, ObjVec, HstrVec, PropMap, RefU8, Buffer, PropVal (229..315)
+pub const COM_ASYNC_PUT_COMPLETED: u32 = 229u32
+pub const COM_ASYNC_GET_COMPLETED: u32 = 230u32
+pub const COM_ASYNC_GET_RESULTS: u32 = 231u32
+pub const COM_ASYNC_GET_ID: u32 = 232u32
+pub const COM_ASYNC_GET_STATUS: u32 = 233u32
+pub const COM_ASYNC_GET_ERROR: u32 = 234u32
+pub const COM_ASYNC_CANCEL: u32 = 235u32
+pub const COM_ASYNC_CLOSE: u32 = 236u32
+
+pub const COM_OVV_GET_AT: u32 = 237u32
+pub const COM_OVV_GET_SIZE: u32 = 238u32
+pub const COM_OVV_INDEX_OF: u32 = 239u32
+pub const COM_OVV_GET_MANY: u32 = 240u32 // 5 args
+pub const COM_OVV_FIRST: u32 = 241u32
+pub const COM_OIT_CURRENT: u32 = 242u32
+pub const COM_OIT_HAS_CURRENT: u32 = 243u32
+pub const COM_OIT_MOVE_NEXT: u32 = 244u32
+pub const COM_OIT_GET_MANY: u32 = 245u32
+
+pub const COM_HVV_GET_AT: u32 = 246u32
+pub const COM_HVV_GET_SIZE: u32 = 247u32
+pub const COM_HVV_INDEX_OF: u32 = 248u32
+pub const COM_HVV_GET_MANY: u32 = 249u32 // 5 args
+pub const COM_HVV_FIRST: u32 = 250u32
+pub const COM_HV_GET_AT: u32 = 251u32
+pub const COM_HV_GET_SIZE: u32 = 252u32
+pub const COM_HV_GET_VIEW: u32 = 253u32
+pub const COM_HV_INDEX_OF: u32 = 254u32
+pub const COM_HV_SET_AT: u32 = 255u32
+pub const COM_HV_INSERT_AT: u32 = 256u32
+pub const COM_HV_REMOVE_AT: u32 = 257u32
+pub const COM_HV_APPEND: u32 = 258u32
+pub const COM_HV_REMOVE_AT_END: u32 = 259u32
+pub const COM_HV_CLEAR: u32 = 260u32
+pub const COM_HV_GET_MANY: u32 = 261u32 // 5 args
+pub const COM_HV_REPLACE_ALL: u32 = 262u32
+pub const COM_HV_FIRST: u32 = 263u32
+pub const COM_HIT_CURRENT: u32 = 264u32
+pub const COM_HIT_HAS_CURRENT: u32 = 265u32
+pub const COM_HIT_MOVE_NEXT: u32 = 266u32
+pub const COM_HIT_GET_MANY: u32 = 267u32
+
+pub const COM_PMAP_LOOKUP: u32 = 268u32
+pub const COM_PMAP_SIZE: u32 = 269u32
+pub const COM_PMAP_HAS_KEY: u32 = 270u32
+pub const COM_PMAP_SPLIT: u32 = 271u32
+pub const COM_PMAP_FIRST: u32 = 272u32
+pub const COM_PKVP_GET_KEY: u32 = 273u32
+pub const COM_PKVP_GET_VAL: u32 = 274u32
+pub const COM_PMI_CURRENT: u32 = 275u32
+pub const COM_PMI_HAS_CURRENT: u32 = 276u32
+pub const COM_PMI_MOVE_NEXT: u32 = 277u32
+pub const COM_PMI_GET_MANY: u32 = 278u32
+pub const COM_REF_U8_GET_VALUE: u32 = 279u32
+
+pub const COM_BUF_GET_CAPACITY: u32 = 280u32
+pub const COM_BUF_GET_LENGTH: u32 = 281u32
+pub const COM_BUF_PUT_LENGTH: u32 = 282u32
+pub const COM_BBA_BUFFER: u32 = 283u32
+
+pub const COM_PV_GET_TYPE: u32 = 284u32
+pub const COM_PV_GET_IS_NUMERIC: u32 = 285u32
+pub const COM_PV_SCALAR_BASE: u32 = 286u32 // 18 slots (286..304)
+pub const COM_PV_ARRAY_BASE: u32 = 304u32  // 19 slots (304..323)
+
+/// Total internal COM/WinRT vtable method slots (`0..323`).
+pub const COM_METHOD_COUNT: u64 = 323u64
+/// Exclusive upper bound of internal COM/WinRT vtable method tokens.
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of all default-band dispatch tokens (exports + COM vtables).
+pub const DISPATCH_END: u64 = COM_DISPATCH_END

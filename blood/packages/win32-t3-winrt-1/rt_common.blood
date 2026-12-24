@@ -1,0 +1,1073 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_devices_enumeration/rt.rs,
+// crates/win32-rt/src/misc/windows_storage.rs (IBuffer/IBufferByteAccess), and
+// crates/win32-rt/src/misc/ole32.rs (IPropertyValue).
+// Derived from Wine 11.23 WinRT DLLs and IDL headers (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Shared WinRT runtime COM objects: `IAsyncOperation<T>` / `IAsyncAction` +
+/// `IAsyncInfo`, `IVectorView<T*>` / `IIterable<T*>` / `IIterator<T*>`,
+/// `IVectorView<HSTRING>` / `IVector<HSTRING>` / `IIterator<HSTRING>`,
+/// `IMapView<HSTRING, IInspectable*>` / `IKeyValuePair` / `IIterator`,
+/// `IReference<u8>`, local fallback `IBuffer` + `IBufferByteAccess`, and
+/// local fallback `IPropertyValue` (45-slot vtable).
+namespace win32_t3_winrt_1
+
+// ---------------------------------------------------------------------------
+// `IAsyncOperation<T>` / `IAsyncAction` + `IAsyncInfo`
+// ---------------------------------------------------------------------------
+
+priv fn alloc_async_id(mut st: Winrt1State) -> u32 {
+    let id = st.next_async_id
+    st.next_async_id = wrapping_add_u32(id, 1u32)
+    id
+}
+
+pub fn create_async_op(
+    mut st: Winrt1State,
+    payload_kind: u8,
+    op_iid: Guid,
+    class_name: str,
+    status: i32,
+    error_code: i32,
+    result_u64: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_ASYNC_OP, [VT_ASYNC_OP, VT_ASYNC_INFO])
+    if base == 0u64 { return 0u64 }
+    let id = alloc_async_id(mut st)
+    st.async_ops.insert(base, AsyncOpRecord {
+        payload_kind, id, op_iid, class_name: class_name.clone(),
+        status, error_code, closed: false, handler_set: false, handler: 0u64, result_u64,
+    })
+    base
+}
+
+pub fn create_completed_async_obj(
+    mut st: Winrt1State,
+    op_iid: Guid,
+    class_name: str,
+    result: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_async_op(mut st, 0u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, result)
+}
+
+pub fn create_completed_async_u32(
+    mut st: Winrt1State,
+    op_iid: Guid,
+    class_name: str,
+    value: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_async_op(mut st, 1u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, value.to_u64())
+}
+
+pub fn create_completed_async_bool(
+    mut st: Winrt1State,
+    op_iid: Guid,
+    class_name: str,
+    value: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_async_op(mut st, 2u8, op_iid, class_name, ASYNC_STATUS_COMPLETED, S_OK, bool_u64(value))
+}
+
+pub fn create_completed_async_action(
+    mut st: Winrt1State,
+    error: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let status = if error < 0i32 { ASYNC_STATUS_ERROR } else { ASYNC_STATUS_COMPLETED }
+    let code = if error < 0i32 { error } else { S_OK }
+    create_async_op(mut st, 3u8, IID_IASYNC_ACTION, "Windows.Foundation.IAsyncAction", status, code, 0u64)
+}
+
+pub fn async_put_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let handler = a.rdx
+    if handler != 0u64 { let _ = com_add_ref(mut st, handler) }
+    let .Some(op) = st.async_ops.remove(base) else {
+        if handler != 0u64 { let _ = com_release(mut st, handler) }
+        return ret_i32(E_INVALIDARG)
+    }
+    if op.closed {
+        st.async_ops.insert(base, move op)
+        if handler != 0u64 { let _ = com_release(mut st, handler) }
+        return ret_i32(E_ILLEGAL_METHOD_CALL)
+    }
+    if op.handler_set {
+        st.async_ops.insert(base, move op)
+        if handler != 0u64 { let _ = com_release(mut st, handler) }
+        return ret_i32(E_ILLEGAL_DELEGATE_ASSIGNMENT)
+    }
+    let status = op.status
+    op.handler_set = true
+    op.handler = handler
+    st.async_ops.insert(base, move op)
+    if status != ASYNC_STATUS_STARTED && handler != 0u64 {
+        let _ = obj_add_ref(mut st, base)
+        let _ = com_add_ref(mut st, handler)
+        let _ = invoke_delegate_2(mut st, handler, base, status.cast_unsigned().to_u64())
+        let _ = com_release(mut st, handler)
+        let _ = obj_release(mut st, base)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn async_get_completed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if op.closed { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    let h = op.handler
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        wr_u64(out, h)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn async_get_results(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let pkind = op.payload_kind
+    let closed = op.closed
+    let status = op.status
+    let err = op.error_code
+    let res = op.result_u64
+    let out = a.rdx
+    if pkind != 3u8 {
+        if out == 0u64 { return ret_i32(E_POINTER) }
+        if pkind == 0u8 {
+            if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+            wr_u64(out, 0u64)
+        }
+    }
+    if closed { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    if status == ASYNC_STATUS_ERROR { return ret_i32(err) }
+    if status != ASYNC_STATUS_COMPLETED { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    if pkind == 0u8 {
+        if res != 0u64 {
+            let _ = com_add_ref(mut st, res)
+            wr_u64(out, res)
+        }
+    } else if pkind == 1u8 {
+        if !accessible_bytes(out, 4u64, true) { return ret_i32(E_POINTER) }
+        wr_u32(out, low_u32(res))
+    } else if pkind == 2u8 {
+        if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+        wr_u8(out, if res != 0u64 { 1u8 } else { 0u8 })
+    }
+    ret_i32(S_OK)
+}
+
+pub fn async_get_id(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if op.closed { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    wr_u32(a.rdx, op.id)
+    ret_i32(S_OK)
+}
+
+pub fn async_get_status(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if op.closed { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    wr_i32(a.rdx, op.status)
+    ret_i32(S_OK)
+}
+
+pub fn async_get_error(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    let .Some(op) = st.async_ops.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if op.closed { return ret_i32(E_ILLEGAL_METHOD_CALL) }
+    wr_i32(a.rdx, op.error_code)
+    ret_i32(S_OK)
+}
+
+pub fn async_cancel(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    let .Some(op) = st.async_ops.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if op.closed {
+        st.async_ops.insert(base, move op)
+        return ret_i32(E_ILLEGAL_METHOD_CALL)
+    }
+    if op.status == ASYNC_STATUS_STARTED { op.status = ASYNC_STATUS_CANCELED }
+    st.async_ops.insert(base, move op)
+    ret_i32(S_OK)
+}
+
+pub fn async_close(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ASYNC_OP)
+    let .Some(op) = st.async_ops.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let h = op.handler
+    let r = if op.payload_kind == 0u8 { op.result_u64 } else { 0u64 }
+    op.closed = true
+    op.handler = 0u64
+    if op.payload_kind == 0u8 { op.result_u64 = 0u64 }
+    st.async_ops.insert(base, move op)
+    if h != 0u64 { let _ = com_release(mut st, h) }
+    if r != 0u64 { let _ = com_release(mut st, r) }
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `IVectorView<T*>` + `IIterable<T*>` + `IIterator<T*>`
+// ---------------------------------------------------------------------------
+
+pub fn create_obj_vector_view(
+    mut st: Winrt1State,
+    view_iid: Guid,
+    iterable_iid: Guid,
+    iterator_iid: Guid,
+    class_name: str,
+    move items: Vec<u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_OBJ_VEC_VIEW, [VT_OVV, VT_OVI])
+    if base == 0u64 { return 0u64 }
+    st.obj_vec_views.insert(base, ObjVecViewRecord {
+        view_iid, iterable_iid, iterator_iid, class_name: class_name.clone(), items: move items,
+    })
+    base
+}
+
+pub fn ovv_get_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let idx = low_u32(a.rdx).to_u64()
+    let .Some(v) = st.obj_vec_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if idx >= v.items.len() { return ret_i32(E_BOUNDS) }
+    let addr = v.items[idx]
+    if addr != 0u64 {
+        let _ = com_add_ref(mut st, addr)
+        wr_u64(a.r8, addr)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ovv_get_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
+    let .Some(v) = st.obj_vec_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, low_u32(v.items.len()))
+    ret_i32(S_OK)
+}
+
+pub fn ovv_index_of(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r8, 0u32)
+    wr_u8(a.r9, 0u8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
+    let .Some(v) = st.obj_vec_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    for i in 0u64..v.items.len() {
+        if v.items[i] == a.rdx {
+            wr_u32(a.r8, low_u32(i))
+            wr_u8(a.r9, 1u8)
+            break
+        }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ovv_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let actual_out = a.arg(4u64)
+    if !accessible_bytes(actual_out, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(actual_out, 0u32)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let start = low_u32(a.rdx).to_u64()
+    let cap = low_u32(a.r8).to_u64()
+    let items_out = a.r9
+    let snap: Vec<u64> = []
+    if st.obj_vec_views.get_view(base) is .Some(v) {
+        if start < v.items.len() && cap > 0u64 {
+            let count = min_u64(v.items.len() - start, cap)
+            for i in 0u64..count { snap.push(v.items[start + i]) }
+        }
+    }
+    if snap.is_empty() { return ret_i32(S_OK) }
+    if !accessible_units(items_out, snap.len(), 8u64, true) { return ret_i32(E_POINTER) }
+    for i in 0u64..snap.len() {
+        let addr = snap[i]
+        if addr != 0u64 { let _ = com_add_ref(mut st, addr) }
+        wr_u64(items_out + i * 8u64, addr)
+    }
+    wr_u32(actual_out, low_u32(snap.len()))
+    ret_i32(S_OK)
+}
+
+pub fn ovv_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_VIEW)
+    let .Some(v) = st.obj_vec_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let it_iid = v.iterator_iid
+    let _ = obj_add_ref(mut st, base)
+    let iter = alloc_obj(mut st, OKIND_OBJ_VEC_ITER, [VT_OIT])
+    if iter == 0u64 {
+        let _ = obj_release(mut st, base)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.obj_vec_iters.insert(iter, ObjVecIterRecord { iterator_iid: it_iid, view: base, index: 0u32 })
+    wr_u64(a.rdx, iter)
+    ret_i32(S_OK)
+}
+
+pub fn oit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
+    let .Some(it) = st.obj_vec_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(v) = st.obj_vec_views.get_view(it.view) else { return ret_i32(E_BOUNDS) }
+    let idx = it.index.to_u64()
+    if idx >= v.items.len() { return ret_i32(E_BOUNDS) }
+    let addr = v.items[idx]
+    if addr != 0u64 {
+        let _ = com_add_ref(mut st, addr)
+        wr_u64(a.rdx, addr)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn oit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
+    let .Some(it) = st.obj_vec_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let len = if st.obj_vec_views.get_view(it.view) is .Some(v) { v.items.len() } else { 0u64 }
+    wr_u8(a.rdx, if it.index.to_u64() < len { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn oit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
+    let .Some(it) = st.obj_vec_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let len = if st.obj_vec_views.get_view(it.view) is .Some(v) { v.items.len() } else { 0u64 }
+    let cur = it.index.to_u64()
+    if cur < len {
+        let next = cur + 1u64
+        st.obj_vec_iters.insert(base, ObjVecIterRecord { iterator_iid: it.iterator_iid, view: it.view, index: low_u32(next) })
+        wr_u8(a.rdx, if next < len { 1u8 } else { 0u8 })
+    } else {
+        st.obj_vec_iters.insert(base, it)
+        wr_u8(a.rdx, 0u8)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn oit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r9, 0u32)
+    let base = resolve_obj_base(st, a.rcx, OKIND_OBJ_VEC_ITER)
+    let .Some(it) = st.obj_vec_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let cap = low_u32(a.rdx).to_u64()
+    let cur = it.index.to_u64()
+    let snap: Vec<u64> = []
+    if st.obj_vec_views.get_view(it.view) is .Some(v) {
+        if cur < v.items.len() && cap > 0u64 {
+            let count = min_u64(v.items.len() - cur, cap)
+            for i in 0u64..count { snap.push(v.items[cur + i]) }
+        }
+    }
+    if snap.is_empty() { return ret_i32(S_OK) }
+    if !accessible_units(a.r8, snap.len(), 8u64, true) { return ret_i32(E_POINTER) }
+    for i in 0u64..snap.len() {
+        let addr = snap[i]
+        if addr != 0u64 { let _ = com_add_ref(mut st, addr) }
+        wr_u64(a.r8 + i * 8u64, addr)
+    }
+    st.obj_vec_iters.insert(base, ObjVecIterRecord {
+        iterator_iid: it.iterator_iid, view: it.view, index: low_u32(cur + snap.len()),
+    })
+    wr_u32(a.r9, low_u32(snap.len()))
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `IVectorView<HSTRING>` / `IVector<HSTRING>` / `IIterator<HSTRING>`
+// ---------------------------------------------------------------------------
+
+pub fn create_hstring_vector_view(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_HSTR_VEC_VIEW, [VT_HVV, VT_HVI])
+    if base == 0u64 { return 0u64 }
+    st.hstr_vecs.insert(base, move items)
+    base
+}
+
+pub fn create_hstring_vector(mut st: Winrt1State, move items: Vec<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_HSTR_VEC, [VT_HV, VT_HVEC_I])
+    if base == 0u64 { return 0u64 }
+    st.hstr_vecs.insert(base, move items)
+    base
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i].clone()) }
+    move out
+}
+
+pub fn hstr_col_get_at(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let base = resolve_obj_base(st, a.rcx, kind)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let idx = low_u32(a.rdx).to_u64()
+    let val_opt: Option<str> = if st.hstr_vecs.get_view(base) is .Some(v) && idx < v.len() {
+        .Some(v[idx].clone())
+    } else {
+        .None
+    }
+    let .Some(s) = val_opt else { return ret_i32(E_BOUNDS) }
+    ret_i32(write_hstring_out(mut st, s, a.r8, E_POINTER))
+}
+
+pub fn hstr_col_get_size(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, kind)
+    let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, low_u32(v.len()))
+    ret_i32(S_OK)
+}
+
+pub fn hstr_col_index_of(st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r8, 0u32)
+    wr_u8(a.r9, 0u8)
+    let base = resolve_obj_base(st, a.rcx, kind)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let needle = hstring_to_str(a.rdx)
+    let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    for i in 0u64..v.len() {
+        if v[i] == needle {
+            wr_u32(a.r8, low_u32(i))
+            wr_u8(a.r9, 1u8)
+            break
+        }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn hstr_col_get_many(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let actual = a.arg(4u64)
+    if !accessible_bytes(actual, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(actual, 0u32)
+    let base = resolve_obj_base(st, a.rcx, kind)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let start = low_u32(a.rdx).to_u64()
+    let cap = low_u32(a.r8).to_u64()
+    let snap: Vec<str> = []
+    if st.hstr_vecs.get_view(base) is .Some(v) && start < v.len() && cap > 0u64 {
+        let count = min_u64(v.len() - start, cap)
+        for i in 0u64..count { snap.push(v[start + i].clone()) }
+    }
+    if snap.is_empty() { return ret_i32(S_OK) }
+    if !accessible_units(a.r9, snap.len(), 8u64, true) { return ret_i32(E_POINTER) }
+    for i in 0u64..snap.len() {
+        let hr = write_hstring_out(mut st, snap[i], a.r9 + i * 8u64, E_POINTER)
+        if hr < 0i32 { return ret_i32(hr) }
+    }
+    wr_u32(actual, low_u32(snap.len()))
+    ret_i32(S_OK)
+}
+
+pub fn hstr_col_first(mut st: Winrt1State, a: Win64Args, kind: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, kind)
+    let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let snap = clone_str_vec(v.view_of())
+    let iter = alloc_obj(mut st, OKIND_HSTR_ITER, [VT_HIT])
+    if iter == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.hstr_iters.insert(iter, HstrIterRecord { items: move snap, index: 0u32 })
+    wr_u64(a.rdx, iter)
+    ret_i32(S_OK)
+}
+
+pub fn hv_get_view(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let .Some(v) = st.hstr_vecs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let snap = clone_str_vec(v.view_of())
+    wr_u64(a.rdx, create_hstring_vector_view(mut st, move snap))
+    ret_i32(S_OK)
+}
+
+pub fn hv_set_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let s = hstring_to_str(a.r8)
+    let idx = low_u32(a.rdx).to_u64()
+    let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if idx >= v.len() {
+        st.hstr_vecs.insert(base, move v)
+        return ret_i32(E_BOUNDS)
+    }
+    v[idx] = move s
+    st.hstr_vecs.insert(base, move v)
+    ret_i32(S_OK)
+}
+
+pub fn hv_insert_at(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let s = hstring_to_str(a.r8)
+    let idx = low_u32(a.rdx).to_u64()
+    let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if idx > v.len() {
+        st.hstr_vecs.insert(base, move v)
+        return ret_i32(E_BOUNDS)
+    }
+    let next: Vec<str> = Vec.with_capacity(v.len() + 1u64)
+    for i in 0u64..idx { next.push(v[i].clone()) }
+    next.push(move s)
+    for i in idx..v.len() { next.push(v[i].clone()) }
+    st.hstr_vecs.insert(base, move next)
+    ret_i32(S_OK)
+}
+
+pub fn hv_remove_at(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let idx = low_u32(a.rdx).to_u64()
+    let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    if idx >= v.len() {
+        st.hstr_vecs.insert(base, move v)
+        return ret_i32(E_BOUNDS)
+    }
+    let next: Vec<str> = Vec.with_capacity(v.len() - 1u64)
+    for i in 0u64..v.len() {
+        if i != idx { next.push(v[i].clone()) }
+    }
+    st.hstr_vecs.insert(base, move next)
+    ret_i32(S_OK)
+}
+
+pub fn hv_append(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let s = hstring_to_str(a.rdx)
+    let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    v.push(move s)
+    st.hstr_vecs.insert(base, move v)
+    ret_i32(S_OK)
+}
+
+pub fn hv_remove_at_end(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    let .Some(v) = st.hstr_vecs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let ok = (try v.pop()).is_ok()
+    st.hstr_vecs.insert(base, move v)
+    ret_i32(if ok { S_OK } else { E_BOUNDS })
+}
+
+pub fn hv_clear(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    st.hstr_vecs.insert(base, [])
+    ret_i32(S_OK)
+}
+
+pub fn hv_replace_all(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_VEC)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let count = low_u32(a.rdx).to_u64()
+    if count > 0u64 && !accessible_units(a.r8, count, 8u64, false) { return ret_i32(E_POINTER) }
+    let next: Vec<str> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        next.push(hstring_to_str(rd_u64(a.r8 + i * 8u64)))
+    }
+    st.hstr_vecs.insert(base, move next)
+    ret_i32(S_OK)
+}
+
+pub fn hit_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
+    let s_opt: Option<str> = if st.hstr_iters.get_view(base) is .Some(it) && it.index.to_u64() < it.items.len() {
+        .Some(it.items[it.index.to_u64()].clone())
+    } else {
+        .None
+    }
+    let .Some(s) = s_opt else { return ret_i32(E_BOUNDS) }
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn hit_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
+    let .Some(it) = st.hstr_iters.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, if it.index.to_u64() < it.items.len() { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn hit_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
+    let .Some(it) = st.hstr_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let len = it.items.len()
+    let cur = it.index.to_u64()
+    if cur < len {
+        let next = cur + 1u64
+        it.index = low_u32(next)
+        st.hstr_iters.insert(base, move it)
+        wr_u8(a.rdx, if next < len { 1u8 } else { 0u8 })
+    } else {
+        st.hstr_iters.insert(base, move it)
+        wr_u8(a.rdx, 0u8)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn hit_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r9, 0u32)
+    let base = resolve_obj_base(st, a.rcx, OKIND_HSTR_ITER)
+    let cap = low_u32(a.rdx).to_u64()
+    let .Some(it) = st.hstr_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let cur = it.index.to_u64()
+    let snap: Vec<str> = []
+    if cur < it.items.len() && cap > 0u64 {
+        let count = min_u64(it.items.len() - cur, cap)
+        for i in 0u64..count { snap.push(it.items[cur + i].clone()) }
+    }
+    if snap.is_empty() {
+        st.hstr_iters.insert(base, move it)
+        return ret_i32(S_OK)
+    }
+    if !accessible_units(a.r8, snap.len(), 8u64, true) {
+        st.hstr_iters.insert(base, move it)
+        return ret_i32(E_POINTER)
+    }
+    for i in 0u64..snap.len() {
+        let hr = write_hstring_out(mut st, snap[i], a.r8 + i * 8u64, E_POINTER)
+        if hr < 0i32 {
+            st.hstr_iters.insert(base, move it)
+            return ret_i32(hr)
+        }
+    }
+    it.index = low_u32(cur + snap.len())
+    st.hstr_iters.insert(base, move it)
+    wr_u32(a.r9, low_u32(snap.len()))
+    ret_i32(S_OK)
+}
+
+pub fn collect_iterable_hstrings(
+    mut st: Winrt1State,
+    iterable: u64,
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if iterable == 0u64 { return .Ok([]) }
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, iterable, 6u64, [scratch])
+    let iter = rd_u64(scratch)
+    if hr < 0i32 || iter == 0u64 {
+        state_heap_free(mut st, scratch)
+        return .Err(if hr < 0i32 { hr } else { E_FAIL })
+    }
+    let out: Vec<str> = []
+    for _ in 0u32..4096u32 {
+        wr_u8(scratch, 0u8)
+        let hhr = com_call_hr(mut st, iter, 7u64, [scratch])
+        if hhr < 0i32 || rd_u8(scratch) == 0u8 { break }
+        wr_u64(scratch, 0u64)
+        let chr = com_call_hr(mut st, iter, 6u64, [scratch])
+        if chr >= 0i32 {
+            let hs = rd_u64(scratch)
+            out.push(hstring_to_str(hs))
+            delete_hstring(mut st, hs)
+        }
+        wr_u8(scratch, 0u8)
+        let mhr = com_call_hr(mut st, iter, 8u64, [scratch])
+        if mhr < 0i32 || rd_u8(scratch) == 0u8 { break }
+    }
+    let _ = com_release(mut st, iter)
+    state_heap_free(mut st, scratch)
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// `IMapView<HSTRING, IInspectable*>` (with `IIterable<KVP>`) + `IReference<u8>`
+// ---------------------------------------------------------------------------
+
+pub fn create_property_map_view(
+    mut st: Winrt1State,
+    move entries: Vec<PropMapEntry>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_PROP_MAP_VIEW, [VT_PMAP, VT_PMAP_I])
+    if base == 0u64 { return 0u64 }
+    st.prop_map_views.insert(base, PropMapViewRecord { entries: move entries })
+    base
+}
+
+pub fn pmap_lookup(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.r8, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
+    let key = hstring_to_str(a.rdx)
+    let .Some(m) = st.prop_map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    for e in m.entries.view_of() {
+        if e.key == key {
+            let v = e.val
+            if v != 0u64 {
+                let _ = com_add_ref(mut st, v)
+                wr_u64(a.r8, v)
+            }
+            return ret_i32(S_OK)
+        }
+    }
+    ret_i32(E_BOUNDS)
+}
+
+pub fn pmap_size(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
+    let .Some(m) = st.prop_map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, low_u32(m.entries.len()))
+    ret_i32(S_OK)
+}
+
+pub fn pmap_has_key(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
+    let key = hstring_to_str(a.rdx)
+    let .Some(m) = st.prop_map_views.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let found = for e in m.entries.view_of() {
+        if e.key == key { break true }
+    } else {
+        false
+    }
+    wr_u8(a.r8, if found { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn pmap_split(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_null_out(a.rdx)
+    wr_null_out(a.r8)
+    ret_i32(S_OK)
+}
+
+pub fn pmap_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_VIEW)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let _ = obj_add_ref(mut st, base)
+    let iter = alloc_obj(mut st, OKIND_PROP_MAP_ITER, [VT_PMI])
+    if iter == 0u64 {
+        let _ = obj_release(mut st, base)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.prop_map_iters.insert(iter, PropMapIterRecord { map: base, index: 0u32 })
+    wr_u64(a.rdx, iter)
+    ret_i32(S_OK)
+}
+
+priv fn alloc_kvp(mut st: Winrt1State, key: str, val: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if val != 0u64 { let _ = com_add_ref(mut st, val) }
+    let kvp = alloc_obj(mut st, OKIND_PROP_KVP, [VT_PKVP])
+    if kvp == 0u64 {
+        if val != 0u64 { let _ = com_release(mut st, val) }
+        return 0u64
+    }
+    st.prop_kvps.insert(kvp, PropMapEntry { key: key.clone(), val })
+    kvp
+}
+
+pub fn pkvp_get_key(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_KVP)
+    let .Some(kvp) = st.prop_kvps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let k = kvp.key.clone()
+    ret_i32(write_hstring_out(mut st, k, a.rdx, E_POINTER))
+}
+
+pub fn pkvp_get_val(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_KVP)
+    let .Some(kvp) = st.prop_kvps.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let v = kvp.val
+    if v != 0u64 {
+        let _ = com_add_ref(mut st, v)
+        wr_u64(a.rdx, v)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn pmi_current(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
+    let .Some(it) = st.prop_map_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let pair_opt: Option<(str, u64)> = if st.prop_map_views.get_view(it.map) is .Some(m)
+        && it.index.to_u64() < m.entries.len()
+    {
+        let e = m.entries[it.index.to_u64()]
+        .Some((e.key.clone(), e.val))
+    } else {
+        .None
+    }
+    let .Some(pair) = pair_opt else { return ret_i32(E_BOUNDS) }
+    wr_u64(a.rdx, alloc_kvp(mut st, pair.0, pair.1))
+    ret_i32(S_OK)
+}
+
+pub fn pmi_has_current(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
+    let .Some(it) = st.prop_map_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let len = if st.prop_map_views.get_view(it.map) is .Some(m) { m.entries.len() } else { 0u64 }
+    wr_u8(a.rdx, if it.index.to_u64() < len { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn pmi_move_next(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
+    let .Some(it) = st.prop_map_iters.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let len = if st.prop_map_views.get_view(it.map) is .Some(m) { m.entries.len() } else { 0u64 }
+    let cur = it.index.to_u64()
+    if cur < len {
+        let next = cur + 1u64
+        st.prop_map_iters.insert(base, PropMapIterRecord { map: it.map, index: low_u32(next) })
+        wr_u8(a.rdx, if next < len { 1u8 } else { 0u8 })
+    } else {
+        st.prop_map_iters.insert(base, it)
+        wr_u8(a.rdx, 0u8)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn pmi_get_many(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r9, 0u32)
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_MAP_ITER)
+    let .Some(it) = st.prop_map_iters.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let cap = low_u32(a.rdx).to_u64()
+    let cur = it.index.to_u64()
+    let snap: Vec<PropMapEntry> = []
+    if st.prop_map_views.get_view(it.map) is .Some(m) && cur < m.entries.len() && cap > 0u64 {
+        let count = min_u64(m.entries.len() - cur, cap)
+        for i in 0u64..count {
+            let e = m.entries[cur + i]
+            snap.push(PropMapEntry { key: e.key.clone(), val: e.val })
+        }
+    }
+    if snap.is_empty() { return ret_i32(S_OK) }
+    if !accessible_units(a.r8, snap.len(), 8u64, true) { return ret_i32(E_POINTER) }
+    for i in 0u64..snap.len() {
+        let e = snap[i]
+        wr_u64(a.r8 + i * 8u64, alloc_kvp(mut st, e.key, e.val))
+    }
+    st.prop_map_iters.insert(base, PropMapIterRecord { map: it.map, index: low_u32(cur + snap.len()) })
+    wr_u32(a.r9, low_u32(snap.len()))
+    ret_i32(S_OK)
+}
+
+pub fn create_reference_u8(mut st: Winrt1State, value: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_REF_U8, [VT_REF_U8])
+    if base == 0u64 { return 0u64 }
+    st.ref_u8s.insert(base, value)
+    base
+}
+
+pub fn ref_u8_get_value(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_REF_U8)
+    let .Some(v) = st.ref_u8s.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, v)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Local fallback `IBuffer` + `IBufferByteAccess` (`Windows.Storage.Streams.Buffer`)
+// ---------------------------------------------------------------------------
+
+pub fn create_local_buffer(
+    mut st: Winrt1State,
+    capacity: u32,
+    initial: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if capacity > 0x7FFF_FFFFu32 { return .Err(E_INVALIDARG) }
+    let cap64 = max_u64(capacity.to_u64(), initial.len())
+    if cap64 > 0x7FFF_FFFFu64 { return .Err(E_INVALIDARG) }
+    let data_va = state_heap_alloc(mut st, cap64, true)
+    if data_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if !initial.is_empty() { wr_bytes(data_va, initial) }
+    let base = alloc_obj(mut st, OKIND_BUFFER, [VT_BUF, VT_BBA])
+    if base == 0u64 {
+        state_heap_free(mut st, data_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.buffers.insert(base, BufferRecord { capacity: low_u32(cap64), length: low_u32(initial.len()), data_va })
+    .Ok(base)
+}
+
+pub fn buf_get_capacity(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
+    let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, b.capacity)
+    ret_i32(S_OK)
+}
+
+pub fn buf_get_length(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
+    let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, b.length)
+    ret_i32(S_OK)
+}
+
+pub fn buf_put_length(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
+    let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let val = low_u32(a.rdx)
+    if val > b.capacity { return ret_i32(E_INVALIDARG) }
+    st.buffers.insert(base, BufferRecord { capacity: b.capacity, length: val, data_va: b.data_va })
+    ret_i32(S_OK)
+}
+
+pub fn bba_buffer(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_BUFFER)
+    let .Some(b) = st.buffers.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u64(a.rdx, b.data_va)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Local fallback `IPropertyValue` (`Windows.Foundation.PropertyValue`, 45 slots)
+// ---------------------------------------------------------------------------
+
+pub fn create_local_prop_val(
+    mut st: Winrt1State,
+    kind: u32,
+    move raw: Vec<u8>,
+    move strings: Vec<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(mut st, OKIND_PROP_VAL, [VT_PV])
+    if base == 0u64 { return 0u64 }
+    st.prop_vals.insert(base, PropValRecord { kind, raw: move raw, strings: move strings })
+    base
+}
+
+priv fn pv_scalar_kind_width(idx: u32) -> (u32, u64, bool) {
+    // idx 0..18 -> vtable slot 8..26 (GetUInt8..GetRect)
+    if idx <= 11u32 {
+        let k = idx + 1u32
+        let w: u64 = match k {
+            1u32 | 11u32 => 1u64
+            2u32 | 3u32 | 10u32 => 2u64
+            4u32 | 5u32 | 8u32 => 4u64
+            _ => 8u64
+        }
+        return (k, w, false)
+    }
+    match idx {
+        12u32 => (16u32, 16u64, false) // Guid
+        13u32 => (14u32, 8u64, true)   // DateTime
+        14u32 => (15u32, 8u64, true)   // TimeSpan
+        15u32 => (17u32, 8u64, true)   // Point
+        16u32 => (18u32, 8u64, true)   // Size
+        17u32 => (19u32, 16u64, true)  // Rect
+        _ => (0u32, 0u64, false)
+    }
+}
+
+priv fn pv_array_kind_width(idx: u32) -> (u32, u64) {
+    // idx 0..19 -> vtable slot 26..45 (GetUInt8Array..GetRectArray)
+    if idx <= 11u32 {
+        let (k, w, _) = pv_scalar_kind_width(idx)
+        return (1024u32 + k, w)
+    }
+    if idx == 12u32 { return (1024u32 + 13u32, 8u64) } // InspectableArray
+    let (k, w, _) = pv_scalar_kind_width(idx - 1u32)
+    (1024u32 + k, w)
+}
+
+pub fn pv_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
+    let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u32(a.rdx, pv.kind)
+    ret_i32(S_OK)
+}
+
+pub fn pv_get_is_numeric(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
+    let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let num = pv.kind >= 1u32 && pv.kind <= 9u32
+    wr_u8(a.rdx, if num { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn pv_get_scalar(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let (want_kind, width, zero_on_err) = pv_scalar_kind_width(idx)
+    if !accessible_bytes(a.rdx, width, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
+    let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if want_kind == 12u32 {
+        wr_u64(a.rdx, 0u64)
+        if pv.kind != 12u32 { return ret_i32(TYPE_E_TYPEMISMATCH) }
+        let s = if pv.strings.len() > 0u64 { pv.strings[0].clone() } else { "" }
+        return ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+    }
+    if pv.kind != want_kind {
+        if zero_on_err { wr_zero(a.rdx, width) }
+        return ret_i32(TYPE_E_TYPEMISMATCH)
+    }
+    if pv.raw.len() != width { return ret_i32(E_FAIL) }
+    wr_bytes(a.rdx, pv.raw.view_of())
+    ret_i32(S_OK)
+}
+
+pub fn pv_get_array(mut st: Winrt1State, idx: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out_len = a.rdx
+    let out_ptr = a.r8
+    if accessible_bytes(out_len, 4u64, true) { wr_u32(out_len, 0u32) }
+    if accessible_bytes(out_ptr, 8u64, true) { wr_u64(out_ptr, 0u64) }
+    if !accessible_bytes(out_len, 4u64, true) || !accessible_bytes(out_ptr, 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let (want_kind, width) = pv_array_kind_width(idx)
+    if want_kind == 1024u32 + 13u32 { return ret_i32(TYPE_E_TYPEMISMATCH) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_PROP_VAL)
+    let .Some(pv) = st.prop_vals.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    if pv.kind != want_kind { return ret_i32(TYPE_E_TYPEMISMATCH) }
+    if want_kind == 1024u32 + 12u32 {
+        let items = clone_str_vec(pv.strings.view_of())
+        let n = items.len()
+        if n == 0u64 { return ret_i32(S_OK) }
+        let .Some(bytes) = checked_mul64(n, 8u64) else { return ret_i32(E_OUTOFMEMORY) }
+        let mem = alloc_co_task(mut st, bytes)
+        if mem == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        let created: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            match create_hstring(mut st, items[i]) {
+                .Ok(h) => { created.push(h); wr_u64(mem + i * 8u64, h) }
+                .Err(hr) => {
+                    for ch in created.view_of() { delete_hstring(mut st, ch) }
+                    free_co_task(mut st, mem)
+                    return ret_i32(hr)
+                }
+            }
+        }
+        wr_u32(out_len, low_u32(n))
+        wr_u64(out_ptr, mem)
+        return ret_i32(S_OK)
+    }
+    let total = pv.raw.len()
+    if total == 0u64 { return ret_i32(S_OK) }
+    let mem = alloc_co_task(mut st, total)
+    if mem == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    if st.prop_vals.get_view(base) is .Some(pv2) {
+        wr_bytes(mem, pv2.raw.view_of())
+    }
+    wr_u32(out_len, low_u32(total / width))
+    wr_u64(out_ptr, mem)
+    ret_i32(S_OK)
+}

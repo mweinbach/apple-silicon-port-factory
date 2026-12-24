@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ WinRT domain modules (12 DLLs).
+// Derived from Wine 11.23 WinRT DLLs (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Unified `IUnknown` (`QueryInterface`, `AddRef`, `Release`) and
+/// `IInspectable` (`GetIids`, `GetRuntimeClassName`, `GetTrustLevel`) dispatch,
+/// per-DLL `DllCanUnloadNow` live-object accounting, destructor teardown, and
+/// shared generic COM stub handlers for all 60 object kinds.
+namespace win32_t3_winrt_1
+
+pub fn bump_live(mut st: Winrt1State, kind: u8, inc: bool) {
+    match kind {
+        OKIND_DX_MANAGER | OKIND_DX_FACTORY => {
+            if inc { st.live_dataexchange = wrapping_add_u32(st.live_dataexchange, 1u32) }
+            else if st.live_dataexchange > 0u32 { st.live_dataexchange -= 1u32 }
+        }
+        OKIND_GEO_WEAK_REF | OKIND_GEOLOCATOR | OKIND_GEO_FACTORY => {
+            if inc { st.live_geolocation = wrapping_add_u32(st.live_geolocation, 1u32) }
+            else if st.live_geolocation > 0u32 { st.live_geolocation -= 1u32 }
+        }
+        OKIND_DEV_INFO | OKIND_DEV_WATCHER | OKIND_DEV_INFO_FACTORY
+        | OKIND_DEV_ACCESS | OKIND_DEV_ACCESS_FACTORY => {
+            if inc { st.live_dev_enum = wrapping_add_u32(st.live_dev_enum, 1u32) }
+            else if st.live_dev_enum > 0u32 { st.live_dev_enum -= 1u32 }
+        }
+        OKIND_CC_FACTORY | OKIND_MEDIA_TRANSCODER | OKIND_MEDIA_TRANSCODER_FACTORY => {
+            if inc { st.live_media = wrapping_add_u32(st.live_media, 1u32) }
+            else if st.live_media > 0u32 { st.live_media -= 1u32 }
+        }
+        OKIND_VOICE_INFO | OKIND_SYNTH_OPTIONS | OKIND_SYNTH_STREAM | OKIND_SPEECH_SYNTH
+        | OKIND_SYNTH_FACTORY | OKIND_LIST_CONSTRAINT | OKIND_LIST_CONSTRAINT_FACTORY
+        | OKIND_COMP_RESULT | OKIND_SPEECH_REC | OKIND_REC_FACTORY => {
+            if inc { st.live_speech = wrapping_add_u32(st.live_speech, 1u32) }
+            else if st.live_speech > 0u32 { st.live_speech -= 1u32 }
+        }
+        OKIND_HOST_NAME | OKIND_HOST_NAME_FACTORY
+        | OKIND_ENDPOINT_PAIR | OKIND_ENDPOINT_PAIR_FACTORY => {
+            if inc { st.live_hostname = wrapping_add_u32(st.live_hostname, 1u32) }
+            else if st.live_hostname > 0u32 { st.live_hostname -= 1u32 }
+        }
+        OKIND_UCV_FACTORY => {
+            if inc { st.live_ucv = wrapping_add_u32(st.live_ucv, 1u32) }
+            else if st.live_ucv > 0u32 { st.live_ucv -= 1u32 }
+        }
+        OKIND_TOAST_NOTIFIER | OKIND_TOAST_HISTORY
+        | OKIND_TOAST_MGR_FACTORY | OKIND_TOAST_NOTIF_FACTORY => {
+            if inc { st.live_wpnapps = wrapping_add_u32(st.live_wpnapps, 1u32) }
+            else if st.live_wpnapps > 0u32 { st.live_wpnapps -= 1u32 }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_singleton_kind(kind: u8) -> bool {
+    kind == OKIND_APP_DATA_FACTORY || kind == OKIND_CIV_FACTORY || kind == OKIND_CTSM_FACTORY
+}
+
+priv fn is_non_agile_kind(kind: u8) -> bool {
+    kind == OKIND_GEO_WEAK_REF
+        || kind == OKIND_TOAST_NOTIFIER
+        || kind == OKIND_TOAST_HISTORY
+        || kind == OKIND_TOAST_MGR_FACTORY
+        || kind == OKIND_TOAST_NOTIF_FACTORY
+        || kind == OKIND_PROP_VAL
+}
+
+priv fn is_iunknown_only_kind(kind: u8) -> bool {
+    kind == OKIND_GEO_WEAK_REF || kind == OKIND_TI_WEAK_REF
+}
+
+priv fn iids_null_hr(kind: u8) -> i32 {
+    if (kind >= OKIND_PROPERTY_SET && kind <= OKIND_APP_DATA_FACTORY)
+        || (kind >= OKIND_TI_WEAK_REF && kind <= OKIND_CTSM_FACTORY)
+    {
+        E_INVALIDARG
+    } else {
+        E_POINTER
+    }
+}
+
+priv fn obj_is_agile(st: Winrt1State, base: u64, kind: u8) -> bool {
+    if is_non_agile_kind(kind) { return false }
+    if kind == OKIND_PROPERTY_SET {
+        let .Some(ps) = st.prop_sets.get_view(base) else { return false }
+        return ps.owner.mode == 0u8
+    }
+    if kind == OKIND_MAP_VIEW {
+        let .Some(mv) = st.map_views.get_view(base) else { return false }
+        return mv.owner.mode == 0u8
+    }
+    true
+}
+
+priv fn match_specific_iface(st: Winrt1State, base: u64, kind: u8, iid: Guid) -> Option<u64> {
+    match kind {
+        OKIND_DX_MANAGER => if iid == IID_ICORE_DRAG_DROP_MANAGER { .Some(0u64) } else { .None }
+        OKIND_DX_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ICORE_DRAG_DROP_MANAGER_STATICS { .Some(1u64) }
+            else if iid == IID_IDRAG_DROP_MANAGER_INTEROP { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_GEO_WEAK_REF => if iid == IID_IWEAK_REFERENCE { .Some(0u64) } else { .None }
+        OKIND_GEOLOCATOR => {
+            if iid == IID_IGEOLOCATOR { .Some(0u64) }
+            else if iid == IID_IWEAK_REFERENCE_SOURCE { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_GEO_FACTORY => if iid == IID_IACTIVATION_FACTORY { .Some(0u64) } else { .None }
+        OKIND_GAMEBAR_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IGAME_BAR_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_CC_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ICLOSED_CAPTION_PROPERTIES_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_MEDIA_TRANSCODER => {
+            if iid == IID_IMEDIA_TRANSCODER { .Some(0u64) }
+            else if iid == IID_IMEDIA_TRANSCODER2 { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_MEDIA_TRANSCODER_FACTORY => if iid == IID_IACTIVATION_FACTORY { .Some(0u64) } else { .None }
+        OKIND_UCV_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IUSER_CONSENT_VERIFIER_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_TOAST_NOTIFIER => if iid == IID_ITOAST_NOTIFIER { .Some(0u64) } else { .None }
+        OKIND_TOAST_HISTORY => if iid == IID_ITOAST_NOTIFICATION_HISTORY { .Some(0u64) } else { .None }
+        OKIND_TOAST_MGR_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ITOAST_NOTIFICATION_MANAGER_STATICS { .Some(1u64) }
+            else if iid == IID_ITOAST_NOTIFICATION_MANAGER_STATICS2 { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_TOAST_NOTIF_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ITOAST_NOTIFICATION_FACTORY { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_HOST_NAME => {
+            if iid == IID_IHOST_NAME { .Some(0u64) }
+            else if iid == IID_ISTRINGABLE { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_HOST_NAME_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IHOST_NAME_FACTORY { .Some(1u64) }
+            else if iid == IID_IHOST_NAME_STATICS { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_ENDPOINT_PAIR => if iid == IID_IENDPOINT_PAIR { .Some(0u64) } else { .None }
+        OKIND_ENDPOINT_PAIR_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IENDPOINT_PAIR_FACTORY { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_PROPERTY_SET => {
+            if iid == IID_IMAP_HSTRING_OBJ { .Some(0u64) }
+            else if iid == IID_IPROPERTY_SET { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_MAP_VIEW => if iid == IID_IMAP_VIEW_HSTRING_OBJ { .Some(0u64) } else { .None }
+        OKIND_APP_DATA_CONTAINER => if iid == IID_IAPPLICATION_DATA_CONTAINER { .Some(0u64) } else { .None }
+        OKIND_APP_DATA => if iid == IID_IAPPLICATION_DATA { .Some(0u64) } else { .None }
+        OKIND_APP_DATA_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IAPPLICATION_DATA_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_API_INFO_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IAPI_INFORMATION_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_PROP_SET_SERIALIZER => if iid == IID_IPROPERTY_SET_SERIALIZER { .Some(0u64) } else { .None }
+        OKIND_TI_WEAK_REF => if iid == IID_IWEAK_REFERENCE { .Some(0u64) } else { .None }
+        OKIND_OCC_ITER => if iid == IID_IITERATOR_OCCLUSION { .Some(0u64) } else { .None }
+        OKIND_OCC_VEC => {
+            if iid == IID_IVECTOR_VIEW_OCCLUSION { .Some(0u64) }
+            else if iid == IID_IITERABLE_OCCLUSION { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_CORE_INPUT_VIEW => {
+            if iid == IID_ICORE_INPUT_VIEW { .Some(0u64) }
+            else if iid == IID_ICORE_INPUT_VIEW2 { .Some(1u64) }
+            else if iid == IID_ICORE_INPUT_VIEW3 { .Some(2u64) }
+            else if iid == IID_ICORE_INPUT_VIEW4 { .Some(3u64) }
+            else if iid == IID_IWEAK_REFERENCE_SOURCE { .Some(4u64) }
+            else { .None }
+        }
+        OKIND_EDIT_CONTEXT => if iid == IID_ICORE_TEXT_EDIT_CONTEXT { .Some(0u64) } else { .None }
+        OKIND_TEXT_SVC_MGR => if iid == IID_ICORE_TEXT_SERVICES_MANAGER { .Some(0u64) } else { .None }
+        OKIND_CIV_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ICORE_INPUT_VIEW_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_CTSM_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ICORE_TEXT_SERVICES_MANAGER_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_DEV_INFO => if iid == IID_IDEVICE_INFORMATION { .Some(0u64) } else { .None }
+        OKIND_DEV_WATCHER => if iid == IID_IDEVICE_WATCHER { .Some(0u64) } else { .None }
+        OKIND_DEV_INFO_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IDEVICE_INFORMATION_STATICS { .Some(1u64) }
+            else if iid == IID_IDEVICE_INFORMATION_STATICS2 { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_DEV_ACCESS => if iid == IID_IDEVICE_ACCESS_INFORMATION { .Some(0u64) } else { .None }
+        OKIND_DEV_ACCESS_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IDEVICE_ACCESS_INFORMATION_STATICS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_VOICE_INFO => if iid == IID_IVOICE_INFORMATION { .Some(0u64) } else { .None }
+        OKIND_SYNTH_OPTIONS => {
+            if iid == IID_ISPEECH_SYNTHESIZER_OPTIONS { .Some(0u64) }
+            else if iid == IID_ISPEECH_SYNTHESIZER_OPTIONS2 { .Some(1u64) }
+            else if iid == IID_ISPEECH_SYNTHESIZER_OPTIONS3 { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_SYNTH_STREAM => {
+            if iid == IID_ISPEECH_SYNTHESIS_STREAM { .Some(0u64) }
+            else if iid == IID_ICLOSABLE { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_SPEECH_SYNTH => {
+            if iid == IID_ISPEECH_SYNTHESIZER { .Some(0u64) }
+            else if iid == IID_ISPEECH_SYNTHESIZER2 { .Some(1u64) }
+            else if iid == IID_ICLOSABLE { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_SYNTH_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_IINSTALLED_VOICES_STATIC { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_LIST_CONSTRAINT => {
+            if iid == IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT { .Some(0u64) }
+            else if iid == IID_ISPEECH_RECOGNITION_CONSTRAINT { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_LIST_CONSTRAINT_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT_FACTORY { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_COMP_RESULT => if iid == IID_ISPEECH_RECOGNITION_COMPILATION_RESULT { .Some(0u64) } else { .None }
+        OKIND_SPEECH_REC => {
+            if iid == IID_ISPEECH_RECOGNIZER { .Some(0u64) }
+            else if iid == IID_ISPEECH_RECOGNIZER2 { .Some(1u64) }
+            else if iid == IID_ICLOSABLE { .Some(2u64) }
+            else { .None }
+        }
+        OKIND_REC_FACTORY => {
+            if iid == IID_IACTIVATION_FACTORY { .Some(0u64) }
+            else if iid == IID_ISPEECH_RECOGNIZER_STATICS { .Some(1u64) }
+            else if iid == IID_ISPEECH_RECOGNIZER_STATICS2 { .Some(2u64) }
+            else if iid == IID_ISPEECH_RECOGNIZER_FACTORY { .Some(3u64) }
+            else { .None }
+        }
+        OKIND_ASYNC_OP => {
+            let .Some(op) = st.async_ops.get_view(base) else { return .None }
+            if iid == op.op_iid { .Some(0u64) }
+            else if iid == IID_IASYNC_INFO { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_OBJ_VEC_VIEW => {
+            let .Some(v) = st.obj_vec_views.get_view(base) else { return .None }
+            if iid == v.view_iid { .Some(0u64) }
+            else if iid == v.iterable_iid { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_OBJ_VEC_ITER => {
+            let .Some(it) = st.obj_vec_iters.get_view(base) else { return .None }
+            if iid == it.iterator_iid { .Some(0u64) } else { .None }
+        }
+        OKIND_HSTR_VEC_VIEW => {
+            if iid == IID_IVECTOR_VIEW_HSTRING { .Some(0u64) }
+            else if iid == IID_IITERABLE_HSTRING { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_HSTR_VEC => {
+            if iid == IID_IVECTOR_HSTRING { .Some(0u64) }
+            else if iid == IID_IITERABLE_HSTRING { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_HSTR_ITER => if iid == IID_IITERATOR_HSTRING { .Some(0u64) } else { .None }
+        OKIND_PROP_MAP_VIEW => {
+            if iid == IID_IMAP_VIEW_HSTRING_OBJ { .Some(0u64) }
+            else if iid == IID_IITERABLE_KVP_HSTRING_OBJ { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_PROP_MAP_ITER => if iid == IID_IITERATOR_KVP_HSTRING_OBJ { .Some(0u64) } else { .None }
+        OKIND_PROP_KVP => if iid == IID_IKVP_HSTRING_OBJ { .Some(0u64) } else { .None }
+        OKIND_REF_U8 => if iid == IID_IREFERENCE_U8 { .Some(0u64) } else { .None }
+        OKIND_BUFFER => {
+            if iid == IID_IBUFFER { .Some(0u64) }
+            else if iid == IID_IBUFFER_BYTE_ACCESS { .Some(1u64) }
+            else { .None }
+        }
+        OKIND_PROP_VAL => if iid == IID_IPROPERTY_VALUE { .Some(0u64) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn obj_add_ref(mut st: Winrt1State, base: u64) -> u32 {
+    let .Some(hdr) = st.objs.remove(base) else { return 0u32 }
+    if hdr.kind == OKIND_GEOLOCATOR {
+        st.objs.insert(base, hdr)
+        let .Some(g) = st.geolocators.get_view(base) else { return 0u32 }
+        let wr_va = g.weak_ref
+        let .Some(wr) = st.geo_weak_refs.remove(wr_va) else { return 0u32 }
+        let next = wrapping_add_u32(wr.ref_strong, 1u32)
+        st.geo_weak_refs.insert(wr_va, GeoWeakRefData { object: wr.object, ref_strong: next })
+        return next
+    }
+    if hdr.kind == OKIND_CORE_INPUT_VIEW {
+        st.objs.insert(base, hdr)
+        let .Some(c) = st.civs.get_view(base) else { return 0u32 }
+        let cid = c.ctrl_id
+        let .Some(ctrl) = st.ti_weak_ctrls.remove(cid) else { return 0u32 }
+        let next = wrapping_add_u32(ctrl.strong, 1u32)
+        st.ti_weak_ctrls.insert(cid, TiWeakCtrl { strong: next, target: ctrl.target })
+        return next
+    }
+    let next = wrapping_add_u32(hdr.refs, 1u32)
+    st.objs.insert(base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+    next
+}
+
+pub fn obj_release(mut st: Winrt1State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let .Some(hdr) = st.objs.remove(base) else { return 0u32 }
+    if is_singleton_kind(hdr.kind) {
+        let next = if hdr.refs > 1u32 { hdr.refs - 1u32 } else { 1u32 }
+        st.objs.insert(base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+        return next
+    }
+    if hdr.kind == OKIND_GEOLOCATOR {
+        let .Some(g) = st.geolocators.get_view(base) else { return 0u32 }
+        let wr_va = g.weak_ref
+        let .Some(wr) = st.geo_weak_refs.remove(wr_va) else { return 0u32 }
+        let prev = wr.ref_strong
+        if prev > 1u32 {
+            let next = prev - 1u32
+            st.geo_weak_refs.insert(wr_va, GeoWeakRefData { object: wr.object, ref_strong: next })
+            st.objs.insert(base, hdr)
+            return next
+        }
+        st.geo_weak_refs.insert(wr_va, GeoWeakRefData { object: wr.object, ref_strong: 0u32 })
+        unregister_and_free_obj(mut st, base, hdr)
+        if st.geolocators.remove(base) is .Some(gd) {
+            release_event_entries(mut st, move gd.pos_handlers)
+            release_event_entries(mut st, move gd.status_handlers)
+        }
+        let _ = obj_release(mut st, wr_va)
+        return 0u32
+    }
+    if hdr.kind == OKIND_CORE_INPUT_VIEW {
+        let .Some(c) = st.civs.get_view(base) else { return 0u32 }
+        let cid = c.ctrl_id
+        let .Some(ctrl) = st.ti_weak_ctrls.remove(cid) else { return 0u32 }
+        let prev = ctrl.strong
+        if prev > 1u32 {
+            let next = prev - 1u32
+            st.ti_weak_ctrls.insert(cid, TiWeakCtrl { strong: next, target: ctrl.target })
+            st.objs.insert(base, hdr)
+            return next
+        }
+        st.ti_weak_ctrls.insert(cid, TiWeakCtrl { strong: 0u32, target: 0u64 })
+        unregister_and_free_obj(mut st, base, hdr)
+        if st.civs.remove(base) is .Some(cd) {
+            release_event_entries(mut st, move cd.events)
+        }
+        return 0u32
+    }
+    if hdr.refs > 1u32 {
+        let next = hdr.refs - 1u32
+        st.objs.insert(base, ObjHeader { kind: hdr.kind, iface_count: hdr.iface_count, refs: next })
+        return next
+    }
+    unregister_and_free_obj(mut st, base, hdr)
+    drop_obj_payload(mut st, base, hdr.kind)
+    0u32
+}
+
+priv fn drop_map_com_values(mut st: Winrt1State, move entries: Map<str, u64>) needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    let ptrs: Vec<u64> = []
+    for v in entries.values_view() {
+        if v != 0u64 { ptrs.push(v) }
+    }
+    for p in ptrs.view_of() {
+        let _ = com_release(mut st, p)
+    }
+}
+
+priv fn drop_obj_payload(mut st: Winrt1State, base: u64, kind: u8) needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    match kind {
+        OKIND_DX_MANAGER => {
+            if st.dx_managers.remove(base) is .Some(d) {
+                release_event_entries(mut st, move d.handlers)
+            }
+        }
+        OKIND_GEO_WEAK_REF => { let _ = st.geo_weak_refs.remove(base) }
+        OKIND_MEDIA_TRANSCODER => { let _ = st.transcoders.remove(base) }
+        OKIND_TOAST_NOTIFIER => { let _ = st.toast_notifiers.remove(base) }
+        OKIND_HOST_NAME => {
+            if st.host_names.remove(base) is .Some(h) && h.ip_info != 0u64 {
+                let _ = com_release(mut st, h.ip_info)
+            }
+        }
+        OKIND_ENDPOINT_PAIR => {
+            if st.endpoint_pairs.remove(base) is .Some(ep) {
+                if ep.local_host != 0u64 { let _ = com_release(mut st, ep.local_host) }
+                if ep.remote_host != 0u64 { let _ = com_release(mut st, ep.remote_host) }
+            }
+        }
+        OKIND_PROPERTY_SET => {
+            if st.prop_sets.remove(base) is .Some(ps) {
+                drop_map_com_values(mut st, move ps.entries)
+            }
+        }
+        OKIND_MAP_VIEW => {
+            if st.map_views.remove(base) is .Some(mv) {
+                drop_map_com_values(mut st, move mv.entries)
+            }
+        }
+        OKIND_APP_DATA_CONTAINER => {
+            if st.containers.remove(base) is .Some(c) {
+                if c.values_ptr != 0u64 { let _ = com_release(mut st, c.values_ptr) }
+                drop_map_com_values(mut st, move c.containers)
+            }
+        }
+        OKIND_APP_DATA => {
+            if st.app_datas.remove(base) is .Some(ad) {
+                if ad.local_settings != 0u64 { let _ = com_release(mut st, ad.local_settings) }
+                if ad.roaming_settings != 0u64 { let _ = com_release(mut st, ad.roaming_settings) }
+                release_event_entries(mut st, move ad.handlers)
+            }
+        }
+        OKIND_TI_WEAK_REF => {
+            if st.ti_weak_refs.remove(base) is .Some(cid) {
+                if st.ti_weak_ctrls.get_view(cid) is .Some(ctrl) && ctrl.strong == 0u32 {
+                    let still_ref = for other in st.ti_weak_refs.values_view() {
+                        if other == cid { break true }
+                    } else {
+                        false
+                    }
+                    if !still_ref { let _ = st.ti_weak_ctrls.remove(cid) }
+                }
+            }
+        }
+        OKIND_EDIT_CONTEXT => {
+            if st.edit_contexts.remove(base) is .Some(ec) {
+                release_event_entries(mut st, move ec.events)
+            }
+        }
+        OKIND_TEXT_SVC_MGR => {
+            if st.text_svc_mgrs.remove(base) is .Some(sm) {
+                release_event_entries(mut st, move sm.events)
+            }
+        }
+        OKIND_DEV_INFO => { let _ = st.dev_infos.remove(base) }
+        OKIND_DEV_WATCHER => {
+            if st.dev_watchers.remove(base) is .Some(dw) {
+                release_event_entries(mut st, move dw.added)
+                release_event_entries(mut st, move dw.updated)
+                release_event_entries(mut st, move dw.removed)
+                release_event_entries(mut st, move dw.enum_completed)
+                release_event_entries(mut st, move dw.stopped)
+            }
+        }
+        OKIND_DEV_ACCESS => {
+            if st.dev_accesses.remove(base) is .Some(da) {
+                release_event_entries(mut st, move da.events)
+            }
+        }
+        OKIND_VOICE_INFO => { let _ = st.voice_infos.remove(base) }
+        OKIND_SYNTH_OPTIONS => { let _ = st.synth_options.remove(base) }
+        OKIND_SPEECH_SYNTH => {
+            if st.speech_synths.remove(base) is .Some(ss) {
+                if ss.voice != 0u64 { let _ = com_release(mut st, ss.voice) }
+                if ss.options != 0u64 { let _ = obj_release(mut st, ss.options) }
+            }
+        }
+        OKIND_LIST_CONSTRAINT => {
+            if st.list_constraints.remove(base) is .Some(lc) && lc.commands != 0u64 {
+                let _ = com_release(mut st, lc.commands)
+            }
+        }
+        OKIND_COMP_RESULT => { let _ = st.comp_results.remove(base) }
+        OKIND_SPEECH_REC => {
+            if st.speech_recs.remove(base) is .Some(r) {
+                release_event_entries(mut st, move r.ev_degrade)
+                release_event_entries(mut st, move r.ev_state)
+                release_event_entries(mut st, move r.ev_hyp)
+            }
+        }
+        OKIND_ASYNC_OP => {
+            if st.async_ops.remove(base) is .Some(op) {
+                if op.handler != 0u64 { let _ = com_release(mut st, op.handler) }
+                if op.payload_kind == 0u8 && op.result_u64 != 0u64 {
+                    let _ = com_release(mut st, op.result_u64)
+                }
+            }
+        }
+        OKIND_OBJ_VEC_VIEW => {
+            if st.obj_vec_views.remove(base) is .Some(v) {
+                for p in v.items.view_of() {
+                    if p != 0u64 { let _ = com_release(mut st, p) }
+                }
+            }
+        }
+        OKIND_OBJ_VEC_ITER => {
+            if st.obj_vec_iters.remove(base) is .Some(it) && it.view != 0u64 {
+                let _ = obj_release(mut st, it.view)
+            }
+        }
+        OKIND_HSTR_VEC_VIEW | OKIND_HSTR_VEC => { let _ = st.hstr_vecs.remove(base) }
+        OKIND_HSTR_ITER => { let _ = st.hstr_iters.remove(base) }
+        OKIND_PROP_MAP_VIEW => {
+            if st.prop_map_views.remove(base) is .Some(m) {
+                for e in m.entries.view_of() {
+                    if e.val != 0u64 { let _ = com_release(mut st, e.val) }
+                }
+            }
+        }
+        OKIND_PROP_MAP_ITER => {
+            if st.prop_map_iters.remove(base) is .Some(it) && it.map != 0u64 {
+                let _ = obj_release(mut st, it.map)
+            }
+        }
+        OKIND_PROP_KVP => {
+            if st.prop_kvps.remove(base) is .Some(kvp) && kvp.val != 0u64 {
+                let _ = com_release(mut st, kvp.val)
+            }
+        }
+        OKIND_REF_U8 => { let _ = st.ref_u8s.remove(base) }
+        OKIND_BUFFER => {
+            if st.buffers.remove(base) is .Some(b) && b.data_va != 0u64 {
+                state_heap_free(mut st, b.data_va)
+            }
+        }
+        OKIND_PROP_VAL => { let _ = st.prop_vals.remove(base) }
+        _ => {}
+    }
+}
+
+pub fn obj_qi(
+    mut st: Winrt1State,
+    iface: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(ppv, 8u64, true) { return E_POINTER }
+    wr_u64(ppv, 0u64)
+    if iface == 0u64 { return E_INVALIDARG }
+    let .Some(entry) = st.iface_to_obj.lookup(iface) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid) else {
+        return if entry.kind == OKIND_UCV_FACTORY { E_INVALIDARG } else { E_POINTER }
+    }
+    if entry.kind == OKIND_PROPERTY_SET {
+        if st.prop_sets.get_view(entry.base) is .Some(ps) {
+            if !owner_allows(ps.owner.mode, ps.owner.id) { return RPC_E_WRONG_THREAD }
+        }
+    } else if entry.kind == OKIND_MAP_VIEW {
+        if st.map_views.get_view(entry.base) is .Some(mv) {
+            if !owner_allows(mv.owner.mode, mv.owner.id) { return RPC_E_WRONG_THREAD }
+        }
+    }
+    let idx_opt: Option<u64> = if iid == IID_IUNKNOWN
+        || (!is_iunknown_only_kind(entry.kind) && iid == IID_IINSPECTABLE)
+        || (iid == IID_IAGILE_OBJECT && obj_is_agile(st, entry.base, entry.kind))
+    {
+        .Some(0u64)
+    } else {
+        match_specific_iface(st, entry.base, entry.kind, iid)
+    }
+    let .Some(idx) = idx_opt else { return E_NOINTERFACE }
+    let _ = obj_add_ref(mut st, entry.base)
+    wr_u64(ppv, entry.base + idx * 8u64)
+    S_OK
+}
+
+pub fn shared_qi(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    ret_i32(obj_qi(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn shared_add_ref(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let iface = a.arg_gpr0()
+    let .Some(entry) = st.iface_to_obj.lookup(iface) else { return 0u64 }
+    ret_u32(obj_add_ref(mut st, entry.base))
+}
+
+pub fn Win64Args.arg_gpr0(a: Win64Args) -> u64 { a.rcx }
+
+pub fn shared_release(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let iface = a.rcx
+    let .Some(entry) = st.iface_to_obj.lookup(iface) else { return 0u64 }
+    ret_u32(obj_release(mut st, entry.base))
+}
+
+pub fn shared_get_iids(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let iface = a.rcx
+    if iface == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(entry) = st.iface_to_obj.lookup(iface) else { return ret_i32(E_INVALIDARG) }
+    let nhr = iids_null_hr(entry.kind)
+    let c_out = a.rdx
+    let i_out = a.r8
+    let list: Vec<Guid> = match entry.kind {
+        OKIND_DX_MANAGER => [IID_ICORE_DRAG_DROP_MANAGER]
+        OKIND_DX_FACTORY => [IID_IACTIVATION_FACTORY, IID_ICORE_DRAG_DROP_MANAGER_STATICS, IID_IDRAG_DROP_MANAGER_INTEROP]
+        OKIND_GEOLOCATOR => [IID_IGEOLOCATOR]
+        OKIND_GEO_FACTORY => [IID_IACTIVATION_FACTORY]
+        OKIND_GAMEBAR_FACTORY => [IID_IACTIVATION_FACTORY, IID_IGAME_BAR_STATICS]
+        OKIND_CC_FACTORY => [IID_IACTIVATION_FACTORY, IID_ICLOSED_CAPTION_PROPERTIES_STATICS]
+        OKIND_MEDIA_TRANSCODER => [IID_IMEDIA_TRANSCODER, IID_IMEDIA_TRANSCODER2]
+        OKIND_MEDIA_TRANSCODER_FACTORY => [IID_IACTIVATION_FACTORY]
+        OKIND_UCV_FACTORY => [IID_IACTIVATION_FACTORY, IID_IUSER_CONSENT_VERIFIER_STATICS]
+        OKIND_TOAST_NOTIFIER => [IID_ITOAST_NOTIFIER]
+        OKIND_TOAST_HISTORY => [IID_ITOAST_NOTIFICATION_HISTORY]
+        OKIND_TOAST_MGR_FACTORY => [IID_IACTIVATION_FACTORY, IID_ITOAST_NOTIFICATION_MANAGER_STATICS, IID_ITOAST_NOTIFICATION_MANAGER_STATICS2]
+        OKIND_TOAST_NOTIF_FACTORY => [IID_IACTIVATION_FACTORY, IID_ITOAST_NOTIFICATION_FACTORY]
+        OKIND_HOST_NAME => [IID_IHOST_NAME, IID_ISTRINGABLE]
+        OKIND_HOST_NAME_FACTORY => [IID_IACTIVATION_FACTORY, IID_IHOST_NAME_FACTORY, IID_IHOST_NAME_STATICS]
+        OKIND_ENDPOINT_PAIR => [IID_IENDPOINT_PAIR]
+        OKIND_ENDPOINT_PAIR_FACTORY => [IID_IACTIVATION_FACTORY, IID_IENDPOINT_PAIR_FACTORY]
+        OKIND_PROPERTY_SET => [IID_IPROPERTY_SET, IID_IMAP_HSTRING_OBJ]
+        OKIND_MAP_VIEW => [IID_IMAP_VIEW_HSTRING_OBJ]
+        OKIND_APP_DATA_CONTAINER => [IID_IAPPLICATION_DATA_CONTAINER]
+        OKIND_APP_DATA => [IID_IAPPLICATION_DATA]
+        OKIND_APP_DATA_FACTORY => [IID_IACTIVATION_FACTORY, IID_IAPPLICATION_DATA_STATICS]
+        OKIND_API_INFO_FACTORY => [IID_IACTIVATION_FACTORY, IID_IAPI_INFORMATION_STATICS]
+        OKIND_PROP_SET_SERIALIZER => [IID_IPROPERTY_SET_SERIALIZER]
+        OKIND_OCC_ITER => [IID_IITERATOR_OCCLUSION]
+        OKIND_OCC_VEC => [IID_IVECTOR_VIEW_OCCLUSION, IID_IITERABLE_OCCLUSION]
+        OKIND_CORE_INPUT_VIEW => [IID_ICORE_INPUT_VIEW, IID_ICORE_INPUT_VIEW2, IID_ICORE_INPUT_VIEW3, IID_ICORE_INPUT_VIEW4]
+        OKIND_EDIT_CONTEXT => [IID_ICORE_TEXT_EDIT_CONTEXT]
+        OKIND_TEXT_SVC_MGR => [IID_ICORE_TEXT_SERVICES_MANAGER]
+        OKIND_CIV_FACTORY => [IID_IACTIVATION_FACTORY, IID_ICORE_INPUT_VIEW_STATICS]
+        OKIND_CTSM_FACTORY => [IID_IACTIVATION_FACTORY, IID_ICORE_TEXT_SERVICES_MANAGER_STATICS]
+        OKIND_DEV_INFO => [IID_IDEVICE_INFORMATION]
+        OKIND_DEV_WATCHER => [IID_IDEVICE_WATCHER]
+        OKIND_DEV_INFO_FACTORY => [IID_IACTIVATION_FACTORY, IID_IDEVICE_INFORMATION_STATICS, IID_IDEVICE_INFORMATION_STATICS2]
+        OKIND_DEV_ACCESS => [IID_IDEVICE_ACCESS_INFORMATION]
+        OKIND_DEV_ACCESS_FACTORY => [IID_IACTIVATION_FACTORY, IID_IDEVICE_ACCESS_INFORMATION_STATICS]
+        OKIND_VOICE_INFO => [IID_IVOICE_INFORMATION]
+        OKIND_SYNTH_OPTIONS => [IID_ISPEECH_SYNTHESIZER_OPTIONS, IID_ISPEECH_SYNTHESIZER_OPTIONS2, IID_ISPEECH_SYNTHESIZER_OPTIONS3]
+        OKIND_SYNTH_STREAM => [IID_ISPEECH_SYNTHESIS_STREAM, IID_ICLOSABLE]
+        OKIND_SPEECH_SYNTH => [IID_ISPEECH_SYNTHESIZER, IID_ISPEECH_SYNTHESIZER2, IID_ICLOSABLE]
+        OKIND_SYNTH_FACTORY => [IID_IACTIVATION_FACTORY, IID_IINSTALLED_VOICES_STATIC]
+        OKIND_LIST_CONSTRAINT => [IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT, IID_ISPEECH_RECOGNITION_CONSTRAINT]
+        OKIND_LIST_CONSTRAINT_FACTORY => [IID_IACTIVATION_FACTORY, IID_ISPEECH_RECOGNITION_LIST_CONSTRAINT_FACTORY]
+        OKIND_COMP_RESULT => [IID_ISPEECH_RECOGNITION_COMPILATION_RESULT]
+        OKIND_SPEECH_REC => [IID_ISPEECH_RECOGNIZER, IID_ISPEECH_RECOGNIZER2, IID_ICLOSABLE]
+        OKIND_REC_FACTORY => [IID_IACTIVATION_FACTORY, IID_ISPEECH_RECOGNIZER_STATICS, IID_ISPEECH_RECOGNIZER_STATICS2, IID_ISPEECH_RECOGNIZER_FACTORY]
+        OKIND_ASYNC_OP => {
+            if st.async_ops.get_view(entry.base) is .Some(op) {
+                [op.op_iid, IID_IASYNC_INFO]
+            } else {
+                []
+            }
+        }
+        OKIND_OBJ_VEC_VIEW => {
+            if st.obj_vec_views.get_view(entry.base) is .Some(v) {
+                [v.view_iid, v.iterable_iid]
+            } else {
+                []
+            }
+        }
+        OKIND_OBJ_VEC_ITER => {
+            if st.obj_vec_iters.get_view(entry.base) is .Some(it) { [it.iterator_iid] } else { [] }
+        }
+        OKIND_HSTR_VEC_VIEW => [IID_IVECTOR_VIEW_HSTRING, IID_IITERABLE_HSTRING]
+        OKIND_HSTR_VEC => [IID_IVECTOR_HSTRING, IID_IITERABLE_HSTRING]
+        OKIND_HSTR_ITER => [IID_IITERATOR_HSTRING]
+        OKIND_PROP_MAP_VIEW => [IID_IMAP_VIEW_HSTRING_OBJ, IID_IITERABLE_KVP_HSTRING_OBJ]
+        OKIND_PROP_MAP_ITER => [IID_IITERATOR_KVP_HSTRING_OBJ]
+        OKIND_PROP_KVP => [IID_IKVP_HSTRING_OBJ]
+        OKIND_REF_U8 => [IID_IREFERENCE_U8]
+        OKIND_BUFFER => [IID_IBUFFER, IID_IBUFFER_BYTE_ACCESS]
+        OKIND_PROP_VAL => [IID_IPROPERTY_VALUE]
+        _ => return ret_i32(E_NOTIMPL)
+    }
+    ret_i32(write_iids_out(mut st, list.view_of(), c_out, i_out, nhr))
+}
+
+pub fn shared_get_rcn(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let iface = a.rcx
+    if iface == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(entry) = st.iface_to_obj.lookup(iface) else { return ret_i32(E_INVALIDARG) }
+    let out = a.rdx
+    if entry.kind == OKIND_PROP_SET_SERIALIZER {
+        if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+        wr_u64(out, 0u64)
+        return ret_i32(E_NOTIMPL)
+    }
+    let name: str = match entry.kind {
+        OKIND_DX_MANAGER | OKIND_DX_FACTORY => RC_CORE_DRAG_DROP_MANAGER.clone()
+        OKIND_GEOLOCATOR | OKIND_GEO_FACTORY => RC_GEOLOCATOR.clone()
+        OKIND_GAMEBAR_FACTORY => RC_GAMEBAR.clone()
+        OKIND_CC_FACTORY => RC_CLOSED_CAPTIONS.clone()
+        OKIND_MEDIA_TRANSCODER | OKIND_MEDIA_TRANSCODER_FACTORY => RC_MEDIA_TRANSCODER.clone()
+        OKIND_UCV_FACTORY => RC_USER_CONSENT_VERIFIER.clone()
+        OKIND_TOAST_NOTIFIER => RC_TOAST_NOTIFIER.clone()
+        OKIND_TOAST_HISTORY => RC_TOAST_HISTORY.clone()
+        OKIND_TOAST_MGR_FACTORY => RC_TOAST_MANAGER.clone()
+        OKIND_TOAST_NOTIF_FACTORY => RC_TOAST_NOTIFICATION.clone()
+        OKIND_HOST_NAME | OKIND_HOST_NAME_FACTORY => RC_HOST_NAME.clone()
+        OKIND_ENDPOINT_PAIR | OKIND_ENDPOINT_PAIR_FACTORY => RC_ENDPOINT_PAIR.clone()
+        OKIND_PROPERTY_SET => RC_PROPERTY_SET.clone()
+        OKIND_MAP_VIEW | OKIND_PROP_MAP_VIEW => "Windows.Foundation.Collections.IMapView`2<String, Object>"
+        OKIND_APP_DATA_CONTAINER => RC_APPLICATION_DATA_CONTAINER.clone()
+        OKIND_APP_DATA | OKIND_APP_DATA_FACTORY => RC_APPLICATION_DATA.clone()
+        OKIND_API_INFO_FACTORY => RC_API_INFORMATION.clone()
+        OKIND_OCC_ITER => "Windows.Foundation.Collections.IIterator`1<CoreInputViewOcclusion>"
+        OKIND_OCC_VEC => "Windows.Foundation.Collections.IVectorView`1<CoreInputViewOcclusion>"
+        OKIND_CORE_INPUT_VIEW | OKIND_CIV_FACTORY => RC_CORE_INPUT_VIEW.clone()
+        OKIND_EDIT_CONTEXT => RC_CORE_TEXT_EDIT_CONTEXT.clone()
+        OKIND_TEXT_SVC_MGR | OKIND_CTSM_FACTORY => RC_CORE_TEXT_SERVICES_MANAGER.clone()
+        OKIND_DEV_INFO | OKIND_DEV_INFO_FACTORY => RC_DEVICE_INFORMATION.clone()
+        OKIND_DEV_WATCHER => RC_DEVICE_WATCHER.clone()
+        OKIND_DEV_ACCESS | OKIND_DEV_ACCESS_FACTORY => RC_DEVICE_ACCESS_INFORMATION.clone()
+        OKIND_VOICE_INFO => RC_VOICE_INFORMATION.clone()
+        OKIND_SYNTH_OPTIONS => RC_SYNTH_OPTIONS.clone()
+        OKIND_SYNTH_STREAM => RC_SYNTH_STREAM.clone()
+        OKIND_SPEECH_SYNTH | OKIND_SYNTH_FACTORY => RC_SPEECH_SYNTHESIZER.clone()
+        OKIND_LIST_CONSTRAINT | OKIND_LIST_CONSTRAINT_FACTORY => RC_LIST_CONSTRAINT.clone()
+        OKIND_COMP_RESULT => RC_COMP_RESULT.clone()
+        OKIND_SPEECH_REC | OKIND_REC_FACTORY => RC_SPEECH_RECOGNIZER.clone()
+        OKIND_ASYNC_OP => {
+            if st.async_ops.get_view(entry.base) is .Some(op) { op.class_name.clone() } else { "" }
+        }
+        OKIND_OBJ_VEC_VIEW => {
+            if st.obj_vec_views.get_view(entry.base) is .Some(v) { v.class_name.clone() } else { "" }
+        }
+        OKIND_OBJ_VEC_ITER | OKIND_PROP_MAP_ITER => "Windows.Foundation.Collections.IIterator"
+        OKIND_HSTR_VEC_VIEW => "Windows.Foundation.Collections.IVectorView`1<String>"
+        OKIND_HSTR_VEC => "Windows.Foundation.Collections.IVector`1<String>"
+        OKIND_HSTR_ITER => "Windows.Foundation.Collections.IIterator`1<String>"
+        OKIND_PROP_KVP => "Windows.Foundation.Collections.IKeyValuePair`2<String, Object>"
+        OKIND_REF_U8 => "Windows.Foundation.IReference`1<Byte>"
+        OKIND_BUFFER => RC_BUFFER.clone()
+        OKIND_PROP_VAL => RC_PROPERTY_VALUE.clone()
+        _ => return ret_i32(E_NOTIMPL)
+    }
+    ret_i32(write_hstring_out(mut st, name, out, E_POINTER))
+}
+
+pub fn shared_get_trust(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
+    ret_i32(write_trust_level_out(a.rdx))
+}
+
+pub fn shared_notimpl_out(a: Win64Args, out_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_null_out(a.arg(out_idx))
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn shared_ret_u8(a: Win64Args, val: u8) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(a.rdx, val)
+    ret_i32(S_OK)
+}
+
+pub fn shared_ret_i32_zero(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_i32(a.rdx, 0i32)
+    ret_i32(S_OK)
+}
+
+/// Shared `DllGetClassObject` helper returning `CLASS_E_CLASSNOTAVAILABLE` across all 12 DLLs.
+pub fn dll_get_class_object_none(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_null_out(a.r8)
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}

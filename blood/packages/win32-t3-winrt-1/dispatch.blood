@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ WinRT domain modules (12 DLLs).
+// Derived from Wine 11.23 WinRT DLLs and .spec files (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Export catalog (`50` concrete `.FnPtr` exports across 12 canonical DLLs,
+/// `6` dual-registered fixed ordinals, `0` ordinal-only, `0` `.DataPtr`,
+/// `0` `.Forward`), non-clobbering `register_exports*` helpers (preserving
+/// existing concrete `.FnPtr`/`.DataPtr` and upgrading `.WineStub`/`.Forward`),
+/// VA/slot lookup helpers, and uniform `dispatch_*` entry points (every `match`
+/// strictly `<= 97` arms).
+namespace win32_t3_winrt_1
+
+/// ASCII-sorted `(canonical_dll, symbol_name)` table for all `50` concrete exports.
+pub const EXPORT_ENTRIES: [(str, str); 50] = [
+    // dataexchange.dll (0..3)
+    ("dataexchange.dll", "DllCanUnloadNow")
+    ("dataexchange.dll", "DllGetActivationFactory")
+    ("dataexchange.dll", "DllGetClassObject")
+    // geolocation.dll (3..6, dual-registered @1..@3)
+    ("geolocation.dll", "DllCanUnloadNow")
+    ("geolocation.dll", "DllGetActivationFactory")
+    ("geolocation.dll", "DllGetClassObject")
+    // windows_devices_enumeration.dll (6..9)
+    ("windows_devices_enumeration.dll", "DllCanUnloadNow")
+    ("windows_devices_enumeration.dll", "DllGetActivationFactory")
+    ("windows_devices_enumeration.dll", "DllGetClassObject")
+    // windows_gaming_ui_gamebar.dll (9..12)
+    ("windows_gaming_ui_gamebar.dll", "DllCanUnloadNow")
+    ("windows_gaming_ui_gamebar.dll", "DllGetActivationFactory")
+    ("windows_gaming_ui_gamebar.dll", "DllGetClassObject")
+    // windows_media.dll (12..15)
+    ("windows_media.dll", "DllCanUnloadNow")
+    ("windows_media.dll", "DllGetActivationFactory")
+    ("windows_media.dll", "DllGetClassObject")
+    // windows_media_speech.dll (15..18, dual-registered @1..@3)
+    ("windows_media_speech.dll", "DllCanUnloadNow")
+    ("windows_media_speech.dll", "DllGetActivationFactory")
+    ("windows_media_speech.dll", "DllGetClassObject")
+    // windows_networking_hostname.dll (18..30)
+    ("windows_networking_hostname.dll", "CreateEndpointPairFromSockAddrs")
+    ("windows_networking_hostname.dll", "CreateHostNameFromSockAddr")
+    ("windows_networking_hostname.dll", "CreateHostNameFromString")
+    ("windows_networking_hostname.dll", "CreateNetworkAdapterFromGuid")
+    ("windows_networking_hostname.dll", "DllCanUnloadNow")
+    ("windows_networking_hostname.dll", "DllGetActivationFactory")
+    ("windows_networking_hostname.dll", "DllGetClassObject")
+    ("windows_networking_hostname.dll", "DllMain")
+    ("windows_networking_hostname.dll", "DllRegisterServer")
+    ("windows_networking_hostname.dll", "DllUnregisterServer")
+    ("windows_networking_hostname.dll", "GetAllHostNames")
+    ("windows_networking_hostname.dll", "GetSortedEndpointPairs")
+    // windows_security_credentials_ui_userconsentverifier.dll (30..33)
+    ("windows_security_credentials_ui_userconsentverifier.dll", "DllCanUnloadNow")
+    ("windows_security_credentials_ui_userconsentverifier.dll", "DllGetActivationFactory")
+    ("windows_security_credentials_ui_userconsentverifier.dll", "DllGetClassObject")
+    // windows_storage_applicationdata.dll (33..37)
+    ("windows_storage_applicationdata.dll", "CleanupTemporaryState")
+    ("windows_storage_applicationdata.dll", "DllCanUnloadNow")
+    ("windows_storage_applicationdata.dll", "DllGetActivationFactory")
+    ("windows_storage_applicationdata.dll", "DllGetClassObject")
+    // windows_ui_core_textinput.dll (37..40)
+    ("windows_ui_core_textinput.dll", "DllCanUnloadNow")
+    ("windows_ui_core_textinput.dll", "DllGetActivationFactory")
+    ("windows_ui_core_textinput.dll", "DllGetClassObject")
+    // wintypes.dll (40..47; skips 5 TSV exports already owned by win32_media_extra)
+    ("wintypes.dll", "DllCanUnloadNow")
+    ("wintypes.dll", "DllGetActivationFactory")
+    ("wintypes.dll", "DllGetClassObject")
+    ("wintypes.dll", "RoCreateNonAgilePropertySet")
+    ("wintypes.dll", "RoCreatePropertySetSerializer")
+    ("wintypes.dll", "RoIsApiContractMajorVersionPresent")
+    ("wintypes.dll", "RoIsApiContractPresent")
+    // wpnapps.dll (47..50)
+    ("wpnapps.dll", "DllCanUnloadNow")
+    ("wpnapps.dll", "DllGetActivationFactory")
+    ("wpnapps.dll", "DllGetClassObject")
+]
+
+/// Fixed PE32+ ordinals (`0` = name-only; non-zero = dual-registered under
+/// both `.Name` and `.Ordinal`). Zero ordinal-only exports.
+pub const EXPORT_ORDINALS: [u16; 50] = [
+    0u16, 0u16, 0u16,
+    1u16, 2u16, 3u16,
+    0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16,
+    1u16, 2u16, 3u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16,
+]
+
+// ---------------------------------------------------------------------------
+// Catalog, ordinal, data, and VA lookup helpers
+// ---------------------------------------------------------------------------
+
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < EXPORT_COUNT { .Some(EXPORT_ENTRIES[idx].1.clone()) } else { .None }
+}
+
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < EXPORT_COUNT { .Some(EXPORT_ENTRIES[idx].0.clone()) } else { .None }
+}
+
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        if e.0 == dll && e.1 == name { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_ENTRIES[i].1 == name { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            let e = EXPORT_ENTRIES[i]
+            out.push(OrdinalExport {
+                dll: e.0.clone()
+                ordinal: ord
+                name: e.1.clone()
+                ordinal_only: false
+                index: low_u32(i)
+            })
+        }
+    }
+    move out
+}
+
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va_by_id(id)
+}
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn com_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= COM_VTABLE_BASE_INDEX && idx < (COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) {
+        .Some(low_u32(idx - COM_VTABLE_BASE_INDEX))
+    } else {
+        .None
+    }
+}
+
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+        || com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+pub fn all_internal_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(COM_METHOD_COUNT)
+    for i in 0u64..COM_METHOD_COUNT {
+        out.push(base + (COM_VTABLE_BASE_INDEX + i) * stride)
+    }
+    move out
+}
+
+pub fn all_internal_dispatch_vas() -> Vec<u64> {
+    all_internal_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+// ---------------------------------------------------------------------------
+// Non-clobbering registration (preserves `.FnPtr`/`.DataPtr`, upgrades stubs/forwards)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) | .DataPtr(_) => true
+        _ => false
+    }
+}
+
+pub fn register_exports_at_with_stats(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        let va = base + i * stride
+        let nkey: win32_abi_core.ExportKey = .Name(e.1.clone())
+        if has_direct_concrete(reg, e.0, nkey) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(e.0, move nkey, .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            let okey: win32_abi_core.ExportKey = .Ordinal(ord)
+            if has_direct_concrete(reg, e.0, okey) {
+                stats.skipped_existing += 1u64
+            } else {
+                reg.register_export(e.0, move okey, .FnPtr(va))
+                stats.ord_added += 1u64
+            }
+        }
+    }
+    stats
+}
+
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    let _ = register_exports_at_with_stats(mut reg, base, stride)?
+}
+
+pub fn register_exports_with_stats(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at_with_stats(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> bool {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Public export dispatcher (`0..50`, 50 arms)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_by_id_with_host(
+    mut st: Winrt1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if st.destroyed { return .None }
+    match id {
+        // dataexchange.dll
+        0u32 => .Some(dx_dll_can_unload_now(st))
+        1u32 => .Some(dx_dll_get_activation_factory(mut st, a))
+        2u32 => .Some(dll_get_class_object_none(a))
+        // geolocation.dll (@1..@3)
+        3u32 => .Some(geo_dll_can_unload_now(st))
+        4u32 => .Some(geo_dll_get_activation_factory(mut st, a))
+        5u32 => .Some(dll_get_class_object_none(a))
+        // windows_devices_enumeration.dll
+        6u32 => .Some(de_dll_can_unload_now(st))
+        7u32 => .Some(de_dll_get_activation_factory(mut st, a))
+        8u32 => .Some(dll_get_class_object_none(a))
+        // windows_gaming_ui_gamebar.dll
+        9u32 => .Some(ret_i32(S_FALSE))
+        10u32 => .Some(gb_dll_get_activation_factory(mut st, a))
+        11u32 => .Some(dll_get_class_object_none(a))
+        // windows_media.dll
+        12u32 => .Some(media_dll_can_unload_now(st))
+        13u32 => .Some(media_dll_get_activation_factory(mut st, a))
+        14u32 => .Some(dll_get_class_object_none(a))
+        // windows_media_speech.dll (@1..@3)
+        15u32 => .Some(speech_dll_can_unload_now(st))
+        16u32 => .Some(speech_dll_get_activation_factory(mut st, a))
+        17u32 => .Some(dll_get_class_object_none(a))
+        // windows_networking_hostname.dll
+        18u32 => .Some(shared_notimpl_out(a, 2u64))
+        19u32 => .Some(hn_create_from_sockaddr(mut st, a))
+        20u32 => .Some(hn_create_from_string(mut st, a))
+        21u32 => .Some(shared_notimpl_out(a, 1u64))
+        22u32 => .Some(hn_dll_can_unload_now(st))
+        23u32 => .Some(hn_dll_get_activation_factory(mut st, a))
+        24u32 => .Some(dll_get_class_object_none(a))
+        25u32 => .Some(ret_i32(WIN32_TRUE))
+        26u32 => .Some(ret_i32(S_OK))
+        27u32 => .Some(ret_i32(S_OK))
+        28u32 => .Some(hn_get_all_host_names(a))
+        29u32 => .Some(shared_notimpl_out(a, 2u64))
+        // windows_security_credentials_ui_userconsentverifier.dll
+        30u32 => .Some(ucv_dll_can_unload_now(st))
+        31u32 => .Some(ucv_dll_get_activation_factory(mut st, a))
+        32u32 => .Some(dll_get_class_object_none(a))
+        // windows_storage_applicationdata.dll
+        33u32 => .Some(appdata_cleanup_temp())
+        34u32 => .Some(ret_i32(S_FALSE))
+        35u32 => .Some(appdata_dll_get_activation_factory(mut st, a))
+        36u32 => .Some(dll_get_class_object_none(a))
+        // windows_ui_core_textinput.dll
+        37u32 => .Some(ret_i32(S_FALSE))
+        38u32 => .Some(ti_dll_get_activation_factory(mut st, a))
+        39u32 => .Some(dll_get_class_object_none(a))
+        // wintypes.dll (7 remaining exports)
+        40u32 => .Some(ret_i32(S_FALSE))
+        41u32 => .Some(wintypes_dll_get_activation_factory(mut st, a))
+        42u32 => .Some(dll_get_class_object_none(a))
+        43u32 => .Some(ro_create_non_agile_property_set(mut st, a))
+        44u32 => .Some(ro_create_property_set_serializer(mut st, a))
+        45u32 => .Some(ro_is_api_contract_major_version_present(a))
+        46u32 => .Some(ro_is_api_contract_present(a))
+        // wpnapps.dll
+        47u32 => .Some(wpn_dll_can_unload_now(st))
+        48u32 => .Some(wpn_dll_get_activation_factory(mut st, a))
+        49u32 => .Some(dll_get_class_object_none(a))
+        _ => .None
+    }
+}
+
+pub fn dispatch_by_id(
+    mut st: Winrt1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM/WinRT vtable method dispatcher (`0..323`, split <= 97 arms each)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_com_0(
+    mut st: Winrt1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    match slot {
+        0u32 => .Some(shared_qi(mut st, a))
+        1u32 => .Some(shared_add_ref(mut st, a))
+        2u32 => .Some(shared_release(mut st, a))
+        3u32 => .Some(shared_get_iids(mut st, a))
+        4u32 => .Some(shared_get_rcn(mut st, a))
+        5u32 => .Some(shared_get_trust(a))
+        6u32 => .Some(shared_notimpl_out(a, 1u64))
+        7u32 => .Some(shared_notimpl_out(a, 1u64))
+        8u32 => .Some(shared_notimpl_out(a, 2u64))
+        9u32 => .Some(shared_notimpl_out(a, 3u64))
+        10u32 => .Some(shared_notimpl_out(a, 4u64))
+        11u32 => .Some(ret_i32(E_NOTIMPL))
+        12u32 => .Some(ret_i32(S_OK))
+        13u32 => .Some(dx_add_target(mut st, a))
+        14u32 => .Some(dx_rem_target(mut st, a))
+        15u32 => .Some(dx_get_conc(st, a))
+        16u32 => .Some(dx_put_conc(mut st, a))
+        17u32 => .Some(dx_get_for_window(mut st, a))
+        18u32 => .Some(geo_wr_resolve(mut st, a))
+        19u32 => .Some(geo_get_acc(st, a))
+        20u32 => .Some(geo_put_acc(mut st, a))
+        21u32 => .Some(geo_get_thresh(st, a))
+        22u32 => .Some(geo_put_thresh(mut st, a))
+        23u32 => .Some(geo_get_interval(st, a))
+        24u32 => .Some(geo_put_interval(mut st, a))
+        25u32 => .Some(geo_get_status(a))
+        26u32 => .Some(geo_add_pos(mut st, a))
+        27u32 => .Some(geo_rem_pos(mut st, a))
+        28u32 => .Some(geo_add_stat(mut st, a))
+        29u32 => .Some(geo_rem_stat(mut st, a))
+        30u32 => .Some(geo_get_weak_ref(mut st, a))
+        31u32 => .Some(geo_activate(mut st, a))
+        32u32 => .Some(gb_add_vis(mut st, a))
+        33u32 => .Some(gb_rem_vis(mut st, a))
+        34u32 => .Some(gb_add_inp(mut st, a))
+        35u32 => .Some(gb_rem_inp(mut st, a))
+        36u32 => .Some(shared_ret_u8(a, 0u8))
+        37u32 => .Some(shared_ret_u8(a, 1u8))
+        38u32 => .Some(shared_ret_i32_zero(a))
+        39u32 => .Some(cc_font_color(a))
+        40u32 => .Some(cc_bg_color(a))
+        41u32 => .Some(cc_region_color(a))
+        42u32 => .Some(mt_put_trim_start(mut st, a))
+        43u32 => .Some(mt_get_trim_start(st, a))
+        44u32 => .Some(mt_put_trim_stop(mut st, a))
+        45u32 => .Some(mt_get_trim_stop(st, a))
+        46u32 => .Some(mt_put_reencode(mut st, a))
+        47u32 => .Some(mt_get_reencode(st, a))
+        48u32 => .Some(mt_put_hw_accel(mut st, a))
+        49u32 => .Some(mt_get_hw_accel(st, a))
+        50u32 => .Some(mt_add_audio_fx(mut st, a))
+        51u32 => .Some(mt_add_video_fx(mut st, a))
+        52u32 => .Some(mt_clear_fx(mut st, a))
+        53u32 => .Some(mt_put_algo(mut st, a))
+        54u32 => .Some(mt_get_algo(st, a))
+        55u32 => .Some(mt_activate(mut st, a))
+        56u32 => .Some(ucv_check_avail(mut st, a))
+        57u32 => .Some(ucv_req_verify(mut st, a))
+        58u32 => .Some(tn_get_setting(a))
+        59u32 => .Some(tm_create_notifier_id(mut st, a))
+        60u32 => .Some(tm_get_history(mut st, a))
+        61u32 => .Some(hn_get_ip_info(mut st, a))
+        62u32 => .Some(hn_get_raw(mut st, a))
+        63u32 => .Some(hn_get_display(mut st, a))
+        64u32 => .Some(hn_get_canon(mut st, a))
+        65u32 => .Some(hn_get_type(st, a))
+        66u32 => .Some(hn_is_equal(mut st, a))
+        67u32 => .Some(hn_create(mut st, a))
+        68u32 => .Some(hn_compare(a))
+        69u32 => .Some(ep_get_lh(mut st, a))
+        70u32 => .Some(ep_put_lh(mut st, a))
+        71u32 => .Some(ep_get_ls(mut st, a))
+        72u32 => .Some(ep_put_ls(mut st, a))
+        73u32 => .Some(ep_get_rh(mut st, a))
+        74u32 => .Some(ep_put_rh(mut st, a))
+        75u32 => .Some(ep_get_rs(mut st, a))
+        76u32 => .Some(ep_put_rs(mut st, a))
+        77u32 => .Some(ep_create(mut st, a))
+        78u32 => .Some(pset_lookup(mut st, a))
+        79u32 => .Some(pset_get_size(st, a))
+        80u32 => .Some(pset_has_key(st, a))
+        81u32 => .Some(pset_get_view(mut st, a))
+        82u32 => .Some(pset_insert(mut st, a))
+        83u32 => .Some(pset_remove(mut st, a))
+        84u32 => .Some(pset_clear(mut st, a))
+        85u32 => .Some(mv_lookup(mut st, a))
+        86u32 => .Some(mv_get_size(st, a))
+        87u32 => .Some(mv_has_key(st, a))
+        88u32 => .Some(mv_split(st, a))
+        89u32 => .Some(cnt_get_name(mut st, a))
+        90u32 => .Some(cnt_get_locality(st, a))
+        91u32 => .Some(cnt_get_values(mut st, a))
+        92u32 => .Some(cnt_create(mut st, a))
+        93u32 => .Some(cnt_delete(mut st, a))
+        94u32 => .Some(ad_get_version(st, a))
+        95u32 => .Some(ad_get_local_settings(mut st, a))
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_1(
+    mut st: Winrt1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    match slot {
+        96u32 => .Some(ad_get_roaming_settings(mut st, a))
+        97u32 => .Some(ad_get_local_folder(mut st, a))
+        98u32 => .Some(ad_get_roaming_folder(mut st, a))
+        99u32 => .Some(ad_get_temp_folder(mut st, a))
+        100u32 => .Some(ad_add_changed(mut st, a))
+        101u32 => .Some(ad_rem_changed(mut st, a))
+        102u32 => .Some(ad_get_quota(a))
+        103u32 => .Some(ad_get_current(mut st, a))
+        104u32 => .Some(ai_is_type(a))
+        105u32 => .Some(ai_is_member_false(a))
+        106u32 => .Some(ai_is_method_arity(a))
+        107u32 => .Some(ai_is_contract_major(a))
+        108u32 => .Some(ai_is_contract_major_minor(a))
+        109u32 => .Some(pss_serialize(mut st, a))
+        110u32 => .Some(pss_deserialize(mut st, a))
+        111u32 => .Some(ti_wr_resolve(mut st, a))
+        112u32 => .Some(occ_iter_cur(a))
+        113u32 => .Some(occ_iter_get_many(a))
+        114u32 => .Some(occ_vec_get_at(a))
+        115u32 => .Some(occ_vec_index_of(a))
+        116u32 => .Some(occ_vec_get_many(a))
+        117u32 => .Some(occ_iterable_first(mut st, a))
+        118u32 => .Some(civ_add_event(mut st, a))
+        119u32 => .Some(civ_rem_event(mut st, a))
+        120u32 => .Some(civ_get_occlusions(mut st, a))
+        121u32 => .Some(civ_try_transfer_xy(a))
+        122u32 => .Some(civ_try_show_kind(a))
+        123u32 => .Some(civ_get_weak_ref(mut st, a))
+        124u32 => .Some(ec_get_name(mut st, a))
+        125u32 => .Some(ec_put_name(mut st, a))
+        126u32 => .Some(ec_get_scope(st, a))
+        127u32 => .Some(ec_put_scope(mut st, a))
+        128u32 => .Some(ec_get_ro(st, a))
+        129u32 => .Some(ec_put_ro(mut st, a))
+        130u32 => .Some(ec_get_policy(st, a))
+        131u32 => .Some(ec_put_policy(mut st, a))
+        132u32 => .Some(ec_add_event(mut st, a))
+        133u32 => .Some(ec_rem_event(mut st, a))
+        134u32 => .Some(sm_get_input_lang(a))
+        135u32 => .Some(sm_add_lang_changed(mut st, a))
+        136u32 => .Some(sm_rem_lang_changed(mut st, a))
+        137u32 => .Some(sm_create_edit_ctx(mut st, a))
+        138u32 => .Some(sf_get_for_current_view(mut st, a))
+        139u32 => .Some(di_get_id(mut st, a))
+        140u32 => .Some(di_get_name(mut st, a))
+        141u32 => .Some(di_get_enabled(st, a))
+        142u32 => .Some(di_get_default(st, a))
+        143u32 => .Some(di_get_enclosure(a))
+        144u32 => .Some(di_get_props(mut st, a))
+        145u32 => .Some(di_update(a))
+        146u32 => .Some(dw_add_event(mut st, a, 0u8))
+        147u32 => .Some(dw_rem_event(mut st, a, 0u8))
+        148u32 => .Some(dw_add_event(mut st, a, 1u8))
+        149u32 => .Some(dw_rem_event(mut st, a, 1u8))
+        150u32 => .Some(dw_add_event(mut st, a, 2u8))
+        151u32 => .Some(dw_rem_event(mut st, a, 2u8))
+        152u32 => .Some(dw_add_event(mut st, a, 3u8))
+        153u32 => .Some(dw_rem_event(mut st, a, 3u8))
+        154u32 => .Some(dw_add_event(mut st, a, 4u8))
+        155u32 => .Some(dw_rem_event(mut st, a, 4u8))
+        156u32 => .Some(dw_get_status(st, a))
+        157u32 => .Some(dw_start(mut st, a))
+        158u32 => .Some(dw_stop(mut st, a))
+        159u32 => .Some(dis_create_from_id(mut st, a))
+        160u32 => .Some(dis_create_from_id_props(mut st, a))
+        161u32 => .Some(dis_find_all(mut st, a))
+        162u32 => .Some(dis_find_all_class(mut st, a))
+        163u32 => .Some(dis_find_all_aqs(mut st, a))
+        164u32 => .Some(dis_find_all_aqs_props(mut st, a))
+        165u32 => .Some(dis_create_watcher(mut st, a))
+        166u32 => .Some(dis_create_watcher_class(mut st, a))
+        167u32 => .Some(dis_create_watcher_aqs(mut st, a))
+        168u32 => .Some(dis_create_watcher_aqs_props(mut st, a))
+        169u32 => .Some(dis2_get_aqs(mut st, a))
+        170u32 => .Some(dis2_create_from_id_kind(mut st, a))
+        171u32 => .Some(dis2_find_all_kind(mut st, a))
+        172u32 => .Some(dis2_create_watcher_kind(mut st, a))
+        173u32 => .Some(da_add_changed(mut st, a))
+        174u32 => .Some(da_rem_changed(mut st, a))
+        175u32 => .Some(da_current_status(a))
+        176u32 => .Some(das_from_id(mut st, a))
+        177u32 => .Some(das_from_class_id(mut st, a))
+        178u32 => .Some(das_from_class(mut st, a))
+        179u32 => .Some(vi_display_name(mut st, a))
+        180u32 => .Some(vi_id(mut st, a))
+        181u32 => .Some(vi_language(mut st, a))
+        182u32 => .Some(vi_description(mut st, a))
+        183u32 => .Some(vi_gender(st, a))
+        184u32 => .Some(sopt_get_wb(st, a))
+        185u32 => .Some(sopt_put_wb(mut st, a))
+        186u32 => .Some(sopt_get_sb(st, a))
+        187u32 => .Some(sopt_put_sb(mut st, a))
+        188u32 => .Some(sopt_get_vol(st, a))
+        189u32 => .Some(sopt_put_vol(mut st, a))
+        190u32 => .Some(sopt_get_rate(st, a))
+        191u32 => .Some(sopt_put_rate(mut st, a))
+        _ => .None
+    }
+}
+
+priv fn dispatch_com_2(
+    mut st: Winrt1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    match slot {
+        192u32 => .Some(sopt_get_pitch(st, a))
+        193u32 => .Some(sopt_put_pitch(mut st, a))
+        194u32 => .Some(sopt_get_app(st, a))
+        195u32 => .Some(sopt_put_app(mut st, a))
+        196u32 => .Some(sopt_get_punct(st, a))
+        197u32 => .Some(sopt_put_punct(mut st, a))
+        198u32 => .Some(sstm_get_markers(mut st, a))
+        199u32 => .Some(syn_synth_async(mut st, a))
+        200u32 => .Some(syn_put_voice(mut st, a))
+        201u32 => .Some(syn_get_voice(mut st, a))
+        202u32 => .Some(syn_get_options(mut st, a))
+        203u32 => .Some(synf_activate(mut st, a))
+        204u32 => .Some(ivs_all_voices(mut st, a))
+        205u32 => .Some(ivs_default_voice(mut st, a))
+        206u32 => .Some(lc_get_commands(mut st, a))
+        207u32 => .Some(lc_get_enabled(st, a))
+        208u32 => .Some(lc_put_enabled(mut st, a))
+        209u32 => .Some(lc_get_tag(mut st, a))
+        210u32 => .Some(lc_put_tag(mut st, a))
+        211u32 => .Some(shared_ret_i32_zero(a))
+        212u32 => .Some(lc_get_prob(st, a))
+        213u32 => .Some(lc_put_prob(mut st, a))
+        214u32 => .Some(lcf_create(mut st, a))
+        215u32 => .Some(lcf_create_with_tag(mut st, a))
+        216u32 => .Some(cr_get_status(st, a))
+        217u32 => .Some(rec_compile_async(mut st, a))
+        218u32 => .Some(rec_add_event(mut st, a, 0u8))
+        219u32 => .Some(rec_rem_event(mut st, a, 0u8))
+        220u32 => .Some(rec_add_event(mut st, a, 1u8))
+        221u32 => .Some(rec_rem_event(mut st, a, 1u8))
+        222u32 => .Some(rec_get_state(st, a))
+        223u32 => .Some(rec_stop_async(mut st, a))
+        224u32 => .Some(rec_add_event(mut st, a, 2u8))
+        225u32 => .Some(rec_rem_event(mut st, a, 2u8))
+        226u32 => .Some(recf_activate(mut st, a))
+        227u32 => .Some(recst2_try_set_lang(mut st, a))
+        228u32 => .Some(reccr_create(mut st, a))
+        229u32 => .Some(async_put_completed(mut st, a))
+        230u32 => .Some(async_get_completed(mut st, a))
+        231u32 => .Some(async_get_results(mut st, a))
+        232u32 => .Some(async_get_id(st, a))
+        233u32 => .Some(async_get_status(st, a))
+        234u32 => .Some(async_get_error(st, a))
+        235u32 => .Some(async_cancel(mut st, a))
+        236u32 => .Some(async_close(mut st, a))
+        237u32 => .Some(ovv_get_at(mut st, a))
+        238u32 => .Some(ovv_get_size(st, a))
+        239u32 => .Some(ovv_index_of(st, a))
+        240u32 => .Some(ovv_get_many(mut st, a))
+        241u32 => .Some(ovv_first(mut st, a))
+        242u32 => .Some(oit_current(mut st, a))
+        243u32 => .Some(oit_has_current(st, a))
+        244u32 => .Some(oit_move_next(mut st, a))
+        245u32 => .Some(oit_get_many(mut st, a))
+        246u32 => .Some(hstr_col_get_at(mut st, a, OKIND_HSTR_VEC_VIEW))
+        247u32 => .Some(hstr_col_get_size(st, a, OKIND_HSTR_VEC_VIEW))
+        248u32 => .Some(hstr_col_index_of(st, a, OKIND_HSTR_VEC_VIEW))
+        249u32 => .Some(hstr_col_get_many(mut st, a, OKIND_HSTR_VEC_VIEW))
+        250u32 => .Some(hstr_col_first(mut st, a, OKIND_HSTR_VEC_VIEW))
+        251u32 => .Some(hstr_col_get_at(mut st, a, OKIND_HSTR_VEC))
+        252u32 => .Some(hstr_col_get_size(st, a, OKIND_HSTR_VEC))
+        253u32 => .Some(hv_get_view(mut st, a))
+        254u32 => .Some(hstr_col_index_of(st, a, OKIND_HSTR_VEC))
+        255u32 => .Some(hv_set_at(mut st, a))
+        256u32 => .Some(hv_insert_at(mut st, a))
+        257u32 => .Some(hv_remove_at(mut st, a))
+        258u32 => .Some(hv_append(mut st, a))
+        259u32 => .Some(hv_remove_at_end(mut st, a))
+        260u32 => .Some(hv_clear(mut st, a))
+        261u32 => .Some(hstr_col_get_many(mut st, a, OKIND_HSTR_VEC))
+        262u32 => .Some(hv_replace_all(mut st, a))
+        263u32 => .Some(hstr_col_first(mut st, a, OKIND_HSTR_VEC))
+        264u32 => .Some(hit_current(mut st, a))
+        265u32 => .Some(hit_has_current(st, a))
+        266u32 => .Some(hit_move_next(mut st, a))
+        267u32 => .Some(hit_get_many(mut st, a))
+        268u32 => .Some(pmap_lookup(mut st, a))
+        269u32 => .Some(pmap_size(st, a))
+        270u32 => .Some(pmap_has_key(st, a))
+        271u32 => .Some(pmap_split(a))
+        272u32 => .Some(pmap_first(mut st, a))
+        273u32 => .Some(pkvp_get_key(mut st, a))
+        274u32 => .Some(pkvp_get_val(mut st, a))
+        275u32 => .Some(pmi_current(mut st, a))
+        276u32 => .Some(pmi_has_current(st, a))
+        277u32 => .Some(pmi_move_next(mut st, a))
+        278u32 => .Some(pmi_get_many(mut st, a))
+        279u32 => .Some(ref_u8_get_value(st, a))
+        280u32 => .Some(buf_get_capacity(st, a))
+        281u32 => .Some(buf_get_length(st, a))
+        282u32 => .Some(buf_put_length(mut st, a))
+        283u32 => .Some(bba_buffer(st, a))
+        284u32 => .Some(pv_get_type(st, a))
+        285u32 => .Some(pv_get_is_numeric(st, a))
+        _ => .None
+    }
+}
+
+pub fn dispatch_com_slot_with_host(
+    mut st: Winrt1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if st.destroyed { return .None }
+    if slot < 96u32 {
+        dispatch_com_0(mut st, slot, a)
+    } else if slot < 192u32 {
+        dispatch_com_1(mut st, slot, a)
+    } else if slot < COM_PV_SCALAR_BASE {
+        dispatch_com_2(mut st, slot, a)
+    } else if slot < COM_PV_ARRAY_BASE {
+        .Some(pv_get_scalar(mut st, slot - COM_PV_SCALAR_BASE, a))
+    } else if slot.to_u64() < COM_METHOD_COUNT {
+        .Some(pv_get_array(mut st, slot - COM_PV_ARRAY_BASE, a))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VA, token, and context dispatch entry points
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_va_at_with_host(
+    mut st: Winrt1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: Winrt1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va_with_host(
+    mut st: Winrt1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = st.dispatch_base
+    let stride = st.dispatch_stride
+    dispatch_va_at_with_host(mut st, base, stride, va, a)
+}
+
+pub fn dispatch_va(
+    mut st: Winrt1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Winrt1Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: Winrt1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+pub fn dispatch_token(
+    mut st: Winrt1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+pub fn dispatch_context_with_host(
+    mut st: Winrt1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_context(
+    mut st: Winrt1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_context(ctx))
+}

@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_networking_hostname.rs
+// (excluding test module).
+// Derived from Wine 11.23 dlls/windows.networking.hostname/
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `windows_networking_hostname.dll` (12 exports): RFC `HostName` parser
+/// (Bluetooth MAC, IPv4 dotted quad, IPv6 RFC 5952 + optional brackets/zone,
+/// and domain names), `IHostName` + `IStringable`, `IHostNameFactory` /
+/// `IHostNameStatics`, and `IEndpointPair` / `IEndpointPairFactory` (6-arg).
+namespace win32_t3_winrt_1
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some(b - 0x30u8)
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some(b - 0x41u8 + 10u8)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some(b - 0x61u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { 0x30u8 + v } else { 0x61u8 + (v - 10u8) }
+}
+
+priv fn parse_bluetooth_mac(s: str) -> Option<str> {
+    if s.len() < 2u64 || s.byte(0u64) != 0x28u8 || s.byte(s.len() - 1u64) != 0x29u8 {
+        return .None
+    }
+    let digits: Vec<u8> = Vec.with_capacity(12u64)
+    let i: u64 = 1u64
+    let end = s.len() - 1u64
+    while i < end {
+        let b = s.byte(i)
+        if b != 0x3Au8 && b != 0x2Du8 {
+            let .Some(hv) = hex_val(b) else { return .None }
+            if digits.len() >= 12u64 { return .None }
+            digits.push(hex_digit_lower(hv))
+        }
+        i += 1u64
+    }
+    if digits.len() != 12u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(19u64)
+    out.push_byte(0x28u8)
+    for g in 0u64..6u64 {
+        if g > 0u64 { out.push_byte(0x3Au8) }
+        out.push_byte(digits[g * 2u64])
+        out.push_byte(digits[g * 2u64 + 1u64])
+    }
+    out.push_byte(0x29u8)
+    (try out.to_str()).ok()
+}
+
+priv fn parse_ipv4_slice(s: str) -> Option<[u8; 4]> {
+    let n = s.len()
+    if n < 7u64 || n > 15u64 { return .None }
+    let octs: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let part: u64 = 0u64
+    let pos: u64 = 0u64
+    while part < 4u64 {
+        if pos >= n { return .None }
+        let start = pos
+        let val: u32 = 0u32
+        while pos < n && s.byte(pos) != 0x2Eu8 {
+            let b = s.byte(pos)
+            if b < 0x30u8 || b > 0x39u8 { return .None }
+            let d = (b - 0x30u8).to_u32()
+            if pos > start && val == 0u32 { return .None }
+            val = val * 10u32 + d
+            if val > 255u32 { return .None }
+            pos += 1u64
+        }
+        if pos == start { return .None }
+        octs[part] = u32_low_u8(val)
+        part += 1u64
+        if part < 4u64 {
+            if pos >= n || s.byte(pos) != 0x2Eu8 { return .None }
+            pos += 1u64
+        }
+    }
+    if pos != n { return .None }
+    .Some(octs)
+}
+
+priv fn push_ipv4(mut out: std.bytes.Bytes, a: u8, b: u8, c: u8, d: u8) {
+    out.push_u64(a.to_u64())
+    out.push_byte(0x2Eu8)
+    out.push_u64(b.to_u64())
+    out.push_byte(0x2Eu8)
+    out.push_u64(c.to_u64())
+    out.push_byte(0x2Eu8)
+    out.push_u64(d.to_u64())
+}
+
+priv fn format_ipv4(octs: [u8; 4]) -> str {
+    let out = std.bytes.Bytes.with_capacity(15u64)
+    push_ipv4(mut out, octs[0], octs[1], octs[2], octs[3])
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn push_hex_u16_min(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        out.push_byte(0x30u8)
+        return
+    }
+    let started = false
+    let shift: u16 = 12u16
+    for _ in 0u64..4u64 {
+        let nib = u16_low_u8((v >> shift) & 0xFu16)
+        if nib != 0u8 || started {
+            started = true
+            out.push_byte(hex_digit_lower(nib))
+        }
+        if shift >= 4u16 { shift -= 4u16 }
+    }
+}
+
+/// Format 8 IPv6 hextets matching Rust `std::net::Ipv6Addr::to_string` (RFC 5952).
+pub fn format_ipv6(segs: [u16; 8]) -> str {
+    let z04 = segs[0] == 0u16 && segs[1] == 0u16 && segs[2] == 0u16 && segs[3] == 0u16 && segs[4] == 0u16
+    if z04 {
+        let a = u16_low_u8(segs[6] >> 8u16)
+        let b = u16_low_u8(segs[6])
+        let c = u16_low_u8(segs[7] >> 8u16)
+        let d = u16_low_u8(segs[7])
+        if segs[5] == 0xFFFFu16 {
+            let out = std.bytes.Bytes.with_capacity(24u64)
+            out.push_str("::ffff:")
+            push_ipv4(mut out, a, b, c, d)
+            return (try out.to_str()).ok() ?? ""
+        }
+        if segs[5] == 0u16 && (segs[6] != 0u16 || (segs[7] != 0u16 && segs[7] != 1u16)) {
+            let out = std.bytes.Bytes.with_capacity(20u64)
+            out.push_str("::")
+            push_ipv4(mut out, a, b, c, d)
+            return (try out.to_str()).ok() ?? ""
+        }
+    }
+    let best_start: u64 = 0u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    for i in 0u64..8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 { cur_start = i }
+            cur_len += 1u64
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(39u64)
+    if best_len < 2u64 {
+        for i in 0u64..8u64 {
+            if i > 0u64 { out.push_byte(0x3Au8) }
+            push_hex_u16_min(mut out, segs[i])
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i == best_start {
+            out.push_str("::")
+            i += best_len
+        } else {
+            if i > 0u64 && i != best_start + best_len {
+                out.push_byte(0x3Au8)
+            }
+            push_hex_u16_min(mut out, segs[i])
+            i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn parse_ipv6_groups(s: str, allow_v4: bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if s.is_empty() { return .Some(move out) }
+    let n = s.len()
+    let pos: u64 = 0u64
+    loop {
+        if pos >= n { return .None }
+        let start = pos
+        let has_dot = false
+        while pos < n && s.byte(pos) != 0x3Au8 {
+            if s.byte(pos) == 0x2Eu8 { has_dot = true }
+            pos += 1u64
+        }
+        let glen = pos - start
+        if glen == 0u64 { return .None }
+        if has_dot {
+            if !allow_v4 || pos != n { return .None }
+            let .Some(v4) = parse_ipv4_slice(s[start..pos]) else { return .None }
+            out.push((v4[0].to_u16() << 8u16) | v4[1].to_u16())
+            out.push((v4[2].to_u16() << 8u16) | v4[3].to_u16())
+            return .Some(move out)
+        }
+        if glen > 4u64 { return .None }
+        let val: u16 = 0u16
+        for k in start..pos {
+            let .Some(hv) = hex_val(s.byte(k)) else { return .None }
+            val = (val << 4u16) | hv.to_u16()
+        }
+        out.push(val)
+        if out.len() > 8u64 { return .None }
+        if pos == n { break }
+        pos += 1u64
+        if pos == n { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn parse_ipv6_addr(s: str) -> Option<[u16; 8]> {
+    if s.len() < 2u64 { return .None }
+    let split_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        if s.byte(i) == 0x3Au8 && s.byte(i + 1u64) == 0x3Au8 {
+            if split_opt.is_some() { return .None }
+            split_opt = .Some(i)
+            if i + 2u64 < s.len() && s.byte(i + 2u64) == 0x3Au8 { return .None }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    match split_opt {
+        .None => {
+            let .Some(gs) = parse_ipv6_groups(s, true) else { return .None }
+            if gs.len() != 8u64 { return .None }
+            for k in 0u64..8u64 { segs[k] = gs[k] }
+            .Some(segs)
+        }
+        .Some(sp) => {
+            let left_s = s[0u64..sp]
+            let right_s = s[sp + 2u64..s.len()]
+            let .Some(ls) = parse_ipv6_groups(left_s, false) else { return .None }
+            let .Some(rs) = parse_ipv6_groups(right_s, true) else { return .None }
+            if ls.len() + rs.len() >= 8u64 { return .None }
+            for k in 0u64..ls.len() { segs[k] = ls[k] }
+            let rstart = 8u64 - rs.len()
+            for k in 0u64..rs.len() { segs[rstart + k] = rs[k] }
+            .Some(segs)
+        }
+    }
+}
+
+priv fn is_bad_domain_byte(b: u8) -> bool {
+    b <= 0x20u8
+        || b == 0x2Fu8 // /
+        || b == 0x5Cu8 // \
+        || b == 0x3Fu8 // ?
+        || b == 0x23u8 // #
+        || b == 0x40u8 // @
+        || b == 0x3Au8 // :
+        || b == 0x5Bu8 // [
+        || b == 0x5Du8 // ]
+        || b == 0x3Cu8 // <
+        || b == 0x3Eu8 // >
+        || b == 0x22u8 // "
+        || b == 0x2Au8 // *
+        || b == 0x7Cu8 // |
+}
+
+priv fn is_valid_domain_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 255u64 { return false }
+    for i in 0u64..s.len() {
+        if is_bad_domain_byte(s.byte(i)) { return false }
+    }
+    let end = if s.byte(s.len() - 1u64) == 0x2Eu8 { s.len() - 1u64 } else { s.len() }
+    if end == 0u64 { return false }
+    let pos: u64 = 0u64
+    loop {
+        let start = pos
+        while pos < end && s.byte(pos) != 0x2Eu8 { pos += 1u64 }
+        let llen = pos - start
+        if llen == 0u64 || llen > 63u64 { return false }
+        if s.byte(start) == 0x2Du8 || s.byte(pos - 1u64) == 0x2Du8 { return false }
+        if pos == end { break }
+        pos += 1u64
+    }
+    true
+}
+
+pub fn parse_hostname(raw: str) -> Result<HostNameData, i32> {
+    if raw.is_empty() { return .Err(E_INVALIDARG) }
+    if parse_bluetooth_mac(raw) is .Some(canon) {
+        return .Ok(HostNameData {
+            raw_name: raw.clone()
+            display_name: canon.clone()
+            canonical_name: move canon
+            kind: HOST_NAME_TYPE_BLUETOOTH
+            ip_info: 0u64
+        })
+    }
+    if parse_ipv4_slice(raw) is .Some(v4) {
+        let s = format_ipv4(v4)
+        return .Ok(HostNameData {
+            raw_name: raw.clone()
+            display_name: s.clone()
+            canonical_name: move s
+            kind: HOST_NAME_TYPE_IPV4
+            ip_info: 0u64
+        })
+    }
+    let stripped: str = if raw.len() >= 2u64
+        && raw.byte(0u64) == 0x5Bu8
+        && raw.byte(raw.len() - 1u64) == 0x5Du8
+    {
+        raw[1u64..raw.len() - 1u64].clone()
+    } else {
+        raw.clone()
+    }
+    let pct_idx: Option<u64> = .None
+    for i in 0u64..stripped.len() {
+        if stripped.byte(i) == 0x25u8 {
+            pct_idx = .Some(i)
+            break
+        }
+    }
+    let ip_part: str = stripped.clone()
+    let zone_opt: Option<str> = .None
+    if pct_idx is .Some(pi) {
+        if pi + 1u64 >= stripped.len() { return .Err(E_INVALIDARG) }
+        ip_part = stripped[0u64..pi].clone()
+        zone_opt = .Some(stripped[pi + 1u64..stripped.len()].clone())
+    }
+    if parse_ipv6_addr(ip_part) is .Some(segs) {
+        let canon_ip = format_ipv6(segs)
+        let full = match zone_opt {
+            .Some(z) => "$canon_ip%$z"
+            .None => move canon_ip
+        }
+        let low = ascii_lower_str(full)
+        return .Ok(HostNameData {
+            raw_name: raw.clone()
+            display_name: move full
+            canonical_name: move low
+            kind: HOST_NAME_TYPE_IPV6
+            ip_info: 0u64
+        })
+    }
+    if is_valid_domain_name(raw) {
+        let low = ascii_lower_str(raw)
+        return .Ok(HostNameData {
+            raw_name: raw.clone()
+            display_name: raw.clone()
+            canonical_name: move low
+            kind: HOST_NAME_TYPE_DOMAIN_NAME
+            ip_info: 0u64
+        })
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn create_host_name_from_str(
+    mut st: Winrt1State,
+    raw: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let parsed = match parse_hostname(raw) {
+        .Ok(p) => move p
+        .Err(hr) => return .Err(hr)
+    }
+    let obj = alloc_obj(mut st, OKIND_HOST_NAME, [VT_HN, VT_HN_STR])
+    if obj == 0u64 { return .Err(E_OUTOFMEMORY) }
+    st.host_names.insert(obj, move parsed)
+    .Ok(obj)
+}
+
+// ---------------------------------------------------------------------------
+// `IHostName`, `IHostNameFactory`, `IHostNameStatics`
+// ---------------------------------------------------------------------------
+
+pub fn hn_get_ip_info(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let info = h.ip_info
+    if info != 0u64 {
+        let _ = com_add_ref(mut st, info)
+        wr_u64(a.rdx, info)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn hn_get_raw(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = h.raw_name.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
+}
+
+pub fn hn_get_display(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = h.display_name.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
+}
+
+pub fn hn_get_canon(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = h.canonical_name.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_INVALIDARG))
+}
+
+pub fn hn_get_type(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, h.kind)
+    ret_i32(S_OK)
+}
+
+pub fn hn_is_equal(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r8
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(out, 0u8)
+    let base = resolve_obj_base(st, a.rcx, OKIND_HOST_NAME)
+    let .Some(h) = st.host_names.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let my_kind = h.kind
+    let my_canon = h.canonical_name.clone()
+    let other = a.rdx
+    if other == 0u64 { return ret_i32(S_OK) }
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let hr_t = com_call_hr(mut st, other, 10u64, [scratch])
+    let other_kind = rd_u32(scratch).cast_signed()
+    if hr_t < 0i32 || other_kind != my_kind {
+        state_heap_free(mut st, scratch)
+        return ret_i32(S_OK)
+    }
+    wr_u64(scratch, 0u64)
+    let hr_c = com_call_hr(mut st, other, 9u64, [scratch])
+    let other_hs = rd_u64(scratch)
+    state_heap_free(mut st, scratch)
+    if hr_c < 0i32 { return ret_i32(S_OK) }
+    let other_s = hstring_to_str(other_hs)
+    delete_hstring(mut st, other_hs)
+    let eq = ascii_lower_str(my_canon) == ascii_lower_str(other_s)
+    wr_u8(out, if eq { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn hn_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r8
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let raw = hstring_to_str(a.rdx)
+    match create_host_name_from_str(mut st, raw) {
+        .Ok(obj) => {
+            wr_u64(out, obj)
+            ret_i32(S_OK)
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn hn_compare(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r9
+    if !accessible_bytes(out, 4u64, true) { return ret_i32(E_POINTER) }
+    let p1 = match parse_hostname(hstring_to_str(a.rdx)) {
+        .Ok(p) => move p
+        .Err(hr) => return ret_i32(hr)
+    }
+    let p2 = match parse_hostname(hstring_to_str(a.r8)) {
+        .Ok(p) => move p
+        .Err(hr) => return ret_i32(hr)
+    }
+    let cmp: i32 = match cmp_str_bytes(p1.canonical_name, p2.canonical_name) {
+        .Less => -1i32
+        .Equal => 0i32
+        .Greater => 1i32
+    }
+    wr_i32(out, cmp)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `IEndpointPair`, `IEndpointPairFactory`
+// ---------------------------------------------------------------------------
+
+pub fn ep_get_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let p = ep.local_host
+    if p != 0u64 {
+        let _ = com_add_ref(mut st, p)
+        wr_u64(a.rdx, p)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ep_put_lh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let nv = a.rdx
+    if nv != 0u64 { let _ = com_add_ref(mut st, nv) }
+    let old = ep.local_host
+    ep.local_host = nv
+    st.endpoint_pairs.insert(base, move ep)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn ep_get_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = ep.local_service.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn ep_put_ls(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let s = hstring_to_str(a.rdx)
+    let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ep.local_service = move s
+    st.endpoint_pairs.insert(base, move ep)
+    ret_i32(S_OK)
+}
+
+pub fn ep_get_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let p = ep.remote_host
+    if p != 0u64 {
+        let _ = com_add_ref(mut st, p)
+        wr_u64(a.rdx, p)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ep_put_rh(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let nv = a.rdx
+    if nv != 0u64 { let _ = com_add_ref(mut st, nv) }
+    let old = ep.remote_host
+    ep.remote_host = nv
+    st.endpoint_pairs.insert(base, move ep)
+    if old != 0u64 { let _ = com_release(mut st, old) }
+    ret_i32(S_OK)
+}
+
+pub fn ep_get_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let .Some(ep) = st.endpoint_pairs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = ep.remote_service.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn ep_put_rs(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_ENDPOINT_PAIR)
+    let s = hstring_to_str(a.rdx)
+    let .Some(ep) = st.endpoint_pairs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ep.remote_service = move s
+    st.endpoint_pairs.insert(base, move ep)
+    ret_i32(S_OK)
+}
+
+pub fn ep_create(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let lh = a.rdx
+    let ls = a.r8
+    let rh = a.r9
+    let rs = a.arg(4u64)
+    let out = a.arg(5u64)
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let ls_s = hstring_to_str(ls)
+    let rs_s = hstring_to_str(rs)
+    let obj = alloc_obj(mut st, OKIND_ENDPOINT_PAIR, [VT_EP])
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    if lh != 0u64 { let _ = com_add_ref(mut st, lh) }
+    if rh != 0u64 { let _ = com_add_ref(mut st, rh) }
+    st.endpoint_pairs.insert(obj, EndpointPairData {
+        local_host: lh
+        local_service: move ls_s
+        remote_host: rh
+        remote_service: move rs_s
+    })
+    wr_u64(out, obj)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// 12 DLL exports
+// ---------------------------------------------------------------------------
+
+pub fn hn_dll_can_unload_now(st: Winrt1State) -> u64 {
+    ret_i32(if st.live_hostname == 0u32 { S_OK } else { S_FALSE })
+}
+
+pub fn hn_dll_get_activation_factory(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let name = hstring_to_str(a.rcx)
+    if name == RC_HOST_NAME {
+        let obj = alloc_obj(mut st, OKIND_HOST_NAME_FACTORY, [VT_FAC_NOTIMPL, VT_HN_CREATE, VT_HN_STAT])
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    if name == RC_ENDPOINT_PAIR {
+        let obj = alloc_obj(mut st, OKIND_ENDPOINT_PAIR_FACTORY, [VT_FAC_NOTIMPL, VT_EP_CREATE])
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+pub fn hn_create_from_string(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if a.rcx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let raw = hstring_to_str(a.rcx)
+    match create_host_name_from_str(mut st, raw) {
+        .Ok(obj) => {
+            wr_u64(out, obj)
+            ret_i32(S_OK)
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn hn_create_from_sockaddr(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let sa = a.rcx
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if !accessible_bytes(sa, 2u64, false) { return ret_i32(E_INVALIDARG) }
+    let family = rd_u16(sa)
+    let text: str = if family == 2u16 {
+        if !accessible_bytes(sa, 8u64, false) { return ret_i32(E_INVALIDARG) }
+        format_ipv4([
+            rd_u8(sa + 4u64),
+            rd_u8(sa + 5u64),
+            rd_u8(sa + 6u64),
+            rd_u8(sa + 7u64),
+        ])
+    } else if family == 23u16 {
+        if !accessible_bytes(sa, 24u64, false) { return ret_i32(E_INVALIDARG) }
+        let segs: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+        for i in 0u64..8u64 {
+            let hi = rd_u8(sa + 8u64 + i * 2u64).to_u16()
+            let lo = rd_u8(sa + 9u64 + i * 2u64).to_u16()
+            segs[i] = (hi << 8u16) | lo
+        }
+        format_ipv6(segs)
+    } else {
+        return ret_i32(E_INVALIDARG)
+    }
+    match create_host_name_from_str(mut st, text) {
+        .Ok(obj) => {
+            wr_u64(out, obj)
+            ret_i32(S_OK)
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn hn_get_all_host_names(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rcx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    match Winrt1Host.get_all_host_names() {
+        .Handled(r) => match r {
+            .Ok(v) => {
+                wr_u64(out, v)
+                ret_i32(S_OK)
+            }
+            .Err(hr) => ret_i32(hr)
+        }
+        .Unavailable => ret_i32(E_NOTIMPL)
+    }
+}

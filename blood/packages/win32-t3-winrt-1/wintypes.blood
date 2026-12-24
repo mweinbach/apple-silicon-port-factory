@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wintypes.rs (lines 1365-1715, excluding
+// metadata resolution exports already owned by win32_media_extra and tests).
+// Derived from Wine 11.23 dlls/wintypes/ and dlls/rometadata/
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `wintypes.dll` remaining 5 exports (`DllCanUnloadNow`,
+/// `DllGetActivationFactory`, `DllGetClassObject`,
+/// `RoIsApiContractMajorVersionPresent`, `RoIsApiContractPresent`) and
+/// `Windows.Foundation.Metadata.ApiInformation` statics. (`RoCreateNonAgilePropertySet`
+/// and `RoCreatePropertySetSerializer` live in `property_set.blood`.)
+namespace win32_t3_winrt_1
+
+priv fn contract_is_present(name: str, major: u16, minor: u16) -> bool {
+    let low = ascii_lower_str(name)
+    let (max_maj, max_min): (u16, u16) = if low == "windows.foundation.universalapicontract" {
+        (10u16, 0u16)
+    } else if low == "windows.foundation.foundationcontract" {
+        (4u16, 0u16)
+    } else if low == "windows.gaming.gaminginputcontract" {
+        (4u16, 0u16)
+    } else {
+        return false
+    }
+    major < max_maj || (major == max_maj && minor <= max_min)
+}
+
+pub fn ro_is_api_contract_major_version_present(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let name_ptr = a.rcx
+    let major = low_u16(a.rdx)
+    let present = a.r8
+    if !accessible_bytes(present, 4u64, true) { return ret_i32(E_POINTER) }
+    if name_ptr == 0u64 {
+        wr_i32(present, WIN32_FALSE)
+        return ret_i32(E_INVALIDARG)
+    }
+    let cname = read_wstr_lossy(name_ptr, 4096u64)
+    wr_i32(present, if contract_is_present(cname, major, 0u16) { WIN32_TRUE } else { WIN32_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn ro_is_api_contract_present(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let name_ptr = a.rcx
+    let major = low_u16(a.rdx)
+    let minor = low_u16(a.r8)
+    let present = a.r9
+    if !accessible_bytes(present, 4u64, true) { return ret_i32(E_POINTER) }
+    if name_ptr == 0u64 {
+        wr_i32(present, WIN32_FALSE)
+        return ret_i32(E_INVALIDARG)
+    }
+    let cname = read_wstr_lossy(name_ptr, 4096u64)
+    wr_i32(present, if contract_is_present(cname, major, minor) { WIN32_TRUE } else { WIN32_FALSE })
+    ret_i32(S_OK)
+}
+
+pub fn ai_is_type(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r8
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let name = hstring_to_str(a.rdx)
+    let known = name == "Windows.Foundation.PropertyValue"
+        || name == "Windows.Foundation.Uri"
+        || name == "Windows.Foundation.Metadata.ApiInformation"
+    wr_u8(out, if known { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn ai_is_member_false(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r9
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    wr_u8(out, 0u8)
+    ret_i32(S_OK)
+}
+
+pub fn ai_is_method_arity(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.arg(4u64)
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    wr_u8(out, 0u8)
+    ret_i32(S_OK)
+}
+
+pub fn ai_is_contract_major(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r9
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let name = hstring_to_str(a.rdx)
+    let major = low_u16(a.r8)
+    wr_u8(out, if contract_is_present(name, major, 0u16) { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn ai_is_contract_major_minor(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.arg(4u64)
+    if !accessible_bytes(out, 1u64, true) { return ret_i32(E_POINTER) }
+    if a.rdx == 0u64 { return ret_i32(E_INVALIDARG) }
+    let name = hstring_to_str(a.rdx)
+    let major = low_u16(a.r8)
+    let minor = low_u16(a.r9)
+    wr_u8(out, if contract_is_present(name, major, minor) { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn wintypes_dll_get_activation_factory(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let name = hstring_to_str(a.rcx)
+    if name == RC_API_INFORMATION {
+        let obj = alloc_obj(mut st, OKIND_API_INFO_FACTORY, [VT_FAC_NOTIMPL, VT_AI_STAT])
+        if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    let hr = Winrt1Host.ro_get_activation_factory(a.rcx, out)
+    ret_i32(if hr == S_OK { S_OK } else { CLASS_E_CLASSNOTAVAILABLE })
+}

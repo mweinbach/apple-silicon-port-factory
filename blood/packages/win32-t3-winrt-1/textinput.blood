@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_ui_core_textinput.rs
+// (excluding test module).
+// Derived from Wine 11.23 dlls/windows.ui.core.textinput/
+// (LGPL-2.1-or-later). Copyright the Wine project authors.
+
+/// `windows_ui_core_textinput.dll` (3 exports): `CoreInputView` (`1..4` +
+/// `IWeakReferenceSource`), `CoreInputViewOcclusion` empty `IVectorView` /
+/// `IIterable` / `IIterator`, `CoreTextServicesManager`, `CoreTextEditContext`,
+/// and lazy per-state singleton factories.
+namespace win32_t3_winrt_1
+
+pub fn ti_wr_resolve(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.r8
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let .Some(_) = read_guid_opt(a.rdx) else { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_TI_WEAK_REF)
+    let .Some(cid) = st.ti_weak_refs.lookup(base) else { return ret_i32(E_INVALIDARG) }
+    let .Some(ctrl) = st.ti_weak_ctrls.remove(cid) else { return ret_i32(S_OK) }
+    if ctrl.strong == 0u32 || ctrl.target == 0u64 {
+        st.ti_weak_ctrls.insert(cid, ctrl)
+        return ret_i32(S_OK)
+    }
+    let target = ctrl.target
+    st.ti_weak_ctrls.insert(cid, TiWeakCtrl {
+        strong: wrapping_add_u32(ctrl.strong, 1u32)
+        target
+    })
+    let hr = obj_qi(mut st, target, a.rdx, out)
+    let _ = obj_release(mut st, target)
+    ret_i32(hr)
+}
+
+pub fn occ_iter_cur(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_null_out(a.rdx)
+    ret_i32(E_BOUNDS)
+}
+
+pub fn occ_iter_get_many(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r9, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(a.r9, 0u32)
+    ret_i32(S_OK)
+}
+
+pub fn occ_vec_get_at(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_null_out(a.r8)
+    ret_i32(E_BOUNDS)
+}
+
+pub fn occ_vec_index_of(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 4u64, true) || !accessible_bytes(a.r9, 1u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    wr_u32(a.r8, 0u32)
+    wr_u8(a.r9, 0u8)
+    ret_i32(S_OK)
+}
+
+pub fn occ_vec_get_many(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let actual = a.arg(4u64)
+    if !accessible_bytes(actual, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(actual, 0u32)
+    ret_i32(S_OK)
+}
+
+pub fn occ_iterable_first(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let iter = alloc_obj(mut st, OKIND_OCC_ITER, [VT_OCC_ITER])
+    if iter == 0u64 {
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(a.rdx, iter)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `CoreInputView`
+// ---------------------------------------------------------------------------
+
+priv fn create_core_input_view(mut st: Winrt1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = alloc_obj(
+        mut st,
+        OKIND_CORE_INPUT_VIEW,
+        [VT_CIV1, VT_CIV2, VT_CIV3, VT_CIV4, VT_CIV_WSRC],
+    )
+    if base == 0u64 { return 0u64 }
+    let cid = st.next_weak_ctrl_id
+    st.next_weak_ctrl_id = wrapping_add_u32(cid, 1u32)
+    if st.next_weak_ctrl_id == 0u32 { st.next_weak_ctrl_id = 1u32 }
+    st.ti_weak_ctrls.insert(cid, TiWeakCtrl { strong: 1u32, target: base })
+    st.civs.insert(base, CoreInputViewRecord { ctrl_id: cid, events: [] })
+    base
+}
+
+pub fn civ_add_event(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_CORE_INPUT_VIEW)
+    if base == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(c) = st.civs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, hr) = append_event_req(mut st, move c.events, a.rdx, a.r8)
+    st.civs.insert(base, CoreInputViewRecord { ctrl_id: c.ctrl_id, events: move next })
+    ret_i32(hr)
+}
+
+pub fn civ_rem_event(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_CORE_INPUT_VIEW)
+    let .Some(c) = st.civs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, removed) = event_list_remove(move c.events, a.rdx.cast_signed())
+    st.civs.insert(base, CoreInputViewRecord { ctrl_id: c.ctrl_id, events: move next })
+    if removed != 0u64 { let _ = com_release(mut st, removed) }
+    ret_i32(S_OK)
+}
+
+pub fn civ_get_occlusions(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let vec = alloc_obj(mut st, OKIND_OCC_VEC, [VT_OCC_VEC, VT_OCC_ITERABLE])
+    if vec == 0u64 {
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    wr_u64(a.rdx, vec)
+    ret_i32(S_OK)
+}
+
+/// `ICoreInputView2::TryTransferXYFocusToPrimaryView(this, *const WinRtRect, dir, *mut u8)`.
+pub fn civ_try_transfer_xy(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r9, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(a.r9, 0u8)
+    ret_i32(S_OK)
+}
+
+pub fn civ_try_show_kind(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.r8, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(a.r8, 0u8)
+    ret_i32(S_OK)
+}
+
+pub fn civ_get_weak_ref(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(a.rdx, 0u64)
+    let base = resolve_obj_base(st, a.rcx, OKIND_CORE_INPUT_VIEW)
+    let .Some(c) = st.civs.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let cid = c.ctrl_id
+    let wr = alloc_obj(mut st, OKIND_TI_WEAK_REF, [VT_TI_WR])
+    if wr == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.ti_weak_refs.insert(wr, cid)
+    wr_u64(a.rdx, wr)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `CoreTextEditContext` & `CoreTextServicesManager`
+// ---------------------------------------------------------------------------
+
+pub fn ec_get_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    let s = ec.name.clone()
+    ret_i32(write_hstring_out(mut st, s, a.rdx, E_POINTER))
+}
+
+pub fn ec_put_name(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let s = hstring_to_str(a.rdx)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ec.name = move s
+    st.edit_contexts.insert(base, move ec)
+    ret_i32(S_OK)
+}
+
+pub fn ec_get_scope(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, ec.input_scope)
+    ret_i32(S_OK)
+}
+
+pub fn ec_put_scope(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ec.input_scope = low_u32(a.rdx).cast_signed()
+    st.edit_contexts.insert(base, move ec)
+    ret_i32(S_OK)
+}
+
+pub fn ec_get_ro(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 1u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_u8(a.rdx, if ec.is_read_only { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn ec_put_ro(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ec.is_read_only = low_u8(a.rdx) != 0u8
+    st.edit_contexts.insert(base, move ec)
+    ret_i32(S_OK)
+}
+
+pub fn ec_get_policy(st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 4u64, true) { return ret_i32(E_POINTER) }
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.get_view(base) else { return ret_i32(E_INVALIDARG) }
+    wr_i32(a.rdx, ec.display_policy)
+    ret_i32(S_OK)
+}
+
+pub fn ec_put_policy(mut st: Winrt1State, a: Win64Args) -> u64 {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    ec.display_policy = low_u32(a.rdx).cast_signed()
+    st.edit_contexts.insert(base, move ec)
+    ret_i32(S_OK)
+}
+
+pub fn ec_add_event(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, hr) = append_event_req(mut st, move ec.events, a.rdx, a.r8)
+    ec.events = move next
+    st.edit_contexts.insert(base, move ec)
+    ret_i32(hr)
+}
+
+pub fn ec_rem_event(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_EDIT_CONTEXT)
+    let .Some(ec) = st.edit_contexts.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, removed) = event_list_remove(move ec.events, a.rdx.cast_signed())
+    ec.events = move next
+    st.edit_contexts.insert(base, move ec)
+    if removed != 0u64 { let _ = com_release(mut st, removed) }
+    ret_i32(S_OK)
+}
+
+pub fn sm_get_input_lang(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let tag = Winrt1Host.system_locale_tag() ?? "en-US"
+    match Winrt1Host.create_language(tag) {
+        .Handled(r) => match r {
+            .Ok(lang) => {
+                wr_u64(out, lang)
+                ret_i32(S_OK)
+            }
+            .Err(hr) => ret_i32(hr)
+        }
+        .Unavailable => ret_i32(E_NOTIMPL)
+    }
+}
+
+pub fn sm_add_lang_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_TEXT_SVC_MGR)
+    let .Some(sm) = st.text_svc_mgrs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, hr) = append_event_req(mut st, move sm.events, a.rdx, a.r8)
+    st.text_svc_mgrs.insert(base, TextSvcMgrRecord { events: move next })
+    ret_i32(hr)
+}
+
+pub fn sm_rem_lang_changed(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let base = resolve_obj_base(st, a.rcx, OKIND_TEXT_SVC_MGR)
+    let .Some(sm) = st.text_svc_mgrs.remove(base) else { return ret_i32(E_INVALIDARG) }
+    let (next, removed) = event_list_remove(move sm.events, a.rdx.cast_signed())
+    st.text_svc_mgrs.insert(base, TextSvcMgrRecord { events: move next })
+    if removed != 0u64 { let _ = com_release(mut st, removed) }
+    ret_i32(S_OK)
+}
+
+pub fn sm_create_edit_ctx(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    if !accessible_bytes(a.rdx, 8u64, true) { return ret_i32(E_POINTER) }
+    let obj = alloc_obj(mut st, OKIND_EDIT_CONTEXT, [VT_EC])
+    if obj == 0u64 {
+        wr_u64(a.rdx, 0u64)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    st.edit_contexts.insert(obj, EditContextRecord {
+        name: ""
+        input_scope: 0i32
+        is_read_only: false
+        display_policy: 0i32
+        events: []
+    })
+    wr_u64(a.rdx, obj)
+    ret_i32(S_OK)
+}
+
+pub fn sf_get_for_current_view(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some(entry) = st.iface_to_obj.lookup(a.rcx) else { return ret_i32(E_INVALIDARG) }
+    if entry.kind == OKIND_CIV_FACTORY {
+        let obj = create_core_input_view(mut st)
+        if obj == 0u64 {
+            wr_u64(out, 0u64)
+            return ret_i32(E_OUTOFMEMORY)
+        }
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    if entry.kind == OKIND_CTSM_FACTORY {
+        let obj = alloc_obj(mut st, OKIND_TEXT_SVC_MGR, [VT_SM])
+        if obj == 0u64 {
+            wr_u64(out, 0u64)
+            return ret_i32(E_OUTOFMEMORY)
+        }
+        st.text_svc_mgrs.insert(obj, TextSvcMgrRecord { events: [] })
+        wr_u64(out, obj)
+        return ret_i32(S_OK)
+    }
+    ret_i32(E_INVALIDARG)
+}
+
+pub fn ti_dll_get_activation_factory(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rdx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let name = hstring_to_str(a.rcx)
+    if name == RC_CORE_INPUT_VIEW {
+        if st.civ_factory == 0u64 {
+            let obj = alloc_obj(mut st, OKIND_CIV_FACTORY, [VT_FAC_NOTIMPL, VT_SF_STAT])
+            if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            st.civ_factory = obj
+        }
+        let fac = st.civ_factory
+        let _ = obj_add_ref(mut st, fac)
+        wr_u64(out, fac)
+        return ret_i32(S_OK)
+    }
+    if name == RC_CORE_TEXT_SERVICES_MANAGER {
+        if st.ctsm_factory == 0u64 {
+            let obj = alloc_obj(mut st, OKIND_CTSM_FACTORY, [VT_FAC_NOTIMPL, VT_SF_STAT])
+            if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+            st.ctsm_factory = obj
+        }
+        let fac = st.ctsm_factory
+        let _ = obj_add_ref(mut st, fac)
+        wr_u64(out, fac)
+        return ret_i32(S_OK)
+    }
+    ret_i32(CLASS_E_CLASSNOTAVAILABLE)
+}

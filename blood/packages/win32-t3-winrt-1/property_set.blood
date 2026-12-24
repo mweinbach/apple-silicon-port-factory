@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/wintypes/property_set.rs.
+// WinRT property-set factories and transient `PS01` serializer implementing the
+// Windows SDK `rometadataresolution.h` and `windows.storage.streams.idl` ABI.
+
+/// `RoCreateNonAgilePropertySet`, `RoCreatePropertySetSerializer`, and the
+/// transient `PS01` `IPropertySetSerializer` encoder/decoder (sorted counted
+/// UTF-16LE keys and WinRT `PropertyType` values).
+namespace win32_t3_winrt_1
+
+priv const PS_NULL: u32 = 0xFFFF_FFFFu32
+priv const PS_MAX_ENTRIES: u64 = 65536u64
+priv const PS_ARRAY: u32 = 1024u32
+priv const PS_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+
+pub fn ro_create_non_agile_property_set(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rcx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    let owner = if current_is_apartment() {
+        PropOwner { mode: 1u8, id: current_owner(st) }
+    } else {
+        PropOwner { mode: 2u8, id: current_owner(st) }
+    }
+    let iface = create_property_set_for(mut st, owner)
+    if iface == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out, iface)
+    ret_i32(S_OK)
+}
+
+pub fn ro_create_property_set_serializer(
+    mut st: Winrt1State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let out = a.rcx
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    let obj = alloc_obj(mut st, OKIND_PROP_SET_SERIALIZER, [VT_PSS])
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u64(out, obj)
+    ret_i32(S_OK)
+}
+
+priv fn ps_layout(kind: u32) -> Result<(u64, u64), i32> {
+    let base = if kind >= PS_ARRAY { kind - PS_ARRAY } else { kind }
+    let width: u64 = match base {
+        1u32 | 11u32 => 1u64
+        2u32 | 3u32 | 10u32 => 2u64
+        4u32 | 5u32 | 8u32 => 4u64
+        6u32 | 7u32 | 9u32 | 12u32 | 14u32 | 15u32 | 17u32 | 18u32 => 8u64
+        16u32 | 19u32 => 16u64
+        13u32 => return .Err(E_NOTIMPL)
+        _ => return .Err(E_INVALIDARG)
+    }
+    let scalar: u64 = if base >= 1u32 && base <= 12u32 {
+        7u64 + base.to_u64()
+    } else if base == 16u32 {
+        20u64
+    } else if base == 14u32 {
+        21u64
+    } else if base == 15u32 {
+        22u64
+    } else {
+        6u64 + base.to_u64()
+    }
+    let slot = if kind < PS_ARRAY {
+        scalar
+    } else if base <= 12u32 {
+        scalar + 18u64
+    } else {
+        scalar + 19u64
+    }
+    .Ok((slot, width))
+}
+
+priv fn ps_reserve(buf: Vec<u8>, extra: u64) -> Result<(), i32> {
+    if extra > PS_LIMIT - buf.len() { return .Err(E_BOUNDS) }
+    .Ok(())
+}
+
+priv fn ps_push_bytes(mut buf: Vec<u8>, src: [u8]) -> Result<(), i32> {
+    match ps_reserve(buf, src.len()) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    for i in 0u64..src.len() { buf.push(src[i]) }
+    .Ok(())
+}
+
+priv fn ps_push_u32(mut buf: Vec<u8>, v: u32) -> Result<(), i32> {
+    match ps_reserve(buf, 4u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    push_u32_le(mut buf, v)
+    .Ok(())
+}
+
+priv fn ps_push_string(mut buf: Vec<u8>, s: str) -> Result<(), i32> {
+    let units = str_to_wunits(s)
+    if units.len() > PS_LIMIT / 2u64 { return .Err(E_BOUNDS) }
+    match ps_push_u32(mut buf, low_u32(units.len())) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    match ps_reserve(buf, units.len() * 2u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    for u in units.view_of() { push_u16_le(mut buf, u) }
+    .Ok(())
+}
+
+priv fn ps_take_string(mut st: Winrt1State, handle: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    let s = match checked_hstring(st, handle) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    delete_hstring(mut st, handle)
+    .Ok(s)
+}
+
+priv fn ps_checked_query(mut st: Winrt1State, obj: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    match validate_com_method(st, obj, 0u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let scratch = state_heap_alloc(mut st, 24u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(scratch, iid)
+    let out_va = scratch + 16u64
+    let hr = com_call_hr(mut st, obj, 0u64, [scratch, out_va])
+    let res = rd_u64(out_va)
+    state_heap_free(mut st, scratch)
+    if hr != S_OK || res == 0u64 {
+        return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    }
+    match validate_com_method(st, res, 2u64) {
+        .Ok(_) => .Ok(res)
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn ps_get(mut st: Winrt1State, value: u64, slot: u64, out: u64, items: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    let target = match validate_com_method(st, value, slot) { .Ok(t) => t, .Err(hr) => return .Err(hr) }
+    let hr = match invoke_fn(mut st, target, [value, out, items, 0u64, 0u64, 0u64, 0u64, 0u64]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+    if hr < 0i32 { .Err(hr) } else if hr == S_OK { .Ok(()) } else { .Err(E_FAIL) }
+}
+
+priv fn ps_encode_value(
+    mut st: Winrt1State,
+    mut buf: Vec<u8>,
+    obj: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let pv = match ps_checked_query(mut st, obj, IID_IPROPERTY_VALUE) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 {
+        let _ = com_release(mut st, pv)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = ps_encode_pv_inner(mut st, mut buf, pv, scratch)
+    state_heap_free(mut st, scratch)
+    let _ = com_release(mut st, pv)
+    res
+}
+
+priv fn ps_encode_pv_inner(
+    mut st: Winrt1State,
+    mut buf: Vec<u8>,
+    pv: u64,
+    scratch: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    wr_zero(scratch, 16u64)
+    match ps_get(mut st, pv, 6u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    let kind = rd_u32(scratch)
+    match ps_push_u32(mut buf, kind) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    if kind == 0u32 { return .Ok(()) }
+    let (slot, width) = match ps_layout(kind) { .Ok(lw) => lw, .Err(hr) => return .Err(hr) }
+    if kind < PS_ARRAY {
+        wr_zero(scratch, 16u64)
+        match ps_get(mut st, pv, slot, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+        if kind == 12u32 {
+            let s = match ps_take_string(mut st, rd_u64(scratch)) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+            return ps_push_string(mut buf, s)
+        }
+        let raw = rd_bytes(scratch, width)
+        return ps_push_bytes(mut buf, raw.view_of())
+    }
+    wr_zero(scratch, 16u64)
+    let count_va = scratch
+    let ptr_va = scratch + 8u64
+    match ps_get(mut st, pv, slot, count_va, ptr_va) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    let count = rd_u32(count_va)
+    let ptr = rd_u64(ptr_va)
+    if ptr == 0u64 {
+        return if count == 0u32 { ps_push_u32(mut buf, 0u32) } else { .Err(E_POINTER) }
+    }
+    let .Some(extent) = co_task_extent(st, ptr) else { return .Err(E_POINTER) }
+    let bytes = count.to_u64() * width
+    if bytes > extent || !accessible_bytes(ptr, bytes, false) {
+        free_co_task(mut st, ptr)
+        return .Err(E_POINTER)
+    }
+    if kind == PS_ARRAY + 12u32 {
+        let res = ps_push_u32(mut buf, count)
+        for i in 0u64..count.to_u64() {
+            let h = rd_u64(ptr + i * 8u64)
+            let taken = ps_take_string(mut st, h)
+            if res.is_ok() {
+                match taken {
+                    .Ok(s) => res = ps_push_string(mut buf, s)
+                    .Err(hr) => res = .Err(hr)
+                }
+            }
+        }
+        free_co_task(mut st, ptr)
+        return res
+    }
+    let r = ps_push_u32(mut buf, count)
+    if r.is_ok() {
+        let raw = rd_bytes(ptr, bytes)
+        r = ps_push_bytes(mut buf, raw.view_of())
+    }
+    free_co_task(mut st, ptr)
+    r
+}
+
+priv fn ps_encode(mut st: Winrt1State, set_va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    let snap = match pset_snapshot(mut st, set_va) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if snap.len() > PS_MAX_ENTRIES {
+        for e in snap.view_of() { if e.val != 0u64 { let _ = com_release(mut st, e.val) } }
+        return .Err(E_BOUNDS)
+    }
+    let keys: Vec<str> = Vec.with_capacity(snap.len())
+    let by_key: Map<str, u64> = Map.new()
+    for e in snap.view_of() {
+        keys.push(e.key.clone())
+        by_key.insert(e.key.clone(), e.val)
+    }
+    keys.sort_by { x, y => cmp_str_bytes(x, y) }
+    let dest: Vec<u8> = []
+    let err: Option<i32> = .None
+    // Magic "PS01"
+    dest.push(0x50u8); dest.push(0x53u8); dest.push(0x30u8); dest.push(0x31u8)
+    push_u32_le(mut dest, low_u32(keys.len()))
+    for k in keys.view_of() {
+        let val = by_key.lookup(k) ?? 0u64
+        if err.is_none() {
+            let r1 = ps_push_string(mut dest, k)
+            if r1 is .Err(hr) {
+                err = .Some(hr)
+            } else if val != 0u64 {
+                if ps_encode_value(mut st, mut dest, val) is .Err(hr) { err = .Some(hr) }
+            } else {
+                if ps_push_u32(mut dest, PS_NULL) is .Err(hr) { err = .Some(hr) }
+            }
+        }
+        if val != 0u64 { let _ = com_release(mut st, val) }
+    }
+    if err is .Some(hr) { .Err(hr) } else { .Ok(move dest) }
+}
+
+priv fn ps_read_buffer(mut st: Winrt1State, buffer_va: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    match Winrt1Host.read_buffer(buffer_va) {
+        .Handled(r) => return r
+        .Unavailable => {}
+    }
+    let obj = match ps_checked_query(mut st, buffer_va, IID_IBUFFER) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let access = match ps_checked_query(mut st, obj, IID_IBUFFER_BYTE_ACCESS) {
+        .Ok(p) => p
+        .Err(hr) => { let _ = com_release(mut st, obj); return .Err(hr) }
+    }
+    let scratch = state_heap_alloc(mut st, 16u64, true)
+    if scratch == 0u64 {
+        let _ = com_release(mut st, access)
+        let _ = com_release(mut st, obj)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let res = ps_read_buffer_inner(mut st, obj, access, scratch)
+    state_heap_free(mut st, scratch)
+    let _ = com_release(mut st, access)
+    let _ = com_release(mut st, obj)
+    res
+}
+
+priv fn ps_read_buffer_inner(
+    mut st: Winrt1State,
+    obj: u64,
+    access: u64,
+    scratch: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    wr_zero(scratch, 16u64)
+    match ps_get(mut st, obj, 6u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    let cap = rd_u32(scratch).to_u64()
+    wr_u32(scratch, 0u32)
+    match ps_get(mut st, obj, 7u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    let len = rd_u32(scratch).to_u64()
+    if len > cap || cap > PS_LIMIT { return .Err(E_INVALIDARG) }
+    if len == 0u64 { return .Ok([]) }
+    wr_u64(scratch, 0u64)
+    match ps_get(mut st, access, 3u64, scratch, 0u64) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    let ptr = rd_u64(scratch)
+    if !accessible_bytes(ptr, len, false) { return .Err(E_POINTER) }
+    .Ok(rd_bytes(ptr, len))
+}
+
+priv fn ps_read_u32(data: [u8], pos: u64) -> Result<(u32, u64), i32> {
+    if data.len() - pos < 4u64 { return .Err(E_INVALIDARG) }
+    .Ok((le_u32(data, pos), pos + 4u64))
+}
+
+priv fn ps_read_string(data: [u8], pos: u64) -> Result<(str, u64), i32> {
+    let (cnt, p1) = match ps_read_u32(data, pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let .Some(bytes) = checked_mul64(cnt.to_u64(), 2u64) else { return .Err(E_INVALIDARG) }
+    if data.len() - p1 < bytes { return .Err(E_INVALIDARG) }
+    let units: Vec<u16> = Vec.with_capacity(cnt.to_u64())
+    for i in 0u64..cnt.to_u64() {
+        let lo = data[p1 + i * 2u64].to_u16()
+        let hi = data[p1 + i * 2u64 + 1u64].to_u16()
+        units.push(lo | (hi << 8u16))
+    }
+    let .Some(s) = wunits_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
+    .Ok((s, p1 + bytes))
+}
+
+priv fn ps_make_prop_val(
+    mut st: Winrt1State,
+    kind: u32,
+    count: u32,
+    move raw: Vec<u8>,
+    move strings: Vec<str>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    match Winrt1Host.create_property_value(kind, count, raw.view_of(), strings.view_of()) {
+        .Handled(r) => return r
+        .Unavailable => {}
+    }
+    let pv = create_local_prop_val(mut st, kind, move raw, move strings)
+    if pv == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(pv) }
+}
+
+priv fn ps_decode_value(
+    mut st: Winrt1State,
+    data: [u8],
+    pos: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let (kind, p1) = match ps_read_u32(data, pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if kind == PS_NULL { return .Ok((0u64, p1)) }
+    if kind == 0u32 {
+        let pv = match ps_make_prop_val(mut st, 0u32, 0u32, [], []) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return .Ok((pv, p1))
+    }
+    let (_, width) = match ps_layout(kind) { .Ok(lw) => lw, .Err(hr) => return .Err(hr) }
+    let is_arr = kind >= PS_ARRAY
+    let base = if is_arr { kind - PS_ARRAY } else { kind }
+    let count: u64 = 1u64
+    let cur = p1
+    if is_arr {
+        let (c, p2) = match ps_read_u32(data, cur) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        count = c.to_u64()
+        cur = p2
+    }
+    if base == 12u32 {
+        if is_arr {
+            if count > (data.len() - cur) / 4u64 || count > PS_LIMIT / 24u64 {
+                return .Err(E_INVALIDARG)
+            }
+            let items: Vec<str> = Vec.with_capacity(count)
+            for _ in 0u64..count {
+                let (s, pn) = match ps_read_string(data, cur) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+                items.push(s)
+                cur = pn
+            }
+            let pv = match ps_make_prop_val(mut st, kind, low_u32(count), [], move items) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            return .Ok((pv, cur))
+        }
+        let (s, pn) = match ps_read_string(data, cur) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let pv = match ps_make_prop_val(mut st, kind, 1u32, [], [s]) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        return .Ok((pv, pn))
+    }
+    let .Some(total) = checked_mul64(count, width) else { return .Err(E_INVALIDARG) }
+    if data.len() - cur < total { return .Err(E_INVALIDARG) }
+    let raw: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        let b = data[cur + i]
+        if base == 11u32 && b > 1u8 { return .Err(E_INVALIDARG) }
+        raw.push(b)
+    }
+    let pv = match ps_make_prop_val(mut st, kind, low_u32(count), move raw, []) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok((pv, cur + total))
+}
+
+priv fn ps_decode(mut st: Winrt1State, data: [u8]) -> Result<Map<str, u64>, i32> needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    if data.len() < 8u64 { return .Err(E_INVALIDARG) }
+    if data[0] != 0x50u8 || data[1] != 0x53u8 || data[2] != 0x30u8 || data[3] != 0x31u8 {
+        return .Err(E_INVALIDARG)
+    }
+    let count = le_u32(data, 4u64).to_u64()
+    if count > PS_MAX_ENTRIES || count > (data.len() - 8u64) / 8u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let pos: u64 = 8u64
+    let out: Map<str, u64> = Map.new()
+    for _ in 0u64..count {
+        let (key, p1) = match ps_read_string(data, pos) {
+            .Ok(v) => v
+            .Err(hr) => { drop_map_com_vals_pub(mut st, move out); return .Err(hr) }
+        }
+        let (val, p2) = match ps_decode_value(mut st, data, p1) {
+            .Ok(v) => v
+            .Err(hr) => { drop_map_com_vals_pub(mut st, move out); return .Err(hr) }
+        }
+        if out.contains_str(key) {
+            if val != 0u64 { let _ = com_release(mut st, val) }
+            drop_map_com_vals_pub(mut st, move out)
+            return .Err(E_INVALIDARG)
+        }
+        out.insert(move key, val)
+        pos = p2
+    }
+    if pos != data.len() {
+        drop_map_com_vals_pub(mut st, move out)
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move out)
+}
+
+priv fn drop_map_com_vals_pub(mut st: Winrt1State, move m: Map<str, u64>) needs {
+    port_guest_mem.GuestMemSys, Winrt1Host
+} {
+    let ptrs: Vec<u64> = []
+    for v in m.values_view() { if v != 0u64 { ptrs.push(v) } }
+    for p in ptrs.view_of() { let _ = com_release(mut st, p) }
+}
+
+pub fn pss_serialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let set_va = a.rdx
+    let out = a.r8
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let bytes = match ps_encode(mut st, set_va) { .Ok(b) => b, .Err(hr) => return ret_i32(hr) }
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    let buf_res = match Winrt1Host.create_buffer(low_u32(bytes.len()), bytes.view_of()) {
+        .Handled(r) => r
+        .Unavailable => create_local_buffer(mut st, low_u32(bytes.len()), bytes.view_of())
+    }
+    match buf_res {
+        .Ok(bva) => { wr_u64(out, bva); ret_i32(S_OK) }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn pss_deserialize(mut st: Winrt1State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winrt1Host } {
+    let set_va = a.rdx
+    let buf_va = a.r8
+    if set_va == 0u64 || buf_va == 0u64 { return ret_i32(E_INVALIDARG) }
+    let bytes = match ps_read_buffer(mut st, buf_va) { .Ok(b) => b, .Err(hr) => return ret_i32(hr) }
+    let values = match ps_decode(mut st, bytes.view_of()) { .Ok(m) => m, .Err(hr) => return ret_i32(hr) }
+    match pset_replace(mut st, set_va, move values) {
+        .Ok(()) => ret_i32(S_OK)
+        .Err(hr) => ret_i32(hr)
+    }
+}
