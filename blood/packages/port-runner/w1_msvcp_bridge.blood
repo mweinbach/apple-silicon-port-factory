@@ -1,0 +1,465 @@
+/// Win64/XMM dispatch bridges for the Wave W1 ConcRT and MSVCP packages
+/// (`win32_concrt`, `win32_msvcp_streams`, `win32_msvcp_locale`,
+/// `win32_msvcp_facets`, `win32_msvcp_legacy`, `win32_msvcp_tables`).
+namespace port_runner
+
+priv fn raise_pending_cxx_or_seh(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_params: u32,
+    param0: u64,
+    object_va: u64,
+    throw_info_va: u64,
+    image_base: u64,
+    owns_object: bool,
+    raw_target_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let ea: [u64; 15] = [0u64; 15]
+    ea[0] = param0
+    ea[1] = object_va
+    ea[2] = throw_info_va
+    ea[3] = image_base
+    let nparams = if num_params > 4u32 { 4u32 } else { num_params }
+    let exc_addr = if code == win32_abi_core.CXX_EXCEPTION {
+        eh_inc_processing_throw(h)
+        if owns_object && object_va != 0u64 {
+            eh_register_owned_exception_object(h, object_va)
+        }
+        0u64
+    } else {
+        raw_target_va
+    }
+    provide { RunnerGuestDispatch(h) } {
+        dispatch_guest_exception_at(h, mut cpu, code, flags, nparams, ea, exc_addr)
+    }
+}
+
+priv fn raise_msvcp_pending_exc(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    pe: win32_msvcp.MsvcpPendingException,
+    raw_target_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    raise_pending_cxx_or_seh(
+        h, mut cpu,
+        pe.code, pe.flags, pe.num_params, pe.param0,
+        pe.object_va, pe.throw_info_va, pe.image_base, pe.owns_object,
+        raw_target_va,
+    )
+}
+
+priv fn raise_runtime_error_via_legacy(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    target: DispatchTarget,
+    raw_target_va: u64,
+    ver: u8,
+    kind: str,
+    msg: str,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if kind == "std::runtime_error" || kind == "runtime_error" {
+        if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.legacy) }) is .Some(.Some(lst)) {
+            let bytes = std.bytes.of_str(msg)
+            let msg_va = win32_crt.CrtAllocator.alloc(bytes.len() + 1u64, true)
+            let pe_opt: Option<win32_msvcp.MsvcpPendingException> = if msg_va != 0u64 {
+                let _ = (try port_guest_mem.write_from(msg_va, bytes.view_of())).is_ok()
+                let _ = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+                    win32_msvcp_legacy.ex_xruntime_error(mut lst, ver.to_u32(), msg_va)
+                }
+                let _ = win32_crt.CrtAllocator.free(msg_va)
+                lst.take_pending_exception()
+            } else {
+                .None
+            }
+            put_lazy_with(h, move lst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.legacy, sg_h) }
+            if move pe_opt is .Some(pe) {
+                return raise_msvcp_pending_exc(h, mut cpu, pe, raw_target_va)
+            }
+        }
+    }
+    let lbl = dispatch_target_label(target)
+    emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp throw $kind" })
+}
+
+priv fn dispatch_w1_concrt(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.concrt) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_concrt.ConcrtState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.concrt) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "concrt init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-concrt" })
+    }
+    let args = win32_msvcp.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let out_opt = provide { RunnerConcrtHost(share_runner_handle(h)) } {
+        win32_concrt.dispatch_va_with_host(mut st, win32_concrt.DISPATCH_BASE, win32_concrt.DISPATCH_STRIDE, va, args)
+    }
+    let pe_opt: Option<win32_msvcp.MsvcpPendingException> = if out_opt is .Some(.Throw { .. }) {
+        win32_concrt.take_pending_exception(mut st)
+    } else {
+        .None
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.concrt, sg_h) }
+    match move out_opt {
+        .Some(.Return(v)) => .Continue { rax: v }
+        .Some(.Throw { kind, msg }) => {
+            if move pe_opt is .Some(pe) {
+                return raise_msvcp_pending_exc(h, mut cpu, pe, raw_target_va)
+            }
+            let lbl = dispatch_target_label(target)
+            emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "concrt throw $kind" })
+        }
+        .Some(.Unsupported { symbol }) => {
+            log_unimpl_once(h, "concrt140.dll!$symbol", "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented concrt140.dll!$symbol" })
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_streams(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.streams) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_streams.MsvcpStreamsState.default_new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.streams) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams init failed" })
+            }
+            move s
+        }
+        .Busy => {
+            if win32_msvcp_streams.try_dispatch_stateless(va, rcx, rdx, r8) is .Some(v) {
+                return .Continue { rax: v }
+            }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+        }
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    let (xf0_lo, xf0_hi) = cpu.xmm_get(0u8)
+    let (xf1_lo, xf1_hi) = cpu.xmm_get(1u8)
+    let (xf2_lo, xf2_hi) = cpu.xmm_get(2u8)
+    frame.xmm[0] = xf0_lo
+    frame.xmm[1] = xf0_hi
+    frame.xmm[2] = xf1_lo
+    frame.xmm[3] = xf1_hi
+    frame.xmm[4] = xf2_lo
+    frame.xmm[5] = xf2_hi
+    let stack_args_va = std.u64.wrapping_add(rsp, 0x20u64)
+    let out_opt = provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
+        win32_msvcp_streams.dispatch_va_frame(mut st, va, mut frame, stack_args_va)
+    }
+    let pe_opt: Option<win32_msvcp_streams.StreamsPendingException> = if out_opt is .Some(.Throw { .. }) {
+        st.take_pending_exception()
+    } else {
+        .None
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.streams, sg_h) }
+    match move out_opt {
+        .Some(.Return(v)) => {
+            cpu.xmm_set(0u8, frame.xmm[0], frame.xmm[1])
+            .Continue { rax: v }
+        }
+        .Some(.Throw { kind, msg }) => {
+            if move pe_opt is .Some(pe) {
+                return raise_pending_cxx_or_seh(
+                    h, mut cpu,
+                    pe.code, pe.flags, pe.num_params, pe.param0,
+                    pe.object_va, pe.throw_info_va, pe.image_base, pe.owns_object,
+                    raw_target_va,
+                )
+            }
+            let lbl = dispatch_target_label(target)
+            emit_stderr_line("UNHANDLED_EXCEPTION $lbl ($kind: $msg)")
+            .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams throw $kind" })
+        }
+        .Some(.Unsupported { symbol }) => {
+            log_unimpl_once(h, "msvcp_streams!$symbol", "")
+            .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp_streams!$symbol" })
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_locale(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.locale) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_locale.MsvcpLocaleState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.locale) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-locale init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-locale" })
+    }
+    let args = win32_msvcp_locale.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let xmm = win32_msvcp_locale.Win64XmmArgs.new(x0)
+    let res_opt = provide { RunnerMsvcpLocaleHost(share_runner_handle(h)) } {
+        win32_msvcp_locale.dispatch_va_xmm_with_host(mut st, va, args, xmm)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.locale, sg_h) }
+    match move res_opt {
+        .Some(r) => match r.outcome {
+            .Return(v) => {
+                if r.returns_xmm0 {
+                    cpu.xmm_set(0u8, r.xmm0, 0u64)
+                    return .Continue { rax: 0u64 }
+                }
+                .Continue { rax: v }
+            }
+            .Throw { ver, kind, msg } => raise_runtime_error_via_legacy(h, mut cpu, target, raw_target_va, ver, kind, msg)
+            .Abort { ver: _, msg } => {
+                emit_stderr_line("MSVCP_ABORT: $msg")
+                mark_process_exiting(h)
+                .Stop(.Exit { code: win32_crt.CRT_ABORT_EXIT_CODE, reason: "msvcp abort: $msg" })
+            }
+            .Unsupported { symbol } => {
+                log_unimpl_once(h, "msvcp_locale!$symbol", "")
+                .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented msvcp_locale!$symbol" })
+            }
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_facets(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.facets) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_facets.MsvcpFacetsState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.facets) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-facets init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-facets" })
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    let (xf0_lo, xf0_hi) = cpu.xmm_get(0u8)
+    let (xf1_lo, xf1_hi) = cpu.xmm_get(1u8)
+    let (xf2_lo, xf2_hi) = cpu.xmm_get(2u8)
+    let (xf3_lo, xf3_hi) = cpu.xmm_get(3u8)
+    frame.xmm[0] = xf0_lo
+    frame.xmm[1] = xf0_hi
+    frame.xmm[2] = xf1_lo
+    frame.xmm[3] = xf1_hi
+    frame.xmm[4] = xf2_lo
+    frame.xmm[5] = xf2_hi
+    frame.xmm[6] = xf3_lo
+    frame.xmm[7] = xf3_hi
+    let stack_args_va = std.u64.wrapping_add(rsp, 0x20u64)
+    let res_opt = provide { RunnerMsvcpFacetsHost(share_runner_handle(h)) } {
+        win32_msvcp_facets.dispatch_frame(mut st, va, mut frame, stack_args_va)
+    }
+    let pt_opt: Option<win32_msvcp_facets.FacetsPendingThrow> = if res_opt is .Some(r) && r.has_throw {
+        win32_msvcp_facets.take_pending_throw(mut st)
+    } else {
+        .None
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.facets, sg_h) }
+    match res_opt {
+        .Some(r) => {
+            if r.has_throw {
+                if move pt_opt is .Some(pt) {
+                    return raise_runtime_error_via_legacy(h, mut cpu, target, raw_target_va, pt.ver, pt.kind, pt.msg)
+                }
+                return raise_runtime_error_via_legacy(h, mut cpu, target, raw_target_va, 140u8, "std::runtime_error", "facets error")
+            }
+            if r.returns_xmm0 {
+                let x0_out = if r.is_f32 { r.xmm0 & 0xFFFF_FFFFu64 } else { r.xmm0 }
+                cpu.xmm_set(0u8, x0_out, 0u64)
+            }
+            if r.returns_xmm1 {
+                let x1_out = if r.is_f32 { r.xmm1 & 0xFFFF_FFFFu64 } else { r.xmm1 }
+                cpu.xmm_set(1u8, x1_out, 0u64)
+            }
+            .Continue { rax: r.rax }
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_legacy(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.legacy) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_legacy.MsvcpLegacyState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.legacy) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-legacy init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" })
+    }
+    let args = win32_msvcp_legacy.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let xmm = win32_msvcp_legacy.Win64XmmArgs.new(x0, x1, x2, x3)
+    let res_opt = provide {
+        RunnerMsvcpLegacyHost(share_runner_handle(h)),
+        RunnerMsvcpFsHost(share_runner_handle(h)),
+    } {
+        win32_msvcp_legacy.dispatch_va_xmm_with_hooks(mut st, va, args, xmm)
+    }
+    let pe_opt: Option<win32_msvcp.MsvcpPendingException> = if res_opt is .Some(r) && r.thrown {
+        st.take_pending_exception()
+    } else {
+        .None
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.legacy, sg_h) }
+    match res_opt {
+        .Some(r) => {
+            if r.thrown {
+                if move pe_opt is .Some(pe) {
+                    return raise_msvcp_pending_exc(h, mut cpu, pe, raw_target_va)
+                }
+                let lbl = dispatch_target_label(target)
+                emit_stderr_line("UNHANDLED_EXCEPTION $lbl")
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-legacy throw" })
+            }
+            finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_tables(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    va: u64,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    // Canonical lock order: `tables` before `legacy`.
+    let tst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.tables) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_tables.MsvcpTablesState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.tables) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-tables init failed" })
+            }
+            move s
+        }
+        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-tables" })
+    }
+    let lst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.legacy) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcp_legacy.MsvcpLegacyState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.legacy) }
+                put_lazy_with(h, move tst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.tables, sg_h) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-legacy init failed" })
+            }
+            move s
+        }
+        .Busy => {
+            put_lazy_with(h, move tst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.tables, sg_h) }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" })
+        }
+    }
+    let args = win32_msvcp_legacy.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let xmm = win32_msvcp_legacy.Win64XmmArgs.new(x0, x1, x2, x3)
+    let res_opt = provide {
+        RunnerMsvcpLegacyHost(share_runner_handle(h)),
+        RunnerMsvcpTablesHost(share_runner_handle(h)),
+    } {
+        win32_msvcp_tables.dispatch_va_xmm_with_hooks(mut tst, mut lst, va, args, xmm)
+    }
+    let pe_opt: Option<win32_msvcp.MsvcpPendingException> = if res_opt is .Some(r) && r.thrown {
+        win32_msvcp_tables.take_pending_exception_or_legacy(mut tst, mut lst)
+    } else {
+        .None
+    }
+    put_lazy_with(h, move lst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.legacy, sg_h) }
+    put_lazy_with(h, move tst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.tables, sg_h) }
+    match res_opt {
+        .Some(r) => {
+            if r.unavailable {
+                let lbl = dispatch_target_label(target)
+                log_unimpl_once(h, lbl, "")
+                return .Stop(.Fault { exit_code: EXIT_UNIMPL, reason: "unimplemented $lbl" })
+            }
+            if r.thrown {
+                if move pe_opt is .Some(pe) {
+                    return raise_msvcp_pending_exc(h, mut cpu, pe, raw_target_va)
+                }
+                let lbl = dispatch_target_label(target)
+                emit_stderr_line("UNHANDLED_EXCEPTION $lbl")
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-tables throw" })
+            }
+            finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+        }
+        .None => finish_opt_u64(h, target, .None)
+    }
+}
+
+priv fn dispatch_w1_msvcp_target(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    raw_target_va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    match target {
+        .Concrt(va) => dispatch_w1_concrt(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        .MsvcpStreams(va) => dispatch_w1_msvcp_streams(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        .MsvcpLocale(va) => dispatch_w1_msvcp_locale(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, x0, mut cpu)
+        .MsvcpFacets(va) => dispatch_w1_msvcp_facets(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        .MsvcpLegacy(va) => dispatch_w1_msvcp_legacy(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .MsvcpTables(va) => dispatch_w1_msvcp_tables(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        _ => finish_opt_u64(h, target, .None)
+    }
+}

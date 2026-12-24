@@ -949,6 +949,7 @@ priv struct SharedMeta {
     interp_arm64: bool
     msvcp_meta_lo: u64
     msvcp_meta_hi: u64
+    w1_meta: W1MetaRanges
     sdk_version_page: win32_d3d12_com.SdkVersionPage
     type_info_vftable_page: (u64, u64)
     eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
@@ -5433,6 +5434,20 @@ priv fn dispatch_crt_call_body(
     if try_dispatch_crt_fs(h, id, args) is .Some(rax_val) {
         return .Continue { rax: rax_val }
     }
+    if id == win32_crt.EXP_ALIGNED_FREE {
+        if w1_try_aligned_free(h, args.rcx) {
+            return .Continue { rax: 0u64 }
+        }
+    }
+    if id == win32_crt.EXP_FREE_LOCALE {
+        if w1_try_free_locale(h, args.rcx) {
+            return .Continue { rax: 0u64 }
+        }
+    }
+    if id == win32_crt.EXP_TZSET {
+        w1_on_tzset(h, cpu.mxcsr())
+        return .Continue { rax: 0u64 }
+    }
     // Dispatch SEH/EH/setjmp/raise outside `SLOT_CRT` so guest exception filters,
     // `__finally` blocks, and signal handlers can freely call `signal()` or other CRT APIs.
     if id == win32_crt.EXP_C_SPECIFIC_HANDLER {
@@ -5487,6 +5502,29 @@ priv fn dispatch_crt_call_body(
         }
         let oc = win32_crt.crt_raise(mut crt, sig)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        return apply_crt_outcome(h, mut cpu, id, oc)
+    }
+    if id == win32_crt.EXP_PURECALL {
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+            emit_stderr_line("error: re-entrant ucrtbase.dll!_purecall while CrtState unavailable")
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt!_purecall" })
+        }
+        let handler = win32_crt.crt_get_purecall_handler(crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        if handler != 0u64 {
+            if invoke_guest_callback(h, handler, 0u64, 0u64, 0u64, 0u64).is_err() {
+                let ps = meta_get_pending(h)
+                if !(ps is .None) {
+                    meta_clear_pending(h)
+                    return .Stop(move ps)
+                }
+            }
+        }
+        let .Some(crt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+            return .Stop(.Exit { code: win32_crt.CRT_ABORT_EXIT_CODE, reason: "_purecall" })
+        }
+        let oc = win32_crt.crt_abort(mut crt2)
+        put_slot_with(h, SLOT_CRT, move crt2) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         return apply_crt_outcome(h, mut cpu, id, oc)
     }
 
@@ -6034,13 +6072,6 @@ priv fn call_guest_com_method(
     invoke_guest_callback(h, fn_va, this_va, a1, a2, a3)
 }
 
-priv fn is_msvcp_meta_thunk_va(h: RunnerHandle, va: u64) -> bool {
-    let (lo, hi) = std.sync.Shared.with(h.inner) { ri =>
-        (ri.atomics.msvcp_meta_lo, ri.atomics.msvcp_meta_hi)
-    }
-    lo != 0u64 && va >= lo && va < hi && ((va - lo) % win32_msvcp.META_THUNK_STRIDE) == 0u64
-}
-
 priv fn dispatch_runner_synth(
     h: RunnerHandle,
     slot: u32,
@@ -6172,8 +6203,8 @@ priv fn dispatch_host_call(
     let target = match resolve_dispatch_va(resolved_va) {
         .Some(t) => t
         .None => {
-            if is_msvcp_meta_thunk_va(h, resolved_va) {
-                DispatchTarget.Msvcp(resolved_va)
+            if resolve_slab_meta_thunk_va(h, resolved_va) is .Some(mt) {
+                mt
             } else {
                 let hex = win32_abi_core.format_hex_u64(target_va)
                 emit_stderr_line("UNIMPLEMENTED unknown_host_target!$hex")
@@ -9499,6 +9530,7 @@ priv fn make_empty_meta(
         interp_arm64: false
         msvcp_meta_lo: 0u64
         msvcp_meta_hi: 0u64
+        w1_meta: empty_w1_meta_ranges()
         sdk_version_page: win32_d3d12_com.SdkVersionPage.default()
         type_info_vftable_page: (0u64, 0u64)
         eh_catch_plans: Map.new()
@@ -10404,6 +10436,18 @@ priv fn run_config_inner(
         let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut ms)
         msvcp_opt = .Some(move ms)
     }
+    let w1_bundle = create_and_register_w1(
+        pa_range,
+        mut mapper.registry,
+        mut crt_opt,
+        crt_data.view_of(),
+        msvcp_data.view_of(),
+        type_info_vftable_page.0,
+        eff_cpus,
+    )
+    defer destroy_w1_init_bundle(mut w1_bundle)
+    reg_summary.total_dlls = mapper.registry.dll_count()
+    reg_summary.total_builtins = mapper.registry.builtin_count()
     log_verbose(
         verbose,
         "registered builtins: dlls=${reg_summary.total_dlls} entries=${reg_summary.total_builtins} (ntdll=${reg_summary.ntdll_count} k32=${reg_summary.kernel32_count} crt=${reg_summary.crt_entries} winmm=${reg_summary.winmm_count} uga=${reg_summary.uga_count} ws2=${reg_summary.ws2_direct_count} reg=${reg_summary.registry_count} com=${reg_summary.com_shell_entries})",
@@ -10433,9 +10477,11 @@ priv fn run_config_inner(
             }
         }
     }
-    register_mapper_builtin_exports_full(
-        mut mapper, fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
+    let builtin_lists = build_builtin_export_lists(
+        fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
     )
+    append_w1_mapper_exports(mut builtin_lists, mapper.registry, w1_bundle.data_entries.view_of(), pa_range)
+    flush_builtin_export_lists(mut mapper, mut builtin_lists)
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
     let boot_ns = std.sys.Clock.now()
@@ -10708,6 +10754,7 @@ priv fn run_config_inner(
     meta.interp_arm64 = env.interp_arm64
     meta.msvcp_meta_lo = msvcp_meta_lo
     meta.msvcp_meta_hi = msvcp_meta_hi
+    meta.w1_meta = w1_bundle.meta
     meta.sdk_version_page = sdk_version_page
     sdk_version_page = win32_d3d12_com.SdkVersionPage.default()
     meta.type_info_vftable_page = type_info_vftable_page
@@ -10720,6 +10767,7 @@ priv fn run_config_inner(
         }
         meta.hook_dirty = true
     }
+    push_w1_hook_vas(mut meta, w1_bundle.meta, w1_bundle.legacy_ver_end)
     meta.v8_jitless = env.v8_jitless ?? match target_opt {
         .Some(t) => t.manifest.v8_jitless ?? false
         .None => false
@@ -10766,7 +10814,7 @@ priv fn run_config_inner(
         .Some(move ws2_state),
         .Some(move registry_state),
         .Some(move com_state),
-        new_ext_states(std.mem.take(mut msvcp_opt)),
+        new_ext_states_with_w1(std.mem.take(mut msvcp_opt), std.mem.replace(mut w1_bundle, empty_w1_init_bundle())),
         move aot_rt_init,
         .Some(move mapper),
         move meta,

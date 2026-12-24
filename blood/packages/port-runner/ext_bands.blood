@@ -259,7 +259,7 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.Input(va))
             }
         }
-        _ => {}
+        _ => return resolve_w1_dispatch_va(va)
     }
     .None
 }
@@ -467,7 +467,7 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
             }
             fmt_pkg_va("opengl32.dll", va)
         }
-        _ => "<unknown>"
+        other => w1_dispatch_target_label(other)
     }
 }
 
@@ -502,10 +502,25 @@ priv fn register_ext_builtin_bands(
     if !win32_shell_misc.register_exports(mut reg) {
         fail BandRegisterError { message: "failed to register win32-shell-misc exports" }
     }
-    // Mirror shcore IStream_{Write,Reset,Size} onto shlwapi.dll (with canonical ordinals 212..214).
+    // Mirror shcore stream & COM helpers onto shlwapi.dll (with canonical fixed ordinals).
+    let sh_cms = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_SH_CREATE_MEM_STREAM.to_u64() * BAND_STRIDE
+    let sh_iar = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_ATOMIC_RELEASE.to_u64() * BAND_STRIDE
+    let sh_iqs = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_QUERY_SERVICE.to_u64() * BAND_STRIDE
+    let ist_rd = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_READ.to_u64() * BAND_STRIDE
+    let sh_is = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_SET.to_u64() * BAND_STRIDE
     let ist_w = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_WRITE.to_u64() * BAND_STRIDE
     let ist_r = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_RESET.to_u64() * BAND_STRIDE
     let ist_s = win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_SIZE.to_u64() * BAND_STRIDE
+    reg.register_export("shlwapi.dll", .Name("SHCreateMemStream"), .FnPtr(sh_cms))
+    reg.register_export("shlwapi.dll", .Ordinal(12u16), .FnPtr(sh_cms))
+    reg.register_export("shlwapi.dll", .Name("IUnknown_AtomicRelease"), .FnPtr(sh_iar))
+    reg.register_export("shlwapi.dll", .Ordinal(169u16), .FnPtr(sh_iar))
+    reg.register_export("shlwapi.dll", .Name("IUnknown_QueryService"), .FnPtr(sh_iqs))
+    reg.register_export("shlwapi.dll", .Ordinal(176u16), .FnPtr(sh_iqs))
+    reg.register_export("shlwapi.dll", .Name("IStream_Read"), .FnPtr(ist_rd))
+    reg.register_export("shlwapi.dll", .Ordinal(184u16), .FnPtr(ist_rd))
+    reg.register_export("shlwapi.dll", .Name("IUnknown_Set"), .FnPtr(sh_is))
+    reg.register_export("shlwapi.dll", .Ordinal(199u16), .FnPtr(sh_is))
     reg.register_export("shlwapi.dll", .Name("IStream_Write"), .FnPtr(ist_w))
     reg.register_export("shlwapi.dll", .Ordinal(212u16), .FnPtr(ist_w))
     reg.register_export("shlwapi.dll", .Name("IStream_Reset"), .FnPtr(ist_r))
@@ -658,6 +673,11 @@ priv fn append_ext_mapper_exports(
     }
 
     // 10. win32-shell-misc (preserves fixed ordinals & ordinal-only exports)
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("SHCreateMemStream"), [12u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_SH_CREATE_MEM_STREAM.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IUnknown_AtomicRelease"), [169u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_ATOMIC_RELEASE.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IUnknown_QueryService"), [176u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_QUERY_SERVICE.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Read"), [184u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_READ.to_u64() * s))
+    append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IUnknown_Set"), [199u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_SET.to_u64() * s))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Write"), [212u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_WRITE.to_u64() * s))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Reset"), [213u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_RESET.to_u64() * s))
     append_builtin_export(mut lists, "shlwapi.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some("IStream_Size"), [214u16], win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_ISTREAM_SIZE.to_u64() * s))
@@ -819,6 +839,7 @@ priv fn append_ext_mapper_exports(
 
     // 23. win32-d3dcompiler
     let _ = append_named_slice(mut lists, "d3dcompiler_47.dll", win32_d3dcompiler.D3DCOMPILER_EXPORT_NAMES, win32_d3dcompiler.DISPATCH_BASE, 0u64, s)
+    append_d3dcompiler_legacy_mapper_exports(mut lists)
 
     // 24. win32-bink2
     let _ = append_named_slice(mut lists, "bink2w64.dll", win32_bink2.EXPORT_NAMES, win32_bink2.DISPATCH_BASE, 0u64, s)
@@ -846,6 +867,7 @@ priv fn append_ext_mapper_exports(
         win32_d3dx.D3DXOF_EXPORT_BASE_INDEX,
         s,
     )
+    append_d3dx_legacy_mapper_exports(mut lists)
 
     // 26. win32-gpu-vendor
     let gv_idx = append_named_slice(mut lists, "dstorage.dll", win32_gpu_vendor.DSTORAGE_EXPORT_NAMES, win32_gpu_vendor.DISPATCH_BASE, 0u64, s)
@@ -1096,6 +1118,7 @@ priv fn push_ext_dispatch_vas(mut out: Vec<u64>) {
     push_aligned_range(mut out, win32_vulkan.DISPATCH_BASE, win32_vulkan.DISPATCH_END, s)
     push_aligned_range(mut out, win32_d3d9.DISPATCH_BASE, win32_d3d9.DISPATCH_END, s)
     push_aligned_range(mut out, win32_opengl32.DISPATCH_BASE, win32_opengl32.DISPATCH_END, s)
+    push_w1_dispatch_vas(mut out)
 }
 
 /// True iff `dll` (case-insensitive) belongs to a wired builtin DLL.

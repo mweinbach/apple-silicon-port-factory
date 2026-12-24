@@ -1,0 +1,869 @@
+/// Host service layers for the Wave W1 ConcRT and MSVCP packages
+/// (`ConcrtHost`, `MsvcpStreamHost`, `MsvcpLocaleHost`, `MsvcpFacetsHost`,
+/// `MsvcpLegacyHost`, `MsvcpFsHost`, `MsvcpTablesHost`).
+///
+/// Strict acyclic lock order:
+/// - `w1.tables -> w1.legacy -> w1.concrt`
+/// - `w1.locale -> w1.facets`
+/// - Any of the above -> `SLOT_CRT -> h.crt_files -> SLOT_K32 -> SLOT_NT`.
+namespace port_runner
+
+priv const W1_ERR_CALL_NOT_IMPL: u32 = 120u32
+
+priv fn w1_call_guest8_opt(
+    h: RunnerHandle,
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if fn_va == 0u64 { return .None }
+    let args: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+    invoke_guest_callback_args(h, fn_va, args).ok()
+}
+
+priv fn w1_call_guest8_stream(
+    h: RunnerHandle,
+    fn_va: u64,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } fails { win32_msvcp_streams.StreamCallbackError } {
+    if fn_va == 0u64 { fail .NullTarget }
+    let args: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+    match invoke_guest_callback_args(h, fn_va, args) {
+        .Ok(v) => v
+        .Err(code) => fail .Fault { code }
+    }
+}
+
+priv fn w1_cpu_mask(h: RunnerHandle) -> u64 {
+    let n = runner_cpu_count(h)
+    if n == 0u32 { 1u64 } else if n >= 64u32 { std.u64.MAX } else { (1u64 << n) - 1u64 }
+}
+
+priv layer RunnerConcrtHost(
+    move h: RunnerHandle,
+): win32_concrt.ConcrtHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { win32_crt.CrtAllocator.alloc(bytes, zero) }
+    fn heap_free(ptr: u64) -> bool { win32_crt.CrtAllocator.free(ptr) }
+
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { win32_msvcp.CallbackError } {
+        if fn_va == 0u64 { fail .Unavailable }
+        match invoke_guest_callback(h, fn_va, rcx, rdx, r8, r9) {
+            .Ok(v) => v
+            .Err(_) => fail .Unavailable
+        }
+    }
+
+    fn is_callable(va: u64) -> bool { va != 0u64 }
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr != 0u64 && (len == 0u64 || addr <= std.u64.MAX - len)
+    }
+    fn queue_work(_proc_va: u64, _data_va: u64) -> win32_concrt.WorkSubmit { .Unavailable }
+    fn spawn_worker(_entry_va: u64, _arg: u64, _stack_size: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn wait_multiple_events(_events_va: u64, _count: u64, _wait_all: bool, _timeout_ms: u32) -> Option<u64> { .None }
+    fn create_timer_queue() -> u64 { 0u64 }
+    fn create_timer(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn set_timer(_timer: u64, _elapse_ms: u32, _period_ms: u32) -> bool { false }
+    fn close_timer(_timer: u64) {}
+    fn etw_register(_ctrl_va: u64, _provider_va: u64, _classes_va: u64, _class_count: u32) -> u64 { 0u64 }
+    fn etw_unregister(_reg_handle: u64) -> u32 { 50u32 }
+    fn etw_trace_event(_session: u64, _record_va: u64, _len: u64) {}
+    fn etw_query_node(_node_va: u64) -> (u64, u32, u8) { (0u64, 0u32, 0u8) }
+    fn output_debug_string_w(wstr_va: u64) {
+        if w1_read_guest_cstr_opt(wstr_va, true) is .Some(s) { emit_stderr_line(s) }
+    }
+    fn current_processor() -> u32 { 0u32 }
+    fn active_processor_mask() -> u64 { w1_cpu_mask(h) }
+    fn process_affinity_mask() -> u64 { w1_cpu_mask(h) }
+    fn expand_process_affinity(_mask: u64) -> bool { false }
+    fn get_thread_affinity() -> u64 { w1_cpu_mask(h) }
+    fn set_thread_affinity(_mask: u64) {}
+    fn yield_thread() { let _ = win32_ntdll.nt_yield_execution() }
+    fn flush_write_buffers() { port_guest_mem.fence(.SeqCst) }
+}
+
+priv layer RunnerMsvcpStreamHost(
+    move h: RunnerHandle,
+): win32_msvcp_streams.MsvcpStreamHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { win32_crt.CrtAllocator.alloc(bytes, zero) }
+    fn heap_free(ptr: u64) -> bool { win32_crt.CrtAllocator.free(ptr) }
+    fn heap_size(_ptr: u64) -> u64 { 0u64 }
+
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> u64 fails { win32_msvcp_streams.StreamCallbackError } {
+        w1_call_guest8_stream(h, fn_va, a0, a1, a2, a3, a4, a5, a6, a7)?
+    }
+
+    fn uncaught_exceptions() -> u32 { w1_crt_uncaught_exceptions(h) }
+    fn iob_func(fd: u32) -> u64 { w1_crt_iob_func(h, fd) }
+
+    fn sopen(path_va: u64, flags: i32, _share: i32, _pmode: i32) -> i32 {
+        let (fd, err) = do_open(h, path_va, flags, .Narrow)
+        if fd < 0i32 { set_runner_errno(h, err) }
+        fd
+    }
+    fn wsopen(path_va: u64, flags: i32, _share: i32, _pmode: i32) -> i32 {
+        let (fd, err) = do_open(h, path_va, flags, .Wide)
+        if fd < 0i32 { set_runner_errno(h, err) }
+        fd
+    }
+    fn fdopen(fd: i32, _mode_va: u64) -> u64 { wrap_fd_as_stream(h, fd) }
+    fn close_fd(fd: i32) -> i32 {
+        let (rc, err) = with_crt_files(h) { mut tbl => close_fd_locked(h, mut tbl, fd) }
+        if rc < 0i32 { set_runner_errno(h, err) }
+        rc
+    }
+    fn fclose(fp: u64) -> i32 {
+        let (rc, err, managed) = w1_crt_close_stream(h, fp)
+        if !managed { return -1i32 }
+        if rc < 0i32 { set_runner_errno(h, err) }
+        rc
+    }
+    fn fflush(fp: u64) -> i32 {
+        if fp == 0u64 {
+            let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
+            let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR)
+            return 0i32
+        }
+        if is_managed_stream(h, fp) { return 0i32 }
+        if fp == w1_crt_iob_func(h, 1u32) { let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT); return 0i32 }
+        if fp == w1_crt_iob_func(h, 2u32) { let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR); return 0i32 }
+        0i32
+    }
+    fn fgetc(fp: u64) -> i32 {
+        match w1_crt_stream_getc(h, fp) {
+            .Handled(v) => if v == 0xFFFF_FFFFu64 { -1i32 } else { v.to_i32() }
+            _ => -1i32
+        }
+    }
+    fn fputc(ch: i32, fp: u64) -> i32 {
+        let b = (ch & 0xFFi32).to_u8()
+        if is_managed_stream(h, fp) {
+            let one: [u8; 1] = [b]
+            let (ok, _) = stream_write_host_bytes(h, fp, one)
+            return if ok { b.to_i32() } else { -1i32 }
+        }
+        if fp == w1_crt_iob_func(h, 1u32) {
+            let one: [u8; 1] = [b]
+            let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, one)
+            return b.to_i32()
+        }
+        if fp == w1_crt_iob_func(h, 2u32) {
+            let one: [u8; 1] = [b]
+            let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDERR, one)
+            return b.to_i32()
+        }
+        -1i32
+    }
+    fn ungetc(ch: i32, fp: u64) -> i32 {
+        if ch < 0i32 { return -1i32 }
+        let b = (ch & 0xFFi32).to_u8()
+        let ok = with_crt_files(h) { mut tbl =>
+            let .Some(st) = tbl.streams.lookup(fp) else { return false }
+            crt_stream_push_unget(mut tbl, fp, b)
+            let ns = st
+            ns.eof = false
+            tbl.streams.insert(fp, ns)
+            true
+        }
+        if ok { b.to_i32() } else { -1i32 }
+    }
+    fn fgetwc(fp: u64) -> u16 {
+        match w1_crt_stream_getwc(h, fp) {
+            .Handled(v) => (v & 0xFFFFu64).to_u16()
+            _ => {
+                let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0xFFFFu16 }
+                let wc = win32_crt.crt_fgetwc(mut crt, fp)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                wc
+            }
+        }
+    }
+    fn fputwc(ch: u16, fp: u64) -> u16 {
+        if is_managed_stream(h, fp) {
+            let one: [u8; 1] = [(ch & 0xFFu16).to_u8()]
+            let (ok, _) = stream_write_host_bytes(h, fp, one)
+            return if ok { ch } else { 0xFFFFu16 }
+        }
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0xFFFFu16 }
+        let wc = win32_crt.crt_fputwc(mut crt, ch, fp)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        wc
+    }
+    fn ungetwc(ch: u16, fp: u64) -> u16 {
+        if ch == 0xFFFFu16 { return 0xFFFFu16 }
+        let ok = with_crt_files(h) { mut tbl =>
+            let .Some(st) = tbl.streams.lookup(fp) else { return false }
+            crt_stream_push_unget_w(mut tbl, fp, ch)
+            let ns = st
+            ns.eof = false
+            tbl.streams.insert(fp, ns)
+            true
+        }
+        if ok { ch } else { 0xFFFFu16 }
+    }
+    fn fread(dst: u64, size: u64, count: u64, fp: u64) -> u64 {
+        if size == 0u64 || count == 0u64 { return 0u64 }
+        if (try std.u64.checked_mul(size, count)) is .Ok(total) {
+            if w1_crt_stream_read(h, fp, dst, total) is .Handled(got) { return got / size }
+        }
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0u64 }
+        let n = win32_crt.crt_fread(mut crt, dst, size, count, fp)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        n
+    }
+    fn fwrite(src: u64, size: u64, count: u64, fp: u64) -> u64 {
+        if size == 0u64 || count == 0u64 { return 0u64 }
+        if (try std.u64.checked_mul(size, count)) is .Ok(total) {
+            if w1_crt_stream_write(h, fp, src, total) is .Handled(wrote) { return wrote / size }
+        }
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0u64 }
+        let n = win32_crt.crt_fwrite(mut crt, src, size, count, fp)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        n
+    }
+    fn fseeki64(fp: u64, off: i64, origin: i32) -> i32 {
+        match w1_crt_stream_seek64(h, fp, off, origin) {
+            .Handled(_) => 0i32
+            .Error(e) => { set_runner_errno(h, e); -1i32 }
+            .NotManaged => -1i32
+        }
+    }
+    fn ftelli64(fp: u64) -> i64 {
+        match w1_crt_stream_tell64(h, fp) {
+            .Handled(p) => p.cast_signed()
+            .Error(e) => { set_runner_errno(h, e); -1i64 }
+            .NotManaged => -1i64
+        }
+    }
+    fn fgetpos(fp: u64, pos_va: u64) -> i32 {
+        if pos_va == 0u64 { set_runner_errno(h, win32_crt.EINVAL); return -1i32 }
+        match w1_crt_stream_tell64(h, fp) {
+            .Handled(p) => { port_guest_mem.GuestMemSys.wr_u64(pos_va, p); 0i32 }
+            _ => -1i32
+        }
+    }
+    fn setvbuf(fp: u64, _buf: u64, _mode: i32, _size: u64) -> i32 {
+        if fp == 0u64 { -1i32 } else { 0i32 }
+    }
+    fn lock_file(_fp: u64) {}
+    fn unlock_file(_fp: u64) {}
+    fn get_stream_buffer_pointers(_fp: u64, _f: u64, _n: u64, _c: u64) -> i32 { -1i32 }
+    fn errno_get() -> i32 { w1_crt_get_errno(h) }
+    fn errno_set(val: i32) { set_runner_errno(h, val) }
+}
+
+priv layer RunnerMsvcpFacetsHost(
+    move h: RunnerHandle,
+): win32_msvcp_facets.MsvcpFacetsHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_guest(fn_va: u64, args: [u64; 9]) -> Option<u64> {
+        if fn_va == 0u64 { return .None }
+        invoke_guest_callback_args(h, fn_va, args).ok()
+    }
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { win32_crt.CrtAllocator.alloc(bytes, zero) }
+    fn heap_free(ptr: u64) -> bool { win32_crt.CrtAllocator.free(ptr) }
+    fn try_get_errno() -> Option<i32> { .Some(w1_crt_get_errno(h)) }
+    fn try_set_errno(code: i32) -> bool { set_runner_errno(h, code); true }
+    fn localeconv_va() -> u64 { w1_crt_localeconv(h) }
+    fn lc_codepage() -> u32 { 0u32 }
+    fn get_days(_wide: bool) -> u64 { 0u64 }
+    fn get_months(_wide: bool) -> u64 { 0u64 }
+    fn get_dateorder() -> Option<i32> { .None }
+    fn global_locimp() -> u64 { 0u64 }
+    fn is_valid_locale_name(name: [u8]) -> bool {
+        name.is_empty() || (name.len() == 1u64 && name[0] == 'C')
+    }
+    fn decode_cp(_codepage: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+}
+
+priv fn w1_make_external_facet(
+    h: RunnerHandle,
+    ver: u8,
+    family: u8,
+    kind: u8,
+    src_loc_va: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let fst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.facets) }) {
+        .Ready(s) => move s
+        .Init => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.facets) }
+            return .None
+        }
+        .Busy => return .None
+    }
+    let slot = win32_crt.CrtAllocator.alloc(8u64, true)
+    if slot == 0u64 {
+        put_lazy_with(h, move fst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.facets, sg_h) }
+        return .Some(0u64)
+    }
+    let handled = provide { RunnerMsvcpFacetsHost(share_runner_handle(h)) } {
+        match family {
+            win32_msvcp_locale.EXT_FACET_NUM_GET => {
+                let _ = win32_msvcp_facets.numeric_getcat(mut fst, ver, kind, false, slot, src_loc_va)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_NUM_PUT => {
+                let _ = win32_msvcp_facets.numeric_getcat(mut fst, ver, kind, true, slot, src_loc_va)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_MONEY_GET => {
+                let _ = win32_msvcp_facets.money_get_getcat(mut fst, ver, kind, slot)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_MONEY_PUT => {
+                let _ = win32_msvcp_facets.money_put_getcat(mut fst, ver, kind, slot)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_MONEYPUNCT => {
+                let _ = win32_msvcp_facets.money_getcat(mut fst, ver, kind, false, slot, src_loc_va)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_MONEYPUNCT_INTL => {
+                let _ = win32_msvcp_facets.money_getcat(mut fst, ver, kind, true, slot, src_loc_va)
+                true
+            }
+            win32_msvcp_locale.EXT_FACET_TIME_GET => {
+                let _ = win32_msvcp_facets.time_get_getcat(mut fst, ver, kind, slot, src_loc_va)
+                true
+            }
+            _ => false
+        }
+    }
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(slot)
+    let _ = win32_crt.CrtAllocator.free(slot)
+    put_lazy_with(h, move fst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.facets, sg_h) }
+    if handled { .Some(ptr) } else { .None }
+}
+
+priv layer RunnerMsvcpLocaleHost(
+    move h: RunnerHandle,
+): win32_msvcp_locale.MsvcpLocaleHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { win32_crt.CrtAllocator.alloc(bytes, zero) }
+    fn heap_realloc(ptr: u64, new_size: u64, _zero: bool) -> u64 {
+        if ptr == 0u64 { win32_crt.CrtAllocator.alloc(new_size, false) } else { win32_crt.CrtAllocator.realloc(ptr, new_size) }
+    }
+    fn heap_free(ptr: u64) -> bool { win32_crt.CrtAllocator.free(ptr) }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        w1_call_guest8_opt(h, fn_va, a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+    fn get_errno() -> i32 { w1_crt_get_errno(h) }
+    fn set_errno(code: i32) { set_runner_errno(h, code) }
+    fn setlocale(category: i32, name_va: u64) -> Option<u64> {
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .None }
+        let p = win32_crt.crt_setlocale(mut crt, category, name_va)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        .Some(p)
+    }
+    fn lc_codepage() -> Option<u32> { .None }
+    fn lc_collate_cp() -> Option<u32> { .None }
+    fn mb_cur_max() -> Option<u32> { .None }
+    fn is_c_locale() -> Option<bool> { .None }
+    fn lc_lcid(_category: u32) -> Option<u32> { .None }
+    fn lc_locale_name(_category: u32) -> Option<u64> { .None }
+    fn pctype_ptr() -> Option<u64> { .None }
+    fn localeconv_ptr() -> Option<u64> {
+        let p = w1_crt_localeconv(h)
+        if p != 0u64 { .Some(p) } else { .None }
+    }
+    fn ismbblead(_b: u32) -> Option<bool> { .None }
+    fn valid_cp(_page: u32) -> Option<bool> { .None }
+    fn is_dbcs_lead_byte(_page: u32, _b: u8) -> Option<bool> { .None }
+    fn decode_cp(_page: u32, _src: [u8], _strict: bool) -> Option<Vec<u16>> { .None }
+    fn encode_cp(_page: u32, _wc: u16) -> Option<Vec<u8>> { .None }
+    fn ctype1_wide(_ch: u16) -> Option<u16> { .None }
+    fn case_map_wide(_page: u32, _locale_va: u64, _ch: u16, _upper: bool) -> Option<u16> { .None }
+    fn crt_getdays(_wide: bool) -> Option<u64> { .None }
+    fn crt_getmonths(_wide: bool) -> Option<u64> { .None }
+    fn crt_gettnames(_ver: u8, _wide: bool) -> Option<u64> { .None }
+    fn crt_getdateorder() -> Option<i32> { .None }
+    fn set_crt_new_handler(wrapper_va: u64) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            let _ = win32_crt.crt_set_new_handler(mut crt, wrapper_va)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        }
+    }
+    fn register_atexit(fn_va: u64) -> bool {
+        if fn_va == 0u64 { return false }
+        with_meta(h) { mut m => m.crt_atexit.push(fn_va) }
+        true
+    }
+    fn register_vc80_wrapup(fn_va: u64) -> bool {
+        if fn_va == 0u64 { return false }
+        with_meta(h) { mut m => m.crt_atexit.push(fn_va) }
+        true
+    }
+    fn write_stderr(text_va: u64, newline: bool) {
+        if w1_read_guest_cstr_opt(text_va, false) is .Some(s) {
+            if newline {
+                emit_stderr_line(s)
+            } else {
+                let _ = win32_crt.CrtStdio.write(win32_crt.STREAM_STDERR, std.bytes.of_str(s).view_of())
+            }
+        }
+    }
+    fn wfsopen(name_va: u64, mode_va: u64, _share: i32) -> Option<u64> {
+        let (fp, _) = do_fopen(h, name_va, mode_va, .Wide)
+        .Some(fp)
+    }
+    fn current_canceling() -> Option<bool> { .None }
+    fn make_external_facet(ver: u8, family: u8, kind: u8, src_loc_va: u64) -> Option<u64> {
+        w1_make_external_facet(h, ver, family, kind, src_loc_va)
+    }
+    fn filebuf_install_cvt(_ver: u8, _buf_va: u64, _cvt_va: u64, _noconv: bool) -> bool { false }
+    fn compare_wide(_locale_va: u64, _a: [u16], _b: [u16]) -> Option<i32> { .None }
+    fn sortkey_wide(_locale_va: u64, _src: [u16]) -> Option<Vec<u8>> { .None }
+    fn format_time(_ver: u8, _wide: bool, _names_va: u64, _tm_va: u64, _spec: u8, _modifier: u8) -> Option<Vec<u16>> { .None }
+}
+
+priv layer RunnerMsvcpLegacyHost(
+    move h: RunnerHandle,
+): win32_msvcp_legacy.MsvcpLegacyHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { win32_crt.CrtAllocator.alloc(bytes, zero) }
+    fn heap_free(ptr: u64) -> bool { win32_crt.CrtAllocator.free(ptr) }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { win32_msvcp.CallbackError } {
+        if fn_va == 0u64 { fail .Unavailable }
+        match invoke_guest_callback(h, fn_va, rcx, rdx, r8, r9) {
+            .Ok(v) => v
+            .Err(_) => fail .Unavailable
+        }
+    }
+    fn register_atexit(callback_va: u64) -> bool {
+        if callback_va == 0u64 { return false }
+        with_meta(h) { mut m => m.crt_atexit.push(callback_va) }
+        true
+    }
+    fn get_errno() -> i32 { w1_crt_get_errno(h) }
+    fn set_errno(err: i32) { set_runner_errno(h, err) }
+    fn raise_fp_except(_flags: u32) {}
+    fn invalid_parameter() {}
+    fn decimal_point() -> u8 { '.' }
+    fn spawn_thread(entry_va: u64, arg: u64) -> Option<(u64, u32)> {
+        if entry_va == 0u64 { return .None }
+        let req = win32_kernel32.SpawnThreadRequest {
+            security_attrs_va: 0u64
+            stack_size: 0u64
+            start_va: entry_va
+            param: arg
+            flags: 0u32
+            thread_id_out_va: 0u64
+        }
+        let th = spawn_guest_thread(h, req)
+        if th == 0u64 { return .None }
+        let tid = with_meta(h) { mut m =>
+            match m.threads.get_cloned(th) {
+                .Some(info) => info.tid
+                .None => 0u32
+            }
+        }
+        .Some((th, tid))
+    }
+    fn current_exception_record() -> u64 {
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0u64 }
+        let va = match win32_crt.crt_cxx_peek_active_exception(crt) {
+            .Some(a) => a.exc_rec_va
+            .None => 0u64
+        }
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        va
+    }
+    fn uncaught_exceptions() -> u32 { w1_crt_uncaught_exceptions(h) }
+    fn resolve_image_base(va: u64) -> u64 {
+        let crt_base = if va != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+                let b = win32_crt.crt_resolve_module_base(crt, va)
+                put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+                b
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        eh_resolve_module_base_for_addr(h, va, crt_base)
+    }
+    fn copy_cxx_object(_record_va: u64) -> Option<u64> { .None }
+    fn destruct_cxx_object(_record_va: u64) {}
+    fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u64 { 0u64 }
+    fn init_critical_section_ex(cs_va: u64, spin_count: u32, flags: u32) -> bool {
+        if cs_va == 0u64 { return false }
+        let _ = win32_kernel32.initialize_critical_section_ex(cs_va, spin_count, flags)
+        true
+    }
+    fn create_tp_work(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
+    fn submit_tp_work(_work: u64) -> bool { false }
+    fn close_tp_work(_work: u64) {}
+    fn lockit_lock(_kind: i32) {}
+    fn lockit_unlock(_kind: i32) {}
+    fn local_iana_zone() -> Option<str> { .Some("UTC") }
+    fn local_tz_info(_sys_ms: i64) -> Option<(i32, i32, str)> { .None }
+    fn current_codepage() -> u32 { 0u32 }
+    fn current_collate_cp() -> u32 { 0u32 }
+    fn current_locale_name(_category: u32) -> u64 { 0u64 }
+    fn get_locale_info_ex(_l: u64, _t: u32, _o: u64, _c: i32) -> i32 { 0i32 }
+    fn compare_string_ex(_l: u64, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
+    fn compare_string_a(_l: u32, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn compare_string_w(_l: u32, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
+    fn lcmap_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn create_locale_vc10(_page: u32) -> u64 { 0u64 }
+    fn free_locale_vc10(_locale_va: u64) {}
+    fn xtime_get_ticks() -> i64 { std.i64.div_floor(w1_now_unix_ns(), 100i64) }
+    fn flush_standard(_version: u32, _wide: bool) {
+        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
+        let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDERR)
+    }
+    fn yield_thread() { let _ = win32_ntdll.nt_yield_execution() }
+}
+
+priv layer RunnerMsvcpFsHost(
+    move h: RunnerHandle,
+): win32_msvcp_legacy.MsvcpFsHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn get_file_attributes_ex(path: [u16]) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsAttrData> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let info = scratch + CRT_SCRATCH_P2
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.get_file_attributes_ex_w(nt, scratch + CRT_SCRATCH_P1, 0u32, info)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { return .Err(if werr != 0u32 { werr } else { 2u32 }) }
+            let attrs = port_guest_mem.GuestMemSys.rd_u32(info)
+            let hi = port_guest_mem.GuestMemSys.rd_u32(info + 28u64).to_u64()
+            let lo = port_guest_mem.GuestMemSys.rd_u32(info + 32u64).to_u64()
+            .Ok(win32_msvcp_legacy.FsAttrData { attributes: attrs, size: (hi << 32u32) | lo })
+        }
+    }
+
+    fn set_file_attributes(path: [u16], attributes: u32) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.set_file_attributes_w(nt, scratch + CRT_SCRATCH_P1, attributes)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 2u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn probe_local_pipe(_path: [u16]) -> win32_msvcp_legacy.FsResult<()> { .Err(W1_ERR_CALL_NOT_IMPL) }
+
+    fn get_disk_free_space(_path: [u16]) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsSpaceInfo> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            let ok = win32_kernel32.get_disk_free_space_ex_w(scratch + CRT_SCRATCH_OUT, scratch + CRT_SCRATCH_OUT + 8u64, scratch + CRT_SCRATCH_OUT + 16u64)
+            if ok == 0u32 { return .Err(win32_rt_base.tls_get_last_error()) }
+            .Ok(win32_msvcp_legacy.FsSpaceInfo {
+                available: port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT)
+                total: port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT + 8u64)
+                free: port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT + 16u64)
+            })
+        }
+    }
+
+    fn get_hard_link_count(_path: [u16]) -> win32_msvcp_legacy.FsResult<u64> { .Err(W1_ERR_CALL_NOT_IMPL) }
+    fn get_file_identity(_path: [u16], _backup_semantics: bool) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsFileId> { .Err(W1_ERR_CALL_NOT_IMPL) }
+
+    fn get_last_write_time_ft(path: [u16]) -> win32_msvcp_legacy.FsResult<u64> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let info = scratch + CRT_SCRATCH_P2
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.get_file_attributes_ex_w(nt, scratch + CRT_SCRATCH_P1, 0u32, info)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { return .Err(if werr != 0u32 { werr } else { 2u32 }) }
+            let lo = port_guest_mem.GuestMemSys.rd_u32(info + 20u64).to_u64()
+            let hi = port_guest_mem.GuestMemSys.rd_u32(info + 24u64).to_u64()
+            .Ok((hi << 32u32) | lo)
+        }
+    }
+
+    fn set_last_write_time_ft(_path: [u16], _filetime: u64) -> win32_msvcp_legacy.FsResult<u64> { .Err(W1_ERR_CALL_NOT_IMPL) }
+
+    fn get_current_directory() -> win32_msvcp_legacy.FsResult<Vec<u16>> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let max_u = (CRT_SCRATCH_PATH_CAP / 2u64).to_u32()
+            let n = win32_kernel32.get_current_directory_w(nt, max_u, scratch + CRT_SCRATCH_P1)
+            let werr = if n == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if n == 0u32 || n >= max_u { return .Err(if werr != 0u32 { werr } else { 2u32 }) }
+            .Ok(w1_read_utf16z(scratch + CRT_SCRATCH_P1, n.to_u64()))
+        }
+    }
+
+    fn set_current_directory(path: [u16]) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.set_current_directory_w(mut nt, scratch + CRT_SCRATCH_P1)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 3u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn get_temp_path() -> win32_msvcp_legacy.FsResult<Vec<u16>> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .Err(21u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return .Err(21u32)
+            }
+            let max_u = (CRT_SCRATCH_PATH_CAP / 2u64).to_u32()
+            let n = win32_kernel32.get_temp_path_w(k32, nt, max_u, scratch + CRT_SCRATCH_P1)
+            let werr = if n == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if n == 0u32 || n >= max_u { return .Err(if werr != 0u32 { werr } else { 2u32 }) }
+            .Ok(w1_read_utf16z(scratch + CRT_SCRATCH_P1, n.to_u64()))
+        }
+    }
+
+    fn create_directory(path: [u16]) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.create_directory_w(nt, scratch + CRT_SCRATCH_P1, 0u64)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 5u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn remove_directory(path: [u16]) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.remove_directory_w(nt, scratch + CRT_SCRATCH_P1)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 2u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn delete_file(path: [u16]) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.delete_file_w(nt, scratch + CRT_SCRATCH_P1)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 2u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn move_file_copy_allowed(src: [u16], dst: [u16]) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, src) { return .Err(87u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P2, dst) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.move_file_ex_w(nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, 3u32)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 2u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn copy_file(src: [u16], dst: [u16], fail_if_exists: bool) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, src) { return .Err(87u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P2, dst) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.copy_file_w(nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, if fail_if_exists { 1u32 } else { 0u32 })
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { .Err(if werr != 0u32 { werr } else { 2u32 }) } else { .Ok(()) }
+        }
+    }
+
+    fn create_hard_link(_new_name: [u16], _existing: [u16]) -> win32_msvcp_legacy.FsResult<()> { .Err(W1_ERR_CALL_NOT_IMPL) }
+    fn create_symbolic_link(_new_name: [u16], _target: [u16]) -> win32_msvcp_legacy.FsResult<()> { .Err(W1_ERR_CALL_NOT_IMPL) }
+
+    fn resize_file(path: [u16], size: u64) -> win32_msvcp_legacy.FsResult<()> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .Err(21u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return .Err(21u32)
+            }
+            let kh = win32_kernel32.create_file_w(mut k32, mut nt, scratch + CRT_SCRATCH_P1, W32_GENERIC_WRITE, W32_SHARE_ALL, 0u64, W32_OPEN_EXISTING, W32_ATTR_NORMAL, 0u64)
+            let ok = false
+            let werr: u32 = 2u32
+            if kh != W32_INVALID_HANDLE {
+                if win32_kernel32.set_file_pointer_ex(mut k32, mut nt, kh, size.cast_signed(), scratch + CRT_SCRATCH_OUT, W32_FILE_BEGIN) != 0u32 {
+                    ok = win32_kernel32.set_end_of_file(mut k32, mut nt, kh) != 0u32
+                }
+                if !ok { werr = win32_rt_base.tls_get_last_error() }
+                let _ = win32_kernel32.close_handle(mut nt, kh)
+            } else {
+                werr = win32_rt_base.tls_get_last_error()
+            }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if ok { .Ok(()) } else { .Err(if werr != 0u32 { werr } else { 5u32 }) }
+        }
+    }
+
+    fn find_first_file(directory: [u16]) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsFindOpen> {
+        let pat: Vec<u16> = Vec.with_capacity(directory.len() + 2u64)
+        for u in directory { pat.push(u) }
+        if !pat.is_empty() && pat[pat.len() - 1u64] != 92u16 && pat[pat.len() - 1u64] != 47u16 {
+            pat.push(92u16)
+        }
+        pat.push(42u16)
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, pat.view_of()) { return .Err(87u32) }
+            let out = scratch + CRT_SCRATCH_P2
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .Err(21u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return .Err(21u32)
+            }
+            let fh = win32_kernel32.find_first_file_w(mut k32, nt, scratch + CRT_SCRATCH_P1, out)
+            let werr = if fh == W32_INVALID_HANDLE { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if fh == W32_INVALID_HANDLE { return .Err(if werr != 0u32 { werr } else { 2u32 }) }
+            .Ok(win32_msvcp_legacy.FsFindOpen {
+                handle: fh
+                first: win32_msvcp_legacy.FsDirEntry {
+                    attributes: port_guest_mem.GuestMemSys.rd_u32(out)
+                    name_utf16: w1_read_utf16z(out + 44u64, 260u64)
+                }
+            })
+        }
+    }
+
+    fn find_next_file(handle: u64) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsDirEntry> {
+        with_crt_files(h) { mut tbl =>
+            let scratch = ensure_crt_scratch(mut tbl)
+            if scratch == 0u64 { return .Err(8u32) }
+            let out = scratch + CRT_SCRATCH_P2
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .Err(21u32) }
+            let ok = win32_kernel32.find_next_file_w(mut k32, handle, out)
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if ok == 0u32 { return .Err(if werr != 0u32 { werr } else { 18u32 }) }
+            .Ok(win32_msvcp_legacy.FsDirEntry {
+                attributes: port_guest_mem.GuestMemSys.rd_u32(out)
+                name_utf16: w1_read_utf16z(out + 44u64, 260u64)
+            })
+        }
+    }
+
+    fn find_close(handle: u64) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let _ = win32_kernel32.find_close(mut k32, handle)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        }
+    }
+}
+
+priv layer RunnerMsvcpTablesHost(
+    move h: RunnerHandle,
+): win32_msvcp_tables.MsvcpTablesHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn queue_ctor_100(this_va: u64, item_size: u64) -> Option<u64> {
+        let cst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.concrt) }) {
+            .Ready(s) => move s
+            .Init => {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.concrt) }
+                return .None
+            }
+            .Busy => return .None
+        }
+        let r = provide { RunnerConcrtHost(share_runner_handle(h)) } {
+            win32_concrt.queue_ctor_100(mut cst, this_va, item_size)
+        }
+        put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.concrt, sg_h) }
+        .Some(r)
+    }
+
+    fn agent_vc10_ctor_scheduler(this_va: u64, sched_va: u64) -> Option<u64> {
+        let cst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.concrt) }) {
+            .Ready(s) => move s
+            .Init => {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.concrt) }
+                return .None
+            }
+            .Busy => return .None
+        }
+        let r = win32_concrt.agent_vc10_ctor_scheduler(mut cst, this_va, sched_va)
+        put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.concrt, sg_h) }
+        .Some(r)
+    }
+
+    fn agent_vc10_status_port(this_va: u64) -> Option<u64> {
+        let cst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.concrt) }) {
+            .Ready(s) => move s
+            .Init => {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.concrt) }
+                return .None
+            }
+            .Busy => return .None
+        }
+        let r = provide { RunnerConcrtHost(share_runner_handle(h)) } {
+            win32_concrt.agent_vc10_status_port(mut cst, this_va)
+        }
+        put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.concrt, sg_h) }
+        .Some(r)
+    }
+
+    fn mbrtowc(dst_va: u64, in_va: u64, n: u64, state_va: u64) -> Option<u64> {
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return .None }
+        let r = provide { RunnerUcrtIoHost(share_runner_handle(h)) } {
+            win32_ucrt_io.ucrt_mbrtowc(mut crt, dst_va, in_va, n, state_va)
+        }
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        .Some(r)
+    }
+
+    fn set_errno(err: i32) { set_runner_errno(h, err) }
+}

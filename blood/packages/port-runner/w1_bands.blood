@@ -1,0 +1,986 @@
+/// Wave W0 (`wsock32.dll` 46 direct forwards, `d3dx`/`d3dcompiler` legacy
+/// mapper aliases) and Wave W1 dispatch band resolution, labeling, eager
+/// state initialization, ordered `DllRegistry` population, slab `META_THUNK`
+/// classification, and O(N) synthetic PE export publishing.
+namespace port_runner
+
+/// Exact 46 direct `wsock32.dll -> ws2_32.dll` forwards with fixed `wsock32`
+/// ordinals (note `#10/#11/#12` differ from `ws2_32.dll`: `wsock32` assigns
+/// `inet_addr`/`inet_ntoa`/`ioctlsocket`). Excludes `#7`/`#21` (IPv4 option
+/// wrappers) and `#1140..#1142` (`mswsock` extension exports).
+pub const WSOCK32_DIRECT_FORWARDS: [(u16, str); 46] = [
+    (1u16, "accept")
+    (2u16, "bind")
+    (3u16, "closesocket")
+    (4u16, "connect")
+    (5u16, "getpeername")
+    (6u16, "getsockname")
+    (8u16, "htonl")
+    (9u16, "htons")
+    (10u16, "inet_addr")
+    (11u16, "inet_ntoa")
+    (12u16, "ioctlsocket")
+    (13u16, "listen")
+    (14u16, "ntohl")
+    (15u16, "ntohs")
+    (16u16, "recv")
+    (17u16, "recvfrom")
+    (18u16, "select")
+    (19u16, "send")
+    (20u16, "sendto")
+    (22u16, "shutdown")
+    (23u16, "socket")
+    (51u16, "gethostbyaddr")
+    (52u16, "gethostbyname")
+    (53u16, "getprotobyname")
+    (54u16, "getprotobynumber")
+    (55u16, "getservbyname")
+    (56u16, "getservbyport")
+    (57u16, "gethostname")
+    (101u16, "WSAAsyncSelect")
+    (102u16, "WSAAsyncGetHostByAddr")
+    (103u16, "WSAAsyncGetHostByName")
+    (104u16, "WSAAsyncGetProtoByNumber")
+    (105u16, "WSAAsyncGetProtoByName")
+    (106u16, "WSAAsyncGetServByPort")
+    (107u16, "WSAAsyncGetServByName")
+    (108u16, "WSACancelAsyncRequest")
+    (109u16, "WSASetBlockingHook")
+    (110u16, "WSAUnhookBlockingHook")
+    (111u16, "WSAGetLastError")
+    (112u16, "WSASetLastError")
+    (113u16, "WSACancelBlockingCall")
+    (114u16, "WSAIsBlocking")
+    (115u16, "WSAStartup")
+    (116u16, "WSACleanup")
+    (151u16, "__WSAFDIsSet")
+    (500u16, "WEP")
+]
+
+priv fn register_wsock32_forwards(mut reg: win32_abi_core.DllRegistry) {
+    for entry in WSOCK32_DIRECT_FORWARDS {
+        let ord = entry.0
+        let name = entry.1
+        reg.register_export(
+            "wsock32.dll",
+            .Name(name.clone()),
+            .Forward { dll: "ws2_32.dll", key: .Name(name.clone()) },
+        )
+        reg.register_export(
+            "wsock32.dll",
+            .Ordinal(ord),
+            .Forward { dll: "ws2_32.dll", key: .Name(name.clone()) },
+        )
+    }
+}
+
+priv fn append_wsock32_mapper_exports(mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>) {
+    let ws2_by_name: Map<str, u64> = Map.new()
+    for i in 0u64..win32_ws2.ALL_SLOT_COUNT {
+        let id = i.to_u32()
+        if win32_ws2.export_entry(id) is .Some(e) && !e.is_extension_only {
+            ws2_by_name.insert(e.name.clone(), ws2_slot_va(id))
+        }
+    }
+    for entry in WSOCK32_DIRECT_FORWARDS {
+        let ord = entry.0
+        let name = entry.1
+        if ws2_by_name.lookup(name) is .Some(va) {
+            append_builtin_export(
+                mut lists,
+                "wsock32.dll",
+                port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va),
+            )
+        }
+    }
+}
+
+priv fn append_d3dcompiler_legacy_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+) {
+    let reflect_va = win32_d3dcompiler.DISPATCH_BASE
+        + win32_d3dcompiler.EXP_D3D_REFLECT.to_u64() * BAND_STRIDE
+    for dll in [
+        "d3dcompiler_33.dll",
+        "d3dcompiler_34.dll",
+        "d3dcompiler_35.dll",
+        "d3dcompiler_36.dll",
+        "d3dcompiler_37.dll",
+        "d3dcompiler_38.dll",
+        "d3dcompiler_39.dll",
+    ] {
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code("D3DReflectCode", reflect_va))
+    }
+    for dll in [
+        "d3dcompiler_40.dll",
+        "d3dcompiler_41.dll",
+        "d3dcompiler_42.dll",
+        "d3dcompiler_43.dll",
+        "d3dcompiler_46.dll",
+    ] {
+        append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code("D3DReflect", reflect_va))
+    }
+}
+
+priv fn append_d3dx_legacy_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+) {
+    for name in [
+        "D3DXCreateEffect",
+        "D3DXCreateEffectEx",
+        "D3DXCreateEffectFromFileA",
+        "D3DXCreateEffectFromFileExA",
+        "D3DXCreateEffectFromFileExW",
+        "D3DXCreateEffectFromFileW",
+        "D3DXCreateEffectFromResourceA",
+        "D3DXCreateEffectFromResourceExA",
+        "D3DXCreateEffectFromResourceExW",
+        "D3DXCreateEffectFromResourceW",
+    ] {
+        if win32_d3dx.export_id_by_name(name) is .Some(id) {
+            let va = win32_d3dx.DISPATCH_BASE + id.to_u64() * BAND_STRIDE
+            append_builtin_export(mut lists, "d3dx9_36.dll", port_builtin_pe.ImageExport.code(name, va))
+            append_builtin_export(mut lists, "d3dx9_25.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    for name in [
+        "D3DX10CreateEffectFromFileA",
+        "D3DX10CreateEffectFromFileW",
+        "D3DX10CreateEffectFromMemory",
+        "D3DX10CreateEffectFromResourceA",
+        "D3DX10CreateEffectFromResourceW",
+    ] {
+        if win32_d3dx.export_id_by_name(name) is .Some(id) {
+            let va = win32_d3dx.DISPATCH_BASE + id.to_u64() * BAND_STRIDE
+            append_builtin_export(mut lists, "d3dx10_37.dll", port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    for i in 0u64..win32_d3dx.LEGACY_EXPORT_COUNT {
+        let name = win32_d3dx.LEGACY_EXPORT_NAMES[i]
+        let .Some(va) = win32_d3dx.legacy_export_token(i) else { continue }
+        let dll = if i < 7u64 {
+            "d3dx9_41.dll"
+        } else if i < 9u64 {
+            "d3dx10_37.dll"
+        } else if i == 9u64 {
+            "d3dx10_39.dll"
+        } else {
+            "d3dx9_24.dll"
+        }
+        if i == 7u64 {
+            append_builtin_export(
+                mut lists,
+                "d3dx10_37.dll",
+                port_builtin_pe.ImageExport.code_with_ordinals(
+                    .Some(name.clone()),
+                    [win32_d3dx.D3DX10_CREATE_REDUCTION_ORDINAL],
+                    va,
+                ),
+            )
+        } else {
+            append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+}
+
+priv fn resolve_w1_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    let hi = va & EXT_BAND_MASK
+    match hi {
+        0xFFFF_434F_4E00_0000u64 => {
+            if win32_concrt.is_dispatch_va(va) { return .Some(.Concrt(va)) }
+        }
+        0xFFFF_4352_4400_0000u64 => {
+            if win32_crtdll.is_dispatch_va(va) { return .Some(.Crtdll(va)) }
+        }
+        0xFFFF_4D53_4600_0000u64 => {
+            if win32_msvcp_facets.is_dispatch_va(va) { return .Some(.MsvcpFacets(va)) }
+        }
+        0xFFFF_4D53_4700_0000u64 => {
+            if win32_msvcp_legacy.is_dispatch_va(va) { return .Some(.MsvcpLegacy(va)) }
+        }
+        0xFFFF_4D53_4C00_0000u64 => {
+            if win32_msvcp_locale.is_any_token(va) { return .Some(.MsvcpLocale(va)) }
+        }
+        0xFFFF_4D53_5200_0000u64 => {
+            if win32_msvcrt_ext.is_dispatch_va(va) { return .Some(.MsvcrtExt(va)) }
+        }
+        0xFFFF_4D53_5300_0000u64 => {
+            if win32_msvcp_streams.is_dispatch_va(va) { return .Some(.MsvcpStreams(va)) }
+        }
+        0xFFFF_4D53_5400_0000u64 => {
+            if win32_msvcp_tables.is_dispatch_va(va) { return .Some(.MsvcpTables(va)) }
+        }
+        0xFFFF_5543_4900_0000u64 => {
+            if in_aligned_range(va, win32_ucrt_io.DISPATCH_BASE, win32_ucrt_io.DISPATCH_END, BAND_STRIDE) {
+                return .Some(.UcrtIo(va))
+            }
+        }
+        0xFFFF_5543_5300_0000u64 => {
+            if in_aligned_range(va, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.DISPATCH_END, BAND_STRIDE) {
+                return .Some(.UcrtSys(va))
+            }
+        }
+        0xFFFF_554E_4900_0000u64 => {
+            if win32_unicows.is_dispatch_va(va) { return .Some(.Unicows(va)) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn w1_dispatch_target_label(target: DispatchTarget) -> str {
+    let s = BAND_STRIDE
+    match target {
+        .Unicows(va) => {
+            if win32_unicows.export_id_from_va(win32_unicows.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_unicows.export_name_by_id(id) ?? "#$id"
+                return "unicows.dll!$n"
+            }
+            fmt_pkg_va("unicows.dll", va)
+        }
+        .Crtdll(va) => {
+            if win32_crtdll.export_id_from_va(win32_crtdll.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_crtdll.export_name_by_id(id) ?? "#$id"
+                return "crtdll.dll!$n"
+            }
+            fmt_pkg_va("crtdll.dll", va)
+        }
+        .UcrtIo(va) => {
+            if band_slot(va, win32_ucrt_io.DISPATCH_BASE, win32_ucrt_io.EXPORT_COUNT) is .Some(i) {
+                let n = win32_ucrt_io.export_name_by_id(i.to_u32()) ?? "#$i"
+                return "ucrtbase.dll!$n"
+            }
+            fmt_pkg_va("ucrt_io", va)
+        }
+        .UcrtSys(va) => {
+            if band_slot(va, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.EXPORT_COUNT) is .Some(i) {
+                let n = win32_ucrt_sys.export_name_by_id(i) ?? "#$i"
+                return "ucrtbase.dll!$n"
+            }
+            fmt_pkg_va("ucrt_sys", va)
+        }
+        .MsvcrtExt(va) => {
+            if win32_msvcrt_ext.export_id_from_va(win32_msvcrt_ext.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_msvcrt_ext.export_name_by_id(id) ?? "#$id"
+                return "msvcrt.dll!$n"
+            }
+            fmt_pkg_va("msvcrt_ext", va)
+        }
+        .Concrt(va) => {
+            if win32_concrt.export_id_from_va(win32_concrt.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_concrt.export_name_by_id(id) ?? "#$id"
+                return "concrt140.dll!$n"
+            }
+            fmt_pkg_va("concrt140.thunk", va)
+        }
+        .MsvcpStreams(va) => {
+            if win32_msvcp_streams.export_id_from_va(win32_msvcp_streams.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_msvcp_streams.export_name_by_id(id) ?? "#$id"
+                return "msvcp_streams!$n"
+            }
+            fmt_pkg_va("msvcp_streams.thunk", va)
+        }
+        .MsvcpLocale(va) => {
+            if win32_msvcp_locale.export_id_from_va(va, win32_msvcp_locale.DISPATCH_BASE, s) is .Some(id) {
+                let n = win32_msvcp_locale.export_name_by_id(id) ?? "#$id"
+                return "msvcp_locale!$n"
+            }
+            fmt_pkg_va("msvcp_locale.thunk", va)
+        }
+        .MsvcpFacets(va) => {
+            if win32_msvcp_facets.export_id_from_va(win32_msvcp_facets.DISPATCH_BASE, s, va) is .Some(id) {
+                let n = win32_msvcp_facets.export_name_by_id(id) ?? "#$id"
+                return "msvcp_facets!$n"
+            }
+            fmt_pkg_va("msvcp_facets.thunk", va)
+        }
+        .MsvcpLegacy(va) => {
+            if win32_msvcp_legacy.export_id_from_va(va) is .Some(id) {
+                let n = win32_msvcp_legacy.export_name_by_id(id) ?? "#$id"
+                return "msvcp_legacy!$n"
+            }
+            fmt_pkg_va("msvcp_legacy.thunk", va)
+        }
+        .MsvcpTables(va) => {
+            if win32_msvcp_tables.export_id_from_va(va) is .Some(id) {
+                let n = win32_msvcp_tables.export_name_by_id(id) ?? "#$id"
+                return "msvcp_tables!$n"
+            }
+            fmt_pkg_va("msvcp_tables.thunk", va)
+        }
+        _ => "<unknown>"
+    }
+}
+
+priv fn push_w1_dispatch_vas(mut out: Vec<u64>) {
+    let s = BAND_STRIDE
+    push_band_slots(mut out, win32_unicows.DISPATCH_BASE, win32_unicows.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_crtdll.DISPATCH_BASE, win32_crtdll.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_ucrt_io.DISPATCH_BASE, win32_ucrt_io.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.EXPORT_COUNT, s)
+    push_band_slots(mut out, win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.EXPORT_COUNT, s)
+    push_band_slots(
+        mut out,
+        win32_msvcrt_ext.DISPATCH_BASE + win32_msvcrt_ext.OVERRIDE_BASE_INDEX * s,
+        win32_msvcrt_ext.OVERRIDE_COUNT,
+        s,
+    )
+    push_band_slots(
+        mut out,
+        win32_msvcrt_ext.DISPATCH_BASE + win32_msvcrt_ext.THUNK_BASE_INDEX * s,
+        win32_msvcrt_ext.THUNK_COUNT,
+        s,
+    )
+    push_band_slots(mut out, win32_concrt.DISPATCH_BASE, win32_concrt.EXPORT_COUNT, s)
+    push_band_slots(
+        mut out,
+        win32_concrt.DISPATCH_BASE + win32_concrt.VTABLE_BASE_INDEX * s,
+        win32_concrt.VT_COUNT,
+        s,
+    )
+    push_band_slots(mut out, win32_msvcp_streams.DISPATCH_BASE, win32_msvcp_streams.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_msvcp_streams.THUNK_BASE, win32_msvcp_streams.THUNK_END, win32_msvcp_streams.THUNK_STRIDE)
+    push_band_slots(mut out, win32_msvcp_locale.DISPATCH_BASE, win32_msvcp_locale.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_msvcp_locale.VTHUNK_BASE, win32_msvcp_locale.VTHUNK_END, s)
+    push_aligned_range(mut out, win32_msvcp_locale.HELPER_CB_BASE, win32_msvcp_locale.HELPER_CB_END, s)
+    push_band_slots(mut out, win32_msvcp_facets.DISPATCH_BASE, win32_msvcp_facets.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_msvcp_facets.VTHUNK_BASE, win32_msvcp_facets.VTHUNK_END, win32_msvcp_facets.VTHUNK_STRIDE)
+    push_band_slots(mut out, win32_msvcp_legacy.DISPATCH_BASE, win32_msvcp_legacy.EXPORT_COUNT, s)
+    push_aligned_range(mut out, win32_msvcp_legacy.THUNK_BASE, win32_msvcp_legacy.THUNK_END, s)
+    push_band_slots(mut out, win32_msvcp_tables.DISPATCH_BASE, win32_msvcp_tables.EXPORT_COUNT, s)
+}
+
+priv fn resolve_slab_meta_thunk_va(h: RunnerHandle, va: u64) -> Option<DispatchTarget> {
+    let (mlo, mhi, w1) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.msvcp_meta_lo, ri.atomics.msvcp_meta_hi, ri.atomics.w1_meta)
+    }
+    if mlo != 0u64 && in_aligned_range(va, mlo, mhi, win32_msvcp.META_THUNK_STRIDE) {
+        return .Some(.Msvcp(va))
+    }
+    if w1.concrt_lo != 0u64 && in_aligned_range(va, w1.concrt_lo, w1.concrt_hi, BAND_STRIDE) {
+        return .Some(.Concrt(va))
+    }
+    if w1.streams_lo != 0u64 && in_aligned_range(va, w1.streams_lo, w1.streams_hi, win32_msvcp_streams.META_THUNK_STRIDE) {
+        return .Some(.MsvcpStreams(va))
+    }
+    if w1.legacy_lo != 0u64 && in_aligned_range(va, w1.legacy_lo, w1.legacy_hi, BAND_STRIDE) {
+        return .Some(.MsvcpLegacy(va))
+    }
+    if w1.tables_lo != 0u64 && in_aligned_range(va, w1.tables_lo, w1.tables_hi, win32_msvcp_tables.META_THUNK_STRIDE) {
+        return .Some(.MsvcpTables(va))
+    }
+    .None
+}
+
+priv fn push_w1_hook_vas(mut meta: SharedMeta, w1: W1MetaRanges, legacy_ver_end: u64) {
+    let before = meta.hook_vas.len()
+    if w1.concrt_lo != 0u64 { push_aligned_range(mut meta.hook_vas, w1.concrt_lo, w1.concrt_hi, BAND_STRIDE) }
+    if w1.streams_lo != 0u64 { push_aligned_range(mut meta.hook_vas, w1.streams_lo, w1.streams_hi, win32_msvcp_streams.META_THUNK_STRIDE) }
+    if w1.legacy_lo != 0u64 { push_aligned_range(mut meta.hook_vas, w1.legacy_lo, w1.legacy_hi, BAND_STRIDE) }
+    if w1.tables_lo != 0u64 { push_aligned_range(mut meta.hook_vas, w1.tables_lo, w1.tables_hi, win32_msvcp_tables.META_THUNK_STRIDE) }
+    if legacy_ver_end > win32_msvcp_legacy.VERSIONED_BASE {
+        push_aligned_range(mut meta.hook_vas, win32_msvcp_legacy.VERSIONED_BASE, legacy_ver_end, BAND_STRIDE)
+    }
+    if meta.hook_vas.len() != before {
+        meta.hook_dirty = true
+    }
+}
+
+priv fn ensure_gap_plugs(
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+) needs { port_guest_mem.GuestMemSys } {
+    if plugged { return }
+    plugged = true
+    if pa_range is .Some((pa_start, _)) {
+        plugs = plug_vm_gaps_below(pa_start)
+    }
+}
+
+priv fn build_crtdll_links(crt_data: [win32_crt.CrtDataExport]) -> win32_crtdll.CrtdllDataLinks {
+    let links = win32_crtdll.CrtdllDataLinks {
+        exit_fn_va: BAND_CRT_BASE + win32_crt.EXP_EXIT.to_u64() * BAND_STRIDE
+    }
+    for de in crt_data {
+        if de.dll != win32_crt.MSVCRT_DLL_NAME { continue }
+        match de.name {
+            "_HUGE" => links.huge_va = de.va
+            "__argc" => links.argc_va = de.va
+            "__argv" => links.argv_va = de.va
+            "_acmdln" => links.acmdln_va = de.va
+            "_commode" => links.commode_va = de.va
+            "_daylight" => links.daylight_va = de.va
+            "_environ" => links.environ_va = de.va
+            "_fmode" => links.fmode_va = de.va
+            "_iob" => links.iob_va = de.va
+            "_osver" => links.osver_va = de.va
+            "_pctype" => links.pctype_va = de.va
+            "_sys_nerr" => links.sys_nerr_va = de.va
+            "_timezone" => links.timezone_va = de.va
+            "_winmajor" => links.winmajor_va = de.va
+            "_winminor" => links.winminor_va = de.va
+            "_winver" => links.winver_va = de.va
+            _ => {}
+        }
+    }
+    links
+}
+
+priv fn build_facets_links(
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    loc_opt: Option<win32_msvcp_locale.MsvcpLocaleState>,
+) -> win32_msvcp_facets.FacetsDataLinks {
+    let links = win32_msvcp_facets.links_from_msvcp_data(msvcp_data)
+    if loc_opt is .Some(loc) {
+        let w = win32_msvcp_locale.MSVCP_WIN_DLL
+        let d0 = loc.lookup_data_va(w, r#"?id@?$moneypunct@D$0A@@std@@2V0locale@2@A"#)
+        if d0 != 0u64 { links.id_moneypunct_d = d0 }
+        let w0 = loc.lookup_data_va(w, r#"?id@?$moneypunct@_W$0A@@std@@2V0locale@2@A"#)
+        if w0 != 0u64 { links.id_moneypunct_w = w0 }
+        let g0 = loc.lookup_data_va(w, r#"?id@?$moneypunct@G$0A@@std@@2V0locale@2@A"#)
+        if g0 != 0u64 { links.id_moneypunct_g = g0 }
+        let d1 = loc.lookup_data_va(w, r#"?id@?$moneypunct@D$00@std@@2V0locale@2@A"#)
+        if d1 != 0u64 { links.id_moneypunct_intl_d = d1 }
+        let w1 = loc.lookup_data_va(w, r#"?id@?$moneypunct@_W$00@std@@2V0locale@2@A"#)
+        if w1 != 0u64 { links.id_moneypunct_intl_w = w1 }
+        let g1 = loc.lookup_data_va(w, r#"?id@?$moneypunct@G$00@std@@2V0locale@2@A"#)
+        if g1 != 0u64 { links.id_moneypunct_intl_g = g1 }
+        let vf100 = loc.lookup_data_va("msvcp80.dll", "??_7facet@locale@std@@6B@")
+        if vf100 != 0u64 { links.vt_facet100 = vf100 }
+        let vf110 = loc.lookup_data_va("msvcp110.dll", "??_7facet@locale@std@@6B@")
+        if vf110 != 0u64 { links.vt_facet110 = vf110 }
+        let vf140 = if links.vt_facet != 0u64 {
+            links.vt_facet
+        } else {
+            loc.lookup_data_va("msvcp120.dll", "??_7facet@locale@std@@6B@")
+        }
+        if vf140 != 0u64 { links.vt_facet140 = vf140 }
+    }
+    links
+}
+
+priv fn reg_has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    if !reg.contains_direct(dll, .Name(name.clone())) {
+        return false
+    }
+    match (try reg.resolve_detailed(dll, .Name(name.clone()))) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) || r.target is .DataPtr(_))
+        _ => false
+    }
+}
+
+priv fn register_concrt_msvcr_forwards(mut reg: win32_abi_core.DllRegistry) {
+    let pairs: [(str, str); 5] = [
+        ("msvcr100.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")
+        ("msvcr110.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")
+        ("msvcr120.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")
+        ("msvcr100.dll", "?Create@Scheduler@Concurrency@@SAPEAV12@AEBVSchedulerPolicy@2@@Z")
+        ("msvcr100.dll", "?Get@CurrentScheduler@Concurrency@@SAPEAVScheduler@2@XZ")
+    ]
+    for p in pairs {
+        if !reg_has_direct_concrete(reg, p.0, p.1) {
+            reg.register_export(
+                p.0,
+                .Name(p.1.clone()),
+                .Forward { dll: "concrt140.dll", key: .Name(p.1.clone()) },
+            )
+        }
+    }
+}
+
+priv fn crt_data_fits(pa_range: Option<(u64, u64)>, list: [win32_crt.CrtDataExport]) -> bool {
+    for d in list {
+        if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { return false }
+    }
+    true
+}
+
+priv fn msvcp_data_fits(pa_range: Option<(u64, u64)>, list: [win32_msvcp.MsvcpDataExport]) -> bool {
+    for d in list {
+        if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { return false }
+    }
+    true
+}
+
+priv fn init_w1_crt_states(
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+    mut crt_opt: Option<win32_crt.CrtState>,
+    crt_data: [win32_crt.CrtDataExport],
+    mut b: W1InitBundle,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let exit_va = BAND_CRT_BASE + win32_crt.EXP_EXIT.to_u64() * BAND_STRIDE
+    // 1. win32_ucrt_io
+    if (try win32_ucrt_io.UcrtIoState.new()) is .Ok(st) {
+        let ok = crt_data_fits(pa_range, win32_ucrt_io.data_exports(st).view_of())
+        if ok {
+            b.ucrt_io = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.ucrt_io = (try win32_ucrt_io.UcrtIoState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize UcrtIoState")
+    }
+    // 2. win32_ucrt_sys
+    if (try win32_ucrt_sys.UcrtSysState.new()) is .Ok(st) {
+        let ok = true
+        for d in win32_ucrt_sys.data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.ucrt_sys = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.ucrt_sys = (try win32_ucrt_sys.UcrtSysState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize UcrtSysState")
+    }
+    // 3. win32_crtdll
+    let cdl_links = build_crtdll_links(crt_data)
+    if (try win32_crtdll.CrtdllState.with_links(cdl_links)) is .Ok(st) {
+        let ok = true
+        for d in win32_crtdll.crtdll_data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if ok {
+            b.crtdll = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.crtdll = (try win32_crtdll.CrtdllState.with_links(cdl_links)).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize CrtdllState")
+    }
+    // 4. win32_msvcrt_ext
+    if (try win32_msvcrt_ext.MsvcrtExtState.new()) is .Ok(st) {
+        let ok = crt_data_fits(pa_range, win32_msvcrt_ext.data_exports(st).view_of())
+        if ok {
+            b.msvcrt_ext = .Some(move st)
+        } else {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.msvcrt_ext = (try win32_msvcrt_ext.MsvcrtExtState.new()).ok()
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcrtExtState")
+    }
+    if std.mem.take(mut crt_opt) is .Some(cs) {
+        if std.mem.take(mut b.ucrt_sys) is .Some(sys) {
+            sys.sync_initial_env(cs)
+            b.ucrt_sys = .Some(move sys)
+        }
+        if std.mem.take(mut b.msvcrt_ext) is .Some(mre) {
+            mre.sync_with_crt(mut cs, exit_va)
+            b.msvcrt_ext = .Some(move mre)
+        }
+        crt_opt = .Some(move cs)
+    }
+}
+
+priv fn init_w1_msvcp_states(
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    ti_va: u64,
+    eff_cpus: u32,
+    mut b: W1InitBundle,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let purecall_va = BAND_CRT_BASE + win32_crt.EXP_PURECALL.to_u64() * BAND_STRIDE
+    // 5. win32_concrt
+    let ccfg = win32_concrt.ConcrtConfig {
+        num_cpus: eff_cpus
+        physical_memory: win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+        dispatch_base: win32_concrt.DISPATCH_BASE
+        dispatch_stride: win32_concrt.DISPATCH_STRIDE
+    }
+    if (try win32_concrt.ConcrtState.with_config(ccfg)) is .Ok(st) {
+        if ti_va != 0u64 { st.set_type_info_vftable(ti_va) }
+        let (lo, hi) = st.meta_thunk_range()
+        b.meta.concrt_lo = lo
+        b.meta.concrt_hi = hi
+        b.concrt = .Some(move st)
+    } else {
+        emit_stderr_line("warning: failed to initialize ConcrtState")
+    }
+    // 6. win32_msvcp_streams
+    if (try win32_msvcp_streams.MsvcpStreamsState.default_new()) is .Ok(st) {
+        let (sb, ss) = st.data_slab_span()
+        let ok = sb == 0u64 || data_va_fits_placement_arena(pa_range, sb, ss)
+        if !ok {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.streams = (try win32_msvcp_streams.MsvcpStreamsState.default_new()).ok()
+        } else {
+            b.streams = .Some(move st)
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcpStreamsState")
+    }
+    if std.mem.take(mut b.streams) is .Some(st) {
+        if ti_va != 0u64 { st.set_type_info_vftable(ti_va) }
+        let (sb, ss) = st.data_slab_span()
+        if sb != 0u64 && ss >= win32_msvcp_streams.META_THUNK_OFFSET + win32_msvcp_streams.META_THUNK_COUNT * win32_msvcp_streams.META_THUNK_STRIDE {
+            b.meta.streams_lo = sb + win32_msvcp_streams.META_THUNK_OFFSET
+            b.meta.streams_hi = b.meta.streams_lo + win32_msvcp_streams.META_THUNK_COUNT * win32_msvcp_streams.META_THUNK_STRIDE
+        }
+        b.streams = .Some(move st)
+    }
+    // 7. win32_msvcp_locale
+    let llinks = win32_msvcp_locale.MsvcpLocaleLinks.from_msvcp_data(msvcp_data)
+    llinks.type_info_vftable = ti_va
+    llinks.purecall_vc11_va = purecall_va
+    llinks.purecall_vc14_va = purecall_va
+    if (try win32_msvcp_locale.MsvcpLocaleState.with_links(llinks)) is .Ok(st) {
+        let (sb, ss) = st.data_slab_span()
+        if sb != 0u64 && !data_va_fits_placement_arena(pa_range, sb, ss) {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.locale = (try win32_msvcp_locale.MsvcpLocaleState.with_links(llinks)).ok()
+        } else {
+            b.locale = .Some(move st)
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcpLocaleState")
+    }
+    if std.mem.take(mut b.locale) is .Some(st) {
+        if ti_va != 0u64 { st.set_type_info_vftable(ti_va) }
+        b.locale = .Some(move st)
+    }
+    // 8. win32_msvcp_facets
+    let flinks = build_facets_links(msvcp_data, b.locale)
+    if (try win32_msvcp_facets.MsvcpFacetsState.with_links(flinks)) is .Ok(st) {
+        if !msvcp_data_fits(pa_range, win32_msvcp_facets.data_exports(st).view_of()) {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.facets = (try win32_msvcp_facets.MsvcpFacetsState.with_links(flinks)).ok()
+        } else {
+            b.facets = .Some(move st)
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcpFacetsState")
+    }
+    // 9. win32_msvcp_legacy
+    let leg_cfg = win32_msvcp_legacy.MsvcpLegacyConfig {
+        dispatch_base: win32_msvcp_legacy.DISPATCH_BASE
+        dispatch_stride: win32_msvcp_legacy.DISPATCH_STRIDE
+        num_cpus: eff_cpus
+    }
+    if (try win32_msvcp_legacy.MsvcpLegacyState.with_config(leg_cfg)) is .Ok(st) {
+        let ok = true
+        for d in win32_msvcp_legacy.msvcp_legacy_data_exports(st) {
+            if d.va != 0u64 && !data_va_fits_placement_arena(pa_range, d.va, d.size) { ok = false }
+        }
+        if !ok {
+            st.destroy()
+            ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+            b.legacy = (try win32_msvcp_legacy.MsvcpLegacyState.with_config(leg_cfg)).ok()
+        } else {
+            b.legacy = .Some(move st)
+        }
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcpLegacyState")
+    }
+    if std.mem.take(mut b.legacy) is .Some(st) {
+        if ti_va != 0u64 { st.set_type_info_vftable(ti_va) }
+        let (lo, hi) = st.meta_thunk_range()
+        b.meta.legacy_lo = lo
+        b.meta.legacy_hi = hi
+        b.legacy = .Some(move st)
+    }
+    // 10. win32_msvcp_tables
+    if (try win32_msvcp_tables.MsvcpTablesState.new()) is .Ok(st) {
+        if ti_va != 0u64 { st.set_type_info_vftable(ti_va) }
+        let (lo, hi) = st.meta_thunk_range()
+        b.meta.tables_lo = lo
+        b.meta.tables_hi = hi
+        b.tables = .Some(move st)
+    } else {
+        emit_stderr_line("warning: failed to initialize MsvcpTablesState")
+    }
+}
+
+priv fn push_w1_data(mut out: Vec<W1DataEntry>, dll: str, name: str, va: u64, size: u64) {
+    if va != 0u64 {
+        out.push(W1DataEntry { dll: dll.clone(), name: name.clone(), va, size })
+    }
+}
+
+/// Construct all eager Wave W1 states above `pa_range`, register all 12 Wave W1
+/// packages into `reg` in canonical dependency order (plus the 5 `msvcr* ->
+/// concrt140.dll` forwards), and collect their `DataPtr` catalog and slab
+/// `META_THUNK` ranges.
+priv fn create_and_register_w1(
+    pa_range: Option<(u64, u64)>,
+    mut reg: win32_abi_core.DllRegistry,
+    mut crt_opt: Option<win32_crt.CrtState>,
+    crt_data: [win32_crt.CrtDataExport],
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    ti_va: u64,
+    eff_cpus: u32,
+) -> W1InitBundle needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let b = empty_w1_init_bundle()
+    let plugged = false
+    let plugs: Vec<(u64, u64)> = []
+    defer release_vm_plugs(mut plugs)
+
+    init_w1_crt_states(pa_range, mut plugged, mut plugs, mut crt_opt, crt_data, mut b)
+    init_w1_msvcp_states(pa_range, mut plugged, mut plugs, msvcp_data, ti_va, eff_cpus, mut b)
+
+    // Register UCRT extensions, then `_o_*` aliases across all 3 UCRT packages.
+    if std.mem.take(mut b.ucrt_io) is .Some(st) {
+        let _ = win32_ucrt_io.register_all_exports(mut reg, st)
+        for d in win32_ucrt_io.data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.ucrt_io = .Some(move st)
+    } else {
+        win32_ucrt_io.register_exports(mut reg)
+    }
+    let _ = win32_ucrt_sys.register_exports(mut reg)
+    if std.mem.take(mut b.ucrt_sys) is .Some(st) {
+        let _ = win32_ucrt_sys.register_data_exports(mut reg, st)
+        for d in win32_ucrt_sys.data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.ucrt_sys = .Some(move st)
+    }
+    let _ = win32_ucrt_sys.register_os_mode_aliases(mut reg)
+
+    // Register `crtdll`, `msvcrt_ext`, 5 `msvcr* -> concrt140` forwards, `winevulkan`, `unicows`, `concrt`.
+    if std.mem.take(mut b.crtdll) is .Some(st) {
+        let _ = win32_crtdll.register_all(mut reg, st)
+        for d in win32_crtdll.crtdll_data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.crtdll = .Some(move st)
+    } else {
+        win32_crtdll.register_exports(mut reg)
+    }
+    if std.mem.take(mut b.msvcrt_ext) is .Some(st) {
+        let _ = win32_msvcrt_ext.register_exports(mut reg, st)
+        for d in win32_msvcrt_ext.data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.msvcrt_ext = .Some(move st)
+    }
+    register_concrt_msvcr_forwards(mut reg)
+    win32_winevulkan.register_exports(mut reg)
+    win32_unicows.register_exports(mut reg)
+    win32_concrt.register_exports(mut reg)
+
+    // Register MSVCP packages: streams -> locale -> facets -> legacy -> tables.
+    if std.mem.take(mut b.streams) is .Some(st) {
+        let _ = win32_msvcp_streams.register_all_exports(mut reg, mut st)
+        for d in st.data_exports() {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.streams = .Some(move st)
+    } else {
+        win32_msvcp_streams.register_exports(mut reg)
+    }
+    if std.mem.take(mut b.locale) is .Some(st) {
+        let _ = win32_msvcp_locale.register_exports(mut reg, st)
+        for d in win32_msvcp_locale.locale_data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.locale = .Some(move st)
+    } else {
+        let _ = win32_msvcp_locale.register_fn_exports(mut reg)
+    }
+    if std.mem.take(mut b.facets) is .Some(st) {
+        win32_msvcp_facets.register_exports(mut reg, st)
+        for d in win32_msvcp_facets.data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.facets = .Some(move st)
+    } else {
+        let _ = win32_msvcp_facets.register_fn_exports(mut reg)
+    }
+    if std.mem.take(mut b.legacy) is .Some(st) {
+        let _ = win32_msvcp_legacy.register_exports(mut reg, st)
+        for d in win32_msvcp_legacy.msvcp_legacy_data_exports(st) {
+            push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+        }
+        b.legacy = .Some(move st)
+    } else {
+        let _ = (try win32_msvcp_legacy.register_exports_at(
+            mut reg,
+            win32_msvcp_legacy.DISPATCH_BASE,
+            win32_msvcp_legacy.DISPATCH_STRIDE,
+        )).is_ok()
+    }
+    if std.mem.take(mut b.tables) is .Some(tst) {
+        if std.mem.take(mut b.legacy) is .Some(lst) {
+            let _ = win32_msvcp_tables.register_exports_core(mut reg, mut tst, mut lst)
+            for d in win32_msvcp_tables.collect_data_exports(tst) {
+                push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+            }
+            // Scan sequential `VERSIONED_BASE` slots allocated by `bind_legacy_op`.
+            let cur = win32_msvcp_legacy.VERSIONED_BASE
+            while cur < win32_msvcp_legacy.VERSIONED_LIMIT {
+                if win32_msvcp_legacy.versioned_spec_from_va(lst, cur).is_none() {
+                    break
+                }
+                cur += BAND_STRIDE
+            }
+            b.legacy_ver_end = cur
+            b.legacy = .Some(move lst)
+        }
+        b.tables = .Some(move tst)
+    }
+    b
+}
+
+priv fn build_dll_name_index(
+    list: [port_builtin_pe.ImageExport],
+) -> Map<str, u64> {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0u64..list.len() {
+        if list[i].name is .Some(n) {
+            idx.insert(n.clone(), i)
+        }
+    }
+    idx
+}
+
+priv fn insert_indexed_export(
+    mut cur: Vec<port_builtin_pe.ImageExport>,
+    mut idx: Map<str, u64>,
+    name: str,
+    move exp: port_builtin_pe.ImageExport,
+    overwrite: bool,
+) {
+    if idx.lookup(name) is .Some(pos) {
+        if overwrite {
+            cur[pos] = move exp
+        }
+    } else {
+        let pos = cur.len()
+        cur.push(move exp)
+        idx.insert(name.clone(), pos)
+    }
+}
+
+priv fn merge_dll_batch(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    overwrite: bool,
+) {
+    let keys: Vec<str> = []
+    for k in batch.keys_view() { keys.push(k.clone()) }
+    for canon in keys {
+        let .Some(items) = batch.remove(canon) else { continue }
+        let cur: Vec<port_builtin_pe.ImageExport> = match lists.remove(canon) {
+            .Some(v) => move v
+            .None => []
+        }
+        let idx = build_dll_name_index(cur.view_of())
+        for exp in move items {
+            if exp.name is .Some(n) {
+                insert_indexed_export(mut cur, mut idx, n.clone(), move exp, overwrite)
+            } else {
+                cur.push(move exp)
+            }
+        }
+        lists.insert(canon.clone(), move cur)
+    }
+}
+
+priv fn stage_batch_export(
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    move exp: port_builtin_pe.ImageExport,
+) {
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    let cur = match batch.remove(canon) {
+        .Some(v) => move v
+        .None => []
+    }
+    cur.push(move exp)
+    batch.insert(canon, move cur)
+}
+
+/// Append Wave W1 `FnPtr` exports, resolved `winevulkan` forwards, `ucrt_sys`
+/// `_o_*` aliases, and all Wave W1 `DataPtr` exports into `lists` in O(N) time.
+priv fn append_w1_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+    data_entries: [W1DataEntry],
+    pa_range: Option<(u64, u64)>,
+) {
+    let fn_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    let s = BAND_STRIDE
+
+    // 1. win32_winevulkan (resolved vulkan-1.dll forwards)
+    for i in 0u64..win32_winevulkan.EXPORT_COUNT {
+        let name = win32_winevulkan.WINEVULKAN_EXPORT_NAMES[i]
+        if (try reg.resolve_name(win32_winevulkan.WINEVULKAN_DLL, name)) is .Ok(.FnPtr(va)) {
+            stage_batch_export(mut fn_batch, win32_winevulkan.WINEVULKAN_DLL, port_builtin_pe.ImageExport.code(name, va))
+        }
+    }
+    // 2. win32_unicows (115 local wrappers + resolved direct forwards)
+    for i in 0u64..win32_unicows.EXPORT_COUNT {
+        let name = win32_unicows.WRAPPER_EXPORT_NAMES[i]
+        stage_batch_export(mut fn_batch, win32_unicows.UNICOWS_DLL, port_builtin_pe.ImageExport.code(name, win32_unicows.DISPATCH_BASE + i * s))
+    }
+    // 3. win32_crtdll (32 local wrappers)
+    for i in 0u64..win32_crtdll.EXPORT_COUNT {
+        let name = win32_crtdll.LOCAL_EXPORT_NAMES[i]
+        stage_batch_export(mut fn_batch, win32_crtdll.CRTDLL_DLL, port_builtin_pe.ImageExport.code(name, win32_crtdll.DISPATCH_BASE + i * s))
+    }
+    // 4. win32_ucrt_io (460) + win32_ucrt_sys (561) + `_o_*` aliases
+    for i in 0u64..win32_ucrt_io.EXPORT_COUNT {
+        if win32_ucrt_io.export_name_by_id(i.to_u32()) is .Some(name) {
+            stage_batch_export(mut fn_batch, win32_ucrt_io.UCRTBASE_DLL, port_builtin_pe.ImageExport.code(name, win32_ucrt_io.DISPATCH_BASE + i * s))
+        }
+    }
+    for i in 0u64..win32_ucrt_sys.EXPORT_COUNT {
+        if win32_ucrt_sys.export_name_by_id(i) is .Some(name) {
+            stage_batch_export(mut fn_batch, win32_ucrt_sys.UCRTBASE_DLL, port_builtin_pe.ImageExport.code(name, win32_ucrt_sys.DISPATCH_BASE + i * s))
+        }
+    }
+    for pair in win32_ucrt_sys.collect_os_mode_aliases(reg) {
+        stage_batch_export(mut fn_batch, win32_ucrt_sys.UCRTBASE_DLL, port_builtin_pe.ImageExport.code(pair.0, pair.1))
+    }
+    // 5. win32_concrt (166)
+    for i in 0u64..win32_concrt.EXPORT_COUNT {
+        let name = win32_concrt.CONCRT_EXPORT_NAMES[i]
+        stage_batch_export(mut fn_batch, win32_concrt.CONCRT140_DLL, port_builtin_pe.ImageExport.code(name, win32_concrt.DISPATCH_BASE + i * s))
+    }
+    // 6. win32_msvcp_streams (3,276)
+    let specs = win32_msvcp_streams.export_specs()
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let dll = win32_msvcp_streams.dll_name_for_id(sp.dll_id)
+        stage_batch_export(mut fn_batch, dll, port_builtin_pe.ImageExport.code(sp.name, win32_msvcp_streams.DISPATCH_BASE + i * s))
+    }
+    // 7. win32_msvcp_locale (1,366 slots across 8 DLLs)
+    for i in 0u64..win32_msvcp_locale.EXPORT_COUNT {
+        let .Some(sp) = win32_msvcp_locale.export_spec_by_id(i.to_u32()) else { continue }
+        let va = win32_msvcp_locale.DISPATCH_BASE + i * s
+        for bit in 0u8..8u8 {
+            if (sp.dll_mask & (1u8 << bit)) != 0u8 {
+                let dll = win32_msvcp_locale.dll_name_for_index(bit)
+                stage_batch_export(mut fn_batch, dll, port_builtin_pe.ImageExport.code(sp.name, va))
+            }
+        }
+    }
+    merge_dll_batch(mut lists, mut fn_batch, false)
+
+    // 8. All Wave W1 `DataPtr` exports (preserve existing core DataPtrs; guard 32-bit RVA span).
+    let data_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    for d in data_entries {
+        if d.va != 0u64 && data_va_fits_placement_arena(pa_range, d.va, d.size) {
+            stage_batch_export(mut data_batch, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
+        }
+    }
+    merge_dll_batch(mut lists, mut data_batch, false)
+}

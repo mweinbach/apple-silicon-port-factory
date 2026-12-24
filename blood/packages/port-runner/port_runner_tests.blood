@@ -1893,13 +1893,20 @@ test "wave 3 DLL bands, fixed ordinals, ntdll SSN hooks, and BUILTIN_DLL_NAMES" 
         assert mapper.resolve_export(st_base, .Name("SteamAPI_Init"))?.is_some()
         assert (try mapper.registry.resolve_name("steam_api.dll", "SteamClient")).is_ok()
 
-        // ws2_32.dll: primary ordinals + wsock32.dll #1142 alias
+        // ws2_32.dll: primary ordinals + #1142 getsockopt; wsock32.dll: 46 direct forwards
+        // (with #10/#11/#12 = inet_addr/inet_ntoa/ioctlsocket; #7/#21 and #1140..#1142 omitted).
         let ws_idx = mapper.load_builtin("ws2_32.dll")?
         let ws_base = mapper.modules()[ws_idx].base
         for ord in [1u16, 4u16, 13u16, 16u16, 18u16, 19u16, 22u16] {
             assert mapper.resolve_export(ws_base, .Ordinal(ord))?.is_some()
         }
-        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 1142u16)).is_ok()
+        assert (try mapper.registry.resolve_ordinal("ws2_32.dll", 1142u16)) == (try mapper.registry.resolve_name("ws2_32.dll", "getsockopt"))
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 1142u16)).is_err()
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 7u16)).is_err()
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 21u16)).is_err()
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 10u16)) == (try mapper.registry.resolve_name("ws2_32.dll", "inet_addr"))
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 11u16)) == (try mapper.registry.resolve_name("ws2_32.dll", "inet_ntoa"))
+        assert (try mapper.registry.resolve_ordinal("wsock32.dll", 12u16)) == (try mapper.registry.resolve_name("ws2_32.dll", "ioctlsocket"))
 
         // d3d12.dll: #101 D3D12CreateDevice, #102 D3D12GetDebugInterface
         let d12_idx = mapper.load_builtin("d3d12.dll")?
@@ -4329,13 +4336,13 @@ test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXC
     }
 }
 
-test "wave G3 wiring: 156 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32/d3dxof, extra CLI" {
+test "wave G3 wiring: 162 builtin DLLs, xapofx1_5->xaudio2, eos/d3d10/d3d8/glu32/d3dxof, extra CLI" {
     provide {
         std.sys.Host,
         port_guest_mem.GuestMemSys,
         OutputSink.Discard,
     } {
-        assert BUILTIN_DLL_NAMES.len() == 156u64
+        assert BUILTIN_DLL_NAMES.len() == 162u64
         let reg = win32_abi_core.DllRegistry.new()
         let (_sum, _) = populate_dll_registry_with_tsv(mut reg, 0u64, 0u64, .None, false)?
         assert reg.resolve_name("xapofx1_5.dll", "CreateFX")? == .FnPtr(win32_xaudio2.Export.CreateFX.va())
@@ -5118,5 +5125,67 @@ test "diag_bridge persists milestones, stub hits, watchdog backoff, and clears p
         assert stderr_txt.contains("pre-present stall #2:")
         assert !stderr_txt.contains("pre-present stall #3:")
         assert stderr_txt.contains("=== stub report (2 site(s)) ===")
+    }
+}
+
+test "wave W0/W1 wiring: 12 new packages, wsock32 forwards, shlwapi mirrors, and dispatch" {
+    provide {
+        std.sys.Host,
+        port_guest_mem.GuestMemSys,
+        OutputSink.Discard,
+    } {
+        for req in ["winevulkan.dll", "unicows.dll", "crtdll.dll", "wsock32.dll", "msvcp70.dll", "msvcp71.dll"] {
+            assert is_wired_builtin_dll(req)
+        }
+        let reg = win32_abi_core.DllRegistry.new()
+        let crt_init = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["t.exe"], []))?
+        let fmode_va = crt_init.fmode_va()
+        let crt_data = win32_crt.crt_data_exports(crt_init)
+        let crt_opt: Option<win32_crt.CrtState> = .Some(move crt_init)
+        defer {
+            if std.mem.take(mut crt_opt) is .Some(cs) { cs.destroy() }
+        }
+        let msvcp = win32_msvcp.MsvcpState.default_new()?
+        defer msvcp.destroy()
+        let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
+        let (_sum, _) = populate_dll_registry_full(
+            mut reg, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), 0u64, .None, false,
+        )?
+        let _ = win32_msvcp.register_msvcp_all_exports(mut reg, mut msvcp)
+        let w1 = create_and_register_w1(.None, mut reg, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
+        defer destroy_w1_init_bundle(mut w1)
+
+        // shlwapi 5 shcore mirrors (name + fixed ordinal)
+        assert reg.resolve_ordinal("shlwapi.dll", 12u16)? == reg.resolve_name("shlwapi.dll", "SHCreateMemStream")?
+        assert reg.resolve_ordinal("shlwapi.dll", 169u16)? == reg.resolve_name("shlwapi.dll", "IUnknown_AtomicRelease")?
+        assert reg.resolve_ordinal("shlwapi.dll", 176u16)? == reg.resolve_name("shlwapi.dll", "IUnknown_QueryService")?
+        assert reg.resolve_ordinal("shlwapi.dll", 184u16)? == reg.resolve_name("shlwapi.dll", "IStream_Read")?
+        assert reg.resolve_ordinal("shlwapi.dll", 199u16)? == reg.resolve_name("shlwapi.dll", "IUnknown_Set")?
+
+        // 5 msvcr* -> concrt140.dll forwards resolve to FnPtr
+        assert reg.resolve_name("msvcr100.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")? is .FnPtr(_)
+        assert reg.resolve_name("msvcr110.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")? is .FnPtr(_)
+        assert reg.resolve_name("msvcr120.dll", "?CreateResourceManager@Concurrency@@YAPEAUIResourceManager@1@XZ")? is .FnPtr(_)
+        assert reg.resolve_name("msvcr100.dll", "?Create@Scheduler@Concurrency@@SAPEAV12@AEBVSchedulerPolicy@2@@Z")? is .FnPtr(_)
+        assert reg.resolve_name("msvcr100.dll", "?Get@CurrentScheduler@Concurrency@@SAPEAVScheduler@2@XZ")? is .FnPtr(_)
+
+        // Representative symbols across all 12 W1 packages + `_o_*` aliases + DataPtrs
+        assert reg.resolve_name("winevulkan.dll", "vkCreateInstance")? is .FnPtr(_)
+        assert reg.resolve_name("unicows.dll", "IsBadStringPtrW")? is .FnPtr(_)
+        assert reg.resolve_name("crtdll.dll", "_HUGE_dll")? is .DataPtr(_)
+        assert reg.resolve_name("ucrtbase.dll", "_mbcasemap")? is .DataPtr(_)
+        assert reg.resolve_name("ucrtbase.dll", "__dcrt_initial_narrow_environment")? is .DataPtr(_)
+        assert reg.resolve_name("ucrtbase.dll", "_o_malloc")? is .FnPtr(_)
+        assert reg.resolve_name("msvcp140.dll", "??0_Facet_base@std@@QEAA@XZ")? is .FnPtr(_)
+        assert reg.resolve_name("msvcp70.dll", "_Cosh")? is .FnPtr(_)
+        assert reg.resolve_name("msvcp71.dll", "_Cosh")? is .FnPtr(_)
+        assert reg.resolve_name("msvcp120_app.dll", "??0_Facet_base@std@@QEAA@XZ")? is .FnPtr(_)
+        assert w1.data_entries.len() > 1000u64
+        assert w1.legacy_ver_end > win32_msvcp_legacy.VERSIONED_BASE
+        assert resolve_dispatch_va(win32_msvcp_legacy.VERSIONED_BASE) is .Some(.MsvcpLegacy(_))
+        assert resolve_dispatch_va(win32_msvcp_locale.VTHUNK_BASE) is .Some(.MsvcpLocale(_))
+        assert resolve_dispatch_va(win32_msvcp_locale.HELPER_CB_BASE) is .Some(.MsvcpLocale(_))
+        assert resolve_dispatch_va(win32_msvcp_facets.VTHUNK_BASE) is .Some(.MsvcpFacets(_))
+        assert resolve_dispatch_va(win32_msvcp_streams.THUNK_BASE) is .Some(.MsvcpStreams(_))
     }
 }

@@ -1135,6 +1135,7 @@ priv struct ExtStates {
     vulkan: LazyCell<win32_vulkan.VulkanBridgeState>
     d3d9: LazyCell<win32_d3d9.D3d9State>
     opengl32: LazyCell<win32_opengl32.OpenGl32State>
+    w1: W1States
     fence_waits: std.sync.Mutex<FenceWaitQueue>
     mixers: std.sync.Mutex<MixerStreams>
     upscalers: std.sync.Mutex<UpscalerTable>
@@ -1147,6 +1148,13 @@ priv struct ExtStates {
 
 priv fn new_ext_states(
     move msvcp: Option<win32_msvcp.MsvcpState>,
+) -> ExtStates needs { port_guest_mem.GuestMemSys } {
+    new_ext_states_with_w1(move msvcp, empty_w1_init_bundle())
+}
+
+priv fn new_ext_states_with_w1(
+    move msvcp: Option<win32_msvcp.MsvcpState>,
+    move w1_bundle: W1InitBundle,
 ) -> ExtStates needs { port_guest_mem.GuestMemSys } {
     let msvcp_slot: LazySlot<win32_msvcp.MsvcpState> = match move msvcp {
         .Some(s) => .Ready(move s)
@@ -1189,6 +1197,7 @@ priv fn new_ext_states(
         vulkan: new_lazy_cell(.Uninit)
         d3d9: new_lazy_cell(.Uninit)
         opengl32: new_lazy_cell(.Uninit)
+        w1: new_w1_states(move w1_bundle)
         fence_waits: std.sync.Mutex.new(new_fence_wait_queue())
         mixers: std.sync.Mutex.new(new_mixer_streams())
         upscalers: std.sync.Mutex.new(new_upscaler_table())
@@ -1205,7 +1214,7 @@ priv fn close_ext_states(move e: ExtStates) {
         shell_misc, msi, bcrypt, vcomp, msvcp, crypt32, crypt_extra, cabinet,
         net, wldap32, steam, eos, dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2,
         d3dx, gpu_vendor, gdiplus, media_extra, input, dinput, xaudio2,
-        dsound, audio, audio_com, dxgi, d3d12, d3d11, d3d10, vulkan, d3d9, opengl32,
+        dsound, audio, audio_com, dxgi, d3d12, d3d11, d3d10, vulkan, d3d9, opengl32, w1,
         fence_waits, mixers, upscalers, diag, stage_cache,
         d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
     } = e
@@ -1245,6 +1254,7 @@ priv fn close_ext_states(move e: ExtStates) {
     close_lazy_cell(move cabinet)
     close_lazy_cell(move crypt_extra)
     close_lazy_cell(move crypt32)
+    close_w1_states(move w1)
     close_lazy_cell(move msvcp)
     std.sync.Shared.release_mutex(move vcomp)
     close_lazy_cell(move bcrypt)
@@ -1575,6 +1585,7 @@ priv fn destroy_ext_states(
     if take_lazy_opt(e.cabinet) is .Some(st) { st.destroy() }
     if take_lazy_opt(e.crypt_extra) is .Some(st) { st.destroy_with_tls() }
     if take_lazy_opt(e.crypt32) is .Some(st) { st.destroy() }
+    destroy_w1_states(e.w1)
     if take_lazy_opt(e.msvcp) is .Some(st) { st.destroy() }
     std.sync.Shared.with_mutex(e.vcomp) { mut st =>
         st.destroy()
@@ -2092,6 +2103,12 @@ priv fn dispatch_ext_target(
 
     match target {
         .Msvcp(va) => dispatch_ext_msvcp(h, target, va, raw_target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        .Unicows(_) | .Crtdll(_) | .UcrtIo(_) | .UcrtSys(_) | .MsvcrtExt(_) => {
+            dispatch_w1_crt_target(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        }
+        .Concrt(_) | .MsvcpStreams(_) | .MsvcpLocale(_) | .MsvcpFacets(_) | .MsvcpLegacy(_) | .MsvcpTables(_) => {
+            dispatch_w1_msvcp_target(h, target, raw_target_va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        }
         .Dxgi(_) | .D3d12(_) | .D3d11(_) | .D3d10(_) | .Vulkan(_) | .D3d9(_) | .OpenGl32(_) => {
             dispatch_ext_gpu(h, target, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         }

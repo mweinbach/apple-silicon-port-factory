@@ -94,6 +94,17 @@ pub enum DispatchTarget {
     Vulkan(u64)
     D3d9(u64)
     OpenGl32(u64)
+    Unicows(u64)
+    Crtdll(u64)
+    UcrtIo(u64)
+    UcrtSys(u64)
+    MsvcrtExt(u64)
+    Concrt(u64)
+    MsvcpStreams(u64)
+    MsvcpLocale(u64)
+    MsvcpFacets(u64)
+    MsvcpLegacy(u64)
+    MsvcpTables(u64)
     RunnerSynth(u32)
     TrapHandler
 }
@@ -529,11 +540,7 @@ priv fn register_builtin_bands_full(
     reg.register_export("user32.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
     reg.register_export("win32u.dll", .Ordinal(2521u16), .FnPtr(ui_ctx_va))
     let ws2_thunks = win32_ws2.register_all_exports_at(mut reg, BAND_WS2_BASE, BAND_STRIDE)
-    for ord_ent in win32_ws2.export_ordinals() {
-        if ord_ent.is_alias {
-            reg.register_export("wsock32.dll", .Ordinal(ord_ent.ordinal), .FnPtr(ws2_slot_va(ord_ent.id)))
-        }
-    }
+    register_wsock32_forwards(mut reg)
     let fwp_va = BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE
     reg.register_export("fwpuclnt.dll", .Name("WSASetSocketSecurity"), .FnPtr(fwp_va))
     try {
@@ -565,8 +572,8 @@ priv fn register_builtin_bands_full(
     }
 }
 
-/// Canonical list of builtin DLL names synthesized across all 41 Win32/CRT packages.
-pub const BUILTIN_DLL_NAMES: [str; 156] = [
+/// Canonical list of builtin DLL names synthesized across all Win32/CRT packages.
+pub const BUILTIN_DLL_NAMES: [str; 162] = [
     // Core 8 packages
     "ntdll.dll"
     "kernel32.dll"
@@ -580,6 +587,7 @@ pub const BUILTIN_DLL_NAMES: [str; 156] = [
     "gdi32.dll"
     "advapi32.dll"
     "ws2_32.dll"
+    "wsock32.dll"
     "fwpuclnt.dll"
     "ole32.dll"
     "combase.dll"
@@ -616,6 +624,8 @@ pub const BUILTIN_DLL_NAMES: [str; 156] = [
     "concrt140.dll"
     "msvcp_win.dll"
     "msvcp60.dll"
+    "msvcp70.dll"
+    "msvcp71.dll"
     "msvcp80.dll"
     "msvcp90.dll"
     "msvcp100.dll"
@@ -748,11 +758,15 @@ pub const BUILTIN_DLL_NAMES: [str; 156] = [
     "d3d10_1.dll"
     "d3d10core.dll"
     "vulkan-1.dll"
+    "winevulkan.dll"
     "d3d9.dll"
     "d3d8.dll"
     "d3d8thk.dll"
     "opengl32.dll"
     "glu32.dll"
+    // Wave W1 thin wrappers
+    "unicows.dll"
+    "crtdll.dll"
 ]
 
 priv fn append_builtin_export(
@@ -917,7 +931,7 @@ priv fn build_builtin_export_lists(
         }
     }
 
-    // 6. ws2_32.dll (95 direct exports + 48 primary fixed ordinals; `#1142` alias on wsock32.dll)
+    // 6. ws2_32.dll (95 direct exports + 48 primary fixed ordinals) + 46 wsock32.dll forwards
     for i in 0u64..win32_ws2.ALL_SLOT_COUNT {
         let id = i.to_u32()
         if win32_ws2.export_entry(id) is .Some(e) && !e.is_extension_only {
@@ -928,15 +942,7 @@ priv fn build_builtin_export_lists(
             }
         }
     }
-    for ord_ent in win32_ws2.export_ordinals() {
-        if ord_ent.is_alias {
-            append_builtin_export(
-                mut lists,
-                "wsock32.dll",
-                port_builtin_pe.ImageExport.code_with_ordinals(.Some(ord_ent.name.clone()), [ord_ent.ordinal], ws2_slot_va(ord_ent.id)),
-            )
-        }
-    }
+    append_wsock32_mapper_exports(mut lists)
     append_builtin_export(mut lists, "fwpuclnt.dll", port_builtin_pe.ImageExport.code("WSASetSocketSecurity", BAND_WS2_BASE + WS2_SLOT_COUNT * BAND_STRIDE))
 
     // 7. advapi32.dll (21 Reg*) + kernelbase.dll (19 Reg*)
@@ -977,24 +983,10 @@ priv fn build_builtin_export_lists(
     lists
 }
 
-priv fn register_mapper_builtin_exports_full(
+priv fn flush_builtin_export_lists(
     mut mapper: port_mapper.ImageMapper,
-    fmode_va: u64,
-    byte_reverse_table_va: u64,
-    crt_data: [win32_crt.CrtDataExport],
-    msvcp_data: [win32_msvcp.MsvcpDataExport],
-    sdk_version_va: u64,
-    include_msvcp_legacy: bool,
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
 ) {
-    let lists = build_builtin_export_lists(
-        fmode_va,
-        byte_reverse_table_va,
-        crt_data,
-        msvcp_data,
-        sdk_version_va,
-        include_msvcp_legacy,
-    )
-
     let registered: Set<str> = Set.new()
     for dll in BUILTIN_DLL_NAMES {
         let canon = port_manifest.dll_map.canonical_dll(dll)
@@ -1018,6 +1010,26 @@ priv fn register_mapper_builtin_exports_full(
             mapper.register_builtin_exports(k, move exps)
         }
     }
+}
+
+priv fn register_mapper_builtin_exports_full(
+    mut mapper: port_mapper.ImageMapper,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
+) {
+    let lists = build_builtin_export_lists(
+        fmode_va,
+        byte_reverse_table_va,
+        crt_data,
+        msvcp_data,
+        sdk_version_va,
+        include_msvcp_legacy,
+    )
+    flush_builtin_export_lists(mut mapper, mut lists)
 }
 
 /// Return all distinct dispatch slots across all 33 packages plus `TRAP_HANDLER_VA`.

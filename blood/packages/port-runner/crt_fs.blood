@@ -85,8 +85,6 @@ priv struct CrtStream {
     fd: i32
     eof: bool
     err: bool
-    unget: i32
-    unget_w: i32
 }
 
 priv struct CrtFileTable {
@@ -94,6 +92,10 @@ priv struct CrtFileTable {
     opens: Map<u64, CrtOpenFile>
     fds: Map<i32, u64>
     streams: Map<u64, CrtStream>
+    unget_bufs: Map<u64, Vec<u8>>
+    unget_w_bufs: Map<u64, Vec<u16>>
+    tmp_streams: Map<u64, str>
+    tmp_seq: u64
     free_iobs: Vec<u64>
     iob_slabs: Vec<(u64, u64)>
     scratch_va: u64
@@ -105,10 +107,62 @@ priv fn new_crt_file_table() -> CrtFileTable {
         opens: Map.new()
         fds: Map.new()
         streams: Map.new()
+        unget_bufs: Map.new()
+        unget_w_bufs: Map.new()
+        tmp_streams: Map.new()
+        tmp_seq: 0u64
         free_iobs: []
         iob_slabs: []
         scratch_va: 0u64
     }
+}
+
+priv fn crt_stream_push_unget(mut tbl: CrtFileTable, fp: u64, b: u8) {
+    let v: Vec<u8> = match tbl.unget_bufs.remove(fp) {
+        .Some(cur) => move cur
+        .None => []
+    }
+    v.push(b)
+    tbl.unget_bufs.insert(fp, move v)
+}
+
+priv fn crt_stream_pop_unget(mut tbl: CrtFileTable, fp: u64) -> Option<u8> {
+    let .Some(v) = tbl.unget_bufs.remove(fp) else { return .None }
+    let out = (try v.pop()).ok()
+    if !v.is_empty() {
+        tbl.unget_bufs.insert(fp, move v)
+    }
+    out
+}
+
+priv fn crt_stream_unget_len(tbl: CrtFileTable, fp: u64) -> u64 {
+    match tbl.unget_bufs.get_view(fp) {
+        .Some(v) => v.len()
+        .None => 0u64
+    }
+}
+
+priv fn crt_stream_push_unget_w(mut tbl: CrtFileTable, fp: u64, wc: u16) {
+    let v: Vec<u16> = match tbl.unget_w_bufs.remove(fp) {
+        .Some(cur) => move cur
+        .None => []
+    }
+    v.push(wc)
+    tbl.unget_w_bufs.insert(fp, move v)
+}
+
+priv fn crt_stream_pop_unget_w(mut tbl: CrtFileTable, fp: u64) -> Option<u16> {
+    let .Some(v) = tbl.unget_w_bufs.remove(fp) else { return .None }
+    let out = (try v.pop()).ok()
+    if !v.is_empty() {
+        tbl.unget_w_bufs.insert(fp, move v)
+    }
+    out
+}
+
+priv fn crt_stream_clear_unget(mut tbl: CrtFileTable, fp: u64) {
+    let _ = tbl.unget_bufs.remove(fp)
+    let _ = tbl.unget_w_bufs.remove(fp)
 }
 
 /// Unmap all lazily allocated `_iobuf` slabs and scratch pages during runner teardown.
@@ -127,6 +181,9 @@ priv fn destroy_crt_files(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } 
             tbl.scratch_va = 0u64
         }
         tbl.streams = Map.new()
+        tbl.unget_bufs = Map.new()
+        tbl.unget_w_bufs = Map.new()
+        tbl.tmp_streams = Map.new()
         tbl.fds = Map.new()
         tbl.opens = Map.new()
     }
@@ -421,7 +478,7 @@ priv fn wrap_fd_as_stream(h: RunnerHandle, fd: i32) -> u64 needs { port_guest_me
             return 0u64
         }
         port_guest_mem.GuestMemSys.wr_u32(iob + win32_crt.IOB_OFF_FILE, fd.cast_unsigned())
-        tbl.streams.insert(iob, CrtStream { fd, eof: false, err: false, unget: -1i32, unget_w: -1i32 })
+        tbl.streams.insert(iob, CrtStream { fd, eof: false, err: false })
         iob
     }
 }
@@ -1135,11 +1192,7 @@ priv fn try_dispatch_crt_fs_stream(
     if id == win32_crt.EXP_FCLOSE {
         let fp = args.rcx
         if !is_managed_stream(h, fp) { return .None }
-        let (rc, err) = with_crt_files(h) { mut tbl =>
-            let .Some(st) = tbl.streams.remove(fp) else { return (-1i32, win32_crt.EBADF) }
-            tbl.free_iobs.push(fp)
-            close_fd_locked(h, mut tbl, st.fd)
-        }
+        let (rc, err, _managed) = w1_crt_close_stream(h, fp)
         if rc < 0i32 { set_runner_errno(h, err) }
         return .Some(rax_i32(rc))
     }
@@ -1216,10 +1269,10 @@ priv fn try_dispatch_crt_fs_stream(
             let got: u64 = 0u64
             let dst = ptr
             let rem = total
-            if st.unget >= 0i32 && rem > 0u64 {
-                port_guest_mem.GuestMemSys.wr_u8(dst, (st.unget & 0xFFi32).to_u8())
+            while rem > 0u64 {
+                let .Some(b) = crt_stream_pop_unget(mut tbl, fp) else { break }
+                port_guest_mem.GuestMemSys.wr_u8(dst, b)
                 let ns = st
-                ns.unget = -1i32
                 ns.eof = false
                 tbl.streams.insert(fp, ns)
                 got += 1u64
@@ -1283,10 +1336,9 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i32, win32_crt.EBADF) }
             let (pos, e) = fd_seek_locked(h, mut tbl, st.fd, off, origin)
             if pos < 0i64 { return (-1i32, e) }
+            crt_stream_clear_unget(mut tbl, fp)
             let ns = st
             ns.eof = false
-            ns.unget = -1i32
-            ns.unget_w = -1i32
             tbl.streams.insert(fp, ns)
             (0i32, 0i32)
         }
@@ -1299,11 +1351,10 @@ priv fn try_dispatch_crt_fs_stream(
         with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
                 let _ = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_BEGIN)
+                crt_stream_clear_unget(mut tbl, fp)
                 let ns = st
                 ns.eof = false
                 ns.err = false
-                ns.unget = -1i32
-                ns.unget_w = -1i32
                 tbl.streams.insert(fp, ns)
             }
         }
@@ -1316,7 +1367,8 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
-            let adj = if st.unget >= 0i32 && p > 0i64 { p - 1i64 } else { p }
+            let ug = crt_stream_unget_len(tbl, fp).cast_signed()
+            let adj = if p >= ug { p - ug } else { 0i64 }
             (adj, 0i32)
         }
         if pos < 0i64 {
@@ -1337,7 +1389,8 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i64, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, 0i64, W32_FILE_CURRENT)
             if p < 0i64 { return (-1i64, e) }
-            (if st.unget >= 0i32 && p > 0i64 { p - 1i64 } else { p }, 0i32)
+            let ug = crt_stream_unget_len(tbl, fp).cast_signed()
+            (if p >= ug { p - ug } else { 0i64 }, 0i32)
         }
         if pos < 0i64 {
             set_runner_errno(h, err)
@@ -1359,10 +1412,9 @@ priv fn try_dispatch_crt_fs_stream(
             let .Some(st) = tbl.streams.lookup(fp) else { return (-1i32, win32_crt.EBADF) }
             let (p, e) = fd_seek_locked(h, mut tbl, st.fd, target, W32_FILE_BEGIN)
             if p < 0i64 { return (-1i32, e) }
+            crt_stream_clear_unget(mut tbl, fp)
             let ns = st
             ns.eof = false
-            ns.unget = -1i32
-            ns.unget_w = -1i32
             tbl.streams.insert(fp, ns)
             (0i32, 0i32)
         }
@@ -1382,12 +1434,8 @@ priv fn try_dispatch_crt_fs_stream_char(
         if !is_managed_stream(h, fp) { return .None }
         let ch = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return -1i32 }
-            if st.unget >= 0i32 {
-                let c = st.unget
-                let ns = st
-                ns.unget = -1i32
-                tbl.streams.insert(fp, ns)
-                return c
+            if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
+                return b.to_i32()
             }
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return -1i32 }
@@ -1410,8 +1458,8 @@ priv fn try_dispatch_crt_fs_stream_char(
         let b = ch & 0xFFi32
         with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
+                crt_stream_push_unget(mut tbl, fp, b.to_u8())
                 let ns = st
-                ns.unget = b
                 ns.eof = false
                 tbl.streams.insert(fp, ns)
             }
@@ -1423,12 +1471,8 @@ priv fn try_dispatch_crt_fs_stream_char(
         if !is_managed_stream(h, fp) { return .None }
         let wc = with_crt_files(h) { mut tbl =>
             let .Some(st) = tbl.streams.lookup(fp) else { return W32_WEOF }
-            if st.unget_w >= 0i32 {
-                let c = (st.unget_w & 0xFFFFi32).cast_unsigned()
-                let ns = st
-                ns.unget_w = -1i32
-                tbl.streams.insert(fp, ns)
-                return c
+            if crt_stream_pop_unget_w(mut tbl, fp) is .Some(wc) {
+                return wc.to_u32()
             }
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return W32_WEOF }
@@ -1450,8 +1494,8 @@ priv fn try_dispatch_crt_fs_stream_char(
         if wc == 0xFFFFu16 { return .Some(W32_WEOF.to_u64()) }
         with_crt_files(h) { mut tbl =>
             if tbl.streams.lookup(fp) is .Some(st) {
+                crt_stream_push_unget_w(mut tbl, fp, wc)
                 let ns = st
-                ns.unget_w = wc.to_i32()
                 ns.eof = false
                 tbl.streams.insert(fp, ns)
             }
@@ -1505,9 +1549,8 @@ priv fn try_dispatch_crt_fs_stream_char(
             let cur = st
             while count < max_ch {
                 let ch: i32 = -1i32
-                if cur.unget >= 0i32 {
-                    ch = cur.unget
-                    cur.unget = -1i32
+                if crt_stream_pop_unget(mut tbl, fp) is .Some(b) {
+                    ch = b.to_i32()
                 } else {
                     let (r, _) = fd_read_locked(h, mut tbl, cur.fd, scratch + CRT_SCRATCH_BYTE, 1u64)
                     if r == 1i64 {
