@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/default_handler.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/defaulthandler.c and
+// tests/{defaulthandler,ole2}.c.
+// Copyright 1999 Francis Beaudet, 2000 Abey George, 2005 Robert Shearman,
+// 2008 Huw Davies and 2017 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `OleCreateDefaultHandler` and `OleCreateEmbeddingHelper` (5-face COM
+/// aggregate: nondelegating `IUnknown`, `IOleObject`, `IDataObject`,
+/// `IPersistStorage`, `IRunnableObject`, plus weak `IAdviseSink` listener).
+namespace win32_ole32_b
+
+priv const DH_INPROC_SERVER: u32 = 1u32
+priv const DH_DELAYCREATE: u32 = 0x10000u32
+priv const DH_OLE_VERSION: u32 = 0x0200_0001u32
+
+@derive(Copy, Default)
+priv struct DhSession {
+    gen: u32 = 0u32
+    object_va: u64 = 0u64
+    data_va: u64 = 0u64
+    persist_va: u64 = 0u64
+    closed: bool = false
+    cookie: Option<u32> = .None
+}
+
+priv struct DhConfig {
+    site_va: u64
+    app_name: Vec<u16>
+    obj_name: Vec<u16>
+    moniker_which: u32
+    moniker_va: u64
+    storage_slot: u64
+    storage_va: u64
+    contained: bool
+}
+
+priv struct DefaultHandlerObj {
+    base_va: u64
+    refs: u32
+    outer_va: u64
+    clsid: port_bytes.Guid
+    inproc: bool
+    factory_va: u64
+    cache_va: u64
+    ole_holder_va: u64
+    data_holder_va: u64
+    config: DhConfig
+    session: Option<DhSession>
+    next_gen: u32
+    starting: bool
+    locks: u32
+}
+
+@derive(Copy)
+priv struct HandlerSinkObj {
+    va: u64
+    refs: u32
+    handler_id: u32
+    session_gen: u32
+    closed: bool
+}
+
+priv fn dh_identity(h: DefaultHandlerObj) -> u64 {
+    if h.outer_va == 0u64 { h.base_va } else { h.outer_va }
+}
+
+priv fn dh_drop_session(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if s.cookie is .Some(ck) {
+        let _ = com_call1(mut state, s.object_va, 20u64, ck.to_u64())
+    }
+    com_release(mut state, s.object_va)
+    com_release(mut state, s.data_va)
+    com_release(mut state, s.persist_va)
+}
+
+priv fn dh_cache_call(
+    mut state: Ole32BState,
+    id: u32,
+    iid: port_bytes.Guid,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let cache_va: u64 = match state.handlers.get_view(id) { .Some(h) => h.cache_va, .None => return E_UNEXPECTED }
+    if cache_va == 0u64 { return E_UNEXPECTED }
+    let iface = match com_qi(mut state, cache_va, iid) { .Ok(v) => v, .Err(hr) => return hr }
+    let hr = com_call4(mut state, iface, slot, a1, a2, a3, a4)
+    com_release(mut state, iface)
+    hr
+}
+
+priv fn dh_holder(mut state: Ole32BState, id: u32, is_data: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let existing: u64 = match state.handlers.get_view(id) {
+        .Some(h) => if is_data { h.data_holder_va } else { h.ole_holder_va }
+        .None => return .Err(E_UNEXPECTED)
+    }
+    if existing != 0u64 {
+        let _ = com_add_ref(mut state, existing)
+        return .Ok(existing)
+    }
+    let cr = if is_data { Ole32BHost.create_data_advise_holder() } else { Ole32BHost.create_ole_advise_holder() }
+    if cr.hr < 0i32 { return .Err(cr.hr) }
+    if cr.ptr == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let .Some(h) = state.handlers.remove(id) else {
+        com_release(mut state, cr.ptr)
+        return .Err(E_UNEXPECTED)
+    }
+    let prev = if is_data { h.data_holder_va } else { h.ole_holder_va }
+    let chosen = if prev != 0u64 {
+        prev
+    } else {
+        if is_data { h.data_holder_va = cr.ptr } else { h.ole_holder_va = cr.ptr }
+        cr.ptr
+    }
+    state.handlers.insert(id, move h)
+    if prev != 0u64 { com_release(mut state, cr.ptr) }
+    let _ = com_add_ref(mut state, chosen)
+    .Ok(chosen)
+}
+
+priv fn dh_notify_data(mut state: Ole32BState, id: u32, src_va: u64, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.data_holder_va, .None => 0u64 }
+    if holder == 0u64 { return }
+    let _ = com_add_ref(mut state, holder)
+    let _ = com_call3(mut state, holder, 6u64, src_va, 0u64, flags.to_u64())
+    com_release(mut state, holder)
+}
+
+priv fn dh_current_session(mut state: Ole32BState, id: u32) -> Option<DhSession> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(h) = state.handlers.remove(id) else { return .None }
+    let .Some(s) = h.session else { state.handlers.insert(id, move h); return .None }
+    if !s.closed {
+        state.handlers.insert(id, move h)
+        let _ = com_add_ref(mut state, s.object_va)
+        let _ = com_add_ref(mut state, s.data_va)
+        let _ = com_add_ref(mut state, s.persist_va)
+        return .Some(s)
+    }
+    h.session = .None
+    state.handlers.insert(id, move h)
+    let _ = dh_cache_call(mut state, id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+    dh_drop_session(mut state, s)
+    .None
+}
+
+priv fn dh_release_snap(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    com_release(mut state, s.object_va)
+    com_release(mut state, s.data_va)
+    com_release(mut state, s.persist_va)
+}
+
+priv fn dh_stop_session(mut state: Ole32BState, id: u32, gen: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(h) = state.handlers.remove(id) else { return }
+    let stale: Option<DhSession> = if h.session is .Some(s) && s.gen == gen {
+        h.session = .None
+        .Some(s)
+    } else {
+        .None
+    }
+    state.handlers.insert(id, move h)
+    if stale is .Some(s) {
+        let _ = dh_cache_call(mut state, id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+        dh_drop_session(mut state, s)
+    }
+}
+
+priv fn dh_session_is_closed(state: Ole32BState, id: u32, sink_id: u32) -> bool {
+    if state.handler_sinks.lookup(sink_id) is .Some(sk) {
+        if sk.closed { return true }
+    }
+    if state.handlers.get_view(id) is .Some(h) {
+        if h.session is .Some(s) { return s.closed }
+    }
+    false
+}
+
+priv fn dh_call_running(
+    mut state: Ole32BState,
+    id: u32,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(s) = dh_current_session(mut state, id) else { return OLE_E_NOTRUNNING }
+    let hr = com_call6(mut state, s.object_va, slot, a1, a2, a3, a4, a5, a6)
+    dh_release_snap(mut state, s)
+    hr
+}
+
+priv fn dh_start(mut state: Ole32BState, id: u32, immediate: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if dh_current_session(mut state, id) is .Some(s) {
+        dh_release_snap(mut state, s)
+        return S_OK
+    }
+    let .Some(h) = state.handlers.remove(id) else { return E_UNEXPECTED }
+    if h.starting || h.session.is_some() {
+        state.handlers.insert(id, move h)
+        return E_UNEXPECTED
+    }
+    h.starting = true
+    let gen = h.next_gen
+    h.next_gen = if gen == 0xFFFF_FFFEu32 { 1u32 } else { gen + 1u32 }
+    let inproc = h.inproc
+    let factory = h.factory_va
+    let clsid = h.clsid
+    let ident = dh_identity(h)
+    let obj_face = h.base_va + 8u64
+    let site = h.config.site_va
+    let app_name = u16_vec_clone(h.config.app_name)
+    let obj_name = u16_vec_clone(h.config.obj_name)
+    let mk_which = h.config.moniker_which
+    let mk_va = h.config.moniker_va
+    let stg_slot = h.config.storage_slot
+    let stg_va = h.config.storage_va
+    let contained = h.config.contained
+    state.handlers.insert(id, move h)
+    if factory != 0u64 { let _ = com_add_ref(mut state, factory) }
+    if site != 0u64 { let _ = com_add_ref(mut state, site) }
+    if mk_va != 0u64 { let _ = com_add_ref(mut state, mk_va) }
+    if stg_va != 0u64 { let _ = com_add_ref(mut state, stg_va) }
+
+    let res: Result<DhSession, i32> = dh_connect(
+        mut state, id, gen, inproc, factory, clsid, ident, obj_face,
+        site, app_name, obj_name, mk_which, mk_va, stg_slot, stg_va, contained, immediate,
+    )
+    com_release(mut state, factory)
+    com_release(mut state, site)
+    com_release(mut state, mk_va)
+    com_release(mut state, stg_va)
+    let .Some(h2) = state.handlers.remove(id) else {
+        if res is .Ok(s) { dh_drop_session(mut state, s) }
+        return E_UNEXPECTED
+    }
+    h2.starting = false
+    match res {
+        .Ok(s) => {
+            h2.session = .Some(s)
+            state.handlers.insert(id, move h2)
+            S_OK
+        }
+        .Err(hr) => {
+            state.handlers.insert(id, move h2)
+            hr
+        }
+    }
+}
+
+priv fn dh_connect(
+    mut state: Ole32BState,
+    id: u32,
+    gen: u32,
+    inproc: bool,
+    factory: u64,
+    clsid: port_bytes.Guid,
+    ident: u64,
+    obj_face: u64,
+    site: u64,
+    app_name: [u16],
+    obj_name: [u16],
+    mk_which: u32,
+    mk_va: u64,
+    stg_slot: u64,
+    stg_va: u64,
+    contained: bool,
+    immediate: bool,
+) -> Result<DhSession, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let srv_va: u64 = if inproc && factory != 0u64 {
+        let sc = match scratch_alloc(mut state, 24u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let _ = write_guid_checked(sc, IID_IOLEOBJECT)
+        let hr = com_call3(mut state, factory, 3u64, 0u64, sc, sc + 16u64)
+        let p = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        heap_free_raw(mut state, sc)
+        if hr < 0i32 { return .Err(hr) }
+        if p == 0u64 { return .Err(E_UNEXPECTED) }
+        p
+    } else {
+        let ctx = if inproc { CLSCTX_INPROC_SERVER } else { CLSCTX_LOCAL_SERVER }
+        let cr = Ole32BHost.co_create_instance(clsid, 0u64, ctx, IID_IOLEOBJECT)
+        if cr.hr < 0i32 { return .Err(cr.hr) }
+        if cr.ptr == 0u64 { return .Err(E_UNEXPECTED) }
+        cr.ptr
+    }
+    if srv_va == ident || srv_va == obj_face {
+        com_release(mut state, srv_va)
+        return .Err(E_UNEXPECTED)
+    }
+    let persist = match com_qi(mut state, srv_va, IID_IPERSISTSTORAGE) {
+        .Ok(v) => v, .Err(hr) => { com_release(mut state, srv_va); return .Err(hr) }
+    }
+    let data = match com_qi(mut state, srv_va, IID_IDATAOBJECT) {
+        .Ok(v) => v, .Err(hr) => { com_release(mut state, persist); com_release(mut state, srv_va); return .Err(hr) }
+    }
+    let sess = DhSession { gen, object_va: srv_va, data_va: data, persist_va: persist, closed: false, cookie: .None }
+    if immediate { return .Ok(sess) }
+    let sid = alloc_id(mut state)
+    let .Some(sink_va) = alloc_com_faces(mut state, KIND_DH_SINK, sid, [VT_DH_SINK_BASE]) else {
+        dh_drop_session(mut state, sess); return .Err(E_OUTOFMEMORY)
+    }
+    state.handler_sinks.insert(sid, HandlerSinkObj { va: sink_va, refs: 1u32, handler_id: id, session_gen: gen, closed: false })
+    let sc = match scratch_alloc(mut state, 4u64) {
+        .Ok(v) => v, .Err(hr) => { com_release(mut state, sink_va); dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    let hr_a = com_call2(mut state, srv_va, 19u64, sink_va, sc)
+    let ck = port_guest_mem.GuestMemSys.rd_u32(sc)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, sink_va)
+    if hr_a < 0i32 { dh_drop_session(mut state, sess); return .Err(hr_a) }
+    sess.cookie = .Some(ck)
+    if site != 0u64 {
+        let hr = com_call1(mut state, srv_va, 3u64, site)
+        if hr < 0i32 { dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    if stg_va != 0u64 {
+        let hr = com_call1(mut state, persist, stg_slot, stg_va)
+        if hr < 0i32 { dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    if !app_name.is_empty() {
+        let ava = match scratch_wstr_z(mut state, app_name) { .Ok(v) => v, .Err(hr) => { dh_drop_session(mut state, sess); return .Err(hr) } }
+        let ova: u64 = if obj_name.is_empty() { 0u64 } else {
+            match scratch_wstr_z(mut state, obj_name) { .Ok(v) => v, .Err(hr) => { heap_free_raw(mut state, ava); dh_drop_session(mut state, sess); return .Err(hr) } }
+        }
+        let hr = com_call2(mut state, srv_va, 5u64, ava, ova)
+        heap_free_raw(mut state, ava)
+        heap_free_raw(mut state, ova)
+        if hr < 0i32 { dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    if mk_va != 0u64 {
+        let hr = com_call2(mut state, srv_va, 7u64, mk_which.to_u64(), mk_va)
+        if hr < 0i32 { dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    if contained {
+        let hr = Ole32BHost.ole_set_contained_object(srv_va, true)
+        if hr < 0i32 { dh_drop_session(mut state, sess); return .Err(hr) }
+    }
+    if dh_session_is_closed(state, id, sid) { dh_drop_session(mut state, sess); return .Err(OLE_E_NOTRUNNING) }
+    let hr_c = dh_cache_call(mut state, id, IID_IOLECACHECONTROL, 3u64, data, 0u64, 0u64, 0u64)
+    if hr_c < 0i32 { dh_drop_session(mut state, sess); return .Err(hr_c) }
+    if dh_session_is_closed(state, id, sid) {
+        let _ = dh_cache_call(mut state, id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+        dh_drop_session(mut state, sess)
+        return .Err(OLE_E_NOTRUNNING)
+    }
+    .Ok(sess)
+}
+
+priv fn dh_inner_qi(
+    mut state: Ole32BState,
+    id: u32,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
+    let .Some(h) = state.handlers.get_view(id) else { return E_UNEXPECTED }
+    let base = h.base_va
+    let cache = h.cache_va
+    let inproc = h.inproc
+    if iid == IID_IUNKNOWN || iid == IID_IOLEOBJECT || iid == IID_IDATAOBJECT
+        || iid == IID_IPERSIST || iid == IID_IPERSISTSTORAGE || iid == IID_IRUNNABLEOBJECT {
+        let sel = if iid == IID_IUNKNOWN { base }
+            else if iid == IID_IOLEOBJECT { base + 8u64 }
+            else if iid == IID_IDATAOBJECT { base + 16u64 }
+            else if iid == IID_IPERSIST || iid == IID_IPERSISTSTORAGE { base + 24u64 }
+            else { base + 32u64 }
+        let _ = com_add_ref(mut state, sel)
+        guest_wr_u64(out_va, sel)
+        return S_OK
+    }
+    if iid == IID_IOLECACHE || iid == IID_IOLECACHE2 || iid == IID_IVIEWOBJECT || iid == IID_IVIEWOBJECT2 {
+        if cache == 0u64 { return E_UNEXPECTED }
+        return com_qi_into(mut state, cache, iid, out_va)
+    }
+    if inproc {
+        if dh_current_session(mut state, id) is .Some(s) {
+            let hr = com_qi_into(mut state, s.object_va, iid, out_va)
+            dh_release_snap(mut state, s)
+            return hr
+        }
+    }
+    E_NOINTERFACE
+}
+
+priv fn dh_inner_release(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(h) = state.handlers.remove(id) else { return 0u64 }
+    if h.refs > 1u32 {
+        h.refs -= 1u32
+        let r = h.refs
+        state.handlers.insert(id, move h)
+        return r.to_u64()
+    }
+    free_com_faces(mut state, h.base_va, 5u64)
+    if h.session is .Some(s) { dh_drop_session(mut state, s) }
+    com_release(mut state, h.config.site_va)
+    com_release(mut state, h.config.moniker_va)
+    com_release(mut state, h.config.storage_va)
+    com_release(mut state, h.factory_va)
+    com_release(mut state, h.cache_va)
+    com_release(mut state, h.ole_holder_va)
+    com_release(mut state, h.data_holder_va)
+    0u64
+}
+
+priv fn dispatch_dh_sink(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, _a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_DH_SINK) else { return hr_ret(E_POINTER) }
+    let sid = face.id
+    let .Some(sk) = state.handler_sinks.lookup(sid) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(_a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IADVISESINK { return hr_ret(E_NOINTERFACE) }
+            state.handler_sinks.insert(sid, HandlerSinkObj { va: sk.va, refs: sk.refs + 1u32, handler_id: sk.handler_id, session_gen: sk.session_gen, closed: sk.closed })
+            guest_wr_u64(_a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let n = sk.refs + 1u32
+            state.handler_sinks.insert(sid, HandlerSinkObj { va: sk.va, refs: n, handler_id: sk.handler_id, session_gen: sk.session_gen, closed: sk.closed })
+            n.to_u64()
+        }
+        2u64 => {
+            if sk.refs <= 1u32 {
+                let _ = state.handler_sinks.remove(sid)
+                free_com_faces(mut state, sk.va, 1u64)
+                return 0u64
+            }
+            let n = sk.refs - 1u32
+            state.handler_sinks.insert(sid, HandlerSinkObj { va: sk.va, refs: n, handler_id: sk.handler_id, session_gen: sk.session_gen, closed: sk.closed })
+            n.to_u64()
+        }
+        3u64 | 4u64 => {
+            if !sk.closed {
+                let src: u64 = if state.handlers.get_view(sk.handler_id) is .Some(h) {
+                    if h.session is .Some(s) && s.gen == sk.session_gen { s.data_va } else { 0u64 }
+                } else { 0u64 }
+                if src != 0u64 {
+                    let _ = com_add_ref(mut state, src)
+                    dh_notify_data(mut state, sk.handler_id, src, 0u32)
+                    com_release(mut state, src)
+                }
+            }
+            0u64
+        }
+        5u64 | 6u64 | 7u64 => {
+            let ole_slot = slot + 1u64 // 6=OnRename, 7=OnSave, 8=OnClose
+            if sk.closed { return 0u64 }
+            if ole_slot == 8u64 {
+                state.handler_sinks.insert(sid, HandlerSinkObj { va: sk.va, refs: sk.refs, handler_id: sk.handler_id, session_gen: sk.session_gen, closed: true })
+                if state.handlers.remove(sk.handler_id) is .Some(h) {
+                    if h.session is .Some(s) && s.gen == sk.session_gen {
+                        let ns = DhSession { gen: s.gen, object_va: s.object_va, data_va: s.data_va, persist_va: s.persist_va, closed: true, cookie: s.cookie }
+                        h.session = .Some(ns)
+                    }
+                    state.handlers.insert(sk.handler_id, move h)
+                }
+                let src: u64 = if state.handlers.get_view(sk.handler_id) is .Some(h) {
+                    if h.session is .Some(s) && s.gen == sk.session_gen { s.data_va } else { 0u64 }
+                } else { 0u64 }
+                if src != 0u64 {
+                    let _ = com_add_ref(mut state, src)
+                    dh_notify_data(mut state, sk.handler_id, src, 64u32)
+                    com_release(mut state, src)
+                }
+            }
+            let holder: u64 = match state.handlers.get_view(sk.handler_id) { .Some(h) => h.ole_holder_va, .None => 0u64 }
+            if holder != 0u64 {
+                let _ = com_add_ref(mut state, holder)
+                let val = if ole_slot == 6u64 { a1 } else { 0u64 }
+                let _ = com_call1(mut state, holder, ole_slot, val)
+                com_release(mut state, holder)
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn dh_cached_data(
+    mut state: Ole32BState,
+    id: u32,
+    slot: u64,
+    a1: u64, a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let hr = dh_cache_call(mut state, id, IID_IDATAOBJECT, slot, a1, a2, 0u64, 0u64)
+    if hr == S_OK || hr == E_INVALIDARG || hr == E_POINTER { return hr }
+    let .Some(s) = dh_current_session(mut state, id) else { return OLE_E_NOTRUNNING }
+    let hr2 = com_call2(mut state, s.data_va, slot, a1, a2)
+    let was_closed = if state.handlers.get_view(id) is .Some(h) {
+        if h.session is .Some(cur) && cur.gen == s.gen { cur.closed } else { true }
+    } else { true }
+    dh_release_snap(mut state, s)
+    if hr2 != S_OK && was_closed { OLE_E_NOTRUNNING } else { hr2 }
+}
+
+priv fn dh_persist_both(
+    mut state: Ole32BState,
+    id: u32,
+    slot: u64,
+    a1: u64, a2: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let hr = dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, slot, a1, a2, 0u64, 0u64)
+    if hr >= 0i32 {
+        if dh_current_session(mut state, id) is .Some(s) {
+            let hr2 = com_call2(mut state, s.persist_va, slot, a1, a2)
+            dh_release_snap(mut state, s)
+            return hr2
+        }
+    }
+    hr
+}
+
+priv fn dh_attach_storage(mut state: Ole32BState, id: u32, stg_va: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if com_method_va(state, stg_va, 1u64).is_err() || com_method_va(state, stg_va, 2u64).is_err() {
+        return E_INVALIDARG
+    }
+    let has_stg = match state.handlers.get_view(id) { .Some(h) => h.config.storage_va != 0u64, .None => return E_UNEXPECTED }
+    if has_stg { return CO_E_ALREADYINITIALIZED }
+    if slot == 5u64 {
+        if create_ole_stream_header(mut state, stg_va, 0u32) is .Err(hr) { return hr }
+    } else {
+        match stg_open_stream(mut state, stg_va, ole_stream_name(), 0u32, false) {
+            .Ok(stm) => {
+                let hdr_r = stm_read_exact(mut state, stm, 20u64)
+                com_release(mut state, stm)
+                let hdr = match hdr_r {
+                    .Ok(b) => move b
+                    .Err(hr) => return if hr == STG_E_READFAULT { DV_E_CLIPFORMAT } else { hr }
+                }
+                if rd_u32_le(hdr, 0u64) != DH_OLE_VERSION { return DV_E_CLIPFORMAT }
+                if (hdr[4u64] & 1u8) != 0u8 || rd_u32_le(hdr, 16u64) != 0u32 { return E_NOTIMPL }
+            }
+            .Err(hr) => {
+                if hr == STG_E_FILENOTFOUND {
+                    if create_ole_stream_header(mut state, stg_va, 0u32) is .Err(e) { return e }
+                } else {
+                    return hr
+                }
+            }
+        }
+    }
+    let hr_c = dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, slot, stg_va, 0u64, 0u64, 0u64)
+    if hr_c < 0i32 { return hr_c }
+    if dh_current_session(mut state, id) is .Some(s) {
+        let hr_s = com_call1(mut state, s.persist_va, slot, stg_va)
+        dh_release_snap(mut state, s)
+        if hr_s < 0i32 {
+            let _ = dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, 9u64, 0u64, 0u64, 0u64, 0u64)
+            return hr_s
+        }
+    }
+    let ret = match com_retain(mut state, stg_va) { .Ok(v) => v, .Err(_) => return E_INVALIDARG }
+    let .Some(h) = state.handlers.remove(id) else { com_release(mut state, ret); return E_UNEXPECTED }
+    let old = h.config.storage_va
+    h.config.storage_slot = slot
+    h.config.storage_va = ret
+    state.handlers.insert(id, move h)
+    com_release(mut state, old)
+    S_OK
+}
+
+priv fn dh_close(mut state: Ole32BState, id: u32, opt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(s) = dh_current_session(mut state, id) else { return S_OK }
+    let hr = com_call1(mut state, s.object_va, 6u64, opt & LOW_U32_MASK)
+    dh_stop_session(mut state, id, s.gen)
+    dh_release_snap(mut state, s)
+    hr
+}
+
+priv fn dispatch_dh(
+    mut state: Ole32BState,
+    rel: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_DH) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    if rel < 3u64 {
+        return match rel {
+            0u64 => hr_ret(dh_inner_qi(mut state, id, a1, a2))
+            1u64 => {
+                let .Some(h) = state.handlers.remove(id) else { return 0u64 }
+                h.refs += 1u32
+                let r = h.refs
+                state.handlers.insert(id, move h)
+                r.to_u64()
+            }
+            _ => dh_inner_release(mut state, id)
+        }
+    }
+    let ident: u64 = match state.handlers.get_view(id) { .Some(h) => dh_identity(h), .None => return hr_ret(E_POINTER) }
+    let clsid: port_bytes.Guid = match state.handlers.get_view(id) { .Some(h) => h.clsid, .None => return hr_ret(E_POINTER) }
+    // Shared delegating IUnknown slots at face boundaries: 3, 27, 39, 49.
+    let fslot: u64 = if rel < 27u64 { rel - 3u64 }
+        else if rel < 39u64 { rel - 27u64 }
+        else if rel < 49u64 { rel - 39u64 }
+        else { rel - 49u64 }
+    if fslot == 0u64 { return hr_ret(com_call2(mut state, ident, 0u64, a1, a2)) }
+    if fslot == 1u64 { return com_add_ref(mut state, ident).to_u64() }
+    if fslot == 2u64 {
+        let r = match com_call_raw(mut state, ident, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+        return r & LOW_U32_MASK
+    }
+    if rel < 27u64 {
+        // IOleObject (slots 3..24)
+        return match fslot {
+            3u64 => {
+                if a1 != 0u64 && (com_method_va(state, a1, 1u64).is_err() || com_method_va(state, a1, 2u64).is_err()) {
+                    return hr_ret(E_INVALIDARG)
+                }
+                let retained: u64 = if a1 != 0u64 { let _ = com_add_ref(mut state, a1); a1 } else { 0u64 }
+                let hr = if dh_current_session(mut state, id) is .Some(s) {
+                    let r = com_call1(mut state, s.object_va, 3u64, a1)
+                    dh_release_snap(mut state, s)
+                    r
+                } else { S_OK }
+                if state.handlers.remove(id) is .Some(h) {
+                    let old = h.config.site_va
+                    h.config.site_va = retained
+                    state.handlers.insert(id, move h)
+                    com_release(mut state, old)
+                } else {
+                    com_release(mut state, retained)
+                }
+                hr_ret(hr)
+            }
+            4u64 => {
+                if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+                let site: u64 = match state.handlers.get_view(id) { .Some(h) => h.config.site_va, .None => 0u64 }
+                if site != 0u64 { let _ = com_add_ref(mut state, site); guest_wr_u64(a1, site) }
+                hr_ret(S_OK)
+            }
+            5u64 => {
+                let app: Vec<u16> = if a1 == 0u64 { [] } else {
+                    match read_wstr_units_bounded(a1, MAX_WSTR_LEN, E_INVALIDARG) { .Ok(u) => move u, .Err(_) => return hr_ret(E_INVALIDARG) }
+                }
+                let obj: Vec<u16> = if a2 == 0u64 { [] } else {
+                    match read_wstr_units_bounded(a2, MAX_WSTR_LEN, E_INVALIDARG) { .Ok(u) => move u, .Err(_) => return hr_ret(E_INVALIDARG) }
+                }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let ava: u64 = if app.is_empty() { 0u64 } else { scratch_wstr_z(mut state, app).ok() ?? 0u64 }
+                    let ova: u64 = if obj.is_empty() { 0u64 } else { scratch_wstr_z(mut state, obj).ok() ?? 0u64 }
+                    let hr = com_call2(mut state, s.object_va, 5u64, ava, ova)
+                    heap_free_raw(mut state, ava); heap_free_raw(mut state, ova)
+                    dh_release_snap(mut state, s)
+                    if hr < 0i32 { return hr_ret(hr) }
+                }
+                if state.handlers.remove(id) is .Some(h) {
+                    h.config.app_name = move app
+                    h.config.obj_name = move obj
+                    state.handlers.insert(id, move h)
+                }
+                hr_ret(S_OK)
+            }
+            6u64 => hr_ret(dh_close(mut state, id, a1))
+            7u64 => {
+                if a2 != 0u64 && (com_method_va(state, a2, 1u64).is_err() || com_method_va(state, a2, 2u64).is_err()) {
+                    return hr_ret(E_INVALIDARG)
+                }
+                let ret: u64 = if a2 != 0u64 { let _ = com_add_ref(mut state, a2); a2 } else { 0u64 }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call2(mut state, s.object_va, 7u64, a1 & LOW_U32_MASK, a2)
+                    dh_release_snap(mut state, s)
+                    if hr < 0i32 { com_release(mut state, ret); return hr_ret(hr) }
+                }
+                if state.handlers.remove(id) is .Some(h) {
+                    let old = h.config.moniker_va
+                    h.config.moniker_which = (a1 & LOW_U32_MASK).to_u32()
+                    h.config.moniker_va = ret
+                    state.handlers.insert(id, move h)
+                    com_release(mut state, old)
+                } else { com_release(mut state, ret) }
+                hr_ret(S_OK)
+            }
+            8u64 => {
+                if !clear_out_ptr(a3) { return hr_ret(E_POINTER) }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call3(mut state, s.object_va, 8u64, a1 & LOW_U32_MASK, a2 & LOW_U32_MASK, a3)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                let site: u64 = match state.handlers.get_view(id) { .Some(h) => h.config.site_va, .None => 0u64 }
+                if site == 0u64 { return hr_ret(E_FAIL) }
+                let _ = com_add_ref(mut state, site)
+                let hr = com_call3(mut state, site, 4u64, a1 & LOW_U32_MASK, a2 & LOW_U32_MASK, a3)
+                com_release(mut state, site)
+                hr_ret(hr)
+            }
+            9u64 => hr_ret(dh_call_running(mut state, id, 9u64, a1, a2 & LOW_U32_MASK, a3 & LOW_U32_MASK, 0u64, 0u64, 0u64))
+            10u64 => {
+                if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+                hr_ret(dh_call_running(mut state, id, 10u64, a1 & LOW_U32_MASK, a2, 0u64, 0u64, 0u64, 0u64))
+            }
+            11u64 => {
+                let hr = dh_start(mut state, id, false)
+                if hr < 0i32 { return hr_ret(hr) }
+                hr_ret(dh_call_running(mut state, id, 11u64, a1 & LOW_U32_MASK, a2, a3, a4 & LOW_U32_MASK, a5, a6))
+            }
+            12u64 => {
+                if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call1(mut state, s.object_va, 12u64, a1)
+                    dh_release_snap(mut state, s)
+                    if hr != OLE_S_USEREG { return hr_ret(hr) }
+                }
+                let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let _ = write_guid_checked(sc, clsid)
+                let hr = ole_reg_enum_verbs(mut state, sc, a1)
+                heap_free_raw(mut state, sc)
+                hr_ret(hr)
+            }
+            13u64 => {
+                let hr = dh_start(mut state, id, false)
+                if hr < 0i32 { return hr_ret(hr) }
+                hr_ret(dh_call_running(mut state, id, 13u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+            }
+            14u64 => hr_ret(dh_call_running(mut state, id, 14u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+            15u64 => {
+                if !writable_ptr(a1, 16u64) { return hr_ret(E_POINTER) }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call1(mut state, s.object_va, 15u64, a1)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                let _ = write_guid_checked(a1, clsid)
+                hr_ret(S_OK)
+            }
+            16u64 => {
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call2(mut state, s.object_va, 16u64, a1 & LOW_U32_MASK, a2)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let _ = write_guid_checked(sc, clsid)
+                let hr = ole_reg_get_user_type(mut state, sc, (a1 & LOW_U32_MASK).to_u32(), a2)
+                heap_free_raw(mut state, sc)
+                hr_ret(hr)
+            }
+            17u64 => hr_ret(dh_call_running(mut state, id, 17u64, a1 & LOW_U32_MASK, a2, 0u64, 0u64, 0u64, 0u64))
+            18u64 => {
+                if !writable_ptr(a2, 8u64) { return hr_ret(E_POINTER) }
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call2(mut state, s.object_va, 18u64, a1 & LOW_U32_MASK, a2)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                hr_ret(dh_cache_call(mut state, id, IID_IVIEWOBJECT2, 9u64, a1 & LOW_U32_MASK, LOW_U32_MASK, 0u64, a2))
+            }
+            19u64 => {
+                match dh_holder(mut state, id, false) {
+                    .Ok(holder) => {
+                        let hr = com_call2(mut state, holder, 3u64, a1, a2)
+                        com_release(mut state, holder)
+                        hr_ret(hr)
+                    }
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            20u64 => {
+                let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.ole_holder_va, .None => 0u64 }
+                if holder == 0u64 { return hr_ret(OLE_E_NOCONNECTION) }
+                let _ = com_add_ref(mut state, holder)
+                let hr = com_call1(mut state, holder, 4u64, a1 & LOW_U32_MASK)
+                com_release(mut state, holder)
+                hr_ret(hr)
+            }
+            21u64 => {
+                if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+                let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.ole_holder_va, .None => 0u64 }
+                if holder == 0u64 { return hr_ret(S_OK) }
+                let _ = com_add_ref(mut state, holder)
+                let hr = com_call1(mut state, holder, 5u64, a1)
+                com_release(mut state, holder)
+                hr_ret(hr)
+            }
+            22u64 => {
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call2(mut state, s.object_va, 22u64, a1 & LOW_U32_MASK, a2)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let _ = write_guid_checked(sc, clsid)
+                let hr = ole_reg_get_misc_status(sc, (a1 & LOW_U32_MASK).to_u32(), a2)
+                heap_free_raw(mut state, sc)
+                hr_ret(hr)
+            }
+            23u64 => hr_ret(dh_call_running(mut state, id, 23u64, a1, 0u64, 0u64, 0u64, 0u64, 0u64))
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    if rel < 39u64 {
+        // IDataObject (slots 3..12)
+        return match fslot {
+            3u64 | 4u64 => hr_ret(dh_cached_data(mut state, id, fslot, a1, a2))
+            5u64 => hr_ret(dh_cached_data(mut state, id, 5u64, a1, 0u64))
+            6u64 => {
+                let .Some(s) = dh_current_session(mut state, id) else { return hr_ret(OLE_E_NOTRUNNING) }
+                let hr = com_call2(mut state, s.data_va, 6u64, a1, a2)
+                dh_release_snap(mut state, s)
+                hr_ret(hr)
+            }
+            7u64 => {
+                let hr = dh_cache_call(mut state, id, IID_IDATAOBJECT, 7u64, a1, a2, a3 & LOW_U32_MASK, 0u64)
+                if hr == S_OK { dh_notify_data(mut state, id, this_va, 0u32) }
+                hr_ret(hr)
+            }
+            8u64 => {
+                if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+                let dir = (a1 & LOW_U32_MASK).to_u32()
+                let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let _ = write_guid_checked(sc, clsid)
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call2(mut state, s.data_va, 8u64, dir.to_u64(), a2)
+                    dh_release_snap(mut state, s)
+                    if hr == OLE_S_USEREG {
+                        let r = ole_reg_enum_format_etc(mut state, sc, dir, a2)
+                        heap_free_raw(mut state, sc)
+                        return hr_ret(r)
+                    }
+                    if hr != E_NOTIMPL { heap_free_raw(mut state, sc); return hr_ret(hr) }
+                }
+                let hr_r = ole_reg_enum_format_etc(mut state, sc, dir, a2)
+                heap_free_raw(mut state, sc)
+                if hr_r == REGDB_E_CLASSNOTREG || hr_r == REGDB_E_KEYMISSING {
+                    return hr_ret(dh_cache_call(mut state, id, IID_IDATAOBJECT, 8u64, dir.to_u64(), a2, 0u64, 0u64))
+                }
+                hr_ret(hr_r)
+            }
+            9u64 => {
+                match dh_holder(mut state, id, true) {
+                    .Ok(holder) => {
+                        let hr = com_call5(mut state, holder, 3u64, this_va, a1, a2 & LOW_U32_MASK, a3, a4)
+                        com_release(mut state, holder)
+                        hr_ret(hr)
+                    }
+                    .Err(hr) => hr_ret(hr)
+                }
+            }
+            10u64 => {
+                let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.data_holder_va, .None => 0u64 }
+                if holder == 0u64 { return hr_ret(OLE_E_NOCONNECTION) }
+                let _ = com_add_ref(mut state, holder)
+                let hr = com_call1(mut state, holder, 4u64, a1 & LOW_U32_MASK)
+                com_release(mut state, holder)
+                hr_ret(hr)
+            }
+            11u64 => {
+                if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+                let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.data_holder_va, .None => 0u64 }
+                if holder == 0u64 { return hr_ret(S_OK) }
+                let _ = com_add_ref(mut state, holder)
+                let hr = com_call1(mut state, holder, 5u64, a1)
+                com_release(mut state, holder)
+                hr_ret(hr)
+            }
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    if rel < 49u64 {
+        // IPersistStorage (slots 3..10)
+        return match fslot {
+            3u64 => {
+                if dh_current_session(mut state, id) is .Some(s) {
+                    let hr = com_call1(mut state, s.persist_va, 3u64, a1)
+                    dh_release_snap(mut state, s)
+                    return hr_ret(hr)
+                }
+                hr_ret(dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, 3u64, a1, 0u64, 0u64, 0u64))
+            }
+            4u64 => {
+                let hr = dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, 4u64, 0u64, 0u64, 0u64, 0u64)
+                if hr == S_FALSE {
+                    if dh_current_session(mut state, id) is .Some(s) {
+                        let hr2 = com_call0(mut state, s.persist_va, 4u64)
+                        dh_release_snap(mut state, s)
+                        return hr_ret(hr2)
+                    }
+                }
+                hr_ret(hr)
+            }
+            5u64 | 6u64 => hr_ret(dh_attach_storage(mut state, id, a1, fslot))
+            7u64 => {
+                if a1 == 0u64 { return hr_ret(E_INVALIDARG) }
+                hr_ret(dh_persist_both(mut state, id, 7u64, a1, a2 & LOW_U32_MASK))
+            }
+            8u64 => {
+                if a1 != 0u64 && (com_method_va(state, a1, 1u64).is_err() || com_method_va(state, a1, 2u64).is_err()) {
+                    return hr_ret(E_INVALIDARG)
+                }
+                let hr = dh_persist_both(mut state, id, 8u64, a1, 0u64)
+                if hr >= 0i32 && a1 != 0u64 {
+                    if com_retain(mut state, a1) is .Ok(ret) {
+                        if state.handlers.remove(id) is .Some(h) {
+                            let old = h.config.storage_va
+                            h.config.storage_slot = 6u64
+                            h.config.storage_va = ret
+                            state.handlers.insert(id, move h)
+                            com_release(mut state, old)
+                        } else { com_release(mut state, ret) }
+                    } else { return hr_ret(E_INVALIDARG) }
+                }
+                hr_ret(hr)
+            }
+            9u64 => {
+                let hr = dh_persist_both(mut state, id, 9u64, 0u64, 0u64)
+                if state.handlers.remove(id) is .Some(h) {
+                    let old = h.config.storage_va
+                    h.config.storage_va = 0u64
+                    state.handlers.insert(id, move h)
+                    com_release(mut state, old)
+                }
+                hr_ret(hr)
+            }
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    // IRunnableObject (slots 3..8)
+    match fslot {
+        3u64 => hr_ret(if write_guid_checked(a1, clsid) { S_OK } else { E_POINTER })
+        4u64 => hr_ret(dh_start(mut state, id, false))
+        5u64 => {
+            if dh_current_session(mut state, id) is .Some(s) {
+                dh_release_snap(mut state, s)
+                TRUE.cast_unsigned().to_u64()
+            } else {
+                FALSE.cast_unsigned().to_u64()
+            }
+        }
+        6u64 => {
+            if (a1 & LOW_U32_MASK).to_u32().cast_signed() != FALSE {
+                let .Some(h) = state.handlers.remove(id) else { return hr_ret(E_UNEXPECTED) }
+                let .Some(next) = (try std.u32.checked_add(h.locks, 1u32)).ok() else {
+                    state.handlers.insert(id, move h)
+                    return hr_ret(E_FAIL)
+                }
+                h.locks = next
+                state.handlers.insert(id, move h)
+                let _ = com_add_ref(mut state, ident)
+                return hr_ret(S_OK)
+            }
+            let .Some(h) = state.handlers.remove(id) else { return hr_ret(E_UNEXPECTED) }
+            if h.locks == 0u32 { state.handlers.insert(id, move h); return hr_ret(E_UNEXPECTED) }
+            h.locks -= 1u32
+            let do_close = h.locks == 0u32 && (a2 & LOW_U32_MASK).to_u32().cast_signed() != FALSE
+            state.handlers.insert(id, move h)
+            let hr = if do_close { dh_close(mut state, id, 0u64) } else { S_OK }
+            com_release(mut state, ident)
+            hr_ret(hr)
+        }
+        7u64 => {
+            let cont = (a1 & LOW_U32_MASK).to_u32().cast_signed() != FALSE
+            if dh_current_session(mut state, id) is .Some(s) {
+                let hr = Ole32BHost.ole_set_contained_object(s.object_va, cont)
+                dh_release_snap(mut state, s)
+                if hr < 0i32 { return hr_ret(hr) }
+            }
+            if state.handlers.remove(id) is .Some(h) {
+                h.config.contained = cont
+                state.handlers.insert(id, move h)
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn ole_create_embedding_helper(
+    mut state: Ole32BState,
+    clsid_va: u64,
+    outer_va: u64,
+    flags: u32,
+    factory_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(clsid) = read_guid_opt(clsid_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
+    if outer_va != 0u64 && iid != IID_IUNKNOWN { return CLASS_E_NOAGGREGATION }
+    if (flags & (DH_INPROC_SERVER | DH_DELAYCREATE) ^ flags) != 0u32 { return E_INVALIDARG }
+    if outer_va != 0u64 && (com_method_va(state, outer_va, 0u64).is_err()
+        || com_method_va(state, outer_va, 1u64).is_err()
+        || com_method_va(state, outer_va, 2u64).is_err()) {
+        return E_INVALIDARG
+    }
+    if factory_va != 0u64 && (com_method_va(state, factory_va, 1u64).is_err()
+        || com_method_va(state, factory_va, 2u64).is_err()
+        || com_method_va(state, factory_va, 3u64).is_err()) {
+        return E_INVALIDARG
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_DH, id, [
+        VT_DH_INNER_BASE, VT_DH_OLE_BASE, VT_DH_DATA_BASE, VT_DH_PERSIST_BASE, VT_DH_RUN_BASE
+    ]) else { return E_OUTOFMEMORY }
+    let retained_cf: u64 = if factory_va != 0u64 { let _ = com_add_ref(mut state, factory_va); factory_va } else { 0u64 }
+    let ident = if outer_va == 0u64 { base_va } else { outer_va }
+    state.handlers.insert(id, DefaultHandlerObj {
+        base_va, refs: 1u32, outer_va, clsid, inproc: (flags & DH_INPROC_SERVER) != 0u32,
+        factory_va: retained_cf, cache_va: 0u64, ole_holder_va: 0u64, data_holder_va: 0u64,
+        config: DhConfig { site_va: 0u64, app_name: [], obj_name: [], moniker_which: 0u32, moniker_va: 0u64, storage_slot: 0u64, storage_va: 0u64, contained: false },
+        session: .None, next_gen: 1u32, starting: false, locks: 0u32,
+    })
+    let cr = Ole32BHost.create_data_cache(ident, clsid, IID_IUNKNOWN)
+    let hr = cr.hr
+    if hr >= 0i32 {
+        if cr.ptr == 0u64 {
+            hr = E_OUTOFMEMORY
+        } else if state.handlers.remove(id) is .Some(h) {
+            h.cache_va = cr.ptr
+            state.handlers.insert(id, move h)
+        } else {
+            com_release(mut state, cr.ptr)
+            hr = E_UNEXPECTED
+        }
+    }
+    if hr >= 0i32 && flags == DH_INPROC_SERVER {
+        hr = dh_start(mut state, id, true)
+    }
+    if hr >= 0i32 {
+        hr = dh_inner_qi(mut state, id, iid_va, out_va)
+    }
+    let _ = dh_inner_release(mut state, id)
+    hr
+}
+
+priv fn ole_create_default_handler(
+    mut state: Ole32BState,
+    clsid_va: u64,
+    outer_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    ole_create_embedding_helper(mut state, clsid_va, outer_va, 0u32, 0u64, iid_va, out_va)
+}

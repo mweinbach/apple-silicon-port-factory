@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/moniker.rs, moniker/rot.rs,
+// moniker/model.rs, and crates/win32-rt/src/misc/urlmon/binding.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{moniker,bindctx,ole32_main}.c and
+// dlls/urlmon/bindctx.c, include/{objidl,wtypes}.idl.
+// Copyright 1998 Marcus Meissner, 1999 Noomen Hamza, 2000 Huw D M Davies,
+// 2005-2007 Robert Shearman, 2007 Jacek Caban for CodeWeavers, and 2008
+// Robert Shearman for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IBindCtx`, apartment-scoped `IRunningObjectTable`, `IEnumMoniker`,
+/// container lock guard, `IsValid*`, `BindMoniker`, `MkParseDisplayName`,
+/// `CoGetObject`, and `IMoniker` model/exports (`moniker_ops.blood` holds
+/// persistence, binding, paths, and OBJREF marshaling).
+namespace win32_ole32_b
+
+
+// ---------------------------------------------------------------------------
+// IsValid* (fail-closed when host probe is unavailable)
+// ---------------------------------------------------------------------------
+
+priv fn ole_is_valid_interface(state: Ole32BState, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if obj_va == 0u64 || !valid_span_raw(obj_va, 8u64) { return FALSE }
+    let is_self = state.objects.contains(obj_va)
+    let p_obj = Ole32BHost.probe_memory(obj_va, 8u64, false)
+    if p_obj is .Some(false) { return FALSE }
+    if !is_self && !(p_obj is .Some(true)) { return FALSE }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 || !valid_span_raw(vtbl, 8u64) { return FALSE }
+    let p_vt = Ole32BHost.probe_memory(vtbl, 8u64, false)
+    if p_vt is .Some(false) { return FALSE }
+    if !is_self && !(p_vt is .Some(true)) { return FALSE }
+    let code = port_guest_mem.GuestMemSys.rd_u64(vtbl)
+    if code == 0u64 { return FALSE }
+    if is_self && vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, code).is_some() {
+        return TRUE
+    }
+    if !valid_span_raw(code, 9u64) { return FALSE }
+    let p_code = Ole32BHost.probe_memory(code, 9u64, false)
+    let c_ok = Ole32BHost.is_code_ptr(code)
+    if (p_code is .Some(true)) && (c_ok is .Some(true)) { TRUE } else { FALSE }
+}
+
+priv fn ole_is_valid_ptr_in(ptr: u64, cb: u32) -> i32 needs { Ole32BHost } {
+    if cb == 0u32 { return TRUE }
+    let n = cb.to_u64()
+    if ptr == 0u64 || !valid_span_raw(ptr, n) { return FALSE }
+    if Ole32BHost.probe_memory(ptr, n, false) is .Some(true) { TRUE } else { FALSE }
+}
+
+priv fn ole_is_valid_ptr_out(ptr: u64, cb: u32) -> i32 needs { Ole32BHost } {
+    if ptr == 0u64 { return FALSE }
+    let n = cb.to_u64()
+    if n == 0u64 {
+        if Ole32BHost.probe_memory(ptr, 0u64, true) is .Some(false) { FALSE } else { TRUE }
+    } else {
+        if !valid_span_raw(ptr, n) { return FALSE }
+        if Ole32BHost.probe_memory(ptr, n, true) is .Some(true) { TRUE } else { FALSE }
+    }
+}
+
+priv fn ole_is_valid_iid(iid: u64) -> i32 needs { Ole32BHost } {
+    if iid == 0u64 || !valid_span_raw(iid, 16u64) { return FALSE }
+    if Ole32BHost.probe_memory(iid, 16u64, false) is .Some(true) { TRUE } else { FALSE }
+}
+
+// ---------------------------------------------------------------------------
+// BindMoniker, MkParseDisplayName, CoGetObject
+// ---------------------------------------------------------------------------
+
+priv fn ole_bind_moniker(
+    mut state: Ole32BState,
+    mk_va: u64,
+    options: u32,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
+    if mk_va == 0u64 { return E_INVALIDARG }
+    if options != 0u32 { return E_INVALIDARG }
+    let ctx = match make_bind_ctx(mut state) { .Ok(v) => v, .Err(hr) => return hr }
+    let res = mk_bind_as(mut state, mk_va, ctx, 0u64, false, iid)
+    com_release(mut state, ctx)
+    match res {
+        .Ok(obj) => {
+            if !writable_ptr(out_va, 8u64) {
+                com_release(mut state, obj)
+                return E_POINTER
+            }
+            guest_wr_u64(out_va, obj)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn mk_parse_class_text(
+    mut state: Ole32BState,
+    units: [u16],
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys } {
+    let text_len = units.len() - 6u64
+    let end = text_len
+    for i in 0u64..text_len {
+        if units[6u64 + i] == 0x3Au16 { end = i; break }
+    }
+    let braced = text_len > 0u64 && units[6u64] == 123u16
+    let sz = if braced { 38u64 } else { 36u64 }
+    if end < sz || (braced && units[6u64 + 37u64] != 125u16) { return .Err(MK_E_SYNTAX) }
+    let start = if braced { 7u64 } else { 6u64 }
+    let id_units: Vec<u16> = []
+    for i in 0u64..36u64 { id_units.push(units[start + i]) }
+    let .Some(id_str) = units_to_str_strict(id_units) else { return .Err(MK_E_SYNTAX) }
+    let .Some(id) = (try port_bytes.Guid.parse(id_str)).ok() else { return .Err(MK_E_SYNTAX) }
+    let extra: Vec<u16> = []
+    for i in sz..end { extra.push(units[6u64 + i]) }
+    let .Some(mk) = make_moniker(mut state, .Class(id, move extra)) else { return .Err(E_OUTOFMEMORY) }
+    let count = 6u64 + end + (if end < text_len { 1u64 } else { 0u64 })
+    .Ok((mk, count))
+}
+
+priv fn mk_parse_progid(
+    mut state: Ole32BState,
+    ctx_va: u64,
+    text_va: u64,
+    units: [u16],
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let start: u64 = if !units.is_empty() && units[0u64] == 64u16 { 1u64 } else { 0u64 }
+    let end = units.len()
+    for i in 0u64..units.len() {
+        if units[i] == 58u16 { end = i; break }
+    }
+    if end <= start + 1u64 || (start == 0u64 && end == units.len()) { return .Err(MK_E_SYNTAX) }
+    let pu: Vec<u16> = []
+    for i in start..end { pu.push(units[i]) }
+    let .Some(progid) = units_to_str_strict(pu) else { return .Err(MK_E_SYNTAX) }
+    let .Some(clsid) = Ole32BHost.clsid_from_progid(progid) else { return .Err(MK_E_SYNTAX) }
+    let .Some(cmk) = make_moniker(mut state, .Class(clsid, [])) else { return .Err(E_OUTOFMEMORY) }
+    let parser: u64 = match mk_bind_as(mut state, cmk, ctx_va, 0u64, false, IID_IPARSEDISPLAYNAME) {
+        .Ok(p) => p
+        .Err(_) => {
+            let cf = match mk_bind_as(mut state, cmk, ctx_va, 0u64, false, IID_ICLASSFACTORY) {
+                .Ok(f) => f
+                .Err(hr) => {
+                    com_release(mut state, cmk)
+                    return .Err(hr)
+                }
+            }
+            let sc = match scratch_alloc(mut state, 24u64) {
+                .Ok(v) => v
+                .Err(hr) => {
+                    com_release(mut state, cf)
+                    com_release(mut state, cmk)
+                    return .Err(hr)
+                }
+            }
+            let _ = write_guid_checked(sc, IID_IPARSEDISPLAYNAME)
+            let hr = com_call3(mut state, cf, 3u64, 0u64, sc, sc + 16u64)
+            let p = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+            heap_free_raw(mut state, sc)
+            com_release(mut state, cf)
+            if hr < 0i32 || p == 0u64 {
+                com_release(mut state, cmk)
+                return .Err(if hr < 0i32 { hr } else { E_UNEXPECTED })
+            }
+            p
+        }
+    }
+    com_release(mut state, cmk)
+    let sc = match scratch_alloc(mut state, 16u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, parser)
+            return .Err(hr)
+        }
+    }
+    let hr = com_call4(mut state, parser, 3u64, ctx_va, text_va, sc, sc + 8u64)
+    let eaten = port_guest_mem.GuestMemSys.rd_u32(sc).to_u64()
+    let res = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, parser)
+    if hr < 0i32 { return .Err(hr) }
+    if res == 0u64 { return .Err(E_UNEXPECTED) }
+    .Ok((res, eaten))
+}
+
+priv fn mk_is_mounted_units(units: [u16]) -> bool needs { Ole32BHost } {
+    let .Some(s) = units_to_str_strict(units) else { return false }
+    Ole32BHost.is_mounted_file(s)
+}
+
+priv fn mk_parse_file(
+    mut state: Ole32BState,
+    units: [u16],
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if units.len() >= 2u64 && ((units[0u64] == 92u16 && units[1u64] == 92u16) || (units[0u64] == 47u16 && units[1u64] == 47u16)) {
+        return .Err(MK_E_SYNTAX)
+    }
+    let counts: Vec<u64> = []
+    counts.push(units.len())
+    let added: u64 = 0u64
+    let i = units.len()
+    while i > 1u64 && added < 32u64 {
+        i -= 1u64
+        if units[i] == 33u16 || units[i] == 35u16 {
+            counts.push(i)
+            added += 1u64
+        }
+    }
+    for ci in 0u64..counts.len() {
+        let cnt = counts[ci]
+        let sub: Vec<u16> = []
+        for j in 0u64..cnt { sub.push(units[j]) }
+        let mounted = mk_is_mounted_units(sub)
+        let .Some(mk) = make_moniker(mut state, .File(move sub)) else { return .Err(E_OUTOFMEMORY) }
+        let running = if mounted { true } else {
+            match rot_get(mut state, mk) {
+                .Ok(p) => {
+                    com_release(mut state, p)
+                    true
+                }
+                .Err(_) => false
+            }
+        }
+        if running {
+            return .Ok((mk, cnt))
+        }
+        com_release(mut state, mk)
+    }
+    .Err(MK_E_SYNTAX)
+}
+
+priv fn mk_parse_display_name_impl(
+    mut state: Ole32BState,
+    ctx_va: u64,
+    text_va: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let units = match read_wstr_units_bounded(text_va, MAX_WSTR_LEN, MK_E_SYNTAX) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    if units.is_empty() { return .Err(E_INVALIDARG) }
+    if units_starts_with_ascii_ci(units, "OBJREF:") {
+        let tail: Vec<u16> = []
+        for i in 7u64..units.len() { tail.push(units[i]) }
+        let mk = match mk_parse_objref(mut state, tail) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        return .Ok((mk, units.len()))
+    }
+    let pair: Result<(u64, u64), i32> = if units_starts_with_ascii_ci(units, "CLSID:") {
+        mk_parse_class_text(mut state, units)
+    } else {
+        match mk_parse_progid(mut state, ctx_va, text_va, units) {
+            .Ok(v) => .Ok(v)
+            .Err(hr) => if hr == MK_E_SYNTAX { mk_parse_file(mut state, units) } else { .Err(hr) }
+        }
+    }
+    let (mk, eaten) = match pair { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let cur_mk = mk
+    let cur_eaten = eaten
+    while true {
+        if cur_eaten == 0u64 || cur_eaten > units.len() {
+            com_release(mut state, cur_mk)
+            return .Err(MK_E_SYNTAX)
+        }
+        if cur_eaten == units.len() {
+            return .Ok((cur_mk, cur_eaten))
+        }
+        let sc = match scratch_alloc(mut state, 16u64) {
+            .Ok(v) => v
+            .Err(hr) => {
+                com_release(mut state, cur_mk)
+                return .Err(hr)
+            }
+        }
+        let hr = com_call5(mut state, cur_mk, 21u64, ctx_va, 0u64, text_va + cur_eaten * 2u64, sc, sc + 8u64)
+        let step = port_guest_mem.GuestMemSys.rd_u32(sc).to_u64()
+        let next = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+        heap_free_raw(mut state, sc)
+        com_release(mut state, cur_mk)
+        if hr < 0i32 || next == 0u64 {
+            return .Err(if hr < 0i32 { hr } else { E_UNEXPECTED })
+        }
+        if step == 0u64 {
+            com_release(mut state, next)
+            return .Err(MK_E_SYNTAX)
+        }
+        cur_mk = next
+        cur_eaten += step
+    }
+    .Err(MK_E_SYNTAX)
+}
+
+priv fn ole_mk_parse_display_name(
+    mut state: Ole32BState,
+    ctx_va: u64,
+    text_va: u64,
+    eaten_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if ole_is_valid_interface(state, ctx_va) == FALSE || !writable_ptr(eaten_va, 4u64) || !clear_out_ptr(out_va) {
+        return E_INVALIDARG
+    }
+    guest_wr_u32(eaten_va, 0u32)
+    match mk_parse_display_name_impl(mut state, ctx_va, text_va) {
+        .Ok((mk, n)) => {
+            if !writable_ptr(out_va, 8u64) || !writable_ptr(eaten_va, 4u64) {
+                com_release(mut state, mk)
+                return E_POINTER
+            }
+            guest_wr_u64(out_va, mk)
+            guest_wr_u32(eaten_va, n.to_u32())
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ole_co_get_object(
+    mut state: Ole32BState,
+    text_va: u64,
+    opts_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
+    let ctx = match make_bind_ctx(mut state) { .Ok(v) => v, .Err(hr) => return hr }
+    if opts_va != 0u64 {
+        if !readable_ptr(opts_va, 4u64) {
+            com_release(mut state, ctx)
+            return E_POINTER
+        }
+        let sz = port_guest_mem.GuestMemSys.rd_u32(opts_va).to_u64()
+        if sz < 16u64 || sz > 48u64 {
+            com_release(mut state, ctx)
+            return E_INVALIDARG
+        }
+        if !readable_ptr(opts_va, sz) {
+            com_release(mut state, ctx)
+            return E_POINTER
+        }
+        let hr_o = com_call1(mut state, ctx, 6u64, opts_va)
+        if hr_o < 0i32 {
+            com_release(mut state, ctx)
+            return hr_o
+        }
+    }
+    let mk = match mk_parse_display_name_impl(mut state, ctx, text_va) {
+        .Ok((m, _)) => m
+        .Err(hr) => {
+            com_release(mut state, ctx)
+            return hr
+        }
+    }
+    let res = mk_bind_as(mut state, mk, ctx, 0u64, false, iid)
+    com_release(mut state, mk)
+    com_release(mut state, ctx)
+    match res {
+        .Ok(obj) => {
+            if !writable_ptr(out_va, 8u64) {
+                com_release(mut state, obj)
+                return E_POINTER
+            }
+            guest_wr_u64(out_va, obj)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMoniker core model and constructors
+// ---------------------------------------------------------------------------
+
+priv enum MonikerForm {
+    Item(Option<Vec<u16>>, Vec<u16>)
+    Class(port_bytes.Guid, Vec<u16>)
+    File(Vec<u16>)
+    Pointer(u64)
+    Objref(u64)
+    Anti(u32)
+    Composite(Vec<u64>)
+}
+
+priv struct MonikerObj {
+    base_va: u64
+    refs: u32
+    form: MonikerForm
+}
+
+priv fn mk_form_system(f: MonikerForm) -> (port_bytes.Guid, u32) {
+    match f {
+        .Composite(_) => (CLSID_COMPOSITEMONIKER, 1u32)
+        .File(_) => (CLSID_FILEMONIKER, 2u32)
+        .Anti(_) => (CLSID_ANTIMONIKER, 3u32)
+        .Item(_, _) => (CLSID_ITEMMONIKER, 4u32)
+        .Pointer(_) => (CLSID_POINTERMONIKER, 5u32)
+        .Class(_, _) => (CLSID_CLASSMONIKER, 7u32)
+        .Objref(_) => (CLSID_OBJREFMONIKER, 8u32)
+    }
+}
+
+priv fn mk_form_clone(mut state: Ole32BState, f: MonikerForm) -> MonikerForm needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match f {
+        .Item(delim, name) => {
+            let d: Option<Vec<u16>> = match delim { .Some(u) => .Some(u16_vec_clone(u)), .None => .None }
+            .Item(move d, u16_vec_clone(name))
+        }
+        .Class(id, extra) => .Class(id, u16_vec_clone(extra))
+        .File(p) => .File(u16_vec_clone(p))
+        .Pointer(p) => {
+            if p != 0u64 { let _ = com_add_ref(mut state, p) }
+            .Pointer(p)
+        }
+        .Objref(p) => {
+            if p != 0u64 { let _ = com_add_ref(mut state, p) }
+            .Objref(p)
+        }
+        .Anti(n) => .Anti(n)
+        .Composite(items) => {
+            let out: Vec<u64> = []
+            for i in 0u64..items.len() { out.push(items[i]) }
+            for i in 0u64..out.len() { let _ = com_add_ref(mut state, out[i]) }
+            .Composite(move out)
+        }
+    }
+}
+
+priv fn mk_form_drop(mut state: Ole32BState, move f: MonikerForm) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match f {
+        .Pointer(p) => com_release(mut state, p)
+        .Objref(p) => com_release(mut state, p)
+        .Composite(items) => com_release_all(mut state, items)
+        _ => {}
+    }
+}
+
+priv fn mk_snapshot(mut state: Ole32BState, id: u32) -> Option<MonikerForm> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(obj) = state.monikers.remove(id) else { return .None }
+    let copy: MonikerForm = match obj.form {
+        .Item(delim, name) => {
+            let d: Option<Vec<u16>> = match delim { .Some(u) => .Some(u16_vec_clone(u)), .None => .None }
+            .Item(move d, u16_vec_clone(name))
+        }
+        .Class(g, extra) => .Class(g, u16_vec_clone(extra))
+        .File(p) => .File(u16_vec_clone(p))
+        .Pointer(p) => .Pointer(p)
+        .Objref(p) => .Objref(p)
+        .Anti(n) => .Anti(n)
+        .Composite(items) => {
+            let out: Vec<u64> = []
+            for i in 0u64..items.len() { out.push(items[i]) }
+            .Composite(move out)
+        }
+    }
+    state.monikers.insert(id, move obj)
+    let res = mk_form_clone(mut state, copy)
+    .Some(move res)
+}
+
+priv fn mk_local_id(state: Ole32BState, ptr_va: u64) -> Option<u32> {
+    let .Some(f) = lookup_face(state, ptr_va, KIND_MONIKER) else { return .None }
+    if f.face != 0u32 { return .None }
+    .Some(f.id)
+}
+
+priv fn mk_is_objref(state: Ole32BState, ptr_va: u64) -> bool {
+    let .Some(id) = mk_local_id(state, ptr_va) else { return false }
+    let .Some(obj) = state.monikers.get_view(id) else { return false }
+    obj.form is .Objref(_)
+}
+
+priv fn make_moniker(mut state: Ole32BState, move form: MonikerForm) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let is_ref = (form is .Pointer(_)) || (form is .Objref(_))
+    let sec = if is_ref { VT_MK_MARSHAL_BASE } else { VT_MK_ROT_BASE }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_MONIKER, id, [VT_MONIKER_BASE, sec]) else { return .None }
+    state.monikers.insert(id, MonikerObj { base_va, refs: 1u32, form: move form })
+    .Some(base_va)
+}
+
+priv fn moniker_known_class(clsid: port_bytes.Guid) -> bool {
+    clsid == CLSID_ITEMMONIKER || clsid == CLSID_FILEMONIKER || clsid == CLSID_POINTERMONIKER
+        || clsid == CLSID_OBJREFMONIKER || clsid == CLSID_CLASSMONIKER
+        || clsid == CLSID_ANTIMONIKER || clsid == CLSID_COMPOSITEMONIKER
+}
+
+priv fn moniker_create_instance(
+    mut state: Ole32BState,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let form: MonikerForm = if clsid == CLSID_ITEMMONIKER {
+        .Item(.None, [])
+    } else if clsid == CLSID_CLASSMONIKER {
+        .Class(GUID_ZERO, [])
+    } else if clsid == CLSID_FILEMONIKER {
+        .File([])
+    } else if clsid == CLSID_ANTIMONIKER {
+        .Anti(1u32)
+    } else if clsid == CLSID_POINTERMONIKER {
+        .Pointer(0u64)
+    } else if clsid == CLSID_OBJREFMONIKER {
+        .Objref(0u64)
+    } else if clsid == CLSID_COMPOSITEMONIKER {
+        .Composite([])
+    } else {
+        return .None
+    }
+    if !clear_out_ptr(out_va) { return .Some(E_POINTER) }
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    let .Some(mk) = make_moniker(mut state, move form) else { return .Some(E_OUTOFMEMORY) }
+    let hr = com_qi_into(mut state, mk, iid, out_va)
+    com_release(mut state, mk)
+    .Some(hr)
+}
+
+priv fn ole_create_item_moniker(
+    mut state: Ole32BState,
+    delim_va: u64,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let delim: Option<Vec<u16>> = if delim_va == 0u64 {
+        .None
+    } else {
+        match read_wstr_units_bounded(delim_va, MAX_WSTR_LEN, MK_E_SYNTAX) {
+            .Ok(u) => .Some(move u)
+            .Err(hr) => return hr
+        }
+    }
+    let name = match read_wstr_units_bounded(name_va, MAX_WSTR_LEN, MK_E_SYNTAX) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let dlen = match delim { .Some(u) => u.len(), .None => 0u64 }
+    if dlen + name.len() > MAX_WSTR_LEN { return MK_E_SYNTAX }
+    let .Some(mk) = make_moniker(mut state, .Item(move delim, move name)) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_class_moniker(
+    mut state: Ole32BState,
+    clsid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(clsid) = read_guid_opt(clsid_va) else { return E_INVALIDARG }
+    let .Some(mk) = make_moniker(mut state, .Class(clsid, [])) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_file_moniker(
+    mut state: Ole32BState,
+    path_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let p = match read_wstr_units_bounded(path_va, MAX_WSTR_LEN, MK_E_SYNTAX) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let .Some(mk) = make_moniker(mut state, .File(move p)) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_pointer_moniker(
+    mut state: Ole32BState,
+    obj_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let target: u64 = if obj_va == 0u64 { 0u64 } else {
+        match com_retain(mut state, obj_va) { .Ok(v) => v, .Err(hr) => return hr }
+    }
+    let .Some(mk) = make_moniker(mut state, .Pointer(target)) else {
+        com_release(mut state, target)
+        return E_OUTOFMEMORY
+    }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_objref_moniker(
+    mut state: Ole32BState,
+    obj_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let target: u64 = if obj_va == 0u64 { 0u64 } else {
+        match com_retain(mut state, obj_va) { .Ok(v) => v, .Err(hr) => return hr }
+    }
+    let .Some(mk) = make_moniker(mut state, .Objref(target)) else {
+        com_release(mut state, target)
+        return E_OUTOFMEMORY
+    }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_anti_moniker(
+    mut state: Ole32BState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(mk) = make_moniker(mut state, .Anti(1u32)) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, mk)
+    S_OK
+}
+
+priv fn ole_create_generic_composite(
+    mut state: Ole32BState,
+    left_va: u64,
+    right_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    match mk_compose(mut state, left_va, right_va) {
+        .Ok(opt) => {
+            if opt is .Some(v) { guest_wr_u64(out_va, v) }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ole_moniker_common_prefix_with(
+    mut state: Ole32BState,
+    first_va: u64,
+    second_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    match mk_common_prefix(mut state, first_va, second_va) {
+        .Ok((v, hr)) => {
+            guest_wr_u64(out_va, v)
+            hr
+        }
+        .Err(hr) => hr
+    }
+}

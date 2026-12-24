@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ (Wine 12.0-rc2 LGPL-2.1-or-later;
+// see per-module upstream copyright notices).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `Ole32BState` container, sealed `PROT_READ` synthetic COM vtable page,
+/// object-face directory, and idempotent `.destroy()` lifecycle for
+/// `win32_ole32_b`.
+///
+/// Zero process globals, zero new `port_guest_mem` TLS or global slots, and
+/// zero `*_TAG: u64` top-byte constants. Every guest-visible COM interface
+/// pointer maps through `Ole32BState.objects` using its exact heap/static VA.
+namespace win32_ole32_b
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    kind: u32
+    id: u32
+    face: u32
+}
+
+/// Owned, global-free state backing all 61 `ole32.dll` exports and synthetic
+/// COM objects in `win32_ole32_b`. Call `.destroy()` when finished (idempotent).
+pub struct Ole32BState {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv static_page_va: u64
+    priv static_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv next_id: u32
+    priv call_depth: u32
+    priv objects: Map<u64, ComFace>
+    priv local_allocs: Set<u64>
+    priv pending_exception: Option<PendingException>
+    // Per-module object stores (keyed by dense non-zero `u32` ID).
+    priv git_entries: Map<u32, GitEntry>
+    priv git_next_cookie: u32
+    priv events: Map<u32, EventObj>
+    priv builtin_cfs: Map<u32, BuiltinCfObj>
+    priv ole98_cfs: Map<u32, Ole98CfObj>
+    priv hook_dll: Option<HostHookDll>
+    priv hook_users: u32
+    priv hook_loading: bool
+    priv bind_ctxs: Map<u32, BindCtxObj>
+    priv rot_entries: Vec<RotEntry>
+    priv rot_next_cookie: u32
+    priv rot_created: bool
+    priv monikers: Map<u32, MonikerObj>
+    priv enum_mks: Map<u32, EnumMkObj>
+    priv ctnr_locks: Map<u32, CtnrLockObj>
+    priv enum_verbs: Map<u32, EnumVerbObj>
+    priv enum_fmts: Map<u32, EnumFmtObj>
+    priv reg_key_refs: Map<u64, u32>
+    priv mem_stms: Map<u32, MemStmObj>
+    priv mem_stgs: Map<u32, MemStgObj>
+    priv mem_enums: Map<u32, MemEnumObj>
+    priv fills: Map<u32, FillObj>
+    priv fill_signals: Map<u32, FillSignal>
+    priv async_views: Map<u32, AsyncViewObj>
+    priv async_sources: Map<u32, AsyncSource>
+    priv async_advices: Map<u32, AsyncAdvice>
+    priv async_enums: Map<u32, AsyncEnumObj>
+    priv handlers: Map<u32, DefaultHandlerObj>
+    priv handler_sinks: Map<u32, HandlerSinkObj>
+    priv links: Map<u32, LinkObj>
+    priv link_sinks: Map<u32, LinkSinkObj>
+    priv link_forwarding: Vec<u32>
+    priv destroyed: bool
+}
+
+/// Construct an `Ole32BState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Ole32BState.new() -> Ole32BState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Ole32BState.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct an `Ole32BState` whose sealed COM vtables embed dispatch tokens
+/// rooted at `(dispatch_base, dispatch_stride)`.
+pub fn Ole32BState.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> Ole32BState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 {
+        fail .NullDispatchBase
+    }
+    if dispatch_stride == 0u64 {
+        fail .ZeroDispatchStride
+    }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let page_len = try {
+        port_bytes.align_up_u64(STATIC_PAGE_MIN_BYTES, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let page_va = try {
+        port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for i in 0u64..VTABLE_SLOT_COUNT {
+            let token = dispatch_base + (VTABLE_BASE_INDEX + i) * dispatch_stride
+            port_guest_mem.wr_u64(page_va + i * 8u64, token)?
+        }
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_GIT, page_va + VT_GIT_BASE * 8u64)?
+        port_guest_mem.wr_u64(page_va + STATIC_OFF_ROT, page_va + VT_ROT_BASE * 8u64)?
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(page_va, page_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    let objects: Map<u64, ComFace> = Map.new()
+    objects.insert(page_va + STATIC_OFF_GIT, ComFace { kind: KIND_GIT, id: 0u32, face: 0u32 })
+    objects.insert(page_va + STATIC_OFF_ROT, ComFace { kind: KIND_ROT, id: 0u32, face: 0u32 })
+
+    Ole32BState {
+        dispatch_base
+        dispatch_stride
+        static_page_va: page_va
+        static_page_len: page_len
+        heap: move heap
+        next_id: 1u32
+        call_depth: 0u32
+        objects: move objects
+        local_allocs: Set.new()
+        pending_exception: .None
+        git_entries: Map.new()
+        git_next_cookie: 0xF100u32
+        events: Map.new()
+        builtin_cfs: Map.new()
+        ole98_cfs: Map.new()
+        hook_dll: .None
+        hook_users: 0u32
+        hook_loading: false
+        bind_ctxs: Map.new()
+        rot_entries: []
+        rot_next_cookie: 1u32
+        rot_created: false
+        monikers: Map.new()
+        enum_mks: Map.new()
+        ctnr_locks: Map.new()
+        enum_verbs: Map.new()
+        enum_fmts: Map.new()
+        reg_key_refs: Map.new()
+        mem_stms: Map.new()
+        mem_stgs: Map.new()
+        mem_enums: Map.new()
+        fills: Map.new()
+        fill_signals: Map.new()
+        async_views: Map.new()
+        async_sources: Map.new()
+        async_advices: Map.new()
+        async_enums: Map.new()
+        handlers: Map.new()
+        handler_sinks: Map.new()
+        links: Map.new()
+        link_sinks: Map.new()
+        link_forwarding: []
+        destroyed: false
+    }
+}
+
+/// Return `true` after `Ole32BState.destroy()` has run.
+pub fn Ole32BState.is_destroyed(state: Ole32BState) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently registered COM interface face VAs (includes
+/// the 2 permanent GIT/ROT singletons while alive).
+pub fn Ole32BState.live_face_count(state: Ole32BState) -> u64 {
+    state.objects.len()
+}
+
+/// Return and clear any pending NTSTATUS exception recorded by
+/// `StgConvertVariantToProperty` or `StgConvertPropertyToVariant`.
+pub fn take_pending_exception(mut state: Ole32BState) -> Option<PendingException> {
+    std.mem.take(mut state.pending_exception)
+}
+
+/// Unmap the sealed static vtable page and owned `GuestHeap`, clearing all
+/// tracked COM objects and tables. Idempotent.
+pub fn Ole32BState.destroy(mut state: Ole32BState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.objects.clear()
+    state.local_allocs.clear()
+    state.pending_exception = .None
+    state.git_entries.clear()
+    state.events.clear()
+    state.builtin_cfs.clear()
+    state.ole98_cfs.clear()
+    state.hook_dll = .None
+    state.hook_users = 0u32
+    state.hook_loading = false
+    state.bind_ctxs.clear()
+    state.rot_entries.clear()
+    state.rot_created = false
+    state.monikers.clear()
+    state.enum_mks.clear()
+    state.ctnr_locks.clear()
+    state.enum_verbs.clear()
+    state.enum_fmts.clear()
+    state.reg_key_refs.clear()
+    state.mem_stms.clear()
+    state.mem_stgs.clear()
+    state.mem_enums.clear()
+    state.fills.clear()
+    state.fill_signals.clear()
+    state.async_views.clear()
+    state.async_sources.clear()
+    state.async_advices.clear()
+    state.async_enums.clear()
+    state.handlers.clear()
+    state.handler_sinks.clear()
+    state.links.clear()
+    state.link_sinks.clear()
+    state.link_forwarding.clear()
+    if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
+        state.static_page_va = 0u64
+        state.static_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+/// Retire apartment-owned GIT and ROT entries when `CoUninitialize` destroys an
+/// apartment. Must be called outside any caller lock.
+pub fn uninitialize_apartment(
+    mut state: Ole32BState,
+    apt_id: u64,
+) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if state.destroyed { return }
+    git_uninitialize(mut state, apt_id)
+    rot_uninitialize(mut state, apt_id)
+}
+
+/// Return `true` iff `clsid` is served internally by `win32_ole32_b`
+/// (GIT, ManualResetEvent, the 7 standard monikers, or `CLSID_StdOleLink`).
+pub fn known_class(clsid: port_bytes.Guid) -> bool {
+    builtin_known_class(clsid) || moniker_known_class(clsid) || clsid == CLSID_STDOLELINK
+}
+
+/// Instantiate a known internal `win32_ole32_b` class (`CoCreateInstance` helper).
+/// Returns `.None` if `clsid` is not owned by this package.
+pub fn create_known_instance(
+    mut state: Ole32BState,
+    clsid: port_bytes.Guid,
+    outer_va: u64,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if builtin_known_class(clsid) {
+        return builtin_create_instance(mut state, clsid, iid, outer_va, out_va)
+    }
+    if moniker_known_class(clsid) {
+        return moniker_create_instance(mut state, clsid, iid, outer_va, out_va)
+    }
+    if clsid == CLSID_STDOLELINK {
+        return link_create_instance(mut state, clsid, iid, outer_va, out_va)
+    }
+    .None
+}
+
+priv fn alloc_id(mut state: Ole32BState) -> u32 {
+    let id = state.next_id
+    state.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn vtbl_va(state: Ole32BState, base: u64) -> u64 {
+    state.static_page_va + base * 8u64
+}
+
+priv fn git_singleton_va(state: Ole32BState) -> u64 {
+    state.static_page_va + STATIC_OFF_GIT
+}
+
+priv fn rot_singleton_va(state: Ole32BState) -> u64 {
+    state.static_page_va + STATIC_OFF_ROT
+}
+
+priv fn heap_alloc_zero(mut state: Ole32BState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heap.alloc(0x08u32, sz)).ok() ?? 0u64
+}
+
+priv fn heap_free_raw(mut state: Ole32BState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn alloc_com_faces(
+    mut state: Ole32BState,
+    kind: u32,
+    id: u32,
+    vtbl_bases: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = vtbl_bases.len()
+    if n == 0u64 { return .None }
+    let base_va = heap_alloc_zero(mut state, n * 8u64)
+    if base_va == 0u64 { return .None }
+    for i in 0u64..n {
+        let face_va = base_va + i * 8u64
+        port_guest_mem.GuestMemSys.wr_u64(face_va, vtbl_va(state, vtbl_bases[i]))
+        state.objects.insert(face_va, ComFace { kind, id, face: i.to_u32() })
+    }
+    .Some(base_va)
+}
+
+priv fn free_com_faces(
+    mut state: Ole32BState,
+    base_va: u64,
+    face_count: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if base_va == 0u64 { return }
+    for i in 0u64..face_count {
+        let _ = state.objects.remove(base_va + i * 8u64)
+    }
+    heap_free_raw(mut state, base_va)
+}
+
+priv fn lookup_face(state: Ole32BState, this_va: u64, kind: u32) -> Option<ComFace> {
+    let .Some(f) = state.objects.lookup(this_va) else { return .None }
+    if f.kind != kind { return .None }
+    .Some(f)
+}

@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/moniker.rs, moniker/rot.rs,
+// moniker/model.rs, and crates/win32-rt/src/misc/urlmon/binding.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{moniker,bindctx,ole32_main}.c and
+// dlls/urlmon/bindctx.c, include/{objidl,wtypes}.idl.
+// Copyright 1998 Marcus Meissner, 1999 Noomen Hamza, 2000 Huw D M Davies,
+// 2005-2007 Robert Shearman, 2007 Jacek Caban for CodeWeavers, and 2008
+// Robert Shearman for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IBindCtx`, apartment-scoped `IRunningObjectTable`, `IEnumMoniker`,
+/// container lock guard, `IsValid*`, `BindMoniker`, `MkParseDisplayName`,
+/// `CoGetObject`, and `IMoniker` model/exports (`moniker_ops.blood` holds
+/// persistence, binding, paths, and OBJREF marshaling).
+namespace win32_ole32_b
+
+priv const BIND_OPTS3_SIZE: u64 = 48u64
+priv const ROT_COMPARE_MAX: u64 = 2048u64
+priv const ROT_KEEP_ALIVE: u32 = 1u32
+priv const ROT_ALLOW_ANY_CLIENT: u32 = 2u32
+priv const MK_MAX_COMPONENTS: u64 = 1024u64
+priv const MK_MAX_ANTI: u32 = 0x000F_FFFFu32
+priv const OBJREF_DISPLAY_BYTES: u64 = 68u64
+priv const OBJREF_ENCODED_LEN: u64 = 92u64
+
+// ---------------------------------------------------------------------------
+// IBindCtx
+// ---------------------------------------------------------------------------
+
+priv enum BindEntryKey {
+    Bound
+    ParamNull
+    Param(Vec<u16>)
+}
+
+priv struct BindEntry {
+    key: BindEntryKey
+    obj_va: u64
+}
+
+priv struct BindCtxObj {
+    va: u64
+    refs: u32
+    options: [u8; 48]
+    entries: Vec<BindEntry>
+}
+
+priv fn u16_vec_clone(v: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn u16_vec_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bind_key_eq(a: BindEntryKey, b: BindEntryKey) -> bool {
+    match a {
+        .Bound => b is .Bound
+        .ParamNull => b is .ParamNull
+        .Param(ua) => {
+            if b is .Param(ub) { u16_vec_eq(ua, ub) } else { false }
+        }
+    }
+}
+
+priv fn read_bind_param_key(key_va: u64) -> BindEntryKey needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if key_va == 0u64 { return .ParamNull }
+    match read_wstr_units_bounded(key_va, MAX_WSTR_LEN, E_INVALIDARG) {
+        .Ok(u) => .Param(move u)
+        .Err(_) => .ParamNull
+    }
+}
+
+priv fn make_bind_ctx(mut state: Ole32BState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_BINDCTX, id, [VT_BINDCTX_BASE]) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    let opts: [u8; 48] = [0u8; 48]
+    opts[0u64] = 48u8
+    opts[8u64] = 2u8 // STGM_READWRITE
+    opts[20u64] = 0x15u8 // CLSCTX_SERVER
+    let lcid = Ole32BHost.get_thread_locale()
+    opts[24u64] = (lcid & 0xFFu32).to_u8()
+    opts[25u64] = ((lcid >> 8u32) & 0xFFu32).to_u8()
+    opts[26u64] = ((lcid >> 16u32) & 0xFFu32).to_u8()
+    opts[27u64] = ((lcid >> 24u32) & 0xFFu32).to_u8()
+    state.bind_ctxs.insert(id, BindCtxObj { va, refs: 1u32, options: opts, entries: [] })
+    .Ok(va)
+}
+
+priv fn ole_create_bind_ctx(
+    mut state: Ole32BState,
+    reserved: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_INVALIDARG }
+    if reserved != 0u32 { return E_INVALIDARG }
+    match make_bind_ctx(mut state) {
+        .Ok(va) => {
+            guest_wr_u64(out_va, va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn bindctx_register(
+    mut state: Ole32BState,
+    id: u32,
+    move key: BindEntryKey,
+    obj_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let _ = com_add_ref(mut state, obj_va)
+    let .Some(ctx) = state.bind_ctxs.remove(id) else {
+        com_release(mut state, obj_va)
+        return E_POINTER
+    }
+    let replaced: u64 = 0u64
+    let is_named = key is .Param(_)
+    let found = false
+    if is_named {
+        for i in 0u64..ctx.entries.len() {
+            if bind_key_eq(ctx.entries[i].key, key) {
+                replaced = ctx.entries[i].obj_va
+                ctx.entries[i].obj_va = obj_va
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        ctx.entries.push(BindEntry { key: move key, obj_va })
+    }
+    state.bind_ctxs.insert(id, move ctx)
+    com_release(mut state, replaced)
+    S_OK
+}
+
+priv fn dispatch_bindctx(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_BINDCTX) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IBINDCTX { return hr_ret(E_NOINTERFACE) }
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            ctx.refs += 1u32
+            state.bind_ctxs.insert(id, move ctx)
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return 0u64 }
+            ctx.refs += 1u32
+            let r = ctx.refs
+            state.bind_ctxs.insert(id, move ctx)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return 0u64 }
+            if ctx.refs <= 1u32 {
+                let va = ctx.va
+                let drop_ptrs: Vec<u64> = []
+                for i in 0u64..ctx.entries.len() { drop_ptrs.push(ctx.entries[i].obj_va) }
+                free_com_faces(mut state, va, 1u64)
+                com_release_all(mut state, drop_ptrs)
+                return 0u64
+            }
+            ctx.refs -= 1u32
+            let r = ctx.refs
+            state.bind_ctxs.insert(id, move ctx)
+            r.to_u64()
+        }
+        3u64 => {
+            if a1 == 0u64 { return hr_ret(S_OK) }
+            hr_ret(bindctx_register(mut state, id, .Bound, a1))
+        }
+        4u64 => {
+            if a1 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            let removed: u64 = 0u64
+            let kept: Vec<BindEntry> = []
+            let old = std.mem.take(mut ctx.entries)
+            while old.len() > 0u64 {
+                let item = match (try old.pop()) { .Ok(v) => move v, .Err(_) => break }
+                if removed == 0u64 && item.obj_va == a1 {
+                    removed = item.obj_va
+                } else {
+                    kept.push(move item)
+                }
+            }
+            while kept.len() > 0u64 {
+                if (try kept.pop()) is .Ok(v) { ctx.entries.push(move v) }
+            }
+            state.bind_ctxs.insert(id, move ctx)
+            if removed == 0u64 { return hr_ret(MK_E_NOTBOUND) }
+            com_release(mut state, removed)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            let drop_ptrs: Vec<u64> = []
+            for i in 0u64..ctx.entries.len() { drop_ptrs.push(ctx.entries[i].obj_va) }
+            ctx.entries = []
+            state.bind_ctxs.insert(id, move ctx)
+            com_release_all(mut state, drop_ptrs)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !readable_ptr(a1, 4u64) { return hr_ret(E_POINTER) }
+            let sz = port_guest_mem.GuestMemSys.rd_u32(a1).to_u64()
+            if sz > BIND_OPTS3_SIZE { return hr_ret(E_INVALIDARG) }
+            if sz > 0u64 && !readable_ptr(a1, sz) { return hr_ret(E_POINTER) }
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            for i in 0u64..sz {
+                ctx.options[i] = port_guest_mem.GuestMemSys.rd_u8(a1 + i)
+            }
+            state.bind_ctxs.insert(id, move ctx)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if !readable_ptr(a1, 4u64) { return hr_ret(E_POINTER) }
+            let req = port_guest_mem.GuestMemSys.rd_u32(a1).to_u64()
+            let sz = if req > BIND_OPTS3_SIZE { BIND_OPTS3_SIZE } else { req }
+            if !writable_ptr(a1, if sz < 4u64 { 4u64 } else { sz }) { return hr_ret(E_POINTER) }
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            let snap = ctx.options
+            state.bind_ctxs.insert(id, move ctx)
+            for i in 0u64..sz {
+                guest_wr_u8(a1 + i, snap[i])
+            }
+            guest_wr_u32(a1, sz.to_u32())
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if a1 == 0u64 { return hr_ret(E_POINTER) }
+            hr_ret(ole_get_running_object_table(mut state, 0u32, a1))
+        }
+        9u64 => {
+            if a2 == 0u64 { return hr_ret(E_INVALIDARG) }
+            let key = read_bind_param_key(a1)
+            hr_ret(bindctx_register(mut state, id, move key, a2))
+        }
+        10u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let key = read_bind_param_key(a1)
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            let found_va: u64 = 0u64
+            for i in 0u64..ctx.entries.len() {
+                if bind_key_eq(ctx.entries[i].key, key) {
+                    found_va = ctx.entries[i].obj_va
+                    break
+                }
+            }
+            state.bind_ctxs.insert(id, move ctx)
+            if found_va == 0u64 { return hr_ret(E_FAIL) }
+            let _ = com_add_ref(mut state, found_va)
+            guest_wr_u64(a2, found_va)
+            hr_ret(S_OK)
+        }
+        11u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            hr_ret(E_NOTIMPL)
+        }
+        12u64 => {
+            let key = read_bind_param_key(a1)
+            let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
+            let removed: u64 = 0u64
+            let kept: Vec<BindEntry> = []
+            let old = std.mem.take(mut ctx.entries)
+            while old.len() > 0u64 {
+                let item = match (try old.pop()) { .Ok(v) => move v, .Err(_) => break }
+                if removed == 0u64 && bind_key_eq(item.key, key) {
+                    removed = item.obj_va
+                } else {
+                    kept.push(move item)
+                }
+            }
+            while kept.len() > 0u64 {
+                if (try kept.pop()) is .Ok(v) { ctx.entries.push(move v) }
+            }
+            state.bind_ctxs.insert(id, move ctx)
+            if removed == 0u64 { return hr_ret(E_FAIL) }
+            com_release(mut state, removed)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumMoniker and ContainerLock guard
+// ---------------------------------------------------------------------------
+
+priv struct EnumMkObj {
+    va: u64
+    refs: u32
+    items: Vec<u64>
+    pos: u64
+}
+
+priv fn make_enum_moniker(
+    mut state: Ole32BState,
+    move items: Vec<u64>,
+    pos: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_ENUM_MK, id, [VT_ENUM_MK_BASE]) else {
+        com_release_all(mut state, items)
+        return .None
+    }
+    state.enum_mks.insert(id, EnumMkObj { va, refs: 1u32, items: move items, pos })
+    .Some(va)
+}
+
+priv fn dispatch_enum_mk(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_ENUM_MK) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IENUMMONIKER { return hr_ret(E_NOINTERFACE) }
+            let .Some(em) = state.enum_mks.remove(id) else { return hr_ret(E_POINTER) }
+            em.refs += 1u32
+            state.enum_mks.insert(id, move em)
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(em) = state.enum_mks.remove(id) else { return 0u64 }
+            em.refs += 1u32
+            let r = em.refs
+            state.enum_mks.insert(id, move em)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(em) = state.enum_mks.remove(id) else { return 0u64 }
+            if em.refs <= 1u32 {
+                let va = em.va
+                let items = move em.items
+                free_com_faces(mut state, va, 1u64)
+                com_release_all(mut state, items)
+                return 0u64
+            }
+            em.refs -= 1u32
+            let r = em.refs
+            state.enum_mks.insert(id, move em)
+            r.to_u64()
+        }
+        3u64 => {
+            let count = (a1 & LOW_U32_MASK)
+            if (a3 == 0u64 && count != 1u64) || (a3 != 0u64 && !writable_ptr(a3, 4u64)) {
+                return hr_ret(E_POINTER)
+            }
+            if a3 != 0u64 { guest_wr_u32(a3, 0u32) }
+            let .Some(em) = state.enum_mks.remove(id) else { return hr_ret(E_POINTER) }
+            let start = em.pos
+            let end = if start + count > em.items.len() { em.items.len() } else { start + count }
+            let actual = end - start
+            if actual > 0u64 && !writable_ptr(a2, actual * 8u64) {
+                state.enum_mks.insert(id, move em)
+                return hr_ret(E_POINTER)
+            }
+            let batch: Vec<u64> = []
+            for i in start..end { batch.push(em.items[i]) }
+            em.pos = end
+            state.enum_mks.insert(id, move em)
+            for i in 0u64..actual {
+                let _ = com_add_ref(mut state, batch[i])
+                guest_wr_u64(a2 + i * 8u64, batch[i])
+            }
+            if a3 != 0u64 { guest_wr_u32(a3, actual.to_u32()) }
+            hr_ret(if actual == count { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let count = (a1 & LOW_U32_MASK)
+            let .Some(em) = state.enum_mks.remove(id) else { return hr_ret(E_POINTER) }
+            let rem = if em.pos < em.items.len() { em.items.len() - em.pos } else { 0u64 }
+            let ok = count <= rem
+            em.pos = if ok { em.pos + count } else { em.items.len() }
+            state.enum_mks.insert(id, move em)
+            hr_ret(if ok { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(em) = state.enum_mks.remove(id) else { return hr_ret(E_POINTER) }
+            em.pos = 0u64
+            state.enum_mks.insert(id, move em)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            let .Some(em) = state.enum_mks.remove(id) else { return hr_ret(E_POINTER) }
+            let copy: Vec<u64> = []
+            for i in 0u64..em.items.len() { copy.push(em.items[i]) }
+            let pos = em.pos
+            state.enum_mks.insert(id, move em)
+            for i in 0u64..copy.len() { let _ = com_add_ref(mut state, copy[i]) }
+            let .Some(nva) = make_enum_moniker(mut state, move copy, pos) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(a1, nva)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+@derive(Copy)
+priv struct CtnrLockObj {
+    va: u64
+    refs: u32
+    container_va: u64
+}
+
+priv fn make_ctnr_lock(mut state: Ole32BState, container_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_CTNR_LOCK, id, [VT_CTNR_LOCK_BASE]) else { return .None }
+    state.ctnr_locks.insert(id, CtnrLockObj { va, refs: 1u32, container_va })
+    .Some(va)
+}
+
+priv fn dispatch_ctnr_lock(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_CTNR_LOCK) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    let .Some(obj) = state.ctnr_locks.lookup(id) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN { return hr_ret(E_NOINTERFACE) }
+            state.ctnr_locks.insert(id, CtnrLockObj { va: obj.va, refs: obj.refs + 1u32, container_va: obj.container_va })
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let n = obj.refs + 1u32
+            state.ctnr_locks.insert(id, CtnrLockObj { va: obj.va, refs: n, container_va: obj.container_va })
+            n.to_u64()
+        }
+        2u64 => {
+            if obj.refs <= 1u32 {
+                let _ = state.ctnr_locks.remove(id)
+                free_com_faces(mut state, obj.va, 1u64)
+                let _ = com_call1(mut state, obj.container_va, 5u64, 0u64)
+                com_release(mut state, obj.container_va)
+                return 0u64
+            }
+            let n = obj.refs - 1u32
+            state.ctnr_locks.insert(id, CtnrLockObj { va: obj.va, refs: n, container_va: obj.container_va })
+            n.to_u64()
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IRunningObjectTable
+// ---------------------------------------------------------------------------
+
+priv struct RotEntry {
+    apartment: u64
+    cookie: u32
+    moniker_va: u64
+    key: Vec<u8>
+    target_va: u64
+    weak: bool
+    changed: u64
+}
+
+priv fn mk_name_key(clsid: port_bytes.Guid, units: [u16], fold: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(18u64 + units.len() * 2u64)
+    push_slice(mut out, clsid.to_le_bytes())
+    for i in 0u64..units.len() {
+        let u = if fold { ascii_upper_u16(units[i]) } else { units[i] }
+        push_u16_le(mut out, u)
+    }
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+priv fn mk_display_name(
+    mut state: Ole32BState,
+    mk_va: u64,
+    ctx_va: u64,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call3(mut state, mk_va, 20u64, ctx_va, 0u64, sc)
+    let text_va = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    let res = read_wstr_units_bounded(text_va, MAX_WSTR_LEN, MK_E_SYNTAX)
+    task_free(mut state, text_va)
+    res
+}
+
+priv fn rot_reduce(
+    mut state: Ole32BState,
+    mk_va: u64,
+    ctx_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call4(mut state, mk_va, 10u64, ctx_va, 0u64, 0u64, sc)
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_UNEXPECTED) }
+    .Ok(out)
+}
+
+priv fn rot_key(
+    mut state: Ole32BState,
+    mk_va: u64,
+    ctx_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if mk_is_objref(state, mk_va) { return .Err(MK_E_NOTBINDABLE) }
+    if com_qi(mut state, mk_va, IID_IROTDATA) is .Ok(rot_data) {
+        let sc = match scratch_alloc(mut state, ROT_COMPARE_MAX + 8u64) {
+            .Ok(v) => v
+            .Err(hr) => {
+                com_release(mut state, rot_data)
+                return .Err(hr)
+            }
+        }
+        let hr = com_call3(mut state, rot_data, 3u64, sc, ROT_COMPARE_MAX, sc + ROT_COMPARE_MAX)
+        let n = port_guest_mem.GuestMemSys.rd_u32(sc + ROT_COMPARE_MAX).to_u64()
+        let bytes_opt: Option<Vec<u8>> = if hr == S_OK && n > 0u64 && n <= ROT_COMPARE_MAX {
+            guest_read_vec(sc, n)
+        } else {
+            .None
+        }
+        heap_free_raw(mut state, sc)
+        com_release(mut state, rot_data)
+        if hr < 0i32 { return .Err(hr) }
+        if bytes_opt is .Some(b) { return .Ok(move b) }
+        return .Err(E_FAIL)
+    }
+    let disp = match mk_display_name(mut state, mk_va, ctx_va) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call1(mut state, mk_va, 3u64, sc)
+    let clsid_opt = read_guid_opt(sc)
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    let .Some(clsid) = clsid_opt else { return .Err(E_FAIL) }
+    .Ok(mk_name_key(clsid, disp, false))
+}
+
+priv fn rot_find_index(
+    mut state: Ole32BState,
+    mk_va: u64,
+) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if mk_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(owner) = Ole32BHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
+    let ctx = match make_bind_ctx(mut state) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let red = match rot_reduce(mut state, mk_va, ctx) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, ctx)
+            return .Err(hr)
+        }
+    }
+    let key = match rot_key(mut state, red, ctx) {
+        .Ok(k) => move k
+        .Err(hr) => {
+            com_release(mut state, red)
+            com_release(mut state, ctx)
+            return .Err(hr)
+        }
+    }
+    com_release(mut state, red)
+    com_release(mut state, ctx)
+    for i in 0u64..state.rot_entries.len() {
+        if state.rot_entries[i].apartment == owner && bytes_eq(state.rot_entries[i].key, key) {
+            return .Ok((i, state.rot_entries[i].cookie))
+        }
+    }
+    .Err(MK_E_UNAVAILABLE)
+}
+
+priv fn rot_get(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let idx = match rot_find_index(mut state, mk_va) { .Ok((i, _)) => i, .Err(hr) => return .Err(hr) }
+    let weak = state.rot_entries[idx].weak
+    let target = state.rot_entries[idx].target_va
+    let _ = com_add_ref(mut state, target)
+    if !weak {
+        return .Ok(target)
+    }
+    let sc = match scratch_alloc(mut state, 24u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, target)
+            return .Err(hr)
+        }
+    }
+    let _ = write_guid_checked(sc, IID_IUNKNOWN)
+    let hr = com_call2(mut state, target, 3u64, sc, sc + 16u64)
+    let resolved = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, target)
+    if hr < 0i32 { return .Err(hr) }
+    if resolved == 0u64 { return .Err(MK_E_UNAVAILABLE) }
+    .Ok(resolved)
+}
+
+priv fn rot_changed(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let idx = match rot_find_index(mut state, mk_va) { .Ok((i, _)) => i, .Err(hr) => return .Err(hr) }
+    .Ok(state.rot_entries[idx].changed)
+}
+
+priv fn rot_insert(
+    mut state: Ole32BState,
+    flags: u32,
+    obj_va: u64,
+    mk_va: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(cookie_va, 4u64) { return E_INVALIDARG }
+    guest_wr_u32(cookie_va, 0u32)
+    if (flags & (ROT_KEEP_ALIVE | ROT_ALLOW_ANY_CLIENT) ^ flags) != 0u32 || obj_va == 0u64 || mk_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if (flags & ROT_ALLOW_ANY_CLIENT) != 0u32 { return E_INVALIDARG }
+    let .Some(owner) = Ole32BHost.current_apartment_id() else { return CO_E_NOTINITIALIZED }
+    let weak = (flags & ROT_KEEP_ALIVE) == 0u32
+    let target_va: u64 = if !weak {
+        match com_qi(mut state, obj_va, IID_IUNKNOWN) { .Ok(v) => v, .Err(hr) => return hr }
+    } else {
+        let src = match com_qi(mut state, obj_va, IID_IWEAKREFERENCESOURCE) {
+            .Ok(v) => v
+            .Err(hr) => return if hr == E_NOINTERFACE { E_NOTIMPL } else { hr }
+        }
+        let sc = match scratch_alloc(mut state, 8u64) {
+            .Ok(v) => v
+            .Err(hr) => {
+                com_release(mut state, src)
+                return hr
+            }
+        }
+        let hr = com_call1(mut state, src, 3u64, sc)
+        let w = port_guest_mem.GuestMemSys.rd_u64(sc)
+        heap_free_raw(mut state, sc)
+        com_release(mut state, src)
+        if hr < 0i32 { return hr }
+        if w == 0u64 { return E_UNEXPECTED }
+        w
+    }
+    let ctx = match make_bind_ctx(mut state) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, target_va)
+            return hr
+        }
+    }
+    let red = match rot_reduce(mut state, mk_va, ctx) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, ctx)
+            com_release(mut state, target_va)
+            return hr
+        }
+    }
+    let sc = match scratch_alloc(mut state, 8u64) {
+        .Ok(v) => v
+        .Err(hr) => {
+            com_release(mut state, red)
+            com_release(mut state, ctx)
+            com_release(mut state, target_va)
+            return hr
+        }
+    }
+    let ft_hr = com_call3(mut state, red, 16u64, ctx, 0u64, sc)
+    let changed = if ft_hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc) } else { Ole32BHost.filetime_now() }
+    heap_free_raw(mut state, sc)
+    let key = match rot_key(mut state, red, ctx) {
+        .Ok(k) => move k
+        .Err(hr) => {
+            com_release(mut state, red)
+            com_release(mut state, ctx)
+            com_release(mut state, target_va)
+            return hr
+        }
+    }
+    com_release(mut state, ctx)
+    let cur_opt = Ole32BHost.current_apartment_id()
+    let .Some(cur) = cur_opt else {
+        com_release(mut state, red)
+        com_release(mut state, target_va)
+        return CO_E_NOTINITIALIZED
+    }
+    if cur != owner {
+        com_release(mut state, red)
+        com_release(mut state, target_va)
+        return CO_E_NOTINITIALIZED
+    }
+    if !writable_ptr(cookie_va, 4u64) {
+        com_release(mut state, red)
+        com_release(mut state, target_va)
+        return E_POINTER
+    }
+    let cookie: u32 = 0u32
+    while cookie == 0u32 {
+        let cand = state.rot_next_cookie
+        state.rot_next_cookie = if cand == 0xFFFF_FFFFu32 { 1u32 } else { cand + 1u32 }
+        if cand == 0u32 { continue }
+        let clash = for i in 0u64..state.rot_entries.len() {
+            if state.rot_entries[i].cookie == cand { break true }
+        } else {
+            false
+        }
+        if !clash { cookie = cand }
+    }
+    let dup = for i in 0u64..state.rot_entries.len() {
+        if state.rot_entries[i].apartment == owner && bytes_eq(state.rot_entries[i].key, key) {
+            break true
+        }
+    } else {
+        false
+    }
+    state.rot_entries.push(RotEntry {
+        apartment: owner, cookie, moniker_va: red, key: move key, target_va, weak, changed
+    })
+    guest_wr_u32(cookie_va, cookie)
+    if dup { MK_S_MONIKERALREADYREGISTERED } else { S_OK }
+}
+
+priv fn rot_uninitialize(mut state: Ole32BState, apt_id: u64) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let old = std.mem.take(mut state.rot_entries)
+    let drop_ptrs: Vec<u64> = []
+    let kept: Vec<RotEntry> = []
+    while old.len() > 0u64 {
+        if (try old.pop()) is .Ok(e) {
+            if e.apartment == apt_id {
+                drop_ptrs.push(e.moniker_va)
+                drop_ptrs.push(e.target_va)
+            } else {
+                kept.push(move e)
+            }
+        }
+    }
+    while kept.len() > 0u64 {
+        if (try kept.pop()) is .Ok(e) { state.rot_entries.push(move e) }
+    }
+    com_release_all(mut state, drop_ptrs)
+}
+
+priv fn ole_get_running_object_table(
+    mut state: Ole32BState,
+    reserved: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if reserved != 0u32 { return E_UNEXPECTED }
+    if Ole32BHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    if !state.rot_created {
+        state.rot_created = true
+        Ole32BHost.on_rot_changed(true)
+    }
+    guest_wr_u64(out_va, rot_singleton_va(state))
+    S_OK
+}
+
+priv fn ole_destroy_running_object_table(mut state: Ole32BState) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let old = std.mem.take(mut state.rot_entries)
+    state.rot_created = false
+    Ole32BHost.on_rot_changed(false)
+    let drop_ptrs: Vec<u64> = []
+    for i in 0u64..old.len() {
+        drop_ptrs.push(old[i].moniker_va)
+        drop_ptrs.push(old[i].target_va)
+    }
+    com_release_all(mut state, drop_ptrs)
+}
+
+priv fn dispatch_rot(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IRUNNINGOBJECTTABLE { return hr_ret(E_NOINTERFACE) }
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => 2u64
+        2u64 => 1u64
+        3u64 => hr_ret(rot_insert(mut state, (a1 & LOW_U32_MASK).to_u32(), a2, a3, a4))
+        4u64 => {
+            let cookie = (a1 & LOW_U32_MASK).to_u32()
+            let .Some(owner) = Ole32BHost.current_apartment_id() else { return hr_ret(CO_E_NOTINITIALIZED) }
+            let old = std.mem.take(mut state.rot_entries)
+            let kept: Vec<RotEntry> = []
+            let drop_mk: u64 = 0u64
+            let drop_obj: u64 = 0u64
+            let found = false
+            while old.len() > 0u64 {
+                if (try old.pop()) is .Ok(e) {
+                    if !found && e.cookie == cookie && e.apartment == owner {
+                        drop_mk = e.moniker_va
+                        drop_obj = e.target_va
+                        found = true
+                    } else {
+                        kept.push(move e)
+                    }
+                }
+            }
+            while kept.len() > 0u64 {
+                if (try kept.pop()) is .Ok(e) { state.rot_entries.push(move e) }
+            }
+            if !found { return hr_ret(E_INVALIDARG) }
+            com_release(mut state, drop_mk)
+            com_release(mut state, drop_obj)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            match rot_get(mut state, a1) {
+                .Ok(p) => {
+                    com_release(mut state, p)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(if hr == MK_E_UNAVAILABLE { S_FALSE } else { hr })
+            }
+        }
+        6u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            match rot_get(mut state, a1) {
+                .Ok(p) => {
+                    if !writable_ptr(a2, 8u64) {
+                        com_release(mut state, p)
+                        return hr_ret(E_POINTER)
+                    }
+                    guest_wr_u64(a2, p)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        7u64 => {
+            let cookie = (a1 & LOW_U32_MASK).to_u32()
+            if !readable_ptr(a2, 8u64) { return hr_ret(E_INVALIDARG) }
+            let .Some(owner) = Ole32BHost.current_apartment_id() else { return hr_ret(CO_E_NOTINITIALIZED) }
+            let ft = port_guest_mem.GuestMemSys.rd_u64(a2)
+            for i in 0u64..state.rot_entries.len() {
+                if state.rot_entries[i].cookie == cookie && state.rot_entries[i].apartment == owner {
+                    state.rot_entries[i].changed = ft
+                    return hr_ret(S_OK)
+                }
+            }
+            hr_ret(E_INVALIDARG)
+        }
+        8u64 => {
+            if !writable_ptr(a2, 8u64) { return hr_ret(E_INVALIDARG) }
+            match rot_changed(mut state, a1) {
+                .Ok(ft) => {
+                    guest_wr_u64(a2, ft)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        9u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            let .Some(owner) = Ole32BHost.current_apartment_id() else { return hr_ret(CO_E_NOTINITIALIZED) }
+            let items: Vec<u64> = []
+            for i in 0u64..state.rot_entries.len() {
+                if state.rot_entries[i].apartment == owner {
+                    items.push(state.rot_entries[i].moniker_va)
+                }
+            }
+            for i in 0u64..items.len() { let _ = com_add_ref(mut state, items[i]) }
+            let .Some(eva) = make_enum_moniker(mut state, move items, 0u64) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(a1, eva)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+

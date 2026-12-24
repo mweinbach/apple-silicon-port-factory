@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/builtin.rs and Wine 12.0-rc2
+// dlls/ole32/{oleproxy,git,compobj}.c and include/objidlbase.idl.
+// Copyright 1995 Martin von Loewis, 1998 Justin Bradford, 1999 Francis
+// Beaudet and Sylvain St-Germain, 2001 Ove Kaaven (TransGaming Technologies),
+// 2002 Marcus Meissner, 2003-04 Mike Hearn, 2005-06 Robert Shearman (CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-process OLE built-in class servers: `Ole32DllGetClassObject`,
+/// `CLSID_StdGlobalInterfaceTable` (`IGlobalInterfaceTable`),
+/// `CLSID_ManualResetEvent` (`ISynchronize` + `ISynchronizeHandle`), and
+/// `CLSID_InProcFreeMarshaler` (`IClassFactory`).
+namespace win32_ole32_b
+
+@derive(Copy)
+priv struct GitEntry {
+    owner: u64
+    stream_va: u64
+}
+
+@derive(Copy)
+priv struct EventObj {
+    base_va: u64
+    refs: u32
+    handle: u64
+}
+
+@derive(Copy)
+priv struct BuiltinCfObj {
+    va: u64
+    refs: u32
+    clsid: port_bytes.Guid
+}
+
+priv fn builtin_known_class(clsid: port_bytes.Guid) -> bool {
+    clsid == CLSID_STDGLOBALINTERFACETABLE || clsid == CLSID_MANUALRESETEVENT
+}
+
+priv fn ole32_dll_get_class_object(
+    mut state: Ole32BState,
+    clsid_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let .Some(clsid) = read_guid_opt(clsid_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
+    if !builtin_known_class(clsid) && clsid != CLSID_INPROCFREEMARSHALER {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY {
+        return E_NOINTERFACE
+    }
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_BUILTIN_CF, id, [VT_BUILTIN_CF_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.builtin_cfs.insert(id, BuiltinCfObj { va, refs: 1u32, clsid })
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn builtin_create_instance(
+    mut state: Ole32BState,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !builtin_known_class(clsid) { return .None }
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    if clsid == CLSID_STDGLOBALINTERFACETABLE {
+        if !clear_out_ptr(out_va) { return .Some(E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IGLOBALINTERFACETABLE {
+            return .Some(E_NOINTERFACE)
+        }
+        guest_wr_u64(out_va, git_singleton_va(state))
+        return .Some(S_OK)
+    }
+    .Some(event_create_instance(mut state, iid, out_va))
+}
+
+priv fn git_uninitialize(mut state: Ole32BState, apt_id: u64) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let keys = state.git_entries.keys_view()
+    let drop_keys: Vec<u32> = []
+    let drop_stms: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.git_entries.lookup(k) is .Some(e) && e.owner == apt_id {
+            drop_keys.push(k)
+            drop_stms.push(e.stream_va)
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = state.git_entries.remove(drop_keys[i])
+    }
+    com_release_all(mut state, drop_stms)
+}
+
+priv fn dispatch_git(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if lookup_face(state, this_va, KIND_GIT).is_none() { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_IGLOBALINTERFACETABLE {
+                return hr_ret(E_NOINTERFACE)
+            }
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => 1u64
+        2u64 => 1u64
+        3u64 => {
+            // RegisterInterfaceInGlobal(pUnk, riid, pdwCookie)
+            let obj_va = a1
+            let iid_va = a2
+            let cookie_va = a3
+            if !writable_ptr(cookie_va, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(cookie_va, 0u32)
+            if obj_va == 0u64 { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(iid_va) else { return hr_ret(E_INVALIDARG) }
+            let .Some(owner) = Ole32BHost.current_apartment_id() else { return hr_ret(CO_E_NOTINITIALIZED) }
+            let .Some(stm_va) = make_mem_stream(mut state, []) else { return hr_ret(E_OUTOFMEMORY) }
+            let hr = Ole32BHost.co_marshal_interface(stm_va, iid, obj_va, 3u32, 0u64, 1u32)
+            if hr < 0i32 {
+                com_release(mut state, stm_va)
+                return hr_ret(hr)
+            }
+            let _ = com_call3(mut state, stm_va, 5u64, 0u64, 0u64, 0u64)
+            if !writable_ptr(cookie_va, 4u64) {
+                let _ = Ole32BHost.co_release_marshal_data(stm_va)
+                com_release(mut state, stm_va)
+                return hr_ret(E_POINTER)
+            }
+            if Ole32BHost.current_apartment_id() != .Some(owner) {
+                let _ = Ole32BHost.co_release_marshal_data(stm_va)
+                com_release(mut state, stm_va)
+                return hr_ret(CO_E_NOTINITIALIZED)
+            }
+            let cookie = git_alloc_cookie(mut state)
+            state.git_entries.insert(cookie, GitEntry { owner, stream_va: stm_va })
+            guest_wr_u32(cookie_va, cookie)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            // RevokeInterfaceFromGlobal(dwCookie)
+            let cookie = (a1 & LOW_U32_MASK).to_u32()
+            let .Some(entry) = state.git_entries.lookup(cookie) else { return hr_ret(E_INVALIDARG) }
+            let clone_va = match git_clone_stream(mut state, entry.stream_va) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            let hr = Ole32BHost.co_release_marshal_data(clone_va)
+            com_release(mut state, clone_va)
+            if hr >= 0i32 || hr == RPC_E_INVALID_OBJREF {
+                if state.git_entries.lookup(cookie) is .Some(cur) && cur.stream_va == entry.stream_va {
+                    let _ = state.git_entries.remove(cookie)
+                    com_release(mut state, entry.stream_va)
+                }
+            }
+            hr_ret(hr)
+        }
+        5u64 => {
+            // GetInterfaceFromGlobal(dwCookie, riid, ppv)
+            let cookie = (a1 & LOW_U32_MASK).to_u32()
+            if !clear_out_ptr(a3) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a2) else { return hr_ret(E_INVALIDARG) }
+            let .Some(entry) = state.git_entries.lookup(cookie) else { return hr_ret(E_INVALIDARG) }
+            let clone_va = match git_clone_stream(mut state, entry.stream_va) {
+                .Ok(v) => v
+                .Err(hr) => return hr_ret(hr)
+            }
+            let res = Ole32BHost.co_unmarshal_interface(clone_va, iid)
+            com_release(mut state, clone_va)
+            if res.hr < 0i32 { return hr_ret(res.hr) }
+            guest_wr_u64(a3, res.ptr)
+            hr_ret(res.hr)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn git_alloc_cookie(mut state: Ole32BState) -> u32 {
+    loop (c: u32 = state.git_next_cookie) {
+        let next = if c == 0xFFFF_FFFEu32 { 1u32 } else { c + 1u32 }
+        if c != 0u32 && !state.git_entries.contains(c) {
+            state.git_next_cookie = next
+            return c
+        }
+        continue(next)
+    }
+}
+
+priv fn git_clone_stream(mut state: Ole32BState, stm_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call1(mut state, stm_va, 13u64, sc)
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_UNEXPECTED) }
+    .Ok(out)
+}
+
+priv fn event_create_instance(
+    mut state: Ole32BState,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_POINTER }
+    let handle = Ole32BHost.create_manual_event()
+    if handle == 0u64 { return E_FAIL }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_EVENT, id, [VT_EVT_SYNC_BASE, VT_EVT_HANDLE_BASE]) else {
+        Ole32BHost.close_handle(handle)
+        return E_OUTOFMEMORY
+    }
+    state.events.insert(id, EventObj { base_va, refs: 1u32, handle })
+    let hr = event_qi_impl(mut state, id, iid, out_va)
+    let _ = event_release_impl(mut state, id)
+    hr
+}
+
+priv fn event_qi_impl(mut state: Ole32BState, id: u32, iid: port_bytes.Guid, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ev) = state.events.lookup(id) else { return E_POINTER }
+    let view = if iid == IID_IUNKNOWN || iid == IID_ISYNCHRONIZE {
+        ev.base_va
+    } else if iid == IID_ISYNCHRONIZEHANDLE {
+        ev.base_va + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    state.events.insert(id, EventObj { base_va: ev.base_va, refs: ev.refs + 1u32, handle: ev.handle })
+    guest_wr_u64(out_va, view)
+    S_OK
+}
+
+priv fn event_add_ref_impl(mut state: Ole32BState, id: u32) -> u64 {
+    let .Some(ev) = state.events.lookup(id) else { return 0u64 }
+    let next = ev.refs + 1u32
+    state.events.insert(id, EventObj { base_va: ev.base_va, refs: next, handle: ev.handle })
+    next.to_u64()
+}
+
+priv fn event_release_impl(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(ev) = state.events.lookup(id) else { return 0u64 }
+    if ev.refs <= 1u32 {
+        let _ = state.events.remove(id)
+        free_com_faces(mut state, ev.base_va, 2u64)
+        Ole32BHost.close_handle(ev.handle)
+        return 0u64
+    }
+    let next = ev.refs - 1u32
+    state.events.insert(id, EventObj { base_va: ev.base_va, refs: next, handle: ev.handle })
+    next.to_u64()
+}
+
+priv fn dispatch_event_sync(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_EVENT) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(event_qi_impl(mut state, face.id, iid, a2))
+        }
+        1u64 => event_add_ref_impl(mut state, face.id)
+        2u64 => event_release_impl(mut state, face.id)
+        3u64 => {
+            let .Some(ev) = state.events.lookup(face.id) else { return hr_ret(E_POINTER) }
+            hr_ret(Ole32BHost.co_wait_handle((a1 & LOW_U32_MASK).to_u32(), (a2 & LOW_U32_MASK).to_u32(), ev.handle))
+        }
+        4u64 => {
+            let .Some(ev) = state.events.lookup(face.id) else { return hr_ret(E_POINTER) }
+            hr_ret(Ole32BHost.set_event(ev.handle))
+        }
+        5u64 => {
+            let .Some(ev) = state.events.lookup(face.id) else { return hr_ret(E_POINTER) }
+            hr_ret(Ole32BHost.reset_event(ev.handle))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_event_handle(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_EVENT) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            hr_ret(event_qi_impl(mut state, face.id, iid, a2))
+        }
+        1u64 => event_add_ref_impl(mut state, face.id)
+        2u64 => event_release_impl(mut state, face.id)
+        3u64 => {
+            if !writable_ptr(a1, 8u64) { return hr_ret(E_POINTER) }
+            let .Some(ev) = state.events.lookup(face.id) else { return hr_ret(E_POINTER) }
+            guest_wr_u64(a1, ev.handle)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_builtin_cf(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_BUILTIN_CF) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return hr_ret(E_NOINTERFACE) }
+            let .Some(cf) = state.builtin_cfs.lookup(id) else { return hr_ret(E_POINTER) }
+            state.builtin_cfs.insert(id, BuiltinCfObj { va: cf.va, refs: cf.refs + 1u32, clsid: cf.clsid })
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(cf) = state.builtin_cfs.lookup(id) else { return 0u64 }
+            let next = cf.refs + 1u32
+            state.builtin_cfs.insert(id, BuiltinCfObj { va: cf.va, refs: next, clsid: cf.clsid })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(cf) = state.builtin_cfs.lookup(id) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                let _ = state.builtin_cfs.remove(id)
+                free_com_faces(mut state, cf.va, 1u64)
+                return 0u64
+            }
+            let next = cf.refs - 1u32
+            state.builtin_cfs.insert(id, BuiltinCfObj { va: cf.va, refs: next, clsid: cf.clsid })
+            next.to_u64()
+        }
+        3u64 => {
+            if !clear_out_ptr(a3) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a2) else { return hr_ret(E_INVALIDARG) }
+            let .Some(cf) = state.builtin_cfs.lookup(id) else { return hr_ret(E_POINTER) }
+            if cf.clsid == CLSID_INPROCFREEMARSHALER {
+                let res = Ole32BHost.create_free_threaded_marshaler(a1, iid)
+                if res.hr >= 0i32 { guest_wr_u64(a3, res.ptr) }
+                return hr_ret(res.hr)
+            }
+            hr_ret(builtin_create_instance(mut state, cf.clsid, iid, a1, a3) ?? CLASS_E_CLASSNOTAVAILABLE)
+        }
+        4u64 => hr_ret(Ole32BHost.lock_server((a1 & LOW_U32_MASK) != 0u64))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}

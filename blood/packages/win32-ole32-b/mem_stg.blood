@@ -1,0 +1,1280 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ole_storage/ole_stream.rs and
+// crates/win32-rt/src/misc/ole32/ole_storage.rs (Wine 12.0-rc2 dlls/ole32/storage32.c).
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain and Thuy Nguyen,
+// 2005 Mike McCormack.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-memory `IStream`, `IStorage`, and `IEnumSTATSTG` backed by `ms_cfb`,
+/// strict MS-CFB v3/v4 preflight validation, and shared checked COM stream /
+/// storage transfer helpers.
+namespace win32_ole32_b
+
+priv const CFB_SECTOR: u64 = 512u64
+priv const CFB_V4_SECTOR: u64 = 4096u64
+priv const MAX_CFB: u64 = (109u64 * 128u64 + 1u64) * CFB_SECTOR
+priv const MAX_CFB_V4: u64 = 109u64 * 127u64 * CFB_SECTOR
+priv const CFB_END: u32 = 0xFFFF_FFFEu32
+priv const CFB_FREE: u32 = 0xFFFF_FFFFu32
+priv const CFB_FAT_SECT: u32 = 0xFFFF_FFFDu32
+priv const CFB_MAX_DEPTH: u64 = 128u64
+
+priv struct MemStmObj {
+    va: u64
+    refs: u32
+    data: Vec<u8>
+    pos: u64
+    /// Optional parent `MemStgObj` ID + stream key written back on Write/SetSize/Commit/Release.
+    parent_stg: u32
+    parent_name: str
+    mode: u32
+}
+
+priv struct MemStgObj {
+    va: u64
+    refs: u32
+    name: str
+    clsid: port_bytes.Guid
+    state_bits: u32
+    streams: Map<str, Vec<u8>>
+    stream_names: Vec<str>
+    children: Map<str, u32>
+    child_names: Vec<str>
+    mode: u32
+}
+
+priv struct MemEnumItem {
+    name: str
+    ty: u32
+    size: u64
+    clsid: port_bytes.Guid
+    state_bits: u32
+}
+
+priv struct MemEnumObj {
+    va: u64
+    refs: u32
+    items: Vec<MemEnumItem>
+    pos: u64
+}
+
+priv fn make_mem_stream(mut state: Ole32BState, move data: Vec<u8>) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_MEM_STM, id, [VT_MEM_STM_BASE]) else { return .None }
+    state.mem_stms.insert(id, MemStmObj {
+        va, refs: 1u32, data: move data, pos: 0u64,
+        parent_stg: 0u32, parent_name: "", mode: STGM_READWRITE,
+    })
+    .Some(va)
+}
+
+/// Expose an in-memory `IStream` helper for tests and callers needing a local stream.
+pub fn create_memory_stream(mut state: Ole32BState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    make_mem_stream(mut state, [])
+}
+
+/// Expose an in-memory `IStorage` helper for tests and callers needing a local storage.
+pub fn create_memory_storage(mut state: Ole32BState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    make_mem_storage(mut state, "Root Entry", STGM_READWRITE | STGM_SHARE_EXCLUSIVE)
+}
+
+priv fn make_mem_storage(mut state: Ole32BState, name: str, mode: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_MEM_STG, id, [VT_MEM_STG_BASE]) else { return .None }
+    state.mem_stgs.insert(id, MemStgObj {
+        va, refs: 1u32, name: name.clone(), clsid: GUID_ZERO, state_bits: 0u32,
+        streams: Map.new(), stream_names: [], children: Map.new(), child_names: [], mode,
+    })
+    .Some(va)
+}
+
+priv fn write_statstg(
+    mut state: Ole32BState,
+    out_va: u64,
+    name: str,
+    ty: u32,
+    size: u64,
+    mode: u32,
+    clsid: port_bytes.Guid,
+    state_bits: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(out_va, STATSTG_SIZE) { return STG_E_INVALIDPOINTER }
+    let name_va: u64 = if (flags & STATFLAG_NONAME) != 0u32 { 0u64 } else {
+        let u = str_to_units(name)
+        match task_alloc_wstr_units(mut state, u) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+    }
+    guest_zero(out_va, STATSTG_SIZE)
+    guest_wr_u64(out_va, name_va)
+    guest_wr_u32(out_va + 8u64, ty)
+    guest_wr_u64(out_va + 16u64, size)
+    guest_wr_u32(out_va + 48u64, mode)
+    let _ = write_guid_checked(out_va + 56u64, clsid)
+    guest_wr_u32(out_va + 72u64, state_bits)
+    S_OK
+}
+
+priv fn sync_stm_to_parent(mut state: Ole32BState, parent_id: u32, pname: str, data: [u8]) {
+    if parent_id == 0u32 || pname.is_empty() { return }
+    let key = to_ascii_upper(pname)
+    let .Some(stg) = state.mem_stgs.remove(parent_id) else { return }
+    let copy = vec_slice(data, 0u64, data.len())
+    if !stg.streams.contains_str(key) {
+        stg.stream_names.push(pname.clone())
+    }
+    stg.streams.insert(move key, move copy)
+    state.mem_stgs.insert(parent_id, move stg)
+}
+
+priv fn dispatch_mem_stm(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_MEM_STM) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_ISTREAM && iid != IID_ISEQUENTIALSTREAM {
+                return hr_ret(E_NOINTERFACE)
+            }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            obj.refs += 1u32
+            state.mem_stms.insert(id, move obj)
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(obj) = state.mem_stms.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.mem_stms.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.mem_stms.remove(id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                if obj.parent_stg != 0u32 && (obj.mode & 3u32) != 0u32 {
+                    sync_stm_to_parent(mut state, obj.parent_stg, obj.parent_name, obj.data)
+                }
+                free_com_faces(mut state, obj.va, 1u64)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.mem_stms.insert(id, move obj)
+            r.to_u64()
+        }
+        3u64 => {
+            // Read(pv, cb, pcbRead)
+            let cb = (a2 & LOW_U32_MASK)
+            if a3 != 0u64 {
+                if !writable_ptr(a3, 4u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                guest_wr_u32(a3, 0u32)
+            }
+            if cb > 0u64 && !writable_ptr(a1, cb) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            let avail = if obj.pos < obj.data.len() { obj.data.len() - obj.pos } else { 0u64 }
+            let n = if cb < avail { cb } else { avail }
+            let chunk = vec_slice(obj.data, obj.pos, obj.pos + n)
+            obj.pos += n
+            state.mem_stms.insert(id, move obj)
+            if n > 0u64 { let _ = guest_write_slice(a1, chunk) }
+            if a3 != 0u64 { guest_wr_u32(a3, n.to_u32()) }
+            hr_ret(if n == cb { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            // Write(pv, cb, pcbWritten)
+            let cb = (a2 & LOW_U32_MASK)
+            if a3 != 0u64 {
+                if !writable_ptr(a3, 4u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                guest_wr_u32(a3, 0u32)
+            }
+            if cb > 0u64 && !readable_ptr(a1, cb) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            if (obj.mode & 3u32) == 0u32 {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_ACCESSDENIED)
+            }
+            let .Some(end) = checked_add64(obj.pos, cb) else {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_MEDIUMFULL)
+            }
+            if end > MAX_BLOB_LEN {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_MEDIUMFULL)
+            }
+            let incoming: Vec<u8> = if cb == 0u64 { [] } else {
+                let .Some(v) = guest_read_vec(a1, cb) else {
+                    state.mem_stms.insert(id, move obj)
+                    return hr_ret(STG_E_INVALIDPOINTER)
+                }
+                move v
+            }
+            if end > obj.data.len() {
+                push_zeros(mut obj.data, end - obj.data.len())
+            }
+            for i in 0u64..cb {
+                obj.data[obj.pos + i] = incoming[i]
+            }
+            obj.pos = end
+            let p_id = obj.parent_stg
+            let p_name = obj.parent_name.clone()
+            if p_id != 0u32 {
+                sync_stm_to_parent(mut state, p_id, p_name, obj.data)
+            }
+            state.mem_stms.insert(id, move obj)
+            if a3 != 0u64 { guest_wr_u32(a3, cb.to_u32()) }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // Seek(dlibMove, dwOrigin, plibNewPosition)
+            let delta = a1.cast_signed()
+            let origin = (a2 & LOW_U32_MASK).to_u32()
+            if a3 != 0u64 && !writable_ptr(a3, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            let base: i64 = match origin {
+                0u32 => 0i64
+                1u32 => obj.pos.cast_signed()
+                2u32 => obj.data.len().cast_signed()
+                _ => {
+                    state.mem_stms.insert(id, move obj)
+                    return hr_ret(STG_E_INVALIDFUNCTION)
+                }
+            }
+            let .Some(next) = (try std.i64.checked_add(base, delta)).ok() else {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_SEEKERROR)
+            }
+            if next < 0i64 {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_SEEKERROR)
+            }
+            obj.pos = next.cast_unsigned()
+            let out_pos = obj.pos
+            state.mem_stms.insert(id, move obj)
+            if a3 != 0u64 { guest_wr_u64(a3, out_pos) }
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            // SetSize(libNewSize)
+            if a1 > MAX_BLOB_LEN { return hr_ret(STG_E_MEDIUMFULL) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            if (obj.mode & 3u32) == 0u32 {
+                state.mem_stms.insert(id, move obj)
+                return hr_ret(STG_E_ACCESSDENIED)
+            }
+            if a1 > obj.data.len() {
+                push_zeros(mut obj.data, a1 - obj.data.len())
+            } else if a1 < obj.data.len() {
+                obj.data = vec_slice(obj.data, 0u64, a1)
+            }
+            if obj.parent_stg != 0u32 {
+                sync_stm_to_parent(mut state, obj.parent_stg, obj.parent_name, obj.data)
+            }
+            state.mem_stms.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            // CopyTo(pstm, cb, pcbRead, pcbWritten)
+            if a3 != 0u64 {
+                if !writable_ptr(a3, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                guest_wr_u64(a3, 0u64)
+            }
+            if a4 != 0u64 {
+                if !writable_ptr(a4, 8u64) { return hr_ret(STG_E_INVALIDPOINTER) }
+                guest_wr_u64(a4, 0u64)
+            }
+            if a1 == 0u64 { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            let avail = if obj.pos < obj.data.len() { obj.data.len() - obj.pos } else { 0u64 }
+            let n = if a2 < avail { a2 } else { avail }
+            let chunk = vec_slice(obj.data, obj.pos, obj.pos + n)
+            obj.pos += n
+            state.mem_stms.insert(id, move obj)
+            let written: u64 = if n == 0u64 { 0u64 } else {
+                let buf = match scratch_alloc(mut state, n + 4u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let _ = guest_write_slice(buf, chunk)
+                let hr = com_call3(mut state, a1, 4u64, buf, n, buf + n)
+                let w = port_guest_mem.GuestMemSys.rd_u32(buf + n).to_u64()
+                heap_free_raw(mut state, buf)
+                if hr < 0i32 {
+                    if a3 != 0u64 { guest_wr_u64(a3, n) }
+                    if a4 != 0u64 { guest_wr_u64(a4, w) }
+                    return hr_ret(hr)
+                }
+                w
+            }
+            if a3 != 0u64 { guest_wr_u64(a3, n) }
+            if a4 != 0u64 { guest_wr_u64(a4, written) }
+            hr_ret(if written == n { S_OK } else { STG_E_MEDIUMFULL })
+        }
+        8u64 => hr_ret(S_OK)
+        9u64 => hr_ret(STG_E_INVALIDFUNCTION)
+        10u64 => hr_ret(STG_E_INVALIDFUNCTION)
+        11u64 => hr_ret(STG_E_INVALIDFUNCTION)
+        12u64 => {
+            let flags = (a2 & LOW_U32_MASK).to_u32()
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            let sz = obj.data.len()
+            let nm = obj.parent_name.clone()
+            let md = obj.mode
+            state.mem_stms.insert(id, move obj)
+            hr_ret(write_statstg(mut state, a1, nm, STGTY_STREAM, sz, md, GUID_ZERO, 0u32, flags))
+        }
+        13u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            let .Some(obj) = state.mem_stms.remove(id) else { return hr_ret(E_POINTER) }
+            let copy = vec_slice(obj.data, 0u64, obj.data.len())
+            let pos = obj.pos
+            let md = obj.mode
+            state.mem_stms.insert(id, move obj)
+            let .Some(new_va) = make_mem_stream(mut state, move copy) else { return hr_ret(E_OUTOFMEMORY) }
+            if lookup_face(state, new_va, KIND_MEM_STM) is .Some(nf) {
+                if state.mem_stms.remove(nf.id) is .Some(no) {
+                    no.pos = pos
+                    no.mode = md
+                    state.mem_stms.insert(nf.id, move no)
+                }
+            }
+            guest_wr_u64(a1, new_va)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn mem_stg_release_id(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = state.mem_stgs.remove(id) else { return 0u64 }
+    if obj.refs <= 1u32 {
+        let kids: Vec<u32> = []
+        let keys = obj.children.keys_view()
+        for i in 0u64..keys.len() {
+            if obj.children.lookup(keys[i]) is .Some(cid) { kids.push(cid) }
+        }
+        free_com_faces(mut state, obj.va, 1u64)
+        for i in 0u64..kids.len() {
+            let _ = mem_stg_release_id(mut state, kids[i])
+        }
+        return 0u64
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    state.mem_stgs.insert(id, move obj)
+    r.to_u64()
+}
+
+priv fn read_stg_elem_name(name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if name_va == 0u64 { return .Err(STG_E_INVALIDNAME) }
+    let u = match read_wstr_units_bounded(name_va, 32u64, STG_E_INVALIDNAME) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(if hr == E_POINTER { STG_E_INVALIDPOINTER } else { STG_E_INVALIDNAME })
+    }
+    if u.is_empty() { return .Err(STG_E_INVALIDNAME) }
+    let .Some(s) = units_to_str_strict(u) else { return .Err(STG_E_INVALIDNAME) }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == '!' { return .Err(STG_E_INVALIDNAME) }
+    }
+    .Ok(s)
+}
+
+priv fn dispatch_mem_stg(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_MEM_STG) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_ISTORAGE { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            obj.refs += 1u32
+            state.mem_stgs.insert(id, move obj)
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(obj) = state.mem_stgs.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.mem_stgs.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => mem_stg_release_id(mut state, id)
+        3u64 => {
+            // CreateStream(pwcsName, grfMode, reserved1, reserved2, ppstm)
+            if !clear_out_ptr(a5) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let name = match read_stg_elem_name(a1) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let mode = (a2 & LOW_U32_MASK).to_u32()
+            let key = to_ascii_upper(name)
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let exists = obj.streams.contains_str(key) || obj.children.contains_str(key)
+            if exists && (mode & STGM_CREATE) == 0u32 {
+                state.mem_stgs.insert(id, move obj)
+                return hr_ret(STG_E_FILEALREADYEXISTS)
+            }
+            if !obj.streams.contains_str(key) {
+                obj.stream_names.push(name.clone())
+            }
+            obj.streams.insert(move key, [])
+            state.mem_stgs.insert(id, move obj)
+            let .Some(stm_va) = make_mem_stream(mut state, []) else { return hr_ret(E_OUTOFMEMORY) }
+            if lookup_face(state, stm_va, KIND_MEM_STM) is .Some(sf) {
+                if state.mem_stms.remove(sf.id) is .Some(so) {
+                    so.parent_stg = id
+                    so.parent_name = name
+                    so.mode = if (mode & 3u32) == 0u32 { STGM_READWRITE } else { mode }
+                    state.mem_stms.insert(sf.id, move so)
+                }
+            }
+            guest_wr_u64(a5, stm_va)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            // OpenStream(pwcsName, reserved1, grfMode, reserved2, ppstm)
+            if !clear_out_ptr(a5) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let name = match read_stg_elem_name(a1) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let mode = (a3 & LOW_U32_MASK).to_u32()
+            let key = to_ascii_upper(name)
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let data_opt: Option<Vec<u8>> = match obj.streams.get_view_str(key) {
+                .Some(v) => .Some(vec_slice(v.view_of(), 0u64, v.len()))
+                .None => .None
+            }
+            state.mem_stgs.insert(id, move obj)
+            let .Some(data) = data_opt else { return hr_ret(STG_E_FILENOTFOUND) }
+            let .Some(stm_va) = make_mem_stream(mut state, move data) else { return hr_ret(E_OUTOFMEMORY) }
+            if lookup_face(state, stm_va, KIND_MEM_STM) is .Some(sf) {
+                if state.mem_stms.remove(sf.id) is .Some(so) {
+                    so.parent_stg = id
+                    so.parent_name = name
+                    so.mode = mode
+                    state.mem_stms.insert(sf.id, move so)
+                }
+            }
+            guest_wr_u64(a5, stm_va)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            // CreateStorage(pwcsName, grfMode, reserved1, reserved2, ppstg)
+            if !clear_out_ptr(a5) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let name = match read_stg_elem_name(a1) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let mode = (a2 & LOW_U32_MASK).to_u32()
+            let key = to_ascii_upper(name)
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let exists = obj.children.contains_str(key) || obj.streams.contains_str(key)
+            if exists && (mode & STGM_CREATE) == 0u32 {
+                state.mem_stgs.insert(id, move obj)
+                return hr_ret(STG_E_FILEALREADYEXISTS)
+            }
+            let old_child = obj.children.remove(key)
+            state.mem_stgs.insert(id, move obj)
+            if old_child is .Some(oc) { let _ = mem_stg_release_id(mut state, oc) }
+            let .Some(cva) = make_mem_storage(mut state, name, mode) else { return hr_ret(E_OUTOFMEMORY) }
+            let .Some(cf) = lookup_face(state, cva, KIND_MEM_STG) else { return hr_ret(E_FAIL) }
+            if state.mem_stgs.remove(cf.id) is .Some(co) {
+                co.refs = 2u32 // parent + caller
+                state.mem_stgs.insert(cf.id, move co)
+            }
+            let .Some(obj2) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let key2 = to_ascii_upper(name)
+            if !obj2.children.contains_str(key2) && !str_vec_contains_ci(obj2.child_names, name) {
+                obj2.child_names.push(name)
+            }
+            obj2.children.insert(move key2, cf.id)
+            state.mem_stgs.insert(id, move obj2)
+            guest_wr_u64(a5, cva)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            // OpenStorage(pwcsName, pstgPriority, grfMode, snbExclude, reserved, ppstg)
+            if !clear_out_ptr(a6) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let name = match read_stg_elem_name(a1) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let key = to_ascii_upper(name)
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let cid_opt = obj.children.get_cloned_str(key)
+            state.mem_stgs.insert(id, move obj)
+            let .Some(cid) = cid_opt else { return hr_ret(STG_E_FILENOTFOUND) }
+            let .Some(co) = state.mem_stgs.remove(cid) else { return hr_ret(STG_E_FILENOTFOUND) }
+            co.refs += 1u32
+            let cva = co.va
+            state.mem_stgs.insert(cid, move co)
+            guest_wr_u64(a6, cva)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            // CopyTo(ciidExclude, rgiidExclude, snbExclude, pstgDest)
+            if a4 == 0u64 { return hr_ret(STG_E_INVALIDPOINTER) }
+            if a1 != 0u64 || a2 != 0u64 || a3 != 0u64 { return hr_ret(STG_E_INVALIDPARAMETER) }
+            match transfer_mem_stg_to_any(mut state, id, a4) {
+                .Ok(()) => hr_ret(S_OK)
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        8u64 => hr_ret(E_NOTIMPL)
+        9u64 => hr_ret(S_OK)
+        10u64 => hr_ret(S_OK)
+        11u64 => {
+            // EnumElements(r1, r2, r3, ppenum)
+            if !clear_out_ptr(a4) { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let items: Vec<MemEnumItem> = []
+            for i in 0u64..obj.stream_names.len() {
+                let nm = obj.stream_names[i].clone()
+                let k = to_ascii_upper(nm)
+                if obj.streams.get_view_str(k) is .Some(v) {
+                    items.push(MemEnumItem { name: nm, ty: STGTY_STREAM, size: v.len(), clsid: GUID_ZERO, state_bits: 0u32 })
+                }
+            }
+            let kid_names: Vec<str> = []
+            let kid_ids: Vec<u32> = []
+            for i in 0u64..obj.child_names.len() {
+                let nm = obj.child_names[i].clone()
+                let k = to_ascii_upper(nm)
+                if obj.children.get_cloned_str(k) is .Some(cid) {
+                    kid_names.push(nm)
+                    kid_ids.push(cid)
+                }
+            }
+            state.mem_stgs.insert(id, move obj)
+            for i in 0u64..kid_ids.len() {
+                if state.mem_stgs.remove(kid_ids[i]) is .Some(co) {
+                    items.push(MemEnumItem { name: kid_names[i].clone(), ty: STGTY_STORAGE, size: 0u64, clsid: co.clsid, state_bits: co.state_bits })
+                    state.mem_stgs.insert(kid_ids[i], move co)
+                }
+            }
+            let eid = alloc_id(mut state)
+            let .Some(eva) = alloc_com_faces(mut state, KIND_MEM_ENUM, eid, [VT_MEM_ENUM_BASE]) else { return hr_ret(E_OUTOFMEMORY) }
+            state.mem_enums.insert(eid, MemEnumObj { va: eva, refs: 1u32, items: move items, pos: 0u64 })
+            guest_wr_u64(a4, eva)
+            hr_ret(S_OK)
+        }
+        12u64 => {
+            // DestroyElement(pwcsName)
+            let name = match read_stg_elem_name(a1) { .Ok(s) => s, .Err(hr) => return hr_ret(hr) }
+            let key = to_ascii_upper(name)
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            if obj.streams.remove(key).is_some() {
+                remove_str_ci(mut obj.stream_names, name)
+                state.mem_stgs.insert(id, move obj)
+                return hr_ret(S_OK)
+            }
+            let key2 = to_ascii_upper(name)
+            if obj.children.remove(key2) is .Some(cid) {
+                remove_str_ci(mut obj.child_names, name)
+                state.mem_stgs.insert(id, move obj)
+                let _ = mem_stg_release_id(mut state, cid)
+                return hr_ret(S_OK)
+            }
+            state.mem_stgs.insert(id, move obj)
+            hr_ret(STG_E_FILENOTFOUND)
+        }
+        13u64 => hr_ret(E_NOTIMPL)
+        14u64 => hr_ret(S_OK)
+        15u64 => {
+            let .Some(g) = read_guid_opt(a1) else { return hr_ret(STG_E_INVALIDPOINTER) }
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            obj.clsid = g
+            state.mem_stgs.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            let bits = (a1 & LOW_U32_MASK).to_u32()
+            let mask = (a2 & LOW_U32_MASK).to_u32()
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            obj.state_bits = (obj.state_bits & (0xFFFF_FFFFu32 - mask)) | (bits & mask)
+            state.mem_stgs.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            let flags = (a2 & LOW_U32_MASK).to_u32()
+            let .Some(obj) = state.mem_stgs.remove(id) else { return hr_ret(E_POINTER) }
+            let nm = obj.name.clone()
+            let md = obj.mode
+            let clsid = obj.clsid
+            let sb = obj.state_bits
+            state.mem_stgs.insert(id, move obj)
+            hr_ret(write_statstg(mut state, a1, nm, STGTY_STORAGE, 0u64, md, clsid, sb, flags))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn str_vec_contains_ci(v: [str], target: str) -> bool {
+    let t = to_ascii_upper(target)
+    for i in 0u64..v.len() {
+        if to_ascii_upper(v[i]) == t { return true }
+    }
+    false
+}
+
+priv fn remove_str_ci(mut v: Vec<str>, target: str) {
+    let t = to_ascii_upper(target)
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        if to_ascii_upper(v[i]) != t { out.push(v[i].clone()) }
+    }
+    v = move out
+}
+
+priv fn clone_mem_enum_item(x: MemEnumItem) -> MemEnumItem {
+    MemEnumItem { name: x.name.clone(), ty: x.ty, size: x.size, clsid: x.clsid, state_bits: x.state_bits }
+}
+
+priv fn dispatch_mem_enum(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_MEM_ENUM) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_INVALIDARG) }
+            if iid != IID_IUNKNOWN && iid != IID_IENUMSTATSTG { return hr_ret(E_NOINTERFACE) }
+            let .Some(obj) = state.mem_enums.remove(id) else { return hr_ret(E_POINTER) }
+            obj.refs += 1u32
+            state.mem_enums.insert(id, move obj)
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(obj) = state.mem_enums.remove(id) else { return 0u64 }
+            obj.refs += 1u32
+            let r = obj.refs
+            state.mem_enums.insert(id, move obj)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(obj) = state.mem_enums.remove(id) else { return 0u64 }
+            if obj.refs <= 1u32 {
+                free_com_faces(mut state, obj.va, 1u64)
+                return 0u64
+            }
+            obj.refs -= 1u32
+            let r = obj.refs
+            state.mem_enums.insert(id, move obj)
+            r.to_u64()
+        }
+        3u64 => {
+            let count = (a1 & LOW_U32_MASK)
+            if (a3 == 0u64 && count != 1u64) || (a3 != 0u64 && !writable_ptr(a3, 4u64)) { return hr_ret(E_POINTER) }
+            if a3 != 0u64 { guest_wr_u32(a3, 0u32) }
+            let .Some(need) = checked_mul64(count, STATSTG_SIZE) else { return hr_ret(E_POINTER) }
+            if need > 0u64 && !writable_ptr(a2, need) { return hr_ret(E_POINTER) }
+            let .Some(obj) = state.mem_enums.remove(id) else { return hr_ret(E_POINTER) }
+            let avail = if obj.pos < obj.items.len() { obj.items.len() - obj.pos } else { 0u64 }
+            let take = if avail < count { avail } else { count }
+            let batch: Vec<MemEnumItem> = []
+            for i in 0u64..take { batch.push(clone_mem_enum_item(obj.items[obj.pos + i])) }
+            obj.pos += take
+            state.mem_enums.insert(id, move obj)
+            for i in 0u64..take {
+                let it = batch[i]
+                let hr = write_statstg(mut state, a2 + i * STATSTG_SIZE, it.name, it.ty, it.size, 0u32, it.clsid, it.state_bits, 0u32)
+                if hr < 0i32 { return hr_ret(hr) }
+            }
+            if a3 != 0u64 { guest_wr_u32(a3, take.to_u32()) }
+            hr_ret(if take == count { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let count = (a1 & LOW_U32_MASK)
+            let .Some(obj) = state.mem_enums.remove(id) else { return hr_ret(E_POINTER) }
+            let rem = if obj.pos < obj.items.len() { obj.items.len() - obj.pos } else { 0u64 }
+            let ok = count <= rem
+            obj.pos = if ok { obj.pos + count } else { obj.items.len() }
+            state.mem_enums.insert(id, move obj)
+            hr_ret(if ok { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(obj) = state.mem_enums.remove(id) else { return hr_ret(E_POINTER) }
+            obj.pos = 0u64
+            state.mem_enums.insert(id, move obj)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            let .Some(obj) = state.mem_enums.remove(id) else { return hr_ret(E_POINTER) }
+            let cloned: Vec<MemEnumItem> = []
+            for i in 0u64..obj.items.len() { cloned.push(clone_mem_enum_item(obj.items[i])) }
+            let pos = obj.pos
+            state.mem_enums.insert(id, move obj)
+            let eid = alloc_id(mut state)
+            let .Some(eva) = alloc_com_faces(mut state, KIND_MEM_ENUM, eid, [VT_MEM_ENUM_BASE]) else { return hr_ret(E_OUTOFMEMORY) }
+            state.mem_enums.insert(eid, MemEnumObj { va: eva, refs: 1u32, items: move cloned, pos })
+            guest_wr_u64(a1, eva)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared checked COM IStream / IStorage helpers + ms_cfb conversion
+// ---------------------------------------------------------------------------
+
+priv fn stg_open_stream_wide(
+    mut state: Ole32BState,
+    stg_va: u64,
+    name_units_no_nul: [u16],
+    mode: u32,
+    create: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stg_va == 0u64 { return .Err(E_INVALIDARG) }
+    let slot: u64 = if create { 3u64 } else { 4u64 }
+    match com_method_va(state, stg_va, slot) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let nva = match scratch_wstr_z(mut state, name_units_no_nul) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let ova = match scratch_alloc(mut state, 8u64) {
+        .Ok(v) => v
+        .Err(hr) => { heap_free_raw(mut state, nva)
+            return .Err(hr) }
+    }
+    let eff_mode = (mode | STGM_SHARE_EXCLUSIVE).to_u64()
+    let hr = if create {
+        com_call5(mut state, stg_va, 3u64, nva, eff_mode, 0u64, 0u64, ova)
+    } else {
+        com_call5(mut state, stg_va, 4u64, nva, 0u64, eff_mode, 0u64, ova)
+    }
+    let out = port_guest_mem.GuestMemSys.rd_u64(ova)
+    heap_free_raw(mut state, nva)
+    heap_free_raw(mut state, ova)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_FAIL) }
+    match com_method_va(state, out, 2u64) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok(out)
+}
+
+priv fn stg_open_stream(
+    mut state: Ole32BState,
+    stg_va: u64,
+    name: str,
+    mode: u32,
+    create: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let u = str_to_units(name)
+    stg_open_stream_wide(mut state, stg_va, u, mode, create)
+}
+
+priv fn stm_read_exact(mut state: Ole32BState, stm_va: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stm_va == 0u64 { return .Err(E_INVALIDARG) }
+    if len == 0u64 { return .Ok([]) }
+    if len > MAX_BLOB_LEN { return .Err(E_OUTOFMEMORY) }
+    match com_method_va(state, stm_va, 3u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let chunk_cap: u64 = 65_536u64
+    let buf_va = match scratch_alloc(mut state, chunk_cap + 4u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let got_va = buf_va + chunk_cap
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let rem = len
+    while rem > 0u64 {
+        let n = if rem > chunk_cap { chunk_cap } else { rem }
+        guest_wr_u32(got_va, 0u32)
+        let hr = com_call3(mut state, stm_va, 3u64, buf_va, n, got_va)
+        if hr < 0i32 {
+            heap_free_raw(mut state, buf_va)
+            return .Err(hr)
+        }
+        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        if got != n {
+            heap_free_raw(mut state, buf_va)
+            return .Err(STG_E_READFAULT)
+        }
+        let .Some(part) = guest_read_vec(buf_va, got) else {
+            heap_free_raw(mut state, buf_va)
+            return .Err(STG_E_READFAULT)
+        }
+        push_slice(mut out, part)
+        rem -= got
+    }
+    heap_free_raw(mut state, buf_va)
+    .Ok(move out)
+}
+
+priv fn stm_write_exact(mut state: Ole32BState, stm_va: u64, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stm_va == 0u64 { return .Err(E_INVALIDARG) }
+    let len = data.len()
+    if len == 0u64 { return .Ok(()) }
+    match com_method_va(state, stm_va, 4u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let chunk_cap: u64 = 65_536u64
+    let buf_va = match scratch_alloc(mut state, chunk_cap + 4u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let got_va = buf_va + chunk_cap
+    let off: u64 = 0u64
+    while off < len {
+        let n = if len - off > chunk_cap { chunk_cap } else { len - off }
+        let part = vec_slice(data, off, off + n)
+        let _ = guest_write_slice(buf_va, part)
+        guest_wr_u32(got_va, 0u32)
+        let hr = com_call3(mut state, stm_va, 4u64, buf_va, n, got_va)
+        if hr < 0i32 {
+            heap_free_raw(mut state, buf_va)
+            return .Err(hr)
+        }
+        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        if got != n {
+            heap_free_raw(mut state, buf_va)
+            return .Err(STG_E_WRITEFAULT)
+        }
+        off += got
+    }
+    heap_free_raw(mut state, buf_va)
+    .Ok(())
+}
+
+priv fn stm_seek(mut state: Ole32BState, stm_va: u64, delta: i64, origin: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match com_method_va(state, stm_va, 5u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call3(mut state, stm_va, 5u64, delta.cast_unsigned(), origin.to_u64(), sc)
+    let pos = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(pos) }
+}
+
+priv fn stm_read_u32(mut state: Ole32BState, stm_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let b = match stm_read_exact(mut state, stm_va, 4u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    .Ok(rd_u32_le(b, 0u64))
+}
+
+priv fn stm_read_u16(mut state: Ole32BState, stm_va: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let b = match stm_read_exact(mut state, stm_va, 2u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    .Ok(rd_u16_le(b, 0u64))
+}
+
+priv fn stg_read_class(mut state: Ole32BState, stg_va: u64) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match com_method_va(state, stg_va, 17u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let sc = match scratch_alloc(mut state, STATSTG_SIZE) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr = com_call2(mut state, stg_va, 17u64, sc, STATFLAG_NONAME.to_u64())
+    let g = read_guid_opt(sc + 56u64) ?? GUID_ZERO
+    heap_free_raw(mut state, sc)
+    if hr < 0i32 { .Err(hr) } else { .Ok(g) }
+}
+
+priv fn stg_write_class(mut state: Ole32BState, stg_va: u64, g: port_bytes.Guid) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if com_method_va(state, stg_va, 15u64).is_err() { return E_POINTER }
+    let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr }
+    let _ = write_guid_checked(sc, g)
+    let hr = com_call1(mut state, stg_va, 15u64, sc)
+    heap_free_raw(mut state, sc)
+    hr
+}
+
+priv fn transfer_mem_stg_to_any(
+    mut state: Ole32BState,
+    src_id: u32,
+    dst_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match com_method_va(state, dst_va, 15u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let .Some(src) = state.mem_stgs.remove(src_id) else { return .Err(E_POINTER) }
+    let clsid = src.clsid
+    let sb = src.state_bits
+    let s_names: Vec<str> = []
+    let s_datas: Vec<Vec<u8>> = []
+    for i in 0u64..src.stream_names.len() {
+        let nm = src.stream_names[i].clone()
+        let k = to_ascii_upper(nm)
+        if src.streams.get_view_str(k) is .Some(v) {
+            s_names.push(nm)
+            s_datas.push(vec_slice(v.view_of(), 0u64, v.len()))
+        }
+    }
+    let c_names: Vec<str> = []
+    let c_ids: Vec<u32> = []
+    for i in 0u64..src.child_names.len() {
+        let nm = src.child_names[i].clone()
+        let k = to_ascii_upper(nm)
+        if src.children.get_cloned_str(k) is .Some(cid) {
+            c_names.push(nm)
+            c_ids.push(cid)
+        }
+    }
+    state.mem_stgs.insert(src_id, move src)
+    let hr_c = stg_write_class(mut state, dst_va, clsid)
+    if hr_c < 0i32 { return .Err(hr_c) }
+    if sb != 0u32 {
+        let hr_b = com_call2(mut state, dst_va, 16u64, sb.to_u64(), 0xFFFF_FFFFu64)
+        if hr_b < 0i32 { return .Err(hr_b) }
+    }
+    for i in 0u64..s_names.len() {
+        let out_stm = match stg_open_stream(mut state, dst_va, s_names[i], STGM_CREATE | STGM_WRITE, true) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let wr = stm_write_exact(mut state, out_stm, s_datas[i])
+        com_release(mut state, out_stm)
+        if wr is .Err(hr) { return .Err(hr) }
+    }
+    for i in 0u64..c_names.len() {
+        match com_method_va(state, dst_va, 5u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+        let nva = match scratch_str_wstr_z(mut state, c_names[i]) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        let ova = match scratch_alloc(mut state, 8u64) {
+            .Ok(v) => v
+            .Err(hr) => { heap_free_raw(mut state, nva)
+                return .Err(hr) }
+        }
+        let mode = (STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE).to_u64()
+        let hr = com_call5(mut state, dst_va, 5u64, nva, mode, 0u64, 0u64, ova)
+        let child_dst = port_guest_mem.GuestMemSys.rd_u64(ova)
+        heap_free_raw(mut state, nva)
+        heap_free_raw(mut state, ova)
+        if hr < 0i32 { return .Err(hr) }
+        if child_dst == 0u64 { return .Err(E_FAIL) }
+        let tr = transfer_mem_stg_to_any(mut state, c_ids[i], child_dst)
+        com_release(mut state, child_dst)
+        if tr is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn cfb_validate_chain(next: [u32], mut used: Vec<bool>, start: u32) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = []
+    let cur = start
+    while cur != CFB_END {
+        let id = cur.to_u64()
+        if id >= used.len() || id >= next.len() || used[id] { return .None }
+        used[id] = true
+        ids.push(id)
+        cur = next[id]
+    }
+    .Some(move ids)
+}
+
+priv fn cfb_check_stream_chain(next: [u32], mut used: Vec<bool>, start: u32, size: u64, stride: u64) -> bool {
+    if size == 0u64 && (start == CFB_END || start == CFB_FREE) { return true }
+    let .Some(ids) = cfb_validate_chain(next, mut used, start) else { return false }
+    let want = (size + stride - 1u64) / stride
+    ids.len() == want
+}
+
+priv fn validate_compound(bytes: [u8]) -> bool {
+    if bytes.len() < CFB_SECTOR { return false }
+    let magic: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0u64..8u64 {
+        if bytes[i] != magic[i] { return false }
+    }
+    for i in 8u64..0x18u64 {
+        if bytes[i] != 0u8 { return false }
+    }
+    let dir_cnt = rd_u32_le(bytes, 0x28u64).to_u64()
+    let major = rd_u16_le(bytes, 0x1Au64)
+    let bo = rd_u16_le(bytes, 0x1Cu64)
+    let sshift = rd_u16_le(bytes, 0x1Eu64)
+    let mshift = rd_u16_le(bytes, 0x20u64)
+    if bo != 0xFFFEu16 || mshift != 6u16 { return false }
+    let ssz: u64 = if major == 3u16 && sshift == 9u16 && dir_cnt == 0u64 && bytes.len() <= MAX_CFB {
+        CFB_SECTOR
+    } else if major == 4u16 && sshift == 12u16 && dir_cnt > 0u64 && bytes.len() <= MAX_CFB_V4 {
+        CFB_V4_SECTOR
+    } else {
+        return false
+    }
+    for i in 0x22u64..0x28u64 {
+        if bytes[i] != 0u8 { return false }
+    }
+    let difat_first = rd_u32_le(bytes, 0x44u64)
+    if rd_u32_le(bytes, 0x38u64) != 4096u32 || (difat_first != CFB_END && difat_first != CFB_FREE) || rd_u32_le(bytes, 0x48u64) != 0u32 {
+        return false
+    }
+    if bytes.len() < ssz || (bytes.len() % ssz) != 0u64 { return false }
+    for i in CFB_SECTOR..ssz {
+        if bytes[i] != 0u8 { return false }
+    }
+    let count = bytes.len() / ssz - 1u64
+    let entries = ssz / 4u64
+    let fat_cnt = rd_u32_le(bytes, 0x2Cu64).to_u64()
+    if fat_cnt == 0u64 || fat_cnt > 109u64 || fat_cnt * entries < count { return false }
+    let fat_used: Vec<bool> = []
+    for _ in 0u64..count { fat_used.push(false) }
+    let fat_next: Vec<u32> = Vec.with_capacity(fat_cnt * entries)
+    for i in 0u64..fat_cnt {
+        let sid = rd_u32_le(bytes, 0x4Cu64 + i * 4u64).to_u64()
+        if sid >= count || fat_used[sid] { return false }
+        fat_used[sid] = true
+        let base = (sid + 1u64) * ssz
+        for j in 0u64..entries {
+            fat_next.push(rd_u32_le(bytes, base + j * 4u64))
+        }
+    }
+    for i in 0u64..count {
+        if fat_used[i] && fat_next[i] != CFB_FAT_SECT { return false }
+    }
+    let .Some(dirs) = cfb_validate_chain(fat_next, mut fat_used, rd_u32_le(bytes, 0x30u64)) else { return false }
+    if dir_cnt != 0u64 && dir_cnt != dirs.len() { return false }
+    if dirs.is_empty() { return false }
+    let per_sec = ssz / 128u64
+    let total_dirs = dirs.len() * per_sec
+    let root_off = (dirs[0u64] + 1u64) * ssz
+    if bytes[root_off + 0x42u64] != 5u8 || bytes[root_off + 0x43u64] > 1u8 { return false }
+    if rd_u16_le(bytes, root_off + 0x40u64) != 22u16 { return false }
+    let root_label = "Root Entry"
+    for i in 0u64..10u64 {
+        if rd_u16_le(bytes, root_off + i * 2u64) != root_label.byte(i).to_u16() { return false }
+    }
+    if rd_u16_le(bytes, root_off + 20u64) != 0u16 { return false }
+    if rd_u32_le(bytes, root_off + 0x44u64) != CFB_FREE || rd_u32_le(bytes, root_off + 0x48u64) != CFB_FREE { return false }
+    let mini_sz = if ssz == CFB_SECTOR { rd_u32_le(bytes, root_off + 0x78u64).to_u64() } else { rd_u64_le(bytes, root_off + 0x78u64) }
+    if mini_sz > MAX_CFB || (mini_sz % 64u64) != 0u64 { return false }
+    if !cfb_check_stream_chain(fat_next, mut fat_used, rd_u32_le(bytes, root_off + 0x74u64), mini_sz, ssz) { return false }
+    let .Some(mini_ids) = cfb_validate_chain(fat_next, mut fat_used, rd_u32_le(bytes, 0x3Cu64)) else { return false }
+    if mini_ids.len() != rd_u32_le(bytes, 0x40u64).to_u64() || mini_sz > mini_ids.len() * entries * 64u64 { return false }
+    let mini_next: Vec<u32> = Vec.with_capacity(mini_ids.len() * entries)
+    for i in 0u64..mini_ids.len() {
+        let base = (mini_ids[i] + 1u64) * ssz
+        for j in 0u64..entries { mini_next.push(rd_u32_le(bytes, base + j * 4u64)) }
+    }
+    let mini_used: Vec<bool> = []
+    for _ in 0u64..(mini_sz / 64u64) { mini_used.push(false) }
+    let seen: Vec<bool> = []
+    for _ in 0u64..total_dirs { seen.push(false) }
+    seen[0u64] = true
+    let stack_idx: Vec<u32> = [rd_u32_le(bytes, root_off + 0x4Cu64)]
+    let stack_par: Vec<u64> = [0u64]
+    let stack_dep: Vec<u64> = [1u64]
+    let names_seen: Set<str> = Set.new()
+    while !stack_idx.is_empty() {
+        let .Some(idx_u32) = (try stack_idx.pop()).ok() else { break }
+        let .Some(par) = (try stack_par.pop()).ok() else { break }
+        let .Some(dep) = (try stack_dep.pop()).ok() else { break }
+        if idx_u32 == CFB_FREE { continue }
+        let idx = idx_u32.to_u64()
+        if dep > CFB_MAX_DEPTH || idx >= total_dirs || seen[idx] { return false }
+        seen[idx] = true
+        let eoff = (dirs[idx / per_sec] + 1u64) * ssz + (idx % per_sec) * 128u64
+        if bytes[eoff + 0x43u64] > 1u8 { return false }
+        let nlen = rd_u16_le(bytes, eoff + 0x40u64).to_u64()
+        if nlen < 4u64 || nlen > 64u64 || (nlen % 2u64) != 0u64 { return false }
+        if bytes[eoff + nlen - 2u64] != 0u8 || bytes[eoff + nlen - 1u64] != 0u8 { return false }
+        let nbytes = vec_slice(bytes, eoff, eoff + nlen - 2u64)
+        let .Some(nunits) = le_bytes_to_u16_units(nbytes) else { return false }
+        let .Some(nstr) = units_to_str_strict(nunits) else { return false }
+        for k in 0u64..nstr.len() {
+            let ch = nstr.byte(k)
+            if ch == 0u8 || ch == '/' || ch == '\\' || ch == ':' || ch == '!' { return false }
+        }
+        let uniq = "${par}/${to_ascii_upper(nstr)}"
+        if !names_seen.insert(move uniq) { return false }
+        stack_idx.push(rd_u32_le(bytes, eoff + 0x44u64))
+        stack_par.push(par)
+        stack_dep.push(dep + 1u64)
+        stack_idx.push(rd_u32_le(bytes, eoff + 0x48u64))
+        stack_par.push(par)
+        stack_dep.push(dep + 1u64)
+        let ety = bytes[eoff + 0x42u64]
+        if ety == 1u8 {
+            for k in 0x74u64..0x80u64 {
+                if bytes[eoff + k] != 0u8 { return false }
+            }
+            stack_idx.push(rd_u32_le(bytes, eoff + 0x4Cu64))
+            stack_par.push(idx)
+            stack_dep.push(dep + 1u64)
+        } else if ety == 2u8 {
+            if rd_u32_le(bytes, eoff + 0x4Cu64) != CFB_FREE { return false }
+            for k in 0x50u64..0x60u64 {
+                if bytes[eoff + k] != 0u8 { return false }
+            }
+            let st_sz = if ssz == CFB_SECTOR { rd_u32_le(bytes, eoff + 0x78u64).to_u64() } else { rd_u64_le(bytes, eoff + 0x78u64) }
+            if st_sz > MAX_CFB { return false }
+            let st_start = rd_u32_le(bytes, eoff + 0x74u64)
+            if st_sz < 4096u64 {
+                if !cfb_check_stream_chain(mini_next, mut mini_used, st_start, st_sz, 64u64) { return false }
+            } else {
+                if !cfb_check_stream_chain(fat_next, mut fat_used, st_start, st_sz, ssz) { return false }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cfb_load_dir(
+    mut state: Ole32BState,
+    cf: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    path: str,
+    stg_id: u32,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    let entries = if path == "/" {
+        cf.read_root_storage()
+    } else {
+        match (try cf.read_storage(path)) {
+            .Ok(v) => move v
+            .Err(_) => return .Err(CONVERT10_E_STG_FMT)
+        }
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let nm: str = e.name().to_owned()
+        let epath = e.path().clone()
+        if e.is_stream() {
+            let sdata: Vec<u8> = []
+            let rd_res: Result<u64, ms_cfb.CfbError> = try {
+                let stm = cf.open_stream(epath)?
+                stm.read_to_end(mut sdata)?
+            }
+            if rd_res.is_err() { return .Err(CONVERT10_E_STG_FMT) }
+            let .Some(stg) = state.mem_stgs.remove(stg_id) else { return .Err(E_FAIL) }
+            let k = to_ascii_upper(nm)
+            if !stg.streams.contains_str(k) { stg.stream_names.push(nm) }
+            stg.streams.insert(move k, move sdata)
+            state.mem_stgs.insert(stg_id, move stg)
+        } else if e.is_storage() && !e.is_root() {
+            let .Some(cva) = make_mem_storage(mut state, nm.clone(), STGM_READWRITE | STGM_SHARE_EXCLUSIVE) else { return .Err(E_OUTOFMEMORY) }
+            let .Some(cface) = lookup_face(state, cva, KIND_MEM_STG) else { return .Err(E_FAIL) }
+            if state.mem_stgs.remove(cface.id) is .Some(co) {
+                co.clsid = e.clsid().to_guid()
+                co.state_bits = e.state_bits()
+                state.mem_stgs.insert(cface.id, move co)
+            }
+            let .Some(stg) = state.mem_stgs.remove(stg_id) else { return .Err(E_FAIL) }
+            let k = to_ascii_upper(nm)
+            stg.child_names.push(nm)
+            stg.children.insert(move k, cface.id)
+            state.mem_stgs.insert(stg_id, move stg)
+            match cfb_load_dir(mut state, cf, epath, cface.id) {
+                .Ok(()) => {}
+                .Err(hr) => return .Err(hr)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cfb_deserialize(mut state: Ole32BState, move bytes: Vec<u8>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !validate_compound(bytes) { return .Err(CONVERT10_E_STG_FMT) }
+    let buf = ms_cfb.Buffer.from_vec(move bytes)
+    let cf = match (try ms_cfb.CompoundFile.open(move buf)) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(CONVERT10_E_STG_FMT)
+    }
+    let root = cf.root_entry()
+    let .Some(rva) = make_mem_storage(mut state, "Root Entry", STGM_READWRITE | STGM_SHARE_EXCLUSIVE) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(rface) = lookup_face(state, rva, KIND_MEM_STG) else { return .Err(E_FAIL) }
+    if state.mem_stgs.remove(rface.id) is .Some(ro) {
+        ro.clsid = root.clsid().to_guid()
+        ro.state_bits = root.state_bits()
+        state.mem_stgs.insert(rface.id, move ro)
+    }
+    if cfb_load_dir(mut state, cf, "/", rface.id) is .Err(hr) {
+        com_release(mut state, rva)
+        return .Err(hr)
+    }
+    .Ok(rva)
+}
+
+priv fn cfb_save_dir(
+    mut state: Ole32BState,
+    mut cf: ms_cfb.CompoundFile<ms_cfb.Buffer>,
+    prefix: str,
+    stg_id: u32,
+) -> Result<(), i32> {
+    let .Some(stg) = state.mem_stgs.remove(stg_id) else { return .Err(E_FAIL) }
+    let clsid = stg.clsid
+    let s_names: Vec<str> = []
+    let s_datas: Vec<Vec<u8>> = []
+    for i in 0u64..stg.stream_names.len() {
+        let nm = stg.stream_names[i].clone()
+        let k = to_ascii_upper(nm)
+        if stg.streams.get_view_str(k) is .Some(v) {
+            s_names.push(nm)
+            s_datas.push(vec_slice(v.view_of(), 0u64, v.len()))
+        }
+    }
+    let c_names: Vec<str> = []
+    let c_ids: Vec<u32> = []
+    for i in 0u64..stg.child_names.len() {
+        let nm = stg.child_names[i].clone()
+        let k = to_ascii_upper(nm)
+        if stg.children.get_cloned_str(k) is .Some(cid) {
+            c_names.push(nm)
+            c_ids.push(cid)
+        }
+    }
+    state.mem_stgs.insert(stg_id, move stg)
+    if clsid != GUID_ZERO {
+        if (try cf.set_storage_clsid(prefix, ms_cfb.Uuid.from_guid(clsid))).is_err() {
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+    }
+    for i in 0u64..s_names.len() {
+        let p = if prefix == "/" { "/${s_names[i]}" } else { "${prefix}/${s_names[i]}" }
+        if (try cf.write_stream(p, s_datas[i])).is_err() {
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+    }
+    for i in 0u64..c_names.len() {
+        let p = if prefix == "/" { "/${c_names[i]}" } else { "${prefix}/${c_names[i]}" }
+        if (try cf.create_storage(p)).is_err() {
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+        match cfb_save_dir(mut state, mut cf, p, c_ids[i]) {
+            .Ok(()) => {}
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cfb_serialize_mem_stg(mut state: Ole32BState, stg_id: u32) -> Result<Vec<u8>, i32> {
+    let cf = match (try ms_cfb.CompoundFile.create(ms_cfb.Buffer.new())) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(CONVERT10_E_STG_FMT)
+    }
+    match cfb_save_dir(mut state, mut cf, "/", stg_id) {
+        .Ok(()) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    if (try cf.flush()).is_err() { return .Err(CONVERT10_E_STG_FMT) }
+    let bytes = ms_cfb.Buffer.into_vec(ms_cfb.CompoundFile.into_inner(move cf))
+    if bytes.is_empty() || bytes.len() > MAX_CFB { return .Err(CONVERT10_E_STG_FMT) }
+    .Ok(move bytes)
+}
+
+priv fn remove_olepres_from_mem_stg(mut state: Ole32BState, stg_id: u32) {
+    let .Some(stg) = state.mem_stgs.remove(stg_id) else { return }
+    let keep: Vec<str> = []
+    for i in 0u64..stg.stream_names.len() {
+        let nm = stg.stream_names[i].clone()
+        let low = to_ascii_lower(nm)
+        let is_pres = low.len() == 11u64
+            && low.byte(0u64) == 2u8
+            && low[1u64..8u64] == "olepres"
+            && low.byte(8u64) >= '0' && low.byte(8u64) <= '9'
+            && low.byte(9u64) >= '0' && low.byte(9u64) <= '9'
+            && low.byte(10u64) >= '0' && low.byte(10u64) <= '9'
+        if is_pres {
+            let _ = stg.streams.remove(to_ascii_upper(nm))
+        } else {
+            keep.push(nm)
+        }
+    }
+    stg.stream_names = move keep
+    state.mem_stgs.insert(stg_id, move stg)
+}
+
+priv fn cfb_serialize_any_stg(mut state: Ole32BState, src_va: u64, strip_pres: bool) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match com_method_va(state, src_va, 7u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
+    let .Some(tmp_va) = make_mem_storage(mut state, "Root Entry", STGM_READWRITE | STGM_SHARE_EXCLUSIVE) else { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call4(mut state, src_va, 7u64, 0u64, 0u64, 0u64, tmp_va)
+    if hr < 0i32 {
+        com_release(mut state, tmp_va)
+        return .Err(hr)
+    }
+    let .Some(face) = lookup_face(state, tmp_va, KIND_MEM_STG) else {
+        com_release(mut state, tmp_va)
+        return .Err(E_FAIL)
+    }
+    if strip_pres { remove_olepres_from_mem_stg(mut state, face.id) }
+    let res = cfb_serialize_mem_stg(mut state, face.id)
+    com_release(mut state, tmp_va)
+    res
+}

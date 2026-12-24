@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ole_storage/ole_stream.rs and
+// Wine 12.0-rc2 dlls/ole32/storage32.c.
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain and Thuy Nguyen,
+// 2005 Mike McCormack.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// OLE 1.0 `OLESTREAM` <-> OLE 2.0 `IStorage` converters:
+/// `OleConvertOLESTREAMToIStorage`, `OleConvertIStorageToOLESTREAM`,
+/// `OleConvertOLESTREAMToIStorageEx`, and `OleConvertIStorageToOLESTREAMEx`.
+namespace win32_ole32_b
+
+priv const OLE1_VERSION: u32 = 0x501u32
+priv const OLE1_EMBEDDED: u32 = 2u32
+priv const OLE1_STATIC: u32 = 5u32
+priv const CF_METAFILEPICT: u16 = 3u16
+priv const CF_DIB: u16 = 8u16
+priv const OLE1_MAX_NAME: u64 = 255u64
+priv const OLE1_CHUNK: u64 = 65_536u64
+
+priv fn ole10_native_name() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1u8)
+    b.push_str("Ole10Native")
+    std.bytes.Bytes.into_str(move b) ?? "Ole10Native"
+}
+
+priv fn ole_pres000_name() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(2u8)
+    b.push_str("OlePres000")
+    std.bytes.Bytes.into_str(move b) ?? "OlePres000"
+}
+
+@derive(Copy)
+priv struct OleIo {
+    stream_va: u64
+    cb_va: u64
+    err_hr: i32
+}
+
+priv fn ole_io_new(stream_va: u64, stg_va: u64, is_put: bool) -> Result<OleIo, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stream_va == 0u64 || !readable_ptr(stream_va, 8u64) { return .Err(E_INVALIDARG) }
+    if stg_va == 0u64 || !readable_ptr(stg_va, 8u64) { return .Err(E_POINTER) }
+    let vtbl_stg = port_guest_mem.GuestMemSys.rd_u64(stg_va)
+    if vtbl_stg == 0u64 || !readable_ptr(vtbl_stg + 32u64, 8u64) { return .Err(E_POINTER) }
+    if !is_put && !readable_ptr(vtbl_stg + 24u64, 8u64) { return .Err(E_POINTER) }
+    let err_hr = if is_put { CONVERT10_E_OLESTREAM_PUT } else { CONVERT10_E_OLESTREAM_GET }
+    let tbl = port_guest_mem.GuestMemSys.rd_u64(stream_va)
+    if tbl == 0u64 || !readable_ptr(tbl, 16u64) { return .Err(err_hr) }
+    let cb = port_guest_mem.GuestMemSys.rd_u64(tbl + (if is_put { 8u64 } else { 0u64 }))
+    if cb == 0u64 || (Ole32BHost.is_code_ptr(cb) is .Some(false)) { return .Err(err_hr) }
+    .Ok(OleIo { stream_va, cb_va: cb, err_hr })
+}
+
+priv fn ole_io_read(mut state: Ole32BState, io: OleIo, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if len == 0u64 { return .Ok([]) }
+    if len > MAX_BLOB_LEN { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let buf_va = match scratch_alloc(mut state, OLE1_CHUNK) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let rem = len
+    while rem > 0u64 {
+        let n = if rem > OLE1_CHUNK { OLE1_CHUNK } else { rem }
+        let .Some(ret) = call_fn8(mut state, io.cb_va, io.stream_va, buf_va, n, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            heap_free_raw(mut state, buf_va)
+            return .Err(io.err_hr)
+        }
+        if (ret & LOW_U32_MASK) != n {
+            heap_free_raw(mut state, buf_va)
+            return .Err(io.err_hr)
+        }
+        let .Some(part) = guest_read_vec(buf_va, n) else {
+            heap_free_raw(mut state, buf_va)
+            return .Err(io.err_hr)
+        }
+        push_slice(mut out, part)
+        rem -= n
+    }
+    heap_free_raw(mut state, buf_va)
+    .Ok(move out)
+}
+
+priv fn ole_io_write(mut state: Ole32BState, io: OleIo, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let len = data.len()
+    if len == 0u64 { return .Ok(()) }
+    let buf_va = match scratch_alloc(mut state, OLE1_CHUNK) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let off: u64 = 0u64
+    while off < len {
+        let n = if len - off > OLE1_CHUNK { OLE1_CHUNK } else { len - off }
+        let _ = guest_write_slice(buf_va, vec_slice(data, off, off + n))
+        let .Some(ret) = call_fn8(mut state, io.cb_va, io.stream_va, buf_va, n, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            heap_free_raw(mut state, buf_va)
+            return .Err(io.err_hr)
+        }
+        if (ret & LOW_U32_MASK) != n {
+            heap_free_raw(mut state, buf_va)
+            return .Err(io.err_hr)
+        }
+        off += n
+    }
+    heap_free_raw(mut state, buf_va)
+    .Ok(())
+}
+
+priv fn ole_io_get_u32(mut state: Ole32BState, io: OleIo) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let b = match ole_io_read(mut state, io, 4u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    .Ok(rd_u32_le(b, 0u64))
+}
+
+priv fn ole_io_put_u32(mut state: Ole32BState, io: OleIo, v: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let b: Vec<u8> = []
+    push_u32_le(mut b, v)
+    ole_io_write(mut state, io, b)
+}
+
+priv fn ole_io_get_name(mut state: Ole32BState, io: OleIo) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let sz = match ole_io_get_u32(mut state, io) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+    if sz > OLE1_MAX_NAME { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let b = match ole_io_read(mut state, io, sz) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    if sz > 0u64 {
+        if b[sz - 1u64] != 0u8 { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+        for i in 0u64..(sz - 1u64) {
+            if b[i] == 0u8 { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+        }
+    }
+    .Ok(move b)
+}
+
+priv fn ole_io_put_name(mut state: Ole32BState, io: OleIo, b: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match ole_io_put_u32(mut state, io, b.len().to_u32()) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    ole_io_write(mut state, io, b)
+}
+
+priv fn valid_wmf(data: [u8]) -> bool {
+    if data.len() < 18u64 { return false }
+    let ty = rd_u16_le(data, 0u64)
+    if (ty != 1u16 && ty != 2u16) || rd_u16_le(data, 2u64) != 9u16 { return false }
+    let total = rd_u32_le(data, 6u64).to_u64() * 2u64
+    let max_words = rd_u32_le(data, 12u64)
+    if total != data.len() || total < 24u64 { return false }
+    let off: u64 = 18u64
+    while true {
+        if off + 6u64 > data.len() { return false }
+        let words = rd_u32_le(data, off)
+        let func = rd_u16_le(data, off + 4u64)
+        if words < 3u32 || (max_words != 0u32 && words > max_words) { return false }
+        let rlen = words.to_u64() * 2u64
+        if off + rlen > data.len() { return false }
+        off += rlen
+        if func == 0u16 {
+            return off == data.len() && words == 3u32
+        }
+    }
+    false
+}
+
+priv fn valid_packed_dib(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 { return false }
+    let hdr = rd_u32_le(bytes, 0u64).to_u64()
+    let is_core = hdr == 12u64
+    if !is_core && hdr != 40u64 && hdr != 52u64 && hdr != 56u64 && hdr != 108u64 && hdr != 124u64 {
+        return false
+    }
+    if bytes.len() < hdr { return false }
+    let w: i32 = if is_core { rd_u16_le(bytes, 4u64).to_i32() } else { rd_u32_le(bytes, 4u64).cast_signed() }
+    let h: i32 = if is_core { rd_u16_le(bytes, 6u64).to_i32() } else { rd_u32_le(bytes, 8u64).cast_signed() }
+    let planes = if is_core { rd_u16_le(bytes, 8u64) } else { rd_u16_le(bytes, 12u64) }
+    let bpp = (if is_core { rd_u16_le(bytes, 10u64) } else { rd_u16_le(bytes, 14u64) }).to_u64()
+    if w <= 0i32 || h == 0i32 || h == -2147483648i32 || planes != 1u16 { return false }
+    if bpp != 1u64 && bpp != 4u64 && bpp != 8u64 && bpp != 16u64 && bpp != 24u64 && bpp != 32u64 { return false }
+    let comp: u32 = if is_core { 0u32 } else { rd_u32_le(bytes, 16u64) }
+    let used: u64 = if is_core { 0u64 } else { rd_u32_le(bytes, 32u64).to_u64() }
+    if comp != 0u32 && comp != 3u32 { return false }
+    if bpp <= 8u64 && !is_core && used > (1u64 << bpp) { return false }
+    let colors: u64 = if bpp <= 8u64 {
+        if used == 0u64 { 1u64 << bpp } else { used }
+    } else { used }
+    let entry_sz: u64 = if is_core { 3u64 } else { 4u64 }
+    let bf: u64 = if hdr == 40u64 && comp == 3u32 { 12u64 } else { 0u64 }
+    let info_len = hdr + bf + colors * entry_sz
+    let uh: u64 = if h < 0i32 { (-h).cast_unsigned().to_u64() } else { h.cast_unsigned().to_u64() }
+    let stride = ((w.cast_unsigned().to_u64() * bpp + 31u64) / 32u64) * 4u64
+    let pixels = stride * uh
+    if info_len + pixels != bytes.len() { return false }
+    if !is_core {
+        let decl = rd_u32_le(bytes, 20u64).to_u64()
+        if decl != 0u64 && decl != pixels { return false }
+        if hdr == 124u64 && (rd_u32_le(bytes, 112u64) != 0u32 || rd_u32_le(bytes, 116u64) != 0u32) { return false }
+    }
+    true
+}
+
+priv fn valid_picture(format: u16, bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_BLOB_LEN { return false }
+    if format == CF_METAFILEPICT { return valid_wmf(bytes) }
+    if format == CF_DIB { return valid_packed_dib(bytes) }
+    false
+}
+
+priv fn bitmap16_to_dib(bytes: [u8]) -> Result<Vec<u8>, i32> {
+    if bytes.len() < 10u64 { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let ty = rd_u16_le(bytes, 0u64)
+    let w_u = rd_u16_le(bytes, 2u64).to_i32()
+    let h_u = rd_u16_le(bytes, 4u64).to_i32()
+    let p_u = rd_u16_le(bytes, 6u64).to_i32()
+    let w = if w_u >= 32768i32 { w_u - 65536i32 } else { w_u }
+    let h = if h_u >= 32768i32 { h_u - 65536i32 } else { h_u }
+    let pitch = if p_u >= 32768i32 { p_u - 65536i32 } else { p_u }
+    let planes = bytes[8u64]
+    let bpp = bytes[9u64].to_u64()
+    if ty != 0u16 || w <= 0i32 || h <= 0i32 || pitch <= 0i32 || planes != 1u8 {
+        return .Err(CONVERT10_E_OLESTREAM_FMT)
+    }
+    let uw = w.cast_unsigned().to_u64()
+    let uh = h.cast_unsigned().to_u64()
+    let stride = ((uw * bpp + 15u64) / 16u64) * 2u64
+    if pitch.cast_unsigned().to_u64() != stride || bytes.len() != 10u64 + stride * uh {
+        return .Err(CONVERT10_E_OLESTREAM_FMT)
+    }
+    if bpp != 1u64 && bpp != 4u64 && bpp != 8u64 && bpp != 16u64 && bpp != 24u64 && bpp != 32u64 {
+        return .Err(CONVERT10_E_OLESTREAM_BITMAP_TO_DIB)
+    }
+    let pixels = uw * uh * 4u64
+    if 40u64 + pixels > MAX_BLOB_LEN { return .Err(CONVERT10_E_OLESTREAM_BITMAP_TO_DIB) }
+    let out: Vec<u8> = Vec.with_capacity(40u64 + pixels)
+    push_u32_le(mut out, 40u32)
+    push_u32_le(mut out, uw.to_u32())
+    push_u32_le(mut out, uh.to_u32())
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 32u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, pixels.to_u32())
+    push_zeros(mut out, 16u64)
+    // Emit bottom-up 32-bpp BGRA from top-down Bitmap16 scanlines.
+    for row_idx in 0u64..uh {
+        let src_y = uh - 1u64 - row_idx
+        let row_off = 10u64 + src_y * stride
+        for x in 0u64..uw {
+            if bpp == 32u64 {
+                let p = row_off + x * 4u64
+                out.push(bytes[p])
+                out.push(bytes[p + 1u64])
+                out.push(bytes[p + 2u64])
+                out.push(bytes[p + 3u64])
+            } else if bpp == 24u64 {
+                let p = row_off + x * 3u64
+                out.push(bytes[p])
+                out.push(bytes[p + 1u64])
+                out.push(bytes[p + 2u64])
+                out.push(0xFFu8)
+            } else if bpp == 16u64 {
+                let v = rd_u16_le(bytes, row_off + x * 2u64)
+                let r = (((v >> 10u16) & 0x1Fu16) * 255u16 / 31u16).to_u8()
+                let g = (((v >> 5u16) & 0x1Fu16) * 255u16 / 31u16).to_u8()
+                let b = ((v & 0x1Fu16) * 255u16 / 31u16).to_u8()
+                out.push(b)
+                out.push(g)
+                out.push(r)
+                out.push(0xFFu8)
+            } else if bpp == 8u64 {
+                let v = bytes[row_off + x]
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(0xFFu8)
+            } else if bpp == 4u64 {
+                let bval = bytes[row_off + x / 2u64]
+                let nib = if (x & 1u64) == 0u64 { (bval >> 4u8) & 0xFu8 } else { bval & 0xFu8 }
+                let v = nib * 17u8
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(0xFFu8)
+            } else {
+                let bval = bytes[row_off + x / 8u64]
+                let bit = (bval >> (7u64 - (x & 7u64)).to_u8()) & 1u8
+                let v: u8 = if bit != 0u8 { 0xFFu8 } else { 0u8 }
+                out.push(v)
+                out.push(v)
+                out.push(v)
+                out.push(0xFFu8)
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv struct Ole1Pres {
+    format: u16
+    width: u32
+    height: u32
+    bits: Vec<u8>
+}
+
+priv fn cstr_eq_lit(b: [u8], lit: str) -> bool {
+    if b.len() != lit.len() + 1u64 || b[lit.len()] != 0u8 { return false }
+    for i in 0u64..lit.len() {
+        if b[i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cstr_lit_bytes(lit: str) -> Vec<u8> {
+    let v = std.bytes.of_str(lit)
+    v.push(0u8)
+    v
+}
+
+priv fn pres_get_from_io(mut state: Ole32BState, io: OleIo) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if ole_io_get_u32(mut state, io) is .Err(hr) { return .Err(hr) }
+    let kind = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if kind == 0u32 { return .Ok(.None) }
+    if kind != OLE1_STATIC { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let cls = match ole_io_get_name(mut state, io) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let is_bmp = cstr_eq_lit(cls, "BITMAP")
+    let fmt: u16 = if cstr_eq_lit(cls, "METAFILEPICT") { CF_METAFILEPICT }
+        else if cstr_eq_lit(cls, "DIB") || is_bmp { CF_DIB }
+        else { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let w = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let h_raw = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let h = wrap_neg_u32(h_raw)
+    let sz = match ole_io_get_u32(mut state, io) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+    let prefix: u64 = if fmt == CF_METAFILEPICT { 8u64 } else { 0u64 }
+    if sz < prefix { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let payload = sz - prefix
+    if payload > MAX_BLOB_LEN { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    if prefix != 0u64 {
+        if ole_io_read(mut state, io, 8u64) is .Err(hr) { return .Err(hr) }
+    }
+    if payload == 0u64 { return .Ok(.None) }
+    let raw = match ole_io_read(mut state, io, payload) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let bits = if is_bmp {
+        match bitmap16_to_dib(raw) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    } else { move raw }
+    if !valid_picture(fmt, bits) { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    .Ok(.Some(Ole1Pres { format: fmt, width: w, height: h, bits: move bits }))
+}
+
+priv fn pres_put_to_io(mut state: Ole32BState, io: OleIo, pres: Ole1Pres) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if ole_io_put_u32(mut state, io, OLE1_STATIC) is .Err(hr) { return .Err(hr) }
+    let is_mf = pres.format == CF_METAFILEPICT
+    let cls = cstr_lit_bytes(if is_mf { "METAFILEPICT" } else { "DIB" })
+    if ole_io_put_name(mut state, io, cls) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, pres.width) is .Err(hr) { return .Err(hr) }
+    let neg_h = wrap_neg_u32(pres.height)
+    if ole_io_put_u32(mut state, io, neg_h) is .Err(hr) { return .Err(hr) }
+    let extra: u64 = if is_mf { 8u64 } else { 0u64 }
+    if ole_io_put_u32(mut state, io, (pres.bits.len() + extra).to_u32()) is .Err(hr) { return .Err(hr) }
+    if is_mf {
+        let pict: Vec<u8> = []
+        push_u16_le(mut pict, 8u16)
+        push_u16_le(mut pict, (pres.width & 0xFFFFu32).to_u16())
+        push_u16_le(mut pict, (pres.height & 0xFFFFu32).to_u16())
+        push_u16_le(mut pict, 0u16)
+        if ole_io_write(mut state, io, pict) is .Err(hr) { return .Err(hr) }
+    }
+    ole_io_write(mut state, io, pres.bits)
+}
+
+@overflow(wrap)
+priv fn wrap_neg_u32(x: u32) -> u32 {
+    0u32 - x
+}
+
+priv fn pres_save_to_stg(mut state: Ole32BState, stg_va: u64, pres: Ole1Pres, device: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let hdr: Vec<u8> = Vec.with_capacity(36u64 + device.len())
+    push_u32_le(mut hdr, 0xFFFF_FFFFu32)
+    push_u32_le(mut hdr, pres.format.to_u32())
+    push_slice(mut hdr, device)
+    push_u32_le(mut hdr, 1u32)
+    push_u32_le(mut hdr, 0xFFFF_FFFFu32)
+    push_u32_le(mut hdr, 0u32)
+    push_u32_le(mut hdr, 0u32)
+    push_u32_le(mut hdr, pres.width)
+    push_u32_le(mut hdr, pres.height)
+    push_u32_le(mut hdr, pres.bits.len().to_u32())
+    let stm = match stg_open_stream(mut state, stg_va, ole_pres000_name(), STGM_WRITE | STGM_CREATE, true) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let r = match stm_write_exact(mut state, stm, hdr) {
+        .Ok(()) => stm_write_exact(mut state, stm, pres.bits)
+        .Err(hr) => .Err(hr)
+    }
+    com_release(mut state, stm)
+    r
+}
+
+priv fn pres_read_from_stg(mut state: Ole32BState, stg_va: u64) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let stm = match stg_open_stream(mut state, stg_va, ole_pres000_name(), STGM_READ, false) {
+        .Ok(s) => s
+        .Err(err_c) if err_c == STG_E_FILENOTFOUND => return .Ok(.None)
+        .Err(hr) => return .Err(hr)
+    }
+    let marker = match stm_read_u32(mut state, stm) { .Ok(v) => v, .Err(hr) => { com_release(mut state, stm)
+        return .Err(hr) } }
+    let fmt: u16 = if marker == 0u32 { 0u16 }
+        else if marker == 0xFFFF_FFFFu32 || marker == 0xFFFF_FFFEu32 {
+            let cf = match stm_read_u32(mut state, stm) { .Ok(v) => v, .Err(hr) => { com_release(mut state, stm)
+                return .Err(hr) } }
+            if cf != CF_DIB.to_u32() && cf != CF_METAFILEPICT.to_u32() {
+                com_release(mut state, stm)
+                return .Err(CONVERT10_E_STG_FMT)
+            }
+            cf.to_u16()
+        } else {
+            com_release(mut state, stm)
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+    let dev = match stm_read_u32(mut state, stm) { .Ok(v) => v, .Err(hr) => { com_release(mut state, stm)
+        return .Err(hr) } }
+    if dev != 4u32 {
+        if dev.to_u64() < 8u64 || dev.to_u64() > TARGET_LIMIT {
+            com_release(mut state, stm)
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+        let tail = match stm_read_exact(mut state, stm, dev.to_u64()) {
+            .Ok(b) => move b
+            .Err(hr) => { com_release(mut state, stm)
+                return .Err(hr) }
+        }
+        let pkt: Vec<u8> = []
+        push_u32_le(mut pkt, dev)
+        push_slice(mut pkt, tail)
+        if decode_target_device(pkt).is_err() {
+            com_release(mut state, stm)
+            return .Err(CONVERT10_E_STG_FMT)
+        }
+    }
+    let hdr = match stm_read_exact(mut state, stm, 12u64) {
+        .Ok(b) => move b
+        .Err(hr) => { com_release(mut state, stm)
+            return .Err(hr) }
+    }
+    if rd_u32_le(hdr, 0u64) != 1u32 || rd_u32_le(hdr, 4u64) != 0xFFFF_FFFFu32 {
+        com_release(mut state, stm)
+        return .Err(CONVERT10_E_STG_FMT)
+    }
+    if fmt == 0u16 {
+        com_release(mut state, stm)
+        return .Ok(.None)
+    }
+    let meta = match stm_read_exact(mut state, stm, 16u64) {
+        .Ok(b) => move b
+        .Err(hr) => { com_release(mut state, stm)
+            return .Err(hr) }
+    }
+    let w = rd_u32_le(meta, 4u64)
+    let h = rd_u32_le(meta, 8u64)
+    let sz = rd_u32_le(meta, 12u64).to_u64()
+    if sz == 0u64 {
+        com_release(mut state, stm)
+        return .Ok(.None)
+    }
+    if sz > MAX_BLOB_LEN {
+        com_release(mut state, stm)
+        return .Err(CONVERT10_E_STG_FMT)
+    }
+    let bits = match stm_read_exact(mut state, stm, sz) {
+        .Ok(b) => move b
+        .Err(hr) => { com_release(mut state, stm)
+            return .Err(hr) }
+    }
+    com_release(mut state, stm)
+    if !valid_picture(fmt, bits) {
+        return .Err(if fmt == CF_DIB { CONVERT10_E_STG_DIB_TO_BITMAP } else { CONVERT10_E_STG_FMT })
+    }
+    .Ok(.Some(Ole1Pres { format: fmt, width: w, height: h, bits: move bits }))
+}
+
+priv fn starts_with_cfb(b: [u8]) -> bool {
+    if b.len() < 8u64 { return false }
+    let m: [u8; 8] = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0u64..8u64 { if b[i] != m[i] { return false } }
+    true
+}
+
+priv fn stg_missing_stream(mut state: Ole32BState, stg_va: u64, name: str) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match stg_open_stream(mut state, stg_va, name, STGM_READ, false) {
+        .Ok(s) => { com_release(mut state, s)
+            .Ok(false) }
+        .Err(err_c) if err_c == STG_E_FILENOTFOUND => .Ok(true)
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn ole1_create_comp_obj(mut state: Ole32BState, stg_va: u64, name_a: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let clsid = GUID_ZERO
+    let label_a: Vec<u8> = []
+    if !name_a.is_empty() {
+        let .Some(u) = decode_mb(0u32, name_a) else { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+        let no_nul: Vec<u16> = []
+        for i in 0u64..u.len() {
+            if u[i] == 0u16 { break }
+            no_nul.push(u[i])
+        }
+        let prog = units_to_str_lossy(no_nul)
+        if Ole32BHost.clsid_from_progid(prog) is .Some(g) {
+            clsid = g
+            let sc = match scratch_alloc(mut state, 24u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+            let _ = write_guid_checked(sc, clsid)
+            if ole_reg_get_user_type(mut state, sc, 1u32, sc + 16u64) == S_OK {
+                let lva = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                if lva != 0u64 {
+                    if read_wstr_units_z_bounded(lva, MAX_WSTR_LEN, E_INVALIDARG) is .Ok(lu) {
+                        if units_z_to_ansi(lu) is .Ok(la) { label_a = move la }
+                    }
+                    task_free(mut state, lva)
+                }
+            }
+            heap_free_raw(mut state, sc)
+        }
+    }
+    let bytes: Vec<u8> = []
+    push_comp_header(mut bytes, clsid)
+    push_ansi_field(mut bytes, label_a)
+    push_ansi_field(mut bytes, name_a)
+    push_ansi_field(mut bytes, name_a)
+    push_comp_footer(mut bytes)
+    let stm = match stg_open_stream(mut state, stg_va, comp_obj_name(), STGM_WRITE, true) {
+        .Ok(s) => s
+        .Err(hr) => return .Err(hr)
+    }
+    let wr = stm_write_exact(mut state, stm, bytes)
+    com_release(mut state, stm)
+    wr
+}
+
+priv struct Ole1Embedded {
+    name_a: Vec<u8>
+    compound_va: u64
+    native_bytes: Vec<u8>
+    pres: Option<Ole1Pres>
+}
+
+priv fn ole1_read_embedded(mut state: Ole32BState, io: OleIo) -> Result<Ole1Embedded, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let ver = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let kind = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if ver != OLE1_VERSION || kind != OLE1_EMBEDDED { return .Err(CONVERT10_E_OLESTREAM_FMT) }
+    let name_a = match ole_io_get_name(mut state, io) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    if ole_io_get_name(mut state, io) is .Err(hr) { return .Err(hr) }
+    if ole_io_get_name(mut state, io) is .Err(hr) { return .Err(hr) }
+    let blen = match ole_io_get_u32(mut state, io) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
+    let bytes = match ole_io_read(mut state, io, blen) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let pres = match pres_get_from_io(mut state, io) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
+    if starts_with_cfb(bytes) {
+        let cva = match cfb_deserialize(mut state, move bytes) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+        .Ok(Ole1Embedded { name_a: move name_a, compound_va: cva, native_bytes: [], pres: move pres })
+    } else {
+        .Ok(Ole1Embedded { name_a: move name_a, compound_va: 0u64, native_bytes: move bytes, pres: move pres })
+    }
+}
+
+priv fn ole1_save_embedded(mut state: Ole32BState, emb: Ole1Embedded, stg_va: u64, device_opt: Option<Vec<u8>>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if emb.compound_va != 0u64 {
+        let .Some(face) = lookup_face(state, emb.compound_va, KIND_MEM_STG) else { return .Err(E_FAIL) }
+        if device_opt.is_none() { remove_olepres_from_mem_stg(mut state, face.id) }
+        match transfer_mem_stg_to_any(mut state, face.id, stg_va) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
+    } else {
+        let stm = match stg_open_stream(mut state, stg_va, ole10_native_name(), STGM_CREATE | STGM_WRITE, true) {
+            .Ok(s) => s
+            .Err(hr) => return .Err(hr)
+        }
+        let lb: Vec<u8> = []
+        push_u32_le(mut lb, emb.native_bytes.len().to_u32())
+        let wr: Result<(), i32> = match stm_write_exact(mut state, stm, lb) {
+            .Ok(()) => stm_write_exact(mut state, stm, emb.native_bytes)
+            .Err(hr) => .Err(hr)
+        }
+        com_release(mut state, stm)
+        if wr is .Err(hr) { return .Err(hr) }
+    }
+    if device_opt is .Some(dev) && emb.pres is .Some(pres) {
+        if pres_save_to_stg(mut state, stg_va, pres, dev) is .Err(hr) { return .Err(hr) }
+    }
+    match stg_missing_stream(mut state, stg_va, comp_obj_name()) {
+        .Ok(true) => if ole1_create_comp_obj(mut state, stg_va, emb.name_a) is .Err(hr) { return .Err(hr) }
+        .Ok(false) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    match stg_missing_stream(mut state, stg_va, ole_stream_name()) {
+        .Ok(true) => {
+            let hr = set_ole_bit(mut state, stg_va, OLE_FLAG_CONVERT, false)
+            if hr < 0i32 { return .Err(hr) }
+        }
+        .Ok(false) => {}
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(())
+}
+
+priv fn ole1_program_id(mut state: Ole32BState, stg_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match read_comp_obj_details(mut state, stg_va, .Some(OLE1_MAX_NAME)) {
+        .Ok(rec) => return .Ok(move rec.prog_id_a)
+        .Err(hr) => if hr != STG_E_FILENOTFOUND { return .Err(hr) }
+    }
+    let clsid = match stg_read_class(mut state, stg_va) { .Ok(g) => g, .Err(hr) => return .Err(hr) }
+    let .Some(ps) = Ole32BHost.progid_from_clsid(clsid) else { return .Err(REGDB_E_CLASSNOTREG) }
+    if ps.is_empty() { return .Ok([]) }
+    let u = str_to_units(ps)
+    u.push(0u16)
+    let .Some(enc) = encode_mb(0u32, u) else { return .Err(CONVERT10_E_STG_FMT) }
+    if enc.substituted || enc.bytes.len() > OLE1_MAX_NAME { return .Err(CONVERT10_E_STG_FMT) }
+    .Ok(move enc.bytes)
+}
+
+priv fn ole1_export(mut state: Ole32BState, stg_va: u64, io: OleIo, separate: bool, move sep_pres: Option<Ole1Pres>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let name_a = match ole1_program_id(mut state, stg_va) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let bytes = match stg_open_stream(mut state, stg_va, ole10_native_name(), STGM_READ, false) {
+        .Ok(stm) => {
+            let n = match stm_read_u32(mut state, stm) { .Ok(v) => v.to_u64(), .Err(hr) => { com_release(mut state, stm)
+                return .Err(hr) } }
+            let d: Result<Vec<u8>, i32> = if n > MAX_BLOB_LEN { .Err(CONVERT10_E_STG_FMT) } else { stm_read_exact(mut state, stm, n) }
+            com_release(mut state, stm)
+            match d { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+        }
+        .Err(err_c) if err_c == STG_E_FILENOTFOUND => match cfb_serialize_any_stg(mut state, stg_va, separate) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        .Err(hr) => return .Err(hr)
+    }
+    let pres = if separate { move sep_pres } else {
+        match pres_read_from_stg(mut state, stg_va) { .Ok(p) => move p, .Err(hr) => return .Err(hr) }
+    }
+    if ole_io_put_u32(mut state, io, OLE1_VERSION) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, OLE1_EMBEDDED) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_name(mut state, io, name_a) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, 0u32) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, 0u32) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, bytes.len().to_u32()) is .Err(hr) { return .Err(hr) }
+    if ole_io_write(mut state, io, bytes) is .Err(hr) { return .Err(hr) }
+    if ole_io_put_u32(mut state, io, OLE1_VERSION) is .Err(hr) { return .Err(hr) }
+    match move pres {
+        .Some(p) => pres_put_to_io(mut state, io, p)
+        .None => ole_io_put_u32(mut state, io, 0u32)
+    }
+}
+
+priv fn ole_convert_olestream_to_istorage(
+    mut state: Ole32BState,
+    stream_va: u64,
+    stg_va: u64,
+    target_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stream_va == 0u64 || stg_va == 0u64 { return E_INVALIDARG }
+    let tgt = match copy_target_device(target_va) { .Ok(v) => move v, .Err(_) => return E_INVALIDARG }
+    let dev = match encode_target_device(tgt) { .Ok(v) => move v, .Err(_) => return E_INVALIDARG }
+    let io = match ole_io_new(stream_va, stg_va, false) { .Ok(v) => v, .Err(hr) => return hr }
+    let emb = match ole1_read_embedded(mut state, io) { .Ok(v) => move v, .Err(hr) => return hr }
+    let cva = emb.compound_va
+    let r = ole1_save_embedded(mut state, emb, stg_va, .Some(move dev))
+    if cva != 0u64 { com_release(mut state, cva) }
+    match r { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn ole_convert_istorage_to_olestream(
+    mut state: Ole32BState,
+    stg_va: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
+    let io = match ole_io_new(stream_va, stg_va, true) { .Ok(v) => v, .Err(hr) => return hr }
+    match ole1_export(mut state, stg_va, io, false, .None) { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn ole_convert_istorage_to_olestream_ex(
+    mut state: Ole32BState,
+    stg_va: u64,
+    format: u16,
+    width: i32,
+    height: i32,
+    size: u32,
+    medium_va: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
+    let io = match ole_io_new(stream_va, stg_va, true) { .Ok(v) => v, .Err(hr) => return hr }
+    let pres: Option<Ole1Pres> = if format == 0u16 {
+        .None
+    } else {
+        if format != CF_METAFILEPICT && format != CF_DIB { return CONVERT10_E_STG_FMT }
+        let len = size.to_u64()
+        if medium_va == 0u64 || len == 0u64 || len > MAX_BLOB_LEN { return E_INVALIDARG }
+        let med = match read_medium(medium_va) { .Ok(m) => m, .Err(_) => return E_INVALIDARG }
+        if med.data == 0u64 { return E_INVALIDARG }
+        let bits = if med.tymed == TYMED_HGLOBAL {
+            let .Some(all) = Ole32BHost.global_read_bytes(med.data) else { return E_INVALIDARG }
+            if all.len() < len { return E_INVALIDARG }
+            vec_slice(all, 0u64, len)
+        } else if med.tymed == TYMED_ISTREAM {
+            if com_method_va(state, med.data, 3u64).is_err() { return E_INVALIDARG }
+            match stm_read_exact(mut state, med.data, len) { .Ok(b) => move b, .Err(hr) => return hr }
+        } else {
+            return E_INVALIDARG
+        }
+        if !valid_picture(format, bits) {
+            return if format == CF_DIB { CONVERT10_E_STG_DIB_TO_BITMAP } else { CONVERT10_E_STG_FMT }
+        }
+        .Some(Ole1Pres { format, width: width.cast_unsigned(), height: height.cast_unsigned(), bits: move bits })
+    }
+    match ole1_export(mut state, stg_va, io, true, move pres) { .Ok(()) => S_OK, .Err(hr) => hr }
+}
+
+priv fn ole_convert_olestream_to_istorage_ex(
+    mut state: Ole32BState,
+    stream_va: u64,
+    stg_va: u64,
+    fmt_va: u64,
+    w_va: u64,
+    h_va: u64,
+    sz_va: u64,
+    med_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
+    let dst_stm: u64 = 0u64
+    if fmt_va != 0u64 {
+        if !writable_ptr(fmt_va, 2u64) || !writable_ptr(w_va, 4u64) || !writable_ptr(h_va, 4u64) || !writable_ptr(sz_va, 4u64) || !writable_ptr(med_va, 24u64) {
+            return E_INVALIDARG
+        }
+        let med = match read_medium(med_va) { .Ok(m) => m, .Err(_) => return E_INVALIDARG }
+        if med.tymed == TYMED_ISTREAM {
+            if com_method_va(state, med.data, 4u64).is_err() { return E_INVALIDARG }
+            dst_stm = med.data
+        } else if med.tymed != 0u32 {
+            return E_INVALIDARG
+        }
+    }
+    let io = match ole_io_new(stream_va, stg_va, false) { .Ok(v) => v, .Err(hr) => return hr }
+    let emb = match ole1_read_embedded(mut state, io) { .Ok(v) => move v, .Err(hr) => return hr }
+    let cva = emb.compound_va
+    let handle: u64 = 0u64
+    let out_fmt: u16 = 0u16
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let out_sz: u32 = 0u32
+    if fmt_va != 0u64 && emb.pres is .Some(pic) {
+        if pic.bits.is_empty() {
+            if cva != 0u64 { com_release(mut state, cva) }
+            return CONVERT10_E_OLESTREAM_FMT
+        }
+        if dst_stm == 0u64 {
+            handle = Ole32BHost.global_alloc_bytes(pic.bits)
+            if handle == 0u64 {
+                if cva != 0u64 { com_release(mut state, cva) }
+                return E_OUTOFMEMORY
+            }
+        } else if stm_write_exact(mut state, dst_stm, pic.bits) is .Err(hr) {
+            if cva != 0u64 { com_release(mut state, cva) }
+            return hr
+        }
+        out_fmt = pic.format
+        out_w = pic.width
+        out_h = pic.height
+        out_sz = pic.bits.len().to_u32()
+    }
+    let sv = ole1_save_embedded(mut state, emb, stg_va, .None)
+    if cva != 0u64 { com_release(mut state, cva) }
+    if sv is .Err(hr) {
+        if handle != 0u64 { Ole32BHost.global_free(handle) }
+        return hr
+    }
+    if fmt_va != 0u64 {
+        if dst_stm == 0u64 {
+            let _ = write_medium(med_va, RawMedium {
+                tymed: if handle == 0u64 { 0u32 } else { TYMED_HGLOBAL }
+                data: handle
+                release_unk: 0u64
+            })
+        }
+        guest_wr_u16(fmt_va, out_fmt)
+        guest_wr_u32(w_va, out_w)
+        guest_wr_u32(h_va, out_h)
+        guest_wr_u32(sz_va, out_sz)
+    }
+    S_OK
+}

@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ole98.rs (guest-local retail
+// Win10 x64 ole32.dll contracts; LGPL-2.1-or-later).
+// Upstream: crates/win32-rt/src/misc/ole32/ole98.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `DllGetClassObjectWOW`, `EnableHookObject`, and `GetHookInterface`
+/// (`ole32.dll` exports).
+namespace win32_ole32_b
+
+@derive(Copy)
+priv struct Ole98CfObj {
+    base_va: u64
+    refs: u32
+    clsid: port_bytes.Guid
+    parseable: bool
+}
+
+priv fn is_parseable_moniker_clsid(clsid: port_bytes.Guid) -> bool {
+    clsid == CLSID_FILEMONIKER || clsid == CLSID_CLASSMONIKER || clsid == CLSID_OBJREFMONIKER
+}
+
+priv fn ole_dll_get_class_object_wow(
+    mut state: Ole32BState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(ppv_va) { return E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(rclsid_va) else { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
+    if builtin_known_class(clsid) || clsid == CLSID_INPROCFREEMARSHALER {
+        return ole32_dll_get_class_object(mut state, rclsid_va, riid_va, ppv_va)
+    }
+    if clsid == CLSID_STDCOMPONENTCATEGORIESMGR {
+        let res = Ole32BHost.comcat_get_class_object(clsid, iid)
+        if res.hr >= 0i32 { guest_wr_u64(ppv_va, res.ptr) }
+        return res.hr
+    }
+    let parseable = is_parseable_moniker_clsid(clsid)
+    let ok = iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY || (parseable && iid == IID_IPARSEDISPLAYNAME)
+    if !ok { return E_NOINTERFACE }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_OLE98_CF, id, [VT_OLE98_CF_BASE, VT_OLE98_PARSE_BASE]) else {
+        return E_OUTOFMEMORY
+    }
+    state.ole98_cfs.insert(id, Ole98CfObj { base_va, refs: 1u32, clsid, parseable })
+    let out_ptr = if iid == IID_IPARSEDISPLAYNAME { base_va + 8u64 } else { base_va }
+    guest_wr_u64(ppv_va, out_ptr)
+    S_OK
+}
+
+priv fn ole98_qi_impl(mut state: Ole32BState, id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(ppv_va) { return E_INVALIDARG }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
+    let .Some(cf) = state.ole98_cfs.lookup(id) else { return E_POINTER }
+    let out = if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        cf.base_va
+    } else if cf.parseable && iid == IID_IPARSEDISPLAYNAME {
+        cf.base_va + 8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    state.ole98_cfs.insert(id, Ole98CfObj { base_va: cf.base_va, refs: cf.refs + 1u32, clsid: cf.clsid, parseable: cf.parseable })
+    guest_wr_u64(ppv_va, out)
+    S_OK
+}
+
+priv fn ole98_add_impl(mut state: Ole32BState, id: u32) -> u64 {
+    let .Some(cf) = state.ole98_cfs.lookup(id) else { return 0u64 }
+    let next = cf.refs + 1u32
+    state.ole98_cfs.insert(id, Ole98CfObj { base_va: cf.base_va, refs: next, clsid: cf.clsid, parseable: cf.parseable })
+    next.to_u64()
+}
+
+priv fn ole98_rel_impl(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cf) = state.ole98_cfs.lookup(id) else { return 0u64 }
+    if cf.refs <= 1u32 {
+        let _ = state.ole98_cfs.remove(id)
+        free_com_faces(mut state, cf.base_va, 2u64)
+        return 0u64
+    }
+    let next = cf.refs - 1u32
+    state.ole98_cfs.insert(id, Ole98CfObj { base_va: cf.base_va, refs: next, clsid: cf.clsid, parseable: cf.parseable })
+    next.to_u64()
+}
+
+priv fn dispatch_ole98_cf(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_OLE98_CF) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => hr_ret(ole98_qi_impl(mut state, face.id, a1, a2))
+        1u64 => ole98_add_impl(mut state, face.id)
+        2u64 => ole98_rel_impl(mut state, face.id)
+        3u64 => {
+            if !clear_out_ptr(a3) { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a2) else { return hr_ret(E_INVALIDARG) }
+            let .Some(cf) = state.ole98_cfs.lookup(face.id) else { return hr_ret(E_POINTER) }
+            if moniker_known_class(cf.clsid) {
+                if a1 != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+                return hr_ret(moniker_create_instance(mut state, cf.clsid, iid, 0u64, a3) ?? E_NOINTERFACE)
+            }
+            if cf.clsid == CLSID_STDOLELINK {
+                return hr_ret(link_create_instance(mut state, cf.clsid, iid, a1, a3) ?? E_NOINTERFACE)
+            }
+            let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+            let _ = write_guid_checked(sc, cf.clsid)
+            let hr = ole_create_default_handler(mut state, sc, a1, a2, a3)
+            heap_free_raw(mut state, sc)
+            hr_ret(hr)
+        }
+        4u64 => hr_ret(Ole32BHost.lock_server((a1 & LOW_U32_MASK) != 0u64))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_ole98_parse(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_OLE98_CF) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => hr_ret(ole98_qi_impl(mut state, face.id, a1, a2))
+        1u64 => ole98_add_impl(mut state, face.id)
+        2u64 => ole98_rel_impl(mut state, face.id)
+        3u64 => {
+            if ole_is_valid_interface(state, a1) == FALSE || a2 == 0u64 || !writable_ptr(a3, 4u64) || !clear_out_ptr(a4) {
+                return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_u32(a3, 0u32)
+            let units = match read_wstr_units_bounded(a2, MAX_WSTR_LEN, MK_E_SYNTAX) {
+                .Ok(u) => move u
+                .Err(hr) => return hr_ret(hr)
+            }
+            let .Some(cf) = state.ole98_cfs.lookup(face.id) else { return hr_ret(E_POINTER) }
+            if cf.clsid == CLSID_CLASSMONIKER {
+                if !units_starts_with_ascii_ci(units, "clsid:") { return hr_ret(MK_E_SYNTAX) }
+                return hr_ret(ole_mk_parse_display_name(mut state, a1, a2, a3, a4))
+            }
+            if cf.clsid == CLSID_OBJREFMONIKER {
+                if !units_starts_with_ascii_ci(units, "objref:") { return hr_ret(MK_E_SYNTAX) }
+                return hr_ret(ole_mk_parse_display_name(mut state, a1, a2, a3, a4))
+            }
+            if cf.clsid == CLSID_FILEMONIKER {
+                let colon: Option<u64> = .None
+                for i in 0u64..units.len() {
+                    if units[i] == 0x3Au16 {
+                        colon = .Some(i)
+                        break
+                    }
+                }
+                let .Some(cidx) = colon else { return hr_ret(MK_E_SYNTAX) }
+                let prefix_len = cidx + 1u64
+                let sc = match scratch_alloc(mut state, 4u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
+                let hr = ole_mk_parse_display_name(mut state, a1, a2 + prefix_len * 2u64, sc, a4)
+                let tail = port_guest_mem.GuestMemSys.rd_u32(sc)
+                heap_free_raw(mut state, sc)
+                if hr >= 0i32 {
+                    let sum = (try std.u32.checked_add(prefix_len.to_u32(), tail)).ok() ?? 0xFFFF_FFFFu32
+                    guest_wr_u32(a3, sum)
+                }
+                return hr_ret(hr)
+            }
+            hr_ret(MK_E_SYNTAX)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn hk_find_and_load_dll() -> Option<HostHookDll> needs { Ole32BHost } {
+    let clsid_str = match reg_read_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\HookOleObject", .Some("CLSID")) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let .Some(clsid) = parse_guid_braced(clsid_str.trim()) else { return .None }
+    let key_path = "CLSID\\${format_guid_braced(clsid)}\\InprocServer32"
+    let dll_path = match reg_read_sz(HKEY_CLASSES_ROOT, key_path, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if dll_path.is_empty() { return .None }
+    Ole32BHost.load_hook_dll(dll_path)
+}
+
+priv fn ole_enable_hook_object(
+    mut state: Ole32BState,
+    b_enable: i32,
+    pb_previous: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if pb_previous != 0u64 && !writable_ptr(pb_previous, 4u64) { return E_POINTER }
+    if state.hook_dll.is_none() && b_enable == TRUE && !state.hook_loading {
+        state.hook_loading = true
+        let loaded = hk_find_and_load_dll()
+        state.hook_loading = false
+        state.hook_dll = loaded
+    }
+    let .Some(dll) = state.hook_dll else { return E_UNEXPECTED }
+    if dll.pfn_enable == 0u64 { return E_UNEXPECTED }
+    if pb_previous != 0u64 && !writable_ptr(pb_previous, 4u64) { return E_POINTER }
+    if !Ole32BHost.is_hook_fn_valid(dll.hmod, dll.pfn_enable) { return E_POINTER }
+    match call_fn8(mut state, dll.pfn_enable, b_enable.cast_unsigned().to_u64(), pb_previous, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .None => E_UNEXPECTED
+    }
+}
+
+priv fn ole_get_hook_interface(
+    mut state: Ole32BState,
+    pp_hook: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if pp_hook != 0u64 && !writable_ptr(pp_hook, 8u64) { return E_POINTER }
+    let .Some(dll) = state.hook_dll else { return E_NOINTERFACE }
+    if dll.pfn_get_hook == 0u64 { return E_NOINTERFACE }
+    if !Ole32BHost.is_hook_fn_valid(dll.hmod, dll.pfn_get_hook) { return E_POINTER }
+    match call_fn8(mut state, dll.pfn_get_hook, pp_hook, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => (v & LOW_U32_MASK).to_u32().cast_signed()
+        .None => E_NOINTERFACE
+    }
+}

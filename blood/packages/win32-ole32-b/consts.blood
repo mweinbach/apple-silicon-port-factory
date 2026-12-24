@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/ and Wine 12.0-rc2
+// include/{objidl,objidlbase,oleidl,ocidl,wtypes,winerror,objbase,ole2}.idl/.h.
+// Copyright 1995 Martin von Loewis, 1998 Justin Bradford, 1998-2002 Marcus
+// Meissner, 1999 Francis Beaudet, Noomen Hamza, Paul Quinn, 2002 Ove Kaaven,
+// 2003 Alexandre Julliard, 2005-2008 Robert Shearman for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Public ABI constants, dispatch-band bounds, HRESULT codes, IID/CLSID
+/// definitions, synthetic vtable slot offsets, `Win64Args`, and `Ole32BHost`
+/// service contract for `win32_ole32_b`.
+namespace win32_ole32_b
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL module name registered into `DllRegistry`.
+pub const OLE32_DLL: str = "ole32.dll"
+
+/// Reserved Wave W2 slot `0x0E` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0E00_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x0E` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_0F00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of `ole32.dll` function exports registered by `register_exports`.
+pub const EXPORT_COUNT: u64 = 61u64
+/// Number of `DataPtr` exports (all 61 exports are functions).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `ole32.dll` export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting slot index for synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+/// Starting VA of synthetic COM interface vtable method tokens.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Contiguous synthetic vtable slot ranges (`0..VTABLE_SLOT_COUNT`).
+pub const VT_GIT_BASE: u64 = 0u64          // IGlobalInterfaceTable (6)
+pub const VT_EVT_SYNC_BASE: u64 = 6u64     // ISynchronize (6)
+pub const VT_EVT_HANDLE_BASE: u64 = 12u64  // ISynchronizeHandle (4)
+pub const VT_BUILTIN_CF_BASE: u64 = 16u64  // IClassFactory (5)
+pub const VT_OLE98_CF_BASE: u64 = 21u64    // IClassFactory (5)
+pub const VT_OLE98_PARSE_BASE: u64 = 26u64 // IParseDisplayName (4)
+pub const VT_BINDCTX_BASE: u64 = 30u64     // IBindCtx (13)
+pub const VT_ROT_BASE: u64 = 43u64         // IRunningObjectTable (10)
+pub const VT_MONIKER_BASE: u64 = 53u64     // IMoniker (23)
+pub const VT_MK_ROT_BASE: u64 = 76u64      // IROTData (4)
+pub const VT_MK_MARSHAL_BASE: u64 = 80u64  // IMarshal (9)
+pub const VT_ENUM_MK_BASE: u64 = 89u64     // IEnumMoniker (7)
+pub const VT_CTNR_LOCK_BASE: u64 = 96u64   // IUnknown (3)
+pub const VT_ENUM_VERB_BASE: u64 = 99u64   // IEnumOLEVERB (7)
+pub const VT_ENUM_FMT_BASE: u64 = 106u64   // IEnumFORMATETC (7)
+pub const VT_MEM_STM_BASE: u64 = 113u64    // IStream (14)
+pub const VT_MEM_STG_BASE: u64 = 127u64    // IStorage (18)
+pub const VT_MEM_ENUM_BASE: u64 = 145u64   // IEnumSTATSTG (7)
+pub const VT_FILL_BASE: u64 = 152u64       // IFillLockBytes (7)
+pub const VT_FILL_LB_BASE: u64 = 159u64    // ILockBytes (10)
+pub const VT_ASYNC_STG_BASE: u64 = 169u64  // IStorage (18)
+pub const VT_ASYNC_STM_BASE: u64 = 187u64  // IStream (14)
+pub const VT_ASYNC_CPC_BASE: u64 = 201u64  // IConnectionPointContainer (5)
+pub const VT_ASYNC_CP_BASE: u64 = 206u64   // IConnectionPoint (8)
+pub const VT_ASYNC_ENUM_BASE: u64 = 214u64 // IEnumConnectionPoints/Connections (7)
+pub const VT_DH_INNER_BASE: u64 = 221u64   // IUnknown nondelegating (3)
+pub const VT_DH_OLE_BASE: u64 = 224u64     // IOleObject (24)
+pub const VT_DH_DATA_BASE: u64 = 248u64    // IDataObject (12)
+pub const VT_DH_PERSIST_BASE: u64 = 260u64 // IPersistStorage (10)
+pub const VT_DH_RUN_BASE: u64 = 270u64     // IRunnableObject (8)
+pub const VT_DH_SINK_BASE: u64 = 278u64    // IAdviseSink (8)
+pub const VT_LK_LINK_BASE: u64 = 286u64    // IOleLink (14)
+pub const VT_LK_OLE_BASE: u64 = 300u64     // IOleObject (24)
+pub const VT_LK_PERSIST_BASE: u64 = 324u64 // IPersistStorage (10)
+pub const VT_LK_RUN_BASE: u64 = 334u64     // IRunnableObject (8)
+pub const VT_LK_DATA_BASE: u64 = 342u64    // IDataObject (12)
+pub const VT_LK_SINK_BASE: u64 = 354u64    // IAdviseSink (8)
+
+/// Total number of synthetic COM vtable method slots.
+pub const VTABLE_SLOT_COUNT: u64 = 362u64
+/// Exclusive upper bound token index across exports and vtable slots.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Exclusive upper bound of the active synthetic dispatch tokens in slot `0x0E`.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper bound of synthetic COM vtable tokens.
+pub const VTABLE_END: u64 = DISPATCH_END
+
+// Byte offsets on the sealed `PROT_READ` static page (`362 * 8 = 2896`).
+priv const STATIC_OFF_GIT: u64 = 2896u64
+priv const STATIC_OFF_ROT: u64 = 2912u64
+priv const STATIC_PAGE_MIN_BYTES: u64 = 2928u64
+
+// Dense `u32` internal COM object kind discriminants (zero top-byte tags).
+priv const KIND_GIT: u32 = 1u32
+priv const KIND_EVENT: u32 = 2u32
+priv const KIND_BUILTIN_CF: u32 = 3u32
+priv const KIND_OLE98_CF: u32 = 4u32
+priv const KIND_BINDCTX: u32 = 5u32
+priv const KIND_ROT: u32 = 6u32
+priv const KIND_MONIKER: u32 = 7u32
+priv const KIND_ENUM_MK: u32 = 8u32
+priv const KIND_CTNR_LOCK: u32 = 9u32
+priv const KIND_ENUM_VERB: u32 = 10u32
+priv const KIND_ENUM_FMT: u32 = 11u32
+priv const KIND_MEM_STM: u32 = 12u32
+priv const KIND_MEM_STG: u32 = 13u32
+priv const KIND_MEM_ENUM: u32 = 14u32
+priv const KIND_FILL: u32 = 15u32
+priv const KIND_ASYNC: u32 = 16u32
+priv const KIND_ASYNC_ENUM: u32 = 17u32
+priv const KIND_DH: u32 = 18u32
+priv const KIND_DH_SINK: u32 = 19u32
+priv const KIND_LINK: u32 = 20u32
+priv const KIND_LINK_SINK: u32 = 21u32
+
+priv const MAX_CALL_DEPTH: u32 = 64u32
+priv const MAX_WSTR_LEN: u64 = 32_768u64
+priv const MAX_BLOB_LEN: u64 = 64u64 * 1024u64 * 1024u64
+priv const TARGET_LIMIT: u64 = 1_048_576u64
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFFu64
+priv const WIN64_HOST_CALL_STACK_OFF: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_PENDING: i32 = win32_abi_core.E_PENDING
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+pub const STG_S_BLOCK: i32 = 0x0003_0201i32
+pub const STG_S_RETRYNOW: i32 = 0x0003_0202i32
+pub const STG_S_MONITORING: i32 = 0x0003_0203i32
+pub const OLE_S_USEREG: i32 = 0x0004_0000i32
+pub const DRAGDROP_S_DROP: i32 = 0x0004_0100i32
+pub const DRAGDROP_S_CANCEL: i32 = 0x0004_0101i32
+pub const DRAGDROP_S_USEDEFAULTCURSORS: i32 = 0x0004_0102i32
+pub const MK_S_REDUCED_TO_SELF: i32 = 0x0004_01E2i32
+pub const MK_S_ME: i32 = 0x0004_01E4i32
+pub const MK_S_HIM: i32 = 0x0004_01E5i32
+pub const MK_S_US: i32 = 0x0004_01E6i32
+pub const MK_S_MONIKERALREADYREGISTERED: i32 = 0x0004_01E7i32
+
+pub const RPC_E_INVALID_OBJREF: i32 = -0x7FFE_FEE3i32 // 0x8001011D
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFFi32 // 0x80030001
+pub const STG_E_FILENOTFOUND: i32 = -0x7FFC_FFFEi32 // 0x80030002
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFBi32 // 0x80030005
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7i32 // 0x80030009
+pub const STG_E_SEEKERROR: i32 = -0x7FFC_FFE7i32 // 0x80030019
+pub const STG_E_WRITEFAULT: i32 = -0x7FFC_FFE3i32 // 0x8003001D
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2i32 // 0x8003001E
+pub const STG_E_FILEALREADYEXISTS: i32 = -0x7FFC_FFB0i32 // 0x80030050
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9i32 // 0x80030057
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90i32 // 0x80030070
+pub const STG_E_INVALIDHEADER: i32 = -0x7FFC_FF05i32 // 0x800300FB
+pub const STG_E_INVALIDNAME: i32 = -0x7FFC_FF04i32 // 0x800300FC
+pub const STG_E_INVALIDFLAG: i32 = -0x7FFC_FF01i32 // 0x800300FF
+pub const STG_E_INUSE: i32 = -0x7FFC_FF00i32 // 0x80030100
+pub const STG_E_TERMINATED: i32 = -0x7FFC_FDFEi32 // 0x80030202
+pub const OLE_E_NOCONNECTION: i32 = -0x7FFB_FFFCi32 // 0x80040004
+pub const OLE_E_NOTRUNNING: i32 = -0x7FFB_FFFBi32 // 0x80040005
+pub const OLE_E_BLANK: i32 = -0x7FFB_FFF9i32 // 0x80040007
+pub const OLE_E_CLASSDIFF: i32 = -0x7FFB_FFF8i32 // 0x80040008
+pub const OLE_E_CANT_GETMONIKER: i32 = -0x7FFB_FFF7i32 // 0x80040009
+pub const OLE_E_CANT_BINDTOSOURCE: i32 = -0x7FFB_FFF6i32 // 0x8004000A
+pub const DV_E_FORMATETC: i32 = -0x7FFB_FF9Ci32 // 0x80040064
+pub const DV_E_DVTARGETDEVICE: i32 = -0x7FFB_FF9Bi32 // 0x80040065
+pub const DV_E_TYMED: i32 = -0x7FFB_FF97i32 // 0x80040069
+pub const DV_E_CLIPFORMAT: i32 = -0x7FFB_FF96i32 // 0x8004006A
+pub const DRAGDROP_E_NOTREGISTERED: i32 = -0x7FFB_FF00i32 // 0x80040100
+pub const REGDB_E_READREGDB: i32 = -0x7FFB_FEB0i32 // 0x80040150
+pub const REGDB_E_WRITEREGDB: i32 = -0x7FFB_FEAFi32 // 0x80040151
+pub const REGDB_E_KEYMISSING: i32 = -0x7FFB_FEAEi32 // 0x80040152
+pub const OLEOBJ_E_NOVERBS: i32 = -0x7FFB_FE80i32 // 0x80040180
+pub const OLEOBJ_E_INVALIDVERB: i32 = -0x7FFB_FE7Fi32 // 0x80040181
+pub const CONVERT10_E_OLESTREAM_GET: i32 = -0x7FFB_FE40i32 // 0x800401C0
+pub const CONVERT10_E_OLESTREAM_PUT: i32 = -0x7FFB_FE3Fi32 // 0x800401C1
+pub const CONVERT10_E_OLESTREAM_FMT: i32 = -0x7FFB_FE3Ei32 // 0x800401C2
+pub const CONVERT10_E_OLESTREAM_BITMAP_TO_DIB: i32 = -0x7FFB_FE3Di32 // 0x800401C3
+pub const CONVERT10_E_STG_FMT: i32 = -0x7FFB_FE3Ci32 // 0x800401C4
+pub const CONVERT10_E_STG_DIB_TO_BITMAP: i32 = -0x7FFB_FE3Ai32 // 0x800401C6
+pub const MK_E_NEEDGENERIC: i32 = -0x7FFB_FE1Ei32 // 0x800401E2
+pub const MK_E_UNAVAILABLE: i32 = -0x7FFB_FE1Di32 // 0x800401E3
+pub const MK_E_SYNTAX: i32 = -0x7FFB_FE1Ci32 // 0x800401E4
+pub const MK_E_NOOBJECT: i32 = -0x7FFB_FE1Bi32 // 0x800401E5
+pub const MK_E_INVALIDEXTENSION: i32 = -0x7FFB_FE1Ai32 // 0x800401E6
+pub const MK_E_NOTBINDABLE: i32 = -0x7FFB_FE18i32 // 0x800401E8
+pub const MK_E_NOTBOUND: i32 = -0x7FFB_FE17i32 // 0x800401E9
+pub const MK_E_NOINVERSE: i32 = -0x7FFB_FE14i32 // 0x800401EC
+pub const MK_E_NOPREFIX: i32 = -0x7FFB_FE12i32 // 0x800401EE
+pub const CO_E_ALREADYINITIALIZED: i32 = -0x7FFB_FE0Fi32 // 0x800401F1
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0Di32 // 0x800401F3
+pub const CONNECT_E_NOCONNECTION: i32 = -0x7FFB_FE00i32 // 0x80040200
+pub const CONNECT_E_CANNOTCONNECT: i32 = -0x7FFB_FDFEi32 // 0x80040202
+
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+pub const STATUS_NO_MEMORY: u32 = 0xC000_0017u32
+pub const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BBu32
+
+// Storage modes and OLE flags.
+pub const STGM_READ: u32 = 0u32
+pub const STGM_WRITE: u32 = 1u32
+pub const STGM_READWRITE: u32 = 2u32
+pub const STGM_SHARE_EXCLUSIVE: u32 = 0x10u32
+pub const STGM_CREATE: u32 = 0x1000u32
+pub const STGTY_STORAGE: u32 = 1u32
+pub const STGTY_STREAM: u32 = 2u32
+pub const STGTY_LOCKBYTES: u32 = 3u32
+pub const STATFLAG_NONAME: u32 = 1u32
+pub const STATSTG_SIZE: u64 = 80u64
+
+pub const TYMED_NULL: u32 = 0u32
+pub const TYMED_HGLOBAL: u32 = 1u32
+pub const TYMED_FILE: u32 = 2u32
+pub const TYMED_ISTREAM: u32 = 4u32
+pub const TYMED_ISTORAGE: u32 = 8u32
+pub const TYMED_GDI: u32 = 16u32
+pub const TYMED_MFPICT: u32 = 32u32
+pub const TYMED_ENHMF: u32 = 64u32
+
+pub const CLSCTX_INPROC_SERVER: u32 = 1u32
+pub const CLSCTX_INPROC_HANDLER: u32 = 2u32
+pub const CLSCTX_LOCAL_SERVER: u32 = 4u32
+
+pub const HKEY_CLASSES_ROOT: u64 = 0xFFFF_FFFF_8000_0000u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// Standard COM IIDs and CLSIDs
+// ---------------------------------------------------------------------------
+
+priv const STD_OLE_D4: [u8; 8] = [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8]
+}
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IMARSHAL: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0003u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ILOCKBYTES: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Au32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ISTORAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Bu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ISTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Cu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IENUMSTATSTG: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Du32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IBINDCTX: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Eu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_000Fu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IRUNNINGOBJECTTABLE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0010u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IRUNNABLEOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0126u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ISYNCHRONIZE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0030u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ISYNCHRONIZEHANDLE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0031u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IWEAKREFERENCESOURCE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0038u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IENUMMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0102u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IENUMFORMATETC: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0103u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IENUMOLEVERB: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0104u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Cu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IPERSISTSTREAM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0109u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IPERSISTSTORAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Au32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IPERSISTFILE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Bu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IVIEWOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Du32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IDATAOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Eu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IADVISESINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_010Fu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLEOBJECT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0112u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IPARSEDISPLAYNAME: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_011Au32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLEITEMCONTAINER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_011Cu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLELINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_011Du32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLECACHE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_011Eu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IVIEWOBJECT2: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0127u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLECACHE2: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0128u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IOLECACHECONTROL: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0129u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ICLASSACTIVATOR: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0140u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_IGLOBALINTERFACETABLE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0146u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C73_3A30u32, data2: 0x2A1Cu16, data3: 0x11CEu16
+    data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ICONNECTIONPOINTCONTAINER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196_B284u32, data2: 0xBAB4u16, data3: 0x101Au16
+    data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IENUMCONNECTIONPOINTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196_B285u32, data2: 0xBAB4u16, data3: 0x101Au16
+    data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_ICONNECTIONPOINT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196_B286u32, data2: 0xBAB4u16, data3: 0x101Au16
+    data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IENUMCONNECTIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB196_B287u32, data2: 0xBAB4u16, data3: 0x101Au16
+    data4: [0xB6u8, 0x9Cu8, 0x00u8, 0xAAu8, 0x00u8, 0x34u8, 0x1Du8, 0x07u8]
+}
+pub const IID_IFILLLOCKBYTES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x99CA_F010u32, data2: 0x415Eu16, data3: 0x11CFu16
+    data4: [0x88u8, 0x14u8, 0x00u8, 0xAAu8, 0x00u8, 0xB5u8, 0x69u8, 0xF5u8]
+}
+pub const IID_IPROGRESSNOTIFY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA9D7_58A0u32, data2: 0x4617u16, data3: 0x11CFu16
+    data4: [0x95u8, 0xFCu8, 0x00u8, 0xAAu8, 0x00u8, 0x68u8, 0x0Du8, 0xB4u8]
+}
+pub const IID_IROTDATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF29F_6BC0u32, data2: 0x5021u16, data3: 0x11CEu16
+    data4: [0xAAu8, 0x15u8, 0x00u8, 0x00u8, 0x69u8, 0x01u8, 0x29u8, 0x3Fu8]
+}
+
+pub const CLSID_STDOLELINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0300u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_FILEMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0303u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_ITEMMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0304u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_ANTIMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0305u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_POINTERMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0306u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_COMPOSITEMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0309u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_CLASSMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_031Au32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_STDGLOBALINTERFACETABLE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0323u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_OBJREFMONIKER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0327u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_MANUALRESETEVENT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_032Cu32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_INPROCFREEMARSHALER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_033Au32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+pub const CLSID_STDCOMPONENTCATEGORIESMGR: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_E005u32, data2: 0u16, data3: 0u16, data4: STD_OLE_D4 }
+
+// ---------------------------------------------------------------------------
+// Errors, Win64Args, and host data envelopes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exception recorded when `StgConvertVariantToProperty` or
+/// `StgConvertPropertyToVariant` raises an NTSTATUS exception.
+@derive(Eq, Show)
+pub struct PendingException {
+    pub code: u32
+    pub va: u64
+    pub symbol: str
+}
+
+/// Win64 integer/pointer argument reader supporting arbitrary stack arguments.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of the 5th argument (`index == 4`, i.e. `[rsp + 0x20]` on HostCall).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFF) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & LOW_U32_MASK).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+/// Result of querying a virtual registry value.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Result of `Ole32BHost.drag_get_message`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostDragMsg {
+    /// `-1` error, `0` `WM_QUIT`, `1` normal message.
+    pub status: i32 = -1i32
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: u64 = 0u64
+    pub pt_x: i32 = 0i32
+    pub pt_y: i32 = 0i32
+}
+
+/// Result of `Ole32BHost.drag_query_target`.
+@derive(Copy, Eq, Show)
+pub enum HostDragTarget {
+    None
+    /// Same-apartment registered `IDropTarget*` (caller does NOT own a ref unless addref'd).
+    SameThread(u64)
+    /// Target belongs to another thread/apartment (cross-apartment marshalling unavailable).
+    CrossApartment
+}
+
+/// Result of `Ole32BHost.load_hook_dll`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHookDll {
+    pub hmod: u64 = 0u64
+    pub pfn_init: u64 = 0u64
+    pub pfn_uninit: u64 = 0u64
+    pub pfn_enable: u64 = 0u64
+    pub pfn_get_hook: u64 = 0u64
+    pub pfn_register: u64 = 0u64
+}
+
+/// Result of `Ole32BHost.wide_to_mb`.
+@derive(Eq, Show)
+pub struct HostMbResult {
+    pub bytes: Vec<u8>
+    pub substituted: bool
+}
+
+/// Result of `Ole32BHost.open_file_stream` / COM creation calls.
+@derive(Copy, Eq, Show)
+pub struct HostComResult {
+    pub hr: i32
+    pub ptr: u64
+}
+
+/// Result of `Ole32BHost.com_query_u32` (or `CoGetMarshalSizeMax`).
+@derive(Copy, Eq, Show)
+pub struct HostU32Result {
+    pub hr: i32
+    pub value: u32
+}
+
+/// Result of `Ole32BHost.com_query_guid` (e.g. `CLSIDFromProgID` / activation resolve).
+@derive(Copy, Eq, Show)
+pub struct HostGuidResult {
+    pub hr: i32
+    pub guid: port_bytes.Guid
+}
+
+/// Decoupled host service bridging `win32_ole32_b` to `port-runner`,
+/// `win32-com-shell`, `win32-ole32-core`, `win32-registry`, `win32-kernel32`,
+/// and `win32-user-gdi-advapi`.
+///
+/// The default `Ole32BHost.Unavailable` layer fails closed without faking
+/// success: `probe_memory`/`is_code_ptr` return `.None` (making `IsValid*`
+/// return `FALSE`), COM/registry/filesystem/module/drag-drop ops return
+/// documented Windows failure codes or `.None`, and `task_alloc` returns `0`
+/// (falling back to `Ole32BState.heap` for caller-returned task allocations).
+pub service Ole32BHost default Ole32BHost.Unavailable {
+    // Memory probes & task/global/BSTR allocators.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_code_ptr(addr: u64) -> Option<bool>
+    fn task_alloc(bytes: u64) -> u64
+    fn task_free(ptr: u64) -> bool
+    fn task_extent(ptr: u64) -> Option<u64>
+    fn global_alloc_bytes(data: [u8]) -> u64
+    fn global_read_bytes(hmem: u64) -> Option<Vec<u8>>
+    fn global_free(hmem: u64)
+    fn sys_alloc_string_len(units_va: u64, len: u32) -> u64
+    fn sys_free_string(bstr: u64)
+    fn raise_exception(code: u32, va: u64, symbol: str)
+
+    // Outbound Win64 guest/COM call (up to 8 args). Self-owned vtable VAs are
+    // dispatched directly inside `win32_ole32_b` without invoking this hook.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // Apartment, time, codepage, clipboard formats, and COM core helpers.
+    fn current_apartment_id() -> Option<u64>
+    fn ole_initialized() -> bool
+    fn filetime_now() -> u64
+    fn get_acp() -> u32
+    fn get_thread_locale() -> u32
+    fn mb_to_wide(cp: u32, flags: u32, bytes: [u8]) -> Option<Vec<u16>>
+    fn wide_to_mb(cp: u32, flags: u32, units: [u16]) -> Option<HostMbResult>
+    fn register_clipboard_format(name: str) -> u32
+    fn get_clipboard_format_name(fmt: u32) -> Option<str>
+    fn clsid_from_progid(progid: str) -> Option<port_bytes.Guid>
+    fn progid_from_clsid(clsid: port_bytes.Guid) -> Option<str>
+    fn resolve_activation_clsid(source_kind: u32, clsid: port_bytes.Guid) -> HostGuidResult
+    fn check_local_server(server_info_va: u64, clsctx: u32) -> i32
+    fn co_create_instance(clsid: port_bytes.Guid, outer: u64, clsctx: u32, iid: port_bytes.Guid) -> HostComResult
+    fn co_get_class_object(clsid: port_bytes.Guid, clsctx: u32, iid: port_bytes.Guid) -> HostComResult
+    fn create_free_threaded_marshaler(outer: u64, iid: port_bytes.Guid) -> HostComResult
+    fn comcat_get_class_object(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> HostComResult
+    fn lock_server(lock: bool) -> i32
+    fn ole_run(obj_va: u64) -> i32
+    fn ole_set_contained_object(obj_va: u64, contained: bool) -> i32
+    fn release_stg_medium(medium_va: u64)
+    fn create_data_cache(outer: u64, clsid: port_bytes.Guid, iid: port_bytes.Guid) -> HostComResult
+    fn create_ole_advise_holder() -> HostComResult
+    fn create_data_advise_holder() -> HostComResult
+    fn set_data_advise_source(holder_va: u64, data_obj_va: u64)
+    fn create_stream_on_hglobal() -> HostComResult
+    fn co_marshal_interface(stm: u64, iid: port_bytes.Guid, obj: u64, ctx: u32, data: u64, flags: u32) -> i32
+    fn co_unmarshal_interface(stm: u64, iid: port_bytes.Guid) -> HostComResult
+    fn co_release_marshal_data(stm: u64) -> i32
+    fn co_get_marshal_size_max(iid: port_bytes.Guid, obj: u64, ctx: u32, data: u64, flags: u32) -> HostU32Result
+    fn marshal_display_target(obj: u64) -> Result<Vec<u8>, i32>
+    fn release_display_target(packet: [u8])
+    fn unmarshal_display_target(packet: [u8]) -> HostComResult
+    fn on_rot_changed(created: bool)
+
+    // Kernel32 events, modules, and virtual filesystem.
+    fn create_manual_event() -> u64
+    fn set_event(handle: u64) -> i32
+    fn reset_event(handle: u64) -> i32
+    fn close_handle(handle: u64)
+    fn co_wait_handle(flags: u32, timeout_ms: u32, handle: u64) -> i32
+    fn load_hook_dll(path: str) -> Option<HostHookDll>
+    fn is_hook_fn_valid(hmod: u64, fn_va: u64) -> bool
+    fn free_hook_dll(hmod: u64)
+    fn is_mounted_file(win_path: str) -> bool
+    fn file_length(win_path: str) -> Option<u64>
+    fn file_read_at(win_path: str, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn file_mtime(win_path: str) -> Option<u64>
+    fn open_file_stream(win_path: str, mode: u32) -> HostComResult
+    fn stg_is_storage_file(win_path: str) -> i32
+    fn stg_open_storage_file(win_path: str, mode: u32) -> HostComResult
+
+    // Virtual registry (`HKCR` / `HKLM` and opened handle `u64`).
+    fn reg_open(root: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_close(handle: u64)
+    fn reg_query_value(handle: u64, name: Option<str>) -> Option<HostRegValue>
+    fn reg_set_default_sz(handle: u64, subkey: str, value: str) -> u32
+    fn reg_enum_key(handle: u64, index: u32) -> Result<Option<str>, u32>
+    fn reg_enum_value(handle: u64, index: u32) -> Result<Option<str>, u32>
+
+    // User32 drag-drop tracker hooks (no AppKit dependency in win32-ole32-b).
+    fn drag_create_tracker() -> u64
+    fn drag_destroy_tracker(hwnd: u64)
+    fn drag_release_capture(hwnd: u64)
+    fn drag_has_capture(hwnd: u64) -> bool
+    fn drag_get_message() -> HostDragMsg
+    fn drag_post_quit(code: i32)
+    fn drag_dispatch_message(msg: HostDragMsg)
+    fn drag_cursor_pos() -> (i32, i32)
+    fn drag_key_state() -> u32
+    fn drag_window_from_point(x: i32, y: i32) -> u64
+    fn drag_window_exists(hwnd: u64) -> bool
+    fn drag_get_parent(hwnd: u64) -> u64
+    fn drag_query_target(hwnd: u64) -> HostDragTarget
+    fn drag_set_default_cursor(effect: u32)
+}
+
+/// Fail-closed default `Ole32BHost` layer used by `dispatch_va`.
+pub layer Ole32BHost.Unavailable: Ole32BHost {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn is_code_ptr(_a: u64) -> Option<bool> { .None }
+    fn task_alloc(_b: u64) -> u64 { 0u64 }
+    fn task_free(_p: u64) -> bool { false }
+    fn task_extent(_p: u64) -> Option<u64> { .None }
+    fn global_alloc_bytes(_d: [u8]) -> u64 { 0u64 }
+    fn global_read_bytes(_h: u64) -> Option<Vec<u8>> { .None }
+    fn global_free(_h: u64) {}
+    fn sys_alloc_string_len(_u: u64, _l: u32) -> u64 { 0u64 }
+    fn sys_free_string(_b: u64) {}
+    fn raise_exception(_c: u32, _v: u64, _s: str) {}
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn current_apartment_id() -> Option<u64> { .None }
+    fn ole_initialized() -> bool { false }
+    fn filetime_now() -> u64 { 0u64 }
+    fn get_acp() -> u32 { 65001u32 }
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn mb_to_wide(_cp: u32, _f: u32, _b: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _f: u32, _u: [u16]) -> Option<HostMbResult> { .None }
+    fn register_clipboard_format(_n: str) -> u32 { 0u32 }
+    fn get_clipboard_format_name(_f: u32) -> Option<str> { .None }
+    fn clsid_from_progid(_p: str) -> Option<port_bytes.Guid> { .None }
+    fn progid_from_clsid(_c: port_bytes.Guid) -> Option<str> { .None }
+    fn resolve_activation_clsid(_s: u32, clsid: port_bytes.Guid) -> HostGuidResult {
+        HostGuidResult { hr: S_OK, guid: clsid }
+    }
+    fn check_local_server(server_info_va: u64, _clsctx: u32) -> i32 {
+        if server_info_va != 0u64 { E_NOTIMPL } else { S_OK }
+    }
+    fn co_create_instance(_c: port_bytes.Guid, _o: u64, _x: u32, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 }
+    }
+    fn co_get_class_object(_c: port_bytes.Guid, _x: u32, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 }
+    }
+    fn create_free_threaded_marshaler(_o: u64, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn comcat_get_class_object(_c: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 }
+    }
+    fn lock_server(_l: bool) -> i32 { S_OK }
+    fn ole_run(_o: u64) -> i32 { E_NOTIMPL }
+    fn ole_set_contained_object(_o: u64, _c: bool) -> i32 { E_NOTIMPL }
+    fn release_stg_medium(_m: u64) {}
+    fn create_data_cache(_o: u64, _c: port_bytes.Guid, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn create_ole_advise_holder() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_data_advise_holder() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn set_data_advise_source(_h: u64, _d: u64) {}
+    fn create_stream_on_hglobal() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn co_marshal_interface(_s: u64, _i: port_bytes.Guid, _o: u64, _c: u32, _d: u64, _f: u32) -> i32 { E_NOTIMPL }
+    fn co_unmarshal_interface(_s: u64, _i: port_bytes.Guid) -> HostComResult {
+        HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn co_release_marshal_data(_s: u64) -> i32 { E_NOTIMPL }
+    fn co_get_marshal_size_max(_i: port_bytes.Guid, _o: u64, _c: u32, _d: u64, _f: u32) -> HostU32Result {
+        HostU32Result { hr: E_NOTIMPL, value: 0u32 }
+    }
+    fn marshal_display_target(_o: u64) -> Result<Vec<u8>, i32> { .Err(E_NOTIMPL) }
+    fn release_display_target(_p: [u8]) {}
+    fn unmarshal_display_target(_p: [u8]) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn on_rot_changed(_c: bool) {}
+    fn create_manual_event() -> u64 { 0u64 }
+    fn set_event(_h: u64) -> i32 { E_NOTIMPL }
+    fn reset_event(_h: u64) -> i32 { E_NOTIMPL }
+    fn close_handle(_h: u64) {}
+    fn co_wait_handle(_f: u32, _t: u32, _h: u64) -> i32 { E_NOTIMPL }
+    fn load_hook_dll(_p: str) -> Option<HostHookDll> { .None }
+    fn is_hook_fn_valid(_h: u64, _f: u64) -> bool { false }
+    fn free_hook_dll(_h: u64) {}
+    fn is_mounted_file(_p: str) -> bool { false }
+    fn file_length(_p: str) -> Option<u64> { .None }
+    fn file_read_at(_p: str, _o: u64, _l: u64) -> Option<Vec<u8>> { .None }
+    fn file_mtime(_p: str) -> Option<u64> { .None }
+    fn open_file_stream(_p: str, _m: u32) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn stg_is_storage_file(_p: str) -> i32 { S_FALSE }
+    fn stg_open_storage_file(_p: str, _m: u32) -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn reg_open(_r: u64, _s: str, _a: u32) -> Result<u64, u32> { .Err(2u32) }
+    fn reg_close(_h: u64) {}
+    fn reg_query_value(_h: u64, _n: Option<str>) -> Option<HostRegValue> { .None }
+    fn reg_set_default_sz(_h: u64, _s: str, _v: str) -> u32 { 5u32 }
+    fn reg_enum_key(_h: u64, _i: u32) -> Result<Option<str>, u32> { .Ok(.None) }
+    fn reg_enum_value(_h: u64, _i: u32) -> Result<Option<str>, u32> { .Ok(.None) }
+    fn drag_create_tracker() -> u64 { 0u64 }
+    fn drag_destroy_tracker(_h: u64) {}
+    fn drag_release_capture(_h: u64) {}
+    fn drag_has_capture(_h: u64) -> bool { false }
+    fn drag_get_message() -> HostDragMsg { HostDragMsg { status: -1i32 } }
+    fn drag_post_quit(_c: i32) {}
+    fn drag_dispatch_message(_m: HostDragMsg) {}
+    fn drag_cursor_pos() -> (i32, i32) { (0i32, 0i32) }
+    fn drag_key_state() -> u32 { 0u32 }
+    fn drag_window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn drag_window_exists(_h: u64) -> bool { false }
+    fn drag_get_parent(_h: u64) -> u64 { 0u64 }
+    fn drag_query_target(_h: u64) -> HostDragTarget { .None }
+    fn drag_set_default_cursor(_e: u32) {}
+}

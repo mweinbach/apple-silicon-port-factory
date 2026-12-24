@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32.rs (Wine 12.0-rc2 LGPL-2.1-or-later;
+// see per-module upstream copyright notices).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Export table registration and Win64 ABI dispatch for all 61 `ole32.dll`
+/// exports and 362 synthetic COM vtable slots in `win32_ole32_b` (slot `0x0E`).
+namespace win32_ole32_b
+
+/// Canonical alphabetically sorted `ole32.dll` export names (`0..EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 61] = [
+    "BindMoniker",
+    "CoGetObject",
+    "CreateAntiMoniker",
+    "CreateBindCtx",
+    "CreateClassMoniker",
+    "CreateFileMoniker",
+    "CreateGenericComposite",
+    "CreateItemMoniker",
+    "CreateObjrefMoniker",
+    "CreatePointerMoniker",
+    "DestroyRunningObjectTable",
+    "DllGetClassObjectWOW",
+    "DoDragDrop",
+    "EnableHookObject",
+    "GetClassFile",
+    "GetDocumentBitStg",
+    "GetHookInterface",
+    "GetRunningObjectTable",
+    "IsValidIid",
+    "IsValidInterface",
+    "IsValidPtrIn",
+    "IsValidPtrOut",
+    "MkParseDisplayName",
+    "MonikerCommonPrefixWith",
+    "MonikerRelativePathTo",
+    "Ole32DllGetClassObject",
+    "OleConvertIStorageToOLESTREAM",
+    "OleConvertIStorageToOLESTREAMEx",
+    "OleConvertOLESTREAMToIStorage",
+    "OleConvertOLESTREAMToIStorageEx",
+    "OleCreate",
+    "OleCreateDefaultHandler",
+    "OleCreateEmbeddingHelper",
+    "OleCreateLink",
+    "OleCreateLinkEx",
+    "OleCreateLinkFromData",
+    "OleCreateLinkFromDataEx",
+    "OleCreateLinkToFile",
+    "OleCreateLinkToFileEx",
+    "OleDoAutoConvert",
+    "OleGetAutoConvert",
+    "OleLoad",
+    "OleRegEnumFormatEtc",
+    "OleRegEnumVerbs",
+    "OleRegGetMiscStatus",
+    "OleRegGetUserType",
+    "OleSetAutoConvert",
+    "OpenOrCreateStream",
+    "ReadFmtUserTypeStg",
+    "ReadOleStg",
+    "ReadStringStream",
+    "SetConvertStg",
+    "SetDocumentBitStg",
+    "StgConvertPropertyToVariant",
+    "StgConvertVariantToProperty",
+    "StgGetIFillLockBytesOnFile",
+    "StgGetIFillLockBytesOnILockBytes",
+    "StgOpenAsyncDocfileOnIFillLockBytes",
+    "WriteFmtUserTypeStg",
+    "WriteOleStg",
+    "WriteStringStream",
+]
+
+/// Return the exact `ole32.dll` export name for slot ID `0..EXPORT_COUNT`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up a slot ID (`0..EXPORT_COUNT`) by exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Decode a primary export slot ID from synthetic VA `va` at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a primary export slot ID from default-band synthetic VA `va`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from `va` at `(base, stride)`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx < VTABLE_BASE_INDEX || idx >= VTABLE_END_INDEX { return .None }
+    .Some((idx - VTABLE_BASE_INDEX).to_u32())
+}
+
+/// Decode a synthetic COM vtable slot (`0..VTABLE_SLOT_COUNT`) from default-band `va`.
+pub fn vtable_slot_from_va(va: u64) -> Option<u32> {
+    vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Register all 61 `ole32.dll` function exports into `reg` at `(base, stride)`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(OLE32_DLL, .Name(EXPORT_NAMES[i].clone()), .FnPtr(va))
+    }
+}
+
+/// Register all 61 `ole32.dll` function exports into `reg` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> bool {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `Ole32BHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Ole32BState,
+    id: u32,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if state.destroyed { return .None }
+    match id {
+        0u32 => .Some(hr_ret(ole_bind_moniker(mut state, a.rcx, a.u32(1u64), a.r8, a.r9)))
+        1u32 => .Some(hr_ret(ole_co_get_object(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        2u32 => .Some(hr_ret(ole_create_anti_moniker(mut state, a.rcx)))
+        3u32 => .Some(hr_ret(ole_create_bind_ctx(mut state, a.u32(0u64), a.rdx)))
+        4u32 => .Some(hr_ret(ole_create_class_moniker(mut state, a.rcx, a.rdx)))
+        5u32 => .Some(hr_ret(ole_create_file_moniker(mut state, a.rcx, a.rdx)))
+        6u32 => .Some(hr_ret(ole_create_generic_composite(mut state, a.rcx, a.rdx, a.r8)))
+        7u32 => .Some(hr_ret(ole_create_item_moniker(mut state, a.rcx, a.rdx, a.r8)))
+        8u32 => .Some(hr_ret(ole_create_objref_moniker(mut state, a.rcx, a.rdx)))
+        9u32 => .Some(hr_ret(ole_create_pointer_moniker(mut state, a.rcx, a.rdx)))
+        10u32 => {
+            ole_destroy_running_object_table(mut state)
+            .Some(0u64)
+        }
+        11u32 => .Some(hr_ret(ole_dll_get_class_object_wow(mut state, a.rcx, a.rdx, a.r8)))
+        12u32 => .Some(hr_ret(ole_do_drag_drop(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        13u32 => .Some(hr_ret(ole_enable_hook_object(mut state, a.i32(0u64), a.rdx)))
+        14u32 => .Some(hr_ret(ole_get_class_file(mut state, a.rcx, a.rdx)))
+        15u32 => .Some(hr_ret(ole_get_document_bit_stg(mut state, a.rcx)))
+        16u32 => .Some(hr_ret(ole_get_hook_interface(mut state, a.rcx)))
+        17u32 => .Some(hr_ret(ole_get_running_object_table(mut state, a.u32(0u64), a.rdx)))
+        18u32 => .Some(ole_is_valid_iid(a.rcx).cast_unsigned().to_u64())
+        19u32 => .Some(ole_is_valid_interface(state, a.rcx).cast_unsigned().to_u64())
+        20u32 => .Some(ole_is_valid_ptr_in(a.rcx, a.u32(1u64)).cast_unsigned().to_u64())
+        21u32 => .Some(ole_is_valid_ptr_out(a.rcx, a.u32(1u64)).cast_unsigned().to_u64())
+        22u32 => .Some(hr_ret(ole_mk_parse_display_name(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        23u32 => .Some(hr_ret(ole_moniker_common_prefix_with(mut state, a.rcx, a.rdx, a.r8)))
+        24u32 => .Some(hr_ret(ole_moniker_relative_path_to(mut state, a.rcx, a.rdx, a.r8, a.i32(3u64))))
+        25u32 => .Some(hr_ret(ole32_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        26u32 => .Some(hr_ret(ole_convert_istorage_to_olestream(mut state, a.rcx, a.rdx)))
+        27u32 => .Some(hr_ret(ole_convert_istorage_to_olestream_ex(
+            mut state, a.rcx, a.u16(1u64), a.i32(2u64), a.i32(3u64), a.u32(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        28u32 => .Some(hr_ret(ole_convert_olestream_to_istorage(mut state, a.rcx, a.rdx, a.r8)))
+        29u32 => .Some(hr_ret(ole_convert_olestream_to_istorage_ex(
+            mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        30u32 => .Some(hr_ret(ole_create(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        31u32 => .Some(hr_ret(ole_create_default_handler(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        32u32 => .Some(hr_ret(ole_create_embedding_helper(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        33u32 => .Some(hr_ret(ole_create_link(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        34u32 => .Some(hr_ret(ole_create_link_ex(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.u32(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64),
+        )))
+        35u32 => .Some(hr_ret(ole_create_link_from_data(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        36u32 => .Some(hr_ret(ole_create_link_from_data_ex(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.u32(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64),
+        )))
+        37u32 => .Some(hr_ret(ole_create_link_to_file(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        38u32 => .Some(hr_ret(ole_create_link_to_file_ex(
+            mut state, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.u32(4u64), a.arg(5u64),
+            a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64),
+        )))
+        39u32 => .Some(hr_ret(ole_do_auto_convert(mut state, a.rcx, a.rdx)))
+        40u32 => .Some(hr_ret(ole_get_auto_convert(a.rcx, a.rdx)))
+        41u32 => .Some(hr_ret(ole_load(mut state, a.rcx, a.rdx, a.r8, a.r9)))
+        42u32 => .Some(hr_ret(ole_reg_enum_format_etc(mut state, a.rcx, a.u32(1u64), a.r8)))
+        43u32 => .Some(hr_ret(ole_reg_enum_verbs(mut state, a.rcx, a.rdx)))
+        44u32 => .Some(hr_ret(ole_reg_get_misc_status(a.rcx, a.u32(1u64), a.r8)))
+        45u32 => .Some(hr_ret(ole_reg_get_user_type(mut state, a.rcx, a.u32(1u64), a.r8)))
+        46u32 => .Some(hr_ret(ole_set_auto_convert(a.rcx, a.rdx)))
+        47u32 => .Some(hr_ret(ole_open_or_create_stream(mut state, a.rcx, a.rdx, a.r8)))
+        48u32 => .Some(hr_ret(ole_read_fmt_user_type_stg(mut state, a.rcx, a.rdx, a.r8)))
+        49u32 => .Some(hr_ret(ole_read_ole_stg(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        50u32 => .Some(hr_ret(ole_read_string_stream(mut state, a.rcx, a.rdx)))
+        51u32 => .Some(hr_ret(ole_set_convert_stg(mut state, a.rcx, a.i32(1u64))))
+        52u32 => .Some(hr_ret(ole_set_document_bit_stg(mut state, a.rcx, a.i32(1u64))))
+        53u32 => .Some(ole_stg_convert_property_to_variant(mut state, va, a.rcx, a.u16(1u64), a.r8, a.r9).to_u64())
+        54u32 => .Some(ole_stg_convert_variant_to_property(
+            mut state, va, a.rcx, a.u16(1u64), a.r8, a.r9, a.u32(4u64), (a.arg(5u64) & 0xFFu64).to_u8(),
+        ))
+        55u32 => .Some(hr_ret(ole_stg_get_ifilllockbytes_on_file(mut state, a.rcx, a.rdx)))
+        56u32 => .Some(hr_ret(ole_stg_get_ifilllockbytes_on_ilockbytes(mut state, a.rcx, a.rdx)))
+        57u32 => .Some(hr_ret(ole_stg_open_async_docfile(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))
+        58u32 => .Some(hr_ret(ole_write_fmt_user_type_stg(mut state, a.rcx, a.u16(1u64), a.r8)))
+        59u32 => .Some(hr_ret(ole_write_ole_stg(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        60u32 => .Some(hr_ret(ole_write_string_stream(mut state, a.rcx, a.rdx)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vtable_slot_args(
+    mut state: Ole32BState,
+    vslot_u32: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    a4: u64, a5: u64, a6: u64, a7: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if state.destroyed { return .None }
+    let s = vslot_u32.to_u64()
+    if s < VT_EVT_SYNC_BASE {
+        return .Some(dispatch_git(mut state, s - VT_GIT_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_EVT_HANDLE_BASE {
+        return .Some(dispatch_event_sync(mut state, s - VT_EVT_SYNC_BASE, a0, a1, a2))
+    }
+    if s < VT_BUILTIN_CF_BASE {
+        return .Some(dispatch_event_handle(mut state, s - VT_EVT_HANDLE_BASE, a0, a1, a2))
+    }
+    if s < VT_OLE98_CF_BASE {
+        return .Some(dispatch_builtin_cf(mut state, s - VT_BUILTIN_CF_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_OLE98_PARSE_BASE {
+        return .Some(dispatch_ole98_cf(mut state, s - VT_OLE98_CF_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_BINDCTX_BASE {
+        return .Some(dispatch_ole98_parse(mut state, s - VT_OLE98_PARSE_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_ROT_BASE {
+        return .Some(dispatch_bindctx(mut state, s - VT_BINDCTX_BASE, a0, a1, a2))
+    }
+    if s < VT_MONIKER_BASE {
+        return .Some(dispatch_rot(mut state, s - VT_ROT_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_MK_ROT_BASE {
+        return .Some(dispatch_moniker(mut state, s - VT_MONIKER_BASE, a0, a1, a2, a3, a4, a5))
+    }
+    if s < VT_MK_MARSHAL_BASE {
+        return .Some(dispatch_mk_rot(mut state, s - VT_MK_ROT_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_ENUM_MK_BASE {
+        return .Some(dispatch_mk_marshal(mut state, s - VT_MK_MARSHAL_BASE, a0, a1, a2, a3, a4, a5, a6))
+    }
+    if s < VT_CTNR_LOCK_BASE {
+        return .Some(dispatch_enum_mk(mut state, s - VT_ENUM_MK_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_ENUM_VERB_BASE {
+        return .Some(dispatch_ctnr_lock(mut state, s - VT_CTNR_LOCK_BASE, a0, a1, a2))
+    }
+    if s < VT_ENUM_FMT_BASE {
+        return .Some(dispatch_enum_verb(mut state, s - VT_ENUM_VERB_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_MEM_STM_BASE {
+        return .Some(dispatch_enum_fmt(mut state, s - VT_ENUM_FMT_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_MEM_STG_BASE {
+        return .Some(dispatch_mem_stm(mut state, s - VT_MEM_STM_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_MEM_ENUM_BASE {
+        return .Some(dispatch_mem_stg(mut state, s - VT_MEM_STG_BASE, a0, a1, a2, a3, a4, a5, a6))
+    }
+    if s < VT_FILL_BASE {
+        return .Some(dispatch_mem_enum(mut state, s - VT_MEM_ENUM_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_FILL_LB_BASE {
+        return .Some(dispatch_fill(mut state, s - VT_FILL_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_ASYNC_STG_BASE {
+        return .Some(dispatch_fill_lb(mut state, s - VT_FILL_LB_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_ASYNC_STM_BASE {
+        return .Some(dispatch_async_stg(mut state, s - VT_ASYNC_STG_BASE, a0, a1, a2, a3, a4, a5, a6))
+    }
+    if s < VT_ASYNC_CPC_BASE {
+        return .Some(dispatch_async_stm(mut state, s - VT_ASYNC_STM_BASE, a0, a1, a2, a3, a4))
+    }
+    if s < VT_ASYNC_CP_BASE {
+        return .Some(dispatch_async_cpc(mut state, s - VT_ASYNC_CPC_BASE, a0, a1, a2))
+    }
+    if s < VT_ASYNC_ENUM_BASE {
+        return .Some(dispatch_async_cp(mut state, s - VT_ASYNC_CP_BASE, a0, a1, a2))
+    }
+    if s < VT_DH_INNER_BASE {
+        return .Some(dispatch_async_enum(mut state, s - VT_ASYNC_ENUM_BASE, a0, a1, a2, a3))
+    }
+    if s < VT_DH_SINK_BASE {
+        return .Some(dispatch_dh(mut state, s - VT_DH_INNER_BASE, a0, a1, a2, a3, a4, a5, a6))
+    }
+    if s < VT_LK_LINK_BASE {
+        return .Some(dispatch_dh_sink(mut state, s - VT_DH_SINK_BASE, a0, a1, a2))
+    }
+    if s < VT_LK_SINK_BASE {
+        return .Some(dispatch_link(mut state, s - VT_LK_LINK_BASE, a0, a1, a2, a3, a4, a5, a6))
+    }
+    if s < VTABLE_SLOT_COUNT {
+        return .Some(dispatch_link_sink(mut state, s - VT_LK_SINK_BASE, a0, a1, a2))
+    }
+    let _ = a7
+    .None
+}
+
+/// Dispatch an export or synthetic COM vtable VA relative to `(base, stride)`
+/// with active `Ole32BHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: Ole32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut state, id, va, a)
+    }
+    if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
+        return dispatch_vtable_slot_args(
+            mut state, vslot,
+            a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+        )
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        if vtable_slot_from_va_at(state.dispatch_base, state.dispatch_stride, va) is .Some(vslot) {
+            return dispatch_vtable_slot_args(
+                mut state, vslot,
+                a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64),
+                a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64),
+            )
+        }
+    }
+    .None
+}
+
+/// Dispatch an export or synthetic COM vtable VA at `(base, stride)` using
+/// fail-closed `Ole32BHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: Ole32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Ole32BHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch an export or synthetic COM vtable VA in the default band with active `Ole32BHost`.
+pub fn dispatch_va_with_host(
+    mut state: Ole32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export or synthetic COM vtable VA in the default band using
+/// fail-closed `Ole32BHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: Ole32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Ole32BHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: Ole32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, va, a)
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: Ole32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    dispatch_va_with_host(mut state, va, a)
+}
+
+/// Dispatch an export by exact case-sensitive symbol name using `Ole32BHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: Ole32BState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+    dispatch_va(mut state, va, a)
+}

@@ -1,0 +1,964 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/linked.rs and
+// crates/win32-rt/src/misc/combase/instance.rs (`Rendering`).
+// Upstream: Wine 12.0-rc2 include/{objidl,oleidl}.idl,
+// dlls/ole32/{ole32.spec,ole32_objidl.idl}; [MS-OLEDS] sections 2.3.3/2.3.3.1.
+// Copyright 1998-2008 Wine project authors (LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-process standard OLE link (`CLSID_StdOleLink`) state, binding/advisory
+/// lifecycle, `[MS-OLEDS]` header persistence, `Rendering` capture/apply, and
+/// `link_create_instance` (`linked_ops.blood` holds vtable dispatch and the 6
+/// `OleCreateLink*` exports).
+namespace win32_ole32_b
+
+priv const OLEUPDATE_ALWAYS: u32 = 1u32
+priv const OLEUPDATE_ONCALL: u32 = 3u32
+priv const OLELINKBIND_EVENIFCLASSDIFF: u32 = 1u32
+priv const OLECREATE_LEAVERUNNING: u32 = 1u32
+priv const OLERENDER_NONE: u32 = 0u32
+priv const CACHE_S_SAMECACHE: i32 = 0x0004_0172i32
+priv const LK_OLE_VERSION: u32 = 0x0200_0001u32
+
+@derive(Copy, Default)
+priv struct LinkSource {
+    absolute_va: u64 = 0u64
+    relative_va: u64 = 0u64
+    clsid: port_bytes.Guid = GUID_ZERO
+}
+
+@derive(Copy, Default)
+priv struct LinkBinding {
+    gen: u32 = 0u32
+    identity_va: u64 = 0u64
+    data_va: u64 = 0u64
+    object_va: u64 = 0u64
+    container_lock_va: u64 = 0u64
+    sub_cookie: u32 = 0u32
+    sub_sink_va: u64 = 0u64
+    refreshing: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum LinkStorageMode {
+    Fresh
+    Normal
+    NoScribble(u64, bool)
+    HandsOff(Option<u64>)
+    Busy
+}
+
+@derive(Copy)
+priv struct LinkSinkObj {
+    va: u64
+    refs: u32
+    link_id: u32
+    binding_gen: u32
+}
+
+priv struct LinkObj {
+    base_va: u64
+    refs: u32
+    cache_va: u64
+    notices_va: u64
+    data_notices_va: u64
+    storage_mode: LinkStorageMode
+    source: Option<LinkSource>
+    bound: Option<LinkBinding>
+    next_gen: u32
+    priming_va: u64
+    site_va: u64
+    monikers: [u64; 3]
+    options: u32
+    times: [u64; 3]
+    running_locks: u32
+    contained: bool
+    binding: bool
+    following: bool
+    follow_pending: bool
+    revision: u64
+    dirty: bool
+}
+
+@overflow(wrap)
+priv fn wrap_inc_u64(x: u64) -> u64 {
+    x + 1u64
+}
+
+priv fn lk_mark_changed(mut lk: LinkObj) {
+    lk.revision = wrap_inc_u64(lk.revision)
+    lk.dirty = true
+}
+
+priv fn lk_source_class_of(lk: LinkObj) -> port_bytes.Guid {
+    match lk.source {
+        .Some(s) => s.clsid
+        .None => GUID_ZERO
+    }
+}
+
+priv fn lk_drop_source(mut state: Ole32BState, s: LinkSource) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    com_release(mut state, s.absolute_va)
+    com_release(mut state, s.relative_va)
+}
+
+priv fn lk_drop_binding(mut state: Ole32BState, b: LinkBinding) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if b.object_va != 0u64 && b.sub_cookie != 0u32 {
+        let _ = com_call1(mut state, b.object_va, 20u64, b.sub_cookie.to_u64())
+    }
+    com_release(mut state, b.sub_sink_va)
+    if b.container_lock_va != 0u64 {
+        let _ = com_call1(mut state, b.container_lock_va, 5u64, 0u64)
+        com_release(mut state, b.container_lock_va)
+    }
+    com_release(mut state, b.data_va)
+    com_release(mut state, b.object_va)
+    com_release(mut state, b.identity_va)
+}
+
+priv fn lk_retain_binding(mut state: Ole32BState, b: LinkBinding) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if b.identity_va != 0u64 { let _ = com_add_ref(mut state, b.identity_va) }
+    if b.data_va != 0u64 { let _ = com_add_ref(mut state, b.data_va) }
+    if b.object_va != 0u64 { let _ = com_add_ref(mut state, b.object_va) }
+}
+
+priv fn lk_release_binding_snap(mut state: Ole32BState, b: LinkBinding) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    com_release(mut state, b.identity_va)
+    com_release(mut state, b.data_va)
+    com_release(mut state, b.object_va)
+}
+
+priv fn lk_add_ref_id(mut state: Ole32BState, id: u32) -> u32 {
+    let .Some(lk) = state.links.remove(id) else { return 0u32 }
+    lk.refs += 1u32
+    let r = lk.refs
+    state.links.insert(id, move lk)
+    r
+}
+
+priv fn lk_release_id(mut state: Ole32BState, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(lk) = state.links.remove(id) else { return 0u32 }
+    if lk.refs > 1u32 {
+        lk.refs -= 1u32
+        let r = lk.refs
+        state.links.insert(id, move lk)
+        return r
+    }
+    free_com_faces(mut state, lk.base_va, 5u64)
+    Ole32BHost.set_data_advise_source(lk.data_notices_va, 0u64)
+    if lk.bound is .Some(b) { lk_drop_binding(mut state, b) }
+    if lk.source is .Some(s) { lk_drop_source(mut state, s) }
+    com_release(mut state, lk.priming_va)
+    com_release(mut state, lk.site_va)
+    for i in 0u64..3u64 { com_release(mut state, lk.monikers[i]) }
+    com_release(mut state, lk.cache_va)
+    com_release(mut state, lk.notices_va)
+    com_release(mut state, lk.data_notices_va)
+    0u32
+}
+
+priv fn lk_is_current(state: Ole32BState, id: u32, gen: u32) -> bool {
+    let .Some(lk) = state.links.get_view(id) else { return false }
+    if lk.bound is .Some(b) { b.gen == gen } else { false }
+}
+
+priv fn lk_cache_qi(mut state: Ole32BState, id: u32, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let cva: u64 = match state.links.get_view(id) { .Some(lk) => lk.cache_va, .None => return .Err(E_NOINTERFACE) }
+    if cva == 0u64 { return .Err(E_NOINTERFACE) }
+    com_qi(mut state, cva, iid)
+}
+
+priv fn lk_cached(
+    mut state: Ole32BState,
+    id: u32,
+    iid: port_bytes.Guid,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64, a4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let obj = match lk_cache_qi(mut state, id, iid) { .Ok(v) => v, .Err(hr) => return hr }
+    let hr = com_call4(mut state, obj, slot, a1, a2, a3, a4)
+    com_release(mut state, obj)
+    hr
+}
+
+priv fn lk_notify_data(mut state: Ole32BState, id: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (dn, data_face): (u64, u64) = match state.links.get_view(id) {
+        .Some(lk) => (lk.data_notices_va, lk.base_va + 32u64)
+        .None => return
+    }
+    let _ = com_add_ref(mut state, dn)
+    let _ = com_call3(mut state, dn, 6u64, data_face, 0u64, 0u64)
+    com_release(mut state, dn)
+}
+
+priv fn lk_follow(mut state: Ole32BState, id: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(lk0) = state.links.remove(id) else { return }
+    lk0.follow_pending = true
+    if lk0.following {
+        state.links.insert(id, move lk0)
+        return
+    }
+    lk0.following = true
+    state.links.insert(id, move lk0)
+    while true {
+        let .Some(lk) = state.links.remove(id) else { return }
+        if !lk.follow_pending {
+            lk.following = false
+            state.links.insert(id, move lk)
+            return
+        }
+        lk.follow_pending = false
+        let dn = lk.data_notices_va
+        let data_va: u64 = if lk.options == OLEUPDATE_ALWAYS {
+            match lk.bound { .Some(b) => b.data_va, .None => 0u64 }
+        } else { 0u64 }
+        state.links.insert(id, move lk)
+        if data_va != 0u64 { let _ = com_add_ref(mut state, data_va) }
+        let _ = lk_cached(mut state, id, IID_IOLECACHECONTROL, 4u64, 0u64, 0u64, 0u64, 0u64)
+        let pending1 = match state.links.get_view(id) { .Some(x) => x.follow_pending, .None => true }
+        if !pending1 {
+            Ole32BHost.set_data_advise_source(dn, data_va)
+            if data_va != 0u64 {
+                let pending2 = match state.links.get_view(id) { .Some(x) => x.follow_pending, .None => true }
+                if !pending2 {
+                    let _ = lk_cached(mut state, id, IID_IOLECACHECONTROL, 3u64, data_va, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+        com_release(mut state, data_va)
+    }
+}
+
+priv fn lk_disconnect(mut state: Ole32BState, id: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(lk) = state.links.remove(id) else { return }
+    let old = std.mem.take(mut lk.bound)
+    state.links.insert(id, move lk)
+    if old is .Some(b) {
+        lk_follow(mut state, id)
+        lk_drop_binding(mut state, b)
+    }
+}
+
+priv fn lk_container_moniker(mut state: Ole32BState, id: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (assigned, site): (u64, u64) = match state.links.get_view(id) {
+        .Some(lk) => (lk.monikers[0u64], lk.site_va)
+        .None => return .None
+    }
+    if assigned != 0u64 {
+        let _ = com_add_ref(mut state, assigned)
+        return .Some(assigned)
+    }
+    if site == 0u64 { return .None }
+    let _ = com_add_ref(mut state, site)
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(_) => { com_release(mut state, site); return .None } }
+    let hr = com_call3(mut state, site, 4u64, 1u64, 1u64, sc)
+    let mk = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, site)
+    if hr < 0i32 || mk == 0u64 { return .None }
+    .Some(mk)
+}
+
+priv fn lk_add_relative_path(mut state: Ole32BState, id: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (abs_va, rev): (u64, u64) = match state.links.get_view(id) {
+        .Some(lk) => {
+            let .Some(s) = lk.source else { return }
+            if s.relative_va != 0u64 { return }
+            (s.absolute_va, lk.revision)
+        }
+        .None => return
+    }
+    let _ = com_add_ref(mut state, abs_va)
+    let .Some(ctnr) = lk_container_moniker(mut state, id) else {
+        com_release(mut state, abs_va)
+        return
+    }
+    let sc = match scratch_alloc(mut state, 8u64) {
+        .Ok(v) => v
+        .Err(_) => { com_release(mut state, ctnr); com_release(mut state, abs_va); return }
+    }
+    let hr = com_call2(mut state, ctnr, 19u64, abs_va, sc)
+    let rel = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, ctnr)
+    com_release(mut state, abs_va)
+    if hr != S_OK || rel == 0u64 {
+        com_release(mut state, rel)
+        return
+    }
+    let .Some(lk) = state.links.remove(id) else {
+        com_release(mut state, rel)
+        return
+    }
+    if lk.revision == rev && lk.source is .Some(s) {
+        lk.source = .Some(LinkSource { absolute_va: s.absolute_va, relative_va: rel, clsid: s.clsid })
+        lk_mark_changed(mut lk)
+        state.links.insert(id, move lk)
+    } else {
+        state.links.insert(id, move lk)
+        com_release(mut state, rel)
+    }
+}
+
+priv fn lk_change_source(mut state: Ole32BState, id: u32, next: Option<LinkSource>) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(lk) = state.links.remove(id) else {
+        if next is .Some(s) { lk_drop_source(mut state, s) }
+        return
+    }
+    lk.times = [0u64, 0u64, 0u64]
+    lk_mark_changed(mut lk)
+    let old_src = std.mem.replace(mut lk.source, next)
+    let old_bnd = std.mem.take(mut lk.bound)
+    state.links.insert(id, move lk)
+    if old_bnd is .Some(b) {
+        lk_follow(mut state, id)
+        lk_drop_binding(mut state, b)
+    }
+    if old_src is .Some(s) { lk_drop_source(mut state, s) }
+    lk_add_relative_path(mut state, id)
+}
+
+priv fn lk_candidates(mut state: Ole32BState, id: u32) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (abs_va, rel_va): (u64, u64) = match state.links.get_view(id) {
+        .Some(lk) => match lk.source {
+            .Some(s) => (s.absolute_va, s.relative_va)
+            .None => return .Err(MK_E_UNAVAILABLE)
+        }
+        .None => return .Err(MK_E_UNAVAILABLE)
+    }
+    let _ = com_add_ref(mut state, abs_va)
+    let composed: u64 = 0u64
+    if rel_va != 0u64 {
+        let _ = com_add_ref(mut state, rel_va)
+        if lk_container_moniker(mut state, id) is .Some(ctnr) {
+            if scratch_alloc(mut state, 8u64) is .Ok(sc) {
+                let hr = com_call3(mut state, ctnr, 11u64, rel_va, 0u64, sc)
+                let p = port_guest_mem.GuestMemSys.rd_u64(sc)
+                heap_free_raw(mut state, sc)
+                if hr >= 0i32 && p != 0u64 { composed = p }
+            }
+            com_release(mut state, ctnr)
+        }
+        com_release(mut state, rel_va)
+    }
+    .Ok((composed, abs_va))
+}
+
+priv fn lk_absolute(mut state: Ole32BState, id: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (comp, abs) = match lk_candidates(mut state, id) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if comp != 0u64 {
+        com_release(mut state, abs)
+        .Ok(comp)
+    } else {
+        .Ok(abs)
+    }
+}
+
+priv fn lk_resolve_mk(mut state: Ole32BState, mk_va: u64, ctx_va: u64, running_only: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if running_only {
+        let hr = com_call3(mut state, mk_va, 15u64, ctx_va, 0u64, 0u64)
+        if hr != S_OK { return .Err(hr) }
+    }
+    mk_bind_as(mut state, mk_va, ctx_va, 0u64, false, IID_IUNKNOWN)
+}
+
+priv fn lk_try_bind(mut state: Ole32BState, id: u32, flags: u32, supplied_ctx: u64, running_only: bool) -> Result<LinkBinding, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if (flags & OLELINKBIND_EVENIFCLASSDIFF ^ flags) != 0u32 { return .Err(E_INVALIDARG) }
+    let .Some(lk) = state.links.remove(id) else { return .Err(E_FAIL) }
+    if lk.bound is .Some(b) {
+        state.links.insert(id, move lk)
+        lk_retain_binding(mut state, b)
+        return .Ok(b)
+    }
+    if lk.binding || lk.source.is_none() {
+        state.links.insert(id, move lk)
+        return .Err(E_FAIL)
+    }
+    lk.binding = true
+    let rev = lk.revision
+    let cls = lk_source_class_of(lk)
+    let self_link_va = lk.base_va
+    let gen = lk.next_gen
+    lk.next_gen = if gen == 0xFFFF_FFFEu32 { 1u32 } else { gen + 1u32 }
+    state.links.insert(id, move lk)
+    let res = lk_bind_source(mut state, id, gen, self_link_va, flags, supplied_ctx, rev, cls, running_only)
+    if state.links.remove(id) is .Some(lk2) {
+        lk2.binding = false
+        state.links.insert(id, move lk2)
+    }
+    res
+}
+
+priv fn lk_bind_source(
+    mut state: Ole32BState,
+    id: u32,
+    gen: u32,
+    self_link_va: u64,
+    flags: u32,
+    supplied_ctx: u64,
+    rev: u64,
+    cls: port_bytes.Guid,
+    running_only: bool,
+) -> Result<LinkBinding, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (rel_va, abs_va) = match lk_candidates(mut state, id) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let ctx_va = if supplied_ctx != 0u64 {
+        match com_retain(mut state, supplied_ctx) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut state, rel_va); com_release(mut state, abs_va); return .Err(hr) }
+        }
+    } else {
+        match make_bind_ctx(mut state) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut state, rel_va); com_release(mut state, abs_va); return .Err(hr) }
+        }
+    }
+    let ident_va: u64 = 0u64
+    let used_rel = false
+    if rel_va != 0u64 {
+        if lk_resolve_mk(mut state, rel_va, ctx_va, running_only) is .Ok(v) {
+            ident_va = v
+            used_rel = true
+        }
+    }
+    if ident_va == 0u64 {
+        match lk_resolve_mk(mut state, abs_va, ctx_va, running_only) {
+            .Ok(v) => { ident_va = v }
+            .Err(hr) => {
+                com_release(mut state, ctx_va)
+                com_release(mut state, rel_va)
+                com_release(mut state, abs_va)
+                return .Err(hr)
+            }
+        }
+    }
+    com_release(mut state, ctx_va)
+    if ident_va == self_link_va || com_method_va(state, ident_va, 0u64).is_err() {
+        com_release(mut state, ident_va)
+        com_release(mut state, rel_va)
+        com_release(mut state, abs_va)
+        return .Err(MK_E_NOOBJECT)
+    }
+    let obj_va: u64 = match com_qi(mut state, ident_va, IID_IOLEOBJECT) { .Ok(v) => v, .Err(_) => 0u64 }
+    let data_va: u64 = match com_qi(mut state, ident_va, IID_IDATAOBJECT) { .Ok(v) => v, .Err(_) => 0u64 }
+    let found = GUID_ZERO
+    let got_cls = false
+    if scratch_alloc(mut state, 16u64) is .Ok(sc) {
+        if com_qi(mut state, ident_va, IID_IPERSIST) is .Ok(p) {
+            if com_call1(mut state, p, 3u64, sc) == S_OK {
+                if read_guid_opt(sc) is .Some(g) { found = g; got_cls = true }
+            }
+            com_release(mut state, p)
+        }
+        if !got_cls && obj_va != 0u64 {
+            if com_call1(mut state, obj_va, 15u64, sc) == S_OK {
+                if read_guid_opt(sc) is .Some(g) { found = g; got_cls = true }
+            }
+        }
+        heap_free_raw(mut state, sc)
+    }
+    if got_cls && found != GUID_ZERO && cls != GUID_ZERO && found != cls && flags == 0u32 {
+        com_release(mut state, data_va)
+        com_release(mut state, obj_va)
+        com_release(mut state, ident_va)
+        com_release(mut state, rel_va)
+        com_release(mut state, abs_va)
+        return .Err(OLE_E_CLASSDIFF)
+    }
+    let relocated = rel_va != 0u64 && com_call1(mut state, rel_va, 13u64, abs_va) != S_OK
+    com_release(mut state, abs_va)
+    let ctnr_lock: u64 = 0u64
+    let site_va: u64 = match state.links.get_view(id) { .Some(lk) => lk.site_va, .None => 0u64 }
+    if site_va != 0u64 {
+        let _ = com_add_ref(mut state, site_va)
+        if scratch_alloc(mut state, 8u64) is .Ok(sc) {
+            let hr = com_call1(mut state, site_va, 5u64, sc)
+            let c = port_guest_mem.GuestMemSys.rd_u64(sc)
+            heap_free_raw(mut state, sc)
+            if hr >= 0i32 && c != 0u64 {
+                if com_call1(mut state, c, 5u64, 1u64) == S_OK { ctnr_lock = c } else { com_release(mut state, c) }
+            }
+        }
+        com_release(mut state, site_va)
+    }
+    let bnd = LinkBinding {
+        gen, identity_va: ident_va, data_va, object_va: obj_va,
+        container_lock_va: ctnr_lock, sub_cookie: 0u32, sub_sink_va: 0u64, refreshing: false,
+    }
+    let .Some(lk) = state.links.remove(id) else {
+        com_release(mut state, rel_va)
+        lk_drop_binding(mut state, bnd)
+        return .Err(E_FAIL)
+    }
+    if lk.revision != rev || lk.source.is_none() {
+        state.links.insert(id, move lk)
+        com_release(mut state, rel_va)
+        lk_drop_binding(mut state, bnd)
+        return .Err(E_FAIL)
+    }
+    let .Some(src) = lk.source else {
+        state.links.insert(id, move lk)
+        com_release(mut state, rel_va)
+        lk_drop_binding(mut state, bnd)
+        return .Err(E_FAIL)
+    }
+    let n_abs = src.absolute_va
+    let n_rel = src.relative_va
+    let n_cls = src.clsid
+    let replaced_mk: u64 = 0u64
+    if got_cls && found != GUID_ZERO && cls != found {
+        n_cls = found
+        lk_mark_changed(mut lk)
+    }
+    if relocated {
+        lk_mark_changed(mut lk)
+        if used_rel {
+            replaced_mk = n_abs
+            n_abs = rel_va
+        } else {
+            replaced_mk = n_rel
+            n_rel = 0u64
+            com_release(mut state, rel_va)
+        }
+    } else {
+        com_release(mut state, rel_va)
+    }
+    lk.source = .Some(LinkSource { absolute_va: n_abs, relative_va: n_rel, clsid: n_cls })
+    lk.bound = .Some(bnd)
+    let always = lk.options == OLEUPDATE_ALWAYS
+    state.links.insert(id, move lk)
+    if replaced_mk != 0u64 && !used_rel { lk_add_relative_path(mut state, id) }
+    com_release(mut state, replaced_mk)
+    lk_retain_binding(mut state, bnd)
+    if obj_va != 0u64 && com_method_va(state, obj_va, 19u64).is_ok() && com_method_va(state, obj_va, 20u64).is_ok() {
+        let sid = alloc_id(mut state)
+        if alloc_com_faces(mut state, KIND_LINK_SINK, sid, [VT_LK_SINK_BASE]) is .Some(sva) {
+            state.link_sinks.insert(sid, LinkSinkObj { va: sva, refs: 1u32, link_id: id, binding_gen: gen })
+            let ck: u32 = 0u32
+            let ok_adv = false
+            if scratch_alloc(mut state, 4u64) is .Ok(sc) {
+                let hr_a = com_call2(mut state, obj_va, 19u64, sva, sc)
+                ck = port_guest_mem.GuestMemSys.rd_u32(sc)
+                heap_free_raw(mut state, sc)
+                if hr_a >= 0i32 && ck != 0u32 { ok_adv = true }
+            }
+            if ok_adv {
+                if state.links.remove(id) is .Some(lkx) {
+                    if lkx.bound is .Some(bx) && bx.gen == gen {
+                        lkx.bound = .Some(LinkBinding {
+                            gen: bx.gen, identity_va: bx.identity_va, data_va: bx.data_va, object_va: bx.object_va,
+                            container_lock_va: bx.container_lock_va, sub_cookie: ck, sub_sink_va: sva, refreshing: bx.refreshing,
+                        })
+                    } else { com_release(mut state, sva) }
+                    state.links.insert(id, move lkx)
+                } else { com_release(mut state, sva) }
+            } else { com_release(mut state, sva) }
+        }
+    }
+    if !lk_is_current(state, id, gen) {
+        lk_release_binding_snap(mut state, bnd)
+        return .Err(OLE_E_NOTRUNNING)
+    }
+    if always && data_va != 0u64 {
+        lk_follow(mut state, id)
+        if !lk_is_current(state, id, gen) {
+            lk_release_binding_snap(mut state, bnd)
+            return .Err(OLE_E_NOTRUNNING)
+        }
+    }
+    .Ok(bnd)
+}
+
+priv fn lk_last_change(mut state: Ole32BState, id: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let mk = match lk_absolute(mut state, id) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let ctx = match make_bind_ctx(mut state) { .Ok(v) => v, .Err(hr) => { com_release(mut state, mk); return .Err(hr) } }
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => { com_release(mut state, ctx); com_release(mut state, mk); return .Err(hr) } }
+    let hr = com_call3(mut state, mk, 16u64, ctx, 0u64, sc)
+    let ft = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    com_release(mut state, ctx)
+    com_release(mut state, mk)
+    if hr == S_OK { .Ok(ft) } else { .Err(hr) }
+}
+
+priv fn lk_refresh(mut state: Ole32BState, id: u32, ctx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let bnd = match lk_try_bind(mut state, id, 0u32, ctx_va, false) {
+        .Ok(b) => b
+        .Err(_) => return OLE_E_CANT_BINDTOSOURCE
+    }
+    let .Some(lk) = state.links.remove(id) else { lk_release_binding_snap(mut state, bnd); return OLE_E_NOTRUNNING }
+    if lk.bound is .Some(bx) && bx.gen == bnd.gen {
+        if bx.refreshing {
+            state.links.insert(id, move lk)
+            lk_release_binding_snap(mut state, bnd)
+            return E_UNEXPECTED
+        }
+        lk.bound = .Some(LinkBinding {
+            gen: bx.gen, identity_va: bx.identity_va, data_va: bx.data_va, object_va: bx.object_va,
+            container_lock_va: bx.container_lock_va, sub_cookie: bx.sub_cookie, sub_sink_va: bx.sub_sink_va, refreshing: true,
+        })
+    } else {
+        state.links.insert(id, move lk)
+        lk_release_binding_snap(mut state, bnd)
+        return OLE_E_NOTRUNNING
+    }
+    state.links.insert(id, move lk)
+    let hr: i32 = if ctx_va != 0u64 { com_call1(mut state, ctx_va, 3u64, bnd.identity_va) } else { S_OK }
+    if hr >= 0i32 {
+        if bnd.data_va == 0u64 {
+            hr = E_NOINTERFACE
+        } else {
+            hr = lk_cached(mut state, id, IID_IOLECACHE2, 8u64, bnd.data_va, 0x7FFF_FFFEu64, 0u64, 0u64)
+        }
+    }
+    let notify = false
+    if hr >= 0i32 {
+        let stamp = match lk_last_change(mut state, id) { .Ok(t) => t, .Err(_) => 0u64 }
+        let now = Ole32BHost.filetime_now()
+        if state.links.remove(id) is .Some(lk2) {
+            if lk2.bound is .Some(bx) && bx.gen == bnd.gen {
+                lk2.bound = .Some(LinkBinding {
+                    gen: bx.gen, identity_va: bx.identity_va, data_va: bx.data_va, object_va: bx.object_va,
+                    container_lock_va: bx.container_lock_va, sub_cookie: bx.sub_cookie, sub_sink_va: bx.sub_sink_va, refreshing: false,
+                })
+                lk2.times = [now, now, stamp]
+                lk_mark_changed(mut lk2)
+                notify = true
+            } else {
+                hr = OLE_E_NOTRUNNING
+            }
+            state.links.insert(id, move lk2)
+        } else {
+            hr = OLE_E_NOTRUNNING
+        }
+    } else if state.links.remove(id) is .Some(lk2) {
+        if lk2.bound is .Some(bx) && bx.gen == bnd.gen {
+            lk2.bound = .Some(LinkBinding {
+                gen: bx.gen, identity_va: bx.identity_va, data_va: bx.data_va, object_va: bx.object_va,
+                container_lock_va: bx.container_lock_va, sub_cookie: bx.sub_cookie, sub_sink_va: bx.sub_sink_va, refreshing: false,
+            })
+        }
+        state.links.insert(id, move lk2)
+    }
+    lk_release_binding_snap(mut state, bnd)
+    if notify { lk_notify_data(mut state, id) }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// SourceEvents sink (IAdviseSink)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_link_sink(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_LINK_SINK) else { return hr_ret(E_POINTER) }
+    let sid = face.id
+    let .Some(sk) = state.link_sinks.lookup(sid) else { return hr_ret(E_POINTER) }
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IADVISESINK { return hr_ret(E_NOINTERFACE) }
+            state.link_sinks.insert(sid, LinkSinkObj { va: sk.va, refs: sk.refs + 1u32, link_id: sk.link_id, binding_gen: sk.binding_gen })
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let n = sk.refs + 1u32
+            state.link_sinks.insert(sid, LinkSinkObj { va: sk.va, refs: n, link_id: sk.link_id, binding_gen: sk.binding_gen })
+            n.to_u64()
+        }
+        2u64 => {
+            if sk.refs <= 1u32 {
+                let _ = state.link_sinks.remove(sid)
+                free_com_faces(mut state, sk.va, 1u64)
+                return 0u64
+            }
+            let n = sk.refs - 1u32
+            state.link_sinks.insert(sid, LinkSinkObj { va: sk.va, refs: n, link_id: sk.link_id, binding_gen: sk.binding_gen })
+            n.to_u64()
+        }
+        3u64 | 4u64 | 6u64 => {
+            if lk_is_current(state, sk.link_id, sk.binding_gen) {
+                let _ = lk_add_ref_id(mut state, sk.link_id)
+                let is_always = match state.links.get_view(sk.link_id) { .Some(lk) => lk.options == OLEUPDATE_ALWAYS, .None => false }
+                if is_always { let _ = lk_refresh(mut state, sk.link_id, 0u64) }
+                let _ = lk_release_id(mut state, sk.link_id)
+            }
+            0u64
+        }
+        5u64 => {
+            if lk_is_current(state, sk.link_id, sk.binding_gen) {
+                let _ = lk_add_ref_id(mut state, sk.link_id)
+                if com_retain(mut state, a1) is .Ok(abs) {
+                    if state.links.remove(sk.link_id) is .Some(lk) {
+                        if lk.bound is .Some(b) && b.gen == sk.binding_gen {
+                            let cls = lk_source_class_of(lk)
+                            lk_mark_changed(mut lk)
+                            let old = std.mem.replace(mut lk.source, .Some(LinkSource { absolute_va: abs, relative_va: 0u64, clsid: cls }))
+                            state.links.insert(sk.link_id, move lk)
+                            if old is .Some(s) { lk_drop_source(mut state, s) }
+                            lk_add_relative_path(mut state, sk.link_id)
+                        } else {
+                            state.links.insert(sk.link_id, move lk)
+                            com_release(mut state, abs)
+                        }
+                    } else { com_release(mut state, abs) }
+                }
+                let _ = lk_release_id(mut state, sk.link_id)
+            }
+            0u64
+        }
+        7u64 => {
+            if lk_is_current(state, sk.link_id, sk.binding_gen) {
+                let _ = lk_add_ref_id(mut state, sk.link_id)
+                let is_always = match state.links.get_view(sk.link_id) { .Some(lk) => lk.options == OLEUPDATE_ALWAYS, .None => false }
+                if is_always { let _ = lk_refresh(mut state, sk.link_id, 0u64) }
+                if lk_is_current(state, sk.link_id, sk.binding_gen) { lk_disconnect(mut state, sk.link_id) }
+                let _ = lk_release_id(mut state, sk.link_id)
+            }
+            0u64
+        }
+        _ => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [MS-OLEDS] LinkHeader encode/decode and persistence helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LinkHeader {
+    source: LinkSource
+    options: u32
+    times: [u64; 3]
+}
+
+priv fn lk_save_moniker(mut state: Ole32BState, mk_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if com_method_va(state, mk_va, 3u64).is_err() || com_method_va(state, mk_va, 6u64).is_err() {
+        return .Err(OLE_E_CANT_GETMONIKER)
+    }
+    let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr_c = com_call1(mut state, mk_va, 3u64, sc)
+    let g_opt = read_guid_opt(sc)
+    heap_free_raw(mut state, sc)
+    if hr_c < 0i32 { return .Err(hr_c) }
+    let .Some(cls) = g_opt else { return .Err(OLE_E_CANT_GETMONIKER) }
+    if !moniker_known_class(cls) { return .Err(OLE_E_CANT_GETMONIKER) }
+    let .Some(stm) = make_mem_stream(mut state, []) else { return .Err(E_OUTOFMEMORY) }
+    if stm_write_exact(mut state, stm, cls.to_le_bytes()) is .Err(hr) { com_release(mut state, stm); return .Err(hr) }
+    let hr_s = com_call2(mut state, mk_va, 6u64, stm, 0u64)
+    if hr_s < 0i32 { com_release(mut state, stm); return .Err(hr_s) }
+    let end = match stm_seek(mut state, stm, 0i64, 2u32) { .Ok(n) => n, .Err(hr) => { com_release(mut state, stm); return .Err(hr) } }
+    if end > LOW_U32_MASK { com_release(mut state, stm); return .Err(E_OUTOFMEMORY) }
+    if stm_seek(mut state, stm, 0i64, 0u32) is .Err(hr) { com_release(mut state, stm); return .Err(hr) }
+    let data = stm_read_exact(mut state, stm, end)
+    com_release(mut state, stm)
+    data
+}
+
+priv fn lk_load_moniker(mut state: Ole32BState, stm_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let gb = match stm_read_exact(mut state, stm_va, 16u64) { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+    let cls = guid_from_slice_at(gb, 0u64)
+    let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let hr_opt = moniker_create_instance(mut state, cls, IID_IMONIKER, 0u64, sc)
+    let mk = port_guest_mem.GuestMemSys.rd_u64(sc)
+    heap_free_raw(mut state, sc)
+    let .Some(hr) = hr_opt else { return .Err(OLE_E_CANT_GETMONIKER) }
+    if hr < 0i32 || mk == 0u64 { return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE }) }
+    let hr_l = com_call1(mut state, mk, 5u64, stm_va)
+    if hr_l < 0i32 { com_release(mut state, mk); return .Err(hr_l) }
+    .Ok(mk)
+}
+
+priv fn lk_header_encode(mut state: Ole32BState, hdr: LinkHeader) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let out: Vec<u8> = []
+    push_u32_le(mut out, LK_OLE_VERSION)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, hdr.options)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    let mks: [u64; 2] = [hdr.source.relative_va, hdr.source.absolute_va]
+    for i in 0u64..2u64 {
+        if mks[i] != 0u64 {
+            let mb = match lk_save_moniker(mut state, mks[i]) { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+            if mb.len() + 4u64 > LOW_U32_MASK { return .Err(E_OUTOFMEMORY) }
+            push_u32_le(mut out, (mb.len() + 4u64).to_u32())
+            push_slice(mut out, mb)
+        } else {
+            push_u32_le(mut out, 0u32)
+        }
+    }
+    push_u32_le(mut out, 0xFFFF_FFFFu32)
+    push_slice(mut out, hdr.source.clsid.to_le_bytes())
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0xFFFF_FFFFu32)
+    for i in 0u64..3u64 { push_u64_le(mut out, hdr.times[i]) }
+    .Ok(move out)
+}
+
+priv fn lk_decode_mk_bytes(mut state: Ole32BState, move raw: Vec<u8>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let expected = raw.len()
+    let .Some(stm) = make_mem_stream(mut state, move raw) else { return .Err(E_OUTOFMEMORY) }
+    let mk = match lk_load_moniker(mut state, stm) { .Ok(v) => v, .Err(hr) => { com_release(mut state, stm); return .Err(hr) } }
+    let pos = stm_seek(mut state, stm, 0i64, 1u32)
+    com_release(mut state, stm)
+    match pos {
+        .Ok(p) => if p == expected { .Ok(mk) } else { com_release(mut state, mk); .Err(STG_E_INVALIDHEADER) }
+        .Err(hr) => { com_release(mut state, mk); .Err(hr) }
+    }
+}
+
+priv fn lk_read_u32_at(data: [u8], pos: u64) -> Result<(u32, u64), i32> {
+    if pos + 4u64 > data.len() { return .Err(STG_E_INVALIDHEADER) }
+    .Ok((rd_u32_le(data, pos), pos + 4u64))
+}
+
+priv fn lk_read_mk_span(data: [u8], pos: u64) -> Result<(Option<(u64, u64)>, u64), i32> {
+    let (sz_u, p1) = match lk_read_u32_at(data, pos) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let sz = sz_u.to_u64()
+    if sz == 0u64 { return .Ok((.None, p1)) }
+    if sz < 20u64 || p1 + (sz - 4u64) > data.len() { return .Err(STG_E_INVALIDHEADER) }
+    .Ok((.Some((p1, p1 + sz - 4u64)), p1 + sz - 4u64))
+}
+
+priv fn lk_header_decode(mut state: Ole32BState, data: [u8]) -> Result<LinkHeader, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let (ver, p) = match lk_read_u32_at(data, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let (flags, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if ver != LK_OLE_VERSION || (flags & (0xFFFF_FFFFu32 ^ 0x1000u32)) != 1u32 { return .Err(STG_E_INVALIDHEADER) }
+    let (opt_raw, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let options = if opt_raw == OLEUPDATE_ONCALL { OLEUPDATE_ONCALL } else { OLEUPDATE_ALWAYS }
+    let (rsv0, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if rsv0 != 0u32 { return .Err(STG_E_INVALIDHEADER) }
+    let (_, p) = match lk_read_mk_span(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let (rel_span, p) = match lk_read_mk_span(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let (abs_span_opt, p) = match lk_read_mk_span(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let .Some((abs_s, abs_e)) = abs_span_opt else { return .Err(STG_E_INVALIDHEADER) }
+    let (m1, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if m1 != 0xFFFF_FFFFu32 || p + 16u64 > data.len() { return .Err(STG_E_INVALIDHEADER) }
+    let clsid = guid_from_slice_at(data, p)
+    p += 16u64
+    let (nsz_u, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let nsz = nsz_u.to_u64()
+    if (nsz % 2u64) != 0u64 || p + nsz > data.len() { return .Err(STG_E_INVALIDHEADER) }
+    if nsz > 0u64 && (data[p + nsz - 2u64] != 0u8 || data[p + nsz - 1u64] != 0u8) { return .Err(STG_E_INVALIDHEADER) }
+    p += nsz
+    let (_, p) = match lk_read_u32_at(data, p) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if p + 24u64 > data.len() { return .Err(STG_E_INVALIDHEADER) }
+    let times: [u64; 3] = [rd_u64_le(data, p), rd_u64_le(data, p + 8u64), rd_u64_le(data, p + 16u64)]
+    let abs_va = match lk_decode_mk_bytes(mut state, vec_slice(data, abs_s, abs_e)) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let rel_va: u64 = if rel_span is .Some((rs, re)) {
+        match lk_decode_mk_bytes(mut state, vec_slice(data, rs, re)) {
+            .Ok(v) => v
+            .Err(hr) => { com_release(mut state, abs_va); return .Err(hr) }
+        }
+    } else { 0u64 }
+    .Ok(LinkHeader { source: LinkSource { absolute_va: abs_va, relative_va: rel_va, clsid }, options, times })
+}
+
+priv fn lk_read_whole_stream(mut state: Ole32BState, stg_va: u64, name: str) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let stm = match stg_open_stream(mut state, stg_va, name, STGM_READ, false) {
+        .Ok(v) => v
+        .Err(hr) => return if hr == STG_E_FILENOTFOUND { .Ok(.None) } else { .Err(hr) }
+    }
+    let end = match stm_seek(mut state, stm, 0i64, 2u32) { .Ok(n) => n, .Err(hr) => { com_release(mut state, stm); return .Err(hr) } }
+    if end > MAX_BLOB_LEN { com_release(mut state, stm); return .Err(STG_E_INVALIDHEADER) }
+    if stm_seek(mut state, stm, 0i64, 0u32) is .Err(hr) { com_release(mut state, stm); return .Err(hr) }
+    let data = stm_read_exact(mut state, stm, end)
+    com_release(mut state, stm)
+    match data { .Ok(b) => .Ok(.Some(move b)), .Err(hr) => .Err(hr) }
+}
+
+priv fn lk_save_link(mut state: Ole32BState, id: u32, stg_va: u64, same: i32, initial: bool) -> Result<LinkStorageMode, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if com_method_va(state, stg_va, 3u64).is_err() || com_method_va(state, stg_va, 15u64).is_err() {
+        return .Err(E_INVALIDARG)
+    }
+    let (hdr, rev): (LinkHeader, u64) = match state.links.get_view(id) {
+        .Some(lk) => match lk.source {
+            .Some(s) => (LinkHeader { source: s, options: lk.options, times: lk.times }, lk.revision)
+            .None => return .Err(OLE_E_CANT_GETMONIKER)
+        }
+        .None => return .Err(E_FAIL)
+    }
+    let _ = com_add_ref(mut state, hdr.source.absolute_va)
+    if hdr.source.relative_va != 0u64 { let _ = com_add_ref(mut state, hdr.source.relative_va) }
+    let enc = lk_header_encode(mut state, hdr)
+    com_release(mut state, hdr.source.absolute_va)
+    com_release(mut state, hdr.source.relative_va)
+    let bytes = match enc { .Ok(b) => move b, .Err(hr) => return .Err(hr) }
+    let cur_rev = match state.links.get_view(id) { .Some(lk) => lk.revision, .None => return .Err(E_FAIL) }
+    if cur_rev != rev { return .Err(E_FAIL) }
+    let hr_w = stg_write_class(mut state, stg_va, CLSID_STDOLELINK)
+    if hr_w < 0i32 { return .Err(hr_w) }
+    if initial {
+        let hr_i = lk_cached(mut state, id, IID_IPERSISTSTORAGE, 5u64, stg_va, 0u64, 0u64, 0u64)
+        if hr_i < 0i32 { return .Err(hr_i) }
+    }
+    let hr_s = lk_cached(mut state, id, IID_IPERSISTSTORAGE, 7u64, stg_va, same.cast_unsigned().to_u64(), 0u64, 0u64)
+    if hr_s < 0i32 { return .Err(hr_s) }
+    let stm = match stg_open_stream(mut state, stg_va, ole_stream_name(), 0x1001u32, true) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let wr = stm_write_exact(mut state, stm, bytes)
+    com_release(mut state, stm)
+    if wr is .Err(hr) { return .Err(hr) }
+    let cur_rev2 = match state.links.get_view(id) { .Some(lk) => lk.revision, .None => return .Err(E_FAIL) }
+    if cur_rev2 != rev { return .Err(E_FAIL) }
+    .Ok(.NoScribble(rev, same != 0i32))
+}
+
+priv fn lk_new(mut state: Ole32BState) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let dn = Ole32BHost.create_data_advise_holder()
+    if dn.hr < 0i32 || dn.ptr == 0u64 { return .Err(if dn.hr < 0i32 { dn.hr } else { E_NOINTERFACE }) }
+    let on = Ole32BHost.create_ole_advise_holder()
+    if on.hr < 0i32 || on.ptr == 0u64 {
+        com_release(mut state, dn.ptr)
+        return .Err(if on.hr < 0i32 { on.hr } else { E_NOINTERFACE })
+    }
+    let id = alloc_id(mut state)
+    let .Some(base_va) = alloc_com_faces(mut state, KIND_LINK, id, [
+        VT_LK_LINK_BASE, VT_LK_OLE_BASE, VT_LK_PERSIST_BASE, VT_LK_RUN_BASE, VT_LK_DATA_BASE
+    ]) else {
+        com_release(mut state, on.ptr)
+        com_release(mut state, dn.ptr)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.links.insert(id, LinkObj {
+        base_va, refs: 1u32, cache_va: 0u64, notices_va: on.ptr, data_notices_va: dn.ptr,
+        storage_mode: .Fresh, source: .None, bound: .None, next_gen: 1u32,
+        priming_va: 0u64, site_va: 0u64, monikers: [0u64, 0u64, 0u64],
+        options: OLEUPDATE_ALWAYS, times: [0u64, 0u64, 0u64], running_locks: 0u32,
+        contained: false, binding: false, following: false, follow_pending: false,
+        revision: 0u64, dirty: false,
+    })
+    let cc = Ole32BHost.create_data_cache(base_va, CLSID_STDOLELINK, IID_IUNKNOWN)
+    if cc.hr < 0i32 || cc.ptr == 0u64 {
+        let _ = lk_release_id(mut state, id)
+        return .Err(if cc.hr < 0i32 { cc.hr } else { E_NOINTERFACE })
+    }
+    if state.links.remove(id) is .Some(lk) {
+        lk.cache_va = cc.ptr
+        state.links.insert(id, move lk)
+    } else {
+        com_release(mut state, cc.ptr)
+        return .Err(E_FAIL)
+    }
+    .Ok(base_va)
+}
+
+priv fn link_create_instance(
+    mut state: Ole32BState,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    outer_va: u64,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if clsid != CLSID_STDOLELINK { return .None }
+    if !clear_out_ptr(out_va) { return .Some(E_POINTER) }
+    if outer_va != 0u64 { return .Some(CLASS_E_NOAGGREGATION) }
+    let ident = match lk_new(mut state) { .Ok(v) => v, .Err(hr) => return .Some(hr) }
+    let hr = com_qi_into(mut state, ident, iid, out_va)
+    com_release(mut state, ident)
+    .Some(hr)
+}

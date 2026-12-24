@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/registry.rs and Wine 12.0-rc2
+// dlls/ole32/{ole2.c,compobj.c,moniker.c}, include/{oleidl.idl,ole2.h,objbase.h,winerror.h}.
+// Copyright 1995 Martin von Loewis, 1998 Justin Bradford, 1998-2002 Marcus
+// Meissner, 1999 Francis Beaudet, Noel Borthwick, Sylvain St-Germain,
+// Noomen Hamza and Paul Quinn, 1999-2000 Abey George, 2003 Alexandre
+// Julliard, 2004 Mike Hearn, 2005 Juan Lang, 2005-2007 Robert Shearman
+// and 2011 Adam Martinson for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// OLE class registration helpers using the virtual registry (`Ole32BHost`):
+/// `GetClassFile`, `OleGetAutoConvert`, `OleSetAutoConvert`,
+/// `OleDoAutoConvert`, `OleRegGetUserType`, `OleRegGetMiscStatus`,
+/// `OleRegEnumVerbs` (`IEnumOLEVERB`), and `OleRegEnumFormatEtc`.
+namespace win32_ole32_b
+
+priv const USERCLASSTYPE_FULL: u32 = 1u32
+
+@derive(Copy)
+priv struct EnumVerbObj {
+    va: u64
+    refs: u32
+    key_handle: u64
+    index: u32
+}
+
+priv fn reg_open_hr(root: u64, subkey: str, access: u32, missing_hr: i32) -> Result<u64, i32> needs { Ole32BHost } {
+    match Ole32BHost.reg_open(root, subkey, access) {
+        .Ok(h) => if h != 0u64 { .Ok(h) } else { .Err(REGDB_E_READREGDB) }
+        .Err(2u32) => .Err(missing_hr)
+        .Err(_) => .Err(REGDB_E_READREGDB)
+    }
+}
+
+priv fn reg_value_to_units(val: HostRegValue) -> Result<Vec<u16>, i32> {
+    if (val.ty != REG_SZ && val.ty != REG_EXPAND_SZ && val.ty != REG_MULTI_SZ) || val.data.is_empty() || (val.data.len() % 2u64) != 0u64 {
+        return .Err(REGDB_E_READREGDB)
+    }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < val.data.len() {
+        let u = rd_u16_le(val.data, i)
+        if u == 0u16 { break }
+        out.push(u)
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+priv fn reg_query_units(handle: u64, name: Option<str>) -> Result<Vec<u16>, i32> needs { Ole32BHost } {
+    let .Some(val) = Ole32BHost.reg_query_value(handle, name) else { return .Err(REGDB_E_READREGDB) }
+    reg_value_to_units(val)
+}
+
+priv fn reg_read_sz(root: u64, subkey: str, name: Option<str>) -> Result<str, i32> needs { Ole32BHost } {
+    let hk = match reg_open_hr(root, subkey, KEY_READ, REGDB_E_KEYMISSING) { .Ok(h) => h, .Err(hr) => return .Err(hr) }
+    let res = reg_query_units(hk, name)
+    Ole32BHost.reg_close(hk)
+    match res {
+        .Ok(u) => .Ok(units_to_str_lossy(u))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn parse_decimal_units(units: [u16], signed: bool) -> u32 {
+    let i: u64 = 0u64
+    while i < units.len() && ((units[i] >= 9u16 && units[i] <= 13u16) || units[i] == 32u16) {
+        i += 1u64
+    }
+    let neg = false
+    if i < units.len() && units[i] == 45u16 {
+        neg = true
+        i += 1u64
+    } else if i < units.len() && units[i] == 43u16 {
+        i += 1u64
+    }
+    let val: u64 = 0u64
+    while i < units.len() && units[i] >= 48u16 && units[i] <= 57u16 {
+        val = val * 10u64 + (units[i] - 48u16).to_u64()
+        if val > 0xFFFF_FFFFu64 {
+            if !signed { return 0xFFFF_FFFFu32 }
+            return if neg { 0x8000_0000u32 } else { 0x7FFF_FFFFu32 }
+        }
+        i += 1u64
+    }
+    let sv: i64 = if neg { -(val.cast_signed()) } else { val.cast_signed() }
+    if signed {
+        if sv < -2147483648i64 { return 0x8000_0000u32 }
+        if sv > 2147483647i64 { return 0x7FFF_FFFFu32 }
+        return sv.to_i32().cast_unsigned()
+    }
+    (sv.cast_unsigned() & LOW_U32_MASK).to_u32()
+}
+
+priv fn reg_query_status(handle: u64) -> Option<u32> needs { Ole32BHost } {
+    let .Some(val) = Ole32BHost.reg_query_value(handle, .None) else { return .None }
+    if val.ty == REG_DWORD && val.data.len() == 4u64 {
+        return .Some(rd_u32_le(val.data, 0u64))
+    }
+    if (val.ty == REG_SZ || val.ty == REG_MULTI_SZ || val.ty == REG_EXPAND_SZ) && (val.data.len() % 2u64) == 0u64 {
+        let .Ok(u) = reg_value_to_units(val) else { return .None }
+        return .Some(parse_decimal_units(u, false))
+    }
+    .None
+}
+
+priv fn reg_key_add_ref(mut state: Ole32BState, hk: u64) {
+    let cur = state.reg_key_refs.lookup(hk) ?? 0u32
+    state.reg_key_refs.insert(hk, cur + 1u32)
+}
+
+priv fn reg_key_release(mut state: Ole32BState, hk: u64) needs { Ole32BHost } {
+    let cur = state.reg_key_refs.lookup(hk) ?? 0u32
+    if cur <= 1u32 {
+        let _ = state.reg_key_refs.remove(hk)
+        Ole32BHost.reg_close(hk)
+    } else {
+        state.reg_key_refs.insert(hk, cur - 1u32)
+    }
+}
+
+priv fn ole_get_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(new_va, 16u64) { return E_INVALIDARG }
+    let .Some(old) = read_guid_opt(old_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(old)}", KEY_READ, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let sub = match reg_open_hr(hk, "AutoConvertTo", KEY_READ, REGDB_E_KEYMISSING) {
+        .Ok(h) => h
+        .Err(hr) => { Ole32BHost.reg_close(hk)
+            return hr }
+    }
+    let u_res = reg_query_units(sub, .None)
+    Ole32BHost.reg_close(sub)
+    Ole32BHost.reg_close(hk)
+    let u = match u_res {
+        .Ok(v) => move v
+        .Err(err_c) => return if err_c == E_OUTOFMEMORY { E_OUTOFMEMORY } else { REGDB_E_KEYMISSING }
+    }
+    if u.len() > 38u64 { return REGDB_E_KEYMISSING }
+    let .Some(s) = units_to_str_strict(u) else { return CO_E_CLASSSTRING }
+    let .Some(g) = parse_guid_braced(s) else { return CO_E_CLASSSTRING }
+    let _ = write_guid_checked(new_va, g)
+    S_OK
+}
+
+priv fn ole_set_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(old) = read_guid_opt(old_va) else { return E_INVALIDARG }
+    let .Some(new_g) = read_guid_opt(new_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(old)}", KEY_READ | KEY_WRITE, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let rc = Ole32BHost.reg_set_default_sz(hk, "AutoConvertTo", format_guid_braced(new_g))
+    Ole32BHost.reg_close(hk)
+    if rc == 0u32 { S_OK } else { REGDB_E_WRITEREGDB }
+}
+
+priv fn ole_reg_get_user_type(
+    mut state: Ole32BState,
+    id_va: u64,
+    form: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let units_opt: Option<Vec<u16>> = .None
+    if form != USERCLASSTYPE_FULL {
+        let form_i = form.cast_signed()
+        if reg_open_hr(hk, "AuxUserType\\${form_i}", KEY_READ, REGDB_E_KEYMISSING) is .Ok(aux) {
+            let r = reg_query_units(aux, .None)
+            Ole32BHost.reg_close(aux)
+            if r is .Ok(v) { units_opt = .Some(move v) }
+        }
+    }
+    let units = match move units_opt {
+        .Some(v) => move v
+        .None => match reg_query_units(hk, .None) {
+            .Ok(v) => move v
+            .Err(hr) => { Ole32BHost.reg_close(hk)
+                return hr }
+        }
+    }
+    Ole32BHost.reg_close(hk)
+    match task_alloc_wstr_units(mut state, units) {
+        .Ok(p) => { guest_wr_u64(out_va, p)
+            S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ole_reg_get_misc_status(id_va: u64, aspect: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(out_va, 4u64) { return E_INVALIDARG }
+    guest_wr_u32(out_va, 0u32)
+    let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let misc = match reg_open_hr(hk, "MiscStatus", KEY_READ, REGDB_E_KEYMISSING) {
+        .Ok(h) => h
+        .Err(err_c) if err_c == REGDB_E_KEYMISSING => { Ole32BHost.reg_close(hk)
+            return S_OK }
+        .Err(hr) => { Ole32BHost.reg_close(hk)
+            return hr }
+    }
+    Ole32BHost.reg_close(hk)
+    let aspect_i = aspect.cast_signed()
+    let specific: Option<u32> = if reg_open_hr(misc, "${aspect_i}", KEY_READ, REGDB_E_KEYMISSING) is .Ok(sub) {
+        let v = reg_query_status(sub)
+        Ole32BHost.reg_close(sub)
+        v
+    } else { .None }
+    let val = match specific {
+        .Some(v) => v
+        .None => reg_query_status(misc) ?? 0u32
+    }
+    Ole32BHost.reg_close(misc)
+    guest_wr_u32(out_va, val)
+    S_OK
+}
+
+priv fn make_enum_verb(mut state: Ole32BState, hk: u64, index: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = alloc_id(mut state)
+    let .Some(va) = alloc_com_faces(mut state, KIND_ENUM_VERB, id, [VT_ENUM_VERB_BASE]) else { return .None }
+    reg_key_add_ref(mut state, hk)
+    state.enum_verbs.insert(id, EnumVerbObj { va, refs: 1u32, key_handle: hk, index })
+    .Some(va)
+}
+
+priv fn ole_reg_enum_verbs(
+    mut state: Ole32BState,
+    id_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let verb_hk = match reg_open_hr(hk, "Verb", KEY_READ, REGDB_E_KEYMISSING) {
+        .Ok(h) => h
+        .Err(hr) => { Ole32BHost.reg_close(hk)
+            return hr }
+    }
+    Ole32BHost.reg_close(hk)
+    match Ole32BHost.reg_enum_key(verb_hk, 0u32) {
+        .Ok(.Some(_)) => {
+            let .Some(eva) = make_enum_verb(mut state, verb_hk, 0u32) else {
+                Ole32BHost.reg_close(verb_hk)
+                return E_OUTOFMEMORY
+            }
+            guest_wr_u64(out_va, eva)
+            S_OK
+        }
+        .Ok(.None) => { Ole32BHost.reg_close(verb_hk)
+            OLEOBJ_E_NOVERBS }
+        .Err(_) => { Ole32BHost.reg_close(verb_hk)
+            REGDB_E_READREGDB }
+    }
+}
+
+priv fn dispatch_enum_verb(
+    mut state: Ole32BState,
+    slot: u64,
+    this_va: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let .Some(face) = lookup_face(state, this_va, KIND_ENUM_VERB) else { return hr_ret(E_POINTER) }
+    let id = face.id
+    match slot {
+        0u64 => {
+            if !clear_out_ptr(a2) { return hr_ret(E_POINTER) }
+            let .Some(iid) = read_guid_opt(a1) else { return hr_ret(E_POINTER) }
+            if iid != IID_IUNKNOWN && iid != IID_IENUMOLEVERB { return hr_ret(E_NOINTERFACE) }
+            let .Some(v) = state.enum_verbs.lookup(id) else { return hr_ret(E_POINTER) }
+            state.enum_verbs.insert(id, EnumVerbObj { va: v.va, refs: v.refs + 1u32, key_handle: v.key_handle, index: v.index })
+            guest_wr_u64(a2, this_va)
+            hr_ret(S_OK)
+        }
+        1u64 => {
+            let .Some(v) = state.enum_verbs.lookup(id) else { return 0u64 }
+            let next = v.refs + 1u32
+            state.enum_verbs.insert(id, EnumVerbObj { va: v.va, refs: next, key_handle: v.key_handle, index: v.index })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(v) = state.enum_verbs.lookup(id) else { return 0u64 }
+            if v.refs <= 1u32 {
+                let _ = state.enum_verbs.remove(id)
+                free_com_faces(mut state, v.va, 1u64)
+                reg_key_release(mut state, v.key_handle)
+                return 0u64
+            }
+            let next = v.refs - 1u32
+            state.enum_verbs.insert(id, EnumVerbObj { va: v.va, refs: next, key_handle: v.key_handle, index: v.index })
+            next.to_u64()
+        }
+        3u64 => {
+            let count = (a1 & LOW_U32_MASK)
+            if a3 != 0u64 {
+                if !writable_ptr(a3, 4u64) { return hr_ret(E_POINTER) }
+                guest_wr_u32(a3, 0u32)
+            }
+            if count != 0u64 && a2 == 0u64 { return hr_ret(E_POINTER) }
+            for n in 0u64..count {
+                let entry_va = a2 + n * 24u64
+                if !writable_ptr(entry_va, 24u64) { return hr_ret(E_POINTER) }
+                let .Some(v) = state.enum_verbs.lookup(id) else { return hr_ret(E_POINTER) }
+                let cur_idx = v.index
+                if cur_idx == 0xFFFF_FFFFu32 { return hr_ret(S_FALSE) }
+                let sub_name = match Ole32BHost.reg_enum_key(v.key_handle, cur_idx) {
+                    .Ok(.Some(s)) => s
+                    .Ok(.None) => return hr_ret(S_FALSE)
+                    .Err(_) => return hr_ret(REGDB_E_READREGDB)
+                }
+                let text = match reg_read_sz(v.key_handle, sub_name, .None) {
+                    .Ok(s) => s
+                    .Err(_) => return hr_ret(REGDB_E_READREGDB)
+                }
+                let tu = str_to_units(text)
+                let c1: Option<u64> = .None
+                let c2: Option<u64> = .None
+                for k in 0u64..tu.len() {
+                    if tu[k] == 44u16 {
+                        if c1.is_none() { c1 = .Some(k) } else {
+                            c2 = .Some(k)
+                            break
+                        }
+                    }
+                }
+                let .Some(p1) = c1 else { return hr_ret(OLEOBJ_E_INVALIDVERB) }
+                let .Some(p2) = c2 else { return hr_ret(OLEOBJ_E_INVALIDVERB) }
+                let label: Vec<u16> = []
+                for k in 0u64..p1 { label.push(tu[k]) }
+                let flg: Vec<u16> = []
+                for k in (p1 + 1u64)..p2 { flg.push(tu[k]) }
+                let attr: Vec<u16> = []
+                for k in (p2 + 1u64)..tu.len() { attr.push(tu[k]) }
+                let name_va = match task_alloc_wstr_units(mut state, label) {
+                    .Ok(p) => p
+                    .Err(hr) => return hr_ret(hr)
+                }
+                let verb_id = parse_decimal_units(str_to_units(sub_name), true)
+                guest_wr_u32(entry_va, verb_id)
+                guest_wr_u32(entry_va + 4u64, 0u32)
+                guest_wr_u64(entry_va + 8u64, name_va)
+                guest_wr_u32(entry_va + 16u64, parse_decimal_units(flg, true))
+                guest_wr_u32(entry_va + 20u64, parse_decimal_units(attr, true))
+                if state.enum_verbs.lookup(id) is .Some(v2) {
+                    state.enum_verbs.insert(id, EnumVerbObj { va: v2.va, refs: v2.refs, key_handle: v2.key_handle, index: cur_idx + 1u32 })
+                }
+                if a3 != 0u64 { guest_wr_u32(a3, (n + 1u64).to_u32()) }
+            }
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            let count = (a1 & LOW_U32_MASK).to_u32()
+            let .Some(v) = state.enum_verbs.lookup(id) else { return hr_ret(E_POINTER) }
+            let next = (try std.u32.checked_add(v.index, count)).ok() ?? 0xFFFF_FFFFu32
+            state.enum_verbs.insert(id, EnumVerbObj { va: v.va, refs: v.refs, key_handle: v.key_handle, index: next })
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let .Some(v) = state.enum_verbs.lookup(id) else { return hr_ret(E_POINTER) }
+            state.enum_verbs.insert(id, EnumVerbObj { va: v.va, refs: v.refs, key_handle: v.key_handle, index: 0u32 })
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if !clear_out_ptr(a1) { return hr_ret(E_POINTER) }
+            let .Some(v) = state.enum_verbs.lookup(id) else { return hr_ret(E_POINTER) }
+            let .Some(eva) = make_enum_verb(mut state, v.key_handle, v.index) else { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u64(a1, eva)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv struct NumberedRow {
+    num: u32
+    text: str
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn reg_numbered_entries(hk: u64) -> Result<Vec<NumberedRow>, i32> needs { Ole32BHost } {
+    let rows: Vec<NumberedRow> = []
+    for pass in 0u64..2u64 {
+        let is_val = pass == 0u64
+        let idx: u32 = 0u32
+        while true {
+            let nm_opt = if is_val { Ole32BHost.reg_enum_value(hk, idx) } else { Ole32BHost.reg_enum_key(hk, idx) }
+            let nm = match nm_opt {
+                .Ok(.Some(s)) => s
+                .Ok(.None) => break
+                .Err(_) => return .Err(REGDB_E_READREGDB)
+            }
+            if idx == 0xFFFF_FFFFu32 { return .Err(REGDB_E_READREGDB) }
+            idx += 1u32
+            if !is_ascii_digits(nm) { continue }
+            let .Some(n64) = (try std.num.parse_u64(nm)).ok() else { return .Err(REGDB_E_READREGDB) }
+            if n64 > 0xFFFF_FFFFu64 { return .Err(REGDB_E_READREGDB) }
+            let raw_u = if is_val {
+                match reg_query_units(hk, .Some(nm)) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+            } else {
+                let sub = match reg_open_hr(hk, nm, KEY_READ, REGDB_E_KEYMISSING) { .Ok(h) => h, .Err(hr) => return .Err(hr) }
+                let r = reg_query_units(sub, .None)
+                Ole32BHost.reg_close(sub)
+                match r { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+            }
+            let .Some(row_s) = units_to_str_strict(raw_u) else { return .Err(REGDB_E_READREGDB) }
+            let num = n64.to_u32()
+            for k in 0u64..rows.len() {
+                if rows[k].num == num { return .Err(REGDB_E_READREGDB) }
+            }
+            rows.push(NumberedRow { num, text: row_s })
+        }
+    }
+    // Simple insertion sort by `num`.
+    for i in 1u64..rows.len() {
+        let j = i
+        while j > 0u64 && rows[j - 1u64].num > rows[j].num {
+            let a_n = rows[j - 1u64].num
+            let a_t = rows[j - 1u64].text.clone()
+            let b_n = rows[j].num
+            let b_t = rows[j].text.clone()
+            rows[j - 1u64] = NumberedRow { num: b_n, text: b_t }
+            rows[j] = NumberedRow { num: a_n, text: a_t }
+            j -= 1u64
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn parse_u32_mask(s: str, valid: u32) -> Result<u32, i32> {
+    let t = s.trim()
+    if !is_ascii_digits(t) { return .Err(REGDB_E_READREGDB) }
+    let .Some(v) = (try std.num.parse_u64(t)).ok() else { return .Err(REGDB_E_READREGDB) }
+    if v == 0u64 || v > 0xFFFF_FFFFu64 { return .Err(REGDB_E_READREGDB) }
+    let n = v.to_u32()
+    if (n & (0xFFFF_FFFFu32 - valid)) != 0u32 { return .Err(REGDB_E_READREGDB) }
+    .Ok(n)
+}
+
+priv fn ole_reg_enum_format_etc(
+    mut state: Ole32BState,
+    id_va: u64,
+    direction: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !clear_out_ptr(out_va) { return E_INVALIDARG }
+    if direction != 1u32 && direction != 2u32 { return E_INVALIDARG }
+    let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
+    let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let sub = match reg_open_hr(hk, "DataFormats\\GetSet", KEY_READ, REGDB_E_KEYMISSING) {
+        .Ok(h) => h
+        .Err(hr) => { Ole32BHost.reg_close(hk)
+            return hr }
+    }
+    Ole32BHost.reg_close(hk)
+    let rows = match reg_numbered_entries(sub) {
+        .Ok(r) => move r
+        .Err(hr) => { Ole32BHost.reg_close(sub)
+            return hr }
+    }
+    Ole32BHost.reg_close(sub)
+    let names: Vec<str> = []
+    let fmts: Vec<OwnedFormat> = []
+    for i in 0u64..rows.len() {
+        let row = rows[i].text.clone()
+        // Split from right on last 3 commas so registered format names may contain commas.
+        let c1: Option<u64> = .None
+        let c2: Option<u64> = .None
+        let c3: Option<u64> = .None
+        let k = row.len()
+        while k > 0u64 {
+            k -= 1u64
+            if row.byte(k) == ',' {
+                if c3.is_none() { c3 = .Some(k) } else if c2.is_none() { c2 = .Some(k) } else {
+                    c1 = .Some(k)
+                    break
+                }
+            }
+        }
+        let .Some(p1) = c1 else { return REGDB_E_READREGDB }
+        let .Some(p2) = c2 else { return REGDB_E_READREGDB }
+        let .Some(p3) = c3 else { return REGDB_E_READREGDB }
+        let flags = match parse_u32_mask(row[(p3 + 1u64)..row.len()], 3u32) { .Ok(v) => v, .Err(hr) => return hr }
+        let tymed = match parse_u32_mask(row[(p2 + 1u64)..p3], 0x7Fu32) { .Ok(v) => v, .Err(hr) => return hr }
+        let aspect = match parse_u32_mask(row[(p1 + 1u64)..p2], 0xFu32) { .Ok(v) => v, .Err(hr) => return hr }
+        let nm = row[0u64..p1].trim()
+        if nm.is_empty() { return REGDB_E_READREGDB }
+        if (flags & direction) == 0u32 { continue }
+        let cf: u16 = if is_ascii_digits(nm) {
+            let .Some(v) = (try std.num.parse_u64(nm)).ok() else { return REGDB_E_READREGDB }
+            if v == 0u64 || v > 0xFFFFu64 { return REGDB_E_READREGDB }
+            v.to_u16()
+        } else if nm.starts_with("-") && nm.len() > 1u64 && is_ascii_digits(nm[1u64..nm.len()]) {
+            return REGDB_E_READREGDB
+        } else {
+            0u16
+        }
+        names.push(nm)
+        fmts.push(OwnedFormat { cf, target: [], aspect, index: -1i32, tymed })
+    }
+    for i in 0u64..fmts.len() {
+        if fmts[i].cf == 0u16 {
+            let atom = Ole32BHost.register_clipboard_format(names[i])
+            if atom < 0xC000u32 || atom > 0xFFFFu32 { return REGDB_E_READREGDB }
+            fmts[i].cf = atom.to_u16()
+        }
+    }
+    let .Some(eva) = make_enum_formatetc(mut state, move fmts, 0u64) else { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, eva)
+    S_OK
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+            else { return .None }
+        if val > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        val = (val << 4u64) | d
+    }
+    .Some(val)
+}
+
+priv fn parse_filetype_num(s: str) -> Option<u64> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        parse_hex_u64(s[2u64..s.len()])
+    } else {
+        (try std.num.parse_u64(s)).ok()
+    }
+}
+
+priv fn hex_octet(s: str, pos: u64) -> Option<u8> {
+    let .Some(v) = parse_hex_u64(s[(pos * 2u64)..(pos * 2u64 + 2u64)]) else { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn filetype_matches_span(win_path: str, file_len: u64, row: str) -> bool needs { Ole32BHost } {
+    let parts = row.split(",")
+    if parts.len() != 4u64 { return false }
+    let off_s = parts[0u64].trim()
+    let cnt_s = parts[1u64].trim()
+    let msk_s = parts[2u64].trim()
+    let val_s = parts[3u64].trim()
+    let begin_opt: Option<u64> = if off_s.starts_with("-") {
+        match parse_filetype_num(off_s[1u64..off_s.len()]) {
+            .Some(d) => if d <= file_len { .Some(file_len - d) } else { .None }
+            .None => .None
+        }
+    } else {
+        parse_filetype_num(off_s)
+    }
+    let .Some(begin) = begin_opt else { return false }
+    let .Some(count) = parse_filetype_num(cnt_s) else { return false }
+    if count == 0u64 || count > MAX_BLOB_LEN { return false }
+    let .Some(end) = checked_add64(begin, count) else { return false }
+    if end > file_len || count * 2u64 != val_s.len() || (!msk_s.is_empty() && msk_s.len() != val_s.len()) {
+        return false
+    }
+    let cursor: u64 = 0u64
+    while cursor < count {
+        let n = if count - cursor > 4096u64 { 4096u64 } else { count - cursor }
+        let .Some(chunk) = Ole32BHost.file_read_at(win_path, begin + cursor, n) else { return false }
+        if chunk.len() != n { return false }
+        for i in 0u64..n {
+            let bits = if msk_s.is_empty() { 0xFFu8 } else {
+                let .Some(m) = hex_octet(msk_s, cursor + i) else { return false }
+                m
+            }
+            let .Some(want) = hex_octet(val_s, cursor + i) else { return false }
+            if (chunk[i] & bits) != want { return false }
+        }
+        cursor += n
+    }
+    true
+}
+
+priv fn filetype_match_class(win_path: str) -> Option<port_bytes.Guid> needs { Ole32BHost } {
+    let .Some(flen) = Ole32BHost.file_length(win_path) else { return .None }
+    let .Ok(root) = reg_open_hr(HKEY_CLASSES_ROOT, "FileType", KEY_READ, REGDB_E_KEYMISSING) else { return .None }
+    let idx: u32 = 0u32
+    let found: Option<port_bytes.Guid> = .None
+    while true {
+        let nm = match Ole32BHost.reg_enum_key(root, idx) {
+            .Ok(.Some(s)) => s
+            _ => break
+        }
+        idx += 1u32
+        let .Some(g) = parse_guid_braced(nm) else { continue }
+        let .Ok(sub) = reg_open_hr(root, nm, KEY_READ, REGDB_E_KEYMISSING) else { continue }
+        let rows_res = reg_numbered_entries(sub)
+        Ole32BHost.reg_close(sub)
+        let .Ok(rows) = rows_res else { continue }
+        if rows.is_empty() { continue }
+        let all_ok = for r in 0u64..rows.len() {
+            if !filetype_matches_span(win_path, flen, rows[r].text) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            found = .Some(g)
+            break
+        }
+    }
+    Ole32BHost.reg_close(root)
+    found
+}
+
+priv fn find_extension(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == '\\' || b == '/' { return .None }
+        if b == '.' {
+            if path.len() - i < 2u64 { return .None }
+            return .Some(path[i..path.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn ole_get_class_file(
+    mut state: Ole32BState,
+    filename_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(out_va, 16u64) { return E_INVALIDARG }
+    let units = match read_wstr_units_bounded(filename_va, MAX_WSTR_LEN, MK_E_INVALIDEXTENSION) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let name = units_to_str_lossy(units)
+    if is_local_win_path(name) && Ole32BHost.is_mounted_file(name) {
+        if Ole32BHost.stg_is_storage_file(name) == S_OK {
+            let res = Ole32BHost.stg_open_storage_file(name, 0x20u32)
+            if res.hr < 0i32 { return res.hr }
+            if res.ptr == 0u64 { return E_POINTER }
+            let g_res = stg_read_class(mut state, res.ptr)
+            com_release(mut state, res.ptr)
+            return match g_res {
+                .Ok(g) => { let _ = write_guid_checked(out_va, g)
+                    S_OK }
+                .Err(hr) => hr
+            }
+        }
+        if filetype_match_class(name) is .Some(g) {
+            let _ = write_guid_checked(out_va, g)
+            return S_OK
+        }
+    }
+    let .Some(ext) = find_extension(name) else { return MK_E_INVALIDEXTENSION }
+    let .Ok(progid) = reg_read_sz(HKEY_CLASSES_ROOT, ext, .None) else { return MK_E_INVALIDEXTENSION }
+    if progid.is_empty() || progid.contains("\\") || progid.contains("/") {
+        return MK_E_INVALIDEXTENSION
+    }
+    let .Some(g) = Ole32BHost.clsid_from_progid(progid) else { return MK_E_INVALIDEXTENSION }
+    let _ = write_guid_checked(out_va, g)
+    S_OK
+}
+
+priv fn ole_do_auto_convert(
+    mut state: Ole32BState,
+    stg_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !writable_ptr(out_va, 16u64) { return E_INVALIDARG }
+    let _ = write_guid_checked(out_va, GUID_ZERO)
+    if stg_va == 0u64 { return E_INVALIDARG }
+    let old = match stg_read_class(mut state, stg_va) { .Ok(g) => g, .Err(hr) => return hr }
+    let _ = write_guid_checked(out_va, old)
+    let sc = match scratch_alloc(mut state, 48u64) { .Ok(p) => p, .Err(hr) => return hr }
+    let old_va = sc
+    let new_va = sc + 16u64
+    let fmt_va = sc + 32u64
+    let type_va = sc + 40u64
+    let _ = write_guid_checked(old_va, old)
+    let hr_ac = ole_get_auto_convert(old_va, new_va)
+    if hr_ac < 0i32 {
+        heap_free_raw(mut state, sc)
+        return hr_ac
+    }
+    let new_g = read_guid_opt(new_va) ?? GUID_ZERO
+    for s in [15u64, 4u64, 3u64] {
+        if com_method_va(state, stg_va, s) is .Err(hr) {
+            heap_free_raw(mut state, sc)
+            return hr
+        }
+    }
+    let hr_w = stg_write_class(mut state, stg_va, new_g)
+    if hr_w < 0i32 {
+        heap_free_raw(mut state, sc)
+        return hr_w
+    }
+    let hr_rf = ole_read_fmt_user_type_stg(mut state, stg_va, fmt_va, type_va)
+    let old_fmt = if hr_rf >= 0i32 { port_guest_mem.GuestMemSys.rd_u16(fmt_va) } else { 0u16 }
+    let old_type_va = if hr_rf >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(type_va) } else { 0u64 }
+    guest_wr_u64(type_va, 0u64)
+    let _ = ole_reg_get_user_type(mut state, new_va, USERCLASSTYPE_FULL, type_va)
+    let new_type_va = port_guest_mem.GuestMemSys.rd_u64(type_va)
+    let hr = ole_write_fmt_user_type_stg(mut state, stg_va, old_fmt, new_type_va)
+    task_free(mut state, new_type_va)
+    let changed_fmt = hr >= 0i32
+    if changed_fmt {
+        hr = ole_set_convert_stg(mut state, stg_va, TRUE)
+    }
+    if hr < 0i32 {
+        let _ = stg_write_class(mut state, stg_va, old)
+        if changed_fmt {
+            let _ = ole_write_fmt_user_type_stg(mut state, stg_va, old_fmt, old_type_va)
+        }
+    } else {
+        let _ = write_guid_checked(out_va, new_g)
+    }
+    task_free(mut state, old_type_va)
+    heap_free_raw(mut state, sc)
+    hr
+}

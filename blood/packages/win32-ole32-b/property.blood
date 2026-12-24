@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/property.rs and
+// crates/win32-rt/src/misc/propsys/serialization.rs (Wine 12.0-rc2
+// dlls/ole32/stg_prop.c and MS-OLEPS 2.15).
+// Copyright 1999 Francis Beaudet, Sylvain St-Germain and Thuy Nguyen,
+// 2005-2006 Mike McCormack and 2005 Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Caller-allocated `SERIALIZEDPROPERTYVALUE` conversions:
+/// `StgConvertVariantToProperty` and `StgConvertPropertyToVariant`.
+namespace win32_ole32_b
+
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_NULL: u16 = 1u16
+priv const VT_I2: u16 = 2u16
+priv const VT_I4: u16 = 3u16
+priv const VT_R4: u16 = 4u16
+priv const VT_R8: u16 = 5u16
+priv const VT_CY: u16 = 6u16
+priv const VT_DATE: u16 = 7u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_ERROR: u16 = 10u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_VARIANT: u16 = 12u16
+priv const VT_DECIMAL: u16 = 14u16
+priv const VT_I1: u16 = 16u16
+priv const VT_UI1: u16 = 17u16
+priv const VT_UI2: u16 = 18u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_I8: u16 = 20u16
+priv const VT_UI8: u16 = 21u16
+priv const VT_INT: u16 = 22u16
+priv const VT_UINT: u16 = 23u16
+priv const VT_LPSTR: u16 = 30u16
+priv const VT_LPWSTR: u16 = 31u16
+priv const VT_FILETIME: u16 = 64u16
+priv const VT_BLOB: u16 = 65u16
+priv const VT_BLOB_OBJECT: u16 = 70u16
+priv const VT_CF: u16 = 71u16
+priv const VT_CLSID: u16 = 72u16
+priv const VT_VECTOR: u16 = 0x1000u16
+priv const PROP_MAX_DEPTH: u32 = 16u32
+priv const PROP_MAX_LEN: u64 = 0xFFFF_FFFFu64
+
+priv fn prop_span(addr: u64, len: u64, write: bool) -> Result<(), u32> needs { Ole32BHost } {
+    if len == 0u64 { return .Ok(()) }
+    if addr == 0u64 || len > PROP_MAX_LEN || checked_add64(addr, len).is_none() || !can_access(addr, len, write) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(())
+}
+
+priv fn prop_mul(a: u64, b: u64) -> Result<u64, u32> {
+    let .Some(v) = checked_mul64(a, b) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if v > PROP_MAX_LEN { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok(v)
+}
+
+priv fn prop_width(t: u16) -> Result<u64, u32> {
+    match t {
+        16u16 => .Ok(1u64)
+        17u16 => .Ok(1u64)
+        2u16 => .Ok(2u64)
+        18u16 => .Ok(2u64)
+        11u16 => .Ok(2u64)
+        3u16 => .Ok(4u64)
+        4u16 => .Ok(4u64)
+        10u16 => .Ok(4u64)
+        19u16 => .Ok(4u64)
+        22u16 => .Ok(4u64)
+        23u16 => .Ok(4u64)
+        5u16 => .Ok(8u64)
+        6u16 => .Ok(8u64)
+        7u16 => .Ok(8u64)
+        20u16 => .Ok(8u64)
+        21u16 => .Ok(8u64)
+        64u16 => .Ok(8u64)
+        72u16 => .Ok(16u64)
+        _ => .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
+priv fn prop_pad(mut out: Vec<u8>, len: u64) {
+    let rem = (4u64 - (len % 4u64)) % 4u64
+    push_zeros(mut out, rem)
+}
+
+priv fn prop_check_bool(bytes: [u8]) -> Result<(), u32> {
+    let i: u64 = 0u64
+    while i + 2u64 <= bytes.len() {
+        let lo = bytes[i]
+        let hi = bytes[i + 1u64]
+        if !(lo == 0u8 && hi == 0u8) && !(lo == 0xFFu8 && hi == 0xFFu8) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        i += 2u64
+    }
+    .Ok(())
+}
+
+priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if depth > PROP_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
+    match prop_span(pv_va, 24u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let is_vec = (vt & VT_VECTOR) != 0u16
+    let t = vt & (0xFFFFu16 - VT_VECTOR)
+    if (vt & 0xE000u16) != 0u16 && (vt & 0xF000u16) != VT_VECTOR {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let count: u64 = if is_vec { port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64() } else { 1u64 }
+    let data_va: u64 = if is_vec {
+        port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+    } else if t == VT_CLSID || t == VT_CF {
+        port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+    } else {
+        pv_va + 8u64
+    }
+    if t == VT_EMPTY || t == VT_NULL {
+        if is_vec { return .Err(STATUS_NOT_SUPPORTED) }
+        push_u32_le(mut out, vt.to_u32())
+        return .Ok(())
+    }
+    if t == VT_DECIMAL {
+        if is_vec { return .Err(STATUS_NOT_SUPPORTED) }
+        let scale = port_guest_mem.GuestMemSys.rd_u8(pv_va + 2u64)
+        let sign = port_guest_mem.GuestMemSys.rd_u8(pv_va + 3u64)
+        if scale > 28u8 || (sign != 0u8 && sign != 128u8) { return .Err(STATUS_INVALID_PARAMETER) }
+        push_u32_le(mut out, vt.to_u32())
+        push_u16_le(mut out, 0u16)
+        let .Some(tail) = guest_read_vec(pv_va + 2u64, 14u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+        push_slice(mut out, tail)
+        return .Ok(())
+    }
+    if t == VT_BLOB || t == VT_BLOB_OBJECT {
+        if is_vec { return .Err(STATUS_NOT_SUPPORTED) }
+        let blen = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
+        let bptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+        match prop_span(bptr, blen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        push_u32_le(mut out, vt.to_u32())
+        push_u32_le(mut out, blen.to_u32())
+        if blen > 0u64 {
+            let .Some(bytes) = guest_read_vec(bptr, blen) else { return .Err(STATUS_INVALID_PARAMETER) }
+            push_slice(mut out, bytes)
+            prop_pad(mut out, blen)
+        }
+        return .Ok(())
+    }
+    if t == VT_CF {
+        let total = match prop_mul(count, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match prop_span(data_va, total, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        push_u32_le(mut out, vt.to_u32())
+        if is_vec { push_u32_le(mut out, count.to_u32()) }
+        for i in 0u64..count {
+            let clip_va = data_va + i * 16u64
+            let cb = port_guest_mem.GuestMemSys.rd_u32(clip_va)
+            if cb < 4u32 { return .Err(STATUS_INVALID_PARAMETER) }
+            let fmt = port_guest_mem.GuestMemSys.rd_u32(clip_va + 4u64)
+            let pdata = port_guest_mem.GuestMemSys.rd_u64(clip_va + 8u64)
+            let plen = (cb - 4u32).to_u64()
+            match prop_span(pdata, plen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            push_u32_le(mut out, cb)
+            push_u32_le(mut out, fmt)
+            if plen > 0u64 {
+                let .Some(pbytes) = guest_read_vec(pdata, plen) else { return .Err(STATUS_INVALID_PARAMETER) }
+                push_slice(mut out, pbytes)
+                prop_pad(mut out, plen)
+            }
+        }
+        return .Ok(())
+    }
+    if t == VT_BSTR || t == VT_LPSTR || t == VT_LPWSTR || t == VT_VARIANT {
+        if !is_vec && t == VT_VARIANT { return .Err(STATUS_INVALID_PARAMETER) }
+        let stride: u64 = if t == VT_VARIANT { 24u64 } else { 8u64 }
+        let total = match prop_mul(count, stride) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match prop_span(data_va, total, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        push_u32_le(mut out, vt.to_u32())
+        if is_vec { push_u32_le(mut out, count.to_u32()) }
+        for i in 0u64..count {
+            let entry_va = data_va + i * stride
+            if t == VT_VARIANT {
+                match prop_encode(entry_va, cp, depth + 1u32, mut out) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                continue
+            }
+            let ptr = port_guest_mem.GuestMemSys.rd_u64(entry_va)
+            if ptr == 0u64 {
+                push_u32_le(mut out, 0u32)
+                continue
+            }
+            let units: Vec<u16> = if t == VT_BSTR {
+                if ptr < 4u64 { return .Err(STATUS_INVALID_PARAMETER) }
+                match prop_span(ptr - 4u64, 4u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                let blen = port_guest_mem.GuestMemSys.rd_u32(ptr - 4u64).to_u64()
+                if (blen % 2u64) != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+                match prop_span(ptr, blen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+                let .Some(raw) = guest_read_vec(ptr, blen) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(u) = le_bytes_to_u16_units(raw) else { return .Err(STATUS_INVALID_PARAMETER) }
+                move u
+            } else if t == VT_LPSTR {
+                let .Some(raw) = read_cstr_bytes_bounded(ptr, MAX_BLOB_LEN) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(u) = decode_mb(0u32, raw) else { return .Err(STATUS_INVALID_PARAMETER) }
+                move u
+            } else {
+                match read_wstr_units_bounded(ptr, MAX_BLOB_LEN / 2u64, E_INVALIDARG) {
+                    .Ok(u) => move u
+                    .Err(_) => return .Err(STATUS_INVALID_PARAMETER)
+                }
+            }
+            units.push(0u16)
+            let target_cp = if t == VT_LPWSTR { 1200u32 } else { cp }
+            let .Some(enc) = encode_mb(target_cp, units) else { return .Err(STATUS_INVALID_PARAMETER) }
+            let decl_len = if t == VT_LPWSTR { units.len().to_u32() } else { enc.bytes.len().to_u32() }
+            push_u32_le(mut out, decl_len)
+            push_slice(mut out, enc.bytes)
+            prop_pad(mut out, enc.bytes.len())
+        }
+        return .Ok(())
+    }
+    if is_vec && (t == VT_INT || t == VT_UINT) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let w = match prop_width(t) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let total = match prop_mul(count, w) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match prop_span(data_va, total, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    push_u32_le(mut out, vt.to_u32())
+    if is_vec { push_u32_le(mut out, count.to_u32()) }
+    if total > 0u64 {
+        let .Some(bytes) = guest_read_vec(data_va, total) else { return .Err(STATUS_INVALID_PARAMETER) }
+        if t == VT_BOOL {
+            match prop_check_bool(bytes) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        }
+        push_slice(mut out, bytes)
+        prop_pad(mut out, total)
+    }
+    .Ok(())
+}
+
+priv fn ole_stg_convert_variant_to_property(
+    mut state: Ole32BState,
+    va: u64,
+    value_va: u64,
+    codepage: u16,
+    buf_va: u64,
+    pcb_va: u64,
+    _prop_id: u32,
+    reserved: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if prop_span(pcb_va, 4u64, true) is .Err(e) {
+        raise_ntstatus(mut state, e, va, "StgConvertVariantToProperty")
+        return 0u64
+    }
+    if reserved != 0u8 {
+        raise_ntstatus(mut state, STATUS_INVALID_PARAMETER, va, "StgConvertVariantToProperty")
+        return 0u64
+    }
+    let encoded: Vec<u8> = []
+    if prop_encode(value_va, codepage.to_u32(), 0u32, mut encoded) is .Err(e) {
+        raise_ntstatus(mut state, e, va, "StgConvertVariantToProperty")
+        return 0u64
+    }
+    if encoded.len() > PROP_MAX_LEN {
+        raise_ntstatus(mut state, STATUS_INVALID_PARAMETER, va, "StgConvertVariantToProperty")
+        return 0u64
+    }
+    let cap: u64 = if buf_va == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u32(pcb_va).to_u64() }
+    guest_wr_u32(pcb_va, encoded.len().to_u32())
+    if buf_va == 0u64 || encoded.len() > cap {
+        return 0u64
+    }
+    if prop_span(buf_va, encoded.len(), true) is .Err(e) {
+        raise_ntstatus(mut state, e, va, "StgConvertVariantToProperty")
+        return 0u64
+    }
+    let _ = guest_write_slice(buf_va, encoded)
+    buf_va
+}
+
+// ---------------------------------------------------------------------------
+// StgConvertPropertyToVariant (flat-arena snapshot + transactional publish)
+// ---------------------------------------------------------------------------
+
+priv enum PropField {
+    Data(u32)
+    Bstr(Vec<u16>)
+}
+
+priv struct PropFieldEntry {
+    offset: u64
+    field: PropField
+}
+
+priv struct PropNode {
+    bytes: Vec<u8>
+    fields: Vec<PropFieldEntry>
+}
+
+priv struct PropReader {
+    base: u64
+    offset: u64
+    limit: u64
+    cp: u32
+    nodes: Vec<PropNode>
+}
+
+priv fn pr_new_node(mut r: PropReader, n: u64) -> u32 {
+    let bytes: Vec<u8> = []
+    push_zeros(mut bytes, n)
+    let idx = r.nodes.len().to_u32()
+    r.nodes.push(PropNode { bytes: move bytes, fields: [] })
+    idx
+}
+
+priv fn pr_set(mut r: PropReader, idx: u32, off: u64, data: [u8]) {
+    for i in 0u64..data.len() {
+        r.nodes[idx.to_u64()].bytes[off + i] = data[i]
+    }
+}
+
+priv fn pr_set_u16(mut r: PropReader, idx: u32, off: u64, v: u16) {
+    r.nodes[idx.to_u64()].bytes[off] = (v & 0xFFu16).to_u8()
+    r.nodes[idx.to_u64()].bytes[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn pr_set_u32(mut r: PropReader, idx: u32, off: u64, v: u32) {
+    r.nodes[idx.to_u64()].bytes[off] = (v & 0xFFu32).to_u8()
+    r.nodes[idx.to_u64()].bytes[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    r.nodes[idx.to_u64()].bytes[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    r.nodes[idx.to_u64()].bytes[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn pr_attach_data(mut r: PropReader, idx: u32, off: u64, move bytes: Vec<u8>) {
+    if bytes.is_empty() { return }
+    let child = r.nodes.len().to_u32()
+    r.nodes.push(PropNode { bytes: move bytes, fields: [] })
+    r.nodes[idx.to_u64()].fields.push(PropFieldEntry { offset: off, field: .Data(child) })
+}
+
+priv fn pr_inline_node(mut r: PropReader, dst: u32, off: u64, src: u32) {
+    let sb = vec_slice(r.nodes[src.to_u64()].bytes, 0u64, r.nodes[src.to_u64()].bytes.len())
+    pr_set(mut r, dst, off, sb)
+    let sf = std.mem.take(mut r.nodes[src.to_u64()].fields)
+    for i in 0u64..sf.len() {
+        let entry = match sf[i].field {
+            .Data(c) => PropFieldEntry { offset: sf[i].offset + off, field: .Data(c) }
+            .Bstr(u) => {
+                let copy_u: Vec<u16> = []
+                for k in 0u64..u.len() { copy_u.push(u[k]) }
+                PropFieldEntry { offset: sf[i].offset + off, field: .Bstr(move copy_u) }
+            }
+        }
+        r.nodes[dst.to_u64()].fields.push(move entry)
+    }
+}
+
+priv fn pr_check(r: PropReader, n: u64) -> Result<(), u32> needs { Ole32BHost } {
+    let rem = if r.offset <= r.limit { r.limit - r.offset } else { 0u64 }
+    if n > rem { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(cur) = checked_add64(r.base, r.offset) else { return .Err(STATUS_INVALID_PARAMETER) }
+    prop_span(cur, n, false)
+}
+
+priv fn pr_dword(mut r: PropReader) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match pr_check(r, 4u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let v = port_guest_mem.GuestMemSys.rd_u32(r.base + r.offset)
+    r.offset += 4u64
+    .Ok(v)
+}
+
+priv fn pr_payload(mut r: PropReader, n: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if n > MAX_BLOB_LEN { return .Err(STATUS_INVALID_PARAMETER) }
+    let padded = (n + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
+    match pr_check(r, padded) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let data: Vec<u8> = if n == 0u64 { [] } else {
+        let .Some(v) = guest_read_vec(r.base + r.offset, n) else { return .Err(STATUS_INVALID_PARAMETER) }
+        move v
+    }
+    r.offset += padded
+    .Ok(move data)
+}
+
+priv fn pr_string(mut r: PropReader, t: u16, node_idx: u32, off: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let n = match pr_dword(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if n == 0u64 { return .Ok(()) }
+    let wide = t == VT_LPWSTR
+    let blen = if wide {
+        match prop_mul(n, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else { n }
+    let bytes = match pr_payload(mut r, blen) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let src_cp = if wide { 1200u32 } else { r.cp }
+    let .Some(units) = decode_mb(src_cp, bytes) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if units.is_empty() || units[units.len() - 1u64] != 0u16 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let _ = (try units.pop()).ok()
+    if t == VT_BSTR {
+        r.nodes[node_idx.to_u64()].fields.push(PropFieldEntry { offset: off, field: .Bstr(move units) })
+    } else {
+        for i in 0u64..units.len() {
+            if units[i] == 0u16 { return .Err(STATUS_INVALID_PARAMETER) }
+        }
+        units.push(0u16)
+        let dst_cp = if wide { 1200u32 } else { 0u32 }
+        let .Some(enc) = encode_mb(dst_cp, units) else { return .Err(STATUS_INVALID_PARAMETER) }
+        pr_attach_data(mut r, node_idx, off, move enc.bytes)
+    }
+    .Ok(())
+}
+
+priv fn pr_value(mut r: PropReader, depth: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if depth > PROP_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
+    let raw_vt = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if raw_vt > 0xFFFFu32 { return .Err(STATUS_INVALID_PARAMETER) }
+    let vt = raw_vt.to_u16()
+    let res = pr_new_node(mut r, 24u64)
+    pr_set_u16(mut r, res, 0u64, vt)
+    if vt == VT_EMPTY || vt == VT_NULL { return .Ok(res) }
+    if vt == VT_DECIMAL {
+        let data = match pr_payload(mut r, 16u64) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        if data[0u64] != 0u8 || data[1u64] != 0u8 || data[2u64] > 28u8 || (data[3u64] != 0u8 && data[3u64] != 128u8) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        pr_set(mut r, res, 2u64, vec_slice(data, 2u64, 16u64))
+        return .Ok(res)
+    }
+    if vt == VT_BLOB || vt == VT_BLOB_OBJECT {
+        let sz = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        pr_set_u32(mut r, res, 8u64, sz)
+        let data = match pr_payload(mut r, sz.to_u64()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        pr_attach_data(mut r, res, 16u64, move data)
+        return .Ok(res)
+    }
+    if vt == VT_CLSID {
+        let data = match pr_payload(mut r, 16u64) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        pr_attach_data(mut r, res, 8u64, move data)
+        return .Ok(res)
+    }
+    if vt == VT_VARIANT { return .Err(STATUS_INVALID_PARAMETER) }
+    let is_vec = (vt & VT_VECTOR) != 0u16
+    let t = vt & (0xFFFFu16 - VT_VECTOR)
+    let count: u64 = if is_vec {
+        let n = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        pr_set_u32(mut r, res, 8u64, n)
+        n.to_u64()
+    } else { 1u64 }
+    if t == VT_LPSTR || t == VT_LPWSTR || t == VT_BSTR || t == VT_VARIANT || t == VT_CF {
+        let min_elem: u64 = if t == VT_CF { 8u64 } else { 4u64 }
+        let min_tot = match prop_mul(count, min_elem) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        match pr_check(r, min_tot) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        let stride: u64 = if t == VT_VARIANT { 24u64 } else if t == VT_CF { 16u64 } else { 8u64 }
+        let tbl_sz = match prop_mul(count, stride) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let data_idx = pr_new_node(mut r, tbl_sz)
+        for i in 0u64..count {
+            let off = i * stride
+            if t == VT_CF {
+                let n = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if n < 4u32 { return .Err(STATUS_INVALID_PARAMETER) }
+                let fmt = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let pl = match pr_payload(mut r, (n - 4u32).to_u64()) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                pr_set_u32(mut r, data_idx, off, n)
+                pr_set_u32(mut r, data_idx, off + 4u64, fmt)
+                pr_attach_data(mut r, data_idx, off + 8u64, move pl)
+            } else if t == VT_VARIANT {
+                let child = match pr_value(mut r, depth + 1u32) { .Ok(c) => c, .Err(e) => return .Err(e) }
+                pr_inline_node(mut r, data_idx, off, child)
+            } else {
+                match pr_string(mut r, t, data_idx, off) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+            }
+        }
+        if is_vec || t == VT_CF {
+            if count != 0u64 {
+                let field_off: u64 = if is_vec { 16u64 } else { 8u64 }
+                r.nodes[res.to_u64()].fields.push(PropFieldEntry { offset: field_off, field: .Data(data_idx) })
+            }
+        } else {
+            pr_inline_node(mut r, res, 8u64, data_idx)
+        }
+        return .Ok(res)
+    }
+    if is_vec && (t == VT_INT || t == VT_UINT) { return .Err(STATUS_INVALID_PARAMETER) }
+    let w = match prop_width(t) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let total = match prop_mul(w, count) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let bytes = match pr_payload(mut r, total) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if t == VT_BOOL {
+        match prop_check_bool(bytes) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    }
+    if is_vec {
+        pr_attach_data(mut r, res, 16u64, move bytes)
+    } else {
+        pr_set(mut r, res, 8u64, bytes)
+    }
+    .Ok(res)
+}
+
+priv enum PropPending {
+    Bytes { ptr: u64, free_fn: u64, data: Vec<u8> }
+    Bstr(u64)
+}
+
+@derive(Copy)
+priv struct PropRange {
+    start: u64
+    end: u64
+}
+
+priv struct PropPub {
+    allocator: u64
+    pending: Vec<PropPending>
+    ranges: Vec<PropRange>
+}
+
+priv fn pp_overlaps(ranges: [PropRange], start: u64, end: u64) -> bool {
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if start < r.end && end > r.start { return true }
+    }
+    false
+}
+
+priv fn pp_rollback(mut state: Ole32BState, mut p: PropPub) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let i = p.pending.len()
+    while i > 0u64 {
+        i -= 1u64
+        match p.pending[i] {
+            .Bstr(bp) => Ole32BHost.sys_free_string(bp)
+            .Bytes { ptr, free_fn, .. } => {
+                let _ = call_fn8(mut state, free_fn, p.allocator, ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+}
+
+priv fn pp_materialize(
+    mut state: Ole32BState,
+    mut p: PropPub,
+    nodes: [PropNode],
+    idx: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let bytes = vec_slice(nodes[idx.to_u64()].bytes, 0u64, nodes[idx.to_u64()].bytes.len())
+    let fcount = nodes[idx.to_u64()].fields.len()
+    for i in 0u64..fcount {
+        let off = nodes[idx.to_u64()].fields[i].offset
+        let ptr_val: u64 = match nodes[idx.to_u64()].fields[i].field {
+            .Bstr(units) => {
+                let tmp = match scratch_wstr_z(mut state, units) {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(STATUS_NO_MEMORY)
+                }
+                let bp = Ole32BHost.sys_alloc_string_len(tmp, units.len().to_u32())
+                heap_free_raw(mut state, tmp)
+                if bp == 0u64 { return .Err(STATUS_NO_MEMORY) }
+                p.pending.push(.Bstr(bp))
+                bp
+            }
+            .Data(child) => {
+                let cdata = match pp_materialize(mut state, mut p, nodes, child) {
+                    .Ok(v) => move v
+                    .Err(e) => return .Err(e)
+                }
+                let alloc_fn = match com_method_va(state, p.allocator, 0u64) {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(STATUS_INVALID_PARAMETER)
+                }
+                let free_fn = match com_method_va(state, p.allocator, 1u64) {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(STATUS_INVALID_PARAMETER)
+                }
+                let .Some(gp) = call_fn8(mut state, alloc_fn, p.allocator, cdata.len(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                if gp == 0u64 { return .Err(STATUS_NO_MEMORY) }
+                let .Some(end) = checked_add64(gp, cdata.len()) else { return .Err(STATUS_INVALID_PARAMETER) }
+                if pp_overlaps(p.ranges, gp, end) { return .Err(STATUS_INVALID_PARAMETER) }
+                p.ranges.push(PropRange { start: gp, end })
+                p.pending.push(.Bytes { ptr: gp, free_fn, data: move cdata })
+                gp
+            }
+        }
+        for b in 0u64..8u64 {
+            bytes[off + b] = ((ptr_val >> (b * 8u64)) & 0xFFu64).to_u8()
+        }
+    }
+    .Ok(move bytes)
+}
+
+priv fn prop_deserialize(
+    mut state: Ole32BState,
+    src_va: u64,
+    cp: u32,
+    out_va: u64,
+    allocator: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    match prop_span(src_va, 4u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    match prop_span(out_va, 24u64, true) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let limit = match Ole32BHost.task_extent(src_va) {
+        .Some(v) => if v < PROP_MAX_LEN { v } else { PROP_MAX_LEN }
+        .None => PROP_MAX_LEN
+    }
+    let reader = PropReader { base: src_va, offset: 0u64, limit, cp, nodes: [] }
+    let root = match pr_value(mut reader, 0u32) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let pub_state = PropPub {
+        allocator
+        pending: []
+        ranges: [PropRange { start: out_va, end: out_va + 24u64 }]
+    }
+    let root_bytes = match pp_materialize(mut state, mut pub_state, reader.nodes, root) {
+        .Ok(b) => move b
+        .Err(e) => {
+            pp_rollback(mut state, mut pub_state)
+            return .Err(e)
+        }
+    }
+    if prop_span(out_va, 24u64, true) is .Err(e) {
+        pp_rollback(mut state, mut pub_state)
+        return .Err(e)
+    }
+    for i in 0u64..pub_state.pending.len() {
+        if pub_state.pending[i] is .Bytes { ptr, data, .. } {
+            if prop_span(ptr, data.len(), true) is .Err(e) {
+                pp_rollback(mut state, mut pub_state)
+                return .Err(e)
+            }
+        }
+    }
+    for i in 0u64..pub_state.pending.len() {
+        if pub_state.pending[i] is .Bytes { ptr, data, .. } {
+            let _ = guest_write_slice(ptr, data)
+        }
+    }
+    let _ = guest_write_slice(out_va, root_bytes)
+    .Ok(())
+}
+
+priv fn ole_stg_convert_property_to_variant(
+    mut state: Ole32BState,
+    va: u64,
+    src_va: u64,
+    codepage: u16,
+    out_va: u64,
+    allocator: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if prop_deserialize(mut state, src_va, codepage.to_u32(), out_va, allocator) is .Err(e) {
+        if prop_span(out_va, 24u64, true).is_ok() {
+            guest_zero(out_va, 24u64)
+        }
+        raise_ntstatus(mut state, e, va, "StgConvertPropertyToVariant")
+    }
+    0u8
+}

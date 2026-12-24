@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ole32/dragdrop.rs and Wine 12.0-rc2
+// dlls/ole32/ole2.c and include/oleidl.idl.
+// Copyright 1995 Martin von Loewis, 1999 Francis Beaudet, 1999 Noel Borthwick,
+// 1999-2000 Marcus Meissner and Abey George, 2005 Juan Lang,
+// 2011 Adam Martinson for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-process OLE drag-and-drop tracking loop (`DoDragDrop`).
+namespace win32_ole32_b
+
+priv const DROPEFFECT_NONE: u32 = 0u32
+priv const DD_SLOT_QUERY_CONTINUE: u64 = 3u64
+priv const DD_SLOT_GIVE_FEEDBACK: u64 = 4u64
+priv const DD_SLOT_DRAG_ENTER: u64 = 3u64
+priv const DD_SLOT_DRAG_OVER: u64 = 4u64
+priv const DD_SLOT_DRAG_LEAVE: u64 = 5u64
+priv const DD_SLOT_DROP: u64 = 6u64
+priv const WM_KEYFIRST: u32 = 0x0100u32
+priv const WM_KEYDOWN: u32 = 0x0100u32
+priv const WM_KEYLAST: u32 = 0x0109u32
+priv const WM_TIMER: u32 = 0x0113u32
+priv const WM_MOUSEMOVE: u32 = 0x0200u32
+priv const WM_LBUTTONDOWN: u32 = 0x0201u32
+priv const WM_LBUTTONUP: u32 = 0x0202u32
+priv const WM_RBUTTONDOWN: u32 = 0x0204u32
+priv const WM_RBUTTONUP: u32 = 0x0205u32
+priv const WM_MBUTTONDOWN: u32 = 0x0207u32
+priv const WM_MBUTTONUP: u32 = 0x0208u32
+priv const VK_ESCAPE: u64 = 0x1Bu64
+
+@derive(Copy)
+priv struct DragCtx {
+    source: u64
+    data: u64
+    allowed: u32
+    effect_va: u64
+    hit: u64
+    target: u64
+    escape: bool
+    keys: u32
+    point: u64
+}
+
+priv fn pack_point(x: i32, y: i32) -> u64 {
+    x.cast_unsigned().to_u64() | (y.cast_unsigned().to_u64() << 32u64)
+}
+
+priv fn dd_call_ret(mut state: Ole32BState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if com_method_va(state, obj, slot).is_err() { return E_NOTIMPL }
+    com_call4(mut state, obj, slot, a1, a2, a3, a4)
+}
+
+priv fn dd_feedback(mut state: Ole32BState, d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if d.target == 0u64 {
+        guest_wr_u32(d.effect_va, DROPEFFECT_NONE)
+    }
+    let eff = port_guest_mem.GuestMemSys.rd_u32(d.effect_va)
+    if dd_call_ret(mut state, d.source, DD_SLOT_GIVE_FEEDBACK, eff.to_u64(), 0u64, 0u64, 0u64) == DRAGDROP_S_USEDEFAULTCURSORS {
+        Ole32BHost.drag_set_default_cursor(eff)
+    }
+}
+
+priv fn dd_leave(mut state: Ole32BState, mut d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let hwnd = d.target
+    d.target = 0u64
+    if hwnd == 0u64 { return }
+    if Ole32BHost.drag_query_target(hwnd) is .SameThread(tgt) {
+        let _ = dd_call_ret(mut state, tgt, DD_SLOT_DRAG_LEAVE, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn dd_target_effect(mut state: Ole32BState, d: DragCtx, tgt: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    guest_wr_u32(d.effect_va, d.allowed)
+    let hr = if slot == DD_SLOT_DRAG_OVER {
+        dd_call_ret(mut state, tgt, slot, d.keys.to_u64(), d.point, d.effect_va, 0u64)
+    } else {
+        dd_call_ret(mut state, tgt, slot, d.data, d.keys.to_u64(), d.point, d.effect_va)
+    }
+    let cur = port_guest_mem.GuestMemSys.rd_u32(d.effect_va)
+    guest_wr_u32(d.effect_va, cur & d.allowed)
+    hr
+}
+
+priv fn dd_enter(mut state: Ole32BState, mut d: DragCtx, hit: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    d.hit = hit
+    let hwnd = hit
+    for _ in 0u64..64u64 {
+        if hwnd == 0u64 || !Ole32BHost.drag_window_exists(hwnd) { break }
+        match Ole32BHost.drag_query_target(hwnd) {
+            .CrossApartment => return .Err(E_NOTIMPL)
+            .SameThread(tgt) => {
+                if dd_target_effect(mut state, d, tgt, DD_SLOT_DRAG_ENTER) == S_OK {
+                    d.target = hwnd
+                } else {
+                    d.hit = 0u64
+                }
+                break
+            }
+            .None => {
+                hwnd = Ole32BHost.drag_get_parent(hwnd)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn dd_update(mut state: Ole32BState, mut d: DragCtx, px: i32, py: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    d.keys = Ole32BHost.drag_key_state()
+    d.point = pack_point(px, py)
+    let hit = Ole32BHost.drag_window_from_point(px, py)
+    let esc_u64: u64 = if d.escape { 1u64 } else { 0u64 }
+    let status = dd_call_ret(mut state, d.source, DD_SLOT_QUERY_CONTINUE, esc_u64, d.keys.to_u64(), 0u64, 0u64)
+    if (status == S_OK || status == DRAGDROP_S_DROP) && d.hit != hit {
+        dd_leave(mut state, mut d)
+        if dd_enter(mut state, mut d, hit) is .Err(hr) { return hr }
+        dd_feedback(mut state, d)
+    }
+    if status == S_OK {
+        if d.target != 0u64 {
+            match Ole32BHost.drag_query_target(d.target) {
+                .SameThread(tgt) => {
+                    let _ = dd_target_effect(mut state, d, tgt, DD_SLOT_DRAG_OVER)
+                }
+                .None => {
+                    d.target = 0u64
+                    d.hit = 0u64
+                }
+                .CrossApartment => return E_NOTIMPL
+            }
+        }
+        dd_feedback(mut state, d)
+    }
+    status
+}
+
+priv fn is_drag_mouse_msg(m: u32) -> bool {
+    m == WM_MOUSEMOVE || m == WM_LBUTTONDOWN || m == WM_LBUTTONUP
+        || m == WM_RBUTTONDOWN || m == WM_RBUTTONUP
+        || m == WM_MBUTTONDOWN || m == WM_MBUTTONUP
+}
+
+priv fn dd_run(mut state: Ole32BState, mut d: DragCtx, tracker: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    while true {
+        if !Ole32BHost.drag_has_capture(tracker) { return DRAGDROP_S_CANCEL }
+        let msg = Ole32BHost.drag_get_message()
+        if msg.status == -1i32 { return E_FAIL }
+        if msg.status == 0i32 {
+            Ole32BHost.drag_post_quit((msg.wparam & LOW_U32_MASK).to_u32().cast_signed())
+            return DRAGDROP_S_CANCEL
+        }
+        let px = msg.pt_x
+        let py = msg.pt_y
+        if msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST {
+            if msg.message == WM_KEYDOWN && msg.wparam == VK_ESCAPE {
+                d.escape = true
+            }
+        } else if msg.message == WM_TIMER && msg.hwnd == tracker && msg.wparam == 1u64 {
+            let pos = Ole32BHost.drag_cursor_pos()
+            px = pos.0
+            py = pos.1
+        } else if is_drag_mouse_msg(msg.message) && msg.hwnd == tracker {
+            // Use msg.pt directly.
+        } else {
+            Ole32BHost.drag_dispatch_message(msg)
+            continue
+        }
+        let status = dd_update(mut state, mut d, px, py)
+        if status != S_OK { return status }
+    }
+    DRAGDROP_S_CANCEL
+}
+
+priv fn ole_do_drag_drop(
+    mut state: Ole32BState,
+    data_va: u64,
+    source_va: u64,
+    allowed: u32,
+    effect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    if !Ole32BHost.ole_initialized() { return CO_E_NOTINITIALIZED }
+    if data_va == 0u64 || source_va == 0u64 || !writable_ptr(effect_va, 4u64) {
+        return E_INVALIDARG
+    }
+    let tracker = Ole32BHost.drag_create_tracker()
+    if tracker == 0u64 { return E_FAIL }
+    let drag = DragCtx {
+        source: source_va
+        data: data_va
+        allowed
+        effect_va
+        hit: 0u64
+        target: 0u64
+        escape: false
+        keys: 0u32
+        point: 0u64
+    }
+    let status = dd_run(mut state, mut drag, tracker)
+    Ole32BHost.drag_release_capture(tracker)
+    let result = if status == DRAGDROP_S_DROP && drag.target != 0u64 && port_guest_mem.GuestMemSys.rd_u32(effect_va) != DROPEFFECT_NONE {
+        match Ole32BHost.drag_query_target(drag.target) {
+            .SameThread(tgt) => {
+                let hr = dd_target_effect(mut state, drag, tgt, DD_SLOT_DROP)
+                if hr < 0i32 { hr } else { status }
+            }
+            .None => {
+                guest_wr_u32(effect_va, DROPEFFECT_NONE)
+                DRAGDROP_E_NOTREGISTERED
+            }
+            .CrossApartment => {
+                guest_wr_u32(effect_va, DROPEFFECT_NONE)
+                E_NOTIMPL
+            }
+        }
+    } else {
+        dd_leave(mut state, mut drag)
+        guest_wr_u32(effect_va, DROPEFFECT_NONE)
+        status
+    }
+    Ole32BHost.drag_destroy_tracker(tracker)
+    result
+}
