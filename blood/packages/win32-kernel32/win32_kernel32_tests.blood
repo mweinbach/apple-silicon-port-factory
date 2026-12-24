@@ -194,6 +194,64 @@ test "virtual memory and heap operations round trip" {
         assert heap_free(mut nt, h, 0, b) == 1
         assert heap_destroy(mut nt, h) == 1
 
+        // HeapWalk enumerates live blocks in ascending order with Win64 40-byte entries.
+        let wh = heap_create(mut nt, 0, 0, 0)
+        assert wh != 0
+        let ent = heap_alloc(mut nt, pheap, win32_ntdll.HEAP_ZERO_MEMORY, 40)
+        assert ent != 0
+        set_last_error(0)
+        assert heap_walk(nt, 0, ent) == 0 && get_last_error() == ERROR_INVALID_HANDLE
+        set_last_error(0)
+        assert heap_walk(nt, wh, 0) == 0 && get_last_error() == ERROR_INVALID_PARAMETER
+        set_last_error(0)
+        assert heap_walk(nt, 0xDEAD_BEEF, ent) == 0 && get_last_error() == ERROR_INVALID_HANDLE
+        set_last_error(0)
+        assert heap_walk(nt, wh, ent) == 0 && get_last_error() == ERROR_NO_MORE_ITEMS
+        let wb1 = heap_alloc(mut nt, wh, win32_ntdll.HEAP_ZERO_MEMORY, 96)
+        let wb2 = heap_alloc(mut nt, wh, win32_ntdll.HEAP_ZERO_MEMORY, 300)
+        assert wb1 != 0 && wb2 != 0
+        for off in 8u64..40u64 {
+            assert guest_write_u8(ent + off, 0xAAu8)
+        }
+        assert guest_write_u64(ent, 0)
+        let seen1 = false
+        let seen2 = false
+        let prev: u64 = 0
+        let count: u32 = 0
+        while heap_walk(nt, wh, ent) == 1 {
+            let lp = guest_read_u64(ent) ?? 0
+            let cb = guest_read_u32(ent + 8) ?? 0
+            let ov = guest_read_u8(ent + 12) ?? 0
+            let reg = guest_read_u8(ent + 13) ?? 255
+            let flags = guest_read_u16(ent + 14) ?? 0
+            assert lp > prev && ov >= 16u8 && reg == 0u8 && flags == 0x0004u16
+            for off in 16u64..40u64 {
+                assert (guest_read_u8(ent + off) ?? 1) == 0u8
+            }
+            if lp == wb1 {
+                assert cb == 96u32
+                seen1 = true
+            } else if lp == wb2 {
+                assert cb == 300u32
+                seen2 = true
+            } else {
+                assert false
+            }
+            prev = lp
+            count += 1
+        }
+        assert count == 2 && seen1 && seen2 && get_last_error() == ERROR_NO_MORE_ITEMS
+        assert guest_write_u64(ent, 0x1234)
+        set_last_error(0)
+        assert heap_walk(nt, wh, ent) == 0 && get_last_error() == ERROR_INVALID_PARAMETER
+        assert heap_free(mut nt, wh, 0, wb1) == 1
+        assert guest_write_u64(ent, 0)
+        assert heap_walk(nt, wh, ent) == 1 && (guest_read_u64(ent) ?? 0) == wb2
+        assert heap_walk(nt, wh, ent) == 0 && get_last_error() == ERROR_NO_MORE_ITEMS
+        assert heap_free(mut nt, wh, 0, wb2) == 1
+        assert heap_destroy(mut nt, wh) == 1
+        assert heap_free(mut nt, pheap, 0, ent) == 1
+
         // LocalAlloc / GlobalAlloc fixed wrappers.
         let loc = local_alloc(mut nt, LPTR, 32)
         assert loc != 0 && (guest_read_u64(loc) ?? 1) == 0

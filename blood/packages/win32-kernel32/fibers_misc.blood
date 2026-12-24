@@ -1143,19 +1143,52 @@ pub fn heap_compact(
     0
 }
 
-/// `HeapWalk(hHeap, lpEntry)` — honest `ERROR_CALL_NOT_IMPLEMENTED`.
+priv const PROCESS_HEAP_ENTRY_SIZE: u64 = 40
+priv const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004u16
+
+/// `HeapWalk(hHeap, lpEntry)` — enumerates live allocations in `hHeap` in
+/// strictly ascending address order using the 40-byte Win64 `PROCESS_HEAP_ENTRY`
+/// layout (`lpData` @ 0, `cbData` @ 8, `cbOverhead` @ 12, `iRegionIndex` @ 13,
+/// `wFlags` @ 14, zeroed 24-byte union @ 16..40).
 pub fn heap_walk(
+    nt: win32_ntdll.NtdllState,
     h_heap: u64,
     entry_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if h_heap == 0 {
         set_last_error_raw(ERROR_INVALID_HANDLE)
-    } else if entry_va == 0 {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
-    } else {
-        set_last_error_raw(ERROR_CALL_NOT_IMPLEMENTED)
+        return 0
     }
-    0
+    if entry_va == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(prev_ptr) = guest_read_u64(entry_va) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    let .Some(info) = win32_ntdll.rtl_walk_heap(nt, h_heap, prev_ptr) else {
+        return 0
+    }
+    let cb_data: u32 = if info.requested_size > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        info.requested_size.to_u32()
+    }
+    let buf = std.bytes.Bytes.with_capacity(PROCESS_HEAP_ENTRY_SIZE)
+    buf.push_u64_le(info.ptr)
+    buf.push_u32_le(cb_data)
+    buf.push_byte(info.overhead)
+    buf.push_byte(0u8)
+    buf.push_u16_le(PROCESS_HEAP_ENTRY_BUSY)
+    for _ in 0u64..24u64 {
+        buf.push_byte(0u8)
+    }
+    if !guest_write_bytes(entry_va, buf.view_of()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
 }
 
 /// `IsWow64Process2(hProcess, pProcessMachine, pNativeMachine)`.

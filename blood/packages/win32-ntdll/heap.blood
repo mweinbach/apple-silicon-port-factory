@@ -224,3 +224,36 @@ pub fn rtl_validate_heap(
     }
     if heap.validate(ptr) { 1 } else { 0 }
 }
+
+/// Return the next live allocation in `heap_handle` after `prev_ptr` (`0` starts
+/// at the lowest-address live block). Sets the Win32 last error to
+/// `ERROR_NO_MORE_ITEMS` when enumeration completes, or the corresponding error
+/// code on failure.
+pub fn rtl_walk_heap(
+    state: NtdllState,
+    heap_handle: u64,
+    prev_ptr: u64,
+) -> Option<win32_rt_base.HeapBlockInfo> needs { port_guest_mem.GuestMemSys } {
+    let .Some(heap) = state.heaps.heaps.get_view(heap_handle) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    try {
+        match heap.walk_next(prev_ptr)? {
+            .Some(info) => .Some(info)
+            .None => {
+                win32_rt_base.tls_set_last_error(ERROR_NO_MORE_ITEMS)
+                .None
+            }
+        }
+    } catch {
+        win32_rt_base.HeapError.InvalidPointer => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            .None
+        }
+        e => {
+            win32_rt_base.tls_set_last_error(e.win32_code())
+            .None
+        }
+    }
+}

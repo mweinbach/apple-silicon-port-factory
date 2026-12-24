@@ -185,8 +185,14 @@ test "constants vertex formats sampler mapping and struct sizes" {
 }
 
 test "compile glsl reports honest unsupported" {
-    let glsl_450 = "#version 450 core\nvoid main() {}\n"
-    assert (try compile_glsl(glsl_450, .Vertex, false)) is .Err(.Unsupported { .. })
+    let glsl_460 = "#version 460 core\nvoid main() {}\n"
+    assert (try compile_glsl(glsl_460, .Vertex, false)) is .Err(.Unsupported { .. })
+    let glsl_450_vidx = "#version 450 core\nvoid main() { gl_Position = vec4(gl_VertexIndex); }\n"
+    let vidx_res = try compile_glsl(glsl_450_vidx, .Vertex, false)
+    match vidx_res {
+        .Err(.Unsupported { message }) => { assert message.contains("gl_VertexIndex") }
+        _ => { assert false }
+    }
     let glsl_dbl = "#version 410 core\nvoid main() { double d = 1.0; gl_Position = vec4(float(d)); }\n"
     assert (try compile_glsl(glsl_dbl, .Vertex, false)) is .Err(.Unsupported { .. })
     let glsl_img = "#version 430 core\nlayout(local_size_x = 1) in;\nuniform image2D u_img;\nvoid main() {}\n"
@@ -1206,6 +1212,10 @@ test "glsl to msl compiles live with xcrun metal 4.0 across vs fs cs and version
         // 6. Reserved MSL keyword escaping + bitwise + ternary + inverse.
         let fs_kw = "#version 330 core\nin vec2 half;\nout vec4 o;\nvoid main() {\n    mat2 m = mat2(2.0, 0.0, 0.0, 4.0);\n    mat2 im = inverse(m);\n    uint u = (1u << 2u) | (3u & 1u) ^ 1u;\n    vec2 r = im * half;\n    o = vec4(r, float(u) * 0.1, 1.0);\n}\n"
         let _ = assert_glsl_metal4("fs_kw", fs_kw, .Fragment)?
+
+        // 7. GLSL 450 core vertex shader with early return in an unbraced if.
+        let vs_450_ret = "#version 450 core\nlayout(location = 0) in vec2 pos;\nlayout(location = 0) out vec2 uv;\nvoid main() {\n    uv = pos;\n    gl_Position = vec4(pos, 0.0, 1.0);\n    if (gl_VertexID == 1) return;\n    gl_Position.w = 2.0;\n}\n"
+        let _ = assert_glsl_metal4("vs_450_ret", vs_450_ret, .Vertex)?
     }
 }
 

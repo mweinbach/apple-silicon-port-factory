@@ -3271,7 +3271,13 @@ priv fn dispatch_ext_opengl32(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.opengl32) }) {
         .Ready(s) => move s
-        .Init => win32_opengl32.OpenGl32State.new()
+        .Init => {
+            let init = win32_opengl32.OpenGl32State.new()
+            if with_meta(h, { mut m => m.gl_programmable }) {
+                init.set_programmable(true)
+            }
+            move init
+        }
         .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-opengl32" })
     }
     let args = win32_opengl32.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)

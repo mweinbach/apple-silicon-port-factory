@@ -94,6 +94,14 @@ pub struct HeapStats {
     pub mapped_bytes: u64 = 0
 }
 
+/// Snapshot of a single live allocation returned by `GuestHeap.walk_next`.
+@derive(Copy, Default, Eq, Show)
+pub struct HeapBlockInfo {
+    pub ptr: u64 = 0
+    pub requested_size: u64 = 0
+    pub overhead: u8 = 0
+}
+
 @derive(Copy, Eq, Show)
 priv struct FreeRange {
     offset: u64
@@ -784,4 +792,40 @@ pub fn GuestHeap.stats(h: GuestHeap) -> HeapStats {
 /// True after `GuestHeap.destroy` has been called.
 pub fn GuestHeap.is_destroyed(h: GuestHeap) -> bool {
     h.destroyed
+}
+
+/// Return the next live allocation in strictly ascending address order after
+/// `prev_ptr` (or the lowest-address live block when `prev_ptr == 0`).
+/// Returns `.None` when no further live blocks remain.
+pub fn GuestHeap.walk_next(
+    h: GuestHeap,
+    prev_ptr: u64,
+) -> Option<HeapBlockInfo> needs { port_guest_mem.GuestMemSys } fails { HeapError } {
+    if h.destroyed { fail .Destroyed }
+    if prev_ptr != 0 {
+        let .Some(prev_rec) = h.blocks.get_cloned(prev_ptr) else { fail .InvalidPointer }
+        if !check_header(prev_ptr, prev_rec) { fail .InvalidPointer }
+    }
+    let found = false
+    let best_ptr: u64 = 0
+    for key in h.blocks.keys_view() {
+        if key > prev_ptr && (!found || key < best_ptr) {
+            best_ptr = key
+            found = true
+        }
+    }
+    if !found { return .None }
+    let .Some(rec) = h.blocks.get_cloned(best_ptr) else { fail .InvalidPointer }
+    if !check_header(best_ptr, rec) { fail .InvalidPointer }
+    let raw_overhead = if rec.slot_len > rec.requested_size {
+        rec.slot_len - rec.requested_size
+    } else {
+        0
+    }
+    let overhead: u8 = if raw_overhead > 255 { 255u8 } else { raw_overhead.to_u8() }
+    .Some(HeapBlockInfo {
+        ptr: best_ptr
+        requested_size: rec.requested_size
+        overhead
+    })
 }
