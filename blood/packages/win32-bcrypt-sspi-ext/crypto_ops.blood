@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/bcrypt.rs and bcrypt/derivation.rs
+// (adapted from Wine 12.0-rc2 dlls/bcrypt/bcrypt_main.c, include/bcrypt.h,
+// and dlls/bcrypt/tests/bcrypt.c).
+// Copyright 2007 Francois Gouget, 2009 Henri Verbeet for CodeWeavers,
+// 2014 Bruno Jesus, and the Wine project authors.
+
+/// CNG key derivation (`BCryptDeriveKeyCapi`, `BCryptKeyDerivation`,
+/// `BCryptDeriveKey`), secret agreement (`BCryptSecretAgreement`,
+/// `BCryptDestroySecret`), asymmetric keypair/signing bridges
+/// (`BCryptGenerateKeyPair`, `BCryptFinalizeKeyPair`, `BCryptSignHash`),
+/// `BCryptFreeBuffer`, `BCryptGetFipsAlgorithmMode`, and enumeration
+/// (`BCryptEnumAlgorithms`, `BCryptEnumProviders`,
+/// `BCryptEnumRegisteredProviders`).
+///
+/// All real hashing, HMAC, PBKDF2, and secure-zero primitives delegate
+/// exclusively to `win32_bcrypt.BcryptAppleFfi` (Apple `CommonCrypto`).
+namespace win32_bcrypt_sspi_ext
+
+priv const MAX_KDF_OUTPUT: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_KDF_BUFFERS: u32 = 21u32
+priv const HKLM_FIPS_KEY_1: str = "System\\CurrentControlSet\\Control\\Lsa\\FIPSAlgorithmPolicy"
+priv const HKLM_FIPS_VAL_1: str = "Enabled"
+priv const HKLM_FIPS_KEY_2: str = "System\\CurrentControlSet\\Control\\Lsa"
+priv const HKLM_FIPS_VAL_2: str = "FIPSAlgorithmPolicy"
+
+// ---------------------------------------------------------------------------
+// Digest & curve metadata + `BcryptAppleFfi` wrappers
+// ---------------------------------------------------------------------------
+
+pub fn DigestKind.shim_id(d: DigestKind) -> i32 {
+    match d {
+        .Md5 => win32_bcrypt.SHIM_HASH_MD5
+        .Sha1 => win32_bcrypt.SHIM_HASH_SHA1
+        .Sha256 => win32_bcrypt.SHIM_HASH_SHA256
+        .Sha384 => win32_bcrypt.SHIM_HASH_SHA384
+        .Sha512 => win32_bcrypt.SHIM_HASH_SHA512
+    }
+}
+
+pub fn DigestKind.len(d: DigestKind) -> u64 {
+    match d {
+        .Md5 => 16u64
+        .Sha1 => 20u64
+        .Sha256 => 32u64
+        .Sha384 => 48u64
+        .Sha512 => 64u64
+    }
+}
+
+pub fn DigestKind.from_name(name: str) -> Option<DigestKind> {
+    if eq_ascii_ci(name, "MD5") { return .Some(.Md5) }
+    if eq_ascii_ci(name, "SHA1") { return .Some(.Sha1) }
+    if eq_ascii_ci(name, "SHA256") { return .Some(.Sha256) }
+    if eq_ascii_ci(name, "SHA384") { return .Some(.Sha384) }
+    if eq_ascii_ci(name, "SHA512") { return .Some(.Sha512) }
+    .None
+}
+
+pub fn EccCurve.bits(c: EccCurve) -> u32 {
+    match c {
+        .P256 => 256u32
+        .P384 => 384u32
+        .P521 => 521u32
+    }
+}
+
+pub fn EccCurve.from_bits(bits: u32) -> Option<EccCurve> {
+    match bits {
+        256u32 => .Some(.P256)
+        384u32 => .Some(.P384)
+        521u32 => .Some(.P521)
+        _ => .None
+    }
+}
+
+pub fn EccCurve.default_digest(c: EccCurve) -> DigestKind {
+    match c {
+        .P256 => .Sha256
+        .P384 => .Sha384
+        .P521 => .Sha512
+    }
+}
+
+priv fn shim_to_nt(rc: i32) -> i32 {
+    match rc {
+        win32_bcrypt.SHIM_OK => STATUS_SUCCESS
+        win32_bcrypt.SHIM_ERR_INVALID_PARAM => STATUS_INVALID_PARAMETER
+        win32_bcrypt.SHIM_ERR_INVALID_HANDLE => STATUS_INVALID_HANDLE
+        win32_bcrypt.SHIM_ERR_BUFFER_TOO_SMALL => STATUS_BUFFER_TOO_SMALL
+        win32_bcrypt.SHIM_ERR_NO_MEMORY => STATUS_NO_MEMORY
+        win32_bcrypt.SHIM_ERR_UNSUPPORTED => STATUS_NOT_SUPPORTED
+        win32_bcrypt.SHIM_ERR_DATA_ERROR => STATUS_DATA_ERROR
+        win32_bcrypt.SHIM_ERR_ALIGNMENT => STATUS_INVALID_BUFFER_SIZE
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+priv fn ffi_hash_create(
+    d: DigestKind,
+    is_hmac: bool,
+    reusable: bool,
+    key: [u8],
+) -> Result<u64, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let h: u64 = 0u64
+    let hm: i32 = if is_hmac { 1i32 } else { 0i32 }
+    let ru: i32 = if reusable { 1i32 } else { 0i32 }
+    let rc = if key.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        win32_bcrypt.BcryptAppleFfi.hash_create(d.shim_id(), hm, ru, dummy, 0u32, mut h)
+    } else {
+        win32_bcrypt.BcryptAppleFfi.hash_create(d.shim_id(), hm, ru, key, key.len().to_u32(), mut h)
+    }
+    if rc != win32_bcrypt.SHIM_OK { return .Err(shim_to_nt(rc)) }
+    .Ok(h)
+}
+
+priv fn ffi_hash_update(h: u64, data: [u8]) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    if data.is_empty() { return STATUS_SUCCESS }
+    let rc = win32_bcrypt.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
+    shim_to_nt(rc)
+}
+
+priv fn ffi_hash_finish(h: u64, d: DigestKind) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let out = zero_vec(d.len())
+    let rc = win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
+    if rc != win32_bcrypt.SHIM_OK { return .Err(shim_to_nt(rc)) }
+    .Ok(move out)
+}
+
+pub fn apple_hash(d: DigestKind, data: [u8]) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let empty: [u8; 0] = []
+    let h = match ffi_hash_create(d, false, false, empty) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let urc = ffi_hash_update(h, data)
+    if urc != STATUS_SUCCESS {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+        return .Err(urc)
+    }
+    let res = ffi_hash_finish(h, d)
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    res
+}
+
+pub fn apple_hmac(d: DigestKind, key: [u8], data: [u8]) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let h = match ffi_hash_create(d, true, false, key) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let urc = ffi_hash_update(h, data)
+    if urc != STATUS_SUCCESS {
+        let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+        return .Err(urc)
+    }
+    let res = ffi_hash_finish(h, d)
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    res
+}
+
+/// PBKDF2-HMAC via `BcryptAppleFfi.pbkdf2` (SHA-1/256/384/512) and RFC 2898
+/// iteration over reusable `BcryptAppleFfi` HMAC-MD5 for MD5.
+pub fn apple_pbkdf2(
+    d: DigestKind,
+    password: [u8],
+    salt: [u8],
+    rounds: u64,
+    out_len: u64,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if rounds == 0u64 || out_len == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if rounds > std.u32.MAX.to_u64() { return .Err(STATUS_NOT_SUPPORTED) }
+    if !(d is .Md5) {
+        let out = zero_vec(out_len)
+        let dummy_p: [u8; 1] = [0u8]
+        let dummy_s: [u8; 1] = [0u8]
+        let rc = if password.is_empty() && salt.is_empty() {
+            win32_bcrypt.BcryptAppleFfi.pbkdf2(d.shim_id(), dummy_p, 0u32, dummy_s, 0u32, rounds, mut out, out_len.to_u32())
+        } else if password.is_empty() {
+            win32_bcrypt.BcryptAppleFfi.pbkdf2(d.shim_id(), dummy_p, 0u32, salt, salt.len().to_u32(), rounds, mut out, out_len.to_u32())
+        } else if salt.is_empty() {
+            win32_bcrypt.BcryptAppleFfi.pbkdf2(d.shim_id(), password, password.len().to_u32(), dummy_s, 0u32, rounds, mut out, out_len.to_u32())
+        } else {
+            win32_bcrypt.BcryptAppleFfi.pbkdf2(d.shim_id(), password, password.len().to_u32(), salt, salt.len().to_u32(), rounds, mut out, out_len.to_u32())
+        }
+        if rc != win32_bcrypt.SHIM_OK { return .Err(shim_to_nt(rc)) }
+        return .Ok(move out)
+    }
+    // MD5 PBKDF2-HMAC using reusable CommonCrypto HMAC-MD5.
+    let h = match ffi_hash_create(.Md5, true, true, password) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let hlen = d.len()
+    let blocks = div_ceil64(out_len, hlen)
+    let out: Vec<u8> = Vec.with_capacity(blocks * hlen)
+    let err: i32 = STATUS_SUCCESS
+    for blk in 1u64..=blocks {
+        let seed: Vec<u8> = copy_u8_slice(salt)
+        push_u32_be(mut seed, blk.to_u32())
+        let urc = ffi_hash_update(h, seed.view_of())
+        if urc != STATUS_SUCCESS {
+            err = urc
+            break
+        }
+        let u = match ffi_hash_finish(h, .Md5) {
+            .Ok(v) => move v
+            .Err(e) => { err = e; break }
+        }
+        let acc = copy_u8_slice(u.view_of())
+        for _ in 1u64..rounds {
+            let urc2 = ffi_hash_update(h, u.view_of())
+            if urc2 != STATUS_SUCCESS {
+                err = urc2
+                break
+            }
+            let next_u = match ffi_hash_finish(h, .Md5) {
+                .Ok(v) => move v
+                .Err(e) => { err = e; break }
+            }
+            for j in 0u64..hlen {
+                acc[j] = acc[j] ^ next_u[j]
+            }
+            secure_wipe_vec(mut u)
+            u = move next_u
+        }
+        secure_wipe_vec(mut u)
+        if err != STATUS_SUCCESS {
+            secure_wipe_vec(mut acc)
+            break
+        }
+        extend_u8(mut out, acc.view_of())
+        secure_wipe_vec(mut acc)
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    if err != STATUS_SUCCESS {
+        secure_wipe_vec(mut out)
+        return .Err(err)
+    }
+    .Ok(truncate_vec_u8(move out, out_len))
+}
+
+priv fn truncate_vec_u8(move v: Vec<u8>, len: u64) -> Vec<u8> needs { win32_bcrypt.BcryptAppleFfi } {
+    if v.len() <= len { return move v }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(v[i])
+    }
+    secure_wipe_vec(mut v)
+    out
+}
+
+priv fn p_hash(
+    d: DigestKind,
+    secret: [u8],
+    seed: [u8],
+    out_len: u64,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if out_len == 0u64 { return .Ok([]) }
+    let out: Vec<u8> = Vec.with_capacity(out_len + d.len())
+    let a = match apple_hmac(d, secret, seed) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    while out.len() < out_len {
+        let msg: Vec<u8> = Vec.with_capacity(a.len() + seed.len())
+        extend_u8(mut msg, a.view_of())
+        extend_u8(mut msg, seed)
+        let chunk = match apple_hmac(d, secret, msg.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => {
+                secure_wipe_vec(mut msg)
+                secure_wipe_vec(mut a)
+                secure_wipe_vec(mut out)
+                return .Err(e)
+            }
+        }
+        secure_wipe_vec(mut msg)
+        extend_u8(mut out, chunk.view_of())
+        secure_wipe_vec(mut chunk)
+        if out.len() < out_len {
+            let next_a = match apple_hmac(d, secret, a.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    secure_wipe_vec(mut a)
+                    secure_wipe_vec(mut out)
+                    return .Err(e)
+                }
+            }
+            secure_wipe_vec(mut a)
+            a = move next_a
+        }
+    }
+    secure_wipe_vec(mut a)
+    .Ok(truncate_vec_u8(move out, out_len))
+}
+
+priv fn parse_digest_wbytes(data: [u8]) -> Result<DigestKind, i32> {
+    if data.is_empty() || data.len() > 32u64 || (data.len() % 2u64) != 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let use_len = data.len()
+    if data[use_len - 2u64] == 0u8 && data[use_len - 1u64] == 0u8 {
+        use_len -= 2u64
+    }
+    let .Some(name) = decode_utf16le_strict(data[0u64..use_len]) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    match DigestKind.from_name(name) {
+        .Some(d) => .Ok(d)
+        .None => .Err(STATUS_INVALID_PARAMETER)
+    }
+}
+
+priv fn capi_expand(
+    d: DigestKind,
+    move digest: Vec<u8>,
+    count: u64,
+    force: bool,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if count == 0u64 || count > digest.len() * 2u64 {
+        secure_wipe_vec(mut digest)
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if count > digest.len() || force {
+        let expanded: Vec<u8> = Vec.with_capacity(2u64 * digest.len())
+        let masks: [u8; 2] = [0x36u8, 0x5Cu8]
+        for m in 0u64..2u64 {
+            let block: Vec<u8> = Vec.with_capacity(64u64)
+            let mask = masks[m]
+            for i in 0u64..64u64 {
+                let db = if i < digest.len() { digest[i] } else { 0u8 }
+                block.push(mask ^ db)
+            }
+            let part = match apple_hash(d, block.view_of()) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    secure_wipe_vec(mut block)
+                    secure_wipe_vec(mut digest)
+                    secure_wipe_vec(mut expanded)
+                    return .Err(e)
+                }
+            }
+            secure_wipe_vec(mut block)
+            extend_u8(mut expanded, part.view_of())
+            secure_wipe_vec(mut part)
+        }
+        secure_wipe_vec(mut digest)
+        return .Ok(truncate_vec_u8(move expanded, count))
+    }
+    .Ok(truncate_vec_u8(move digest, count))
+}
+
+// ---------------------------------------------------------------------------
+// `BCryptKeyDerivation` parameter parsing & KDF engine
+// ---------------------------------------------------------------------------
+
+priv struct KdfParam {
+    pub kind: u32
+    pub data: Vec<u8>
+}
+
+priv struct KdfParams {
+    pub values: Vec<KdfParam>
+}
+
+priv fn kdf_params_get(p: KdfParams, kind: u32) -> Option<Vec<u8>> {
+    for i in 0u64..p.values.len() {
+        if p.values[i].kind == kind {
+            return .Some(copy_u8_slice(p.values[i].data.view_of()))
+        }
+    }
+    .None
+}
+
+priv fn kdf_params_has(p: KdfParams, kind: u32) -> bool {
+    for i in 0u64..p.values.len() {
+        if p.values[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn kdf_params_allow(p: KdfParams, allowed: [u32]) -> bool {
+    for i in 0u64..p.values.len() {
+        let k = p.values[i].kind
+        let ok = for a in allowed {
+            if a == k { break true }
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn kdf_params_wipe(mut p: KdfParams) needs { win32_bcrypt.BcryptAppleFfi } {
+    for i in 0u64..p.values.len() {
+        if !p.values[i].data.is_empty() {
+            win32_bcrypt.secure_zero(mut p.values[i].data)
+        }
+    }
+}
+
+priv fn read_kdf_params(raw: u64) -> Result<KdfParams, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost, win32_bcrypt.BcryptAppleFfi } {
+    let out = KdfParams { values: [] }
+    if raw == 0u64 { return .Ok(move out) }
+    if !guest_readable(raw, 16u64) { return .Err(STATUS_INVALID_PARAMETER) }
+    let version = port_guest_mem.GuestMemSys.rd_u32(raw)
+    let count = port_guest_mem.GuestMemSys.rd_u32(raw + 4u64)
+    let p_bufs = port_guest_mem.GuestMemSys.rd_u64(raw + 8u64)
+    if version != 0u32 || count > MAX_KDF_BUFFERS {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if count > 0u32 {
+        let arr_bytes = count.to_u64() * 16u64
+        if p_bufs == 0u64 || !guest_readable(p_bufs, arr_bytes) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    let total: u64 = 0u64
+    for i in 0u64..count.to_u64() {
+        let entry = p_bufs + i * 16u64
+        let cb = port_guest_mem.GuestMemSys.rd_u32(entry).to_u64()
+        let btype = port_guest_mem.GuestMemSys.rd_u32(entry + 4u64)
+        let pv = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+        let .Some(next_total) = checked_add64(total, cb) else {
+            kdf_params_wipe(mut out)
+            return .Err(STATUS_INVALID_BUFFER_SIZE)
+        }
+        total = next_total
+        if kdf_params_has(out, btype) || (cb != 0u64 && (pv == 0u64 || !guest_readable(pv, cb))) {
+            kdf_params_wipe(mut out)
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if total > MAX_KDF_OUTPUT {
+            kdf_params_wipe(mut out)
+            return .Err(STATUS_INVALID_BUFFER_SIZE)
+        }
+        let data = if cb == 0u64 {
+            []
+        } else {
+            let v = zero_vec(cb)
+            port_guest_mem.GuestMemSys.read_into(pv, mut v, cb)
+            move v
+        }
+        out.values.push(KdfParam { kind: btype, data: move data })
+    }
+    .Ok(move out)
+}
+
+pub fn kdf_key_set_property(
+    mut k: StoredKdfKey,
+    name: str,
+    data: [u8],
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    if !(k.algorithm is .Hkdf) { return STATUS_NOT_SUPPORTED }
+    if k.finalized { return STATUS_INVALID_PARAMETER }
+    if name == "HkdfHashAlgorithm" {
+        let .Ok(d) = parse_digest_wbytes(data) else { return STATUS_INVALID_PARAMETER }
+        k.digest = .Some(d)
+        return STATUS_SUCCESS
+    }
+    let .Some(d) = k.digest else { return STATUS_INVALID_PARAMETER }
+    if name == "HkdfSaltAndFinalize" {
+        let .Ok(prk) = apple_hmac(d, data, k.secret.view_of()) else {
+            return STATUS_UNSUCCESSFUL
+        }
+        secure_wipe_vec(mut k.secret)
+        k.secret = move prk
+        k.finalized = true
+        return STATUS_SUCCESS
+    }
+    if name == "HkdfPrkAndFinalize" && data.is_empty() {
+        k.finalized = true
+        return STATUS_SUCCESS
+    }
+    STATUS_INVALID_PARAMETER
+}
+
+priv fn kdf_derive(
+    alg: KdfAlgorithm,
+    secret: [u8],
+    hkdf_digest: Option<DigestKind>,
+    hkdf_finalized: bool,
+    params: KdfParams,
+    count: u64,
+    flags: u32,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    if flags != 0u32 && !((alg is .Capi) && flags == BCRYPT_CAPI_AES_FLAG) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    match alg {
+        .Pbkdf2 => {
+            let allow: [u32; 4] = [KDF_HASH_ALGORITHM, KDF_SALT, KDF_GENERIC, KDF_ITERATIONS]
+            if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+            let s1 = kdf_params_get(params, KDF_SALT)
+            let s2 = kdf_params_get(params, KDF_GENERIC)
+            let salt = match (s1, s2) {
+                (.Some(v), .None) => move v
+                (.None, .Some(v)) => move v
+                _ => return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let rounds: u64 = 10000u64
+            if kdf_params_get(params, KDF_ITERATIONS) is .Some(it) {
+                if it.len() != 8u64 { return .Err(STATUS_INVALID_PARAMETER) }
+                rounds = read_u64_le_slice(it.view_of(), 0u64)
+            }
+            if rounds == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+            if rounds > std.u32.MAX.to_u64() { return .Err(STATUS_NOT_SUPPORTED) }
+            let .Some(hb) = kdf_params_get(params, KDF_HASH_ALGORITHM) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let .Ok(d) = parse_digest_wbytes(hb.view_of()) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            apple_pbkdf2(d, secret, salt.view_of(), rounds, count)
+        }
+        .Capi => {
+            let allow: [u32; 1] = [KDF_HASH_ALGORITHM]
+            if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+            let .Some(hb) = kdf_params_get(params, KDF_HASH_ALGORITHM) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let .Ok(d) = parse_digest_wbytes(hb.view_of()) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let raw = match apple_hash(d, secret) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            capi_expand(d, move raw, count, flags != 0u32)
+        }
+        .Tls11 | .Tls12 => {
+            let allow: [u32; 3] = [KDF_HASH_ALGORITHM, KDF_TLS_PRF_LABEL, KDF_TLS_PRF_SEED]
+            if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+            let label = kdf_params_get(params, KDF_TLS_PRF_LABEL) ?? []
+            let .Some(seed_part) = kdf_params_get(params, KDF_TLS_PRF_SEED) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let seed: Vec<u8> = Vec.with_capacity(label.len() + seed_part.len())
+            extend_u8(mut seed, label.view_of())
+            extend_u8(mut seed, seed_part.view_of())
+            if alg is .Tls12 {
+                let .Some(hb) = kdf_params_get(params, KDF_HASH_ALGORITHM) else {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                let .Ok(d) = parse_digest_wbytes(hb.view_of()) else {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                return p_hash(d, secret, seed.view_of(), count)
+            }
+            let half = div_ceil64(secret.len(), 2u64)
+            let s1 = secret[0u64..half]
+            let s2 = secret[(secret.len() - half)..secret.len()]
+            let left = match p_hash(.Md5, s1, seed.view_of(), count) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let right = match p_hash(.Sha1, s2, seed.view_of(), count) {
+                .Ok(v) => move v
+                .Err(e) => { secure_wipe_vec(mut left); return .Err(e) }
+            }
+            for i in 0u64..left.len() {
+                left[i] = left[i] ^ right[i]
+            }
+            secure_wipe_vec(mut right)
+            .Ok(move left)
+        }
+        .Hkdf => {
+            let allow: [u32; 1] = [KDF_HKDF_INFO]
+            if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+            let .Some(d) = hkdf_digest else { return .Err(STATUS_INVALID_PARAMETER) }
+            if !hkdf_finalized || count > 255u64 * d.len() {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let info = kdf_params_get(params, KDF_HKDF_INFO) ?? []
+            let blocks = div_ceil64(count, d.len())
+            let out: Vec<u8> = Vec.with_capacity(blocks * d.len())
+            let prev: Vec<u8> = []
+            for idx in 1u64..=blocks {
+                let msg: Vec<u8> = Vec.with_capacity(prev.len() + info.len() + 1u64)
+                extend_u8(mut msg, prev.view_of())
+                extend_u8(mut msg, info.view_of())
+                msg.push(idx.to_u8())
+                let next_blk = match apple_hmac(d, secret, msg.view_of()) {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        secure_wipe_vec(mut msg)
+                        secure_wipe_vec(mut prev)
+                        secure_wipe_vec(mut out)
+                        return .Err(e)
+                    }
+                }
+                secure_wipe_vec(mut msg)
+                extend_u8(mut out, next_blk.view_of())
+                secure_wipe_vec(mut prev)
+                prev = move next_blk
+            }
+            secure_wipe_vec(mut prev)
+            .Ok(truncate_vec_u8(move out, count))
+        }
+        .Counter | .Concat => {
+            let .Some(hb) = kdf_params_get(params, KDF_HASH_ALGORITHM) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let .Ok(d) = parse_digest_wbytes(hb.view_of()) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            let is_counter = alg is .Counter
+            let fixed: Vec<u8> = if kdf_params_get(params, KDF_GENERIC) is .Some(all) {
+                let allow: [u32; 2] = [KDF_HASH_ALGORITHM, KDF_GENERIC]
+                if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+                move all
+            } else if is_counter {
+                let allow: [u32; 3] = [KDF_HASH_ALGORITHM, KDF_LABEL, KDF_CONTEXT]
+                if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(lbl) = kdf_params_get(params, KDF_LABEL) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(ctx) = kdf_params_get(params, KDF_CONTEXT) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let buf: Vec<u8> = Vec.with_capacity(lbl.len() + 1u64 + ctx.len())
+                extend_u8(mut buf, lbl.view_of())
+                buf.push(0u8)
+                extend_u8(mut buf, ctx.view_of())
+                move buf
+            } else {
+                let allow: [u32; 6] = [
+                    KDF_HASH_ALGORITHM, KDF_ALGORITHMID, KDF_PARTYUINFO,
+                    KDF_PARTYVINFO, KDF_SUPPPUBINFO, KDF_SUPPPRIVINFO,
+                ]
+                if !kdf_params_allow(params, allow) { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(aid) = kdf_params_get(params, KDF_ALGORITHMID) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(pu) = kdf_params_get(params, KDF_PARTYUINFO) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let .Some(pv) = kdf_params_get(params, KDF_PARTYVINFO) else { return .Err(STATUS_INVALID_PARAMETER) }
+                let spub = kdf_params_get(params, KDF_SUPPPUBINFO) ?? []
+                let spriv = kdf_params_get(params, KDF_SUPPPRIVINFO) ?? []
+                let buf: Vec<u8> = Vec.with_capacity(aid.len() + pu.len() + pv.len() + spub.len() + spriv.len())
+                extend_u8(mut buf, aid.view_of())
+                extend_u8(mut buf, pu.view_of())
+                extend_u8(mut buf, pv.view_of())
+                extend_u8(mut buf, spub.view_of())
+                extend_u8(mut buf, spriv.view_of())
+                move buf
+            }
+            let blocks = div_ceil64(count, d.len())
+            let out: Vec<u8> = Vec.with_capacity(blocks * d.len())
+            let bits = (count * 8u64).to_u32()
+            for idx in 1u64..=blocks {
+                let msg: Vec<u8> = if is_counter {
+                    let b: Vec<u8> = Vec.with_capacity(4u64 + fixed.len() + 4u64)
+                    push_u32_be(mut b, idx.to_u32())
+                    extend_u8(mut b, fixed.view_of())
+                    push_u32_be(mut b, bits)
+                    move b
+                } else {
+                    let b: Vec<u8> = Vec.with_capacity(4u64 + secret.len() + fixed.len())
+                    push_u32_be(mut b, idx.to_u32())
+                    extend_u8(mut b, secret)
+                    extend_u8(mut b, fixed.view_of())
+                    move b
+                }
+                let blk_res = if is_counter {
+                    apple_hmac(d, secret, msg.view_of())
+                } else {
+                    apple_hash(d, msg.view_of())
+                }
+                secure_wipe_vec(mut msg)
+                let blk = match blk_res {
+                    .Ok(v) => move v
+                    .Err(e) => {
+                        secure_wipe_vec(mut out)
+                        return .Err(e)
+                    }
+                }
+                extend_u8(mut out, blk.view_of())
+                secure_wipe_vec(mut blk)
+            }
+            .Ok(truncate_vec_u8(move out, count))
+        }
+    }
+}
+
+/// Classify a Windows 10+ CNG pseudo-handle or delegate to `BcryptSspiExtHost`.
+pub fn classify_alg_handle(h: u64) -> BcryptAlgClass needs { BcryptSspiExtHost } {
+    if h == 0u64 { return .Invalid }
+    match h {
+        0x0001u64 | 0x0011u64 | 0x0021u64 | 0x0031u64 | 0x0041u64 | 0x0051u64 | 0x0061u64 => .Hash
+        0x0091u64 | 0x00A1u64 | 0x00B1u64 | 0x00C1u64 | 0x00D1u64 | 0x0101u64 | 0x0111u64 | 0x0121u64 | 0x0131u64 => .Hash
+        0x0071u64 | 0x01F1u64 | 0x0201u64 | 0x0211u64 | 0x0251u64 | 0x0261u64 | 0x0271u64 => .Symmetric(false)
+        0x0141u64 | 0x0151u64 | 0x0161u64 | 0x0171u64 | 0x0181u64 | 0x0191u64 => .Symmetric(true)
+        0x01A1u64 | 0x01B1u64 | 0x01C1u64 | 0x01D1u64 | 0x01E1u64 => .Symmetric(true)
+        0x0081u64 => .Rng
+        0x00E1u64 | 0x0311u64 => .Rsa
+        0x00F1u64 => .Ecdsa(.None)
+        0x0291u64 => .Ecdh(.None)
+        0x02A1u64 => .Ecdh(.Some(.P256))
+        0x02B1u64 => .Ecdh(.Some(.P384))
+        0x02C1u64 => .Ecdh(.Some(.P521))
+        0x02E1u64 => .Ecdsa(.Some(.P256))
+        0x02F1u64 => .Ecdsa(.Some(.P384))
+        0x0301u64 => .Ecdsa(.Some(.P521))
+        0x0321u64 => .Derivation(.Capi)
+        0x0331u64 => .Derivation(.Pbkdf2)
+        0x0341u64 => .Derivation(.Counter)
+        0x0351u64 => .Derivation(.Concat)
+        0x0361u64 => .Derivation(.Tls11)
+        0x0371u64 => .Derivation(.Tls12)
+        0x0391u64 => .Derivation(.Hkdf)
+        _ => BcryptSspiExtHost.bcrypt_classify_alg(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported `bcrypt.dll` crypto / KDF / utility entry points
+// ---------------------------------------------------------------------------
+
+pub fn op_bcrypt_derive_key_capi(
+    h_hash: u64,
+    target: u64,
+    out: u64,
+    count: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    if h_hash == 0u64 { return STATUS_INVALID_HANDLE }
+    let peek = BcryptSspiExtHost.bcrypt_peek_capi_hash(h_hash)
+    if flags != 0u32 || out == 0u64 || count == 0u32 {
+        return if peek.is_none() { STATUS_INVALID_HANDLE } else { STATUS_INVALID_PARAMETER }
+    }
+    let .Some(dlen) = peek else { return STATUS_INVALID_HANDLE }
+    let count64 = count.to_u64()
+    if count64 > 2u64 * dlen.to_u64() || !guest_writable(out, count64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let expand = match target {
+        0u64 | 0x6601u64 | 0x6602u64 | 0x6801u64 => false
+        0x6603u64 | 0x6609u64 | 0x660Eu64 | 0x660Fu64 | 0x6610u64 | 0x6611u64 => true
+        _ => match classify_alg_handle(target) {
+            .Invalid => return STATUS_INVALID_HANDLE
+            .Symmetric(exp) => exp
+            _ => return STATUS_NOT_SUPPORTED
+        }
+    }
+    let consumed = BcryptSspiExtHost.bcrypt_consume_capi_hash(h_hash)
+    let (digest, raw) = match consumed {
+        .Ready { digest, bytes } => (digest, move bytes)
+        .InvalidHandle => return STATUS_INVALID_HANDLE
+        .NotSupported => return STATUS_NOT_SUPPORTED
+    }
+    let force = expand && (digest is .Md5 | .Sha1)
+    let value = match capi_expand(digest, move raw, count64, force) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    port_guest_mem.GuestMemSys.write_from(out, value, value.len())
+    secure_wipe_vec(mut value)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_key_derivation(
+    st: BcryptSspiExtState,
+    h_key: u64,
+    desc: u64,
+    out: u64,
+    count: u32,
+    result_ptr: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    if h_key == 0u64 { return STATUS_INVALID_PARAMETER }
+    let (alg, secret, hkdf_d, hkdf_fin) = if st.kdf_keys.get_view(h_key) is .Some(v) {
+        (v.algorithm, copy_u8_slice(v.secret.view_of()), v.digest, v.finalized)
+    } else {
+        match BcryptSspiExtHost.bcrypt_lookup_kdf_key(h_key) {
+            .Found(k) => (k.algorithm, move k.secret, k.digest, k.finalized)
+            .NotKdf => return STATUS_NOT_SUPPORTED
+            .NotFound => return STATUS_INVALID_PARAMETER
+        }
+    }
+    let count64 = count.to_u64()
+    if out == 0u64
+        || count == 0u32
+        || result_ptr == 0u64
+        || spans_overlap(result_ptr, 4u64, out, count64)
+        || !guest_writable(result_ptr, 4u64)
+        || !guest_writable(out, count64)
+    {
+        secure_wipe_vec(mut secret)
+        return STATUS_INVALID_PARAMETER
+    }
+    if count64 > MAX_KDF_OUTPUT {
+        secure_wipe_vec(mut secret)
+        return STATUS_INVALID_BUFFER_SIZE
+    }
+    let params = match read_kdf_params(desc) {
+        .Ok(p) => move p
+        .Err(e) => {
+            secure_wipe_vec(mut secret)
+            return e
+        }
+    }
+    let derived = kdf_derive(alg, secret.view_of(), hkdf_d, hkdf_fin, params, count64, flags)
+    secure_wipe_vec(mut secret)
+    kdf_params_wipe(mut params)
+    let value = match derived {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    port_guest_mem.GuestMemSys.write_from(out, value, value.len())
+    secure_wipe_vec(mut value)
+    port_guest_mem.GuestMemSys.wr_u32(result_ptr, count)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_secret_agreement(
+    mut st: BcryptSspiExtState,
+    h_priv: u64,
+    h_pub: u64,
+    ph_secret: u64,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost, win32_bcrypt.BcryptAppleFfi } {
+    if ph_secret != 0u64 && guest_writable(ph_secret, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(ph_secret, 0u64)
+    }
+    if ph_secret == 0u64 || !guest_writable(ph_secret, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if h_priv == 0u64 || h_pub == 0u64 {
+        return STATUS_INVALID_HANDLE
+    }
+    match BcryptSspiExtHost.bcrypt_ecdh_agree(h_priv, h_pub) {
+        .Agreed { curve, secret } => {
+            let s = move secret
+            let handle = st.insert_secret(curve, s.view_of())
+            secure_wipe_vec(mut s)
+            if handle == 0u64 { return STATUS_NO_MEMORY }
+            port_guest_mem.GuestMemSys.wr_u64(ph_secret, handle)
+            STATUS_SUCCESS
+        }
+        .Error(e) => e
+    }
+}
+
+pub fn op_bcrypt_destroy_secret(
+    mut st: BcryptSspiExtState,
+    h_secret: u64,
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    let .Some(entry) = st.secrets.remove(h_secret) else { return STATUS_INVALID_HANDLE }
+    let s = move entry.secret
+    secure_wipe_vec(mut s)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_derive_key(
+    st: BcryptSspiExtState,
+    h_secret: u64,
+    pwsz_kdf: u64,
+    p_param_list: u64,
+    pb_derived_key: u64,
+    cb_derived_key: u32,
+    pcb_result: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    let .Some(sv) = st.secrets.get_view(h_secret) else { return STATUS_INVALID_HANDLE }
+    let curve = sv.curve
+    let secret = copy_u8_slice(sv.secret.view_of())
+    if pwsz_kdf == 0u64 || pcb_result == 0u64 || !guest_writable(pcb_result, 4u64) {
+        secure_wipe_vec(mut secret)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Ok(kdf) = read_cng_identifier(pwsz_kdf) else {
+        secure_wipe_vec(mut secret)
+        return STATUS_INVALID_PARAMETER
+    }
+
+    let hash_alg: Option<DigestKind> = .None
+    let prepend: Vec<u8> = []
+    let append: Vec<u8> = []
+    let hmac_key: Option<Vec<u8>> = .None
+    let tls_label: Vec<u8> = []
+    let tls_seed: Vec<u8> = []
+    let tls_protocol: Option<u32> = .None
+    let alg_id: Vec<u8> = []
+    let party_u: Vec<u8> = []
+    let party_v: Vec<u8> = []
+    let supp_pub: Vec<u8> = []
+    let supp_priv: Vec<u8> = []
+    let parse_err: i32 = STATUS_SUCCESS
+
+    if p_param_list != 0u64 {
+        if !guest_readable(p_param_list, 16u64) {
+            parse_err = STATUS_INVALID_PARAMETER
+        } else {
+            let count = port_guest_mem.GuestMemSys.rd_u32(p_param_list + 4u64)
+            let p_bufs = port_guest_mem.GuestMemSys.rd_u64(p_param_list + 8u64)
+            let arr_bytes = count.to_u64() * 16u64
+            if count > 0u32 && (p_bufs == 0u64 || !guest_readable(p_bufs, arr_bytes)) {
+                parse_err = STATUS_INVALID_PARAMETER
+            } else {
+                for i in 0u64..count.to_u64() {
+                    let entry = p_bufs + i * 16u64
+                    let cb = port_guest_mem.GuestMemSys.rd_u32(entry).to_u64()
+                    let btype = port_guest_mem.GuestMemSys.rd_u32(entry + 4u64)
+                    let pv = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+                    let slice = if cb == 0u64 {
+                        []
+                    } else if pv == 0u64 || !guest_readable(pv, cb) {
+                        parse_err = STATUS_INVALID_PARAMETER
+                        break
+                    } else {
+                        let v = zero_vec(cb)
+                        port_guest_mem.GuestMemSys.read_into(pv, mut v, cb)
+                        move v
+                    }
+                    match btype {
+                        KDF_HASH_ALGORITHM => {
+                            if slice.len() >= 2u64 && (slice.len() % 2u64) == 0u64 {
+                                let .Ok(d) = parse_digest_wbytes(slice.view_of()) else {
+                                    parse_err = STATUS_NOT_SUPPORTED
+                                    break
+                                }
+                                hash_alg = .Some(d)
+                            }
+                        }
+                        KDF_SECRET_PREPEND => extend_u8(mut prepend, slice.view_of())
+                        KDF_SECRET_APPEND => extend_u8(mut append, slice.view_of())
+                        KDF_HMAC_KEY => hmac_key = .Some(move slice)
+                        KDF_TLS_PRF_LABEL => tls_label = move slice
+                        KDF_TLS_PRF_SEED => tls_seed = move slice
+                        KDF_TLS_PRF_PROTOCOL => {
+                            if slice.len() < 4u64 {
+                                parse_err = STATUS_INVALID_PARAMETER
+                                break
+                            }
+                            tls_protocol = .Some(read_u32_le_slice(slice.view_of(), 0u64))
+                        }
+                        KDF_ALGORITHMID => alg_id = move slice
+                        KDF_PARTYUINFO => party_u = move slice
+                        KDF_PARTYVINFO => party_v = move slice
+                        KDF_SUPPPUBINFO => supp_pub = move slice
+                        KDF_SUPPPRIVINFO => supp_priv = move slice
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if parse_err != STATUS_SUCCESS {
+        secure_wipe_vec(mut secret)
+        return parse_err
+    }
+
+    let derived_res: Result<Vec<u8>, i32> = if kdf == "TRUNCATE" {
+        let rev: Vec<u8> = Vec.with_capacity(secret.len())
+        let i = secret.len()
+        while i > 0u64 {
+            i -= 1u64
+            rev.push(secret[i])
+        }
+        .Ok(move rev)
+    } else if kdf == "HASH" {
+        let d = hash_alg ?? .Sha1
+        let msg: Vec<u8> = Vec.with_capacity(prepend.len() + secret.len() + append.len())
+        extend_u8(mut msg, prepend.view_of())
+        extend_u8(mut msg, secret.view_of())
+        extend_u8(mut msg, append.view_of())
+        let r = apple_hash(d, msg.view_of())
+        secure_wipe_vec(mut msg)
+        r
+    } else if kdf == "HMAC" {
+        let d = hash_alg ?? .Sha1
+        let msg: Vec<u8> = Vec.with_capacity(prepend.len() + secret.len() + append.len())
+        extend_u8(mut msg, prepend.view_of())
+        extend_u8(mut msg, secret.view_of())
+        extend_u8(mut msg, append.view_of())
+        let r = if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) != 0u32 {
+            apple_hmac(d, secret.view_of(), msg.view_of())
+        } else if hmac_key is .Some(hk) {
+            apple_hmac(d, hk.view_of(), msg.view_of())
+        } else {
+            .Err(STATUS_INVALID_PARAMETER)
+        }
+        secure_wipe_vec(mut msg)
+        r
+    } else if kdf == "TLS_PRF" {
+        let want = if pb_derived_key == 0u64 { 48u64 } else { cb_derived_key.to_u64() }
+        let seed: Vec<u8> = Vec.with_capacity(tls_label.len() + tls_seed.len())
+        extend_u8(mut seed, tls_label.view_of())
+        extend_u8(mut seed, tls_seed.view_of())
+        match tls_protocol {
+            .Some(0x0303u32) => p_hash(hash_alg ?? .Sha256, secret.view_of(), seed.view_of(), want)
+            .Some(0x0301u32) | .Some(0x0302u32) | .None => {
+                if hash_alg is .Some(d) {
+                    p_hash(d, secret.view_of(), seed.view_of(), want)
+                } else {
+                    let half = div_ceil64(secret.len(), 2u64)
+                    let s1 = secret[0u64..half]
+                    let s2 = secret[(secret.len() - half)..secret.len()]
+                    match p_hash(.Md5, s1, seed.view_of(), want) {
+                        .Err(e) => .Err(e)
+                        .Ok(left) => match p_hash(.Sha1, s2, seed.view_of(), want) {
+                            .Err(e) => { secure_wipe_vec(mut left); .Err(e) }
+                            .Ok(right) => {
+                                let out_l = move left
+                                let out_r = move right
+                                for j in 0u64..out_l.len() {
+                                    out_l[j] = out_l[j] ^ out_r[j]
+                                }
+                                secure_wipe_vec(mut out_r)
+                                .Ok(move out_l)
+                            }
+                        }
+                    }
+                }
+            }
+            .Some(_) => .Err(STATUS_NOT_SUPPORTED)
+        }
+    } else if kdf == "SP800_56A_CONCAT" {
+        let d = hash_alg ?? curve.default_digest()
+        let want = if pb_derived_key == 0u64 { d.len() } else { cb_derived_key.to_u64() }
+        let reps = div_ceil64(want, d.len())
+        let out: Vec<u8> = Vec.with_capacity(reps * d.len())
+        let err: i32 = STATUS_SUCCESS
+        for ctr in 1u64..=reps {
+            let msg: Vec<u8> = []
+            push_u32_be(mut msg, ctr.to_u32())
+            extend_u8(mut msg, secret.view_of())
+            extend_u8(mut msg, alg_id.view_of())
+            extend_u8(mut msg, party_u.view_of())
+            extend_u8(mut msg, party_v.view_of())
+            extend_u8(mut msg, supp_pub.view_of())
+            extend_u8(mut msg, supp_priv.view_of())
+            match apple_hash(d, msg.view_of()) {
+                .Ok(blk) => {
+                    let b = move blk
+                    extend_u8(mut out, b.view_of())
+                    secure_wipe_vec(mut b)
+                }
+                .Err(e) => { err = e; secure_wipe_vec(mut msg); break }
+            }
+            secure_wipe_vec(mut msg)
+        }
+        if err != STATUS_SUCCESS {
+            secure_wipe_vec(mut out)
+            .Err(err)
+        } else {
+            .Ok(truncate_vec_u8(move out, want))
+        }
+    } else {
+        .Err(STATUS_NOT_SUPPORTED)
+    }
+
+    secure_wipe_vec(mut secret)
+    secure_wipe_vec(mut prepend)
+    secure_wipe_vec(mut append)
+    let old_hk = std.mem.replace(mut hmac_key, .None)
+    if old_hk is .Some(hk) {
+        let mhk = move hk
+        secure_wipe_vec(mut mhk)
+    }
+
+    let derived = match derived_res {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if pb_derived_key == 0u64 {
+        let n = derived.len().to_u32()
+        secure_wipe_vec(mut derived)
+        port_guest_mem.GuestMemSys.wr_u32(pcb_result, n)
+        return STATUS_SUCCESS
+    }
+    let copy_len = std.num.min(derived.len(), cb_derived_key.to_u64())
+    if copy_len > 0u64 {
+        if !guest_writable(pb_derived_key, copy_len) {
+            secure_wipe_vec(mut derived)
+            return STATUS_INVALID_PARAMETER
+        }
+        port_guest_mem.GuestMemSys.write_from(pb_derived_key, derived[0u64..copy_len], copy_len)
+    }
+    secure_wipe_vec(mut derived)
+    port_guest_mem.GuestMemSys.wr_u32(pcb_result, copy_len.to_u32())
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_generate_key_pair(
+    h_alg: u64,
+    ph_key: u64,
+    length: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if ph_key != 0u64 && guest_writable(ph_key, 8u64) {
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, 0u64)
+    }
+    let cls = classify_alg_handle(h_alg)
+    if cls is .Invalid { return STATUS_INVALID_HANDLE }
+    if ph_key == 0u64 || !guest_writable(ph_key, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    match cls {
+        .Rsa => {
+            if length < 1024u32 || length > 4096u32 || (length % 64u32) != 0u32 {
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+        .Ecdsa(c) | .Ecdh(c) => {
+            if c is .Some(curve) {
+                if length != 0u32 && length != curve.bits() {
+                    return STATUS_INVALID_PARAMETER
+                }
+            } else if length != 0u32 && EccCurve.from_bits(length).is_none() {
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+        _ => return STATUS_NOT_SUPPORTED
+    }
+    let res = BcryptSspiExtHost.bcrypt_generate_key_pair(cls, length, flags)
+    if res.status == STATUS_SUCCESS {
+        port_guest_mem.GuestMemSys.wr_u64(ph_key, res.handle)
+    }
+    res.status
+}
+
+pub fn op_bcrypt_finalize_key_pair(h_key: u64, flags: u32) -> i32 needs { BcryptSspiExtHost } {
+    if h_key == 0u64 { return STATUS_INVALID_HANDLE }
+    BcryptSspiExtHost.bcrypt_finalize_key_pair(h_key, flags)
+}
+
+priv fn parse_sign_padding(
+    padding: u64,
+    flags: u32,
+    hash_len: u64,
+) -> Result<HostSignPadding, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if padding == 0u64 && flags == 0u32 {
+        return .Ok(.None)
+    }
+    let optional_oid = (flags & win32_bcrypt.BCRYPT_PAD_PKCS1_OPTIONAL_HASH_OID) != 0u32
+    let pad_flags = flags & (std.u32.MAX ^ win32_bcrypt.BCRYPT_PAD_PKCS1_OPTIONAL_HASH_OID)
+    let digest: Option<DigestKind> = if padding == 0u64 {
+        .None
+    } else {
+        let .Some(alg_ptr) = guest_rd_u64(padding) else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if alg_ptr == 0u64 {
+            .None
+        } else {
+            let .Ok(name) = read_cng_identifier(alg_ptr) else {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            match DigestKind.from_name(name) {
+                .Some(d) => .Some(d)
+                .None => return .Err(STATUS_NOT_SUPPORTED)
+            }
+        }
+    }
+    if digest is .Some(d) && d.len() != hash_len {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if pad_flags == win32_bcrypt.BCRYPT_PAD_PSS {
+        let .Some(d) = digest else { return .Err(STATUS_INVALID_PARAMETER) }
+        if optional_oid || padding == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        let .Some(salt) = guest_rd_u32(padding + 8u64) else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        return .Ok(.Pss { digest: d, salt_len: salt })
+    }
+    if pad_flags == win32_bcrypt.BCRYPT_PAD_PKCS1 || (pad_flags == 0u32 && optional_oid) {
+        return .Ok(.Pkcs1 { digest, optional_oid })
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+pub fn op_bcrypt_sign_hash(
+    h_key: u64,
+    padding: u64,
+    input: u64,
+    input_len: u32,
+    output: u64,
+    output_len: u32,
+    result_len: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if result_len == 0u64 || input == 0u64 || input_len == 0u32 || !guest_writable(result_len, 4u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if h_key == 0u64 { return STATUS_INVALID_HANDLE }
+    let in_len = input_len.to_u64()
+    let .Some(digest) = guest_read_bytes(input, in_len) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let parsed_pad = if output == 0u64 {
+        HostSignPadding.None
+    } else {
+        match parse_sign_padding(padding, flags, in_len) {
+            .Ok(p) => p
+            .Err(e) => return e
+        }
+    }
+    match BcryptSspiExtHost.bcrypt_sign_hash(h_key, parsed_pad, digest.view_of(), output == 0u64, output_len, flags) {
+        .SizeOnly { needed } => {
+            port_guest_mem.GuestMemSys.wr_u32(result_len, needed)
+            if output == 0u64 { STATUS_SUCCESS } else { STATUS_BUFFER_TOO_SMALL }
+        }
+        .Signed { bytes } => {
+            if output == 0u64 {
+                port_guest_mem.GuestMemSys.wr_u32(result_len, bytes.len().to_u32())
+                return STATUS_SUCCESS
+            }
+            if output_len.to_u64() < bytes.len() {
+                port_guest_mem.GuestMemSys.wr_u32(result_len, bytes.len().to_u32())
+                return STATUS_BUFFER_TOO_SMALL
+            }
+            if !guest_write_bytes(output, bytes.view_of()) {
+                return STATUS_INVALID_PARAMETER
+            }
+            port_guest_mem.GuestMemSys.wr_u32(result_len, bytes.len().to_u32())
+            STATUS_SUCCESS
+        }
+        .Error(e) => e
+    }
+}
+
+pub fn op_bcrypt_free_buffer(
+    mut st: BcryptSspiExtState,
+    buf: u64,
+) needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    free_provider_buffer(mut st, buf)
+}
+
+/// Guest Windows FIPS registry policy setting (not a certification claim).
+pub fn op_bcrypt_get_fips_algorithm_mode(
+    enabled_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if enabled_ptr == 0u64 || !guest_writable(enabled_ptr, 1u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let mode: u8 = 0u8
+    match BcryptSspiExtHost.reg_get_hklm_dword(HKLM_FIPS_KEY_1, HKLM_FIPS_VAL_1) {
+        .Value(v) => mode = if v != 0u32 { 1u8 } else { 0u8 }
+        .NotFound => match BcryptSspiExtHost.reg_get_hklm_dword(HKLM_FIPS_KEY_2, HKLM_FIPS_VAL_2) {
+            .Value(v) => mode = if v != 0u32 { 1u8 } else { 0u8 }
+            .NotFound => {}
+            .AccessDenied => return STATUS_ACCESS_DENIED
+            .DataError => return STATUS_DATA_ERROR
+        }
+        .AccessDenied => return STATUS_ACCESS_DENIED
+        .DataError => return STATUS_DATA_ERROR
+    }
+    port_guest_mem.GuestMemSys.wr_u8(enabled_ptr, mode)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_enum_algorithms(
+    mut st: BcryptSspiExtState,
+    operations: u32,
+    count_ptr: u64,
+    out_ptr: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if count_ptr == 0u64
+        || out_ptr == 0u64
+        || spans_overlap(out_ptr, 8u64, count_ptr, 4u64)
+        || (operations & (std.u32.MAX ^ 0x7Fu32)) != 0u32
+        || flags != 0u32
+        || !guest_writable(count_ptr, 4u64)
+        || !guest_writable(out_ptr, 8u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let all = collect_cng_algorithms()
+    let selected: Vec<CngAlgInfo> = []
+    for cls in 1u32..=7u32 {
+        let bit = 1u32 << (cls - 1u32)
+        if operations != 0u32 && (operations & bit) == 0u32 { continue }
+        for i in 0u64..all.len() {
+            if all[i].interface_class == cls {
+                selected.push(CngAlgInfo { name: all[i].name.clone(), interface_class: cls })
+            }
+        }
+    }
+    let header_len = selected.len() * 16u64
+    let r = Reply.new(header_len)
+    for i in 0u64..selected.len() {
+        let off = i * 16u64
+        r.string(off, selected[i].name)
+        r.ulong(off + 8u64, selected[i].interface_class)
+        r.ulong(off + 12u64, 0u32)
+    }
+    let alloc_len = if r.bytes.is_empty() { 1u64 } else { r.bytes.len() }
+    let .Some(buf) = alloc_provider_buffer(mut st, alloc_len, true) else {
+        return STATUS_NO_MEMORY
+    }
+    if !r.bytes.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(buf, r.bytes, r.bytes.len())
+        for pair in r.pointers {
+            port_guest_mem.GuestMemSys.wr_u64(buf + pair.0, buf + pair.1)
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_ptr, selected.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, buf)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_enum_providers(
+    mut st: BcryptSspiExtState,
+    alg_ptr: u64,
+    count_ptr: u64,
+    out_ptr: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if alg_ptr == 0u64
+        || count_ptr == 0u64
+        || out_ptr == 0u64
+        || spans_overlap(out_ptr, 8u64, count_ptr, 4u64)
+        || flags != 0u32
+        || !guest_writable(count_ptr, 4u64)
+        || !guest_writable(out_ptr, 8u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(id) = read_name_z_pagewise(alg_ptr, true, 512u64) else {
+        return STATUS_NOT_FOUND
+    }
+    let all = collect_cng_algorithms()
+    let found = eq_ascii_ci(id, "FIPS186DSARNG")
+    if !found {
+        for i in 0u64..all.len() {
+            if eq_ascii_ci(all[i].name, id) { found = true; break }
+        }
+    }
+    if !found { return STATUS_NOT_FOUND }
+    let names: Vec<str> = [MS_PRIMITIVE_PROVIDER.clone()]
+    for i in 0u64..st.registrations.len() {
+        if reg_supports_primitive(st.registrations[i], id) {
+            names.push(st.registrations[i].name.clone())
+        }
+    }
+    let header_len = names.len() * 8u64
+    let r = Reply.new(header_len)
+    for i in 0u64..names.len() {
+        r.string(i * 8u64, names[i])
+    }
+    let .Some(buf) = alloc_provider_buffer(mut st, r.bytes.len(), false) else {
+        return STATUS_NO_MEMORY
+    }
+    port_guest_mem.GuestMemSys.write_from(buf, r.bytes, r.bytes.len())
+    for pair in r.pointers {
+        port_guest_mem.GuestMemSys.wr_u64(buf + pair.0, buf + pair.1)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_ptr, names.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, buf)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_enum_registered_providers(
+    mut st: BcryptSspiExtState,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let providers: Vec<str> = [MS_PRIMITIVE_PROVIDER.clone(), MS_KEY_STORAGE_PROVIDER.clone()]
+    if !BcryptSspiExtHost.schannel_suite_names().is_empty() {
+        providers.push(MS_SCHANNEL_PROVIDER.clone())
+    }
+    for i in 0u64..st.registrations.len() {
+        providers.push(st.registrations[i].name.clone())
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(providers.view_of()))
+}

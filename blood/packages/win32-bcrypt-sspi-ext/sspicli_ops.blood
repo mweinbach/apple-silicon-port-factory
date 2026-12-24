@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/sspicli.rs and
+// crates/win32-rt/src/misc/sspicli/{call553,ex2568,retail,target550}.rs
+// (cross-checked against Wine 12.0-rc2 dlls/sspicli/sspicli.spec).
+// Copyright 2016 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// `sspicli.dll`-only helper exports (7 local `.FnPtr` exports):
+/// `CredMarshalTargetInfo`, `CredUnmarshalTargetInfo`,
+/// `SeciAllocateAndSetCallFlags`, `SeciAllocateAndSetIPAddress`,
+/// `SeciFreeCallContext`, `SspiGetComputerNameForSPN`, and
+/// `SspiUnmarshalAuthIdentityInternal`.
+namespace win32_bcrypt_sspi_ext
+
+// -- `Seci*` call-context TLS constants --
+priv const SECI_ADDRESS_SIZE: u64 = 0x20u64
+priv const SECI_RECORD_SIZE: u64 = 0x30u64
+
+// -- `SspiUnmarshalAuthIdentityInternal` constants --
+priv const EX2_HEADER: u64 = 48u64
+priv const EX2_MAX_BYTES: u64 = 0xFFF7u64
+
+// -- `SspiGetComputerNameForSPN` constants --
+priv const MAX_SPN_WCHARS: u64 = 65536u64
+priv const LOCALHOST_ALLOC_BYTES: u64 = 0x16u64
+
+// -- `CredMarshalTargetInfo` / `CredUnmarshalTargetInfo` constants --
+priv const TARGET_MAGIC: u32 = 0x9185_6535u32
+priv const TARGET_INFO_BYTES: u64 = 0x48u64
+priv const WIRE_HEADER_BYTES: u64 = 0x1Cu64
+priv const WIRE_HEADER_ENCODED: u64 = 76u64
+priv const WIRE_TRAILER_ENCODED: u64 = 12u64
+priv const UNMARSHAL_BASE_ALLOC: u64 = 0x56u64
+priv const MAX_UNMARSHAL_ALLOC: u64 = 0x1A4Eu64
+priv const MAX_CRED_TYPES: u64 = 0x3EFu64
+priv const MAX_MARSHAL_TYPES: u64 = 4096u64
+priv const MAX_TARGET_NAME_UNITS: u64 = 0x8000u64
+
+priv const SIX_BIT_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#-"
+
+// ---------------------------------------------------------------------------
+// `SeciAllocateAndSetCallFlags` / `SeciAllocateAndSetIPAddress` / `SeciFreeCallContext`
+// ---------------------------------------------------------------------------
+
+priv fn ensure_seci_tls_slot(mut st: BcryptSspiExtState) -> Option<u32> needs { BcryptSspiExtHost } {
+    if st.seci_tls_slot is .Some(slot) { return .Some(slot) }
+    let slot = BcryptSspiExtHost.guest_tls_alloc()?
+    st.seci_tls_slot = .Some(slot)
+    .Some(slot)
+}
+
+priv fn seci_update(
+    mut st: BcryptSspiExtState,
+    offset: u64,
+    payload: [u8],
+    allocated_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(allocated_ptr, 4u64) { return SEC_E_INVALID_PARAMETER }
+    port_guest_mem.GuestMemSys.wr_u32(allocated_ptr, 0u32)
+    let .Some(slot) = ensure_seci_tls_slot(mut st) else {
+        win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    let tid = BcryptSspiExtHost.current_thread_id()
+    let owned = st.seci_records.lookup(tid) ?? 0u64
+    let .Some(cur_tls) = BcryptSspiExtHost.guest_tls_get(slot) else {
+        return SEC_E_INVALID_PARAMETER
+    }
+    if cur_tls != owned { return SEC_E_INVALID_PARAMETER }
+    let rec_va = owned
+    if rec_va == 0u64 {
+        let .Some(va) = alloc_seci_record(mut st, SECI_RECORD_SIZE) else {
+            win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return SEC_E_INSUFFICIENT_MEMORY
+        }
+        if !BcryptSspiExtHost.guest_tls_set(slot, va) {
+            free_seci_record(mut st, va)
+            return SEC_E_INSUFFICIENT_MEMORY
+        }
+        if !guest_writable(allocated_ptr, 4u64) {
+            let _ = BcryptSspiExtHost.guest_tls_set(slot, 0u64)
+            free_seci_record(mut st, va)
+            return SEC_E_INVALID_PARAMETER
+        }
+        port_guest_mem.GuestMemSys.wr_u32(allocated_ptr, 1u32)
+        st.seci_records.insert(tid, va)
+        rec_va = va
+    }
+    if !payload.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(rec_va + offset, payload, payload.len())
+    }
+    SEC_E_OK
+}
+
+pub fn op_seci_allocate_and_set_call_flags(
+    mut st: BcryptSspiExtState,
+    flags: u32,
+    allocated_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(allocated_ptr, 4u64) { return SEC_E_INVALID_PARAMETER }
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, flags)
+    seci_update(mut st, SECI_ADDRESS_SIZE, buf.view_of(), allocated_ptr)
+}
+
+pub fn op_seci_allocate_and_set_ip_address(
+    mut st: BcryptSspiExtState,
+    addr_ptr: u64,
+    len: u32,
+    allocated_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if addr_ptr == 0u64 || !guest_writable(allocated_ptr, 4u64) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(allocated_ptr, 0u32)
+    let len64 = len.to_u64()
+    if len64 > SECI_ADDRESS_SIZE { return SEC_E_INSUFFICIENT_MEMORY }
+    let payload: Vec<u8> = if len64 == 0u64 {
+        []
+    } else {
+        let .Some(b) = guest_read_bytes(addr_ptr, len64) else { return SEC_E_INVALID_PARAMETER }
+        move b
+    }
+    seci_update(mut st, 0u64, payload.view_of(), allocated_ptr)
+}
+
+pub fn op_seci_free_call_context(
+    mut st: BcryptSspiExtState,
+) needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(slot) = st.seci_tls_slot else { return }
+    if BcryptSspiExtHost.guest_tls_get(slot) is .Some(v) && v != 0u64 {
+        let _ = BcryptSspiExtHost.guest_tls_set(slot, 0u64)
+    }
+    let tid = BcryptSspiExtHost.current_thread_id()
+    if st.seci_records.remove(tid) is .Some(va) {
+        free_seci_record(mut st, va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `SspiGetComputerNameForSPN`
+// ---------------------------------------------------------------------------
+
+pub fn op_sspi_get_computer_name_for_spn(
+    mut st: BcryptSspiExtState,
+    target_ptr: u64,
+    out_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if target_ptr == 0u64 || !guest_writable(out_ptr, 8u64) { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, 0u64)
+    let .Some(units) = read_wide_units_z_pagewise(target_ptr, MAX_SPN_WCHARS) else { return 0u64 }
+    let start: u64 = 0u64
+    if !units.is_empty() && units[0u64] == 0x5Cu16 {
+        if units.len() < 2u64 || units[1u64] != 0x5Cu16 { return 0u64 }
+        start = 2u64
+    }
+    let trimmed_len = units.len() - start
+    if trimmed_len == 1u64 && units[start] == 0x2Eu16 {
+        let .Some(buf) = alloc_local_mem(mut st, LOCALHOST_ALLOC_BYTES, true, false, false) else {
+            return 0u64
+        }
+        let lh = encode_utf16le_z("localhost")
+        port_guest_mem.GuestMemSys.write_from(buf, lh, lh.len())
+        port_guest_mem.GuestMemSys.wr_u64(out_ptr, buf)
+        return 1u64
+    }
+    if trimmed_len == 0u64 { return 0u64 }
+    for i in start..units.len() {
+        let ch = units[i]
+        if ch == 0x5Cu16 || ch == 0x2Fu16 { return 0u64 }
+    }
+    let .Some(with_nul) = checked_add64(trimmed_len, 1u64) else { return 0u64 }
+    let .Some(byte_len) = checked_mul64(with_nul, 2u64) else { return 0u64 }
+    let .Some(buf) = alloc_local_mem(mut st, byte_len, true, false, false) else { return 0u64 }
+    for i in 0u64..trimmed_len {
+        port_guest_mem.GuestMemSys.wr_u16(buf + i * 2u64, units[start + i])
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, buf)
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// `SspiUnmarshalAuthIdentityInternal`
+// ---------------------------------------------------------------------------
+
+priv fn ex2_writable(addr: u64, len: u64) -> bool needs { BcryptSspiExtHost } {
+    addr > 0xFFFFu64
+        && guest_writable(addr, len)
+        && !BcryptSspiExtHost.is_unwritable_special_page(addr, len)
+}
+
+priv fn validate_ex2_metadata_header(hdr: [u8], len: u64) -> i32 {
+    let version = read_u32_le_slice(hdr, 0u64)
+    if version == 0x200u32 { return SEC_E_UNSUPPORTED_FUNCTION }
+    if version != 0x201u32 { return SEC_E_INVALID_TOKEN }
+    let cb_hdr = read_u16_le_slice(hdr, 4u64).to_u64()
+    let size = read_u32_le_slice(hdr, 8u64).to_u64()
+    if cb_hdr < EX2_HEADER || size < cb_hdr || size > len || size > EX2_MAX_BYTES {
+        return SEC_E_INVALID_TOKEN
+    }
+    let offsets: [u64; 4] = [12u64, 20u64, 28u64, 40u64]
+    for at in offsets {
+        let fo = read_u32_le_slice(hdr, at).to_u64()
+        let fl = read_u16_le_slice(hdr, at + 4u64).to_u64()
+        if fo + fl > size { return SEC_E_INVALID_TOKEN }
+    }
+    let cred_off = read_u32_le_slice(hdr, 28u64)
+    let cred_len = read_u16_le_slice(hdr, 32u64)
+    if (cred_off == 0u32 && cred_len != 0u16) || (cred_off != 0u32 && cred_len < 28u16) {
+        return SEC_E_INVALID_TOKEN
+    }
+    let flags = read_u32_le_slice(hdr, 36u64)
+    if cred_off != 0u32 || (flags != 2u32 && flags != 6u32) || cb_hdr != EX2_HEADER || size != len {
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    let end = EX2_HEADER
+    let check_at: [u64; 3] = [12u64, 20u64, 40u64]
+    for at in check_at {
+        let fo = read_u32_le_slice(hdr, at).to_u64()
+        let fl = read_u16_le_slice(hdr, at + 4u64).to_u64()
+        if fo == 0u64 && fl == 0u64 { continue }
+        if fo < EX2_HEADER || (fl % 2u64) != 0u64 { return SEC_E_INVALID_TOKEN }
+        if fo != end { return SEC_E_UNSUPPORTED_FUNCTION }
+        end += fl
+    }
+    if end != len { return SEC_E_UNSUPPORTED_FUNCTION }
+    SEC_E_OK
+}
+
+pub fn op_sspi_unmarshal_auth_identity_internal(
+    mut st: BcryptSspiExtState,
+    len: u32,
+    src_ptr: u64,
+    out_ptr: u64,
+    copied_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if BcryptSspiExtHost.shadow_heap_enabled() { return SEC_E_UNSUPPORTED_FUNCTION }
+    if !ex2_writable(out_ptr, 8u64) { return SEC_E_INVALID_PARAMETER }
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, 0u64)
+    if copied_ptr != 0u64 {
+        if spans_overlap(out_ptr, 8u64, copied_ptr, 4u64) || !ex2_writable(copied_ptr, 4u64) {
+            return SEC_E_INVALID_PARAMETER
+        }
+    }
+    let size = len.to_u64()
+    if size < EX2_HEADER || size > EX2_MAX_BYTES || src_ptr == 0u64 {
+        return SEC_E_INVALID_TOKEN
+    }
+    let .Some(hdr) = guest_read_bytes(src_ptr, EX2_HEADER) else { return SEC_E_INVALID_TOKEN }
+    let vrc = validate_ex2_metadata_header(hdr.view_of(), size)
+    if vrc != SEC_E_OK { return vrc }
+    let .Some(body) = guest_read_bytes(src_ptr, size) else { return SEC_E_INVALID_TOKEN }
+    let .Some(block) = alloc_local_mem(mut st, size + 2u64, true, true, true) else {
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    port_guest_mem.GuestMemSys.write_from(block, body, size)
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, block)
+    if copied_ptr != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(copied_ptr, len)
+    }
+    SEC_E_OK
+}
+
+// ---------------------------------------------------------------------------
+// `CredMarshalTargetInfo` / `CredUnmarshalTargetInfo` (6-bit codec)
+// ---------------------------------------------------------------------------
+
+priv fn six_bit_encoded_bytes(raw_len: u64) -> u64 {
+    let rem = raw_len % 3u64
+    let extra = if rem == 0u64 { 0u64 } else if rem == 1u64 { 2u64 } else { 3u64 }
+    ((raw_len / 3u64) * 4u64 + extra) * 2u64
+}
+
+priv fn encode_six_bit(src: [u8], mut out: Vec<u8>) {
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let take = std.num.min(3u64, src.len() - pos)
+        let word: u32 = 0u32
+        for i in 0u64..take {
+            word = word | (src[pos + i].to_u32() << (i.to_u32() * 8u32))
+        }
+        let chars = if take == 1u64 { 2u64 } else if take == 2u64 { 3u64 } else { 4u64 }
+        for i in 0u64..chars {
+            let idx = ((word >> (i.to_u32() * 6u32)) & 0x3Fu32).to_u64()
+            push_u16_le(mut out, SIX_BIT_ALPHABET.byte(idx).to_u16())
+        }
+        pos += take
+    }
+}
+
+priv fn decode_six_bit_char(unit: u16) -> Option<u32> {
+    if unit >= 0x41u16 && unit <= 0x5Au16 { return .Some((unit - 0x41u16).to_u32()) }
+    if unit >= 0x61u16 && unit <= 0x7Au16 { return .Some((unit - 0x47u16).to_u32()) }
+    if unit >= 0x30u16 && unit <= 0x39u16 { return .Some((unit + 4u16).to_u32()) }
+    if unit == 0x23u16 { return .Some(62u32) }
+    if unit == 0x2Du16 { return .Some(63u32) }
+    .None
+}
+
+priv fn decode_six_bit(src: [u8], dst_len: u64) -> Option<Vec<u8>> {
+    let dst = zero_vec(dst_len)
+    let spos: u64 = 0u64
+    let dpos: u64 = 0u64
+    while dpos < dst_len {
+        let take = std.num.min(3u64, dst_len - dpos)
+        let chars = if take == 1u64 { 2u64 } else if take == 2u64 { 3u64 } else { 4u64 }
+        let word: u32 = 0u32
+        for i in 0u64..chars {
+            if spos + 2u64 > src.len() { return .None }
+            let unit = read_u16_le_slice(src, spos)
+            spos += 2u64
+            let val = decode_six_bit_char(unit)?
+            word = word | (val << (i.to_u32() * 6u32))
+        }
+        for i in 0u64..take {
+            dst[dpos + i] = ((word >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8()
+        }
+        dpos += take
+    }
+    .Some(move dst)
+}
+
+priv fn read_target_wide_bytes(ptr: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if ptr == 0u64 { return .Ok([]) }
+    let out: Vec<u8> = []
+    let count: u64 = 0u64
+    let page_end: u64 = 0u64
+    while count < MAX_TARGET_NAME_UNITS {
+        let .Some(p) = checked_add64(ptr, count * 2u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        let .Some(p_end) = checked_add64(p, 2u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+        if p_end > page_end {
+            let rem = 4096u64 - (p & 4095u64)
+            let chunk = if rem >= 2u64 { rem } else { 2u64 }
+            if !guest_readable(p, chunk) { return .Err(STATUS_ACCESS_VIOLATION) }
+            page_end = p + chunk
+        }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { return .Ok(move out) }
+        push_u16_le(mut out, u)
+        count += 1u64
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+pub fn op_cred_marshal_target_info(
+    mut st: BcryptSspiExtState,
+    info_ptr: u64,
+    buf_out: u64,
+    size_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(raw) = guest_read_bytes(info_ptr, TARGET_INFO_BYTES) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let flags = read_u32_le_slice(raw.view_of(), 0x38u64)
+    let cred_count = read_u32_le_slice(raw.view_of(), 0x3Cu64).to_u64()
+    if cred_count > MAX_MARSHAL_TYPES { return STATUS_INVALID_PARAMETER }
+    let header = zero_vec(WIRE_HEADER_BYTES)
+    put_u32_le(mut header, 0u64, TARGET_MAGIC)
+    put_u32_le(mut header, 4u64, flags)
+    put_u32_le(mut header, 8u64, cred_count.to_u32())
+    let strings_blob: Vec<u8> = []
+    for i in 0u64..7u64 {
+        let sptr = read_u64_le_slice(raw.view_of(), i * 8u64)
+        if sptr != 0u64 {
+            let sbytes = match read_target_wide_bytes(sptr) {
+                .Ok(v) => move v
+                .Err(e) => return e
+            }
+            let blen = sbytes.len().to_u16()
+            header[12u64 + i * 2u64] = (blen & 0xFFu16).to_u8()
+            header[13u64 + i * 2u64] = ((blen >> 8u16) & 0xFFu16).to_u8()
+            extend_u8(mut strings_blob, sbytes.view_of())
+        }
+    }
+    let types_ptr = read_u64_le_slice(raw.view_of(), 0x40u64)
+    let types_raw: Vec<u8> = if cred_count == 0u64 {
+        []
+    } else {
+        let .Some(tb) = guest_read_bytes(types_ptr, cred_count * 4u64) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        move tb
+    }
+    let total = WIRE_HEADER_ENCODED + six_bit_encoded_bytes(types_raw.len()) + strings_blob.len() + WIRE_TRAILER_ENCODED
+    if total > std.u32.MAX.to_u64() { return STATUS_INVALID_PARAMETER }
+    let total_u32 = total.to_u32()
+    if !guest_writable(buf_out, 8u64) || !guest_writable(size_out, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if spans_overlap(buf_out, 8u64, size_out, 4u64) { return STATUS_INVALID_PARAMETER }
+    let wire: Vec<u8> = Vec.with_capacity(total + 2u64)
+    encode_six_bit(header.view_of(), mut wire)
+    encode_six_bit(types_raw.view_of(), mut wire)
+    extend_u8(mut wire, strings_blob.view_of())
+    let trailer: Vec<u8> = []
+    push_u32_le(mut trailer, total_u32)
+    encode_six_bit(trailer.view_of(), mut wire)
+    wire.push(0u8)
+    wire.push(0u8)
+    let .Some(block) = alloc_local_mem(mut st, wire.len(), false, false, false) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    port_guest_mem.GuestMemSys.write_from(block, wire, wire.len())
+    BcryptSspiExtHost.register_cred_free(block)
+    port_guest_mem.GuestMemSys.wr_u32(size_out, total_u32)
+    port_guest_mem.GuestMemSys.wr_u64(buf_out, block)
+    STATUS_SUCCESS
+}
+
+pub fn op_cred_unmarshal_target_info(
+    mut st: BcryptSspiExtState,
+    buf_ptr: u64,
+    size: u32,
+    info_out: u64,
+    consumed_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let total = size.to_u64()
+    if total <= WIRE_TRAILER_ENCODED || (total & 1u64) != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(end) = checked_add64(buf_ptr, total) else { return STATUS_INVALID_PARAMETER }
+    let trailer_addr = end - WIRE_TRAILER_ENCODED
+    let .Some(trailer) = guest_read_bytes(trailer_addr, WIRE_TRAILER_ENCODED) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(size_raw) = decode_six_bit(trailer.view_of(), 4u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let marshal_size = read_u32_le_slice(size_raw.view_of(), 0u64)
+    let marshal_len = marshal_size.to_u64()
+    if marshal_len < WIRE_HEADER_ENCODED + WIRE_TRAILER_ENCODED
+        || marshal_len > total
+        || (marshal_len & 1u64) != 0u64
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let start = end - marshal_len
+    let .Some(hdr_enc) = guest_read_bytes(start, WIRE_HEADER_ENCODED) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(hdr) = decode_six_bit(hdr_enc.view_of(), WIRE_HEADER_BYTES) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if read_u32_le_slice(hdr.view_of(), 0u64) != TARGET_MAGIC {
+        return STATUS_INVALID_PARAMETER
+    }
+    let flags = read_u32_le_slice(hdr.view_of(), 4u64)
+    let cred_count = read_u32_le_slice(hdr.view_of(), 8u64).to_u64()
+    if cred_count > MAX_CRED_TYPES { return STATUS_INVALID_PARAMETER }
+    let str_lens: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let strings_len: u64 = 0u64
+    for i in 0u64..7u64 {
+        let sl = read_u16_le_slice(hdr.view_of(), 12u64 + i * 2u64).to_u64()
+        if (sl & 1u64) != 0u64 { return STATUS_INVALID_PARAMETER }
+        str_lens[i] = sl
+        strings_len += sl
+    }
+    let types_enc_len = six_bit_encoded_bytes(cred_count * 4u64)
+    if WIRE_HEADER_ENCODED + types_enc_len + strings_len + WIRE_TRAILER_ENCODED != marshal_len {
+        return STATUS_INVALID_PARAMETER
+    }
+    if info_out == 0u64 {
+        if consumed_out != 0u64 {
+            if !guest_writable(consumed_out, 4u64) { return STATUS_ACCESS_VIOLATION }
+            port_guest_mem.GuestMemSys.wr_u32(consumed_out, marshal_size)
+        }
+        return STATUS_SUCCESS
+    }
+    let types_raw_len = cred_count * 4u64
+    let alloc_size = UNMARSHAL_BASE_ALLOC + types_raw_len + strings_len
+    if alloc_size > MAX_UNMARSHAL_ALLOC { return STATUS_INVALID_PARAMETER }
+    let body_len = types_enc_len + strings_len
+    let body: Vec<u8> = if body_len == 0u64 {
+        []
+    } else {
+        let .Some(b) = guest_read_bytes(start + WIRE_HEADER_ENCODED, body_len) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        move b
+    }
+    let packed = zero_vec(alloc_size)
+    put_u32_le(mut packed, 0x38u64, flags)
+    put_u32_le(mut packed, 0x3Cu64, cred_count.to_u32())
+    let links: Vec<(u64, u64)> = []
+    let write_at = TARGET_INFO_BYTES
+    if cred_count != 0u64 {
+        let .Some(tdec) = decode_six_bit(body[0u64..types_enc_len], types_raw_len) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        for i in 0u64..types_raw_len {
+            packed[write_at + i] = tdec[i]
+        }
+        links.push((0x40u64, write_at))
+        write_at += types_raw_len
+    }
+    let read_at = types_enc_len
+    for i in 0u64..7u64 {
+        let sl = str_lens[i]
+        if sl != 0u64 {
+            links.push((i * 8u64, write_at))
+            for j in 0u64..sl {
+                packed[write_at + j] = body[read_at + j]
+            }
+            read_at += sl
+            write_at += sl + 2u64
+        }
+    }
+    if !guest_writable(info_out, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if consumed_out != 0u64 {
+        if !guest_writable(consumed_out, 4u64) { return STATUS_ACCESS_VIOLATION }
+        if spans_overlap(info_out, 8u64, consumed_out, 4u64) { return STATUS_INVALID_PARAMETER }
+    }
+    let .Some(block) = alloc_local_mem(mut st, packed.len(), false, false, false) else {
+        return STATUS_INSUFFICIENT_RESOURCES
+    }
+    port_guest_mem.GuestMemSys.write_from(block, packed, packed.len())
+    for pair in links {
+        port_guest_mem.GuestMemSys.wr_u64(block + pair.0, block + pair.1)
+    }
+    BcryptSspiExtHost.register_cred_free(block)
+    if consumed_out != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(consumed_out, marshal_size)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(info_out, block)
+    STATUS_SUCCESS
+}

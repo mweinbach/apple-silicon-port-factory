@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/secur32/extended.rs and
+// crates/win32-rt/src/misc/secur32.rs (adapted from Wine 12.0-rc2
+// dlls/secur32/{wrapper,secur32}.c and include/{secext,sspi}.h).
+// Copyright 2004 Juan Lang, 2004 Mike McCormack, and the Wine project authors.
+
+/// Extended `secur32.dll` SSPI, AD name, and SASL entry points (32 exports;
+/// 28 also forwarded from `sspicli.dll`). Cross-package `SecHandle` validation
+/// and Schannel attribute access delegate through `BcryptSspiExtHost`.
+namespace win32_bcrypt_sspi_ext
+
+priv const SECPKG_CRED_INBOUND: u32 = 1u32
+priv const SECPKG_CRED_BOTH: u32 = 3u32
+priv const SECBUFFER_TOKEN: u32 = 2u32
+priv const MAX_APP_DATA_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_SSPI_NAME_UNITS: u64 = 32768u64
+
+// `SECPKG_ATTR_*` / `SECPKG_CRED_ATTR_*` constants (`sspi.h` / `schannel.h`).
+priv const SECPKG_ATTR_SIZES: u32 = 0u32
+priv const SECPKG_ATTR_NAMES: u32 = 1u32
+priv const SECPKG_ATTR_LIFESPAN: u32 = 2u32
+priv const SECPKG_ATTR_STREAM_SIZES: u32 = 4u32
+priv const SECPKG_ATTR_KEY_INFO: u32 = 5u32
+priv const SECPKG_ATTR_AUTHORITY: u32 = 6u32
+priv const SECPKG_ATTR_PROTO_INFO: u32 = 7u32
+priv const SECPKG_ATTR_PACKAGE_INFO: u32 = 10u32
+priv const SECPKG_ATTR_NEGOTIATION_INFO: u32 = 12u32
+priv const SECPKG_ATTR_FLAGS: u32 = 14u32
+priv const SECPKG_ATTR_UNIQUE_BINDINGS: u32 = 25u32
+priv const SECPKG_ATTR_ENDPOINT_BINDINGS: u32 = 26u32
+priv const SECPKG_ATTR_CLIENT_SPECIFIED_TARGET: u32 = 27u32
+priv const SECPKG_ATTR_APPLICATION_PROTOCOL: u32 = 0x23u32
+priv const SECPKG_ATTR_REMOTE_CERT_CONTEXT: u32 = 0x53u32
+priv const SECPKG_ATTR_LOCAL_CERT_CONTEXT: u32 = 0x54u32
+priv const SECPKG_ATTR_ROOT_STORE: u32 = 0x55u32
+priv const SECPKG_ATTR_SUPPORTED_ALGS: u32 = 0x56u32
+priv const SECPKG_ATTR_CIPHER_STRENGTHS: u32 = 0x57u32
+priv const SECPKG_ATTR_SUPPORTED_PROTOCOLS: u32 = 0x58u32
+priv const SECPKG_ATTR_ISSUER_LIST_EX: u32 = 0x59u32
+priv const SECPKG_ATTR_CONNECTION_INFO: u32 = 0x5Au32
+priv const SECPKG_ATTR_EAP_KEY_BLOCK: u32 = 0x5Bu32
+priv const SECPKG_ATTR_SESSION_INFO: u32 = 0x5Du32
+priv const SECPKG_ATTR_APP_DATA: u32 = 0x5Eu32
+priv const SECPKG_ATTR_REMOTE_CERTIFICATES: u32 = 0x5Fu32
+priv const SECPKG_ATTR_CIPHER_INFO: u32 = 0x64u32
+priv const SECPKG_ATTR_REMOTE_CERT_CHAIN: u32 = 0x67u32
+priv const SECPKG_CRED_ATTR_NAMES: u32 = 1u32
+
+priv fn valid_ext_name_format(format: u32) -> bool {
+    (format >= 1u32 && format <= 3u32)
+        || (format >= 6u32 && format <= 10u32)
+        || (format >= 12u32 && format <= 14u32)
+}
+
+priv fn is_schannel_package(name: str) -> bool {
+    let t = name.trim()
+    eq_ascii_ci(t, "microsoft unified security protocol provider")
+        || eq_ascii_ci(t, "schannel")
+        || eq_ascii_ci(t, "unified security protocol provider")
+        || eq_ascii_ci(t, "default tls ssp")
+}
+
+/// `GetComputerObjectName{A,W}` (returns `0`; sets `LastError`).
+pub fn op_get_computer_object_name(
+    format: u32,
+    size_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let err = if !valid_ext_name_format(format) || size_ptr == 0u64 {
+        ERROR_INVALID_PARAMETER
+    } else {
+        ERROR_CANT_ACCESS_DOMAIN_INFO
+    }
+    win32_rt_base.tls_set_last_error(err)
+    0u64
+}
+
+/// `TranslateName{A,W}` (returns `0`; sets `LastError`).
+pub fn op_translate_name(
+    account: u64,
+    from_fmt: u32,
+    to_fmt: u32,
+    size_ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let err = if account == 0u64
+        || (from_fmt != 0u32 && !valid_ext_name_format(from_fmt))
+        || !valid_ext_name_format(to_fmt)
+        || size_ptr == 0u64
+    {
+        ERROR_INVALID_PARAMETER
+    } else {
+        ERROR_NONE_MAPPED
+    }
+    win32_rt_base.tls_set_last_error(err)
+    0u64
+}
+
+pub fn op_delete_security_package(
+    name_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(name) = read_name_z_pagewise(name_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_INVALID_PARAMETER
+    }
+    if name.is_empty() { return SEC_E_INVALID_PARAMETER }
+    if is_schannel_package(name) { SEC_E_UNSUPPORTED_FUNCTION } else { SEC_E_SECPKG_NOT_FOUND }
+}
+
+pub fn op_add_credentials(
+    handle: u64,
+    pkg_ptr: u64,
+    usage: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(handle, true) {
+        return SEC_E_INVALID_HANDLE
+    }
+    let .Some(pkg) = read_name_z_pagewise(pkg_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_SECPKG_NOT_FOUND
+    }
+    if !is_schannel_package(pkg) { return SEC_E_SECPKG_NOT_FOUND }
+    if usage < SECPKG_CRED_INBOUND || usage > SECPKG_CRED_BOTH {
+        return SEC_E_INVALID_PARAMETER
+    }
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+pub fn op_query_security_context_token(
+    context: u64,
+    token_ptr: u64,
+) -> i32 needs { BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(context, false) {
+        return SEC_E_INVALID_HANDLE
+    }
+    if token_ptr == 0u64 { return SEC_E_INVALID_PARAMETER }
+    SEC_E_NO_IMPERSONATION
+}
+
+pub fn op_import_security_context(
+    pkg_ptr: u64,
+    packed: u64,
+    out_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(pkg) = read_name_z_pagewise(pkg_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_SECPKG_NOT_FOUND
+    }
+    if !is_schannel_package(pkg) { return SEC_E_SECPKG_NOT_FOUND }
+    if packed == 0u64 || out_ptr == 0u64 { return SEC_E_INVALID_PARAMETER }
+    SEC_E_UNSUPPORTED_FUNCTION
+}
+
+pub fn op_set_context_attributes(
+    handle: u64,
+    attr: u32,
+    buffer: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(handle, false) {
+        return SEC_E_INVALID_HANDLE
+    }
+    if attr != SECPKG_ATTR_APP_DATA { return SEC_E_UNSUPPORTED_FUNCTION }
+    if size < 16u32 { return SEC_E_BUFFER_TOO_SMALL }
+    if buffer == 0u64 || !guest_readable(buffer, 16u64) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(buffer) != 0u32 {
+        return SEC_E_INVALID_PARAMETER
+    }
+    let len = port_guest_mem.GuestMemSys.rd_u32(buffer + 4u64).to_u64()
+    let ptr = port_guest_mem.GuestMemSys.rd_u64(buffer + 8u64)
+    if len == 0u64 {
+        let empty: [u8; 0] = []
+        return BcryptSspiExtHost.sspi_set_app_data(handle, empty)
+    }
+    if ptr == 0u64 || len > MAX_APP_DATA_BYTES || !guest_readable(ptr, len) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    let .Some(data) = guest_read_bytes(ptr, len) else { return SEC_E_INVALID_PARAMETER }
+    BcryptSspiExtHost.sspi_set_app_data(handle, data.view_of())
+}
+
+pub fn op_set_credentials_attributes(
+    handle: u64,
+    attr: u32,
+    buffer: u64,
+    size: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(handle, true) {
+        return SEC_E_INVALID_HANDLE
+    }
+    if attr != SECPKG_CRED_ATTR_NAMES { return SEC_E_UNSUPPORTED_FUNCTION }
+    if size < 8u32 { return SEC_E_BUFFER_TOO_SMALL }
+    if buffer == 0u64 || !guest_readable(buffer, 8u64) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    let str_ptr = port_guest_mem.GuestMemSys.rd_u64(buffer)
+    let .Some(name) = read_name_z_pagewise(str_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_INVALID_PARAMETER
+    }
+    BcryptSspiExtHost.sspi_set_principal(handle, name)
+}
+
+/// Exact Win64 `size_of` of each `SecPkg{Context,Cred}_*` output buffer.
+pub fn secpkg_attr_result_size(attr: u32, credential: bool) -> Option<u64> {
+    match attr {
+        SECPKG_ATTR_NAMES => .Some(8u64)
+        SECPKG_ATTR_SUPPORTED_ALGS => .Some(16u64)
+        SECPKG_ATTR_CIPHER_STRENGTHS => .Some(8u64)
+        SECPKG_ATTR_SUPPORTED_PROTOCOLS => .Some(4u64)
+        _ => {
+            if credential { return .None }
+            match attr {
+                SECPKG_ATTR_SIZES => .Some(16u64)
+                SECPKG_ATTR_LIFESPAN => .Some(16u64)
+                SECPKG_ATTR_STREAM_SIZES => .Some(20u64)
+                SECPKG_ATTR_KEY_INFO => .Some(32u64)
+                SECPKG_ATTR_AUTHORITY | SECPKG_ATTR_CLIENT_SPECIFIED_TARGET => .Some(8u64)
+                SECPKG_ATTR_PROTO_INFO => .Some(16u64)
+                SECPKG_ATTR_PACKAGE_INFO
+                    | SECPKG_ATTR_REMOTE_CERT_CONTEXT
+                    | SECPKG_ATTR_REMOTE_CERT_CHAIN
+                    | SECPKG_ATTR_ROOT_STORE
+                    | SECPKG_ATTR_LOCAL_CERT_CONTEXT => .Some(8u64)
+                SECPKG_ATTR_NEGOTIATION_INFO => .Some(16u64)
+                SECPKG_ATTR_FLAGS => .Some(4u64)
+                SECPKG_ATTR_UNIQUE_BINDINGS | SECPKG_ATTR_ENDPOINT_BINDINGS => .Some(16u64)
+                SECPKG_ATTR_APPLICATION_PROTOCOL => .Some(264u64)
+                SECPKG_ATTR_ISSUER_LIST_EX => .Some(16u64)
+                SECPKG_ATTR_CONNECTION_INFO => .Some(28u64)
+                SECPKG_ATTR_EAP_KEY_BLOCK => .Some(192u64)
+                SECPKG_ATTR_SESSION_INFO => .Some(40u64)
+                SECPKG_ATTR_APP_DATA => .Some(16u64)
+                SECPKG_ATTR_REMOTE_CERTIFICATES => .Some(16u64)
+                SECPKG_ATTR_CIPHER_INFO => .Some(680u64)
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn op_query_attributes_ex(
+    handle: u64,
+    attr: u32,
+    buffer: u64,
+    size: u32,
+    wide: bool,
+    credential: bool,
+) -> i32 needs { BcryptSspiExtHost } {
+    if !BcryptSspiExtHost.sspi_valid_handle(handle, credential) {
+        return SEC_E_INVALID_HANDLE
+    }
+    let .Some(need) = secpkg_attr_result_size(attr, credential) else {
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    if size.to_u64() < need { return SEC_E_BUFFER_TOO_SMALL }
+    if buffer == 0u64 || !guest_writable(buffer, need) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    BcryptSspiExtHost.sspi_query_attributes(handle, attr, buffer, wide, credential)
+}
+
+pub fn op_change_account_password(
+    pkg_ptr: u64,
+    reserved: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if reserved != 0u32 || pkg_ptr == 0u64 { return SEC_E_INVALID_PARAMETER }
+    let .Some(pkg) = read_name_z_pagewise(pkg_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_SECPKG_NOT_FOUND
+    }
+    if is_schannel_package(pkg) { SEC_E_UNSUPPORTED_FUNCTION } else { SEC_E_SECPKG_NOT_FOUND }
+}
+
+pub fn op_sasl_enumerate_profiles(
+    mut st: BcryptSspiExtState,
+    list_ptr: u64,
+    count_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if list_ptr == 0u64
+        || count_ptr == 0u64
+        || !guest_writable(list_ptr, 8u64)
+        || !guest_writable(count_ptr, 4u64)
+    {
+        return SEC_E_INVALID_PARAMETER
+    }
+    let bytes = if wide { 4u64 } else { 2u64 }
+    let .Some(data) = alloc_context_buffer(mut st, bytes, true) else {
+        return SEC_E_INSUFFICIENT_MEMORY
+    }
+    port_guest_mem.GuestMemSys.wr_u64(list_ptr, data)
+    port_guest_mem.GuestMemSys.wr_u32(count_ptr, 0u32)
+    SEC_E_OK
+}
+
+pub fn op_sasl_get_profile_package(
+    name_ptr: u64,
+    out_ptr: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if out_ptr == 0u64 { return SEC_E_INVALID_PARAMETER }
+    let .Some(name) = read_name_z_pagewise(name_ptr, wide, MAX_SSPI_NAME_UNITS) else {
+        return SEC_E_INVALID_PARAMETER
+    }
+    if name.is_empty() { return SEC_E_INVALID_PARAMETER }
+    SEC_E_SECPKG_NOT_FOUND
+}
+
+pub fn op_sasl_identify_package(
+    input_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if out_ptr == 0u64 || input_ptr == 0u64 || !guest_readable(input_ptr, 16u64) {
+        return SEC_E_INVALID_PARAMETER
+    }
+    let version = port_guest_mem.GuestMemSys.rd_u32(input_ptr)
+    let count = port_guest_mem.GuestMemSys.rd_u32(input_ptr + 4u64)
+    let p_bufs = port_guest_mem.GuestMemSys.rd_u64(input_ptr + 8u64)
+    if version != 0u32 || count == 0u32 || count > 64u32 || p_bufs == 0u64 {
+        return SEC_E_INVALID_TOKEN
+    }
+    let arr_len = count.to_u64() * 16u64
+    if !guest_readable(p_bufs, arr_len) { return SEC_E_INVALID_TOKEN }
+    for i in 0u64..count.to_u64() {
+        let entry = p_bufs + i * 16u64
+        let cb = port_guest_mem.GuestMemSys.rd_u32(entry)
+        let btype = port_guest_mem.GuestMemSys.rd_u32(entry + 4u64) & 0x0FFF_FFFFu32
+        let pv = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+        if btype == SECBUFFER_TOKEN && cb != 0u32 && pv != 0u64 {
+            return SEC_E_SECPKG_NOT_FOUND
+        }
+    }
+    SEC_E_INVALID_TOKEN
+}
+
+pub fn op_sasl_provider(cred: u64, context: u64) -> i32 needs { BcryptSspiExtHost } {
+    if (context == 0u64 && cred == 0u64)
+        || (context != 0u64 && !BcryptSspiExtHost.sspi_valid_handle(context, false))
+        || (cred != 0u64 && !BcryptSspiExtHost.sspi_valid_handle(cred, true))
+    {
+        return SEC_E_INVALID_HANDLE
+    }
+    SEC_E_UNSUPPORTED_FUNCTION
+}

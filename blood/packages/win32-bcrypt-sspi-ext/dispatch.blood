@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{bcrypt,secur32,sspicli}.rs and
+// third_party/wine-12/dlls/{bcrypt/bcrypt,secur32/secur32,sspicli/sspicli}.spec,
+// cross-checked against db/win32_apis.tsv and db/wine12_exports.tsv.
+// Copyright 2004 Juan Lang, 2009 Henri Verbeet for CodeWeavers,
+// 2016 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// Export catalog (`160` missing `db/win32_apis.tsv` `real`+`partial` entries:
+/// `40` `bcrypt.dll` `.FnPtr`, `59` `secur32.dll` `.FnPtr`, `7` `sspicli.dll`
+/// `.FnPtr`, `54` `sspicli.dll` `.Forward` -> `secur32.dll`; `0` fixed ordinals;
+/// `0` `.DataPtr`; `0` overlap with `win32_bcrypt`, `win32_crypt32`, or
+/// `win32_crypt_extra`), `DllRegistry` registration, VA/token helpers, and
+/// Win64 ABI dispatch for `win32_bcrypt_sspi_ext` (slot `0x6C`).
+namespace win32_bcrypt_sspi_ext
+
+/// ASCII-sorted `bcrypt.dll` local `.FnPtr` exports (ids `0..40`).
+/// Excludes `21` exports registered on `bcrypt.dll` by `win32_bcrypt` and
+/// `ProcessPrng` (registered on `bcryptprimitives.dll`, canonicalized to `bcrypt.dll`).
+pub const BCRYPT_EXPORT_NAMES: [str; 40] = [
+    "BCryptAddContextFunction"
+    "BCryptAddContextFunctionProvider"
+    "BCryptConfigureContext"
+    "BCryptConfigureContextFunction"
+    "BCryptCreateContext"
+    "BCryptDeleteContext"
+    "BCryptDeriveKey"
+    "BCryptDeriveKeyCapi"
+    "BCryptDestroySecret"
+    "BCryptEnumAlgorithms"
+    "BCryptEnumContextFunctionProviders"
+    "BCryptEnumContextFunctions"
+    "BCryptEnumContexts"
+    "BCryptEnumProviders"
+    "BCryptEnumRegisteredProviders"
+    "BCryptFinalizeKeyPair"
+    "BCryptFreeBuffer"
+    "BCryptGenerateKeyPair"
+    "BCryptGetFipsAlgorithmMode"
+    "BCryptKeyDerivation"
+    "BCryptQueryContextConfiguration"
+    "BCryptQueryContextFunctionConfiguration"
+    "BCryptQueryContextFunctionProperty"
+    "BCryptQueryProviderRegistration"
+    "BCryptRegisterConfigChangeNotify"
+    "BCryptRegisterProvider"
+    "BCryptRemoveContextFunction"
+    "BCryptRemoveContextFunctionProvider"
+    "BCryptResolveProviders"
+    "BCryptSecretAgreement"
+    "BCryptSetContextFunctionProperty"
+    "BCryptSignHash"
+    "BCryptUnregisterConfigChangeNotify"
+    "BCryptUnregisterProvider"
+    "GetAsymmetricEncryptionInterface"
+    "GetCipherInterface"
+    "GetHashInterface"
+    "GetRngInterface"
+    "GetSecretAgreementInterface"
+    "GetSignatureInterface"
+]
+
+/// ASCII-sorted `secur32.dll` local `.FnPtr` exports (ids `40..99`).
+/// Excludes `GetUserNameEx{A,W}` (`win32_crypt32`) and `28` SSPI exports (`win32_crypt_extra`).
+pub const SECUR32_EXPORT_NAMES: [str; 59] = [
+    "AddCredentialsA"
+    "AddCredentialsW"
+    "ChangeAccountPasswordA"
+    "ChangeAccountPasswordW"
+    "DeleteSecurityPackageA"
+    "DeleteSecurityPackageW"
+    "GetComputerObjectNameA"
+    "GetComputerObjectNameW"
+    "GetSecurityUserInfo"
+    "ImportSecurityContextA"
+    "ImportSecurityContextW"
+    "LsaCallAuthenticationPackage"
+    "LsaConnectUntrusted"
+    "LsaDeregisterLogonProcess"
+    "LsaEnumerateLogonSessions"
+    "LsaFreeReturnBuffer"
+    "LsaGetLogonSessionData"
+    "LsaLookupAuthenticationPackage"
+    "LsaRegisterLogonProcess"
+    "LsaRegisterPolicyChangeNotification"
+    "LsaUnregisterPolicyChangeNotification"
+    "QueryContextAttributesExA"
+    "QueryContextAttributesExW"
+    "QueryCredentialsAttributesExA"
+    "QueryCredentialsAttributesExW"
+    "QuerySecurityContextToken"
+    "SaslAcceptSecurityContext"
+    "SaslEnumerateProfilesA"
+    "SaslEnumerateProfilesW"
+    "SaslGetContextOption"
+    "SaslGetProfilePackageA"
+    "SaslGetProfilePackageW"
+    "SaslIdentifyPackageA"
+    "SaslIdentifyPackageW"
+    "SaslInitializeSecurityContextA"
+    "SaslInitializeSecurityContextW"
+    "SaslSetContextOption"
+    "SecpFreeMemory"
+    "SetContextAttributesA"
+    "SetContextAttributesW"
+    "SetCredentialsAttributesA"
+    "SetCredentialsAttributesW"
+    "SspiCompareAuthIdentities"
+    "SspiCopyAuthIdentity"
+    "SspiEncodeAuthIdentityAsStrings"
+    "SspiEncodeStringsAsAuthIdentity"
+    "SspiExcludePackage"
+    "SspiFreeAuthIdentity"
+    "SspiGetTargetHostName"
+    "SspiIsAuthIdentityEncrypted"
+    "SspiLocalFree"
+    "SspiMarshalAuthIdentity"
+    "SspiPrepareForCredRead"
+    "SspiPrepareForCredWrite"
+    "SspiUnmarshalAuthIdentity"
+    "SspiValidateAuthIdentity"
+    "SspiZeroAuthIdentity"
+    "TranslateNameA"
+    "TranslateNameW"
+]
+
+/// ASCII-sorted `sspicli.dll`-only local `.FnPtr` exports (ids `99..106`).
+pub const SSPICLI_EXPORT_NAMES: [str; 7] = [
+    "CredMarshalTargetInfo"
+    "CredUnmarshalTargetInfo"
+    "SeciAllocateAndSetCallFlags"
+    "SeciAllocateAndSetIPAddress"
+    "SeciFreeCallContext"
+    "SspiGetComputerNameForSPN"
+    "SspiUnmarshalAuthIdentityInternal"
+]
+
+/// ASCII-sorted `sspicli.dll` `.Forward` -> `secur32.dll` exports (`54`).
+/// Matches `db/wine12_exports.tsv`, `win32_crypt32`, and `win32_crypt_extra`.
+pub const SSPICLI_FORWARD_NAMES: [str; 54] = [
+    "AddCredentialsA"
+    "AddCredentialsW"
+    "ChangeAccountPasswordA"
+    "ChangeAccountPasswordW"
+    "DeleteSecurityPackageA"
+    "DeleteSecurityPackageW"
+    "GetSecurityUserInfo"
+    "ImportSecurityContextA"
+    "ImportSecurityContextW"
+    "LsaCallAuthenticationPackage"
+    "LsaConnectUntrusted"
+    "LsaDeregisterLogonProcess"
+    "LsaEnumerateLogonSessions"
+    "LsaFreeReturnBuffer"
+    "LsaGetLogonSessionData"
+    "LsaLookupAuthenticationPackage"
+    "LsaRegisterLogonProcess"
+    "LsaRegisterPolicyChangeNotification"
+    "LsaUnregisterPolicyChangeNotification"
+    "QueryContextAttributesExA"
+    "QueryContextAttributesExW"
+    "QueryCredentialsAttributesExA"
+    "QueryCredentialsAttributesExW"
+    "QuerySecurityContextToken"
+    "SaslAcceptSecurityContext"
+    "SaslEnumerateProfilesA"
+    "SaslEnumerateProfilesW"
+    "SaslGetContextOption"
+    "SaslGetProfilePackageA"
+    "SaslGetProfilePackageW"
+    "SaslIdentifyPackageA"
+    "SaslIdentifyPackageW"
+    "SaslInitializeSecurityContextA"
+    "SaslInitializeSecurityContextW"
+    "SaslSetContextOption"
+    "SetContextAttributesA"
+    "SetContextAttributesW"
+    "SetCredentialsAttributesA"
+    "SetCredentialsAttributesW"
+    "SspiCompareAuthIdentities"
+    "SspiCopyAuthIdentity"
+    "SspiEncodeAuthIdentityAsStrings"
+    "SspiEncodeStringsAsAuthIdentity"
+    "SspiExcludePackage"
+    "SspiFreeAuthIdentity"
+    "SspiGetTargetHostName"
+    "SspiIsAuthIdentityEncrypted"
+    "SspiLocalFree"
+    "SspiMarshalAuthIdentity"
+    "SspiPrepareForCredRead"
+    "SspiPrepareForCredWrite"
+    "SspiUnmarshalAuthIdentity"
+    "SspiValidateAuthIdentity"
+    "SspiZeroAuthIdentity"
+]
+
+/// Return the owning lowercase DLL name for local export slot `id` (`0..EXPORT_COUNT`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < BCRYPT_EXPORT_COUNT { return .Some(DLL_BCRYPT.clone()) }
+    if idx < BCRYPT_EXPORT_COUNT + SECUR32_EXPORT_COUNT { return .Some(DLL_SECUR32.clone()) }
+    if idx < EXPORT_COUNT { return .Some(DLL_SSPICLI.clone()) }
+    .None
+}
+
+/// Return the exact symbol name for local export slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < BCRYPT_EXPORT_COUNT { return .Some(BCRYPT_EXPORT_NAMES[idx].clone()) }
+    let s_off = idx - BCRYPT_EXPORT_COUNT
+    if s_off < SECUR32_EXPORT_COUNT { return .Some(SECUR32_EXPORT_NAMES[s_off].clone()) }
+    let p_off = s_off - SECUR32_EXPORT_COUNT
+    if p_off < SSPICLI_EXPORT_COUNT { return .Some(SSPICLI_EXPORT_NAMES[p_off].clone()) }
+    .None
+}
+
+/// Look up the local export slot `id` (`0..EXPORT_COUNT`) for `(dll, name)`
+/// (case-insensitive DLL name, exact symbol name).
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if eq_ascii_ci(dll, DLL_BCRYPT) {
+        for i in 0u64..BCRYPT_EXPORT_COUNT {
+            if BCRYPT_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    if eq_ascii_ci(dll, DLL_SECUR32) {
+        for i in 0u64..SECUR32_EXPORT_COUNT {
+            if SECUR32_EXPORT_NAMES[i] == name { return .Some((BCRYPT_EXPORT_COUNT + i).to_u32()) }
+        }
+        return .None
+    }
+    if eq_ascii_ci(dll, DLL_SSPICLI) {
+        for i in 0u64..SSPICLI_EXPORT_COUNT {
+            if SSPICLI_EXPORT_NAMES[i] == name {
+                return .Some((BCRYPT_EXPORT_COUNT + SECUR32_EXPORT_COUNT + i).to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Return the `sspicli.dll` -> `secur32.dll` forwarder name at index `id` (`0..FORWARD_COUNT`).
+pub fn forward_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= FORWARD_COUNT { return .None }
+    .Some(SSPICLI_FORWARD_NAMES[idx].clone())
+}
+
+/// Return the fixed PE32+ ordinal for slot `id` (none for implemented exports;
+/// `secur32.spec` `#1`/`#2` are unimplemented `stub`s in `db/wine12_exports.tsv`).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_st: BcryptSspiExtState) -> Vec<DataExport> {
+    []
+}
+
+/// Return the default synthetic dispatch VA for local export slot `id`.
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic export VA relative to `(base, stride)` back into its slot `id`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a synthetic internal SPI `open` thunk VA into `tid` (`0..SPI_THUNK_COUNT`).
+pub fn spi_thunk_id_from_va(va: u64) -> Option<u32> {
+    if va < SPI_THUNK_BASE || va >= SPI_THUNK_END { return .None }
+    let delta = va - SPI_THUNK_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some((delta / DISPATCH_STRIDE).to_u32())
+}
+
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+pub fn is_spi_thunk_va(va: u64) -> bool {
+    spi_thunk_id_from_va(va).is_some()
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || is_spi_thunk_va(va)
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves existing concrete / non-stub entries)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(dll, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Validate `(base, stride)` and register all `106` local `.FnPtr` exports
+/// (`40` `bcrypt.dll`, `59` `secur32.dll`, `7` `sspicli.dll`) plus `54`
+/// `sspicli.dll` -> `secur32.dll` `.Forward` entries, preserving existing
+/// direct concrete (or non-stub for forwards) entries while upgrading `.WineStub`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { continue }
+        let .Some(name) = export_name_by_id(id) else { continue }
+        if has_direct_concrete(reg, dll, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, .Name(move name), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let name = SSPICLI_FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, DLL_SSPICLI, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(DLL_SSPICLI, .Name(name.clone()), DLL_SECUR32, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `106` local `.FnPtr` exports and `54` `.Forward` entries at
+/// default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL Win64 ABI dispatch (`<= 59` arms per `match`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_bcrypt_id(
+    mut st: BcryptSspiExtState,
+    id: u32,
+    a: Win64Args,
+    base: u64,
+    stride: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    .Some(match id {
+        0u32 => i32_to_rax(op_bcrypt_add_context_function(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg_u32(4u64)))
+        1u32 => i32_to_rax(op_bcrypt_add_context_function_provider(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg_u32(5u64)))
+        2u32 => i32_to_rax(op_bcrypt_configure_context(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        3u32 => i32_to_rax(op_bcrypt_configure_context_function(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        4u32 => i32_to_rax(op_bcrypt_create_context(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        5u32 => i32_to_rax(op_bcrypt_delete_context(mut st, low_u32(a.rcx), a.rdx))
+        6u32 => i32_to_rax(op_bcrypt_derive_key(st, a.rcx, a.rdx, a.r8, a.r9, a.arg_u32(4u64), a.arg(5u64), a.arg_u32(6u64)))
+        7u32 => i32_to_rax(op_bcrypt_derive_key_capi(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg_u32(4u64)))
+        8u32 => i32_to_rax(op_bcrypt_destroy_secret(mut st, a.rcx))
+        9u32 => i32_to_rax(op_bcrypt_enum_algorithms(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9)))
+        10u32 => i32_to_rax(op_bcrypt_enum_context_function_providers(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)))
+        11u32 => i32_to_rax(op_bcrypt_enum_context_functions(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        12u32 => i32_to_rax(op_bcrypt_enum_contexts(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        13u32 => i32_to_rax(op_bcrypt_enum_providers(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        14u32 => i32_to_rax(op_bcrypt_enum_registered_providers(mut st, a.rcx, a.rdx))
+        15u32 => i32_to_rax(op_bcrypt_finalize_key_pair(a.rcx, low_u32(a.rdx)))
+        16u32 => { op_bcrypt_free_buffer(mut st, a.rcx); 0u64 }
+        17u32 => i32_to_rax(op_bcrypt_generate_key_pair(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))
+        18u32 => i32_to_rax(op_bcrypt_get_fips_algorithm_mode(a.rcx))
+        19u32 => i32_to_rax(op_bcrypt_key_derivation(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64)))
+        20u32 => i32_to_rax(op_bcrypt_query_context_configuration(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        21u32 => i32_to_rax(op_bcrypt_query_context_function_configuration(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)))
+        22u32 => i32_to_rax(op_bcrypt_query_context_function_property(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        23u32 => i32_to_rax(op_bcrypt_query_provider_registration(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)))
+        24u32 => i32_to_rax(op_bcrypt_register_config_change_notify(mut st, a.rcx))
+        25u32 => i32_to_rax(op_bcrypt_register_provider(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        26u32 => i32_to_rax(op_bcrypt_remove_context_function(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9))
+        27u32 => i32_to_rax(op_bcrypt_remove_context_function_provider(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        28u32 => i32_to_rax(op_bcrypt_resolve_providers(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg_u32(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg(7u64)))
+        29u32 => i32_to_rax(op_bcrypt_secret_agreement(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        30u32 => i32_to_rax(op_bcrypt_set_context_function_property(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg_u32(5u64), a.arg(6u64)))
+        31u32 => i32_to_rax(op_bcrypt_sign_hash(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg_u32(5u64), a.arg(6u64), a.arg_u32(7u64)))
+        32u32 => i32_to_rax(op_bcrypt_unregister_config_change_notify(mut st, a.rcx))
+        33u32 => i32_to_rax(op_bcrypt_unregister_provider(mut st, a.rcx))
+        34u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE, a.rcx, a.rdx, a.r8, low_u32(a.r9), base, stride))
+        35u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_CIPHER_INTERFACE, a.rcx, a.rdx, a.r8, low_u32(a.r9), base, stride))
+        36u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_HASH_INTERFACE, a.rcx, a.rdx, a.r8, low_u32(a.r9), base, stride))
+        37u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_RNG_INTERFACE, a.rcx, 0u64, a.rdx, low_u32(a.r8), base, stride))
+        38u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_SECRET_AGREEMENT_INTERFACE, a.rcx, a.rdx, a.r8, low_u32(a.r9), base, stride))
+        39u32 => i32_to_rax(op_get_bcrypt_interface(mut st, BCRYPT_SIGNATURE_INTERFACE, a.rcx, a.rdx, a.r8, low_u32(a.r9), base, stride))
+        _ => return .None
+    })
+}
+
+priv fn dispatch_secur32_id(
+    mut st: BcryptSspiExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    .Some(match id {
+        40u32 => i32_to_rax(op_add_credentials(a.rcx, a.r8, low_u32(a.r9), false))
+        41u32 => i32_to_rax(op_add_credentials(a.rcx, a.r8, low_u32(a.r9), true))
+        42u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), false))
+        43u32 => i32_to_rax(op_change_account_password(a.rcx, a.arg_u32(6u64), true))
+        44u32 => i32_to_rax(op_delete_security_package(a.rcx, false))
+        45u32 => i32_to_rax(op_delete_security_package(a.rcx, true))
+        46u32 | 47u32 => op_get_computer_object_name(low_u32(a.rcx), a.r8)
+        48u32 => i32_to_rax(op_get_security_user_info(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        49u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, false))
+        50u32 => i32_to_rax(op_import_security_context(a.rcx, a.rdx, a.r9, true))
+        51u32 => i32_to_rax(op_lsa_call_authentication_package(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        52u32 => i32_to_rax(op_lsa_connect_untrusted(mut st, a.rcx))
+        53u32 => i32_to_rax(op_lsa_deregister_logon_process(mut st, a.rcx))
+        54u32 => i32_to_rax(op_lsa_enumerate_logon_sessions(mut st, a.rcx, a.rdx))
+        55u32 => i32_to_rax(op_lsa_free_return_buffer(mut st, a.rcx))
+        56u32 => i32_to_rax(op_lsa_get_logon_session_data(mut st, a.rcx, a.rdx))
+        57u32 => i32_to_rax(op_lsa_lookup_authentication_package(st, a.rcx, a.rdx, a.r8))
+        58u32 => i32_to_rax(op_lsa_register_logon_process(a.rcx, a.rdx, a.r8))
+        59u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, true))
+        60u32 => i32_to_rax(op_lsa_policy_change_notify(mut st, low_u32(a.rcx), a.rdx, false))
+        61u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, false))
+        62u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, false))
+        63u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false, true))
+        64u32 => i32_to_rax(op_query_attributes_ex(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true, true))
+        65u32 => i32_to_rax(op_query_security_context_token(a.rcx, a.rdx))
+        66u32 => i32_to_rax(op_sasl_provider(a.rcx, a.rdx))
+        67u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, false))
+        68u32 => i32_to_rax(op_sasl_enumerate_profiles(mut st, a.rcx, a.rdx, true))
+        69u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
+        70u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, false))
+        71u32 => i32_to_rax(op_sasl_get_profile_package(a.rcx, a.rdx, true))
+        72u32 | 73u32 => i32_to_rax(op_sasl_identify_package(a.rcx, a.rdx))
+        74u32 | 75u32 => {
+            if a.arg_u32(4u64) != 0u32 || a.arg_u32(7u64) != 0u32 {
+                i32_to_rax(SEC_E_INVALID_PARAMETER)
+            } else {
+                i32_to_rax(op_sasl_provider(a.rcx, a.rdx))
+            }
+        }
+        76u32 => i32_to_rax(op_sasl_provider(0u64, a.rcx))
+        77u32 => op_secp_free_memory(mut st, a.rcx)
+        78u32 | 79u32 => i32_to_rax(op_set_context_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        80u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false))
+        81u32 => i32_to_rax(op_set_credentials_attributes(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true))
+        82u32 => i32_to_rax(op_sspi_compare_auth_identities(a.rcx, a.rdx, a.r8, a.r9))
+        83u32 => i32_to_rax(op_sspi_copy_auth_identity(mut st, a.rcx, a.rdx))
+        84u32 => i32_to_rax(op_sspi_encode_auth_identity_as_strings(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        85u32 => i32_to_rax(op_sspi_encode_strings_as_auth_identity(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        86u32 => i32_to_rax(op_sspi_exclude_package(mut st, a.rcx, a.rdx, a.r8))
+        87u32 => { op_sspi_free_auth_identity(mut st, a.rcx); 0u64 }
+        88u32 => i32_to_rax(op_sspi_get_target_host_name(mut st, a.rcx, a.rdx))
+        89u32 => op_sspi_is_auth_identity_encrypted(a.rcx)
+        90u32 => { op_sspi_local_free(mut st, a.rcx); 0u64 }
+        91u32 => i32_to_rax(op_sspi_marshal_auth_identity(mut st, a.rcx, a.rdx, a.r8))
+        92u32 => i32_to_rax(op_sspi_prepare_for_cred_read(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        93u32 => i32_to_rax(op_sspi_prepare_for_cred_write(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        94u32 => i32_to_rax(op_sspi_unmarshal_auth_identity(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        95u32 => i32_to_rax(op_sspi_validate_auth_identity(a.rcx))
+        96u32 => { op_sspi_zero_auth_identity(a.rcx); 0u64 }
+        97u32 | 98u32 => op_translate_name(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.arg(4u64))
+        _ => return .None
+    })
+}
+
+priv fn dispatch_sspicli_id(
+    mut st: BcryptSspiExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    .Some(match id {
+        99u32 => i32_to_rax(op_cred_marshal_target_info(mut st, a.rcx, a.rdx, a.r8))
+        100u32 => i32_to_rax(op_cred_unmarshal_target_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        101u32 => i32_to_rax(op_seci_allocate_and_set_call_flags(mut st, low_u32(a.rcx), a.rdx))
+        102u32 => i32_to_rax(op_seci_allocate_and_set_ip_address(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        103u32 => { op_seci_free_call_context(mut st); 0u64 }
+        104u32 => op_sspi_get_computer_name_for_spn(mut st, a.rcx, a.rdx)
+        105u32 => i32_to_rax(op_sspi_unmarshal_auth_identity_internal(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        _ => return .None
+    })
+}
+
+/// Dispatch local export slot `id` (`0..EXPORT_COUNT`) with explicit `(base, stride)`
+/// (used by `Get*Interface` to resolve intra-package VA pointers) and `BcryptSspiExtHost`.
+pub fn dispatch_by_id_at_with_host(
+    mut st: BcryptSspiExtState,
+    base: u64,
+    stride: u64,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    if st.destroyed { return .None }
+    let idx = id.to_u64()
+    if idx < BCRYPT_EXPORT_COUNT {
+        return dispatch_bcrypt_id(mut st, id, a, base, stride)
+    }
+    if idx < BCRYPT_EXPORT_COUNT + SECUR32_EXPORT_COUNT {
+        return dispatch_secur32_id(mut st, id, a)
+    }
+    dispatch_sspicli_id(mut st, id, a)
+}
+
+pub fn dispatch_by_id_with_host(
+    mut st: BcryptSspiExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    dispatch_by_id_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, id, a)
+}
+
+pub fn dispatch_by_id(
+    mut st: BcryptSspiExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: BcryptSspiExtState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: BcryptSspiExtState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: BcryptSspiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_at_with_host(mut st, base, stride, id, a)
+    }
+    if spi_thunk_id_from_va(va) is .Some(tid) {
+        return .Some(i32_to_rax(dispatch_spi_open_thunk(tid, a.rcx, a.rdx, low_u32(a.r8))))
+    }
+    .None
+}
+
+pub fn dispatch_va_with_host(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_va_at(
+    mut st: BcryptSspiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+pub fn dispatch_va(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+pub fn dispatch_token_with_host(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_token(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    dispatch_va(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+pub fn dispatch_va_context_with_host(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+pub fn dispatch_va_context(
+    mut st: BcryptSspiExtState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        dispatch_va_context_with_host(mut st, va, ctx)
+    }
+}

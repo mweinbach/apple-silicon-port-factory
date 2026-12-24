@@ -1,0 +1,1316 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{bcrypt,secur32,sspicli}.rs and submodules,
+// plus crates/win32-rt/src/advapi32/policy_state.rs (adapted from Wine 12.0-rc2
+// dlls/{bcrypt,secur32,sspicli,advapi32}/ and include/{bcrypt,secext,sspi,ntsecapi}.h).
+// Copyright 1999 Juergen Schmied, 2002 Andriy Palamarchuk, 2004 Juan Lang,
+// 2004 Mike McCormack, 2005 Hans Leidekker, 2005-2007 Kai Blin,
+// 2007 Francois Gouget, 2009 Henri Verbeet for CodeWeavers,
+// 2012, 2016 Hans Leidekker for CodeWeavers, 2014 Bruno Jesus,
+// 2017-2018 Dmitry Timoshkov, and the Wine project authors.
+
+/// Package ABI constants (slot `0x6C`, `0xFFFF_4000_6C00_0000`), `Win64Args`,
+/// owned `BcryptSspiExtState` with idempotent `.destroy()` /
+/// `.destroy_with_host()`, unaligned-safe guest-memory helpers, managed
+/// allocators, and the relocatable `Reply` builder for `win32_bcrypt_sspi_ext`.
+namespace win32_bcrypt_sspi_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names covered by `win32_bcrypt_sspi_ext`.
+pub const DLL_BCRYPT: str = "bcrypt.dll"
+pub const DLL_SECUR32: str = "secur32.dll"
+pub const DLL_SSPICLI: str = "sspicli.dll"
+
+/// Reserved 16 MiB synthetic dispatch base for Wave W4 slice `0x6C`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6C00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Local `.FnPtr` export counts per DLL and across the entire package.
+pub const BCRYPT_EXPORT_COUNT: u64 = 40u64
+pub const SECUR32_EXPORT_COUNT: u64 = 59u64
+pub const SSPICLI_EXPORT_COUNT: u64 = 7u64
+pub const EXPORT_COUNT: u64 = BCRYPT_EXPORT_COUNT + SECUR32_EXPORT_COUNT + SSPICLI_EXPORT_COUNT
+
+/// Exclusive upper bound of the exported-function dispatch sub-band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Forwarded export count (`sspicli.dll` -> `secur32.dll`).
+pub const FORWARD_COUNT: u64 = 54u64
+/// Exported `.DataPtr` count (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Base VA for the 6 internal 3-argument `BCRYPT_*_FUNCTION_TABLE` slot-0
+/// `OpenAlgorithmProvider` thunks (strictly inside slot `0x6C`).
+pub const SPI_THUNK_BASE: u64 = 0xFFFF_4000_6C01_0000u64
+pub const SPI_THUNK_COUNT: u64 = 6u64
+pub const SPI_THUNK_END: u64 = SPI_THUNK_BASE + (SPI_THUNK_COUNT * DISPATCH_STRIDE)
+
+/// Exclusive upper bound of the 16 MiB slot `0x6C` band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_6D00_0000u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 8u64 * 1024u64
+priv const HEAP_INITIAL_BYTES: u64 = 64u64 * 1024u64
+
+// Dense 32-bit handle bases (strictly `0x00` top byte; zero `*_TAG` constants).
+priv const LSA_CONN_BASE: u32 = 0x4C53_4100u32
+priv const LSA_CONN_STRIDE: u32 = 4u32
+priv const SECRET_HANDLE_BASE: u32 = 0x4253_0004u32
+priv const SECRET_HANDLE_STRIDE: u32 = 4u32
+priv const KDF_HANDLE_BASE: u32 = 0x424B_0004u32
+priv const KDF_HANDLE_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// NTSTATUS, SECURITY_STATUS, and Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const STATUS_SUCCESS: i32 = win32_abi_core.STATUS_SUCCESS
+pub const STATUS_UNSUCCESSFUL: i32 = win32_abi_core.STATUS_UNSUCCESSFUL           // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED     // 0xC000_0002
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB                             // 0xC000_0005
+pub const STATUS_INVALID_HANDLE: i32 = win32_abi_core.STATUS_INVALID_HANDLE       // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = win32_abi_core.STATUS_INVALID_PARAMETER // 0xC000_000D
+pub const STATUS_NO_MEMORY: i32 = win32_abi_core.STATUS_NO_MEMORY                 // 0xC000_0017
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDE                                // 0xC000_0022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = win32_abi_core.STATUS_BUFFER_TOO_SMALL   // 0xC000_0023
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC                        // 0xC000_0034
+pub const STATUS_OBJECT_NAME_COLLISION: i32 = -0x3FFF_FFCB                        // 0xC000_0035
+pub const STATUS_DATA_ERROR: i32 = -0x3FFF_FFC2                                   // 0xC000_003E
+pub const STATUS_PORT_CONNECTION_REFUSED: i32 = -0x3FFF_FFBF                      // 0xC000_0041
+pub const STATUS_NO_LOGON_SERVERS: i32 = -0x3FFF_FFA2                             // 0xC000_005E
+pub const STATUS_NO_SUCH_LOGON_SESSION: i32 = -0x3FFF_FFA1                        // 0xC000_005F
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -0x3FFF_FF66                       // 0xC000_009A
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45                                // 0xC000_00BB
+pub const STATUS_NO_SUCH_PACKAGE: i32 = -0x3FFF_FF02                              // 0xC000_00FE
+pub const STATUS_NAME_TOO_LONG: i32 = -0x3FFF_FEFA                                // 0xC000_0106
+pub const STATUS_INVALID_BUFFER_SIZE: i32 = -0x3FFF_FDFA                          // 0xC000_0206
+pub const STATUS_NOT_FOUND: i32 = -0x3FFF_FDDB                                    // 0xC000_0225
+
+pub const SEC_E_OK: i32 = 0
+pub const SEC_E_INSUFFICIENT_MEMORY: i32 = -0x7FF6_FD00   // 0x8009_0300
+pub const SEC_E_INVALID_HANDLE: i32 = -0x7FF6_FCFF        // 0x8009_0301
+pub const SEC_E_UNSUPPORTED_FUNCTION: i32 = -0x7FF6_FCFE  // 0x8009_0302
+pub const SEC_E_SECPKG_NOT_FOUND: i32 = -0x7FF6_FCFB      // 0x8009_0305
+pub const SEC_E_INVALID_TOKEN: i32 = -0x7FF6_FCF8         // 0x8009_0308
+pub const SEC_E_NO_IMPERSONATION: i32 = -0x7FF6_FCF5      // 0x8009_030B
+pub const SEC_E_BUFFER_TOO_SMALL: i32 = -0x7FF6_FCDF      // 0x8009_0321
+pub const SEC_E_INVALID_PARAMETER: i32 = -0x7FF6_FCA3     // 0x8009_035D
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_NONE_MAPPED: u32 = 1332u32
+pub const ERROR_CANT_ACCESS_DOMAIN_INFO: u32 = 1351u32
+
+// CNG interface classes & constants.
+pub const BCRYPT_CIPHER_INTERFACE: u32 = 1u32
+pub const BCRYPT_HASH_INTERFACE: u32 = 2u32
+pub const BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE: u32 = 3u32
+pub const BCRYPT_SECRET_AGREEMENT_INTERFACE: u32 = 4u32
+pub const BCRYPT_SIGNATURE_INTERFACE: u32 = 5u32
+pub const BCRYPT_RNG_INTERFACE: u32 = 6u32
+pub const BCRYPT_KEY_DERIVATION_INTERFACE: u32 = 7u32
+
+pub const NCRYPT_KEY_STORAGE_INTERFACE: u32 = 0x10001u32
+pub const NCRYPT_SCHANNEL_INTERFACE: u32 = 0x10002u32
+pub const NCRYPT_KEY_PROTECTION_INTERFACE: u32 = 0x10004u32
+
+pub const MS_PRIMITIVE_PROVIDER: str = "Microsoft Primitive Provider"
+pub const MS_KEY_STORAGE_PROVIDER: str = "Microsoft Software Key Storage Provider"
+pub const MS_SCHANNEL_PROVIDER: str = "Microsoft SSL Protocol Provider"
+
+// KDF buffer types (`bcrypt.h`).
+pub const KDF_HASH_ALGORITHM: u32 = 0u32
+pub const KDF_SECRET_PREPEND: u32 = 1u32
+pub const KDF_SECRET_APPEND: u32 = 2u32
+pub const KDF_HMAC_KEY: u32 = 3u32
+pub const KDF_TLS_PRF_LABEL: u32 = 4u32
+pub const KDF_TLS_PRF_SEED: u32 = 5u32
+pub const KDF_TLS_PRF_PROTOCOL: u32 = 7u32
+pub const KDF_ALGORITHMID: u32 = 8u32
+pub const KDF_PARTYUINFO: u32 = 9u32
+pub const KDF_PARTYVINFO: u32 = 10u32
+pub const KDF_SUPPPUBINFO: u32 = 11u32
+pub const KDF_SUPPPRIVINFO: u32 = 12u32
+pub const KDF_LABEL: u32 = 13u32
+pub const KDF_CONTEXT: u32 = 14u32
+pub const KDF_SALT: u32 = 15u32
+pub const KDF_ITERATIONS: u32 = 16u32
+pub const KDF_GENERIC: u32 = 17u32
+pub const KDF_HKDF_INFO: u32 = 20u32
+pub const KDF_USE_SECRET_AS_HMAC_KEY_FLAG: u32 = 1u32
+pub const BCRYPT_CAPI_AES_FLAG: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Uniform contract metadata types & Win64Args
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (always empty for `win32_bcrypt_sspi_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer call arguments (`[rsp + 0x20 + k * 8]` for stack args).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, disp) else { return .None }
+            if !checked_span(va, 8u64) { return .None }
+            .Some(port_guest_mem.GuestMemSys.rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(4u64 + k) ?? 0u64
+}
+
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Internal state types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ProviderBufEntry {
+    pub size: u64
+    pub host_owned: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalAllocEntry {
+    pub size: u64
+    pub host_owned: bool
+    pub is_identity: bool
+    pub wipe_on_free: bool
+}
+
+@derive(Eq, Show)
+pub struct CngProperty {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct CngFunction {
+    pub name: str
+    pub flags: u32
+    pub registered: bool
+    pub properties: Vec<CngProperty>
+}
+
+@derive(Eq, Show)
+pub struct CngProfile {
+    pub name: str
+    pub flags: u32
+    /// 7 class buckets (`BCRYPT_CIPHER_INTERFACE` 1 ..= `BCRYPT_KEY_DERIVATION_INTERFACE` 7).
+    pub lists: Vec<Vec<CngFunction>>
+}
+
+@derive(Eq, Show)
+pub struct RegInterfaceEntry {
+    pub id: u32
+    pub flags: u32
+    pub functions: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ProviderRegistration {
+    pub name: str
+    pub aliases: Vec<str>
+    pub image: str
+    pub interfaces: Vec<RegInterfaceEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub struct CachedSpiTable {
+    pub va: u64
+    pub base: u64
+    pub stride: u64
+}
+
+pub struct StoredSecret {
+    pub curve: EccCurve
+    pub secret: Vec<u8>
+}
+
+pub struct StoredKdfKey {
+    pub algorithm: KdfAlgorithm
+    pub secret: Vec<u8>
+    pub digest: Option<DigestKind>
+    pub finalized: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct PolicyNotifyEntry {
+    pub handle: u64
+    pub object_id: u64
+}
+
+/// Owned, instance-scoped runtime state for `win32_bcrypt_sspi_ext`.
+/// Zero process globals and zero new `port_guest_mem` TLS or global slots.
+/// Call `.destroy()` (or `.destroy_with_host()`) to securely wipe secrets and
+/// release guest-memory allocations; both methods are idempotent.
+pub struct BcryptSspiExtState {
+    pub destroyed: bool
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub arena_slabs: Vec<(u64, u64)>
+    pub arena_cursor: u64
+    pub provider_buffers: Map<u64, ProviderBufEntry>
+    pub context_buffers: Map<u64, ProviderBufEntry>
+    pub local_allocs: Map<u64, LocalAllocEntry>
+    /// `va -> mapped_len` (`0` when allocated via `host.lsa_alloc`).
+    pub lsa_buffers: Map<u64, u64>
+    pub lsa_connections: Set<u64>
+    pub next_lsa_conn: u32
+    pub secrets: Map<u64, StoredSecret>
+    pub next_secret_id: u32
+    pub kdf_keys: Map<u64, StoredKdfKey>
+    pub next_kdf_id: u32
+    pub contexts: Vec<CngProfile>
+    pub catalog_bytes: u64
+    pub config_notifications: Vec<HostEvent>
+    pub registrations: Vec<ProviderRegistration>
+    /// 6 cached SPI function table entries (`class - 1`, `va == 0` if unbuilt).
+    pub spi_tables: Vec<CachedSpiTable>
+    pub policy_notify: Map<u32, Vec<PolicyNotifyEntry>>
+    pub policy_account_domain: Option<str>
+    pub seci_tls_slot: Option<u32>
+    /// `thread_id -> 0x30-byte guest VA` (allocated on `state.heap`).
+    pub seci_records: Map<u64, u64>
+}
+
+/// Create a fresh, empty `BcryptSspiExtState` (lazy guest-heap creation).
+pub fn BcryptSspiExtState.new() -> BcryptSspiExtState {
+    let spi: Vec<CachedSpiTable> = Vec.with_capacity(6u64)
+    for _ in 0u64..6u64 {
+        spi.push(CachedSpiTable { va: 0u64, base: 0u64, stride: 0u64 })
+    }
+    BcryptSspiExtState {
+        destroyed: false
+        heap: .None
+        arena_slabs: []
+        arena_cursor: 0u64
+        provider_buffers: Map.new()
+        context_buffers: Map.new()
+        local_allocs: Map.new()
+        lsa_buffers: Map.new()
+        lsa_connections: Set.new()
+        next_lsa_conn: 0u32
+        secrets: Map.new()
+        next_secret_id: 0u32
+        kdf_keys: Map.new()
+        next_kdf_id: 0u32
+        contexts: []
+        catalog_bytes: 0u64
+        config_notifications: []
+        registrations: []
+        spi_tables: move spi
+        policy_notify: Map.new()
+        policy_account_domain: .None
+        seci_tls_slot: .None
+        seci_records: Map.new()
+    }
+}
+
+pub fn BcryptSspiExtState.is_destroyed(st: BcryptSspiExtState) -> bool { st.destroyed }
+pub fn BcryptSspiExtState.live_secret_count(st: BcryptSspiExtState) -> u64 { st.secrets.len() }
+pub fn BcryptSspiExtState.live_kdf_key_count(st: BcryptSspiExtState) -> u64 { st.kdf_keys.len() }
+pub fn BcryptSspiExtState.live_lsa_connection_count(st: BcryptSspiExtState) -> u64 { st.lsa_connections.len() }
+pub fn BcryptSspiExtState.live_lsa_buffer_count(st: BcryptSspiExtState) -> u64 { st.lsa_buffers.len() }
+pub fn BcryptSspiExtState.live_provider_buffer_count(st: BcryptSspiExtState) -> u64 { st.provider_buffers.len() }
+pub fn BcryptSspiExtState.live_local_alloc_count(st: BcryptSspiExtState) -> u64 { st.local_allocs.len() }
+
+/// Tear down `st`, securely wiping all stored secrets, KDF keys, and
+/// wipe-on-free identity allocations, releasing host-owned allocations via
+/// `BcryptSspiExtHost`, and unmapping all local `PROT_RW` memory. Idempotent.
+pub fn BcryptSspiExtState.destroy_with_host(
+    mut st: BcryptSspiExtState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, BcryptSspiExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+
+    // Wipe secrets.
+    let skeys: Vec<u64> = copy_u64_slice(st.secrets.keys_view())
+    for k in skeys {
+        if st.secrets.remove(k) is .Some(entry) {
+            let buf = move entry.secret
+            secure_wipe_vec(mut buf)
+        }
+    }
+
+    // Wipe KDF keys.
+    let kkeys: Vec<u64> = copy_u64_slice(st.kdf_keys.keys_view())
+    for k in kkeys {
+        if st.kdf_keys.remove(k) is .Some(entry) {
+            let buf = move entry.secret
+            secure_wipe_vec(mut buf)
+        }
+    }
+
+    // Wipe & free local_alloc entries (host-owned freed via host).
+    let lkeys: Vec<u64> = copy_u64_slice(st.local_allocs.keys_view())
+    for ptr in lkeys {
+        if st.local_allocs.remove(ptr) is .Some(entry) {
+            if entry.host_owned {
+                if entry.is_identity {
+                    let _ = BcryptSspiExtHost.free_sspi_identity(ptr)
+                } else {
+                    if entry.wipe_on_free && entry.size > 0u64 {
+                        port_guest_mem.GuestMemSys.zero(ptr, entry.size)
+                    }
+                    let _ = BcryptSspiExtHost.local_free(ptr)
+                }
+            } else if entry.wipe_on_free && entry.size > 0u64 {
+                port_guest_mem.GuestMemSys.zero(ptr, entry.size)
+            }
+        }
+    }
+
+    // Free host-owned provider buffers.
+    let pkeys: Vec<u64> = copy_u64_slice(st.provider_buffers.keys_view())
+    for ptr in pkeys {
+        if st.provider_buffers.remove(ptr) is .Some(entry) && entry.host_owned {
+            let _ = BcryptSspiExtHost.heap_free(ptr)
+        }
+    }
+
+    // Free host-owned context buffers.
+    let ckeys: Vec<u64> = copy_u64_slice(st.context_buffers.keys_view())
+    for ptr in ckeys {
+        if st.context_buffers.remove(ptr) is .Some(entry) && entry.host_owned {
+            let _ = BcryptSspiExtHost.context_buffer_free(ptr)
+        }
+    }
+
+    // Free LSA return buffers (both host-owned and vm_alloc-backed).
+    let bkeys: Vec<u64> = copy_u64_slice(st.lsa_buffers.keys_view())
+    for ptr in bkeys {
+        if st.lsa_buffers.remove(ptr) is .Some(mapped) {
+            if mapped == 0u64 {
+                let _ = BcryptSspiExtHost.lsa_free(ptr)
+            } else {
+                let _ = port_guest_mem.GuestMemSys.vm_free(ptr, mapped)
+            }
+        }
+    }
+
+    // Close CNG config change notification events.
+    let notifs = std.mem.take(mut st.config_notifications)
+    for ev in notifs {
+        if BcryptSspiExtHost.event_object_id(ev.handle) is .Some(oid) && oid == ev.object_id {
+            let _ = BcryptSspiExtHost.event_close(ev.handle)
+        }
+    }
+
+    st.lsa_connections = Set.new()
+    st.contexts = []
+    st.catalog_bytes = 0u64
+    st.registrations = []
+    st.policy_notify = Map.new()
+    st.policy_account_domain = .None
+    st.seci_tls_slot = .None
+    st.seci_records = Map.new()
+    for slot in mut st.spi_tables {
+        slot = CachedSpiTable { va: 0u64, base: 0u64, stride: 0u64 }
+    }
+
+    // Destroy local arena slabs.
+    let slabs = std.mem.take(mut st.arena_slabs)
+    for slab in slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    st.arena_cursor = 0u64
+
+    // Destroy local guest heap.
+    let old_heap = std.mem.replace(mut st.heap, .None)
+    if old_heap is .Some(h) {
+        let mut_h = move h
+        let _ = (try mut_h.destroy()).is_ok()
+    }
+}
+
+/// Idempotent teardown using fail-closed `BcryptSspiExtHost.Unavailable`.
+pub fn BcryptSspiExtState.destroy(
+    mut st: BcryptSspiExtState,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Insert an agreed ECDH secret directly (for `port-runner` or tests) and return
+/// its dense `0x00`-top-byte `BCRYPT_SECRET_HANDLE` (`0` if destroyed or full).
+pub fn BcryptSspiExtState.insert_secret(
+    mut st: BcryptSspiExtState,
+    curve: EccCurve,
+    secret: [u8],
+) -> u64 {
+    if st.destroyed { return 0u64 }
+    let idx = st.next_secret_id
+    let .Some(delta) = checked_mul64(idx.to_u64(), SECRET_HANDLE_STRIDE.to_u64()) else { return 0u64 }
+    let .Some(raw) = checked_add64(SECRET_HANDLE_BASE.to_u64(), delta) else { return 0u64 }
+    if raw > 0x7FFF_FFFFu64 { return 0u64 }
+    st.next_secret_id = idx + 1u32
+    st.secrets.insert(raw, StoredSecret { curve, secret: copy_u8_slice(secret) })
+    raw
+}
+
+/// Insert a KDF key directly (for `port-runner` or tests) and return its dense
+/// `0x00`-top-byte `BCRYPT_KEY_HANDLE` (`0` if destroyed or full).
+pub fn BcryptSspiExtState.insert_kdf_key(
+    mut st: BcryptSspiExtState,
+    algorithm: KdfAlgorithm,
+    secret: [u8],
+) -> u64 {
+    if st.destroyed { return 0u64 }
+    let idx = st.next_kdf_id
+    let .Some(delta) = checked_mul64(idx.to_u64(), KDF_HANDLE_STRIDE.to_u64()) else { return 0u64 }
+    let .Some(raw) = checked_add64(KDF_HANDLE_BASE.to_u64(), delta) else { return 0u64 }
+    if raw > 0x7FFF_FFFFu64 { return 0u64 }
+    st.next_kdf_id = idx + 1u32
+    st.kdf_keys.insert(raw, StoredKdfKey {
+        algorithm
+        secret: copy_u8_slice(secret)
+        digest: .None
+        finalized: false
+    })
+    raw
+}
+
+/// Return `true` iff `handle` is a KDF key owned by `st`.
+pub fn BcryptSspiExtState.has_kdf_key(st: BcryptSspiExtState, handle: u64) -> bool {
+    st.kdf_keys.contains(handle)
+}
+
+/// Apply `BCryptSetProperty` semantics (`HkdfHashAlgorithm`,
+/// `HkdfSaltAndFinalize`, `HkdfPrkAndFinalize`) to a KDF key owned by `st`.
+pub fn BcryptSspiExtState.set_kdf_key_property(
+    mut st: BcryptSspiExtState,
+    handle: u64,
+    prop_name: str,
+    data: [u8],
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    if st.destroyed { return STATUS_INVALID_HANDLE }
+    let .Some(entry) = st.kdf_keys.remove(handle) else { return STATUS_INVALID_HANDLE }
+    let k = move entry
+    let status = kdf_key_set_property(mut k, prop_name, data)
+    st.kdf_keys.insert(handle, move k)
+    status
+}
+
+/// Securely wipe and destroy a KDF key owned by `st`.
+pub fn BcryptSspiExtState.destroy_kdf_key(
+    mut st: BcryptSspiExtState,
+    handle: u64,
+) -> i32 needs { win32_bcrypt.BcryptAppleFfi } {
+    let .Some(entry) = st.kdf_keys.remove(handle) else { return STATUS_INVALID_HANDLE }
+    let buf = move entry.secret
+    secure_wipe_vec(mut buf)
+    STATUS_SUCCESS
+}
+
+/// Allocate a fresh dense LSA connection handle (`0x00` top byte).
+pub fn alloc_lsa_conn_handle(mut st: BcryptSspiExtState) -> Option<u64> {
+    let idx = st.next_lsa_conn
+    let delta = checked_mul64(idx.to_u64(), LSA_CONN_STRIDE.to_u64())?
+    let raw = checked_add64(LSA_CONN_BASE.to_u64(), delta)?
+    if raw > 0x7FFF_FFFFu64 { return .None }
+    st.next_lsa_conn = idx + 1u32
+    let _ = st.lsa_connections.insert(raw)
+    .Some(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Managed guest allocators (host-delegated with lazy local GuestHeap fallback)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_local_heap_alloc(
+    mut st: BcryptSspiExtState,
+    size: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.heap.is_none() {
+        let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, HEAP_INITIAL_BYTES, 0u64) else {
+            return .None
+        }
+        st.heap = .Some(move h)
+    }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let old_heap = std.mem.replace(mut st.heap, .None)
+    let .Some(h) = old_heap else { return .None }
+    let mut_h = move h
+    let res = try mut_h.alloc(flags, size)
+    st.heap = .Some(move mut_h)
+    match res {
+        .Ok(va) => if va == 0u64 { .None } else { .Some(va) }
+        .Err(_) => .None
+    }
+}
+
+priv fn local_heap_free(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let old_heap = std.mem.replace(mut st.heap, .None)
+    let .Some(h) = old_heap else { return false }
+    let mut_h = move h
+    let ok = (try mut_h.free(ptr)).is_ok()
+    st.heap = .Some(move mut_h)
+    ok
+}
+
+pub fn alloc_provider_buffer(
+    mut st: BcryptSspiExtState,
+    size: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let want = if size == 0u64 { 1u64 } else { size }
+    if BcryptSspiExtHost.heap_alloc(want, zero) is .Some(va) && va != 0u64 {
+        st.provider_buffers.insert(va, ProviderBufEntry { size: want, host_owned: true })
+        return .Some(va)
+    }
+    let va = ensure_local_heap_alloc(mut st, want, zero)?
+    st.provider_buffers.insert(va, ProviderBufEntry { size: want, host_owned: false })
+    .Some(va)
+}
+
+pub fn free_provider_buffer(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if ptr == 0u64 { return }
+    let .Some(entry) = st.provider_buffers.remove(ptr) else { return }
+    if entry.host_owned {
+        let _ = BcryptSspiExtHost.heap_free(ptr)
+    } else {
+        let _ = local_heap_free(mut st, ptr)
+    }
+}
+
+pub fn alloc_context_buffer(
+    mut st: BcryptSspiExtState,
+    size: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let want = if size == 0u64 { 1u64 } else { size }
+    if BcryptSspiExtHost.context_buffer_alloc(want, zero) is .Some(va) && va != 0u64 {
+        st.context_buffers.insert(va, ProviderBufEntry { size: want, host_owned: true })
+        return .Some(va)
+    }
+    let va = ensure_local_heap_alloc(mut st, want, zero)?
+    st.context_buffers.insert(va, ProviderBufEntry { size: want, host_owned: false })
+    .Some(va)
+}
+
+priv fn alloc_local_mem(
+    mut st: BcryptSspiExtState,
+    size: u64,
+    zero: bool,
+    is_identity: bool,
+    wipe_on_free: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let want = if size == 0u64 { 1u64 } else { size }
+    if BcryptSspiExtHost.local_alloc(want, zero) is .Some(va) && va != 0u64 {
+        st.local_allocs.insert(va, LocalAllocEntry { size: want, host_owned: true, is_identity, wipe_on_free })
+        if is_identity {
+            BcryptSspiExtHost.register_sspi_identity(va, want)
+        }
+        return .Some(va)
+    }
+    let va = ensure_local_heap_alloc(mut st, want, zero)?
+    st.local_allocs.insert(va, LocalAllocEntry { size: want, host_owned: false, is_identity, wipe_on_free })
+    .Some(va)
+}
+
+pub fn free_local_mem(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if ptr == 0u64 { return 0u64 }
+    if st.local_allocs.remove(ptr) is .Some(entry) {
+        if entry.wipe_on_free && entry.size > 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, entry.size)
+        }
+        if entry.host_owned {
+            let ok = BcryptSspiExtHost.local_free(ptr) ?? false
+            return if ok { 0u64 } else { ptr }
+        }
+        return if local_heap_free(mut st, ptr) { 0u64 } else { ptr }
+    }
+    if BcryptSspiExtHost.local_free(ptr) is .Some(ok) {
+        return if ok { 0u64 } else { ptr }
+    }
+    ptr
+}
+
+pub fn free_sspi_identity_mem(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if ptr == 0u64 { return }
+    if st.local_allocs.lookup(ptr) is .Some(entry) {
+        if !entry.is_identity { return }
+        let _ = st.local_allocs.remove(ptr)
+        if entry.host_owned {
+            if !BcryptSspiExtHost.free_sspi_identity(ptr) {
+                if entry.size > 0u64 {
+                    port_guest_mem.GuestMemSys.zero(ptr, entry.size)
+                }
+                let _ = BcryptSspiExtHost.local_free(ptr)
+            }
+            return
+        }
+        if entry.size > 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, entry.size)
+        }
+        let _ = local_heap_free(mut st, ptr)
+        return
+    }
+    let _ = BcryptSspiExtHost.free_sspi_identity(ptr)
+}
+
+pub fn alloc_lsa_mem(
+    mut st: BcryptSspiExtState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let want = if size == 0u64 { 1u64 } else { size }
+    let saved = win32_rt_base.tls_get_last_error()
+    if BcryptSspiExtHost.lsa_alloc(want) is .Some(va) && va != 0u64 {
+        win32_rt_base.tls_set_last_error(saved)
+        st.lsa_buffers.insert(va, 0u64)
+        return .Some(va)
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(mapped) = align_up64(want, eff_ps) else {
+        win32_rt_base.tls_set_last_error(saved)
+        return .None
+    }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, mapped, port_guest_mem.PROT_RW, 0i32)
+    win32_rt_base.tls_set_last_error(saved)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, mapped)
+    st.lsa_buffers.insert(base, mapped)
+    .Some(base)
+}
+
+pub fn free_lsa_mem(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let .Some(mapped) = st.lsa_buffers.remove(ptr) else { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    let ok = if mapped == 0u64 {
+        BcryptSspiExtHost.lsa_free(ptr) ?? false
+    } else {
+        port_guest_mem.GuestMemSys.vm_free(ptr, mapped) == 0i32
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    if ok { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER }
+}
+
+pub fn alloc_seci_record(
+    mut st: BcryptSspiExtState,
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    ensure_local_heap_alloc(mut st, size, true)
+}
+
+pub fn free_seci_record(
+    mut st: BcryptSspiExtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 {
+        let _ = local_heap_free(mut st, ptr)
+    }
+}
+
+pub fn arena_alloc(
+    mut st: BcryptSspiExtState,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let n = st.arena_slabs.len()
+    if n > 0u64 {
+        let slab = st.arena_slabs[n - 1u64]
+        if align_up64(st.arena_cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                st.arena_cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let padded = checked_add64(need, eff_align)?
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let len = align_up64(want, eff_ps)?
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    st.arena_slabs.push((base, len))
+    st.arena_cursor = need
+    .Some(base)
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, bit-width, slice, string, and unaligned guest-memory helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn align_up64(val: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return .None }
+    let rem = val % align
+    if rem == 0u64 { return .Some(val) }
+    checked_add64(val, align - rem)
+}
+
+pub fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a < sat_add64(b, b_len) && b < sat_add64(a, a_len)
+}
+
+pub fn div_ceil64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { return 0u64 }
+    ((a - 1u64) / b) + 1u64
+}
+
+pub fn guest_readable(addr: u64, len: u64) -> bool needs { BcryptSspiExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || !checked_span(addr, len) { return false }
+    BcryptSspiExtHost.check_guest_range(addr, len, false) ?? true
+}
+
+pub fn guest_writable(addr: u64, len: u64) -> bool needs { BcryptSspiExtHost } {
+    if addr == 0u64 || !checked_span(addr, len) { return false }
+    if len == 0u64 { return true }
+    BcryptSspiExtHost.check_guest_range(addr, len, true) ?? true
+}
+
+pub fn zero_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        v.push(0u8)
+    }
+    v
+}
+
+pub fn copy_u8_slice(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        v.push(b)
+    }
+    v
+}
+
+pub fn copy_u16_slice(src: [u16]) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(src.len())
+    for u in src {
+        v.push(u)
+    }
+    v
+}
+
+pub fn copy_u64_slice(src: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(src.len())
+    for x in src {
+        v.push(x)
+    }
+    v
+}
+
+/// Remove and return element `idx` from `xs`, preserving relative order.
+pub fn vec_remove_at<T>(mut xs: Vec<T>, idx: u64) -> Option<T> {
+    let n = xs.len()
+    if idx >= n { return .None }
+    let pops = n - idx - 1u64
+    let tail: Vec<T> = Vec.with_capacity(pops)
+    for _ in 0u64..pops {
+        if (try xs.pop()) is .Ok(v) { tail.push(move v) }
+    }
+    let removed = (try xs.pop()).ok()
+    while !tail.is_empty() {
+        if (try tail.pop()) is .Ok(v) { xs.push(move v) }
+    }
+    removed
+}
+
+/// Insert `val` at index `idx` (`<= xs.len()`), preserving relative order.
+pub fn vec_insert_at<T>(mut xs: Vec<T>, idx: u64, move val: T) {
+    let n = xs.len()
+    let pos = if idx > n { n } else { idx }
+    let pops = n - pos
+    let tail: Vec<T> = Vec.with_capacity(pops)
+    for _ in 0u64..pops {
+        if (try xs.pop()) is .Ok(v) { tail.push(move v) }
+    }
+    xs.push(move val)
+    while !tail.is_empty() {
+        if (try tail.pop()) is .Ok(v) { xs.push(move v) }
+    }
+}
+
+pub fn extend_u8(mut dst: Vec<u8>, src: [u8]) {
+    for b in src {
+        dst.push(b)
+    }
+}
+
+pub fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u32_be(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push((v & 0xFFu32).to_u8())
+}
+
+pub fn put_u32_le(mut dst: Vec<u8>, at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn read_u16_le_slice(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le_slice(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1u64].to_u32() << 8u32)
+        | (src[at + 2u64].to_u32() << 16u32)
+        | (src[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u64_le_slice(src: [u8], at: u64) -> u64 {
+    let lo = read_u32_le_slice(src, at).to_u64()
+    let hi = read_u32_le_slice(src, at + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_readable(addr, len) { return .None }
+    let out = zero_vec(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut out, len)
+    .Some(move out)
+}
+
+pub fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if data.len() == 0u64 { return true }
+    if !guest_writable(addr, data.len()) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, data.len())
+    true
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_readable(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_readable(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_readable(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !guest_writable(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn str_contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+pub fn encode_utf16le(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le(s)
+}
+
+pub fn encode_utf16le_z(s: str) -> Vec<u8> {
+    win32_rt_base.utf8_to_utf16le_z(s)
+}
+
+pub fn encode_utf16_units(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn decode_utf16le_strict(bytes: [u8]) -> Option<str> {
+    (try win32_rt_base.utf16le_to_utf8(bytes)).ok()
+}
+
+pub fn units_to_utf8_strict(units: [u16]) -> Option<str> {
+    let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for u in units {
+        push_u16_le(mut raw, u)
+    }
+    decode_utf16le_strict(raw.view_of())
+}
+
+/// Read a NUL-terminated UTF-16LE string scanning strictly page-by-page without
+/// probing past the terminating NUL. Rejects strings without a NUL within `max_units`.
+pub fn read_wide_units_z_pagewise(
+    addr: u64,
+    max_units: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let count: u64 = 0u64
+    let page_end: u64 = 0u64
+    while count < max_units {
+        let off = count * 2u64
+        let .Some(p) = checked_add64(addr, off) else { return .None }
+        let .Some(p_end) = checked_add64(p, 2u64) else { return .None }
+        if p_end > page_end {
+            let rem_page = 4096u64 - (p & 4095u64)
+            let chunk = if rem_page >= 2u64 { rem_page } else { 2u64 }
+            if !guest_readable(p, chunk) { return .None }
+            page_end = p + chunk
+        }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+        count += 1u64
+    }
+    .None
+}
+
+/// Read a bounded NUL-terminated narrow/ANSI string page-by-page (strictly
+/// rejecting missing NUL within `max_bytes`). Uses lossy UTF-8 matching `from_ansi`.
+pub fn read_ansi_z_pagewise(
+    addr: u64,
+    max_bytes: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if addr == 0u64 { return .None }
+    let raw: Vec<u8> = []
+    let count: u64 = 0u64
+    let page_end: u64 = 0u64
+    while count < max_bytes {
+        let .Some(p) = checked_add64(addr, count) else { return .None }
+        if p >= page_end {
+            let chunk = 4096u64 - (p & 4095u64)
+            let check_len = if chunk == 0u64 { 1u64 } else { chunk }
+            if !guest_readable(p, check_len) { return .None }
+            page_end = p + check_len
+        }
+        let b = port_guest_mem.GuestMemSys.rd_u8(p)
+        if b == 0u8 {
+            return .Some((try std.text.from_utf8(raw)).ok() ?? "")
+        }
+        raw.push(b)
+        count += 1u64
+    }
+    .None
+}
+
+/// Read a bounded NUL-terminated ANSI/wide string (`wide == true` -> UTF-16LE).
+pub fn read_name_z_pagewise(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if wide {
+        let units = read_wide_units_z_pagewise(addr, max_units)?
+        return units_to_utf8_strict(units.view_of())
+    }
+    read_ansi_z_pagewise(addr, max_units)
+}
+
+/// Bounded CNG identifier (`1..512` UTF-16 code units, valid UTF-16, NUL-terminated).
+pub fn read_cng_identifier(addr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if addr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(units) = read_wide_units_z_pagewise(addr, 512u64) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if units.is_empty() { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(s) = units_to_utf8_strict(units.view_of()) else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(move s)
+}
+
+pub fn secure_wipe_vec(mut buf: Vec<u8>) needs { win32_bcrypt.BcryptAppleFfi } {
+    if !buf.is_empty() {
+        win32_bcrypt.secure_zero(mut buf)
+    }
+}
+
+priv fn secure_wipe_u16_vec(mut buf: Vec<u16>) {
+    for elem in mut buf {
+        elem = 0u16
+    }
+}
+
+pub fn secure_wipe_guest(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 && len > 0u64 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relocatable `CRYPT_*` reply builder (single allocation w/ interior pointers)
+// ---------------------------------------------------------------------------
+
+pub struct Reply {
+    pub bytes: Vec<u8>
+    pub pointers: Vec<(u64, u64)>
+}
+
+pub fn Reply.new(size: u64) -> Reply {
+    Reply { bytes: zero_vec(size), pointers: [] }
+}
+
+pub fn Reply.ulong(mut r: Reply, offset: u64, value: u32) {
+    put_u32_le(mut r.bytes, offset, value)
+}
+
+pub fn Reply.object(mut r: Reply, slot: u64, size: u64) -> u64 {
+    let off = align_up64(r.bytes.len(), 8u64) ?? r.bytes.len()
+    let target = off + size
+    if target > r.bytes.len() {
+        r.bytes.resize_u8(target, 0u8)
+    }
+    r.pointers.push((slot, off))
+    off
+}
+
+pub fn Reply.string(mut r: Reply, slot: u64, name: str) {
+    let off = r.bytes.len()
+    r.pointers.push((slot, off))
+    let encoded = encode_utf16le_z(name)
+    extend_u8(mut r.bytes, encoded.view_of())
+}
+
+pub fn Reply.vector(mut r: Reply, header: u64, count: u64) -> u64 {
+    r.ulong(header, count.to_u32())
+    if count == 0u64 { return 0u64 }
+    r.object(header + 8u64, count * 8u64)
+}
+
+pub fn Reply.strings(mut r: Reply, header: u64, names: [str]) {
+    let entries = r.vector(header, names.len())
+    for i in 0u64..names.len() {
+        r.string(entries + i * 8u64, names[i])
+    }
+}
+
+pub fn Reply.names(names: [str]) -> Reply {
+    let r = Reply.new(16u64)
+    r.strings(0u64, names)
+    r
+}
+
+pub fn Reply.configuration(flags: u32) -> Reply {
+    let r = Reply.new(8u64)
+    r.ulong(0u64, flags)
+    r
+}
+
+/// Emit `result` into caller-supplied or provider-allocated guest buffer,
+/// matching `crates/win32-rt/src/misc/bcrypt/configuration.rs::query`.
+pub fn reply_emit(
+    mut st: BcryptSspiExtState,
+    size_ptr: u64,
+    out_ptr: u64,
+    size_only_status: i32,
+    result: Reply,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if size_ptr == 0u64 || (out_ptr != 0u64 && spans_overlap(out_ptr, 8u64, size_ptr, 4u64)) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_writable(size_ptr, 4u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if out_ptr != 0u64 && !guest_writable(out_ptr, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let len = result.bytes.len()
+    if len > std.u32.MAX.to_u64() {
+        return STATUS_INVALID_BUFFER_SIZE
+    }
+    let need = len.to_u32()
+    if out_ptr == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(size_ptr, need)
+        return size_only_status
+    }
+    if need == 0u32 {
+        port_guest_mem.GuestMemSys.wr_u32(size_ptr, 0u32)
+        return STATUS_SUCCESS
+    }
+    let buf = port_guest_mem.GuestMemSys.rd_u64(out_ptr)
+    if buf != 0u64 {
+        let cap = port_guest_mem.GuestMemSys.rd_u32(size_ptr)
+        if cap < need {
+            port_guest_mem.GuestMemSys.wr_u32(size_ptr, need)
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        if checked_add64(buf, len).is_none()
+            || spans_overlap(size_ptr, 4u64, buf, len)
+            || spans_overlap(out_ptr, 8u64, buf, len)
+            || !guest_writable(buf, len)
+        {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(size_ptr, need)
+    if buf == 0u64 {
+        let .Some(alloc) = alloc_provider_buffer(mut st, len, false) else {
+            return STATUS_NO_MEMORY
+        }
+        buf = alloc
+    }
+    port_guest_mem.GuestMemSys.write_from(buf, result.bytes, len)
+    for pair in result.pointers {
+        port_guest_mem.GuestMemSys.wr_u64(buf + pair.0, buf + pair.1)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, buf)
+    STATUS_SUCCESS
+}

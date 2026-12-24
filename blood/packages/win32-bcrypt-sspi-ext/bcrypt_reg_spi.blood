@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/bcrypt/configuration/registration.rs and
+// crates/win32-rt/src/misc/bcrypt/interfaces.rs (adapted from Wine 12.0-rc2
+// dlls/bcrypt/bcrypt_main.c and dlls/bcrypt/bcrypt.spec).
+// Copyright 2007 Francois Gouget, 2009 Henri Verbeet for CodeWeavers,
+// and the Wine project authors.
+
+/// Custom CNG user-mode provider registration (`BCrypt{Register,Unregister}Provider`)
+/// and user-mode primitive provider interface tables (`Get*Interface` plus the
+/// 6 internal 3-argument `OpenAlgorithmProvider` SPI thunks).
+namespace win32_bcrypt_sspi_ext
+
+// ---------------------------------------------------------------------------
+// Exported custom provider registration (`BCrypt{Register,Unregister}Provider`)
+// ---------------------------------------------------------------------------
+
+priv fn read_ptr_array(header: u64, max: u32) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let count = port_guest_mem.GuestMemSys.rd_u32(header)
+    if count == 0u32 { return .Ok([]) }
+    if count > max { return .Err(STATUS_INVALID_PARAMETER) }
+    let entries = port_guest_mem.GuestMemSys.rd_u64(header + 8u64)
+    let span = count.to_u64() * 8u64
+    if entries == 0u64 || !guest_readable(entries, span) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let out: Vec<u64> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        out.push(port_guest_mem.GuestMemSys.rd_u64(entries + i * 8u64))
+    }
+    .Ok(move out)
+}
+
+priv fn read_provider_registration(move name: str, reg_ptr: u64) -> Result<ProviderRegistration, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if reg_ptr == 0u64 || !guest_readable(reg_ptr, 32u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(reg_ptr + 24u64) != 0u64 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let img_ptr = port_guest_mem.GuestMemSys.rd_u64(reg_ptr + 16u64)
+    if img_ptr == 0u64 || !guest_readable(img_ptr, 24u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let img_name = match read_cng_identifier(port_guest_mem.GuestMemSys.rd_u64(img_ptr)) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let is_prim = eq_ascii_ci(img_name, PRIMITIVE_IMAGE)
+    if !is_prim && !valid_guest_image_name(img_name) {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let entry = ProviderRegistration {
+        name: move name
+        aliases: []
+        image: if is_prim { PRIMITIVE_IMAGE.clone() } else { move img_name }
+        interfaces: []
+    }
+    let alias_ptrs = match read_ptr_array(reg_ptr, 32u32) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for ap in alias_ptrs {
+        let alias = match read_cng_identifier(ap) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if is_builtin_provider(alias) { return .Err(STATUS_ACCESS_DENIED) }
+        if reg_matches(entry, alias) { return .Err(STATUS_INVALID_PARAMETER) }
+        entry.aliases.push(move alias)
+    }
+    let max_ifaces = if is_prim { BCRYPT_RNG_INTERFACE } else { MAX_PROTECTOR_INTERFACES }
+    let iface_ptrs = match read_ptr_array(img_ptr + 8u64, max_ifaces) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    for ip in iface_ptrs {
+        if ip == 0u64 || !guest_readable(ip, 24u64) { return .Err(STATUS_INVALID_PARAMETER) }
+        let cls = port_guest_mem.GuestMemSys.rd_u32(ip)
+        let iflags = port_guest_mem.GuestMemSys.rd_u32(ip + 4u64)
+        for k in 0u64..entry.interfaces.len() {
+            if entry.interfaces[k].id == cls { return .Err(STATUS_INVALID_PARAMETER) }
+        }
+        if is_prim {
+            if cls < BCRYPT_CIPHER_INTERFACE || cls > BCRYPT_RNG_INTERFACE || iflags != 0u32 {
+                return .Err(STATUS_NOT_SUPPORTED)
+            }
+            let avail = match default_ctx_functions(cls) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let fn_ptrs = match read_ptr_array(ip + 8u64, avail.len().to_u32()) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let funcs: Vec<str> = []
+            for fp in fn_ptrs {
+                let inp = match read_cng_identifier(fp) {
+                    .Ok(s) => move s
+                    .Err(e) => return .Err(e)
+                }
+                let .Some(canon) = find_str_ci(avail.view_of(), inp) else { return .Err(STATUS_NOT_SUPPORTED) }
+                if contains_str_ci(funcs.view_of(), canon) { return .Err(STATUS_INVALID_PARAMETER) }
+                funcs.push(move canon)
+            }
+            if funcs.is_empty() { return .Err(STATUS_INVALID_PARAMETER) }
+            entry.interfaces.push(RegInterfaceEntry { id: cls, flags: 0u32, functions: move funcs })
+        } else {
+            if cls != NCRYPT_KEY_PROTECTION_INTERFACE || (iflags & (std.u32.MAX ^ CRYPT_LOCAL)) != 0u32 {
+                return .Err(STATUS_NOT_SUPPORTED)
+            }
+            let fn_ptrs = match read_ptr_array(ip + 8u64, MAX_PROTECTOR_FUNCTIONS) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            let funcs: Vec<str> = []
+            for fp in fn_ptrs {
+                let inp = match read_cng_identifier(fp) {
+                    .Ok(s) => move s
+                    .Err(e) => return .Err(e)
+                }
+                if !valid_protector_fn_name(inp) || contains_str_ci(funcs.view_of(), inp) {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                funcs.push(move inp)
+            }
+            if funcs.is_empty() { return .Err(STATUS_INVALID_PARAMETER) }
+            entry.interfaces.push(RegInterfaceEntry { id: cls, flags: iflags, functions: move funcs })
+        }
+    }
+    if entry.interfaces.is_empty() { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok(move entry)
+}
+
+pub fn op_bcrypt_register_provider(
+    mut st: BcryptSspiExtState,
+    prov_ptr: u64,
+    flags: u32,
+    reg_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if (flags & (std.u32.MAX ^ CRYPT_OVERWRITE)) != 0u32 || reg_ptr == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let name = match read_cng_identifier(prov_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if is_builtin_provider(name) { return STATUS_ACCESS_DENIED }
+    let entry = match read_provider_registration(move name, reg_ptr) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let replace: Option<u64> = .None
+    for i in 0u64..st.registrations.len() {
+        if (flags & CRYPT_OVERWRITE) != 0u32 && eq_ascii_ci(st.registrations[i].name, entry.name) {
+            replace = .Some(i)
+        } else if reg_shares_name(entry, st.registrations[i]) {
+            return STATUS_OBJECT_NAME_COLLISION
+        }
+    }
+    if replace is .Some(ri) {
+        st.registrations[ri] = move entry
+    } else {
+        if st.registrations.len() >= MAX_REGISTRATIONS { return STATUS_NO_MEMORY }
+        st.registrations.push(move entry)
+    }
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_unregister_provider(
+    mut st: BcryptSspiExtState,
+    prov_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_cng_identifier(prov_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if is_builtin_provider(name) { return STATUS_ACCESS_DENIED }
+    let .Some(idx) = reg_find_index(st, name) else { return STATUS_NOT_FOUND }
+    let _ = vec_remove_at(mut st.registrations, idx)
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// User-mode primitive provider interface tables (`Get*Interface`)
+// ---------------------------------------------------------------------------
+
+priv fn check_alg_in_class(cls: u32, alg_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_cng_identifier(alg_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let all = collect_cng_algorithms()
+    for i in 0u64..all.len() {
+        if all[i].interface_class == cls && eq_ascii_ci(all[i].name, name) {
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_NOT_FOUND
+}
+
+/// Dispatch one of the 6 internal 3-argument `OpenAlgorithmProvider` SPI thunks
+/// (`tid = 0..6`, corresponding to `BCRYPT_CIPHER_INTERFACE..=BCRYPT_RNG_INTERFACE`).
+pub fn dispatch_spi_open_thunk(
+    tid: u32,
+    ph_alg: u64,
+    alg_ptr: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if tid >= 6u32 { return STATUS_NOT_SUPPORTED }
+    if ph_alg == 0u64 || !guest_writable(ph_alg, 8u64) { return STATUS_INVALID_PARAMETER }
+    let cls = tid + 1u32
+    let rc = check_alg_in_class(cls, alg_ptr)
+    if rc != STATUS_SUCCESS {
+        port_guest_mem.GuestMemSys.wr_u64(ph_alg, 0u64)
+        return rc
+    }
+    BcryptSspiExtHost.bcrypt_open_algorithm_provider(ph_alg, alg_ptr, 0u64, flags)
+}
+
+priv fn spi_method_names(cls: u32) -> Vec<str> {
+    match cls {
+        BCRYPT_CIPHER_INTERFACE => [
+            "BCryptGenerateSymmetricKey", "BCryptEncrypt", "BCryptDecrypt",
+            "BCryptImportKey", "BCryptExportKey", "BCryptDuplicateKey", "BCryptDestroyKey",
+        ]
+        BCRYPT_HASH_INTERFACE => [
+            "BCryptCreateHash", "BCryptHashData", "BCryptFinishHash",
+            "BCryptDuplicateHash", "BCryptDestroyHash", "", "",
+        ]
+        BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE => [
+            "BCryptGenerateKeyPair", "BCryptFinalizeKeyPair", "BCryptEncrypt",
+            "BCryptDecrypt", "BCryptImportKeyPair", "BCryptExportKey",
+            "BCryptDestroyKey", "BCryptSignHash", "BCryptVerifySignature",
+        ]
+        BCRYPT_SECRET_AGREEMENT_INTERFACE => [
+            "BCryptSecretAgreement", "BCryptDeriveKey", "BCryptDestroySecret",
+            "BCryptGenerateKeyPair", "BCryptFinalizeKeyPair", "BCryptImportKeyPair",
+            "BCryptExportKey", "BCryptDestroyKey",
+        ]
+        BCRYPT_SIGNATURE_INTERFACE => [
+            "BCryptGenerateKeyPair", "BCryptFinalizeKeyPair", "BCryptSignHash",
+            "BCryptVerifySignature", "BCryptImportKeyPair", "BCryptExportKey", "BCryptDestroyKey",
+        ]
+        BCRYPT_RNG_INTERFACE => ["BCryptGenRandom"]
+        _ => []
+    }
+}
+
+priv fn resolve_spi_slot(name: str, base: u64, stride: u64) -> Option<u64> needs { BcryptSspiExtHost } {
+    if name.is_empty() { return .Some(0u64) }
+    if BcryptSspiExtHost.resolve_bcrypt_export(name) is .Some(va) && va != 0u64 {
+        return .Some(va)
+    }
+    // Check if this is one of our own bcrypt exports (only if host didn't block discovery;
+    // common slots from win32_bcrypt must still be supplied by the host).
+    if export_id_by_name(DLL_BCRYPT, name) is .Some(id) && base != 0u64 && stride != 0u64 {
+        return .Some(base + id.to_u64() * stride)
+    }
+    .None
+}
+
+pub fn op_get_bcrypt_interface(
+    mut st: BcryptSspiExtState,
+    cls: u32,
+    prov_ptr: u64,
+    alg_ptr: u64,
+    out_ptr: u64,
+    flags: u32,
+    base: u64,
+    stride: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if out_ptr == 0u64 || flags != 0u32 || !guest_writable(out_ptr, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let prov = match read_cng_identifier(prov_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if !eq_ascii_ci(prov, MS_PRIMITIVE_PROVIDER) {
+        let .Some(ri) = reg_find_index(st, prov) else { return STATUS_NOT_FOUND }
+        let func = if cls == BCRYPT_RNG_INTERFACE {
+            "RNG"
+        } else {
+            match read_cng_identifier(alg_ptr) {
+                .Ok(s) => move s
+                .Err(e) => return e
+            }
+        }
+        if !reg_supports_primitive(st.registrations[ri], func) { return STATUS_NOT_FOUND }
+    }
+    if cls != BCRYPT_RNG_INTERFACE {
+        let rc = check_alg_in_class(cls, alg_ptr)
+        if rc != STATUS_SUCCESS { return rc }
+    }
+    let tid = cls - 1u32
+    let open_va = SPI_THUNK_BASE + tid.to_u64() * DISPATCH_STRIDE
+    let common_names: [str; 3] = ["BCryptGetProperty", "BCryptSetProperty", "BCryptCloseAlgorithmProvider"]
+    let methods = spi_method_names(cls)
+    let ptrs: Vec<u64> = Vec.with_capacity(4u64 + methods.len())
+    ptrs.push(open_va)
+    for cn in common_names {
+        let .Some(va) = BcryptSspiExtHost.resolve_bcrypt_export(cn) else { return STATUS_NOT_SUPPORTED }
+        if va == 0u64 { return STATUS_NOT_SUPPORTED }
+        ptrs.push(va)
+    }
+    for mn in methods {
+        let .Some(va) = resolve_spi_slot(mn, base, stride) else { return STATUS_NOT_SUPPORTED }
+        ptrs.push(va)
+    }
+    let total = 8u64 + ptrs.len() * 8u64
+    let cached = st.spi_tables[tid.to_u64()]
+    let tbl_va = if cached.va != 0u64 && cached.base == base && cached.stride == stride {
+        cached.va
+    } else {
+        let .Some(va) = arena_alloc(mut st, total, 8u64) else { return STATUS_NO_MEMORY }
+        st.spi_tables[tid.to_u64()] = CachedSpiTable { va, base, stride }
+        va
+    }
+    // BCryptInterfaceVersion { MajorVersion = 1, MinorVersion = 0 } + 4B pad.
+    port_guest_mem.GuestMemSys.wr_u16(tbl_va, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(tbl_va + 2u64, 0u16)
+    port_guest_mem.GuestMemSys.wr_u32(tbl_va + 4u64, 0u32)
+    for i in 0u64..ptrs.len() {
+        port_guest_mem.GuestMemSys.wr_u64(tbl_va + 8u64 + i * 8u64, ptrs[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, tbl_va)
+    STATUS_SUCCESS
+}

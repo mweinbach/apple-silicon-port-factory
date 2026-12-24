@@ -1,0 +1,811 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_bcrypt_sspi_ext` (slot 0x6C):
+// registration, VA/ABI contract, shared mock host layer, and BCrypt CNG
+// configuration, registration, SPI interfaces, enumeration, FIPS policy,
+// notifications, KDFs (RFC 5869 / RFC 6070 / SP 800-108 / SP 800-56A / TLS PRF
+// / CAPI), secret agreement, and keypair/signing bridges.
+// Copyright 2004 Juan Lang, 2009 Henri Verbeet for CodeWeavers,
+// 2016 Hans Leidekker for CodeWeavers, and the Wine project authors.
+namespace win32_bcrypt_sspi_ext
+
+@derive(Copy)
+priv struct ScratchBuf {
+    pub base: u64
+    pub len: u64
+    pub pos: u64
+}
+
+priv fn scratch_new(pages: u64) -> ScratchBuf needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = pages * eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, len)
+    ScratchBuf { base, len, pos: 0u64 }
+}
+
+priv fn scratch_free(mut s: ScratchBuf) needs { port_guest_mem.GuestMemSys } {
+    if s.base != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(s.base, s.len)
+        s.base = 0u64
+    }
+}
+
+priv fn scratch_alloc(mut s: ScratchBuf, n: u64, align: u64) -> u64 {
+    let a = if align < 1u64 { 1u64 } else { align }
+    let off = align_up64(s.pos, a) ?? s.pos
+    let end = off + if n == 0u64 { 1u64 } else { n }
+    assert end <= s.len
+    s.pos = end
+    s.base + off
+}
+
+priv fn scratch_wstr(mut s: ScratchBuf, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = encode_utf16le_z(text)
+    let p = scratch_alloc(mut s, enc.len(), 2u64)
+    port_guest_mem.GuestMemSys.write_from(p, enc, enc.len())
+    p
+}
+
+priv fn scratch_cstr(mut s: ScratchBuf, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, text.len() + 1u64, 1u64)
+    for i in 0u64..text.len() {
+        port_guest_mem.GuestMemSys.wr_u8(p + i, text.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(p + text.len(), 0u8)
+    p
+}
+
+priv fn scratch_bytes(mut s: ScratchBuf, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = scratch_alloc(mut s, data.len(), 1u64)
+    if !data.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+    }
+    p
+}
+
+priv fn scratch_stack(mut s: ScratchBuf, extras: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let total = 0x20u64 + extras.len() * 8u64 + 8u64
+    let rsp = scratch_alloc(mut s, total, 16u64)
+    for i in 0u64..extras.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64 + i * 8u64, extras[i])
+    }
+    rsp
+}
+
+priv fn read_guest_wstr_test(addr: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { BcryptSspiExtHost.Unavailable } {
+        let .Some(units) = read_wide_units_z_pagewise(addr, 4096u64) else { return "" }
+        units_to_utf8_strict(units.view_of()) ?? ""
+    }
+}
+
+priv struct MockState {
+    pub fips_1: HostRegDword
+    pub fips_2: HostRegDword
+    pub next_ev_h: u64
+    pub next_ev_oid: u64
+    pub events: Map<u64, u64>
+    pub signal_count: u64
+    pub protect_event: u64
+    pub tls_allocated: bool
+    pub tls_val: u64
+    pub tid: u64
+    pub valid_cred: u64
+    pub valid_ctx: u64
+    pub last_app_data_len: u64
+    pub last_principal: str
+    pub last_query_attr: u32
+    pub last_query_wide: bool
+    pub last_query_cred: bool
+    pub has_session: bool
+    pub session_auth_id: u64
+    pub session_id: u32
+    pub session_user: str
+    pub session_comp: str
+    pub spi_enabled: bool
+    pub spi_open_calls: u64
+    pub capi_hash_handle: u64
+    pub capi_hash_digest: DigestKind
+    pub capi_hash_bytes: Vec<u8>
+    pub capi_consumed: bool
+    pub suites: Vec<str>
+    pub ecdh_secret: Vec<u8>
+    pub keypair_handle: u64
+    pub finalize_calls: u64
+    pub shadow_heap: bool
+    pub cred_free_count: u64
+}
+
+priv fn mock_state_new() -> MockState {
+    MockState {
+        fips_1: .NotFound
+        fips_2: .NotFound
+        next_ev_h: 0x100u64
+        next_ev_oid: 1u64
+        events: Map.new()
+        signal_count: 0u64
+        protect_event: 0u64
+        tls_allocated: false
+        tls_val: 0u64
+        tid: 1u64
+        valid_cred: 0u64
+        valid_ctx: 0u64
+        last_app_data_len: 0u64
+        last_principal: ""
+        last_query_attr: 0u32
+        last_query_wide: false
+        last_query_cred: false
+        has_session: false
+        session_auth_id: 0x999u64
+        session_id: 1u32
+        session_user: "Player"
+        session_comp: "WORKSTATION"
+        spi_enabled: false
+        spi_open_calls: 0u64
+        capi_hash_handle: 0u64
+        capi_hash_digest: .Sha1
+        capi_hash_bytes: []
+        capi_consumed: false
+        suites: []
+        ecdh_secret: []
+        keypair_handle: 0u64
+        finalize_calls: 0u64
+        shadow_heap: false
+        cred_free_count: 0u64
+    }
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): BcryptSspiExtHost needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move sh)
+
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(true) }
+    fn is_unwritable_special_page(_addr: u64, _len: u64) -> bool { false }
+    fn shadow_heap_enabled() -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.shadow_heap }
+    }
+    fn heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn context_buffer_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn context_buffer_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> Option<bool> { .None }
+    fn register_sspi_identity(_ptr: u64, _size: u64) {}
+    fn free_sspi_identity(_ptr: u64) -> bool { false }
+    fn register_cred_free(_ptr: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.cred_free_count += 1u64 } }
+    }
+    fn lsa_alloc(_size: u64) -> Option<u64> { .None }
+    fn lsa_free(_ptr: u64) -> Option<bool> { .None }
+
+    fn event_create_manual_reset() -> Option<HostEvent> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let h = m.next_ev_h
+            let oid = m.next_ev_oid
+            m.next_ev_h += 4u64
+            m.next_ev_oid += 1u64
+            m.events.insert(h, oid)
+            .Some(HostEvent { handle: h, object_id: oid })
+        } }
+    }
+    fn event_object_id(handle: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.events.lookup(handle) }
+    }
+    fn event_set(handle: u64, object_id: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.events.lookup(handle) is .Some(oid) && oid == object_id {
+                m.signal_count += 1u64
+                true
+            } else {
+                false
+            }
+        } }
+    }
+    fn event_close(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.protect_event == handle { return false }
+            m.events.remove(handle).is_some()
+        } }
+    }
+
+    fn guest_tls_alloc() -> Option<u32> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.tls_allocated = true
+            .Some(7u32)
+        } }
+    }
+    fn guest_tls_get(slot: u32) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.tls_allocated && slot == 7u32 { .Some(m.tls_val) } else { .None }
+        } }
+    }
+    fn guest_tls_set(slot: u32, val: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.tls_allocated && slot == 7u32 { m.tls_val = val; true } else { false }
+        } }
+    }
+    fn current_thread_id() -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.tid }
+    }
+
+    fn reg_get_hklm_dword(subkey: str, _value_name: str) -> HostRegDword {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if subkey.ends_with("FIPSAlgorithmPolicy") { m.fips_1 } else { m.fips_2 }
+        } }
+    }
+    fn lsa_guest_session() -> Option<HostLogonSession> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.has_session { return .None }
+            let sid: Vec<u8> = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0xE8u8, 3u8, 0u8, 0u8]
+            .Some(HostLogonSession {
+                auth_id: m.session_auth_id
+                session_id: m.session_id
+                user_name: m.session_user.clone()
+                computer_name: m.session_comp.clone()
+                user_sid: move sid
+            })
+        } }
+    }
+    fn computer_name() -> Option<str> {
+        std.sync.Shared.with_mutex(sh) { mut m => .Some(m.session_comp.clone()) }
+    }
+    fn lsa_policy_change_notify(_class: u32, _event: u64, _register: bool) -> Option<i32> { .None }
+
+    fn extra_algorithms() -> Vec<CngAlgInfo> { [] }
+    fn schannel_suite_names() -> Vec<str> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            let out: Vec<str> = []
+            for s in m.suites { out.push(s.clone()) }
+            out
+        } }
+    }
+    fn resolve_bcrypt_export(name: str) -> Option<u64> {
+        let enabled = std.sync.Shared.with_mutex(sh) { mut m => m.spi_enabled }
+        if !enabled { return .None }
+        if win32_bcrypt.BcryptExport.from_name(name) is .Some(exp) {
+            return .Some(exp.id())
+        }
+        .None
+    }
+    fn bcrypt_open_algorithm_provider(ph_alg: u64, _psz_alg: u64, _psz_impl: u64, _flags: u32) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.spi_open_calls += 1u64 } }
+        if ph_alg != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ph_alg, 0x5555u64) }
+        STATUS_SUCCESS
+    }
+    fn bcrypt_classify_alg(_handle: u64) -> BcryptAlgClass { .Invalid }
+    fn bcrypt_peek_capi_hash(handle: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if !m.capi_consumed && handle == m.capi_hash_handle && handle != 0u64 {
+                .Some(m.capi_hash_digest.len().to_u32())
+            } else {
+                .None
+            }
+        } }
+    }
+    fn bcrypt_consume_capi_hash(handle: u64) -> HostCapiHash {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.capi_consumed || handle != m.capi_hash_handle || handle == 0u64 {
+                return .InvalidHandle
+            }
+            m.capi_consumed = true
+            .Ready { digest: m.capi_hash_digest, bytes: copy_u8_slice(m.capi_hash_bytes.view_of()) }
+        } }
+    }
+    fn bcrypt_lookup_kdf_key(_handle: u64) -> HostKdfLookup { .NotFound }
+    fn bcrypt_generate_key_pair(_alg_class: BcryptAlgClass, _length: u32, _flags: u32) -> HostKeyPairResult {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.keypair_handle == 0u64 {
+                HostKeyPairResult { status: STATUS_NOT_SUPPORTED, handle: 0u64 }
+            } else {
+                HostKeyPairResult { status: STATUS_SUCCESS, handle: m.keypair_handle }
+            }
+        } }
+    }
+    fn bcrypt_finalize_key_pair(_handle: u64, _flags: u32) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.finalize_calls += 1u64
+            STATUS_SUCCESS
+        } }
+    }
+    fn bcrypt_sign_hash(_h: u64, _p: HostSignPadding, _d: [u8], output_null: bool, output_len: u32, _flags: u32) -> HostSignResult {
+        if output_null || output_len < 4u32 { return .SizeOnly { needed: 4u32 } }
+        .Signed { bytes: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] }
+    }
+    fn bcrypt_ecdh_agree(_priv_h: u64, _pub_h: u64) -> HostEcdhResult {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if m.ecdh_secret.is_empty() {
+                .Error(STATUS_NOT_SUPPORTED)
+            } else {
+                .Agreed { curve: .P256, secret: copy_u8_slice(m.ecdh_secret.view_of()) }
+            }
+        } }
+    }
+
+    fn sspi_valid_handle(handle_ptr: u64, is_cred: bool) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            if is_cred { handle_ptr != 0u64 && handle_ptr == m.valid_cred }
+            else { handle_ptr != 0u64 && handle_ptr == m.valid_ctx }
+        } }
+    }
+    fn sspi_set_app_data(_h: u64, data: [u8]) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.last_app_data_len = data.len() } }
+        SEC_E_OK
+    }
+    fn sspi_set_principal(_h: u64, name: str) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => { m.last_principal = name.clone() } }
+        SEC_E_OK
+    }
+    fn sspi_query_attributes(_h: u64, attr: u32, _buf: u64, wide: bool, is_cred: bool) -> i32 {
+        std.sync.Shared.with_mutex(sh) { mut m => {
+            m.last_query_attr = attr
+            m.last_query_wide = wide
+            m.last_query_cred = is_cred
+        } }
+        SEC_E_OK
+    }
+}
+
+priv fn build_kdf_desc(mut s: ScratchBuf, entries: [(u32, u64, u32)]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let arr = scratch_alloc(mut s, entries.len() * 16u64, 8u64)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        port_guest_mem.GuestMemSys.wr_u32(arr + i * 16u64, e.2)
+        port_guest_mem.GuestMemSys.wr_u32(arr + i * 16u64 + 4u64, e.0)
+        port_guest_mem.GuestMemSys.wr_u64(arr + i * 16u64 + 8u64, e.1)
+    }
+    let desc = scratch_alloc(mut s, 16u64, 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(desc, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(desc + 4u64, entries.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(desc + 8u64, arr)
+    desc
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, status codes, and DllRegistry registration tests
+// ---------------------------------------------------------------------------
+
+test "status code unsigned bit patterns match Windows SDK" {
+    assert STATUS_ACCESS_VIOLATION.cast_unsigned() == 0xC000_0005u32
+    assert STATUS_ACCESS_DENIED.cast_unsigned() == 0xC000_0022u32
+    assert STATUS_OBJECT_NAME_NOT_FOUND.cast_unsigned() == 0xC000_0034u32
+    assert STATUS_OBJECT_NAME_COLLISION.cast_unsigned() == 0xC000_0035u32
+    assert STATUS_DATA_ERROR.cast_unsigned() == 0xC000_003Eu32
+    assert STATUS_PORT_CONNECTION_REFUSED.cast_unsigned() == 0xC000_0041u32
+    assert STATUS_NO_LOGON_SERVERS.cast_unsigned() == 0xC000_005Eu32
+    assert STATUS_NO_SUCH_LOGON_SESSION.cast_unsigned() == 0xC000_005Fu32
+    assert STATUS_INSUFFICIENT_RESOURCES.cast_unsigned() == 0xC000_009Au32
+    assert STATUS_NOT_SUPPORTED.cast_unsigned() == 0xC000_00BBu32
+    assert STATUS_NO_SUCH_PACKAGE.cast_unsigned() == 0xC000_00FEu32
+    assert STATUS_NAME_TOO_LONG.cast_unsigned() == 0xC000_0106u32
+    assert STATUS_INVALID_BUFFER_SIZE.cast_unsigned() == 0xC000_0206u32
+    assert STATUS_NOT_FOUND.cast_unsigned() == 0xC000_0225u32
+    assert SEC_E_INSUFFICIENT_MEMORY.cast_unsigned() == 0x8009_0300u32
+    assert SEC_E_INVALID_HANDLE.cast_unsigned() == 0x8009_0301u32
+    assert SEC_E_UNSUPPORTED_FUNCTION.cast_unsigned() == 0x8009_0302u32
+    assert SEC_E_SECPKG_NOT_FOUND.cast_unsigned() == 0x8009_0305u32
+    assert SEC_E_INVALID_TOKEN.cast_unsigned() == 0x8009_0308u32
+    assert SEC_E_NO_IMPERSONATION.cast_unsigned() == 0x8009_030Bu32
+    assert SEC_E_BUFFER_TOO_SMALL.cast_unsigned() == 0x8009_0321u32
+    assert SEC_E_INVALID_PARAMETER.cast_unsigned() == 0x8009_035Du32
+}
+
+test "register_exports covers 160 entries with zero overlap against win32_bcrypt" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 106u64
+    assert FORWARD_COUNT == 54u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END < SPI_THUNK_BASE
+    assert SPI_THUNK_END <= DISPATCH_BAND_LIMIT
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let _ = win32_bcrypt.register_exports(mut reg)
+    // Verify ProcessPrng is already concretely resolved under bcrypt.dll via canonicalization.
+    assert (try reg.resolve_name(DLL_BCRYPT, "ProcessPrng")).is_ok()
+    // Seed a WineStub that must be upgraded.
+    reg.register_export(DLL_BCRYPT, .Name("BCryptEnumContexts"), .WineStub { module: DLL_BCRYPT, key: .Name("BCryptEnumContexts"), syscall: false })
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 106u64
+    assert stats.fwd_added == 54u64
+    assert stats.ord_added == 0u64
+    assert stats.skipped_existing == 0u64
+
+    // Second registration preserves every concrete export and forward.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.fwd_added == 0u64
+    assert stats2.skipped_existing == 160u64
+
+    // Every local slot round-trips through export_dll/name/id/token/VA and resolves to its FnPtr.
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { assert false; break }
+        let .Some(name) = export_name_by_id(id) else { assert false; break }
+        assert export_id_by_name(dll, name) == .Some(id)
+        assert ordinal_for_id(id).is_none()
+        let .Some(va) = export_token(id) else { assert false; break }
+        assert is_export_va(va)
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert (try reg.resolve_name(dll, name)) == .Ok(.FnPtr(va))
+    }
+
+    // Every sspicli forwarder resolves through secur32.dll to our secur32 FnPtr.
+    for i in 0u64..FORWARD_COUNT {
+        let .Some(name) = forward_name_by_id(i.to_u32()) else { assert false; break }
+        let .Some(sec_id) = export_id_by_name(DLL_SECUR32, name) else { assert false; break }
+        let .Some(sec_va) = export_token(sec_id) else { assert false; break }
+        assert (try reg.resolve_name(DLL_SSPICLI, name)) == .Ok(.FnPtr(sec_va))
+    }
+
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+    assert is_spi_thunk_va(SPI_THUNK_BASE)
+    assert !is_spi_thunk_va(SPI_THUNK_END)
+    let st = BcryptSspiExtState.new()
+    assert data_exports(st).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 2. BCrypt enum, FIPS, config CRUD, notifications, registration, SPI tables
+// ---------------------------------------------------------------------------
+
+test "bcrypt enum algorithms providers and free buffer" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let cnt_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let out_p = scratch_alloc(mut sc, 8u64, 8u64)
+
+        // All built-in algorithms (15: AES, 5 hashes, RSA, RNG, 7 KDFs).
+        let rc = dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumAlgorithms", Win64Args.from_host_call(0u64, cnt_p, out_p, 0u64, 0u64)) ?? 99u64
+        assert rc == 0u64
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_p)
+        let list = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        assert cnt == 15u32
+        assert list != 0u64
+        assert st.live_provider_buffer_count() == 1u64
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(list)) == "AES"
+        let _ = dispatch_by_name(mut st, DLL_BCRYPT, "BCryptFreeBuffer", Win64Args.from_host_call(list, 0u64, 0u64, 0u64, 0u64))
+        assert st.live_provider_buffer_count() == 0u64
+
+        // Filter to KDF interface (bit 6 = 0x40).
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumAlgorithms", Win64Args.from_host_call(0x40u64, cnt_p, out_p, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_p) == 7u32
+        let list2 = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        let _ = dispatch_by_name(mut st, DLL_BCRYPT, "BCryptFreeBuffer", Win64Args.from_host_call(list2, 0u64, 0u64, 0u64, 0u64))
+
+        // Invalid flags / overlap rejected.
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumAlgorithms", Win64Args.from_host_call(0x80u64, cnt_p, out_p, 0u64, 0u64)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumAlgorithms", Win64Args.from_host_call(0u64, cnt_p, cnt_p, 0u64, 0u64)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+
+        // BCryptEnumProviders for SHA256.
+        let sha_w = scratch_wstr(mut sc, "sha256")
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumProviders", Win64Args.from_host_call(sha_w, cnt_p, out_p, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt_p) == 1u32
+        let plist = port_guest_mem.GuestMemSys.rd_u64(out_p)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(plist)) == MS_PRIMITIVE_PROVIDER
+        let _ = dispatch_by_name(mut st, DLL_BCRYPT, "BCryptFreeBuffer", Win64Args.from_host_call(plist, 0u64, 0u64, 0u64, 0u64))
+
+        // BCryptGetFipsAlgorithmMode default (0).
+        let fips_p = scratch_alloc(mut sc, 1u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u8(fips_p, 0x77u8)
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptGetFipsAlgorithmMode", Win64Args.from_host_call(fips_p, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(fips_p) == 0u8
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptGetFipsAlgorithmMode", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(STATUS_INVALID_PARAMETER))
+
+        scratch_free(mut sc)
+        st.destroy()
+    }
+}
+
+test "bcrypt custom contexts notifications registration and SPI interfaces" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let ev_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let tbl_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let prim_w = scratch_wstr(mut sc, MS_PRIMITIVE_PROVIDER)
+        let aes_w = scratch_wstr(mut sc, "AES")
+        let sha_w = scratch_wstr(mut sc, "SHA256")
+        let md5_w = scratch_wstr(mut sc, "MD5")
+        let ctx_w = scratch_wstr(mut sc, "AppCtx")
+        let def_w = scratch_wstr(mut sc, "Default")
+
+        // Fail-closed under .Unavailable for notify & GetCipherInterface.
+        provide { BcryptSspiExtHost.Unavailable } {
+            assert op_bcrypt_register_config_change_notify(mut st, ev_out) == STATUS_NOT_SUPPORTED
+            assert op_get_bcrypt_interface(mut st, BCRYPT_CIPHER_INTERFACE, prim_w, aes_w, tbl_out, 0u32, DISPATCH_BASE, DISPATCH_STRIDE) == STATUS_NOT_SUPPORTED
+        }
+
+        let ms = mock_state_new()
+        ms.fips_2 = .Value(1u32)
+        ms.spi_enabled = true
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            // FIPS fallback key 2.
+            let fp = scratch_alloc(mut sc, 1u64, 1u64)
+            assert op_bcrypt_get_fips_algorithm_mode(fp) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(fp) == 1u8
+
+            // Register config change notification.
+            assert op_bcrypt_register_config_change_notify(mut st, ev_out) == STATUS_SUCCESS
+            let ev_h = port_guest_mem.GuestMemSys.rd_u64(ev_out)
+            assert ev_h == 0x100u64
+
+            // Built-in Default cannot be created/deleted.
+            assert op_bcrypt_create_context(mut st, 1u32, def_w, 0u64) == STATUS_ACCESS_DENIED
+            assert op_bcrypt_delete_context(mut st, 1u32, def_w) == STATUS_ACCESS_DENIED
+
+            // Create AppCtx, add SHA256 then MD5 at position 0 (MD5 first).
+            assert op_bcrypt_create_context(mut st, 1u32, ctx_w, 0u64) == STATUS_SUCCESS
+            assert op_bcrypt_create_context(mut st, 1u32, ctx_w, 0u64) == STATUS_OBJECT_NAME_COLLISION
+            assert op_bcrypt_add_context_function(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, sha_w, std.u32.MAX) == STATUS_SUCCESS
+            assert op_bcrypt_add_context_function(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, 0u32) == STATUS_SUCCESS
+
+            // Set & query custom property on MD5.
+            let prop_w = scratch_wstr(mut sc, "Tag")
+            let pval = scratch_bytes(mut sc, [1u8, 2u8, 3u8])
+            assert op_bcrypt_set_context_function_property(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, prop_w, 3u32, pval) == STATUS_SUCCESS
+            let sz_p = scratch_alloc(mut sc, 4u64, 4u64)
+            let buf_p = scratch_alloc(mut sc, 8u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(buf_p, 0u64)
+            assert op_bcrypt_query_context_function_property(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, prop_w, sz_p, 0u64) == STATUS_BUFFER_TOO_SMALL
+            assert port_guest_mem.GuestMemSys.rd_u32(sz_p) == 3u32
+            assert op_bcrypt_query_context_function_property(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, prop_w, sz_p, buf_p) == STATUS_SUCCESS
+            let got_buf = port_guest_mem.GuestMemSys.rd_u64(buf_p)
+            assert port_guest_mem.GuestMemSys.rd_u8(got_buf + 2u64) == 3u8
+            op_bcrypt_free_buffer(mut st, got_buf)
+
+            // Mark MD5 CRYPT_EXCLUSIVE -> hidden until provider bound.
+            let cfg_p = scratch_alloc(mut sc, 8u64, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_p, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(cfg_p + 4u64, 0u32)
+            assert op_bcrypt_configure_context_function(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, cfg_p) == STATUS_SUCCESS
+            assert op_bcrypt_resolve_providers(mut st, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, 0u64, 1u32, 0u32, sz_p, 0u64) == STATUS_NOT_FOUND
+            assert op_bcrypt_add_context_function_provider(mut st, 1u32, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, prim_w, 0u32) == STATUS_SUCCESS
+            assert op_bcrypt_resolve_providers(mut st, ctx_w, BCRYPT_HASH_INTERFACE, md5_w, 0u64, 1u32, 0u32, sz_p, 0u64) == STATUS_SUCCESS
+
+            // Unregister notification.
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.signal_count } >= 5u64
+            assert op_bcrypt_unregister_config_change_notify(mut st, ev_h) == STATUS_SUCCESS
+            assert op_bcrypt_unregister_config_change_notify(mut st, ev_h) == STATUS_INVALID_PARAMETER
+
+            // Delete context.
+            assert op_bcrypt_delete_context(mut st, 1u32, ctx_w) == STATUS_SUCCESS
+
+            // Register custom NCRYPT_KEY_PROTECTION_INTERFACE provider.
+            let kp_name = scratch_wstr(mut sc, "MyProtector")
+            let kp_img = scratch_wstr(mut sc, "myprot.dll")
+            let kp_fn = scratch_wstr(mut sc, "SID")
+            let fn_arr = scratch_alloc(mut sc, 8u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(fn_arr, kp_fn)
+            let iface_rec = scratch_alloc(mut sc, 24u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u32(iface_rec, NCRYPT_KEY_PROTECTION_INTERFACE)
+            port_guest_mem.GuestMemSys.wr_u32(iface_rec + 4u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(iface_rec + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(iface_rec + 16u64, fn_arr)
+            let iface_arr = scratch_alloc(mut sc, 8u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(iface_arr, iface_rec)
+            let img_rec = scratch_alloc(mut sc, 24u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(img_rec, kp_img)
+            port_guest_mem.GuestMemSys.wr_u32(img_rec + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(img_rec + 16u64, iface_arr)
+            let reg_rec = scratch_alloc(mut sc, 32u64, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(reg_rec + 16u64, img_rec)
+            assert op_bcrypt_register_provider(mut st, kp_name, 0u32, reg_rec) == STATUS_SUCCESS
+            assert op_bcrypt_register_provider(mut st, kp_name, 0u32, reg_rec) == STATUS_OBJECT_NAME_COLLISION
+            assert op_bcrypt_register_provider(mut st, kp_name, 1u32, reg_rec) == STATUS_SUCCESS
+            assert op_bcrypt_resolve_providers(mut st, 0u64, 0u32, kp_fn, 0u64, 1u32, 0u32, sz_p, 0u64) == STATUS_SUCCESS
+            assert op_bcrypt_unregister_provider(mut st, kp_name) == STATUS_SUCCESS
+
+            // GetCipherInterface + 3-arg open SPI thunk.
+            assert op_get_bcrypt_interface(mut st, BCRYPT_CIPHER_INTERFACE, prim_w, aes_w, tbl_out, 0u32, DISPATCH_BASE, DISPATCH_STRIDE) == STATUS_SUCCESS
+            let tbl = port_guest_mem.GuestMemSys.rd_u64(tbl_out)
+            assert port_guest_mem.GuestMemSys.rd_u16(tbl) == 1u16
+            let open_thunk = port_guest_mem.GuestMemSys.rd_u64(tbl + 8u64)
+            assert open_thunk == SPI_THUNK_BASE
+            let alg_out = scratch_alloc(mut sc, 8u64, 8u64)
+            assert dispatch_va_with_host(mut st, open_thunk, Win64Args.from_host_call(alg_out, aes_w, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(alg_out) == 0x5555u64
+            // Wrong class rejected and *phAlg cleared.
+            assert dispatch_va_with_host(mut st, open_thunk, Win64Args.from_host_call(alg_out, sha_w, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(STATUS_NOT_FOUND))
+            assert port_guest_mem.GuestMemSys.rd_u64(alg_out) == 0u64
+
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+        scratch_free(mut sc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. KDFs (HKDF RFC 5869, PBKDF2 RFC 6070 + MD5, SP 800-108/56A, TLS PRF, CAPI)
+// ---------------------------------------------------------------------------
+
+test "bcrypt key derivation HKDF RFC 5869 and PBKDF2 RFC 6070 vectors" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+
+        // HKDF-SHA-256 RFC 5869 Appendix A.1.
+        let ikm: Vec<u8> = []
+        for _ in 0u64..22u64 { ikm.push(0x0Bu8) }
+        let salt: Vec<u8> = []
+        for i in 0u64..13u64 { salt.push(i.to_u8()) }
+        let info: [u8; 10] = [0xF0u8, 0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8]
+        let hk = st.insert_kdf_key(.Hkdf, ikm.view_of())
+        assert hk != 0u64
+        let sha_bytes = encode_utf16le_z("SHA256")
+        assert st.set_kdf_key_property(hk, "HkdfHashAlgorithm", sha_bytes.view_of()) == STATUS_SUCCESS
+        assert st.set_kdf_key_property(hk, "HkdfSaltAndFinalize", salt.view_of()) == STATUS_SUCCESS
+        assert st.set_kdf_key_property(hk, "HkdfSaltAndFinalize", salt.view_of()) == STATUS_INVALID_PARAMETER
+        let info_p = scratch_bytes(mut sc, info)
+        let desc = build_kdf_desc(mut sc, [(KDF_HKDF_INFO, info_p, 10u32)])
+        let out_p = scratch_alloc(mut sc, 42u64, 1u64)
+        let res_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let rsp = scratch_stack(mut sc, [res_p, 0u64])
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptKeyDerivation", Win64Args.from_host_call(hk, desc, out_p, 42u64, rsp)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(res_p) == 42u32
+        assert port_guest_mem.GuestMemSys.rd_u8(out_p) == 0x3Cu8
+        assert port_guest_mem.GuestMemSys.rd_u8(out_p + 1u64) == 0xB2u8
+        assert port_guest_mem.GuestMemSys.rd_u8(out_p + 2u64) == 0x5Fu8
+        assert port_guest_mem.GuestMemSys.rd_u8(out_p + 41u64) == 0x65u8
+        assert st.destroy_kdf_key(hk) == STATUS_SUCCESS
+
+        // PBKDF2-HMAC-SHA1 RFC 6070 c=1.
+        let pw: [u8; 8] = [0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x77u8, 0x6Fu8, 0x72u8, 0x64u8]
+        let sl: [u8; 4] = [0x73u8, 0x61u8, 0x6Cu8, 0x74u8]
+        let pk = st.insert_kdf_key(.Pbkdf2, pw)
+        let sha1_w = scratch_wstr(mut sc, "SHA1")
+        let sl_p = scratch_bytes(mut sc, sl)
+        let iter_p = scratch_alloc(mut sc, 8u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(iter_p, 1u64)
+        let pdesc = build_kdf_desc(mut sc, [
+            (KDF_HASH_ALGORITHM, sha1_w, 10u32)
+            (KDF_SALT, sl_p, 4u32)
+            (KDF_ITERATIONS, iter_p, 8u32)
+        ])
+        let pout = scratch_alloc(mut sc, 20u64, 1u64)
+        provide { BcryptSspiExtHost.Unavailable } {
+        assert op_bcrypt_key_derivation(st, pk, pdesc, pout, 20u32, res_p, 0u32) == STATUS_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u8(pout) == 0x0Cu8
+        assert port_guest_mem.GuestMemSys.rd_u8(pout + 1u64) == 0x60u8
+        assert port_guest_mem.GuestMemSys.rd_u8(pout + 19u64) == 0xA6u8
+
+        // PBKDF2-HMAC-MD5 (c=1 equals HMAC-MD5("password", "salt\x00\x00\x00\x01")).
+        let md5_w = scratch_wstr(mut sc, "MD5")
+        let mdesc = build_kdf_desc(mut sc, [
+            (KDF_HASH_ALGORITHM, md5_w, 8u32)
+            (KDF_SALT, sl_p, 4u32)
+            (KDF_ITERATIONS, iter_p, 8u32)
+        ])
+        assert op_bcrypt_key_derivation(st, pk, mdesc, pout, 16u32, res_p, 0u32) == STATUS_SUCCESS
+        let .Ok(exp_md5) = apple_hmac(.Md5, pw, [0x73u8, 0x61u8, 0x6Cu8, 0x74u8, 0u8, 0u8, 0u8, 1u8]) else { assert false; return }
+        assert port_guest_mem.GuestMemSys.rd_u8(pout) == exp_md5[0u64]
+        assert port_guest_mem.GuestMemSys.rd_u8(pout + 15u64) == exp_md5[15u64]
+
+        // CAPI_KDF, TLS1_1_KDF, TLS1_2_KDF, SP800_108_CTR_HMAC, SP800_56A_CONCAT smoke.
+        let sha256_w = scratch_wstr(mut sc, "SHA256")
+        let ck = st.insert_kdf_key(.Capi, pw)
+        let cdesc = build_kdf_desc(mut sc, [(KDF_HASH_ALGORITHM, sha256_w, 14u32)])
+        let cout = scratch_alloc(mut sc, 48u64, 1u64)
+        assert op_bcrypt_key_derivation(st, ck, cdesc, cout, 32u32, res_p, 0u32) == STATUS_SUCCESS
+        assert op_bcrypt_key_derivation(st, ck, cdesc, cout, 48u32, res_p, BCRYPT_CAPI_AES_FLAG) == STATUS_SUCCESS
+        assert op_bcrypt_key_derivation(st, ck, cdesc, cout, 16u32, res_p, 1u32) == STATUS_INVALID_PARAMETER
+
+        let tk = st.insert_kdf_key(.Tls12, pw)
+        let lbl_p = scratch_cstr(mut sc, "master")
+        let tdesc = build_kdf_desc(mut sc, [
+            (KDF_HASH_ALGORITHM, sha256_w, 14u32)
+            (KDF_TLS_PRF_LABEL, lbl_p, 6u32)
+            (KDF_TLS_PRF_SEED, sl_p, 4u32)
+        ])
+        assert op_bcrypt_key_derivation(st, tk, tdesc, cout, 48u32, res_p, 0u32) == STATUS_SUCCESS
+
+        let ctr_k = st.insert_kdf_key(.Counter, pw)
+        let ctr_desc = build_kdf_desc(mut sc, [
+            (KDF_HASH_ALGORITHM, sha256_w, 14u32)
+            (KDF_LABEL, lbl_p, 6u32)
+            (KDF_CONTEXT, sl_p, 4u32)
+        ])
+        assert op_bcrypt_key_derivation(st, ctr_k, ctr_desc, cout, 32u32, res_p, 0u32) == STATUS_SUCCESS
+
+        let cat_k = st.insert_kdf_key(.Concat, pw)
+        let cat_desc = build_kdf_desc(mut sc, [
+            (KDF_HASH_ALGORITHM, sha256_w, 14u32)
+            (KDF_GENERIC, sl_p, 4u32)
+        ])
+        assert op_bcrypt_key_derivation(st, cat_k, cat_desc, cout, 32u32, res_p, 0u32) == STATUS_SUCCESS
+
+        let tls11_k = st.insert_kdf_key(.Tls11, pw)
+        let t11_desc = build_kdf_desc(mut sc, [(KDF_TLS_PRF_SEED, sl_p, 4u32)])
+        assert op_bcrypt_key_derivation(st, tls11_k, t11_desc, cout, 48u32, res_p, 0u32) == STATUS_SUCCESS
+        }
+
+        scratch_free(mut sc)
+        st.destroy()
+    }
+}
+
+test "bcrypt derive key secret agreement CAPI and keypair bridges" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let key_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let res_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let out_p = scratch_alloc(mut sc, 64u64, 1u64)
+
+        // Keypair validation + fail-closed under .Unavailable.
+        let dg = scratch_bytes(mut sc, zero_vec(32u64).view_of())
+        provide { BcryptSspiExtHost.Unavailable } {
+            assert op_bcrypt_generate_key_pair(0x00E1u64, key_out, 512u32, 0u32) == STATUS_INVALID_PARAMETER
+            assert op_bcrypt_generate_key_pair(0x0041u64, key_out, 256u32, 0u32) == STATUS_NOT_SUPPORTED
+            assert op_bcrypt_generate_key_pair(0x00E1u64, key_out, 2048u32, 0u32) == STATUS_NOT_SUPPORTED
+            assert op_bcrypt_finalize_key_pair(0u64, 0u32) == STATUS_INVALID_HANDLE
+            assert op_bcrypt_finalize_key_pair(1u64, 0u32) == STATUS_NOT_SUPPORTED
+            assert op_bcrypt_sign_hash(1u64, 0u64, dg, 32u32, 0u64, 0u32, res_p, 0u32) == STATUS_NOT_SUPPORTED
+        }
+
+        let ms = mock_state_new()
+        ms.ecdh_secret = [1u8, 2u8, 3u8, 4u8]
+        ms.keypair_handle = 0x777u64
+        ms.capi_hash_handle = 0x888u64
+        ms.capi_hash_digest = .Sha1
+        ms.capi_hash_bytes = zero_vec(20u64)
+        ms.capi_hash_bytes[0u64] = 0xAAu8
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            assert op_bcrypt_generate_key_pair(0x00E1u64, key_out, 2048u32, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u64(key_out) == 0x777u64
+            assert op_bcrypt_finalize_key_pair(0x777u64, 0u32) == STATUS_SUCCESS
+            assert op_bcrypt_sign_hash(0x777u64, 0u64, dg, 32u32, 0u64, 0u32, res_p, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(res_p) == 4u32
+            assert op_bcrypt_sign_hash(0x777u64, 0u64, dg, 32u32, out_p, 4u32, res_p, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(out_p) == 0xDEu8
+
+            // SecretAgreement + TRUNCATE + HASH + HMAC + TLS_PRF + SP800_56A_CONCAT + DestroySecret.
+            let sec_out = scratch_alloc(mut sc, 8u64, 8u64)
+            assert op_bcrypt_secret_agreement(mut st, 1u64, 2u64, sec_out, 0u32) == STATUS_SUCCESS
+            let sh_h = port_guest_mem.GuestMemSys.rd_u64(sec_out)
+            let trunc_w = scratch_wstr(mut sc, "TRUNCATE")
+            assert op_bcrypt_derive_key(st, sh_h, trunc_w, 0u64, out_p, 4u32, res_p, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(out_p) == 4u8
+            assert port_guest_mem.GuestMemSys.rd_u8(out_p + 3u64) == 1u8
+
+            let hash_w = scratch_wstr(mut sc, "HASH")
+            assert op_bcrypt_derive_key(st, sh_h, hash_w, 0u64, 0u64, 0u32, res_p, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(res_p) == 20u32
+
+            let hmac_w = scratch_wstr(mut sc, "HMAC")
+            assert op_bcrypt_derive_key(st, sh_h, hmac_w, 0u64, out_p, 20u32, res_p, 0u32) == STATUS_INVALID_PARAMETER
+            assert op_bcrypt_derive_key(st, sh_h, hmac_w, 0u64, out_p, 20u32, res_p, KDF_USE_SECRET_AS_HMAC_KEY_FLAG) == STATUS_SUCCESS
+
+            let concat_w = scratch_wstr(mut sc, "SP800_56A_CONCAT")
+            assert op_bcrypt_derive_key(st, sh_h, concat_w, 0u64, 0u64, 0u32, res_p, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(res_p) == 32u32
+
+            let prf_w = scratch_wstr(mut sc, "TLS_PRF")
+            assert op_bcrypt_derive_key(st, sh_h, prf_w, 0u64, out_p, 48u32, res_p, 0u32) == STATUS_SUCCESS
+
+            assert op_bcrypt_destroy_secret(mut st, sh_h) == STATUS_SUCCESS
+            assert op_bcrypt_destroy_secret(mut st, sh_h) == STATUS_INVALID_HANDLE
+
+            // BCryptDeriveKeyCapi.
+            assert op_bcrypt_derive_key_capi(0x888u64, 0u64, out_p, 16u32, 0u32) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u8(out_p) == 0xAAu8
+            assert op_bcrypt_derive_key_capi(0x888u64, 0u64, out_p, 16u32, 0u32) == STATUS_INVALID_HANDLE
+
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+        scratch_free(mut sc)
+    }
+}

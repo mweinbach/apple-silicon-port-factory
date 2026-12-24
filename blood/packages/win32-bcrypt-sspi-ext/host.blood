@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{bcrypt,secur32,sspicli}.rs and submodules,
+// plus crates/win32-rt/src/advapi32/policy_state.rs (adapted from Wine 12.0-rc2
+// dlls/{bcrypt,secur32,sspicli,advapi32}/).
+// Copyright 2004 Juan Lang, 2009 Henri Verbeet for CodeWeavers,
+// 2016 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// Decoupled host hook service (`BcryptSspiExtHost`) and DTOs for
+/// `win32_bcrypt_sspi_ext`. Defaults to `BcryptSspiExtHost.Unavailable`
+/// (strictly fail-closed, never fabricating handles, sessions, or crypto).
+namespace win32_bcrypt_sspi_ext
+
+/// Hash / PRF digest algorithm supported via `win32_bcrypt.BcryptAppleFfi`.
+@derive(Copy, Eq, Show)
+pub enum DigestKind {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Elliptic curve identifier for ECDH / ECDSA keypairs and shared secrets.
+@derive(Copy, Eq, Show)
+pub enum EccCurve {
+    P256
+    P384
+    P521
+}
+
+/// CNG key-derivation algorithm for `BCryptKeyDerivation`.
+@derive(Copy, Eq, Show)
+pub enum KdfAlgorithm {
+    Capi
+    Pbkdf2
+    Counter
+    Concat
+    Tls11
+    Tls12
+    Hkdf
+}
+
+/// Classification of an algorithm handle (`BCRYPT_ALG_HANDLE`) for
+/// `BCryptGenerateKeyPair` and `BCryptDeriveKeyCapi`.
+@derive(Copy, Eq, Show)
+pub enum BcryptAlgClass {
+    /// Handle is not a recognized algorithm provider.
+    Invalid
+    /// Symmetric cipher (`expand_capi = true` for AES, 3DES, 3DES_112).
+    Symmetric(bool)
+    /// Hash / HMAC / CMAC / GMAC.
+    Hash
+    /// RSA / RSA_SIGN.
+    Rsa
+    /// ECDSA (`curve = .None` for generic `"ECDSA"`).
+    Ecdsa(Option<EccCurve>)
+    /// ECDH (`curve = .None` for generic `"ECDH"`).
+    Ecdh(Option<EccCurve>)
+    /// Random number generator.
+    Rng
+    /// Key derivation algorithm.
+    Derivation(KdfAlgorithm)
+    /// Recognized algorithm of another unsupported kind.
+    Other
+}
+
+/// Extra CNG algorithm advertised by the host (e.g. ECC or legacy ciphers).
+@derive(Eq, Show)
+pub struct CngAlgInfo {
+    pub name: str
+    /// `BCRYPT_CIPHER_INTERFACE` (1) ..= `BCRYPT_KEY_DERIVATION_INTERFACE` (7).
+    pub interface_class: u32
+}
+
+/// Host-created manual-reset kernel event plus its unique object identity.
+@derive(Copy, Eq, Show)
+pub struct HostEvent {
+    pub handle: u64
+    pub object_id: u64
+}
+
+/// Result of inspecting and consuming a `win32_bcrypt` hash handle for
+/// `BCryptDeriveKeyCapi`.
+@derive(Eq, Show)
+pub enum HostCapiHash {
+    /// Unkeyed hash finished; carries its digest algorithm and raw digest bytes.
+    Ready { digest: DigestKind, bytes: Vec<u8> }
+    /// Caller-supplied handle was invalid, already finished, or malformed.
+    InvalidHandle
+    /// Hash is keyed (HMAC) or uses an unsupported digest algorithm.
+    NotSupported
+}
+
+/// Snapshot of a host-managed KDF key for `BCryptKeyDerivation`.
+@derive(Eq, Show)
+pub struct HostKdfKey {
+    pub algorithm: KdfAlgorithm
+    pub secret: Vec<u8>
+    pub digest: Option<DigestKind>
+    pub finalized: bool
+}
+
+/// Result of looking up a KDF key on the host.
+@derive(Eq, Show)
+pub enum HostKdfLookup {
+    /// Key handle is a KDF key.
+    Found(HostKdfKey)
+    /// Key handle exists on the host, but is not a KDF key (`STATUS_NOT_SUPPORTED`).
+    NotKdf
+    /// Key handle is unknown (`STATUS_INVALID_PARAMETER`).
+    NotFound
+}
+
+/// Result of `BCryptGenerateKeyPair` delegated to the host key store.
+@derive(Copy, Eq, Show)
+pub struct HostKeyPairResult {
+    pub status: i32
+    pub handle: u64
+}
+
+/// Parsed RSA padding parameters for `BCryptSignHash`.
+@derive(Copy, Eq, Show)
+pub enum HostSignPadding {
+    /// No padding struct / flags (ECDSA or raw).
+    None
+    /// `BCRYPT_PAD_PKCS1` (optional hash OID flag preserved).
+    Pkcs1 { digest: Option<DigestKind>, optional_oid: bool }
+    /// `BCRYPT_PAD_PSS` with required digest and salt byte length.
+    Pss { digest: DigestKind, salt_len: u32 }
+}
+
+/// Result of `BCryptSignHash` delegated to the host asymmetric key store.
+@derive(Eq, Show)
+pub enum HostSignResult {
+    /// Signature (or size-only query when `output_len == 0`) produced.
+    Signed { bytes: Vec<u8> }
+    /// Output buffer was null (`STATUS_SUCCESS`) or too small (`STATUS_BUFFER_TOO_SMALL`).
+    SizeOnly { needed: u32 }
+    /// Explicit `NTSTATUS` failure.
+    Error(i32)
+}
+
+/// Result of `BCryptSecretAgreement` delegated to the host ECDH key store.
+@derive(Eq, Show)
+pub enum HostEcdhResult {
+    Agreed { curve: EccCurve, secret: Vec<u8> }
+    Error(i32)
+}
+
+/// Result of reading an HKLM `REG_DWORD` value for `BCryptGetFipsAlgorithmMode`.
+@derive(Copy, Eq, Show)
+pub enum HostRegDword {
+    /// Value found (`REG_DWORD`, 4 bytes).
+    Value(u32)
+    /// Key or value absent (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
+    NotFound
+    /// Access denied (`ERROR_ACCESS_DENIED`).
+    AccessDenied
+    /// Wrong type, wrong size, or corrupt registry entry.
+    DataError
+}
+
+/// Single guest process-token logon session exposed to LSA APIs.
+@derive(Eq, Show)
+pub struct HostLogonSession {
+    pub auth_id: u64
+    pub session_id: u32
+    pub user_name: str
+    pub computer_name: str
+    pub user_sid: Vec<u8>
+}
+
+/// Decoupled host hook service connecting `win32_bcrypt_sspi_ext` to
+/// `port-runner` and sibling packages (`win32_bcrypt`, `win32_crypt_extra`,
+/// `win32_kernel32`, `win32_advapi32_b`, `win32_registry`) without FFI,
+/// capabilities, or dependency cycles.
+///
+/// The default `BcryptSspiExtHost.Unavailable` layer fails closed for every
+/// external operation (never faking success or forging handles/sessions).
+pub service BcryptSspiExtHost default BcryptSspiExtHost.Unavailable {
+    /// Optional guest address-range readability/writability pre-check.
+    /// Return `.None` when the host performs no extra check beyond span math.
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Optional check for write-watch or IO-staged guest output pages
+    /// (used by `SspiUnmarshalAuthIdentityInternal`).
+    fn is_unwritable_special_page(addr: u64, len: u64) -> bool
+
+    /// True if the host shadow-heap detector is active (causes SSPI identity
+    /// constructors that register a `ResultOwner::SspiIdentity` wipe to return
+    /// `SEC_E_UNSUPPORTED_FUNCTION`, matching `crates/win32-rt`).
+    fn shadow_heap_enabled() -> bool
+
+    // -- Guest memory allocators (return `.None` to fall back to state heap) --
+
+    /// Allocate a guest buffer on the shared process heap (`BCryptFreeBuffer`).
+    fn heap_alloc(size: u64, zero: bool) -> Option<u64>
+    /// Free a buffer previously returned by `heap_alloc`.
+    fn heap_free(ptr: u64) -> bool
+
+    /// Allocate a guest buffer for `FreeContextBuffer` (`SaslEnumerateProfiles*`).
+    fn context_buffer_alloc(size: u64, zero: bool) -> Option<u64>
+    /// Free a buffer previously returned by `context_buffer_alloc`.
+    fn context_buffer_free(ptr: u64) -> bool
+
+    /// Allocate via `LocalAlloc` (`Sspi*`, `Cred*TargetInfo`).
+    fn local_alloc(size: u64, zero: bool) -> Option<u64>
+    /// Free via `LocalFree` (`SspiLocalFree`, `SecpFreeMemory`).
+    /// Returns `.Some(true)` if freed, `.Some(false)` if rejected, `.None` if unhandled.
+    fn local_free(ptr: u64) -> Option<bool>
+    /// Register a `local_alloc` block with `ResultOwner::SspiIdentity` + wipe-on-free.
+    fn register_sspi_identity(ptr: u64, size: u64)
+    /// Free an SSPI identity block owned by the host (`SspiFreeAuthIdentity`).
+    fn free_sspi_identity(ptr: u64) -> bool
+    /// Register a `local_alloc` block with `ResultOwner::CredFree`.
+    fn register_cred_free(ptr: u64)
+
+    /// Allocate via `VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` for
+    /// `LsaFreeReturnBuffer`.
+    fn lsa_alloc(size: u64) -> Option<u64>
+    /// Free via `VirtualFree(MEM_RELEASE)` for `LsaFreeReturnBuffer`.
+    fn lsa_free(ptr: u64) -> Option<bool>
+
+    // -- Kernel events (CNG config notify & LSA policy notify) --
+
+    /// Create a manual-reset, initially unsignaled kernel `Event`.
+    fn event_create_manual_reset() -> Option<HostEvent>
+    /// Return the unique object ID for a live kernel `Event` handle, or `.None`.
+    fn event_object_id(handle: u64) -> Option<u64>
+    /// Signal a kernel `Event` only if its handle still refers to `object_id`.
+    fn event_set(handle: u64, object_id: u64) -> bool
+    /// Close a kernel `Event` handle. Returns `false` if invalid or protected.
+    fn event_close(handle: u64) -> bool
+
+    // -- Guest TLS (SeciAllocateAndSetCallFlags / IPAddress / FreeCallContext) --
+
+    /// Allocate a single guest TLS slot index (`TlsAlloc`), or `.None`.
+    fn guest_tls_alloc() -> Option<u32>
+    /// Read guest TLS slot `slot` (`TlsGetValue`).
+    fn guest_tls_get(slot: u32) -> Option<u64>
+    /// Write guest TLS slot `slot` (`TlsSetValue`).
+    fn guest_tls_set(slot: u32, val: u64) -> bool
+    /// Stable identifier of the currently executing guest thread.
+    fn current_thread_id() -> u64
+
+    // -- Registry & runtime identity --
+
+    /// Read `HKLM\<subkey>\<value_name>` as `REG_DWORD`.
+    fn reg_get_hklm_dword(subkey: str, value_name: str) -> HostRegDword
+    /// Return the current guest process-token logon session, or `.None`.
+    fn lsa_guest_session() -> Option<HostLogonSession>
+    /// Return the configured guest computer name (for LSA policy class 2).
+    fn computer_name() -> Option<str>
+    /// Optional shared `advapi32` policy-change-notification delegation.
+    /// Return `.None` to use `BcryptSspiExtState`'s local notification table.
+    fn lsa_policy_change_notify(class: u32, event: u64, register: bool) -> Option<i32>
+
+    // -- BCrypt cross-package bridge (`win32_bcrypt` + asymmetric crypto) --
+
+    /// Extra CNG algorithms implemented by the host beyond `win32_bcrypt` core.
+    fn extra_algorithms() -> Vec<CngAlgInfo>
+    /// Enabled Schannel cipher suite names (empty omits `"SSL"` / `MS_SCHANNEL_PROVIDER`).
+    fn schannel_suite_names() -> Vec<str>
+    /// Resolve the live callable synthetic VA for a `bcrypt.dll` export name
+    /// (for `Get*Interface` function tables). Return `.None` if uncallable.
+    fn resolve_bcrypt_export(name: str) -> Option<u64>
+    /// Invoke `BCryptOpenAlgorithmProvider` for a 3-arg `Get*Interface` `open` thunk.
+    fn bcrypt_open_algorithm_provider(
+        ph_alg: u64,
+        psz_alg_id: u64,
+        psz_impl: u64,
+        flags: u32,
+    ) -> i32
+    /// Classify a non-pseudo `BCRYPT_ALG_HANDLE` opened in `win32_bcrypt`.
+    fn bcrypt_classify_alg(handle: u64) -> BcryptAlgClass
+    /// Inspect the digest length of a `win32_bcrypt` hash handle (without consuming it),
+    /// returning `.Some(len)` or `.None` if invalid/finished.
+    fn bcrypt_peek_capi_hash(handle: u64) -> Option<u32>
+    /// Consume an unfinished, unkeyed `win32_bcrypt` hash handle for `BCryptDeriveKeyCapi`.
+    fn bcrypt_consume_capi_hash(handle: u64) -> HostCapiHash
+    /// Look up a host-managed KDF key for `BCryptKeyDerivation`.
+    fn bcrypt_lookup_kdf_key(handle: u64) -> HostKdfLookup
+    /// Create a pending asymmetric keypair (`BCryptGenerateKeyPair`).
+    fn bcrypt_generate_key_pair(
+        alg_class: BcryptAlgClass,
+        length: u32,
+        flags: u32,
+    ) -> HostKeyPairResult
+    /// Finalize a pending asymmetric keypair (`BCryptFinalizeKeyPair`).
+    fn bcrypt_finalize_key_pair(handle: u64, flags: u32) -> i32
+    /// Sign a digest (`BCryptSignHash`). When `output_null` is true, return `SizeOnly`.
+    fn bcrypt_sign_hash(
+        handle: u64,
+        padding: HostSignPadding,
+        digest: [u8],
+        output_null: bool,
+        output_len: u32,
+        flags: u32,
+    ) -> HostSignResult
+    /// Compute ECDH shared secret (`BCryptSecretAgreement`).
+    fn bcrypt_ecdh_agree(priv_handle: u64, pub_handle: u64) -> HostEcdhResult
+
+    // -- Schannel / SSPI cross-package bridge (`win32_crypt_extra`) --
+
+    /// Return `true` iff `handle_ptr` points to a valid live Schannel credential
+    /// (`is_cred == true`) or context (`is_cred == false`) `SecHandle`.
+    fn sspi_valid_handle(handle_ptr: u64, is_cred: bool) -> bool
+    /// Store opaque `SECPKG_ATTR_APP_DATA` bytes on a live Schannel context.
+    fn sspi_set_app_data(handle_ptr: u64, data: [u8]) -> i32
+    /// Store principal name (`SECPKG_CRED_ATTR_NAMES`) on a live Schannel credential.
+    fn sspi_set_principal(handle_ptr: u64, name: str) -> i32
+    /// Delegate sized `Query{Context,Credentials}AttributesEx{A,W}` after the
+    /// output buffer size has already been verified.
+    fn sspi_query_attributes(
+        handle_ptr: u64,
+        attr: u32,
+        buffer: u64,
+        wide: bool,
+        is_cred: bool,
+    ) -> i32
+}
+
+/// Strictly fail-closed default `BcryptSspiExtHost` layer when no runner is wired.
+pub layer BcryptSspiExtHost.Unavailable: BcryptSspiExtHost {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_unwritable_special_page(_addr: u64, _len: u64) -> bool { false }
+    fn shadow_heap_enabled() -> bool { false }
+
+    fn heap_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn context_buffer_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn context_buffer_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_size: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> Option<bool> { .None }
+    fn register_sspi_identity(_ptr: u64, _size: u64) {}
+    fn free_sspi_identity(_ptr: u64) -> bool { false }
+    fn register_cred_free(_ptr: u64) {}
+    fn lsa_alloc(_size: u64) -> Option<u64> { .None }
+    fn lsa_free(_ptr: u64) -> Option<bool> { .None }
+
+    fn event_create_manual_reset() -> Option<HostEvent> { .None }
+    fn event_object_id(_handle: u64) -> Option<u64> { .None }
+    fn event_set(_handle: u64, _object_id: u64) -> bool { false }
+    fn event_close(_handle: u64) -> bool { false }
+
+    fn guest_tls_alloc() -> Option<u32> { .None }
+    fn guest_tls_get(_slot: u32) -> Option<u64> { .None }
+    fn guest_tls_set(_slot: u32, _val: u64) -> bool { false }
+    fn current_thread_id() -> u64 { 0u64 }
+
+    fn reg_get_hklm_dword(_subkey: str, _value_name: str) -> HostRegDword { .NotFound }
+    fn lsa_guest_session() -> Option<HostLogonSession> { .None }
+    fn computer_name() -> Option<str> { .None }
+    fn lsa_policy_change_notify(_class: u32, _event: u64, _register: bool) -> Option<i32> { .None }
+
+    fn extra_algorithms() -> Vec<CngAlgInfo> { [] }
+    fn schannel_suite_names() -> Vec<str> { [] }
+    fn resolve_bcrypt_export(_name: str) -> Option<u64> { .None }
+    fn bcrypt_open_algorithm_provider(
+        _ph_alg: u64,
+        _psz_alg_id: u64,
+        _psz_impl: u64,
+        _flags: u32,
+    ) -> i32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn bcrypt_classify_alg(_handle: u64) -> BcryptAlgClass { .Invalid }
+    fn bcrypt_peek_capi_hash(_handle: u64) -> Option<u32> { .None }
+    fn bcrypt_consume_capi_hash(_handle: u64) -> HostCapiHash { .NotSupported }
+    fn bcrypt_lookup_kdf_key(_handle: u64) -> HostKdfLookup { .NotFound }
+    fn bcrypt_generate_key_pair(
+        _alg_class: BcryptAlgClass,
+        _length: u32,
+        _flags: u32,
+    ) -> HostKeyPairResult {
+        HostKeyPairResult { status: STATUS_NOT_SUPPORTED, handle: 0u64 }
+    }
+    fn bcrypt_finalize_key_pair(_handle: u64, _flags: u32) -> i32 { STATUS_NOT_SUPPORTED }
+    fn bcrypt_sign_hash(
+        _handle: u64,
+        _padding: HostSignPadding,
+        _digest: [u8],
+        _output_null: bool,
+        _output_len: u32,
+        _flags: u32,
+    ) -> HostSignResult {
+        .Error(STATUS_NOT_SUPPORTED)
+    }
+    fn bcrypt_ecdh_agree(_priv_handle: u64, _pub_handle: u64) -> HostEcdhResult {
+        .Error(STATUS_NOT_SUPPORTED)
+    }
+
+    fn sspi_valid_handle(_handle_ptr: u64, _is_cred: bool) -> bool { false }
+    fn sspi_set_app_data(_handle_ptr: u64, _data: [u8]) -> i32 { SEC_E_UNSUPPORTED_FUNCTION }
+    fn sspi_set_principal(_handle_ptr: u64, _name: str) -> i32 { SEC_E_UNSUPPORTED_FUNCTION }
+    fn sspi_query_attributes(
+        _handle_ptr: u64,
+        _attr: u32,
+        _buffer: u64,
+        _wide: bool,
+        _is_cred: bool,
+    ) -> i32 {
+        SEC_E_UNSUPPORTED_FUNCTION
+    }
+}

@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for `win32_bcrypt_sspi_ext` `secur32.dll` and
+// `sspicli.dll` entry points: extended SSPI, SASL, AD names, LSA sessions and
+// policy notifications, SSPI identity serialization/comparison, SPN/IPv6
+// parsing, `Cred{Marshal,Unmarshal}TargetInfo`, `Seci*` call context,
+// `SspiGetComputerNameForSPN`, `SspiUnmarshalAuthIdentityInternal`, and
+// idempotent `destroy()`.
+// Copyright 2004 Juan Lang, 2016 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+namespace win32_bcrypt_sspi_ext
+
+test "secur32 extended SSPI AD names SASL and result sizes" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let sz_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let acc_w = scratch_wstr(mut sc, "DOMAIN\\user")
+
+        // Exact Win64 SecPkg* struct sizes.
+        assert secpkg_attr_result_size(0x64u32, false) == .Some(680u64)
+        assert secpkg_attr_result_size(0x23u32, false) == .Some(264u64)
+        assert secpkg_attr_result_size(0x5Bu32, false) == .Some(192u64)
+        assert secpkg_attr_result_size(0x5Du32, false) == .Some(40u64)
+        assert secpkg_attr_result_size(5u32, false) == .Some(32u64)
+        assert secpkg_attr_result_size(0x5Au32, false) == .Some(28u64)
+        assert secpkg_attr_result_size(4u32, false) == .Some(20u64)
+        assert secpkg_attr_result_size(0x56u32, true) == .Some(16u64)
+        assert secpkg_attr_result_size(4u32, true).is_none()
+
+        // GetComputerObjectName & TranslateName.
+        assert op_get_computer_object_name(0u32, sz_p) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        assert op_get_computer_object_name(2u32, sz_p) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_CANT_ACCESS_DOMAIN_INFO
+        assert op_translate_name(acc_w, 0u32, 0u32, sz_p) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+        assert op_translate_name(acc_w, 0u32, 2u32, sz_p) == 0u64
+        assert win32_rt_base.tls_get_last_error() == ERROR_NONE_MAPPED
+
+        // DeleteSecurityPackage / ChangeAccountPassword / ImportSecurityContext.
+        let sch_a = scratch_cstr(mut sc, "Schannel")
+        let oth_w = scratch_wstr(mut sc, "Negotiate")
+        let list_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let cnt_out = scratch_alloc(mut sc, 4u64, 4u64)
+        provide { BcryptSspiExtHost.Unavailable } {
+            assert op_delete_security_package(sch_a, false) == SEC_E_UNSUPPORTED_FUNCTION
+            assert op_delete_security_package(oth_w, true) == SEC_E_SECPKG_NOT_FOUND
+            assert op_delete_security_package(0u64, false) == SEC_E_INVALID_PARAMETER
+            assert op_change_account_password(sch_a, 1u32, false) == SEC_E_INVALID_PARAMETER
+            assert op_change_account_password(sch_a, 0u32, false) == SEC_E_UNSUPPORTED_FUNCTION
+            assert op_change_account_password(oth_w, 0u32, true) == SEC_E_SECPKG_NOT_FOUND
+            assert op_import_security_context(sch_a, sz_p, sz_p, false) == SEC_E_UNSUPPORTED_FUNCTION
+            assert op_import_security_context(oth_w, sz_p, sz_p, true) == SEC_E_SECPKG_NOT_FOUND
+
+            // SASL profiles & identify.
+            assert dispatch_by_name(mut st, DLL_SECUR32, "SaslEnumerateProfilesW", Win64Args.from_host_call(list_out, cnt_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_out) == 0u32
+            let p = port_guest_mem.GuestMemSys.rd_u64(list_out)
+            assert port_guest_mem.GuestMemSys.rd_u32(p) == 0u32
+            assert op_sasl_get_profile_package(sch_a, list_out, false) == SEC_E_SECPKG_NOT_FOUND
+            let tok_desc = build_kdf_desc(mut sc, [(2u32, sch_a, 4u32)])
+            assert op_sasl_identify_package(tok_desc, list_out) == SEC_E_SECPKG_NOT_FOUND
+            let empty_desc = build_kdf_desc(mut sc, [(1u32, sch_a, 4u32)])
+            assert op_sasl_identify_package(empty_desc, list_out) == SEC_E_INVALID_TOKEN
+
+            // Fail-closed under .Unavailable for handle-taking ops.
+            assert op_add_credentials(0x10u64, sch_a, 2u32, false) == SEC_E_INVALID_HANDLE
+            assert op_query_security_context_token(0x10u64, list_out) == SEC_E_INVALID_HANDLE
+            assert op_sasl_provider(0u64, 0u64) == SEC_E_INVALID_HANDLE
+        }
+
+        // With valid mock cred/ctx handles.
+        let ms = mock_state_new()
+        ms.valid_cred = 0x1111u64
+        ms.valid_ctx = 0x2222u64
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            assert op_add_credentials(0x1111u64, sch_a, 2u32, false) == SEC_E_UNSUPPORTED_FUNCTION
+            assert op_add_credentials(0x1111u64, sch_a, 9u32, false) == SEC_E_INVALID_PARAMETER
+            assert op_query_security_context_token(0x2222u64, list_out) == SEC_E_NO_IMPERSONATION
+            assert op_sasl_provider(0x1111u64, 0x2222u64) == SEC_E_UNSUPPORTED_FUNCTION
+
+            let app_buf = scratch_alloc(mut sc, 16u64, 8u64)
+            let payload = scratch_bytes(mut sc, [1u8, 2u8, 3u8, 4u8, 5u8])
+            port_guest_mem.GuestMemSys.wr_u32(app_buf, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(app_buf + 4u64, 5u32)
+            port_guest_mem.GuestMemSys.wr_u64(app_buf + 8u64, payload)
+            assert op_set_context_attributes(0x2222u64, 0x5Eu32, app_buf, 12u32) == SEC_E_BUFFER_TOO_SMALL
+            assert op_set_context_attributes(0x2222u64, 0x5Eu32, app_buf, 16u32) == SEC_E_OK
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_app_data_len } == 5u64
+
+            let name_slot = scratch_alloc(mut sc, 8u64, 8u64)
+            let prin_w = scratch_wstr(mut sc, "alice@example.com")
+            port_guest_mem.GuestMemSys.wr_u64(name_slot, prin_w)
+            assert op_set_credentials_attributes(0x1111u64, 1u32, name_slot, 8u32, true) == SEC_E_OK
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.last_principal == "alice@example.com" }
+
+            let qbuf = scratch_alloc(mut sc, 680u64, 8u64)
+            assert op_query_attributes_ex(0x2222u64, 4u32, qbuf, 19u32, true, false) == SEC_E_BUFFER_TOO_SMALL
+            assert op_query_attributes_ex(0x2222u64, 4u32, qbuf, 20u32, true, false) == SEC_E_OK
+            assert op_query_attributes_ex(0x1111u64, 4u32, qbuf, 20u32, false, true) == SEC_E_UNSUPPORTED_FUNCTION
+            assert op_query_attributes_ex(0x1111u64, 0x58u32, qbuf, 4u32, false, true) == SEC_E_OK
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+        scratch_free(mut sc)
+    }
+}
+
+test "secur32 LSA sessions negotiate call and policy notifications" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let h_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let mode_out = scratch_alloc(mut sc, 4u64, 4u64)
+        let pkg_out = scratch_alloc(mut sc, 4u64, 4u64)
+        let cnt_out = scratch_alloc(mut sc, 4u64, 4u64)
+        let list_out = scratch_alloc(mut sc, 8u64, 8u64)
+
+        assert dispatch_by_name(mut st, DLL_SECUR32, "LsaConnectUntrusted", Win64Args.from_host_call(h_out, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let lh = port_guest_mem.GuestMemSys.rd_u64(h_out)
+        assert lh == 0x4C53_4100u64
+        assert (lh >> 56u64) == 0u64
+
+        // LSA_STRING for "Negotiate".
+        let neg_bytes = scratch_cstr(mut sc, "Negotiate")
+        let lsa_str = scratch_alloc(mut sc, 16u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u16(lsa_str, 9u16)
+        port_guest_mem.GuestMemSys.wr_u16(lsa_str + 2u64, 10u16)
+        port_guest_mem.GuestMemSys.wr_u64(lsa_str + 8u64, neg_bytes)
+        provide { BcryptSspiExtHost.Unavailable } {
+            assert op_lsa_register_logon_process(lsa_str, h_out, mode_out) == STATUS_PORT_CONNECTION_REFUSED
+            assert op_lsa_lookup_authentication_package(st, lh, lsa_str, pkg_out) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(pkg_out) == 0u32
+
+            // Fail-closed session enumeration under .Unavailable.
+            assert op_lsa_enumerate_logon_sessions(mut st, cnt_out, list_out) == STATUS_NO_SUCH_LOGON_SESSION
+        }
+
+        let ms = mock_state_new()
+        ms.has_session = true
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            assert op_lsa_enumerate_logon_sessions(mut st, cnt_out, list_out) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(cnt_out) == 1u32
+            let luid_buf = port_guest_mem.GuestMemSys.rd_u64(list_out)
+            assert port_guest_mem.GuestMemSys.rd_u64(luid_buf) == 0x999u64
+
+            let sd_out = scratch_alloc(mut sc, 8u64, 8u64)
+            assert op_lsa_get_logon_session_data(mut st, luid_buf, sd_out) == STATUS_SUCCESS
+            let sd = port_guest_mem.GuestMemSys.rd_u64(sd_out)
+            assert port_guest_mem.GuestMemSys.rd_u32(sd) == 272u32
+            assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(sd + 24u64)) == "Player"
+            assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(sd + 40u64)) == "WORKSTATION"
+            assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(sd + 56u64)) == "Negotiate"
+            assert op_lsa_free_return_buffer(mut st, sd) == STATUS_SUCCESS
+
+            // GetSecurityUserInfo with NULL LUID selects current session.
+            assert op_get_security_user_info(mut st, 0u64, 0u32, sd_out) == STATUS_SUCCESS
+            let ui = port_guest_mem.GuestMemSys.rd_u64(sd_out)
+            assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(ui + 8u64)) == "Player"
+            assert op_lsa_free_return_buffer(mut st, ui) == STATUS_SUCCESS
+
+            // LsaCallAuthenticationPackage msg 1 (caller name).
+            let req = scratch_alloc(mut sc, 12u64, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(req, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(req + 4u64, 0x999u64)
+            let used_out = scratch_alloc(mut sc, 4u64, 4u64)
+            let proto_out = scratch_alloc(mut sc, 4u64, 4u64)
+            assert op_lsa_call_authentication_package(mut st, lh, 0u32, req, 12u32, sd_out, used_out, proto_out) == STATUS_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(proto_out) == 0u32
+            let resp = port_guest_mem.GuestMemSys.rd_u64(sd_out)
+            assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(resp + 8u64)) == "WORKSTATION\\Player"
+            assert op_lsa_free_return_buffer(mut st, resp) == STATUS_SUCCESS
+            assert op_lsa_free_return_buffer(mut st, luid_buf) == STATUS_SUCCESS
+            assert op_lsa_free_return_buffer(mut st, luid_buf) == STATUS_INVALID_PARAMETER
+
+            // Policy change notification.
+            let ev_out = scratch_alloc(mut sc, 8u64, 8u64)
+            assert op_bcrypt_register_config_change_notify(mut st, ev_out) == STATUS_SUCCESS
+            let ev_h = port_guest_mem.GuestMemSys.rd_u64(ev_out)
+            assert op_lsa_policy_change_notify(mut st, 0u32, ev_h, true) == STATUS_INVALID_PARAMETER
+            assert op_lsa_policy_change_notify(mut st, 2u32, ev_h, true) == STATUS_SUCCESS
+            assert op_lsa_policy_change_notify(mut st, 2u32, ev_h, false) == STATUS_SUCCESS
+            assert op_lsa_policy_change_notify(mut st, 2u32, ev_h, false) == STATUS_OBJECT_NAME_NOT_FOUND
+            assert op_lsa_deregister_logon_process(mut st, lh) == STATUS_SUCCESS
+            assert op_lsa_deregister_logon_process(mut st, lh) == STATUS_INVALID_HANDLE
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+        scratch_free(mut sc)
+    }
+}
+
+test "secur32 SSPI identity round-trip compare exclude and SPN host" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+        let u_w = scratch_wstr(mut sc, "Alice")
+        let d_w = scratch_wstr(mut sc, "CORP")
+        let p_w = scratch_wstr(mut sc, "s3cr3t")
+        let id1_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let id2_out = scratch_alloc(mut sc, 8u64, 8u64)
+
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiEncodeStringsAsAuthIdentity", Win64Args.from_host_call(u_w, d_w, p_w, id1_out, 0u64)) == .Some(0u64)
+        let id1 = port_guest_mem.GuestMemSys.rd_u64(id1_out)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiValidateAuthIdentity", Win64Args.from_host_call(id1, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiIsAuthIdentityEncrypted", Win64Args.from_host_call(id1, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // Marshal & unmarshal.
+        let mlen_out = scratch_alloc(mut sc, 4u64, 4u64)
+        let mbuf_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiMarshalAuthIdentity", Win64Args.from_host_call(id1, mlen_out, mbuf_out, 0u64, 0u64)) == .Some(0u64)
+        let mlen = port_guest_mem.GuestMemSys.rd_u32(mlen_out)
+        let mbuf = port_guest_mem.GuestMemSys.rd_u64(mbuf_out)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiUnmarshalAuthIdentity", Win64Args.from_host_call(mlen.to_u64(), mbuf, id2_out, 0u64, 0u64)) == .Some(0u64)
+        let id2 = port_guest_mem.GuestMemSys.rd_u64(id2_out)
+        let _ = dispatch_by_name(mut st, DLL_SECUR32, "SspiLocalFree", Win64Args.from_host_call(mbuf, 0u64, 0u64, 0u64, 0u64))
+
+        // Compare equal, then zero password on id2 -> same_user=1, same_identity=0.
+        let su_p = scratch_alloc(mut sc, 1u64, 1u64)
+        let si_p = scratch_alloc(mut sc, 1u64, 1u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiCompareAuthIdentities", Win64Args.from_host_call(id1, id2, su_p, si_p, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(su_p) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u8(si_p) == 1u8
+        let _ = dispatch_by_name(mut st, DLL_SECUR32, "SspiZeroAuthIdentity", Win64Args.from_host_call(id2, 0u64, 0u64, 0u64, 0u64))
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiCompareAuthIdentities", Win64Args.from_host_call(id1, id2, su_p, si_p, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u8(su_p) == 1u8
+        assert port_guest_mem.GuestMemSys.rd_u8(si_p) == 0u8
+
+        // Exclude package.
+        let ntlm_w = scratch_wstr(mut sc, "NTLM")
+        let id3_out = scratch_alloc(mut sc, 8u64, 8u64)
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiExcludePackage", Win64Args.from_host_call(id1, ntlm_w, id3_out, 0u64, 0u64)) == .Some(0u64)
+        let id3 = port_guest_mem.GuestMemSys.rd_u64(id3_out)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(id3 + 56u64)) == "!NTLM"
+
+        // SspiGetTargetHostName: hostname, port, IPv6, IPv6+port, invalid.
+        let h_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let spn1 = scratch_wstr(mut sc, "HTTP/server.local:8443/app")
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiGetTargetHostName", Win64Args.from_host_call(spn1, h_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let hn1 = port_guest_mem.GuestMemSys.rd_u64(h_out)
+        assert read_guest_wstr_test(hn1) == "server.local"
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SecpFreeMemory", Win64Args.from_host_call(hn1, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        let spn2 = scratch_wstr(mut sc, "HTTP/[2001:db8::1]:443")
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiGetTargetHostName", Win64Args.from_host_call(spn2, h_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(h_out)) == "2001:db8::1"
+        let spn3 = scratch_wstr(mut sc, "HTTP/[::ffff:192.0.2.1]")
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiGetTargetHostName", Win64Args.from_host_call(spn3, h_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let spn_bad = scratch_wstr(mut sc, "HTTP/host:99999")
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiGetTargetHostName", Win64Args.from_host_call(spn_bad, h_out, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INVALID_PARAMETER))
+
+        // PrepareForCredWrite / Read.
+        let kind_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let tout_p = scratch_alloc(mut sc, 8u64, 8u64)
+        let uout_p = scratch_alloc(mut sc, 8u64, 8u64)
+        let bout_p = scratch_alloc(mut sc, 8u64, 8u64)
+        let bsz_p = scratch_alloc(mut sc, 4u64, 4u64)
+        let rsp = scratch_stack(mut sc, [uout_p, bout_p, bsz_p])
+        assert dispatch_by_name(mut st, DLL_SECUR32, "SspiPrepareForCredWrite", Win64Args.from_host_call(id1, 0u64, kind_p, tout_p, rsp)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(kind_p) == 2u32
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(uout_p)) == "CORP\\Alice"
+        assert port_guest_mem.GuestMemSys.rd_u32(bsz_p) == 12u32
+
+        let _ = dispatch_by_name(mut st, DLL_SECUR32, "SspiFreeAuthIdentity", Win64Args.from_host_call(id1, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_by_name(mut st, DLL_SECUR32, "SspiFreeAuthIdentity", Win64Args.from_host_call(id2, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_by_name(mut st, DLL_SECUR32, "SspiFreeAuthIdentity", Win64Args.from_host_call(id3, 0u64, 0u64, 0u64, 0u64))
+
+        scratch_free(mut sc)
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_by_name(mut st, DLL_BCRYPT, "BCryptEnumAlgorithms", Win64Args.zero()).is_none()
+    }
+}
+
+test "sspicli CredMarshalTargetInfo Seci SPN and EX2 unmarshal" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = BcryptSspiExtState.new()
+        let sc = scratch_new(4u64)
+
+        // CredMarshalTargetInfo -> CredUnmarshalTargetInfo round-trip.
+        let ti = scratch_alloc(mut sc, 0x48u64, 8u64)
+        let target_w = scratch_wstr(mut sc, "server.example.com")
+        let domain_w = scratch_wstr(mut sc, "EXAMPLE")
+        let types = scratch_alloc(mut sc, 8u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(types, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(types + 4u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(ti, target_w)
+        port_guest_mem.GuestMemSys.wr_u64(ti + 16u64, domain_w)
+        port_guest_mem.GuestMemSys.wr_u32(ti + 0x38u64, 3u32)
+        port_guest_mem.GuestMemSys.wr_u32(ti + 0x3Cu64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(ti + 0x40u64, types)
+        let buf_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let sz_out = scratch_alloc(mut sc, 4u64, 4u64)
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "CredMarshalTargetInfo", Win64Args.from_host_call(ti, buf_out, sz_out, 0u64, 0u64)) == .Some(0u64)
+        let wire = port_guest_mem.GuestMemSys.rd_u64(buf_out)
+        let wsz = port_guest_mem.GuestMemSys.rd_u32(sz_out)
+        assert wsz >= 88u32
+
+        let unm_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let cons_out = scratch_alloc(mut sc, 4u64, 4u64)
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "CredUnmarshalTargetInfo", Win64Args.from_host_call(wire, wsz.to_u64(), 0u64, cons_out, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(cons_out) == wsz
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "CredUnmarshalTargetInfo", Win64Args.from_host_call(wire, wsz.to_u64(), unm_out, cons_out, 0u64)) == .Some(0u64)
+        let u = port_guest_mem.GuestMemSys.rd_u64(unm_out)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(u)) == "server.example.com"
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(u + 16u64)) == "EXAMPLE"
+        assert port_guest_mem.GuestMemSys.rd_u32(u + 0x38u64) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u32(u + 0x3Cu64) == 2u32
+        let utypes = port_guest_mem.GuestMemSys.rd_u64(u + 0x40u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(utypes) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(utypes + 4u64) == 2u32
+
+        // SspiGetComputerNameForSPN.
+        let cn_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let dot_w = scratch_wstr(mut sc, "\\\\.")
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "SspiGetComputerNameForSPN", Win64Args.from_host_call(dot_w, cn_out, 0u64, 0u64, 0u64)) == .Some(1u64)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(cn_out)) == "localhost"
+        let unc_w = scratch_wstr(mut sc, "\\\\SRV01")
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "SspiGetComputerNameForSPN", Win64Args.from_host_call(unc_w, cn_out, 0u64, 0u64, 0u64)) == .Some(1u64)
+        assert read_guest_wstr_test(port_guest_mem.GuestMemSys.rd_u64(cn_out)) == "SRV01"
+        let bad_w = scratch_wstr(mut sc, "\\SRV01")
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "SspiGetComputerNameForSPN", Win64Args.from_host_call(bad_w, cn_out, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // SspiUnmarshalAuthIdentityInternal (EX2 contiguous Unicode metadata).
+        let ex2 = scratch_alloc(mut sc, 54u64, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(ex2, 0x201u32)
+        port_guest_mem.GuestMemSys.wr_u16(ex2 + 4u64, 48u16)
+        port_guest_mem.GuestMemSys.wr_u32(ex2 + 8u64, 54u32)
+        port_guest_mem.GuestMemSys.wr_u32(ex2 + 12u64, 48u32)
+        port_guest_mem.GuestMemSys.wr_u16(ex2 + 16u64, 6u16)
+        port_guest_mem.GuestMemSys.wr_u32(ex2 + 36u64, 2u32)
+        let bob = encode_utf16le("Bob")
+        port_guest_mem.GuestMemSys.write_from(ex2 + 48u64, bob, 6u64)
+        let id_out = scratch_alloc(mut sc, 8u64, 8u64)
+        let copied_out = scratch_alloc(mut sc, 4u64, 4u64)
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "SspiUnmarshalAuthIdentityInternal", Win64Args.from_host_call(54u64, ex2, id_out, copied_out, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(copied_out) == 54u32
+        assert port_guest_mem.GuestMemSys.rd_u64(id_out) != 0u64
+
+        // Seci* fail-closed under .Unavailable, then live + tamper check with mock TLS.
+        let alloc_p = scratch_alloc(mut sc, 4u64, 4u64)
+        assert dispatch_by_name(mut st, DLL_SSPICLI, "SeciAllocateAndSetCallFlags", Win64Args.from_host_call(5u64, alloc_p, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(SEC_E_INSUFFICIENT_MEMORY))
+
+        let ms = mock_state_new()
+        let sh = std.sync.Shared.new_mutex(move ms)
+        provide { MockHost(sh.share()) } {
+            assert op_seci_allocate_and_set_call_flags(mut st, 0x12u32, alloc_p) == SEC_E_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(alloc_p) == 1u32
+            let ip = scratch_bytes(mut sc, [127u8, 0u8, 0u8, 1u8])
+            assert op_seci_allocate_and_set_ip_address(mut st, ip, 4u32, alloc_p) == SEC_E_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(alloc_p) == 0u32
+            let tls_va = std.sync.Shared.with_mutex(sh) { mut m => m.tls_val }
+            assert port_guest_mem.GuestMemSys.rd_u8(tls_va) == 127u8
+            assert port_guest_mem.GuestMemSys.rd_u32(tls_va + 0x20u64) == 0x12u32
+            // Tampering with TLS slot fails closed.
+            std.sync.Shared.with_mutex(sh) { mut m => { m.tls_val = 0x9999u64 } }
+            assert op_seci_allocate_and_set_call_flags(mut st, 1u32, alloc_p) == SEC_E_INVALID_PARAMETER
+            op_seci_free_call_context(mut st)
+            assert std.sync.Shared.with_mutex(sh) { mut m => m.tls_val } == 0u64
+            st.destroy_with_host()
+        }
+        std.sync.Shared.release_mutex(move sh)
+        scratch_free(mut sc)
+    }
+}

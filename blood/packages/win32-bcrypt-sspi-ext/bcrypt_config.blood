@@ -1,0 +1,1301 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/bcrypt/{configuration,interfaces}.rs and
+// crates/win32-rt/src/misc/bcrypt/configuration/{custom,registration}.rs
+// (adapted from Wine 12.0-rc2 dlls/bcrypt/bcrypt_main.c, dlls/bcrypt/bcrypt.spec,
+// include/bcrypt.h, and dlls/bcrypt/tests/bcrypt.c).
+// Copyright 2007 Francois Gouget, 2009 Henri Verbeet for CodeWeavers,
+// 2014 Bruno Jesus, and the Wine project authors.
+
+/// CNG algorithm catalog, built-in and guest-local contexts, custom provider
+/// registration (including `NCRYPT_KEY_PROTECTION_INTERFACE`), config change
+/// notifications, and user-mode primitive provider interface tables
+/// (`Get*Interface` + 6 internal 3-arg `open` SPI thunks).
+namespace win32_bcrypt_sspi_ext
+
+priv const CRYPT_LOCAL: u32 = 1u32
+priv const CRYPT_DOMAIN: u32 = 2u32
+priv const CRYPT_UM: u32 = 1u32
+priv const CRYPT_KM: u32 = 2u32
+priv const CRYPT_MM: u32 = 3u32
+priv const CRYPT_ANY: u32 = 4u32
+priv const CRYPT_ALL_FUNCTIONS: u32 = 1u32
+priv const CRYPT_ALL_PROVIDERS: u32 = 2u32
+priv const CRYPT_EXCLUSIVE: u32 = 1u32
+priv const CRYPT_OVERWRITE: u32 = 1u32
+priv const CRYPT_PRIORITY_BOTTOM: u32 = std.u32.MAX
+
+priv const NCRYPT_KEY_STORAGE_ALGORITHM: str = "KEY_STORAGE"
+priv const PRIMITIVE_IMAGE: str = "bcryptprimitives.dll"
+priv const CTX_DEFAULT: str = "Default"
+priv const CTX_SSL: str = "SSL"
+
+priv const CATALOG_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const PROFILE_BASE_SIZE: u64 = 192u64
+priv const FUNC_BASE_SIZE: u64 = 56u64
+priv const PROP_BASE_SIZE: u64 = 48u64
+priv const MAX_REGISTRATIONS: u64 = 256u64
+priv const MAX_PROTECTOR_FUNCTIONS: u32 = 64u32
+priv const MAX_PROTECTOR_INTERFACES: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Algorithm catalog & basic validators
+// ---------------------------------------------------------------------------
+
+/// Return the currently supported CNG algorithms (matching `win32_bcrypt`
+/// core primitives + all 7 KDFs implemented here, plus host-supplied extras).
+pub fn collect_cng_algorithms() -> Vec<CngAlgInfo> needs { BcryptSspiExtHost } {
+    let out: Vec<CngAlgInfo> = [
+        CngAlgInfo { name: "AES", interface_class: BCRYPT_CIPHER_INTERFACE }
+        CngAlgInfo { name: "MD5", interface_class: BCRYPT_HASH_INTERFACE }
+        CngAlgInfo { name: "SHA1", interface_class: BCRYPT_HASH_INTERFACE }
+        CngAlgInfo { name: "SHA256", interface_class: BCRYPT_HASH_INTERFACE }
+        CngAlgInfo { name: "SHA384", interface_class: BCRYPT_HASH_INTERFACE }
+        CngAlgInfo { name: "SHA512", interface_class: BCRYPT_HASH_INTERFACE }
+        CngAlgInfo { name: "RSA", interface_class: BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE }
+        CngAlgInfo { name: "RNG", interface_class: BCRYPT_RNG_INTERFACE }
+        CngAlgInfo { name: "CAPI_KDF", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "PBKDF2", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "SP800_108_CTR_HMAC", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "SP800_56A_CONCAT", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "TLS1_1_KDF", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "TLS1_2_KDF", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+        CngAlgInfo { name: "HKDF", interface_class: BCRYPT_KEY_DERIVATION_INTERFACE }
+    ]
+    let extras = BcryptSspiExtHost.extra_algorithms()
+    for e in extras {
+        if e.interface_class < 1u32 || e.interface_class > 7u32 { continue }
+        let dup = for i in 0u64..out.len() {
+            if out[i].interface_class == e.interface_class && eq_ascii_ci(out[i].name, e.name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(CngAlgInfo { name: e.name.clone(), interface_class: e.interface_class })
+        }
+    }
+    out
+}
+
+priv fn check_query_out(size_ptr: u64, out_ptr: u64) -> bool {
+    size_ptr != 0u64 && (out_ptr == 0u64 || !spans_overlap(out_ptr, 8u64, size_ptr, 4u64))
+}
+
+priv fn check_local_table(table: u32) -> i32 {
+    match table {
+        CRYPT_LOCAL => STATUS_SUCCESS
+        CRYPT_DOMAIN => STATUS_NOT_SUPPORTED
+        _ => STATUS_INVALID_PARAMETER
+    }
+}
+
+priv fn check_user_mode(mode: u32) -> i32 {
+    match mode {
+        CRYPT_UM => STATUS_SUCCESS
+        CRYPT_KM | CRYPT_MM => STATUS_NOT_FOUND
+        _ => STATUS_INVALID_PARAMETER
+    }
+}
+
+priv fn class_index(iface: u32) -> Result<u64, i32> {
+    if iface >= BCRYPT_CIPHER_INTERFACE && iface <= BCRYPT_KEY_DERIVATION_INTERFACE {
+        return .Ok((iface - BCRYPT_CIPHER_INTERFACE).to_u64())
+    }
+    if iface == NCRYPT_KEY_STORAGE_INTERFACE
+        || iface == NCRYPT_SCHANNEL_INTERFACE
+        || iface == NCRYPT_KEY_PROTECTION_INTERFACE
+    {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+priv fn is_builtin_provider(name: str) -> bool {
+    eq_ascii_ci(name, MS_PRIMITIVE_PROVIDER)
+        || eq_ascii_ci(name, MS_SCHANNEL_PROVIDER)
+        || eq_ascii_ci(name, MS_KEY_STORAGE_PROVIDER)
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) < 0x20u8 { return true }
+    }
+    false
+}
+
+priv fn valid_guest_image_name(image: str) -> bool {
+    !image.is_empty()
+        && !image.starts_with("\\\\")
+        && !image.starts_with("//")
+        && !has_control_char(image)
+}
+
+priv fn valid_protector_fn_name(name: str) -> bool {
+    !name.is_empty() && !has_control_char(name)
+}
+
+priv fn contains_str_ci(xs: [str], target: str) -> bool {
+    for s in xs {
+        if eq_ascii_ci(s, target) { return true }
+    }
+    false
+}
+
+priv fn find_str_ci(xs: [str], target: str) -> Option<str> {
+    for s in xs {
+        if eq_ascii_ci(s, target) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Registration lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn reg_matches(reg: ProviderRegistration, name: str) -> bool {
+    if eq_ascii_ci(reg.name, name) { return true }
+    contains_str_ci(reg.aliases.view_of(), name)
+}
+
+priv fn reg_shares_name(a: ProviderRegistration, b: ProviderRegistration) -> bool {
+    if reg_matches(b, a.name) { return true }
+    for alias in a.aliases {
+        if reg_matches(b, alias) { return true }
+    }
+    false
+}
+
+pub fn reg_supports_primitive(reg: ProviderRegistration, func: str) -> bool {
+    for i in 0u64..reg.interfaces.len() {
+        let id = reg.interfaces[i].id
+        if id >= BCRYPT_CIPHER_INTERFACE && id <= BCRYPT_RNG_INTERFACE {
+            if contains_str_ci(reg.interfaces[i].functions.view_of(), func) { return true }
+        }
+    }
+    false
+}
+
+priv fn reg_match_iface_fn(reg: ProviderRegistration, iface: u32, func: str) -> Option<str> {
+    for i in 0u64..reg.interfaces.len() {
+        if reg.interfaces[i].id == iface {
+            return find_str_ci(reg.interfaces[i].functions.view_of(), func)
+        }
+    }
+    .None
+}
+
+priv fn reg_find_index(st: BcryptSspiExtState, name: str) -> Option<u64> {
+    for i in 0u64..st.registrations.len() {
+        if reg_matches(st.registrations[i], name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reg_has_iface_fn(st: BcryptSspiExtState, iface: u32, func: str) -> bool {
+    for i in 0u64..st.registrations.len() {
+        if reg_match_iface_fn(st.registrations[i], iface, func).is_some() { return true }
+    }
+    false
+}
+
+priv fn reg_all_iface_fns(st: BcryptSspiExtState, iface: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..st.registrations.len() {
+        for j in 0u64..st.registrations[i].interfaces.len() {
+            if st.registrations[i].interfaces[j].id == iface {
+                for f in st.registrations[i].interfaces[j].functions {
+                    if !contains_str_ci(out.view_of(), f) {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn reg_iface_providers(st: BcryptSspiExtState, iface: u32, func: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..st.registrations.len() {
+        if reg_match_iface_fn(st.registrations[i], iface, func).is_some() {
+            out.push(st.registrations[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn reg_build_reply(reg: ProviderRegistration, iface: u32) -> Result<Reply, i32> {
+    for i in 0u64..reg.interfaces.len() {
+        if reg.interfaces[i].id == iface {
+            let r = Reply.new(32u64)
+            r.strings(0u64, reg.aliases.view_of())
+            let img = r.object(16u64, 24u64)
+            r.string(img, reg.image)
+            let entries = r.vector(img + 8u64, 1u64)
+            let rec = r.object(entries, 24u64)
+            r.ulong(rec, iface)
+            r.ulong(rec + 4u64, reg.interfaces[i].flags)
+            r.strings(rec + 8u64, reg.interfaces[i].functions.view_of())
+            return .Ok(move r)
+        }
+    }
+    .Err(STATUS_NOT_FOUND)
+}
+
+// ---------------------------------------------------------------------------
+// Context & profile helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum CtxRef {
+    Default
+    Ssl
+    Guest(u64)
+}
+
+priv fn make_empty_profile(move name: str, flags: u32) -> CngProfile {
+    let lists: Vec<Vec<CngFunction>> = Vec.with_capacity(7u64)
+    for _ in 0u64..7u64 {
+        lists.push([])
+    }
+    CngProfile { name, flags, lists: move lists }
+}
+
+priv fn profile_size(p: CngProfile) -> u64 {
+    let total = PROFILE_BASE_SIZE + p.name.len()
+    for b in 0u64..p.lists.len() {
+        for f in 0u64..p.lists[b].len() {
+            total += FUNC_BASE_SIZE
+            for k in 0u64..p.lists[b][f].properties.len() {
+                total += PROP_BASE_SIZE
+                    + p.lists[b][f].properties[k].name.len()
+                    + p.lists[b][f].properties[k].value.len()
+            }
+        }
+    }
+    total
+}
+
+priv fn find_guest_ctx(st: BcryptSspiExtState, name: str) -> Option<u64> {
+    for i in 0u64..st.contexts.len() {
+        if eq_ascii_ci(st.contexts[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn lookup_context(
+    st: BcryptSspiExtState,
+    table: u32,
+    name_ptr: u64,
+) -> Result<CtxRef, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let trc = check_local_table(table)
+    if trc != STATUS_SUCCESS { return .Err(trc) }
+    let name = match read_cng_identifier(name_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if eq_ascii_ci(name, CTX_DEFAULT) { return .Ok(.Default) }
+    if eq_ascii_ci(name, CTX_SSL) && !BcryptSspiExtHost.schannel_suite_names().is_empty() {
+        return .Ok(.Ssl)
+    }
+    if find_guest_ctx(st, name) is .Some(idx) { return .Ok(.Guest(idx)) }
+    .Err(STATUS_NOT_FOUND)
+}
+
+priv fn default_ctx_functions(iface: u32) -> Result<Vec<str>, i32> needs { BcryptSspiExtHost } {
+    if iface >= BCRYPT_CIPHER_INTERFACE && iface <= BCRYPT_KEY_DERIVATION_INTERFACE {
+        let all = collect_cng_algorithms()
+        let out: Vec<str> = []
+        for i in 0u64..all.len() {
+            if all[i].interface_class == iface {
+                out.push(all[i].name.clone())
+            }
+        }
+        return if out.is_empty() { .Err(STATUS_NOT_FOUND) } else { .Ok(move out) }
+    }
+    if iface == NCRYPT_KEY_STORAGE_INTERFACE {
+        return .Ok([NCRYPT_KEY_STORAGE_ALGORITHM.clone()])
+    }
+    if iface == 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
+    .Err(STATUS_NOT_FOUND)
+}
+
+priv fn ctx_functions(
+    st: BcryptSspiExtState,
+    ctx: CtxRef,
+    iface: u32,
+) -> Result<Vec<str>, i32> needs { BcryptSspiExtHost } {
+    match ctx {
+        .Default => default_ctx_functions(iface)
+        .Ssl => {
+            if iface == NCRYPT_SCHANNEL_INTERFACE {
+                let suites = BcryptSspiExtHost.schannel_suite_names()
+                return if suites.is_empty() { .Err(STATUS_NOT_FOUND) } else { .Ok(move suites) }
+            }
+            if iface == 0u32 { return .Err(STATUS_INVALID_PARAMETER) }
+            .Err(STATUS_NOT_FOUND)
+        }
+        .Guest(idx) => {
+            let b = match class_index(iface) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let out: Vec<str> = []
+            for i in 0u64..st.contexts[idx].lists[b].len() {
+                out.push(st.contexts[idx].lists[b][i].name.clone())
+            }
+            .Ok(move out)
+        }
+    }
+}
+
+priv fn ctx_find_fn(
+    st: BcryptSspiExtState,
+    ctx: CtxRef,
+    iface: u32,
+    fn_ptr: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let want = match read_cng_identifier(fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let funcs = match ctx_functions(st, ctx, iface) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    match find_str_ci(funcs.view_of(), want) {
+        .Some(c) => .Ok(move c)
+        .None => .Err(STATUS_NOT_FOUND)
+    }
+}
+
+priv fn profile_find_fn_idx(p: CngProfile, bucket: u64, name: str) -> Option<u64> {
+    for i in 0u64..p.lists[bucket].len() {
+        if eq_ascii_ci(p.lists[bucket][i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fn_available(f: CngFunction) -> bool {
+    f.registered || (f.flags & CRYPT_EXCLUSIVE) == 0u32
+}
+
+priv fn write_fn_properties(f: CngFunction, mut r: Reply, entry: u64) {
+    if f.properties.is_empty() { return }
+    let refs = r.vector(entry + 24u64, f.properties.len())
+    for i in 0u64..f.properties.len() {
+        let rec = r.object(refs + 8u64 * i, 24u64)
+        r.string(rec, f.properties[i].name)
+        let vlen = f.properties[i].value.len()
+        r.ulong(rec + 8u64, vlen.to_u32())
+        if vlen > 0u64 {
+            let data_off = r.object(rec + 16u64, vlen)
+            for j in 0u64..vlen {
+                r.bytes[data_off + j] = f.properties[i].value[j]
+            }
+        }
+    }
+}
+
+priv fn notify_config_changed(mut st: BcryptSspiExtState) needs { BcryptSspiExtHost } {
+    let old = std.mem.take(mut st.config_notifications)
+    let kept: Vec<HostEvent> = []
+    for ev in old {
+        if BcryptSspiExtHost.event_object_id(ev.handle) is .Some(oid) && oid == ev.object_id {
+            let _ = BcryptSspiExtHost.event_set(ev.handle, ev.object_id)
+            kept.push(ev)
+        }
+    }
+    st.config_notifications = move kept
+}
+
+priv fn read_writable_ctx_name(table: u32, name_ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let trc = check_local_table(table)
+    if trc != STATUS_SUCCESS { return .Err(trc) }
+    let name = match read_cng_identifier(name_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    if eq_ascii_ci(name, CTX_DEFAULT) || eq_ascii_ci(name, CTX_SSL) {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    .Ok(move name)
+}
+
+priv fn read_config_flags(config_ptr: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if config_ptr == 0u64 || !guest_readable(config_ptr, 8u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(config_ptr)
+    let reserved = port_guest_mem.GuestMemSys.rd_u32(config_ptr + 4u64)
+    if (flags & (std.u32.MAX ^ CRYPT_EXCLUSIVE)) != 0u32 || reserved != 0u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(flags)
+}
+
+// ---------------------------------------------------------------------------
+// Exported CNG configuration query APIs
+// ---------------------------------------------------------------------------
+
+pub fn op_bcrypt_enum_contexts(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let trc = check_local_table(table)
+    if trc != STATUS_SUCCESS { return trc }
+    let names: Vec<str> = [CTX_DEFAULT.clone()]
+    if !BcryptSspiExtHost.schannel_suite_names().is_empty() {
+        names.push(CTX_SSL.clone())
+    }
+    for i in 0u64..st.contexts.len() {
+        names.push(st.contexts[i].name.clone())
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(names.view_of()))
+}
+
+pub fn op_bcrypt_enum_context_functions(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let ctx = match lookup_context(st, table, ctx_ptr) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if iface == NCRYPT_KEY_PROTECTION_INTERFACE {
+        match ctx {
+            .Default => {
+                let funcs = reg_all_iface_fns(st, NCRYPT_KEY_PROTECTION_INTERFACE)
+                if funcs.is_empty() { return STATUS_NOT_FOUND }
+                return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(funcs.view_of()))
+            }
+            .Guest(_) => return STATUS_NOT_SUPPORTED
+            .Ssl => return STATUS_NOT_FOUND
+        }
+    }
+    let funcs = match ctx_functions(st, ctx, iface) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(funcs.view_of()))
+}
+
+pub fn op_bcrypt_enum_context_function_providers(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let ctx = match lookup_context(st, table, ctx_ptr) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if iface == NCRYPT_KEY_PROTECTION_INTERFACE {
+        match ctx {
+            .Default => {
+                let name = match read_cng_identifier(fn_ptr) {
+                    .Ok(s) => move s
+                    .Err(e) => return e
+                }
+                let provs = reg_iface_providers(st, NCRYPT_KEY_PROTECTION_INTERFACE, name)
+                if provs.is_empty() { return STATUS_NOT_FOUND }
+                return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(provs.view_of()))
+            }
+            .Guest(_) => return STATUS_NOT_SUPPORTED
+            .Ssl => return STATUS_NOT_FOUND
+        }
+    }
+    let func = match ctx_find_fn(st, ctx, iface, fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if ctx is .Guest(idx) {
+        if class_index(iface) is .Ok(b) {
+            if profile_find_fn_idx(st.contexts[idx], b, func) is .Some(fi) {
+                if !st.contexts[idx].lists[b][fi].registered {
+                    let empty: [str; 0] = []
+                    return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(empty))
+                }
+            }
+        }
+    }
+    let prov = match iface {
+        NCRYPT_KEY_STORAGE_INTERFACE => MS_KEY_STORAGE_PROVIDER
+        NCRYPT_SCHANNEL_INTERFACE => MS_SCHANNEL_PROVIDER
+        _ => MS_PRIMITIVE_PROVIDER
+    }
+    let one: [str; 1] = [prov]
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.names(one))
+}
+
+pub fn op_bcrypt_query_context_configuration(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let ctx = match lookup_context(st, table, ctx_ptr) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let flags = match ctx {
+        .Guest(idx) => st.contexts[idx].flags
+        _ => 0u32
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.configuration(flags))
+}
+
+pub fn op_bcrypt_query_context_function_configuration(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let ctx = match lookup_context(st, table, ctx_ptr) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    if iface == NCRYPT_KEY_PROTECTION_INTERFACE {
+        match ctx {
+            .Default => {
+                let name = match read_cng_identifier(fn_ptr) {
+                    .Ok(s) => move s
+                    .Err(e) => return e
+                }
+                if !reg_has_iface_fn(st, NCRYPT_KEY_PROTECTION_INTERFACE, name) {
+                    return STATUS_NOT_FOUND
+                }
+                return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.configuration(0u32))
+            }
+            .Guest(_) => return STATUS_NOT_SUPPORTED
+            .Ssl => return STATUS_NOT_FOUND
+        }
+    }
+    let func = match ctx_find_fn(st, ctx, iface, fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let flags: u32 = 0u32
+    if ctx is .Guest(idx) {
+        if class_index(iface) is .Ok(b) {
+            if profile_find_fn_idx(st.contexts[idx], b, func) is .Some(fi) {
+                flags = st.contexts[idx].lists[b][fi].flags
+            }
+        }
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply.configuration(flags))
+}
+
+pub fn op_bcrypt_query_provider_registration(
+    mut st: BcryptSspiExtState,
+    prov_ptr: u64,
+    mode: u32,
+    iface: u32,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let prov = match read_cng_identifier(prov_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if mode != CRYPT_ANY {
+        let mrc = check_user_mode(mode)
+        if mrc != STATUS_SUCCESS { return mrc }
+    }
+    if iface == 0u32 { return STATUS_INVALID_PARAMETER }
+    if eq_ascii_ci(prov, MS_KEY_STORAGE_PROVIDER) || eq_ascii_ci(prov, MS_SCHANNEL_PROVIDER) {
+        return STATUS_NOT_SUPPORTED
+    }
+    if !eq_ascii_ci(prov, MS_PRIMITIVE_PROVIDER) {
+        let .Some(idx) = reg_find_index(st, prov) else { return STATUS_NOT_FOUND }
+        let r = match reg_build_reply(st.registrations[idx], iface) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, r)
+    }
+    if iface < BCRYPT_CIPHER_INTERFACE || iface > BCRYPT_RNG_INTERFACE {
+        return STATUS_NOT_FOUND
+    }
+    let funcs = match default_ctx_functions(iface) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let r = Reply.new(32u64)
+    let img = r.object(16u64, 24u64)
+    r.string(img, PRIMITIVE_IMAGE)
+    let entries = r.vector(img + 8u64, 1u64)
+    let rec = r.object(entries, 24u64)
+    r.ulong(rec, iface)
+    r.strings(rec + 8u64, funcs.view_of())
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, r)
+}
+
+priv fn infer_interface(
+    st: BcryptSspiExtState,
+    ctx: CtxRef,
+    name: str,
+) -> Result<u32, i32> needs { BcryptSspiExtHost } {
+    if ctx is .Ssl { return .Ok(NCRYPT_SCHANNEL_INTERFACE) }
+    if eq_ascii_ci(name, NCRYPT_KEY_STORAGE_ALGORITHM) {
+        return .Ok(NCRYPT_KEY_STORAGE_INTERFACE)
+    }
+    let all = collect_cng_algorithms()
+    for i in 0u64..all.len() {
+        if eq_ascii_ci(all[i].name, name) { return .Ok(all[i].interface_class) }
+    }
+    if (ctx is .Default) && reg_has_iface_fn(st, NCRYPT_KEY_PROTECTION_INTERFACE, name) {
+        return .Ok(NCRYPT_KEY_PROTECTION_INTERFACE)
+    }
+    .Err(STATUS_NOT_FOUND)
+}
+
+priv fn resolve_key_protection(
+    st: BcryptSspiExtState,
+    ctx: CtxRef,
+    requested: Option<str>,
+    prov_ptr: u64,
+    flags: u32,
+) -> Result<Reply, i32> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    match ctx {
+        .Default => {}
+        .Guest(_) => return .Err(STATUS_NOT_SUPPORTED)
+        .Ssl => return .Err(STATUS_NOT_FOUND)
+    }
+    let prov_filter: Option<str> = if prov_ptr == 0u64 {
+        .None
+    } else {
+        match read_cng_identifier(prov_ptr) {
+            .Ok(s) => .Some(move s)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let resolved_fns: Vec<str> = []
+    let resolved_regs: Vec<u64> = []
+    for i in 0u64..st.registrations.len() {
+        if prov_filter is .Some(pf) && !reg_matches(st.registrations[i], pf) { continue }
+        if requested is .Some(wf) {
+            if reg_match_iface_fn(st.registrations[i], NCRYPT_KEY_PROTECTION_INTERFACE, wf) is .Some(c) {
+                resolved_fns.push(move c)
+                resolved_regs.push(i)
+            }
+        } else {
+            for j in 0u64..st.registrations[i].interfaces.len() {
+                if st.registrations[i].interfaces[j].id == NCRYPT_KEY_PROTECTION_INTERFACE {
+                    for f in st.registrations[i].interfaces[j].functions {
+                        resolved_fns.push(f.clone())
+                        resolved_regs.push(i)
+                    }
+                }
+            }
+        }
+    }
+    if resolved_fns.is_empty() { return .Err(STATUS_NOT_FOUND) }
+    let all_fns = (flags & CRYPT_ALL_FUNCTIONS) != 0u32
+    let all_provs = (flags & CRYPT_ALL_PROVIDERS) != 0u32
+    let final_fns: Vec<str> = []
+    let final_regs: Vec<u64> = []
+    if !all_fns && !all_provs {
+        final_fns.push(resolved_fns[0u64].clone())
+        final_regs.push(resolved_regs[0u64])
+    } else if all_fns && !all_provs {
+        for i in 0u64..resolved_fns.len() {
+            if !contains_str_ci(final_fns.view_of(), resolved_fns[i]) {
+                final_fns.push(resolved_fns[i].clone())
+                final_regs.push(resolved_regs[i])
+            }
+        }
+    } else if !all_fns && all_provs {
+        let first_fn = resolved_fns[0u64]
+        for i in 0u64..resolved_fns.len() {
+            if eq_ascii_ci(resolved_fns[i], first_fn) {
+                final_fns.push(resolved_fns[i].clone())
+                final_regs.push(resolved_regs[i])
+            }
+        }
+    } else {
+        final_fns = move resolved_fns
+        final_regs = move resolved_regs
+    }
+    let r = Reply.new(16u64)
+    let entries = r.vector(0u64, final_fns.len())
+    for i in 0u64..final_fns.len() {
+        let ri = final_regs[i]
+        let entry = r.object(entries + 8u64 * i, 56u64)
+        r.ulong(entry, NCRYPT_KEY_PROTECTION_INTERFACE)
+        r.string(entry + 8u64, final_fns[i])
+        r.string(entry + 16u64, st.registrations[ri].name)
+        let img = r.object(entry + 40u64, 16u64)
+        r.string(img, st.registrations[ri].image)
+    }
+    .Ok(move r)
+}
+
+pub fn op_bcrypt_resolve_providers(
+    mut st: BcryptSspiExtState,
+    ctx_ptr: u64,
+    iface_in: u32,
+    fn_ptr: u64,
+    prov_ptr: u64,
+    mode: u32,
+    flags: u32,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    if (flags & (std.u32.MAX ^ (CRYPT_ALL_FUNCTIONS | CRYPT_ALL_PROVIDERS))) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let mrc = check_user_mode(mode)
+    if mrc != STATUS_SUCCESS { return mrc }
+    let ctx = if ctx_ptr == 0u64 {
+        CtxRef.Default
+    } else if guest_rd_u16(ctx_ptr) is .Some(0u16) {
+        CtxRef.Default
+    } else {
+        match lookup_context(st, CRYPT_LOCAL, ctx_ptr) {
+            .Ok(c) => c
+            .Err(e) => return e
+        }
+    }
+    let requested: Option<str> = if fn_ptr == 0u64 {
+        .None
+    } else {
+        match read_cng_identifier(fn_ptr) {
+            .Ok(s) => .Some(move s)
+            .Err(e) => return e
+        }
+    }
+    let iface = if iface_in == 0u32 {
+        let .Some(wf) = requested else { return STATUS_INVALID_PARAMETER }
+        match infer_interface(st, ctx, wf) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+    } else {
+        iface_in
+    }
+    if iface == NCRYPT_KEY_PROTECTION_INTERFACE {
+        let r = match resolve_key_protection(st, ctx, requested, prov_ptr, flags) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+        return reply_emit(mut st, size_ptr, out_ptr, STATUS_SUCCESS, r)
+    }
+    let funcs: Vec<str> = match ctx {
+        .Guest(idx) => {
+            let b = match class_index(iface) {
+                .Ok(v) => v
+                .Err(e) => return e
+            }
+            let list_len = st.contexts[idx].lists[b].len()
+            if list_len == 0u64 && (st.contexts[idx].flags & CRYPT_EXCLUSIVE) != 0u32 {
+                return STATUS_NOT_FOUND
+            }
+            if requested is .Some(wf) {
+                if profile_find_fn_idx(st.contexts[idx], b, wf) is .Some(fi) {
+                    if !fn_available(st.contexts[idx].lists[b][fi]) { return STATUS_NOT_FOUND }
+                    [st.contexts[idx].lists[b][fi].name.clone()]
+                } else {
+                    let df = match default_ctx_functions(iface) {
+                        .Ok(v) => move v
+                        .Err(e) => return e
+                    }
+                    let .Some(c) = find_str_ci(df.view_of(), wf) else { return STATUS_NOT_FOUND }
+                    [move c]
+                }
+            } else if list_len == 0u64 {
+                match default_ctx_functions(iface) {
+                    .Ok(v) => move v
+                    .Err(e) => return e
+                }
+            } else {
+                let avail: Vec<str> = []
+                for i in 0u64..list_len {
+                    if fn_available(st.contexts[idx].lists[b][i]) {
+                        avail.push(st.contexts[idx].lists[b][i].name.clone())
+                    }
+                }
+                if avail.is_empty() { return STATUS_NOT_FOUND }
+                move avail
+            }
+        }
+        _ => {
+            let base = match ctx_functions(st, ctx, iface) {
+                .Ok(v) => move v
+                .Err(e) => return e
+            }
+            if requested is .Some(wf) {
+                let .Some(c) = find_str_ci(base.view_of(), wf) else { return STATUS_NOT_FOUND }
+                [move c]
+            } else {
+                move base
+            }
+        }
+    }
+    if iface == NCRYPT_KEY_STORAGE_INTERFACE || iface == NCRYPT_SCHANNEL_INTERFACE {
+        return STATUS_NOT_SUPPORTED
+    }
+    let selected_reg: Option<u64> = .None
+    if prov_ptr != 0u64 {
+        let pname = match read_cng_identifier(prov_ptr) {
+            .Ok(s) => move s
+            .Err(e) => return e
+        }
+        if !eq_ascii_ci(pname, MS_PRIMITIVE_PROVIDER) {
+            let .Some(ri) = reg_find_index(st, pname) else { return STATUS_NOT_FOUND }
+            let kept: Vec<str> = []
+            for f in funcs {
+                if reg_supports_primitive(st.registrations[ri], f) {
+                    kept.push(f.clone())
+                }
+            }
+            if kept.is_empty() { return STATUS_NOT_FOUND }
+            funcs = move kept
+            selected_reg = .Some(ri)
+        }
+    }
+    let limit = if (flags & CRYPT_ALL_FUNCTIONS) == 0u32 && funcs.len() > 1u64 { 1u64 } else { funcs.len() }
+    let prov_name = match selected_reg {
+        .Some(ri) => st.registrations[ri].name
+        .None => MS_PRIMITIVE_PROVIDER
+    }
+    let r = Reply.new(16u64)
+    let entries = r.vector(0u64, limit)
+    for i in 0u64..limit {
+        let entry = r.object(entries + 8u64 * i, 56u64)
+        r.ulong(entry, iface)
+        r.string(entry + 8u64, funcs[i])
+        r.string(entry + 16u64, prov_name)
+        if ctx is .Guest(idx) {
+            if class_index(iface) is .Ok(b) {
+                if profile_find_fn_idx(st.contexts[idx], b, funcs[i]) is .Some(fi) {
+                    write_fn_properties(st.contexts[idx].lists[b][fi], mut r, entry)
+                }
+            }
+        }
+        let img = r.object(entry + 40u64, 16u64)
+        r.string(img, PRIMITIVE_IMAGE)
+    }
+    reply_emit(mut st, size_ptr, out_ptr, STATUS_SUCCESS, r)
+}
+
+// ---------------------------------------------------------------------------
+// Exported CNG notifications & custom context CRUD
+// ---------------------------------------------------------------------------
+
+pub fn op_bcrypt_register_config_change_notify(
+    mut st: BcryptSspiExtState,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if out_ptr == 0u64 || !guest_writable(out_ptr, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    // Prune closed events before registering.
+    let old = std.mem.take(mut st.config_notifications)
+    for ev in old {
+        if BcryptSspiExtHost.event_object_id(ev.handle) is .Some(oid) && oid == ev.object_id {
+            st.config_notifications.push(ev)
+        }
+    }
+    let .Some(ev) = BcryptSspiExtHost.event_create_manual_reset() else {
+        return STATUS_NOT_SUPPORTED
+    }
+    st.config_notifications.push(ev)
+    port_guest_mem.GuestMemSys.wr_u64(out_ptr, ev.handle)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_unregister_config_change_notify(
+    mut st: BcryptSspiExtState,
+    handle: u64,
+) -> i32 needs { BcryptSspiExtHost } {
+    let found: Option<u64> = .None
+    for i in 0u64..st.config_notifications.len() {
+        if st.config_notifications[i].handle == handle {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return STATUS_INVALID_PARAMETER }
+    let oid = st.config_notifications[idx].object_id
+    let live = BcryptSspiExtHost.event_object_id(handle) is .Some(cur) && cur == oid
+    if !live {
+        remove_notif_at(mut st, idx)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !BcryptSspiExtHost.event_close(handle) {
+        let still_live = BcryptSspiExtHost.event_object_id(handle) is .Some(cur) && cur == oid
+        if still_live { return STATUS_ACCESS_DENIED }
+        remove_notif_at(mut st, idx)
+        return STATUS_INVALID_PARAMETER
+    }
+    remove_notif_at(mut st, idx)
+    STATUS_SUCCESS
+}
+
+priv fn remove_notif_at(mut st: BcryptSspiExtState, idx: u64) {
+    let last = st.config_notifications.len() - 1u64
+    if idx != last {
+        st.config_notifications[idx] = st.config_notifications[last]
+    }
+    let _ = (try st.config_notifications.pop()).is_ok()
+}
+
+pub fn op_bcrypt_create_context(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    config_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let flags = if config_ptr == 0u64 {
+        0u32
+    } else {
+        match read_config_flags(config_ptr) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+    }
+    if find_guest_ctx(st, name).is_some() { return STATUS_OBJECT_NAME_COLLISION }
+    let profile = make_empty_profile(move name, flags)
+    let bytes = st.catalog_bytes + profile_size(profile)
+    if bytes > CATALOG_LIMIT { return STATUS_NO_MEMORY }
+    st.contexts.push(move profile)
+    st.catalog_bytes = bytes
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_delete_context(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let removed_sz = profile_size(st.contexts[idx])
+    let _ = vec_remove_at(mut st.contexts, idx)
+    st.catalog_bytes = if st.catalog_bytes >= removed_sz { st.catalog_bytes - removed_sz } else { 0u64 }
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_configure_context(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    config_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let flags = match read_config_flags(config_ptr) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    if st.contexts[idx].flags == flags { return STATUS_SUCCESS }
+    st.contexts[idx].flags = flags
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_configure_context_function(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    config_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let func = match read_cng_identifier(fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let flags = match read_config_flags(config_ptr) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let b = match class_index(iface) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(fi) = profile_find_fn_idx(st.contexts[idx], b, func) else { return STATUS_NOT_FOUND }
+    if st.contexts[idx].lists[b][fi].flags == flags { return STATUS_SUCCESS }
+    st.contexts[idx].lists[b][fi].flags = flags
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_add_context_function(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    position: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let b = match class_index(iface) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let canonical = match ctx_find_fn(st, .Default, iface, fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let existing = profile_find_fn_idx(st.contexts[idx], b, canonical)
+    let cur_len = st.contexts[idx].lists[b].len()
+    let after_remove = if existing.is_some() { cur_len - 1u64 } else { cur_len }
+    let pos = if position == CRYPT_PRIORITY_BOTTOM {
+        after_remove
+    } else if position.to_u64() <= after_remove {
+        position.to_u64()
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if existing is .Some(old_i) && old_i == pos { return STATUS_SUCCESS }
+    if existing.is_none() && st.catalog_bytes + FUNC_BASE_SIZE > CATALOG_LIMIT {
+        return STATUS_NO_MEMORY
+    }
+    let row = if existing is .Some(ei) {
+        let .Some(r) = vec_remove_at(mut st.contexts[idx].lists[b], ei) else { return STATUS_NOT_FOUND }
+        move r
+    } else {
+        CngFunction { name: move canonical, flags: 0u32, registered: false, properties: [] }
+    }
+    vec_insert_at(mut st.contexts[idx].lists[b], pos, move row)
+    if existing.is_none() { st.catalog_bytes += FUNC_BASE_SIZE }
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_remove_context_function(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let func = match read_cng_identifier(fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let b = match class_index(iface) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let .Some(fi) = profile_find_fn_idx(st.contexts[idx], b, func) else { return STATUS_NOT_FOUND }
+    let old_sz = profile_size(st.contexts[idx])
+    let _ = vec_remove_at(mut st.contexts[idx].lists[b], fi)
+    let new_sz = profile_size(st.contexts[idx])
+    st.catalog_bytes = st.catalog_bytes - old_sz + new_sz
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+priv fn provider_binding(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    prov_ptr: u64,
+    add: bool,
+    position: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let func = match read_cng_identifier(fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let prov = match read_cng_identifier(prov_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if !eq_ascii_ci(prov, MS_PRIMITIVE_PROVIDER) { return STATUS_NOT_FOUND }
+    if add && position != 0u32 && position != CRYPT_PRIORITY_BOTTOM {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let b = match class_index(iface) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(fi) = profile_find_fn_idx(st.contexts[idx], b, func) else { return STATUS_NOT_FOUND }
+    let was = st.contexts[idx].lists[b][fi].registered
+    if !add && !was { return STATUS_NOT_FOUND }
+    if was == add { return STATUS_SUCCESS }
+    st.contexts[idx].lists[b][fi].registered = add
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+pub fn op_bcrypt_add_context_function_provider(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    prov_ptr: u64,
+    position: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    provider_binding(mut st, table, ctx_ptr, iface, fn_ptr, prov_ptr, true, position)
+}
+
+pub fn op_bcrypt_remove_context_function_provider(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    prov_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    provider_binding(mut st, table, ctx_ptr, iface, fn_ptr, prov_ptr, false, 0u32)
+}
+
+pub fn op_bcrypt_set_context_function_property(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    prop_ptr: u64,
+    length: u32,
+    value_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let name = match read_writable_ctx_name(table, ctx_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let func = match read_cng_identifier(fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let prop = match read_cng_identifier(prop_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let len64 = length.to_u64()
+    if len64 > 0u64 && value_ptr == 0u64 { return STATUS_INVALID_PARAMETER }
+    if len64 >= CATALOG_LIMIT { return STATUS_NO_MEMORY }
+    let b = match class_index(iface) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let .Some(idx) = find_guest_ctx(st, name) else { return STATUS_NOT_FOUND }
+    let .Some(fi) = profile_find_fn_idx(st.contexts[idx], b, func) else { return STATUS_NOT_FOUND }
+    let .Some(data) = guest_read_bytes(value_ptr, len64) else { return STATUS_INVALID_PARAMETER }
+    let existing: Option<u64> = .None
+    for pi in 0u64..st.contexts[idx].lists[b][fi].properties.len() {
+        if eq_ascii_ci(st.contexts[idx].lists[b][fi].properties[pi].name, prop) {
+            existing = .Some(pi)
+            break
+        }
+    }
+    if existing is .Some(pi) {
+        let old_len = st.contexts[idx].lists[b][fi].properties[pi].value.len()
+        let next_bytes = st.catalog_bytes - old_len + data.len()
+        if next_bytes > CATALOG_LIMIT { return STATUS_NO_MEMORY }
+        if old_len == data.len() && bytes_eq(st.contexts[idx].lists[b][fi].properties[pi].value.view_of(), data.view_of()) {
+            return STATUS_SUCCESS
+        }
+        st.contexts[idx].lists[b][fi].properties[pi].value = move data
+        st.catalog_bytes = next_bytes
+    } else {
+        let delta = PROP_BASE_SIZE + prop.len() + data.len()
+        if st.catalog_bytes + delta > CATALOG_LIMIT { return STATUS_NO_MEMORY }
+        st.contexts[idx].lists[b][fi].properties.push(CngProperty { name: move prop, value: move data })
+        st.catalog_bytes += delta
+    }
+    notify_config_changed(mut st)
+    STATUS_SUCCESS
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn op_bcrypt_query_context_function_property(
+    mut st: BcryptSspiExtState,
+    table: u32,
+    ctx_ptr: u64,
+    iface: u32,
+    fn_ptr: u64,
+    prop_ptr: u64,
+    size_ptr: u64,
+    out_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    if !check_query_out(size_ptr, out_ptr) { return STATUS_INVALID_PARAMETER }
+    let ctx = match lookup_context(st, table, ctx_ptr) {
+        .Ok(c) => c
+        .Err(e) => return e
+    }
+    let func = match ctx_find_fn(st, ctx, iface, fn_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let prop = match read_cng_identifier(prop_ptr) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let .Guest(idx) = ctx else { return STATUS_NOT_FOUND }
+    let .Ok(b) = class_index(iface) else { return STATUS_NOT_FOUND }
+    let .Some(fi) = profile_find_fn_idx(st.contexts[idx], b, func) else { return STATUS_NOT_FOUND }
+    for pi in 0u64..st.contexts[idx].lists[b][fi].properties.len() {
+        if eq_ascii_ci(st.contexts[idx].lists[b][fi].properties[pi].name, prop) {
+            let val = copy_u8_slice(st.contexts[idx].lists[b][fi].properties[pi].value.view_of())
+            return reply_emit(mut st, size_ptr, out_ptr, STATUS_BUFFER_TOO_SMALL, Reply { bytes: move val, pointers: [] })
+        }
+    }
+    STATUS_NOT_FOUND
+}
