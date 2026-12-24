@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Authoritative export table, `DllRegistry` registration, VA/token decoding,
+// and Win64 ABI dispatch for `win32_t3_audio_dm_1` (slot 0x99).
+
+/// Export tables (`22` concrete `.FnPtr` exports across 8 canonical modules,
+/// `3` dual-registered fixed ordinals on `dsound.dll`: `@4`, `@5`, `@10`,
+/// `0` ordinal-only, `0` `.DataPtr`, `0` `.Forward`, `0` overlap with
+/// `win32_dsound`), overlap-preserving `DllRegistry` registration, VA/token
+/// helpers, shared `IClassFactory` dispatch, and full Win64 dispatch for both
+/// public exports and all `274` internal COM vtable slots.
+namespace win32_t3_audio_dm_1
+
+/// Canonical DLL key for each dense export ID `0..22`.
+pub const EXPORT_DLLS: [str; 22] = [
+    // dmcompos.dll (0..4)
+    DLL_DMCOMPOS, DLL_DMCOMPOS, DLL_DMCOMPOS, DLL_DMCOMPOS,
+    // dmstyle.dll (4..8)
+    DLL_DMSTYLE, DLL_DMSTYLE, DLL_DMSTYLE, DLL_DMSTYLE,
+    // dsound.dll (8..11; extends win32_dsound 9/12 with 0 overlap)
+    DLL_DSOUND, DLL_DSOUND, DLL_DSOUND,
+    // imaadp32_acm.dll (11)
+    DLL_IMAADP32_ACM,
+    // msadp32_acm.dll (12)
+    DLL_MSADP32_ACM,
+    // msgsm32_acm.dll (13)
+    DLL_MSGSM32_ACM,
+    // msttsengine.dll (14..18)
+    DLL_MSTTSENGINE, DLL_MSTTSENGINE, DLL_MSTTSENGINE, DLL_MSTTSENGINE,
+    // sapi.dll (18..22)
+    DLL_SAPI, DLL_SAPI, DLL_SAPI, DLL_SAPI,
+]
+
+/// Exact case-sensitive symbol name for each dense export ID `0..22`.
+pub const EXPORT_NAMES: [str; 22] = [
+    // dmcompos.dll (0..4)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // dmstyle.dll (4..8)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // dsound.dll (8..11)
+    "DirectSoundFullDuplexCreate",
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    // imaadp32_acm.dll (11)
+    "DriverProc",
+    // msadp32_acm.dll (12)
+    "DriverProc",
+    // msgsm32_acm.dll (13)
+    "DriverProc",
+    // msttsengine.dll (14..18)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+    // sapi.dll (18..22)
+    "DllCanUnloadNow",
+    "DllGetClassObject",
+    "DllRegisterServer",
+    "DllUnregisterServer",
+]
+
+/// Fixed PE32+ ordinal for each dense export ID `0..22` (`0` = no fixed ordinal).
+pub const EXPORT_ORDINALS: [u16; 22] = [
+    0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16,
+    10u16, 4u16, 5u16,
+    0u16,
+    0u16,
+    0u16,
+    0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16,
+]
+
+// ---------------------------------------------------------------------------
+// Export & COM sub-band lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive symbol name for dense ID `0..22`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Return the canonical DLL name for dense ID `0..22`.
+pub fn export_dll_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_DLLS[id].clone())
+}
+
+/// Return `(dll, name)` for dense ID `0..22`.
+pub fn export_entry_by_id(id: u64) -> Option<(str, str)> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some((EXPORT_DLLS[id].clone(), EXPORT_NAMES[id].clone()))
+}
+
+/// Return the fixed PE32+ ordinal for dense ID `0..22` (`dsound.dll` @4/@5/@10).
+pub fn ordinal_for_id(id: u64) -> Option<u16> {
+    if id >= EXPORT_COUNT { return .None }
+    let ord = EXPORT_ORDINALS[id]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+priv fn canonicalize_slice_dll(dll: str) -> str {
+    let low = ascii_to_lower(dll)
+    if low == "imaadp32.acm" { return DLL_IMAADP32_ACM }
+    if low == "msadp32.acm" { return DLL_MSADP32_ACM }
+    if low == "msgsm32.acm" { return DLL_MSGSM32_ACM }
+    move low
+}
+
+/// Look up dense export ID `0..22` by `(dll, name)` (case-insensitive DLL,
+/// accepting `imaadp32.acm`/`msadp32.acm`/`msgsm32.acm` aliases).
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u64> {
+    let canon = canonicalize_slice_dll(dll)
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_DLLS[i] == canon && EXPORT_NAMES[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..22`.
+pub fn export_va(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id * DISPATCH_STRIDE)
+}
+
+/// Alias of `export_va`.
+pub fn export_token(id: u64) -> Option<u64> { export_va(id) }
+
+/// Alias of `export_va`.
+pub fn export_va_by_id(id: u64) -> Option<u64> { export_va(id) }
+
+/// Decode a synthetic public-export VA relative to `(base_va, stride)` into `0..22`.
+pub fn export_id_from_va_at(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Decode a default-band public-export VA into `0..22`.
+pub fn export_id_from_va(va: u64) -> Option<u64> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic internal COM vtable VA relative to `(base_va, stride)` into `0..274`.
+pub fn com_slot_from_va_at(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 { return .None }
+    let .Some(cb) = checked_add_u64(base_va, COM_DISPATCH_OFFSET) else { return .None }
+    if va < cb { return .None }
+    let delta = va - cb
+    if (delta % stride) != 0u64 { return .None }
+    let slot = delta / stride
+    if slot >= COM_METHOD_COUNT { return .None }
+    .Some(slot)
+}
+
+/// Return `true` iff `va` is any default public export or internal COM slot VA.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Enumerate all `274` internal COM vtable dispatch VAs relative to `(base, stride)`.
+pub fn all_com_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if base == 0u64 || stride == 0u64 { return out }
+    let .Some(cb) = checked_add_u64(base, COM_DISPATCH_OFFSET) else { return out }
+    for i in 0u64..COM_METHOD_COUNT {
+        let .Some(off) = checked_mul_u64(i, stride) else { break }
+        let .Some(va) = checked_add_u64(cb, off) else { break }
+        out.push(va)
+    }
+    out
+}
+
+/// Enumerate all `274` internal COM vtable dispatch VAs at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn all_com_dispatch_vas() -> Vec<u64> {
+    all_com_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration (preserves concrete .FnPtr/.DataPtr, upgrades stubs/forwards)
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    if res.hops != 0u64 { return false }
+    match res.target {
+        .FnPtr(_) => true
+        .DataPtr(_) => true
+        .Forward { .. } => false
+        .WineStub { .. } => false
+    }
+}
+
+priv fn validate_band(base_va: u64, stride: u64) fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(exp_span) = checked_mul_u64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, exp_span).is_none() { fail .AddressOverflow }
+    let .Some(cb) = checked_add_u64(base_va, COM_DISPATCH_OFFSET) else { fail .AddressOverflow }
+    let .Some(com_span) = checked_mul_u64(COM_METHOD_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(cb, com_span).is_none() { fail .AddressOverflow }
+}
+
+/// Atomically validate `(base_va, stride)` and register all `22` concrete `.FnPtr`
+/// exports (plus fixed ordinals `@4`, `@5`, `@10` on `dsound.dll` via `.Ordinal`),
+/// preserving existing direct 0-hop `.FnPtr`/`.DataPtr` entries and upgrading
+/// `.WineStub`/`.Forward` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    validate_band(base_va, stride)?
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let dll = EXPORT_DLLS[i]
+        let name = EXPORT_NAMES[i]
+        let va = base_va + i * stride
+        let nkey = win32_abi_core.ExportKey.Name(name.clone())
+        if has_direct_concrete(reg, dll, nkey) {
+            stats.names_skipped += 1u64
+        } else {
+            reg.register_export(dll, .Name(name.clone()), .FnPtr(va))
+            stats.names_registered += 1u64
+        }
+        let ord = EXPORT_ORDINALS[i]
+        if ord != 0u16 {
+            let okey = win32_abi_core.ExportKey.Ordinal(ord)
+            if has_direct_concrete(reg, dll, okey) {
+                stats.ordinals_skipped += 1u64
+            } else {
+                reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
+                stats.ordinals_registered += 1u64
+            }
+        }
+    }
+    stats
+}
+
+/// Register all `22` exports (and `3` fixed ordinals) at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Shared `IClassFactory` helper & dispatch (slots 0..5)
+// ---------------------------------------------------------------------------
+
+/// Allocate a shared `IClassFactory` COM object for `(dll_kind, clsid)`,
+/// query it for `riid`, and write the interface pointer to `ppv_va`.
+pub fn alloc_and_qi_class_factory(
+    mut st: AudioDm1State,
+    dll_kind: u8,
+    clsid: Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    let .Some((id, _)) = com_alloc_obj(mut st, OBJ_CLASS_FACTORY, [VTBL_IDX_CF]) else {
+        return E_OUTOFMEMORY
+    }
+    st.class_factories.insert(id, ClassFactoryState { dll_kind, clsid })
+    if dll_kind == CF_DLL_DSOUND {
+        st.ds_active_objects += 1u32
+    } else if dll_kind == CF_DLL_MSTTSENGINE {
+        st.tts_active_objects += 1u32
+    }
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+priv fn dispatch_cf_slot(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => hr_to_rax(cf_create_instance(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        4u64 => hr_to_rax(cf_lock_server(mut st, a.rcx, a.i32_arg(1u64)))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn cf_create_instance(
+    mut st: AudioDm1State,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some((id, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
+    if hdr.kind != OBJ_CLASS_FACTORY { return E_INVALIDARG }
+    let .Some(cf) = st.class_factories.get_cloned(id) else { return E_INVALIDARG }
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    match cf.dll_kind {
+        CF_DLL_DMCOMPOS => dmcompos_create_instance(mut st, cf.clsid, iid, ppv_va)
+        CF_DLL_DMSTYLE => dmstyle_create_instance(mut st, cf.clsid, iid, ppv_va)
+        CF_DLL_DSOUND => dsound_create_instance(mut st, cf.clsid, iid, ppv_va)
+        CF_DLL_MSTTSENGINE => mstts_create_instance(mut st, iid, ppv_va)
+        CF_DLL_SAPI => sapi_create_object(mut st, cf.clsid, iid, ppv_va)
+        _ => CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+priv fn cf_lock_server(mut st: AudioDm1State, this_va: u64, lock: i32) -> i32 {
+    let .Some((id, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
+    if hdr.kind != OBJ_CLASS_FACTORY { return E_INVALIDARG }
+    let .Some(cf) = st.class_factories.get_cloned(id) else { return E_INVALIDARG }
+    if cf.dll_kind == CF_DLL_DSOUND {
+        if lock != 0 { st.ds_server_locks += 1u32 } else { st.ds_server_locks = sat_sub_u32(st.ds_server_locks, 1u32) }
+    } else if cf.dll_kind == CF_DLL_MSTTSENGINE {
+        if lock != 0 { st.tts_server_locks += 1u32 } else { st.tts_server_locks = sat_sub_u32(st.tts_server_locks, 1u32) }
+    } else if cf.dll_kind == CF_DLL_SAPI {
+        if lock != 0 { st.sapi_server_locks += 1u32 } else { st.sapi_server_locks = sat_sub_u32(st.sapi_server_locks, 1u32) }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable dispatch (274 slots, split by interface)
+// ---------------------------------------------------------------------------
+
+/// Dispatch internal COM vtable slot `0..274` under the active `AudioDm1Host`.
+pub fn dispatch_com_slot_with_host(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if st.destroyed || slot >= COM_METHOD_COUNT { return .None }
+    if slot < VTBL_IDX_DM_COMPOSER { return .Some(dispatch_cf_slot(mut st, slot - VTBL_IDX_CF, a)) }
+    if slot < VTBL_IDX_DM_CHORDMAP { return .Some(dispatch_dm_composer(mut st, slot - VTBL_IDX_DM_COMPOSER, a)) }
+    if slot < VTBL_IDX_DM_STYLE { return .Some(dispatch_dm_chordmap(mut st, slot - VTBL_IDX_DM_CHORDMAP, a)) }
+    if slot < VTBL_IDX_DM_PAT_TRACK { return .Some(dispatch_dm_style(mut st, slot - VTBL_IDX_DM_STYLE, a)) }
+    if slot < VTBL_IDX_DM_TRACK { return .Some(dispatch_dm_pat_track(mut st, slot - VTBL_IDX_DM_PAT_TRACK, a)) }
+    if slot < VTBL_IDX_DM_OBJECT { return .Some(dispatch_dm_track(mut st, slot - VTBL_IDX_DM_TRACK, a)) }
+    if slot < VTBL_IDX_DM_PERSIST { return .Some(dispatch_dm_object(mut st, slot - VTBL_IDX_DM_OBJECT, a)) }
+    if slot < VTBL_IDX_DS_CAPTURE { return .Some(dispatch_dm_persist(mut st, slot - VTBL_IDX_DM_PERSIST, a)) }
+    if slot < VTBL_IDX_DS_CAPBUF { return .Some(dispatch_ds_capture(mut st, slot - VTBL_IDX_DS_CAPTURE, a)) }
+    if slot < VTBL_IDX_DS_NOTIFY { return .Some(dispatch_ds_capbuf(mut st, slot - VTBL_IDX_DS_CAPBUF, a)) }
+    if slot < VTBL_IDX_DS_FULLDUPLEX { return .Some(dispatch_ds_notify(mut st, slot - VTBL_IDX_DS_NOTIFY, a)) }
+    if slot < VTBL_IDX_TTS_ENGINE { return .Some(dispatch_ds_fullduplex(mut st, slot - VTBL_IDX_DS_FULLDUPLEX, a)) }
+    if slot < VTBL_IDX_TTS_TOKEN { return .Some(dispatch_tts_engine(mut st, slot - VTBL_IDX_TTS_ENGINE, a)) }
+    if slot < VTBL_IDX_SP_DATAKEY { return .Some(dispatch_tts_token(mut st, slot - VTBL_IDX_TTS_TOKEN, a)) }
+    if slot < VTBL_IDX_SP_TOKEN { return .Some(dispatch_sp_datakey(mut st, slot - VTBL_IDX_SP_DATAKEY, a)) }
+    if slot < VTBL_IDX_SP_ENUM { return .Some(dispatch_sp_token(mut st, slot - VTBL_IDX_SP_TOKEN, a)) }
+    if slot < VTBL_IDX_SP_CATEGORY { return .Some(dispatch_sp_enum(mut st, slot - VTBL_IDX_SP_ENUM, a)) }
+    if slot < VTBL_IDX_SP_STREAM { return .Some(dispatch_sp_category(mut st, slot - VTBL_IDX_SP_CATEGORY, a)) }
+    if slot < VTBL_IDX_SP_AUDIO { return .Some(dispatch_sp_stream(mut st, slot - VTBL_IDX_SP_STREAM, a)) }
+    if slot < VTBL_IDX_SP_VOICE { return .Some(dispatch_sp_audio(mut st, slot - VTBL_IDX_SP_AUDIO, a)) }
+    if slot < VTBL_IDX_SP_RESMGR { return .Some(dispatch_sp_voice(mut st, slot - VTBL_IDX_SP_VOICE, a)) }
+    .Some(dispatch_sp_resmgr(mut st, slot - VTBL_IDX_SP_RESMGR, a))
+}
+
+// ---------------------------------------------------------------------------
+// Public Win64 dispatch entry points (22 exports + 274 COM slots)
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense public export ID `0..22` with active `AudioDm1Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: AudioDm1State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if st.destroyed { return .None }
+    let r: u64 = match id {
+        // dmcompos.dll
+        0u64 => hr_to_rax(S_FALSE)
+        1u64 => hr_to_rax(dmcompos_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        2u64 => hr_to_rax(S_OK)
+        3u64 => hr_to_rax(S_OK)
+        // dmstyle.dll
+        4u64 => hr_to_rax(S_FALSE)
+        5u64 => hr_to_rax(dmstyle_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        6u64 => hr_to_rax(S_OK)
+        7u64 => hr_to_rax(S_OK)
+        // dsound.dll
+        8u64 => hr_to_rax(dsound_full_duplex_create(
+            mut st, a.rcx, a.rdx, a.r8, a.r9,
+            a.arg(4u64), a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        ))
+        9u64 => hr_to_rax(dsound_dll_can_unload_now(st))
+        10u64 => hr_to_rax(dsound_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        // imaadp32_acm.dll / msadp32_acm.dll / msgsm32_acm.dll
+        11u64 => imaadp32_driver_proc(mut st, a.u32_arg(2u64), a.r9, a.arg(4u64)).cast_unsigned()
+        12u64 => msadp32_driver_proc(mut st, a.u32_arg(2u64), a.r9, a.arg(4u64)).cast_unsigned()
+        13u64 => msgsm32_driver_proc(mut st, a.u32_arg(2u64), a.r9, a.arg(4u64)).cast_unsigned()
+        // msttsengine.dll
+        14u64 => hr_to_rax(mstts_dll_can_unload_now(st))
+        15u64 => hr_to_rax(mstts_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        16u64 => hr_to_rax(S_OK)
+        17u64 => hr_to_rax(S_OK)
+        // sapi.dll
+        18u64 => hr_to_rax(sapi_dll_can_unload_now(st))
+        19u64 => hr_to_rax(sapi_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        20u64 => hr_to_rax(S_OK)
+        21u64 => hr_to_rax(S_OK)
+        _ => return .None
+    }
+    .Some(r)
+}
+
+/// Dispatch dense public export ID `0..22` under `AudioDm1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: AudioDm1State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA (public export or internal COM slot) relative to
+/// `(base_va, stride)` under the active `AudioDm1Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: AudioDm1State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if st.destroyed { return .None }
+    if base_va != DISPATCH_BASE || stride != DISPATCH_STRIDE {
+        st.set_dispatch_base(base_va, stride)
+    }
+    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if com_slot_from_va_at(base_va, stride, va) is .Some(slot) {
+        return dispatch_com_slot_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` under `AudioDm1Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: AudioDm1State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch `va` in the default slot `0x99` band with active `AudioDm1Host`.
+pub fn dispatch_va_with_host(
+    mut st: AudioDm1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` in the default slot `0x99` band under `AudioDm1Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: AudioDm1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: AudioDm1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: AudioDm1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` with active `AudioDm1Host`.
+pub fn dispatch_context_with_host(
+    mut st: AudioDm1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` under `AudioDm1Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: AudioDm1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm1Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch `va` against a `port_guest_mem.CallFrame` + guest `rsp` with active `AudioDm1Host`.
+pub fn dispatch_frame_with_host(
+    mut st: AudioDm1State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_call_frame(frame, rsp)) else {
+        return false
+    }
+    frame.gpr[0] = rax
+    true
+}
+
+/// Dispatch `va` against a `port_guest_mem.CallFrame` under `AudioDm1Host.Unavailable`.
+pub fn dispatch_frame(
+    mut st: AudioDm1State,
+    va: u64,
+    rsp: u64,
+    mut frame: port_guest_mem.CallFrame,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm1Host.Unavailable } {
+        dispatch_frame_with_host(mut st, va, rsp, mut frame)
+    }
+}

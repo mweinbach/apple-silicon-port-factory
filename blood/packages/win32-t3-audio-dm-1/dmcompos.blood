@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmcompos/ (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/dmcompos.rs.
+
+/// DirectMusic Composer (`dmcompos.dll`):
+/// - `CLSID_DirectMusicComposer`      -> `IDirectMusicComposer`
+/// - `CLSID_DirectMusicChordMap`      -> `IDirectMusicChordMap` + `IDirectMusicObject` + `IPersistStream`
+/// - `CLSID_DirectMusicTemplate`      -> `IDirectMusicObject` + `IPersistStream`
+/// - `CLSID_DirectMusicChordMapTrack` -> `IDirectMusicTrack8` + `IPersistStream`
+/// - `CLSID_DirectMusicSignPostTrack` -> `IDirectMusicTrack8` + `IPersistStream`
+namespace win32_t3_audio_dm_1
+
+/// Create a `CLSID_DirectMusicChordMap` COM object and QI for `iid`.
+pub fn dm_create_chordmap_qi(
+    mut st: AudioDm1State,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = com_alloc_obj(
+        mut st,
+        OBJ_DM_CHORDMAP,
+        [VTBL_IDX_DM_CHORDMAP, VTBL_IDX_DM_OBJECT, VTBL_IDX_DM_PERSIST],
+    ) else {
+        return E_OUTOFMEMORY
+    }
+    st.dm_objs.insert(id, DmObjState {
+        meta: dm_meta_new(CLSID_DIRECTMUSICCHORDMAP),
+        scale: 0x00AB_5AB5u32, // C major scale bitmask
+        tempo: 120.0f64,
+        time_sig: DmusTimeSignature.default(),
+        bands: [],
+        motifs: [],
+        chordmaps: [],
+    })
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+priv fn dm_create_composer_qi(
+    mut st: AudioDm1State,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = com_alloc_obj(mut st, OBJ_DM_COMPOSER, [VTBL_IDX_DM_COMPOSER]) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+/// `dmcompos.dll!DllGetClassObject`.
+pub fn dmcompos_dll_get_class_object(
+    mut st: AudioDm1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return CLASS_E_CLASSNOTAVAILABLE }
+    if clsid != CLSID_DIRECTMUSICCOMPOSER
+        && clsid != CLSID_DIRECTMUSICCHORDMAP
+        && clsid != CLSID_DIRECTMUSICTEMPLATE
+        && clsid != CLSID_DIRECTMUSICCHORDMAPTRACK
+        && clsid != CLSID_DIRECTMUSICSIGNPOSTTRACK
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    alloc_and_qi_class_factory(mut st, CF_DLL_DMCOMPOS, clsid, riid_va, ppv_va)
+}
+
+/// `IClassFactory::CreateInstance` target for `dmcompos.dll`.
+pub fn dmcompos_create_instance(
+    mut st: AudioDm1State,
+    clsid: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if clsid == CLSID_DIRECTMUSICCOMPOSER {
+        dm_create_composer_qi(mut st, iid, ppv_va)
+    } else if clsid == CLSID_DIRECTMUSICCHORDMAP {
+        dm_create_chordmap_qi(mut st, iid, ppv_va)
+    } else if clsid == CLSID_DIRECTMUSICTEMPLATE {
+        dm_create_simple_obj_qi(mut st, CLSID_DIRECTMUSICTEMPLATE, iid, ppv_va)
+    } else if clsid == CLSID_DIRECTMUSICCHORDMAPTRACK || clsid == CLSID_DIRECTMUSICSIGNPOSTTRACK {
+        dm_create_track_qi(mut st, false, clsid, iid, ppv_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+priv fn host_write_segment(pp_seg_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if pp_seg_va == 0u64 { return E_POINTER }
+    write_null_out(pp_seg_va)
+    match AudioDm1Host.dm_create_segment(IID_IDIRECTMUSICSEGMENT) {
+        .Ok(va) => {
+            if va == 0u64 { return CLASS_E_CLASSNOTAVAILABLE }
+            let _ = guest_wr_u64(pp_seg_va, va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// Dispatch `IDirectMusicComposer` vtable slots (`0..9`).
+pub fn dispatch_dm_composer(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(host_write_segment(a.arg(5u64)))
+        }
+        4u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(host_write_segment(a.arg(8u64)))
+        }
+        5u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(host_write_segment(a.arg(7u64)))
+        }
+        6u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let p_to_seg = a.r8
+            let pp_trans_seg = a.arg(6u64)
+            let pp_to_ss = a.arg(7u64)
+            let pp_trans_ss = a.arg(8u64)
+            let trans_seg = match AudioDm1Host.dm_create_segment(IID_IDIRECTMUSICSEGMENT) {
+                .Ok(va) => if va == 0u64 { return hr_to_rax(CLASS_E_CLASSNOTAVAILABLE) } else { va }
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if pp_to_ss != 0u64 {
+                let _ = guest_wr_u64(pp_to_ss, AudioDm1Host.dm_create_segment_state(p_to_seg, 0, 0, 0u32))
+            }
+            if pp_trans_ss != 0u64 {
+                let _ = guest_wr_u64(pp_trans_ss, AudioDm1Host.dm_create_segment_state(trans_seg, 0, 0, 0u32))
+            }
+            if pp_trans_seg != 0u64 {
+                let _ = guest_wr_u64(pp_trans_seg, trans_seg)
+            } else {
+                com_release_any(mut st, trans_seg)
+            }
+            hr_to_rax(S_OK)
+        }
+        7u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(host_write_segment(a.arg(6u64)))
+        }
+        8u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch `IDirectMusicChordMap` vtable slots (`0..4`).
+pub fn dispatch_dm_chordmap(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_CHORDMAP { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let scale = match st.dm_objs.get_view(id) { .Some(o) => o.scale, .None => return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, scale)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

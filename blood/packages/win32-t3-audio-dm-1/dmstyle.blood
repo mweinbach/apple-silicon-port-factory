@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmstyle/ (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/dmstyle.rs.
+
+/// DirectMusic Style (`dmstyle.dll`):
+/// - `CLSID_DirectMusicStyle`        -> `IDirectMusicStyle8` / `IDirectMusicStyle` + `IDirectMusicObject` + `IPersistStream`
+/// - `CLSID_DirectMusicPatternTrack` -> `IDirectMusicPatternTrack` + `IDirectMusicTrack8` + `IPersistStream`
+/// - `CLSID_DirectMusicSection`      -> `IDirectMusicObject` + `IPersistStream`
+/// - Tracks: Chord, Command, Style, Motif, Mute, MelodyFormulation.
+namespace win32_t3_audio_dm_1
+
+priv fn is_dmstyle_clsid(clsid: Guid) -> bool {
+    clsid == CLSID_DIRECTMUSICSTYLE
+        || clsid == CLSID_DIRECTMUSICSECTION
+        || clsid == CLSID_DIRECTMUSICPATTERNTRACK
+        || clsid == CLSID_DIRECTMUSICCHORDTRACK
+        || clsid == CLSID_DIRECTMUSICCOMMANDTRACK
+        || clsid == CLSID_DIRECTMUSICSTYLETRACK
+        || clsid == CLSID_DIRECTMUSICMOTIFTRACK
+        || clsid == CLSID_DIRECTMUSICMUTETRACK
+        || clsid == CLSID_DIRECTMUSICMELODYFORMULATIONTRACK
+}
+
+priv fn dm_create_style_qi(
+    mut st: AudioDm1State,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = com_alloc_obj(
+        mut st,
+        OBJ_DM_STYLE,
+        [VTBL_IDX_DM_STYLE, VTBL_IDX_DM_OBJECT, VTBL_IDX_DM_PERSIST],
+    ) else {
+        return E_OUTOFMEMORY
+    }
+    st.dm_objs.insert(id, DmObjState {
+        meta: dm_meta_new(CLSID_DIRECTMUSICSTYLE),
+        scale: 0u32,
+        tempo: 120.0f64,
+        time_sig: DmusTimeSignature { mt_time: 0, beats_per_measure: 4u8, beat: 4u8, grids_per_beat: 4u16 },
+        bands: ["Default"],
+        motifs: [],
+        chordmaps: [],
+    })
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+/// `dmstyle.dll!DllGetClassObject`.
+pub fn dmstyle_dll_get_class_object(
+    mut st: AudioDm1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return CLASS_E_CLASSNOTAVAILABLE }
+    if !is_dmstyle_clsid(clsid) { return CLASS_E_CLASSNOTAVAILABLE }
+    alloc_and_qi_class_factory(mut st, CF_DLL_DMSTYLE, clsid, riid_va, ppv_va)
+}
+
+/// `IClassFactory::CreateInstance` target for `dmstyle.dll`.
+pub fn dmstyle_create_instance(
+    mut st: AudioDm1State,
+    clsid: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if clsid == CLSID_DIRECTMUSICSTYLE {
+        dm_create_style_qi(mut st, iid, ppv_va)
+    } else if clsid == CLSID_DIRECTMUSICPATTERNTRACK {
+        dm_create_track_qi(mut st, true, CLSID_DIRECTMUSICPATTERNTRACK, iid, ppv_va)
+    } else if clsid == CLSID_DIRECTMUSICSECTION {
+        dm_create_simple_obj_qi(mut st, CLSID_DIRECTMUSICSECTION, iid, ppv_va)
+    } else if is_dmstyle_clsid(clsid) {
+        dm_create_track_qi(mut st, false, clsid, iid, ppv_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+priv fn list_contains_ci(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if std.text.eq_ignore_ascii_case(xs[i], target) { return true }
+    }
+    false
+}
+
+priv fn host_write_band(pp_band_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if pp_band_va == 0u64 { return E_POINTER }
+    write_null_out(pp_band_va)
+    match AudioDm1Host.dm_create_band(IID_IDIRECTMUSICBAND) {
+        .Ok(va) => {
+            if va == 0u64 { return CLASS_E_CLASSNOTAVAILABLE }
+            let _ = guest_wr_u64(pp_band_va, va)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+/// Dispatch `IDirectMusicStyle8` vtable slots (`0..15`).
+pub fn dispatch_dm_style(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(name) = guest_rd_wstr_opt(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let exists = match st.dm_objs.get_view(id) { .Some(o) => list_contains_ci(o.bands.view_of(), name), .None => false }
+            if !exists { return hr_to_rax(S_FALSE) }
+            hr_to_rax(host_write_band(a.r8))
+        }
+        4u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u32_arg(1u64).to_u64()
+            let item: Option<str> = match st.dm_objs.get_view(id) {
+                .Some(o) => if idx < o.bands.len() { .Some(o.bands[idx].clone()) } else { .None }
+                .None => .None
+            }
+            match item {
+                .Some(s) => hr_to_rax(dm_write_wstr_ptr(a.r8, DMUS_MAX_NAME, s))
+                .None => hr_to_rax(S_FALSE)
+            }
+        }
+        5u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(host_write_band(a.rdx))
+        }
+        6u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u32_arg(1u64).to_u64()
+            let item: Option<str> = match st.dm_objs.get_view(id) {
+                .Some(o) => if idx < o.motifs.len() { .Some(o.motifs[idx].clone()) } else { .None }
+                .None => .None
+            }
+            match item {
+                .Some(s) => hr_to_rax(dm_write_wstr_ptr(a.r8, DMUS_MAX_NAME, s))
+                .None => hr_to_rax(S_FALSE)
+            }
+        }
+        7u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(name) = guest_rd_wstr_opt(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let exists = match st.dm_objs.get_view(id) { .Some(o) => list_contains_ci(o.motifs.view_of(), name), .None => false }
+            if !exists { return hr_to_rax(S_FALSE) }
+            hr_to_rax(match AudioDm1Host.dm_create_segment(IID_IDIRECTMUSICSEGMENT) {
+                .Ok(va) => if va == 0u64 { CLASS_E_CLASSNOTAVAILABLE } else { let _ = guest_wr_u64(a.r8, va); S_OK }
+                .Err(hr) => hr
+            })
+        }
+        8u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            hr_to_rax(dm_create_chordmap_qi(mut st, IID_IDIRECTMUSICCHORDMAP, a.rdx))
+        }
+        9u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u32_arg(1u64).to_u64()
+            let item: Option<str> = match st.dm_objs.get_view(id) {
+                .Some(o) => if idx < o.chordmaps.len() { .Some(o.chordmaps[idx].clone()) } else { .None }
+                .None => .None
+            }
+            match item {
+                .Some(s) => hr_to_rax(dm_write_wstr_ptr(a.r8, DMUS_MAX_NAME, s))
+                .None => hr_to_rax(S_FALSE)
+            }
+        }
+        10u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            let .Some(name) = guest_rd_wstr_opt(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let exists = match st.dm_objs.get_view(id) { .Some(o) => list_contains_ci(o.chordmaps.view_of(), name), .None => false }
+            if !exists { return hr_to_rax(S_FALSE) }
+            hr_to_rax(dm_create_chordmap_qi(mut st, IID_IDIRECTMUSICCHORDMAP, a.r8))
+        }
+        11u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let ts = match st.dm_objs.get_view(id) { .Some(o) => o.time_sig, .None => return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_i32(a.rdx, ts.mt_time)
+            let _ = guest_wr_u8(a.rdx + 4u64, ts.beats_per_measure)
+            let _ = guest_wr_u8(a.rdx + 5u64, ts.beat)
+            let _ = guest_wr_u16(a.rdx + 6u64, ts.grids_per_beat)
+            hr_to_rax(S_OK)
+        }
+        12u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let pdw_min = a.r9
+            let pdw_max = a.arg(4u64)
+            if pdw_min == 0u64 || pdw_max == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(pdw_min, 1u32)
+            let _ = guest_wr_u32(pdw_max, 1u32)
+            hr_to_rax(S_OK)
+        }
+        13u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_DM_STYLE { return hr_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let tempo = match st.dm_objs.get_view(id) { .Some(o) => o.tempo, .None => return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_f64(a.rdx, tempo)
+            hr_to_rax(S_OK)
+        }
+        14u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            hr_to_rax(S_FALSE)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch `IDirectMusicPatternTrack` vtable slots (`0..6`).
+pub fn dispatch_dm_pat_track(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.r8)
+            hr_to_rax(match AudioDm1Host.dm_create_segment(IID_IDIRECTMUSICSEGMENT) {
+                .Ok(va) => if va == 0u64 { CLASS_E_CLASSNOTAVAILABLE } else { let _ = guest_wr_u64(a.r8, va); S_OK }
+                .Err(hr) => hr
+            })
+        }
+        4u64 => hr_to_rax(if com_lookup(st, a.rcx).is_some() { S_OK } else { E_INVALIDARG })
+        5u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(E_INVALIDARG) }
+            let pdw_len = a.arg(5u64)
+            if pdw_len != 0u64 { let _ = guest_wr_u32(pdw_len, (DMUS_PPQ * 4).cast_unsigned()) }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

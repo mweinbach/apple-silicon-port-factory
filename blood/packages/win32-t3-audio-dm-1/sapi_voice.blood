@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/sapi/ and include/sapi.idl (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/sapi.rs.
+
+/// SAPI 5.4 `ISpVoice` (38 slots), `ISpResourceManager` (6 slots), object
+/// instantiation across all 10 SAPI CLSIDs, and `sapi.dll` `DllGetClassObject`
+/// / `DllCanUnloadNow` exports.
+namespace win32_t3_audio_dm_1
+
+priv const SP_EVENT_SIZE: u64 = 32u64
+priv const SP_EVENT_SOURCE_INFO_SIZE: u64 = 24u64
+priv const SP_VOICE_STATUS_SIZE: u64 = 52u64
+
+/// Win64 `SPEVENT` record (32 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct SpEvent {
+    pub event_id: u16 = 0u16
+    pub param_type: u16 = 0u16
+    pub stream_num: u32 = 0u32
+    pub audio_stream_offset: u64 = 0u64
+    pub w_param: u64 = 0u64
+    pub l_param: i64 = 0i64
+}
+
+/// Owned state for `ISpVoice` (`CLSID_SpVoice`).
+pub struct SpVoiceState {
+    pub rate: i32
+    pub volume: u16
+    pub priority: u32
+    pub alert_boundary: u32
+    pub sync_timeout: u32
+    pub paused: bool
+    pub stream_counter: u32
+    pub event_interest: u64
+    pub queued_interest: u64
+    pub events: Vec<SpEvent>
+    pub voice_token: u64
+    pub output_stream: u64
+    pub output_token: u64
+    pub notify_event: u64
+    pub complete_event: u64
+}
+
+/// Owned state for `ISpResourceManager` (`CLSID_SpResourceManager`).
+pub struct SpResMgrState {
+    pub services: Map<Guid, u64>
+}
+
+priv fn sp_write_event(va: u64, ev: SpEvent) needs { port_guest_mem.GuestMemSys } {
+    let buf: Vec<u8> = Vec.filled(SP_EVENT_SIZE, 0u8)
+    wr_le_u16(mut buf, 0u64, ev.event_id)
+    wr_le_u16(mut buf, 2u64, ev.param_type)
+    wr_le_u32(mut buf, 4u64, ev.stream_num)
+    wr_le_u64(mut buf, 8u64, ev.audio_stream_offset)
+    wr_le_u64(mut buf, 16u64, ev.w_param)
+    wr_le_u64(mut buf, 24u64, ev.l_param.cast_unsigned())
+    let _ = guest_wr_bytes(va, buf.view_of())
+}
+
+priv fn sp_alloc_voice(
+    mut st: AudioDm1State,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let ne = AudioDm1Host.create_event(false, false)
+    let ce = AudioDm1Host.create_event(true, true)
+    let vnode = sp_build_default_voice_node(mut st)
+    let vtok = if vnode != 0u32 {
+        match sp_alloc_token(mut st, SP_DEFAULT_VOICE_CAT_ID, SP_DEFAULT_VOICE_TOKEN_ID, vnode) {
+            .Some((_, p)) => p
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let onode = sp_build_default_audio_out_node(mut st)
+    let otok = if onode != 0u32 {
+        match sp_alloc_token(mut st, SP_DEFAULT_AUDIO_CAT_ID, SP_DEFAULT_AUDIO_OUT_TOKEN_ID, onode) {
+            .Some((_, p)) => p
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_VOICE, [VTBL_IDX_SP_VOICE]) else {
+        if ne != 0u64 { AudioDm1Host.close_event(ne) }
+        if ce != 0u64 { AudioDm1Host.close_event(ce) }
+        if vtok != 0u64 { com_release_any(mut st, vtok) }
+        if otok != 0u64 { com_release_any(mut st, otok) }
+        return .None
+    }
+    st.sp_voices.insert(
+        id,
+        SpVoiceState {
+            rate: 0
+            volume: 100u16
+            priority: 0u32
+            alert_boundary: 5u32
+            sync_timeout: 10_000u32
+            paused: false
+            stream_counter: 0u32
+            event_interest: 0u64
+            queued_interest: 0u64
+            events: []
+            voice_token: vtok
+            output_stream: 0u64
+            output_token: otok
+            notify_event: ne
+            complete_event: ce
+        },
+    )
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+priv fn sp_alloc_resmgr(
+    mut st: AudioDm1State,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_RESMGR, [VTBL_IDX_SP_RESMGR]) else {
+        return .None
+    }
+    st.sp_resmgrs.insert(id, SpResMgrState { services: Map.new() })
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+// ---------------------------------------------------------------------------
+// `ISpVoice` dispatch (38 slots)
+// ---------------------------------------------------------------------------
+
+priv fn voice_speak_impl(
+    mut st: AudioDm1State,
+    id: u32,
+    pwcs_va: u64,
+    stream_num_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let text_len: u64 = if pwcs_va == 0u64 { 0u64 } else { (guest_rd_wstr_opt(pwcs_va) ?? "").len() }
+    let .Some(vs) = st.sp_voices.remove(id) else { return E_POINTER }
+    if vs.stream_counter < 0xFFFF_FFFFu32 { vs.stream_counter += 1u32 }
+    let sn = vs.stream_counter
+    if (vs.queued_interest & (1u64 << 1u64)) != 0u64 {
+        vs.events.push(SpEvent {
+            event_id: SPEI_START_INPUT_STREAM
+            param_type: 0u16
+            stream_num: sn
+            audio_stream_offset: 0u64
+            w_param: 0u64
+            l_param: 0i64
+        })
+    }
+    if (vs.queued_interest & (1u64 << 2u64)) != 0u64 {
+        vs.events.push(SpEvent {
+            event_id: SPEI_END_INPUT_STREAM
+            param_type: 0u16
+            stream_num: sn
+            audio_stream_offset: 0u64
+            w_param: 0u64
+            l_param: 0i64
+        })
+    }
+    let out_stream = vs.output_stream
+    let notify_ev = vs.notify_event
+    let comp_ev = vs.complete_event
+    st.sp_voices.insert(id, move vs)
+
+    if out_stream != 0u64 {
+        com_add_ref_any(mut st, out_stream)
+        if text_len > 0u64 {
+            let pcm_len = min_u64(text_len, 256u64) * 64u64
+            let pcm: Vec<u8> = Vec.filled(pcm_len, 0u8)
+            let _ = com_stream_write_any(mut st, out_stream, pcm.view_of())
+        }
+        com_release_any(mut st, out_stream)
+    }
+    if notify_ev != 0u64 { AudioDm1Host.set_event(notify_ev) }
+    if comp_ev != 0u64 { AudioDm1Host.set_event(comp_ev) }
+    if stream_num_out != 0u64 { let _ = guest_wr_u32(stream_num_out, sn) }
+    S_OK
+}
+
+priv fn voice_set_output_impl(
+    mut st: AudioDm1State,
+    id: u32,
+    unk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let new_stream: u64 = 0u64
+    let new_tok: u64 = 0u64
+    if unk_va != 0u64 {
+        if com_qi_any(mut st, unk_va, IID_ISPSTREAMFORMAT) is .Ok(sp) {
+            new_stream = sp
+        } else if com_qi_any(mut st, unk_va, IID_ISPOBJECTTOKEN) is .Ok(tp) {
+            new_tok = tp
+        } else {
+            return E_INVALIDARG
+        }
+    }
+    let .Some(vs) = st.sp_voices.remove(id) else {
+        if new_stream != 0u64 { com_release_any(mut st, new_stream) }
+        if new_tok != 0u64 { com_release_any(mut st, new_tok) }
+        return E_POINTER
+    }
+    let old_s = vs.output_stream
+    let old_t = vs.output_token
+    vs.output_stream = new_stream
+    vs.output_token = new_tok
+    st.sp_voices.insert(id, move vs)
+    if old_s != 0u64 { com_release_any(mut st, old_s) }
+    if old_t != 0u64 { com_release_any(mut st, old_t) }
+    S_OK
+}
+
+pub fn dispatch_sp_voice(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot >= 3u64 && slot <= 7u64 { return hr_to_rax(S_OK) }
+    if slot == 36u64 {
+        let out_va = a.arg(4u64)
+        if out_va == 0u64 { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_i32(out_va, WIN_FALSE)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 37u64 { return hr_to_rax(E_NOTIMPL) }
+    if slot == 14u64 || slot == 15u64 || slot == 19u64 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.rdx)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else {
+        return if slot == 9u64 || slot == 35u64 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    if hdr.kind != OBJ_SP_VOICE {
+        return if slot == 9u64 || slot == 35u64 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        8u64 => {
+            let h = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.notify_event
+                .None => 0u64
+            }
+            if h == 0u64 { return hr_to_rax(S_OK) }
+            let r = AudioDm1Host.wait_event(h, a.u32_arg(1u64))
+            hr_to_rax(if r == WAIT_OBJECT_0 { S_OK } else { S_FALSE })
+        }
+        9u64 => match st.sp_voices.get_view(id) {
+            .Some(vs) => vs.notify_event
+            .None => 0u64
+        }
+        10u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.event_interest = a.rdx
+            vs.queued_interest = a.r8
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        11u64 => {
+            let count = a.u32_arg(1u64).to_u64()
+            let array_va = a.r8
+            let fetched_va = a.r9
+            if count > 0u64 && array_va == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            let n = min_u64(count, vs.events.len())
+            let drained: Vec<SpEvent> = []
+            for i in 0u64..n { drained.push(vs.events[i]) }
+            let rem: Vec<SpEvent> = []
+            for i in n..vs.events.len() { rem.push(vs.events[i]) }
+            vs.events = move rem
+            st.sp_voices.insert(id, move vs)
+            for i in 0u64..n { sp_write_event(array_va + i * SP_EVENT_SIZE, drained[i]) }
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, clamp_u64_to_u32(n)) }
+            hr_to_rax(if n < count { S_FALSE } else { S_OK })
+        }
+        12u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(vs) = st.sp_voices.get_view(id) else { return hr_to_rax(E_POINTER) }
+            let buf: Vec<u8> = Vec.filled(SP_EVENT_SOURCE_INFO_SIZE, 0u8)
+            wr_le_u64(mut buf, 0u64, vs.event_interest)
+            wr_le_u64(mut buf, 8u64, vs.queued_interest)
+            wr_le_u32(mut buf, 16u64, clamp_u64_to_u32(vs.events.len()))
+            let _ = guest_wr_bytes(a.rdx, buf.view_of())
+            hr_to_rax(S_OK)
+        }
+        13u64 => hr_to_rax(voice_set_output_impl(mut st, id, a.rdx))
+        14u64 => {
+            let p = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.output_token
+                .None => 0u64
+            }
+            if p != 0u64 {
+                com_add_ref_any(mut st, p)
+                let _ = guest_wr_u64(a.rdx, p)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(S_FALSE)
+            }
+        }
+        15u64 => {
+            let p = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.output_stream
+                .None => 0u64
+            }
+            if p != 0u64 {
+                com_add_ref_any(mut st, p)
+                let _ = guest_wr_u64(a.rdx, p)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(S_FALSE)
+            }
+        }
+        16u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.paused = true
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        17u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.paused = false
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        18u64 => {
+            let tok = a.rdx
+            if tok != 0u64 { com_add_ref_any(mut st, tok) }
+            let .Some(vs) = st.sp_voices.remove(id) else {
+                if tok != 0u64 { com_release_any(mut st, tok) }
+                return hr_to_rax(E_POINTER)
+            }
+            let old = vs.voice_token
+            vs.voice_token = tok
+            st.sp_voices.insert(id, move vs)
+            if old != 0u64 { com_release_any(mut st, old) }
+            hr_to_rax(S_OK)
+        }
+        19u64 => {
+            let p = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.voice_token
+                .None => 0u64
+            }
+            if p != 0u64 {
+                com_add_ref_any(mut st, p)
+                let _ = guest_wr_u64(a.rdx, p)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(S_FALSE)
+            }
+        }
+        20u64 => hr_to_rax(voice_speak_impl(mut st, id, a.rdx, a.r9))
+        21u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            hr_to_rax(voice_speak_impl(mut st, id, 0u64, a.r9))
+        }
+        22u64 => {
+            if a.r8 != 0u64 { write_null_out(a.r8) }
+            let .Some(vs) = st.sp_voices.get_view(id) else { return hr_to_rax(E_POINTER) }
+            if a.rdx != 0u64 {
+                let buf: Vec<u8> = Vec.filled(SP_VOICE_STATUS_SIZE, 0u8)
+                wr_le_u32(mut buf, 0u64, vs.stream_counter)
+                wr_le_u32(mut buf, 4u64, vs.stream_counter)
+                wr_le_u32(mut buf, 8u64, S_OK.cast_unsigned())
+                wr_le_u32(mut buf, 12u64, SPRS_DONE)
+                let _ = guest_wr_bytes(a.rdx, buf.view_of())
+            }
+            hr_to_rax(S_OK)
+        }
+        23u64 => {
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, 0u32) }
+            hr_to_rax(S_OK)
+        }
+        24u64 => {
+            let p = a.u32_arg(1u64)
+            if p > 2u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.priority = p
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        25u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let p = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.priority
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, p)
+            hr_to_rax(S_OK)
+        }
+        26u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.alert_boundary = a.u32_arg(1u64)
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        27u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let b = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.alert_boundary
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, b)
+            hr_to_rax(S_OK)
+        }
+        28u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.rate = clamp_i32(a.i32_arg(1u64), -10, 10)
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        29u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let r = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.rate
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_i32(a.rdx, r)
+            hr_to_rax(S_OK)
+        }
+        30u64 => {
+            let vol = a.u16_arg(1u64)
+            if vol > 100u16 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.volume = vol
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        31u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let v = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.volume
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u16(a.rdx, v)
+            hr_to_rax(S_OK)
+        }
+        32u64 => hr_to_rax(S_OK)
+        33u64 => {
+            let .Some(vs) = st.sp_voices.remove(id) else { return hr_to_rax(E_POINTER) }
+            vs.sync_timeout = a.u32_arg(1u64)
+            st.sp_voices.insert(id, move vs)
+            hr_to_rax(S_OK)
+        }
+        34u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let t = match st.sp_voices.get_view(id) {
+                .Some(vs) => vs.sync_timeout
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, t)
+            hr_to_rax(S_OK)
+        }
+        35u64 => match st.sp_voices.get_view(id) {
+            .Some(vs) => vs.complete_event
+            .None => 0u64
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ISpResourceManager` dispatch (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn rm_query_service_impl(
+    mut st: AudioDm1State,
+    id: u32,
+    sid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(sid) = guest_rd_guid(sid_va) else { return E_POINTER }
+    let target = match st.sp_resmgrs.get_view(id) {
+        .Some(rm) => rm.services.get_cloned(sid) ?? 0u64
+        .None => return E_POINTER
+    }
+    if target == 0u64 { return E_NOINTERFACE }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    match com_qi_any(mut st, target, iid) {
+        .Ok(p) => {
+            let _ = guest_wr_u64(ppv_va, p)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn dispatch_sp_resmgr(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 3u64 {
+        if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r9)
+    }
+    if slot == 5u64 {
+        let ppv = a.arg(5u64)
+        if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(ppv)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_RESMGR { return hr_to_rax(E_POINTER) }
+    match slot {
+        3u64 => hr_to_rax(rm_query_service_impl(mut st, id, a.rdx, a.r8, a.r9))
+        4u64 => {
+            let .Some(sid) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let unk = a.r8
+            if unk != 0u64 { com_add_ref_any(mut st, unk) }
+            let .Some(rm) = st.sp_resmgrs.remove(id) else {
+                if unk != 0u64 { com_release_any(mut st, unk) }
+                return hr_to_rax(E_POINTER)
+            }
+            let old = rm.services.remove(sid)
+            if unk != 0u64 { rm.services.insert(sid, unk) }
+            st.sp_resmgrs.insert(id, move rm)
+            if old is .Some(pv) {
+                if pv != 0u64 { com_release_any(mut st, pv) }
+            }
+            hr_to_rax(S_OK)
+        }
+        5u64 => {
+            let sid_va = a.rdx
+            let clsid_va = a.r8
+            let iid_va = a.r9
+            let ppv_va = a.arg(5u64)
+            if rm_query_service_impl(mut st, id, sid_va, iid_va, ppv_va) == S_OK {
+                return hr_to_rax(S_OK)
+            }
+            let .Some(clsid) = guest_rd_guid(clsid_va) else { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_rd_guid(iid_va) else { return hr_to_rax(E_POINTER) }
+            hr_to_rax(sapi_create_object(mut st, clsid, iid, ppv_va))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object instantiation & `sapi.dll` public exports
+// ---------------------------------------------------------------------------
+
+priv fn qi_and_drop_initial(
+    mut st: AudioDm1State,
+    created: Option<(u32, u64)>,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = created else { return E_OUTOFMEMORY }
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+priv fn is_supported_sapi_clsid(clsid: Guid) -> bool {
+    clsid == CLSID_SPDATAKEY
+        || clsid == CLSID_SPOBJECTTOKENENUM
+        || clsid == CLSID_SPOBJECTTOKENCATEGORY
+        || clsid == CLSID_SPOBJECTTOKEN
+        || clsid == CLSID_SPRESOURCEMANAGER
+        || clsid == CLSID_SPSTREAM
+        || clsid == CLSID_SPFILESTREAM
+        || clsid == CLSID_SPVOICE
+        || clsid == CLSID_SPMMAUDIOOUT
+        || clsid == CLSID_SPMMAUDIOIN
+}
+
+/// Instantiate any of the 10 supported SAPI COM classes and QI for `iid`.
+pub fn sapi_create_object(
+    mut st: AudioDm1State,
+    clsid: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if clsid == CLSID_SPVOICE {
+        let obj = sp_alloc_voice(mut st)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPOBJECTTOKENCATEGORY {
+        let obj = sp_alloc_category(mut st, "")
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPOBJECTTOKEN {
+        let nid = sp_node_alloc(mut st)
+        let obj = sp_alloc_token(mut st, "", "", nid)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPOBJECTTOKENENUM {
+        let empty: Vec<u64> = []
+        let obj = sp_alloc_token_enum(mut st, move empty, 0u64)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPDATAKEY {
+        let nid = sp_node_alloc(mut st)
+        let obj = sp_alloc_datakey(mut st, nid)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPSTREAM || clsid == CLSID_SPFILESTREAM {
+        let obj = sp_alloc_stream(mut st, false)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPMMAUDIOOUT || clsid == CLSID_SPMMAUDIOIN {
+        let obj = sp_alloc_stream(mut st, true)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    if clsid == CLSID_SPRESOURCEMANAGER {
+        let obj = sp_alloc_resmgr(mut st)
+        return qi_and_drop_initial(mut st, obj, iid, ppv_va)
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+/// `sapi!DllGetClassObject`.
+pub fn sapi_dll_get_class_object(
+    mut st: AudioDm1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }
+    if !is_supported_sapi_clsid(clsid) { return CLASS_E_CLASSNOTAVAILABLE }
+    alloc_and_qi_class_factory(mut st, CF_DLL_SAPI, clsid, riid_va, ppv_va)
+}
+
+/// `sapi!DllCanUnloadNow`.
+pub fn sapi_dll_can_unload_now(st: AudioDm1State) -> i32 {
+    if st.sapi_active_objects == 0u32 && st.sapi_server_locks == 0u32 { S_OK } else { S_FALSE }
+}

@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/sapi/ and include/sapi.idl (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/sapi.rs.
+
+/// SAPI 5.4 CLSIDs, IIDs, HRESULTs, refcounted in-memory `SpDataKeyNode` tree,
+/// and COM dispatch for `ISpDataKey` / `ISpRegDataKey` (16 slots),
+/// `ISpObjectToken` (25 slots), `IEnumSpObjectTokens` (9 slots), and
+/// `ISpObjectTokenCategory` (21 slots).
+namespace win32_t3_audio_dm_1
+
+// ---------------------------------------------------------------------------
+// SAPI HRESULTs, event constants, CLSIDs, and IIDs (`sapi.idl` / `sperror.h`)
+// ---------------------------------------------------------------------------
+
+pub const SPERR_UNINITIALIZED: i32 = -0x7FFB_AFFF       // 0x8004_5001
+pub const SPERR_ALREADY_INITIALIZED: i32 = -0x7FFB_AFFE // 0x8004_5002
+pub const SPERR_NO_MORE_ITEMS: i32 = -0x7FFB_AFC7       // 0x8004_5039
+pub const SPERR_NOT_FOUND: i32 = -0x7FFB_AFC6           // 0x8004_503A
+
+pub const SPEI_START_INPUT_STREAM: u16 = 1u16
+pub const SPEI_END_INPUT_STREAM: u16 = 2u16
+pub const SPRS_DONE: u32 = 1u32
+
+pub const CLSID_SPDATAKEY: Guid = Guid {
+    data1: 0xD9F6_EE60u32, data2: 0x58C9u16, data3: 0x458Bu16,
+    data4: [0x88u8, 0xE1u8, 0x2Fu8, 0x90u8, 0x8Fu8, 0xD7u8, 0xF8u8, 0x7Cu8],
+}
+pub const CLSID_SPOBJECTTOKENENUM: Guid = Guid {
+    data1: 0x3918_D75Fu32, data2: 0x0ACBu16, data3: 0x41F2u16,
+    data4: [0xB7u8, 0x33u8, 0x92u8, 0xAAu8, 0x15u8, 0xBCu8, 0xECu8, 0xF6u8],
+}
+pub const CLSID_SPOBJECTTOKENCATEGORY: Guid = Guid {
+    data1: 0xA910_187Fu32, data2: 0x0C7Au16, data3: 0x45ACu16,
+    data4: [0x92u8, 0xCCu8, 0x59u8, 0xEDu8, 0xAFu8, 0xB7u8, 0x7Bu8, 0x53u8],
+}
+pub const CLSID_SPOBJECTTOKEN: Guid = Guid {
+    data1: 0xEF41_1752u32, data2: 0x3736u16, data3: 0x4CB4u16,
+    data4: [0x9Cu8, 0x8Cu8, 0x8Eu8, 0xF4u8, 0xCCu8, 0xB5u8, 0x8Eu8, 0xFEu8],
+}
+pub const CLSID_SPRESOURCEMANAGER: Guid = Guid {
+    data1: 0x9674_9373u32, data2: 0x3391u16, data3: 0x11D2u16,
+    data4: [0x9Eu8, 0xE3u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+}
+pub const CLSID_SPSTREAM: Guid = Guid {
+    data1: 0x715D_9C59u32, data2: 0x4442u16, data3: 0x11D2u16,
+    data4: [0x96u8, 0x05u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+}
+pub const CLSID_SPFILESTREAM: Guid = Guid {
+    data1: 0x9478_12B3u32, data2: 0x2AE1u16, data3: 0x4644u16,
+    data4: [0xBAu8, 0x86u8, 0x9Eu8, 0x90u8, 0xDEu8, 0xD7u8, 0xECu8, 0x91u8],
+}
+pub const CLSID_SPVOICE: Guid = Guid {
+    data1: 0x9674_9377u32, data2: 0x3391u16, data3: 0x11D2u16,
+    data4: [0x9Eu8, 0xE3u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+}
+pub const CLSID_SPMMAUDIOOUT: Guid = Guid {
+    data1: 0xA8C6_80EBu32, data2: 0x3D32u16, data3: 0x11D2u16,
+    data4: [0x9Eu8, 0xE7u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+}
+pub const CLSID_SPMMAUDIOIN: Guid = Guid {
+    data1: 0xCF3D_2E50u32, data2: 0x53F2u16, data3: 0x11D2u16,
+    data4: [0x96u8, 0x0Cu8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+}
+
+pub const IID_ISPDATAKEY: Guid = Guid {
+    data1: 0x1405_6581u32, data2: 0xE16Cu16, data3: 0x11D2u16,
+    data4: [0xBBu8, 0x90u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0xC0u8],
+}
+pub const IID_ISPREGDATAKEY: Guid = Guid {
+    data1: 0x92A6_6E2Bu32, data2: 0xC830u16, data3: 0x4149u16,
+    data4: [0x83u8, 0xDFu8, 0x6Fu8, 0xC2u8, 0xBAu8, 0x1Eu8, 0x7Au8, 0x5Bu8],
+}
+pub const IID_ISPOBJECTTOKENCATEGORY: Guid = Guid {
+    data1: 0x2D3D_3845u32, data2: 0x39AFu16, data3: 0x4850u16,
+    data4: [0xBBu8, 0xF9u8, 0x40u8, 0xB4u8, 0x97u8, 0x80u8, 0x01u8, 0x1Du8],
+}
+pub const IID_ISPOBJECTTOKEN: Guid = Guid {
+    data1: 0x1405_6589u32, data2: 0xE16Cu16, data3: 0x11D2u16,
+    data4: [0xBBu8, 0x90u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0xC0u8],
+}
+pub const IID_IENUMSPOBJECTTOKENS: Guid = Guid {
+    data1: 0x06B6_4F9Eu32, data2: 0x7FDAu16, data3: 0x11D2u16,
+    data4: [0xB4u8, 0xF2u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+}
+pub const IID_ISPRESOURCEMANAGER: Guid = Guid {
+    data1: 0x9338_4E18u32, data2: 0x5014u16, data3: 0x43D5u16,
+    data4: [0xADu8, 0xBBu8, 0xA7u8, 0x8Eu8, 0x05u8, 0x59u8, 0x26u8, 0xBDu8],
+}
+pub const IID_ISERVICEPROVIDER: Guid = Guid {
+    data1: 0x6D51_40C1u32, data2: 0x7436u16, data3: 0x11CEu16,
+    data4: [0x80u8, 0x34u8, 0x00u8, 0xAAu8, 0x00u8, 0x60u8, 0x09u8, 0xFAu8],
+}
+pub const IID_ISPNOTIFYSOURCE: Guid = Guid {
+    data1: 0x5EFF_4AEFu32, data2: 0x8487u16, data3: 0x11D2u16,
+    data4: [0x96u8, 0x1Cu8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+}
+pub const IID_ISPEVENTSOURCE: Guid = Guid {
+    data1: 0xBE7A_9CCEu32, data2: 0x5F9Eu16, data3: 0x11D2u16,
+    data4: [0x96u8, 0x0Fu8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+}
+pub const IID_ISPVOICE: Guid = Guid {
+    data1: 0x6C44_DF74u32, data2: 0x72B9u16, data3: 0x4992u16,
+    data4: [0xA1u8, 0xECu8, 0xEFu8, 0x99u8, 0x6Eu8, 0x04u8, 0x22u8, 0xD4u8],
+}
+pub const IID_ISPSTREAMFORMAT: Guid = Guid {
+    data1: 0xBED5_30BEu32, data2: 0x2606u16, data3: 0x4F4Du16,
+    data4: [0xA1u8, 0xC0u8, 0x54u8, 0xC5u8, 0xCDu8, 0xA5u8, 0x56u8, 0x6Fu8],
+}
+pub const IID_ISPAUDIO: Guid = Guid {
+    data1: 0xC05C_768Fu32, data2: 0xFAE8u16, data3: 0x4EC2u16,
+    data4: [0x8Eu8, 0x07u8, 0x33u8, 0x83u8, 0x21u8, 0xC1u8, 0x24u8, 0x52u8],
+}
+pub const IID_ISPMMSYSAUDIO: Guid = Guid {
+    data1: 0x1580_6F6Eu32, data2: 0x1D70u16, data3: 0x4B48u16,
+    data4: [0x98u8, 0xE6u8, 0x3Bu8, 0x1Au8, 0x00u8, 0x75u8, 0x09u8, 0xABu8],
+}
+pub const IID_ISPSTREAM: Guid = Guid {
+    data1: 0x12E3_CCA9u32, data2: 0x7518u16, data3: 0x44C5u16,
+    data4: [0xA5u8, 0xE7u8, 0xBAu8, 0x5Au8, 0x79u8, 0xCBu8, 0x92u8, 0x9Eu8],
+}
+pub const SPDFID_WAVEFORMATEX: Guid = Guid {
+    data1: 0xC31A_DBAEu32, data2: 0x527Fu16, data3: 0x4FF5u16,
+    data4: [0xA2u8, 0x30u8, 0xF6u8, 0x2Bu8, 0xB6u8, 0x1Fu8, 0xF7u8, 0x0Cu8],
+}
+
+pub const SP_DEFAULT_VOICE_CAT_ID: str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+pub const SP_DEFAULT_AUDIO_CAT_ID: str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput"
+pub const SP_DEFAULT_VOICE_TOKEN_ID: str =
+    "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\DefaultVoice"
+pub const SP_DEFAULT_AUDIO_OUT_TOKEN_ID: str =
+    "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput\\Tokens\\DefaultAudioOut"
+
+// ---------------------------------------------------------------------------
+// Hierarchical refcounted DataKey node store
+// ---------------------------------------------------------------------------
+
+/// Value stored inside an `ISpDataKey` node.
+pub enum SpKeyVal {
+    Str(str)
+    Dword(u32)
+    Binary(Vec<u8>)
+}
+
+/// Refcounted node inside `AudioDm1State.sp_nodes`.
+pub struct SpDataKeyNode {
+    pub refs: u32
+    pub values: Map<str, SpKeyVal>
+    pub subkeys: Map<str, u32>
+}
+
+/// `ISpDataKey` / `ISpRegDataKey` COM object state (4 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct SpDataKeyState {
+    pub node_id: u32 = 0u32
+}
+
+/// `ISpObjectToken` COM object state.
+pub struct SpTokenState {
+    pub category_id: str
+    pub token_id: str
+    pub node_id: u32
+}
+
+/// `IEnumSpObjectTokens` COM object state.
+pub struct SpTokenEnumState {
+    pub tokens: Vec<u64>
+    pub index: u64
+}
+
+/// `ISpObjectTokenCategory` COM object state.
+pub struct SpCategoryState {
+    pub id: str
+    pub default_token_id: str
+    pub node_id: u32
+}
+
+/// Allocate an empty `SpDataKeyNode` with `refs = 1`, or `0` on ID exhaustion.
+pub fn sp_node_alloc(mut st: AudioDm1State) -> u32 {
+    let nid = alloc_id(mut st)
+    if nid == 0u32 { return 0u32 }
+    st.sp_nodes.insert(nid, SpDataKeyNode { refs: 1u32, values: Map.new(), subkeys: Map.new() })
+    nid
+}
+
+/// Increment the reference count of `node_id`.
+pub fn sp_node_retain(mut st: AudioDm1State, node_id: u32) {
+    if node_id == 0u32 { return }
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return }
+    if node.refs < 0xFFFF_FFFFu32 { node.refs += 1u32 }
+    st.sp_nodes.insert(node_id, move node)
+}
+
+/// Decrement `node_id`'s reference count; when it reaches `0`, remove the node
+/// and iteratively release all child subkey references.
+pub fn sp_node_release(mut st: AudioDm1State, node_id: u32) {
+    if node_id == 0u32 { return }
+    let stack: Vec<u32> = [node_id]
+    while stack.len() > 0u64 {
+        let .Ok(cur) = (try stack.pop()) else { break }
+        if cur == 0u32 { continue }
+        let .Some(node) = st.sp_nodes.remove(cur) else { continue }
+        if node.refs > 1u32 {
+            node.refs -= 1u32
+            st.sp_nodes.insert(cur, move node)
+        } else {
+            for sk in node.subkeys.keys_view() {
+                if node.subkeys.get_cloned(sk) is .Some(cid) {
+                    stack.push(cid)
+                }
+            }
+        }
+    }
+}
+
+priv fn sp_node_set_str_val(mut st: AudioDm1State, node_id: u32, key: str, val: str) {
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return }
+    node.values.insert(key.clone(), .Str(val.clone()))
+    st.sp_nodes.insert(node_id, move node)
+}
+
+/// Build the default builtin voice `SpDataKeyNode` (`refs = 1`).
+pub fn sp_build_default_voice_node(mut st: AudioDm1State) -> u32 {
+    let root = sp_node_alloc(mut st)
+    if root == 0u32 { return 0u32 }
+    sp_node_set_str_val(mut st, root, "", "Microsoft Builtin Voice")
+    sp_node_set_str_val(mut st, root, "CLSID", "{96749377-3391-11D2-9EE3-00C04F797396}")
+    let attrs = sp_node_alloc(mut st)
+    if attrs == 0u32 {
+        sp_node_release(mut st, root)
+        return 0u32
+    }
+    sp_node_set_str_val(mut st, attrs, "Name", "Microsoft Builtin Voice")
+    sp_node_set_str_val(mut st, attrs, "Language", "409")
+    sp_node_set_str_val(mut st, attrs, "Gender", "Female")
+    sp_node_set_str_val(mut st, attrs, "Vendor", "Microsoft")
+    if st.sp_nodes.remove(root) is .Some(rnode) {
+        rnode.subkeys.insert("Attributes", attrs)
+        st.sp_nodes.insert(root, move rnode)
+    }
+    root
+}
+
+/// Build the default audio-output `SpDataKeyNode` (`refs = 1`).
+pub fn sp_build_default_audio_out_node(mut st: AudioDm1State) -> u32 {
+    let root = sp_node_alloc(mut st)
+    if root == 0u32 { return 0u32 }
+    sp_node_set_str_val(mut st, root, "", "Default Audio Output")
+    sp_node_set_str_val(mut st, root, "CLSID", "{A8C680EB-3D32-11D2-9EE7-00C04F797396}")
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Object constructors (take ownership of one reference on `node_id`)
+// ---------------------------------------------------------------------------
+
+/// Allocate an `ISpDataKey` COM object consuming one reference on `node_id`.
+pub fn sp_alloc_datakey(
+    mut st: AudioDm1State,
+    node_id: u32,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if node_id == 0u32 { return .None }
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_DATAKEY, [VTBL_IDX_SP_DATAKEY]) else {
+        sp_node_release(mut st, node_id)
+        return .None
+    }
+    st.sp_datakeys.insert(id, SpDataKeyState { node_id })
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+/// Allocate an `ISpObjectToken` COM object consuming one reference on `node_id`.
+pub fn sp_alloc_token(
+    mut st: AudioDm1State,
+    cat_id: str,
+    tok_id: str,
+    node_id: u32,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    if node_id == 0u32 { return .None }
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_TOKEN, [VTBL_IDX_SP_TOKEN]) else {
+        sp_node_release(mut st, node_id)
+        return .None
+    }
+    st.sp_tokens.insert(id, SpTokenState { category_id: cat_id.clone(), token_id: tok_id.clone(), node_id })
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+/// Allocate an `IEnumSpObjectTokens` COM object consuming ownership of `tokens`.
+pub fn sp_alloc_token_enum(
+    mut st: AudioDm1State,
+    move tokens: Vec<u64>,
+    index: u64,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_ENUM, [VTBL_IDX_SP_ENUM]) else {
+        for tv in tokens {
+            if tv != 0u64 { com_release_any(mut st, tv) }
+        }
+        return .None
+    }
+    st.sp_enums.insert(id, SpTokenEnumState { tokens: move tokens, index })
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+/// Allocate an `ISpObjectTokenCategory` COM object.
+pub fn sp_alloc_category(
+    mut st: AudioDm1State,
+    cat_id: str,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let node_id = sp_node_alloc(mut st)
+    if node_id == 0u32 { return .None }
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_CATEGORY, [VTBL_IDX_SP_CATEGORY]) else {
+        sp_node_release(mut st, node_id)
+        return .None
+    }
+    let default_tok = if contains_ascii_ci(cat_id, "audiooutput") {
+        SP_DEFAULT_AUDIO_OUT_TOKEN_ID
+    } else {
+        SP_DEFAULT_VOICE_TOKEN_ID
+    }
+    st.sp_categories.insert(
+        id,
+        SpCategoryState { id: cat_id.clone(), default_token_id: default_tok, node_id },
+    )
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+// ---------------------------------------------------------------------------
+// Shared `ISpDataKey` node operations (slots 3..15)
+// ---------------------------------------------------------------------------
+
+priv fn rd_opt_key(name_va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { "" } else { guest_rd_wstr_opt(name_va) ?? "" }
+}
+
+priv fn node_set_data(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    cb: u32,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cb > 0u32 && data_va == 0u64 { return E_POINTER }
+    let k = rd_opt_key(name_va)
+    let bytes: Vec<u8> = if cb == 0u32 {
+        []
+    } else {
+        let .Some(b) = guest_rd_bytes(data_va, cb.to_u64()) else { return E_POINTER }
+        move b
+    }
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return E_FAIL }
+    node.values.insert(move k, .Binary(move bytes))
+    st.sp_nodes.insert(node_id, move node)
+    S_OK
+}
+
+priv fn node_get_data(
+    st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    pcb_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_va == 0u64 { return E_POINTER }
+    let .Some(cap_u32) = guest_rd_u32(pcb_va) else { return E_POINTER }
+    let k = rd_opt_key(name_va)
+    let .Some(node) = st.sp_nodes.get_view(node_id) else { return SPERR_NOT_FOUND }
+    let .Some(val) = node.values.get_view(k) else { return SPERR_NOT_FOUND }
+    let .Binary(b) = val else { return SPERR_NOT_FOUND }
+    let blen = b.len()
+    let _ = guest_wr_u32(pcb_va, clamp_u64_to_u32(blen))
+    if data_va != 0u64 {
+        if cap_u32.to_u64() < blen { return E_INVALIDARG }
+        if !guest_wr_bytes(data_va, b.view_of()) { return E_POINTER }
+    }
+    S_OK
+}
+
+priv fn node_set_string(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if val_va == 0u64 { return E_POINTER }
+    let .Some(v) = guest_rd_wstr_opt(val_va) else { return E_POINTER }
+    let k = rd_opt_key(name_va)
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return E_FAIL }
+    node.values.insert(move k, .Str(move v))
+    st.sp_nodes.insert(node_id, move node)
+    S_OK
+}
+
+priv fn node_get_str_cloned(st: AudioDm1State, node_id: u32, key: str) -> Option<str> {
+    let .Some(node) = st.sp_nodes.get_view(node_id) else { return .None }
+    let .Some(val) = node.values.get_view(key) else { return .None }
+    match val {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn node_get_string(
+    st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let k = rd_opt_key(name_va)
+    let .Some(s) = node_get_str_cloned(st, node_id, k) else { return SPERR_NOT_FOUND }
+    let mem = co_alloc_wide_str(s)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn node_set_dword(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    val: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let k = rd_opt_key(name_va)
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return E_FAIL }
+    node.values.insert(move k, .Dword(val))
+    st.sp_nodes.insert(node_id, move node)
+    S_OK
+}
+
+priv fn node_get_dword(
+    st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let k = rd_opt_key(name_va)
+    let .Some(node) = st.sp_nodes.get_view(node_id) else { return SPERR_NOT_FOUND }
+    let .Some(val) = node.values.get_view(k) else { return SPERR_NOT_FOUND }
+    match val {
+        .Dword(v) => {
+            let _ = guest_wr_u32(out_va, v)
+            S_OK
+        }
+        _ => SPERR_NOT_FOUND
+    }
+}
+
+priv fn node_open_key(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(k) = guest_rd_wstr_opt(name_va) else { return E_INVALIDARG }
+    let sub_id = match st.sp_nodes.get_view(node_id) {
+        .Some(node) => node.subkeys.get_cloned(k) ?? 0u32
+        .None => 0u32
+    }
+    if sub_id == 0u32 { return SPERR_NOT_FOUND }
+    sp_node_retain(mut st, sub_id)
+    let .Some((_, dk_va)) = sp_alloc_datakey(mut st, sub_id) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, dk_va)
+    S_OK
+}
+
+priv fn node_create_key(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(k) = guest_rd_wstr_opt(name_va) else { return E_INVALIDARG }
+    let existing = match st.sp_nodes.get_view(node_id) {
+        .Some(node) => node.subkeys.get_cloned(k) ?? 0u32
+        .None => return E_FAIL
+    }
+    let sub_id = if existing != 0u32 {
+        sp_node_retain(mut st, existing)
+        existing
+    } else {
+        let fresh = sp_node_alloc(mut st)
+        if fresh == 0u32 { return E_OUTOFMEMORY }
+        let .Some(pnode) = st.sp_nodes.remove(node_id) else {
+            sp_node_release(mut st, fresh)
+            return E_FAIL
+        }
+        pnode.subkeys.insert(move k, fresh)
+        st.sp_nodes.insert(node_id, move pnode)
+        sp_node_retain(mut st, fresh)
+        fresh
+    }
+    let .Some((_, dk_va)) = sp_alloc_datakey(mut st, sub_id) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, dk_va)
+    S_OK
+}
+
+priv fn node_delete_key(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return E_INVALIDARG }
+    let .Some(k) = guest_rd_wstr_opt(name_va) else { return E_INVALIDARG }
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return SPERR_NOT_FOUND }
+    let removed = node.subkeys.remove(k)
+    st.sp_nodes.insert(node_id, move node)
+    match removed {
+        .Some(cid) => {
+            sp_node_release(mut st, cid)
+            S_OK
+        }
+        .None => SPERR_NOT_FOUND
+    }
+}
+
+priv fn node_delete_value(
+    mut st: AudioDm1State,
+    node_id: u32,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let k = rd_opt_key(name_va)
+    let .Some(node) = st.sp_nodes.remove(node_id) else { return SPERR_NOT_FOUND }
+    let removed = node.values.remove(k)
+    st.sp_nodes.insert(node_id, move node)
+    if removed.is_some() { S_OK } else { SPERR_NOT_FOUND }
+}
+
+priv fn node_enum_keys(
+    st: AudioDm1State,
+    node_id: u32,
+    idx: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let keys: Vec<str> = []
+    if st.sp_nodes.get_view(node_id) is .Some(node) {
+        for sk in node.subkeys.keys_view() { keys.push(sk.clone()) }
+    }
+    sort_strings_asc(mut keys)
+    let i = idx.to_u64()
+    if i >= keys.len() { return SPERR_NO_MORE_ITEMS }
+    let mem = co_alloc_wide_str(keys[i])
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn node_enum_values(
+    st: AudioDm1State,
+    node_id: u32,
+    idx: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if out_va == 0u64 { return E_POINTER }
+    write_null_out(out_va)
+    let keys: Vec<str> = []
+    if st.sp_nodes.get_view(node_id) is .Some(node) {
+        for vk in node.values.keys_view() { keys.push(vk.clone()) }
+    }
+    sort_strings_asc(mut keys)
+    let i = idx.to_u64()
+    if i >= keys.len() { return SPERR_NO_MORE_ITEMS }
+    let mem = co_alloc_wide_str(keys[i])
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn dispatch_node_slot(
+    mut st: AudioDm1State,
+    node_id: u32,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        3u64 => node_set_data(mut st, node_id, a.rdx, a.u32_arg(2u64), a.r9)
+        4u64 => node_get_data(st, node_id, a.rdx, a.r8, a.r9)
+        5u64 => node_set_string(mut st, node_id, a.rdx, a.r8)
+        6u64 => node_get_string(st, node_id, a.rdx, a.r8)
+        7u64 => node_set_dword(mut st, node_id, a.rdx, a.u32_arg(2u64))
+        8u64 => node_get_dword(st, node_id, a.rdx, a.r8)
+        9u64 => node_open_key(mut st, node_id, a.rdx, a.r8)
+        10u64 => node_create_key(mut st, node_id, a.rdx, a.r8)
+        11u64 => node_delete_key(mut st, node_id, a.rdx)
+        12u64 => node_delete_value(mut st, node_id, a.rdx)
+        13u64 => node_enum_keys(st, node_id, a.u32_arg(1u64), a.r8)
+        14u64 => node_enum_values(st, node_id, a.u32_arg(1u64), a.r8)
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn token_matches_query(st: AudioDm1State, node_id: u32, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return true }
+    let attrs_id = match st.sp_nodes.get_view(node_id) {
+        .Some(node) => node.subkeys.get_cloned("Attributes") ?? 0u32
+        .None => 0u32
+    }
+    if attrs_id == 0u32 { return false }
+    let .Some(attrs) = st.sp_nodes.get_view(attrs_id) else { return false }
+    let clauses = split_byte(trimmed, ';')
+    for i in 0u64..clauses.len() {
+        let clause = clauses[i].trim()
+        if clause.is_empty() { continue }
+        match split_once_byte(clause, '=') {
+            .Some((raw_k, raw_v)) => {
+                let k = raw_k.trim()
+                let v = ascii_to_lower(raw_v.trim())
+                let .Some(val) = attrs.values.get_view(k) else { return false }
+                match val {
+                    .Str(actual) => {
+                        let actual_s = actual.clone()
+                        if ascii_to_lower(actual_s) != v { return false }
+                    }
+                    _ => return false
+                }
+            }
+            .None => {
+                if !attrs.values.contains(clause) { return false }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `ISpDataKey` / `ISpRegDataKey` dispatch (16 slots)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_sp_datakey(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_DATAKEY { return hr_to_rax(E_POINTER) }
+    let .Some(dk) = st.sp_datakeys.get_cloned(id) else { return hr_to_rax(E_POINTER) }
+    if slot >= 3u64 && slot <= 14u64 {
+        return hr_to_rax(dispatch_node_slot(mut st, dk.node_id, slot, a))
+    }
+    if slot == 15u64 { return hr_to_rax(S_OK) }
+    hr_to_rax(E_NOTIMPL)
+}
+
+// ---------------------------------------------------------------------------
+// `ISpObjectToken` dispatch (25 slots)
+// ---------------------------------------------------------------------------
+
+priv fn tok_node_id(st: AudioDm1State, id: u32) -> u32 {
+    match st.sp_tokens.get_view(id) {
+        .Some(tk) => tk.node_id
+        .None => 0u32
+    }
+}
+
+pub fn dispatch_sp_token(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 19u64 {
+        write_null_out(a.arg(5u64))
+        return hr_to_rax(E_NOTIMPL)
+    }
+    if slot == 20u64 { return hr_to_rax(E_NOTIMPL) }
+    if slot == 21u64 { return hr_to_rax(S_OK) }
+    if slot == 22u64 {
+        let out_va = a.arg(5u64)
+        if out_va == 0u64 { return hr_to_rax(E_POINTER) }
+        let _ = guest_wr_i32(out_va, WIN_FALSE)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 23u64 { return hr_to_rax(E_NOTIMPL) }
+    if slot == 16u64 || slot == 17u64 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.rdx)
+    }
+    if slot == 18u64 {
+        let ppv = a.arg(4u64)
+        if ppv == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(ppv)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_TOKEN { return hr_to_rax(E_POINTER) }
+    let nid = tok_node_id(st, id)
+    if slot >= 3u64 && slot <= 14u64 {
+        return hr_to_rax(dispatch_node_slot(mut st, nid, slot, a))
+    }
+    match slot {
+        15u64 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(new_tok) = guest_rd_wstr_opt(a.r8) else { return hr_to_rax(E_POINTER) }
+            let new_cat: Option<str> = if a.rdx != 0u64 { guest_rd_wstr_opt(a.rdx) } else { .None }
+            let .Some(tk) = st.sp_tokens.remove(id) else { return hr_to_rax(E_POINTER) }
+            if !tk.token_id.is_empty() {
+                st.sp_tokens.insert(id, move tk)
+                return hr_to_rax(SPERR_ALREADY_INITIALIZED)
+            }
+            tk.token_id = move new_tok
+            if new_cat is .Some(c) { tk.category_id = move c }
+            st.sp_tokens.insert(id, move tk)
+            hr_to_rax(S_OK)
+        }
+        16u64 => {
+            let tid = match st.sp_tokens.get_view(id) {
+                .Some(tk) => tk.token_id.clone()
+                .None => ""
+            }
+            if tid.is_empty() { return hr_to_rax(SPERR_UNINITIALIZED) }
+            let mem = co_alloc_wide_str(tid)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        17u64 => {
+            let cid = match st.sp_tokens.get_view(id) {
+                .Some(tk) => tk.category_id.clone()
+                .None => ""
+            }
+            let .Some((_, cat_va)) = sp_alloc_category(mut st, cid) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.rdx, cat_va)
+            hr_to_rax(S_OK)
+        }
+        18u64 => {
+            let outer = a.rdx
+            let riid_va = a.r9
+            let ppv = a.arg(4u64)
+            let .Some(clsid_str) = node_get_str_cloned(st, nid, "CLSID") else {
+                return hr_to_rax(SPERR_NOT_FOUND)
+            }
+            let .Some(clsid) = Guid.parse_str(clsid_str) else { return hr_to_rax(E_FAIL) }
+            let .Some(iid) = guest_rd_guid(riid_va) else { return hr_to_rax(E_POINTER) }
+            if outer != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            hr_to_rax(sapi_create_object(mut st, clsid, iid, ppv))
+        }
+        24u64 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let q = rd_opt_key(a.rdx)
+            let matched = token_matches_query(st, nid, q)
+            let _ = guest_wr_i32(a.r8, if matched { WIN_TRUE } else { WIN_FALSE })
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IEnumSpObjectTokens` dispatch (9 slots)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_sp_enum(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 6u64 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.rdx)
+    }
+    if slot == 7u64 {
+        if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_ENUM { return hr_to_rax(E_POINTER) }
+    match slot {
+        3u64 => {
+            let celt = a.u32_arg(1u64)
+            let pelt = a.r8
+            let fetched = a.r9
+            if celt > 0u32 && pelt == 0u64 { return hr_to_rax(E_POINTER) }
+            if fetched == 0u64 && celt > 1u32 { return hr_to_rax(E_INVALIDARG) }
+            let .Some(es) = st.sp_enums.remove(id) else { return hr_to_rax(E_POINTER) }
+            let raw_ptrs: Vec<u64> = []
+            while raw_ptrs.len() < celt.to_u64() && es.index < es.tokens.len() {
+                raw_ptrs.push(es.tokens[es.index])
+                es.index += 1u64
+            }
+            st.sp_enums.insert(id, move es)
+            let count = raw_ptrs.len()
+            for i in 0u64..count {
+                let p = raw_ptrs[i]
+                com_add_ref_any(mut st, p)
+                let _ = guest_wr_u64(pelt + i * 8u64, p)
+            }
+            if fetched != 0u64 { let _ = guest_wr_u32(fetched, clamp_u64_to_u32(count)) }
+            hr_to_rax(if count < celt.to_u64() { S_FALSE } else { S_OK })
+        }
+        4u64 => {
+            let celt = a.u32_arg(1u64).to_u64()
+            let .Some(es) = st.sp_enums.remove(id) else { return hr_to_rax(E_POINTER) }
+            let target = sat_add_u64(es.index, celt)
+            let hr = if target > es.tokens.len() {
+                es.index = es.tokens.len()
+                S_FALSE
+            } else {
+                es.index = target
+                S_OK
+            }
+            st.sp_enums.insert(id, move es)
+            hr_to_rax(hr)
+        }
+        5u64 => {
+            let .Some(es) = st.sp_enums.remove(id) else { return hr_to_rax(E_POINTER) }
+            es.index = 0u64
+            st.sp_enums.insert(id, move es)
+            hr_to_rax(S_OK)
+        }
+        6u64 => {
+            let raw_ptrs: Vec<u64> = []
+            let pos: u64 = 0u64
+            if st.sp_enums.get_view(id) is .Some(es) {
+                pos = es.index
+                for i in 0u64..es.tokens.len() {
+                    let p = es.tokens[i]
+                    if p != 0u64 { raw_ptrs.push(p) }
+                }
+            }
+            for i in 0u64..raw_ptrs.len() {
+                com_add_ref_any(mut st, raw_ptrs[i])
+            }
+            let .Some((_, cloned_va)) = sp_alloc_token_enum(mut st, move raw_ptrs, pos) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.rdx, cloned_va)
+            hr_to_rax(S_OK)
+        }
+        7u64 => {
+            let idx = a.u32_arg(1u64).to_u64()
+            let raw = match st.sp_enums.get_view(id) {
+                .Some(es) => if idx < es.tokens.len() { es.tokens[idx] } else { 0u64 }
+                .None => 0u64
+            }
+            if raw == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            com_add_ref_any(mut st, raw)
+            let _ = guest_wr_u64(a.r8, raw)
+            hr_to_rax(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let n = match st.sp_enums.get_view(id) {
+                .Some(es) => es.tokens.len()
+                .None => 0u64
+            }
+            let _ = guest_wr_u32(a.rdx, clamp_u64_to_u32(n))
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ISpObjectTokenCategory` dispatch (21 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cat_node_id(st: AudioDm1State, id: u32) -> u32 {
+    match st.sp_categories.get_view(id) {
+        .Some(c) => c.node_id
+        .None => 0u32
+    }
+}
+
+pub fn dispatch_sp_category(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 16u64 || slot == 20u64 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.rdx)
+    }
+    if slot == 17u64 {
+        if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r8)
+    }
+    if slot == 18u64 {
+        if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.r9)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_CATEGORY { return hr_to_rax(E_POINTER) }
+    let nid = cat_node_id(st, id)
+    if slot >= 3u64 && slot <= 14u64 {
+        return hr_to_rax(dispatch_node_slot(mut st, nid, slot, a))
+    }
+    match slot {
+        15u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(new_id) = guest_rd_wstr_opt(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(cat) = st.sp_categories.remove(id) else { return hr_to_rax(E_POINTER) }
+            if !cat.id.is_empty() {
+                st.sp_categories.insert(id, move cat)
+                return hr_to_rax(SPERR_ALREADY_INITIALIZED)
+            }
+            cat.default_token_id = if contains_ascii_ci(new_id, "audiooutput") {
+                SP_DEFAULT_AUDIO_OUT_TOKEN_ID
+            } else {
+                SP_DEFAULT_VOICE_TOKEN_ID
+            }
+            cat.id = move new_id
+            st.sp_categories.insert(id, move cat)
+            hr_to_rax(S_OK)
+        }
+        16u64 => {
+            let cid = match st.sp_categories.get_view(id) {
+                .Some(cat) => cat.id.clone()
+                .None => ""
+            }
+            if cid.is_empty() { return hr_to_rax(SPERR_UNINITIALIZED) }
+            let mem = co_alloc_wide_str(cid)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        17u64 => {
+            sp_node_retain(mut st, nid)
+            let .Some((_, dk_va)) = sp_alloc_datakey(mut st, nid) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.r8, dk_va)
+            hr_to_rax(S_OK)
+        }
+        18u64 => {
+            let cid = match st.sp_categories.get_view(id) {
+                .Some(cat) => cat.id.clone()
+                .None => ""
+            }
+            let req = rd_opt_key(a.rdx)
+            let is_audio_out = contains_ascii_ci(cid, "audiooutput")
+            let tok_id = if is_audio_out { SP_DEFAULT_AUDIO_OUT_TOKEN_ID } else { SP_DEFAULT_VOICE_TOKEN_ID }
+            let cand_node = if is_audio_out {
+                sp_build_default_audio_out_node(mut st)
+            } else {
+                sp_build_default_voice_node(mut st)
+            }
+            let list: Vec<u64> = []
+            if cand_node != 0u32 {
+                if token_matches_query(st, cand_node, req) {
+                    if sp_alloc_token(mut st, cid, tok_id, cand_node) is .Some((_, tva)) {
+                        list.push(tva)
+                    }
+                } else {
+                    sp_node_release(mut st, cand_node)
+                }
+            }
+            let .Some((_, ev_va)) = sp_alloc_token_enum(mut st, move list, 0u64) else {
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.r9, ev_va)
+            hr_to_rax(S_OK)
+        }
+        19u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(tok_id) = guest_rd_wstr_opt(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(cat) = st.sp_categories.remove(id) else { return hr_to_rax(E_POINTER) }
+            cat.default_token_id = move tok_id
+            st.sp_categories.insert(id, move cat)
+            hr_to_rax(S_OK)
+        }
+        20u64 => {
+            let tid = match st.sp_categories.get_view(id) {
+                .Some(cat) => cat.default_token_id.clone()
+                .None => ""
+            }
+            let mem = co_alloc_wide_str(tid)
+            if mem == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, mem)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

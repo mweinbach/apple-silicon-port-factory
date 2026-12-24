@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 include/msacmdrv.h, include/mmreg.h,
+// dlls/{imaadp32,msadp32,msg711,msgsm32,l3codeca}.acm/,
+// dlls/imaadp32.acm/imaadp32.c, and dlls/msadp32.acm/msadp32.c (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/imaadp32_acm/acm_drv.rs and
+// crates/win32-rt/src/misc/msacm32/codecs.rs.
+
+/// Shared ACM driver ABI constants, packed Win64 struct readers/writers,
+/// standard `DRV_*`/`ACMDM_*` dispatch helpers, and pure-Blood IMA-ADPCM and
+/// MS-ADPCM codec kernels used by `imaadp32_acm.dll`, `msadp32_acm.dll`, and
+/// `msgsm32_acm.dll`.
+namespace win32_t3_audio_dm_1
+
+// ---------------------------------------------------------------------------
+// Standard installable driver messages (mmsystem.h / mmddk.h)
+// ---------------------------------------------------------------------------
+
+pub const DRV_LOAD: u32 = 0x0001u32
+pub const DRV_ENABLE: u32 = 0x0002u32
+pub const DRV_OPEN: u32 = 0x0003u32
+pub const DRV_CLOSE: u32 = 0x0004u32
+pub const DRV_DISABLE: u32 = 0x0005u32
+pub const DRV_FREE: u32 = 0x0006u32
+pub const DRV_CONFIGURE: u32 = 0x0007u32
+pub const DRV_QUERYCONFIGURE: u32 = 0x0008u32
+pub const DRV_INSTALL: u32 = 0x0009u32
+pub const DRV_REMOVE: u32 = 0x000Au32
+pub const DRV_EXITSESSION: u32 = 0x000Bu32
+pub const DRV_POWER: u32 = 0x000Fu32
+pub const DRV_USER: u32 = 0x4000u32
+
+pub const DRVCNF_OK: i64 = 1i64
+pub const DRVCNF_RESTART: i64 = 2i64
+
+// ---------------------------------------------------------------------------
+// ACM driver messages (msacm.h / msacmdrv.h)
+// ---------------------------------------------------------------------------
+
+pub const ACMDM_BASE: u32 = 0x6000u32
+pub const ACMDM_DRIVER_NOTIFY: u32 = 0x6001u32
+pub const ACMDM_DRIVER_DETAILS: u32 = 0x600Au32
+pub const ACMDM_DRIVER_ABOUT: u32 = 0x600Bu32
+pub const ACMDM_HARDWARE_WAVE_CAPS_INPUT: u32 = 0x6014u32
+pub const ACMDM_HARDWARE_WAVE_CAPS_OUTPUT: u32 = 0x6015u32
+pub const ACMDM_FORMATTAG_DETAILS: u32 = 0x6019u32
+pub const ACMDM_FORMAT_DETAILS: u32 = 0x601Au32
+pub const ACMDM_FORMAT_SUGGEST: u32 = 0x601Bu32
+pub const ACMDM_FILTERTAG_DETAILS: u32 = 0x6032u32
+pub const ACMDM_FILTER_DETAILS: u32 = 0x6033u32
+pub const ACMDM_STREAM_OPEN: u32 = 0x604Cu32
+pub const ACMDM_STREAM_CLOSE: u32 = 0x604Du32
+pub const ACMDM_STREAM_SIZE: u32 = 0x604Eu32
+pub const ACMDM_STREAM_CONVERT: u32 = 0x604Fu32
+pub const ACMDM_STREAM_RESET: u32 = 0x6050u32
+pub const ACMDM_STREAM_PREPARE: u32 = 0x6051u32
+pub const ACMDM_STREAM_UNPREPARE: u32 = 0x6052u32
+
+// ---------------------------------------------------------------------------
+// MMRESULT, flags, wave format tags, IDs, and struct sizes
+// ---------------------------------------------------------------------------
+
+pub const MMSYSERR_NOERROR: u32 = 0u32
+pub const MMSYSERR_INVALHANDLE: u32 = 5u32
+pub const MMSYSERR_NOMEM: u32 = 7u32
+pub const MMSYSERR_NOTSUPPORTED: u32 = 8u32
+pub const MMSYSERR_INVALPARAM: u32 = 11u32
+pub const ACMERR_NOTPOSSIBLE: u32 = 512u32
+
+pub const ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC: u32 = 0x6364_7561u32 // "audc" LE
+pub const ACMDRIVERDETAILS_FCCCOMP_UNDEFINED: u32 = 0u32
+pub const ACMDRIVERDETAILS_SUPPORTF_CODEC: u32 = 0x0000_0001u32
+
+pub const ACM_FORMATTAGDETAILSF_INDEX: u32 = 0u32
+pub const ACM_FORMATTAGDETAILSF_FORMATTAG: u32 = 1u32
+pub const ACM_FORMATTAGDETAILSF_LARGESTSIZE: u32 = 2u32
+
+pub const ACM_FORMATDETAILSF_INDEX: u32 = 0u32
+pub const ACM_FORMATDETAILSF_FORMAT: u32 = 1u32
+
+pub const ACM_FORMATSUGGESTF_WFORMATTAG: u32 = 0x0001_0000u32
+pub const ACM_FORMATSUGGESTF_NCHANNELS: u32 = 0x0002_0000u32
+pub const ACM_FORMATSUGGESTF_NSAMPLESPERSEC: u32 = 0x0004_0000u32
+pub const ACM_FORMATSUGGESTF_WBITSPERSAMPLE: u32 = 0x0008_0000u32
+
+pub const ACM_STREAMOPENF_QUERY: u32 = 0x0000_0001u32
+pub const ACM_STREAMOPENF_ASYNC: u32 = 0x0000_0002u32
+
+pub const ACM_STREAMSIZEF_SOURCE: u32 = 0x0000_0000u32
+pub const ACM_STREAMSIZEF_DESTINATION: u32 = 0x0000_0001u32
+pub const ACM_STREAMSIZEF_QUERYMASK: u32 = 0x0000_000Fu32
+
+pub const ACM_STREAMCONVERTF_BLOCKALIGN: u32 = 0x0000_0004u32
+pub const ACM_STREAMCONVERTF_START: u32 = 0x0000_0010u32
+
+pub const WAVE_FORMAT_UNKNOWN: u16 = 0x0000u16
+pub const WAVE_FORMAT_PCM: u16 = 0x0001u16
+pub const WAVE_FORMAT_ADPCM: u16 = 0x0002u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003u16
+pub const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011u16
+pub const WAVE_FORMAT_GSM610: u16 = 0x0031u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+pub const MM_MICROSOFT: u16 = 0x0001u16
+pub const MM_MSFT_ACM_MSADPCM: u16 = 0x0021u16
+pub const MM_MSFT_ACM_IMAADPCM: u16 = 0x0022u16
+pub const MM_MSFT_ACM_GSM610: u16 = 0x0024u16
+
+pub const PCM_WFX_SIZE: u32 = 16u32
+pub const WFX_SIZE: u32 = 18u32
+pub const IMA_WFX_SIZE: u32 = 20u32
+pub const GSM610_WFX_SIZE: u32 = 20u32
+pub const MSADPCM_WFX_SIZE: u32 = 50u32
+pub const ACM_DRIVER_DETAILS_W_SIZE: u64 = 1804u64
+
+pub const ACM_CODEC_IMA: u8 = 1u8
+pub const ACM_CODEC_MS: u8 = 2u8
+pub const ACM_CODEC_GSM: u8 = 3u8
+
+/// Standard `(channels, bits, rate)` descriptor (8 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AcmStdFmt {
+    pub channels: u16
+    pub bits: u16
+    pub rate: u32
+}
+
+/// Standard 16 PCM formats shared by `imaadp32.acm` and `msadp32.acm`.
+pub const ADPCM_PCM_FORMATS: [AcmStdFmt; 16] = [
+    AcmStdFmt { channels: 1u16, bits: 8u16, rate: 8000u32 },
+    AcmStdFmt { channels: 2u16, bits: 8u16, rate: 8000u32 },
+    AcmStdFmt { channels: 1u16, bits: 16u16, rate: 8000u32 },
+    AcmStdFmt { channels: 2u16, bits: 16u16, rate: 8000u32 },
+    AcmStdFmt { channels: 1u16, bits: 8u16, rate: 11025u32 },
+    AcmStdFmt { channels: 2u16, bits: 8u16, rate: 11025u32 },
+    AcmStdFmt { channels: 1u16, bits: 16u16, rate: 11025u32 },
+    AcmStdFmt { channels: 2u16, bits: 16u16, rate: 11025u32 },
+    AcmStdFmt { channels: 1u16, bits: 8u16, rate: 22050u32 },
+    AcmStdFmt { channels: 2u16, bits: 8u16, rate: 22050u32 },
+    AcmStdFmt { channels: 1u16, bits: 16u16, rate: 22050u32 },
+    AcmStdFmt { channels: 2u16, bits: 16u16, rate: 22050u32 },
+    AcmStdFmt { channels: 1u16, bits: 8u16, rate: 44100u32 },
+    AcmStdFmt { channels: 2u16, bits: 8u16, rate: 44100u32 },
+    AcmStdFmt { channels: 1u16, bits: 16u16, rate: 44100u32 },
+    AcmStdFmt { channels: 2u16, bits: 16u16, rate: 44100u32 },
+]
+
+/// Standard 8 4-bit ADPCM formats shared by `imaadp32.acm` and `msadp32.acm`.
+pub const ADPCM_4BIT_FORMATS: [AcmStdFmt; 8] = [
+    AcmStdFmt { channels: 1u16, bits: 4u16, rate: 8000u32 },
+    AcmStdFmt { channels: 2u16, bits: 4u16, rate: 8000u32 },
+    AcmStdFmt { channels: 1u16, bits: 4u16, rate: 11025u32 },
+    AcmStdFmt { channels: 2u16, bits: 4u16, rate: 11025u32 },
+    AcmStdFmt { channels: 1u16, bits: 4u16, rate: 22050u32 },
+    AcmStdFmt { channels: 2u16, bits: 4u16, rate: 22050u32 },
+    AcmStdFmt { channels: 1u16, bits: 4u16, rate: 44100u32 },
+    AcmStdFmt { channels: 2u16, bits: 4u16, rate: 44100u32 },
+]
+
+/// Standard 7-entry MS-ADPCM predictor coefficient pairs `(iCoef1, iCoef2)`.
+pub const MSADPCM_DEFAULT_COEF1: [i16; 7] = [256i16, 512i16, 0i16, 192i16, 240i16, 460i16, 392i16]
+pub const MSADPCM_DEFAULT_COEF2: [i16; 7] = [0i16, -256i16, 0i16, 64i16, 0i16, -208i16, -232i16]
+
+priv const MS_DELTA: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614,
+    768, 614, 512, 409, 307, 230, 230, 230,
+]
+
+priv const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14,
+    16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411,
+    1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+    7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+]
+
+priv const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+/// Parsed format description cached on an open ACM driver stream (20 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct AcmFormatDesc {
+    pub format_tag: u16 = 0u16
+    pub channels: u16 = 0u16
+    pub sample_rate: u32 = 0u32
+    pub block_align: u16 = 0u16
+    pub bits_per_sample: u16 = 0u16
+    pub samples_per_block: u16 = 0u16
+}
+
+/// Owned per-stream state for `imaadp32_acm`, `msadp32_acm`, and `msgsm32_acm`.
+pub struct AcmStreamEntry {
+    pub codec: u8
+    pub src: AcmFormatDesc
+    pub dst: AcmFormatDesc
+    pub min_src_block: u32
+    pub ima_step_l: i32
+    pub ima_step_r: i32
+    pub ms_coef1: Vec<i16>
+    pub ms_coef2: Vec<i16>
+    pub gsm: Option<GsmCodecState>
+}
+
+/// `ACMDRVSTREAMINSTANCE` fields read from guest memory (32 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct AcmStreamInst {
+    pub pwfx_src: u64 = 0u64
+    pub pwfx_dst: u64 = 0u64
+    pub fdw_open: u32 = 0u32
+    pub dw_driver: u64 = 0u64
+}
+
+/// `ACMDRVFORMATSUGGEST` fields read from guest memory (32 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct AcmFormatSuggest {
+    pub fdw_suggest: u32 = 0u32
+    pub pwfx_src: u64 = 0u64
+    pub cbwfx_src: u32 = 0u32
+    pub pwfx_dst: u64 = 0u64
+    pub cbwfx_dst: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Packed Win64 ACM struct readers / writers
+// ---------------------------------------------------------------------------
+
+pub fn acm_read_wfx_safe(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = guest_rd_bytes(va, 16u64) else { return .None }
+    let tag = rd_le_u16(b.view_of(), 0u64)
+    let cb_size = if tag == WAVE_FORMAT_PCM { 0u16 } else { guest_rd_u16(va + 16u64) ?? return .None }
+    .Some(WaveFormatEx {
+        format_tag: tag
+        channels: rd_le_u16(b.view_of(), 2u64)
+        samples_per_sec: rd_le_u32(b.view_of(), 4u64)
+        avg_bytes_per_sec: rd_le_u32(b.view_of(), 8u64)
+        block_align: rd_le_u16(b.view_of(), 12u64)
+        bits_per_sample: rd_le_u16(b.view_of(), 14u64)
+        cb_size
+    })
+}
+
+pub fn acm_read_wfx_bounded(va: u64, cb_bytes: u32) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || cb_bytes < PCM_WFX_SIZE { return .None }
+    let .Some(b) = guest_rd_bytes(va, 16u64) else { return .None }
+    let tag = rd_le_u16(b.view_of(), 0u64)
+    let cb_size = if tag == WAVE_FORMAT_PCM || cb_bytes < WFX_SIZE {
+        0u16
+    } else {
+        guest_rd_u16(va + 16u64) ?? return .None
+    }
+    .Some(WaveFormatEx {
+        format_tag: tag
+        channels: rd_le_u16(b.view_of(), 2u64)
+        samples_per_sec: rd_le_u32(b.view_of(), 4u64)
+        avg_bytes_per_sec: rd_le_u32(b.view_of(), 8u64)
+        block_align: rd_le_u16(b.view_of(), 12u64)
+        bits_per_sample: rd_le_u16(b.view_of(), 14u64)
+        cb_size
+    })
+}
+
+pub fn acm_write_pcm_wfx(
+    va: u64,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+) needs { port_guest_mem.GuestMemSys } {
+    let ba = channels * (bits / 8u16)
+    let out: Vec<u8> = Vec.filled(16u64, 0u8)
+    wr_le_u16(mut out, 0u64, WAVE_FORMAT_PCM)
+    wr_le_u16(mut out, 2u64, channels)
+    wr_le_u32(mut out, 4u64, rate)
+    wr_le_u32(mut out, 8u64, sat_mul_u32(rate, ba.to_u32()))
+    wr_le_u16(mut out, 12u64, ba)
+    wr_le_u16(mut out, 14u64, bits)
+    let _ = guest_wr_bytes(va, out.view_of())
+}
+
+pub fn acm_read_stream_inst(va: u64) -> Option<AcmStreamInst> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let .Some(pwfx_src) = guest_rd_u64(va + 8u64) else { return .None }
+    let .Some(pwfx_dst) = guest_rd_u64(va + 16u64) else { return .None }
+    let .Some(fdw_open) = guest_rd_u32(va + 48u64) else { return .None }
+    let .Some(dw_driver) = guest_rd_u64(va + 56u64) else { return .None }
+    .Some(AcmStreamInst { pwfx_src, pwfx_dst, fdw_open, dw_driver })
+}
+
+pub fn acm_read_format_suggest(va: u64) -> Option<AcmFormatSuggest> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    let .Some(fdw_suggest) = guest_rd_u32(va + 4u64) else { return .None }
+    let .Some(pwfx_src) = guest_rd_u64(va + 8u64) else { return .None }
+    let .Some(cbwfx_src) = guest_rd_u32(va + 16u64) else { return .None }
+    let .Some(pwfx_dst) = guest_rd_u64(va + 24u64) else { return .None }
+    let .Some(cbwfx_dst) = guest_rd_u32(va + 32u64) else { return .None }
+    .Some(AcmFormatSuggest { fdw_suggest, pwfx_src, cbwfx_src, pwfx_dst, cbwfx_dst })
+}
+
+pub fn acm_fill_driver_details_w(
+    padd_va: u64,
+    w_mid: u16,
+    w_pid: u16,
+    vdw_acm: u32,
+    vdw_driver: u32,
+    c_format_tags: u32,
+    short_name: str,
+    long_name: str,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if padd_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(req_u32) = guest_rd_u32(padd_va) else { return MMSYSERR_INVALPARAM }
+    let req = req_u32.to_u64()
+    if req != 0u64 && req < 4u64 { return MMSYSERR_INVALPARAM }
+    let copy_len = if req == 0u64 { ACM_DRIVER_DETAILS_W_SIZE } else { min_u64(req, ACM_DRIVER_DETAILS_W_SIZE) }
+    let buf: Vec<u8> = Vec.filled(ACM_DRIVER_DETAILS_W_SIZE, 0u8)
+    wr_le_u32(mut buf, 0u64, copy_len.to_u32())
+    wr_le_u32(mut buf, 4u64, ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC)
+    wr_le_u32(mut buf, 8u64, ACMDRIVERDETAILS_FCCCOMP_UNDEFINED)
+    wr_le_u16(mut buf, 12u64, w_mid)
+    wr_le_u16(mut buf, 14u64, w_pid)
+    wr_le_u32(mut buf, 16u64, vdw_acm)
+    wr_le_u32(mut buf, 20u64, vdw_driver)
+    wr_le_u32(mut buf, 24u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    wr_le_u32(mut buf, 28u64, c_format_tags)
+    wr_fixed_utf16le(mut buf, 44u64, 32u64, short_name)
+    wr_fixed_utf16le(mut buf, 108u64, 128u64, long_name)
+    wr_fixed_utf16le(mut buf, 364u64, 80u64, "Builtin ACM Audio Codec")
+    wr_fixed_utf16le(mut buf, 524u64, 128u64, "LGPL-2.1-or-later")
+    if !guest_wr_bytes(padd_va, buf.view_range(0u64, copy_len)) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_write_format_tag_details_w(
+    paftd_va: u64,
+    idx: u32,
+    tag: u16,
+    cb_format_size: u32,
+    c_standard_formats: u32,
+    label: str,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(paftd_va + 4u64, idx)
+    let _ = guest_wr_u32(paftd_va + 8u64, tag.to_u32())
+    let _ = guest_wr_u32(paftd_va + 12u64, cb_format_size)
+    let _ = guest_wr_u32(paftd_va + 16u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    let _ = guest_wr_u32(paftd_va + 20u64, c_standard_formats)
+    let name_buf: Vec<u8> = Vec.filled(96u64, 0u8)
+    wr_fixed_utf16le(mut name_buf, 0u64, 48u64, label)
+    let _ = guest_wr_bytes(paftd_va + 24u64, name_buf.view_of())
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_finish_format_details_w(pafd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(pafd_va + 12u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    let zeros: Vec<u8> = Vec.filled(256u64, 0u8)
+    let _ = guest_wr_bytes(pafd_va + 28u64, zeros.view_of())
+    MMSYSERR_NOERROR
+}
+
+pub fn acm_def_driver_proc(w_msg: u32) -> i64 {
+    match w_msg {
+        DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_OPEN | DRV_CLOSE
+        | DRV_EXITSESSION | DRV_POWER => 1i64
+        _ => 0i64
+    }
+}
+
+pub fn acm_dispatch_common_msg(w_msg: u32) -> Option<i64> {
+    match w_msg {
+        DRV_LOAD | DRV_FREE | DRV_OPEN | DRV_CLOSE | DRV_ENABLE | DRV_DISABLE
+        | DRV_QUERYCONFIGURE => .Some(1i64)
+        DRV_CONFIGURE => .Some(DRVCNF_OK)
+        DRV_INSTALL | DRV_REMOVE => .Some(DRVCNF_RESTART)
+        ACMDM_DRIVER_NOTIFY | ACMDM_STREAM_PREPARE | ACMDM_STREAM_UNPREPARE => {
+            .Some(MMSYSERR_NOERROR.to_i64())
+        }
+        ACMDM_DRIVER_ABOUT | ACMDM_HARDWARE_WAVE_CAPS_INPUT | ACMDM_HARDWARE_WAVE_CAPS_OUTPUT
+        | ACMDM_FILTERTAG_DETAILS | ACMDM_FILTER_DETAILS | ACMDM_STREAM_RESET => {
+            .Some(MMSYSERR_NOTSUPPORTED.to_i64())
+        }
+        _ => .None
+    }
+}
+
+pub fn acm_default_adpcm_block_align(rate: u32, channels: u16) -> u16 {
+    let base: u16 = if rate <= 11025u32 { 256u16 }
+        else if rate <= 22050u32 { 512u16 }
+        else { 1024u16 }
+    let ch = if channels == 0u16 { 1u16 } else { channels }
+    sat_mul_u16(base, ch)
+}
+
+pub fn ima_default_samples_per_block(block_align: u16, channels: u16) -> u16 {
+    let ch = if channels == 0u16 { 1u32 } else { channels.to_u32() }
+    let ba = block_align.to_u32()
+    let hdr = 4u32 * ch
+    if ba <= hdr { return 1u16 }
+    (((ba - hdr) * 2u32) / ch + 1u32).to_u16()
+}
+
+pub fn msadpcm_default_samples_per_block(block_align: u16, channels: u16) -> u16 {
+    let ch = if channels == 0u16 { 1u32 } else { channels.to_u32() }
+    let ba = block_align.to_u32()
+    let s = sat_sub_u32((ba * 2u32) / ch, 12u32)
+    if s < 2u32 { 2u16 } else { s.to_u16() }
+}
+
+/// Close a stream entry in `st.acm_streams` stored at `ACMDRVSTREAMINSTANCE.dwDriver`.
+pub fn acm_stream_close_common(
+    mut st: AudioDm1State,
+    adsi_va: u64,
+    expected_codec: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(dw_driver) = guest_rd_u64(adsi_va + 56u64) else { return MMSYSERR_INVALPARAM }
+    if dw_driver == 0u64 { return MMSYSERR_NOERROR }
+    if st.acm_streams.get_view(dw_driver) is .Some(entry) {
+        if entry.codec != expected_codec { return MMSYSERR_INVALHANDLE }
+    } else {
+        return MMSYSERR_INVALHANDLE
+    }
+    let _ = st.acm_streams.remove(dw_driver)
+    let _ = guest_wr_u64(adsi_va + 56u64, 0u64)
+    MMSYSERR_NOERROR
+}
+
+/// Execute `ACMDM_STREAM_CONVERT` for an open IMA-ADPCM or MS-ADPCM stream.
+pub fn acm_adpcm_stream_convert(
+    mut st: AudioDm1State,
+    adsi_va: u64,
+    adsh_va: u64,
+    expected_codec: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi_va == 0u64 || adsh_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(dw_driver) = guest_rd_u64(adsi_va + 56u64) else { return MMSYSERR_INVALPARAM }
+    if dw_driver == 0u64 { return MMSYSERR_INVALHANDLE }
+    let .Some(pb_src) = guest_rd_u64(adsh_va + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adsh_va + 24u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_dst) = guest_rd_u64(adsh_va + 40u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adsh_va + 48u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_convert) = guest_rd_u32(adsh_va + 64u64) else { return MMSYSERR_INVALPARAM }
+    let _ = guest_wr_u32(adsh_va + 28u64, 0u32)
+    let _ = guest_wr_u32(adsh_va + 52u64, 0u32)
+
+    let .Some(entry) = st.acm_streams.remove(dw_driver) else { return MMSYSERR_INVALHANDLE }
+    if entry.codec != expected_codec {
+        st.acm_streams.insert(dw_driver, move entry)
+        return MMSYSERR_INVALHANDLE
+    }
+    if (fdw_convert & ACM_STREAMCONVERTF_START) != 0u32 {
+        entry.ima_step_l = 0
+        entry.ima_step_r = 0
+    }
+    if cb_src == 0u32 || cb_dst == 0u32 || pb_src == 0u64 || pb_dst == 0u64 || cb_src < entry.min_src_block {
+        st.acm_streams.insert(dw_driver, move entry)
+        return MMSYSERR_NOERROR
+    }
+    let .Some(src_buf) = guest_rd_bytes(pb_src, cb_src.to_u64()) else {
+        st.acm_streams.insert(dw_driver, move entry)
+        return MMSYSERR_INVALPARAM
+    }
+    let dst_buf: Vec<u8> = Vec.filled(cb_dst.to_u64(), 0u8)
+    let (src_used, dst_used) = if expected_codec == ACM_CODEC_IMA {
+        let sl = entry.ima_step_l
+        let sr = entry.ima_step_r
+        let (su, du, nsl, nsr) = convert_ima_adpcm(entry.src, entry.dst, sl, sr, src_buf.view_of(), mut dst_buf)
+        entry.ima_step_l = nsl
+        entry.ima_step_r = nsr
+        (su, du)
+    } else {
+        convert_ms_adpcm(entry.src, entry.dst, entry.ms_coef1.view_of(), entry.ms_coef2.view_of(), src_buf.view_of(), mut dst_buf)
+    }
+    st.acm_streams.insert(dw_driver, move entry)
+    if dst_used > 0u64 {
+        if !guest_wr_bytes(pb_dst, dst_buf.view_range(0u64, dst_used)) {
+            return MMSYSERR_INVALPARAM
+        }
+    }
+    let _ = guest_wr_u32(adsh_va + 28u64, clamp_u64_to_u32(src_used))
+    let _ = guest_wr_u32(adsh_va + 52u64, clamp_u64_to_u32(dst_used))
+    MMSYSERR_NOERROR
+}
+
+// ---------------------------------------------------------------------------
+// PCM sample write helper (8-bit unsigned / 16-bit signed LE)
+// ---------------------------------------------------------------------------
+
+priv fn write_pcm_sample(mut dst: Vec<u8>, off: u64, dst_bps: u64, s: i32) {
+    let c = clamp_i32(s, -32768, 32767)
+    if dst_bps == 2u64 {
+        wr_le_u16(mut dst, off, i16_to_u16_bits(c.to_i16()))
+    } else {
+        dst[off] = ((c + 32768) >> 8).to_u8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intel IMA / DVI ADPCM codec (mono/stereo decode & encode)
+// ---------------------------------------------------------------------------
+
+priv fn ima_process_nibble(code: u8, step_index: i32, sample: i32) -> (i32, i32) {
+    let c = (code & 0x0Fu8).to_u64()
+    let step = IMA_STEP_TABLE[step_index.to_u64()]
+    let diff = step >> 3
+    if (c & 1u64) != 0u64 { diff += step >> 2 }
+    if (c & 2u64) != 0u64 { diff += step >> 1 }
+    if (c & 4u64) != 0u64 { diff += step }
+    let ns = if (c & 8u64) != 0u64 { sample - diff } else { sample + diff }
+    let cs = clamp_i32(ns, -32768, 32767)
+    let ni = clamp_i32(step_index + IMA_INDEX_TABLE[c], 0, 88)
+    (ni, cs)
+}
+
+priv fn ima_generate_nibble(target: i32, step_index: i32, sample: i32) -> (u8, i32, i32) {
+    let diff = target - sample
+    let code: u8 = 0u8
+    if diff < 0 {
+        diff = -diff
+        code = 8u8
+    }
+    let step = IMA_STEP_TABLE[step_index.to_u64()]
+    let effdiff = step >> 3
+    if diff >= step {
+        code = code | 4u8
+        diff -= step
+        effdiff += step
+    }
+    step = step >> 1
+    if diff >= step {
+        code = code | 2u8
+        diff -= step
+        effdiff += step
+    }
+    step = step >> 1
+    if diff >= step {
+        code = code | 1u8
+        effdiff += step
+    }
+    let ns = if (code & 8u8) != 0u8 { sample - effdiff } else { sample + effdiff }
+    let cs = clamp_i32(ns, -32768, 32767)
+    let ni = clamp_i32(step_index + IMA_INDEX_TABLE[code.to_u64()], 0, 88)
+    (code, ni, cs)
+}
+
+/// Decode or encode IMA-ADPCM blocks <-> 8/16-bit PCM.
+/// Returns `(src_bytes_used, dst_bytes_used, next_step_l, next_step_r)`.
+pub fn convert_ima_adpcm(
+    src_fmt: AcmFormatDesc,
+    dst_fmt: AcmFormatDesc,
+    step_index_l: i32,
+    step_index_r: i32,
+    src: [u8],
+    mut dst: Vec<u8>,
+) -> (u64, u64, i32, i32) {
+    if src_fmt.format_tag == WAVE_FORMAT_IMA_ADPCM && dst_fmt.format_tag == WAVE_FORMAT_PCM {
+        let ba = src_fmt.block_align.to_u64()
+        let ch = src_fmt.channels.to_u64()
+        let dst_bps = (dst_fmt.bits_per_sample / 8u16).to_u64()
+        let spb = src_fmt.samples_per_block.to_u64()
+        if ba < 4u64 * ch || spb == 0u64 || (ch != 1u64 && ch != 2u64) || dst_bps == 0u64 {
+            return (0u64, 0u64, step_index_l, step_index_r)
+        }
+        let dst_blk = spb * ch * dst_bps
+        let nblocks = min_u64(src.len() / ba, dst.len() / dst_blk)
+        if nblocks == 0u64 { return (0u64, 0u64, step_index_l, step_index_r) }
+        for b in 0u64..nblocks {
+            let boff = b * ba
+            let doff = b * dst_blk
+            if ch == 1u64 {
+                let sample = rd_le_i16(src, boff).to_i32()
+                let sidx = clamp_i32(src[boff + 2u64].to_i32(), 0, 88)
+                write_pcm_sample(mut dst, doff, dst_bps, sample)
+                let out_pos = doff + dst_bps
+                let in_pos = 4u64
+                let rem = spb - 1u64
+                while rem > 0u64 && in_pos < ba {
+                    let byte = src[boff + in_pos]
+                    in_pos += 1u64
+                    let (ni1, ns1) = ima_process_nibble(byte & 0x0Fu8, sidx, sample)
+                    sidx = ni1
+                    sample = ns1
+                    write_pcm_sample(mut dst, out_pos, dst_bps, sample)
+                    out_pos += dst_bps
+                    rem -= 1u64
+                    if rem > 0u64 {
+                        let (ni2, ns2) = ima_process_nibble(byte >> 4u8, sidx, sample)
+                        sidx = ni2
+                        sample = ns2
+                        write_pcm_sample(mut dst, out_pos, dst_bps, sample)
+                        out_pos += dst_bps
+                        rem -= 1u64
+                    }
+                }
+            } else {
+                let sample_l = rd_le_i16(src, boff).to_i32()
+                let step_l = clamp_i32(src[boff + 2u64].to_i32(), 0, 88)
+                let sample_r = rd_le_i16(src, boff + 4u64).to_i32()
+                let step_r = clamp_i32(src[boff + 6u64].to_i32(), 0, 88)
+                let fstride = 2u64 * dst_bps
+                write_pcm_sample(mut dst, doff, dst_bps, sample_l)
+                write_pcm_sample(mut dst, doff + dst_bps, dst_bps, sample_r)
+                let fidx = 1u64
+                let in_pos = 8u64
+                while fidx < spb && in_pos + 8u64 <= ba {
+                    let chunk_frames = min_u64(spb - fidx, 8u64)
+                    let l_samps: [i32; 8] = [0; 8]
+                    for i in 0u64..4u64 {
+                        let byte = src[boff + in_pos + i]
+                        let (ni1, ns1) = ima_process_nibble(byte & 0x0Fu8, step_l, sample_l)
+                        step_l = ni1; sample_l = ns1; l_samps[2u64 * i] = sample_l
+                        let (ni2, ns2) = ima_process_nibble(byte >> 4u8, step_l, sample_l)
+                        step_l = ni2; sample_l = ns2; l_samps[2u64 * i + 1u64] = sample_l
+                    }
+                    in_pos += 4u64
+                    let r_samps: [i32; 8] = [0; 8]
+                    for i in 0u64..4u64 {
+                        let byte = src[boff + in_pos + i]
+                        let (ni1, ns1) = ima_process_nibble(byte & 0x0Fu8, step_r, sample_r)
+                        step_r = ni1; sample_r = ns1; r_samps[2u64 * i] = sample_r
+                        let (ni2, ns2) = ima_process_nibble(byte >> 4u8, step_r, sample_r)
+                        step_r = ni2; sample_r = ns2; r_samps[2u64 * i + 1u64] = sample_r
+                    }
+                    in_pos += 4u64
+                    for k in 0u64..chunk_frames {
+                        let off = doff + (fidx + k) * fstride
+                        write_pcm_sample(mut dst, off, dst_bps, l_samps[k])
+                        write_pcm_sample(mut dst, off + dst_bps, dst_bps, r_samps[k])
+                    }
+                    fidx += chunk_frames
+                }
+            }
+        }
+        return (nblocks * ba, nblocks * dst_blk, step_index_l, step_index_r)
+    }
+
+    if src_fmt.format_tag == WAVE_FORMAT_PCM && dst_fmt.format_tag == WAVE_FORMAT_IMA_ADPCM {
+        let ba = dst_fmt.block_align.to_u64()
+        let ch = dst_fmt.channels.to_u64()
+        let spb = dst_fmt.samples_per_block.to_u64()
+        if src_fmt.bits_per_sample != 16u16 || ba < 4u64 * ch || spb == 0u64 || (ch != 1u64 && ch != 2u64) {
+            return (0u64, 0u64, step_index_l, step_index_r)
+        }
+        let src_blk = spb * ch * 2u64
+        let nblocks = min_u64(src.len() / src_blk, dst.len() / ba)
+        if nblocks == 0u64 { return (0u64, 0u64, step_index_l, step_index_r) }
+        let st_l = clamp_i32(step_index_l, 0, 88)
+        let st_r = clamp_i32(step_index_r, 0, 88)
+        for b in 0u64..nblocks {
+            let ioff = b * src_blk
+            let ooff = b * ba
+            for z in 0u64..ba { dst[ooff + z] = 0u8 }
+            if ch == 1u64 {
+                let sample = rd_le_i16(src, ioff).to_i32()
+                wr_le_u16(mut dst, ooff, i16_to_u16_bits(sample.to_i16()))
+                dst[ooff + 2u64] = st_l.to_u8()
+                let out_pos = 4u64
+                let s_idx = 1u64
+                while s_idx + 1u64 < spb && out_pos < ba {
+                    let (c1, ni1, ns1) = ima_generate_nibble(rd_le_i16(src, ioff + s_idx * 2u64).to_i32(), st_l, sample)
+                    st_l = ni1; sample = ns1
+                    let (c2, ni2, ns2) = ima_generate_nibble(rd_le_i16(src, ioff + (s_idx + 1u64) * 2u64).to_i32(), st_l, sample)
+                    st_l = ni2; sample = ns2
+                    dst[ooff + out_pos] = (c2 << 4u8) | c1
+                    out_pos += 1u64
+                    s_idx += 2u64
+                }
+            } else {
+                let sample_l = rd_le_i16(src, ioff).to_i32()
+                let sample_r = rd_le_i16(src, ioff + 2u64).to_i32()
+                wr_le_u16(mut dst, ooff, i16_to_u16_bits(sample_l.to_i16()))
+                dst[ooff + 2u64] = st_l.to_u8()
+                wr_le_u16(mut dst, ooff + 4u64, i16_to_u16_bits(sample_r.to_i16()))
+                dst[ooff + 6u64] = st_r.to_u8()
+                let out_pos = 8u64
+                let f_idx = 1u64
+                while f_idx + 7u64 < spb && out_pos + 8u64 <= ba {
+                    for i in 0u64..4u64 {
+                        let f0 = f_idx + 2u64 * i
+                        let (c1, ni1, ns1) = ima_generate_nibble(rd_le_i16(src, ioff + f0 * 4u64).to_i32(), st_l, sample_l)
+                        st_l = ni1; sample_l = ns1
+                        let (c2, ni2, ns2) = ima_generate_nibble(rd_le_i16(src, ioff + (f0 + 1u64) * 4u64).to_i32(), st_l, sample_l)
+                        st_l = ni2; sample_l = ns2
+                        dst[ooff + out_pos + i] = (c2 << 4u8) | c1
+                    }
+                    out_pos += 4u64
+                    for i in 0u64..4u64 {
+                        let f0 = f_idx + 2u64 * i
+                        let (c1, ni1, ns1) = ima_generate_nibble(rd_le_i16(src, ioff + f0 * 4u64 + 2u64).to_i32(), st_r, sample_r)
+                        st_r = ni1; sample_r = ns1
+                        let (c2, ni2, ns2) = ima_generate_nibble(rd_le_i16(src, ioff + (f0 + 1u64) * 4u64 + 2u64).to_i32(), st_r, sample_r)
+                        st_r = ni2; sample_r = ns2
+                        dst[ooff + out_pos + i] = (c2 << 4u8) | c1
+                    }
+                    out_pos += 4u64
+                    f_idx += 8u64
+                }
+            }
+        }
+        return (nblocks * src_blk, nblocks * ba, st_l, st_r)
+    }
+
+    (0u64, 0u64, step_index_l, step_index_r)
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft ADPCM decoder (mono/stereo, custom or default coefficients)
+// ---------------------------------------------------------------------------
+
+priv fn ms_process_nibble(
+    nibble: u8,
+    idelta: i32,
+    sample1: i32,
+    sample2: i32,
+    c1: i16,
+    c2: i16,
+) -> (i32, i32, i32) {
+    let nib = (nibble & 0x0Fu8).to_u64()
+    let snib: i64 = if (nib & 8u64) != 0u64 { nib.to_i64() - 16i64 } else { nib.to_i64() }
+    let delta = idelta.to_i64()
+    let pred = (sample1.to_i64() * c1.to_i64() + sample2.to_i64() * c2.to_i64()) / 256i64
+    let ns = clamp_i64(pred + snib * delta, -32768i64, 32767i64).to_i32()
+    let nd = clamp_i64((MS_DELTA[nib].to_i64() * delta) / 256i64, 16i64, 32767i64).to_i32()
+    (nd, ns, sample1)
+}
+
+/// Decode MS-ADPCM blocks to 8-bit or 16-bit PCM.
+/// Returns `(src_bytes_used, dst_bytes_used)`.
+pub fn convert_ms_adpcm(
+    src_fmt: AcmFormatDesc,
+    dst_fmt: AcmFormatDesc,
+    coef1: [i16],
+    coef2: [i16],
+    src: [u8],
+    mut dst: Vec<u8>,
+) -> (u64, u64) {
+    if src_fmt.format_tag != WAVE_FORMAT_ADPCM || dst_fmt.format_tag != WAVE_FORMAT_PCM {
+        return (0u64, 0u64)
+    }
+    let ba = src_fmt.block_align.to_u64()
+    let ch = src_fmt.channels.to_u64()
+    let dst_bps = (dst_fmt.bits_per_sample / 8u16).to_u64()
+    let spb = src_fmt.samples_per_block.to_u64()
+    if ba < 7u64 * ch || spb < 2u64 || (ch != 1u64 && ch != 2u64) || dst_bps == 0u64 {
+        return (0u64, 0u64)
+    }
+    let use_default = coef1.len() == 0u64 || coef2.len() != coef1.len()
+    let ncoef = if use_default { 7u64 } else { coef1.len() }
+    let dst_blk = spb * ch * dst_bps
+    let nblocks = min_u64(src.len() / ba, dst.len() / dst_blk)
+    if nblocks == 0u64 { return (0u64, 0u64) }
+
+    let blocks_done = 0u64
+    let dst_written = 0u64
+    for b in 0u64..nblocks {
+        let boff = b * ba
+        let doff = b * dst_blk
+        if ch == 1u64 {
+            let pidx = src[boff].to_u64()
+            if pidx >= ncoef { break }
+            let c1 = if use_default { MSADPCM_DEFAULT_COEF1[pidx] } else { coef1[pidx] }
+            let c2 = if use_default { MSADPCM_DEFAULT_COEF2[pidx] } else { coef2[pidx] }
+            let idelta = rd_le_i16(src, boff + 1u64).to_i32()
+            let s1 = rd_le_i16(src, boff + 3u64).to_i32()
+            let s2 = rd_le_i16(src, boff + 5u64).to_i32()
+            write_pcm_sample(mut dst, doff, dst_bps, s2)
+            write_pcm_sample(mut dst, doff + dst_bps, dst_bps, s1)
+            let out_pos = doff + 2u64 * dst_bps
+            let in_pos = 7u64
+            let rem = spb - 2u64
+            while rem > 0u64 && in_pos < ba {
+                let byte = src[boff + in_pos]
+                in_pos += 1u64
+                let (nd1, ns1, ns2) = ms_process_nibble(byte >> 4u8, idelta, s1, s2, c1, c2)
+                idelta = nd1; s1 = ns1; s2 = ns2
+                write_pcm_sample(mut dst, out_pos, dst_bps, s1)
+                out_pos += dst_bps
+                rem -= 1u64
+                if rem > 0u64 {
+                    let (nd2, ms1, ms2) = ms_process_nibble(byte & 0x0Fu8, idelta, s1, s2, c1, c2)
+                    idelta = nd2; s1 = ms1; s2 = ms2
+                    write_pcm_sample(mut dst, out_pos, dst_bps, s1)
+                    out_pos += dst_bps
+                    rem -= 1u64
+                }
+            }
+        } else {
+            let pl = src[boff].to_u64()
+            let pr = src[boff + 1u64].to_u64()
+            if pl >= ncoef || pr >= ncoef { break }
+            let c1l = if use_default { MSADPCM_DEFAULT_COEF1[pl] } else { coef1[pl] }
+            let c2l = if use_default { MSADPCM_DEFAULT_COEF2[pl] } else { coef2[pl] }
+            let c1r = if use_default { MSADPCM_DEFAULT_COEF1[pr] } else { coef1[pr] }
+            let c2r = if use_default { MSADPCM_DEFAULT_COEF2[pr] } else { coef2[pr] }
+            let dl = rd_le_i16(src, boff + 2u64).to_i32()
+            let dr = rd_le_i16(src, boff + 4u64).to_i32()
+            let s1l = rd_le_i16(src, boff + 6u64).to_i32()
+            let s1r = rd_le_i16(src, boff + 8u64).to_i32()
+            let s2l = rd_le_i16(src, boff + 10u64).to_i32()
+            let s2r = rd_le_i16(src, boff + 12u64).to_i32()
+            let out_pos = doff
+            write_pcm_sample(mut dst, out_pos, dst_bps, s2l); out_pos += dst_bps
+            write_pcm_sample(mut dst, out_pos, dst_bps, s2r); out_pos += dst_bps
+            write_pcm_sample(mut dst, out_pos, dst_bps, s1l); out_pos += dst_bps
+            write_pcm_sample(mut dst, out_pos, dst_bps, s1r); out_pos += dst_bps
+            let in_pos = 14u64
+            let rem = spb - 2u64
+            while rem > 0u64 && in_pos < ba {
+                let byte = src[boff + in_pos]
+                in_pos += 1u64
+                let (ndl, n1l, n2l) = ms_process_nibble(byte >> 4u8, dl, s1l, s2l, c1l, c2l)
+                dl = ndl; s1l = n1l; s2l = n2l
+                write_pcm_sample(mut dst, out_pos, dst_bps, s1l); out_pos += dst_bps
+                let (ndr, n1r, n2r) = ms_process_nibble(byte & 0x0Fu8, dr, s1r, s2r, c1r, c2r)
+                dr = ndr; s1r = n1r; s2r = n2r
+                write_pcm_sample(mut dst, out_pos, dst_bps, s1r); out_pos += dst_bps
+                rem -= 1u64
+            }
+        }
+        blocks_done += 1u64
+        dst_written += dst_blk
+    }
+    (blocks_done * ba, dst_written)
+}

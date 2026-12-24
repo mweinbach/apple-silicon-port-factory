@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/msttsengine/ and include/sapiddk.idl (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/msttsengine.rs.
+
+/// `msttsengine.dll`: Microsoft SAPI 5.4 Text-To-Speech Engine COM server
+/// (`CLSID_TTSEngineCom` exposing `ISpTTSEngine` and `ISpObjectWithToken`).
+namespace win32_t3_audio_dm_1
+
+pub const CLSID_TTSENGINECOM: Guid = Guid {
+    data1: 0xC645_01F6u32, data2: 0xE6E6u16, data3: 0x451Fu16,
+    data4: [0xA1u8, 0x50u8, 0x25u8, 0xD0u8, 0x83u8, 0x9Bu8, 0xC5u8, 0x10u8],
+}
+pub const IID_ISPTTSENGINE: Guid = Guid {
+    data1: 0xA74D_7C8Eu32, data2: 0x4CC5u16, data3: 0x4F2Fu16,
+    data4: [0xA6u8, 0xEBu8, 0x80u8, 0x4Du8, 0xEEu8, 0x18u8, 0x50u8, 0x0Eu8],
+}
+pub const IID_ISPOBJECTWITHTOKEN: Guid = Guid {
+    data1: 0x5B55_9F40u32, data2: 0xE952u16, data3: 0x11D2u16,
+    data4: [0xBBu8, 0x91u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0xC0u8],
+}
+
+priv const SPVA_SPEAK: u32 = 0u32
+priv const SPVA_SILENCE: u32 = 1u32
+priv const SPVES_ABORT: u32 = 1u32
+priv const TTS_WRITE_CHUNK: u64 = 16384u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct TtsEngineState {
+    pub token: u64 = 0u64
+}
+
+/// `msttsengine.dll!DllCanUnloadNow`.
+pub fn mstts_dll_can_unload_now(st: AudioDm1State) -> i32 {
+    if st.tts_active_objects == 0u32 && st.tts_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+/// `msttsengine.dll!DllGetClassObject`.
+pub fn mstts_dll_get_class_object(
+    mut st: AudioDm1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if clsid != CLSID_TTSENGINECOM { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return E_NOINTERFACE }
+    alloc_and_qi_class_factory(mut st, CF_DLL_MSTTSENGINE, clsid, riid_va, ppv_va)
+}
+
+/// `IClassFactory::CreateInstance` target for `CLSID_TTSEngineCom`.
+pub fn mstts_create_instance(
+    mut st: AudioDm1State,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = com_alloc_obj(mut st, OBJ_TTS_ENGINE, [VTBL_IDX_TTS_ENGINE, VTBL_IDX_TTS_TOKEN]) else {
+        return E_OUTOFMEMORY
+    }
+    st.tts_engines.insert(id, TtsEngineState { token: 0u64 })
+    st.tts_active_objects += 1u32
+    let hr = com_qi_id(mut st, id, iid, ppv_va)
+    let _ = com_release_id(mut st, id)
+    hr
+}
+
+priv fn tts_eng_speak(
+    mut st: AudioDm1State,
+    this_va: u64,
+    rguid_fmt_va: u64,
+    pwfx_va: u64,
+    frag_va: u64,
+    site_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((_, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
+    if hdr.kind != OBJ_TTS_ENGINE || site_va == 0u64 { return E_INVALIDARG }
+    if rguid_fmt_va != 0u64 {
+        let .Some(fid) = guest_rd_guid(rguid_fmt_va) else { return E_INVALIDARG }
+        if fid != GUID_ZERO && fid != SPDFID_WAVEFORMATEX { return E_INVALIDARG }
+    }
+    let (sample_rate, channels, bits) = if pwfx_va != 0u64 {
+        if acm_read_wfx_safe(pwfx_va) is .Some(wfx) {
+            (
+                clamp_u32(wfx.samples_per_sec, 8000u32, 96000u32),
+                clamp_u32(wfx.channels.to_u32(), 1u32, 2u32),
+                if wfx.bits_per_sample == 8u16 { 8u32 } else { 16u32 },
+            )
+        } else {
+            (22050u32, 1u32, 16u32)
+        }
+    } else {
+        (22050u32, 1u32, 16u32)
+    }
+    let bpf = channels.to_u64() * (bits.to_u64() / 8u64)
+    let fill_byte: u8 = if bits == 8u32 { 128u8 } else { 0u8 }
+
+    let cur = frag_va
+    let visited = 0u64
+    let scratch_va = 0u64
+    let scratch_cap = 0u64
+    let out_hr = S_OK
+    while cur != 0u64 && visited < 1024u64 {
+        visited += 1u64
+        let actions: u32 = match AudioDm1Host.com_call(site_va, 5u64, ComCallArgs.default()) {
+            .Ok(raw) => low_u32(raw)
+            .Unavailable => {
+                out_hr = E_NOTIMPL
+                break
+            }
+        }
+        if (actions & SPVES_ABORT) != 0u32 { break }
+        let .Some(next_va) = guest_rd_u64(cur) else { break }
+        let e_action = guest_rd_u32(cur + 8u64) ?? 99u32
+        let silence_ms = guest_rd_u32(cur + 36u64) ?? 0u32
+        let text_len = guest_rd_u32(cur + 88u64) ?? 0u32
+        let num_frames: u64 = if e_action == SPVA_SILENCE {
+            let ms = min_u64(silence_ms.to_u64(), 5000u64)
+            (sample_rate.to_u64() * ms) / 1000u64
+        } else if e_action == SPVA_SPEAK {
+            let chars = min_u64(text_len.to_u64(), 50u64)
+            if chars == 0u64 { 0u64 } else { (sample_rate.to_u64() * chars * 40u64) / 1000u64 }
+        } else {
+            0u64
+        }
+        let rem_bytes = sat_mul_u64(num_frames, bpf)
+        while rem_bytes > 0u64 {
+            let chunk = min_u64(rem_bytes, TTS_WRITE_CHUNK)
+            if scratch_cap < chunk {
+                if scratch_va != 0u64 { heap_free(mut st, scratch_va) }
+                let alloc_va = heap_alloc(mut st, chunk + 8u64)
+                if alloc_va == 0u64 {
+                    scratch_va = 0u64
+                    scratch_cap = 0u64
+                    out_hr = E_OUTOFMEMORY
+                    break
+                }
+                if fill_byte != 0u8 {
+                    let fbuf: Vec<u8> = Vec.filled(chunk, fill_byte)
+                    let _ = guest_wr_bytes(alloc_va, fbuf.view_of())
+                }
+                scratch_va = alloc_va
+                scratch_cap = chunk
+            }
+            let pcb_va = scratch_va + scratch_cap
+            let _ = guest_wr_u32(pcb_va, 0u32)
+            let wres = AudioDm1Host.com_call(
+                site_va,
+                6u64,
+                ComCallArgs { a0: scratch_va, a1: chunk, a2: pcb_va, a3: 0u64, a4: 0u64, a5: 0u64 },
+            )
+            let hr = match wres {
+                .Ok(raw) => low_u32(raw).cast_signed()
+                .Unavailable => E_NOTIMPL
+            }
+            if hr < 0 {
+                out_hr = hr
+                break
+            }
+            rem_bytes -= chunk
+        }
+        if out_hr < 0 { break }
+        cur = next_va
+    }
+    if scratch_va != 0u64 { heap_free(mut st, scratch_va) }
+    out_hr
+}
+
+priv fn tts_eng_get_output_format(
+    st: AudioDm1State,
+    this_va: u64,
+    p_target_wfx_va: u64,
+    p_out_fmt_va: u64,
+    pp_out_wfx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((_, hdr)) = com_lookup(st, this_va) else { return E_INVALIDARG }
+    if hdr.kind != OBJ_TTS_ENGINE { return E_INVALIDARG }
+    if p_out_fmt_va == 0u64 || pp_out_wfx_va == 0u64 { return E_POINTER }
+    write_null_out(pp_out_wfx_va)
+    let (sample_rate, channels, bits) = if p_target_wfx_va != 0u64 {
+        if acm_read_wfx_safe(p_target_wfx_va) is .Some(tw) {
+            if tw.format_tag == WAVE_FORMAT_PCM
+                && (tw.channels == 1u16 || tw.channels == 2u16)
+                && (tw.bits_per_sample == 8u16 || tw.bits_per_sample == 16u16)
+                && tw.samples_per_sec >= 8000u32
+                && tw.samples_per_sec <= 48000u32
+            {
+                (tw.samples_per_sec, tw.channels, tw.bits_per_sample)
+            } else {
+                (22050u32, 1u16, 16u16)
+            }
+        } else {
+            (22050u32, 1u16, 16u16)
+        }
+    } else {
+        (22050u32, 1u16, 16u16)
+    }
+    let mem = host_co_alloc(18u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    let ba = channels * (bits / 8u16)
+    let buf: Vec<u8> = Vec.filled(18u64, 0u8)
+    wr_le_u16(mut buf, 0u64, WAVE_FORMAT_PCM)
+    wr_le_u16(mut buf, 2u64, channels)
+    wr_le_u32(mut buf, 4u64, sample_rate)
+    wr_le_u32(mut buf, 8u64, sat_mul_u32(sample_rate, ba.to_u32()))
+    wr_le_u16(mut buf, 12u64, ba)
+    wr_le_u16(mut buf, 14u64, bits)
+    wr_le_u16(mut buf, 16u64, 0u16)
+    let _ = guest_wr_bytes(mem, buf.view_of())
+    let _ = guest_wr_guid(p_out_fmt_va, SPDFID_WAVEFORMATEX)
+    let _ = guest_wr_u64(pp_out_wfx_va, mem)
+    S_OK
+}
+
+/// Dispatch `ISpTTSEngine` vtable slots (`0..5`).
+pub fn dispatch_tts_engine(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => hr_to_rax(tts_eng_speak(mut st, a.rcx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        4u64 => hr_to_rax(tts_eng_get_output_format(st, a.rcx, a.r8, a.r9, a.arg(4u64)))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch `ISpObjectWithToken` vtable slots (`0..5`).
+pub fn dispatch_tts_token(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_TTS_ENGINE || a.rdx == 0u64 { return hr_to_rax(E_INVALIDARG) }
+            let cur = match st.tts_engines.get_cloned(id) { .Some(t) => t.token, .None => return hr_to_rax(E_INVALIDARG) }
+            if cur != 0u64 { return hr_to_rax(SPERR_ALREADY_INITIALIZED) }
+            com_add_ref_any(mut st, a.rdx)
+            st.tts_engines.insert(id, TtsEngineState { token: a.rdx })
+            hr_to_rax(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            write_null_out(a.rdx)
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_INVALIDARG) }
+            if hdr.kind != OBJ_TTS_ENGINE { return hr_to_rax(E_INVALIDARG) }
+            let tok = match st.tts_engines.get_cloned(id) { .Some(t) => t.token, .None => 0u64 }
+            if tok == 0u64 { return hr_to_rax(S_FALSE) }
+            com_add_ref_any(mut st, tok)
+            let _ = guest_wr_u64(a.rdx, tok)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

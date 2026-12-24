@@ -1,0 +1,1001 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Original owned state container, fail-closed host service, unaligned-safe
+// `port_guest_mem` helpers, and internal/external COM bridge for `win32_t3_audio_dm_1`.
+
+/// Owned `AudioDm1State` (with idempotent `.destroy()` and `.destroy_with_host()`),
+/// fail-closed `pub service AudioDm1Host` (default `AudioDm1Host.Unavailable`),
+/// lazy `PROT_RW` COM vtable page (`274` slots), lazy `PROT_RW`
+/// `win32_rt_base.GuestHeap`, dense `u32` ID allocator (top byte `0x00`),
+/// unaligned-safe `port_guest_mem` (`align 1`) readers/writers, and unified
+/// internal/external COM dispatch helpers (avoiding re-entrancy when two objects
+/// belong to this package).
+namespace win32_t3_audio_dm_1
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_t3_audio_dm_1`).
+pub fn data_exports(_st: AudioDm1State) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed host service hook (`AudioDm1Host`)
+// ---------------------------------------------------------------------------
+
+/// Optional host hooks connecting `win32_t3_audio_dm_1` to `port-runner` and
+/// sibling Blood packages without adding compile-time dependencies:
+/// - `co_task_mem_alloc`: `ole32!CoTaskMemAlloc` for caller-freed strings and
+///   `WAVEFORMATEX` buffers (`sapi.dll`, `msttsengine.dll`).
+/// - `com_call`: invoke slot `slot` on an external guest COM object `obj_va`
+///   with up to 6 extra Win64 arguments (`args`).
+/// - `vfs_read_file` / `vfs_write_file`: VFS access for `ISpStream::BindToFile`,
+///   `Commit`, and `Close`.
+/// - `create_event` / `set_event` / `close_event` / `wait_event` / `is_valid_event`:
+///   Win32 event primitives for `IDirectSoundNotify`, `ISpAudio`, and `ISpVoice`.
+/// - `ds_*`: sibling `win32_dsound` render handoff (`CLSID_DirectSound*`,
+///   `DirectSoundFullDuplexCreate`), active-object query, capture device
+///   enumeration (`.None` when no capture backend is wired -> `DSERR_NODRIVER`),
+///   and optional monotonic clock in nanoseconds.
+/// - `dm_*`: sibling DirectMusic (`dmime.dll` / `dmband.dll`) object creation
+///   for `IDirectMusicComposer` and `IDirectMusicStyle8` / `IDirectMusicPatternTrack`.
+///
+/// The default `AudioDm1Host.Unavailable` layer fails closed everywhere.
+pub service AudioDm1Host default AudioDm1Host.Unavailable {
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn com_call(obj_va: u64, slot: u64, args: ComCallArgs) -> HostComResult
+    fn vfs_read_file(win_path: str) -> HostReadResult
+    fn vfs_write_file(win_path: str, data: [u8]) -> bool
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64
+    fn set_event(handle: u64)
+    fn close_event(handle: u64)
+    fn wait_event(handle: u64, timeout_ms: u32) -> u32
+    fn is_valid_event(handle: u64) -> bool
+    fn ds_create_render_device(is_ds8: bool, iid: Guid) -> Result<u64, i32>
+    fn ds_create_full_duplex_render(
+        render_guid: Option<Guid>,
+        ds_desc_va: u64,
+        hwnd: u64,
+        coop_level: u32,
+    ) -> Result<u64, i32>
+    fn ds_has_active_objects() -> bool
+    fn ds_input_devices() -> Option<Vec<HostCaptureDevice>>
+    fn ds_monotonic_ns() -> Option<u64>
+    fn dm_create_segment(iid: Guid) -> Result<u64, i32>
+    fn dm_create_segment_state(seg_va: u64, start_time: i32, start_point: i32, repeats: u32) -> u64
+    fn dm_create_band(iid: Guid) -> Result<u64, i32>
+}
+
+/// Default fail-closed `AudioDm1Host` layer.
+pub layer AudioDm1Host.Unavailable: AudioDm1Host {
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn com_call(_obj_va: u64, _slot: u64, _args: ComCallArgs) -> HostComResult { .Unavailable }
+    fn vfs_read_file(_win_path: str) -> HostReadResult { .Unavailable }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> bool { false }
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn set_event(_handle: u64) {}
+    fn close_event(_handle: u64) {}
+    fn wait_event(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn is_valid_event(_handle: u64) -> bool { false }
+    fn ds_create_render_device(_is_ds8: bool, _iid: Guid) -> Result<u64, i32> { .Err(DSERR_NODRIVER) }
+    fn ds_create_full_duplex_render(
+        _render_guid: Option<Guid>,
+        _ds_desc_va: u64,
+        _hwnd: u64,
+        _coop_level: u32,
+    ) -> Result<u64, i32> {
+        .Err(DSERR_NODRIVER)
+    }
+    fn ds_has_active_objects() -> bool { false }
+    fn ds_input_devices() -> Option<Vec<HostCaptureDevice>> { .None }
+    fn ds_monotonic_ns() -> Option<u64> { .None }
+    fn dm_create_segment(_iid: Guid) -> Result<u64, i32> { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+    fn dm_create_segment_state(_seg_va: u64, _st: i32, _sp: i32, _rep: u32) -> u64 { 0u64 }
+    fn dm_create_band(_iid: Guid) -> Result<u64, i32> { .Err(CLASS_E_CLASSNOTAVAILABLE) }
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`AudioDm1State`)
+// ---------------------------------------------------------------------------
+
+/// Caller-owned runtime state for `win32_t3_audio_dm_1` (zero TLS or globals).
+pub struct AudioDm1State {
+    pub destroyed: bool
+    priv next_id: u32
+    priv com_base_va: u64
+    priv com_stride: u64
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv teardown_errors: u32
+
+    // Shared COM identity and refcount tables
+    pub objs: Map<u32, ComObjHeader>
+    pub iface_to_obj: Map<u64, u32>
+    pub class_factories: Map<u32, ClassFactoryState>
+
+    // Per-DLL unload counters (`dsound`, `msttsengine`, `sapi`)
+    pub ds_active_objects: u32
+    pub ds_server_locks: u32
+    pub tts_active_objects: u32
+    pub tts_server_locks: u32
+    pub sapi_active_objects: u32
+    pub sapi_server_locks: u32
+
+    // ACM codec streams (keyed by dense u32 ID widened to u64, top byte 0x00)
+    pub acm_streams: Map<u64, AcmStreamEntry>
+
+    // DirectMusic objects & tracks
+    pub dm_objs: Map<u32, DmObjState>
+    pub dm_tracks: Map<u32, DmTrackState>
+    pub dm_play_states: Set<u64>
+
+    // DirectSound capture & full-duplex objects
+    pub ds_captures: Map<u32, DsCaptureState>
+    pub ds_capbufs: Map<u32, DsCapBufState>
+    pub ds_duplexes: Map<u32, DsFullDuplexState>
+
+    // Microsoft SAPI TTS engine objects
+    pub tts_engines: Map<u32, TtsEngineState>
+
+    // SAPI 5.4 objects & refcounted DataKey node store
+    pub sp_nodes: Map<u32, SpDataKeyNode>
+    pub sp_datakeys: Map<u32, SpDataKeyState>
+    pub sp_tokens: Map<u32, SpTokenState>
+    pub sp_enums: Map<u32, SpTokenEnumState>
+    pub sp_categories: Map<u32, SpCategoryState>
+    pub sp_streams: Map<u32, SpStreamState>
+    pub sp_voices: Map<u32, SpVoiceState>
+    pub sp_resmgrs: Map<u32, SpResMgrState>
+}
+
+/// Construct a fresh `AudioDm1State` (lazy vtable-page and guest-heap allocation).
+pub fn AudioDm1State.new() -> AudioDm1State {
+    AudioDm1State {
+        destroyed: false
+        next_id: FIRST_DENSE_ID
+        com_base_va: COM_DISPATCH_BASE
+        com_stride: DISPATCH_STRIDE
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        heap: .None
+        teardown_errors: 0u32
+        objs: Map.new()
+        iface_to_obj: Map.new()
+        class_factories: Map.new()
+        ds_active_objects: 0u32
+        ds_server_locks: 0u32
+        tts_active_objects: 0u32
+        tts_server_locks: 0u32
+        sapi_active_objects: 0u32
+        sapi_server_locks: 0u32
+        acm_streams: Map.new()
+        dm_objs: Map.new()
+        dm_tracks: Map.new()
+        dm_play_states: Set.new()
+        ds_captures: Map.new()
+        ds_capbufs: Map.new()
+        ds_duplexes: Map.new()
+        tts_engines: Map.new()
+        sp_nodes: Map.new()
+        sp_datakeys: Map.new()
+        sp_tokens: Map.new()
+        sp_enums: Map.new()
+        sp_categories: Map.new()
+        sp_streams: Map.new()
+        sp_voices: Map.new()
+        sp_resmgrs: Map.new()
+    }
+}
+
+/// Top-level convenience constructor forwarding to `AudioDm1State.new()`.
+pub fn new() -> AudioDm1State {
+    AudioDm1State.new()
+}
+
+/// Return `true` iff `.destroy()` or `.destroy_with_host()` has already run.
+pub fn AudioDm1State.is_destroyed(st: AudioDm1State) -> bool {
+    st.destroyed
+}
+
+/// Return the count of `GuestHeap` / `vm_free` teardown errors recorded on `st`.
+pub fn AudioDm1State.teardown_error_count(st: AudioDm1State) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the number of live `GuestHeap` blocks currently owned by `st`.
+pub fn AudioDm1State.live_heap_blocks(mut st: AudioDm1State) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+/// Configure a relocated `(base, stride)` for lazily initialized COM vtables
+/// before the first COM object is created (no-op once the vtable page is mapped).
+pub fn AudioDm1State.set_dispatch_base(mut st: AudioDm1State, base: u64, stride: u64) {
+    if st.vtbl_page_va != 0u64 || base == 0u64 || stride == 0u64 { return }
+    let .Some(cb) = checked_add_u64(base, COM_DISPATCH_OFFSET) else { return }
+    let .Some(span) = checked_mul_u64(COM_METHOD_COUNT, stride) else { return }
+    if checked_add_u64(cb, span).is_none() { return }
+    st.com_base_va = cb
+    st.com_stride = stride
+}
+
+/// Idempotently release all internal state, unmap the `PROT_RW` COM vtable page,
+/// and destroy the lazily created `PROT_RW` `GuestHeap`.
+pub fn AudioDm1State.destroy(mut st: AudioDm1State) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.objs = Map.new()
+    st.iface_to_obj = Map.new()
+    st.class_factories = Map.new()
+    st.ds_active_objects = 0u32
+    st.ds_server_locks = 0u32
+    st.tts_active_objects = 0u32
+    st.tts_server_locks = 0u32
+    st.sapi_active_objects = 0u32
+    st.sapi_server_locks = 0u32
+    st.acm_streams = Map.new()
+    st.dm_objs = Map.new()
+    st.dm_tracks = Map.new()
+    st.dm_play_states = Set.new()
+    st.ds_captures = Map.new()
+    st.ds_capbufs = Map.new()
+    st.ds_duplexes = Map.new()
+    st.tts_engines = Map.new()
+    st.sp_nodes = Map.new()
+    st.sp_datakeys = Map.new()
+    st.sp_tokens = Map.new()
+    st.sp_enums = Map.new()
+    st.sp_categories = Map.new()
+    st.sp_streams = Map.new()
+    st.sp_voices = Map.new()
+    st.sp_resmgrs = Map.new()
+    if st.vtbl_page_va != 0u64 {
+        if (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()) is .Err(_) {
+            st.teardown_errors += 1u32
+        }
+    }
+}
+
+/// Idempotently flush any open SAPI write-back streams, close host Win32 event
+/// handles, release external retained COM pointers, and destroy `st`.
+pub fn AudioDm1State.destroy_with_host(
+    mut st: AudioDm1State,
+) needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if st.destroyed { return }
+    let ext_events: Vec<u64> = []
+    let ext_coms: Vec<u64> = []
+    let stream_ids = collect_u32_keys(st.sp_streams.keys_view())
+    for sid in stream_ids {
+        if st.sp_streams.remove(sid) is .Some(ss) {
+            if ss.write_back {
+                if ss.file_path is .Some(fp) {
+                    let _ = AudioDm1Host.vfs_write_file(fp, ss.data.view_of())
+                }
+            }
+            if ss.event_handle != 0u64 { ext_events.push(ss.event_handle) }
+            if ss.base_stream != 0u64 && !st.iface_to_obj.contains(ss.base_stream) {
+                ext_coms.push(ss.base_stream)
+            }
+        }
+    }
+    let voice_ids = collect_u32_keys(st.sp_voices.keys_view())
+    for vid in voice_ids {
+        if st.sp_voices.remove(vid) is .Some(vs) {
+            if vs.notify_event != 0u64 { ext_events.push(vs.notify_event) }
+            if vs.complete_event != 0u64 { ext_events.push(vs.complete_event) }
+            if vs.voice_token != 0u64 && !st.iface_to_obj.contains(vs.voice_token) {
+                ext_coms.push(vs.voice_token)
+            }
+            if vs.output_stream != 0u64 && !st.iface_to_obj.contains(vs.output_stream) {
+                ext_coms.push(vs.output_stream)
+            }
+            if vs.output_token != 0u64 && !st.iface_to_obj.contains(vs.output_token) {
+                ext_coms.push(vs.output_token)
+            }
+        }
+    }
+    let enum_ids = collect_u32_keys(st.sp_enums.keys_view())
+    for eid in enum_ids {
+        if st.sp_enums.remove(eid) is .Some(es) {
+            for tv in es.tokens {
+                if tv != 0u64 && !st.iface_to_obj.contains(tv) { ext_coms.push(tv) }
+            }
+        }
+    }
+    let rm_ids = collect_u32_keys(st.sp_resmgrs.keys_view())
+    for rid in rm_ids {
+        if st.sp_resmgrs.remove(rid) is .Some(rm) {
+            for gk in rm.services.keys_view() {
+                if rm.services.get_cloned(gk) is .Some(pv) {
+                    if pv != 0u64 && !st.iface_to_obj.contains(pv) { ext_coms.push(pv) }
+                }
+            }
+        }
+    }
+    let tts_ids = collect_u32_keys(st.tts_engines.keys_view())
+    for tid in tts_ids {
+        if st.tts_engines.remove(tid) is .Some(ts) {
+            if ts.token != 0u64 && !st.iface_to_obj.contains(ts.token) {
+                ext_coms.push(ts.token)
+            }
+        }
+    }
+    st.destroy()
+    for ev in ext_events {
+        AudioDm1Host.close_event(ev)
+    }
+    for cv in ext_coms {
+        let _ = AudioDm1Host.com_call(cv, 2u64, ComCallArgs.default())
+    }
+}
+
+priv fn collect_u32_keys(ks: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ks.len())
+    for k in ks { out.push(k) }
+    out
+}
+
+/// Allocate the next unique dense `u32` ID (`1..=0xFFFF_FFFE`), or `0` on exhaustion.
+pub fn alloc_id(mut st: AudioDm1State) -> u32 {
+    if st.destroyed || st.next_id >= MAX_DENSE_ID { return 0u32 }
+    let id = st.next_id
+    st.next_id = id + 1u32
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `PROT_RW` COM vtable page & `GuestHeap`
+// ---------------------------------------------------------------------------
+
+/// Ensure the `PROT_RW` COM vtable page is mapped and populated with `274`
+/// synthetic dispatch tokens (`com_base_va + i * com_stride`).
+pub fn ensure_vtbl_page(mut st: AudioDm1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    if st.vtbl_page_va != 0u64 { return st.vtbl_page_va }
+    let ps = port_guest_mem.page_size()
+    let page_len = if ps < 4096u64 { 4096u64 } else { ps }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) else {
+        return 0u64
+    }
+    for i in 0u64..COM_METHOD_COUNT {
+        let tok = st.com_base_va + i * st.com_stride
+        let _ = guest_wr_u64(va + i * 8u64, tok)
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = page_len
+    va
+}
+
+/// Return the guest-visible `PROT_RW` vtable pointer for starting slot `vtbl_idx`.
+pub fn vtbl_va(mut st: AudioDm1State, vtbl_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let page = ensure_vtbl_page(mut st)
+    if page == 0u64 { return 0u64 }
+    page + vtbl_idx * 8u64
+}
+
+/// Allocate `size` zeroed bytes from the lazily created `PROT_RW` `GuestHeap`.
+pub fn heap_alloc(mut st: AudioDm1State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || size == 0u64 { return 0u64 }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(h) => move h
+        .None => {
+            let ps = port_guest_mem.page_size()
+            let init_sz = if ps < 4096u64 { 4096u64 } else { ps }
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, init_sz, 0u64)) else {
+                return 0u64
+            }
+            move h
+        }
+    }
+    let va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, size)) {
+        .Ok(ptr) => ptr
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move heap)
+    va
+}
+
+/// Free a block previously allocated by `heap_alloc`.
+pub fn heap_free(mut st: AudioDm1State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || st.destroyed { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    if (try heap.free(va)) is .Err(_) {
+        st.teardown_errors += 1u32
+    }
+    st.heap = .Some(move heap)
+}
+
+/// Allocate a `CoTaskMemAlloc`-backed block via `AudioDm1Host` (fail-closed `0`).
+pub fn host_co_alloc(bytes: u64) -> u64 needs { AudioDm1Host } {
+    match AudioDm1Host.co_task_mem_alloc(bytes) {
+        .Ok(va) => va
+        .Unavailable => 0u64
+    }
+}
+
+/// Allocate a `CoTaskMemAlloc`-backed NUL-terminated UTF-16LE copy of `text`.
+pub fn co_alloc_wide_str(text: str) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = host_co_alloc(raw.len())
+    if va == 0u64 { return 0u64 }
+    if !guest_wr_bytes(va, raw.view_of()) { return 0u64 }
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add_u64(addr, len - 1u64).is_some()
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 1u64) { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    (try port_guest_mem.wr_f64(addr, v)).is_ok()
+}
+
+pub fn write_null_out(ppv: u64) needs { port_guest_mem.GuestMemSys } {
+    if ppv != 0u64 { let _ = guest_wr_u64(ppv, 0u64) }
+}
+
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !guest_span_ok(addr, len) { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return true }
+    if !guest_span_ok(addr, data.len()) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = guest_rd_bytes(addr, GUID_SIZE) else { return .None }
+    let arr: [u8; 16] = [
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]
+    .Some(Guid.from_le_bytes(arr))
+}
+
+pub fn guest_wr_guid(addr: u64, g: Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, GUID_SIZE) { return false }
+    let arr = g.to_le_bytes()
+    (try port_guest_mem.write_from(addr, arr)).is_ok()
+}
+
+pub fn guest_rd_wstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, MAX_GUEST_WSTR_UNITS)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Unified COM object allocation & refcount / QI / IStream bridge
+// ---------------------------------------------------------------------------
+
+/// Allocate a guest-visible COM object header with `vtbl_indices.len()` (`1..=3`)
+/// vtable pointer slots on `GuestHeap`, recording `iface_to_obj` for each slot.
+/// Returns `Some((obj_id, base_va))` or `.None` on allocation failure.
+pub fn com_alloc_obj(
+    mut st: AudioDm1State,
+    kind: u8,
+    vtbl_indices: [u64],
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let count = vtbl_indices.len()
+    if count == 0u64 || count > 3u64 { return .None }
+    let page = ensure_vtbl_page(mut st)
+    if page == 0u64 { return .None }
+    let id = alloc_id(mut st)
+    if id == 0u32 { return .None }
+    let base_va = heap_alloc(mut st, count * 8u64)
+    if base_va == 0u64 { return .None }
+    for i in 0u64..count {
+        let iface_va = base_va + i * 8u64
+        let vp = page + vtbl_indices[i] * 8u64
+        let _ = guest_wr_u64(iface_va, vp)
+        st.iface_to_obj.insert(iface_va, id)
+    }
+    st.objs.insert(id, ComObjHeader { kind, iface_count: count.to_u8(), refs: 1u32, base_va })
+    .Some((id, base_va))
+}
+
+/// Look up the `(obj_id, header)` owning guest interface pointer `this_va`.
+pub fn com_lookup(st: AudioDm1State, this_va: u64) -> Option<(u32, ComObjHeader)> {
+    if this_va == 0u64 { return .None }
+    let .Some(id) = st.iface_to_obj.get_cloned(this_va) else { return .None }
+    let .Some(hdr) = st.objs.get_cloned(id) else { return .None }
+    .Some((id, hdr))
+}
+
+/// Increment the reference count of an internal COM object, returning the new count.
+pub fn com_add_ref_id(mut st: AudioDm1State, id: u32) -> u32 {
+    let .Some(hdr) = st.objs.get_cloned(id) else { return 0u32 }
+    if hdr.refs < 0xFFFF_FFFFu32 { hdr.refs += 1u32 }
+    let n = hdr.refs
+    st.objs.insert(id, hdr)
+    n
+}
+
+/// `IUnknown::AddRef` implementation shared across all 22 internal vtables.
+pub fn com_add_ref_va(mut st: AudioDm1State, this_va: u64) -> u32 {
+    let .Some((id, _)) = com_lookup(st, this_va) else { return 0u32 }
+    com_add_ref_id(mut st, id)
+}
+
+/// Resolve an `iid` to an interface-pointer offset (`0`, `8`, or `16`) for `kind`.
+priv fn com_qi_offset(st: AudioDm1State, id: u32, kind: u8, iid: Guid) -> Option<u64> {
+    match kind {
+        OBJ_CLASS_FACTORY => {
+            if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY { .Some(0u64) } else { .None }
+        }
+        OBJ_DM_COMPOSER => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTMUSICCOMPOSER { .Some(0u64) } else { .None }
+        }
+        OBJ_DM_CHORDMAP => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTMUSICCHORDMAP { .Some(0u64) }
+            else if iid == IID_IDIRECTMUSICOBJECT { .Some(8u64) }
+            else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM { .Some(16u64) }
+            else { .None }
+        }
+        OBJ_DM_SIMPLE => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTMUSICOBJECT { .Some(0u64) }
+            else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM { .Some(8u64) }
+            else { .None }
+        }
+        OBJ_DM_STYLE => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTMUSICSTYLE || iid == IID_IDIRECTMUSICSTYLE8 {
+                .Some(0u64)
+            } else if iid == IID_IDIRECTMUSICOBJECT {
+                .Some(8u64)
+            } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTREAM {
+                .Some(16u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_DM_TRACK => dm_track_qi_offset(st, id, iid)
+        OBJ_DS_CAPTURE => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUNDCAPTURE || iid == IID_IDIRECTSOUNDCAPTURE8 {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_DS_CAPBUF => {
+            if iid == IID_IUNKNOWN
+                || iid == IID_IDIRECTSOUNDCAPTUREBUFFER
+                || iid == IID_IDIRECTSOUNDCAPTUREBUFFER8
+            {
+                .Some(0u64)
+            } else if iid == IID_IDIRECTSOUNDNOTIFY {
+                .Some(8u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_DS_FULLDUPLEX => {
+            if iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUNDFULLDUPLEX { .Some(0u64) } else { .None }
+        }
+        OBJ_TTS_ENGINE => {
+            if iid == IID_IUNKNOWN || iid == IID_ISPTTSENGINE { .Some(0u64) }
+            else if iid == IID_ISPOBJECTWITHTOKEN { .Some(8u64) }
+            else { .None }
+        }
+        OBJ_SP_DATAKEY => {
+            if iid == IID_IUNKNOWN || iid == IID_ISPDATAKEY || iid == IID_ISPREGDATAKEY {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_SP_TOKEN => {
+            if iid == IID_IUNKNOWN || iid == IID_ISPOBJECTTOKEN || iid == IID_ISPDATAKEY {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_SP_ENUM => {
+            if iid == IID_IUNKNOWN || iid == IID_IENUMSPOBJECTTOKENS { .Some(0u64) } else { .None }
+        }
+        OBJ_SP_CATEGORY => {
+            if iid == IID_IUNKNOWN || iid == IID_ISPOBJECTTOKENCATEGORY || iid == IID_ISPDATAKEY {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_SP_STREAM => sapi_stream_qi_offset(st, id, iid)
+        OBJ_SP_VOICE => {
+            if iid == IID_IUNKNOWN
+                || iid == IID_ISPVOICE
+                || iid == IID_ISPEVENTSOURCE
+                || iid == IID_ISPNOTIFYSOURCE
+            {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        OBJ_SP_RESMGR => {
+            if iid == IID_IUNKNOWN || iid == IID_ISPRESOURCEMANAGER || iid == IID_ISERVICEPROVIDER {
+                .Some(0u64)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// `IUnknown::QueryInterface` by `(obj_id, iid)` writing into guest `ppv_va`.
+pub fn com_qi_id(
+    mut st: AudioDm1State,
+    id: u32,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(hdr) = st.objs.get_cloned(id) else { return E_INVALIDARG }
+    let .Some(off) = com_qi_offset(st, id, hdr.kind, iid) else { return E_NOINTERFACE }
+    let _ = com_add_ref_id(mut st, id)
+    let _ = guest_wr_u64(ppv_va, hdr.base_va + off)
+    S_OK
+}
+
+/// `IUnknown::QueryInterface` shared across all 22 internal vtables.
+pub fn com_qi_va(
+    mut st: AudioDm1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some((id, _)) = com_lookup(st, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    com_qi_id(mut st, id, iid, ppv_va)
+}
+
+/// Decrement refcount of internal COM object `id`, freeing it and releasing
+/// owned nested refs/handles when the count reaches `0`.
+pub fn com_release_id(
+    mut st: AudioDm1State,
+    id: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some(hdr) = st.objs.get_cloned(id) else { return 0u32 }
+    if hdr.refs > 1u32 {
+        hdr.refs -= 1u32
+        let rem = hdr.refs
+        st.objs.insert(id, hdr)
+        return rem
+    }
+    let _ = st.objs.remove(id)
+    let cnt = hdr.iface_count.to_u64()
+    for i in 0u64..cnt {
+        let _ = st.iface_to_obj.remove(hdr.base_va + i * 8u64)
+    }
+    heap_free(mut st, hdr.base_va)
+    match hdr.kind {
+        OBJ_CLASS_FACTORY => {
+            if st.class_factories.remove(id) is .Some(cf) {
+                if cf.dll_kind == CF_DLL_DSOUND {
+                    st.ds_active_objects = sat_sub_u32(st.ds_active_objects, 1u32)
+                } else if cf.dll_kind == CF_DLL_MSTTSENGINE {
+                    st.tts_active_objects = sat_sub_u32(st.tts_active_objects, 1u32)
+                }
+            }
+        }
+        OBJ_DM_COMPOSER => {}
+        OBJ_DM_CHORDMAP | OBJ_DM_SIMPLE | OBJ_DM_STYLE => {
+            let _ = st.dm_objs.remove(id)
+        }
+        OBJ_DM_TRACK => {
+            let _ = st.dm_tracks.remove(id)
+        }
+        OBJ_DS_CAPTURE => {
+            let _ = st.ds_captures.remove(id)
+            st.ds_active_objects = sat_sub_u32(st.ds_active_objects, 1u32)
+        }
+        OBJ_DS_CAPBUF => {
+            if st.ds_capbufs.remove(id) is .Some(cb) {
+                if cb.sample_va != 0u64 { heap_free(mut st, cb.sample_va) }
+            }
+            st.ds_active_objects = sat_sub_u32(st.ds_active_objects, 1u32)
+        }
+        OBJ_DS_FULLDUPLEX => {
+            let _ = st.ds_duplexes.remove(id)
+            st.ds_active_objects = sat_sub_u32(st.ds_active_objects, 1u32)
+        }
+        OBJ_TTS_ENGINE => {
+            let tok = if st.tts_engines.remove(id) is .Some(ts) { ts.token } else { 0u64 }
+            st.tts_active_objects = sat_sub_u32(st.tts_active_objects, 1u32)
+            if tok != 0u64 { com_release_any(mut st, tok) }
+        }
+        OBJ_SP_DATAKEY => {
+            if st.sp_datakeys.remove(id) is .Some(dk) {
+                sp_node_release(mut st, dk.node_id)
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+        }
+        OBJ_SP_TOKEN => {
+            if st.sp_tokens.remove(id) is .Some(tk) {
+                sp_node_release(mut st, tk.node_id)
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+        }
+        OBJ_SP_ENUM => {
+            let toks: Vec<u64> = if st.sp_enums.remove(id) is .Some(es) { move es.tokens } else { [] }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+            for tv in toks {
+                if tv != 0u64 { com_release_any(mut st, tv) }
+            }
+        }
+        OBJ_SP_CATEGORY => {
+            if st.sp_categories.remove(id) is .Some(cat) {
+                sp_node_release(mut st, cat.node_id)
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+        }
+        OBJ_SP_STREAM => {
+            if st.sp_streams.remove(id) is .Some(ss) {
+                if ss.write_back {
+                    if ss.file_path is .Some(fp) {
+                        let _ = AudioDm1Host.vfs_write_file(fp, ss.data.view_of())
+                    }
+                }
+                if ss.event_handle != 0u64 { AudioDm1Host.close_event(ss.event_handle) }
+                if ss.base_stream != 0u64 { com_release_any(mut st, ss.base_stream) }
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+        }
+        OBJ_SP_VOICE => {
+            if st.sp_voices.remove(id) is .Some(vs) {
+                if vs.notify_event != 0u64 { AudioDm1Host.close_event(vs.notify_event) }
+                if vs.complete_event != 0u64 { AudioDm1Host.close_event(vs.complete_event) }
+                if vs.voice_token != 0u64 { com_release_any(mut st, vs.voice_token) }
+                if vs.output_stream != 0u64 { com_release_any(mut st, vs.output_stream) }
+                if vs.output_token != 0u64 { com_release_any(mut st, vs.output_token) }
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+        }
+        OBJ_SP_RESMGR => {
+            let held: Vec<u64> = []
+            if st.sp_resmgrs.remove(id) is .Some(rm) {
+                for gk in rm.services.keys_view() {
+                    if rm.services.get_cloned(gk) is .Some(pv) {
+                        if pv != 0u64 { held.push(pv) }
+                    }
+                }
+            }
+            st.sapi_active_objects = sat_sub_u32(st.sapi_active_objects, 1u32)
+            for pv in held { com_release_any(mut st, pv) }
+        }
+        _ => {}
+    }
+    0u32
+}
+
+/// `IUnknown::Release` shared across all 22 internal vtables.
+pub fn com_release_va(
+    mut st: AudioDm1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let .Some((id, _)) = com_lookup(st, this_va) else { return 0u32 }
+    com_release_id(mut st, id)
+}
+
+/// AddRef an internal OR external COM pointer `va`.
+pub fn com_add_ref_any(
+    mut st: AudioDm1State,
+    va: u64,
+) needs { AudioDm1Host } {
+    if va == 0u64 { return }
+    if st.iface_to_obj.get_cloned(va) is .Some(id) {
+        let _ = com_add_ref_id(mut st, id)
+    } else {
+        let _ = AudioDm1Host.com_call(va, 1u64, ComCallArgs.default())
+    }
+}
+
+/// Release an internal OR external COM pointer `va`.
+pub fn com_release_any(
+    mut st: AudioDm1State,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if va == 0u64 { return }
+    if st.iface_to_obj.get_cloned(va) is .Some(id) {
+        let _ = com_release_id(mut st, id)
+    } else {
+        let _ = AudioDm1Host.com_call(va, 2u64, ComCallArgs.default())
+    }
+}
+
+/// QueryInterface on an internal OR external COM pointer `va`.
+pub fn com_qi_any(
+    mut st: AudioDm1State,
+    va: u64,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if va == 0u64 { return .Err(E_POINTER) }
+    if st.iface_to_obj.get_cloned(va) is .Some(id) {
+        let .Some(hdr) = st.objs.get_cloned(id) else { return .Err(E_NOINTERFACE) }
+        let .Some(off) = com_qi_offset(st, id, hdr.kind, iid) else { return .Err(E_NOINTERFACE) }
+        let _ = com_add_ref_id(mut st, id)
+        return .Ok(hdr.base_va + off)
+    }
+    let tmp = heap_alloc(mut st, 24u64)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_guid(tmp, iid)
+    let _ = guest_wr_u64(tmp + 16u64, 0u64)
+    let call_res = AudioDm1Host.com_call(va, 0u64, ComCallArgs { a0: tmp, a1: tmp + 16u64, a2: 0u64, a3: 0u64, a4: 0u64, a5: 0u64 })
+    let out_va = guest_rd_u64(tmp + 16u64) ?? 0u64
+    heap_free(mut st, tmp)
+    match call_res {
+        .Ok(raw) => {
+            let hr = low_u32(raw).cast_signed()
+            if hr >= 0 && out_va != 0u64 { .Ok(out_va) }
+            else if hr < 0 { .Err(hr) }
+            else { .Err(E_NOINTERFACE) }
+        }
+        .Unavailable => .Err(E_NOTIMPL)
+    }
+}
+
+/// Write `data` to an internal `SpStream` OR external `ISequentialStream::Write` (slot 4).
+pub fn com_stream_write_any(
+    mut st: AudioDm1State,
+    stm_va: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if stm_va == 0u64 { return E_POINTER }
+    if data.len() == 0u64 { return S_OK }
+    if data.len() > 0xFFFF_FFFFu64 { return E_INVALIDARG }
+    if com_lookup(st, stm_va) is .Some((id, hdr)) {
+        if hdr.kind == OBJ_SP_STREAM {
+            return sapi_stream_write_bytes_internal(mut st, id, data)
+        }
+    }
+    let tmp = heap_alloc(mut st, data.len() + 8u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    if !guest_wr_bytes(tmp, data) {
+        heap_free(mut st, tmp)
+        return E_FAIL
+    }
+    let pcb_va = tmp + data.len()
+    let _ = guest_wr_u32(pcb_va, 0u32)
+    let call_res = AudioDm1Host.com_call(
+        stm_va,
+        4u64,
+        ComCallArgs { a0: tmp, a1: data.len(), a2: pcb_va, a3: 0u64, a4: 0u64, a5: 0u64 },
+    )
+    let written = guest_rd_u32(pcb_va) ?? 0u32
+    heap_free(mut st, tmp)
+    match call_res {
+        .Ok(raw) => {
+            let hr = low_u32(raw).cast_signed()
+            if hr >= 0 && written.to_u64() != data.len() { DMUS_E_CANNOTWRITE } else { hr }
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+/// Read all remaining bytes from an internal `SpStream` OR external `IStream` (slot 3).
+pub fn com_stream_read_all_any(
+    mut st: AudioDm1State,
+    stm_va: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if stm_va == 0u64 { return .Err(E_POINTER) }
+    if com_lookup(st, stm_va) is .Some((id, hdr)) {
+        if hdr.kind == OBJ_SP_STREAM {
+            return sapi_stream_read_all_internal(mut st, id)
+        }
+    }
+    let max_bytes: u64 = 64u64 * 1024u64 * 1024u64
+    let chunk_sz: u64 = 4096u64
+    let tmp = heap_alloc(mut st, chunk_sz + 8u64)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let pcb_va = tmp + chunk_sz
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let err_hr: i32 = 0
+    while true {
+        let _ = guest_wr_u32(pcb_va, 0u32)
+        let call_res = AudioDm1Host.com_call(
+            stm_va,
+            3u64,
+            ComCallArgs { a0: tmp, a1: chunk_sz, a2: pcb_va, a3: 0u64, a4: 0u64, a5: 0u64 },
+        )
+        let hr = match call_res {
+            .Ok(raw) => low_u32(raw).cast_signed()
+            .Unavailable => E_NOTIMPL
+        }
+        if hr < 0 {
+            err_hr = hr
+            break
+        }
+        let n = (guest_rd_u32(pcb_va) ?? 0u32).to_u64()
+        if n > chunk_sz {
+            err_hr = DMUS_E_CANNOTREAD
+            break
+        }
+        if n == 0u64 { break }
+        total += n
+        if total > max_bytes {
+            err_hr = DMUS_E_CANNOTREAD
+            break
+        }
+        let .Some(piece) = guest_rd_bytes(tmp, n) else {
+            err_hr = DMUS_E_CANNOTREAD
+            break
+        }
+        out.push_bytes(piece.view_of())
+        if hr == S_FALSE { break }
+    }
+    heap_free(mut st, tmp)
+    if err_hr < 0 { return .Err(err_hr) }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

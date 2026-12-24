@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/msgsm32.acm/ (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/msgsm32_acm.rs.
+
+/// `msgsm32_acm.dll` (canonical target of `msgsm32.acm`): Microsoft GSM 06.10
+/// Audio Compression Manager codec driver (`DriverProc`) with a pure-Blood
+/// GSM 06.10 RPE-LTP (ETSI EN 300 961) Microsoft WAV49 (65-byte 2-frame =
+/// 320 samples) encoder and decoder.
+namespace win32_t3_audio_dm_1
+
+priv const GSM_RATES: [u32; 6] = [8000u32, 11025u32, 22050u32, 44100u32, 48000u32, 96000u32]
+priv const GSM_BLOCK_BYTES: u64 = 65u64
+priv const GSM_SAMPLES_PER_BLOCK: u64 = 320u64
+priv const GSM_PCM_BLOCK_BYTES: u64 = 640u64
+
+priv const GSM_FAC: [i32; 8] = [18431, 20479, 22527, 24575, 26623, 28671, 30719, 32767]
+priv const GSM_QLB: [i32; 4] = [3277, 11469, 21299, 32767]
+priv const GSM_MIC: [i32; 8] = [-32, -32, -16, -16, -8, -8, -4, -4]
+priv const GSM_MAC: [i32; 8] = [31, 31, 15, 15, 7, 7, 3, 3]
+priv const GSM_INVA: [i32; 8] = [13107, 13107, 13107, 13107, 19223, 17476, 31454, 29708]
+priv const GSM_A: [i32; 8] = [20480, 20480, 20480, 20480, 13964, 15360, 8534, 9036]
+priv const GSM_B: [i32; 8] = [0, 0, 2048, -2560, 94, -1792, -341, -1144]
+priv const GSM_NRFAC: [i32; 8] = [29128, 26215, 23832, 21846, 20165, 18725, 17476, 16384]
+priv const GSM_DLB: [i32; 4] = [6554, 16384, 26214, 32767]
+priv const GSM_H: [i32; 11] = [-134, -374, 0, 2054, 5741, 8192, 5741, 2054, 0, -374, -134]
+priv const GSM_LAR_BITS: [u8; 8] = [6u8, 6u8, 5u8, 5u8, 4u8, 4u8, 3u8, 3u8]
+
+priv fn gsm_sat16(v: i32) -> i32 {
+    clamp_i32(v, -32768, 32767)
+}
+
+priv fn gsm_wrap16(v: i32) -> i32 {
+    let low = (v.cast_unsigned() & 0xFFFFu32).to_u16()
+    u16_to_i16_bits(low).to_i32()
+}
+
+priv fn gsm_add(a: i32, b: i32) -> i32 {
+    gsm_sat16(a + b)
+}
+
+priv fn gsm_sub(a: i32, b: i32) -> i32 {
+    gsm_sat16(a - b)
+}
+
+priv fn gsm_mult_r(a: i32, b: i32) -> i32 {
+    if a == -32768 && b == -32768 { return 32767 }
+    gsm_sat16((a * b + 16384) >> 15)
+}
+
+priv fn gsm_mult(a: i32, b: i32) -> i32 {
+    if a == -32768 && b == -32768 { return 32767 }
+    gsm_sat16((a * b) >> 15)
+}
+
+priv fn gsm_asr(a: i32, n: i32) -> i32 {
+    if n >= 16 {
+        if a < 0 { -1 } else { 0 }
+    } else if n <= -16 {
+        0
+    } else if n < 0 {
+        gsm_sat16(a << (-n))
+    } else {
+        a >> n
+    }
+}
+
+/// 17-byte unpacked GSM subframe parameters (`Copy`).
+@derive(Copy, Default)
+priv struct GsmSubframe {
+    nc: u8 = 0u8
+    bc: u8 = 0u8
+    mc: u8 = 0u8
+    xmaxc: u8 = 0u8
+    xmc: [u8; 13] = [0u8; 13]
+}
+
+priv struct GsmFrame {
+    larc: [u8; 8]
+    sub: [GsmSubframe; 4]
+}
+
+priv fn gsm_frame_new() -> GsmFrame {
+    GsmFrame { larc: [0u8; 8], sub: [GsmSubframe.default(); 4] }
+}
+
+priv fn br_read_lsb(data: [u8], bit_pos: u64, bits: u8) -> (u8, u64) {
+    let val: u16 = 0u16
+    let pos = bit_pos
+    let n = bits.to_u64()
+    for i in 0u64..n {
+        let byte_idx = pos / 8u64
+        let bit_idx = (pos % 8u64).to_u8()
+        if byte_idx < data.len() && ((data[byte_idx] >> bit_idx) & 1u8) != 0u8 {
+            val = val | (1u16 << i.to_u16())
+        }
+        pos += 1u64
+    }
+    (val.to_u8(), pos)
+}
+
+priv fn bw_write_lsb(mut data: Vec<u8>, bit_pos: u64, val: u8, bits: u8) -> u64 {
+    let pos = bit_pos
+    let n = bits.to_u64()
+    for i in 0u64..n {
+        let byte_idx = pos / 8u64
+        let bit_idx = (pos % 8u64).to_u8()
+        if byte_idx < data.len() && ((val >> i.to_u8()) & 1u8) != 0u8 {
+            data[byte_idx] = data[byte_idx] | (1u8 << bit_idx)
+        }
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn unpack_one_frame(blk: [u8], start_bit: u64) -> (GsmFrame, u64) {
+    let f = gsm_frame_new()
+    let pos = start_bit
+    for i in 0u64..8u64 {
+        let (v, np) = br_read_lsb(blk, pos, GSM_LAR_BITS[i])
+        f.larc[i] = v
+        pos = np
+    }
+    for sf in 0u64..4u64 {
+        let s = GsmSubframe.default()
+        let (nc, p1) = br_read_lsb(blk, pos, 7u8); s.nc = nc; pos = p1
+        let (bc, p2) = br_read_lsb(blk, pos, 2u8); s.bc = bc; pos = p2
+        let (mc, p3) = br_read_lsb(blk, pos, 2u8); s.mc = mc; pos = p3
+        let (xm, p4) = br_read_lsb(blk, pos, 6u8); s.xmaxc = xm; pos = p4
+        for j in 0u64..13u64 {
+            let (xv, pj) = br_read_lsb(blk, pos, 3u8); s.xmc[j] = xv; pos = pj
+        }
+        f.sub[sf] = s
+    }
+    (move f, pos)
+}
+
+priv fn pack_one_frame(f: GsmFrame, mut blk: Vec<u8>, start_bit: u64) -> u64 {
+    let pos = start_bit
+    for i in 0u64..8u64 {
+        pos = bw_write_lsb(mut blk, pos, f.larc[i], GSM_LAR_BITS[i])
+    }
+    for sf in 0u64..4u64 {
+        let s = f.sub[sf]
+        pos = bw_write_lsb(mut blk, pos, s.nc, 7u8)
+        pos = bw_write_lsb(mut blk, pos, s.bc, 2u8)
+        pos = bw_write_lsb(mut blk, pos, s.mc, 2u8)
+        pos = bw_write_lsb(mut blk, pos, s.xmaxc, 6u8)
+        for j in 0u64..13u64 {
+            pos = bw_write_lsb(mut blk, pos, s.xmc[j], 3u8)
+        }
+    }
+    pos
+}
+
+priv fn gsm_decode_lar(larc: [u8; 8]) -> [i32; 8] {
+    let out: [i32; 8] = [0; 8]
+    for i in 0u64..8u64 {
+        let t1 = gsm_wrap16(gsm_add(larc[i].to_i32(), GSM_MIC[i]) << 10)
+        let t2 = gsm_wrap16(GSM_B[i] << 1)
+        let t3 = gsm_mult_r(GSM_INVA[i], gsm_sub(t1, t2))
+        out[i] = gsm_add(t3, t3)
+    }
+    out
+}
+
+priv fn gsm_larp_to_rp(larp: [i32; 8]) -> [i32; 8] {
+    let rp: [i32; 8] = [0; 8]
+    for i in 0u64..8u64 {
+        let temp = larp[i]
+        let neg = temp < 0
+        if neg { temp = if temp == -32768 { 32767 } else { -temp } }
+        let out = if temp < 11059 {
+            gsm_wrap16(temp << 1)
+        } else if temp < 20070 {
+            gsm_add(temp, 11059)
+        } else {
+            gsm_add(temp >> 2, 26112)
+        }
+        rp[i] = if neg { -out } else { out }
+    }
+    rp
+}
+
+priv fn gsm_interp_lar(prev: [i32; 8], cur: [i32; 8], seg: u64) -> [i32; 8] {
+    let out: [i32; 8] = [0; 8]
+    for i in 0u64..8u64 {
+        out[i] = match seg {
+            0u64 => gsm_add(gsm_add(prev[i] >> 2, cur[i] >> 2), prev[i] >> 1)
+            1u64 => gsm_add(prev[i] >> 1, cur[i] >> 1)
+            2u64 => gsm_add(gsm_add(prev[i] >> 2, cur[i] >> 2), cur[i] >> 1)
+            _ => cur[i]
+        }
+    }
+    out
+}
+
+priv fn gsm_apcm_exp_mant(xmaxc: u8) -> (i32, i32) {
+    let xc = xmaxc.to_i32()
+    let exp = if xc > 15 { (xc >> 3) - 1 } else { 0 }
+    let mant = xc - (exp << 3)
+    if mant == 0 {
+        exp = -4
+        mant = 7
+    } else {
+        while mant <= 7 {
+            mant = (mant << 1) | 1
+            exp -= 1
+        }
+        mant -= 8
+    }
+    (clamp_i32(exp, -4, 6), clamp_i32(mant, 0, 7))
+}
+
+priv fn gsm_rpe_decode_subframe(sub: GsmSubframe) -> Vec<i32> {
+    let (exp, mant) = gsm_apcm_exp_mant(sub.xmaxc)
+    let temp1 = GSM_FAC[mant.to_u64()]
+    let temp2 = 6 - exp
+    let temp3 = if temp2 > 0 { 1 << (temp2 - 1) } else { 0 }
+    let ep: Vec<i32> = Vec.filled(40u64, 0)
+    let mc = (sub.mc & 3u8).to_u64()
+    for i in 0u64..13u64 {
+        let t = ((sub.xmc[i].to_i32() << 1) - 7) << 12
+        let t2 = gsm_add(gsm_mult_r(temp1, t), temp3)
+        let pos = mc + 3u64 * i
+        if pos < 40u64 { ep[pos] = gsm_asr(t2, temp2) }
+    }
+    ep
+}
+
+/// Owned GSM 06.10 decoder/encoder state (heap-backed delay lines).
+pub struct GsmCodecState {
+    pub dp0: Vec<i32>
+    pub dec_larpp_prev: [i32; 8]
+    pub v: [i32; 9]
+    pub msr: i32
+    pub nrp: i32
+    pub z1: i32
+    pub l_z2: i32
+    pub mp: i32
+    pub enc_larpp_prev: [i32; 8]
+    pub u: [i32; 8]
+    pub enc_dp0: Vec<i32>
+}
+
+pub fn gsm_state_new() -> GsmCodecState {
+    GsmCodecState {
+        dp0: Vec.filled(280u64, 0)
+        dec_larpp_prev: [0; 8]
+        v: [0; 9]
+        msr: 0
+        nrp: 40
+        z1: 0
+        l_z2: 0
+        mp: 0
+        enc_larpp_prev: [0; 8]
+        u: [0; 8]
+        enc_dp0: Vec.filled(280u64, 0)
+    }
+}
+
+priv fn gsm_state_reset(mut gs: GsmCodecState) {
+    for i in 0u64..280u64 { gs.dp0[i] = 0; gs.enc_dp0[i] = 0 }
+    for i in 0u64..8u64 { gs.dec_larpp_prev[i] = 0; gs.enc_larpp_prev[i] = 0; gs.u[i] = 0 }
+    for i in 0u64..9u64 { gs.v[i] = 0 }
+    gs.msr = 0
+    gs.nrp = 40
+    gs.z1 = 0
+    gs.l_z2 = 0
+    gs.mp = 0
+}
+
+priv fn gsm_decode_frame(mut gs: GsmCodecState, params: GsmFrame) -> Vec<i32> {
+    let wt: Vec<i32> = Vec.filled(160u64, 0)
+    for sf in 0u64..4u64 {
+        let sub = params.sub[sf]
+        let erp = gsm_rpe_decode_subframe(sub)
+        let nr = if sub.nc >= 40u8 && sub.nc <= 120u8 { sub.nc.to_i32() } else { gs.nrp }
+        gs.nrp = nr
+        let brp = GSM_QLB[(sub.bc & 3u8).to_u64()]
+        for k in 0u64..40u64 {
+            let drpp = gsm_mult_r(brp, gs.dp0[120u64 + k - nr.to_u64()])
+            let val = gsm_add(erp[k], drpp)
+            gs.dp0[120u64 + k] = val
+            wt[sf * 40u64 + k] = val
+        }
+        for k in 0u64..120u64 {
+            gs.dp0[k] = gs.dp0[k + 40u64]
+        }
+    }
+
+    let larpp_cur = gsm_decode_lar(params.larc)
+    let seg_starts: [u64; 4] = [0u64, 13u64, 27u64, 40u64]
+    let seg_ends: [u64; 4] = [13u64, 27u64, 40u64, 160u64]
+    let s: Vec<i32> = Vec.filled(160u64, 0)
+    for seg_idx in 0u64..4u64 {
+        let larp = gsm_interp_lar(gs.dec_larpp_prev, larpp_cur, seg_idx)
+        let rp = gsm_larp_to_rp(larp)
+        for k in seg_starts[seg_idx]..seg_ends[seg_idx] {
+            let sri = wt[k]
+            let ri: u64 = 8u64
+            while ri > 0u64 {
+                ri -= 1u64
+                let rpi = rp[ri]
+                let vi = gs.v[ri]
+                sri = gsm_sub(sri, gsm_mult_r(rpi, vi))
+                gs.v[ri + 1u64] = gsm_add(vi, gsm_mult_r(rpi, sri))
+            }
+            gs.v[0] = sri
+            s[k] = sri
+        }
+    }
+    gs.dec_larpp_prev = larpp_cur
+
+    let out: Vec<i32> = Vec.filled(160u64, 0)
+    for k in 0u64..160u64 {
+        gs.msr = gsm_add(s[k], gsm_mult_r(gs.msr, 28180))
+        let doubled = gsm_add(gs.msr, gs.msr)
+        out[k] = gsm_wrap16(doubled & (-8))
+    }
+    out
+}
+
+priv fn gsm_encode_frame(mut gs: GsmCodecState, pcm: [i32]) -> GsmFrame {
+    let so: Vec<i32> = Vec.filled(160u64, 0)
+    for k in 0u64..160u64 {
+        let s1 = (pcm[k] >> 3) << 2
+        let msp = gs.l_z2 >> 15
+        let lsp = gsm_wrap16(gs.l_z2 - (msp << 15))
+        let temp = gsm_mult_r(lsp, 32735)
+        let l_s2_wide = ((s1 - gs.z1).to_i64() * 32768i64) + (msp.to_i64() * 32735i64) + temp.to_i64()
+        let l_s2 = low_u32(l_s2_wide.cast_unsigned()).cast_signed()
+        gs.z1 = s1
+        gs.l_z2 = l_s2
+        let sof = clamp_i64((l_s2.to_i64() + 16384i64) >> 15i64, -32768i64, 32767i64).to_i32()
+        so[k] = gsm_add(sof, gsm_mult_r(gs.mp, -28180))
+        gs.mp = sof
+    }
+
+    let r: [f64; 9] = [0.0f64; 9]
+    for lag in 0u64..9u64 {
+        let acc: f64 = 0.0f64
+        for k in lag..160u64 {
+            acc += so[k].to_f64() * so[k - lag].to_f64()
+        }
+        r[lag] = acc
+    }
+
+    let rc: [f64; 8] = [0.0f64; 8]
+    if r[0] > 1.0e-6f64 {
+        let a: [f64; 9] = [0.0f64; 9]
+        let err = r[0]
+        for m in 1u64..9u64 {
+            let num = r[m]
+            for j in 1u64..m {
+                num -= a[j] * r[m - j]
+            }
+            let raw_km = num / err
+            let km = if raw_km < -0.999f64 { -0.999f64 } else if raw_km > 0.999f64 { 0.999f64 } else { raw_km }
+            rc[m - 1u64] = -km
+            let a_new: [f64; 9] = [0.0f64; 9]
+            a_new[m] = km
+            for j in 1u64..m {
+                a_new[j] = a[j] - km * a[m - j]
+            }
+            a = a_new
+            err *= 1.0f64 - km * km
+            if err <= 1.0e-6f64 { break }
+        }
+    }
+
+    let params = gsm_frame_new()
+    for i in 0u64..8u64 {
+        let scaled = std.f64.round(rc[i] * 32767.0f64)
+        let ri = clamp_i32(if std.f64.is_nan(scaled) { 0 } else { scaled.to_i32_sat() }, -32767, 32767)
+        let abs_r = if ri < 0 { -ri } else { ri }
+        let lar = if abs_r < 22118 {
+            abs_r >> 1
+        } else if abs_r < 31130 {
+            abs_r - 11059
+        } else {
+            (abs_r - 26112) << 2
+        }
+        if ri < 0 { lar = -lar }
+        let lar16 = gsm_sat16(lar)
+        let q = gsm_add(gsm_add(gsm_mult(GSM_A[i], lar16), GSM_B[i]), 256) >> 9
+        let clamped = clamp_i32(q, GSM_MIC[i], GSM_MAC[i])
+        params.larc[i] = (clamped - GSM_MIC[i]).to_u8()
+    }
+
+    let larpp_cur = gsm_decode_lar(params.larc)
+    let seg_starts: [u64; 4] = [0u64, 13u64, 27u64, 40u64]
+    let seg_ends: [u64; 4] = [13u64, 27u64, 40u64, 160u64]
+    let d: Vec<i32> = Vec.filled(160u64, 0)
+    for seg_idx in 0u64..4u64 {
+        let larp = gsm_interp_lar(gs.enc_larpp_prev, larpp_cur, seg_idx)
+        let rp = gsm_larp_to_rp(larp)
+        for k in seg_starts[seg_idx]..seg_ends[seg_idx] {
+            let di = so[k]
+            let sav = di
+            for i in 0u64..8u64 {
+                let ui = gs.u[i]
+                let rpi = rp[i]
+                gs.u[i] = sav
+                sav = gsm_add(ui, gsm_mult_r(rpi, di))
+                di = gsm_add(di, gsm_mult_r(rpi, ui))
+            }
+            d[k] = di
+        }
+    }
+    gs.enc_larpp_prev = larpp_cur
+
+    for sf in 0u64..4u64 {
+        let base = sf * 40u64
+        let best_lag = 40u64
+        let best_corr = std.i64.MIN
+        for lag in 40u64..121u64 {
+            let corr = 0i64
+            for k in 0u64..40u64 {
+                corr += d[base + k].to_i64() * gs.enc_dp0[120u64 + k - lag].to_i64()
+            }
+            if corr > best_corr {
+                best_corr = corr
+                best_lag = lag
+            }
+        }
+        let energy = 0i64
+        for k in 0u64..40u64 {
+            let v = gs.enc_dp0[120u64 + k - best_lag].to_i64()
+            energy += v * v
+        }
+        let bc: u8 = if best_corr <= 0i64 || energy == 0i64 {
+            0u8
+        } else {
+            let g_num = if best_corr > std.i64.MAX / 32768i64 { std.i64.MAX } else { best_corr * 32768i64 }
+            let gain = clamp_i64(g_num / energy, 0i64, 32767i64).to_i32()
+            if gain <= GSM_DLB[0] { 0u8 }
+            else if gain <= GSM_DLB[1] { 1u8 }
+            else if gain <= GSM_DLB[2] { 2u8 }
+            else { 3u8 }
+        }
+        let bp = GSM_QLB[bc.to_u64()]
+        let e: Vec<i32> = Vec.filled(40u64, 0)
+        for k in 0u64..40u64 {
+            e[k] = gsm_sub(d[base + k], gsm_mult_r(bp, gs.enc_dp0[120u64 + k - best_lag]))
+        }
+        let x: Vec<i32> = Vec.filled(40u64, 0)
+        for k in 0u64..40u64 {
+            let acc = 4096
+            for j in 0u64..11u64 {
+                let idx = k.to_i32() + j.to_i32() - 5
+                if idx >= 0 && idx < 40 {
+                    acc += e[idx.to_u64()] * GSM_H[j]
+                }
+            }
+            x[k] = gsm_sat16(acc >> 13)
+        }
+        let best_mc = 0u64
+        let best_em = -1i64
+        for m in 0u64..4u64 {
+            let em = 0i64
+            for i in 0u64..13u64 {
+                let pos = m + 3u64 * i
+                if pos < 40u64 {
+                    let v = (x[pos] >> 2).to_i64()
+                    em += v * v
+                }
+            }
+            if em > best_em { best_em = em; best_mc = m }
+        }
+        let xm: [i32; 13] = [0; 13]
+        let xmax = 0
+        for i in 0u64..13u64 {
+            let pos = best_mc + 3u64 * i
+            let v = if pos < 40u64 { x[pos] } else { 0 }
+            xm[i] = v
+            let av = if v == -32768 { 32767 } else if v < 0 { -v } else { v }
+            if av > xmax { xmax = av }
+        }
+        let exp: i32 = 0
+        let temp: i32 = xmax >> 9
+        while temp > 0 {
+            exp += 1i32
+            temp = temp >> 1
+        }
+        let itest = clamp_i32(exp, 0, 6)
+        let xmaxc: u8 = if itest == 0 {
+            clamp_i32(xmax >> 6, 0, 7).to_u8()
+        } else {
+            let mant_q = (xmax >> (itest + 5)) & 7
+            clamp_i32(((itest + 1) << 3) + mant_q, 0, 63).to_u8()
+        }
+        let (qexp, qmant) = gsm_apcm_exp_mant(xmaxc)
+        let temp1 = 6 - qexp
+        let temp2 = GSM_NRFAC[qmant.to_u64()]
+        let sub_p = GsmSubframe {
+            nc: best_lag.to_u8(), bc, mc: best_mc.to_u8(), xmaxc, xmc: [0u8; 13],
+        }
+        for i in 0u64..13u64 {
+            let scaled = gsm_mult(gsm_asr(xm[i], -temp1), temp2)
+            sub_p.xmc[i] = clamp_i32((scaled >> 12) + 4, 0, 7).to_u8()
+        }
+        params.sub[sf] = sub_p
+        let ep = gsm_rpe_decode_subframe(sub_p)
+        for k in 0u64..40u64 {
+            gs.enc_dp0[120u64 + k] = gsm_add(ep[k], gsm_mult_r(bp, gs.enc_dp0[120u64 + k - best_lag]))
+        }
+        for k in 0u64..120u64 {
+            gs.enc_dp0[k] = gs.enc_dp0[k + 40u64]
+        }
+    }
+    params
+}
+
+priv fn gsm_decode_wav49(mut gs: GsmCodecState, blk: [u8]) -> Vec<u8> {
+    let (f0, p1) = unpack_one_frame(blk, 0u64)
+    let (f1, _) = unpack_one_frame(blk, p1)
+    let s0 = gsm_decode_frame(mut gs, f0)
+    let s1 = gsm_decode_frame(mut gs, f1)
+    let out: Vec<u8> = Vec.filled(GSM_PCM_BLOCK_BYTES, 0u8)
+    for i in 0u64..160u64 {
+        wr_le_u16(mut out, i * 2u64, i16_to_u16_bits(s0[i].to_i16()))
+        wr_le_u16(mut out, (160u64 + i) * 2u64, i16_to_u16_bits(s1[i].to_i16()))
+    }
+    out
+}
+
+priv fn gsm_encode_wav49(mut gs: GsmCodecState, pcm_blk: [u8]) -> Vec<u8> {
+    let s0: Vec<i32> = Vec.filled(160u64, 0)
+    let s1: Vec<i32> = Vec.filled(160u64, 0)
+    for i in 0u64..160u64 {
+        s0[i] = rd_le_i16(pcm_blk, i * 2u64).to_i32()
+        s1[i] = rd_le_i16(pcm_blk, (160u64 + i) * 2u64).to_i32()
+    }
+    let f0 = gsm_encode_frame(mut gs, s0.view_of())
+    let f1 = gsm_encode_frame(mut gs, s1.view_of())
+    let out: Vec<u8> = Vec.filled(GSM_BLOCK_BYTES, 0u8)
+    let p1 = pack_one_frame(f0, mut out, 0u64)
+    let _ = pack_one_frame(f1, mut out, p1)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ACM format validation, queries & DriverProc
+// ---------------------------------------------------------------------------
+
+priv fn gsm_write_wfx(va: u64, rate: u32) needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.filled(20u64, 0u8)
+    wr_le_u16(mut out, 0u64, WAVE_FORMAT_GSM610)
+    wr_le_u16(mut out, 2u64, 1u16)
+    wr_le_u32(mut out, 4u64, rate)
+    wr_le_u32(mut out, 8u64, ((rate.to_u64() * 65u64) / 320u64).to_u32())
+    wr_le_u16(mut out, 12u64, 65u16)
+    wr_le_u16(mut out, 14u64, 0u16)
+    wr_le_u16(mut out, 16u64, 2u16)
+    wr_le_u16(mut out, 18u64, 320u16)
+    let _ = guest_wr_bytes(va, out.view_of())
+}
+
+priv fn gsm_validate_format(pwfx_va: u64, cb_limit: Option<u32>) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(wfx) = (match cb_limit {
+        .Some(cb) => acm_read_wfx_bounded(pwfx_va, cb)
+        .None => acm_read_wfx_safe(pwfx_va)
+    }) else {
+        return false
+    }
+    if wfx.channels != 1u16 || wfx.samples_per_sec == 0u32 { return false }
+    if wfx.format_tag == WAVE_FORMAT_PCM {
+        return wfx.bits_per_sample == 16u16
+            && wfx.block_align == 2u16
+            && wfx.avg_bytes_per_sec == sat_mul_u32(wfx.samples_per_sec, 2u32)
+    }
+    if wfx.format_tag == WAVE_FORMAT_GSM610 {
+        if cb_limit is .Some(cb) {
+            if cb < GSM610_WFX_SIZE { return false }
+        }
+        if wfx.cb_size < 2u16 || wfx.bits_per_sample != 0u16 || wfx.block_align != 65u16 {
+            return false
+        }
+        let .Some(spb) = guest_rd_u16(pwfx_va + 18u64) else { return false }
+        return spb == 320u16
+            && wfx.avg_bytes_per_sec == ((wfx.samples_per_sec.to_u64() * 65u64) / 320u64).to_u32()
+    }
+    false
+}
+
+priv fn gsm_format_tag_details(paftd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if paftd_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cur_idx) = guest_rd_u32(paftd_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cur_tag_u32) = guest_rd_u32(paftd_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let cur_tag = (cur_tag_u32 & 0xFFFFu32).to_u16()
+    let idx: u32 = match dw_query {
+        ACM_FORMATTAGDETAILSF_INDEX => {
+            if cur_idx > 1u32 { return ACMERR_NOTPOSSIBLE }
+            cur_idx
+        }
+        ACM_FORMATTAGDETAILSF_LARGESTSIZE => match cur_tag {
+            WAVE_FORMAT_UNKNOWN | WAVE_FORMAT_GSM610 => 1u32
+            WAVE_FORMAT_PCM => 0u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        ACM_FORMATTAGDETAILSF_FORMATTAG => match cur_tag {
+            WAVE_FORMAT_PCM => 0u32
+            WAVE_FORMAT_GSM610 => 1u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    if idx == 0u32 {
+        acm_write_format_tag_details_w(paftd_va, 0u32, WAVE_FORMAT_PCM, PCM_WFX_SIZE, 6u32, "PCM")
+    } else {
+        acm_write_format_tag_details_w(paftd_va, 1u32, WAVE_FORMAT_GSM610, GSM610_WFX_SIZE, 6u32, "GSM 6.10")
+    }
+}
+
+priv fn gsm_format_details(pafd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pafd_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(fidx) = guest_rd_u32(pafd_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(ftag_u32) = guest_rd_u32(pafd_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx) = guest_rd_u64(pafd_va + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx) = guest_rd_u32(pafd_va + 24u64) else { return MMSYSERR_INVALPARAM }
+    if pwfx == 0u64 { return MMSYSERR_INVALPARAM }
+    match dw_query {
+        ACM_FORMATDETAILSF_FORMAT => {
+            if !gsm_validate_format(pwfx, .Some(cbwfx)) { return ACMERR_NOTPOSSIBLE }
+        }
+        ACM_FORMATDETAILSF_INDEX => {
+            if fidx >= 6u32 { return ACMERR_NOTPOSSIBLE }
+            let rate = GSM_RATES[fidx.to_u64()]
+            match (ftag_u32 & 0xFFFFu32).to_u16() {
+                WAVE_FORMAT_PCM => {
+                    if cbwfx < PCM_WFX_SIZE { return ACMERR_NOTPOSSIBLE }
+                    acm_write_pcm_wfx(pwfx, 1u16, rate, 16u16)
+                }
+                WAVE_FORMAT_GSM610 => {
+                    if cbwfx < GSM610_WFX_SIZE { return ACMERR_NOTPOSSIBLE }
+                    gsm_write_wfx(pwfx, rate)
+                }
+                _ => return MMSYSERR_INVALPARAM
+            }
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    acm_finish_format_details_w(pafd_va)
+}
+
+priv fn gsm_format_suggest(padfs_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(adfs) = acm_read_format_suggest(padfs_va) else { return MMSYSERR_INVALPARAM }
+    if adfs.pwfx_src == 0u64 || adfs.pwfx_dst == 0u64
+        || adfs.cbwfx_src < PCM_WFX_SIZE || adfs.cbwfx_dst < PCM_WFX_SIZE
+    {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if !gsm_validate_format(adfs.pwfx_src, .Some(adfs.cbwfx_src)) { return ACMERR_NOTPOSSIBLE }
+    let .Some(src) = acm_read_wfx_bounded(adfs.pwfx_src, adfs.cbwfx_src) else { return ACMERR_NOTPOSSIBLE }
+    let dst_cur = acm_read_wfx_bounded(adfs.pwfx_dst, adfs.cbwfx_dst) ?? WaveFormatEx.default()
+
+    let dst_ch = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_NCHANNELS) != 0u32 { dst_cur.channels } else { src.channels }
+    let dst_rate = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_NSAMPLESPERSEC) != 0u32 { dst_cur.samples_per_sec } else { src.samples_per_sec }
+    let dst_tag = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_WFORMATTAG) != 0u32 {
+        dst_cur.format_tag
+    } else if src.format_tag == WAVE_FORMAT_PCM {
+        WAVE_FORMAT_GSM610
+    } else {
+        WAVE_FORMAT_PCM
+    }
+    let dst_bits = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_WBITSPERSAMPLE) != 0u32 {
+        dst_cur.bits_per_sample
+    } else if dst_tag == WAVE_FORMAT_PCM {
+        16u16
+    } else {
+        0u16
+    }
+    if dst_ch != 1u16 || dst_rate != src.samples_per_sec || dst_tag == src.format_tag {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if dst_tag == WAVE_FORMAT_PCM {
+        if dst_bits != 16u16 { return ACMERR_NOTPOSSIBLE }
+        acm_write_pcm_wfx(adfs.pwfx_dst, 1u16, dst_rate, 16u16)
+        return MMSYSERR_NOERROR
+    }
+    if dst_tag == WAVE_FORMAT_GSM610 {
+        if adfs.cbwfx_dst < GSM610_WFX_SIZE || dst_bits != 0u16 { return ACMERR_NOTPOSSIBLE }
+        gsm_write_wfx(adfs.pwfx_dst, dst_rate)
+        return MMSYSERR_NOERROR
+    }
+    ACMERR_NOTPOSSIBLE
+}
+
+priv fn gsm_stream_open(mut st: AudioDm1State, adsi_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
+    if (inst.fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 { return ACMERR_NOTPOSSIBLE }
+    let .Some(src) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = acm_read_wfx_safe(inst.pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    if src.format_tag != WAVE_FORMAT_GSM610 && dst.format_tag != WAVE_FORMAT_GSM610 {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if src.format_tag == dst.format_tag { return MMSYSERR_NOTSUPPORTED }
+    if !gsm_validate_format(inst.pwfx_src, .None) || !gsm_validate_format(inst.pwfx_dst, .None) {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if src.samples_per_sec != dst.samples_per_sec { return MMSYSERR_NOTSUPPORTED }
+    if (inst.fdw_open & ACM_STREAMOPENF_QUERY) != 0u32 { return MMSYSERR_NOERROR }
+    let sid = alloc_id(mut st)
+    if sid == 0u32 { return MMSYSERR_NOMEM }
+    let key = sid.to_u64()
+    st.acm_streams.insert(key, AcmStreamEntry {
+        codec: ACM_CODEC_GSM
+        src: AcmFormatDesc {
+            format_tag: src.format_tag, channels: 1u16, sample_rate: src.samples_per_sec,
+            block_align: src.block_align, bits_per_sample: src.bits_per_sample,
+            samples_per_block: if src.format_tag == WAVE_FORMAT_GSM610 { 320u16 } else { 0u16 },
+        }
+        dst: AcmFormatDesc {
+            format_tag: dst.format_tag, channels: 1u16, sample_rate: dst.samples_per_sec,
+            block_align: dst.block_align, bits_per_sample: dst.bits_per_sample,
+            samples_per_block: if dst.format_tag == WAVE_FORMAT_GSM610 { 320u16 } else { 0u16 },
+        }
+        min_src_block: 1u32
+        ima_step_l: 0
+        ima_step_r: 0
+        ms_coef1: []
+        ms_coef2: []
+        gsm: .Some(gsm_state_new())
+    })
+    let _ = guest_wr_u64(adsi_va + 56u64, key)
+    MMSYSERR_NOERROR
+}
+
+priv fn gsm_stream_size(adsi_va: u64, adss_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi_va == 0u64 || adss_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_size) = guest_rd_u32(adss_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adss_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adss_va + 12u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(src) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = acm_read_wfx_safe(inst.pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    match fdw_size & ACM_STREAMSIZEF_QUERYMASK {
+        ACM_STREAMSIZEF_DESTINATION => {
+            if src.format_tag == WAVE_FORMAT_PCM && dst.format_tag == WAVE_FORMAT_GSM610 {
+                let _ = guest_wr_u32(adss_va + 8u64, clamp_u64_to_u32((cb_dst.to_u64() / 65u64) * 640u64))
+            } else if src.format_tag == WAVE_FORMAT_GSM610 && dst.format_tag == WAVE_FORMAT_PCM {
+                let _ = guest_wr_u32(adss_va + 8u64, clamp_u64_to_u32((cb_dst.to_u64() / 640u64) * 65u64))
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        ACM_STREAMSIZEF_SOURCE => {
+            if src.format_tag == WAVE_FORMAT_PCM && dst.format_tag == WAVE_FORMAT_GSM610 {
+                let _ = guest_wr_u32(adss_va + 12u64, clamp_u64_to_u32(((cb_src.to_u64() + 639u64) / 640u64) * 65u64))
+            } else if src.format_tag == WAVE_FORMAT_GSM610 && dst.format_tag == WAVE_FORMAT_PCM {
+                let _ = guest_wr_u32(adss_va + 12u64, clamp_u64_to_u32((cb_src.to_u64() / 65u64) * 640u64))
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    MMSYSERR_NOERROR
+}
+
+priv fn gsm_stream_convert(
+    mut st: AudioDm1State,
+    adsi_va: u64,
+    adsh_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi_va == 0u64 || adsh_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
+    if inst.dw_driver == 0u64 { return MMSYSERR_INVALHANDLE }
+    let .Some(src_wfx) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_src) = guest_rd_u64(adsh_va + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adsh_va + 24u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pb_dst) = guest_rd_u64(adsh_va + 40u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adsh_va + 48u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_convert) = guest_rd_u32(adsh_va + 64u64) else { return MMSYSERR_INVALPARAM }
+    let _ = guest_wr_u32(adsh_va + 28u64, 0u32)
+    let _ = guest_wr_u32(adsh_va + 52u64, 0u32)
+
+    let .Some(entry) = st.acm_streams.remove(inst.dw_driver) else { return MMSYSERR_INVALHANDLE }
+    let .Some(gs) = std.mem.replace(mut entry.gsm, .None) else {
+        st.acm_streams.insert(inst.dw_driver, move entry)
+        return MMSYSERR_INVALHANDLE
+    }
+    if (fdw_convert & ACM_STREAMCONVERTF_START) != 0u32 {
+        gsm_state_reset(mut gs)
+    }
+    let src_len = cb_src.to_u64()
+    let dst_len = cb_dst.to_u64()
+    let rc: u32 = MMSYSERR_NOERROR
+    let nsrc = 0u64
+    let ndst = 0u64
+    if src_len > 0u64 {
+        if pb_src == 0u64 || pb_dst == 0u64 {
+            rc = MMSYSERR_INVALPARAM
+        } else if src_wfx.format_tag == WAVE_FORMAT_GSM610 {
+            let req_dst = (src_len / GSM_BLOCK_BYTES) * GSM_PCM_BLOCK_BYTES
+            if req_dst > dst_len {
+                rc = ACMERR_NOTPOSSIBLE
+            } else {
+                while nsrc + GSM_BLOCK_BYTES <= src_len {
+                    let .Some(in_blk) = guest_rd_bytes(pb_src + nsrc, GSM_BLOCK_BYTES) else {
+                        rc = MMSYSERR_INVALPARAM
+                        break
+                    }
+                    let out_blk = gsm_decode_wav49(mut gs, in_blk.view_of())
+                    if !guest_wr_bytes(pb_dst + ndst, out_blk.view_of()) {
+                        rc = MMSYSERR_INVALPARAM
+                        break
+                    }
+                    nsrc += GSM_BLOCK_BYTES
+                    ndst += GSM_PCM_BLOCK_BYTES
+                }
+            }
+        } else {
+            let req_dst = ((src_len + GSM_PCM_BLOCK_BYTES - 1u64) / GSM_PCM_BLOCK_BYTES) * GSM_BLOCK_BYTES
+            if req_dst > dst_len {
+                rc = ACMERR_NOTPOSSIBLE
+            } else {
+                while nsrc + GSM_PCM_BLOCK_BYTES <= src_len {
+                    let .Some(in_blk) = guest_rd_bytes(pb_src + nsrc, GSM_PCM_BLOCK_BYTES) else {
+                        rc = MMSYSERR_INVALPARAM
+                        break
+                    }
+                    let out_blk = gsm_encode_wav49(mut gs, in_blk.view_of())
+                    if !guest_wr_bytes(pb_dst + ndst, out_blk.view_of()) {
+                        rc = MMSYSERR_INVALPARAM
+                        break
+                    }
+                    nsrc += GSM_PCM_BLOCK_BYTES
+                    ndst += GSM_BLOCK_BYTES
+                }
+                if rc == MMSYSERR_NOERROR
+                    && (fdw_convert & ACM_STREAMCONVERTF_BLOCKALIGN) == 0u32
+                    && nsrc < src_len
+                {
+                    let rem = src_len - nsrc
+                    match guest_rd_bytes(pb_src + nsrc, rem) {
+                        .Some(tail) => {
+                            let padded: Vec<u8> = Vec.filled(GSM_PCM_BLOCK_BYTES, 0u8)
+                            for i in 0u64..rem { padded[i] = tail[i] }
+                            let out_blk = gsm_encode_wav49(mut gs, padded.view_of())
+                            if !guest_wr_bytes(pb_dst + ndst, out_blk.view_of()) {
+                                rc = MMSYSERR_INVALPARAM
+                            } else {
+                                nsrc = src_len
+                                ndst += GSM_BLOCK_BYTES
+                            }
+                        }
+                        .None => {
+                            rc = MMSYSERR_INVALPARAM
+                        }
+                    }
+                }
+            }
+        }
+    }
+    entry.gsm = .Some(move gs)
+    st.acm_streams.insert(inst.dw_driver, move entry)
+    if rc == MMSYSERR_NOERROR {
+        let _ = guest_wr_u32(adsh_va + 28u64, clamp_u64_to_u32(nsrc))
+        let _ = guest_wr_u32(adsh_va + 52u64, clamp_u64_to_u32(ndst))
+    }
+    rc
+}
+
+/// Exported `msgsm32_acm.dll!DriverProc`.
+pub fn msgsm32_driver_proc(
+    mut st: AudioDm1State,
+    w_msg: u32,
+    l_param1: u64,
+    l_param2: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if acm_dispatch_common_msg(w_msg) is .Some(res) { return res }
+    match w_msg {
+        ACMDM_DRIVER_DETAILS => acm_fill_driver_details_w(
+            l_param1, MM_MICROSOFT, MM_MSFT_ACM_GSM610,
+            0x0332_0000u32, 0x0400_0000u32, 2u32,
+            "Microsoft GSM 6.10", "Microsoft GSM 6.10 Audio CODEC",
+        ).to_i64()
+        ACMDM_FORMATTAG_DETAILS => gsm_format_tag_details(l_param1, low_u32(l_param2)).to_i64()
+        ACMDM_FORMAT_DETAILS => gsm_format_details(l_param1, low_u32(l_param2)).to_i64()
+        ACMDM_FORMAT_SUGGEST => gsm_format_suggest(l_param1).to_i64()
+        ACMDM_STREAM_OPEN => gsm_stream_open(mut st, l_param1).to_i64()
+        ACMDM_STREAM_CLOSE => acm_stream_close_common(mut st, l_param1, ACM_CODEC_GSM).to_i64()
+        ACMDM_STREAM_SIZE => gsm_stream_size(l_param1, l_param2).to_i64()
+        ACMDM_STREAM_CONVERT => gsm_stream_convert(mut st, l_param1, l_param2).to_i64()
+        _ => acm_def_driver_proc(w_msg)
+    }
+}

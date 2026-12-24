@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/sapi/ and include/sapi.idl (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/sapi.rs.
+
+/// SAPI 5.4 `ISpStream` (19 slots) and `ISpMMSysAudio` / `ISpAudio` (31 slots),
+/// backing `CLSID_SpStream`, `CLSID_SpFileStream`, `CLSID_SpMMAudioOut`, and
+/// `CLSID_SpMMAudioIn`.
+namespace win32_t3_audio_dm_1
+
+priv const SP_STREAM_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const SP_STATSTG_SIZE: u64 = 80u64
+priv const SP_AUDIO_STATUS_SIZE: u64 = 40u64
+priv const SP_AUDIO_BUF_INFO_SIZE: u64 = 12u64
+priv const STGTY_STREAM: u32 = 2u32
+priv const SP_WAVE_MAPPER: u32 = 0xFFFF_FFFFu32
+priv const SP_AUDIO_MAX_VOL: u32 = 10_000u32
+
+/// Owned state for `ISpStream`, `ISpFileStream`, `ISpMMAudioOut`, and `ISpMMAudioIn`.
+pub struct SpStreamState {
+    pub data: Vec<u8>
+    pub pos: u64
+    pub format_id: Guid
+    pub wfx: WaveFormatEx
+    pub base_stream: u64
+    pub file_path: Option<str>
+    pub write_back: bool
+    pub is_audio: bool
+    pub audio_state: u32
+    pub device_id: u32
+    pub line_id: u32
+    pub volume_level: u32
+    pub notify_size: u32
+    pub buf_min_notif: u32
+    pub buf_size_ms: u32
+    pub buf_bias_ms: u32
+    pub event_handle: u64
+}
+
+priv fn sp_default_wfx() -> WaveFormatEx {
+    WaveFormatEx {
+        format_tag: 1u16
+        channels: 1u16
+        samples_per_sec: 22_050u32
+        avg_bytes_per_sec: 44_100u32
+        block_align: 2u16
+        bits_per_sample: 16u16
+        cb_size: 0u16
+    }
+}
+
+priv fn sp_read_wfx18(va: u64) -> Option<WaveFormatEx> needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = guest_rd_bytes(va, 18u64) else { return .None }
+    .Some(WaveFormatEx {
+        format_tag: rd_le_u16(b.view_of(), 0u64)
+        channels: rd_le_u16(b.view_of(), 2u64)
+        samples_per_sec: rd_le_u32(b.view_of(), 4u64)
+        avg_bytes_per_sec: rd_le_u32(b.view_of(), 8u64)
+        block_align: rd_le_u16(b.view_of(), 12u64)
+        bits_per_sample: rd_le_u16(b.view_of(), 14u64)
+        cb_size: rd_le_u16(b.view_of(), 16u64)
+    })
+}
+
+priv fn sp_write_wfx18(va: u64, wf: WaveFormatEx) -> bool needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.filled(18u64, 0u8)
+    wr_le_u16(mut out, 0u64, wf.format_tag)
+    wr_le_u16(mut out, 2u64, wf.channels)
+    wr_le_u32(mut out, 4u64, wf.samples_per_sec)
+    wr_le_u32(mut out, 8u64, wf.avg_bytes_per_sec)
+    wr_le_u16(mut out, 12u64, wf.block_align)
+    wr_le_u16(mut out, 14u64, wf.bits_per_sample)
+    wr_le_u16(mut out, 16u64, wf.cb_size)
+    guest_wr_bytes(va, out.view_of())
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b >= 0i64 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0i64 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+priv fn resize_zero(mut buf: Vec<u8>, new_len: u64) {
+    let cur = buf.len()
+    if new_len > cur {
+        let extra = new_len - cur
+        for _ in 0u64..extra { buf.push(0u8) }
+    } else if new_len < cur {
+        let trimmed = slice_bytes(buf.view_of(), 0u64, new_len)
+        buf = move trimmed
+    }
+}
+
+/// Allocate an `ISpStream` (`is_audio = false`) or `ISpMMSysAudio` (`is_audio = true`).
+pub fn sp_alloc_stream(
+    mut st: AudioDm1State,
+    is_audio: bool,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let evt = if is_audio { AudioDm1Host.create_event(true, true) } else { 0u64 }
+    let vtbl = if is_audio { VTBL_IDX_SP_AUDIO } else { VTBL_IDX_SP_STREAM }
+    let .Some((id, va)) = com_alloc_obj(mut st, OBJ_SP_STREAM, [vtbl]) else {
+        if evt != 0u64 { AudioDm1Host.close_event(evt) }
+        return .None
+    }
+    st.sp_streams.insert(
+        id,
+        SpStreamState {
+            data: []
+            pos: 0u64
+            format_id: SPDFID_WAVEFORMATEX
+            wfx: sp_default_wfx()
+            base_stream: 0u64
+            file_path: .None
+            write_back: false
+            is_audio
+            audio_state: 0u32
+            device_id: SP_WAVE_MAPPER
+            line_id: 0u32
+            volume_level: SP_AUDIO_MAX_VOL
+            notify_size: 4096u32
+            buf_min_notif: 50u32
+            buf_size_ms: 500u32
+            buf_bias_ms: 0u32
+            event_handle: evt
+        },
+    )
+    st.sapi_active_objects += 1u32
+    .Some((id, va))
+}
+
+/// `QueryInterface` offset resolver for `OBJ_SP_STREAM` (stream vs audio IIDs).
+pub fn sapi_stream_qi_offset(st: AudioDm1State, id: u32, iid: Guid) -> Option<u64> {
+    let is_audio = match st.sp_streams.get_view(id) {
+        .Some(ss) => ss.is_audio
+        .None => return .None
+    }
+    if iid == IID_IUNKNOWN
+        || iid == IID_ISPSTREAMFORMAT
+        || iid == IID_ISTREAM
+        || iid == IID_ISEQUENTIALSTREAM
+    {
+        return .Some(0u64)
+    }
+    if is_audio {
+        if iid == IID_ISPMMSYSAUDIO || iid == IID_ISPAUDIO { .Some(0u64) } else { .None }
+    } else {
+        if iid == IID_ISPSTREAM { .Some(0u64) } else { .None }
+    }
+}
+
+priv fn stream_base_of(st: AudioDm1State, id: u32) -> u64 {
+    match st.sp_streams.get_view(id) {
+        .Some(ss) => ss.base_stream
+        .None => 0u64
+    }
+}
+
+/// Internal write helper used by `com_stream_write_any` (avoids host re-entrancy).
+pub fn sapi_stream_write_bytes_internal(
+    mut st: AudioDm1State,
+    id: u32,
+    bytes: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let base = stream_base_of(st, id)
+    if base != 0u64 {
+        if com_lookup(st, base) is .Some((bid, _)) {
+            if bid == id { return E_FAIL }
+        }
+        return com_stream_write_any(mut st, base, bytes)
+    }
+    let .Some(ss) = st.sp_streams.remove(id) else { return E_POINTER }
+    let end = sat_add_u64(ss.pos, bytes.len())
+    if end > SP_STREAM_MAX_BYTES {
+        st.sp_streams.insert(id, move ss)
+        return E_OUTOFMEMORY
+    }
+    if end > ss.data.len() { resize_zero(mut ss.data, end) }
+    for i in 0u64..bytes.len() {
+        ss.data[ss.pos + i] = bytes[i]
+    }
+    ss.pos = end
+    st.sp_streams.insert(id, move ss)
+    S_OK
+}
+
+/// Internal read-all helper used by `com_stream_read_all_any`.
+pub fn sapi_stream_read_all_internal(
+    mut st: AudioDm1State,
+    id: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    let base = stream_base_of(st, id)
+    if base != 0u64 {
+        if com_lookup(st, base) is .Some((bid, _)) {
+            if bid == id { return .Err(E_FAIL) }
+        }
+        return com_stream_read_all_any(mut st, base)
+    }
+    let .Some(ss) = st.sp_streams.remove(id) else { return .Err(E_POINTER) }
+    let avail = sat_sub_u64(ss.data.len(), ss.pos)
+    let out = slice_bytes(ss.data.view_of(), ss.pos, avail)
+    ss.pos = ss.data.len()
+    st.sp_streams.insert(id, move ss)
+    .Ok(move out)
+}
+
+priv fn st_read_impl(
+    mut st: AudioDm1State,
+    id: u32,
+    pv: u64,
+    cb: u32,
+    pcb_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if cb > 0u32 && pv == 0u64 { return E_POINTER }
+    let cur_id = id
+    let hops: u32 = 0u32
+    while hops < 32u32 {
+        let base = stream_base_of(st, cur_id)
+        if base == 0u64 { break }
+        if com_lookup(st, base) is .Some((bid, hdr)) {
+            if hdr.kind == OBJ_SP_STREAM {
+                if bid == id || bid == cur_id { return E_FAIL }
+                cur_id = bid
+                hops += 1u32
+                continue
+            }
+        }
+        return match AudioDm1Host.com_call(
+            base,
+            3u64,
+            ComCallArgs { a0: pv, a1: cb.to_u64(), a2: pcb_read, a3: 0u64, a4: 0u64, a5: 0u64 },
+        ) {
+            .Ok(raw) => low_u32(raw).cast_signed()
+            .Unavailable => E_FAIL
+        }
+    }
+    if hops >= 32u32 { return E_FAIL }
+    let .Some(ss) = st.sp_streams.remove(cur_id) else { return E_POINTER }
+    let avail = sat_sub_u64(ss.data.len(), ss.pos)
+    let n = min_u64(cb.to_u64(), avail)
+    let ok = true
+    if n > 0u64 {
+        let chunk = slice_bytes(ss.data.view_of(), ss.pos, n)
+        ok = guest_wr_bytes(pv, chunk.view_of())
+        if ok { ss.pos += n }
+    }
+    st.sp_streams.insert(cur_id, move ss)
+    if !ok { return E_POINTER }
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, clamp_u64_to_u32(n)) }
+    if n < cb.to_u64() { S_FALSE } else { S_OK }
+}
+
+priv fn st_write_impl(
+    mut st: AudioDm1State,
+    id: u32,
+    pv: u64,
+    cb: u32,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if cb > 0u32 && pv == 0u64 { return E_POINTER }
+    let cur_id = id
+    let hops: u32 = 0u32
+    while hops < 32u32 {
+        let base = stream_base_of(st, cur_id)
+        if base == 0u64 { break }
+        if com_lookup(st, base) is .Some((bid, hdr)) {
+            if hdr.kind == OBJ_SP_STREAM {
+                if bid == id || bid == cur_id { return E_FAIL }
+                cur_id = bid
+                hops += 1u32
+                continue
+            }
+        }
+        return match AudioDm1Host.com_call(
+            base,
+            4u64,
+            ComCallArgs { a0: pv, a1: cb.to_u64(), a2: pcb_written, a3: 0u64, a4: 0u64, a5: 0u64 },
+        ) {
+            .Ok(raw) => low_u32(raw).cast_signed()
+            .Unavailable => E_FAIL
+        }
+    }
+    if hops >= 32u32 { return E_FAIL }
+    let bytes: Vec<u8> = if cb == 0u32 {
+        []
+    } else {
+        let .Some(b) = guest_rd_bytes(pv, cb.to_u64()) else { return E_POINTER }
+        move b
+    }
+    let hr = sapi_stream_write_bytes_internal(mut st, cur_id, bytes.view_of())
+    if hr < 0 { return hr }
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, cb) }
+    S_OK
+}
+
+priv fn st_get_format_impl(
+    st: AudioDm1State,
+    id: u32,
+    out_guid: u64,
+    out_wfx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if out_guid == 0u64 || out_wfx == 0u64 { return E_POINTER }
+    write_null_out(out_wfx)
+    let .Some(ss) = st.sp_streams.get_view(id) else { return E_POINTER }
+    let fid = ss.format_id
+    let wfx = ss.wfx
+    let _ = guest_wr_guid(out_guid, fid)
+    let mem = host_co_alloc(18u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    if !sp_write_wfx18(mem, wfx) { return E_POINTER }
+    let _ = guest_wr_u64(out_wfx, mem)
+    S_OK
+}
+
+priv fn dispatch_sp_stream_common(
+    mut st: AudioDm1State,
+    id: u32,
+    slot: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        3u64 => st_read_impl(mut st, id, a.rdx, a.u32_arg(2u64), a.r9)
+        4u64 => st_write_impl(mut st, id, a.rdx, a.u32_arg(2u64), a.r9)
+        5u64 => {
+            let move_by = a.rdx.cast_signed()
+            let origin = a.u32_arg(2u64)
+            let new_pos_va = a.r9
+            let .Some(ss) = st.sp_streams.remove(id) else { return E_POINTER }
+            let base: i64 = match origin {
+                0u32 => 0i64
+                1u32 => ss.pos.cast_signed()
+                2u32 => ss.data.len().cast_signed()
+                _ => {
+                    st.sp_streams.insert(id, move ss)
+                    return E_INVALIDARG
+                }
+            }
+            let target = sat_add_i64(base, move_by)
+            if target < 0i64 {
+                st.sp_streams.insert(id, move ss)
+                return E_INVALIDARG
+            }
+            let upos = target.cast_unsigned()
+            ss.pos = upos
+            st.sp_streams.insert(id, move ss)
+            if new_pos_va != 0u64 { let _ = guest_wr_u64(new_pos_va, upos) }
+            S_OK
+        }
+        6u64 => {
+            if a.rdx > SP_STREAM_MAX_BYTES { return E_OUTOFMEMORY }
+            let .Some(ss) = st.sp_streams.remove(id) else { return E_POINTER }
+            resize_zero(mut ss.data, a.rdx)
+            st.sp_streams.insert(id, move ss)
+            S_OK
+        }
+        7u64 => E_NOTIMPL
+        8u64 => {
+            let flush_path: Option<str> = .None
+            let flush_data: Vec<u8> = []
+            if st.sp_streams.get_view(id) is .Some(ss) {
+                if ss.write_back {
+                    if ss.file_path is .Some(fp) {
+                        flush_path = .Some(fp.clone())
+                        flush_data = clone_bytes(ss.data.view_of())
+                    }
+                }
+            }
+            if flush_path is .Some(fp) {
+                let _ = AudioDm1Host.vfs_write_file(fp, flush_data.view_of())
+            }
+            S_OK
+        }
+        9u64 | 10u64 | 11u64 => E_NOTIMPL
+        12u64 => {
+            if a.rdx == 0u64 { return E_POINTER }
+            let len = match st.sp_streams.get_view(id) {
+                .Some(ss) => ss.data.len()
+                .None => return E_POINTER
+            }
+            let buf: Vec<u8> = Vec.filled(SP_STATSTG_SIZE, 0u8)
+            wr_le_u32(mut buf, 8u64, STGTY_STREAM)
+            wr_le_u64(mut buf, 16u64, len)
+            if !guest_wr_bytes(a.rdx, buf.view_of()) { return E_POINTER }
+            S_OK
+        }
+        13u64 => {
+            write_null_out(a.rdx)
+            E_NOTIMPL
+        }
+        14u64 => st_get_format_impl(st, id, a.rdx, a.r8)
+        _ => E_NOTIMPL
+    }
+}
+
+/// Dispatch `ISpStream` vtable slots `0..19`.
+pub fn dispatch_sp_stream(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 13u64 {
+        write_null_out(a.rdx)
+        return hr_to_rax(E_NOTIMPL)
+    }
+    if slot == 16u64 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        write_null_out(a.rdx)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(E_POINTER) }
+    if hdr.kind != OBJ_SP_STREAM { return hr_to_rax(E_POINTER) }
+    if slot >= 3u64 && slot <= 14u64 {
+        return hr_to_rax(dispatch_sp_stream_common(mut st, id, slot, a))
+    }
+    match slot {
+        15u64 => {
+            let base_va = a.rdx
+            let fmt_va = a.r8
+            let wfx_va = a.r9
+            if base_va == 0u64 || fmt_va == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(g) = guest_rd_guid(fmt_va) else { return hr_to_rax(E_POINTER) }
+            let wf = if wfx_va == 0u64 {
+                sp_default_wfx()
+            } else {
+                let .Some(w) = sp_read_wfx18(wfx_va) else { return hr_to_rax(E_POINTER) }
+                w
+            }
+            com_add_ref_any(mut st, base_va)
+            let .Some(ss) = st.sp_streams.remove(id) else {
+                com_release_any(mut st, base_va)
+                return hr_to_rax(E_POINTER)
+            }
+            let old = ss.base_stream
+            ss.format_id = g
+            ss.wfx = wf
+            ss.base_stream = base_va
+            st.sp_streams.insert(id, move ss)
+            if old != 0u64 { com_release_any(mut st, old) }
+            hr_to_rax(S_OK)
+        }
+        16u64 => {
+            let base = stream_base_of(st, id)
+            if base != 0u64 {
+                com_add_ref_any(mut st, base)
+                let _ = guest_wr_u64(a.rdx, base)
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(S_FALSE)
+            }
+        }
+        17u64 => {
+            let filename_va = a.rdx
+            let mode = a.u32_arg(2u64)
+            let fmt_va = a.r9
+            let wfx_va = a.arg(4u64)
+            if filename_va == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(win_path) = guest_rd_wstr_opt(filename_va) else { return hr_to_rax(E_POINTER) }
+            let data: Vec<u8> = match AudioDm1Host.vfs_read_file(win_path) {
+                .Ok(d) => move d
+                .NotFound => if mode == 0u32 { return hr_to_rax(E_FAIL) } else { [] }
+                .Unavailable => return hr_to_rax(E_FAIL)
+            }
+            let opt_fmt: Option<Guid> = if fmt_va != 0u64 { guest_rd_guid(fmt_va) } else { .None }
+            let opt_wfx: Option<WaveFormatEx> = if wfx_va != 0u64 { sp_read_wfx18(wfx_va) } else { .None }
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.data = move data
+            ss.pos = 0u64
+            ss.file_path = .Some(move win_path)
+            ss.write_back = mode != 0u32
+            if opt_fmt is .Some(g) { ss.format_id = g }
+            if opt_wfx is .Some(w) { ss.wfx = w }
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        18u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            let old_base = ss.base_stream
+            ss.base_stream = 0u64
+            let flush_path: Option<str> = .None
+            let flush_data: Vec<u8> = []
+            if ss.write_back {
+                if std.mem.replace(mut ss.file_path, .None) is .Some(fp) {
+                    flush_path = .Some(move fp)
+                    flush_data = clone_bytes(ss.data.view_of())
+                }
+            }
+            ss.write_back = false
+            st.sp_streams.insert(id, move ss)
+            if flush_path is .Some(fp) {
+                let _ = AudioDm1Host.vfs_write_file(fp, flush_data.view_of())
+            }
+            if old_base != 0u64 { com_release_any(mut st, old_base) }
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch `ISpMMSysAudio` / `ISpAudio` vtable slots `0..31`.
+pub fn dispatch_sp_audio(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if slot == 0u64 { return hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8)) }
+    if slot == 1u64 { return com_add_ref_va(mut st, a.rcx).to_u64() }
+    if slot == 2u64 { return com_release_va(mut st, a.rcx).to_u64() }
+    if slot == 13u64 {
+        write_null_out(a.rdx)
+        return hr_to_rax(E_NOTIMPL)
+    }
+    let .Some((id, hdr)) = com_lookup(st, a.rcx) else {
+        return if slot == 21u64 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    if hdr.kind != OBJ_SP_STREAM {
+        return if slot == 21u64 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    if slot >= 3u64 && slot <= 14u64 {
+        return hr_to_rax(dispatch_sp_stream_common(mut st, id, slot, a))
+    }
+    match slot {
+        15u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.audio_state = a.u32_arg(1u64)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        16u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(g) = guest_rd_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let opt_wfx: Option<WaveFormatEx> = if a.r8 != 0u64 { sp_read_wfx18(a.r8) } else { .None }
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.format_id = g
+            if opt_wfx is .Some(w) { ss.wfx = w }
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        17u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ss) = st.sp_streams.get_view(id) else { return hr_to_rax(E_POINTER) }
+            let buf: Vec<u8> = Vec.filled(SP_AUDIO_STATUS_SIZE, 0u8)
+            wr_le_u32(mut buf, 0u64, 65536u32)
+            wr_le_u32(mut buf, 4u64, 65536u32)
+            wr_le_u32(mut buf, 8u64, ss.audio_state)
+            wr_le_u64(mut buf, 16u64, ss.pos)
+            wr_le_u64(mut buf, 24u64, ss.pos)
+            let _ = guest_wr_bytes(a.rdx, buf.view_of())
+            hr_to_rax(S_OK)
+        }
+        18u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(b) = guest_rd_bytes(a.rdx, SP_AUDIO_BUF_INFO_SIZE) else {
+                return hr_to_rax(E_POINTER)
+            }
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.buf_min_notif = rd_le_u32(b.view_of(), 0u64)
+            ss.buf_size_ms = rd_le_u32(b.view_of(), 4u64)
+            ss.buf_bias_ms = rd_le_u32(b.view_of(), 8u64)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        19u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(ss) = st.sp_streams.get_view(id) else { return hr_to_rax(E_POINTER) }
+            let buf: Vec<u8> = Vec.filled(SP_AUDIO_BUF_INFO_SIZE, 0u8)
+            wr_le_u32(mut buf, 0u64, ss.buf_min_notif)
+            wr_le_u32(mut buf, 4u64, ss.buf_size_ms)
+            wr_le_u32(mut buf, 8u64, ss.buf_bias_ms)
+            let _ = guest_wr_bytes(a.rdx, buf.view_of())
+            hr_to_rax(S_OK)
+        }
+        20u64 => hr_to_rax(st_get_format_impl(st, id, a.rdx, a.r8))
+        21u64 => match st.sp_streams.get_view(id) {
+            .Some(ss) => ss.event_handle
+            .None => 0u64
+        }
+        22u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let v = match st.sp_streams.get_view(id) {
+                .Some(ss) => ss.volume_level
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, v)
+            hr_to_rax(S_OK)
+        }
+        23u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.volume_level = clamp_u32(a.u32_arg(1u64), 0u32, SP_AUDIO_MAX_VOL)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        24u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let v = match st.sp_streams.get_view(id) {
+                .Some(ss) => ss.notify_size
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, v)
+            hr_to_rax(S_OK)
+        }
+        25u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.notify_size = a.u32_arg(1u64)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        26u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let v = match st.sp_streams.get_view(id) {
+                .Some(ss) => ss.device_id
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, v)
+            hr_to_rax(S_OK)
+        }
+        27u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.device_id = a.u32_arg(1u64)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        28u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            hr_to_rax(S_OK)
+        }
+        29u64 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let v = match st.sp_streams.get_view(id) {
+                .Some(ss) => ss.line_id
+                .None => return hr_to_rax(E_POINTER)
+            }
+            let _ = guest_wr_u32(a.rdx, v)
+            hr_to_rax(S_OK)
+        }
+        30u64 => {
+            let .Some(ss) = st.sp_streams.remove(id) else { return hr_to_rax(E_POINTER) }
+            ss.line_id = a.u32_arg(1u64)
+            st.sp_streams.insert(id, move ss)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

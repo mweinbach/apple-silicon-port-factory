@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from clean-room repository Rust sources:
+// crates/win32-rt/src/misc/dsound.rs, crates/win32-rt/src/misc/dsound/buffer.rs,
+// and crates/win32-rt/src/misc/dsound/com_vtbl.rs.
+
+/// Companion `dsound.dll` exports extending `win32_dsound` (`0` overlap;
+/// `9/12` remain in `win32_dsound`, `3/12` added here):
+/// - `DllCanUnloadNow` (ordinal 4)
+/// - `DllGetClassObject` (ordinal 5)
+/// - `DirectSoundFullDuplexCreate` (ordinal 10)
+///
+/// Plus COM implementations of `IDirectSoundCapture`/`IDirectSoundCapture8`,
+/// `IDirectSoundCaptureBuffer`/`IDirectSoundCaptureBuffer8` + `IDirectSoundNotify`,
+/// and `IDirectSoundFullDuplex`. Render `IDirectSound*`/`IDirectSoundBuffer8`
+/// creation routes to sibling `win32_dsound` through `AudioDm1Host` (fail-closed
+/// `DSERR_NODRIVER` when unavailable).
+namespace win32_t3_audio_dm_1
+
+pub const DS_OK: i32 = S_OK
+pub const DSERR_INVALIDPARAM: i32 = E_INVALIDARG
+pub const DSERR_INVALIDCALL: i32 = -0x7787_FFCE         // 0x8878_0032
+pub const DSERR_BADFORMAT: i32 = -0x7787_FF9C           // 0x8878_0064
+pub const DSERR_NODRIVER: i32 = -0x7787_FF88            // 0x8878_0078
+pub const DSERR_ALREADYINITIALIZED: i32 = -0x7787_FF7E  // 0x8878_0082
+pub const DSERR_NOAGGREGATION: i32 = CLASS_E_NOAGGREGATION
+pub const DSERR_UNINITIALIZED: i32 = -0x7787_FF56       // 0x8878_00AA
+pub const DSERR_OBJECTNOTFOUND: i32 = -0x7787_EE9F      // 0x8878_1161
+
+pub const CLSID_DIRECTSOUND: Guid = Guid {
+    data1: 0x47D4_D946u32, data2: 0x62E8u16, data3: 0x11CFu16,
+    data4: [0x93u8, 0xBCu8, 0x44u8, 0x45u8, 0x53u8, 0x54u8, 0x00u8, 0x00u8],
+}
+pub const CLSID_DIRECTSOUND8: Guid = Guid {
+    data1: 0x3901_CC3Fu32, data2: 0x84B5u16, data3: 0x4FA4u16,
+    data4: [0xBAu8, 0x35u8, 0xAAu8, 0x81u8, 0x72u8, 0xB8u8, 0xA0u8, 0x9Bu8],
+}
+pub const CLSID_DIRECTSOUNDCAPTURE: Guid = Guid {
+    data1: 0xB021_0780u32, data2: 0x89CDu16, data3: 0x11D0u16,
+    data4: [0xAFu8, 0x08u8, 0x00u8, 0xA0u8, 0xC9u8, 0x25u8, 0xCDu8, 0x16u8],
+}
+pub const CLSID_DIRECTSOUNDCAPTURE8: Guid = Guid {
+    data1: 0xE4BC_AC13u32, data2: 0x7F99u16, data3: 0x4908u16,
+    data4: [0x9Au8, 0x8Eu8, 0x74u8, 0xE3u8, 0xBFu8, 0x24u8, 0xB6u8, 0xE1u8],
+}
+pub const CLSID_DIRECTSOUNDFULLDUPLEX: Guid = Guid {
+    data1: 0xFEA4_300Cu32, data2: 0x7959u16, data3: 0x4147u16,
+    data4: [0xB2u8, 0x6Au8, 0x23u8, 0x77u8, 0xB9u8, 0xE7u8, 0xA9u8, 0x1Du8],
+}
+
+pub const DSDEVID_DEFAULTCAPTURE: Guid = Guid {
+    data1: 0xDEF0_0001u32, data2: 0x9C6Du16, data3: 0x47EDu16,
+    data4: [0xAAu8, 0xF1u8, 0x4Du8, 0xDAu8, 0x8Fu8, 0x2Bu8, 0x5Cu8, 0x03u8],
+}
+pub const DSDEVID_DEFAULTVOICECAPTURE: Guid = Guid {
+    data1: 0xDEF0_0003u32, data2: 0x9C6Du16, data3: 0x47EDu16,
+    data4: [0xAAu8, 0xF1u8, 0x4Du8, 0xDAu8, 0x8Fu8, 0x2Bu8, 0x5Cu8, 0x03u8],
+}
+
+pub const IID_IDIRECTSOUNDCAPTURE: Guid = Guid {
+    data1: 0xB021_0781u32, data2: 0x89CDu16, data3: 0x11D0u16,
+    data4: [0xAFu8, 0x08u8, 0x00u8, 0xA0u8, 0xC9u8, 0x25u8, 0xCDu8, 0x16u8],
+}
+pub const IID_IDIRECTSOUNDCAPTURE8: Guid = IID_IDIRECTSOUNDCAPTURE
+pub const IID_IDIRECTSOUNDCAPTUREBUFFER: Guid = Guid {
+    data1: 0xB021_0782u32, data2: 0x89CDu16, data3: 0x11D0u16,
+    data4: [0xAFu8, 0x08u8, 0x00u8, 0xA0u8, 0xC9u8, 0x25u8, 0xCDu8, 0x16u8],
+}
+pub const IID_IDIRECTSOUNDCAPTUREBUFFER8: Guid = Guid {
+    data1: 0x0099_0DF4u32, data2: 0x0DBBu16, data3: 0x4872u16,
+    data4: [0x83u8, 0x3Eu8, 0x6Du8, 0x30u8, 0x3Eu8, 0x80u8, 0xAEu8, 0xB6u8],
+}
+pub const IID_IDIRECTSOUNDNOTIFY: Guid = Guid {
+    data1: 0xB021_0783u32, data2: 0x89CDu16, data3: 0x11D0u16,
+    data4: [0xAFu8, 0x08u8, 0x00u8, 0xA0u8, 0xC9u8, 0x25u8, 0xCDu8, 0x16u8],
+}
+pub const IID_IDIRECTSOUNDFULLDUPLEX: Guid = Guid {
+    data1: 0xEDCB_4C7Au32, data2: 0xDAABu16, data3: 0x4216u16,
+    data4: [0xA4u8, 0x2Eu8, 0x6Cu8, 0x50u8, 0x59u8, 0x6Du8, 0xADu8, 0xC1u8],
+}
+
+pub const KSDATAFORMAT_SUBTYPE_PCM: Guid = Guid {
+    data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0010u16,
+    data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8],
+}
+pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid {
+    data1: 0x0000_0003u32, data2: 0x0000u16, data3: 0x0010u16,
+    data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8],
+}
+
+pub const DSSCL_NORMAL: u32 = 1u32
+pub const DSSCL_WRITEPRIMARY: u32 = 4u32
+pub const DSBFREQUENCY_MIN: u32 = 100u32
+pub const DSBSIZE_MIN: u32 = 4u32
+pub const DSBSIZE_MAX: u32 = 0x0FFF_FFFFu32
+pub const DSBPN_OFFSETSTOP: u32 = 0xFFFF_FFFFu32
+
+pub const DSCCAPS_MULTIPLECAPTURE: u32 = 0x0000_0001u32
+pub const DSCCAPS_CERTIFIED: u32 = 0x0000_0040u32
+pub const DSCBSTART_LOOPING: u32 = 0x0000_0001u32
+pub const DSCBLOCK_ENTIREBUFFER: u32 = 0x0000_0001u32
+pub const DSCBSTATUS_CAPTURING: u32 = 0x0000_0001u32
+pub const DSCBSTATUS_LOOPING: u32 = 0x0000_0002u32
+pub const STANDARD_CAPTURE_FORMATS: u32 = 0x000F_FFFFu32
+
+/// Parsed PCM/float format descriptor for capture buffers (24 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct DsWaveFormat {
+    pub rate: u32 = 48_000u32
+    pub channels: u16 = 2u16
+    pub bits: u16 = 16u16
+    pub valid_bits: u16 = 16u16
+    pub block_align: u16 = 4u16
+    pub mask: u32 = 0x3u32
+    pub is_float: bool = false
+    pub extensible: bool = false
+}
+
+/// Active `IDirectSoundCaptureBuffer::Lock` entry (24 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct DsActiveLock {
+    pub ptr1: u64 = 0u64
+    pub len1: u32 = 0u32
+    pub ptr2: u64 = 0u64
+    pub len2: u32 = 0u32
+}
+
+/// `DSBPOSITIONNOTIFY` entry (16 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct DsNotifyEntry {
+    pub offset: u32 = 0u32
+    pub event_handle: u64 = 0u64
+}
+
+pub struct DsCaptureState {
+    pub initialized: bool
+    pub channels: u32
+    pub uid: str
+}
+
+pub struct DsCapBufState {
+    pub flags: u32
+    pub fmt: DsWaveFormat
+    pub sample_va: u64
+    pub byte_len: u32
+    pub total_frames: u64
+    pub capturing: bool
+    pub looping: bool
+    pub base_frames: u64
+    pub start_ns: Option<u64>
+    pub locks: Vec<DsActiveLock>
+    pub notifies: Vec<DsNotifyEntry>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DsFullDuplexState {
+    pub initialized: bool = false
+}
+
+@overflow(wrap)
+priv fn ds_wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+/// Deterministic 128-bit FNV-1a device GUID matching `crates/win32-rt/src/misc/dsound/buffer.rs`.
+pub fn ds_device_guid_for(uid: str, capture: bool) -> Guid {
+    let tag = if capture { "dsound-capture:" } else { "dsound-render:" }
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64
+    let h2: u64 = 0x8422_2325_CBF2_9CE4u64
+    let prime: u64 = 0x0000_0100_0000_01B3u64
+    let tbytes = std.bytes.of_str(tag)
+    for b in tbytes {
+        let bv = b.to_u64()
+        h1 = ds_wrap_mul_u64(h1 ^ bv, prime)
+        h2 = ds_wrap_mul_u64(h2, prime) ^ (bv + 0x5Au64)
+    }
+    let ubytes = std.bytes.of_str(uid)
+    for b in ubytes {
+        let bv = b.to_u64()
+        h1 = ds_wrap_mul_u64(h1 ^ bv, prime)
+        h2 = ds_wrap_mul_u64(h2, prime) ^ (bv + 0x5Au64)
+    }
+    let d1 = low_u32(h1)
+    let d2 = ((h1 >> 32u64) & 0xFFFFu64).to_u16()
+    let d3 = (((h1 >> 48u64) & 0x0FFFu64).to_u16()) | 0x5000u16
+    let b0 = ((h2 & 0x3Fu64).to_u8()) | 0x80u8
+    Guid {
+        data1: d1, data2: d2, data3: d3,
+        data4: [
+            b0,
+            ((h2 >> 8u64) & 0xFFu64).to_u8(),
+            ((h2 >> 16u64) & 0xFFu64).to_u8(),
+            ((h2 >> 24u64) & 0xFFu64).to_u8(),
+            ((h2 >> 32u64) & 0xFFu64).to_u8(),
+            ((h2 >> 40u64) & 0xFFu64).to_u8(),
+            ((h2 >> 48u64) & 0xFFu64).to_u8(),
+            ((h2 >> 56u64) & 0xFFu64).to_u8(),
+        ],
+    }
+}
+
+priv fn ds_resolve_capture_device(guid_opt: Option<Guid>) -> Result<HostCaptureDevice, i32> needs { AudioDm1Host } {
+    let .Some(devs) = AudioDm1Host.ds_input_devices() else { return .Err(DSERR_NODRIVER) }
+    let default_dev = if devs.len() > 0u64 {
+        HostCaptureDevice {
+            name: devs[0].name.clone(), uid: devs[0].uid.clone(),
+            rate: devs[0].rate, channels: devs[0].channels,
+        }
+    } else {
+        HostCaptureDevice { name: "Null Capture", uid: "null-capture", rate: 48_000u32, channels: 2u32 }
+    }
+    match guid_opt {
+        .None => .Ok(move default_dev)
+        .Some(g) => {
+            if g == GUID_ZERO || g == DSDEVID_DEFAULTCAPTURE || g == DSDEVID_DEFAULTVOICECAPTURE {
+                return .Ok(move default_dev)
+            }
+            for i in 0u64..devs.len() {
+                if ds_device_guid_for(devs[i].uid, true) == g {
+                    return .Ok(HostCaptureDevice {
+                        name: devs[i].name.clone(), uid: devs[i].uid.clone(),
+                        rate: devs[i].rate, channels: devs[i].channels,
+                    })
+                }
+            }
+            .Err(DSERR_NODRIVER)
+        }
+    }
+}
+
+priv fn ds_default_mask(ch: u16) -> u32 {
+    match ch {
+        1u16 => 0x4u32
+        2u16 => 0x3u32
+        4u16 => 0x33u32
+        6u16 => 0x3Fu32
+        8u16 => 0x63Fu32
+        _ => if ch >= 32u16 { 0xFFFF_FFFFu32 } else { (1u32 << ch.to_u32()) - 1u32 }
+    }
+}
+
+priv fn ds_parse_format(va: u64) -> Result<DsWaveFormat, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(b) = guest_rd_bytes(va, 16u64) else { return .Err(DSERR_INVALIDPARAM) }
+    let raw_tag = rd_le_u16(b.view_of(), 0u64)
+    let channels = rd_le_u16(b.view_of(), 2u64)
+    let rate = rd_le_u32(b.view_of(), 4u64)
+    let block_align = rd_le_u16(b.view_of(), 12u64)
+    let bits = rd_le_u16(b.view_of(), 14u64)
+    if channels == 0u16 || channels > 32u16 { return .Err(DSERR_BADFORMAT) }
+    if rate < DSBFREQUENCY_MIN || rate > 768_000u32 { return .Err(DSERR_BADFORMAT) }
+
+    let tag = raw_tag
+    let valid_bits = bits
+    let mask = ds_default_mask(channels)
+    let extensible = false
+    if raw_tag == WAVE_FORMAT_EXTENSIBLE {
+        let .Some(cb_size) = guest_rd_u16(va + 16u64) else { return .Err(DSERR_BADFORMAT) }
+        if cb_size < 22u16 { return .Err(DSERR_BADFORMAT) }
+        let .Some(vb_raw) = guest_rd_u16(va + 18u64) else { return .Err(DSERR_BADFORMAT) }
+        let .Some(cmask) = guest_rd_u32(va + 20u64) else { return .Err(DSERR_BADFORMAT) }
+        let .Some(sub) = guest_rd_guid(va + 24u64) else { return .Err(DSERR_BADFORMAT) }
+        if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            tag = WAVE_FORMAT_PCM
+        } else if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            tag = WAVE_FORMAT_IEEE_FLOAT
+        } else {
+            return .Err(DSERR_BADFORMAT)
+        }
+        valid_bits = if vb_raw == 0u16 { bits } else { vb_raw }
+        if valid_bits > bits { return .Err(DSERR_BADFORMAT) }
+        mask = cmask
+        extensible = true
+    }
+
+    let is_float = false
+    if tag == WAVE_FORMAT_PCM {
+        if bits != 8u16 && bits != 16u16 && bits != 24u16 && bits != 32u16 {
+            return .Err(DSERR_BADFORMAT)
+        }
+    } else if tag == WAVE_FORMAT_IEEE_FLOAT {
+        if bits != 32u16 && bits != 64u16 { return .Err(DSERR_BADFORMAT) }
+        is_float = true
+    } else {
+        return .Err(DSERR_BADFORMAT)
+    }
+
+    let exp_align = channels.to_u32() * (bits.to_u32() / 8u32)
+    if exp_align == 0u32 || exp_align > 0xFFFFu32 { return .Err(DSERR_BADFORMAT) }
+    let align: u16 = if block_align == 0u16 {
+        exp_align.to_u16()
+    } else if block_align.to_u32() != exp_align {
+        return .Err(DSERR_BADFORMAT)
+    } else {
+        block_align
+    }
+    .Ok(DsWaveFormat { rate, channels, bits, valid_bits, block_align: align, mask, is_float, extensible })
+}
+
+priv fn ds_write_format(
+    fmt: DsWaveFormat,
+    out_va: u64,
+    allocated: u32,
+    written_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let req: u32 = if fmt.extensible { 40u32 } else { 18u32 }
+    if out_va == 0u64 {
+        if written_va == 0u64 { return DSERR_INVALIDPARAM }
+        let _ = guest_wr_u32(written_va, req)
+        return DS_OK
+    }
+    if allocated < req { return DSERR_INVALIDPARAM }
+    let buf: Vec<u8> = Vec.filled(req.to_u64(), 0u8)
+    let wtag = if fmt.extensible { WAVE_FORMAT_EXTENSIBLE }
+        else if fmt.is_float { WAVE_FORMAT_IEEE_FLOAT }
+        else { WAVE_FORMAT_PCM }
+    wr_le_u16(mut buf, 0u64, wtag)
+    wr_le_u16(mut buf, 2u64, fmt.channels)
+    wr_le_u32(mut buf, 4u64, fmt.rate)
+    wr_le_u32(mut buf, 8u64, sat_mul_u32(fmt.rate, fmt.block_align.to_u32()))
+    wr_le_u16(mut buf, 12u64, fmt.block_align)
+    wr_le_u16(mut buf, 14u64, fmt.bits)
+    wr_le_u16(mut buf, 16u64, if fmt.extensible { 22u16 } else { 0u16 })
+    if fmt.extensible {
+        wr_le_u16(mut buf, 18u64, fmt.valid_bits)
+        wr_le_u32(mut buf, 20u64, fmt.mask)
+        let sub = if fmt.is_float { KSDATAFORMAT_SUBTYPE_IEEE_FLOAT } else { KSDATAFORMAT_SUBTYPE_PCM }
+        let sb = sub.to_le_bytes()
+        for i in 0u64..16u64 { buf[24u64 + i] = sb[i] }
+    }
+    if !guest_wr_bytes(out_va, buf.view_of()) { return DSERR_INVALIDPARAM }
+    if written_va != 0u64 { let _ = guest_wr_u32(written_va, req) }
+    DS_OK
+}
+
+priv fn ds_alloc_capture(mut st: AudioDm1State, initialized: bool, channels: u32, uid: str) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, base_va)) = com_alloc_obj(mut st, OBJ_DS_CAPTURE, [VTBL_IDX_DS_CAPTURE]) else {
+        return .None
+    }
+    st.ds_captures.insert(id, DsCaptureState { initialized, channels, uid: uid.clone() })
+    st.ds_active_objects += 1u32
+    .Some((id, base_va))
+}
+
+priv fn ds_alloc_fullduplex(mut st: AudioDm1State) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let .Some((id, base_va)) = com_alloc_obj(mut st, OBJ_DS_FULLDUPLEX, [VTBL_IDX_DS_FULLDUPLEX]) else {
+        return .None
+    }
+    st.ds_duplexes.insert(id, DsFullDuplexState { initialized: false })
+    st.ds_active_objects += 1u32
+    .Some((id, base_va))
+}
+
+priv fn ds_create_capbuf_core(
+    mut st: AudioDm1State,
+    desc_va: u64,
+    pp_buf_va: u64,
+    unk_outer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(pp_buf_va)
+    if pp_buf_va == 0u64 || desc_va == 0u64 { return DSERR_INVALIDPARAM }
+    if unk_outer != 0u64 { return DSERR_NOAGGREGATION }
+    let .Some(dw_size) = guest_rd_u32(desc_va) else { return DSERR_INVALIDPARAM }
+    if dw_size != 24u32 && dw_size != 40u32 { return DSERR_INVALIDPARAM }
+    let .Some(flags) = guest_rd_u32(desc_va + 4u64) else { return DSERR_INVALIDPARAM }
+    let .Some(buffer_bytes) = guest_rd_u32(desc_va + 8u64) else { return DSERR_INVALIDPARAM }
+    let .Some(reserved) = guest_rd_u32(desc_va + 12u64) else { return DSERR_INVALIDPARAM }
+    let .Some(wfx_va) = guest_rd_u64(desc_va + 16u64) else { return DSERR_INVALIDPARAM }
+    if reserved != 0u32 || buffer_bytes < DSBSIZE_MIN || buffer_bytes > DSBSIZE_MAX {
+        return DSERR_INVALIDPARAM
+    }
+    let fmt = match ds_parse_format(wfx_va) {
+        .Ok(f) => f
+        .Err(hr) => return hr
+    }
+    if buffer_bytes < fmt.block_align.to_u32() { return DSERR_INVALIDPARAM }
+    let sample_va = heap_alloc(mut st, buffer_bytes.to_u64())
+    if sample_va == 0u64 { return E_OUTOFMEMORY }
+    if !fmt.is_float && fmt.bits == 8u16 {
+        let fill: Vec<u8> = Vec.filled(buffer_bytes.to_u64(), 0x80u8)
+        let _ = guest_wr_bytes(sample_va, fill.view_of())
+    }
+    let .Some((id, base_va)) = com_alloc_obj(mut st, OBJ_DS_CAPBUF, [VTBL_IDX_DS_CAPBUF, VTBL_IDX_DS_NOTIFY]) else {
+        heap_free(mut st, sample_va)
+        return E_OUTOFMEMORY
+    }
+    let total_frames = buffer_bytes.to_u64() / fmt.block_align.to_u64()
+    st.ds_capbufs.insert(id, DsCapBufState {
+        flags, fmt, sample_va, byte_len: buffer_bytes, total_frames,
+        capturing: false, looping: false, base_frames: 0u64, start_ns: .None,
+        locks: [], notifies: [],
+    })
+    st.ds_active_objects += 1u32
+    let _ = guest_wr_u64(pp_buf_va, base_va)
+    DS_OK
+}
+
+// ---------------------------------------------------------------------------
+// Exported `dsound.dll` entry points (ordinals 4, 5, 10)
+// ---------------------------------------------------------------------------
+
+/// `dsound.dll!DllCanUnloadNow` (ordinal 4).
+pub fn dsound_dll_can_unload_now(st: AudioDm1State) -> i32 needs { AudioDm1Host } {
+    if st.ds_active_objects == 0u32 && st.ds_server_locks == 0u32 && !AudioDm1Host.ds_has_active_objects() {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// `dsound.dll!DllGetClassObject` (ordinal 5).
+pub fn dsound_dll_get_class_object(
+    mut st: AudioDm1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if ppv_va == 0u64 { return E_POINTER }
+    write_null_out(ppv_va)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_POINTER }
+    if clsid != CLSID_DIRECTSOUND
+        && clsid != CLSID_DIRECTSOUND8
+        && clsid != CLSID_DIRECTSOUNDCAPTURE
+        && clsid != CLSID_DIRECTSOUNDCAPTURE8
+        && clsid != CLSID_DIRECTSOUNDFULLDUPLEX
+    {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    alloc_and_qi_class_factory(mut st, CF_DLL_DSOUND, clsid, riid_va, ppv_va)
+}
+
+/// `IClassFactory::CreateInstance` target for `dsound.dll` CLSIDs.
+pub fn dsound_create_instance(
+    mut st: AudioDm1State,
+    clsid: Guid,
+    iid: Guid,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    if clsid == CLSID_DIRECTSOUND || clsid == CLSID_DIRECTSOUND8 {
+        return match AudioDm1Host.ds_create_render_device(clsid == CLSID_DIRECTSOUND8, iid) {
+            .Ok(va) => { let _ = guest_wr_u64(ppv_va, va); DS_OK }
+            .Err(hr) => hr
+        }
+    }
+    if clsid == CLSID_DIRECTSOUNDCAPTURE || clsid == CLSID_DIRECTSOUNDCAPTURE8 {
+        let .Some((id, _)) = ds_alloc_capture(mut st, false, 2u32, "null-capture") else {
+            return E_OUTOFMEMORY
+        }
+        let hr = com_qi_id(mut st, id, iid, ppv_va)
+        let _ = com_release_id(mut st, id)
+        return hr
+    }
+    if clsid == CLSID_DIRECTSOUNDFULLDUPLEX {
+        let .Some((id, _)) = ds_alloc_fullduplex(mut st) else { return E_OUTOFMEMORY }
+        let hr = com_qi_id(mut st, id, iid, ppv_va)
+        let _ = com_release_id(mut st, id)
+        return hr
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+/// `dsound.dll!DirectSoundFullDuplexCreate` (ordinal 10).
+pub fn dsound_full_duplex_create(
+    mut st: AudioDm1State,
+    cap_guid_va: u64,
+    ren_guid_va: u64,
+    dsc_desc_va: u64,
+    ds_desc_va: u64,
+    hwnd: u64,
+    level: u32,
+    pp_dsfd_va: u64,
+    pp_dscb8_va: u64,
+    pp_dsb8_va: u64,
+    unk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    write_null_out(pp_dsfd_va)
+    write_null_out(pp_dscb8_va)
+    write_null_out(pp_dsb8_va)
+    if unk_va != 0u64 { return DSERR_NOAGGREGATION }
+    if pp_dsfd_va == 0u64 || pp_dscb8_va == 0u64 || pp_dsb8_va == 0u64 {
+        return DSERR_INVALIDPARAM
+    }
+    let .Some((fd_id, fd_va)) = ds_alloc_fullduplex(mut st) else { return E_OUTOFMEMORY }
+    let hr = dsfd_initialize_id(
+        mut st, fd_id, cap_guid_va, ren_guid_va, dsc_desc_va, ds_desc_va,
+        hwnd, level, pp_dscb8_va, pp_dsb8_va,
+    )
+    if hr != DS_OK {
+        let _ = com_release_id(mut st, fd_id)
+        return hr
+    }
+    let _ = guest_wr_u64(pp_dsfd_va, fd_va)
+    DS_OK
+}
+
+priv fn dsfd_initialize_id(
+    mut st: AudioDm1State,
+    fd_id: u32,
+    cap_guid_va: u64,
+    ren_guid_va: u64,
+    dsc_desc_va: u64,
+    ds_desc_va: u64,
+    hwnd: u64,
+    level: u32,
+    pp_dscb8_va: u64,
+    pp_dsb8_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    write_null_out(pp_dscb8_va)
+    write_null_out(pp_dsb8_va)
+    if dsc_desc_va == 0u64 || ds_desc_va == 0u64 || pp_dscb8_va == 0u64 || pp_dsb8_va == 0u64 {
+        return DSERR_INVALIDPARAM
+    }
+    if level < DSSCL_NORMAL || level > DSSCL_WRITEPRIMARY { return DSERR_INVALIDPARAM }
+    let .Some(fd) = st.ds_duplexes.get_cloned(fd_id) else { return DSERR_INVALIDPARAM }
+    if fd.initialized { return DSERR_ALREADYINITIALIZED }
+
+    let cap_guid: Option<Guid> = if cap_guid_va == 0u64 { .None } else { guest_rd_guid(cap_guid_va) }
+    if ds_resolve_capture_device(cap_guid) is .Err(hr) { return hr }
+    let ren_guid: Option<Guid> = if ren_guid_va == 0u64 { .None } else { guest_rd_guid(ren_guid_va) }
+
+    let hr_cap = ds_create_capbuf_core(mut st, dsc_desc_va, pp_dscb8_va, 0u64)
+    if hr_cap != DS_OK { return hr_cap }
+    let cap_va = guest_rd_u64(pp_dscb8_va) ?? 0u64
+    let dsb8_va = match AudioDm1Host.ds_create_full_duplex_render(ren_guid, ds_desc_va, hwnd, level) {
+        .Ok(va) => va
+        .Err(hr) => {
+            write_null_out(pp_dscb8_va)
+            com_release_any(mut st, cap_va)
+            return hr
+        }
+    }
+    if dsb8_va == 0u64 {
+        write_null_out(pp_dscb8_va)
+        com_release_any(mut st, cap_va)
+        return DSERR_NODRIVER
+    }
+    st.ds_duplexes.insert(fd_id, DsFullDuplexState { initialized: true })
+    let _ = guest_wr_u64(pp_dsb8_va, dsb8_va)
+    DS_OK
+}
+
+// ---------------------------------------------------------------------------
+// COM dispatch: IDirectSoundCapture8 (6), CaptureBuffer8 (14), Notify (4), FullDuplex (4)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_ds_capture(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else {
+                write_null_out(a.r8); return hr_to_rax(DSERR_INVALIDPARAM)
+            }
+            if hdr.kind != OBJ_DS_CAPTURE { write_null_out(a.r8); return hr_to_rax(DSERR_INVALIDPARAM) }
+            let init = match st.ds_captures.get_view(id) { .Some(c) => c.initialized, .None => false }
+            if !init { write_null_out(a.r8); return hr_to_rax(DSERR_UNINITIALIZED) }
+            hr_to_rax(ds_create_capbuf_core(mut st, a.rdx, a.r8, a.r9))
+        }
+        4u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPTURE || a.rdx == 0u64 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let (init, ch) = match st.ds_captures.get_view(id) {
+                .Some(c) => (c.initialized, if c.channels < 2u32 { 2u32 } else { c.channels })
+                .None => return hr_to_rax(DSERR_INVALIDPARAM)
+            }
+            if !init { return hr_to_rax(DSERR_UNINITIALIZED) }
+            let .Some(sz) = guest_rd_u32(a.rdx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if sz != 16u32 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let _ = guest_wr_u32(a.rdx, 16u32)
+            let _ = guest_wr_u32(a.rdx + 4u64, DSCCAPS_CERTIFIED | DSCCAPS_MULTIPLECAPTURE)
+            let _ = guest_wr_u32(a.rdx + 8u64, STANDARD_CAPTURE_FORMATS)
+            let _ = guest_wr_u32(a.rdx + 12u64, ch)
+            hr_to_rax(DS_OK)
+        }
+        5u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPTURE { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let already = match st.ds_captures.get_view(id) { .Some(c) => c.initialized, .None => return hr_to_rax(DSERR_INVALIDPARAM) }
+            if already { return hr_to_rax(DSERR_ALREADYINITIALIZED) }
+            let gopt: Option<Guid> = if a.rdx == 0u64 { .None } else { guest_rd_guid(a.rdx) }
+            let dev = match ds_resolve_capture_device(gopt) {
+                .Ok(d) => move d
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            st.ds_captures.insert(id, DsCaptureState { initialized: true, channels: dev.channels, uid: move dev.uid })
+            hr_to_rax(DS_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn ds_offset_crossed(prev: u32, next: u32, buf_len: u32, wrapped: bool, target: u32) -> bool {
+    if target >= buf_len { return false }
+    if !wrapped { target >= prev && target < next } else { target >= prev || target < next }
+}
+
+priv fn ds_advance_capbuf(mut cb: DsCapBufState) -> (u32, u32, Vec<u64>) needs { AudioDm1Host } {
+    let events: Vec<u64> = []
+    let total = cb.total_frames
+    let block = cb.fmt.block_align.to_u32()
+    let buf_len = cb.byte_len
+    if total == 0u64 || block == 0u32 || buf_len == 0u32 { return (0u32, 0u32, move events) }
+    if !cb.capturing {
+        let f = (cb.base_frames % total).to_u32()
+        let b = sat_mul_u32(f, block)
+        return (b, b, move events)
+    }
+    let elapsed_frames = 0u64
+    let now_opt = AudioDm1Host.ds_monotonic_ns()
+    if cb.start_ns is .Some(t0) {
+        if now_opt is .Some(t1) {
+            if t1 > t0 {
+                let dt_ns = t1 - t0
+                let sr = if cb.fmt.rate == 0u32 { 1u64 } else { cb.fmt.rate.to_u64() }
+                elapsed_frames = sat_mul_u64(dt_ns, sr) / 1_000_000_000u64
+            }
+        }
+    }
+    let prev_total = cb.base_frames
+    let cur_total = sat_add_u64(prev_total, elapsed_frames)
+    if !cb.looping && cur_total >= total {
+        let prev_byte = ((prev_total % total).to_u32()) * block
+        for i in 0u64..cb.notifies.len() {
+            let n = cb.notifies[i]
+            if n.offset == DSBPN_OFFSETSTOP || ds_offset_crossed(prev_byte, buf_len, buf_len, false, n.offset) {
+                events.push(n.event_handle)
+            }
+        }
+        cb.base_frames = 0u64
+        cb.capturing = false
+        cb.looping = false
+        cb.start_ns = .None
+        return (0u32, 0u32, move events)
+    }
+    if elapsed_frames > 0u64 {
+        let prev_byte = ((prev_total % total).to_u32()) * block
+        let new_byte = ((cur_total % total).to_u32()) * block
+        let wrapped = (cur_total / total) > (prev_total / total)
+        for i in 0u64..cb.notifies.len() {
+            let n = cb.notifies[i]
+            if n.offset != DSBPN_OFFSETSTOP && ds_offset_crossed(prev_byte, new_byte, buf_len, wrapped, n.offset) {
+                events.push(n.event_handle)
+            }
+        }
+        cb.base_frames = cur_total
+        cb.start_ns = now_opt
+    }
+    let cap_frame = cb.base_frames % total
+    let lead = min_u64(cb.fmt.rate.to_u64() / 100u64, total / 4u64)
+    let read_frame = if cb.base_frames >= lead { (cap_frame + total - lead) % total } else { 0u64 }
+    (sat_mul_u32(cap_frame.to_u32(), block), sat_mul_u32(read_frame.to_u32(), block), move events)
+}
+
+priv fn ds_signal_events(events: [u64]) needs { AudioDm1Host } {
+    for h in events { AudioDm1Host.set_event(h) }
+}
+
+pub fn dispatch_ds_capbuf(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF || a.rdx == 0u64 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(sz) = guest_rd_u32(a.rdx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if sz != 16u32 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(cb) = st.ds_capbufs.get_view(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let _ = guest_wr_u32(a.rdx, 16u32)
+            let _ = guest_wr_u32(a.rdx + 4u64, cb.flags)
+            let _ = guest_wr_u32(a.rdx + 8u64, cb.byte_len)
+            let _ = guest_wr_u32(a.rdx + 12u64, 0u32)
+            hr_to_rax(DS_OK)
+        }
+        4u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(cb) = st.ds_capbufs.remove(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let (cp, rp, ev) = ds_advance_capbuf(mut cb)
+            st.ds_capbufs.insert(id, move cb)
+            ds_signal_events(ev.view_of())
+            if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, cp) }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, rp) }
+            hr_to_rax(DS_OK)
+        }
+        5u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let fmt = match st.ds_capbufs.get_view(id) { .Some(cb) => cb.fmt, .None => return hr_to_rax(DSERR_INVALIDPARAM) }
+            hr_to_rax(ds_write_format(fmt, a.rdx, a.u32_arg(2u64), a.r9))
+        }
+        6u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF || a.rdx == 0u64 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(cb) = st.ds_capbufs.remove(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let (_, _, ev) = ds_advance_capbuf(mut cb)
+            let s: u32 = if cb.capturing {
+                if cb.looping { DSCBSTATUS_CAPTURING | DSCBSTATUS_LOOPING } else { DSCBSTATUS_CAPTURING }
+            } else {
+                0u32
+            }
+            st.ds_capbufs.insert(id, move cb)
+            ds_signal_events(ev.view_of())
+            let _ = guest_wr_u32(a.rdx, s)
+            hr_to_rax(DS_OK)
+        }
+        7u64 => hr_to_rax(DSERR_ALREADYINITIALIZED)
+        8u64 => hr_to_rax(dscb_lock(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32_arg(7u64)))
+        9u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(cb) = st.ds_capbufs.remove(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            cb.capturing = true
+            cb.looping = (a.u32_arg(1u64) & DSCBSTART_LOOPING) != 0u32
+            cb.start_ns = AudioDm1Host.ds_monotonic_ns()
+            st.ds_capbufs.insert(id, move cb)
+            hr_to_rax(DS_OK)
+        }
+        10u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let .Some(cb) = st.ds_capbufs.remove(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let (_, _, ev) = ds_advance_capbuf(mut cb)
+            if cb.capturing {
+                cb.capturing = false
+                cb.looping = false
+                cb.start_ns = .None
+                for i in 0u64..cb.notifies.len() {
+                    if cb.notifies[i].offset == DSBPN_OFFSETSTOP { ev.push(cb.notifies[i].event_handle) }
+                }
+            }
+            st.ds_capbufs.insert(id, move cb)
+            ds_signal_events(ev.view_of())
+            hr_to_rax(DS_OK)
+        }
+        11u64 => hr_to_rax(dscb_unlock(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.u32_arg(4u64)))
+        12u64 => {
+            let pp_obj = a.arg(4u64)
+            write_null_out(pp_obj)
+            if com_lookup(st, a.rcx).is_none() || pp_obj == 0u64 { return hr_to_rax(DSERR_INVALIDPARAM) }
+            hr_to_rax(DSERR_OBJECTNOTFOUND)
+        }
+        13u64 => {
+            if com_lookup(st, a.rcx).is_none() { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if a.u32_arg(1u64) == 0u32 { hr_to_rax(DS_OK) } else { hr_to_rax(DSERR_INVALIDPARAM) }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dscb_lock(
+    mut st: AudioDm1State,
+    this_va: u64,
+    dw_offset: u32,
+    dw_bytes: u32,
+    ppv1: u64,
+    pdw1: u64,
+    ppv2: u64,
+    pdw2: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv1)
+    if pdw1 != 0u64 { let _ = guest_wr_u32(pdw1, 0u32) }
+    write_null_out(ppv2)
+    if pdw2 != 0u64 { let _ = guest_wr_u32(pdw2, 0u32) }
+    let .Some((id, hdr)) = com_lookup(st, this_va) else { return DSERR_INVALIDPARAM }
+    if hdr.kind != OBJ_DS_CAPBUF || ppv1 == 0u64 || pdw1 == 0u64 { return DSERR_INVALIDPARAM }
+    if (ppv2 == 0u64) != (pdw2 == 0u64) { return DSERR_INVALIDPARAM }
+    let .Some(cb) = st.ds_capbufs.remove(id) else { return DSERR_INVALIDPARAM }
+    let buf_len = cb.byte_len
+    let bytes = if (dw_flags & DSCBLOCK_ENTIREBUFFER) != 0u32 { buf_len } else { dw_bytes }
+    if dw_offset >= buf_len || bytes == 0u32 || bytes > buf_len {
+        st.ds_capbufs.insert(id, move cb)
+        return DSERR_INVALIDPARAM
+    }
+    let rem = buf_len - dw_offset
+    let first_len = if bytes < rem { bytes } else { rem }
+    let second_len = bytes - first_len
+    let p1 = cb.sample_va + dw_offset.to_u64()
+    let (p2, l2) = if second_len > 0u32 && ppv2 != 0u64 { (cb.sample_va, second_len) } else { (0u64, 0u32) }
+    cb.locks.push(DsActiveLock { ptr1: p1, len1: first_len, ptr2: p2, len2: l2 })
+    st.ds_capbufs.insert(id, move cb)
+    let _ = guest_wr_u64(ppv1, p1)
+    let _ = guest_wr_u32(pdw1, first_len)
+    if ppv2 != 0u64 {
+        let _ = guest_wr_u64(ppv2, p2)
+        let _ = guest_wr_u32(pdw2, l2)
+    }
+    DS_OK
+}
+
+priv fn dscb_unlock(
+    mut st: AudioDm1State,
+    this_va: u64,
+    pv1: u64,
+    b1: u32,
+    pv2: u64,
+    b2: u32,
+) -> i32 {
+    let .Some((id, hdr)) = com_lookup(st, this_va) else { return DSERR_INVALIDPARAM }
+    if hdr.kind != OBJ_DS_CAPBUF || pv1 == 0u64 { return DSERR_INVALIDPARAM }
+    let .Some(cb) = st.ds_capbufs.remove(id) else { return DSERR_INVALIDPARAM }
+    let found = false
+    let kept: Vec<DsActiveLock> = Vec.with_capacity(cb.locks.len())
+    for i in 0u64..cb.locks.len() {
+        let lk = cb.locks[i]
+        if !found
+            && lk.ptr1 == pv1
+            && b1 <= lk.len1
+            && (b2 == 0u32 || (lk.ptr2 == pv2 && b2 <= lk.len2))
+        {
+            found = true
+        } else {
+            kept.push(lk)
+        }
+    }
+    cb.locks = move kept
+    st.ds_capbufs.insert(id, move cb)
+    if found { DS_OK } else { DSERR_INVALIDPARAM }
+}
+
+pub fn dispatch_ds_notify(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_CAPBUF { return hr_to_rax(DSERR_INVALIDPARAM) }
+            let count = a.u32_arg(1u64)
+            let arr_va = a.r8
+            let (capturing, buf_len) = match st.ds_capbufs.get_view(id) {
+                .Some(cb) => (cb.capturing, cb.byte_len)
+                .None => return hr_to_rax(DSERR_INVALIDPARAM)
+            }
+            if capturing { return hr_to_rax(DSERR_INVALIDCALL) }
+            let parsed: Vec<DsNotifyEntry> = []
+            if count > 0u32 {
+                if arr_va == 0u64 || count > 4096u32 { return hr_to_rax(DSERR_INVALIDPARAM) }
+                for i in 0u64..count.to_u64() {
+                    let base = arr_va + i * 16u64
+                    let .Some(off) = guest_rd_u32(base) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+                    let .Some(ev) = guest_rd_u64(base + 8u64) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+                    if off != DSBPN_OFFSETSTOP && off >= buf_len { return hr_to_rax(DSERR_INVALIDPARAM) }
+                    if ev == 0u64 || !AudioDm1Host.is_valid_event(ev) { return hr_to_rax(DSERR_INVALIDPARAM) }
+                    parsed.push(DsNotifyEntry { offset: off, event_handle: ev })
+                }
+            }
+            let .Some(cb) = st.ds_capbufs.remove(id) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            cb.notifies = move parsed
+            st.ds_capbufs.insert(id, move cb)
+            hr_to_rax(DS_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_ds_fullduplex(
+    mut st: AudioDm1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm1Host } {
+    match slot {
+        0u64 => hr_to_rax(com_qi_va(mut st, a.rcx, a.rdx, a.r8))
+        1u64 => com_add_ref_va(mut st, a.rcx).to_u64()
+        2u64 => com_release_va(mut st, a.rcx).to_u64()
+        3u64 => {
+            write_null_out(a.arg(7u64))
+            write_null_out(a.arg(8u64))
+            let .Some((id, hdr)) = com_lookup(st, a.rcx) else { return hr_to_rax(DSERR_INVALIDPARAM) }
+            if hdr.kind != OBJ_DS_FULLDUPLEX { return hr_to_rax(DSERR_INVALIDPARAM) }
+            hr_to_rax(dsfd_initialize_id(
+                mut st, id, a.rdx, a.r8, a.r9, a.arg(4u64),
+                a.arg(5u64), a.u32_arg(6u64), a.arg(7u64), a.arg(8u64),
+            ))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

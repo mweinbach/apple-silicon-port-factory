@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/msadp32.acm/ (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/msadp32_acm.rs.
+
+/// `msadp32_acm.dll` (canonical target of `msadp32.acm`): Microsoft ADPCM Audio
+/// Compression Manager codec driver (`DriverProc`, decode-only matching Wine).
+namespace win32_t3_audio_dm_1
+
+priv fn ms_get_format_index(wfx: WaveFormatEx) -> Option<u32> {
+    if wfx.format_tag == WAVE_FORMAT_PCM {
+        for i in 0u64..16u64 {
+            let f = ADPCM_PCM_FORMATS[i]
+            if wfx.channels == f.channels && wfx.samples_per_sec == f.rate && wfx.bits_per_sample == f.bits {
+                return .Some(i.to_u32())
+            }
+        }
+        let ch = wfx.channels
+        if (ch == 1u16 || ch == 2u16)
+            && (wfx.bits_per_sample == 8u16 || wfx.bits_per_sample == 16u16)
+            && wfx.samples_per_sec > 0u32
+        {
+            return .Some(16u32)
+        }
+    } else if wfx.format_tag == WAVE_FORMAT_ADPCM {
+        for i in 0u64..8u64 {
+            let f = ADPCM_4BIT_FORMATS[i]
+            if wfx.channels == f.channels && wfx.samples_per_sec == f.rate && wfx.bits_per_sample == f.bits {
+                return .Some(i.to_u32())
+            }
+        }
+        let ch = wfx.channels
+        if (ch == 1u16 || ch == 2u16)
+            && wfx.bits_per_sample == 4u16
+            && wfx.samples_per_sec > 0u32
+            && wfx.block_align >= 7u16 * ch
+        {
+            return .Some(8u32)
+        }
+    }
+    .None
+}
+
+priv fn ms_write_wfx(va: u64, channels: u16, rate: u32) needs { port_guest_mem.GuestMemSys } {
+    let ba = acm_default_adpcm_block_align(rate, channels)
+    let spb = msadpcm_default_samples_per_block(ba, channels)
+    let avg: u32 = if spb > 0u16 { ((rate.to_u64() * ba.to_u64()) / spb.to_u64()).to_u32() } else { 0u32 }
+    let out: Vec<u8> = Vec.filled(50u64, 0u8)
+    wr_le_u16(mut out, 0u64, WAVE_FORMAT_ADPCM)
+    wr_le_u16(mut out, 2u64, channels)
+    wr_le_u32(mut out, 4u64, rate)
+    wr_le_u32(mut out, 8u64, avg)
+    wr_le_u16(mut out, 12u64, ba)
+    wr_le_u16(mut out, 14u64, 4u16)
+    wr_le_u16(mut out, 16u64, 32u16)
+    wr_le_u16(mut out, 18u64, spb)
+    wr_le_u16(mut out, 20u64, 7u16)
+    for i in 0u64..7u64 {
+        wr_le_u16(mut out, 22u64 + i * 4u64, i16_to_u16_bits(MSADPCM_DEFAULT_COEF1[i]))
+        wr_le_u16(mut out, 24u64 + i * 4u64, i16_to_u16_bits(MSADPCM_DEFAULT_COEF2[i]))
+    }
+    let _ = guest_wr_bytes(va, out.view_of())
+}
+
+priv fn ms_format_tag_details(paftd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if paftd_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(cur_idx) = guest_rd_u32(paftd_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cur_tag_u32) = guest_rd_u32(paftd_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let cur_tag = (cur_tag_u32 & 0xFFFFu32).to_u16()
+    let idx: u32 = match dw_query {
+        ACM_FORMATTAGDETAILSF_INDEX => {
+            if cur_idx >= 2u32 { return ACMERR_NOTPOSSIBLE }
+            cur_idx
+        }
+        ACM_FORMATTAGDETAILSF_LARGESTSIZE => match cur_tag {
+            WAVE_FORMAT_UNKNOWN | WAVE_FORMAT_ADPCM => 1u32
+            WAVE_FORMAT_PCM => 0u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        ACM_FORMATTAGDETAILSF_FORMATTAG => match cur_tag {
+            WAVE_FORMAT_PCM => 0u32
+            WAVE_FORMAT_ADPCM => 1u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    if idx == 0u32 {
+        acm_write_format_tag_details_w(paftd_va, 0u32, WAVE_FORMAT_PCM, PCM_WFX_SIZE, 16u32, "PCM")
+    } else {
+        acm_write_format_tag_details_w(paftd_va, 1u32, WAVE_FORMAT_ADPCM, MSADPCM_WFX_SIZE, 8u32, "Microsoft ADPCM")
+    }
+}
+
+priv fn ms_format_details(pafd_va: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pafd_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(fidx) = guest_rd_u32(pafd_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(ftag_u32) = guest_rd_u32(pafd_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(pwfx) = guest_rd_u64(pafd_va + 16u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cbwfx) = guest_rd_u32(pafd_va + 24u64) else { return MMSYSERR_INVALPARAM }
+    if pwfx == 0u64 { return MMSYSERR_INVALPARAM }
+    match dw_query {
+        ACM_FORMATDETAILSF_FORMAT => {
+            let .Some(wfx) = acm_read_wfx_bounded(pwfx, cbwfx) else { return ACMERR_NOTPOSSIBLE }
+            if ms_get_format_index(wfx).is_none() { return ACMERR_NOTPOSSIBLE }
+        }
+        ACM_FORMATDETAILSF_INDEX => match (ftag_u32 & 0xFFFFu32).to_u16() {
+            WAVE_FORMAT_PCM => {
+                if cbwfx < PCM_WFX_SIZE || fidx >= 16u32 { return ACMERR_NOTPOSSIBLE }
+                let fmt = ADPCM_PCM_FORMATS[fidx.to_u64()]
+                acm_write_pcm_wfx(pwfx, fmt.channels, fmt.rate, fmt.bits)
+            }
+            WAVE_FORMAT_ADPCM => {
+                if cbwfx < MSADPCM_WFX_SIZE || fidx >= 8u32 { return ACMERR_NOTPOSSIBLE }
+                let fmt = ADPCM_4BIT_FORMATS[fidx.to_u64()]
+                ms_write_wfx(pwfx, fmt.channels, fmt.rate)
+            }
+            _ => return MMSYSERR_INVALPARAM
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    acm_finish_format_details_w(pafd_va)
+}
+
+priv fn ms_format_suggest(padfs_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(adfs) = acm_read_format_suggest(padfs_va) else { return MMSYSERR_INVALPARAM }
+    if adfs.pwfx_src == 0u64 || adfs.pwfx_dst == 0u64
+        || adfs.cbwfx_src < PCM_WFX_SIZE || adfs.cbwfx_dst < PCM_WFX_SIZE
+    {
+        return ACMERR_NOTPOSSIBLE
+    }
+    let .Some(src) = acm_read_wfx_bounded(adfs.pwfx_src, adfs.cbwfx_src) else { return ACMERR_NOTPOSSIBLE }
+    if ms_get_format_index(src).is_none() { return ACMERR_NOTPOSSIBLE }
+    let dst_cur = acm_read_wfx_bounded(adfs.pwfx_dst, adfs.cbwfx_dst) ?? WaveFormatEx.default()
+
+    let dst_tag = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_WFORMATTAG) != 0u32 {
+        dst_cur.format_tag
+    } else if src.format_tag == WAVE_FORMAT_PCM {
+        WAVE_FORMAT_ADPCM
+    } else {
+        WAVE_FORMAT_PCM
+    }
+    if dst_tag == src.format_tag { return ACMERR_NOTPOSSIBLE }
+
+    let dst_ch = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_NCHANNELS) != 0u32 {
+        dst_cur.channels
+    } else {
+        src.channels
+    }
+    let dst_rate = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_NSAMPLESPERSEC) != 0u32 {
+        dst_cur.samples_per_sec
+    } else {
+        src.samples_per_sec
+    }
+    let dst_bits = if (adfs.fdw_suggest & ACM_FORMATSUGGESTF_WBITSPERSAMPLE) != 0u32 {
+        dst_cur.bits_per_sample
+    } else if dst_tag == WAVE_FORMAT_PCM {
+        16u16
+    } else {
+        4u16
+    }
+    if dst_ch != src.channels || dst_rate != src.samples_per_sec { return ACMERR_NOTPOSSIBLE }
+
+    if dst_tag == WAVE_FORMAT_PCM {
+        if dst_bits != 8u16 && dst_bits != 16u16 { return ACMERR_NOTPOSSIBLE }
+        acm_write_pcm_wfx(adfs.pwfx_dst, dst_ch, dst_rate, dst_bits)
+        return MMSYSERR_NOERROR
+    }
+    if dst_tag == WAVE_FORMAT_ADPCM {
+        if adfs.cbwfx_dst < MSADPCM_WFX_SIZE || dst_bits != 4u16 { return ACMERR_NOTPOSSIBLE }
+        ms_write_wfx(adfs.pwfx_dst, dst_ch, dst_rate)
+        return MMSYSERR_NOERROR
+    }
+    ACMERR_NOTPOSSIBLE
+}
+
+priv fn ms_stream_open(mut st: AudioDm1State, adsi_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
+    if (inst.fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 { return ACMERR_NOTPOSSIBLE }
+    let .Some(src) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = acm_read_wfx_safe(inst.pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    if ms_get_format_index(src).is_none() || ms_get_format_index(dst).is_none() {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if src.samples_per_sec != dst.samples_per_sec || src.channels != dst.channels {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    // Decode-only (matches Wine msadp32.c)
+    if src.format_tag != WAVE_FORMAT_ADPCM || dst.format_tag != WAVE_FORMAT_PCM {
+        return MMSYSERR_NOTSUPPORTED
+    }
+    if src.block_align < 7u16 * src.channels { return ACMERR_NOTPOSSIBLE }
+    let exp_pcm = dst.channels * (dst.bits_per_sample / 8u16)
+    let dst_ba = if dst.block_align == 0u16 { exp_pcm } else { dst.block_align }
+    if dst_ba != exp_pcm { return ACMERR_NOTPOSSIBLE }
+
+    let spb = msadpcm_default_samples_per_block(src.block_align, src.channels)
+    let coef1: Vec<i16> = []
+    let coef2: Vec<i16> = []
+    if src.cb_size >= 4u16 {
+        let raw_spb = guest_rd_u16(inst.pwfx_src + 18u64) ?? 0u16
+        let raw_ncoef = (guest_rd_u16(inst.pwfx_src + 20u64) ?? 0u16).to_u64()
+        if raw_spb >= 2u16 { spb = raw_spb }
+        let max_coefs = (src.cb_size - 4u16).to_u64() / 4u64
+        let count = min_u64(min_u64(raw_ncoef, max_coefs), 32u64)
+        for i in 0u64..count {
+            let c1 = u16_to_i16_bits(guest_rd_u16(inst.pwfx_src + 22u64 + i * 4u64) ?? 0u16)
+            let c2 = u16_to_i16_bits(guest_rd_u16(inst.pwfx_src + 24u64 + i * 4u64) ?? 0u16)
+            coef1.push(c1)
+            coef2.push(c2)
+        }
+    }
+    if (inst.fdw_open & ACM_STREAMOPENF_QUERY) != 0u32 { return MMSYSERR_NOERROR }
+    let sid = alloc_id(mut st)
+    if sid == 0u32 { return MMSYSERR_NOMEM }
+    let key = sid.to_u64()
+    st.acm_streams.insert(key, AcmStreamEntry {
+        codec: ACM_CODEC_MS
+        src: AcmFormatDesc {
+            format_tag: src.format_tag, channels: src.channels, sample_rate: src.samples_per_sec,
+            block_align: src.block_align, bits_per_sample: src.bits_per_sample, samples_per_block: spb,
+        }
+        dst: AcmFormatDesc {
+            format_tag: dst.format_tag, channels: dst.channels, sample_rate: dst.samples_per_sec,
+            block_align: dst_ba, bits_per_sample: dst.bits_per_sample, samples_per_block: 0u16,
+        }
+        min_src_block: if src.block_align == 0u16 { 1u32 } else { src.block_align.to_u32() }
+        ima_step_l: 0
+        ima_step_r: 0
+        ms_coef1: move coef1
+        ms_coef2: move coef2
+        gsm: .None
+    })
+    let _ = guest_wr_u64(adsi_va + 56u64, key)
+    MMSYSERR_NOERROR
+}
+
+priv fn ms_stream_size(adsi_va: u64, adss_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if adsi_va == 0u64 || adss_va == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(inst) = acm_read_stream_inst(adsi_va) else { return MMSYSERR_INVALPARAM }
+    let .Some(fdw_size) = guest_rd_u32(adss_va + 4u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_src) = guest_rd_u32(adss_va + 8u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(cb_dst) = guest_rd_u32(adss_va + 12u64) else { return MMSYSERR_INVALPARAM }
+    let .Some(src) = acm_read_wfx_safe(inst.pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = acm_read_wfx_safe(inst.pwfx_dst) else { return MMSYSERR_INVALPARAM }
+
+    match fdw_size & ACM_STREAMSIZEF_QUERYMASK {
+        ACM_STREAMSIZEF_DESTINATION => {
+            if src.format_tag == WAVE_FORMAT_PCM && dst.format_tag == WAVE_FORMAT_ADPCM {
+                let spb = msadpcm_default_samples_per_block(dst.block_align, dst.channels).to_u64()
+                let dst_ba = dst.block_align.to_u64()
+                if dst_ba == 0u64 || spb == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_dst.to_u64() / dst_ba
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let _ = guest_wr_u32(adss_va + 8u64, clamp_u64_to_u32(sat_mul_u64(sat_mul_u64(nblocks, src.block_align.to_u64()), spb)))
+            } else if src.format_tag == WAVE_FORMAT_ADPCM && dst.format_tag == WAVE_FORMAT_PCM {
+                let spb = msadpcm_default_samples_per_block(src.block_align, src.channels).to_u64()
+                let pcm_blk = sat_mul_u64(dst.block_align.to_u64(), spb)
+                if pcm_blk == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_dst.to_u64() / pcm_blk
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let _ = guest_wr_u32(adss_va + 8u64, clamp_u64_to_u32(sat_mul_u64(nblocks, src.block_align.to_u64())))
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        ACM_STREAMSIZEF_SOURCE => {
+            if src.format_tag == WAVE_FORMAT_PCM && dst.format_tag == WAVE_FORMAT_ADPCM {
+                let spb = msadpcm_default_samples_per_block(dst.block_align, dst.channels).to_u64()
+                let pcm_blk = sat_mul_u64(src.block_align.to_u64(), spb)
+                if pcm_blk == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_src.to_u64() / pcm_blk
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                if (cb_src.to_u64() % pcm_blk) != 0u64 { nblocks = sat_add_u64(nblocks, 1u64) }
+                let _ = guest_wr_u32(adss_va + 12u64, clamp_u64_to_u32(sat_mul_u64(nblocks, dst.block_align.to_u64())))
+            } else if src.format_tag == WAVE_FORMAT_ADPCM && dst.format_tag == WAVE_FORMAT_PCM {
+                let spb = msadpcm_default_samples_per_block(src.block_align, src.channels).to_u64()
+                let src_ba = src.block_align.to_u64()
+                if src_ba == 0u64 || spb == 0u64 { return ACMERR_NOTPOSSIBLE }
+                let nblocks = cb_src.to_u64() / src_ba
+                if nblocks == 0u64 { return ACMERR_NOTPOSSIBLE }
+                if (cb_src.to_u64() % src_ba) != 0u64 { nblocks = sat_add_u64(nblocks, 1u64) }
+                let _ = guest_wr_u32(adss_va + 12u64, clamp_u64_to_u32(sat_mul_u64(sat_mul_u64(nblocks, dst.block_align.to_u64()), spb)))
+            } else {
+                return MMSYSERR_NOTSUPPORTED
+            }
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    MMSYSERR_NOERROR
+}
+
+/// Exported `msadp32_acm.dll!DriverProc`.
+pub fn msadp32_driver_proc(
+    mut st: AudioDm1State,
+    w_msg: u32,
+    l_param1: u64,
+    l_param2: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if acm_dispatch_common_msg(w_msg) is .Some(res) { return res }
+    match w_msg {
+        ACMDM_DRIVER_DETAILS => acm_fill_driver_details_w(
+            l_param1, MM_MICROSOFT, MM_MSFT_ACM_MSADPCM,
+            0x0100_0000u32, 0x0100_0000u32, 2u32,
+            "MS-ADPCM", "Microsoft ADPCM CODEC",
+        ).to_i64()
+        ACMDM_FORMATTAG_DETAILS => ms_format_tag_details(l_param1, low_u32(l_param2)).to_i64()
+        ACMDM_FORMAT_DETAILS => ms_format_details(l_param1, low_u32(l_param2)).to_i64()
+        ACMDM_FORMAT_SUGGEST => ms_format_suggest(l_param1).to_i64()
+        ACMDM_STREAM_OPEN => ms_stream_open(mut st, l_param1).to_i64()
+        ACMDM_STREAM_CLOSE => acm_stream_close_common(mut st, l_param1, ACM_CODEC_MS).to_i64()
+        ACMDM_STREAM_SIZE => ms_stream_size(l_param1, l_param2).to_i64()
+        ACMDM_STREAM_CONVERT => acm_adpcm_stream_convert(mut st, l_param1, l_param2, ACM_CODEC_MS).to_i64()
+        _ => acm_def_driver_proc(w_msg)
+    }
+}
