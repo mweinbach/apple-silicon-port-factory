@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dbgeng.rs, wer.rs, and wer/*.rs
+// (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Caller-owned runtime state (`DiagWmi1State`) with zero new TLS or
+/// process-global slots, idempotent `.destroy()` / `.destroy_with_host()`,
+/// lazy sealed read-only COM vtable page (strict W^X), plus `EMPTY_WIDE_Z`
+/// sentinel on the same read-only page.
+namespace win32_t3_diag_wmi_1
+
+@derive(Default, Eq, Show)
+priv struct ComVtables {
+    initialized: bool = false
+    page_va: u64 = 0u64
+    page_size: u64 = 0u64
+    page_from_vm: bool = false
+    client: u64 = 0u64
+    dataspaces: u64 = 0u64
+    symbols: u64 = 0u64
+    control: u64 = 0u64
+    advanced: u64 = 0u64
+    sysobj: u64 = 0u64
+    empty_wide_z: u64 = 0u64
+}
+
+/// Caller-owned state for `win32_t3_diag_wmi_1` (slot `0xB0`).
+pub struct DiagWmi1State {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtables: ComVtables
+
+    // dbgeng.dll COM client objects
+    priv dbg_clients: Vec<DebugClientEntry>
+    priv dbg_free: Vec<u64>
+    priv dbg_by_base: Map<u64, u64>
+
+    // wer.dll process-level registration state
+    priv wer_flags: u32
+    priv wer_exception_modules: Vec<ExceptionModuleEntry>
+    priv wer_memory_blocks: Map<u64, u32>
+    priv wer_excluded_memory_blocks: Map<u64, u32>
+    priv wer_registered_files: Map<str, RegisteredFileEntry>
+    priv wer_custom_metadata: Map<str, str>
+
+    // wer.dll live HREPORT table (dense 0x00-top-byte handles, stride 4)
+    priv next_report_handle: u64
+    priv reports: Vec<WerReportSlot>
+    priv report_free: Vec<u64>
+    priv report_by_handle: Map<u64, u64>
+    priv next_download_cancel_id: u64
+    priv next_report_ext_id: u64
+
+    // wer52.rs WER_STRING_HANDLE table (handle_va -> data_va on GuestHeap)
+    priv wer_strings: Map<u64, u64>
+
+    // store58.rs HREPORTSTORE table (dense 0x00-top-byte handles, stride 4)
+    priv next_store_handle: u64
+    priv stores: Vec<WerStoreSlot>
+    priv store_free: Vec<u64>
+    priv store_by_handle: Map<u64, u64>
+
+    // owned399.rs owned single-file machine reports (FIFO capped at 1024)
+    priv owned_reports: Vec<OwnedMachineReport>
+
+    // wer110.rs & werr187.rs monotonic temp/stage sequence counters
+    priv stage_seq: u64
+    priv temp_seq: u64
+
+    // prompt450.rs & upsell450.rs per-thread reentrancy sets & active sessions
+    priv in_prompt_threads: Set<u32>
+    priv next_prompt_token: u64
+    priv prompt_sessions: Vec<PromptDialogSession>
+    priv in_upsell_threads: Set<u32>
+    priv next_upsell_token: u64
+    priv upsell_sessions: Vec<UpsellDialogSession>
+
+    priv destroyed: bool
+}
+
+/// Construct a fresh `DiagWmi1State` at the default dispatch band (`0xFFFF_4000_B000_0000`).
+pub fn DiagWmi1State.new() -> DiagWmi1State {
+    DiagWmi1State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `DiagWmi1State` with a custom dispatch band.
+pub fn DiagWmi1State.with_dispatch_base(base: u64, stride: u64) -> DiagWmi1State {
+    DiagWmi1State {
+        dispatch_base: base
+        dispatch_stride: stride
+        heaps: []
+        vtables: ComVtables.default()
+        dbg_clients: []
+        dbg_free: []
+        dbg_by_base: Map.new()
+        wer_flags: 0u32
+        wer_exception_modules: []
+        wer_memory_blocks: Map.new()
+        wer_excluded_memory_blocks: Map.new()
+        wer_registered_files: Map.new()
+        wer_custom_metadata: Map.new()
+        next_report_handle: REPORT_HANDLE_SEED
+        reports: []
+        report_free: []
+        report_by_handle: Map.new()
+        next_download_cancel_id: 1u64
+        next_report_ext_id: 1u64
+        wer_strings: Map.new()
+        next_store_handle: STORE_HANDLE_SEED
+        stores: []
+        store_free: []
+        store_by_handle: Map.new()
+        owned_reports: []
+        stage_seq: 1u64
+        temp_seq: 1u64
+        in_prompt_threads: Set.new()
+        next_prompt_token: 1u64
+        prompt_sessions: []
+        in_upsell_threads: Set.new()
+        next_upsell_token: 1u64
+        upsell_sessions: []
+        destroyed: false
+    }
+}
+
+/// Package-level constructor alias for `DiagWmi1State.new()`.
+pub fn new() -> DiagWmi1State {
+    DiagWmi1State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn DiagWmi1State.is_destroyed(state: DiagWmi1State) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` under fail-closed `DiagWmi1Host.Unavailable`.
+pub fn DiagWmi1State.destroy(mut state: DiagWmi1State) needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { DiagWmi1Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently signal active download cancellations, close duplicated upload
+/// context tokens, release output-span watches, clear object tables, unmap the
+/// sealed RO vtable page, and destroy the private `GuestHeap`. Does not invoke
+/// guest COM `Release` callbacks during teardown.
+pub fn DiagWmi1State.destroy_with_host(mut state: DiagWmi1State) needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    for i in 0u64..state.reports.len() {
+        if state.reports[i].alive {
+            if state.reports[i].report.download_cancel_id != 0u64 {
+                DiagWmi1Host.signal_response_cancel(state.reports[i].report.download_cancel_id)
+            }
+            if state.reports[i].report.upload_context_token != 0u64 {
+                let _ = DiagWmi1Host.close_handle(state.reports[i].report.upload_context_token)
+            }
+        }
+    }
+    for i in 0u64..state.prompt_sessions.len() {
+        if state.prompt_sessions[i].out_watch_token != 0u64 {
+            DiagWmi1Host.release_output_watch(state.prompt_sessions[i].out_watch_token)
+        }
+    }
+
+    state.dbg_clients.clear()
+    state.dbg_free.clear()
+    state.dbg_by_base.clear()
+    state.wer_flags = 0u32
+    state.wer_exception_modules.clear()
+    state.wer_memory_blocks.clear()
+    state.wer_excluded_memory_blocks.clear()
+    state.wer_registered_files.clear()
+    state.wer_custom_metadata.clear()
+    state.reports.clear()
+    state.report_free.clear()
+    state.report_by_handle.clear()
+    state.wer_strings.clear()
+    state.stores.clear()
+    state.store_free.clear()
+    state.store_by_handle.clear()
+    state.owned_reports.clear()
+    state.in_prompt_threads.clear()
+    state.prompt_sessions.clear()
+    state.in_upsell_threads.clear()
+    state.upsell_sessions.clear()
+
+    if state.vtables.initialized && state.vtables.page_from_vm && state.vtables.page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtables.page_va, state.vtables.page_size)).is_ok()
+    }
+    state.vtables = ComVtables.default()
+
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Slot `0xB0` exposes zero `.DataPtr` exports.
+pub fn data_exports(_state: DiagWmi1State) -> Vec<DiagWmi1DataExport> { [] }
+
+/// Slot `0xB0` exposes zero forwarder exports.
+pub fn forward_exports() -> Vec<DiagWmi1Forward> { [] }
+
+priv fn ensure_vtables(mut state: DiagWmi1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let need = COM_VTABLE_PTR_COUNT * 8u64 + 8u64
+    let pg = port_guest_mem.page_size()
+    let unit = if pg > 0u64 { pg } else { 4096u64 }
+    let alloc_sz = ((need + unit - 1u64) / unit) * unit
+    let page_va: u64 = 0u64
+    let from_vm = false
+    if (try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false)) is .Ok(v) {
+        page_va = v
+        from_vm = true
+    } else {
+        let hp = priv_alloc(mut state, need)
+        if hp == 0u64 { return false }
+        page_va = hp
+        alloc_sz = need
+    }
+    for i in 0u64..COM_VTABLE_PTR_COUNT {
+        guest_wr_u64(page_va + i * 8u64, com_vtable_token(i))
+    }
+    let empty_va = page_va + COM_VTABLE_PTR_COUNT * 8u64
+    guest_wr_u64(empty_va, 0u64)
+    if from_vm {
+        let _ = (try port_guest_mem.vm_protect(page_va, alloc_sz, port_guest_mem.PROT_READ)).is_ok()
+    }
+    state.vtables = ComVtables {
+        initialized: true
+        page_va
+        page_size: alloc_sz
+        page_from_vm: from_vm
+        client: page_va + VT_DBG_CLIENT * 8u64
+        dataspaces: page_va + VT_DBG_DATASPACES * 8u64
+        symbols: page_va + VT_DBG_SYMBOLS * 8u64
+        control: page_va + VT_DBG_CONTROL * 8u64
+        advanced: page_va + VT_DBG_ADVANCED * 8u64
+        sysobj: page_va + VT_DBG_SYSOBJ * 8u64
+        empty_wide_z: empty_va
+    }
+    true
+}
+
+priv fn get_empty_wide_z(mut state: DiagWmi1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return 0u64 }
+    state.vtables.empty_wide_z
+}

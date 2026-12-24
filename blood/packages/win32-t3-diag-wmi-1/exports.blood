@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/dbgeng.rs, wer.rs,
+// and Wine 12.0-rc2 dlls/{dbgeng,wer}/{dbgeng,wer}.spec (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Static export tables and `win32_abi_core.DllRegistry` registration for
+/// `win32_t3_diag_wmi_1` (`82` `.FnPtr` exports: `4` `dbgeng.dll` + `78`
+/// `wer.dll`, `0` `.DataPtr`, `0` forwards, `0` fixed ordinals, `0` overlap
+/// with `win32_system_misc`'s `5` `wer.dll` exports).
+namespace win32_t3_diag_wmi_1
+
+/// `dbgeng.dll` ASCII-sorted `.FnPtr` exports (`4`, ids `0..4`).
+/// Non-`impl` TSV entries omitted: `DebugExtensionInitialize` (`failing`),
+/// `#327` (`stub`, `wine12_exports.tsv`, `327 stub @`).
+pub const DBGENG_EXPORT_NAMES: [str; 4] = [
+    "DebugConnect"
+    "DebugConnectWide"
+    "DebugCreate"
+    "DebugCreateEx"
+]
+
+/// `wer.dll` ASCII-sorted remaining `.FnPtr` exports (`78`, ids `4..82`).
+/// Skips the `5` exports already registered by `win32_system_misc`
+/// (`WerReportAddDump`, `WerReportCloseHandle`, `WerReportCreate`,
+/// `WerReportSetParameter`, `WerReportSubmit`) and the `6` `wine12_exports.tsv`
+/// `stub` entries (`WerpCreateMachineStore`, `WerpIsTransportAvailable`,
+/// `WerpRestartApplication`, `WerpShowNXNotification`,
+/// `WerpShowSecondLevelConsent`, `WerpSvcReportFromMachineQueue`).
+pub const WER_EXPORT_NAMES: [str; 78] = [
+    "WerAddExcludedApplication"
+    "WerGetFlags"
+    "WerRegisterCustomMetadata"
+    "WerRegisterExcludedMemoryBlock"
+    "WerRegisterFile"
+    "WerRegisterMemoryBlock"
+    "WerRegisterRuntimeExceptionModule"
+    "WerRemoveExcludedApplication"
+    "WerReportAddFile"
+    "WerReportSetUIOption"
+    "WerSetFlags"
+    "WerSysprepCleanup"
+    "WerSysprepGeneralize"
+    "WerSysprepSpecialize"
+    "WerUnattendedSetup"
+    "WerUnregisterCustomMetadata"
+    "WerUnregisterExcludedMemoryBlock"
+    "WerUnregisterFile"
+    "WerUnregisterMemoryBlock"
+    "WerUnregisterRuntimeExceptionModule"
+    "WerpAddAppCompatData"
+    "WerpAddFile"
+    "WerpAddMemoryBlock"
+    "WerpAddRegisteredDataToReport"
+    "WerpAddSecondaryParameter"
+    "WerpAddTextToReport"
+    "WerpArchiveReport"
+    "WerpCancelResponseDownload"
+    "WerpCancelUpload"
+    "WerpCloseStore"
+    "WerpDeleteReport"
+    "WerpDestroyWerString"
+    "WerpDownloadResponse"
+    "WerpDownloadResponseTemplate"
+    "WerpEnumerateStoreNext"
+    "WerpEnumerateStoreStart"
+    "WerpExtractReportFiles"
+    "WerpGetBucketId"
+    "WerpGetDynamicParameter"
+    "WerpGetEventType"
+    "WerpGetFileByIndex"
+    "WerpGetFilePathByIndex"
+    "WerpGetNumFiles"
+    "WerpGetNumSecParams"
+    "WerpGetNumSigParams"
+    "WerpGetReportConsent"
+    "WerpGetReportFinalConsent"
+    "WerpGetReportFlags"
+    "WerpGetReportInformation"
+    "WerpGetReportTime"
+    "WerpGetReportType"
+    "WerpGetResponseId"
+    "WerpGetResponseUrl"
+    "WerpGetSecParamByIndex"
+    "WerpGetSigParamByIndex"
+    "WerpGetStoreLocation"
+    "WerpGetStoreType"
+    "WerpGetTextFromReport"
+    "WerpGetUIParamByIndex"
+    "WerpGetUploadTime"
+    "WerpGetWerStringData"
+    "WerpIsDisabled"
+    "WerpLoadReport"
+    "WerpOpenMachineArchive"
+    "WerpOpenMachineQueue"
+    "WerpOpenUserArchive"
+    "WerpOpenUserQueue"
+    "WerpPromtUser"
+    "WerpReportCancel"
+    "WerpSetCallBack"
+    "WerpSetDynamicParameter"
+    "WerpSetEventName"
+    "WerpSetReportFlags"
+    "WerpSetReportInformation"
+    "WerpSetReportTime"
+    "WerpSetReportUploadContextToken"
+    "WerpShowUpsellUI"
+    "WerpSubmitReportFromStore"
+]
+
+/// Return the owning canonical lowercase DLL key for `.FnPtr` slot `id` (`0..82`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < WER_BASE_ID { return .Some(DLL_DBGENG) }
+    if idx < EXPORT_COUNT { return .Some(DLL_WER) }
+    .None
+}
+
+/// Return the exact symbol name for `.FnPtr` slot `id` (`0..82`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < WER_BASE_ID { return .Some(DBGENG_EXPORT_NAMES[idx].clone()) }
+    if idx < EXPORT_COUNT { return .Some(WER_EXPORT_NAMES[idx - WER_BASE_ID].clone()) }
+    .None
+}
+
+priv fn bsearch_names(names: [str], base: u64, target: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi = names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cmp_ascii(names[mid], target)
+        if c == 0i32 { return .Some(low_u32(base + mid)) }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Look up `.FnPtr` slot `id` (`0..82`) by case-insensitive canonical DLL key
+/// and exact case-sensitive symbol name.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if eq_ascii_ci(dll, DLL_DBGENG) { return bsearch_names(DBGENG_EXPORT_NAMES, DBGENG_BASE_ID, name) }
+    if eq_ascii_ci(dll, DLL_WER) { return bsearch_names(WER_EXPORT_NAMES, WER_BASE_ID, name) }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for `.FnPtr` slot `id` (`0..82`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Alias for `export_va_by_id`.
+pub fn export_token(id: u32) -> Option<u64> { export_va_by_id(id) }
+
+/// None of the `82` `impl` exports carry a fixed PE ordinal in Wine `.spec` / TSV.
+pub fn ordinal_for_id(_id: u32) -> Option<u16> { .None }
+
+/// None of the `82` `impl` exports carry a fixed PE ordinal.
+pub fn export_id_by_ordinal(_dll: str, _ord: u16) -> Option<u32> { .None }
+
+/// Empty fixed-ordinal list (`0` fixed `impl` ordinals).
+pub fn ordinal_exports() -> Vec<(str, u16, u32)> { [] }
+
+/// None of the `82` `.FnPtr` exports accept or return XMM `f32`/`f64` registers.
+pub fn export_uses_xmm(_id: u32) -> bool { false }
+
+/// Decode a primary `.FnPtr` VA at `(base, stride)` back into its dense slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+/// Return the synthetic dispatch VA for internal COM vtable / dialog-proc slot `slot`.
+pub fn com_vtable_token(slot: u64) -> u64 {
+    COM_VTABLE_BASE + slot * DISPATCH_STRIDE
+}
+
+/// Return `true` iff `va` lies on a 16-byte-aligned internal COM vtable or
+/// modal dialog-proc token.
+pub fn is_com_vtable_va(va: u64) -> bool {
+    va >= COM_VTABLE_BASE && va < COM_VTABLE_END && ((va - COM_VTABLE_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+/// True iff `va` is a default-band primary export token or internal vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+}
+
+priv fn has_concrete_direct(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Register all `82` `.FnPtr` exports (`4` `dbgeng.dll` + `78` `wer.dll`) at
+/// `(base, stride)`. Preserves existing direct 0-hop `.FnPtr`/`.DataPtr`
+/// entries while upgrading `.WineStub`/`.Forward`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(dll) = export_dll_by_id(id) else { continue }
+        let .Some(name) = export_name_by_id(id) else { continue }
+        let va = base + i * stride
+        let nk = win32_abi_core.ExportKey.Name(name.clone())
+        if has_concrete_direct(reg, dll, nk) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(dll, move nk, .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `82` `.FnPtr` exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    let .Ok(st) = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)) else {
+        return RegisterStats {}
+    }
+    st
+}
+
+/// Alias matching sibling packages with `.DataPtr` exports (`0` here).
+pub fn register_all(
+    _state: DiagWmi1State,
+    mut reg: win32_abi_core.DllRegistry,
+) -> RegisterStats {
+    register_exports(mut reg)
+}

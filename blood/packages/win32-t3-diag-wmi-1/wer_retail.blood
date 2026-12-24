@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/retail.rs (slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Guest-local `wer.dll` report metadata and file/parameter helpers (18
+/// exports: `WerpGetEventType`, `WerpSetEventName`, `WerpGetReportType`,
+/// `WerpGetReportFlags`, `WerpSetReportFlags`, `WerpGetReportInformation`,
+/// `WerpSetReportInformation`, `WerpGetReportTime`, `WerpSetReportTime`,
+/// `WerpGetNumSigParams`, `WerpGetSigParamByIndex`, `WerpGetUIParamByIndex`,
+/// `WerpSetDynamicParameter`, `WerpGetDynamicParameter`, `WerpAddFile`,
+/// `WerpGetNumFiles`, `WerpGetFileByIndex`, `WerpGetFilePathByIndex`).
+///
+/// Every returned `LPCWSTR` and `WER_REPORT_INFORMATION_V5` pointer lives in
+/// `DiagWmi1State`'s private `GuestHeap` and remains stable until updated or
+/// `WerReportCloseHandle`.
+namespace win32_t3_diag_wmi_1
+
+priv const WER_MAX_EVENT_NAME_LEN: u64 = 64u64
+priv const WER_UI_PARAM_MAX_ID: u32 = 10u32
+priv const WER_MAX_DYNAMIC_SET_PARAMS: u32 = 32u32
+priv const WER_DYNAMIC_USER_OFFSET: u64 = 22u64
+priv const WER_MAX_DYNAMIC_GET_PARAMS: u32 = 54u32
+priv const WER_MAX_DYNAMIC_NAME_LEN: u64 = 128u64
+
+priv const WER_FILE_TYPE_HEAPDUMP_I32: i32 = 3i32
+priv const WER_FILE_TYPE_USER_DOCUMENT_I32: i32 = 4i32
+priv const WER_FILE_TYPE_OTHER_I32: i32 = 5i32
+priv const WER_FILE_TYPE_INTERNAL_10: i32 = 10i32
+priv const WER_FILE_TYPE_MAX_WERP: i32 = 11i32
+priv const WER_FILE_TYPE_IN_MEMORY_12: u32 = 12u32
+
+priv const WER_FILE_FLAG_AUTO_BIT16: u32 = 0x0001_0000u32
+priv const WER_FILE_FLAG_SKIP_EXISTENCE_A: u32 = 0x0010_0000u32
+priv const WER_FILE_FLAG_SKIP_EXISTENCE_B: u32 = 0x0400_0000u32
+
+priv struct RetailFileEntry {
+    file_type: u32
+    flags: u32
+    display_name: Vec<u16>
+    path: Vec<u16>
+    display_name_va: u64
+    path_va: u64
+    cab_name_va: u64
+}
+
+priv struct RetailReportExt {
+    event_type_text: str
+    event_type_va: u64
+    report_flags: u32
+    report_time: u64
+    report_info_va: u64 // stable 0x9C8-byte GuestHeap buffer (lazily allocated)
+    sig_cache_name_text: Vec<str>
+    sig_cache_name_va: Vec<u64>
+    sig_cache_val_text: Vec<str>
+    sig_cache_val_va: Vec<u64>
+    ui_cache_text: Map<u32, str>
+    ui_cache_va: Map<u32, u64>
+    dyn_present: Vec<bool>
+    dyn_name_len: Vec<u64>
+    dyn_name_va: Vec<u64>
+    dyn_val_va: Vec<u64>
+    files: Map<u64, RetailFileEntry>
+}
+
+priv fn retail_report_ext_new() -> RetailReportExt {
+    let snt: Vec<str> = Vec.with_capacity(10u64)
+    let snv: Vec<u64> = Vec.with_capacity(10u64)
+    let svt: Vec<str> = Vec.with_capacity(10u64)
+    let svv: Vec<u64> = Vec.with_capacity(10u64)
+    for _ in 0u64..10u64 {
+        snt.push("")
+        snv.push(0u64)
+        svt.push("")
+        svv.push(0u64)
+    }
+    let dp: Vec<bool> = Vec.with_capacity(54u64)
+    let dnl: Vec<u64> = Vec.with_capacity(54u64)
+    let dnv: Vec<u64> = Vec.with_capacity(54u64)
+    let dvv: Vec<u64> = Vec.with_capacity(54u64)
+    for _ in 0u64..54u64 {
+        dp.push(false)
+        dnl.push(0u64)
+        dnv.push(0u64)
+        dvv.push(0u64)
+    }
+    RetailReportExt {
+        event_type_text: ""
+        event_type_va: 0u64
+        report_flags: 0u32
+        report_time: 0u64
+        report_info_va: 0u64
+        sig_cache_name_text: move snt
+        sig_cache_name_va: move snv
+        sig_cache_val_text: move svt
+        sig_cache_val_va: move svv
+        ui_cache_text: Map.new()
+        ui_cache_va: Map.new()
+        dyn_present: move dp
+        dyn_name_len: move dnl
+        dyn_name_va: move dnv
+        dyn_val_va: move dvv
+        files: Map.new()
+    }
+}
+
+priv fn ensure_report_info_va(mut state: DiagWmi1State, ri: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let cur = state.reports[ri].report.ext.report_info_va
+    if cur != 0u64 { return cur }
+    let va = priv_alloc_zero(mut state, WER_REPORT_INFO_V5_SIZE)
+    if va != 0u64 {
+        guest_wr_u32(va, WER_REPORT_INFO_V5_SIZE.to_u32())
+        state.reports[ri].report.ext.report_info_va = va
+    }
+    va
+}
+
+priv fn has_invalid_xml_char(u: [u16]) -> bool {
+    for i in 0u64..u.len() {
+        let c = u[i]
+        if c >= 0xFFFEu16 { return true }
+        if c <= 0x1Fu16 && ((0xFFFF_D9FFu32 >> c.to_u32()) & 1u32) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_ws_u16(c: u16) -> bool {
+    c == 0x0020u16 || c == 0x0009u16 || c == 0x000Au16 || c == 0x000Du16
+}
+
+priv fn trim_wide_ws(u: [u16]) -> Vec<u16> {
+    let start: u64 = 0u64
+    while start < u.len() && is_ascii_ws_u16(u[start]) { start += 1u64 }
+    let end = u.len()
+    while end > start && is_ascii_ws_u16(u[end - 1u64]) { end -= 1u64 }
+    slice_units(u, start, end)
+}
+
+priv fn force_nul_unit_guest(base: u64, byte_off: u64, max_units: u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    guest_wr_u16(base + byte_off + (max_units - 1u64) * 2u64, 0u16)
+}
+
+priv fn read_wide_field_guest_str(base: u64, byte_off: u64, max_units: u64) -> str needs {
+    port_guest_mem.GuestMemSys
+} {
+    let units: Vec<u16> = []
+    for i in 0u64..max_units {
+        let ch = guest_rd_u16(base + byte_off + i * 2u64)
+        if ch == 0u16 { break }
+        units.push(ch)
+    }
+    units_to_str_lossy(units.view_of())
+}
+
+priv fn read_wide_field_guest_units(base: u64, byte_off: u64, max_units: u64) -> Vec<u16> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let units: Vec<u16> = []
+    for i in 0u64..max_units {
+        let ch = guest_rd_u16(base + byte_off + i * 2u64)
+        if ch == 0u16 { break }
+        units.push(ch)
+    }
+    move units
+}
+
+priv fn retail_ensure_file_entry(mut state: DiagWmi1State, ri: u64, idx: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.reports[ri].report.ext.files.contains(idx) { return true }
+    let path_str = state.reports[ri].report.files[idx].path.clone()
+    let ftype = state.reports[ri].report.files[idx].file_type
+    let fflags = state.reports[ri].report.files[idx].flags
+    let path_u = str_to_units(path_str)
+    let disp_u = extract_basename_units(path_u.view_of())
+    let disp_va = alloc_guest_wide_z(mut state, disp_u.view_of())
+    let path_va = alloc_guest_wide_z(mut state, path_u.view_of())
+    let empty_u: Vec<u16> = []
+    let cab_va = alloc_guest_wide_z(mut state, empty_u.view_of())
+    if disp_va == 0u64 || path_va == 0u64 || cab_va == 0u64 {
+        priv_free(mut state, disp_va)
+        priv_free(mut state, path_va)
+        priv_free(mut state, cab_va)
+        return false
+    }
+    state.reports[ri].report.ext.files.insert(idx, RetailFileEntry {
+        file_type: ftype
+        flags: fflags
+        display_name: move disp_u
+        path: move path_u
+        display_name_va: disp_va
+        path_va
+        cab_name_va: cab_va
+    })
+    true
+}
+
+priv struct ExtractFileItem {
+    flags: u32
+    display: Vec<u16>
+    path: Vec<u16>
+}
+
+priv fn retail_extraction_files(mut state: DiagWmi1State, h_report: u64) -> Result<Vec<ExtractFileItem>, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(ri) = find_report_slot(state, h_report) else { return .Err(E_INVALIDARG) }
+    let budget: u64 = 8u64 << 20u64
+    let n = state.reports[ri].report.files.len()
+    let out: Vec<ExtractFileItem> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !retail_ensure_file_entry(mut state, ri, i) { return .Err(E_OUTOFMEMORY) }
+        let .Some(fe) = state.reports[ri].report.ext.files.get_view(i) else { return .Err(E_OUTOFMEMORY) }
+        let cost = fe.display_name.len() + fe.path.len() + 16u64
+        if cost > budget { return .Err(E_OUTOFMEMORY) }
+        budget -= cost
+        if units_contains(fe.display_name.view_of(), 0u16) || units_contains(fe.path.view_of(), 0u16) {
+            return .Err(E_INVALIDARG)
+        }
+        out.push(ExtractFileItem {
+            flags: fe.flags
+            display: clone_units(fe.display_name.view_of())
+            path: clone_units(fe.path.view_of())
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn is_valid_report_info_size(sz: u64) -> bool {
+    sz == WER_REPORT_INFO_V1_SIZE
+        || sz == WER_REPORT_INFO_V2_SIZE
+        || sz == WER_REPORT_INFO_V3_SIZE
+        || sz == WER_REPORT_INFO_V4_SIZE
+        || sz == WER_REPORT_INFO_V5_SIZE
+}
+
+priv fn retail_update_information(mut state: DiagWmi1State, ri: u64, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if !readable(info_va, 4u64) { return E_INVALIDARG }
+    let sz = guest_rd_u32(info_va).to_u64()
+    if !is_valid_report_info_size(sz) || !readable(info_va, sz) { return E_INVALIDARG }
+    let snapshot = guest_read_bytes(info_va, sz)
+    let dst = ensure_report_info_va(mut state, ri)
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    guest_zero(dst, WER_REPORT_INFO_V5_SIZE)
+    guest_write_bytes(dst, snapshot.view_of())
+    guest_wr_u32(dst, WER_REPORT_INFO_V5_SIZE.to_u32())
+    force_nul_unit_guest(dst, INFO_OFF_CONSENT_KEY, INFO_LEN_CONSENT_KEY)
+    force_nul_unit_guest(dst, INFO_OFF_FRIENDLY_NAME, INFO_LEN_FRIENDLY_NAME)
+    force_nul_unit_guest(dst, INFO_OFF_APP_NAME, INFO_LEN_APP_NAME)
+    force_nul_unit_guest(dst, INFO_OFF_APP_PATH, INFO_LEN_APP_PATH)
+    force_nul_unit_guest(dst, INFO_OFF_DESCRIPTION, INFO_LEN_DESCRIPTION)
+    state.reports[ri].report.friendly_name = read_wide_field_guest_str(dst, INFO_OFF_FRIENDLY_NAME, INFO_LEN_FRIENDLY_NAME)
+    state.reports[ri].report.app_name = read_wide_field_guest_str(dst, INFO_OFF_APP_NAME, INFO_LEN_APP_NAME)
+    let h_proc = guest_rd_u64_raw(dst + INFO_OFF_HPROCESS)
+    state.reports[ri].report.local_application = h_proc == 0u64 || DiagWmi1Host.is_self_process(h_proc)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 18 exported `wer.dll` retail metadata & file helpers
+// ---------------------------------------------------------------------------
+
+priv fn werp_get_event_type(mut state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let cur_text = state.reports[ri].report.event_type.clone()
+    let cached_va = state.reports[ri].report.ext.event_type_va
+    let va = if cached_va != 0u64 && state.reports[ri].report.ext.event_type_text == cur_text {
+        cached_va
+    } else {
+        let nv = alloc_guest_wide_z_str(mut state, cur_text)
+        if nv == 0u64 { return E_OUTOFMEMORY }
+        priv_free(mut state, cached_va)
+        state.reports[ri].report.ext.event_type_text = move cur_text
+        state.reports[ri].report.ext.event_type_va = nv
+        nv
+    }
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn werp_set_event_name(mut state: DiagWmi1State, h_report: u64, name_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if h_report == 0u64 || name_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let .Some(units) = read_wide_units_z(name_va, WER_MAX_EVENT_NAME_LEN + 1u64) else {
+        return E_INVALIDARG
+    }
+    if units.len() > WER_MAX_EVENT_NAME_LEN { return E_INVALIDARG }
+    if has_invalid_xml_char(units.view_of()) { return WC_E_NAMECHARACTER }
+    let trimmed = trim_wide_ws(units.view_of())
+    if trimmed.len() == 0u64 { return E_INVALIDARG }
+    let nv = alloc_guest_wide_z(mut state, trimmed.view_of())
+    if nv == 0u64 { return E_OUTOFMEMORY }
+    let text = units_to_str_lossy(trimmed.view_of())
+    let old = state.reports[ri].report.ext.event_type_va
+    priv_free(mut state, old)
+    state.reports[ri].report.event_type = text.clone()
+    state.reports[ri].report.ext.event_type_text = move text
+    state.reports[ri].report.ext.event_type_va = nv
+    S_OK
+}
+
+priv fn werp_get_report_type(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u32(out_va, state.reports[ri].report.report_type)
+    S_OK
+}
+
+priv fn werp_get_report_flags(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u32(out_va, state.reports[ri].report.ext.report_flags)
+    S_OK
+}
+
+priv fn werp_set_report_flags(mut state: DiagWmi1State, h_report: u64, flags: u32) -> i32 {
+    if h_report == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.ext.report_flags = flags
+    S_OK
+}
+
+priv fn werp_get_report_information(mut state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let va = ensure_report_info_va(mut state, ri)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn werp_set_report_information(mut state: DiagWmi1State, h_report: u64, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if h_report == 0u64 || info_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    retail_update_information(mut state, ri, info_va)
+}
+
+priv fn werp_get_report_time(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u64(out_va, state.reports[ri].report.ext.report_time)
+    S_OK
+}
+
+priv fn werp_set_report_time(mut state: DiagWmi1State, h_report: u64, time_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if h_report == 0u64 || !readable(time_va, 8u64) { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    if state.reports[ri].report.ext.report_time == 0u64 {
+        state.reports[ri].report.ext.report_time = guest_rd_u64_raw(time_va)
+    }
+    S_OK
+}
+
+priv fn werp_get_num_sig_params(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let count: u32 = 0u32
+    for i in 0u64..10u64 {
+        if state.reports[ri].report.params[i].is_some() { count += 1u32 } else { break }
+    }
+    guest_wr_u32(out_va, count)
+    S_OK
+}
+
+priv fn werp_get_sig_param_by_index(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    param_idx: u32,
+    out_val_va: u64,
+    out_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if (out_val_va != 0u64 && !writable(out_val_va, 8u64))
+        || (out_name_va != 0u64 && !writable(out_name_va, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    if h_report == 0u64 || out_val_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    if param_idx >= WER_MAX_PARAM_COUNT {
+        guest_wr_u64(out_val_va, 0u64)
+        if out_name_va != 0u64 { guest_wr_u64(out_name_va, 0u64) }
+        return E_INVALIDARG
+    }
+    let idx = param_idx.to_u64()
+    let has = state.reports[ri].report.params[idx].is_some()
+    if !has {
+        guest_wr_u64(out_val_va, 0u64)
+        if out_name_va != 0u64 { guest_wr_u64(out_name_va, 0u64) }
+        return E_FAIL
+    }
+    let .Some(sp) = state.reports[ri].report.params.get_view(idx) else { return E_FAIL }
+    let .Some(entry) = sp else { return E_FAIL }
+    let val_str = entry.value.clone()
+    let name_str: str = match entry.name {
+        .Some(n) if !n.is_empty() => n.clone()
+        _ => "P${param_idx + 1u32}"
+    }
+    let old_nv = state.reports[ri].report.ext.sig_cache_name_va[idx]
+    let nv = if old_nv != 0u64 && state.reports[ri].report.ext.sig_cache_name_text[idx] == name_str {
+        old_nv
+    } else {
+        let p = alloc_guest_wide_z_str(mut state, name_str)
+        if p == 0u64 { return E_OUTOFMEMORY }
+        priv_free(mut state, old_nv)
+        state.reports[ri].report.ext.sig_cache_name_text[idx] = move name_str
+        state.reports[ri].report.ext.sig_cache_name_va[idx] = p
+        p
+    }
+    let old_vv = state.reports[ri].report.ext.sig_cache_val_va[idx]
+    let vv = if old_vv != 0u64 && state.reports[ri].report.ext.sig_cache_val_text[idx] == val_str {
+        old_vv
+    } else {
+        let p = alloc_guest_wide_z_str(mut state, val_str)
+        if p == 0u64 { return E_OUTOFMEMORY }
+        priv_free(mut state, old_vv)
+        state.reports[ri].report.ext.sig_cache_val_text[idx] = move val_str
+        state.reports[ri].report.ext.sig_cache_val_va[idx] = p
+        p
+    }
+    guest_wr_u64(out_val_va, vv)
+    if out_name_va != 0u64 { guest_wr_u64(out_name_va, nv) }
+    S_OK
+}
+
+priv fn werp_get_ui_param_by_index(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    ui_type_id: u32,
+    out_val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if out_val_va != 0u64 && !writable(out_val_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_val_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    if ui_type_id == 0u32 || ui_type_id > WER_UI_PARAM_MAX_ID { return E_INVALIDARG }
+    let val_opt: Option<str> = match state.reports[ri].report.ui_options.get_view(ui_type_id) {
+        .Some(v) if !v.is_empty() => .Some(v.to_owned())
+        _ => .None
+    }
+    let .Some(val_str) = val_opt else {
+        guest_wr_u64(out_val_va, 0u64)
+        return hresult_from_win32_strict(ERROR_NOT_FOUND)
+    }
+    let old_va = state.reports[ri].report.ext.ui_cache_va.lookup(ui_type_id) ?? 0u64
+    let same = match state.reports[ri].report.ext.ui_cache_text.get_view(ui_type_id) {
+        .Some(t) => t == val_str
+        .None => false
+    }
+    let va = if old_va != 0u64 && same {
+        old_va
+    } else {
+        let p = alloc_guest_wide_z_str(mut state, val_str)
+        if p == 0u64 { return E_OUTOFMEMORY }
+        priv_free(mut state, old_va)
+        state.reports[ri].report.ext.ui_cache_text.insert(ui_type_id, move val_str)
+        state.reports[ri].report.ext.ui_cache_va.insert(ui_type_id, p)
+        p
+    }
+    guest_wr_u64(out_val_va, va)
+    S_OK
+}
+
+priv fn werp_set_dynamic_parameter_units(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    param_id: u32,
+    name_in: [u16],
+    val_in: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h_report == 0u64 || param_id >= WER_MAX_DYNAMIC_SET_PARAMS { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let nlen = if name_in.len() > WER_MAX_DYNAMIC_NAME_LEN { WER_MAX_DYNAMIC_NAME_LEN } else { name_in.len() }
+    let name_trunc = slice_units(name_in, 0u64, nlen)
+    let nv = alloc_guest_wide_z(mut state, name_trunc.view_of())
+    let vv = alloc_guest_wide_z(mut state, val_in)
+    if nv == 0u64 || vv == 0u64 {
+        priv_free(mut state, nv)
+        priv_free(mut state, vv)
+        return E_OUTOFMEMORY
+    }
+    let slot = param_id.to_u64() + WER_DYNAMIC_USER_OFFSET
+    priv_free(mut state, state.reports[ri].report.ext.dyn_name_va[slot])
+    priv_free(mut state, state.reports[ri].report.ext.dyn_val_va[slot])
+    state.reports[ri].report.ext.dyn_present[slot] = true
+    state.reports[ri].report.ext.dyn_name_len[slot] = nlen
+    state.reports[ri].report.ext.dyn_name_va[slot] = nv
+    state.reports[ri].report.ext.dyn_val_va[slot] = vv
+    S_OK
+}
+
+priv fn werp_set_dynamic_parameter(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    param_id: u32,
+    name_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || param_id >= WER_MAX_DYNAMIC_SET_PARAMS || name_va == 0u64 || val_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if find_report_slot(state, h_report).is_none() { return E_INVALIDARG }
+    let .Some(nu) = read_wide_units_z(name_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    let .Some(vu) = read_wide_units_z(val_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    werp_set_dynamic_parameter_units(mut state, h_report, param_id, nu.view_of(), vu.view_of())
+}
+
+priv fn werp_get_dynamic_parameter(
+    state: DiagWmi1State,
+    h_report: u64,
+    param_id: u32,
+    out_name_va: u64,
+    out_val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if (out_name_va != 0u64 && !writable(out_name_va, 8u64))
+        || (out_val_va != 0u64 && !writable(out_val_va, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    if h_report == 0u64 || param_id >= WER_MAX_DYNAMIC_GET_PARAMS || out_name_va == 0u64 || out_val_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let slot = param_id.to_u64()
+    if state.reports[ri].report.ext.dyn_present[slot] && state.reports[ri].report.ext.dyn_name_len[slot] > 0u64 {
+        guest_wr_u64(out_val_va, state.reports[ri].report.ext.dyn_val_va[slot])
+        guest_wr_u64(out_name_va, state.reports[ri].report.ext.dyn_name_va[slot])
+        S_OK
+    } else {
+        guest_wr_u64(out_val_va, 0u64)
+        guest_wr_u64(out_name_va, 0u64)
+        hresult_from_win32_strict(ERROR_NOT_FOUND)
+    }
+}
+
+priv fn werp_add_file_units(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    raw_units: [u16],
+    rep_file_type: i32,
+    file_flags: u32,
+    disp_opt: Option<Vec<u16>>,
+    cab_opt: Option<Vec<u16>>,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || rep_file_type < 0i32 || rep_file_type >= WER_FILE_TYPE_MAX_WERP {
+        return E_INVALIDARG
+    }
+    if find_report_slot(state, h_report).is_none() { return E_INVALIDARG }
+    if raw_units.len() == 0u64 { return E_INVALIDARG }
+    let expanded = match DiagWmi1Host.expand_env_strings(raw_units) {
+        .Ok(v) => v
+        .Err(code) => return hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_INVALID_PARAMETER })
+    }
+    let full_u = match DiagWmi1Host.get_full_path_name(expanded.view_of()) {
+        .Ok(v) => v
+        .Err(code) => return hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_INVALID_PARAMETER })
+    }
+    let skip_ex = (file_flags & (WER_FILE_FLAG_SKIP_EXISTENCE_A | WER_FILE_FLAG_SKIP_EXISTENCE_B)) != 0u32
+    let attrs = if !skip_ex || rep_file_type == WER_FILE_TYPE_USER_DOCUMENT_I32 {
+        DiagWmi1Host.get_file_attributes(full_u.view_of())
+    } else { INVALID_FILE_ATTRIBUTES }
+    if !skip_ex && attrs == INVALID_FILE_ATTRIBUTES {
+        return hresult_from_win32_strict(ERROR_FILE_NOT_FOUND)
+    }
+    let stored_flags = file_flags
+    if rep_file_type == WER_FILE_TYPE_USER_DOCUMENT_I32 {
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_ENCRYPTED) != 0u32 {
+            return hresult_from_win32_strict(ERROR_NOT_SUPPORTED)
+        }
+    } else if rep_file_type != WER_FILE_TYPE_HEAPDUMP_I32 && rep_file_type != WER_FILE_TYPE_INTERNAL_10 {
+        stored_flags |= WER_FILE_FLAG_AUTO_BIT16
+    }
+    let disp_u = match disp_opt {
+        .Some(u) => clone_units(u.view_of())
+        .None => extract_basename_units(raw_units)
+    }
+    let cab_u: Vec<u16> = match cab_opt {
+        .Some(u) => clone_units(u.view_of())
+        .None => []
+    }
+    let disp_va = alloc_guest_wide_z(mut state, disp_u.view_of())
+    let path_va = alloc_guest_wide_z(mut state, full_u.view_of())
+    let cab_va = alloc_guest_wide_z(mut state, cab_u.view_of())
+    if disp_va == 0u64 || path_va == 0u64 || cab_va == 0u64 {
+        priv_free(mut state, disp_va)
+        priv_free(mut state, path_va)
+        priv_free(mut state, cab_va)
+        return E_OUTOFMEMORY
+    }
+    let path_str = units_to_str_lossy(full_u.view_of())
+    let .Some(ri) = find_report_slot(state, h_report) else {
+        priv_free(mut state, disp_va)
+        priv_free(mut state, path_va)
+        priv_free(mut state, cab_va)
+        return E_INVALIDARG
+    }
+    let idx = state.reports[ri].report.files.len()
+    let ft_u32 = rep_file_type.to_u32()
+    state.reports[ri].report.files.push(WerReportFile {
+        path: move path_str, file_type: ft_u32, flags: stored_flags
+    })
+    state.reports[ri].report.ext.files.insert(idx, RetailFileEntry {
+        file_type: ft_u32
+        flags: stored_flags
+        display_name: move disp_u
+        path: move full_u
+        display_name_va: disp_va
+        path_va
+        cab_name_va: cab_va
+    })
+    S_OK
+}
+
+priv fn werp_add_file(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    path_va: u64,
+    rep_file_type: i32,
+    file_flags: u32,
+    disp_va: u64,
+    cab_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || path_va == 0u64 || rep_file_type < 0i32 || rep_file_type >= WER_FILE_TYPE_MAX_WERP {
+        return E_INVALIDARG
+    }
+    if find_report_slot(state, h_report).is_none() { return E_INVALIDARG }
+    let .Some(raw_u) = read_wide_units_z(path_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if raw_u.len() == 0u64 { return E_INVALIDARG }
+    let disp_opt: Option<Vec<u16>> = if disp_va == 0u64 { .None } else {
+        let .Some(u) = read_wide_units_z(disp_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+        .Some(move u)
+    }
+    let cab_opt: Option<Vec<u16>> = if cab_va == 0u64 { .None } else {
+        let .Some(u) = read_wide_units_z(cab_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+        .Some(move u)
+    }
+    werp_add_file_units(mut state, h_report, raw_u.view_of(), rep_file_type, file_flags, disp_opt, cab_opt)
+}
+
+priv fn werp_get_num_files(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u32(out_va, low_u32(state.reports[ri].report.files.len()))
+    S_OK
+}
+
+priv fn werp_get_file_by_index(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    dw_index: u32,
+    p_type: u64,
+    p_flags: u64,
+    p_disp: u64,
+    p_path: u64,
+    p_cab: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if (p_type != 0u64 && !writable(p_type, 4u64))
+        || (p_flags != 0u64 && !writable(p_flags, 4u64))
+        || (p_disp != 0u64 && !writable(p_disp, 8u64))
+        || (p_path != 0u64 && !writable(p_path, 8u64))
+        || (p_cab != 0u64 && !writable(p_cab, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    if h_report == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let idx = dw_index.to_u64()
+    if idx >= state.reports[ri].report.files.len() { return DISP_E_BADINDEX }
+    if !retail_ensure_file_entry(mut state, ri, idx) { return E_OUTOFMEMORY }
+    let .Some(fe) = state.reports[ri].report.ext.files.get_view(idx) else { return E_OUTOFMEMORY }
+    let ft = fe.file_type
+    let fl = fe.flags
+    let dv = fe.display_name_va
+    let pv = fe.path_va
+    let cv = fe.cab_name_va
+    if p_type != 0u64 { guest_wr_u32(p_type, ft) }
+    if p_flags != 0u64 { guest_wr_u32(p_flags, fl) }
+    if p_disp != 0u64 { guest_wr_u64(p_disp, dv) }
+    if p_path != 0u64 { guest_wr_u64(p_path, pv) }
+    if p_cab != 0u64 { guest_wr_u64(p_cab, cv) }
+    S_OK
+}
+
+priv fn werp_get_file_path_by_index(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    dw_index: u32,
+    out_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if out_path_va != 0u64 && !writable(out_path_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_path_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let idx = dw_index.to_u64()
+    if idx >= state.reports[ri].report.files.len() { return DISP_E_BADINDEX }
+    if !retail_ensure_file_entry(mut state, ri, idx) { return E_OUTOFMEMORY }
+    let .Some(fe) = state.reports[ri].report.ext.files.get_view(idx) else { return E_OUTOFMEMORY }
+    let ft = fe.file_type
+    let pv = fe.path_va
+    let out_ptr = if ft == WER_FILE_TYPE_IN_MEMORY_12 {
+        get_empty_wide_z(mut state)
+    } else { pv }
+    guest_wr_u64(out_path_va, out_ptr)
+    S_OK
+}

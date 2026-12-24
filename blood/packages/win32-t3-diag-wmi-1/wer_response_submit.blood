@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/wer/owned399.rs,
+// crates/win32-rt/src/misc/wer/response622.rs, and
+// crates/win32-rt/src/misc/wer/store58/submit627.rs (slot 0xB0).
+// Copyright (c) Port Factory contributors.
+
+/// Owned single-file machine-store report tracking, guest-local loopback HTTP
+/// response download/cancellation (`WerpCancelResponseDownload`,
+/// `WerpDownloadResponse`, `WerpDownloadResponseTemplate`), and Sysprep-locked
+/// store submission (`WerpSubmitReportFromStore`) — 4 exports.
+namespace win32_t3_diag_wmi_1
+
+// ---------------------------------------------------------------------------
+// `owned399.rs`: single-file owned machine report tracking & purge
+// ---------------------------------------------------------------------------
+
+priv struct OwnedMachineReport {
+    name: str
+    stamp: u64
+}
+
+priv fn owned_report_create(
+    dst_dir: [u16],
+    src_wer: [u16],
+    dst_wer: [u16],
+) -> Result<Option<OwnedMachineReport>, u32> needs { DiagWmi1Host } {
+    let .Some(dir_s) = units_to_str_strict(dst_dir) else { return .Err(ERROR_INVALID_NAME) }
+    let full = "${dir_s}\\Report.wer"
+    let stamp_opt = DiagWmi1Host.create_owned_report_copy(dir_s, src_wer, dst_wer)?
+    match stamp_opt {
+        .Some(stamp) => .Ok(.Some(OwnedMachineReport { name: move full, stamp }))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn owned_report_publish(mut state: DiagWmi1State, move rep: OwnedMachineReport) {
+    let kept: Vec<OwnedMachineReport> = []
+    let n = state.owned_reports.len()
+    for i in 0u64..n {
+        let item = std.mem.replace(mut state.owned_reports[i], OwnedMachineReport { name: "", stamp: 0u64 })
+        if !eq_ascii_ci(item.name, rep.name) { kept.push(move item) }
+    }
+    if kept.len() >= MAX_OWNED_REPORTS {
+        let trimmed: Vec<OwnedMachineReport> = Vec.with_capacity(MAX_OWNED_REPORTS)
+        for i in 1u64..kept.len() {
+            let item = std.mem.replace(mut kept[i], OwnedMachineReport { name: "", stamp: 0u64 })
+            trimmed.push(move item)
+        }
+        kept = move trimmed
+    }
+    kept.push(move rep)
+    state.owned_reports = move kept
+}
+
+priv fn trim_trailing_seps_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 92u8 || b == 47u8 { end -= 1u64 } else { break }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn store_grandparent_str(report_name: str) -> Option<str> {
+    let seen: u32 = 0u32
+    let i = report_name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if report_name.byte(i) == 92u8 {
+            seen += 1u32
+            if seen == 2u32 { return .Some(report_name[0u64..i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn purge_owned_machine_reports(mut state: DiagWmi1State) needs { DiagWmi1Host } {
+    let .Some(profile) = DiagWmi1Host.get_env("ALLUSERSPROFILE") else { return }
+    let base = trim_trailing_seps_str(profile)
+    if base.len() > 32767u64 || base.len() < 3u64 || base.byte(1u64) != 58u8 || base.byte(2u64) != 92u8 {
+        return
+    }
+    let root_q = "${base}\\Microsoft\\Windows\\WER\\ReportQueue"
+    let root_a = "${base}\\Microsoft\\Windows\\WER\\ReportArchive"
+    let snap: Vec<OwnedMachineReport> = []
+    for i in 0u64..state.owned_reports.len() {
+        snap.push(OwnedMachineReport {
+            name: state.owned_reports[i].name.clone()
+            stamp: state.owned_reports[i].stamp
+        })
+    }
+    for i in 0u64..snap.len() {
+        let rname = snap[i].name.clone()
+        let rstamp = snap[i].stamp
+        let .Some(store) = store_grandparent_str(rname) else { continue }
+        if !eq_ascii_ci(store, root_q) && !eq_ascii_ci(store, root_a) { continue }
+        if DiagWmi1Host.fixed_mount_root(rname).is_none() { continue }
+        if DiagWmi1Host.guest_dos_target(rname) != rname { continue }
+        if DiagWmi1Host.remove_owned_report(rname, rstamp) {
+            let kept: Vec<OwnedMachineReport> = []
+            for elem in mut state.owned_reports {
+                let item = std.mem.replace(mut elem, OwnedMachineReport { name: "", stamp: 0u64 })
+                if item.stamp != rstamp || item.name != rname { kept.push(move item) }
+            }
+            state.owned_reports = move kept
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `response622.rs`: loopback HTTP response download & cancellation
+// ---------------------------------------------------------------------------
+
+priv const WER_DEBUG_SUBKEY: str = "Software\\Microsoft\\Windows\\Windows Error Reporting\\Debug"
+priv const SYSINFO_SUBKEY: str = "SYSTEM\\CurrentControlSet\\Control\\SystemInformation"
+
+priv fn resp_from_error(code: u32) -> i32 {
+    if code == 0u32 { return E_FAIL }
+    let s = code.cast_signed()
+    if s < 0i32 { s } else { hresult_from_win32_strict(code) }
+}
+
+priv fn resp_allow_http() -> bool needs { DiagWmi1Host } {
+    let .Ok(.Some(rv)) = DiagWmi1Host.reg_machine_value(WER_DEBUG_SUBKEY, "DoNotUseHTTPS") else {
+        return false
+    }
+    rv.val_type == REG_DWORD
+        && rv.data.len() == 4u64
+        && (rv.data[0] != 0u8 || rv.data[1] != 0u8 || rv.data[2] != 0u8 || rv.data[3] != 0u8)
+}
+
+priv fn resp_fresh_body() -> Result<Vec<u8>, i32> needs { DiagWmi1Host } {
+    let body: Vec<u8> = []
+    for fi in 0u64..2u64 {
+        let fname = if fi == 0u64 { "SystemManufacturer" } else { "SystemProductName" }
+        let val_opt = match DiagWmi1Host.reg_machine_value(SYSINFO_SUBKEY, fname) {
+            .Ok(v) => v
+            .Err(code) => return .Err(resp_from_error(code))
+        }
+        let .Some(rv) = val_opt else { continue }
+        if rv.val_type != REG_SZ || rv.data.len() > 1024u64 || (rv.data.len() % 2u64) != 0u64 {
+            return .Err(resp_from_error(ERROR_INVALID_DATA))
+        }
+        let units: Vec<u16> = []
+        let n = rv.data.len() / 2u64
+        for i in 0u64..n {
+            let u = read_u16_le_slice(rv.data.view_of(), i * 2u64)
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        if units.len() > 0u64 {
+            let .Some(text) = units_to_str_strict(units.view_of()) else {
+                return .Err(resp_from_error(ERROR_INVALID_DATA))
+            }
+            if body.len() > 0u64 { body.push(38u8) }
+            for i in 0u64..fname.len() { body.push(fname.byte(i)) }
+            body.push(61u8)
+            for i in 0u64..text.len() { body.push(text.byte(i)) }
+        }
+    }
+    body.push(0u8)
+    .Ok(move body)
+}
+
+priv fn werp_cancel_response_download(state: DiagWmi1State, handle: u64) -> i32 needs { DiagWmi1Host } {
+    let .Some(ri) = find_report_slot(state, handle) else { return E_INVALIDARG }
+    let cid = state.reports[ri].report.download_cancel_id
+    if cid != 0u64 { DiagWmi1Host.signal_response_cancel(cid) }
+    S_OK
+}
+
+priv fn resp_fetch_inner(
+    state: DiagWmi1State,
+    handle: u64,
+    url_va: u64,
+    output: u64,
+    post: bool,
+    cid: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if url_va == 0u64 { return .Err(E_NOTIMPL) }
+    let .Some(u) = read_wide_units_z(url_va, 2049u64) else { return .Err(E_INVALIDARG) }
+    let .Some(url) = units_to_str_strict(u.view_of()) else { return .Err(E_INVALIDARG) }
+    if url.is_empty() { return .Err(E_INVALIDARG) }
+    if !url.starts_with("http://127.0.0.1:") { return .Err(E_NOTIMPL) }
+    if !post && !resp_allow_http() { return .Err(E_INVALIDARG) }
+    let has_file = output != INVALID_HANDLE_VALUE
+    if has_file {
+        if DiagWmi1Host.validate_response_file(output) is .Err(code) {
+            return .Err(resp_from_error(code))
+        }
+    }
+    let body: Vec<u8> = if post { resp_fresh_body()? } else { [] }
+    let resp = match DiagWmi1Host.local_http_request(url, post, body.view_of(), cid) {
+        .Ok(r) => r
+        .Err(code) => {
+            if !resp_received(state, handle, cid) { return .Err(E_ABORT) }
+            return .Err(resp_from_error(code))
+        }
+    }
+    if !resp_received(state, handle, cid) { return .Err(E_ABORT) }
+    if resp.status == 200u32 {
+        if has_file {
+            let written = match DiagWmi1Host.write_response_file(output, resp.body.view_of()) {
+                .Ok(w) => w
+                .Err(code) => return .Err(resp_from_error(code))
+            }
+            if written.to_u64() != resp.body.len() { return .Err(resp_from_error(ERROR_DISK_FULL)) }
+        }
+        return .Ok(())
+    }
+    if resp.status == 404u32 || resp.status == 500u32 { return .Err(E_BUSY) }
+    let _ = state.destroyed
+    .Err(E_FAIL)
+}
+
+priv fn resp_received(state: DiagWmi1State, handle: u64, cid: u64) -> bool needs { DiagWmi1Host } {
+    let .Some(ri) = find_report_slot(state, handle) else { return false }
+    state.reports[ri].report.download_cancel_id == cid && !DiagWmi1Host.is_response_cancelled(cid)
+}
+
+priv fn resp_fetch(
+    mut state: DiagWmi1State,
+    handle: u64,
+    url_va: u64,
+    output: u64,
+    post: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if output == 0u64 || (!post && url_va == 0u64) { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, handle) else { return E_INVALIDARG }
+    if state.reports[ri].report.download_cancel_id != 0u64 { return E_BUSY }
+    if post && state.reports[ri].report.store_loaded { return E_NOTIMPL }
+    let cid = state.next_download_cancel_id
+    state.next_download_cancel_id = wrap_add64(cid, 1u64)
+    if state.next_download_cancel_id == 0u64 { state.next_download_cancel_id = 1u64 }
+    state.reports[ri].report.download_cancel_id = cid
+    let res = resp_fetch_inner(state, handle, url_va, output, post, cid)
+    if find_report_slot(state, handle) is .Some(ri_end) {
+        if state.reports[ri_end].report.download_cancel_id == cid {
+            state.reports[ri_end].report.download_cancel_id = 0u64
+        }
+    }
+    match res {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn werp_download_response_template(
+    mut state: DiagWmi1State,
+    handle: u64,
+    url_va: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    resp_fetch(mut state, handle, url_va, output, false)
+}
+
+priv fn werp_download_response(
+    mut state: DiagWmi1State,
+    handle: u64,
+    output: u64,
+    url_va: u64,
+    _response_id: i32,
+    _primary: u32,
+    _secondary: u32,
+    _manufacturer_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    resp_fetch(mut state, handle, url_va, output, true)
+}
+
+// ---------------------------------------------------------------------------
+// `store58/submit627.rs`: `WerpSubmitReportFromStore`
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_guid_str36(id: str) -> bool {
+    if id.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b = id.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if !is_ascii_hex_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn missing_update_parent(key: str) -> bool needs { DiagWmi1Host } {
+    let .Some(cwd_u) = DiagWmi1Host.get_current_dir() else { return false }
+    let cwd = units_to_str_lossy(cwd_u.view_of())
+    if DiagWmi1Host.fixed_mount_root(cwd).is_none() { return false }
+    let err = DiagWmi1Host.probe_dir_child(cwd, key)
+    err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND
+}
+
+priv fn submit_load_fixed(mut state: DiagWmi1State, dir: [u16], kind: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let .Some(name) = units_to_str_strict(dir) else { return .Err(E_INVALIDARG) }
+    if DiagWmi1Host.fixed_mount_root(name).is_none() { return .Err(E_NOTIMPL) }
+    let bytes = match DiagWmi1Host.read_fixed_report_wer(name, MAX_REPORT_WER_BYTES) {
+        .Ok(b) => b
+        .Err(code) => return .Err(hresult_from_win32_strict(code))
+    }
+    let fields = parse_wer_kv_bytes(bytes.view_of())?
+    build_report_from_kv(mut state, fields, .Some(clone_units(dir)), .Some(clone_units(dir)), kind)
+}
+
+priv fn submit_store_inner(
+    mut state: DiagWmi1State,
+    h_store: u64,
+    key_va: u64,
+    in_report: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(units) = read_wide_units_z(key_va, 256u64) else { return .Err(E_INVALIDARG) }
+    let .Some(key) = units_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
+    if key.is_empty() { return .Err(E_INVALIDARG) }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok { return .Err(E_INVALIDARG) }
+    }
+    let .Some(si) = find_store_slot(state, h_store) else { return .Err(E_INVALIDARG) }
+    let kind = state.stores[si].store_type
+    if kind != E_STORE_MACHINE_QUEUE && kind != E_STORE_USER_QUEUE { return .Err(E_NOTIMPL) }
+    let dir = resolve_report_path(state.stores[si].root_path.view_of(), units.view_of())?
+    if !is_sysprep_locked() || !missing_update_parent(key) { return .Err(E_NOTIMPL) }
+    let temp_loaded: u64 = 0u64
+    let report = if in_report == 0u64 {
+        let h = submit_load_fixed(mut state, dir.view_of(), kind)?
+        temp_loaded = h
+        h
+    } else { in_report }
+    let res = submit_store_with_report(mut state, report, dir.view_of(), kind)
+    if temp_loaded != 0u64 { let _ = wer_report_close_handle(mut state, temp_loaded) }
+    res
+}
+
+priv fn submit_store_with_report(
+    mut state: DiagWmi1State,
+    report: u64,
+    dir: [u16],
+    kind: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(ri) = find_report_slot(state, report) else { return .Err(E_FAIL) }
+    let loc_ok = match state.reports[ri].report.store_location {
+        .Some(loc) => units_eq(loc.view_of(), dir)
+        .None => false
+    }
+    if !state.reports[ri].report.store_loaded || state.reports[ri].report.store_type != kind || !loc_ok {
+        return .Err(E_INVALIDARG)
+    }
+    if state.reports[ri].report.store_submitted && state.reports[ri].report.dispatching {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_STATE))
+    }
+    if (state.reports[ri].report.ext.report_flags & 0x0020_0000u32) != 0u32 {
+        return .Err(E_NOTIMPL)
+    }
+    let id: str = match state.reports[ri].report.report_identifier {
+        .Some(s) => s.clone()
+        .None => return .Err(E_NOTIMPL)
+    }
+    if !is_guid_str36(id) { return .Err(E_NOTIMPL) }
+    let owner = DiagWmi1Host.current_tid()
+    if owner == 0u32 { return .Err(E_FAIL) }
+    let lock_h = match DiagWmi1Host.acquire_named_mutex("Global\\${id}", owner) {
+        .Ok(lh) => lh
+        .Err(code) => return .Err(hresult_from_win32_strict(code))
+    }
+    let res = submit_store_locked(mut state, report)
+    DiagWmi1Host.release_named_mutex(lock_h)
+    res
+}
+
+priv fn submit_store_locked(mut state: DiagWmi1State, report: u64) -> Result<u32, i32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let .Some(ri) = find_report_slot(state, report) else { return .Err(E_FAIL) }
+    if state.reports[ri].report.store_submitted {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_STATE))
+    }
+    if state.reports[ri].report.report_type > WER_REPORT_CRITICAL
+        || state.reports[ri].report.final_consent != WER_CONSENT_DENIED
+        || state.reports[ri].report.response_url_va != 0u64
+        || state.reports[ri].report.state_text.contains("tptoken")
+        || (state.reports[ri].report.ext.report_flags & 0x0020_0000u32) != 0u32
+        || state.reports[ri].report.files.len() > 0u64
+        || state.reports[ri].report.dumps.len() > 0u64
+    {
+        return .Err(E_NOTIMPL)
+    }
+    state.reports[ri].report.store_submitted = true
+    state.reports[ri].report.ext.report_flags &= 0x0008_3100u32
+    state.reports[ri].report.final_consent = 0u32
+    let result = if state.reports[ri].report.cancelled { WER_REPORT_CANCELLED } else { WER_DISABLED }
+    if result == WER_DISABLED {
+        run_submit_callbacks_and_recovery(mut state, report, result, false, false, 0u32)
+    }
+    .Ok(result)
+}
+
+priv fn werp_submit_report_from_store(
+    mut state: DiagWmi1State,
+    h_store: u64,
+    key_va: u64,
+    report: u64,
+    ui: u64,
+    archive_key_va: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let watch: Option<u64> = if out_va == 0u64 {
+        .None
+    } else {
+        let .Some(w) = DiagWmi1Host.capture_output_watch(out_va, 4u64) else { return E_INVALIDARG }
+        .Some(w)
+    }
+    let res: Result<u32, i32> = if h_store == 0u64 || key_va == 0u64 {
+        .Err(E_INVALIDARG)
+    } else if ui != 0u64 || archive_key_va != 0u64 || flags != 0u32 {
+        .Err(E_NOTIMPL)
+    } else {
+        submit_store_inner(mut state, h_store, key_va, report)
+    }
+    if watch is .Some(w) {
+        let ok = DiagWmi1Host.is_output_watch_live(w) && writable(out_va, 4u64)
+        let val = match res { .Ok(v) => v, .Err(_) => WER_REPORT_FAILED }
+        if ok { guest_wr_u32(out_va, val) }
+        DiagWmi1Host.release_output_watch(w)
+        if !ok { return E_INVALIDARG }
+    }
+    match res {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}

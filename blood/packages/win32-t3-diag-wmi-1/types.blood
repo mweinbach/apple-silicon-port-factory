@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbgeng.rs, wer.rs, and wer/*.rs
+// (Wine 11.23 / 12.0-rc2 headers and .spec contracts; slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Core ABI constants, slot `0xB0` synthetic dispatch layout, canonical DLL
+/// keys, `HRESULT` / Win32 error codes, `dbgeng` IIDs, `wer` constants,
+/// internal COM vtable / dialog-proc slot offsets, and `Win64Args` helpers.
+namespace win32_t3_diag_wmi_1
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL keys registered into `win32_abi_core.DllRegistry`.
+pub const DLL_DBGENG: str = "dbgeng.dll"
+pub const DLL_WER: str = "wer.dll"
+
+/// Number of canonical DLLs covered by this bundle.
+pub const DLL_COUNT: u64 = 2u64
+
+/// Exclusive 16 MiB synthetic dispatch band `[0xFFFF_4000_B000_0000, 0xFFFF_4000_B100_0000)`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper limit of the reserved 16 MiB band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B100_0000u64
+
+/// Per-DLL `.FnPtr` export counts and dense base indices (`0..82`).
+pub const DBGENG_BASE_ID: u64 = 0u64
+pub const DBGENG_EXPORT_COUNT: u64 = 4u64
+pub const WER_BASE_ID: u64 = 4u64
+pub const WER_EXPORT_COUNT: u64 = 78u64
+
+/// Total primary `.FnPtr` exports owned by this package (`82`).
+pub const EXPORT_COUNT: u64 = 82u64
+/// Total `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Total `db/win32_apis.tsv` `impl` exports covered (`82`).
+pub const TOTAL_EXPORT_COUNT: u64 = 82u64
+/// Total fixed PE ordinals (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Number of ordinal-only (`-noname`) `impl` exports (`0`).
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+/// Number of forwarder exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `.FnPtr` dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable and modal dialog-proc dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Number of COM vtable pointer slots placed in the sealed RO vtable page (`480`).
+pub const COM_VTABLE_PTR_COUNT: u64 = 480u64
+/// Total internal dispatch tokens (`480` COM slots + `2` modal dialog procs).
+pub const COM_VTABLE_COUNT: u64 = 482u64
+/// Exclusive upper bound of internal COM vtable / dialog-proc tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Internal `dbgeng` COM vtable slot offsets relative to `COM_VTABLE_BASE`.
+pub const VT_DBG_CLIENT: u64 = 0u64 // IDebugClient7: 97 slots (0..97)
+pub const VT_DBG_DATASPACES: u64 = 97u64 // IDebugDataSpaces2: 29 slots (97..126)
+pub const VT_DBG_SYMBOLS: u64 = 126u64 // IDebugSymbols3: 126 slots (126..252)
+pub const VT_DBG_CONTROL: u64 = 252u64 // IDebugControl4: 169 slots (252..421)
+pub const VT_DBG_ADVANCED: u64 = 421u64 // IDebugAdvanced3: 13 slots (421..434)
+pub const VT_DBG_SYSOBJ: u64 = 434u64 // IDebugSystemObjects3: 46 slots (434..480)
+/// Internal modal dialog procedure slot for `WerpPromtUser`.
+pub const VT_PROMPT_DLG_PROC: u64 = 480u64
+/// Internal modal dialog procedure slot for `WerpShowUpsellUI`.
+pub const VT_UPSELL_DLG_PROC: u64 = 481u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Built-in DLL name owned by this slice not yet listed in `port-runner`'s
+/// `BUILTIN_DLL_NAMES` (`wer.dll` is already listed).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = [
+    DLL_DBGENG
+]
+
+/// All canonical lowercase DLL keys registered by this bundle.
+pub const BUNDLE_DLL_NAMES: [str; 2] = [
+    DLL_DBGENG
+    DLL_WER
+]
+
+// ---------------------------------------------------------------------------
+// Standard BOOL, HRESULT, and Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_UNEXPECTED: i32 = -2147418113i32 // 0x8000FFFF
+pub const E_NOTIMPL: i32 = -2147467263i32 // 0x80004001
+pub const E_NOINTERFACE: i32 = -2147467262i32 // 0x80004002
+pub const E_POINTER: i32 = -2147467261i32 // 0x80004003
+pub const E_ABORT: i32 = -2147467260i32 // 0x80004004
+pub const E_FAIL: i32 = -2147467259i32 // 0x80004005
+pub const E_ACCESSDENIED: i32 = -2147024891i32 // 0x80070005
+pub const E_OUTOFMEMORY: i32 = -2147024882i32 // 0x8007000E
+pub const E_INVALIDARG: i32 = -2147024809i32 // 0x80070057
+pub const E_PARTIAL_COPY: i32 = -2147024597i32 // 0x8007012B
+pub const E_BUSY: i32 = -2147024726i32 // 0x800700AA
+pub const DISP_E_BADINDEX: i32 = -2147352565i32 // 0x8002000B
+pub const WC_E_NAMECHARACTER: i32 = -1072894421i32 // 0xC00CEE2B
+
+pub const WER_S_DISABLED: i32 = 0x001B_0003i32
+pub const WER_E_CANCELLED: i32 = -2145714175i32 // 0x801B8001
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_DISK_FULL: u32 = 112u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_DIR_NOT_EMPTY: u32 = 145u32
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_ENVVAR_NOT_FOUND: u32 = 203u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_CAN_NOT_COMPLETE: u32 = 1007u32
+pub const ERROR_CHILD_MUST_BE_VOLATILE: u32 = 1021u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_PARAMETER_QUOTA_EXCEEDED: u32 = 1283u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+pub const ERROR_INVALID_STATE: u32 = 5023u32
+
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+pub const REG_OPTION_NON_VOLATILE: u32 = 0u32
+pub const REG_OPTION_VOLATILE: u32 = 1u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_DWORD: u32 = 4u32
+pub const KEY_SET_VALUE: u32 = 0x0000_0002u32
+pub const KEY_CREATE_SUB_KEY_64: u32 = 0x0000_0104u32
+pub const KEY_QUERY_VALUE_64: u32 = 0x0000_0101u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_WRITE_64: u32 = 0x0002_0106u32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+pub const RRF_RT_DWORD: u32 = 0x0000_0018u32
+
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001u32
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
+pub const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+
+pub const DRIVE_NO_ROOT_DIR: u32 = 1u32
+pub const DRIVE_REMOTE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Dense 0x00-top-byte handle seeds (zero `*_TAG: u64` top-byte constants)
+// ---------------------------------------------------------------------------
+
+priv const REPORT_HANDLE_SEED: u64 = 0x0000_0000_5745_0001u64
+priv const STORE_HANDLE_SEED: u64 = 0x0000_0000_5753_0001u64
+priv const HANDLE_STEP: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// GUIDs & IIDs (COM / dbgeng.h / KnownFolders.h)
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+
+pub const IID_IDEBUGCLIENT: port_bytes.Guid = port_bytes.Guid { data1: 0x27FE5639u32, data2: 0x8407u16, data3: 0x4F47u16, data4: [0x83u8, 0x64u8, 0xEEu8, 0x11u8, 0x8Fu8, 0xB0u8, 0x8Au8, 0xC8u8] }
+pub const IID_IDEBUGCLIENT2: port_bytes.Guid = port_bytes.Guid { data1: 0xEDBED635u32, data2: 0x372Eu16, data3: 0x4DABu16, data4: [0xBBu8, 0xFEu8, 0xEDu8, 0x0Du8, 0x2Fu8, 0x63u8, 0xBEu8, 0x81u8] }
+pub const IID_IDEBUGCLIENT3: port_bytes.Guid = port_bytes.Guid { data1: 0xDD492D7Fu32, data2: 0x71B8u16, data3: 0x4AD6u16, data4: [0xA8u8, 0xDCu8, 0x1Cu8, 0x88u8, 0x74u8, 0x79u8, 0xFFu8, 0x91u8] }
+pub const IID_IDEBUGCLIENT4: port_bytes.Guid = port_bytes.Guid { data1: 0xCA83C3DEu32, data2: 0x5089u16, data3: 0x4CF8u16, data4: [0x93u8, 0xC8u8, 0xD8u8, 0x92u8, 0x38u8, 0x7Fu8, 0x2Au8, 0x5Eu8] }
+pub const IID_IDEBUGCLIENT5: port_bytes.Guid = port_bytes.Guid { data1: 0xE3ACB9D7u32, data2: 0x7EC2u16, data3: 0x4F0Cu16, data4: [0xA0u8, 0xDAu8, 0xE8u8, 0x1Eu8, 0x0Cu8, 0xBBu8, 0xE6u8, 0x28u8] }
+pub const IID_IDEBUGCLIENT6: port_bytes.Guid = port_bytes.Guid { data1: 0xFD28B4C5u32, data2: 0xC498u16, data3: 0x4686u16, data4: [0xA2u8, 0x8Eu8, 0x62u8, 0xCAu8, 0xD2u8, 0x15u8, 0x4Eu8, 0xB3u8] }
+pub const IID_IDEBUGCLIENT7: port_bytes.Guid = port_bytes.Guid { data1: 0x13586BE3u32, data2: 0x542Eu16, data3: 0x481Eu16, data4: [0xB1u8, 0xF2u8, 0x84u8, 0x97u8, 0xBAu8, 0x74u8, 0xF9u8, 0xA9u8] }
+
+pub const IID_IDEBUGDATASPACES: port_bytes.Guid = port_bytes.Guid { data1: 0x88F7DFABu32, data2: 0x3EA7u16, data3: 0x4C3Au16, data4: [0xAEu8, 0xFBu8, 0xC4u8, 0xE8u8, 0x10u8, 0x61u8, 0x73u8, 0xAAu8] }
+pub const IID_IDEBUGDATASPACES2: port_bytes.Guid = port_bytes.Guid { data1: 0x7A5E852Fu32, data2: 0x96E9u16, data3: 0x468Fu16, data4: [0xACu8, 0x1Bu8, 0x0Bu8, 0x3Au8, 0xDDu8, 0xC4u8, 0xA0u8, 0x49u8] }
+
+pub const IID_IDEBUGSYMBOLS: port_bytes.Guid = port_bytes.Guid { data1: 0x8C31E98Cu32, data2: 0x983Au16, data3: 0x48A5u16, data4: [0x90u8, 0x16u8, 0x6Fu8, 0xE5u8, 0xD6u8, 0x67u8, 0xA9u8, 0x50u8] }
+pub const IID_IDEBUGSYMBOLS2: port_bytes.Guid = port_bytes.Guid { data1: 0x3A707211u32, data2: 0xAFDDu16, data3: 0x4495u16, data4: [0xADu8, 0x4Fu8, 0x56u8, 0xFEu8, 0xCDu8, 0xF8u8, 0x16u8, 0x3Fu8] }
+pub const IID_IDEBUGSYMBOLS3: port_bytes.Guid = port_bytes.Guid { data1: 0xF02FBECCu32, data2: 0x50ACu16, data3: 0x4F36u16, data4: [0x9Au8, 0xD9u8, 0xC9u8, 0x75u8, 0xE8u8, 0xF3u8, 0x2Fu8, 0xF8u8] }
+
+pub const IID_IDEBUGCONTROL: port_bytes.Guid = port_bytes.Guid { data1: 0x5182E668u32, data2: 0x105Eu16, data3: 0x416Eu16, data4: [0xADu8, 0x92u8, 0x24u8, 0xEFu8, 0x80u8, 0x04u8, 0x24u8, 0xBAu8] }
+pub const IID_IDEBUGCONTROL2: port_bytes.Guid = port_bytes.Guid { data1: 0xD4366723u32, data2: 0x44DFu16, data3: 0x4BEDu16, data4: [0x8Cu8, 0x7Eu8, 0x4Cu8, 0x05u8, 0x42u8, 0x4Fu8, 0x45u8, 0x88u8] }
+pub const IID_IDEBUGCONTROL3: port_bytes.Guid = port_bytes.Guid { data1: 0x7DF74A86u32, data2: 0xB03Fu16, data3: 0x407Fu16, data4: [0x90u8, 0xABu8, 0xA2u8, 0x0Du8, 0xADu8, 0xCEu8, 0xADu8, 0x08u8] }
+pub const IID_IDEBUGCONTROL4: port_bytes.Guid = port_bytes.Guid { data1: 0x94E60CE9u32, data2: 0x9B41u16, data3: 0x4B19u16, data4: [0x9Fu8, 0xC0u8, 0x6Du8, 0x9Eu8, 0xB3u8, 0x52u8, 0x72u8, 0xB3u8] }
+
+pub const IID_IDEBUGADVANCED: port_bytes.Guid = port_bytes.Guid { data1: 0xF2DF5F53u32, data2: 0x071Fu16, data3: 0x47BDu16, data4: [0x9Du8, 0xE6u8, 0x57u8, 0x34u8, 0xC3u8, 0xFEu8, 0xD6u8, 0x89u8] }
+pub const IID_IDEBUGADVANCED2: port_bytes.Guid = port_bytes.Guid { data1: 0x716D14C9u32, data2: 0x119Bu16, data3: 0x4BA5u16, data4: [0xAFu8, 0x1Fu8, 0x08u8, 0x90u8, 0xE6u8, 0x72u8, 0x41u8, 0x6Au8] }
+pub const IID_IDEBUGADVANCED3: port_bytes.Guid = port_bytes.Guid { data1: 0xCBA4ABB4u32, data2: 0x84C4u16, data3: 0x444Du16, data4: [0x87u8, 0xCAu8, 0xA0u8, 0x4Eu8, 0x13u8, 0x28u8, 0x67u8, 0x39u8] }
+
+pub const IID_IDEBUGSYSTEMOBJECTS: port_bytes.Guid = port_bytes.Guid { data1: 0x6B86FE2Cu32, data2: 0x2C4Fu16, data3: 0x4F0Cu16, data4: [0x9Du8, 0xA2u8, 0x17u8, 0x43u8, 0x11u8, 0xACu8, 0xC3u8, 0x27u8] }
+pub const IID_IDEBUGSYSTEMOBJECTS2: port_bytes.Guid = port_bytes.Guid { data1: 0x0AE9F5FFu32, data2: 0x1852u16, data3: 0x4679u16, data4: [0xB0u8, 0x55u8, 0x49u8, 0x4Bu8, 0xEEu8, 0x64u8, 0x07u8, 0xEEu8] }
+pub const IID_IDEBUGSYSTEMOBJECTS3: port_bytes.Guid = port_bytes.Guid { data1: 0xE9676E2Fu32, data2: 0xE286u16, data3: 0x4EA3u16, data4: [0xB0u8, 0xF9u8, 0xDFu8, 0xE5u8, 0xD9u8, 0xFCu8, 0x33u8, 0x0Eu8] }
+
+/// `FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}`.
+pub const FOLDERID_LOCAL_APPDATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF1B3_2785u32, data2: 0x6FBAu16, data3: 0x4FCFu16
+    data4: [0x9Du8, 0x55u8, 0x7Bu8, 0x8Eu8, 0x7Fu8, 0x15u8, 0x70u8, 0x91u8]
+}
+
+// ---------------------------------------------------------------------------
+// dbgeng.h constants
+// ---------------------------------------------------------------------------
+
+pub const DEBUG_ENGOPT_ALL: u32 = 0x01EF_FFFFu32
+pub const DEBUG_ATTACH_NONINVASIVE: u32 = 0x0000_0001u32
+pub const DEBUG_CLASS_UNINITIALIZED: u32 = 0u32
+pub const DEBUG_CLASS_USER_WINDOWS: u32 = 2u32
+pub const DEBUG_USER_WINDOWS_PROCESS: u32 = 0u32
+pub const DEBUG_MODNAME_IMAGE: u32 = 0u32
+pub const DEBUG_MODNAME_MODULE: u32 = 1u32
+pub const DEBUG_MODNAME_LOADED_IMAGE: u32 = 2u32
+pub const DEBUG_MODNAME_SYMBOL_FILE: u32 = 3u32
+pub const DEBUG_MODNAME_MAPPED_IMAGE: u32 = 4u32
+pub const DEBUG_INVALID_OFFSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const DEBUG_ANY_ID: u32 = 0xFFFF_FFFFu32
+pub const DEBUG_STATUS_BREAK: u32 = 6u32
+pub const DEBUG_STATUS_NO_DEBUGGEE: u32 = 7u32
+
+priv const IMAGE_FILE_MACHINE_I386: u32 = 0x014Cu32
+priv const IMAGE_FILE_MACHINE_ARMNT: u32 = 0x01C4u32
+priv const IMAGE_FILE_MACHINE_IA64: u32 = 0x0200u32
+priv const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664u32
+priv const IMAGE_FILE_MACHINE_ARM64: u32 = 0xAA64u32
+priv const IMAGE_DOS_SIGNATURE: u16 = 0x5A4Du16
+priv const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550u32
+
+// ---------------------------------------------------------------------------
+// werapi.h constants
+// ---------------------------------------------------------------------------
+
+pub const WER_MAX_PARAM_COUNT: u32 = 10u32
+pub const WER_MAX_MEM_BLOCK_SIZE: u32 = 65536u32
+
+pub const WER_REPORT_NON_CRITICAL: u32 = 0u32
+pub const WER_REPORT_CRITICAL: u32 = 1u32
+pub const WER_REPORT_APPLICATION_CRASH: u32 = 2u32
+pub const WER_REPORT_APPLICATION_HANG: u32 = 3u32
+pub const WER_REPORT_KERNEL: u32 = 4u32
+pub const WER_REPORT_INVALID: u32 = 5u32
+
+pub const WER_CONSENT_NOT_ASKED: u32 = 1u32
+pub const WER_CONSENT_APPROVED: u32 = 2u32
+pub const WER_CONSENT_DENIED: u32 = 3u32
+pub const WER_CONSENT_ALWAYS_PROMPT: u32 = 4u32
+pub const WER_CONSENT_MAX: u32 = 5u32
+
+pub const WER_FILE_TYPE_USER_DOCUMENT: u32 = 4u32
+pub const WER_FILE_TYPE_OTHER: u32 = 5u32
+pub const WER_FILE_TYPE_MAX: u32 = 6u32
+
+pub const WER_REG_FILE_TYPE_USER_DOCUMENT: u32 = 1u32
+pub const WER_REG_FILE_TYPE_MAX: u32 = 3u32
+
+pub const WER_DUMP_TYPE_MAX: u32 = 5u32
+pub const WER_UI_MAX: u32 = 12u32
+
+pub const WER_REPORT_QUEUED: u32 = 1u32
+pub const WER_REPORT_UPLOADED: u32 = 2u32
+pub const WER_REPORT_DEBUG: u32 = 3u32
+pub const WER_REPORT_FAILED: u32 = 4u32
+pub const WER_DISABLED: u32 = 5u32
+pub const WER_REPORT_CANCELLED: u32 = 6u32
+pub const WER_DISABLED_QUEUE: u32 = 7u32
+pub const WER_REPORT_ASYNC: u32 = 8u32
+pub const WER_CUSTOM_ACTION: u32 = 9u32
+
+pub const E_STORE_USER_ARCHIVE: u32 = 0u32
+pub const E_STORE_USER_QUEUE: u32 = 1u32
+pub const E_STORE_MACHINE_ARCHIVE: u32 = 2u32
+pub const E_STORE_MACHINE_QUEUE: u32 = 3u32
+
+pub const WER_CALLBACK_DOC_RECOVERY: u32 = 4u32
+pub const WER_CALLBACK_FINAL: u32 = 7u32
+
+priv const WER_REPORT_INFO_V1_SIZE: u64 = 0x898u64
+priv const WER_REPORT_INFO_V2_SIZE: u64 = 0x8A0u64
+priv const WER_REPORT_INFO_V3_SIZE: u64 = 0x9A0u64
+priv const WER_REPORT_INFO_V4_SIZE: u64 = 0x9C0u64
+priv const WER_REPORT_INFO_V5_SIZE: u64 = 0x9C8u64
+priv const WER_DUMP_CUSTOM_OPTIONS_SIZE: u64 = 552u64
+priv const WER_CALLBACK_DATA_SIZE: u64 = 0x70u64
+priv const WER_USER_PROMPT_INPUT_SIZE: u64 = 0x28u64
+
+priv const INFO_OFF_HPROCESS: u64 = 0x008u64
+priv const INFO_OFF_CONSENT_KEY: u64 = 0x010u64
+priv const INFO_OFF_FRIENDLY_NAME: u64 = 0x090u64
+priv const INFO_OFF_APP_NAME: u64 = 0x190u64
+priv const INFO_OFF_APP_PATH: u64 = 0x290u64
+priv const INFO_OFF_DESCRIPTION: u64 = 0x498u64
+priv const INFO_LEN_CONSENT_KEY: u64 = 64u64
+priv const INFO_LEN_FRIENDLY_NAME: u64 = 128u64
+priv const INFO_LEN_APP_NAME: u64 = 128u64
+priv const INFO_LEN_APP_PATH: u64 = 260u64
+priv const INFO_LEN_DESCRIPTION: u64 = 512u64
+
+priv const MAX_WIDE_SCAN: u64 = 32768u64
+priv const MAX_CSTRING_LEN: u64 = 0x10000u64
+priv const MAX_REPORT_WER_BYTES: u64 = 4194304u64
+priv const MAX_REPORT_FILES: u64 = 1024u64
+priv const MAX_STATE_ENTRIES: u64 = 1024u64
+priv const MAX_SEC_PARAMS: u64 = 1024u64
+priv const MAX_STORES: u64 = 1024u64
+priv const MAX_ENUM_ENTRIES: u64 = 4096u64
+priv const MAX_MEMORY_BLOCKS: u64 = 4096u64
+priv const MAX_WER_STRINGS: u64 = 4096u64
+priv const MAX_OWNED_REPORTS: u64 = 1024u64
+
+priv const EXCLUDED_APPS_SUBKEY: str = "Software\\Microsoft\\Windows Error Reporting\\ExcludedApplications"
+priv const WER_POLICY_ROOT: str = "Software\\Policies\\Microsoft\\Windows\\Windows Error Reporting"
+priv const WER_SETTINGS_ROOT: str = "Software\\Microsoft\\Windows\\Windows Error Reporting"
+priv const WER_CONSENT_SUBKEY: str = "Software\\Microsoft\\Windows\\Windows Error Reporting\\Consent"
+priv const WER_SYSPREP_LOCK_SUBKEY: str = "Software\\Microsoft\\Windows\\Windows Error Reporting\\SysprepLock"
+priv const UNATTEND_WER_SUBKEY: str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\UnattendSettings\\Windows Error Reporting"
+priv const UNATTEND_CONSENT_SUBKEY: str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\UnattendSettings\\Windows Error Reporting\\Consent"
+priv const SQM_CLIENT_SUBKEY: str = "SOFTWARE\\Microsoft\\SQMClient"
+
+// ---------------------------------------------------------------------------
+// Public contract types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counters returned by `register_exports*` / `register_all`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (always empty for slot `0xB0`).
+@derive(Eq, Show)
+pub struct DiagWmi1DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder export descriptor (always empty for slot `0xB0`).
+@derive(Eq, Show)
+pub struct DiagWmi1Forward {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Win64 integer/pointer arguments (zero XMM args/returns across all 82 exports
+/// and all 482 internal COM vtable / dialog-proc tokens).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct from `x86_interp.InterpStop.HostCall` registers (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct from raw Win64 callee entry registers (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct with an explicit pointer to the 5th argument slot.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct from a `win32_abi_core.Context` (`HostCall` convention).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read Win64 integer/pointer argument at 0-based `index`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn hr_ret(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }

@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/wer110.rs,
+// crates/win32-rt/src/misc/wer/config394.rs, and
+// crates/win32-rt/src/misc/wer/sysprep399.rs (slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Guest-local `wer.dll` consent policy, disabled-state queries, response URL
+/// reader, transactional report archiving, Sysprep cleanup/generalize/specialize,
+/// and unattended setup helpers (8 exports).
+namespace win32_t3_diag_wmi_1
+
+priv const WER_REPORT_FLAG_NO_ARCHIVE: u32 = 0x0000_0100u32
+priv const MAX_ARCHIVE_COLLISIONS: u32 = 50u32
+priv const MAX_STAGE_ATTEMPTS: u32 = 128u32
+
+// ---------------------------------------------------------------------------
+// Guest registry policy evaluation (`wer110.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn reg_query_dword_raw(root: u64, subkey: str, val_name: [u16]) -> Option<u32> needs {
+    DiagWmi1Host
+} {
+    let .Ok(hkey) = DiagWmi1Host.reg_open_key(root, subkey, KEY_READ) else { return .None }
+    let res = DiagWmi1Host.reg_query_value(hkey, val_name)
+    let _ = DiagWmi1Host.reg_close_key(hkey)
+    let .Some(rv) = res else { return .None }
+    if rv.val_type == REG_DWORD && rv.data.len() == 4u64 {
+        .Some(read_u32_le_slice(rv.data.view_of(), 0u64))
+    } else { .None }
+}
+
+priv fn reg_query_policy_tier(subpath: Option<str>, val_name: [u16], machine_only: bool) -> Option<u32> needs {
+    DiagWmi1Host
+} {
+    let s1 = match subpath { .Some(s) => "${WER_POLICY_ROOT}\\${s}", .None => WER_POLICY_ROOT }
+    if reg_query_dword_raw(HKEY_LOCAL_MACHINE, s1, val_name) is .Some(v) { return .Some(v) }
+    let s2 = match subpath { .Some(s) => "${WER_SETTINGS_ROOT}\\${s}", .None => WER_SETTINGS_ROOT }
+    if reg_query_dword_raw(HKEY_LOCAL_MACHINE, s2, val_name) is .Some(v) { return .Some(v) }
+    if machine_only { return .None }
+    if reg_query_dword_raw(HKEY_CURRENT_USER, s1, val_name) is .Some(v) { return .Some(v) }
+    reg_query_dword_raw(HKEY_CURRENT_USER, s2, val_name)
+}
+
+priv fn is_sysprep_locked() -> bool needs { DiagWmi1Host } {
+    let .Ok(hkey) = DiagWmi1Host.reg_open_key(HKEY_LOCAL_MACHINE, WER_SYSPREP_LOCK_SUBKEY, KEY_QUERY_VALUE_64) else {
+        return false
+    }
+    let _ = DiagWmi1Host.reg_close_key(hkey)
+    true
+}
+
+priv fn resolve_report_consent(consent_key: [u16], requested: u32) -> u32 needs { DiagWmi1Host } {
+    if requested == WER_CONSENT_DENIED { return 0u32 }
+    if requested == WER_CONSENT_ALWAYS_PROMPT { return 1u32 }
+    let def_name = str_to_units("DefaultConsent")
+    let ovr_name = str_to_units("DefaultOverrideBehavior")
+    let def_setting = reg_query_policy_tier(.Some("Consent"), def_name.view_of(), false)
+    if def_setting.is_none() {
+        let nu_name = str_to_units("NewUserDefaultConsent")
+        def_setting = reg_query_dword_raw(HKEY_LOCAL_MACHINE, WER_CONSENT_SUBKEY, nu_name.view_of())
+    }
+    let def_is_set = def_setting.is_some()
+    let def_clamped = match def_setting {
+        .Some(v) if v >= 1u32 && v <= 4u32 => v
+        _ => 1u32
+    }
+    let ovr_raw = reg_query_policy_tier(.Some("Consent"), ovr_name.view_of(), false) ?? 0u32
+    let ovr = if ovr_raw >= 2u32 { 0u32 } else { ovr_raw }
+    let per_key: Option<u32> = if consent_key.len() == 0u64 { .None } else {
+        reg_query_policy_tier(.Some("Consent"), consent_key, false)
+    }
+    let effective = match per_key {
+        .None => def_clamped
+        .Some(raw) => {
+            let kc = if raw >= 5u32 { 1u32 } else { raw }
+            if !def_is_set || ovr == 0u32 { kc } else { def_clamped }
+        }
+    }
+    if requested == WER_CONSENT_APPROVED && effective < 2u32 { 2u32 } else { effective }
+}
+
+priv fn is_globally_disabled() -> bool needs { DiagWmi1Host } {
+    let dn = str_to_units("Disabled")
+    let dv = reg_query_policy_tier(.None, dn.view_of(), false) ?? 0u32
+    dv == 1u32 || is_sysprep_locked()
+}
+
+priv fn is_application_excluded(app_name: [u16]) -> bool needs { DiagWmi1Host } {
+    let tail = extract_basename_units(app_name)
+    if tail.len() == 0u64 { return false }
+    if reg_query_policy_tier(.Some("ExcludedApplications"), tail.view_of(), false).is_some() {
+        return true
+    }
+    reg_query_dword_raw(HKEY_LOCAL_MACHINE, EXCLUDED_APPS_SUBKEY, tail.view_of()).is_some()
+        || reg_query_dword_raw(HKEY_CURRENT_USER, EXCLUDED_APPS_SUBKEY, tail.view_of()).is_some()
+}
+
+priv fn get_machine_archive_setting() -> u32 needs { DiagWmi1Host } {
+    let dn = str_to_units("DisableArchive")
+    if reg_query_policy_tier(.None, dn.view_of(), true) == .Some(1u32) { return 0u32 }
+    let cn = str_to_units("ConfigureArchive")
+    match reg_query_policy_tier(.None, cn.view_of(), true) {
+        .Some(v) if v == 1u32 || v == 2u32 => v
+        _ => 1u32
+    }
+}
+
+priv fn read_live_report_meta(state: DiagWmi1State, h_report: u64) -> Option<(Vec<u16>, Vec<u16>, u32)> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(ri) = find_report_slot(state, h_report) else { return .None }
+    let fc = state.reports[ri].report.final_consent
+    let info_va = state.reports[ri].report.ext.report_info_va
+    if info_va == 0u64 {
+        return .Some(([], str_to_units(state.reports[ri].report.app_name.clone()), fc))
+    }
+    let ck = read_wide_field_guest_units(info_va, INFO_OFF_CONSENT_KEY, INFO_LEN_CONSENT_KEY)
+    let an = read_wide_field_guest_units(info_va, INFO_OFF_APP_NAME, INFO_LEN_APP_NAME)
+    .Some((move ck, move an, fc))
+}
+
+// ---------------------------------------------------------------------------
+// Transactional archive helpers (`wer110.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_guest_dir_chain(dir: [u16]) -> Result<(), i32> needs { DiagWmi1Host } {
+    let trimmed = trim_trailing_seps(dir)
+    if trimmed.len() == 0u64 || has_traversal_or_special_prefix(trimmed.view_of()) {
+        return .Err(E_INVALIDARG)
+    }
+    let idx: u64 = 0u64
+    if trimmed.len() >= 2u64 && trimmed[1] == 0x003Au16 {
+        idx = 2u64
+        while idx < trimmed.len() && is_path_sep(trimmed[idx]) { idx += 1u64 }
+    }
+    while idx < trimmed.len() {
+        while idx < trimmed.len() && is_path_sep(trimmed[idx]) { idx += 1u64 }
+        if idx >= trimmed.len() { break }
+        while idx < trimmed.len() && !is_path_sep(trimmed[idx]) { idx += 1u64 }
+        let prefix = slice_units(trimmed.view_of(), 0u64, idx)
+        if DiagWmi1Host.create_directory(prefix.view_of()) is .Err(err) {
+            let attrs = DiagWmi1Host.get_file_attributes(prefix.view_of())
+            if attrs == INVALID_FILE_ATTRIBUTES
+                || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+                || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+            {
+                return .Err(if err == ERROR_ALREADY_EXISTS { E_INVALIDARG } else { hresult_from_win32_strict(if err != 0u32 { err } else { ERROR_PATH_NOT_FOUND }) })
+            }
+        } else {
+            let attrs = DiagWmi1Host.get_file_attributes(prefix.view_of())
+            if attrs == INVALID_FILE_ATTRIBUTES
+                || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+                || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+            {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn preflight_queue_report_dir(src_dir: [u16]) -> Result<(Vec<u16>, Vec<Vec<u16>>), i32> needs {
+    DiagWmi1Host
+} {
+    if has_traversal_or_special_prefix(src_dir) { return .Err(E_INVALIDARG) }
+    let .Some((src_parent, src_base)) = parent_dir_units(src_dir) else { return .Err(E_INVALIDARG) }
+    if !is_safe_report_key_name(src_base.view_of()) { return .Err(E_INVALIDARG) }
+    let da = DiagWmi1Host.get_file_attributes(src_dir)
+    if da == INVALID_FILE_ATTRIBUTES { return .Err(hresult_from_win32_strict(ERROR_PATH_NOT_FOUND)) }
+    if (da & FILE_ATTRIBUTE_DIRECTORY) == 0u32 || (da & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        return .Err(hresult_from_win32_strict(ERROR_PATH_NOT_FOUND))
+    }
+    let src_wer = join_path_units(src_dir, str_to_units("Report.wer").view_of())
+    let wa = DiagWmi1Host.get_file_attributes(src_wer.view_of())
+    if wa == INVALID_FILE_ATTRIBUTES { return .Err(hresult_from_win32_strict(ERROR_FILE_NOT_FOUND)) }
+    if (wa & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32 { return .Err(E_INVALIDARG) }
+    if (wa & FILE_ATTRIBUTE_READONLY) != 0u32 { return .Err(hresult_from_win32_strict(ERROR_ACCESS_DENIED)) }
+    let raw = read_guest_wer_file(src_wer.view_of())?
+    let kv = parse_wer_kv_bytes(raw.view_of())?
+    if !kv.contains("eventtype") { return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA)) }
+    let allowed: Set<str> = Set.new()
+    for i in 0u64..MAX_REPORT_FILES {
+        if kv.get_view("file[${i}].path") is .Some(p) {
+            let base = extract_basename_units(p.view_of())
+            if base.len() > 0u64 { let _ = allowed.insert(wide_key_lower(base.view_of())) }
+        }
+    }
+    let search = join_path_units(src_dir, [42u16])
+    let found = match DiagWmi1Host.find_files(search.view_of()) {
+        .Ok(v) => v
+        .Err(code) => return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND }))
+    }
+    let attachments: Vec<Vec<u16>> = []
+    let wer_entry: Option<Vec<u16>> = .None
+    for i in 0u64..found.len() {
+        let name = found[i].name.view_of()
+        if name.len() > 0u64 && !is_dot_or_dotdot(name) {
+            let ea = found[i].attrs
+            if (ea & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32 { return .Err(E_INVALIDARG) }
+            if !is_safe_report_key_name(name) { return .Err(E_INVALIDARG) }
+            if (ea & FILE_ATTRIBUTE_READONLY) != 0u32 { return .Err(hresult_from_win32_strict(ERROR_ACCESS_DENIED)) }
+            let lc = wide_key_lower(name)
+            if lc == "report.wer" {
+                wer_entry = .Some(clone_units(name))
+            } else {
+                if !allowed.remove(lc) { return .Err(E_INVALIDARG) }
+                attachments.push(clone_units(name))
+            }
+            let fp = join_path_units(src_dir, name)
+            if DiagWmi1Host.probe_delete_access(fp.view_of()) is .Err(code) {
+                return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_SHARING_VIOLATION }))
+            }
+        }
+    }
+    let .Some(we) = wer_entry else { return .Err(hresult_from_win32_strict(ERROR_FILE_NOT_FOUND)) }
+    attachments.push(move we)
+    .Ok((move src_parent, move attachments))
+}
+
+priv fn ensure_five_segment_archive_name(base: [u16]) -> Vec<u16> {
+    let underscores: u64 = 0u64
+    for i in 0u64..base.len() {
+        if base[i] == 95u16 { underscores += 1u64 }
+    }
+    if underscores >= 4u64 { return clone_units(base) }
+    let out = str_to_units("Report_0_0_0_")
+    append_units(mut out, base)
+    move out
+}
+
+priv fn create_stage_dir(mut state: DiagWmi1State, src_parent: [u16]) -> Result<Vec<u16>, i32> needs {
+    DiagWmi1Host
+} {
+    let pid = DiagWmi1Host.current_pid()
+    for _ in 0u32..MAX_STAGE_ATTEMPTS {
+        let seq = state.stage_seq
+        state.stage_seq = wrap_add64(seq, 1u64)
+        let name = str_to_units(".werstage-${format_hex_pad(pid.to_u64(), 4u64)}-${format_hex_pad(seq, 4u64)}")
+        let cand = join_path_units(src_parent, name.view_of())
+        match DiagWmi1Host.create_directory(cand.view_of()) {
+            .Ok(()) => return .Ok(move cand)
+            .Err(err) => if err != ERROR_ALREADY_EXISTS {
+                return .Err(hresult_from_win32_strict(if err != 0u32 { err } else { ERROR_ALREADY_EXISTS }))
+            }
+        }
+    }
+    .Err(E_FAIL)
+}
+
+priv struct ArchiveKeyRollback {
+    out_va: u64
+    was_null: bool
+    has_prev: bool
+    prev_units: Vec<u16>
+    touched: bool
+}
+
+priv fn rollback_archive_key(mut state: DiagWmi1State, rk: ArchiveKeyRollback) needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if !rk.touched || rk.out_va == 0u64 { return }
+    if rk.was_null {
+        werp_destroy_wer_string(mut state, rk.out_va)
+    } else if rk.has_prev {
+        let _ = set_wer_string_units(mut state, rk.out_va, rk.prev_units.view_of())
+    }
+}
+
+priv fn rollback_archive_dir(dst_dir: [u16], copied: Vec<Vec<u16>>) needs { DiagWmi1Host } {
+    let i = copied.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = DiagWmi1Host.delete_file(copied[i].view_of())
+    }
+    if dst_dir.len() > 0u64 {
+        let _ = DiagWmi1Host.remove_directory(dst_dir)
+    }
+}
+
+priv fn rollback_stage_dir(stage_dir: [u16], moved: Vec<(Vec<u16>, Vec<u16>)>) needs { DiagWmi1Host } {
+    let i = moved.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = DiagWmi1Host.move_file(moved[i].1.view_of(), moved[i].0.view_of())
+    }
+    if stage_dir.len() > 0u64 {
+        let _ = DiagWmi1Host.remove_directory(stage_dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4 exports from `wer110.rs`
+// ---------------------------------------------------------------------------
+
+priv fn werp_get_report_consent(
+    state: DiagWmi1State,
+    h_report: u64,
+    dw_consent: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 || dw_consent >= WER_CONSENT_MAX { return E_INVALIDARG }
+    let .Some((ck, _, _)) = read_live_report_meta(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u32(out_va, resolve_report_consent(ck.view_of(), dw_consent))
+    S_OK
+}
+
+priv fn werp_is_disabled(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if !writable(out_va, 4u64) { return E_INVALIDARG }
+    if h_report == 0u64 {
+        guest_wr_u32(out_va, (if is_globally_disabled() { TRUE } else { FALSE }).cast_unsigned())
+        return S_OK
+    }
+    let .Some((ck, an, fc)) = read_live_report_meta(state, h_report) else { return E_FAIL }
+    let eff = resolve_report_consent(ck.view_of(), WER_CONSENT_NOT_ASKED)
+    let dis = is_application_excluded(an.view_of())
+        || is_globally_disabled()
+        || eff == 0u32
+        || fc == WER_CONSENT_DENIED
+    guest_wr_u32(out_va, (if dis { TRUE } else { FALSE }).cast_unsigned())
+    S_OK
+}
+
+priv fn werp_get_response_url(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    guest_wr_u64(out_va, state.reports[ri].report.response_url_va)
+    S_OK
+}
+
+priv fn werp_archive_report(
+    mut state: DiagWmi1State,
+    h_store: u64,
+    key_va: u64,
+    _wait_for_lock: i32,
+    ph_archive_key: u64,
+    pb_archived: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if ph_archive_key != 0u64 && !writable(ph_archive_key, 8u64) { return E_INVALIDARG }
+    if pb_archived != 0u64 && !writable(pb_archived, 4u64) { return E_INVALIDARG }
+    if ph_archive_key != 0u64 && pb_archived != 0u64
+        && ranges_overlap(ph_archive_key, 8u64, pb_archived, 4u64)
+    {
+        return E_INVALIDARG
+    }
+    if pb_archived != 0u64 { guest_wr_u32(pb_archived, FALSE.cast_unsigned()) }
+    if h_store == 0u64 || h_store == INVALID_HANDLE_VALUE || key_va == 0u64 { return E_FAIL }
+    let .Some(key_u) = read_wide_units_z(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if key_u.len() == 0u64 { return E_INVALIDARG }
+
+    let rk = ArchiveKeyRollback {
+        out_va: ph_archive_key, was_null: false, has_prev: false, prev_units: [], touched: false
+    }
+    if ph_archive_key != 0u64 {
+        let existing = guest_rd_u64_raw(ph_archive_key)
+        if existing == 0u64 {
+            rk.was_null = true
+        } else {
+            let .Some(data_va) = state.wer_strings.lookup(existing) else { return E_INVALIDARG }
+            let .Some(pu) = read_wide_units_z(data_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+            rk.has_prev = true
+            rk.prev_units = move pu
+        }
+    }
+
+    let h_report = match werp_load_report_units(mut state, h_store, key_u.view_of()) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let hr = werp_archive_report_inner(mut state, h_report, mut rk, pb_archived)
+    let _ = wer_report_close_handle(mut state, h_report)
+    if hr < 0i32 { rollback_archive_key(mut state, rk) }
+    hr
+}
+
+priv fn werp_archive_report_inner(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    mut rk: ArchiveKeyRollback,
+    pb_archived: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let report_flags = state.reports[ri].report.ext.report_flags
+    let src_dir_opt: Option<Vec<u16>> = match state.reports[ri].report.store_location {
+        .Some(u) if u.len() > 0u64 => .Some(trim_trailing_seps(u.view_of()))
+        _ => .None
+    }
+    let archive_setting = get_machine_archive_setting()
+    let .Some(src_dir) = src_dir_opt else {
+        if rk.out_va != 0u64 {
+            let hr = set_wer_string_str(mut state, rk.out_va, "")
+            if hr < 0i32 { return hr }
+            rk.touched = true
+        }
+        return S_OK
+    }
+    if (report_flags & WER_REPORT_FLAG_NO_ARCHIVE) != 0u32 || archive_setting == 0u32 {
+        if rk.out_va != 0u64 {
+            let hr = set_wer_string_str(mut state, rk.out_va, "")
+            if hr < 0i32 { return hr }
+            rk.touched = true
+        }
+        return S_OK
+    }
+    let (src_parent, src_file_names) = match preflight_queue_report_dir(src_dir.view_of()) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let archive_root = match resolve_machine_store_root("ReportArchive") {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if has_traversal_or_special_prefix(archive_root.view_of())
+        || is_same_or_child_path_ci(src_dir.view_of(), archive_root.view_of())
+        || is_same_or_child_path_ci(archive_root.view_of(), src_dir.view_of())
+    {
+        return E_INVALIDARG
+    }
+    if ensure_guest_dir_chain(archive_root.view_of()) is .Err(hr) { return hr }
+    let base_name = ensure_five_segment_archive_name(extract_basename_units(src_dir.view_of()).view_of())
+    if !is_safe_report_key_name(base_name.view_of()) { return E_INVALIDARG }
+
+    let dst_dir_opt: Option<Vec<u16>> = .None
+    for attempt in 0u32..=MAX_ARCHIVE_COLLISIONS {
+        let cand_name = clone_units(base_name.view_of())
+        if attempt > 0u32 {
+            cand_name.push(95u16)
+            append_ascii_to_units(mut cand_name, "${attempt}")
+        }
+        let cand_dir = join_path_units(archive_root.view_of(), cand_name.view_of())
+        if eq_wide_ascii_ci(cand_dir.view_of(), src_dir.view_of()) { continue }
+        match DiagWmi1Host.create_directory(cand_dir.view_of()) {
+            .Ok(()) => {
+                let attrs = DiagWmi1Host.get_file_attributes(cand_dir.view_of())
+                if attrs == INVALID_FILE_ATTRIBUTES
+                    || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+                    || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+                {
+                    let _ = DiagWmi1Host.remove_directory(cand_dir.view_of())
+                    return E_INVALIDARG
+                }
+                dst_dir_opt = .Some(move cand_dir)
+                break
+            }
+            .Err(err) => if err != ERROR_ALREADY_EXISTS {
+                return hresult_from_win32_strict(if err != 0u32 { err } else { ERROR_ALREADY_EXISTS })
+            }
+        }
+    }
+    let .Some(dst_dir) = dst_dir_opt else { return E_FAIL }
+    let copied: Vec<Vec<u16>> = []
+    let wer_name = str_to_units("Report.wer")
+    let src_wer = join_path_units(src_dir.view_of(), wer_name.view_of())
+    let dst_wer = join_path_units(dst_dir.view_of(), wer_name.view_of())
+    let owned = match owned_report_create(dst_dir.view_of(), src_wer.view_of(), dst_wer.view_of()) {
+        .Ok(o) => o
+        .Err(code) => {
+            rollback_archive_dir(dst_dir.view_of(), copied)
+            return hresult_from_win32_strict(if code == 0u32 { ERROR_FILE_NOT_FOUND } else { code })
+        }
+    }
+    copied.push(move dst_wer)
+
+    if archive_setting == 2u32 {
+        let .Some(ri2) = find_report_slot(state, h_report) else {
+            rollback_archive_dir(dst_dir.view_of(), copied)
+            return E_INVALIDARG
+        }
+        let fcount = state.reports[ri2].report.files.len()
+        let copied_names: Set<str> = Set.new()
+        let _ = copied_names.insert("report.wer")
+        for idx in 0u64..fcount {
+            let .Some(ri3) = find_report_slot(state, h_report) else {
+                rollback_archive_dir(dst_dir.view_of(), copied)
+                return E_INVALIDARG
+            }
+            let ftype = state.reports[ri3].report.files[idx].file_type
+            let fpath_u: Vec<u16> = if ftype == WER_FILE_TYPE_IN_MEMORY_12 {
+                []
+            } else {
+                str_to_units(state.reports[ri3].report.files[idx].path.clone())
+            }
+            if fpath_u.len() <= src_dir.len() + 1u64 { continue }
+            let pref = slice_units(fpath_u.view_of(), 0u64, src_dir.len())
+            if !eq_wide_ascii_ci(pref.view_of(), src_dir.view_of()) || !is_path_sep(fpath_u[src_dir.len()]) {
+                continue
+            }
+            let rel = slice_units(fpath_u.view_of(), src_dir.len() + 1u64, fpath_u.len())
+            if !is_safe_flat_filename(rel.view_of()) {
+                rollback_archive_dir(dst_dir.view_of(), copied)
+                return E_INVALIDARG
+            }
+            if !copied_names.insert(wide_key_lower(rel.view_of())) { continue }
+            let src_f = join_path_units(src_dir.view_of(), rel.view_of())
+            let fa = DiagWmi1Host.get_file_attributes(src_f.view_of())
+            if fa == INVALID_FILE_ATTRIBUTES { continue }
+            if (fa & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32 {
+                rollback_archive_dir(dst_dir.view_of(), copied)
+                return E_INVALIDARG
+            }
+            let dst_f = join_path_units(dst_dir.view_of(), rel.view_of())
+            if DiagWmi1Host.copy_file(src_f.view_of(), dst_f.view_of(), true) is .Err(code) {
+                rollback_archive_dir(dst_dir.view_of(), copied)
+                return hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND })
+            }
+            copied.push(move dst_f)
+        }
+    }
+
+    if rk.out_va != 0u64 {
+        let hr = set_wer_string_units(mut state, rk.out_va, dst_dir.view_of())
+        if hr < 0i32 {
+            rollback_archive_dir(dst_dir.view_of(), copied)
+            return hr
+        }
+        rk.touched = true
+    }
+
+    let stage_dir = match create_stage_dir(mut state, src_parent.view_of()) {
+        .Ok(d) => d
+        .Err(hr) => {
+            rollback_archive_dir(dst_dir.view_of(), copied)
+            return hr
+        }
+    }
+    let moved: Vec<(Vec<u16>, Vec<u16>)> = []
+    for i in 0u64..src_file_names.len() {
+        let orig = join_path_units(src_dir.view_of(), src_file_names[i].view_of())
+        let staged = join_path_units(stage_dir.view_of(), src_file_names[i].view_of())
+        if DiagWmi1Host.move_file(orig.view_of(), staged.view_of()) is .Err(code) {
+            rollback_stage_dir(stage_dir.view_of(), moved)
+            rollback_archive_dir(dst_dir.view_of(), copied)
+            return hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_ACCESS_DENIED })
+        }
+        moved.push((move orig, move staged))
+    }
+    if DiagWmi1Host.remove_directory(src_dir.view_of()) is .Err(code) {
+        rollback_stage_dir(stage_dir.view_of(), moved)
+        rollback_archive_dir(dst_dir.view_of(), copied)
+        return hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_DIR_NOT_EMPTY })
+    }
+
+    // Commit point passed: delete staged queue files and stage dir.
+    for i in 0u64..moved.len() { let _ = DiagWmi1Host.delete_file(moved[i].1.view_of()) }
+    let _ = DiagWmi1Host.remove_directory(stage_dir.view_of())
+    if copied.len() == 1u64 {
+        if owned is .Some(rep) { owned_report_publish(mut state, move rep) }
+    }
+    if pb_archived != 0u64 { guest_wr_u32(pb_archived, TRUE.cast_unsigned()) }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4 exports from `config394.rs` and `sysprep399.rs`
+// ---------------------------------------------------------------------------
+
+priv fn write_hklm_dword(subkey: str, value_name: str, value: u32) needs { DiagWmi1Host } {
+    let .Ok(hkey) = DiagWmi1Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey, REG_OPTION_NON_VOLATILE, KEY_WRITE_64) else {
+        return
+    }
+    if hkey != 0u64 {
+        let _ = DiagWmi1Host.reg_set_dword(hkey, value_name, value)
+        let _ = DiagWmi1Host.reg_close_key(hkey)
+    }
+}
+
+priv fn wer_sysprep_specialize() -> u32 needs { DiagWmi1Host } {
+    let _ = DiagWmi1Host.reg_delete_key(HKEY_LOCAL_MACHINE, WER_SYSPREP_LOCK_SUBKEY)
+    ERROR_SUCCESS
+}
+
+priv fn wer_unattended_setup() needs { DiagWmi1Host } {
+    if DiagWmi1Host.reg_get_value_dword(HKEY_LOCAL_MACHINE, UNATTEND_CONSENT_SUBKEY, "DefaultConsent", RRF_RT_DWORD) is .Some(consent) {
+        if consent >= 1u32 && consent <= 4u32 {
+            write_hklm_dword(WER_CONSENT_SUBKEY, "DefaultConsent", consent)
+        }
+    }
+    if DiagWmi1Host.reg_get_value_dword(HKEY_LOCAL_MACHINE, UNATTEND_WER_SUBKEY, "DisableWER", RRF_RT_DWORD) is .Some(dw) {
+        write_hklm_dword(WER_SETTINGS_ROOT, "Disabled", if dw != 0u32 { 1u32 } else { 0u32 })
+    }
+}
+
+priv fn create_volatile_sysprep_lock() needs { DiagWmi1Host } {
+    match DiagWmi1Host.reg_create_key(HKEY_LOCAL_MACHINE, WER_SETTINGS_ROOT, REG_OPTION_NON_VOLATILE, KEY_CREATE_SUB_KEY_64) {
+        .Ok(parent) => {
+            if parent != 0u64 {
+                if DiagWmi1Host.reg_create_key(parent, "SysprepLock", REG_OPTION_VOLATILE, KEY_CREATE_SUB_KEY_64) is .Ok(lock) {
+                    if lock != 0u64 { let _ = DiagWmi1Host.reg_close_key(lock) }
+                }
+                let _ = DiagWmi1Host.reg_close_key(parent)
+                return
+            }
+        }
+        .Err(rc) => {
+            if rc == ERROR_CHILD_MUST_BE_VOLATILE {
+                if DiagWmi1Host.reg_create_key(HKEY_LOCAL_MACHINE, WER_SYSPREP_LOCK_SUBKEY, REG_OPTION_VOLATILE, KEY_CREATE_SUB_KEY_64) is .Ok(lock) {
+                    if lock != 0u64 { let _ = DiagWmi1Host.reg_close_key(lock) }
+                }
+            }
+        }
+    }
+}
+
+priv fn delete_hklm_value(subkey: str, value_name: str) needs { DiagWmi1Host } {
+    let .Ok(hkey) = DiagWmi1Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_SET_VALUE) else { return }
+    if hkey != 0u64 {
+        let _ = DiagWmi1Host.reg_delete_value(hkey, value_name)
+        let _ = DiagWmi1Host.reg_close_key(hkey)
+    }
+}
+
+priv fn wer_sysprep_cleanup(mut state: DiagWmi1State) -> u32 needs { DiagWmi1Host } {
+    purge_owned_machine_reports(mut state)
+    ERROR_SUCCESS
+}
+
+priv fn wer_sysprep_generalize(mut state: DiagWmi1State) -> u32 needs { DiagWmi1Host } {
+    create_volatile_sysprep_lock()
+    purge_owned_machine_reports(mut state)
+    delete_hklm_value(SQM_CLIENT_SUBKEY, "MachineID")
+    delete_hklm_value(WER_CONSENT_SUBKEY, "NewUserDefaultConsent")
+    ERROR_SUCCESS
+}

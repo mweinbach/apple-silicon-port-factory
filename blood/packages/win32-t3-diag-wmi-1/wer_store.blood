@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/store58.rs and
+// crates/win32-rt/src/misc/wer/archive271.rs (slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Guest-local `wer.dll` machine/user report store open/close, enumeration,
+/// `Report.wer` parsing and loading, store metadata queries, deletion, and
+/// state-text lookup (12 exports).
+namespace win32_t3_diag_wmi_1
+
+priv const LOADED_REPORT_FLAGS_MASK: u32 = 0x2008_3100u32
+priv const WER_FILE_FLAG_SKIP_REL_RESOLVE: u32 = 0x0810_0000u32
+priv const USER_STORE_KF_FLAGS: u32 = 0x0001_4000u32
+
+priv struct WerStoreSlot {
+    alive: bool
+    handle: u64
+    store_type: u32
+    root_path: Vec<u16>
+    enum_loaded: bool
+    enum_entries: Vec<str>
+    enum_index: u64
+}
+
+priv fn wer_store_slot_empty() -> WerStoreSlot {
+    WerStoreSlot {
+        alive: false
+        handle: 0u64
+        store_type: 0u32
+        root_path: []
+        enum_loaded: false
+        enum_entries: []
+        enum_index: 0u64
+    }
+}
+
+priv fn is_valid_store_ptr(h: u64) -> bool {
+    h != 0u64 && h != INVALID_HANDLE_VALUE
+}
+
+priv fn find_store_slot(state: DiagWmi1State, h: u64) -> Option<u64> {
+    if !is_valid_store_ptr(h) { return .None }
+    let .Some(si) = state.store_by_handle.lookup(h) else { return .None }
+    if si >= state.stores.len() || !state.stores[si].alive { return .None }
+    .Some(si)
+}
+
+priv fn resolve_report_path(store_root: [u16], report_key: [u16]) -> Result<Vec<u16>, i32> {
+    let subpath = extract_basename_units(report_key)
+    if subpath.len() < 6u64 { return .Err(E_INVALIDARG) }
+    for i in 0u64..subpath.len() {
+        if is_forbidden_key_char(subpath[i]) || subpath[i] == 0u16 {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    if is_all_dots(subpath.view_of()) { return .Err(E_INVALIDARG) }
+    .Ok(join_path_units(store_root, subpath.view_of()))
+}
+
+priv fn resolve_machine_store_root(subdir: str) -> Result<Vec<u16>, i32> needs { DiagWmi1Host } {
+    let tmpl = str_to_units("%ALLUSERSPROFILE%\\Microsoft\\Windows\\WER\\${subdir}")
+    let expanded = match DiagWmi1Host.expand_env_strings(tmpl.view_of()) {
+        .Ok(v) => v
+        .Err(code) => return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_INVALID_PARAMETER }))
+    }
+    if expanded.len() >= MAX_WIDE_SCAN { return .Err(hresult_from_win32_strict(ERROR_INVALID_PARAMETER)) }
+    let trimmed = trim_trailing_seps(expanded.view_of())
+    if trimmed.len() == 0u64 || units_contains(trimmed.view_of(), 37u16) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(move trimmed)
+}
+
+priv fn resolve_user_store_root(subdir: str) -> Result<Vec<u16>, i32> needs { DiagWmi1Host } {
+    let base_u = match DiagWmi1Host.sh_get_known_folder_path(FOLDERID_LOCAL_APPDATA, USER_STORE_KF_FLAGS) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let trimmed = trim_trailing_seps(base_u.view_of())
+    if trimmed.len() == 0u64 || units_contains(trimmed.view_of(), 37u16) {
+        return .Err(E_INVALIDARG)
+    }
+    let rel = str_to_units("Microsoft\\Windows\\WER\\${subdir}")
+    .Ok(join_path_units(trimmed.view_of(), rel.view_of()))
+}
+
+priv fn register_store(
+    mut state: DiagWmi1State,
+    store_type: u32,
+    move root_path: Vec<u16>,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !writable(out_va, 8u64) { return E_INVALIDARG }
+    if state.store_by_handle.len() >= MAX_STORES { return E_OUTOFMEMORY }
+    let h = state.next_store_handle
+    state.next_store_handle = wrap_add64(h, HANDLE_STEP)
+    if (state.next_store_handle & 0x00FF_FFFF_FFFF_FFFFu64) == 0u64 {
+        state.next_store_handle = STORE_HANDLE_SEED
+    }
+    let slot = WerStoreSlot {
+        alive: true, handle: h, store_type, root_path: move root_path,
+        enum_loaded: false, enum_entries: [], enum_index: 0u64
+    }
+    let si: u64 = match (try state.store_free.pop()) {
+        .Ok(r) => { state.stores[r] = move slot; r }
+        .Err(_) => { let n = state.stores.len(); state.stores.push(move slot); n }
+    }
+    state.store_by_handle.insert(h, si)
+    guest_wr_u64(out_va, h)
+    S_OK
+}
+
+priv fn open_machine_store(
+    mut state: DiagWmi1State,
+    subdir: str,
+    store_type: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !writable(out_va, 8u64) { return E_INVALIDARG }
+    guest_wr_u64(out_va, 0u64)
+    let root = match resolve_machine_store_root(subdir) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    register_store(mut state, store_type, move root, out_va)
+}
+
+priv fn open_user_store(
+    mut state: DiagWmi1State,
+    subdir: str,
+    store_type: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !writable(out_va, 8u64) { return E_INVALIDARG }
+    guest_wr_u64(out_va, 0u64)
+    let root = match resolve_user_store_root(subdir) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    register_store(mut state, store_type, move root, out_va)
+}
+
+priv struct TimedEntry {
+    ctime: u64
+    path: str
+    path_lc: str
+}
+
+priv fn scan_store_entries(store_root: [u16]) -> Result<Vec<str>, i32> needs { DiagWmi1Host } {
+    let attrs = DiagWmi1Host.get_file_attributes(store_root)
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return .Err(hresult_from_win32_strict(ERROR_PATH_NOT_FOUND))
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+        return .Err(hresult_from_win32_strict(ERROR_PATH_NOT_FOUND))
+    }
+    let pat = str_to_units("*_*_*_*_*")
+    let search = join_path_units(store_root, pat.view_of())
+    let found = match DiagWmi1Host.find_files(search.view_of()) {
+        .Ok(v) => v
+        .Err(code) => {
+            if code == ERROR_FILE_NOT_FOUND || code == ERROR_NO_MORE_FILES {
+                return .Ok([])
+            }
+            return .Err(hresult_from_win32_strict(code))
+        }
+    }
+    let entries: Vec<TimedEntry> = []
+    for i in 0u64..found.len() {
+        let ea = found[i].attrs
+        if (ea & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY
+            && found[i].name.len() > 0u64
+            && !is_dot_or_dotdot(found[i].name.view_of())
+        {
+            let full_u = join_path_units(store_root, found[i].name.view_of())
+            let full_s = units_to_str_lossy(full_u.view_of())
+            let lc = to_ascii_lower(full_s)
+            entries.push(TimedEntry { ctime: found[i].creation_time, path: move full_s, path_lc: move lc })
+            if entries.len() > MAX_ENUM_ENTRIES { return .Err(E_OUTOFMEMORY) }
+        }
+    }
+    let n = entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let swap = entries[j - 1u64].ctime > entries[j].ctime
+                || (entries[j - 1u64].ctime == entries[j].ctime
+                    && cmp_ascii(entries[j - 1u64].path_lc, entries[j].path_lc) > 0i32)
+            if !swap { break }
+            let a = std.mem.replace(mut entries[j - 1u64], TimedEntry { ctime: 0u64, path: "", path_lc: "" })
+            let b = std.mem.replace(mut entries[j], move a)
+            entries[j - 1u64] = move b
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for k in 0u64..n { out.push(entries[k].path.clone()) }
+    .Ok(move out)
+}
+
+/// Parses UTF-16LE `Key=Value` lines matching `store58.rs` (`wer.dll` `0x96774`).
+priv fn parse_wer_kv_bytes(raw: [u8]) -> Result<Map<str, Vec<u16>>, i32> {
+    if raw.len() == 0u64 || (raw.len() % 2u64) != 0u64 || raw.len() > MAX_REPORT_WER_BYTES {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA))
+    }
+    let total = raw.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        units.push(read_u16_le_slice(raw, i * 2u64))
+    }
+    let i: u64 = if total > 0u64 && units[0] == 0xFEFFu16 { 1u64 } else { 0u64 }
+    let map: Map<str, Vec<u16>> = Map.new()
+    while i < total {
+        while i < total && units[i] <= 0x20u16 { i += 1u64 }
+        if i >= total { break }
+        let k_start = i
+        while i < total && units[i] != 61u16 && units[i] != 13u16 && units[i] != 10u16 { i += 1u64 }
+        if i >= total { break }
+        if units[i] != 61u16 { continue }
+        let key_u = slice_units(units.view_of(), k_start, i)
+        i += 1u64
+        let v_start = i
+        while i < total && units[i] != 13u16 && units[i] != 10u16 { i += 1u64 }
+        let val_u = slice_units(units.view_of(), v_start, i)
+        if key_u.len() > 0u64 {
+            map.insert(wide_key_lower(key_u.view_of()), move val_u)
+        }
+    }
+    .Ok(move map)
+}
+
+priv fn read_guest_wer_file(path: [u16]) -> Result<Vec<u8>, i32> needs { DiagWmi1Host } {
+    let raw = match DiagWmi1Host.read_file_all(path, MAX_REPORT_WER_BYTES) {
+        .Ok(b) => b
+        .Err(code) => return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND }))
+    }
+    if raw.len() == 0u64 || raw.len() > MAX_REPORT_WER_BYTES {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA))
+    }
+    .Ok(move raw)
+}
+
+priv fn write_wide_field_trunc_guest(base: u64, byte_off: u64, max_units: u64, src: [u16]) needs {
+    port_guest_mem.GuestMemSys
+} {
+    guest_zero(base + byte_off, max_units * 2u64)
+    if max_units == 0u64 { return }
+    let lim = max_units - 1u64
+    let n = if src.len() < lim { src.len() } else { lim }
+    for i in 0u64..n { guest_wr_u16(base + byte_off + i * 2u64, src[i]) }
+    guest_wr_u16(base + byte_off + n * 2u64, 0u16)
+}
+
+priv fn build_report_from_kv(
+    mut state: DiagWmi1State,
+    kv: Map<str, Vec<u16>>,
+    store_dir_for_files: Option<Vec<u16>>,
+    store_location: Option<Vec<u16>>,
+    store_type: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let event_u: Vec<u16> = match kv.get_view("eventtype") {
+        .Some(v) if v.len() > 0u64 => clone_units(v.view_of())
+        _ => return .Err(E_INVALIDARG)
+    }
+    let report_type: u32 = match kv.get_view("reporttype") {
+        .Some(v) => low_u32(parse_u64_dec_units(v.view_of()) ?? 0u64)
+        .None => 0u32
+    }
+    if report_type >= WER_REPORT_INVALID { return .Err(E_INVALIDARG) }
+    let event_str = units_to_str_lossy(event_u.view_of())
+    if event_str.is_empty() { return .Err(E_INVALIDARG) }
+
+    let ext_id = state.next_report_ext_id
+    state.next_report_ext_id = wrap_add64(ext_id, 1u64)
+    let report = wer_report_new(ext_id, event_str, report_type)
+    let h = insert_new_report(mut state, move report)
+    let .Some(ri) = find_report_slot(state, h) else { return .Err(E_INVALIDARG) }
+    let info_va = ensure_report_info_va(mut state, ri)
+    if info_va == 0u64 {
+        let _ = wer_report_close_handle(mut state, h)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_zero(info_va, WER_REPORT_INFO_V5_SIZE)
+    guest_wr_u32(info_va, WER_REPORT_INFO_V5_SIZE.to_u32())
+    if kv.get_view("consentkey") is .Some(v) {
+        write_wide_field_trunc_guest(info_va, INFO_OFF_CONSENT_KEY, INFO_LEN_CONSENT_KEY, v.view_of())
+    }
+    if kv.get_view("friendlyeventname") is .Some(v) {
+        write_wide_field_trunc_guest(info_va, INFO_OFF_FRIENDLY_NAME, INFO_LEN_FRIENDLY_NAME, v.view_of())
+    }
+    if kv.get_view("appname") is .Some(v) {
+        write_wide_field_trunc_guest(info_va, INFO_OFF_APP_NAME, INFO_LEN_APP_NAME, v.view_of())
+    }
+    if kv.get_view("apppath") is .Some(v) {
+        write_wide_field_trunc_guest(info_va, INFO_OFF_APP_PATH, INFO_LEN_APP_PATH, v.view_of())
+    }
+    if kv.get_view("reportdescription") is .Some(v) {
+        write_wide_field_trunc_guest(info_va, INFO_OFF_DESCRIPTION, INFO_LEN_DESCRIPTION, v.view_of())
+    }
+    state.reports[ri].report.friendly_name = read_wide_field_guest_str(info_va, INFO_OFF_FRIENDLY_NAME, INFO_LEN_FRIENDLY_NAME)
+    state.reports[ri].report.app_name = read_wide_field_guest_str(info_va, INFO_OFF_APP_NAME, INFO_LEN_APP_NAME)
+    state.reports[ri].report.local_application = true
+
+    if kv.get_view("reportflags") is .Some(v) {
+        if parse_u64_dec_units(v.view_of()) is .Some(fl) {
+            state.reports[ri].report.ext.report_flags = low_u32(fl) & LOADED_REPORT_FLAGS_MASK
+        }
+    }
+    if kv.get_view("eventtime") is .Some(v) {
+        if parse_u64_dec_units(v.view_of()) is .Some(et) {
+            if et != 0u64 && state.reports[ri].report.ext.report_time == 0u64 {
+                state.reports[ri].report.ext.report_time = et
+            }
+        }
+    }
+    for idx in 0u32..WER_MAX_PARAM_COUNT {
+        let .Some(nv) = kv.get_view("sig[${idx}].name") else { break }
+        if nv.len() == 0u64 { break }
+        let vv: str = match kv.get_view("sig[${idx}].value") {
+            .Some(v) => units_to_str_lossy(v.view_of())
+            .None => ""
+        }
+        let hr = wer_report_set_param_str(mut state, h, idx, .Some(units_to_str_lossy(nv.view_of())), move vv)
+        if hr < 0i32 {
+            let _ = wer_report_close_handle(mut state, h)
+            return .Err(hr)
+        }
+    }
+    for idx in WER_DYNAMIC_USER_OFFSET..WER_MAX_DYNAMIC_GET_PARAMS.to_u64() {
+        let .Some(nv) = kv.get_view("dynamicsig[${idx}].name") else { continue }
+        if nv.len() == 0u64 { continue }
+        let nu = clone_units(nv.view_of())
+        let vu: Vec<u16> = match kv.get_view("dynamicsig[${idx}].value") {
+            .Some(v) => clone_units(v.view_of())
+            .None => []
+        }
+        let hr = werp_set_dynamic_parameter_units(mut state, h, (idx - WER_DYNAMIC_USER_OFFSET).to_u32(), nu.view_of(), vu.view_of())
+        if hr < 0i32 {
+            let _ = wer_report_close_handle(mut state, h)
+            return .Err(hr)
+        }
+    }
+    for idx in 1u32..=WER_UI_PARAM_MAX_ID {
+        if kv.get_view("ui[${idx}]") is .Some(v) {
+            if v.len() > 0u64 {
+                let hr = wer_report_set_ui_option_str(mut state, h, idx, units_to_str_lossy(v.view_of()))
+                if hr < 0i32 {
+                    let _ = wer_report_close_handle(mut state, h)
+                    return .Err(hr)
+                }
+            }
+        }
+    }
+    for idx in 0u64..MAX_REPORT_FILES {
+        let has_p = kv.contains("file[${idx}].path")
+        let has_t = kv.contains("file[${idx}].type")
+        let has_c = kv.contains("file[${idx}].cabname")
+        if !has_p && !has_t && !has_c { break }
+        let ftype: u32 = match kv.get_view("file[${idx}].type") {
+            .Some(v) => low_u32(parse_u64_dec_units(v.view_of()) ?? 0u64)
+            .None => 0u32
+        }
+        let fflags: u32 = match kv.get_view("file[${idx}].flags") {
+            .Some(v) => low_u32(parse_u64_dec_units(v.view_of()) ?? 0u64)
+            .None => 0u32
+        }
+        let raw_path: Vec<u16> = match kv.get_view("file[${idx}].path") {
+            .Some(v) => clone_units(v.view_of())
+            .None => []
+        }
+        let resolved: Vec<u16> = match store_dir_for_files {
+            .Some(rdir) if raw_path.len() > 0u64 && (fflags & WER_FILE_FLAG_SKIP_REL_RESOLVE) == 0u32 => {
+                let base = extract_basename_units(raw_path.view_of())
+                if base.len() > 0u64 { join_path_units(rdir.view_of(), base.view_of()) }
+                else { clone_units(raw_path.view_of()) }
+            }
+            _ => clone_units(raw_path.view_of())
+        }
+        state.reports[ri].report.files.push(WerReportFile {
+            path: units_to_str_lossy(resolved.view_of()), file_type: ftype, flags: fflags
+        })
+    }
+    for idx in 0u64..MAX_STATE_ENTRIES {
+        let .Some(kv_u) = kv.get_view("state[${idx}].key") else { break }
+        if kv_u.len() == 0u64 { break }
+        let key_lc = wide_key_lower(kv_u.view_of())
+        let val_u: Vec<u16> = match kv.get_view("state[${idx}].value") {
+            .Some(v) => clone_units(v.view_of())
+            .None => []
+        }
+        let vv = alloc_guest_wide_z(mut state, val_u.view_of())
+        if vv == 0u64 {
+            let _ = wer_report_close_handle(mut state, h)
+            return .Err(E_OUTOFMEMORY)
+        }
+        if state.reports[ri].report.state_text.remove(key_lc) is .Some(old) {
+            priv_free(mut state, old)
+        }
+        state.reports[ri].report.state_text.insert(key_lc.clone(), vv)
+        state.reports[ri].report.state_text_units.insert(move key_lc, val_u.len() + 1u64)
+    }
+    let consent: u32 = match kv.get_view("consent") {
+        .Some(v) => {
+            match parse_u64_dec_units(v.view_of()) {
+                .Some(c) if c > 0u64 && c < WER_CONSENT_MAX.to_u64() => c.to_u32()
+                _ => WER_CONSENT_NOT_ASKED
+            }
+        }
+        .None => WER_CONSENT_NOT_ASKED
+    }
+    state.reports[ri].report.final_consent = consent
+    if kv.get_view("uploadtime") is .Some(v) {
+        if parse_u64_dec_units(v.view_of()) is .Some(ut) {
+            state.reports[ri].report.upload_time = ut
+        }
+    }
+    if kv.get_view("response.bucketid") is .Some(v) {
+        state.reports[ri].report.bucket_id = units_to_str_lossy(v.view_of())
+    }
+    state.reports[ri].report.store_loaded = true
+    state.reports[ri].report.report_identifier = match kv.get_view("reportidentifier") {
+        .Some(id) if id.len() == 36u64 => units_to_str_strict(id.view_of())
+        _ => .None
+    }
+    state.reports[ri].report.store_location = match store_location {
+        .Some(loc) => .Some(clone_units(loc.view_of()))
+        .None => .None
+    }
+    let rurl_u: Option<Vec<u16>> = match kv.get_view("response.autolaunch") {
+        .Some(v) if v.len() > 0u64 => .Some(clone_units(v.view_of()))
+        _ => match kv.get_view("response.str") {
+            .Some(v) if v.len() > 0u64 => .Some(clone_units(v.view_of()))
+            _ => .None
+        }
+    }
+    if rurl_u is .Some(u) {
+        let va = alloc_guest_wide_z(mut state, u.view_of())
+        if va == 0u64 {
+            let _ = wer_report_close_handle(mut state, h)
+            return .Err(E_OUTOFMEMORY)
+        }
+        state.reports[ri].report.response_url_va = va
+    }
+    state.reports[ri].report.store_type = store_type
+    sec_params_load_from_kv(mut state, ri, kv)
+    .Ok(h)
+}
+
+priv fn delete_report_files(dir: [u16], report_wer: [u16]) -> Result<(), i32> needs { DiagWmi1Host } {
+    let raw = read_guest_wer_file(report_wer)?
+    let kv = parse_wer_kv_bytes(raw.view_of())?
+    if !kv.contains("eventtype") { return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA)) }
+    let allowed: Set<str> = Set.new()
+    for i in 0u64..MAX_REPORT_FILES {
+        if kv.get_view("file[${i}].path") is .Some(p) {
+            let base = extract_basename_units(p.view_of())
+            let _ = allowed.insert(wide_key_lower(base.view_of()))
+        }
+    }
+    let search = join_path_units(dir, [42u16])
+    let found = match DiagWmi1Host.find_files(search.view_of()) {
+        .Ok(v) => v
+        .Err(code) => return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND }))
+    }
+    let files: Vec<Vec<u16>> = []
+    for i in 0u64..found.len() {
+        let name = found[i].name.view_of()
+        if !is_dot_or_dotdot(name) {
+            if (found[i].attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32 {
+                return .Err(E_INVALIDARG)
+            }
+            let key = wide_key_lower(name)
+            if key != "report.wer" {
+                if !allowed.remove(key) { return .Err(E_INVALIDARG) }
+                for c_i in 0u64..name.len() {
+                    if is_forbidden_key_char(name[c_i]) { return .Err(E_INVALIDARG) }
+                }
+                files.push(join_path_units(dir, name))
+            }
+        }
+    }
+    for i in 0u64..files.len() {
+        if DiagWmi1Host.delete_file(files[i].view_of()) is .Err(code) {
+            return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND }))
+        }
+    }
+    if DiagWmi1Host.delete_file(report_wer) is .Err(code) {
+        return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_FILE_NOT_FOUND }))
+    }
+    if DiagWmi1Host.remove_directory(dir) is .Err(code) {
+        return .Err(hresult_from_win32_strict(if code != 0u32 { code } else { ERROR_PATH_NOT_FOUND }))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 12 exported store APIs (`store58.rs` + `archive271.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn werp_open_machine_archive(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    open_machine_store(mut state, "ReportArchive", E_STORE_MACHINE_ARCHIVE, out_va)
+}
+
+priv fn werp_open_machine_queue(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    open_machine_store(mut state, "ReportQueue", E_STORE_MACHINE_QUEUE, out_va)
+}
+
+priv fn werp_open_user_archive(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    open_user_store(mut state, "ReportArchive", E_STORE_USER_ARCHIVE, out_va)
+}
+
+priv fn werp_open_user_queue(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    open_user_store(mut state, "ReportQueue", E_STORE_USER_QUEUE, out_va)
+}
+
+priv fn werp_close_store(mut state: DiagWmi1State, h_store: u64) {
+    if !is_valid_store_ptr(h_store) { return }
+    let .Some(si) = state.store_by_handle.remove(h_store) else { return }
+    if si < state.stores.len() {
+        state.stores[si] = wer_store_slot_empty()
+        state.store_free.push(si)
+    }
+}
+
+priv fn werp_enumerate_store_start(mut state: DiagWmi1State, h_store: u64) -> i32 {
+    let .Some(si) = find_store_slot(state, h_store) else { return E_INVALIDARG }
+    state.stores[si].enum_loaded = false
+    state.stores[si].enum_entries.clear()
+    state.stores[si].enum_index = 0u64
+    S_OK
+}
+
+priv fn werp_enumerate_store_next(mut state: DiagWmi1State, h_store: u64, ph_key: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if !is_valid_store_ptr(h_store) { return E_INVALIDARG }
+    if ph_key != 0u64 && !writable(ph_key, 8u64) { return E_INVALIDARG }
+    let .Some(si) = find_store_slot(state, h_store) else { return E_INVALIDARG }
+    let needs_scan = !state.stores[si].enum_loaded
+    let root = if needs_scan { clone_units(state.stores[si].root_path.view_of()) } else { [] }
+    if ph_key != 0u64 {
+        let hr = set_wer_string_str(mut state, ph_key, "")
+        if hr < 0i32 { return hr }
+    }
+    if needs_scan {
+        let scanned = match scan_store_entries(root.view_of()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let .Some(si2) = find_store_slot(state, h_store) else { return E_INVALIDARG }
+        if !state.stores[si2].enum_loaded {
+            state.stores[si2].enum_entries = move scanned
+            state.stores[si2].enum_loaded = true
+            state.stores[si2].enum_index = 0u64
+        }
+    }
+    let .Some(si3) = find_store_slot(state, h_store) else { return E_INVALIDARG }
+    let idx = state.stores[si3].enum_index
+    if idx >= state.stores[si3].enum_entries.len() {
+        return hresult_from_win32_strict(ERROR_NO_MORE_FILES)
+    }
+    let item = state.stores[si3].enum_entries[idx].clone()
+    state.stores[si3].enum_index = idx + 1u64
+    if ph_key != 0u64 {
+        let hr = set_wer_string_str(mut state, ph_key, item)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn werp_load_report_units(
+    mut state: DiagWmi1State,
+    h_store: u64,
+    key_units: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if key_units.len() == 0u64 { return .Err(E_INVALIDARG) }
+    let wer_path: Vec<u16> = []
+    let store_dir_for_files: Option<Vec<u16>> = .None
+    let store_location: Option<Vec<u16>> = .None
+    let s_type: u32 = 0u32
+    if h_store != 0u64 {
+        if h_store == INVALID_HANDLE_VALUE { return .Err(E_INVALIDARG) }
+        let .Some(si) = find_store_slot(state, h_store) else { return .Err(E_INVALIDARG) }
+        let root = clone_units(state.stores[si].root_path.view_of())
+        s_type = state.stores[si].store_type
+        let rdir = resolve_report_path(root.view_of(), key_units)?
+        let wer_name = str_to_units("Report.wer")
+        wer_path = join_path_units(rdir.view_of(), wer_name.view_of())
+        store_dir_for_files = .Some(clone_units(rdir.view_of()))
+        if s_type == E_STORE_MACHINE_QUEUE || s_type == E_STORE_USER_QUEUE {
+            store_location = .Some(move rdir)
+        }
+    } else {
+        wer_path = clone_units(key_units)
+    }
+    let raw = read_guest_wer_file(wer_path.view_of())?
+    let kv = parse_wer_kv_bytes(raw.view_of())?
+    build_report_from_kv(mut state, kv, store_dir_for_files, store_location, s_type)
+}
+
+priv fn werp_load_report(
+    mut state: DiagWmi1State,
+    h_store: u64,
+    key_va: u64,
+    out_va: u64,
+    flags: u32,
+    lock: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !writable(out_va, 8u64) { return E_INVALIDARG }
+    guest_wr_u64(out_va, 0u64)
+    if flags != 0u32 || lock != FALSE { return E_NOTIMPL }
+    let .Some(key_u) = read_wide_units_z(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    match werp_load_report_units(mut state, h_store, key_u.view_of()) {
+        .Ok(h) => { guest_wr_u64(out_va, h); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn werp_get_store_location(
+    state: DiagWmi1State,
+    h_report: u64,
+    out_path_va: u64,
+    pcch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || !writable(pcch_va, 4u64) { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let loc_u: Vec<u16> = match state.reports[ri].report.store_location {
+        .Some(u) if u.len() > 0u64 => clone_units(u.view_of())
+        _ => return S_FALSE
+    }
+    let needed = low_u32(loc_u.len() + 1u64)
+    let cap = guest_rd_u32(pcch_va)
+    if out_path_va == 0u64 || needed > cap {
+        guest_wr_u32(pcch_va, needed)
+        return hresult_from_win32_strict(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if !writable(out_path_va, needed.to_u64() * 2u64) { return E_INVALIDARG }
+    guest_write_units(out_path_va, loc_u.view_of())
+    guest_wr_u16(out_path_va + loc_u.len() * 2u64, 0u16)
+    S_OK
+}
+
+priv fn werp_get_store_type(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if h_report == 0u64 || !writable(out_va, 4u64) { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let has_loc = match state.reports[ri].report.store_location {
+        .Some(u) => u.len() > 0u64
+        .None => false
+    }
+    if !has_loc { return hresult_from_win32_strict(ERROR_INVALID_STATE) }
+    guest_wr_u32(out_va, state.reports[ri].report.store_type)
+    S_OK
+}
+
+priv fn werp_delete_report(state: DiagWmi1State, h_store: u64, key_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if !is_valid_store_ptr(h_store) { return E_INVALIDARG }
+    let .Some(key_u) = read_wide_units_z(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if key_u.len() == 0u64 { return E_INVALIDARG }
+    let .Some(si) = find_store_slot(state, h_store) else { return E_INVALIDARG }
+    let rdir = match resolve_report_path(state.stores[si].root_path.view_of(), key_u.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    let attrs = DiagWmi1Host.get_file_attributes(rdir.view_of())
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return hresult_from_win32_strict(ERROR_PATH_NOT_FOUND)
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        return hresult_from_win32_strict(ERROR_PATH_NOT_FOUND)
+    }
+    let wer_path = join_path_units(rdir.view_of(), str_to_units("Report.wer").view_of())
+    if DiagWmi1Host.get_file_attributes(wer_path.view_of()) == INVALID_FILE_ATTRIBUTES {
+        return hresult_from_win32_strict(ERROR_FILE_NOT_FOUND)
+    }
+    match delete_report_files(rdir.view_of(), wer_path.view_of()) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn werp_get_text_from_report(
+    state: DiagWmi1State,
+    h_report: u64,
+    key_va: u64,
+    out_val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if out_val_va != 0u64 && !writable(out_val_va, 8u64) { return E_INVALIDARG }
+    if h_report == 0u64 { return E_INVALIDARG }
+    let .Some(key_u) = read_wide_units_z(key_va, MAX_CSTRING_LEN + 1u64) else { return E_INVALIDARG }
+    let key_lc = wide_key_lower(key_u.view_of())
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    let .Some(val_va) = state.reports[ri].report.state_text.lookup(key_lc) else {
+        return hresult_from_win32_strict(ERROR_NOT_FOUND)
+    }
+    if out_val_va != 0u64 { guest_wr_u64(out_val_va, val_va) }
+    S_OK
+}

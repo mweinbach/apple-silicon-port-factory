@@ -1,0 +1,1494 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbgeng.rs, wer.rs, and wer/*.rs
+// (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Unit and mock-host integration tests for `win32_t3_diag_wmi_1` (slot `0xB0`).
+namespace win32_t3_diag_wmi_1
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, bytes)
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok()
+    }
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { guest_wr_u8(va + i, s.byte(i)) }
+    guest_wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_rd_cstr(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_b {
+        let c = guest_rd_u8(va + i)
+        if c == 0u8 { break }
+        b.push_byte(c)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_units(s)
+    for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
+    guest_wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let raw: Vec<u16> = []
+    for i in 0u64..max_u {
+        let u = guest_rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        raw.push(u)
+    }
+    units_to_str_lossy(raw.view_of())
+}
+
+priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(va, g.data1)
+    guest_wr_u16(va + 4u64, g.data2)
+    guest_wr_u16(va + 6u64, g.data3)
+    for i in 0u64..8u64 { guest_wr_u8(va + 8u64 + i, g.data4[i]) }
+}
+
+priv fn t_utf16le_bom(s: str) -> Vec<u8> {
+    let u = str_to_units(s)
+    let out: Vec<u8> = [0xFFu8, 0xFEu8]
+    for i in 0u64..u.len() {
+        out.push((u[i] & 0xFFu16).to_u8())
+        out.push((u[i] >> 8u16).to_u8())
+    }
+    move out
+}
+
+priv fn t_decode_utf16le(b: [u8]) -> str {
+    let start: u64 = if b.len() >= 2u64 && b[0] == 0xFFu8 && b[1] == 0xFEu8 { 2u64 } else { 0u64 }
+    let u: Vec<u16> = []
+    let i = start
+    while i + 1u64 < b.len() {
+        u.push(b[i].to_u16() | (b[i + 1u64].to_u16() << 8u16))
+        i += 2u64
+    }
+    units_to_str_lossy(u.view_of())
+}
+
+priv fn t_dword_bytes(v: u32) -> Vec<u8> {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn t_wstr_bytes(s: str) -> Vec<u8> {
+    let u = str_to_units(s)
+    let out: Vec<u8> = []
+    for i in 0u64..u.len() {
+        out.push((u[i] & 0xFFu16).to_u8())
+        out.push((u[i] >> 8u16).to_u8())
+    }
+    out.push(0u8)
+    out.push(0u8)
+    move out
+}
+
+priv fn t_norm(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 47u8 { b.push_byte(92u8) }
+        else if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) }
+        else { b.push_byte(c) }
+    }
+    let out = (try b.to_str()).ok() ?? ""
+    let end = out.len()
+    while end > 3u64 && out.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    out[0u64..end].clone()
+}
+
+priv fn t_reg_key(root: u64, sub: str) -> str {
+    let pfx = if root == HKEY_CURRENT_USER { "hkcu" } else { "hklm" }
+    let ns = t_norm(sub)
+    if ns.is_empty() { pfx } else { "${pfx}\\${ns}" }
+}
+
+priv fn t_reg_val_key(full_key: str, name: str) -> str {
+    "${t_norm(full_key)}::${t_norm(name)}"
+}
+
+priv fn t_parent_dir(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == 92u8 {
+            return if i == 2u64 { p[0u64..3u64].clone() } else { p[0u64..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn t_base_name(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == 92u8 { return p[i + 1u64..p.len()].clone() }
+    }
+    p.clone()
+}
+
+priv fn t_call(
+    mut state: DiagWmi1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut state, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_hr(
+    mut state: DiagWmi1State,
+    dll: str,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    st: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    low_u32(t_call(mut state, dll, name, Win64Args.from_regs(rcx, rdx, r8, r9, st))).cast_signed()
+}
+
+priv fn t_vcall(
+    mut state: DiagWmi1State,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    st: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let vtbl = guest_rd_u64_raw(obj)
+    let fn_va = guest_rd_u64_raw(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, a1, a2, a3, st)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_vhr(
+    mut state: DiagWmi1State,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    st: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    low_u32(t_vcall(mut state, obj, slot, a1, a2, a3, st)).cast_signed()
+}
+
+priv fn t_create_report(
+    mut state: DiagWmi1State,
+    mem: u64,
+    event_name: str,
+    rep_type: u32,
+    info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    t_wr_wstr(mem, event_name)
+    let out = mem + 0x1F00u64
+    let hr = wer_report_create(mut state, mem, rep_type, info_va, out)
+    assert hr == S_OK
+    let h = guest_rd_u64_raw(out)
+    assert h != 0u64
+    h
+}
+
+priv const T_FN_BASE: u64 = 0x7000_0000_0002_0000u64
+priv const T_FN_ADDREF: u64 = 0x7000_0000_0002_0010u64
+priv const T_FN_RELEASE: u64 = 0x7000_0000_0002_0020u64
+priv const T_FN_WER_CB: u64 = 0x7000_0000_0002_0030u64
+priv const T_FN_END: u64 = 0x7000_0000_0002_1000u64
+priv const T_WP_DEFDLG: u64 = 0x7000_0000_0003_0001u64
+priv const T_WP_STATIC: u64 = 0x7000_0000_0003_0002u64
+priv const T_WP_BUTTON: u64 = 0x7000_0000_0003_0003u64
+
+@derive(Eq, Show)
+priv struct MockFileEntry {
+    orig_name: str
+    data: Vec<u8>
+    attrs: u32
+    ctime: u64
+}
+
+@derive(Eq, Show)
+priv struct MockDirEntry {
+    orig_name: str
+    attrs: u32
+    ctime: u64
+}
+
+priv struct MockState {
+    pid: u32
+    tid: u32
+    unix_secs: u32
+    loaded: Vec<LoadedModuleInfo>
+    addref_cnt: u32
+    release_cnt: u32
+    cb_gen: u64
+    cb_events: Vec<u32>
+    cb_mark_handled: bool
+    recovered_cnt: u32
+    last_exc_code: u32
+
+    reg_keys: Set<str>
+    reg_vals: Map<str, RegValue>
+    next_hkey: u64
+    open_hkeys: Map<u64, str>
+
+    dirs: Map<str, MockDirEntry>
+    files: Map<str, MockFileEntry>
+    next_fh: u64
+    open_files: Map<u64, str>
+    fail_copy_contains: str
+    next_stamp: u64
+    owned_stamps: Map<str, u64>
+    removed_owned_cnt: u32
+    probe_child_err: Map<str, u32>
+    cwd: str
+
+    signaled_events: Set<u64>
+    valid_tokens: Set<u64>
+    closed_handles: Vec<u64>
+    next_lock: u64
+    active_mutexes: Set<str>
+    lock_names: Map<u64, str>
+    mutex_acquires: u32
+
+    valid_resp_files: Set<u64>
+    resp_written: Map<u64, Vec<u8>>
+    http_status: u32
+    http_body: Vec<u8>
+    last_http_body: Vec<u8>
+    http_cancel_on_req: bool
+    cancelled_cids: Set<u64>
+
+    sdb_attrs: Map<str, Vec<SdbAttr>>
+
+    interactive_gui: bool
+    has_modal_driver: bool
+    dialog_return: i64
+    windows: Map<u64, WindowInfo>
+    dlg_items: Map<u64, u64>
+    ended_dlgs: Vec<(u64, i64)>
+}
+
+priv fn mock_new() -> MockState {
+    let dirs: Map<str, MockDirEntry> = Map.new()
+    dirs.insert("c:\\", MockDirEntry { orig_name: "", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata", MockDirEntry { orig_name: "ProgramData", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata\\microsoft", MockDirEntry { orig_name: "Microsoft", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata\\microsoft\\windows", MockDirEntry { orig_name: "Windows", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata\\microsoft\\windows\\wer", MockDirEntry { orig_name: "WER", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata\\microsoft\\windows\\wer\\reportqueue", MockDirEntry { orig_name: "ReportQueue", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\programdata\\microsoft\\windows\\wer\\reportarchive", MockDirEntry { orig_name: "ReportArchive", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\users\\test\\appdata\\local", MockDirEntry { orig_name: "Local", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\users\\test\\appdata\\local\\microsoft\\windows\\wer\\reportarchive", MockDirEntry { orig_name: "ReportArchive", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\users\\test\\appdata\\local\\microsoft\\windows\\wer\\reportqueue", MockDirEntry { orig_name: "ReportQueue", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\temp", MockDirEntry { orig_name: "Temp", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    dirs.insert("c:\\windows\\system32", MockDirEntry { orig_name: "System32", attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 1u64 })
+    MockState {
+        pid: 4242u32, tid: 77u32, unix_secs: 1700000000u32, loaded: [],
+        addref_cnt: 0u32, release_cnt: 0u32, cb_gen: 1u64, cb_events: [],
+        cb_mark_handled: false, recovered_cnt: 0u32, last_exc_code: 0u32,
+        reg_keys: Set.new(), reg_vals: Map.new(), next_hkey: 0x100u64, open_hkeys: Map.new(),
+        dirs: move dirs, files: Map.new(), next_fh: 0x200u64, open_files: Map.new(),
+        fail_copy_contains: "", next_stamp: 10u64, owned_stamps: Map.new(),
+        removed_owned_cnt: 0u32, probe_child_err: Map.new(), cwd: "C:\\App",
+        signaled_events: Set.new(), valid_tokens: Set.new(), closed_handles: [],
+        next_lock: 0x300u64, active_mutexes: Set.new(), lock_names: Map.new(), mutex_acquires: 0u32,
+        valid_resp_files: Set.new(), resp_written: Map.new(), http_status: 200u32,
+        http_body: [], last_http_body: [], http_cancel_on_req: false, cancelled_cids: Set.new(),
+        sdb_attrs: Map.new(),
+        interactive_gui: false, has_modal_driver: false, dialog_return: -1i64,
+        windows: Map.new(), dlg_items: Map.new(), ended_dlgs: [],
+    }
+}
+
+priv fn mock_add_dir(mut m: MockState, path: str, ctime: u64, attrs: u32) {
+    m.dirs.insert(t_norm(path), MockDirEntry { orig_name: t_base_name(path), attrs, ctime })
+}
+
+priv fn mock_add_file(mut m: MockState, path: str, data: Vec<u8>, ctime: u64, attrs: u32) {
+    m.files.insert(t_norm(path), MockFileEntry { orig_name: t_base_name(path), data: data.clone(), attrs, ctime })
+}
+
+priv fn mock_set_reg_dword(mut m: MockState, root: u64, sub: str, name: str, val: u32) {
+    let fk = t_reg_key(root, sub)
+    let _ = m.reg_keys.insert(fk.clone())
+    m.reg_vals.insert(t_reg_val_key(fk, name), RegValue { val_type: REG_DWORD, data: t_dword_bytes(val) })
+}
+
+priv fn mock_set_reg_sz(mut m: MockState, root: u64, sub: str, name: str, val: str) {
+    let fk = t_reg_key(root, sub)
+    let _ = m.reg_keys.insert(fk.clone())
+    m.reg_vals.insert(t_reg_val_key(fk, name), RegValue { val_type: REG_SZ, data: t_wstr_bytes(val) })
+}
+
+priv fn t_dlg_key(hdlg: u64, id: i32) -> u64 {
+    (hdlg << 16u64) ^ id.cast_unsigned().to_u64()
+}
+
+priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): DiagWmi1Host
+    needs { port_guest_mem.GuestMemSys }
+{
+    defer release_mock(move sh)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn valid_callback(fn_va: u64) -> bool { fn_va >= T_FN_BASE && fn_va < T_FN_END }
+    fn callback_generation(_fn_va: u64) -> Option<u64> {
+        .Some(std.sync.Shared.with_mutex(sh) { mut m => m.cb_gen })
+    }
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if fn_va == T_FN_ADDREF { m.addref_cnt += 1u32; return .Some(m.addref_cnt.to_u64()) }
+            if fn_va == T_FN_RELEASE { m.release_cnt += 1u32; return .Some(0u64) }
+            if fn_va == T_FN_WER_CB && args.len() >= 2u64 {
+                let data_va = args[1u64]
+                let ev = guest_rd_u32(data_va + 0x08u64)
+                m.cb_events.push(ev)
+                if m.cb_mark_handled {
+                    guest_wr_u32(data_va + 0x20u64, 1u32)
+                }
+                return .Some(0u64)
+            }
+            .Some(0u64)
+        }
+    }
+    fn safe_read(addr: u64, len: u32) -> Option<Vec<u8>> {
+        if !is_valid_guest_span(addr, len.to_u64()) { return .None }
+        .Some(guest_read_bytes(addr, len.to_u64()))
+    }
+    fn safe_write(addr: u64, data: [u8]) -> bool {
+        if !is_valid_guest_span(addr, data.len()) { return false }
+        guest_write_bytes(addr, data)
+        true
+    }
+    fn capture_output_watch(addr: u64, len: u64) -> Option<u64> {
+        if addr != 0u64 && is_valid_guest_span(addr, len) { .Some(1u64) } else { .None }
+    }
+    fn is_output_watch_live(_token: u64) -> bool { true }
+    fn release_output_watch(_token: u64) {}
+
+    fn current_pid() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.pid } }
+    fn current_tid() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.tid } }
+    fn is_self_process(handle: u64) -> bool { handle == CURRENT_PROCESS_HANDLE }
+    fn num_cpus() -> u32 { 8u32 }
+    fn unix_time_secs() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.unix_secs } }
+    fn loaded_modules() -> Vec<LoadedModuleInfo> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let out: Vec<LoadedModuleInfo> = []
+            for i in 0u64..m.loaded.len() {
+                out.push(LoadedModuleInfo {
+                    base: m.loaded[i].base, size: m.loaded[i].size, image_name: m.loaded[i].image_name.clone()
+                })
+            }
+            move out
+        }
+    }
+    fn recover_submitted_application(_has_exc: bool, exc_code: u32) {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.recovered_cnt += 1u32
+            m.last_exc_code = exc_code
+        }
+    }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32) -> Result<u64, u32> {
+        let fk = t_reg_key(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.reg_keys.contains(fk) { return .Err(ERROR_FILE_NOT_FOUND) }
+            let h = m.next_hkey
+            m.next_hkey += 4u64
+            m.open_hkeys.insert(h, move fk)
+            .Ok(h)
+        }
+    }
+    fn reg_create_key(root: u64, subkey: str, _options: u32, _access: u32) -> Result<u64, u32> {
+        let fk = t_reg_key(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.reg_keys.insert(fk.clone())
+            let h = m.next_hkey
+            m.next_hkey += 4u64
+            m.open_hkeys.insert(h, move fk)
+            .Ok(h)
+        }
+    }
+    fn reg_close_key(hkey: u64) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m => let _ = m.open_hkeys.remove(hkey) }
+        ERROR_SUCCESS
+    }
+    fn reg_query_value(hkey: u64, name: [u16]) -> Option<RegValue> {
+        let nm = units_to_str_lossy(name)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(fk) = m.open_hkeys.lookup(hkey) else { return .None }
+            m.reg_vals.lookup(t_reg_val_key(fk, nm))
+        }
+    }
+    fn reg_get_value_dword(root: u64, subkey: str, name: str, _flags: u32) -> Option<u32> {
+        let fk = t_reg_key(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(rv) = m.reg_vals.lookup(t_reg_val_key(fk, name)) else { return .None }
+            if rv.val_type != REG_DWORD || rv.data.len() < 4u64 { return .None }
+            .Some(read_u32_le_slice(rv.data.view_of(), 0u64))
+        }
+    }
+    fn reg_set_dword(hkey: u64, name: str, value: u32) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(fk) = m.open_hkeys.lookup(hkey) else { return ERROR_INVALID_HANDLE }
+            m.reg_vals.insert(t_reg_val_key(fk, name), RegValue { val_type: REG_DWORD, data: t_dword_bytes(value) })
+            ERROR_SUCCESS
+        }
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(fk) = m.open_hkeys.lookup(hkey) else { return ERROR_INVALID_HANDLE }
+            if m.reg_vals.remove(t_reg_val_key(fk, name)).is_some() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_delete_key(root: u64, subkey: str) -> u32 {
+        let fk = t_reg_key(root, subkey)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.reg_keys.remove(fk) { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_machine_value(subkey: str, name: str) -> Result<Option<RegValue>, u32> {
+        let fk = t_reg_key(HKEY_LOCAL_MACHINE, subkey)
+        .Ok(std.sync.Shared.with_mutex(sh) { mut m => m.reg_vals.lookup(t_reg_val_key(fk, name)) })
+    }
+
+    fn sh_get_known_folder_path(_fid: port_bytes.Guid, _flags: u32) -> Result<Vec<u16>, i32> {
+        .Ok(str_to_units("C:\\Users\\Test\\AppData\\Local"))
+    }
+    fn expand_env_strings(raw: [u16]) -> Result<Vec<u16>, u32> {
+        let s = units_to_str_lossy(raw).replace("%ALLUSERSPROFILE%", "C:\\ProgramData")
+        .Ok(str_to_units(s))
+    }
+    fn get_env(name: str) -> Option<str> {
+        if eq_ascii_ci(name, "ALLUSERSPROFILE") { .Some("C:\\ProgramData") } else { .None }
+    }
+    fn get_system_dir() -> Option<Vec<u16>> { .Some(str_to_units("C:\\Windows\\System32")) }
+    fn get_current_dir() -> Option<Vec<u16>> {
+        .Some(str_to_units(std.sync.Shared.with_mutex(sh) { mut m => m.cwd.clone() }))
+    }
+    fn get_temp_path() -> Option<Vec<u16>> { .Some(str_to_units("C:\\Temp\\")) }
+    fn get_full_path_name(raw: [u16]) -> Result<Vec<u16>, u32> {
+        let s = units_to_str_lossy(raw)
+        if s.len() >= 2u64 && s.byte(1u64) == 58u8 { .Ok(str_to_units(s.replace("/", "\\"))) }
+        else { .Ok(str_to_units("C:\\App\\${s}")) }
+    }
+    fn get_long_path_name(raw: [u16]) -> Option<Vec<u16>> { .Some(clone_units(raw)) }
+    fn get_drive_type(_root: [u16]) -> u32 { 3u32 }
+    fn fixed_mount_root(path: str) -> Option<str> {
+        if path.len() >= 3u64 && path.byte(1u64) == 58u8 { .Some("C:\\") } else { .None }
+    }
+    fn guest_dos_target(path: str) -> str { path.clone() }
+
+    fn get_file_attributes(path: [u16]) -> u32 {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.dirs.lookup(np) is .Some(d) { return d.attrs }
+            if m.files.lookup(np) is .Some(f) { return f.attrs }
+            INVALID_FILE_ATTRIBUTES
+        }
+    }
+    fn create_directory(path: [u16]) -> Result<(), u32> {
+        let orig = units_to_str_lossy(path)
+        let np = t_norm(orig)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.dirs.contains(np) || m.files.contains(np) { return .Err(ERROR_ALREADY_EXISTS) }
+            let par = t_parent_dir(np)
+            if !par.is_empty() && !m.dirs.contains(par) { return .Err(ERROR_PATH_NOT_FOUND) }
+            m.dirs.insert(move np, MockDirEntry { orig_name: t_base_name(orig), attrs: FILE_ATTRIBUTE_DIRECTORY, ctime: 100u64 })
+            .Ok(())
+        }
+    }
+    fn remove_directory(path: [u16]) -> Result<(), u32> {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.dirs.contains(np) { return .Err(ERROR_PATH_NOT_FOUND) }
+            let pfx = "${np}\\"
+            let fkeys = m.files.keys_view()
+            for i in 0u64..fkeys.len() { if fkeys[i].starts_with(pfx) { return .Err(ERROR_DIR_NOT_EMPTY) } }
+            let dkeys = m.dirs.keys_view()
+            for i in 0u64..dkeys.len() { if dkeys[i].starts_with(pfx) { return .Err(ERROR_DIR_NOT_EMPTY) } }
+            let _ = m.dirs.remove(np)
+            .Ok(())
+        }
+    }
+    fn delete_file(path: [u16]) -> Result<(), u32> {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.remove(np).is_some() { .Ok(()) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+    }
+    fn copy_file(src: [u16], dst: [u16], fail_if_exists: bool) -> Result<(), u32> {
+        let ns = t_norm(units_to_str_lossy(src))
+        let orig_d = units_to_str_lossy(dst)
+        let nd = t_norm(orig_d)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.fail_copy_contains.is_empty() && ns.contains(m.fail_copy_contains) {
+                return .Err(ERROR_DISK_FULL)
+            }
+            if fail_if_exists && m.files.contains(nd) { return .Err(ERROR_FILE_EXISTS) }
+            let .Some(sf) = m.files.lookup(ns) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            m.files.insert(move nd, MockFileEntry { orig_name: t_base_name(orig_d), data: sf.data, attrs: 0x20u32, ctime: 100u64 })
+            .Ok(())
+        }
+    }
+    fn move_file(src: [u16], dst: [u16]) -> Result<(), u32> {
+        let ns = t_norm(units_to_str_lossy(src))
+        let orig_d = units_to_str_lossy(dst)
+        let nd = t_norm(orig_d)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(sf) = m.files.remove(ns) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            m.files.insert(move nd, MockFileEntry { orig_name: t_base_name(orig_d), data: sf.data, attrs: sf.attrs, ctime: sf.ctime })
+            .Ok(())
+        }
+    }
+    fn create_file_new_rw(path: [u16], _share: u32) -> Result<u64, u32> {
+        let orig = units_to_str_lossy(path)
+        let np = t_norm(orig)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.contains(np) { return .Err(ERROR_FILE_EXISTS) }
+            m.files.insert(np.clone(), MockFileEntry { orig_name: t_base_name(orig), data: [], attrs: 0x20u32, ctime: 100u64 })
+            let fh = m.next_fh
+            m.next_fh += 4u64
+            m.open_files.insert(fh, move np)
+            .Ok(fh)
+        }
+    }
+    fn write_file_handle(handle: u64, data: [u8]) -> Result<u32, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(np) = m.open_files.lookup(handle) else { return .Err(ERROR_INVALID_HANDLE) }
+            let .Some(f) = m.files.lookup(np) else { return .Err(ERROR_INVALID_HANDLE) }
+            for i in 0u64..data.len() { f.data.push(data[i]) }
+            m.files.insert(move np, move f)
+            .Ok(data.len().to_u32())
+        }
+    }
+    fn read_file_all(path: [u16], max_bytes: u64) -> Result<Vec<u8>, u32> {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(f) = m.files.lookup(np) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            if f.data.len() > max_bytes { return .Err(ERROR_INVALID_DATA) }
+            .Ok(f.data)
+        }
+    }
+    fn probe_delete_access(path: [u16]) -> Result<(), u32> {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.contains(np) || m.dirs.contains(np) { .Ok(()) } else { .Err(ERROR_FILE_NOT_FOUND) }
+        }
+    }
+    fn probe_read_access(path: [u16]) -> bool {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m => m.files.contains(np) }
+    }
+    fn find_files(pattern: [u16]) -> Result<Vec<FindEntry>, u32> {
+        let ps = t_norm(units_to_str_lossy(pattern))
+        let dir = if ps.ends_with("\\*") { ps[0u64..ps.len() - 2u64].clone() } else { t_parent_dir(ps) }
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if !m.dirs.contains(dir) { return .Err(ERROR_PATH_NOT_FOUND) }
+            let out: Vec<FindEntry> = []
+            let dkeys = m.dirs.keys_view()
+            for i in 0u64..dkeys.len() {
+                if dkeys[i] != dir && t_parent_dir(dkeys[i]) == dir {
+                    if m.dirs.lookup(dkeys[i]) is .Some(d) {
+                        out.push(FindEntry { attrs: d.attrs, creation_time: d.ctime, name: str_to_units(d.orig_name) })
+                    }
+                }
+            }
+            let fkeys = m.files.keys_view()
+            for i in 0u64..fkeys.len() {
+                if t_parent_dir(fkeys[i]) == dir {
+                    if m.files.lookup(fkeys[i]) is .Some(f) {
+                        out.push(FindEntry { attrs: f.attrs, creation_time: f.ctime, name: str_to_units(f.orig_name) })
+                    }
+                }
+            }
+            .Ok(move out)
+        }
+    }
+    fn probe_dir_child(dir: str, child: str) -> u32 {
+        let k = "${t_norm(dir)}\\${t_norm(child)}"
+        std.sync.Shared.with_mutex(sh) { mut m => m.probe_child_err.lookup(k) ?? 0u32 }
+    }
+    fn read_fixed_report_wer(dir: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        let np = "${t_norm(dir)}\\report.wer"
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let .Some(f) = m.files.lookup(np) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            if f.data.len() > max_bytes { return .Err(ERROR_INVALID_DATA) }
+            .Ok(f.data)
+        }
+    }
+    fn create_owned_report_copy(_dst_dir: str, src_wer: [u16], dst_wer: [u16]) -> Result<Option<u64>, u32> {
+        let ns = t_norm(units_to_str_lossy(src_wer))
+        let orig_d = units_to_str_lossy(dst_wer)
+        let nd = t_norm(orig_d)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.files.contains(nd) { return .Err(ERROR_FILE_EXISTS) }
+            let .Some(sf) = m.files.lookup(ns) else { return .Err(ERROR_FILE_NOT_FOUND) }
+            m.files.insert(nd.clone(), MockFileEntry { orig_name: t_base_name(orig_d), data: sf.data, attrs: 0x20u32, ctime: 100u64 })
+            let st = m.next_stamp
+            m.next_stamp += 1u64
+            m.owned_stamps.insert(move nd, st)
+            .Ok(.Some(st))
+        }
+    }
+    fn remove_owned_report(report_path: str, stamp: u64) -> bool {
+        let np = t_norm(report_path)
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.owned_stamps.lookup(np) != .Some(stamp) { return false }
+            let _ = m.owned_stamps.remove(np)
+            let _ = m.files.remove(np)
+            let _ = m.dirs.remove(t_parent_dir(np))
+            m.removed_owned_cnt += 1u32
+            true
+        }
+    }
+
+    fn wait_event_signaled(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.signaled_events.contains(handle) }
+    }
+    fn validate_token_handle(handle: u64) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.valid_tokens.contains(handle) { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+        }
+    }
+    fn duplicate_handle_self(handle: u64) -> Result<u64, u32> { .Ok(handle + 0x1000u64) }
+    fn close_handle(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let _ = m.open_files.remove(handle)
+            m.closed_handles.push(handle)
+        }
+        true
+    }
+    fn acquire_named_mutex(name: str, _owner_tid: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.active_mutexes.contains(name) { return .Err(ERROR_SHARING_VIOLATION) }
+            let _ = m.active_mutexes.insert(name.clone())
+            let lh = m.next_lock
+            m.next_lock += 4u64
+            m.lock_names.insert(lh, name.clone())
+            m.mutex_acquires += 1u32
+            .Ok(lh)
+        }
+    }
+    fn release_named_mutex(lock_handle: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.lock_names.remove(lock_handle) is .Some(nm) {
+                let _ = m.active_mutexes.remove(nm)
+            }
+        }
+    }
+
+    fn validate_response_file(output_handle: u64) -> Result<(), u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            if m.valid_resp_files.contains(output_handle) { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+        }
+    }
+    fn write_response_file(output_handle: u64, data: [u8]) -> Result<u32, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            let cur = m.resp_written.lookup(output_handle) ?? []
+            for i in 0u64..data.len() { cur.push(data[i]) }
+            m.resp_written.insert(output_handle, move cur)
+            .Ok(data.len().to_u32())
+        }
+    }
+    fn local_http_request(_url: str, _has_body: bool, body: [u8], cancel_id: u64) -> Result<HttpResponse, u32> {
+        std.sync.Shared.with_mutex(sh) { mut m =>
+            m.last_http_body = body.to_vec()
+            if m.http_cancel_on_req { let _ = m.cancelled_cids.insert(cancel_id) }
+            .Ok(HttpResponse { status: m.http_status, body: m.http_body.clone() })
+        }
+    }
+    fn signal_response_cancel(cancel_id: u64) {
+        std.sync.Shared.with_mutex(sh) { mut m => let _ = m.cancelled_cids.insert(cancel_id) }
+    }
+    fn is_response_cancelled(cancel_id: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.cancelled_cids.contains(cancel_id) }
+    }
+
+    fn sdb_get_file_attributes(path: [u16]) -> Option<Vec<SdbAttr>> {
+        let np = t_norm(units_to_str_lossy(path))
+        std.sync.Shared.with_mutex(sh) { mut m => m.sdb_attrs.lookup(np) }
+    }
+
+    fn is_interactive_gui() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.interactive_gui } }
+    fn has_modal_driver() -> bool { std.sync.Shared.with_mutex(sh) { mut m => m.has_modal_driver } }
+    fn get_window_info(hwnd: u64) -> Option<WindowInfo> {
+        std.sync.Shared.with_mutex(sh) { mut m => m.windows.lookup(hwnd) }
+    }
+    fn is_window_enabled(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.windows.contains(hwnd) }
+    }
+    fn is_typed_wndproc(wp: u64) -> bool { wp == T_WP_DEFDLG || wp == T_WP_STATIC || wp == T_WP_BUTTON }
+    fn is_system_wndproc(wp: u64, kind: SystemWndProcKind) -> bool {
+        match kind {
+            .DefDlgW => wp == T_WP_DEFDLG
+            .Static => wp == T_WP_STATIC
+            .Button => wp == T_WP_BUTTON
+        }
+    }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { true }
+    fn get_window_rect(_hwnd: u64) -> Option<WinRect> {
+        .Some(WinRect { left: 100i32, top: 200i32, right: 500i32, bottom: 600i32 })
+    }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { true }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(hdlg: u64, id: i32) -> u64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.dlg_items.lookup(t_dlg_key(hdlg, id)) ?? 0u64 }
+    }
+    fn end_dialog(hdlg: u64, result: i64) -> bool {
+        std.sync.Shared.with_mutex(sh) { mut m => m.ended_dlgs.push((hdlg, result)) }
+        true
+    }
+    fn dialog_box_indirect_param_w(_owner: u64, _tmpl: [u8], _dp: u64, _ip: u64) -> i64 {
+        std.sync.Shared.with_mutex(sh) { mut m => m.dialog_return }
+    }
+}
+
+priv fn t_check_sorted(names: [str]) {
+    for i in 0u64..names.len() {
+        assert !names[i].starts_with("#")
+        if i + 1u64 < names.len() { assert cmp_ascii(names[i], names[i + 1u64]) < 0i32 }
+    }
+}
+
+test "slot 0xB0 export catalog, registration, preservation, and destroy lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert ABI_VERSION == 1u32
+        assert DLL_COUNT == 2u64
+        assert DISPATCH_BASE == 0xFFFF_4000_B000_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_BAND_END == 0xFFFF_4000_B100_0000u64
+        assert DBGENG_EXPORT_COUNT == 4u64
+        assert WER_EXPORT_COUNT == 78u64
+        assert EXPORT_COUNT == 82u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert ORDINAL_COUNT == 0u64
+        assert FORWARD_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + 82u64 * 16u64
+        assert COM_VTABLE_BASE >= DISPATCH_END
+        assert COM_VTABLE_END <= DISPATCH_BAND_END
+        assert NEW_BUILTIN_DLL_NAMES.len() == 1u64 && NEW_BUILTIN_DLL_NAMES[0u64] == DLL_DBGENG
+        assert forward_exports().is_empty()
+        assert ordinal_exports().is_empty()
+
+        t_check_sorted(DBGENG_EXPORT_NAMES)
+        t_check_sorted(WER_EXPORT_NAMES)
+        for i in 0u64..EXPORT_COUNT {
+            let id = low_u32(i)
+            let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+            let .Some(nm) = export_name_by_id(id) else { assert false; return }
+            assert export_id_by_name(dll, nm) == .Some(id)
+            assert export_va_by_id(id) == .Some(DISPATCH_BASE + i * 16u64)
+            assert export_token(id) == .Some(DISPATCH_BASE + i * 16u64)
+            assert ordinal_for_id(id).is_none()
+            assert !export_uses_xmm(id)
+            assert is_dispatch_va(DISPATCH_BASE + i * 16u64)
+            assert !is_dispatch_va(DISPATCH_BASE + i * 16u64 + 8u64)
+        }
+        assert export_name_by_id(82u32).is_none()
+        assert is_com_vtable_va(com_vtable_token(0u64))
+        assert is_com_vtable_va(com_vtable_token(VT_UPSELL_DLG_PROC))
+        assert !is_com_vtable_va(com_vtable_token(COM_VTABLE_COUNT))
+
+        // Zero overlap with win32-system-misc 5 wer exports & omitted non-impl TSV rows.
+        let excluded_wer: [str; 11] = [
+            "WerReportAddDump", "WerReportCloseHandle", "WerReportCreate",
+            "WerReportSetParameter", "WerReportSubmit",
+            "WerpCreateMachineStore", "WerpIsTransportAvailable", "WerpRestartApplication",
+            "WerpShowNXNotification", "WerpShowSecondLevelConsent", "WerpSvcReportFromMachineQueue",
+        ]
+        for i in 0u64..11u64 { assert export_id_by_name(DLL_WER, excluded_wer[i]).is_none() }
+        assert export_id_by_name(DLL_DBGENG, "DebugExtensionInitialize").is_none()
+        assert export_id_by_ordinal(DLL_DBGENG, 327u16).is_none()
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+        let st = register_exports(mut reg)
+        assert st.fn_added == 82u64 && st.data_added == 0u64 && st.ord_added == 0u64 && st.skipped_existing == 0u64
+
+        // Preserve concrete direct FnPtr/DataPtr; upgrade WineStub/Forward.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export(DLL_DBGENG, .Name("DebugCreate"), .FnPtr(0x1111u64))
+        reg2.register_export(DLL_WER, .Name("WerGetFlags"), .DataPtr(0x2222u64))
+        reg2.register_export(DLL_WER, .Name("WerSetFlags"), .WineStub { module: DLL_WER, key: .Name("WerSetFlags"), syscall: false })
+        reg2.register_export(DLL_WER, .Name("WerUnattendedSetup"), .Forward { dll: "kernel32.dll", key: .Name("Fake") })
+        let state = new()
+        assert data_exports(state).is_empty()
+        let s2 = register_all(state, mut reg2)
+        assert s2.fn_added == 80u64 && s2.skipped_existing == 2u64
+        let .Ok(r_fn) = (try reg2.resolve_detailed(DLL_DBGENG, .Name("DebugCreate"))) else { assert false; return }
+        assert r_fn.target == .FnPtr(0x1111u64)
+        let .Ok(r_data) = (try reg2.resolve_detailed(DLL_WER, .Name("WerGetFlags"))) else { assert false; return }
+        assert r_data.target == .DataPtr(0x2222u64)
+        let .Ok(r_ws) = (try reg2.resolve_detailed(DLL_WER, .Name("WerSetFlags"))) else { assert false; return }
+        assert r_ws.target is .FnPtr(_)
+        let .Ok(r_fw) = (try reg2.resolve_detailed(DLL_WER, .Name("WerUnattendedSetup"))) else { assert false; return }
+        assert r_fw.target is .FnPtr(_)
+
+        assert dispatch_va(mut state, DISPATCH_BASE - 16u64, Win64Args.default()).is_none()
+        assert dispatch_va(mut state, DISPATCH_BASE + 4u64, Win64Args.default()).is_none()
+        let ctx = win32_abi_core.Context.zeroed()
+        assert dispatch_context(mut state, DISPATCH_BASE + 2u64 * 16u64, ctx) == .Some(hr_ret(E_POINTER))
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args.default()).is_none()
+        assert dispatch_by_id(mut state, 0u32, Win64Args.default()).is_none()
+        assert dispatch_by_name(mut state, DLL_DBGENG, "DebugCreate", Win64Args.default()).is_none()
+    }
+}
+
+test "dbgeng connect, create, QI, callbacks, attach, VM R/W, modules, and options" {
+    provide { port_guest_mem.GuestMemSys } {
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let pe = mem + 0x2000u64
+        guest_wr_u16(pe, 0x5A4Du16)
+        guest_wr_u32(pe + 0x3Cu64, 0x80u32)
+        guest_wr_u32(pe + 0x80u64, 0x0000_4550u32)
+        guest_wr_u16(pe + 0x84u64, 0x8664u16)
+        guest_wr_u32(pe + 0x88u64, 0x1122_3344u32)
+        guest_wr_u32(pe + 0xD8u64, 0x5566_7788u32)
+        std.sync.Shared.with_mutex(shv) { mut m =>
+            m.loaded.push(LoadedModuleInfo { base: pe, size: 0x1000u32, image_name: "C:\\App\\game.exe" })
+        }
+
+        // Fail-closed ReadVirtual under Unavailable host
+        let st_u = new()
+        defer st_u.destroy()
+        t_wr_guid(mem, IID_IDEBUGCLIENT7)
+        let .Some(r_cu) = dispatch_by_name(mut st_u, DLL_DBGENG, "DebugCreate", Win64Args.from_regs(mem, mem + 0x40u64, 0u64, 0u64, 0u64)) else { assert false; return }
+        assert low_u32(r_cu).cast_signed() == S_OK
+
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let iid = mem
+            let out_p = mem + 0x40u64
+            let sbuf = mem + 0x100u64
+            let wbuf = mem + 0x200u64
+            let stk = mem + 0x300u64
+
+            t_wr_cstr(sbuf, "tcp:port=5005")
+            t_wr_guid(iid, IID_IDEBUGCLIENT)
+            assert t_hr(mut st, DLL_DBGENG, "DebugConnect", sbuf, iid, 0u64, 0u64, 0u64) == E_POINTER
+            assert t_hr(mut st, DLL_DBGENG, "DebugConnect", sbuf, iid, out_p, 0u64, 0u64) == E_NOTIMPL
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            t_wr_wstr(wbuf, "tcp:port=5005")
+            assert t_hr(mut st, DLL_DBGENG, "DebugConnectWide", wbuf, iid, out_p, 0u64, 0u64) == E_NOTIMPL
+
+            assert t_hr(mut st, DLL_DBGENG, "DebugCreateEx", iid, 0x8000_0000u64, out_p, 0u64, 0u64) == E_INVALIDARG
+            t_wr_guid(iid, FOLDERID_LOCAL_APPDATA)
+            assert t_hr(mut st, DLL_DBGENG, "DebugCreate", iid, out_p, 0u64, 0u64, 0u64) == E_NOINTERFACE
+            t_wr_guid(iid, IID_IDEBUGCLIENT7)
+            assert t_hr(mut st, DLL_DBGENG, "DebugCreateEx", iid, 1u32.to_u64(), out_p, 0u64, 0u64) == S_OK
+            let cli = guest_rd_u64_raw(out_p)
+            assert cli != 0u64
+
+            // QI all interfaces
+            t_wr_guid(iid, IID_IDEBUGDATASPACES2)
+            assert t_vhr(mut st, cli, 0u64, iid, out_p, 0u64, 0u64) == S_OK
+            let ds = guest_rd_u64_raw(out_p)
+            t_wr_guid(iid, IID_IDEBUGSYMBOLS3)
+            assert t_vhr(mut st, cli, 0u64, iid, out_p, 0u64, 0u64) == S_OK
+            let sym = guest_rd_u64_raw(out_p)
+            t_wr_guid(iid, IID_IDEBUGCONTROL4)
+            assert t_vhr(mut st, cli, 0u64, iid, out_p, 0u64, 0u64) == S_OK
+            let ctrl = guest_rd_u64_raw(out_p)
+            t_wr_guid(iid, IID_IDEBUGADVANCED3)
+            assert t_vhr(mut st, cli, 0u64, iid, out_p, 0u64, 0u64) == S_OK
+            let adv = guest_rd_u64_raw(out_p)
+            t_wr_guid(iid, IID_IDEBUGSYSTEMOBJECTS3)
+            assert t_vhr(mut st, cli, 0u64, iid, out_p, 0u64, 0u64) == S_OK
+            let sys = guest_rd_u64_raw(out_p)
+
+            // Retained callback AddRef / Release
+            let cb_vtbl = mem + 0x400u64
+            let cb_obj = mem + 0x440u64
+            guest_wr_u64(cb_vtbl + 8u64, T_FN_ADDREF)
+            guest_wr_u64(cb_vtbl + 16u64, T_FN_RELEASE)
+            guest_wr_u64(cb_obj, cb_vtbl)
+            assert t_vhr(mut st, cli, 32u64, cb_obj, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, cli, 32u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let (ar, rl) = std.sync.Shared.with_mutex(shv) { mut m => (m.addref_cnt, m.release_cnt) }
+            assert ar == 1u32 && rl == 1u32
+
+            // Attach noninvasive, WaitForEvent, VM R/W, cross-process E_ACCESSDENIED
+            assert t_vhr(mut st, cli, 12u64, 0u64, 9999u64, DEBUG_ATTACH_NONINVASIVE.to_u64(), 0u64) == S_OK
+            assert t_vhr(mut st, ctrl, 93u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, ds, 3u64, mem + 0x500u64, mem + 0x600u64, 4u64, 0u64) == E_ACCESSDENIED
+            assert t_vhr(mut st, cli, 12u64, 0u64, 4242u64, DEBUG_ATTACH_NONINVASIVE.to_u64(), 0u64) == S_OK
+            assert t_vhr(mut st, ctrl, 93u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            guest_wr_u32(mem + 0x500u64, 0xCAFE_BABEu32)
+            guest_wr_u64(stk, mem + 0x520u64)
+            assert t_vhr(mut st, ds, 3u64, mem + 0x500u64, mem + 0x600u64, 4u64, stk) == S_OK
+            assert guest_rd_u32(mem + 0x600u64) == 0xCAFE_BABEu32 && guest_rd_u32(mem + 0x520u64) == 4u32
+            guest_wr_u64(mem + 0x600u64, 0xDEAD_BEEF_1234_5678u64)
+            assert t_vhr(mut st, ds, 9u64, 1u64, mem + 0x500u64, mem + 0x600u64, 0u64) == S_OK
+            assert guest_rd_u64_raw(mem + 0x500u64) == 0xDEAD_BEEF_1234_5678u64
+
+            // PE probe, 64-bit check, loaded + synthetic modules
+            assert t_vhr(mut st, ctrl, 35u64, mem + 0x520u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem + 0x520u64) == 0x8664u32
+            assert t_vhr(mut st, ctrl, 42u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, sym, 12u64, mem + 0x520u64, mem + 0x524u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem + 0x520u64) == 1u32
+            t_wr_cstr(sbuf, "C:\\synth.dll")
+            guest_wr_u64(stk, 0u64)
+            assert t_vhr(mut st, sym, 96u64, 0x7000_0000u64, 0x2000u64, sbuf, stk) == S_OK
+            guest_wr_u64(stk, mem + 0x700u64)
+            guest_wr_u64(stk + 8u64, 64u64)
+            guest_wr_u64(stk + 16u64, 0u64)
+            assert t_vhr(mut st, sym, 53u64, DEBUG_MODNAME_MODULE.to_u64(), 0u64, 0u64, stk) == S_OK
+            assert t_rd_cstr(mem + 0x700u64, 64u64) == "game"
+            assert t_vhr(mut st, sym, 98u64, 0x7000_0000u64, 0u64, 0u64, 0u64) == S_OK
+
+            // Options, radix, expr syntax, prefix, system version, sysobj, CreateClient, EndSession
+            assert t_vhr(mut st, cli, 16u64, 0x3u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, cli, 17u64, 0x1u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, cli, 15u64, mem + 0x520u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem + 0x520u64) == 0x2u32
+            assert t_vhr(mut st, sym, 4u64, 0xAu64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, sym, 5u64, 0x2u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, sym, 3u64, mem + 0x520u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem + 0x520u64) == 0x8u32
+            assert t_vhr(mut st, ctrl, 54u64, 0x4u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, ctrl, 55u64, 0x1u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, ctrl, 62u64, 7u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_vhr(mut st, ctrl, 62u64, 10u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, ctrl, 108u64, 2u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_vhr(mut st, ctrl, 108u64, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vhr(mut st, sys, 21u64, mem + 0x520u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem + 0x520u64) == 2u32
+            assert t_vhr(mut st, cli, 30u64, out_p, 0u64, 0u64, 0u64) == S_OK
+            let cli2 = guest_rd_u64_raw(out_p)
+            assert t_vcall(mut st, cli2, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_vhr(mut st, cli, 26u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_vcall(mut st, ds, 2u64, 0u64, 0u64, 0u64, 0u64) == 5u64
+            assert t_vcall(mut st, sym, 2u64, 0u64, 0u64, 0u64, 0u64) == 4u64
+            assert t_vcall(mut st, ctrl, 2u64, 0u64, 0u64, 0u64, 0u64) == 3u64
+            assert t_vcall(mut st, adv, 2u64, 0u64, 0u64, 0u64, 0u64) == 2u64
+            assert t_vcall(mut st, sys, 2u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_vcall(mut st, cli, 2u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+        }
+    }
+}
+
+test "wer process registrations and excluded applications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(8192u64)
+        defer t_free(mem, 8192u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            assert t_hr(mut st, DLL_WER, "WerSetFlags", 0x15u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerGetFlags", CURRENT_PROCESS_HANDLE, mem, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(mem) == 0x15u32
+
+            t_wr_wstr(mem + 0x100u64, "C:\\ext\\Helper.DLL")
+            assert t_hr(mut st, DLL_WER, "WerRegisterRuntimeExceptionModule", mem + 0x100u64, 0x10u64, 0u64, 0u64, 0u64) == S_OK
+            t_wr_wstr(mem + 0x100u64, "c:\\ext\\helper.dll")
+            assert t_hr(mut st, DLL_WER, "WerRegisterRuntimeExceptionModule", mem + 0x100u64, 0x20u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterRuntimeExceptionModule", mem + 0x100u64, 0x20u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterRuntimeExceptionModule", mem + 0x100u64, 0x20u64, 0u64, 0u64, 0u64) != S_OK
+
+            assert t_hr(mut st, DLL_WER, "WerRegisterMemoryBlock", mem, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_hr(mut st, DLL_WER, "WerRegisterMemoryBlock", mem, 65537u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_hr(mut st, DLL_WER, "WerRegisterMemoryBlock", mem, 64u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterMemoryBlock", mem, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerRegisterExcludedMemoryBlock", mem, 32u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterExcludedMemoryBlock", mem, 0u64, 0u64, 0u64, 0u64) == S_OK
+
+            t_wr_wstr(mem + 0x100u64, "C:\\App\\log.txt")
+            assert t_hr(mut st, DLL_WER, "WerRegisterFile", mem + 0x100u64, 1u64, 2u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterFile", mem + 0x100u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+
+            t_wr_wstr(mem + 0x100u64, "Build")
+            t_wr_wstr(mem + 0x200u64, "12345")
+            assert t_hr(mut st, DLL_WER, "WerRegisterCustomMetadata", mem + 0x100u64, mem + 0x200u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerUnregisterCustomMetadata", mem + 0x100u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+
+            t_wr_wstr(mem + 0x100u64, "C:\\App\\")
+            assert t_hr(mut st, DLL_WER, "WerAddExcludedApplication", mem + 0x100u64, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
+            t_wr_wstr(mem + 0x100u64, "C:\\App\\Game.exe")
+            assert t_hr(mut st, DLL_WER, "WerAddExcludedApplication", mem + 0x100u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerAddExcludedApplication", mem + 0x100u64, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerRemoveExcludedApplication", mem + 0x100u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerRemoveExcludedApplication", mem + 0x100u64, 1u64, 0u64, 0u64, 0u64) == S_OK
+        }
+    }
+}
+
+test "wer report lifecycle, retail accessors, parameters, and files" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let info = mem + 0x1000u64
+            guest_wr_u32(info, WER_REPORT_INFO_V1_SIZE.to_u32())
+            t_wr_wstr(info + INFO_OFF_APP_NAME, "DemoApp")
+            let h = t_create_report(mut st, mem, "DemoEvent", WER_REPORT_APPLICATION_CRASH, info)
+
+            let out = mem + 0x400u64
+            assert t_hr(mut st, DLL_WER, "WerpGetEventType", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 64u64) == "DemoEvent"
+            t_wr_wstr(mem + 0x500u64, "BadXName")
+            guest_wr_u16(mem + 0x500u64 + 6u64, 0x0001u16)
+            assert t_hr(mut st, DLL_WER, "WerpSetEventName", h, mem + 0x500u64, 0u64, 0u64, 0u64) == WC_E_NAMECHARACTER
+            t_wr_wstr(mem + 0x500u64, "  NewEvent  ")
+            assert t_hr(mut st, DLL_WER, "WerpSetEventName", h, mem + 0x500u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetEventType", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 64u64) == "NewEvent"
+
+            assert t_hr(mut st, DLL_WER, "WerpGetReportType", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == WER_REPORT_APPLICATION_CRASH
+            assert t_hr(mut st, DLL_WER, "WerpSetReportFlags", h, 0x44u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetReportFlags", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == 0x44u32
+
+            assert t_hr(mut st, DLL_WER, "WerpGetReportInformation", h, out, 0u64, 0u64, 0u64) == S_OK
+            let ip = guest_rd_u64_raw(out)
+            assert guest_rd_u32(ip) == WER_REPORT_INFO_V5_SIZE.to_u32()
+            assert t_rd_wstr(ip + INFO_OFF_APP_NAME, 64u64) == "DemoApp"
+            assert t_hr(mut st, DLL_WER, "WerpSetReportInformation", h, ip, 0u64, 0u64, 0u64) == S_OK
+
+            // Write-once report time
+            guest_wr_u64(mem + 0x600u64, 0x01D9_0000_0000_0001u64)
+            assert t_hr(mut st, DLL_WER, "WerpSetReportTime", h, mem + 0x600u64, 0u64, 0u64, 0u64) == S_OK
+            guest_wr_u64(mem + 0x600u64, 0x01D9_0000_0000_0002u64)
+            let _ = t_hr(mut st, DLL_WER, "WerpSetReportTime", h, mem + 0x600u64, 0u64, 0u64, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpGetReportTime", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u64_raw(out) == 0x01D9_0000_0000_0001u64
+
+            // Sig param (r8=value, r9=name, default P1)
+            t_wr_wstr(mem + 0x500u64, "Val0")
+            assert wer_report_set_parameter(mut st, h, 0u32, 0u64, mem + 0x500u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetNumSigParams", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == 1u32
+            assert t_hr(mut st, DLL_WER, "WerpGetSigParamByIndex", h, 0u64, out, out + 8u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 32u64) == "Val0"
+            assert t_rd_wstr(guest_rd_u64_raw(out + 8u64), 32u64) == "P1"
+
+            // UI option & dynamic param
+            t_wr_wstr(mem + 0x500u64, "HeaderText")
+            assert t_hr(mut st, DLL_WER, "WerReportSetUIOption", h, 1u64, mem + 0x500u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetUIParamByIndex", h, 1u64, out, 0u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 32u64) == "HeaderText"
+            t_wr_wstr(mem + 0x500u64, "OSVersion")
+            t_wr_wstr(mem + 0x580u64, "10.0")
+            assert t_hr(mut st, DLL_WER, "WerpSetDynamicParameter", h, 1u64, mem + 0x500u64, mem + 0x580u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetDynamicParameter", h, 23u64, out, out + 8u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 32u64) == "OSVersion"
+            assert t_rd_wstr(guest_rd_u64_raw(out + 8u64), 32u64) == "10.0"
+
+            // Files: WerpAddFile rejects >= 11, accepts 10 when file exists; type 12 returns RO EMPTY_WIDE_Z
+            std.sync.Shared.with_mutex(shv) { mut m => mock_add_file(mut m, "C:\\Temp\\note.txt", [1u8], 1u64, 0x20u32) }
+            t_wr_wstr(mem + 0x500u64, "C:\\Temp\\note.txt")
+            assert t_hr(mut st, DLL_WER, "WerReportAddFile", h, mem + 0x500u64, WER_FILE_TYPE_OTHER.to_u64(), 0u64, 0u64) == S_OK
+            let stk = mem + 0x700u64
+            guest_wr_u64(stk, 0u64)
+            guest_wr_u64(stk + 8u64, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpAddFile", h, mem + 0x500u64, 12u64, 0u64, stk) == E_INVALIDARG
+            assert t_hr(mut st, DLL_WER, "WerpAddFile", h, mem + 0x500u64, 10u64, 0u64, stk) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetNumFiles", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == 2u32
+            st.reports[0u64].report.files[1u64].file_type = WER_FILE_TYPE_IN_MEMORY_12
+            let _ = st.reports[0u64].report.ext.files.remove(1u64)
+            assert t_hr(mut st, DLL_WER, "WerpGetFilePathByIndex", h, 1u64, out, 0u64, 0u64) == S_OK
+            let p12 = guest_rd_u64_raw(out)
+            assert p12 != 0u64 && p12 == st.vtables.empty_wide_z && guest_rd_u16(p12) == 0u16
+            assert wer_report_close_handle(mut st, h) == S_OK
+        }
+    }
+}
+
+test "wer52 and param168 strings, cancel, extract, secondary params, and text" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        std.sync.Shared.with_mutex(shv) { mut m =>
+            mock_add_dir(mut m, "C:\\SrcA", 1u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_dir(mut m, "C:\\SrcB", 1u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_dir(mut m, "C:\\Out", 1u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "C:\\SrcA\\dup.bin", [1u8, 2u8], 1u64, 0x20u32)
+            mock_add_file(mut m, "C:\\SrcB\\dup.bin", [3u8, 4u8], 1u64, 0x20u32)
+            let _ = m.valid_tokens.insert(0x555u64)
+            let _ = m.signaled_events.insert(0x777u64)
+        }
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let h = t_create_report(mut st, mem, "Ev52", WER_REPORT_NON_CRITICAL, 0u64)
+            let out = mem + 0x400u64
+
+            // Secondary params (& -> _, quota, overlap, invalid handle -> E_FAIL)
+            assert t_hr(mut st, DLL_WER, "WerpGetNumSecParams", 0u64, out, 0u64, 0u64, 0u64) == E_FAIL
+            t_wr_wstr(mem + 0x500u64, "Key&1")
+            t_wr_wstr(mem + 0x580u64, "Val&2")
+            assert t_hr(mut st, DLL_WER, "WerpAddSecondaryParameter", h, mem + 0x500u64, mem + 0x580u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetNumSecParams", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == 1u32
+            assert t_hr(mut st, DLL_WER, "WerpGetSecParamByIndex", h, 0u64, out, out + 8u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 32u64) == "Key_1"
+            assert t_rd_wstr(guest_rd_u64_raw(out + 8u64), 32u64) == "Val_2"
+            assert t_hr(mut st, DLL_WER, "WerpGetSecParamByIndex", h, 5u64, out, out + 8u64, 0u64) == DISP_E_BADINDEX
+            assert t_hr(mut st, DLL_WER, "WerpGetSecParamByIndex", h, 0u64, out, out + 4u64, 0u64) == E_INVALIDARG
+
+            // Text to report (case-insensitive, clear on NULL)
+            t_wr_wstr(mem + 0x500u64, "TagA")
+            t_wr_wstr(mem + 0x580u64, "Hello")
+            assert t_hr(mut st, DLL_WER, "WerpAddTextToReport", h, mem + 0x500u64, mem + 0x580u64, 0u64, 0u64) == S_OK
+            t_wr_wstr(mem + 0x500u64, "taga")
+            assert t_hr(mut st, DLL_WER, "WerpGetTextFromReport", h, mem + 0x500u64, out, 0u64, 0u64) == S_OK
+            assert t_rd_wstr(guest_rd_u64_raw(out), 32u64) == "Hello"
+            assert t_hr(mut st, DLL_WER, "WerpAddTextToReport", h, mem + 0x500u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetTextFromReport", h, mem + 0x500u64, out, 0u64, 0u64) != S_OK
+
+            // WER_STRING_HANDLE *(LPCWSTR *)hString layout & destroy
+            guest_wr_u64(out, 0u64)
+            assert set_wer_string_str(mut st, out, "Bucket42") == S_OK
+            let hs = guest_rd_u64_raw(out)
+            assert hs != 0u64
+            let ptr = t_call(mut st, DLL_WER, "WerpGetWerStringData", Win64Args.from_regs(hs, 0u64, 0u64, 0u64, 0u64))
+            assert ptr == guest_rd_u64_raw(hs) && t_rd_wstr(ptr, 32u64) == "Bucket42"
+            guest_wr_u64(out, hs)
+            let _ = t_call(mut st, DLL_WER, "WerpDestroyWerString", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64))
+            assert guest_rd_u64_raw(out) == 0u64
+
+            // Extract files with collision prefix & cancel event
+            t_wr_wstr(mem + 0x500u64, "C:\\SrcA\\dup.bin")
+            assert t_hr(mut st, DLL_WER, "WerReportAddFile", h, mem + 0x500u64, 5u64, 0u64, 0u64) == S_OK
+            t_wr_wstr(mem + 0x500u64, "C:\\SrcB\\dup.bin")
+            assert t_hr(mut st, DLL_WER, "WerReportAddFile", h, mem + 0x500u64, 5u64, 0u64, 0u64) == S_OK
+            t_wr_wstr(mem + 0x600u64, "C:\\Out")
+            assert t_hr(mut st, DLL_WER, "WerpExtractReportFiles", h, mem + 0x600u64, 0x777u64, 0u64, 0u64) == E_ABORT
+            assert t_hr(mut st, DLL_WER, "WerpExtractReportFiles", h, mem + 0x600u64, 0u64, 0u64, 0u64) == S_OK
+            let (has0, has1) = std.sync.Shared.with_mutex(shv) { mut m =>
+                (m.files.contains("c:\\out\\dup.bin"), m.files.contains("c:\\out\\1_dup.bin"))
+            }
+            assert has0 && has1
+
+            // Memory block, upload context token, cancel, final consent/upload time/response id
+            let stk = mem + 0x700u64
+            guest_wr_u64(stk, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpAddMemoryBlock", h, 4242u64, mem, 64u64, stk) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpSetReportUploadContextToken", h, 0x555u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetReportFinalConsent", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetUploadTime", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetResponseId", h, out, out + 4u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpReportCancel", h, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpCancelUpload", h, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert wer_report_close_handle(mut st, h) == S_OK
+        }
+    }
+}
+
+test "wer store enumeration, load, location, type, and safe delete" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        let qroot = "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
+        let wer_txt = "EventType=APPCRASH\r\nReportType=2\r\nSig[0].Name=App\r\nSig[0].Value=x.exe\r\nState[0].Key=k1\r\nState[0].Value=v1\r\n"
+        std.sync.Shared.with_mutex(shv) { mut m =>
+            mock_add_dir(mut m, "${qroot}\\ReportOlder1", 10u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\ReportOlder1\\Report.wer", t_utf16le_bom(wer_txt), 10u64, 0x20u32)
+            mock_add_dir(mut m, "${qroot}\\ReportNewer2", 20u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\ReportNewer2\\Report.wer", t_utf16le_bom(wer_txt), 20u64, 0x20u32)
+            mock_add_dir(mut m, "${qroot}\\ReportBadRep", 30u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\ReportBadRep\\weird.exe", [0u8], 30u64, 0x20u32)
+        }
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let out = mem + 0x400u64
+            let stk = mem + 0x700u64
+            assert t_hr(mut st, DLL_WER, "WerpOpenMachineQueue", out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let hs = guest_rd_u64_raw(out)
+            assert t_hr(mut st, DLL_WER, "WerpEnumerateStoreStart", hs, 0u64, 0u64, 0u64, 0u64) == S_OK
+            guest_wr_u64(out, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpEnumerateStoreNext", hs, out, 0u64, 0u64, 0u64) == S_OK
+            let s1 = t_rd_wstr(t_call(mut st, DLL_WER, "WerpGetWerStringData", Win64Args.from_regs(guest_rd_u64_raw(out), 0u64, 0u64, 0u64, 0u64)), 64u64)
+            assert s1 == "${qroot}\\ReportOlder1"
+            let _ = t_call(mut st, DLL_WER, "WerpDestroyWerString", Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64))
+
+            t_wr_wstr(mem + 0x500u64, "ReportOlder1")
+            guest_wr_u64(stk, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpLoadReport", hs, mem + 0x500u64, out, 0u64, stk) == S_OK
+            let hrp = guest_rd_u64_raw(out)
+            assert t_hr(mut st, DLL_WER, "WerpGetStoreType", hrp, out + 8u64, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out + 8u64) == E_STORE_MACHINE_QUEUE
+            guest_wr_u32(out + 8u64, 0u32)
+            assert t_hr(mut st, DLL_WER, "WerpGetStoreLocation", hrp, 0u64, out + 8u64, 0u64, 0u64) == hresult_from_win32_strict(ERROR_INSUFFICIENT_BUFFER)
+            let need = guest_rd_u32(out + 8u64)
+            assert need > 10u32
+            assert t_hr(mut st, DLL_WER, "WerpGetStoreLocation", hrp, mem + 0x800u64, out + 8u64, 0u64, 0u64) == S_OK
+            assert t_rd_wstr(mem + 0x800u64, 260u64).ends_with("ReportOlder1")
+            assert wer_report_close_handle(mut st, hrp) == S_OK
+
+            // Rejects traversal and unexpected files; deletes valid flat report
+            t_wr_wstr(mem + 0x500u64, "..\\escape")
+            assert t_hr(mut st, DLL_WER, "WerpDeleteReport", hs, mem + 0x500u64, 0u64, 0u64, 0u64) < 0i32
+            t_wr_wstr(mem + 0x500u64, "ReportBadRep")
+            assert t_hr(mut st, DLL_WER, "WerpDeleteReport", hs, mem + 0x500u64, 0u64, 0u64, 0u64) < 0i32
+            t_wr_wstr(mem + 0x500u64, "ReportOlder1")
+            assert t_hr(mut st, DLL_WER, "WerpDeleteReport", hs, mem + 0x500u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_call(mut st, DLL_WER, "WerpCloseStore", Win64Args.from_regs(hs, 0u64, 0u64, 0u64, 0u64))
+
+            assert t_hr(mut st, DLL_WER, "WerpOpenUserArchive", out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_call(mut st, DLL_WER, "WerpCloseStore", Win64Args.from_regs(guest_rd_u64_raw(out), 0u64, 0u64, 0u64, 0u64))
+            assert t_hr(mut st, DLL_WER, "WerpOpenUserQueue", out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = t_call(mut st, DLL_WER, "WerpCloseStore", Win64Args.from_regs(guest_rd_u64_raw(out), 0u64, 0u64, 0u64, 0u64))
+        }
+    }
+}
+
+test "wer consent, disabled, archive rollback, sysprep, and appcompat xml" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        let qroot = "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
+        let wer_txt = "EventType=APPCRASH\r\nReportType=2\r\nFile[0].CabName=extra.bin\r\nFile[0].Path=extra.bin\r\nFile[0].Flags=0\r\nFile[0].Type=5\r\n"
+        std.sync.Shared.with_mutex(shv) { mut m =>
+            mock_set_reg_dword(mut m, HKEY_LOCAL_MACHINE, "${WER_POLICY_ROOT}\\Consent", "DefaultConsent", WER_CONSENT_DENIED)
+            mock_set_reg_dword(mut m, HKEY_LOCAL_MACHINE, WER_POLICY_ROOT, "ConfigureArchive", 2u32)
+            mock_add_dir(mut m, "${qroot}\\AppCrash_a_b_c_d", 10u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\AppCrash_a_b_c_d\\Report.wer", t_utf16le_bom(wer_txt), 10u64, 0x20u32)
+            mock_add_file(mut m, "${qroot}\\AppCrash_a_b_c_d\\extra.bin", [9u8, 8u8], 10u64, 0x20u32)
+            mock_add_dir(mut m, "${qroot}\\AppCrash_a_b_c_e", 11u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\AppCrash_a_b_c_e\\Report.wer", t_utf16le_bom(wer_txt), 11u64, 0x20u32)
+            mock_add_file(mut m, "${qroot}\\AppCrash_a_b_c_e\\extra.bin", [7u8], 11u64, 0x20u32)
+            mock_add_dir(mut m, "C:\\Game", 1u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "C:\\Game\\app.exe", [0u8], 1u64, 0x20u32)
+            let attrs: Vec<SdbAttr> = [
+                SdbAttr { id: 0x4001u16, flags: 1u32, tag_name: "16BIT_DESCRIPTION", value: 1u64, text: .None },
+                SdbAttr { id: SDB_ID_BIN_FILE_VERSION, flags: 1u32, tag_name: "BIN_FILE_VERSION", value: 0x0001_0002_0003_0004u64, text: .None },
+                SdbAttr { id: SDB_ID_LINK_DATE, flags: 1u32, tag_name: "LINK_DATE", value: 0u64, text: .None },
+            ]
+            m.sdb_attrs.insert("c:\\game\\app.exe", move attrs)
+        }
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let out = mem + 0x400u64
+            let stk = mem + 0x700u64
+            let h = t_create_report(mut st, mem, "EvPol", WER_REPORT_NON_CRITICAL, 0u64)
+
+            assert t_hr(mut st, DLL_WER, "WerpGetReportConsent", h, WER_CONSENT_NOT_ASKED.to_u64(), out, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == WER_CONSENT_DENIED
+            assert t_hr(mut st, DLL_WER, "WerpIsDisabled", 0xDEADu64, out, 0u64, 0u64, 0u64) == E_FAIL
+            assert t_hr(mut st, DLL_WER, "WerpIsDisabled", 0u64, out, 0u64, 0u64, 0u64) == S_OK && guest_rd_u32(out) == 0u32
+            std.sync.Shared.with_mutex(shv) { mut m => mock_set_reg_dword(mut m, HKEY_LOCAL_MACHINE, WER_POLICY_ROOT, "Disabled", 1u32) }
+            assert t_hr(mut st, DLL_WER, "WerpIsDisabled", h, out, 0u64, 0u64, 0u64) == S_OK && guest_rd_u32(out) == 1u32
+            std.sync.Shared.with_mutex(shv) { mut m => mock_set_reg_dword(mut m, HKEY_LOCAL_MACHINE, WER_POLICY_ROOT, "Disabled", 0u32) }
+
+            // Archive rollback on copy failure, then clean archive
+            assert t_hr(mut st, DLL_WER, "WerpOpenMachineQueue", out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let hs = guest_rd_u64_raw(out)
+            std.sync.Shared.with_mutex(shv) { mut m => m.fail_copy_contains = "extra.bin" }
+            t_wr_wstr(mem + 0x500u64, "AppCrash_a_b_c_d")
+            guest_wr_u64(stk, out + 16u64)
+            assert t_hr(mut st, DLL_WER, "WerpArchiveReport", hs, mem + 0x500u64, 0u64, out + 8u64, stk) < 0i32
+            let arch_d_exists = std.sync.Shared.with_mutex(shv) { mut m =>
+                m.dirs.contains("c:\\programdata\\microsoft\\windows\\wer\\reportarchive\\appcrash_a_b_c_d")
+            }
+            assert !arch_d_exists
+            std.sync.Shared.with_mutex(shv) { mut m => m.fail_copy_contains = "" }
+            assert t_hr(mut st, DLL_WER, "WerpArchiveReport", hs, mem + 0x500u64, 0u64, out + 8u64, stk) == S_OK
+            assert guest_rd_u32(out + 16u64) == 1u32
+            let _ = t_call(mut st, DLL_WER, "WerpDestroyWerString", Win64Args.from_regs(out + 8u64, 0u64, 0u64, 0u64, 0u64))
+
+            // Sysprep
+            let _ = t_call(mut st, DLL_WER, "WerSysprepSpecialize", Win64Args.default())
+            let _ = t_call(mut st, DLL_WER, "WerUnattendedSetup", Win64Args.default())
+            let _ = t_call(mut st, DLL_WER, "WerSysprepCleanup", Win64Args.default())
+            let _ = t_call(mut st, DLL_WER, "WerSysprepGeneralize", Win64Args.default())
+            let _ = t_call(mut st, DLL_WER, "WerpCloseStore", Win64Args.from_regs(hs, 0u64, 0u64, 0u64, 0u64))
+
+            // AppCompat XML
+            t_wr_wstr(mem + 0x500u64, "C:\\Game\\app.exe")
+            assert t_hr(mut st, DLL_WER, "WerpAddAppCompatData", h, mem + 0x500u64, 0u64, 0u64, 0u64) == S_OK
+            assert t_hr(mut st, DLL_WER, "WerpGetNumFiles", h, out, 0u64, 0u64, 0u64) == S_OK
+            assert guest_rd_u32(out) == 1u32
+            assert t_hr(mut st, DLL_WER, "WerpGetFilePathByIndex", h, 0u64, out, 0u64, 0u64) == S_OK
+            let xp = t_norm(t_rd_wstr(guest_rd_u64_raw(out), 260u64))
+            let xml_bytes = std.sync.Shared.with_mutex(shv) { mut m =>
+                match m.files.lookup(xp) { .Some(f) => f.data, .None => [] }
+            }
+            let xml_str = t_decode_utf16le(xml_bytes.view_of())
+            assert xml_str.contains("<DATABASE>") && xml_str.contains("BIT16_DESCRIPTION") && xml_str.contains("1.2.3.4")
+            assert wer_report_close_handle(mut st, h) == S_OK
+        }
+    }
+}
+
+test "wer recovery callbacks, prompt user, upsell, response download, and store submit" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16384u64)
+        defer t_free(mem, 16384u64)
+        let sh = std.sync.Shared.new_mutex(mock_new())
+        let shv = sh.share()
+        defer std.sync.Shared.release_mutex(move shv)
+        let guid = "12345678-1234-1234-1234-123456789abc"
+        let qroot = "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
+        let wer_txt = "EventType=APPCRASH\r\nReportType=1\r\nReportIdentifier=${guid}\r\nConsent=3\r\n"
+        std.sync.Shared.with_mutex(shv) { mut m =>
+            mock_add_dir(mut m, "${qroot}\\SubRep01", 10u64, FILE_ATTRIBUTE_DIRECTORY)
+            mock_add_file(mut m, "${qroot}\\SubRep01\\Report.wer", t_utf16le_bom(wer_txt), 10u64, 0x20u32)
+            mock_set_reg_dword(mut m, HKEY_LOCAL_MACHINE, WER_DEBUG_SUBKEY, "DoNotUseHTTPS", 1u32)
+            mock_set_reg_sz(mut m, HKEY_LOCAL_MACHINE, SYSINFO_SUBKEY, "SystemManufacturer", "Acme")
+            let _ = m.valid_resp_files.insert(0x888u64)
+            m.http_body = [65u8, 66u8, 67u8]
+            m.windows.insert(0x100u64, WindowInfo { identity: 1u64, tid: 77u32, parent: 0u64, control_id: 0u64, wndproc: T_WP_DEFDLG, system_class: true, class_name: "#32770", visible: true, destroying: false, native_control: false })
+            m.windows.insert(0x101u64, WindowInfo { identity: 2u64, tid: 77u32, parent: 0x100u64, control_id: IDC_PROMPT_HEADER.cast_unsigned().to_u64(), wndproc: T_WP_STATIC, system_class: true, class_name: "Static", visible: true, destroying: false, native_control: true })
+            m.windows.insert(0x102u64, WindowInfo { identity: 3u64, tid: 77u32, parent: 0x100u64, control_id: IDC_PROMPT_CONTENT.cast_unsigned().to_u64(), wndproc: T_WP_STATIC, system_class: true, class_name: "Static", visible: true, destroying: false, native_control: true })
+            m.windows.insert(0x103u64, WindowInfo { identity: 4u64, tid: 77u32, parent: 0x100u64, control_id: IDOK.cast_unsigned().to_u64(), wndproc: T_WP_BUTTON, system_class: true, class_name: "Button", visible: true, destroying: false, native_control: true })
+            m.windows.insert(0x104u64, WindowInfo { identity: 5u64, tid: 77u32, parent: 0x100u64, control_id: IDCANCEL.cast_unsigned().to_u64(), wndproc: T_WP_BUTTON, system_class: true, class_name: "Button", visible: true, destroying: false, native_control: true })
+            m.dlg_items.insert(t_dlg_key(0x100u64, IDC_PROMPT_HEADER), 0x101u64)
+            m.dlg_items.insert(t_dlg_key(0x100u64, IDC_PROMPT_CONTENT), 0x102u64)
+            m.dlg_items.insert(t_dlg_key(0x100u64, IDOK), 0x103u64)
+            m.dlg_items.insert(t_dlg_key(0x100u64, IDCANCEL), 0x104u64)
+        }
+        provide { MockHost(move sh) } {
+            let st = new()
+            defer st.destroy_with_host()
+            let out = mem + 0x400u64
+            let stk = mem + 0x700u64
+            let h = t_create_report(mut st, mem, "EvCb", WER_REPORT_NON_CRITICAL, 0u64)
+
+            // Recovery callback + submit (Event 4 + Event 7)
+            assert t_hr(mut st, DLL_WER, "WerpSetCallBack", h, T_FN_WER_CB, 0x99u64, 0u64, 0u64) == S_OK
+            assert wer_report_submit(mut st, h, WER_CONSENT_DENIED, 0u32, out) == S_OK
+            let evs = std.sync.Shared.with_mutex(shv) { mut m => m.cb_events.clone() }
+            assert evs.len() >= 1u64
+
+            // Prompt user headless fail-closed, elevation, forged IDOK rejection
+            let inp = mem + 0x800u64
+            guest_zero(inp, WER_USER_PROMPT_INPUT_SIZE)
+            guest_wr_u32(inp + 0x20u64, 1u32)
+            assert t_hr(mut st, DLL_WER, "WerpPromtUser", h, 0u64, inp, out, 0u64) == hresult_from_win32_strict(ERROR_NOT_SUPPORTED)
+            guest_wr_u32(inp + 0x20u64, 0u32)
+            assert t_hr(mut st, DLL_WER, "WerpPromtUser", h, 0u64, inp, out, 0u64) == hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            assert t_hr(mut st, DLL_WER, "WerpShowUpsellUI", 0u64, out, 0u64, 0u64, 0u64) == E_INVALIDARG
+            assert t_hr(mut st, DLL_WER, "WerpShowUpsellUI", 0x100u64, out, 0u64, 0u64, 0u64) == hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            std.sync.Shared.with_mutex(shv) { mut m =>
+                m.has_modal_driver = true
+                m.dialog_return = IDOK.to_i64()
+            }
+            assert t_hr(mut st, DLL_WER, "WerpPromtUser", h, 0u64, inp, out, 0u64) == hresult_from_win32_strict(ERROR_INVALID_DATA)
+            assert t_hr(mut st, DLL_WER, "WerpShowUpsellUI", 0x100u64, out, 0u64, 0u64, 0u64) == hresult_from_win32_strict(ERROR_INVALID_DATA)
+
+            // Direct VT_PROMPT_DLG_PROC WM_INITDIALOG + WM_COMMAND accept
+            let ext_id = st.reports[0u64].report.ext_id
+            st.prompt_sessions.push(PromptDialogSession {
+                token: 777u64, hwnd: 0u64, dlg_id: 0u64, header_hwnd: 0u64, header_id: 0u64,
+                content_hwnd: 0u64, content_id: 0u64, ok_hwnd: 0u64, ok_id: 0u64,
+                cancel_hwnd: 0u64, cancel_id: 0u64, phase: .Init, ended_by_us: false,
+                accepted: false, error: S_OK, owner_hwnd: 0u64, owner_id: 0u64,
+                has_initial_pos: false, pos_x: 0i32, pos_y: 0i32, report_handle: h,
+                report_ext_id: ext_id, out_watch_token: 1u64
+            })
+            let dp = com_vtable_token(VT_PROMPT_DLG_PROC)
+            let _ = dispatch_va_with_host(mut st, dp, Win64Args.from_regs(0x100u64, WM_INITDIALOG.to_u64(), 0u64, 777u64, 0u64))
+            let _ = dispatch_va_with_host(mut st, dp, Win64Args.from_regs(0x100u64, WM_COMMAND.to_u64(), IDOK.cast_unsigned().to_u64(), 0x103u64, 0u64))
+            assert st.prompt_sessions[0u64].accepted && st.prompt_sessions[0u64].ended_by_us
+            st.prompt_sessions.clear()
+
+            // Response download template & POST & cancel
+            t_wr_wstr(mem + 0x500u64, "https://example.com/r")
+            assert t_hr(mut st, DLL_WER, "WerpDownloadResponseTemplate", h, mem + 0x500u64, 0x888u64, 0u64, 0u64) == E_NOTIMPL
+            t_wr_wstr(mem + 0x500u64, "http://127.0.0.1:8080/tpl")
+            assert t_hr(mut st, DLL_WER, "WerpDownloadResponseTemplate", h, mem + 0x500u64, 0x888u64, 0u64, 0u64) == S_OK
+            let got_resp = std.sync.Shared.with_mutex(shv) { mut m => m.resp_written.lookup(0x888u64) ?? [] }
+            assert got_resp.len() == 3u64 && got_resp[0u64] == 65u8
+            guest_wr_u64(stk, 0u64)
+            guest_wr_u64(stk + 8u64, 0u64)
+            guest_wr_u64(stk + 16u64, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpDownloadResponse", h, INVALID_HANDLE_VALUE, mem + 0x500u64, 0u64, stk) == S_OK
+            let _ = t_hr(mut st, DLL_WER, "WerpCancelResponseDownload", h, 0u64, 0u64, 0u64, 0u64)
+            std.sync.Shared.with_mutex(shv) { mut m => m.http_cancel_on_req = true }
+            assert t_hr(mut st, DLL_WER, "WerpDownloadResponseTemplate", h, mem + 0x500u64, 0x888u64, 0u64, 0u64) == E_ABORT
+
+            // Submit report from store + double-submit rejection
+            assert t_hr(mut st, DLL_WER, "WerpOpenMachineQueue", out, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let hs = guest_rd_u64_raw(out)
+            t_wr_wstr(mem + 0x500u64, "SubRep01")
+            guest_wr_u64(stk, 0u64)
+            assert t_hr(mut st, DLL_WER, "WerpLoadReport", hs, mem + 0x500u64, out + 8u64, 0u64, stk) == S_OK
+            let hrp = guest_rd_u64_raw(out + 8u64)
+            guest_wr_u64(stk, 0u64)
+            guest_wr_u64(stk + 8u64, 0u64)
+            guest_wr_u64(stk + 16u64, out + 16u64)
+            assert t_hr(mut st, DLL_WER, "WerpSubmitReportFromStore", hs, mem + 0x500u64, hrp, 0u64, stk) == E_NOTIMPL
+            std.sync.Shared.with_mutex(shv) { mut m =>
+                let _ = m.reg_keys.insert(t_reg_key(HKEY_LOCAL_MACHINE, WER_SYSPREP_LOCK_SUBKEY))
+                m.probe_child_err.insert("c:\\app\\subrep01", ERROR_FILE_NOT_FOUND)
+            }
+            assert t_hr(mut st, DLL_WER, "WerpSubmitReportFromStore", hs, mem + 0x500u64, hrp, 0u64, stk) == S_OK
+            assert guest_rd_u32(out + 16u64) == WER_DISABLED
+            assert t_hr(mut st, DLL_WER, "WerpSubmitReportFromStore", hs, mem + 0x500u64, hrp, 0u64, stk) == hresult_from_win32_strict(ERROR_INVALID_STATE)
+            let ma = std.sync.Shared.with_mutex(shv) { mut m => m.mutex_acquires }
+            assert ma >= 1u32
+            let _ = wer_report_close_handle(mut st, hrp)
+            let _ = t_call(mut st, DLL_WER, "WerpCloseStore", Win64Args.from_regs(hs, 0u64, 0u64, 0u64, 0u64))
+            assert wer_report_close_handle(mut st, h) == S_OK
+        }
+    }
+}

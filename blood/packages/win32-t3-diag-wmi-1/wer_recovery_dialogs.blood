@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/recovery466.rs,
+// crates/win32-rt/src/misc/wer/prompt450.rs, and
+// crates/win32-rt/src/misc/wer/upsell450.rs (slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Guest-local `wer.dll` callback registration & submission/recovery dispatch
+/// (`WerpSetCallBack`) and modal user/upsell prompts (`WerpPromtUser`,
+/// `WerpShowUpsellUI`) with zero headless auto-acceptance and zero synthetic
+/// cancellation (3 exports).
+namespace win32_t3_diag_wmi_1
+
+// ---------------------------------------------------------------------------
+// `recovery466.rs`: `WerpSetCallBack` & submit/recovery callback dispatch
+// ---------------------------------------------------------------------------
+
+priv fn notify_wer_callback(
+    mut state: DiagWmi1State,
+    entry: CallbackEntry,
+    h_report: u64,
+    event_type: u32,
+    status: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !DiagWmi1Host.valid_callback(entry.callback) { return false }
+    let cur_gen = DiagWmi1Host.callback_generation(entry.callback)
+    let gen_ok = match cur_gen {
+        .Some(g) => entry.has_generation && entry.generation == g
+        .None => !entry.has_generation
+    }
+    if !gen_ok { return false }
+    let payload = priv_alloc_zero(mut state, WER_CALLBACK_DATA_SIZE)
+    if payload == 0u64 { return false }
+    guest_wr_u64(payload, h_report)
+    guest_wr_u32(payload + 8u64, event_type)
+    guest_wr_u64(payload + 0x10u64, 0u64)
+    guest_wr_u32(payload + 0x18u64, status.cast_unsigned())
+    let res = DiagWmi1Host.call_guest8(entry.callback, [entry.context, payload, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+    priv_free(mut state, payload)
+    match res {
+        .Some(v) => low_u32(v) != 0u32
+        .None => false
+    }
+}
+
+priv fn werp_set_callback(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    pfn_cb: u64,
+    pv_ctx: u64,
+) -> i32 needs { DiagWmi1Host } {
+    if h_report == 0u64 { return E_INVALIDARG }
+    if pfn_cb != 0u64 && !DiagWmi1Host.valid_callback(pfn_cb) { return E_INVALIDARG }
+    let has_cb = pfn_cb != 0u64
+    let entry = CallbackEntry.default()
+    if has_cb {
+        let gen_opt = DiagWmi1Host.callback_generation(pfn_cb)
+        if gen_opt.is_none() && DiagWmi1Host.has_guest_dispatcher() { return E_INVALIDARG }
+        entry = CallbackEntry {
+            callback: pfn_cb
+            context: pv_ctx
+            has_generation: gen_opt.is_some()
+            generation: gen_opt ?? 0u64
+        }
+    }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.has_callback = has_cb
+    state.reports[ri].report.callback = entry
+    S_OK
+}
+
+priv fn run_submit_callbacks_and_recovery(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    result: u32,
+    recover: bool,
+    has_exc: bool,
+    exc_code: u32,
+) needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 { return }
+    let .Some(ri) = find_report_slot(state, h_report) else { return }
+    if state.reports[ri].report.dispatching { return }
+    state.reports[ri].report.dispatching = true
+    let pre_cancelled = state.reports[ri].report.cancelled
+    let has_doc_cb = state.reports[ri].report.has_callback
+    let doc_cb = state.reports[ri].report.callback
+    if !pre_cancelled {
+        if recover {
+            let handled = if has_doc_cb {
+                notify_wer_callback(mut state, doc_cb, h_report, WER_CALLBACK_DOC_RECOVERY, 0i32)
+            } else { false }
+            let still_active = match find_report_slot(state, h_report) {
+                .Some(ri2) => !state.reports[ri2].report.cancelled
+                .None => false
+            }
+            if !handled && still_active {
+                DiagWmi1Host.recover_submitted_application(has_exc, exc_code)
+            }
+        }
+        if find_report_slot(state, h_report) is .Some(ri3) {
+            if state.reports[ri3].report.has_callback {
+                let cancelled_now = state.reports[ri3].report.cancelled || result == WER_REPORT_CANCELLED
+                let cb = state.reports[ri3].report.callback
+                let status = if cancelled_now { WER_E_CANCELLED } else { WER_S_DISABLED }
+                let _ = notify_wer_callback(mut state, cb, h_report, WER_CALLBACK_FINAL, status)
+            }
+        }
+    }
+    if find_report_slot(state, h_report) is .Some(ri_end) {
+        state.reports[ri_end].report.dispatching = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared dialog template & window validation helpers (`prompt450` / `upsell450`)
+// ---------------------------------------------------------------------------
+
+priv const WER_REPORT_FLAG_NO_PROMPT_MASK: u32 = 0x0018_0000u32
+priv const MAX_DIALOG_STR_CCH: u64 = 4095u64
+priv const MAX_PROMPT_STR_CCH: u64 = 32768u64
+
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_POPUP: u32 = 0x8000_0000u32
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_CAPTION: u32 = 0x00C0_0000u32
+priv const WS_SYSMENU: u32 = 0x0008_0000u32
+priv const WS_TABSTOP: u32 = 0x0001_0000u32
+priv const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const DS_MODALFRAME: u32 = 0x0000_0080u32
+priv const DS_CENTER: u32 = 0x0000_0800u32
+priv const SS_NOPREFIX: u32 = 0x0000_0080u32
+priv const BS_PUSHBUTTON: u32 = 0x0000_0000u32
+priv const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+priv const CLASS_BUTTON: u16 = 0x0080u16
+priv const CLASS_STATIC: u16 = 0x0082u16
+
+priv const SW_RESTORE: i32 = 9i32
+priv const SWP_NOSIZE: u32 = 0x0001u32
+priv const SWP_NOZORDER: u32 = 0x0004u32
+priv const SWP_NOACTIVATE: u32 = 0x0010u32
+priv const SWP_HIDEWINDOW: u32 = 0x0080u32
+
+priv const WM_DESTROY: u32 = 0x0002u32
+priv const WM_CLOSE: u32 = 0x0010u32
+priv const WM_SHOWWINDOW: u32 = 0x0018u32
+priv const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+priv const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+priv const WM_NCDESTROY: u32 = 0x0082u32
+priv const WM_INITDIALOG: u32 = 0x0110u32
+priv const WM_COMMAND: u32 = 0x0111u32
+
+priv const IDOK: i32 = 1i32
+priv const IDCANCEL: i32 = 2i32
+priv const IDC_PROMPT_HEADER: i32 = 0x0401i32
+priv const IDC_PROMPT_CONTENT: i32 = 0x0402i32
+priv const IDC_UPSELL_INSTRUCTION: i32 = 0x0108i32
+priv const IDC_UPSELL_CONTENT: i32 = 0x0109i32
+priv const OWNER_POS_OFFSET: i32 = 50i32
+
+@derive(Copy, Eq, Show)
+priv enum DialogPhase {
+    Init
+    Open
+    Confirming
+    Closed
+}
+
+priv struct PromptDialogSession {
+    token: u64
+    hwnd: u64
+    dlg_id: u64
+    header_hwnd: u64
+    header_id: u64
+    content_hwnd: u64
+    content_id: u64
+    ok_hwnd: u64
+    ok_id: u64
+    cancel_hwnd: u64
+    cancel_id: u64
+    phase: DialogPhase
+    ended_by_us: bool
+    accepted: bool
+    error: i32
+    owner_hwnd: u64
+    owner_id: u64
+    has_initial_pos: bool
+    pos_x: i32
+    pos_y: i32
+    report_handle: u64
+    report_ext_id: u64
+    out_watch_token: u64
+}
+
+priv struct UpsellDialogSession {
+    token: u64
+    hwnd: u64
+    dlg_id: u64
+    instr_hwnd: u64
+    instr_id: u64
+    content_hwnd: u64
+    content_id: u64
+    ok_hwnd: u64
+    ok_id: u64
+    cancel_hwnd: u64
+    cancel_id: u64
+    phase: DialogPhase
+    ended_by_us: bool
+    choice_state: u32 // 0 = None, 1 = Some(true), 2 = Some(false)
+    error: i32
+    owner_hwnd: u64
+    owner_id: u64
+}
+
+priv fn validate_owner_window(owner: u64, required: bool) -> Result<u64, i32> needs { DiagWmi1Host } {
+    if owner == 0u64 {
+        return if required { .Err(E_INVALIDARG) } else { .Ok(0u64) }
+    }
+    let .Some(w) = DiagWmi1Host.get_window_info(owner) else {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    if w.tid != DiagWmi1Host.current_tid() {
+        return .Err(hresult_from_win32_strict(ERROR_WINDOW_OF_OTHER_THREAD))
+    }
+    if w.destroying {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    if w.wndproc != 0u64 && !DiagWmi1Host.is_typed_wndproc(w.wndproc) && !DiagWmi1Host.valid_callback(w.wndproc) {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    .Ok(w.identity)
+}
+
+priv fn revalidate_owner_window(owner: u64, orig_id: u64, required: bool) -> Result<(), i32> needs {
+    DiagWmi1Host
+} {
+    let cur_id = validate_owner_window(owner, required)?
+    if owner == 0u64 { return .Ok(()) }
+    if cur_id != orig_id {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    .Ok(())
+}
+
+priv fn tmpl_push_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push((v >> 8u16).to_u8())
+}
+
+priv fn tmpl_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn tmpl_push_wide_z(mut b: Vec<u8>, text: str, max_units: u64) {
+    let units = str_to_units(text)
+    let lim = if units.len() < max_units { units.len() } else { max_units }
+    let i: u64 = 0u64
+    while i < lim {
+        let u = units[i]
+        if u == 0u16 { break }
+        if i + 1u64 == lim && u >= 0xD800u16 && u <= 0xDBFFu16 { break }
+        tmpl_push_u16(mut b, u)
+        i += 1u64
+    }
+    tmpl_push_u16(mut b, 0u16)
+}
+
+priv fn tmpl_new(title: str, w: u16, h: u16, center: bool) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(512u64)
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | (if center { DS_CENTER } else { 0u32 })
+    tmpl_push_u32(mut b, style)
+    tmpl_push_u32(mut b, WS_EX_DLGMODALFRAME)
+    tmpl_push_u16(mut b, 0u16)
+    tmpl_push_u16(mut b, 0u16)
+    tmpl_push_u16(mut b, 0u16)
+    tmpl_push_u16(mut b, w)
+    tmpl_push_u16(mut b, h)
+    tmpl_push_u16(mut b, 0u16)
+    tmpl_push_u16(mut b, 0u16)
+    tmpl_push_wide_z(mut b, title, MAX_DIALOG_STR_CCH)
+    move b
+}
+
+priv fn tmpl_add_control(
+    mut b: Vec<u8>,
+    count: u16,
+    class_atom: u16,
+    id: i32,
+    extra_style: u32,
+    x: u16, y: u16, cx: u16, cy: u16,
+    title: str,
+) -> u16 {
+    while (b.len() & 3u64) != 0u64 { b.push(0u8) }
+    tmpl_push_u32(mut b, WS_CHILD | WS_VISIBLE | extra_style)
+    tmpl_push_u32(mut b, 0u32)
+    tmpl_push_u16(mut b, x)
+    tmpl_push_u16(mut b, y)
+    tmpl_push_u16(mut b, cx)
+    tmpl_push_u16(mut b, cy)
+    tmpl_push_u16(mut b, low_u16(id.cast_unsigned().to_u64()))
+    tmpl_push_u16(mut b, 0xFFFFu16)
+    tmpl_push_u16(mut b, class_atom)
+    let units = str_to_units(title)
+    let max_u = if units.len() > 0u64 && units[0] == 0xFFFFu16 {
+        tmpl_push_u16(mut b, 0x200Bu16)
+        MAX_DIALOG_STR_CCH - 1u64
+    } else { MAX_DIALOG_STR_CCH }
+    tmpl_push_wide_z(mut b, title, max_u)
+    tmpl_push_u16(mut b, 0u16)
+    let next = count + 1u16
+    b[8u64] = (next & 0xFFu16).to_u8()
+    b[9u64] = (next >> 8u16).to_u8()
+    next
+}
+
+priv fn sanitize_dialog_text(raw: str, max_units: u64) -> str {
+    let units = str_to_units(raw)
+    let out: Vec<u16> = Vec.with_capacity(if units.len() < max_units { units.len() } else { max_units })
+    let i: u64 = 0u64
+    while i < units.len() && out.len() < max_units {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if out.len() + 2u64 > max_units || i + 1u64 >= units.len() { break }
+            out.push(u)
+            out.push(units[i + 1u64])
+            i += 2u64
+        } else {
+            let keep = u == 9u16 || u == 10u16 || u == 13u16 || (u >= 0x20u16 && u != 0x7Fu16 && !(u >= 0x80u16 && u <= 0x9Fu16))
+            out.push(if keep { u } else { 32u16 })
+            i += 1u64
+        }
+    }
+    units_to_str_lossy(out.view_of())
+}
+
+priv fn capture_expected_ctrl(
+    hdlg: u64,
+    id: i32,
+    class_name: str,
+    kind: SystemWndProcKind,
+    require_native: bool,
+    native_err: i32,
+) -> Result<(u64, u64), i32> needs { DiagWmi1Host } {
+    let ch = DiagWmi1Host.get_dlg_item(hdlg, id)
+    if ch == 0u64 { return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA)) }
+    let .Some(w) = DiagWmi1Host.get_window_info(ch) else {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA))
+    }
+    let id_u64 = id.cast_unsigned().to_u64()
+    if w.tid != DiagWmi1Host.current_tid()
+        || !w.system_class
+        || !eq_ascii_ci(w.class_name, class_name)
+        || w.parent != hdlg
+        || w.control_id != id_u64
+        || w.destroying
+        || !DiagWmi1Host.is_system_wndproc(w.wndproc, kind)
+    {
+        return .Err(hresult_from_win32_strict(ERROR_INVALID_DATA))
+    }
+    if require_native && !w.native_control { return .Err(native_err) }
+    .Ok((ch, w.identity))
+}
+
+priv fn verify_expected_ctrl(
+    hdlg: u64,
+    expected_dlg_hwnd: u64,
+    expected_dlg_id: u64,
+    require_def_dlg: bool,
+    id: i32,
+    expected_hwnd: u64,
+    expected_id: u64,
+    class_name: str,
+    kind: SystemWndProcKind,
+) -> u64 needs { DiagWmi1Host } {
+    if hdlg == 0u64 || expected_dlg_hwnd != hdlg || expected_hwnd == 0u64 { return 0u64 }
+    let .Some(dw) = DiagWmi1Host.get_window_info(hdlg) else { return 0u64 }
+    if dw.identity != expected_dlg_id || dw.tid != DiagWmi1Host.current_tid() || dw.destroying {
+        return 0u64
+    }
+    if require_def_dlg && !DiagWmi1Host.is_system_wndproc(dw.wndproc, .DefDlgW) { return 0u64 }
+    let ch = DiagWmi1Host.get_dlg_item(hdlg, id)
+    if ch != expected_hwnd { return 0u64 }
+    let .Some(w) = DiagWmi1Host.get_window_info(ch) else { return 0u64 }
+    if w.identity != expected_id
+        || w.tid != DiagWmi1Host.current_tid()
+        || !w.system_class
+        || !eq_ascii_ci(w.class_name, class_name)
+        || w.parent != hdlg
+        || w.control_id != id.cast_unsigned().to_u64()
+        || w.destroying
+        || !DiagWmi1Host.is_system_wndproc(w.wndproc, kind)
+    {
+        return 0u64
+    }
+    ch
+}
+
+// ---------------------------------------------------------------------------
+// `prompt450.rs`: `WerpPromtUser`
+// ---------------------------------------------------------------------------
+
+priv fn inspect_live_report_prompt(
+    state: DiagWmi1State,
+    h_report: u64,
+    expected_ext: u64,
+) -> Result<(u64, str), i32> {
+    if h_report == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(ri) = find_report_slot(state, h_report) else { return .Err(E_INVALIDARG) }
+    let ext_id = state.reports[ri].report.ext_id
+    if expected_ext != 0u64 && ext_id != expected_ext { return .Err(E_INVALIDARG) }
+    if !state.reports[ri].report.local_application { return .Err(E_ACCESSDENIED) }
+    if (state.reports[ri].report.ext.report_flags & WER_REPORT_FLAG_NO_PROMPT_MASK) != 0u32 {
+        return .Err(hresult_from_win32_strict(ERROR_CAN_NOT_COMPLETE))
+    }
+    let caption = if !state.reports[ri].report.app_name.is_empty() {
+        state.reports[ri].report.app_name.clone()
+    } else if !state.reports[ri].report.friendly_name.is_empty() {
+        state.reports[ri].report.friendly_name.clone()
+    } else if !state.reports[ri].report.event_type.is_empty() {
+        state.reports[ri].report.event_type.clone()
+    } else {
+        "Windows Error Reporting"
+    }
+    .Ok((ext_id, move caption))
+}
+
+priv fn find_prompt_session(state: DiagWmi1State, msg: u32, hwnd: u64, lp: i64) -> Option<u64> {
+    let i = state.prompt_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.prompt_sessions[i].token == lp.cast_unsigned()
+                && state.prompt_sessions[i].hwnd == 0u64
+                && state.prompt_sessions[i].phase is .Init
+            {
+                return .Some(i)
+            }
+        } else if state.prompt_sessions[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn prompt_dialog_visible(state: DiagWmi1State, si: u64, hwnd: u64) -> bool needs { DiagWmi1Host } {
+    if hwnd == 0u64 || state.prompt_sessions[si].hwnd != hwnd { return false }
+    let .Some(dw) = DiagWmi1Host.get_window_info(hwnd) else { return false }
+    dw.identity == state.prompt_sessions[si].dlg_id
+        && dw.tid == DiagWmi1Host.current_tid()
+        && dw.visible
+        && !dw.destroying
+}
+
+priv fn prompt_verify_all(state: DiagWmi1State, si: u64, hwnd: u64) -> bool needs { DiagWmi1Host } {
+    let dh = state.prompt_sessions[si].hwnd
+    let di = state.prompt_sessions[si].dlg_id
+    verify_expected_ctrl(hwnd, dh, di, false, IDC_PROMPT_HEADER, state.prompt_sessions[si].header_hwnd, state.prompt_sessions[si].header_id, "Static", .Static) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, false, IDC_PROMPT_CONTENT, state.prompt_sessions[si].content_hwnd, state.prompt_sessions[si].content_id, "Static", .Static) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, false, IDOK, state.prompt_sessions[si].ok_hwnd, state.prompt_sessions[si].ok_id, "Button", .Button) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, false, IDCANCEL, state.prompt_sessions[si].cancel_hwnd, state.prompt_sessions[si].cancel_id, "Button", .Button) != 0u64
+}
+
+priv fn prompt_fail(mut state: DiagWmi1State, si: u64, hwnd: u64, hr: i32) needs { DiagWmi1Host } {
+    state.prompt_sessions[si].phase = .Closed
+    state.prompt_sessions[si].accepted = false
+    if !state.prompt_sessions[si].ended_by_us {
+        state.prompt_sessions[si].error = hr
+        state.prompt_sessions[si].ended_by_us = true
+        let _ = DiagWmi1Host.end_dialog(hwnd, -1i64)
+    }
+}
+
+priv fn prompt_cancel(mut state: DiagWmi1State, si: u64, hwnd: u64) needs { DiagWmi1Host } {
+    state.prompt_sessions[si].phase = .Closed
+    state.prompt_sessions[si].accepted = false
+    if !state.prompt_sessions[si].ended_by_us {
+        state.prompt_sessions[si].ended_by_us = true
+        let _ = DiagWmi1Host.end_dialog(hwnd, IDCANCEL.to_i64())
+    }
+}
+
+priv fn wer_prompt_dlg_proc(
+    mut state: DiagWmi1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(si) = find_prompt_session(state, msg, hwnd, lp) else { return 0i64 }
+    match msg {
+        WM_INITDIALOG => {
+            let .Some(dw) = DiagWmi1Host.get_window_info(hwnd) else {
+                state.prompt_sessions[si].phase = .Closed
+                state.prompt_sessions[si].accepted = false
+                return 1i64
+            }
+            state.prompt_sessions[si].hwnd = hwnd
+            state.prompt_sessions[si].dlg_id = dw.identity
+            let inter = DiagWmi1Host.is_interactive_gui()
+            let nerr = hresult_from_win32_strict(ERROR_NOT_SUPPORTED)
+            let .Ok((hh, hi)) = capture_expected_ctrl(hwnd, IDC_PROMPT_HEADER, "Static", .Static, false, nerr) else {
+                prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+            }
+            let .Ok((ch, ci)) = capture_expected_ctrl(hwnd, IDC_PROMPT_CONTENT, "Static", .Static, false, nerr) else {
+                prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+            }
+            let (oh, oi) = match capture_expected_ctrl(hwnd, IDOK, "Button", .Button, inter, nerr) {
+                .Ok(v) => v
+                .Err(hr) => { prompt_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            let (xh, xi) = match capture_expected_ctrl(hwnd, IDCANCEL, "Button", .Button, inter, nerr) {
+                .Ok(v) => v
+                .Err(hr) => { prompt_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            state.prompt_sessions[si].header_hwnd = hh
+            state.prompt_sessions[si].header_id = hi
+            state.prompt_sessions[si].content_hwnd = ch
+            state.prompt_sessions[si].content_id = ci
+            state.prompt_sessions[si].ok_hwnd = oh
+            state.prompt_sessions[si].ok_id = oi
+            state.prompt_sessions[si].cancel_hwnd = xh
+            state.prompt_sessions[si].cancel_id = xi
+            if state.prompt_sessions[si].has_initial_pos {
+                let px = state.prompt_sessions[si].pos_x
+                let py = state.prompt_sessions[si].pos_y
+                let _ = DiagWmi1Host.set_window_pos(hwnd, px, py, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                if !(state.prompt_sessions[si].phase is .Init) { return 1i64 }
+            }
+            let _ = DiagWmi1Host.set_focus(xh)
+            if !(state.prompt_sessions[si].phase is .Init) { return 1i64 }
+            if !prompt_verify_all(state, si, hwnd) {
+                prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+            }
+            if revalidate_owner_window(state.prompt_sessions[si].owner_hwnd, state.prompt_sessions[si].owner_id, false) is .Err(hr) {
+                prompt_fail(mut state, si, hwnd, hr); return 1i64
+            }
+            if inspect_live_report_prompt(state, state.prompt_sessions[si].report_handle, state.prompt_sessions[si].report_ext_id) is .Err(hr) {
+                prompt_fail(mut state, si, hwnd, hr); return 1i64
+            }
+            if !DiagWmi1Host.is_output_watch_live(state.prompt_sessions[si].out_watch_token) {
+                prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_NOACCESS)); return 1i64
+            }
+            state.prompt_sessions[si].phase = .Open
+            0i64
+        }
+        WM_COMMAND => {
+            let id = low_u16(wp).to_i32()
+            let notify = low_u16(wp >> 16u64)
+            if id == IDOK && notify == 0u16 {
+                let target = verify_expected_ctrl(hwnd, state.prompt_sessions[si].hwnd, state.prompt_sessions[si].dlg_id, false, IDOK, state.prompt_sessions[si].ok_hwnd, state.prompt_sessions[si].ok_id, "Button", .Button)
+                if target == 0u64 {
+                    if state.prompt_sessions[si].phase is .Open {
+                        prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA))
+                    }
+                    return 1i64
+                }
+                if lp != 0i64 && lp.cast_unsigned() != target { return 1i64 }
+                if !DiagWmi1Host.is_window_enabled(target) || !(state.prompt_sessions[si].phase is .Open) || !prompt_dialog_visible(state, si, hwnd) {
+                    return 1i64
+                }
+                state.prompt_sessions[si].phase = .Confirming
+                if !prompt_verify_all(state, si, hwnd) {
+                    prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+                }
+                if revalidate_owner_window(state.prompt_sessions[si].owner_hwnd, state.prompt_sessions[si].owner_id, false) is .Err(hr) {
+                    prompt_fail(mut state, si, hwnd, hr); return 1i64
+                }
+                if inspect_live_report_prompt(state, state.prompt_sessions[si].report_handle, state.prompt_sessions[si].report_ext_id) is .Err(hr) {
+                    prompt_fail(mut state, si, hwnd, hr); return 1i64
+                }
+                if !DiagWmi1Host.is_output_watch_live(state.prompt_sessions[si].out_watch_token) {
+                    prompt_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_NOACCESS)); return 1i64
+                }
+                state.prompt_sessions[si].phase = .Closed
+                state.prompt_sessions[si].accepted = true
+                state.prompt_sessions[si].ended_by_us = true
+                let _ = DiagWmi1Host.end_dialog(hwnd, IDOK.to_i64())
+                return 1i64
+            }
+            if id == IDCANCEL && notify == 0u16 {
+                let target = DiagWmi1Host.get_dlg_item(hwnd, IDCANCEL)
+                if lp != 0i64 && lp.cast_unsigned() != target { return 1i64 }
+                prompt_cancel(mut state, si, hwnd)
+                return 1i64
+            }
+            0i64
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0u64 && !(state.prompt_sessions[si].phase is .Closed) {
+                state.prompt_sessions[si].phase = .Closed
+                state.prompt_sessions[si].accepted = false
+            }
+            0i64
+        }
+        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+            let lp_u = lp.cast_unsigned()
+            if lp_u != 0u64 && !(state.prompt_sessions[si].phase is .Closed) && readable(lp_u, 40u64) {
+                if (guest_rd_u32(lp_u + 32u64) & SWP_HIDEWINDOW) != 0u32 {
+                    state.prompt_sessions[si].phase = .Closed
+                    state.prompt_sessions[si].accepted = false
+                }
+            }
+            0i64
+        }
+        WM_CLOSE => { prompt_cancel(mut state, si, hwnd); 1i64 }
+        WM_DESTROY => { state.prompt_sessions[si].phase = .Closed; state.prompt_sessions[si].accepted = false; 0i64 }
+        WM_NCDESTROY => { state.prompt_sessions[si].phase = .Closed; state.prompt_sessions[si].accepted = false; state.prompt_sessions[si].hwnd = 0u64; 0i64 }
+        _ => 0i64
+    }
+}
+
+priv fn read_opt_prompt_wide(ptr_va: u64) -> Result<Option<str>, i32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if ptr_va == 0u64 { return .Ok(.None) }
+    let .Some(u) = read_wide_units_bounded(ptr_va, MAX_PROMPT_STR_CCH) else {
+        return .Err(hresult_from_win32_strict(ERROR_NOACCESS))
+    }
+    .Ok(.Some(sanitize_dialog_text(units_to_str_lossy(u.view_of()), MAX_DIALOG_STR_CCH)))
+}
+
+priv fn remove_prompt_session(mut state: DiagWmi1State, tok: u64) {
+    let n = state.prompt_sessions.len()
+    let kept: Vec<PromptDialogSession> = []
+    for i in 0u64..n {
+        let dummy = PromptDialogSession {
+            token: 0u64, hwnd: 0u64, dlg_id: 0u64, header_hwnd: 0u64, header_id: 0u64,
+            content_hwnd: 0u64, content_id: 0u64, ok_hwnd: 0u64, ok_id: 0u64,
+            cancel_hwnd: 0u64, cancel_id: 0u64, phase: .Closed, ended_by_us: false,
+            accepted: false, error: 0i32, owner_hwnd: 0u64, owner_id: 0u64,
+            has_initial_pos: false, pos_x: 0i32, pos_y: 0i32, report_handle: 0u64,
+            report_ext_id: 0u64, out_watch_token: 0u64
+        }
+        let item = std.mem.replace(mut state.prompt_sessions[i], move dummy)
+        if item.token != tok { kept.push(move item) }
+    }
+    state.prompt_sessions = move kept
+}
+
+priv fn werp_promt_user(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    hwnd_parent: u64,
+    p_input: u64,
+    pb_resp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || p_input == 0u64 || pb_resp == 0u64 { return E_INVALIDARG }
+    let .Some(watch) = DiagWmi1Host.capture_output_watch(pb_resp, 4u64) else {
+        return hresult_from_win32_strict(ERROR_NOACCESS)
+    }
+    if !DiagWmi1Host.is_output_watch_live(watch) || !writable(pb_resp, 4u64) {
+        DiagWmi1Host.release_output_watch(watch)
+        return hresult_from_win32_strict(ERROR_NOACCESS)
+    }
+    guest_wr_u32(pb_resp, FALSE.cast_unsigned())
+    let hr = werp_promt_user_inner(mut state, h_report, hwnd_parent, p_input, pb_resp, watch)
+    DiagWmi1Host.release_output_watch(watch)
+    hr
+}
+
+priv fn werp_promt_user_inner(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    hwnd_parent: u64,
+    p_input: u64,
+    pb_resp: u64,
+    watch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let (ext_id, caption) = match inspect_live_report_prompt(state, h_report, 0u64) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !readable(p_input, WER_USER_PROMPT_INPUT_SIZE) {
+        return hresult_from_win32_strict(ERROR_NOACCESS)
+    }
+    let main_ptr = guest_rd_u64_raw(p_input)
+    let content_ptr = guest_rd_u64_raw(p_input + 0x08u64)
+    let accept_ptr = guest_rd_u64_raw(p_input + 0x10u64)
+    let cancel_ptr = guest_rd_u64_raw(p_input + 0x18u64)
+    let req_elev = guest_rd_u32(p_input + 0x20u64).cast_signed() != FALSE
+
+    let header = match read_opt_prompt_wide(main_ptr) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => "Windows Error Reporting"
+        .Err(hr) => return hr
+    }
+    let content = match read_opt_prompt_wide(content_ptr) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => "Windows can collect more information about this problem."
+        .Err(hr) => return hr
+    }
+    let accept_lbl = match read_opt_prompt_wide(accept_ptr) {
+        .Ok(.Some(s)) if !s.is_empty() => move s
+        .Ok(_) => "Send information"
+        .Err(hr) => return hr
+    }
+    let cancel_lbl = match read_opt_prompt_wide(cancel_ptr) {
+        .Ok(.Some(s)) if !s.is_empty() => move s
+        .Ok(_) => "Cancel"
+        .Err(hr) => return hr
+    }
+    if req_elev { return hresult_from_win32_strict(ERROR_NOT_SUPPORTED) }
+    let owner_id = match validate_owner_window(hwnd_parent, false) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    let tid = DiagWmi1Host.current_tid()
+    if !state.in_prompt_threads.insert(tid) { return hresult_from_win32_strict(ERROR_BUSY) }
+
+    let texts = PromptTexts { caption, header, content, accept_lbl, cancel_lbl }
+    let hr = werp_promt_user_modal(
+        mut state, h_report, ext_id, texts,
+        hwnd_parent, owner_id, pb_resp, watch,
+    )
+    let _ = state.in_prompt_threads.remove(tid)
+    hr
+}
+
+priv struct PromptTexts {
+    caption: str
+    header: str
+    content: str
+    accept_lbl: str
+    cancel_lbl: str
+}
+
+priv fn werp_promt_user_modal(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    ext_id: u64,
+    texts: PromptTexts,
+    hwnd_parent: u64,
+    owner_id: u64,
+    pb_resp: u64,
+    watch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !DiagWmi1Host.is_interactive_gui() && !DiagWmi1Host.has_modal_driver() {
+        return hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let has_pos = false
+    let pos_x: i32 = 0i32
+    let pos_y: i32 = 0i32
+    if hwnd_parent != 0u64 {
+        let _ = DiagWmi1Host.show_window(hwnd_parent, SW_RESTORE)
+        if revalidate_owner_window(hwnd_parent, owner_id, false) is .Err(hr) { return hr }
+        if inspect_live_report_prompt(state, h_report, ext_id) is .Err(hr) { return hr }
+        if !DiagWmi1Host.is_output_watch_live(watch) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+        if DiagWmi1Host.get_window_rect(hwnd_parent) is .Some(rc) {
+            has_pos = true
+            pos_x = sat_add_i32(rc.left, OWNER_POS_OFFSET)
+            pos_y = sat_add_i32(rc.top, OWNER_POS_OFFSET)
+        }
+    }
+    let tmpl = tmpl_new(sanitize_dialog_text(texts.caption, MAX_DIALOG_STR_CCH), 280u16, 126u16, !has_pos)
+    let cnt: u16 = 0u16
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_STATIC, IDC_PROMPT_HEADER, SS_NOPREFIX, 12u16, 10u16, 256u16, 18u16, texts.header)
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_STATIC, IDC_PROMPT_CONTENT, SS_NOPREFIX, 12u16, 32u16, 256u16, 56u16, texts.content)
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_BUTTON, IDOK, WS_TABSTOP | BS_PUSHBUTTON, 110u16, 98u16, 86u16, 16u16, texts.accept_lbl)
+    let _ = tmpl_add_control(mut tmpl, cnt, CLASS_BUTTON, IDCANCEL, WS_TABSTOP | BS_DEFPUSHBUTTON, 202u16, 98u16, 66u16, 16u16, texts.cancel_lbl)
+
+    let tok = state.next_prompt_token
+    state.next_prompt_token = wrap_add64(tok, 1u64)
+    state.prompt_sessions.push(PromptDialogSession {
+        token: tok, hwnd: 0u64, dlg_id: 0u64, header_hwnd: 0u64, header_id: 0u64,
+        content_hwnd: 0u64, content_id: 0u64, ok_hwnd: 0u64, ok_id: 0u64,
+        cancel_hwnd: 0u64, cancel_id: 0u64, phase: .Init, ended_by_us: false,
+        accepted: false, error: S_OK, owner_hwnd: hwnd_parent, owner_id,
+        has_initial_pos: has_pos, pos_x, pos_y, report_handle: h_report,
+        report_ext_id: ext_id, out_watch_token: watch
+    })
+    let saved_le = get_last_error()
+    set_last_error(0u32)
+    let res = DiagWmi1Host.dialog_box_indirect_param_w(hwnd_parent, tmpl.view_of(), com_vtable_token(VT_PROMPT_DLG_PROC), tok)
+    let dlg_err = S_OK
+    let accepted = false
+    let ended = false
+    for i in 0u64..state.prompt_sessions.len() {
+        if state.prompt_sessions[i].token == tok {
+            dlg_err = state.prompt_sessions[i].error
+            accepted = state.prompt_sessions[i].accepted
+            ended = state.prompt_sessions[i].ended_by_us
+            break
+        }
+    }
+    remove_prompt_session(mut state, tok)
+    if revalidate_owner_window(hwnd_parent, owner_id, false) is .Err(hr) { return hr }
+    if dlg_err < 0i32 { return dlg_err }
+    if inspect_live_report_prompt(state, h_report, ext_id) is .Err(hr) { return hr }
+    if res == -1i64 {
+        let le = get_last_error()
+        return if le != 0u32 { hresult_from_win32_strict(le) } else { E_FAIL }
+    }
+    let resp = if res == IDOK.to_i64() && accepted && ended { TRUE }
+        else if res == IDCANCEL.to_i64() && !accepted && ended { FALSE }
+        else { return hresult_from_win32_strict(ERROR_INVALID_DATA) }
+    if !DiagWmi1Host.is_output_watch_live(watch) || !writable(pb_resp, 4u64) {
+        return hresult_from_win32_strict(ERROR_NOACCESS)
+    }
+    guest_wr_u32(pb_resp, resp.cast_unsigned())
+    set_last_error(saved_le)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `upsell450.rs`: `WerpShowUpsellUI`
+// ---------------------------------------------------------------------------
+
+priv fn find_upsell_session(state: DiagWmi1State, msg: u32, hwnd: u64, lp: i64) -> Option<u64> {
+    let i = state.upsell_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if state.upsell_sessions[i].token == lp.cast_unsigned()
+                && state.upsell_sessions[i].hwnd == 0u64
+                && state.upsell_sessions[i].phase is .Init
+            {
+                return .Some(i)
+            }
+        } else if state.upsell_sessions[i].hwnd == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsell_dialog_visible(state: DiagWmi1State, si: u64, hwnd: u64) -> bool needs { DiagWmi1Host } {
+    if hwnd == 0u64 || state.upsell_sessions[si].hwnd != hwnd { return false }
+    let .Some(dw) = DiagWmi1Host.get_window_info(hwnd) else { return false }
+    dw.identity == state.upsell_sessions[si].dlg_id
+        && dw.tid == DiagWmi1Host.current_tid()
+        && !dw.destroying
+        && dw.visible
+        && DiagWmi1Host.is_system_wndproc(dw.wndproc, .DefDlgW)
+}
+
+priv fn upsell_verify_all(state: DiagWmi1State, si: u64, hwnd: u64) -> bool needs { DiagWmi1Host } {
+    let dh = state.upsell_sessions[si].hwnd
+    let di = state.upsell_sessions[si].dlg_id
+    verify_expected_ctrl(hwnd, dh, di, true, IDC_UPSELL_INSTRUCTION, state.upsell_sessions[si].instr_hwnd, state.upsell_sessions[si].instr_id, "Static", .Static) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, true, IDC_UPSELL_CONTENT, state.upsell_sessions[si].content_hwnd, state.upsell_sessions[si].content_id, "Static", .Static) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, true, IDOK, state.upsell_sessions[si].ok_hwnd, state.upsell_sessions[si].ok_id, "Button", .Button) != 0u64
+        && verify_expected_ctrl(hwnd, dh, di, true, IDCANCEL, state.upsell_sessions[si].cancel_hwnd, state.upsell_sessions[si].cancel_id, "Button", .Button) != 0u64
+}
+
+priv fn upsell_fail(mut state: DiagWmi1State, si: u64, hwnd: u64, hr: i32) needs { DiagWmi1Host } {
+    if state.upsell_sessions[si].phase is .Closed { return }
+    state.upsell_sessions[si].phase = .Closed
+    state.upsell_sessions[si].choice_state = 0u32
+    state.upsell_sessions[si].error = hr
+    state.upsell_sessions[si].ended_by_us = true
+    if hwnd != 0u64 { let _ = DiagWmi1Host.end_dialog(hwnd, -1i64) }
+}
+
+priv fn upsell_complete(mut state: DiagWmi1State, si: u64, hwnd: u64, accepted: bool) needs { DiagWmi1Host } {
+    if !(state.upsell_sessions[si].phase is .Open) { return }
+    if revalidate_owner_window(state.upsell_sessions[si].owner_hwnd, state.upsell_sessions[si].owner_id, true) is .Err(hr) {
+        upsell_fail(mut state, si, hwnd, hr)
+        return
+    }
+    state.upsell_sessions[si].phase = .Closed
+    state.upsell_sessions[si].choice_state = if accepted { 1u32 } else { 2u32 }
+    state.upsell_sessions[si].ended_by_us = true
+    let _ = DiagWmi1Host.end_dialog(hwnd, (if accepted { IDOK } else { IDCANCEL }).to_i64())
+}
+
+priv fn wer_upsell_dlg_proc(
+    mut state: DiagWmi1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(si) = find_upsell_session(state, msg, hwnd, lp) else { return 0i64 }
+    match msg {
+        WM_INITDIALOG => {
+            let .Some(dw) = DiagWmi1Host.get_window_info(hwnd) else {
+                state.upsell_sessions[si].phase = .Closed; return 1i64
+            }
+            if dw.tid != DiagWmi1Host.current_tid() || dw.destroying || !DiagWmi1Host.is_system_wndproc(dw.wndproc, .DefDlgW) {
+                state.upsell_sessions[si].phase = .Closed; return 1i64
+            }
+            state.upsell_sessions[si].hwnd = hwnd
+            state.upsell_sessions[si].dlg_id = dw.identity
+            let inter = DiagWmi1Host.is_interactive_gui()
+            let nerr = hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            let (ih, ii) = match capture_expected_ctrl(hwnd, IDC_UPSELL_INSTRUCTION, "Static", .Static, false, nerr) {
+                .Ok(v) => v, .Err(hr) => { upsell_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            let (ch, ci) = match capture_expected_ctrl(hwnd, IDC_UPSELL_CONTENT, "Static", .Static, false, nerr) {
+                .Ok(v) => v, .Err(hr) => { upsell_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            let (oh, oi) = match capture_expected_ctrl(hwnd, IDOK, "Button", .Button, inter, nerr) {
+                .Ok(v) => v, .Err(hr) => { upsell_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            let (xh, xi) = match capture_expected_ctrl(hwnd, IDCANCEL, "Button", .Button, inter, nerr) {
+                .Ok(v) => v, .Err(hr) => { upsell_fail(mut state, si, hwnd, hr); return 1i64 }
+            }
+            state.upsell_sessions[si].instr_hwnd = ih
+            state.upsell_sessions[si].instr_id = ii
+            state.upsell_sessions[si].content_hwnd = ch
+            state.upsell_sessions[si].content_id = ci
+            state.upsell_sessions[si].ok_hwnd = oh
+            state.upsell_sessions[si].ok_id = oi
+            state.upsell_sessions[si].cancel_hwnd = xh
+            state.upsell_sessions[si].cancel_id = xi
+            let _ = DiagWmi1Host.set_focus(oh)
+            if !(state.upsell_sessions[si].phase is .Init) { return 1i64 }
+            if !upsell_verify_all(state, si, hwnd) {
+                upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+            }
+            if revalidate_owner_window(state.upsell_sessions[si].owner_hwnd, state.upsell_sessions[si].owner_id, true) is .Err(hr) {
+                upsell_fail(mut state, si, hwnd, hr); return 1i64
+            }
+            state.upsell_sessions[si].phase = .Open
+            0i64
+        }
+        WM_COMMAND => {
+            let id = low_u16(wp).to_i32()
+            let notify = low_u16(wp >> 16u64)
+            if id == IDOK && notify == 0u16 {
+                let target = verify_expected_ctrl(hwnd, state.upsell_sessions[si].hwnd, state.upsell_sessions[si].dlg_id, true, IDOK, state.upsell_sessions[si].ok_hwnd, state.upsell_sessions[si].ok_id, "Button", .Button)
+                if target == 0u64 {
+                    if state.upsell_sessions[si].phase is .Open {
+                        upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA))
+                    }
+                    return 1i64
+                }
+                if lp != 0i64 && lp.cast_unsigned() != target { return 1i64 }
+                if !DiagWmi1Host.is_window_enabled(target) || !(state.upsell_sessions[si].phase is .Open) || !upsell_dialog_visible(state, si, hwnd) {
+                    return 1i64
+                }
+                if !upsell_verify_all(state, si, hwnd) {
+                    upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA)); return 1i64
+                }
+                upsell_complete(mut state, si, hwnd, true)
+                return 1i64
+            }
+            if id == IDCANCEL && notify == 0u16 {
+                let target = verify_expected_ctrl(hwnd, state.upsell_sessions[si].hwnd, state.upsell_sessions[si].dlg_id, true, IDCANCEL, state.upsell_sessions[si].cancel_hwnd, state.upsell_sessions[si].cancel_id, "Button", .Button)
+                if target == 0u64 {
+                    if state.upsell_sessions[si].phase is .Open {
+                        upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA))
+                    }
+                    return 1i64
+                }
+                if lp != 0i64 && lp.cast_unsigned() != target { return 1i64 }
+                if !(state.upsell_sessions[si].phase is .Open) || !upsell_dialog_visible(state, si, hwnd) { return 1i64 }
+                if lp != 0i64 && !DiagWmi1Host.is_window_enabled(target) { return 1i64 }
+                upsell_complete(mut state, si, hwnd, false)
+                return 1i64
+            }
+            0i64
+        }
+        WM_SHOWWINDOW => {
+            if wp == 0u64 && !(state.upsell_sessions[si].phase is .Closed) {
+                upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA))
+            }
+            0i64
+        }
+        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+            let lp_u = lp.cast_unsigned()
+            if lp_u != 0u64 && !(state.upsell_sessions[si].phase is .Closed) && readable(lp_u, 40u64) {
+                if (guest_rd_u32(lp_u + 32u64) & SWP_HIDEWINDOW) != 0u32 {
+                    upsell_fail(mut state, si, hwnd, hresult_from_win32_strict(ERROR_INVALID_DATA))
+                }
+            }
+            0i64
+        }
+        WM_CLOSE => {
+            if state.upsell_sessions[si].phase is .Open && upsell_dialog_visible(state, si, hwnd) {
+                upsell_complete(mut state, si, hwnd, false)
+            }
+            1i64
+        }
+        WM_DESTROY => { state.upsell_sessions[si].phase = .Closed; 0i64 }
+        WM_NCDESTROY => { state.upsell_sessions[si].phase = .Closed; state.upsell_sessions[si].hwnd = 0u64; 0i64 }
+        _ => 0i64
+    }
+}
+
+priv fn remove_upsell_session(mut state: DiagWmi1State, tok: u64) {
+    let n = state.upsell_sessions.len()
+    let kept: Vec<UpsellDialogSession> = []
+    for i in 0u64..n {
+        let dummy = UpsellDialogSession {
+            token: 0u64, hwnd: 0u64, dlg_id: 0u64, instr_hwnd: 0u64, instr_id: 0u64,
+            content_hwnd: 0u64, content_id: 0u64, ok_hwnd: 0u64, ok_id: 0u64,
+            cancel_hwnd: 0u64, cancel_id: 0u64, phase: .Closed, ended_by_us: false,
+            choice_state: 0u32, error: 0i32, owner_hwnd: 0u64, owner_id: 0u64
+        }
+        let item = std.mem.replace(mut state.upsell_sessions[i], move dummy)
+        if item.token != tok { kept.push(move item) }
+    }
+    state.upsell_sessions = move kept
+}
+
+priv fn werp_show_upsell_ui(
+    mut state: DiagWmi1State,
+    hwnd_parent: u64,
+    pb_accepted: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let tid = DiagWmi1Host.current_tid()
+    if !state.in_upsell_threads.insert(tid) { return hresult_from_win32_strict(ERROR_BUSY) }
+    let hr = werp_show_upsell_inner(mut state, hwnd_parent, pb_accepted)
+    let _ = state.in_upsell_threads.remove(tid)
+    hr
+}
+
+priv fn werp_show_upsell_inner(
+    mut state: DiagWmi1State,
+    hwnd_parent: u64,
+    pb_accepted: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if hwnd_parent == 0u64 || pb_accepted == 0u64 { return E_INVALIDARG }
+    let .Some(watch) = DiagWmi1Host.capture_output_watch(pb_accepted, 4u64) else { return E_POINTER }
+    let hr = werp_show_upsell_modal(mut state, hwnd_parent, pb_accepted, watch)
+    DiagWmi1Host.release_output_watch(watch)
+    hr
+}
+
+priv fn werp_show_upsell_modal(
+    mut state: DiagWmi1State,
+    hwnd_parent: u64,
+    pb_accepted: u64,
+    watch: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let owner_id = match validate_owner_window(hwnd_parent, true) {
+        .Ok(id) => id
+        .Err(hr) => return hr
+    }
+    if !DiagWmi1Host.is_interactive_gui() && !DiagWmi1Host.has_modal_driver() {
+        return hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let tmpl = tmpl_new("Windows Error Reporting", 0x00D3u16, 112u16, true)
+    let cnt: u16 = 0u16
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_STATIC, IDC_UPSELL_INSTRUCTION, SS_NOPREFIX, 10u16, 10u16, 191u16, 20u16, "Check for solutions to problems automatically?")
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_STATIC, IDC_UPSELL_CONTENT, SS_NOPREFIX, 10u16, 34u16, 191u16, 44u16, "Choose whether to turn on automatic solution checking. This prompt only returns your choice to the calling application and does not change system settings or upload data.")
+    cnt = tmpl_add_control(mut tmpl, cnt, CLASS_BUTTON, IDOK, WS_TABSTOP | BS_DEFPUSHBUTTON, 10u16, 84u16, 92u16, 18u16, "&Turn on automatic checking")
+    let _ = tmpl_add_control(mut tmpl, cnt, CLASS_BUTTON, IDCANCEL, WS_TABSTOP | BS_PUSHBUTTON, 109u16, 84u16, 92u16, 18u16, "&Do not turn on")
+
+    let tok = state.next_upsell_token
+    state.next_upsell_token = wrap_add64(tok, 1u64)
+    state.upsell_sessions.push(UpsellDialogSession {
+        token: tok, hwnd: 0u64, dlg_id: 0u64, instr_hwnd: 0u64, instr_id: 0u64,
+        content_hwnd: 0u64, content_id: 0u64, ok_hwnd: 0u64, ok_id: 0u64,
+        cancel_hwnd: 0u64, cancel_id: 0u64, phase: .Init, ended_by_us: false,
+        choice_state: 0u32, error: S_OK, owner_hwnd: hwnd_parent, owner_id
+    })
+    let saved_le = get_last_error()
+    set_last_error(0u32)
+    let res = DiagWmi1Host.dialog_box_indirect_param_w(hwnd_parent, tmpl.view_of(), com_vtable_token(VT_UPSELL_DLG_PROC), tok)
+    let dlg_err = S_OK
+    let choice_state: u32 = 0u32
+    let ended = false
+    for i in 0u64..state.upsell_sessions.len() {
+        if state.upsell_sessions[i].token == tok {
+            dlg_err = state.upsell_sessions[i].error
+            choice_state = state.upsell_sessions[i].choice_state
+            ended = state.upsell_sessions[i].ended_by_us
+            break
+        }
+    }
+    remove_upsell_session(mut state, tok)
+    if revalidate_owner_window(hwnd_parent, owner_id, true) is .Err(hr) { return hr }
+    if dlg_err != S_OK { return dlg_err }
+    if res == -1i64 {
+        let le = get_last_error()
+        return if le != 0u32 { hresult_from_win32_strict(le) } else { E_FAIL }
+    }
+    if !ended { return hresult_from_win32_strict(ERROR_INVALID_DATA) }
+    let accepted = if res == IDOK.to_i64() && choice_state == 1u32 { TRUE }
+        else if res == IDCANCEL.to_i64() && choice_state == 2u32 { FALSE }
+        else { return hresult_from_win32_strict(ERROR_INVALID_DATA) }
+    if !DiagWmi1Host.is_output_watch_live(watch) || !writable(pb_accepted, 4u64) { return E_POINTER }
+    guest_wr_u32(pb_accepted, accepted.cast_unsigned())
+    set_last_error(saved_le)
+    S_OK
+}

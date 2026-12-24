@@ -1,0 +1,1328 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dbgeng.rs
+// (Wine 11.23 dlls/dbgeng/dbgeng.c; slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `dbgeng.dll` multi-interface COM runtime (`DebugCreate`, `DebugCreateEx`,
+/// `DebugConnect`, `DebugConnectWide`) exposing `IDebugClient`..`IDebugClient7`,
+/// `IDebugDataSpaces`..`IDebugDataSpaces2`, `IDebugSymbols`..`IDebugSymbols3`,
+/// `IDebugControl`..`IDebugControl4`, `IDebugAdvanced`..`IDebugAdvanced3`, and
+/// `IDebugSystemObjects`..`IDebugSystemObjects3`.
+namespace win32_t3_diag_wmi_1
+
+@derive(Copy, Default, Eq, Show)
+priv struct DebugModuleParams {
+    base: u64 = 0u64
+    size: u32 = 0u32
+    time_date_stamp: u32 = 0u32
+    checksum: u32 = 0u32
+    flags: u32 = 0u32
+    symbol_type: u32 = 0u32
+    image_name_size: u32 = 0u32
+    module_name_size: u32 = 0u32
+    loaded_image_name_size: u32 = 0u32
+    symbol_file_name_size: u32 = 0u32
+    mapped_image_name_size: u32 = 0u32
+    reserved0: u64 = 0u64
+    reserved1: u64 = 0u64
+}
+
+priv struct DebugModuleEntry {
+    params: DebugModuleParams
+    image_name: str
+    module_name: str
+    symbol_file: str
+    synthetic: bool
+}
+
+priv struct DebugTargetProcess {
+    pid: u32
+    attach_flags: u32
+    attached: bool
+    cpu_type: u32
+    modules_initialized: bool
+    modules: Vec<DebugModuleEntry>
+}
+
+priv struct DebugClientEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    engine_options: u32
+    process_options: u32
+    symbol_options: u32
+    type_options: u32
+    output_mask: u32
+    output_width: u32
+    radix: u32
+    code_level: u32
+    expr_syntax: u32
+    log_mask: u32
+    interrupt_timeout: u32
+    interrupt_flags: u32
+    execution_status: u32
+    effective_processor: u32
+    symbol_path: str
+    image_path: str
+    source_path: str
+    output_prefix_stack: Vec<str>
+    quit_lock_string: str
+    targets: Vec<DebugTargetProcess>
+    current_target: u64
+    event_callbacks: u64
+    event_callbacks_wide: u64
+    output_callbacks: u64
+    output_callbacks_wide: u64
+    input_callbacks: u64
+}
+
+priv fn dbg_client_entry_new(base_va: u64, engine_options: u32) -> DebugClientEntry {
+    DebugClientEntry {
+        alive: true
+        base_va
+        refs: 1u32
+        engine_options
+        process_options: 0u32
+        symbol_options: 0u32
+        type_options: 0u32
+        output_mask: 0xFFFF_FFFFu32
+        output_width: 80u32
+        radix: 16u32
+        code_level: 1u32
+        expr_syntax: 0u32
+        log_mask: 0u32
+        interrupt_timeout: 0u32
+        interrupt_flags: 0u32
+        execution_status: DEBUG_STATUS_NO_DEBUGGEE
+        effective_processor: IMAGE_FILE_MACHINE_AMD64
+        symbol_path: ""
+        image_path: ""
+        source_path: ""
+        output_prefix_stack: []
+        quit_lock_string: ""
+        targets: []
+        current_target: 0u64
+        event_callbacks: 0u64
+        event_callbacks_wide: 0u64
+        output_callbacks: 0u64
+        output_callbacks_wide: 0u64
+        input_callbacks: 0u64
+    }
+}
+
+priv fn dbg_basename_no_ext(path: str) -> str {
+    let start: u64 = 0u64
+    let i = path.len()
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == 92u8 || b == 47u8 {
+            start = i
+            break
+        }
+        i -= 1u64
+    }
+    let dot: Option<u64> = .None
+    let j = path.len()
+    while j > start {
+        if path.byte(j - 1u64) == 46u8 {
+            dot = .Some(j - 1u64)
+            break
+        }
+        j -= 1u64
+    }
+    let end = match dot {
+        .Some(d) if d > start => d
+        _ => path.len()
+    }
+    path[start..end].clone()
+}
+
+priv fn dbg_probe_pe_header(base: u64) -> (u32, u32, u32) needs { DiagWmi1Host } {
+    let .Some(dos) = DiagWmi1Host.safe_read(base, 0x40u32) else {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    if dos.len() < 0x40u64 { return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32) }
+    if read_u16_le_slice(dos.view_of(), 0u64) != IMAGE_DOS_SIGNATURE {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    let lfanew = read_u32_le_slice(dos.view_of(), 0x3Cu64).cast_signed()
+    if lfanew <= 0i32 || lfanew > 0x0100_0000i32 {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    let .Some(nt_va) = checked_add64(base, lfanew.to_u64()) else {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    let .Some(nt) = DiagWmi1Host.safe_read(nt_va, 0x60u32) else {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    if nt.len() < 0x60u64 { return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32) }
+    if read_u32_le_slice(nt.view_of(), 0u64) != IMAGE_NT_SIGNATURE {
+        return (IMAGE_FILE_MACHINE_AMD64, 0u32, 0u32)
+    }
+    let machine = read_u16_le_slice(nt.view_of(), 4u64).to_u32()
+    let timestamp = read_u32_le_slice(nt.view_of(), 12u64)
+    let checksum = read_u32_le_slice(nt.view_of(), 0x58u64)
+    (machine, timestamp, checksum)
+}
+
+priv fn dbg_init_current_target_modules(mut state: DiagWmi1State, ci: u64) -> i32 needs {
+    DiagWmi1Host
+} {
+    let cur = state.dbg_clients[ci].current_target
+    if cur >= state.dbg_clients[ci].targets.len() { return E_UNEXPECTED }
+    if state.dbg_clients[ci].targets[cur].modules_initialized { return S_OK }
+    if !state.dbg_clients[ci].targets[cur].attached { return E_UNEXPECTED }
+    let loaded = DiagWmi1Host.loaded_modules()
+    for i in 0u64..loaded.len() {
+        let base_u64 = loaded[i].base
+        let size = loaded[i].size
+        let image_name = loaded[i].image_name.clone()
+        let (machine, timestamp, checksum) = dbg_probe_pe_header(base_u64)
+        if state.dbg_clients[ci].targets[cur].modules.len() == 0u64 && machine != 0u32 {
+            state.dbg_clients[ci].targets[cur].cpu_type = machine
+        }
+        let module_name = dbg_basename_no_ext(image_name)
+        let img_sz = low_u32(image_name.len() + 1u64)
+        let mod_sz = low_u32(module_name.len() + 1u64)
+        let params = DebugModuleParams {
+            base: base_u64
+            size
+            time_date_stamp: timestamp
+            checksum
+            flags: 0u32
+            symbol_type: 0u32
+            image_name_size: img_sz
+            module_name_size: mod_sz
+            loaded_image_name_size: img_sz
+            symbol_file_name_size: 1u32
+            mapped_image_name_size: img_sz
+            reserved0: 0u64
+            reserved1: 0u64
+        }
+        state.dbg_clients[ci].targets[cur].modules.push(DebugModuleEntry {
+            params, image_name: move image_name, module_name: move module_name,
+            symbol_file: "", synthetic: false
+        })
+    }
+    if state.dbg_clients[ci].targets[cur].cpu_type == 0u32 {
+        state.dbg_clients[ci].targets[cur].cpu_type = IMAGE_FILE_MACHINE_AMD64
+    }
+    state.dbg_clients[ci].targets[cur].modules_initialized = true
+    S_OK
+}
+
+priv fn dbg_write_module_params(va: u64, p: DebugModuleParams) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(va, p.base)
+    guest_wr_u32(va + 8u64, p.size)
+    guest_wr_u32(va + 12u64, p.time_date_stamp)
+    guest_wr_u32(va + 16u64, p.checksum)
+    guest_wr_u32(va + 20u64, p.flags)
+    guest_wr_u32(va + 24u64, p.symbol_type)
+    guest_wr_u32(va + 28u64, p.image_name_size)
+    guest_wr_u32(va + 32u64, p.module_name_size)
+    guest_wr_u32(va + 36u64, p.loaded_image_name_size)
+    guest_wr_u32(va + 40u64, p.symbol_file_name_size)
+    guest_wr_u32(va + 44u64, p.mapped_image_name_size)
+    guest_wr_u64(va + 48u64, p.reserved0)
+    guest_wr_u64(va + 56u64, p.reserved1)
+}
+
+priv fn dbg_obj_from_iface(state: DiagWmi1State, iface: u64, off: u64) -> Option<u64> {
+    if iface == 0u64 || iface < off { return .None }
+    let base = iface - off
+    let .Some(ci) = state.dbg_by_base.lookup(base) else { return .None }
+    if ci >= state.dbg_clients.len() || !state.dbg_clients[ci].alive { return .None }
+    .Some(ci)
+}
+
+priv fn dbg_client_qi(mut state: DiagWmi1State, ci: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let base = state.dbg_clients[ci].base_va
+    let off: u64 = if guid_eq(iid, IID_IUNKNOWN)
+        || guid_eq(iid, IID_IDEBUGCLIENT)
+        || guid_eq(iid, IID_IDEBUGCLIENT2)
+        || guid_eq(iid, IID_IDEBUGCLIENT3)
+        || guid_eq(iid, IID_IDEBUGCLIENT4)
+        || guid_eq(iid, IID_IDEBUGCLIENT5)
+        || guid_eq(iid, IID_IDEBUGCLIENT6)
+        || guid_eq(iid, IID_IDEBUGCLIENT7)
+    {
+        0u64
+    } else if guid_eq(iid, IID_IDEBUGDATASPACES) || guid_eq(iid, IID_IDEBUGDATASPACES2) {
+        8u64
+    } else if guid_eq(iid, IID_IDEBUGSYMBOLS)
+        || guid_eq(iid, IID_IDEBUGSYMBOLS2)
+        || guid_eq(iid, IID_IDEBUGSYMBOLS3)
+    {
+        16u64
+    } else if guid_eq(iid, IID_IDEBUGCONTROL)
+        || guid_eq(iid, IID_IDEBUGCONTROL2)
+        || guid_eq(iid, IID_IDEBUGCONTROL3)
+        || guid_eq(iid, IID_IDEBUGCONTROL4)
+    {
+        24u64
+    } else if guid_eq(iid, IID_IDEBUGADVANCED)
+        || guid_eq(iid, IID_IDEBUGADVANCED2)
+        || guid_eq(iid, IID_IDEBUGADVANCED3)
+    {
+        32u64
+    } else if guid_eq(iid, IID_IDEBUGSYSTEMOBJECTS)
+        || guid_eq(iid, IID_IDEBUGSYSTEMOBJECTS2)
+        || guid_eq(iid, IID_IDEBUGSYSTEMOBJECTS3)
+    {
+        40u64
+    } else {
+        return E_NOINTERFACE
+    }
+    if state.dbg_clients[ci].refs < std.u32.MAX {
+        state.dbg_clients[ci].refs += 1u32
+    }
+    if writable(ppv, 8u64) {
+        guest_wr_u64(ppv, base + off)
+    }
+    S_OK
+}
+
+priv fn dbg_client_addref(mut state: DiagWmi1State, ci: u64) -> u32 {
+    if state.dbg_clients[ci].refs < std.u32.MAX {
+        state.dbg_clients[ci].refs += 1u32
+    }
+    state.dbg_clients[ci].refs
+}
+
+priv fn dbg_client_release(mut state: DiagWmi1State, ci: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let prev = state.dbg_clients[ci].refs
+    if prev > 1u32 {
+        state.dbg_clients[ci].refs = prev - 1u32
+        return prev - 1u32
+    }
+    let base = state.dbg_clients[ci].base_va
+    let cb0 = state.dbg_clients[ci].event_callbacks
+    let cb1 = state.dbg_clients[ci].event_callbacks_wide
+    let cb2 = state.dbg_clients[ci].output_callbacks
+    let cb3 = state.dbg_clients[ci].output_callbacks_wide
+    let cb4 = state.dbg_clients[ci].input_callbacks
+    state.dbg_clients[ci] = dbg_client_entry_new(0u64, 0u32)
+    state.dbg_clients[ci].alive = false
+    state.dbg_clients[ci].refs = 0u32
+    let _ = state.dbg_by_base.remove(base)
+    state.dbg_free.push(ci)
+    guest_zero(base, 48u64)
+    priv_free(mut state, base)
+    if cb0 != 0u64 { com_call_release(mut state, cb0) }
+    if cb1 != 0u64 { com_call_release(mut state, cb1) }
+    if cb2 != 0u64 { com_call_release(mut state, cb2) }
+    if cb3 != 0u64 { com_call_release(mut state, cb3) }
+    if cb4 != 0u64 { com_call_release(mut state, cb4) }
+    0u32
+}
+
+priv fn dbg_create_client_obj(
+    mut state: DiagWmi1State,
+    riid_va: u64,
+    initial_engine_opts: u32,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if riid_va == 0u64 { return E_POINTER }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = priv_alloc_zero(mut state, 48u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    guest_wr_u64(base, state.vtables.client)
+    guest_wr_u64(base + 8u64, state.vtables.dataspaces)
+    guest_wr_u64(base + 16u64, state.vtables.symbols)
+    guest_wr_u64(base + 24u64, state.vtables.control)
+    guest_wr_u64(base + 32u64, state.vtables.advanced)
+    guest_wr_u64(base + 40u64, state.vtables.sysobj)
+    let entry = dbg_client_entry_new(base, initial_engine_opts)
+    let ci: u64 = match (try state.dbg_free.pop()) {
+        .Ok(r) => {
+            state.dbg_clients[r] = move entry
+            r
+        }
+        .Err(_) => {
+            let idx = state.dbg_clients.len()
+            state.dbg_clients.push(move entry)
+            idx
+        }
+    }
+    state.dbg_by_base.insert(base, ci)
+    let hr = dbg_client_qi(mut state, ci, riid_va, ppv)
+    let _ = dbg_client_release(mut state, ci)
+    hr
+}
+
+priv fn dbg_read_cb(state: DiagWmi1State, ci: u64, kind: u32) -> u64 {
+    match kind {
+        0u32 => state.dbg_clients[ci].input_callbacks
+        1u32 => state.dbg_clients[ci].output_callbacks
+        2u32 => state.dbg_clients[ci].output_callbacks_wide
+        3u32 => state.dbg_clients[ci].event_callbacks
+        _ => state.dbg_clients[ci].event_callbacks_wide
+    }
+}
+
+priv fn dbg_write_cb(mut state: DiagWmi1State, ci: u64, kind: u32, val: u64) -> u64 {
+    let old = dbg_read_cb(state, ci, kind)
+    match kind {
+        0u32 => state.dbg_clients[ci].input_callbacks = val
+        1u32 => state.dbg_clients[ci].output_callbacks = val
+        2u32 => state.dbg_clients[ci].output_callbacks_wide = val
+        3u32 => state.dbg_clients[ci].event_callbacks = val
+        _ => state.dbg_clients[ci].event_callbacks_wide = val
+    }
+    old
+}
+
+priv fn dbg_get_cb(mut state: DiagWmi1State, ci: u64, kind: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_va == 0u64 { return E_POINTER }
+    let ptr = dbg_read_cb(state, ci, kind)
+    if ptr != 0u64 {
+        com_call_add_ref(mut state, ptr)
+        if writable(out_va, 8u64) { guest_wr_u64(out_va, ptr) }
+    } else {
+        write_null_out(out_va)
+    }
+    S_OK
+}
+
+priv fn dbg_set_cb(mut state: DiagWmi1State, ci: u64, kind: u32, cb: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if cb != 0u64 { com_call_add_ref(mut state, cb) }
+    if !state.dbg_clients[ci].alive {
+        if cb != 0u64 { com_call_release(mut state, cb) }
+        return S_OK
+    }
+    let old = dbg_write_cb(mut state, ci, kind, cb)
+    if old != 0u64 { com_call_release(mut state, old) }
+    S_OK
+}
+
+priv fn dbg_get_prefix(state: DiagWmi1State, ci: u64) -> str {
+    let n = state.dbg_clients[ci].output_prefix_stack.len()
+    if n == 0u64 { "" } else { state.dbg_clients[ci].output_prefix_stack[n - 1u64].clone() }
+}
+
+priv fn dbg_set_prefix(mut state: DiagWmi1State, ci: u64, s: str) {
+    state.dbg_clients[ci].output_prefix_stack.clear()
+    if !s.is_empty() { state.dbg_clients[ci].output_prefix_stack.push(s.clone()) }
+}
+
+priv fn dbg_push_prefix(mut state: DiagWmi1State, ci: u64, s: str, handle_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    state.dbg_clients[ci].output_prefix_stack.push(s.clone())
+    let h = state.dbg_clients[ci].output_prefix_stack.len()
+    if handle_va != 0u64 && writable(handle_va, 8u64) { guest_wr_u64(handle_va, h) }
+    S_OK
+}
+
+priv fn dbg_client_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if slot == 0u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 0u64) else {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        return hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 0u64) else { return 0u64 }
+        return dbg_client_addref(mut state, ci).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 0u64) else { return 0u64 }
+        return dbg_client_release(mut state, ci).to_u64()
+    }
+    let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 0u64) else {
+        return match slot {
+            9u64 | 12u64 | 15u64 | 16u64 | 17u64 | 18u64 | 25u64 | 26u64 | 27u64 | 30u64
+            | 31u64 | 32u64 | 33u64 | 34u64 | 35u64 | 36u64 | 39u64 | 40u64 | 41u64 | 42u64
+            | 43u64 | 45u64 | 46u64 | 47u64 | 52u64 | 54u64 | 63u64 | 73u64 | 74u64 | 75u64
+            | 76u64 | 77u64 | 79u64 | 80u64 | 85u64 | 86u64 | 87u64 | 88u64 | 89u64 | 90u64
+            | 91u64 | 92u64 | 93u64 | 94u64 => hr_ret(E_INVALIDARG)
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    let hr: i32 = match slot {
+        9u64 => {
+            if a.rdx != 0u64 { return hr_ret(E_NOTIMPL) }
+            let ids = a.r8
+            let count = low_u32(a.r9)
+            let actual = a.arg(4u64)
+            if actual != 0u64 && writable(actual, 4u64) { guest_wr_u32(actual, 1u32) }
+            if ids != 0u64 && count >= 1u32 {
+                if writable(ids, 4u64) { guest_wr_u32(ids, DiagWmi1Host.current_pid()) }
+                S_OK
+            } else if count == 0u32 { S_FALSE } else { E_INVALIDARG }
+        }
+        12u64 => {
+            if a.rdx != 0u64 { return hr_ret(E_NOTIMPL) }
+            let nt = DebugTargetProcess {
+                pid: low_u32(a.r8), attach_flags: low_u32(a.r9), attached: false,
+                cpu_type: 0u32, modules_initialized: false, modules: []
+            }
+            let rebuilt: Vec<DebugTargetProcess> = Vec.with_capacity(state.dbg_clients[ci].targets.len() + 1u64)
+            rebuilt.push(move nt)
+            let old_len = state.dbg_clients[ci].targets.len()
+            let i: u64 = 0u64
+            while i < old_len {
+                let dummy = DebugTargetProcess {
+                    pid: 0u32, attach_flags: 0u32, attached: false,
+                    cpu_type: 0u32, modules_initialized: false, modules: []
+                }
+                let prev = std.mem.replace(mut state.dbg_clients[ci].targets[i], move dummy)
+                rebuilt.push(move prev)
+                i += 1u64
+            }
+            state.dbg_clients[ci].targets = move rebuilt
+            state.dbg_clients[ci].current_target = 0u64
+            S_OK
+        }
+        15u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].process_options) }
+                S_OK
+            }
+        }
+        16u64 => { state.dbg_clients[ci].process_options |= low_u32(a.rdx); S_OK }
+        17u64 => { state.dbg_clients[ci].process_options &= (low_u32(a.rdx) ^ 0xFFFF_FFFFu32); S_OK }
+        18u64 => { state.dbg_clients[ci].process_options = low_u32(a.rdx); S_OK }
+        25u64 => {
+            for i in 0u64..state.dbg_clients[ci].targets.len() {
+                state.dbg_clients[ci].targets[i].attached = false
+            }
+            state.dbg_clients[ci].execution_status = DEBUG_STATUS_NO_DEBUGGEE
+            S_OK
+        }
+        26u64 => {
+            state.dbg_clients[ci].targets.clear()
+            state.dbg_clients[ci].current_target = 0u64
+            state.dbg_clients[ci].execution_status = DEBUG_STATUS_NO_DEBUGGEE
+            S_OK
+        }
+        27u64 => {
+            if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].targets.len() == 0u64 { E_UNEXPECTED }
+            else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, 259u32) }
+                S_OK
+            }
+        }
+        30u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            write_null_out(a.rdx)
+            let tmp = priv_alloc(mut state, 16u64)
+            if tmp == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            guest_wr_u32(tmp, IID_IDEBUGCLIENT.data1)
+            guest_wr_u16(tmp + 4u64, IID_IDEBUGCLIENT.data2)
+            guest_wr_u16(tmp + 6u64, IID_IDEBUGCLIENT.data3)
+            for k in 0u64..8u64 { guest_wr_u8(tmp + 8u64 + k, IID_IDEBUGCLIENT.data4[k]) }
+            let r = dbg_create_client_obj(mut state, tmp, 0u32, a.rdx)
+            priv_free(mut state, tmp)
+            r
+        }
+        31u64 => dbg_get_cb(mut state, ci, 0u32, a.rdx)
+        32u64 => dbg_set_cb(mut state, ci, 0u32, a.rdx)
+        33u64 => dbg_get_cb(mut state, ci, 1u32, a.rdx)
+        34u64 => dbg_set_cb(mut state, ci, 1u32, a.rdx)
+        35u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].output_mask) }
+                S_OK
+            }
+        }
+        36u64 => { state.dbg_clients[ci].output_mask = low_u32(a.rdx); S_OK }
+        39u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].output_width) }
+                S_OK
+            }
+        }
+        40u64 => { state.dbg_clients[ci].output_width = low_u32(a.rdx); S_OK }
+        41u64 => return_ansi_string(dbg_get_prefix(state, ci), a.rdx, low_u32(a.r8), a.r9)
+        42u64 => { dbg_set_prefix(mut state, ci, read_ansi_z_opt(a.rdx, 4096u64) ?? ""); S_OK }
+        43u64 => return_ansi_string("Host: local", a.rdx, low_u32(a.r8), a.r9)
+        45u64 => dbg_get_cb(mut state, ci, 3u32, a.rdx)
+        46u64 => dbg_set_cb(mut state, ci, 3u32, a.rdx)
+        47u64 => S_OK
+        52u64 => S_FALSE
+        54u64 => {
+            let cur = state.dbg_clients[ci].current_target
+            if cur < state.dbg_clients[ci].targets.len() {
+                state.dbg_clients[ci].targets[cur].attached = false
+                S_OK
+            } else { E_UNEXPECTED }
+        }
+        63u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, 0u32) }
+                S_OK
+            }
+        }
+        73u64 => dbg_get_cb(mut state, ci, 2u32, a.rdx)
+        74u64 => dbg_set_cb(mut state, ci, 2u32, a.rdx)
+        75u64 => return_wide_string(dbg_get_prefix(state, ci), a.rdx, low_u32(a.r8), a.r9)
+        76u64 => { dbg_set_prefix(mut state, ci, read_wide_lossy_soft(a.rdx, 4096u64) ?? ""); S_OK }
+        77u64 => return_wide_string("Host: local", a.rdx, low_u32(a.r8), a.r9)
+        79u64 => dbg_get_cb(mut state, ci, 4u32, a.rdx)
+        80u64 => dbg_set_cb(mut state, ci, 4u32, a.rdx)
+        85u64 => dbg_push_prefix(mut state, ci, read_ansi_z_opt(a.rdx, 4096u64) ?? "", a.r8)
+        86u64 => dbg_push_prefix(mut state, ci, read_wide_lossy_soft(a.rdx, 4096u64) ?? "", a.r8)
+        87u64 => if (try state.dbg_clients[ci].output_prefix_stack.pop()).is_ok() { S_OK } else { E_INVALIDARG }
+        88u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                let n: u32 = if state.dbg_clients[ci].input_callbacks != 0u64 { 1u32 } else { 0u32 }
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, n) }
+                S_OK
+            }
+        }
+        89u64 => {
+            if a.rdx == 0u64 { E_POINTER } else {
+                let n: u32 = (if state.dbg_clients[ci].output_callbacks != 0u64 { 1u32 } else { 0u32 })
+                    + (if state.dbg_clients[ci].output_callbacks_wide != 0u64 { 1u32 } else { 0u32 })
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, n) }
+                S_OK
+            }
+        }
+        90u64 => {
+            if a.r8 == 0u64 { E_POINTER } else {
+                let n: u32 = (if state.dbg_clients[ci].event_callbacks != 0u64 { 1u32 } else { 0u32 })
+                    + (if state.dbg_clients[ci].event_callbacks_wide != 0u64 { 1u32 } else { 0u32 })
+                if writable(a.r8, 4u64) { guest_wr_u32(a.r8, n) }
+                S_OK
+            }
+        }
+        91u64 => return_ansi_string(state.dbg_clients[ci].quit_lock_string.clone(), a.rdx, low_u32(a.r8), a.r9)
+        92u64 => { state.dbg_clients[ci].quit_lock_string = read_ansi_z_opt(a.rdx, 4096u64) ?? ""; S_OK }
+        93u64 => return_wide_string(state.dbg_clients[ci].quit_lock_string.clone(), a.rdx, low_u32(a.r8), a.r9)
+        94u64 => { state.dbg_clients[ci].quit_lock_string = read_wide_lossy_soft(a.rdx, 4096u64) ?? ""; S_OK }
+        _ => E_NOTIMPL
+    }
+    hr_ret(hr)
+}
+
+priv fn dbg_read_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, sz: u32, out_read: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let cur = state.dbg_clients[ci].current_target
+    if cur >= state.dbg_clients[ci].targets.len() || !state.dbg_clients[ci].targets[cur].attached {
+        return E_UNEXPECTED
+    }
+    let pid = state.dbg_clients[ci].targets[cur].pid
+    if sz == 0u32 {
+        if out_read != 0u64 && writable(out_read, 4u64) { guest_wr_u32(out_read, 0u32) }
+        return S_OK
+    }
+    if buf == 0u64 { return E_POINTER }
+    if pid != 0u32 && pid != DiagWmi1Host.current_pid() { return E_ACCESSDENIED }
+    let .Some(tmp) = DiagWmi1Host.safe_read(offset, sz) else { return E_PARTIAL_COPY }
+    if tmp.len() != sz.to_u64() { return E_PARTIAL_COPY }
+    if !writable(buf, sz.to_u64()) { return E_PARTIAL_COPY }
+    guest_write_bytes(buf, tmp.view_of())
+    if out_read != 0u64 && writable(out_read, 4u64) { guest_wr_u32(out_read, sz) }
+    S_OK
+}
+
+priv fn dbg_write_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, sz: u32, out_written: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let cur = state.dbg_clients[ci].current_target
+    if cur >= state.dbg_clients[ci].targets.len() || !state.dbg_clients[ci].targets[cur].attached {
+        return E_UNEXPECTED
+    }
+    let pid = state.dbg_clients[ci].targets[cur].pid
+    if sz == 0u32 {
+        if out_written != 0u64 && writable(out_written, 4u64) { guest_wr_u32(out_written, 0u32) }
+        return S_OK
+    }
+    if buf == 0u64 || offset == 0u64 { return E_INVALIDARG }
+    if pid != 0u32 && pid != DiagWmi1Host.current_pid() { return E_ACCESSDENIED }
+    let .Some(staging) = DiagWmi1Host.safe_read(buf, sz) else {
+        if out_written != 0u64 && writable(out_written, 4u64) { guest_wr_u32(out_written, 0u32) }
+        return E_PARTIAL_COPY
+    }
+    if staging.len() != sz.to_u64() || !DiagWmi1Host.safe_write(offset, staging.view_of()) {
+        if out_written != 0u64 && writable(out_written, 4u64) { guest_wr_u32(out_written, 0u32) }
+        return E_PARTIAL_COPY
+    }
+    if out_written != 0u64 && writable(out_written, 4u64) { guest_wr_u32(out_written, sz) }
+    S_OK
+}
+
+priv fn dbg_dataspaces_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if slot == 0u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        return hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return 0u64 }
+        return dbg_client_addref(mut state, ci).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return 0u64 }
+        return dbg_client_release(mut state, ci).to_u64()
+    }
+    let hr: i32 = match slot {
+        3u64 | 6u64 => {
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_read_virtual(state, ci, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
+        }
+        4u64 | 7u64 => {
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_write_virtual(state, ci, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
+        }
+        8u64 => {
+            let cnt = low_u32(a.rdx)
+            if cnt == 0u32 { return hr_ret(S_OK) }
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            let blen = cnt.to_u64() * 8u64
+            if blen > std.u32.MAX.to_u64() { return hr_ret(E_INVALIDARG) }
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_read_virtual(state, ci, a.r8, a.r9, blen.to_u32(), 0u64)
+        }
+        9u64 => {
+            let cnt = low_u32(a.rdx)
+            if cnt == 0u32 { return hr_ret(S_OK) }
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            let blen = cnt.to_u64() * 8u64
+            if blen > std.u32.MAX.to_u64() { return hr_ret(E_INVALIDARG) }
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_write_virtual(state, ci, a.r8, a.r9, blen.to_u32(), 0u64)
+        }
+        _ => E_NOTIMPL
+    }
+    hr_ret(hr)
+}
+
+priv fn dbg_sym_find_by_name(
+    mut state: DiagWmi1State,
+    ci: u64,
+    needle: str,
+    start: u32,
+    idx_out: u64,
+    base_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let hr = dbg_init_current_target_modules(mut state, ci)
+    if hr < 0i32 { return hr }
+    let cur = state.dbg_clients[ci].current_target
+    let mods = state.dbg_clients[ci].targets[cur].modules.len()
+    let i = start.to_u64()
+    while i < mods {
+        if eq_ascii_ci(state.dbg_clients[ci].targets[cur].modules[i].module_name, needle) {
+            if idx_out != 0u64 && writable(idx_out, 4u64) { guest_wr_u32(idx_out, low_u32(i)) }
+            if base_out != 0u64 && writable(base_out, 8u64) {
+                guest_wr_u64(base_out, state.dbg_clients[ci].targets[cur].modules[i].params.base)
+            }
+            return S_OK
+        }
+        i += 1u64
+    }
+    E_NOINTERFACE
+}
+
+priv fn dbg_sym_get_mod_name(
+    mut state: DiagWmi1State,
+    ci: u64,
+    which: u32,
+    index: u32,
+    base: u64,
+    buf: u64,
+    buf_sz: u32,
+    out_sz: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let hr = dbg_init_current_target_modules(mut state, ci)
+    if hr < 0i32 { return hr }
+    let cur = state.dbg_clients[ci].current_target
+    let found_idx: Option<u64> = .None
+    if index == DEBUG_ANY_ID {
+        for i in 0u64..state.dbg_clients[ci].targets[cur].modules.len() {
+            if state.dbg_clients[ci].targets[cur].modules[i].params.base == base {
+                found_idx = .Some(i)
+                break
+            }
+        }
+    } else if index.to_u64() < state.dbg_clients[ci].targets[cur].modules.len() {
+        found_idx = .Some(index.to_u64())
+    }
+    let .Some(mi) = found_idx else { return E_INVALIDARG }
+    let text: str = match which {
+        DEBUG_MODNAME_IMAGE | DEBUG_MODNAME_LOADED_IMAGE | DEBUG_MODNAME_MAPPED_IMAGE => {
+            state.dbg_clients[ci].targets[cur].modules[mi].image_name.clone()
+        }
+        DEBUG_MODNAME_MODULE => state.dbg_clients[ci].targets[cur].modules[mi].module_name.clone()
+        DEBUG_MODNAME_SYMBOL_FILE => state.dbg_clients[ci].targets[cur].modules[mi].symbol_file.clone()
+        _ => return E_INVALIDARG
+    }
+    if wide { return_wide_string(text, buf, buf_sz, out_sz) }
+    else { return_ansi_string(text, buf, buf_sz, out_sz) }
+}
+
+priv fn dbg_sym_add_synth(
+    mut state: DiagWmi1State,
+    ci: u64,
+    base: u64,
+    size: u32,
+    img: str,
+    mname_opt: Option<str>,
+) -> i32 needs { DiagWmi1Host } {
+    let mname = match mname_opt {
+        .Some(s) => s.clone()
+        .None => dbg_basename_no_ext(img)
+    }
+    let hr = dbg_init_current_target_modules(mut state, ci)
+    if hr < 0i32 { return hr }
+    let cur = state.dbg_clients[ci].current_target
+    for i in 0u64..state.dbg_clients[ci].targets[cur].modules.len() {
+        if state.dbg_clients[ci].targets[cur].modules[i].params.base == base {
+            return E_INVALIDARG
+        }
+    }
+    let img_sz = low_u32(img.len() + 1u64)
+    let mod_sz = low_u32(mname.len() + 1u64)
+    let params = DebugModuleParams {
+        base, size,
+        image_name_size: img_sz, module_name_size: mod_sz,
+        loaded_image_name_size: img_sz, symbol_file_name_size: 1u32,
+        mapped_image_name_size: img_sz,
+    }
+    state.dbg_clients[ci].targets[cur].modules.push(DebugModuleEntry {
+        params, image_name: img.clone(), module_name: move mname,
+        symbol_file: "", synthetic: true
+    })
+    S_OK
+}
+
+priv fn dbg_append_semi(cur: str, extra: str) -> str {
+    if extra.is_empty() { return cur.clone() }
+    let out = cur.clone()
+    if !out.is_empty() { out.push(";") }
+    out.push(extra)
+    out
+}
+
+priv fn dbg_symbols_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if slot == 0u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 16u64) else {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        return hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 16u64) else { return 0u64 }
+        return dbg_client_addref(mut state, ci).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 16u64) else { return 0u64 }
+        return dbg_client_release(mut state, ci).to_u64()
+    }
+    let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 16u64) else {
+        return match slot {
+            3u64 | 4u64 | 5u64 | 6u64 | 12u64 | 13u64 | 14u64 | 15u64 | 17u64
+            | 40u64 | 41u64 | 42u64 | 43u64 | 44u64 | 45u64 | 46u64 | 48u64 | 49u64
+            | 53u64 | 56u64 | 57u64 | 58u64 | 59u64 | 65u64 | 76u64 | 77u64 | 78u64
+            | 89u64 | 96u64 | 97u64 | 98u64 => hr_ret(E_INVALIDARG)
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    let hr: i32 = match slot {
+        3u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].symbol_options) }
+            S_OK
+        }
+        4u64 => { state.dbg_clients[ci].symbol_options |= low_u32(a.rdx); S_OK }
+        5u64 => { state.dbg_clients[ci].symbol_options &= (low_u32(a.rdx) ^ 0xFFFF_FFFFu32); S_OK }
+        6u64 => { state.dbg_clients[ci].symbol_options = low_u32(a.rdx); S_OK }
+        12u64 => {
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            let n = low_u32(state.dbg_clients[ci].targets[cur].modules.len())
+            if a.rdx != 0u64 && writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, n) }
+            if a.r8 != 0u64 && writable(a.r8, 4u64) { guest_wr_u32(a.r8, 0u32) }
+            S_OK
+        }
+        13u64 => {
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            let idx = low_u32(a.rdx).to_u64()
+            if idx >= state.dbg_clients[ci].targets[cur].modules.len() { return hr_ret(E_INVALIDARG) }
+            if writable(a.r8, 8u64) {
+                guest_wr_u64(a.r8, state.dbg_clients[ci].targets[cur].modules[idx].params.base)
+            }
+            S_OK
+        }
+        14u64 => {
+            let .Some(needle) = read_ansi_z_opt(a.rdx, 1024u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_sym_find_by_name(mut state, ci, needle, low_u32(a.r8), a.r9, a.arg(4u64))
+        }
+        15u64 => {
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            let offset = a.rdx
+            let i = low_u32(a.r8).to_u64()
+            let idx_out = a.r9
+            let base_out = a.arg(4u64)
+            let mods = state.dbg_clients[ci].targets[cur].modules.len()
+            while i < mods {
+                let mb = state.dbg_clients[ci].targets[cur].modules[i].params.base
+                let me = sat_add64(mb, state.dbg_clients[ci].targets[cur].modules[i].params.size.to_u64())
+                if offset >= mb && offset < me {
+                    if idx_out != 0u64 && writable(idx_out, 4u64) { guest_wr_u32(idx_out, low_u32(i)) }
+                    if base_out != 0u64 && writable(base_out, 8u64) { guest_wr_u64(base_out, mb) }
+                    return hr_ret(S_OK)
+                }
+                i += 1u64
+            }
+            E_INVALIDARG
+        }
+        17u64 => {
+            let count = low_u32(a.rdx).to_u64()
+            let bases = a.r8
+            let start = low_u32(a.r9).to_u64()
+            let params_va = a.arg(4u64)
+            if count == 0u64 { return hr_ret(S_OK) }
+            if params_va == 0u64 { return hr_ret(E_POINTER) }
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            let ret = S_OK
+            let mlen = state.dbg_clients[ci].targets[cur].modules.len()
+            if bases != 0u64 {
+                for i in 0u64..count {
+                    let b = if readable(bases + i * 8u64, 8u64) { guest_rd_u64_raw(bases + i * 8u64) } else { 0u64 }
+                    let p = DebugModuleParams { base: DEBUG_INVALID_OFFSET }
+                    for k in 0u64..mlen {
+                        if state.dbg_clients[ci].targets[cur].modules[k].params.base == b {
+                            p = state.dbg_clients[ci].targets[cur].modules[k].params
+                            break
+                        }
+                    }
+                    if writable(params_va + i * 64u64, 64u64) { dbg_write_module_params(params_va + i * 64u64, p) }
+                }
+            } else {
+                for i in 0u64..count {
+                    let idx = start + i
+                    if idx < mlen {
+                        let p = state.dbg_clients[ci].targets[cur].modules[idx].params
+                        if writable(params_va + i * 64u64, 64u64) { dbg_write_module_params(params_va + i * 64u64, p) }
+                    } else {
+                        let p = DebugModuleParams { base: DEBUG_INVALID_OFFSET }
+                        if writable(params_va + i * 64u64, 64u64) { dbg_write_module_params(params_va + i * 64u64, p) }
+                        ret = E_INVALIDARG
+                    }
+                }
+            }
+            ret
+        }
+        40u64 => return_ansi_string(state.dbg_clients[ci].symbol_path.clone(), a.rdx, low_u32(a.r8), a.r9)
+        41u64 => { state.dbg_clients[ci].symbol_path = read_ansi_z_opt(a.rdx, 4096u64) ?? ""; S_OK }
+        42u64 => {
+            let ex = read_ansi_z_opt(a.rdx, 4096u64) ?? ""
+            let next = dbg_append_semi(state.dbg_clients[ci].symbol_path.clone(), ex)
+            state.dbg_clients[ci].symbol_path = move next
+            S_OK
+        }
+        43u64 => return_ansi_string(state.dbg_clients[ci].image_path.clone(), a.rdx, low_u32(a.r8), a.r9)
+        44u64 => { state.dbg_clients[ci].image_path = read_ansi_z_opt(a.rdx, 4096u64) ?? ""; S_OK }
+        45u64 => {
+            let ex = read_ansi_z_opt(a.rdx, 4096u64) ?? ""
+            let next = dbg_append_semi(state.dbg_clients[ci].image_path.clone(), ex)
+            state.dbg_clients[ci].image_path = move next
+            S_OK
+        }
+        46u64 => return_ansi_string(state.dbg_clients[ci].source_path.clone(), a.rdx, low_u32(a.r8), a.r9)
+        48u64 => { state.dbg_clients[ci].source_path = read_ansi_z_opt(a.rdx, 4096u64) ?? ""; S_OK }
+        49u64 => {
+            let ex = read_ansi_z_opt(a.rdx, 4096u64) ?? ""
+            let next = dbg_append_semi(state.dbg_clients[ci].source_path.clone(), ex)
+            state.dbg_clients[ci].source_path = move next
+            S_OK
+        }
+        53u64 => dbg_sym_get_mod_name(mut state, ci, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64), false)
+        56u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].type_options) }
+            S_OK
+        }
+        57u64 => { state.dbg_clients[ci].type_options |= low_u32(a.rdx); S_OK }
+        58u64 => { state.dbg_clients[ci].type_options &= (low_u32(a.rdx) ^ 0xFFFF_FFFFu32); S_OK }
+        59u64 => { state.dbg_clients[ci].type_options = low_u32(a.rdx); S_OK }
+        65u64 => {
+            let .Some(needle) = read_wide_lossy_soft(a.rdx, 1024u64) else { return hr_ret(E_INVALIDARG) }
+            dbg_sym_find_by_name(mut state, ci, needle, low_u32(a.r8), a.r9, a.arg(4u64))
+        }
+        76u64 => return_wide_string(state.dbg_clients[ci].symbol_path.clone(), a.rdx, low_u32(a.r8), a.r9)
+        77u64 => { state.dbg_clients[ci].symbol_path = read_wide_lossy_soft(a.rdx, 4096u64) ?? ""; S_OK }
+        78u64 => {
+            let ex = read_wide_lossy_soft(a.rdx, 4096u64) ?? ""
+            let next = dbg_append_semi(state.dbg_clients[ci].symbol_path.clone(), ex)
+            state.dbg_clients[ci].symbol_path = move next
+            S_OK
+        }
+        89u64 => dbg_sym_get_mod_name(mut state, ci, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64), true)
+        96u64 => dbg_sym_add_synth(mut state, ci, a.rdx, low_u32(a.r8), read_ansi_z_opt(a.r9, 4096u64) ?? "", read_ansi_z_opt(a.arg(4u64), 4096u64))
+        97u64 => dbg_sym_add_synth(mut state, ci, a.rdx, low_u32(a.r8), read_wide_lossy_soft(a.r9, 4096u64) ?? "", read_wide_lossy_soft(a.arg(4u64), 4096u64))
+        98u64 => {
+            let cur = state.dbg_clients[ci].current_target
+            if cur >= state.dbg_clients[ci].targets.len() { return hr_ret(E_UNEXPECTED) }
+            let target_base = a.rdx
+            let pos: Option<u64> = .None
+            let mlen = state.dbg_clients[ci].targets[cur].modules.len()
+            for i in 0u64..mlen {
+                if state.dbg_clients[ci].targets[cur].modules[i].synthetic
+                    && state.dbg_clients[ci].targets[cur].modules[i].params.base == target_base
+                {
+                    pos = .Some(i)
+                    break
+                }
+            }
+            let .Some(rm) = pos else { return hr_ret(E_NOINTERFACE) }
+            let kept: Vec<DebugModuleEntry> = Vec.with_capacity(mlen - 1u64)
+            for i in 0u64..mlen {
+                let dummy = DebugModuleEntry {
+                    params: DebugModuleParams.default(), image_name: "",
+                    module_name: "", symbol_file: "", synthetic: false
+                }
+                let item = std.mem.replace(mut state.dbg_clients[ci].targets[cur].modules[i], move dummy)
+                if i != rm { kept.push(move item) }
+            }
+            state.dbg_clients[ci].targets[cur].modules = move kept
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+    hr_ret(hr)
+}
+
+priv fn dbg_control_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if slot == 0u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 24u64) else {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        return hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 24u64) else { return 0u64 }
+        return dbg_client_addref(mut state, ci).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 24u64) else { return 0u64 }
+        return dbg_client_release(mut state, ci).to_u64()
+    }
+    let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 24u64) else {
+        return match slot {
+            3u64 | 4u64 | 5u64 | 6u64 | 10u64 | 11u64 | 34u64 | 35u64 | 36u64 | 39u64
+            | 41u64 | 42u64 | 47u64 | 48u64 | 49u64 | 50u64 | 51u64 | 52u64 | 53u64
+            | 54u64 | 55u64 | 56u64 | 61u64 | 62u64 | 93u64 | 95u64 | 107u64 | 108u64
+            | 160u64 => hr_ret(E_INVALIDARG)
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    let hr: i32 = match slot {
+        3u64 => if state.dbg_clients[ci].interrupt_flags != 0u32 { S_OK } else { S_FALSE }
+        4u64 => { state.dbg_clients[ci].interrupt_flags = low_u32(a.rdx); S_OK }
+        5u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].interrupt_timeout) }
+            S_OK
+        }
+        6u64 => { state.dbg_clients[ci].interrupt_timeout = low_u32(a.rdx); S_OK }
+        10u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].log_mask) }
+            S_OK
+        }
+        11u64 => { state.dbg_clients[ci].log_mask = low_u32(a.rdx); S_OK }
+        34u64 => {
+            if a.rdx != 0u64 && writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, DEBUG_CLASS_UNINITIALIZED) }
+            if a.r8 != 0u64 && writable(a.r8, 4u64) { guest_wr_u32(a.r8, 0u32) }
+            if state.dbg_clients[ci].current_target >= state.dbg_clients[ci].targets.len() {
+                return hr_ret(E_UNEXPECTED)
+            }
+            if a.rdx != 0u64 && writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, DEBUG_CLASS_USER_WINDOWS) }
+            if a.r8 != 0u64 && writable(a.r8, 4u64) { guest_wr_u32(a.r8, DEBUG_USER_WINDOWS_PROCESS) }
+            S_OK
+        }
+        35u64 | 36u64 => {
+            if a.rdx == 0u64 { return hr_ret(E_POINTER) }
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].targets[cur].cpu_type) }
+            S_OK
+        }
+        39u64 => if a.rdx == 0u64 { E_POINTER } else {
+            let cpus = DiagWmi1Host.num_cpus()
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, if cpus > 0u32 { cpus } else { 1u32 }) }
+            S_OK
+        }
+        41u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, 4096u32) }
+            S_OK
+        }
+        42u64 => {
+            let r = dbg_init_current_target_modules(mut state, ci)
+            if r < 0i32 { return hr_ret(r) }
+            let cur = state.dbg_clients[ci].current_target
+            match state.dbg_clients[ci].targets[cur].cpu_type {
+                IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_ARMNT => S_FALSE
+                IMAGE_FILE_MACHINE_IA64 | IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64 => S_OK
+                _ => E_UNEXPECTED
+            }
+        }
+        47u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].effective_processor) }
+            S_OK
+        }
+        48u64 => { state.dbg_clients[ci].effective_processor = low_u32(a.rdx); S_OK }
+        49u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].execution_status) }
+            S_OK
+        }
+        50u64 => { state.dbg_clients[ci].execution_status = low_u32(a.rdx); S_OK }
+        51u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].code_level) }
+            S_OK
+        }
+        52u64 => { state.dbg_clients[ci].code_level = low_u32(a.rdx); S_OK }
+        53u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].engine_options) }
+            S_OK
+        }
+        54u64 => {
+            let opts = low_u32(a.rdx)
+            if (opts & (DEBUG_ENGOPT_ALL ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+            else { state.dbg_clients[ci].engine_options |= opts; S_OK }
+        }
+        55u64 => { state.dbg_clients[ci].engine_options &= (low_u32(a.rdx) ^ 0xFFFF_FFFFu32); S_OK }
+        56u64 => {
+            let opts = low_u32(a.rdx)
+            if (opts & (DEBUG_ENGOPT_ALL ^ 0xFFFF_FFFFu32)) != 0u32 { E_INVALIDARG }
+            else { state.dbg_clients[ci].engine_options = opts; S_OK }
+        }
+        61u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].radix) }
+            S_OK
+        }
+        62u64 => {
+            let rx = low_u32(a.rdx)
+            if rx == 8u32 || rx == 10u32 || rx == 16u32 {
+                state.dbg_clients[ci].radix = rx
+                S_OK
+            } else { E_INVALIDARG }
+        }
+        93u64 => {
+            let cur = state.dbg_clients[ci].current_target
+            if cur >= state.dbg_clients[ci].targets.len() { return hr_ret(E_UNEXPECTED) }
+            if (state.dbg_clients[ci].targets[cur].attach_flags & DEBUG_ATTACH_NONINVASIVE) != 0u32 {
+                state.dbg_clients[ci].targets[cur].attached = true
+                state.dbg_clients[ci].execution_status = DEBUG_STATUS_BREAK
+                S_OK
+            } else { E_NOTIMPL }
+        }
+        95u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, DiagWmi1Host.unix_time_secs()) }
+            S_OK
+        }
+        107u64 => if a.rdx == 0u64 { E_POINTER } else {
+            if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].expr_syntax) }
+            S_OK
+        }
+        108u64 => {
+            let fl = low_u32(a.rdx)
+            if fl > 1u32 { E_INVALIDARG } else { state.dbg_clients[ci].expr_syntax = fl; S_OK }
+        }
+        160u64 => {
+            let plat = a.rdx
+            let wmaj = a.r8
+            let wmin = a.r9
+            let kmaj = a.arg(4u64)
+            let kmin = a.arg(5u64)
+            if plat != 0u64 && writable(plat, 4u64) { guest_wr_u32(plat, 2u32) }
+            if wmaj != 0u64 && writable(wmaj, 4u64) { guest_wr_u32(wmaj, 10u32) }
+            if wmin != 0u64 && writable(wmin, 4u64) { guest_wr_u32(wmin, 0u32) }
+            if kmaj != 0u64 && writable(kmaj, 4u64) { guest_wr_u32(kmaj, 0x000Fu32) }
+            if kmin != 0u64 && writable(kmin, 4u64) { guest_wr_u32(kmin, 19045u32) }
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+    hr_ret(hr)
+}
+
+priv fn dbg_advanced_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    match slot {
+        0u64 => {
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 32u64) else {
+                write_null_out(a.r8)
+                return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+        }
+        1u64 => {
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 32u64) else { return 0u64 }
+            dbg_client_addref(mut state, ci).to_u64()
+        }
+        2u64 => {
+            let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 32u64) else { return 0u64 }
+            dbg_client_release(mut state, ci).to_u64()
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dbg_sysobj_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if slot == 0u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 40u64) else {
+            write_null_out(a.r8)
+            return hr_ret(E_INVALIDARG)
+        }
+        return hr_ret(dbg_client_qi(mut state, ci, a.rdx, a.r8))
+    }
+    if slot == 1u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 40u64) else { return 0u64 }
+        return dbg_client_addref(mut state, ci).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 40u64) else { return 0u64 }
+        return dbg_client_release(mut state, ci).to_u64()
+    }
+    let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 40u64) else {
+        return match slot {
+            5u64 | 7u64 | 8u64 | 9u64 | 17u64 | 21u64 | 22u64 | 27u64 | 31u64 => hr_ret(E_INVALIDARG)
+            _ => hr_ret(E_NOTIMPL)
+        }
+    }
+    let hr: i32 = match slot {
+        5u64 => if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].targets.len() == 0u64 { E_UNEXPECTED }
+            else { if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, 0u32) }; S_OK }
+        7u64 => if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].targets.len() == 0u64 { E_UNEXPECTED }
+            else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, low_u32(state.dbg_clients[ci].current_target)) }
+                S_OK
+            }
+        8u64 => {
+            let id = low_u32(a.rdx).to_u64()
+            if id >= state.dbg_clients[ci].targets.len() { E_INVALIDARG }
+            else { state.dbg_clients[ci].current_target = id; S_OK }
+        }
+        9u64 => if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].targets.len() == 0u64 { E_UNEXPECTED }
+            else { if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, 1u32) }; S_OK }
+        17u64 => if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].targets.len() == 0u64 { E_UNEXPECTED }
+            else { if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, DiagWmi1Host.current_tid()) }; S_OK }
+        21u64 => if a.rdx == 0u64 { E_POINTER }
+            else {
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, low_u32(state.dbg_clients[ci].targets.len())) }
+                S_OK
+            }
+        22u64 => {
+            let start = low_u32(a.rdx).to_u64()
+            let count = low_u32(a.r8).to_u64()
+            let ids = a.r9
+            let sys_ids = a.arg(4u64)
+            if sat_add64(start, count) > state.dbg_clients[ci].targets.len() { return hr_ret(E_INVALIDARG) }
+            for i in 0u64..count {
+                let idx = start + i
+                if ids != 0u64 && writable(ids + i * 4u64, 4u64) { guest_wr_u32(ids + i * 4u64, low_u32(idx)) }
+                if sys_ids != 0u64 && writable(sys_ids + i * 4u64, 4u64) {
+                    guest_wr_u32(sys_ids + i * 4u64, state.dbg_clients[ci].targets[idx].pid)
+                }
+            }
+            S_OK
+        }
+        27u64 => if a.rdx == 0u64 { E_POINTER }
+            else if state.dbg_clients[ci].current_target >= state.dbg_clients[ci].targets.len() { E_UNEXPECTED }
+            else {
+                let cur = state.dbg_clients[ci].current_target
+                if writable(a.rdx, 4u64) { guest_wr_u32(a.rdx, state.dbg_clients[ci].targets[cur].pid) }
+                S_OK
+            }
+        31u64 => {
+            let cur = state.dbg_clients[ci].current_target
+            if cur >= state.dbg_clients[ci].targets.len() { return hr_ret(E_UNEXPECTED) }
+            let _ = dbg_init_current_target_modules(mut state, ci)
+            let exe_name = if state.dbg_clients[ci].targets[cur].modules.len() > 0u64 {
+                state.dbg_clients[ci].targets[cur].modules[0u64].image_name.clone()
+            } else { "" }
+            return_ansi_string(exe_name, a.rdx, low_u32(a.r8), a.r9)
+        }
+        _ => E_NOTIMPL
+    }
+    hr_ret(hr)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `dbgeng.dll` entry points
+// ---------------------------------------------------------------------------
+
+priv fn dbg_create(mut state: DiagWmi1State, riid_va: u64, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    dbg_create_client_obj(mut state, riid_va, 0u32, obj_va)
+}
+
+priv fn dbg_create_ex(mut state: DiagWmi1State, riid_va: u64, opts: u32, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if obj_va == 0u64 { return E_POINTER }
+    write_null_out(obj_va)
+    if (opts & (DEBUG_ENGOPT_ALL ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    dbg_create_client_obj(mut state, riid_va, opts, obj_va)
+}
+
+priv fn dbg_connect(remote_options: u64, riid_va: u64, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if obj_va == 0u64 { return E_POINTER }
+    write_null_out(obj_va)
+    if remote_options == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    let opts = read_ansi_z_opt(remote_options, 1024u64) ?? ""
+    if opts.trim().is_empty() { return E_INVALIDARG }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    E_NOTIMPL
+}
+
+priv fn dbg_connect_wide(remote_options: u64, riid_va: u64, obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if obj_va == 0u64 { return E_POINTER }
+    write_null_out(obj_va)
+    if remote_options == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    let opts = read_wide_lossy_soft(remote_options, 1024u64) ?? ""
+    if opts.trim().is_empty() { return E_INVALIDARG }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    E_NOTIMPL
+}

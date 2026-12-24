@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbgeng.rs, wer.rs, and wer/*.rs
+// (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Uniform primary-export (`0..82`) and internal COM vtable / dialog-proc
+/// (`0..482`) Win64 ABI dispatch entry points for `win32_t3_diag_wmi_1`
+/// (slot `0xB0`). Every `match` stays well below `128` arms.
+namespace win32_t3_diag_wmi_1
+
+priv fn dispatch_primary(
+    mut state: DiagWmi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let idx = id.to_u64()
+    if idx < WER_BASE_ID { return .Some(dispatch_dbgeng(mut state, idx.to_u32(), a)) }
+    if idx < EXPORT_COUNT { return .Some(dispatch_wer(mut state, (idx - WER_BASE_ID).to_u32(), a)) }
+    .None
+}
+
+priv fn dispatch_dbgeng(
+    mut state: DiagWmi1State,
+    local: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    match local {
+        0u32 => hr_ret(dbg_connect(a.rcx, a.rdx, a.r8)) // DebugConnect
+        1u32 => hr_ret(dbg_connect_wide(a.rcx, a.rdx, a.r8)) // DebugConnectWide
+        2u32 => hr_ret(dbg_create(mut state, a.rcx, a.rdx)) // DebugCreate
+        3u32 => hr_ret(dbg_create_ex(mut state, a.rcx, low_u32(a.rdx), a.r8)) // DebugCreateEx
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_wer(
+    mut state: DiagWmi1State,
+    local: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    match local {
+        0u32 => hr_ret(wer_add_excluded_application(a.rcx, low_u32(a.rdx).cast_signed()))
+        1u32 => hr_ret(wer_get_flags(state, a.rcx, a.rdx))
+        2u32 => hr_ret(wer_register_custom_metadata(mut state, a.rcx, a.rdx))
+        3u32 => hr_ret(wer_register_excluded_memory_block(mut state, a.rcx, low_u32(a.rdx)))
+        4u32 => hr_ret(wer_register_file(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8)))
+        5u32 => hr_ret(wer_register_memory_block(mut state, a.rcx, low_u32(a.rdx)))
+        6u32 => hr_ret(wer_register_runtime_exception_module(mut state, a.rcx, a.rdx))
+        7u32 => hr_ret(wer_remove_excluded_application(a.rcx, low_u32(a.rdx).cast_signed()))
+        8u32 => hr_ret(wer_report_add_file(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))
+        9u32 => hr_ret(wer_report_set_ui_option(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        10u32 => hr_ret(wer_set_flags(mut state, low_u32(a.rcx)))
+        11u32 => wer_sysprep_cleanup(mut state).to_u64()
+        12u32 => wer_sysprep_generalize(mut state).to_u64()
+        13u32 => wer_sysprep_specialize().to_u64()
+        14u32 => { wer_unattended_setup(); 0u64 }
+        15u32 => hr_ret(wer_unregister_custom_metadata(mut state, a.rcx))
+        16u32 => hr_ret(wer_unregister_excluded_memory_block(mut state, a.rcx))
+        17u32 => hr_ret(wer_unregister_file(mut state, a.rcx))
+        18u32 => hr_ret(wer_unregister_memory_block(mut state, a.rcx))
+        19u32 => hr_ret(wer_unregister_runtime_exception_module(mut state, a.rcx, a.rdx))
+        20u32 => hr_ret(werp_add_appcompat_data(mut state, a.rcx, a.rdx, a.r8))
+        21u32 => hr_ret(werp_add_file(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        22u32 => hr_ret(werp_add_memory_block(mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(a.arg(4u64))))
+        23u32 => hr_ret(werp_add_registered_data_to_report(mut state, a.rcx, a.rdx))
+        24u32 => hr_ret(werp_add_secondary_parameter(mut state, a.rcx, a.rdx, a.r8))
+        25u32 => hr_ret(werp_add_text_to_report(mut state, a.rcx, a.rdx, a.r8))
+        26u32 => hr_ret(werp_archive_report(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), a.r9, a.arg(4u64)))
+        27u32 => hr_ret(werp_cancel_response_download(state, a.rcx))
+        28u32 => hr_ret(werp_cancel_upload(mut state, a.rcx))
+        29u32 => { werp_close_store(mut state, a.rcx); 0u64 }
+        30u32 => hr_ret(werp_delete_report(state, a.rcx, a.rdx))
+        31u32 => { werp_destroy_wer_string(mut state, a.rcx); 0u64 }
+        32u32 => hr_ret(werp_download_response(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9).cast_signed(), low_u32(a.arg(4u64)), low_u32(a.arg(5u64)), a.arg(6u64)))
+        33u32 => hr_ret(werp_download_response_template(mut state, a.rcx, a.rdx, a.r8))
+        34u32 => hr_ret(werp_enumerate_store_next(mut state, a.rcx, a.rdx))
+        35u32 => hr_ret(werp_enumerate_store_start(mut state, a.rcx))
+        36u32 => hr_ret(werp_extract_report_files(mut state, a.rcx, a.rdx, a.r8))
+        37u32 => hr_ret(werp_get_bucket_id(mut state, a.rcx, a.rdx))
+        38u32 => hr_ret(werp_get_dynamic_parameter(state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        39u32 => hr_ret(werp_get_event_type(mut state, a.rcx, a.rdx))
+        40u32 => hr_ret(werp_get_file_by_index(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        41u32 => hr_ret(werp_get_file_path_by_index(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        42u32 => hr_ret(werp_get_num_files(state, a.rcx, a.rdx))
+        43u32 => hr_ret(werp_get_num_sec_params(state, a.rcx, a.rdx))
+        44u32 => hr_ret(werp_get_num_sig_params(state, a.rcx, a.rdx))
+        45u32 => hr_ret(werp_get_report_consent(state, a.rcx, low_u32(a.rdx), a.r8))
+        46u32 => hr_ret(werp_get_report_final_consent(state, a.rcx, a.rdx))
+        47u32 => hr_ret(werp_get_report_flags(state, a.rcx, a.rdx))
+        48u32 => hr_ret(werp_get_report_information(mut state, a.rcx, a.rdx))
+        49u32 => hr_ret(werp_get_report_time(state, a.rcx, a.rdx))
+        50u32 => hr_ret(werp_get_report_type(state, a.rcx, a.rdx))
+        51u32 => hr_ret(werp_get_response_id(state, a.rcx, a.rdx, a.r8))
+        52u32 => hr_ret(werp_get_response_url(state, a.rcx, a.rdx))
+        53u32 => hr_ret(werp_get_sec_param_by_index(state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        54u32 => hr_ret(werp_get_sig_param_by_index(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        55u32 => hr_ret(werp_get_store_location(state, a.rcx, a.rdx, a.r8))
+        56u32 => hr_ret(werp_get_store_type(state, a.rcx, a.rdx))
+        57u32 => hr_ret(werp_get_text_from_report(state, a.rcx, a.rdx, a.r8))
+        58u32 => hr_ret(werp_get_ui_param_by_index(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        59u32 => hr_ret(werp_get_upload_time(state, a.rcx, a.rdx))
+        60u32 => werp_get_wer_string_data(state, a.rcx)
+        61u32 => hr_ret(werp_is_disabled(state, a.rcx, a.rdx))
+        62u32 => hr_ret(werp_load_report(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(a.arg(4u64)).cast_signed()))
+        63u32 => hr_ret(werp_open_machine_archive(mut state, a.rcx))
+        64u32 => hr_ret(werp_open_machine_queue(mut state, a.rcx))
+        65u32 => hr_ret(werp_open_user_archive(mut state, a.rcx))
+        66u32 => hr_ret(werp_open_user_queue(mut state, a.rcx))
+        67u32 => hr_ret(werp_promt_user(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        68u32 => hr_ret(werp_report_cancel(mut state, a.rcx))
+        69u32 => hr_ret(werp_set_callback(mut state, a.rcx, a.rdx, a.r8))
+        70u32 => hr_ret(werp_set_dynamic_parameter(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        71u32 => hr_ret(werp_set_event_name(mut state, a.rcx, a.rdx))
+        72u32 => hr_ret(werp_set_report_flags(mut state, a.rcx, low_u32(a.rdx)))
+        73u32 => hr_ret(werp_set_report_information(mut state, a.rcx, a.rdx))
+        74u32 => hr_ret(werp_set_report_time(mut state, a.rcx, a.rdx))
+        75u32 => hr_ret(werp_set_report_upload_context_token(mut state, a.rcx, a.rdx))
+        76u32 => hr_ret(werp_show_upsell_ui(mut state, a.rcx, a.rdx))
+        77u32 => hr_ret(werp_submit_report_from_store(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), low_u32(a.arg(5u64)), a.arg(6u64)))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_com_vtable(
+    mut state: DiagWmi1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
+    if slot < VT_DBG_DATASPACES { return .Some(dbg_client_dispatch(mut state, slot - VT_DBG_CLIENT, a)) }
+    if slot < VT_DBG_SYMBOLS { return .Some(dbg_dataspaces_dispatch(mut state, slot - VT_DBG_DATASPACES, a)) }
+    if slot < VT_DBG_CONTROL { return .Some(dbg_symbols_dispatch(mut state, slot - VT_DBG_SYMBOLS, a)) }
+    if slot < VT_DBG_ADVANCED { return .Some(dbg_control_dispatch(mut state, slot - VT_DBG_CONTROL, a)) }
+    if slot < VT_DBG_SYSOBJ { return .Some(dbg_advanced_dispatch(mut state, slot - VT_DBG_ADVANCED, a)) }
+    if slot < VT_PROMPT_DLG_PROC { return .Some(dbg_sysobj_dispatch(mut state, slot - VT_DBG_SYSOBJ, a)) }
+    if slot == VT_PROMPT_DLG_PROC {
+        return .Some(wer_prompt_dlg_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed()).cast_unsigned())
+    }
+    .Some(wer_upsell_dlg_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed()).cast_unsigned())
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` (or internal COM vtable / dialog-proc band)
+/// with caller-provided `DiagWmi1Host`.
+pub fn dispatch_va_at_with_host(
+    mut state: DiagWmi1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, args)
+    }
+    if is_com_vtable_va(va) {
+        return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` under fail-closed `DiagWmi1Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: DiagWmi1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi1Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with caller-provided `DiagWmi1Host`.
+pub fn dispatch_va_with_host(
+    mut state: DiagWmi1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+}
+
+/// Dispatch a default-band synthetic VA under fail-closed `DiagWmi1Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: DiagWmi1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi1Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: DiagWmi1State,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    dispatch_va_with_host(mut state, token, args)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: DiagWmi1State,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, args)
+}
+
+/// Dispatch primary export `id` (`0..82`) with caller-provided `DiagWmi1Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: DiagWmi1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch primary export `id` (`0..82`) under `DiagWmi1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: DiagWmi1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi1Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch named export `(dll, name)` with caller-provided `DiagWmi1Host`.
+pub fn dispatch_by_name_with_host(
+    mut state: DiagWmi1State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch named export `(dll, name)` under `DiagWmi1Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: DiagWmi1State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi1Host.Unavailable } {
+        dispatch_by_name_with_host(mut state, dll, name, args)
+    }
+}
+
+/// Dispatch `va` from a `win32_abi_core.Context` with `DiagWmi1Host`.
+pub fn dispatch_context_with_host(
+    mut state: DiagWmi1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch `va` from a `win32_abi_core.Context` under `DiagWmi1Host.Unavailable`.
+pub fn dispatch_context(
+    mut state: DiagWmi1State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi1Host.Unavailable } {
+        dispatch_context_with_host(mut state, va, ctx)
+    }
+}

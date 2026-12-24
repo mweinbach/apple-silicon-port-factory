@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dbgeng.rs, wer.rs, and wer/*.rs
+// (slot 0xB0).
+// Copyright (C) 2010 Volodymyr Shcherbyna
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Decoupled fail-closed host service contract (`DiagWmi1Host`, default
+/// `DiagWmi1Host.Unavailable`) bridging `win32_t3_diag_wmi_1` (slot `0xB0`)
+/// to `port-runner`, guest registry, guest VFS, loader module lists,
+/// `shell32` known folders, `apphelp` SDB file attributes, loopback HTTP
+/// responses, kernel handles/mutexes, and `user32` modal dialogs.
+namespace win32_t3_diag_wmi_1
+
+/// Loaded PE module summary reported by the host loader for `dbgeng.dll`.
+@derive(Eq, Show)
+pub struct LoadedModuleInfo {
+    pub base: u64
+    pub size: u32
+    pub image_name: str
+}
+
+/// Raw registry value returned by `reg_query_value`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub val_type: u32
+    pub data: Vec<u8>
+}
+
+/// Directory entry returned by `find_files`.
+@derive(Eq, Show)
+pub struct FindEntry {
+    pub attrs: u32
+    pub creation_time: u64
+    pub name: Vec<u16>
+}
+
+/// Loopback HTTP response returned by `local_http_request`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u32
+    pub body: Vec<u8>
+}
+
+/// Pre-decoded `apphelp.dll` `ATTRINFO` entry returned by `sdb_get_file_attributes`.
+@derive(Eq, Show)
+pub struct SdbAttr {
+    pub id: u16
+    pub flags: u32
+    pub tag_name: str
+    pub value: u64
+    pub text: Option<str>
+}
+
+/// Win32 `RECT` snapshot returned by `get_window_rect`.
+@derive(Copy, Default, Eq, Show)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Snapshot of a guest Win32 window for `WerpPromtUser` / `WerpShowUpsellUI`.
+/// `identity` must uniquely distinguish recycled `HWND` slots (like `Arc::ptr_eq`).
+@derive(Eq, Show)
+pub struct WindowInfo {
+    pub identity: u64
+    pub tid: u32
+    pub parent: u64
+    pub control_id: u64
+    pub wndproc: u64
+    pub system_class: bool
+    pub class_name: str
+    pub visible: bool
+    pub destroying: bool
+    pub native_control: bool
+}
+
+/// Well-known system `wndproc` sentinel kinds recognized by `user32` modal dialog
+/// verification in `prompt450` / `upsell450`.
+@derive(Copy, Eq, Show)
+pub enum SystemWndProcKind {
+    Static
+    Button
+    DefDlgW
+}
+
+/// Host hook service for `win32_t3_diag_wmi_1`. Defaults to fail-closed
+/// `DiagWmi1Host.Unavailable`.
+pub service DiagWmi1Host default DiagWmi1Host.Unavailable {
+    // 1. Guest memory probing, safe VM read/write, output-span watch & callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn valid_callback(fn_va: u64) -> bool
+    fn callback_generation(fn_va: u64) -> Option<u64>
+    fn has_guest_dispatcher() -> bool
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64>
+    fn safe_read(addr: u64, len: u32) -> Option<Vec<u8>>
+    fn safe_write(addr: u64, data: [u8]) -> bool
+    fn capture_output_watch(addr: u64, len: u64) -> Option<u64>
+    fn is_output_watch_live(token: u64) -> bool
+    fn release_output_watch(token: u64)
+
+    // 2. Process, thread, clock, loader & recovery
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn is_self_process(handle: u64) -> bool
+    fn num_cpus() -> u32
+    fn unix_time_secs() -> u32
+    fn loaded_modules() -> Vec<LoadedModuleInfo>
+    fn recover_submitted_application(has_exception: bool, exception_code: u32)
+
+    // 3. Guest registry
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, subkey: str, options: u32, access: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: [u16]) -> Option<RegValue>
+    fn reg_get_value_dword(root: u64, subkey: str, name: str, flags: u32) -> Option<u32>
+    fn reg_set_dword(hkey: u64, name: str, value: u32) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_key(root: u64, subkey: str) -> u32
+    fn reg_machine_value(subkey: str, name: str) -> Result<Option<RegValue>, u32>
+
+    // 4. Environment, known folders & guest path helpers
+    fn sh_get_known_folder_path(folder_id: port_bytes.Guid, flags: u32) -> Result<Vec<u16>, i32>
+    fn expand_env_strings(raw: [u16]) -> Result<Vec<u16>, u32>
+    fn get_env(name: str) -> Option<str>
+    fn get_system_dir() -> Option<Vec<u16>>
+    fn get_current_dir() -> Option<Vec<u16>>
+    fn get_temp_path() -> Option<Vec<u16>>
+    fn get_full_path_name(raw: [u16]) -> Result<Vec<u16>, u32>
+    fn get_long_path_name(raw: [u16]) -> Option<Vec<u16>>
+    fn get_drive_type(root: [u16]) -> u32
+    fn fixed_mount_root(path: str) -> Option<str>
+    fn guest_dos_target(path: str) -> str
+
+    // 5. Guest VFS operations
+    fn get_file_attributes(path: [u16]) -> u32
+    fn create_directory(path: [u16]) -> Result<(), u32>
+    fn remove_directory(path: [u16]) -> Result<(), u32>
+    fn delete_file(path: [u16]) -> Result<(), u32>
+    fn copy_file(src: [u16], dst: [u16], fail_if_exists: bool) -> Result<(), u32>
+    fn move_file(src: [u16], dst: [u16]) -> Result<(), u32>
+    fn create_file_new_rw(path: [u16], share: u32) -> Result<u64, u32>
+    fn write_file_handle(handle: u64, data: [u8]) -> Result<u32, u32>
+    fn read_file_all(path: [u16], max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn probe_delete_access(path: [u16]) -> Result<(), u32>
+    fn probe_read_access(path: [u16]) -> bool
+    fn find_files(pattern: [u16]) -> Result<Vec<FindEntry>, u32>
+    /// Return Win32 error code when probing `child` under `dir` (`0` if present or unknown).
+    fn probe_dir_child(dir: str, child: str) -> u32
+    /// Read a locked queue `Report.wer` under a verified fixed directory (`submit627`).
+    fn read_fixed_report_wer(dir: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    /// Copy `src_wer` to `dst_wer` (`CREATE_NEW`) and return an optional ownership stamp (`owned399`).
+    fn create_owned_report_copy(dst_dir: str, src_wer: [u16], dst_wer: [u16]) -> Result<Option<u64>, u32>
+    /// Remove an owned single-file report iff its ownership stamp still matches (`true` if retired/removed).
+    fn remove_owned_report(report_path: str, stamp: u64) -> bool
+
+    // 6. Kernel events, tokens & named mutexes
+    fn wait_event_signaled(handle: u64) -> bool
+    fn validate_token_handle(handle: u64) -> Result<(), u32>
+    fn duplicate_handle_self(handle: u64) -> Result<u64, u32>
+    fn close_handle(handle: u64) -> bool
+    fn acquire_named_mutex(name: str, owner_tid: u32) -> Result<u64, u32>
+    fn release_named_mutex(lock_handle: u64)
+
+    // 7. Guest-local loopback HTTP response download (`response622`)
+    fn validate_response_file(output_handle: u64) -> Result<(), u32>
+    fn write_response_file(output_handle: u64, data: [u8]) -> Result<u32, u32>
+    fn local_http_request(url: str, has_body: bool, body: [u8], cancel_id: u64) -> Result<HttpResponse, u32>
+    fn signal_response_cancel(cancel_id: u64)
+    fn is_response_cancelled(cancel_id: u64) -> bool
+
+    // 8. AppHelp SDB attributes (`werr187`)
+    fn sdb_get_file_attributes(path: [u16]) -> Option<Vec<SdbAttr>>
+
+    // 9. User32 modal dialogs (`prompt450` / `upsell450`)
+    fn is_interactive_gui() -> bool
+    fn has_modal_driver() -> bool
+    fn get_window_info(hwnd: u64) -> Option<WindowInfo>
+    fn is_window_enabled(hwnd: u64) -> bool
+    fn is_typed_wndproc(wndproc: u64) -> bool
+    fn is_system_wndproc(wndproc: u64, kind: SystemWndProcKind) -> bool
+    fn show_window(hwnd: u64, cmd: i32) -> bool
+    fn get_window_rect(hwnd: u64) -> Option<WinRect>
+    fn set_window_pos(hwnd: u64, x: i32, y: i32, flags: u32) -> bool
+    fn set_focus(hwnd: u64) -> u64
+    fn get_dlg_item(hdlg: u64, id: i32) -> u64
+    fn end_dialog(hdlg: u64, result: i64) -> bool
+    fn dialog_box_indirect_param_w(owner_hwnd: u64, template_bytes: [u8], dlgproc_va: u64, init_param: u64) -> i64
+}
+
+/// Fail-closed default layer when no external host is wired.
+pub layer DiagWmi1Host.Unavailable: DiagWmi1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn callback_generation(_fn_va: u64) -> Option<u64> { .None }
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest8(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn safe_read(_addr: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn safe_write(_addr: u64, _data: [u8]) -> bool { false }
+    fn capture_output_watch(addr: u64, len: u64) -> Option<u64> {
+        if is_valid_guest_span(addr, len) && addr != 0u64 { .Some(1u64) } else { .None }
+    }
+    fn is_output_watch_live(_token: u64) -> bool { true }
+    fn release_output_watch(_token: u64) {}
+
+    fn current_pid() -> u32 { 0u32 }
+    fn current_tid() -> u32 { 0u32 }
+    fn is_self_process(handle: u64) -> bool { handle == CURRENT_PROCESS_HANDLE }
+    fn num_cpus() -> u32 { 1u32 }
+    fn unix_time_secs() -> u32 { 0u32 }
+    fn loaded_modules() -> Vec<LoadedModuleInfo> { [] }
+    fn recover_submitted_application(_has_exception: bool, _exception_code: u32) {}
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_create_key(_root: u64, _subkey: str, _options: u32, _access: u32) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_query_value(_hkey: u64, _name: [u16]) -> Option<RegValue> { .None }
+    fn reg_get_value_dword(_root: u64, _subkey: str, _name: str, _flags: u32) -> Option<u32> { .None }
+    fn reg_set_dword(_hkey: u64, _name: str, _value: u32) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_delete_key(_root: u64, _subkey: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn reg_machine_value(_subkey: str, _name: str) -> Result<Option<RegValue>, u32> { .Ok(.None) }
+
+    fn sh_get_known_folder_path(_folder_id: port_bytes.Guid, _flags: u32) -> Result<Vec<u16>, i32> { .Err(E_FAIL) }
+    fn expand_env_strings(_raw: [u16]) -> Result<Vec<u16>, u32> { .Err(ERROR_INVALID_PARAMETER) }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn get_system_dir() -> Option<Vec<u16>> { .None }
+    fn get_current_dir() -> Option<Vec<u16>> { .None }
+    fn get_temp_path() -> Option<Vec<u16>> { .None }
+    fn get_full_path_name(_raw: [u16]) -> Result<Vec<u16>, u32> { .Err(ERROR_INVALID_PARAMETER) }
+    fn get_long_path_name(_raw: [u16]) -> Option<Vec<u16>> { .None }
+    fn get_drive_type(_root: [u16]) -> u32 { DRIVE_NO_ROOT_DIR }
+    fn fixed_mount_root(_path: str) -> Option<str> { .None }
+    fn guest_dos_target(path: str) -> str { path.clone() }
+
+    fn get_file_attributes(_path: [u16]) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn create_directory(_path: [u16]) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn remove_directory(_path: [u16]) -> Result<(), u32> { .Err(ERROR_PATH_NOT_FOUND) }
+    fn delete_file(_path: [u16]) -> Result<(), u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn copy_file(_src: [u16], _dst: [u16], _fail_if_exists: bool) -> Result<(), u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn move_file(_src: [u16], _dst: [u16]) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn create_file_new_rw(_path: [u16], _share: u32) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn write_file_handle(_handle: u64, _data: [u8]) -> Result<u32, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn read_file_all(_path: [u16], _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn probe_delete_access(_path: [u16]) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn probe_read_access(_path: [u16]) -> bool { false }
+    fn find_files(_pattern: [u16]) -> Result<Vec<FindEntry>, u32> { .Err(ERROR_PATH_NOT_FOUND) }
+    fn probe_dir_child(_dir: str, _child: str) -> u32 { 0u32 }
+    fn read_fixed_report_wer(_dir: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn create_owned_report_copy(_dst_dir: str, _src_wer: [u16], _dst_wer: [u16]) -> Result<Option<u64>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn remove_owned_report(_report_path: str, _stamp: u64) -> bool { false }
+
+    fn wait_event_signaled(_handle: u64) -> bool { false }
+    fn validate_token_handle(_handle: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn duplicate_handle_self(_handle: u64) -> Result<u64, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn acquire_named_mutex(_name: str, _owner_tid: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn release_named_mutex(_lock_handle: u64) {}
+
+    fn validate_response_file(_output_handle: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn write_response_file(_output_handle: u64, _data: [u8]) -> Result<u32, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn local_http_request(_url: str, _has_body: bool, _body: [u8], _cancel_id: u64) -> Result<HttpResponse, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn signal_response_cancel(_cancel_id: u64) {}
+    fn is_response_cancelled(_cancel_id: u64) -> bool { false }
+
+    fn sdb_get_file_attributes(_path: [u16]) -> Option<Vec<SdbAttr>> { .None }
+
+    fn is_interactive_gui() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn get_window_info(_hwnd: u64) -> Option<WindowInfo> { .None }
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn is_typed_wndproc(_wndproc: u64) -> bool { false }
+    fn is_system_wndproc(_wndproc: u64, _kind: SystemWndProcKind) -> bool { false }
+    fn show_window(_hwnd: u64, _cmd: i32) -> bool { false }
+    fn get_window_rect(_hwnd: u64) -> Option<WinRect> { .None }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { false }
+    fn set_focus(_hwnd: u64) -> u64 { 0u64 }
+    fn get_dlg_item(_hdlg: u64, _id: i32) -> u64 { 0u64 }
+    fn end_dialog(_hdlg: u64, _result: i64) -> bool { false }
+    fn dialog_box_indirect_param_w(_owner_hwnd: u64, _template_bytes: [u8], _dlgproc_va: u64, _init_param: u64) -> i64 { -1i64 }
+}

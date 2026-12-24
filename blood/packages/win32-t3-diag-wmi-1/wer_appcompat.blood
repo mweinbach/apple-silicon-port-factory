@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer/werr187.rs (slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Guest-local `wer.dll` AppCompat matching-file XML attachment API
+/// (`WerpAddAppCompatData`, 1 export).
+namespace win32_t3_diag_wmi_1
+
+priv const CMI_FILTER_NORMAL: u32 = 0u32
+priv const CMI_FILTER_PRIVACY: u32 = 1u32
+priv const CMI_FILTER_DRIVERS: u32 = 2u32
+priv const CMI_FILTER_VERBOSE: u32 = 3u32
+priv const CMI_FILTER_SYSTEM: u32 = 4u32
+priv const CMI_FILTER_THISFILEONLY: u32 = 5u32
+
+priv const CMI_FLAG_LIMIT_100: u32 = 0x4000_0000u32
+priv const CMI_FLAG_NO_SUBDIRS: u32 = 0x8000_0000u32
+priv const WER_APPCOMPAT_FILE_FLAGS: u32 = 0x0100_0003u32
+
+priv const SDB_TYPE_MASK: u16 = 0xF000u16
+priv const SDB_TYPE_DWORD: u16 = 0x4000u16
+priv const SDB_TYPE_QWORD: u16 = 0x5000u16
+priv const SDB_TYPE_STRINGREF: u16 = 0x6000u16
+priv const SDB_TYPE_STRING: u16 = 0x8000u16
+priv const SDB_ID_LINK_DATE: u16 = 0x401Du16
+priv const SDB_ID_UPTO_LINK_DATE: u16 = 0x401Eu16
+priv const SDB_ID_BIN_FILE_VERSION: u16 = 0x5002u16
+priv const SDB_ID_BIN_PRODUCT_VERSION: u16 = 0x5003u16
+priv const SDB_ID_UPTO_BIN_PRODUCT_VERSION: u16 = 0x5006u16
+priv const SDB_ID_UPTO_BIN_FILE_VERSION: u16 = 0x500Du16
+
+priv const CMI_MAX_RECURSION_DEPTH: u64 = 3u64
+priv const CMI_MAX_OTHER_PER_DIR: u64 = 10u64
+priv const CMI_LIMIT_FILES: u64 = 100u64
+priv const CMI_MAX_HARD_FILES: u64 = 1024u64
+priv const CMI_MAX_DIRS_VISITED: u64 = 128u64
+priv const CMI_MAX_DIR_ENTRIES: u64 = 2048u64
+priv const CMI_MAX_XML_BYTES: u64 = 4194304u64
+priv const CMI_MAX_TEMP_ATTEMPTS: u32 = 64u32
+
+priv fn get_system_dir_with_slash() -> Option<Vec<u16>> needs { DiagWmi1Host } {
+    let .Some(d) = DiagWmi1Host.get_system_dir() else { return .None }
+    if d.len() == 0u64 { return .None }
+    ensure_trailing_backslash(mut d)
+    .Some(move d)
+}
+
+priv fn get_current_dir_with_slash() -> Option<Vec<u16>> needs { DiagWmi1Host } {
+    let .Some(d) = DiagWmi1Host.get_current_dir() else { return .None }
+    if d.len() == 0u64 { return .None }
+    ensure_trailing_backslash(mut d)
+    .Some(move d)
+}
+
+priv fn util_file_exists(u: [u16]) -> bool needs { DiagWmi1Host } {
+    let .Ok(exp) = DiagWmi1Host.expand_env_strings(u) else { return false }
+    if exp.len() == 0u64 { return false }
+    let attrs = DiagWmi1Host.get_file_attributes(exp.view_of())
+    if attrs == INVALID_FILE_ATTRIBUTES
+        || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32
+    {
+        return false
+    }
+    DiagWmi1Host.probe_read_access(exp.view_of())
+}
+
+priv fn get_app_compat_flag(app_u: [u16]) -> Option<u32> needs { DiagWmi1Host } {
+    if app_u.len() < 3u64 || !util_file_exists(app_u) { return .None }
+    if app_u[0] == 0x005Cu16 && app_u[1] == 0x005Cu16 { return .Some(CMI_FILTER_THISFILEONLY) }
+    let prefix_len = util_path_tail_index(app_u)
+    if prefix_len <= 3u64 { return .Some(CMI_FILTER_THISFILEONLY) }
+    if get_system_dir_with_slash() is .Some(sys_dir) {
+        if prefix_len <= sys_dir.len() {
+            let sp = slice_units(sys_dir.view_of(), 0u64, prefix_len)
+            let ap = slice_units(app_u, 0u64, prefix_len)
+            if eq_wide_ascii_ci(sp.view_of(), ap.view_of()) {
+                return .Some(CMI_FILTER_SYSTEM)
+            }
+        }
+    }
+    let dt = DiagWmi1Host.get_drive_type([app_u[0], app_u[1], 0x005Cu16])
+    if dt <= DRIVE_NO_ROOT_DIR { return .None }
+    if dt == DRIVE_REMOTE { .Some(CMI_FILTER_THISFILEONLY) } else { .Some(CMI_FILTER_PRIVACY) }
+}
+
+priv fn starts_with_ascii_ci(s: str, off: u64, pat: str) -> bool {
+    if off + pat.len() > s.len() { return false }
+    for i in 0u64..pat.len() {
+        let a = s.byte(off + i)
+        let b = pat.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn sanitize_xml_cmi(input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = input.byte(i)
+        if b == 38u8 {
+            if starts_with_ascii_ci(input, i, "&amp;") {
+                out.push_str(input[i..i + 5u64]); i += 5u64
+            } else if starts_with_ascii_ci(input, i, "&quot;") {
+                out.push_str(input[i..i + 6u64]); i += 6u64
+            } else if starts_with_ascii_ci(input, i, "&lt;") {
+                out.push_str(input[i..i + 4u64]); i += 4u64
+            } else if starts_with_ascii_ci(input, i, "&gt;") {
+                out.push_str(input[i..i + 4u64]); i += 4u64
+            } else {
+                out.push_str("&amp;"); i += 1u64
+            }
+        } else if b == 34u8 {
+            out.push_str("&quot;"); i += 1u64
+        } else if b == 60u8 {
+            out.push_str("&lt;"); i += 1u64
+        } else if b == 62u8 {
+            out.push_str("&gt;"); i += 1u64
+        } else {
+            out.push_byte(b); i += 1u64
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn cmi_filter_name(ft: u32) -> Option<str> {
+    match ft {
+        CMI_FILTER_NORMAL => .Some("CMI_FILTER_NORMAL")
+        CMI_FILTER_PRIVACY => .Some("CMI_FILTER_PRIVACY")
+        CMI_FILTER_DRIVERS => .Some("CMI_FILTER_DRIVERS")
+        CMI_FILTER_VERBOSE => .Some("CMI_FILTER_VERBOSE")
+        CMI_FILTER_SYSTEM => .Some("CMI_FILTER_SYSTEM")
+        CMI_FILTER_THISFILEONLY => .Some("CMI_FILTER_THISFILEONLY")
+        _ => .None
+    }
+}
+
+priv fn format_version_qword(v: u64) -> str {
+    let a = (v >> 48u64) & 0xFFFFu64
+    let b = (v >> 32u64) & 0xFFFFu64
+    let c = (v >> 16u64) & 0xFFFFu64
+    let d = v & 0xFFFFu64
+    "${a}.${b}.${c}.${d}"
+}
+
+priv fn format_unix_timestamp_utc(ts: u32) -> str {
+    let days = (ts.to_i64()) / 86400i64
+    let rem = ts % 86400u32
+    let hour = rem / 3600u32
+    let min = (rem % 3600u32) / 60u32
+    let sec = rem % 60u32
+    let (year, month, day) = civil_from_days(days)
+    "${format_dec_pad(month.to_i64(), 2u64)}/${format_dec_pad(day.to_i64(), 2u64)}/${format_dec_pad(year, 4u64)} ${format_dec_pad(hour.to_i64(), 2u64)}:${format_dec_pad(min.to_i64(), 2u64)}:${format_dec_pad(sec.to_i64(), 2u64)}"
+}
+
+priv fn format_cmi_attribute(filter_type: u32, attr: SdbAttr) -> Option<str> {
+    if attr.flags != 1u32 { return .None }
+    if filter_type == CMI_FILTER_DRIVERS
+        && attr.id != SDB_ID_BIN_PRODUCT_VERSION
+        && attr.id != SDB_ID_UPTO_BIN_PRODUCT_VERSION
+        && attr.id != SDB_ID_LINK_DATE
+        && attr.id != SDB_ID_UPTO_LINK_DATE
+    {
+        return .None
+    }
+    if attr.tag_name.is_empty() || attr.tag_name == "InvalidTag" { return .None }
+    let name = if attr.tag_name.starts_with("16BIT") {
+        "BIT16${attr.tag_name[5u64..attr.tag_name.len()]}"
+    } else {
+        attr.tag_name.clone()
+    }
+    let ty = attr.id & SDB_TYPE_MASK
+    let val: str = if attr.id == SDB_ID_BIN_FILE_VERSION
+        || attr.id == SDB_ID_BIN_PRODUCT_VERSION
+        || attr.id == SDB_ID_UPTO_BIN_FILE_VERSION
+        || attr.id == SDB_ID_UPTO_BIN_PRODUCT_VERSION
+    {
+        format_version_qword(attr.value)
+    } else if attr.id == SDB_ID_LINK_DATE || attr.id == SDB_ID_UPTO_LINK_DATE {
+        format_unix_timestamp_utc(low_u32(attr.value))
+    } else if ty == SDB_TYPE_DWORD {
+        "0x${format_hex_upper(low_u32(attr.value).to_u64())}"
+    } else if ty == SDB_TYPE_QWORD {
+        "0x${format_hex_upper(attr.value)}"
+    } else if ty == SDB_TYPE_STRINGREF || ty == SDB_TYPE_STRING {
+        let .Some(t) = attr.text else { return .None }
+        sanitize_xml_cmi(t)
+    } else {
+        return .None
+    }
+    .Some("${name}=\"${val}\"")
+}
+
+priv fn append_utf16le_checked(mut out: Vec<u8>, text: str, budget: u64) -> bool {
+    let encoded = win32_rt_base.utf8_to_utf16le(text)
+    if encoded.len() > sat_sub64(budget, out.len()) { return false }
+    for i in 0u64..encoded.len() { out.push(encoded[i]) }
+    true
+}
+
+priv fn file_ext_lower(name: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 46u8 { dot = .Some(i) }
+        else if b == 32u8 || b == 92u8 { dot = .None }
+    }
+    let .Some(d) = dot else { return "" }
+    to_ascii_lower(name[d..name.len()])
+}
+
+priv fn is_primary_normal_ext(ext: str) -> bool {
+    ext == ".exe" || ext == ".icd" || ext == "._mp" || ext == ".msi" || ext == ".dll"
+}
+
+priv fn sort_units_vec_ci(mut v: Vec<Vec<u16>>) {
+    let n = v.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && cmp_wide_ascii_ci(v[j - 1u64].view_of(), v[j].view_of()) > 0i32 {
+            let a = std.mem.replace(mut v[j - 1u64], [])
+            let b = std.mem.replace(mut v[j], move a)
+            v[j - 1u64] = move b
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv struct CmiScan {
+    filter_type: u32
+    no_subdirs: bool
+    max_files: u64
+    emitted_files: u64
+    dirs_visited: u64
+    budget_remaining: u64
+    xml_bytes: Vec<u8>
+}
+
+priv fn cmi_emit_file(mut scan: CmiScan, full_u: [u16], rel_name: str) -> bool needs { DiagWmi1Host } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if scan.filter_type == CMI_FILTER_DRIVERS {
+        line.push_str("    <SYS NAME=\"")
+    } else {
+        line.push_str("    <MATCHING_FILE NAME=\"")
+    }
+    line.push_str(sanitize_xml_cmi(rel_name))
+    line.push_str("\" ")
+    if DiagWmi1Host.sdb_get_file_attributes(full_u) is .Some(attrs) {
+        let n = if attrs.len() > 256u64 { 256u64 } else { attrs.len() }
+        for i in 0u64..n {
+            if format_cmi_attribute(scan.filter_type, attrs[i]) is .Some(fmt) {
+                line.push_str(fmt)
+                line.push_byte(32u8)
+            }
+        }
+    }
+    line.push_str("/>\r\n")
+    let line_s = (try line.to_str()).ok() ?? ""
+    if !append_utf16le_checked(mut scan.xml_bytes, line_s, scan.budget_remaining) { return false }
+    scan.emitted_files += 1u64
+    true
+}
+
+priv fn cmi_scan_dir(
+    mut scan: CmiScan,
+    dir_u: [u16],
+    exe_name: str,
+    rel_prefix: str,
+    depth: u64,
+    write_header: bool,
+) -> bool needs { DiagWmi1Host } {
+    if scan.dirs_visited >= CMI_MAX_DIRS_VISITED { return true }
+    scan.dirs_visited += 1u64
+    let dir_base = clone_units(dir_u)
+    ensure_trailing_backslash(mut dir_base)
+    let search = clone_units(dir_base.view_of())
+    if scan.filter_type == CMI_FILTER_THISFILEONLY {
+        let eu = str_to_units(exe_name)
+        append_units(mut search, eu.view_of())
+    } else {
+        search.push(42u16)
+    }
+    let .Ok(found) = DiagWmi1Host.find_files(search.view_of()) else { return false }
+    if found.len() == 0u64 { return false }
+
+    if depth == 0u64 {
+        if write_header {
+            if scan.xml_bytes.len() + 2u64 > scan.budget_remaining { return false }
+            scan.xml_bytes.push(0xFFu8)
+            scan.xml_bytes.push(0xFEu8)
+            if !append_utf16le_checked(
+                mut scan.xml_bytes,
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<DATABASE>\r\n",
+                scan.budget_remaining,
+            ) {
+                return false
+            }
+        }
+        let .Some(flabel) = cmi_filter_name(scan.filter_type) else { return false }
+        let hdr = "<EXE NAME=\"${sanitize_xml_cmi(exe_name)}\" FILTER=\"${flabel}\">\r\n"
+        if !append_utf16le_checked(mut scan.xml_bytes, hdr, scan.budget_remaining) { return false }
+    }
+
+    let files: Vec<Vec<u16>> = []
+    let subdirs: Vec<Vec<u16>> = []
+    let limit = if found.len() > CMI_MAX_DIR_ENTRIES { CMI_MAX_DIR_ENTRIES } else { found.len() }
+    for i in 0u64..limit {
+        let ea = found[i].attrs
+        let nu = found[i].name.view_of()
+        if nu.len() > 0u64 && (ea & FILE_ATTRIBUTE_REPARSE_POINT) == 0u32 {
+            if (ea & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+                if !is_dot_or_dotdot(nu) { subdirs.push(clone_units(nu)) }
+            } else {
+                files.push(clone_units(nu))
+            }
+        }
+    }
+    sort_units_vec_ci(mut files)
+    sort_units_vec_ci(mut subdirs)
+
+    let other_count: u64 = if scan.filter_type == CMI_FILTER_PRIVACY
+        || scan.filter_type == CMI_FILTER_SYSTEM
+        || scan.filter_type == CMI_FILTER_THISFILEONLY
+    {
+        CMI_MAX_OTHER_PER_DIR
+    } else { 0u64 }
+
+    for i in 0u64..files.len() {
+        if scan.emitted_files >= scan.max_files { break }
+        let name_str = units_to_str_lossy(files[i].view_of())
+        let ext = file_ext_lower(name_str)
+        let is_non_primary = match scan.filter_type {
+            CMI_FILTER_NORMAL | CMI_FILTER_PRIVACY => !is_primary_normal_ext(ext)
+            CMI_FILTER_DRIVERS => ext != ".sys"
+            CMI_FILTER_VERBOSE => false
+            CMI_FILTER_SYSTEM => !eq_ascii_ci(name_str, "ntdll.dll") && !eq_ascii_ci(name_str, "kernel32.dll")
+            CMI_FILTER_THISFILEONLY => !eq_ascii_ci(name_str, exe_name)
+            _ => true
+        }
+        if is_non_primary {
+            if other_count >= CMI_MAX_OTHER_PER_DIR { continue }
+            other_count += 1u64
+        }
+        let full = clone_units(dir_base.view_of())
+        append_units(mut full, files[i].view_of())
+        let rel = if rel_prefix.is_empty() { move name_str } else { "${rel_prefix}\\${name_str}" }
+        if !cmi_emit_file(mut scan, full.view_of(), rel) { return false }
+    }
+
+    if scan.emitted_files < scan.max_files
+        && !scan.no_subdirs
+        && depth < CMI_MAX_RECURSION_DEPTH
+        && scan.filter_type != CMI_FILTER_SYSTEM
+        && scan.filter_type != CMI_FILTER_THISFILEONLY
+    {
+        for i in 0u64..subdirs.len() {
+            if scan.emitted_files >= scan.max_files || scan.dirs_visited >= CMI_MAX_DIRS_VISITED { break }
+            let child_dir = clone_units(dir_base.view_of())
+            append_units(mut child_dir, subdirs[i].view_of())
+            child_dir.push(0x005Cu16)
+            let sub_s = units_to_str_lossy(subdirs[i].view_of())
+            let child_rel = if rel_prefix.is_empty() { move sub_s } else { "${rel_prefix}\\${sub_s}" }
+            let cp_len = scan.xml_bytes.len()
+            let cp_emitted = scan.emitted_files
+            if !cmi_scan_dir(mut scan, child_dir.view_of(), exe_name, child_rel, depth + 1u64, false) {
+                while scan.xml_bytes.len() > cp_len { let _ = (try scan.xml_bytes.pop()).is_ok() }
+                scan.emitted_files = cp_emitted
+            }
+        }
+    }
+
+    if depth == 0u64 {
+        if !append_utf16le_checked(mut scan.xml_bytes, "</EXE>\r\n", scan.budget_remaining) { return false }
+    }
+    true
+}
+
+priv fn collect_matching_info(path_u: [u16], flags: u32, mut xml: Vec<u8>) -> bool needs { DiagWmi1Host } {
+    let ft = flags & 0xFFFFu32
+    if ft > CMI_FILTER_THISFILEONLY { return false }
+    let search_dir: Vec<u16> = []
+    let exe_name: str = ""
+    if ft == CMI_FILTER_SYSTEM {
+        let .Some(sd) = get_system_dir_with_slash() else { return false }
+        search_dir = move sd
+        exe_name = "SYSTEM INFO"
+    } else {
+        if path_u.len() == 0u64 { return false }
+        let attrs = DiagWmi1Host.get_file_attributes(path_u)
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+            return false
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+            if ft == CMI_FILTER_THISFILEONLY { return false }
+            search_dir = clone_units(path_u)
+            ensure_trailing_backslash(mut search_dir)
+            exe_name = "Exe Not Specified"
+        } else {
+            let tail = util_path_tail_index(path_u)
+            let sep_found = tail > 0u64 && is_path_sep(path_u[tail - 1u64])
+            if sep_found {
+                search_dir = slice_units(path_u, 0u64, tail)
+                let leaf = slice_units(path_u, tail, path_u.len())
+                if leaf.len() == 0u64 { return false }
+                exe_name = units_to_str_lossy(leaf.view_of())
+            } else {
+                let .Some(cwd) = get_current_dir_with_slash() else { return false }
+                search_dir = move cwd
+                exe_name = units_to_str_lossy(path_u)
+            }
+        }
+    }
+    let budget = sat_sub64(CMI_MAX_XML_BYTES, xml.len())
+    if budget == 0u64 { return false }
+    let scan = CmiScan {
+        filter_type: ft
+        no_subdirs: (flags & CMI_FLAG_NO_SUBDIRS) != 0u32
+        max_files: if (flags & CMI_FLAG_LIMIT_100) != 0u32 { CMI_LIMIT_FILES } else { CMI_MAX_HARD_FILES }
+        emitted_files: 0u64
+        dirs_visited: 0u64
+        budget_remaining: budget
+        xml_bytes: Vec.with_capacity(4096u64)
+    }
+    if !cmi_scan_dir(mut scan, search_dir.view_of(), exe_name, "", 0u64, xml.len() == 0u64)
+        || scan.emitted_files == 0u64
+    {
+        return false
+    }
+    for i in 0u64..scan.xml_bytes.len() { xml.push(scan.xml_bytes[i]) }
+    true
+}
+
+priv fn write_all_handle(handle: u64, data: [u8]) -> bool needs { DiagWmi1Host } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let .Ok(w) = DiagWmi1Host.write_file_handle(handle, data[off..data.len()]) else { return false }
+        if w == 0u32 { return false }
+        off += w.to_u64()
+    }
+    true
+}
+
+priv fn werp_add_appcompat_data(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    app_path_va: u64,
+    mod_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || app_path_va == 0u64 { return E_INVALIDARG }
+    let .Some(app_u) = read_wide_units_bounded(app_path_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    let mod_opt: Option<Vec<u16>> = if mod_path_va == 0u64 { .None } else {
+        let .Some(u) = read_wide_units_bounded(mod_path_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+        .Some(move u)
+    }
+    if find_report_slot(state, h_report).is_none() { return E_INVALIDARG }
+
+    let app_flag = get_app_compat_flag(app_u.view_of())
+    let xml: Vec<u8> = []
+    if app_flag is .Some(af) {
+        let fl = if af != CMI_FILTER_SYSTEM { af | CMI_FLAG_LIMIT_100 } else { af }
+        if !collect_matching_info(app_u.view_of(), fl, mut xml) { return E_FAIL }
+    }
+    if mod_opt is .Some(mu) {
+        if !collect_matching_info(mu.view_of(), CMI_FILTER_THISFILEONLY | CMI_FLAG_LIMIT_100, mut xml) {
+            return E_FAIL
+        }
+    }
+    if app_flag != .Some(CMI_FILTER_SYSTEM) {
+        if get_system_dir_with_slash() is .Some(k32) {
+            let ku = str_to_units("kernel32.dll")
+            append_units(mut k32, ku.view_of())
+            let _ = collect_matching_info(k32.view_of(), CMI_FILTER_THISFILEONLY, mut xml)
+        }
+    }
+    if xml.len() == 0u64 || !append_utf16le_checked(mut xml, "</DATABASE>\r\n", CMI_MAX_XML_BYTES) {
+        return E_FAIL
+    }
+
+    let .Some(temp_dir) = DiagWmi1Host.get_temp_path() else { return E_FAIL }
+    if temp_dir.len() == 0u64 { return E_FAIL }
+    ensure_trailing_backslash(mut temp_dir)
+    let pid = DiagWmi1Host.current_pid() & 0xFFFFu32
+    let fh: u64 = INVALID_HANDLE_VALUE
+    let final_path: Vec<u16> = []
+    for _ in 0u32..CMI_MAX_TEMP_ATTEMPTS {
+        let seq = state.temp_seq & 0xFFFF_FFFFu64
+        state.temp_seq = wrap_add64(state.temp_seq, 1u64)
+        let leaf = str_to_units("WER${format_hex_pad(pid.to_u64(), 4u64)}_${format_hex_pad(seq, 4u64)}.tmp.appcompat.txt")
+        let cand = clone_units(temp_dir.view_of())
+        append_units(mut cand, leaf.view_of())
+        match DiagWmi1Host.create_file_new_rw(cand.view_of(), FILE_SHARE_READ) {
+            .Ok(h) => {
+                fh = h
+                final_path = match DiagWmi1Host.get_long_path_name(cand.view_of()) {
+                    .Some(lp) if lp.len() > 0u64 => move lp
+                    _ => move cand
+                }
+                break
+            }
+            .Err(err) => {
+                if err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS {
+                    return if err != 0u32 { hresult_from_win32_strict(err) } else { E_FAIL }
+                }
+            }
+        }
+    }
+    if fh == INVALID_HANDLE_VALUE || fh == 0u64 { return E_FAIL }
+    if !write_all_handle(fh, xml.view_of()) {
+        let _ = DiagWmi1Host.close_handle(fh)
+        let _ = DiagWmi1Host.delete_file(final_path.view_of())
+        return E_FAIL
+    }
+    let disp = str_to_units("AppCompat.txt")
+    let hr = werp_add_file_units(
+        mut state,
+        h_report,
+        final_path.view_of(),
+        WER_FILE_TYPE_OTHER_I32,
+        WER_APPCOMPAT_FILE_FLAGS,
+        .Some(move disp),
+        .None,
+    )
+    let _ = DiagWmi1Host.close_handle(fh)
+    if hr < 0i32 {
+        let _ = DiagWmi1Host.delete_file(final_path.view_of())
+        return hr
+    }
+    S_OK
+}

@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wer.rs
+// (Wine 11.23 dlls/wer/main.c and dlls/kernelbase/; slot 0xB0).
+// Copyright 2010 Louis Lenders
+// Copyright 2010 Detlef Riekenberg
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Core `wer.dll` report model, process-level registration APIs (16 exported
+/// functions), plus the 5 full report-lifecycle helpers (`wer_report_create`,
+/// `wer_report_set_parameter`, `wer_report_add_dump`, `wer_report_submit`,
+/// `wer_report_close_handle`) shared internally by `WerpLoadReport`,
+/// `WerpArchiveReport`, and `WerpSubmitReportFromStore` (NOT registered in
+/// `DllRegistry` to preserve 0 overlap with `win32_system_misc`'s 5 existing
+/// `wer.dll` exports).
+namespace win32_t3_diag_wmi_1
+
+priv struct ExceptionModuleEntry {
+    path: str
+    context: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegisteredFileEntry {
+    reg_type: u32
+    flags: u32
+}
+
+priv struct WerReportFile {
+    path: str
+    file_type: u32
+    flags: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct WerReportDump {
+    dump_type: u32
+    flags: u32
+    has_exception: bool
+    exception_code: u32
+}
+
+priv struct SigParamEntry {
+    name: Option<str>
+    value: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct MemBlockEntry {
+    pid: u32
+    addr: u64
+    size: u32
+    flags: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CallbackEntry {
+    callback: u64 = 0u64
+    context: u64 = 0u64
+    has_generation: bool = false
+    generation: u64 = 0u64
+}
+
+priv struct WerReport {
+    ext_id: u64
+    download_cancel_id: u64
+    has_callback: bool
+    callback: CallbackEntry
+    dispatching: bool
+    ext: RetailReportExt
+
+    // wer52 Submission fields
+    final_consent: u32
+    upload_time: u64
+    response_id: u32
+    bucket_id: str
+    cancelled: bool
+    memory_blocks: Vec<MemBlockEntry>
+    excluded_memory_blocks: Vec<MemBlockEntry>
+    upload_context_token: u64
+
+    // store58 StoreReportExt fields
+    store_loaded: bool
+    store_submitted: bool
+    report_identifier: Option<str>
+    store_location: Option<Vec<u16>>
+    response_url_va: u64
+    store_type: u32
+    state_text: Map<str, u64> // key_lc -> GuestHeap NUL-terminated UTF-16LE VA
+    state_text_units: Map<str, u64> // key_lc -> code units incl. NUL (for 4 MiB budget)
+
+    // param168 SecParamExt fields
+    sec_params: Vec<SecParamEntry>
+
+    // Core report metadata
+    event_type: str
+    report_type: u32
+    local_application: bool
+    friendly_name: str
+    app_name: str
+    params: Vec<Option<SigParamEntry>> // length 10
+    files: Vec<WerReportFile>
+    dumps: Vec<WerReportDump>
+    ui_options: Map<u32, str>
+}
+
+priv struct WerReportSlot {
+    alive: bool
+    handle: u64
+    report: WerReport
+}
+
+priv fn wer_report_new(ext_id: u64, event_type: str, report_type: u32) -> WerReport {
+    let params: Vec<Option<SigParamEntry>> = Vec.with_capacity(10u64)
+    for _ in 0u64..10u64 { params.push(.None) }
+    WerReport {
+        ext_id
+        download_cancel_id: 0u64
+        has_callback: false
+        callback: CallbackEntry.default()
+        dispatching: false
+        ext: retail_report_ext_new()
+        final_consent: WER_CONSENT_NOT_ASKED
+        upload_time: 0u64
+        response_id: 0u32
+        bucket_id: ""
+        cancelled: false
+        memory_blocks: []
+        excluded_memory_blocks: []
+        upload_context_token: 0u64
+        store_loaded: false
+        store_submitted: false
+        report_identifier: .None
+        store_location: .None
+        response_url_va: 0u64
+        store_type: 0u32
+        state_text: Map.new()
+        state_text_units: Map.new()
+        sec_params: []
+        event_type: event_type.clone()
+        report_type
+        local_application: true
+        friendly_name: ""
+        app_name: ""
+        params: move params
+        files: []
+        dumps: []
+        ui_options: Map.new()
+    }
+}
+
+priv fn find_report_slot(state: DiagWmi1State, handle: u64) -> Option<u64> {
+    if handle == 0u64 { return .None }
+    let .Some(idx) = state.report_by_handle.lookup(handle) else { return .None }
+    if idx >= state.reports.len() || !state.reports[idx].alive { return .None }
+    .Some(idx)
+}
+
+priv fn free_report_allocs(mut state: DiagWmi1State, ri: u64) needs { port_guest_mem.GuestMemSys } {
+    let et_va = state.reports[ri].report.ext.event_type_va
+    state.reports[ri].report.ext.event_type_va = 0u64
+    priv_free(mut state, et_va)
+
+    let info_va = state.reports[ri].report.ext.report_info_va
+    state.reports[ri].report.ext.report_info_va = 0u64
+    priv_free(mut state, info_va)
+
+    for i in 0u64..state.reports[ri].report.ext.sig_cache_name_va.len() {
+        let nv = state.reports[ri].report.ext.sig_cache_name_va[i]
+        let vv = state.reports[ri].report.ext.sig_cache_val_va[i]
+        state.reports[ri].report.ext.sig_cache_name_va[i] = 0u64
+        state.reports[ri].report.ext.sig_cache_val_va[i] = 0u64
+        priv_free(mut state, nv)
+        priv_free(mut state, vv)
+    }
+
+    let ui_vas: Vec<u64> = []
+    for k in state.reports[ri].report.ext.ui_cache_va.keys_view() {
+        if state.reports[ri].report.ext.ui_cache_va.lookup(k) is .Some(v) { ui_vas.push(v) }
+    }
+    state.reports[ri].report.ext.ui_cache_va.clear()
+    state.reports[ri].report.ext.ui_cache_text.clear()
+    for i in 0u64..ui_vas.len() { priv_free(mut state, ui_vas[i]) }
+
+    for i in 0u64..state.reports[ri].report.ext.dyn_name_va.len() {
+        let nv = state.reports[ri].report.ext.dyn_name_va[i]
+        let vv = state.reports[ri].report.ext.dyn_val_va[i]
+        state.reports[ri].report.ext.dyn_name_va[i] = 0u64
+        state.reports[ri].report.ext.dyn_val_va[i] = 0u64
+        priv_free(mut state, nv)
+        priv_free(mut state, vv)
+    }
+
+    let file_vas: Vec<u64> = []
+    for k in state.reports[ri].report.ext.files.keys_view() {
+        if state.reports[ri].report.ext.files.get_view(k) is .Some(fe) {
+            file_vas.push(fe.display_name_va)
+            file_vas.push(fe.path_va)
+            file_vas.push(fe.cab_name_va)
+        }
+    }
+    state.reports[ri].report.ext.files.clear()
+    for i in 0u64..file_vas.len() { priv_free(mut state, file_vas[i]) }
+
+    let rurl = state.reports[ri].report.response_url_va
+    state.reports[ri].report.response_url_va = 0u64
+    priv_free(mut state, rurl)
+
+    let st_vas: Vec<u64> = []
+    for k in state.reports[ri].report.state_text.keys_view() {
+        if state.reports[ri].report.state_text.lookup(k) is .Some(v) { st_vas.push(v) }
+    }
+    state.reports[ri].report.state_text.clear()
+    state.reports[ri].report.state_text_units.clear()
+    for i in 0u64..st_vas.len() { priv_free(mut state, st_vas[i]) }
+
+    for i in 0u64..state.reports[ri].report.sec_params.len() {
+        let nv = state.reports[ri].report.sec_params[i].name_va
+        let vv = state.reports[ri].report.sec_params[i].value_va
+        state.reports[ri].report.sec_params[i].name_va = 0u64
+        state.reports[ri].report.sec_params[i].value_va = 0u64
+        priv_free(mut state, nv)
+        priv_free(mut state, vv)
+    }
+    state.reports[ri].report.sec_params.clear()
+}
+
+priv fn insert_new_report(mut state: DiagWmi1State, move report: WerReport) -> u64 {
+    let h = state.next_report_handle
+    state.next_report_handle = wrap_add64(h, HANDLE_STEP)
+    if (state.next_report_handle & 0x00FF_FFFF_FFFF_FFFFu64) == 0u64 {
+        state.next_report_handle = REPORT_HANDLE_SEED
+    }
+    let slot = WerReportSlot { alive: true, handle: h, report: move report }
+    let idx: u64 = match (try state.report_free.pop()) {
+        .Ok(r) => {
+            state.reports[r] = move slot
+            r
+        }
+        .Err(_) => {
+            let n = state.reports.len()
+            state.reports.push(move slot)
+            n
+        }
+    }
+    state.report_by_handle.insert(h, idx)
+    h
+}
+
+priv fn extract_excluded_basename(exe_name_va: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if exe_name_va == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(s) = read_wide_z_lossy(exe_name_va, MAX_WIDE_SCAN) else { return .Err(E_INVALIDARG) }
+    if s.is_empty() { return .Err(E_INVALIDARG) }
+    let i = s.len()
+    while i > 0u64 {
+        if s.byte(i - 1u64) == 92u8 {
+            if i == s.len() { return .Err(E_INVALIDARG) }
+            return .Ok(s[i..s.len()].clone())
+        }
+        i -= 1u64
+    }
+    .Ok(move s)
+}
+
+// ---------------------------------------------------------------------------
+// Exported process registration APIs (14 exports)
+// ---------------------------------------------------------------------------
+
+priv fn wer_register_runtime_exception_module(
+    mut state: DiagWmi1State,
+    dll_va: u64,
+    ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if dll_va == 0u64 { return E_INVALIDARG }
+    let .Some(dll) = read_wide_z_lossy(dll_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if dll.is_empty() || dll.len() >= 260u64 { return E_INVALIDARG }
+    let key_lc = to_ascii_lower(dll)
+    for i in 0u64..state.wer_exception_modules.len() {
+        if eq_ascii_ci(state.wer_exception_modules[i].path, key_lc) {
+            state.wer_exception_modules[i].context = ctx
+            return S_OK
+        }
+    }
+    state.wer_exception_modules.push(ExceptionModuleEntry { path: move dll, context: ctx })
+    S_OK
+}
+
+priv fn wer_unregister_runtime_exception_module(
+    mut state: DiagWmi1State,
+    dll_va: u64,
+    ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if dll_va == 0u64 { return E_INVALIDARG }
+    let .Some(dll) = read_wide_z_lossy(dll_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if dll.is_empty() { return E_INVALIDARG }
+    let n = state.wer_exception_modules.len()
+    let pos: Option<u64> = .None
+    for i in 0u64..n {
+        if eq_ascii_ci(state.wer_exception_modules[i].path, dll)
+            && state.wer_exception_modules[i].context == ctx
+        {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(rm) = pos else { return hresult_from_win32_strict(ERROR_NOT_FOUND) }
+    let kept: Vec<ExceptionModuleEntry> = Vec.with_capacity(n - 1u64)
+    for i in 0u64..n {
+        let item = std.mem.replace(
+            mut state.wer_exception_modules[i],
+            ExceptionModuleEntry { path: "", context: 0u64 },
+        )
+        if i != rm { kept.push(move item) }
+    }
+    state.wer_exception_modules = move kept
+    S_OK
+}
+
+priv fn wer_register_memory_block(mut state: DiagWmi1State, addr: u64, size: u32) -> i32 {
+    if addr == 0u64 || size == 0u32 || size > WER_MAX_MEM_BLOCK_SIZE { return E_INVALIDARG }
+    state.wer_memory_blocks.insert(addr, size)
+    S_OK
+}
+
+priv fn wer_unregister_memory_block(mut state: DiagWmi1State, addr: u64) -> i32 {
+    if addr == 0u64 { return E_INVALIDARG }
+    if state.wer_memory_blocks.remove(addr).is_some() { S_OK }
+    else { hresult_from_win32_strict(ERROR_NOT_FOUND) }
+}
+
+priv fn wer_register_excluded_memory_block(mut state: DiagWmi1State, addr: u64, size: u32) -> i32 {
+    if addr == 0u64 || size == 0u32 { return E_INVALIDARG }
+    state.wer_excluded_memory_blocks.insert(addr, size)
+    S_OK
+}
+
+priv fn wer_unregister_excluded_memory_block(mut state: DiagWmi1State, addr: u64) -> i32 {
+    if addr == 0u64 { return E_INVALIDARG }
+    if state.wer_excluded_memory_blocks.remove(addr).is_some() { S_OK }
+    else { hresult_from_win32_strict(ERROR_NOT_FOUND) }
+}
+
+priv fn wer_register_file(
+    mut state: DiagWmi1State,
+    file_va: u64,
+    reg_type: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if file_va == 0u64 || reg_type == 0u32 || reg_type >= WER_REG_FILE_TYPE_MAX {
+        return E_INVALIDARG
+    }
+    let .Some(path) = read_wide_z_lossy(file_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if path.is_empty() || path.len() >= 260u64 { return E_INVALIDARG }
+    state.wer_registered_files.insert(to_ascii_lower(path), RegisteredFileEntry { reg_type, flags })
+    S_OK
+}
+
+priv fn wer_unregister_file(mut state: DiagWmi1State, file_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if file_va == 0u64 { return E_INVALIDARG }
+    let .Some(path) = read_wide_z_lossy(file_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if path.is_empty() { return E_INVALIDARG }
+    if state.wer_registered_files.remove(to_ascii_lower(path)).is_some() { S_OK }
+    else { hresult_from_win32_strict(ERROR_NOT_FOUND) }
+}
+
+priv fn wer_register_custom_metadata(
+    mut state: DiagWmi1State,
+    key_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if key_va == 0u64 || val_va == 0u64 { return E_INVALIDARG }
+    let .Some(k) = read_wide_z_lossy(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    let .Some(v) = read_wide_z_lossy(val_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if k.is_empty() || k.len() > 64u64 || v.len() > 128u64 { return E_INVALIDARG }
+    state.wer_custom_metadata.insert(move k, move v)
+    S_OK
+}
+
+priv fn wer_unregister_custom_metadata(mut state: DiagWmi1State, key_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if key_va == 0u64 { return E_INVALIDARG }
+    let .Some(k) = read_wide_z_lossy(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if k.is_empty() { return E_INVALIDARG }
+    if state.wer_custom_metadata.remove(k).is_some() { S_OK }
+    else { hresult_from_win32_strict(ERROR_NOT_FOUND) }
+}
+
+priv fn wer_set_flags(mut state: DiagWmi1State, flags: u32) -> i32 {
+    state.wer_flags = flags
+    S_OK
+}
+
+priv fn wer_get_flags(state: DiagWmi1State, h_process: u64, out_flags_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if out_flags_va == 0u64 || !writable(out_flags_va, 4u64) { return E_INVALIDARG }
+    if !DiagWmi1Host.is_self_process(h_process) {
+        return hresult_from_win32_strict(ERROR_INVALID_HANDLE)
+    }
+    guest_wr_u32(out_flags_va, state.wer_flags)
+    S_OK
+}
+
+priv fn wer_add_excluded_application(exe_name_va: u64, all_users: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let base = match extract_excluded_basename(exe_name_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let root = if all_users != FALSE { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER }
+    let .Ok(hkey) = DiagWmi1Host.reg_create_key(root, EXCLUDED_APPS_SUBKEY, 0u32, KEY_ALL_ACCESS) else {
+        return E_ACCESSDENIED
+    }
+    let rc = DiagWmi1Host.reg_set_dword(hkey, base, 1u32)
+    let _ = DiagWmi1Host.reg_close_key(hkey)
+    if rc == ERROR_SUCCESS { S_OK } else { E_ACCESSDENIED }
+}
+
+priv fn wer_remove_excluded_application(exe_name_va: u64, all_users: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    let base = match extract_excluded_basename(exe_name_va) {
+        .Ok(b) => b
+        .Err(hr) => return hr
+    }
+    let root = if all_users != FALSE { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER }
+    let .Ok(hkey) = DiagWmi1Host.reg_create_key(root, EXCLUDED_APPS_SUBKEY, 0u32, KEY_ALL_ACCESS) else {
+        return E_ACCESSDENIED
+    }
+    let rc = DiagWmi1Host.reg_delete_value(hkey, base)
+    let _ = DiagWmi1Host.reg_close_key(hkey)
+    if rc == ERROR_SUCCESS { S_OK } else { hresult_from_win32_strict(ERROR_ENVVAR_NOT_FOUND) }
+}
+
+// ---------------------------------------------------------------------------
+// Exported report-mutation APIs (2 exports not in `win32_system_misc`)
+// ---------------------------------------------------------------------------
+
+priv fn wer_report_add_file(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    path_va: u64,
+    rep_file_type: u32,
+    file_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || path_va == 0u64 || rep_file_type == 0u32 || rep_file_type >= WER_FILE_TYPE_MAX {
+        return E_INVALIDARG
+    }
+    let .Some(path) = read_wide_z_lossy(path_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if path.is_empty() { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.files.push(WerReportFile {
+        path: move path, file_type: rep_file_type, flags: file_flags
+    })
+    S_OK
+}
+
+priv fn wer_report_set_ui_option_str(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    ui_type_id: u32,
+    val: str,
+) -> i32 {
+    if h_report == 0u64 || ui_type_id == 0u32 || ui_type_id >= WER_UI_MAX {
+        return E_INVALIDARG
+    }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.ui_options.insert(ui_type_id, val.clone())
+    S_OK
+}
+
+priv fn wer_report_set_ui_option(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    ui_type_id: u32,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || ui_type_id == 0u32 || ui_type_id >= WER_UI_MAX {
+        return E_INVALIDARG
+    }
+    let val = if val_va == 0u64 { "" } else {
+        let .Some(s) = read_wide_z_lossy(val_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+        s
+    }
+    wer_report_set_ui_option_str(mut state, h_report, ui_type_id, val)
+}
+
+// ---------------------------------------------------------------------------
+// Public report-lifecycle helpers (shared with `WerpLoadReport` and available
+// for `port-runner` delegation of the 5 `win32_system_misc` `wer.dll` exports;
+// intentionally NOT registered in `register_exports` to keep 0 overlap).
+// ---------------------------------------------------------------------------
+
+/// Full `WerReportCreate` helper operating on `state`'s `HREPORT` table.
+pub fn wer_report_create(
+    mut state: DiagWmi1State,
+    event_type_va: u64,
+    rep_type: u32,
+    report_info_va: u64,
+    out_handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if !writable(out_handle_va, 8u64) { return E_INVALIDARG }
+    guest_wr_u64(out_handle_va, 0u64)
+    if event_type_va == 0u64 || rep_type >= WER_REPORT_INVALID { return E_INVALIDARG }
+    let .Some(event_type) = read_wide_z_lossy(event_type_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    if event_type.is_empty() { return E_INVALIDARG }
+    let ext_id = state.next_report_ext_id
+    state.next_report_ext_id = wrap_add64(ext_id, 1u64)
+    let report = wer_report_new(ext_id, event_type, rep_type)
+    let h = insert_new_report(mut state, move report)
+    if report_info_va != 0u64 {
+        let .Some(ri) = find_report_slot(state, h) else { return E_INVALIDARG }
+        let hr = retail_update_information(mut state, ri, report_info_va)
+        if hr != S_OK {
+            let _ = wer_report_close_handle(mut state, h)
+            return hr
+        }
+    }
+    guest_wr_u64(out_handle_va, h)
+    S_OK
+}
+
+priv fn wer_report_set_param_str(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    param_id: u32,
+    move name: Option<str>,
+    move value: str,
+) -> i32 {
+    if h_report == 0u64 || param_id >= WER_MAX_PARAM_COUNT { return E_INVALIDARG }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.params[param_id.to_u64()] = .Some(SigParamEntry {
+        name: move name, value: move value
+    })
+    S_OK
+}
+
+/// Full `WerReportSetParameter` helper operating on `state`'s `HREPORT` table.
+pub fn wer_report_set_parameter(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    param_id: u32,
+    name_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || param_id >= WER_MAX_PARAM_COUNT || value_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let name: Option<str> = if name_va == 0u64 { .None } else {
+        read_wide_z_lossy(name_va, MAX_WIDE_SCAN)
+    }
+    let .Some(value) = read_wide_z_lossy(value_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
+    wer_report_set_param_str(mut state, h_report, param_id, move name, move value)
+}
+
+/// Full `WerReportAddDump` helper operating on `state`'s `HREPORT` table.
+pub fn wer_report_add_dump(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    h_process: u64,
+    _h_thread: u64,
+    dump_type: u32,
+    exc_param_va: u64,
+    custom_opts_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    if h_report == 0u64 || dump_type == 0u32 || dump_type >= WER_DUMP_TYPE_MAX {
+        return E_INVALIDARG
+    }
+    if custom_opts_va != 0u64 {
+        if !readable(custom_opts_va, 4u64) { return E_INVALIDARG }
+        let sz = guest_rd_u32(custom_opts_va)
+        if sz.to_u64() < WER_DUMP_CUSTOM_OPTIONS_SIZE { return E_INVALIDARG }
+    }
+    let local = h_process == 0u64 || DiagWmi1Host.is_self_process(h_process)
+    let has_exc = false
+    let exc_code: u32 = 0u32
+    if local && exc_param_va != 0u64 && readable(exc_param_va, 8u64) {
+        let ep = guest_rd_u64_raw(exc_param_va)
+        if ep != 0u64 && readable(ep, 8u64) {
+            let rec = guest_rd_u64_raw(ep)
+            if rec != 0u64 && readable(rec, 4u64) {
+                has_exc = true
+                exc_code = guest_rd_u32(rec)
+            }
+        }
+    }
+    let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
+    state.reports[ri].report.local_application = state.reports[ri].report.local_application && local
+    state.reports[ri].report.dumps.push(WerReportDump {
+        dump_type, flags, has_exception: has_exc, exception_code: exc_code
+    })
+    S_OK
+}
+
+/// Full `WerReportSubmit` helper operating on `state`'s `HREPORT` table.
+pub fn wer_report_submit(
+    mut state: DiagWmi1State,
+    h_report: u64,
+    consent: u32,
+    flags: u32,
+    submit_result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    let .Some(watch) = DiagWmi1Host.capture_output_watch(submit_result_va, 4u64) else {
+        return E_INVALIDARG
+    }
+    if consent == 0u32 || consent >= WER_CONSENT_MAX {
+        DiagWmi1Host.release_output_watch(watch)
+        return E_INVALIDARG
+    }
+    let .Some(ri) = find_report_slot(state, h_report) else {
+        DiagWmi1Host.release_output_watch(watch)
+        return E_INVALIDARG
+    }
+    if state.reports[ri].report.store_loaded {
+        if state.reports[ri].report.store_submitted {
+            let ok = DiagWmi1Host.is_output_watch_live(watch) && writable(submit_result_va, 4u64)
+            if ok { guest_wr_u32(submit_result_va, WER_REPORT_FAILED) }
+            DiagWmi1Host.release_output_watch(watch)
+            return if ok { hresult_from_win32_strict(ERROR_INVALID_STATE) } else { E_INVALIDARG }
+        }
+        state.reports[ri].report.store_submitted = true
+    }
+    state.reports[ri].report.final_consent = consent
+    let cancelled = state.reports[ri].report.cancelled || consent == WER_CONSENT_DENIED
+    let result = if cancelled { WER_REPORT_CANCELLED } else { WER_DISABLED }
+    let rtype = state.reports[ri].report.report_type
+    let recover = !cancelled
+        && (flags & 0x0421u32) == 1u32
+        && consent == WER_CONSENT_APPROVED
+        && state.reports[ri].report.local_application
+        && (rtype == WER_REPORT_APPLICATION_CRASH || rtype == WER_REPORT_APPLICATION_HANG)
+    let has_exc = false
+    let exc_code: u32 = 0u32
+    for i in 0u64..state.reports[ri].report.dumps.len() {
+        let d = state.reports[ri].report.dumps[i]
+        if d.has_exception && (d.exception_code & 0xC000_0000u32) == 0xC000_0000u32 {
+            has_exc = true
+            exc_code = d.exception_code
+            break
+        }
+    }
+    let wrote = DiagWmi1Host.is_output_watch_live(watch) && writable(submit_result_va, 4u64)
+    if wrote { guest_wr_u32(submit_result_va, result) }
+    DiagWmi1Host.release_output_watch(watch)
+    if !wrote { return E_INVALIDARG }
+    run_submit_callbacks_and_recovery(mut state, h_report, result, recover, has_exc, exc_code)
+    S_OK
+}
+
+/// Full `WerReportCloseHandle` helper operating on `state`'s `HREPORT` table.
+pub fn wer_report_close_handle(mut state: DiagWmi1State, h_report: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi1Host
+} {
+    if h_report == 0u64 { return E_INVALIDARG }
+    let .Some(ri) = state.report_by_handle.remove(h_report) else { return E_INVALIDARG }
+    if ri >= state.reports.len() || !state.reports[ri].alive { return E_INVALIDARG }
+    let cancel_id = state.reports[ri].report.download_cancel_id
+    let token = state.reports[ri].report.upload_context_token
+    state.reports[ri].report.download_cancel_id = 0u64
+    state.reports[ri].report.upload_context_token = 0u64
+    free_report_allocs(mut state, ri)
+    state.reports[ri] = WerReportSlot {
+        alive: false, handle: 0u64, report: wer_report_new(0u64, "", 0u32)
+    }
+    state.report_free.push(ri)
+    if cancel_id != 0u64 { DiagWmi1Host.signal_response_cancel(cancel_id) }
+    if token != 0u64 { let _ = DiagWmi1Host.close_handle(token) }
+    S_OK
+}
