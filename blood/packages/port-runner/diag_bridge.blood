@@ -368,7 +368,7 @@ priv fn finalize_and_write_diag_reports(
     mod_count: u64,
     fast_leaf: [(str, u64)],
     emit_json_stdout: bool,
-) needs { std.sys.Fs, std.sys.Clock, OutputSink } {
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     finalize_and_write_diag_reports_mode(
         h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false,
     )
@@ -387,7 +387,7 @@ priv fn finalize_and_write_diag_reports_mode(
     fast_leaf: [(str, u64)],
     emit_json_stdout: bool,
     nonblocking: bool,
-) needs { std.sys.Fs, std.sys.Clock, OutputSink } {
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     let now = std.sys.Clock.now()
     let boot = std.sync.Shared.with(h.inner) { ri => ri.atomics.boot_ns }
     let elapsed_ms = if now >= boot { (now - boot) / 1_000_000u64 } else { 0u64 }
@@ -408,14 +408,15 @@ priv fn finalize_and_write_diag_reports_mode(
     } else {
         with_fence_waits(h) { mut q => q.pso_archive_hits }
     }
-    let (st_hits, st_misses, st_disk_hits) = std.sync.Shared.with(h.inner) { ri =>
+    let st_stats = std.sync.Shared.with(h.inner) { ri =>
         if nonblocking {
-            std.sync.Shared.try_with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses, sc.disk_hits) } ?? (0u64, 0u64, 0u64)
+            std.sync.Shared.try_with_mutex(ri.ext.stage_cache) { mut sc => sc.stats() } ?? d3d12_pipeline.StageCacheStats.default()
         } else {
-            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => (sc.hits, sc.misses, sc.disk_hits) }
+            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc => sc.stats() }
         }
     }
-    let tier1_compiles = if st_misses >= st_disk_hits { st_misses - st_disk_hits } else { 0u64 }
+    let tier1_initialized = st_stats.initialized || d3d12_pipeline.stage_cache_is_configured()
+    let tier1_compiles = if st_stats.misses >= st_stats.disk_hits { st_stats.misses - st_stats.disk_hits } else { 0u64 }
     let ds_opt: Option<DiagState> = if nonblocking {
         std.sync.Shared.with(h.inner) { ri =>
             match (ri.ext.diag.try_with { mut slot => std.mem.take(mut slot) }) {
@@ -440,7 +441,9 @@ priv fn finalize_and_write_diag_reports_mode(
         rep.pso_compiled = pso_ok
         rep.pso_failures = pso_err
         rep.pso_cache_hits = pso_hits
-        rep.tier1_cache_hits = st_hits
+        rep.tier1_initialized = tier1_initialized
+        rep.tier1_cache_hits = st_stats.hits
+        rep.tier1_disk_hits = st_stats.disk_hits
         rep.tier1_compiles = tier1_compiles
         for u in unresolved {
             let _ = rep.record_unresolved_import(u)

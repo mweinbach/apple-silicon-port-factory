@@ -1603,6 +1603,7 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     r.pso_cache_hits = 88
     r.tier1_compiles = 4
     r.tier1_cache_hits = 40
+    r.tier1_disk_hits = 3
     r.first_present_ms = .Some(180)
     r.set_present_count(15)
     r.set_stop_reason("max_frames", "reached 15 frames")
@@ -1651,6 +1652,7 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     assert parsed.aot_fallbacks.total_fallbacks == 7
     assert parsed.pso_compiles == 12
     assert parsed.pso_memory_hits == 88
+    assert parsed.tier1_disk_hits == 3
     assert parsed.stubs.total_hits == 5
     assert parsed.unresolved_imports == ["user32.dll!MissingApi"]
 
@@ -1659,6 +1661,18 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     let neg_raw = r.to_json()
     let neg_parsed = factory_doctor.report_diff.parse_boot_report(neg_raw)?
     assert neg_parsed.exit_code == .Some(0xFFFF_FFFF)
+
+    // `tier1_initialized` reflects explicit initialization even before any compile/hit,
+    // and `tier1_disk_hits` alone also marks Tier-1 initialized.
+    let r_empty = BootReport.new("empty_app")
+    assert r_empty.to_json().contains("\"tier1_initialized\":false")
+    r_empty.tier1_initialized = true
+    assert r_empty.to_json().contains("\"tier1_initialized\":true")
+    let r_disk = BootReport.new("disk_app")
+    r_disk.tier1_disk_hits = 2
+    let disk_json = r_disk.to_json()
+    assert disk_json.contains("\"tier1_initialized\":true")
+    assert disk_json.contains("\"tier1_disk_hits\":2")
 }
 
 test "frame breakdown supports thread roles range filtering and pc sample ring" {

@@ -6461,12 +6461,28 @@ priv fn fast_thunk_kind_for_ntdll(id: u32) -> Option<x86_jit.FastThunkKind> {
     }
 }
 
+priv fn fast_thunk_kind_for_crt(id: u32) -> Option<x86_jit.FastThunkKind> {
+    match id {
+        win32_crt.EXP_CEIL => .Some(.Ceil)
+        win32_crt.EXP_CEILF => .Some(.Ceilf)
+        win32_crt.EXP_ISNAN => .Some(.Isnan)
+        win32_crt.EXP_FLOORF => .Some(.Floorf)
+        win32_crt.EXP_FMAXF => .Some(.Fmaxf)
+        win32_crt.EXP_FMINF => .Some(.Fminf)
+        win32_crt.EXP_ROUNDF => .Some(.Roundf)
+        _ => .None
+    }
+}
+
 priv fn fast_thunk_kind_for_target(target_va: u64) -> Option<x86_jit.FastThunkKind> {
     if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
         return fast_thunk_kind_for_k32(kid.to_u32())
     }
     if band_slot(target_va, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()) is .Some(nid) {
         return fast_thunk_kind_for_ntdll(nid.to_u32())
+    }
+    if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
+        return fast_thunk_kind_for_crt(cid.to_u32())
     }
     .None
 }
@@ -6614,6 +6630,22 @@ priv fn configure_runner_jit_obs_fast_thunks(
     for id in nt_ids {
         if fast_thunk_kind_for_ntdll(id) is .Some(kind) {
             if register_one_runner_fast_thunk(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
+        }
+    }
+    let crt_ids: [u32; 7] = [
+        win32_crt.EXP_CEIL,
+        win32_crt.EXP_CEILF,
+        win32_crt.EXP_ISNAN,
+        win32_crt.EXP_FLOORF,
+        win32_crt.EXP_FMAXF,
+        win32_crt.EXP_FMINF,
+        win32_crt.EXP_ROUNDF,
+    ]
+    for id in crt_ids {
+        if fast_thunk_kind_for_crt(id) is .Some(kind) {
+            if register_one_runner_fast_thunk(BAND_CRT_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
                 registered_count += 1u64
             }
         }
@@ -9719,9 +9751,10 @@ priv fn try_sync_meta_for_timeout_report(
     } ?? []
 }
 
-/// Flush `.aot` session marker, `--report-json`, and `[gpu-summary]`/`[top-call]`
-/// without blocking on locks held by detached worker threads (e.g. inside `MTL4Compiler`),
-/// prior to calling `RunnerFastExit.exit_now(EXIT_TIMEOUT)`.
+/// Flush `.aot` session marker, `--report-json`, `[gpu-summary]`/`[top-call]`,
+/// and any ready Tier-2 PSO archive shard without blocking on locks held by
+/// detached worker threads (e.g. inside `MTL4Compiler`), prior to calling
+/// `RunnerFastExit.exit_now(EXIT_TIMEOUT)`.
 priv fn emit_timeout_fast_exit_reports(
     handle: RunnerHandle,
     report_json_path: Option<str>,
@@ -9730,7 +9763,7 @@ priv fn emit_timeout_fast_exit_reports(
     stop_reason: str,
     mod_count: u64,
     json_out: bool,
-) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs, std.sys.Clock, OutputSink } {
     finalize_aot_session_clean(handle)
     let steps_used = load_steps_used(handle)
     let host_calls = load_host_calls(handle)
@@ -9761,6 +9794,7 @@ priv fn emit_timeout_fast_exit_reports(
         true,
     )
     emit_gpu_and_call_summary_mode(handle, true)
+    shutdown_pso_cache_nonblocking()
 }
 
 /// Execute a parsed `RunnerConfig` against an explicit `RunnerEnv`.
@@ -10516,12 +10550,19 @@ priv fn run_config_inner(
     if env.mtl_shader_validation is .Some(v) { meta.pso_env.push(("MTL_SHADER_VALIDATION", v.clone())) }
     if meta.pso_cache_fallback is .Some(v) { meta.pso_env.push(("PORT_PSO_CACHE_FALLBACK", v.clone())) }
     apply_runner_meta_extras(mut meta, cfg, env, extras, exe_base, all_guest_args.view_of())
-    let eff_pso_rw: Option<str> = match meta.pso_cache_root {
-        .Some(r) if !r.is_empty() && r != "0" => .Some(r.clone())
-        _ => .None
+    let eff_stage_rw: Option<str> = match meta.pso_cache_root {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if !trimmed.is_empty() && trimmed != "0" && trimmed != "off" {
+                .Some(d3d12_pipeline.default_stage_cache_dir_from_pso_dir(trimmed))
+            } else {
+                .None
+            }
+        }
+        .None => .None
     }
-    if eff_pso_rw.is_some() || meta.pso_cache_fallback.is_some() {
-        d3d12_pipeline.set_stage_cache_dirs(eff_pso_rw, meta.pso_cache_fallback.clone())
+    if eff_stage_rw.is_some() || meta.pso_cache_fallback.is_some() {
+        d3d12_pipeline.set_stage_cache_dirs(eff_stage_rw, meta.pso_cache_fallback.clone())
     }
     meta.net_online = env.net_online
     meta.interp_arm64 = env.interp_arm64

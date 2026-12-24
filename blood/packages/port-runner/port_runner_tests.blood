@@ -2356,7 +2356,7 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
     let non_syscall_mod = "gdi32.dll"
     assert non_syscall_mod == "gdi32.dll"
 
-    // Fast thunk mapping: all 20 kernel32/kernelbase exports + 10 ntdll exports (23 distinct kinds).
+    // Fast thunk mapping: 20 kernel32/kernelbase + 10 ntdll + 7 CRT FP exports (30 distinct kinds).
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_CURRENT_THREAD_ID.to_u64() * BAND_STRIDE) == .Some(.GetCurrentThreadId)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_QUERY_PERF_FREQUENCY.to_u64() * BAND_STRIDE) == .Some(.QueryPerformanceFrequency)
     assert fast_thunk_kind_for_target(BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT64.to_u64() * BAND_STRIDE) == .Some(.GetTickCount64)
@@ -2372,6 +2372,13 @@ test "wave 4 WineStub syscall suffix stripping, LSE2 gating, fast thunk ABI tabl
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.RtlEnterCriticalSection)
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_LEAVE_CRITSEC.to_u64() * BAND_STRIDE) == .Some(.RtlLeaveCriticalSection)
     assert fast_thunk_kind_for_target(BAND_NTDLL_BASE + win32_ntdll.EXP_NT_YIELD_EXECUTION.to_u64() * BAND_STRIDE) == .Some(.NtYieldExecution)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_CEIL.to_u64() * BAND_STRIDE) == .Some(.Ceil)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_CEILF.to_u64() * BAND_STRIDE) == .Some(.Ceilf)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_ISNAN.to_u64() * BAND_STRIDE) == .Some(.Isnan)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_FLOORF.to_u64() * BAND_STRIDE) == .Some(.Floorf)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_FMAXF.to_u64() * BAND_STRIDE) == .Some(.Fmaxf)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_FMINF.to_u64() * BAND_STRIDE) == .Some(.Fminf)
+    assert fast_thunk_kind_for_target(BAND_CRT_BASE + win32_crt.EXP_ROUNDF.to_u64() * BAND_STRIDE) == .Some(.Roundf)
 
     provide {
         std.sys.SystemFs,
@@ -3461,8 +3468,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             assert l.jit_regs.is_empty() && l.static_regs.is_empty()
         }
 
-        // 4. `aot_only` with valid `rw_bank0` registers 20 k32 + 10 ntdll + alias via `register_static_fast_thunk`
-        //    (zero `register_fast_thunk`, zero `MAP_JIT`, all 23 `FastThunkKind`s, pid/qpc_freq/tls_mask=0).
+        // 4. `aot_only` with valid `rw_bank0` registers 20 k32 + 10 ntdll + 7 crt + alias via `register_static_fast_thunk`
+        //    (zero `register_fast_thunk`, zero `MAP_JIT`, all 30 `FastThunkKind`s, pid/qpc_freq/tls_mask=0).
         with_meta(h) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
         sync_runner_meta_flags_to_atomics(h)
         let log_on = std.sync.Shared.new_mutex(TestJitObsLog {})
@@ -3470,25 +3477,29 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
         provide { TestJitObsRecorder(std.sync.Shared.share(log_on)) } {
             let cfg_on = configure_runner_jit_obs_fast_thunks(h, true)
             assert cfg_on.enabled && cfg_on.aot_only && cfg_on.static_base == rw_bank0
-            assert cfg_on.synced == 1u64 && cfg_on.registered_count == 31u64
+            assert cfg_on.synced == 1u64 && cfg_on.registered_count == 38u64
         }
+        let min_ft_va = rw_bank0 + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64() + (2u64 + x86_jit.FAST_THUNK_COUNT.to_u64()) * 4u64
         std.sync.Shared.with_mutex(log_on) { mut l =>
             assert l.jit_regs.is_empty()
-            assert l.static_regs.len() == 31u64
+            assert l.static_regs.len() == 38u64
             assert l.pid == 0x1337u32 && l.pid_calls == 1u64
             assert l.qpc_freq == exp_freq && l.qpc_freq_calls == 1u64
             assert l.tls_mask == 0u64 && l.tls_mask_calls == 1u64
             let k32_cnt: u64 = 0u64
             let nt_cnt: u64 = 0u64
+            let crt_cnt: u64 = 0u64
             let alias_cnt: u64 = 0u64
+            let seen_kinds: Set<u32> = Set.new()
             for rec in l.static_regs {
                 let gva = rec.0
                 let hva = rec.1
                 let kind = rec.2
                 let want_hva = x86_jit.read_static_fast_thunk_addr(rw_bank0, kind)
                 assert want_hva != 0u64 && hva == want_hva
-                assert hva >= rw_bank0 + 1108u64 && hva < rw_bank0 + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
+                assert hva >= min_ft_va && hva < rw_bank0 + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
                 assert (hva & 3u64) == 0u64
+                let _ = seen_kinds.insert(kind.to_index())
                 if gva == alias_va {
                     assert kind == .GetCurrentThreadId
                     alias_cnt += 1u64
@@ -3496,18 +3507,36 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
                     k32_cnt += 1u64
                 } else if band_slot(gva, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()).is_some() {
                     nt_cnt += 1u64
+                } else if band_slot(gva, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()).is_some() {
+                    crt_cnt += 1u64
                 } else {
                     assert false
                 }
             }
-            assert k32_cnt == 20u64 && nt_cnt == 10u64 && alias_cnt == 1u64
+            assert k32_cnt == 20u64 && nt_cnt == 10u64 && crt_cnt == 7u64 && alias_cnt == 1u64
+            assert seen_kinds.len() == x86_jit.FAST_THUNK_COUNT.to_u64()
         }
+
+        // Non-`aot_only` (`MAP_JIT`) path registers the same 38 entries via `register_fast_thunk`.
+        with_meta(h) { mut m => m.aot_only = false }
+        sync_runner_meta_flags_to_atomics(h)
+        let log_jit = std.sync.Shared.new_mutex(TestJitObsLog {})
+        defer std.sync.Shared.release_mutex(move log_jit)
+        provide { TestJitObsRecorder(std.sync.Shared.share(log_jit)) } {
+            let cfg_jit = configure_runner_jit_obs_fast_thunks(h, false)
+            assert cfg_jit.enabled && !cfg_jit.aot_only && cfg_jit.registered_count == 38u64
+        }
+        std.sync.Shared.with_mutex(log_jit) { mut l =>
+            assert l.static_regs.is_empty() && l.jit_regs.len() == 38u64
+        }
+        with_meta(h) { mut m => m.aot_only = true }
+        sync_runner_meta_flags_to_atomics(h)
 
         // Real `JitExecState` in `aot_only` mode stays at zero `JitArena` / `MAP_JIT` allocation.
         let st_rw = make_runner_jit_state(true, 2048u32, false)
         st_rw.set_aot_only(true)
         let ft_rw = configure_runner_jit_fast_thunks(h, st_rw, true)
-        assert ft_rw.enabled && ft_rw.aot_only && ft_rw.registered_count == 31u64 && ft_rw.synced == 1u64
+        assert ft_rw.enabled && ft_rw.aot_only && ft_rw.registered_count == 38u64 && ft_rw.synced == 1u64
         let obs_rw = st_rw.share()
         defer obs_rw.release()
         let obs_rw_arg = obs_rw.share()
@@ -3557,8 +3586,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             }
             std.sync.Shared.with_mutex(log_late) { mut l =>
                 assert l.jit_regs.is_empty()
-                assert l.static_regs.len() == 32u64
-                let last = l.static_regs[31u64]
+                assert l.static_regs.len() == 39u64
+                let last = l.static_regs[38u64]
                 assert last.0 == lazy_va
                 assert last.1 == x86_jit.read_static_fast_thunk_addr(rw_bank0, .GetLastError)
                 assert last.2 == .GetLastError
@@ -3618,7 +3647,7 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
             let st_exec = make_runner_jit_state(true, 2048u32, false)
             st_exec.set_aot_only(true)
             st_exec.set_aot_table(move tbl)
-            assert configure_runner_jit_fast_thunks(h, st_exec, true).registered_count == 31u64
+            assert configure_runner_jit_fast_thunks(h, st_exec, true).registered_count == 38u64
             let obs_exec = st_exec.share()
             defer obs_exec.release()
             let obs_exec_arg = obs_exec.share()
@@ -3632,7 +3661,8 @@ test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires 
                 let k32_tls = BAND_KERNEL32_BASE + win32_kernel32.EXP_TLS_GET_VALUE.to_u64() * BAND_STRIDE
                 let nt_srw = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL.to_u64() * BAND_STRIDE
                 let nt_enter = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE
-                for va in [k32_pid, k32_tls, nt_srw, nt_enter] {
+                let crt_isnan = BAND_CRT_BASE + win32_crt.EXP_ISNAN.to_u64() * BAND_STRIDE
+                for va in [k32_pid, k32_tls, nt_srw, nt_enter, crt_isnan] {
                     assert eng.hooks.is_host_target(va)
                 }
                 if !eng.hooks.is_host_target(alias_va) {
@@ -4207,7 +4237,7 @@ test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXC
         assert resolve_dispatch_va(runner_synth_va(SYNTH_CXX_CONSOLIDATE_CB)) == .Some(.RunnerSynth(SYNTH_CXX_CONSOLIDATE_CB))
         assert resolve_dispatch_va(runner_synth_va(SYNTH_MSVCRT_RT_TYPEID)) == .Some(.RunnerSynth(SYNTH_MSVCRT_RT_TYPEID))
 
-        // 2. All 23 FastThunkKind variants are mapped across k32 + ntdll.
+        // 2. All 30 FastThunkKind variants are mapped across k32 + ntdll + crt.
         assert fast_thunk_kind_for_k32(win32_kernel32.EXP_GET_TICK_COUNT) == .Some(.GetTickCount)
         assert fast_thunk_kind_for_ntdll(win32_ntdll.EXP_RTL_ENTER_CRITSEC) == .Some(.RtlEnterCriticalSection)
         assert fast_thunk_kind_for_ntdll(win32_ntdll.EXP_RTL_LEAVE_CRITSEC) == .Some(.RtlLeaveCriticalSection)
@@ -4218,6 +4248,9 @@ test "Wave G1/G2 wiring: d3d12core, vendor DLLs, Zw aliases, CRT/MSVCP data, DXC
         }
         for i in 0u32..win32_ntdll.NTDLL_EXPORT_COUNT {
             if fast_thunk_kind_for_ntdll(i) is .Some(k) { let _ = seen_ft.insert(k.to_index()) }
+        }
+        for i in 0u32..win32_crt.CRT_SYMBOL_COUNT {
+            if fast_thunk_kind_for_crt(i) is .Some(k) { let _ = seen_ft.insert(k.to_index()) }
         }
         assert seen_ft.len() == x86_jit.FAST_THUNK_COUNT.to_u64()
 
@@ -4798,36 +4831,56 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
         notify_uga_msg_wake(h)
         assert load_uga_msg_epoch(h) == uep + 1u64
 
-        // `finalize_and_write_diag_reports` propagates StageCache stats to BootReport tier1_*.
+        // `finalize_and_write_diag_reports` propagates `StageCache.stats()` + global config
+        // and `tier1_disk_hits` to `BootReport`, including on non-blocking timeout fast-exit.
+        let prev_stage_dirs = d3d12_pipeline.stage_cache_dirs()
+        defer { d3d12_pipeline.set_stage_cache_dirs(prev_stage_dirs.0, prev_stage_dirs.1) }
+        d3d12_pipeline.set_stage_cache_dirs(.None, .None)
+        let rep_empty_path = std.path.join(tmp.path(), "rep-empty.json")
+        let rep_cfg_path = std.path.join(tmp.path(), "rep-cfg.json")
         let rep_path = std.path.join(tmp.path(), "rep.json")
-        std.sync.Shared.with(h.inner) { ri =>
-            std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc =>
-                sc.hits = 12u64
-                sc.misses = 19u64
-                sc.disk_hits = 4u64
-            }
-        }
         provide { OutputSink.Discard } {
+            let ds_empty = make_diag_state(
+                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                .None, "jit", 1u32, 0u64, .Some(rep_empty_path.clone()), .None, false,
+            )
+            install_diag_state(h, move ds_empty)
+            finalize_and_write_diag_reports(h, .Some(rep_empty_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+
+            d3d12_pipeline.set_stage_cache_dirs(.Some(d3d12_pipeline.default_stage_cache_dir_from_pso_dir(tmp.path())), .None)
+            let ds_cfg = make_diag_state(
+                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                .None, "jit", 1u32, 0u64, .Some(rep_cfg_path.clone()), .None, false,
+            )
+            install_diag_state(h, move ds_cfg)
+            finalize_and_write_diag_reports(h, .Some(rep_cfg_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+
+            d3d12_pipeline.set_stage_cache_dirs(.None, .None)
+            std.sync.Shared.with(h.inner) { ri =>
+                std.sync.Shared.with_mutex(ri.ext.stage_cache) { mut sc =>
+                    sc.hits = 12u64
+                    sc.misses = 19u64
+                    sc.disk_hits = 4u64
+                }
+            }
             let ds = make_diag_state(
-                RunnerConfig {},
-                RunnerEnv {},
-                "demo",
-                "demo.exe",
-                tmp.path(),
-                .None,
-                "jit",
-                1u32,
-                0u64,
-                .Some(rep_path.clone()),
-                .None,
-                false,
+                RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+                .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
             )
             install_diag_state(h, move ds)
-            finalize_and_write_diag_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+            emit_timeout_fast_exit_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_TIMEOUT, "timeout", 1u64, false)
         }
+        let js_empty = std.sys.Fs.read_text(rep_empty_path)?
+        assert js_empty.contains("\"tier1_initialized\":false")
+        assert js_empty.contains("\"tier1_disk_hits\":0")
+        let js_cfg = std.sys.Fs.read_text(rep_cfg_path)?
+        assert js_cfg.contains("\"tier1_initialized\":true")
+        assert js_cfg.contains("\"tier1_disk_hits\":0")
+        assert js_cfg.contains("\"tier1_compiles\":0")
         let js = std.sys.Fs.read_text(rep_path)?
         assert js.contains("\"tier1_initialized\":true")
         assert js.contains("\"tier1_memory_hits\":12")
+        assert js.contains("\"tier1_disk_hits\":4")
         assert js.contains("\"tier1_compiles\":15")
     }
 }
