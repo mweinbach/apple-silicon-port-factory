@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/metadata.rs and
+// crates/win32-rt/src/kernel32/file/scatter.rs.
+// Guest page scatter/gather file I/O adapted from Wine 12.0-rc2,
+// dlls/kernelbase/file.c, dlls/ntdll/unix/file.c, and
+// dlls/kernel32/tests/file.c (test_WriteFileGather).
+// Copyright 1993 John Burton and Erik Bos, 1996, 2004 Alexandre Julliard,
+// 2003 Eric Pouech, 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// File validity/signing metadata (`SetFileValidData`, `SetCachedSigningLevel`)
+/// and 4 KiB guest-page scatter/gather I/O (`ReadFileScatter`, `WriteFileGather`,
+/// plus shared `scatter_gather_io` helper for `ntdll`).
+namespace win32_kernel32_core
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const SECTOR_SIZE: u32 = 512u32
+priv const SCATTER_REQUIRED_FLAGS: u32 = FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING
+priv const SE_MANAGE_VOLUME_PRIVILEGE: u32 = 28u32
+priv const SIGNING_VALID_FLAGS: u32 = 5u32
+priv const OV_SIZE: u64 = 32u64
+
+/// `SetFileValidData`.
+pub fn op_set_file_valid_data(
+    handle: u64,
+    length: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(_) => return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if !info.is_disk || length <= 0i64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (info.access & (GENERIC_WRITE | FILE_WRITE_DATA | GENERIC_ALL)) == 0u32
+        || info.is_protected_native
+    {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let priv_err = Kernel32CoreHost.require_privilege(SE_MANAGE_VOLUME_PRIVILEGE)
+    if priv_err != ERROR_SUCCESS {
+        return fail_bool(priv_err)
+    }
+    if length.cast_unsigned() > info.len {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    // Never substitute a regular write or expose uninitialized host bytes.
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+priv fn is_disk_file_handle(handle: u64) -> bool needs { Kernel32CoreHost } {
+    match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(info) => info.is_disk
+        .Err(_) => false
+    }
+}
+
+/// `SetCachedSigningLevel`.
+pub fn op_set_cached_signing_level(
+    sources_va: u64,
+    count: u32,
+    flags: u32,
+    target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if count == 0u32 || sources_va == 0u64 || (flags & (SIGNING_VALID_FLAGS ^ std.u32.MAX)) != 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if target != 0u64 && !is_disk_file_handle(target) {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    for i in 0u64..count.to_u64() {
+        let .Ok(p) = (try port_bytes.checked_add_u64(sources_va, i * 8u64)) else {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        let h = match guest_rd_u64(p) {
+            .Ok(v) => v
+            .Err(e) => return fail_bool(e)
+        }
+        if !is_disk_file_handle(h) {
+            return fail_bool(ERROR_INVALID_HANDLE)
+        }
+    }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+/// Snapshot and validate all `FILE_SEGMENT_ELEMENT` page addresses before doing I/O.
+priv fn snapshot_segment_pages(
+    segments_va: u64,
+    bytes: u64,
+    is_read: bool,
+) -> Result<Vec<u64>, i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let n = if bytes == 0u64 { 0u64 } else { ((bytes - 1u64) / GUEST_PAGE_SIZE) + 1u64 }
+    let .Ok(list_bytes) = (try port_bytes.checked_mul_u64(n, 8u64)) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    if !guest_accessible(segments_va, list_bytes, false) {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let pages: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let addr = match guest_rd_u64(segments_va + i * 8u64) {
+            .Ok(v) => v
+            .Err(_) => return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        if (addr % GUEST_PAGE_SIZE) != 0u64 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let rem = bytes - i * GUEST_PAGE_SIZE
+        let seg_len = if GUEST_PAGE_SIZE < rem { GUEST_PAGE_SIZE } else { rem }
+        if !guest_accessible(addr, seg_len, is_read) {
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        pages.push(addr)
+    }
+    .Ok(move pages)
+}
+
+/// Shared scatter/gather core (also reusable by `ntdll` `NtReadFileScatter` /
+/// `NtWriteFileGather`). `.Err(status)` means no request was accepted;
+/// `.Ok((status, done))` holds the terminal `NTSTATUS` and bytes transferred.
+pub fn scatter_gather_io(
+    handle: u64,
+    info: DiskFileInfo,
+    is_read: bool,
+    segments_va: u64,
+    count: u32,
+    offset: u64,
+) -> Result<(i32, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let count64 = count.to_u64()
+    if !info.is_disk
+        || (info.flags & SCATTER_REQUIRED_FLAGS) != SCATTER_REQUIRED_FLAGS
+        || (count % SECTOR_SIZE) != 0u32
+        || (!is_read && (count64 % GUEST_PAGE_SIZE) != 0u64)
+        || (offset % SECTOR_SIZE.to_u64()) != 0u64
+        || offset > (std.i64.MAX.cast_unsigned() - count64)
+    {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let access_mask = if is_read {
+        GENERIC_READ | FILE_READ_DATA
+    } else {
+        GENERIC_WRITE | FILE_WRITE_DATA
+    }
+    if (info.access & (GENERIC_ALL | access_mask)) == 0u32 {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    if !info.is_regular_file {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if !is_read {
+        if info.is_protected_native || Kernel32CoreHost.disk_file_validate_write(handle) != ERROR_SUCCESS {
+            return .Err(STATUS_ACCESS_DENIED)
+        }
+    }
+    let pages = match snapshot_segment_pages(segments_va, count64, is_read) {
+        .Ok(v) => move v
+        .Err(st) => return .Err(st)
+    }
+    let nc = Kernel32CoreHost.disk_file_enable_nocache(handle)
+    if nc != ERROR_SUCCESS {
+        return .Err(win32_to_ntstatus(nc))
+    }
+    let done: u64 = 0u64
+    for i in 0u64..pages.len() {
+        let addr = pages[i]
+        let rem = count64 - done
+        let seg_len = if GUEST_PAGE_SIZE < rem { GUEST_PAGE_SIZE } else { rem }
+        if is_read {
+            let data = match Kernel32CoreHost.disk_file_read_at(handle, offset + done, seg_len) {
+                .Ok(v) => move v
+                .Err(e) => return .Ok((win32_to_ntstatus(e), done))
+            }
+            let n = if data.len() < seg_len { data.len() } else { seg_len }
+            if n > 0u64 {
+                let part = if n == data.len() { move data } else { data.slice(0u64, n) }
+                if guest_write_bytes(addr, part.view_of()) is .Err(_) {
+                    return .Ok((STATUS_ACCESS_VIOLATION, done))
+                }
+                done += n
+            }
+            if n < seg_len {
+                break
+            }
+        } else {
+            let data = match guest_read_bytes(addr, seg_len) {
+                .Ok(v) => move v
+                .Err(_) => return .Ok((STATUS_ACCESS_VIOLATION, done))
+            }
+            let start: u64 = 0u64
+            while start < seg_len {
+                let chunk = if start == 0u64 { data.view_of() } else { data.slice(start, seg_len).view_of() }
+                let written = match Kernel32CoreHost.disk_file_write_at(handle, offset + done, chunk) {
+                    .Ok(0u64) => return .Ok((STATUS_DISK_FULL, done))
+                    .Ok(n) => n
+                    .Err(e) => return .Ok((win32_to_ntstatus(e), done))
+                }
+                let step = if written < (seg_len - start) { written } else { seg_len - start }
+                start += step
+                done += step
+            }
+        }
+    }
+    let status = if is_read && done == 0u64 { STATUS_END_OF_FILE } else { STATUS_SUCCESS }
+    .Ok((status, done))
+}
+
+/// `ReadFileScatter` (`is_read = true`) and `WriteFileGather` (`is_read = false`).
+pub fn op_scatter_gather_request(
+    handle: u64,
+    segments_va: u64,
+    count: u32,
+    reserved_va: u64,
+    ov_va: u64,
+    is_read: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if reserved_va != 0u64 || ov_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(_) => return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if !guest_accessible(ov_va, OV_SIZE, true) || !guest_accessible(ov_va, OV_SIZE, false) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let off_lo = match guest_rd_u32(ov_va + 16u64) {
+        .Ok(v) => v
+        .Err(_) => return fail_bool(ERROR_NOACCESS)
+    }
+    let off_hi = match guest_rd_u32(ov_va + 20u64) {
+        .Ok(v) => v
+        .Err(_) => return fail_bool(ERROR_NOACCESS)
+    }
+    let offset = off_lo.to_u64() | (off_hi.to_u64() << 32u32)
+    Kernel32CoreHost.reset_overlapped_event(ov_va)
+    let _ = guest_wr_u64(ov_va + 8u64, 0u64)
+    let _ = guest_wr_u64(ov_va, STATUS_PENDING.cast_unsigned().to_u64())
+    let (status, n) = match scatter_gather_io(handle, info, is_read, segments_va, count, offset) {
+        .Ok(pair) => pair
+        .Err(st) => {
+            let _ = guest_wr_u64(ov_va, st.cast_unsigned().to_u64())
+            return fail_bool(ntstatus_to_dos_error(st))
+        }
+    }
+    if is_read {
+        // Wine returns FALSE + ERROR_IO_PENDING even when inline (including EOF) and bypasses skip-on-success.
+        let _ = guest_wr_u64(ov_va + 8u64, n)
+        let _ = guest_wr_u64(ov_va, status.cast_unsigned().to_u64())
+        Kernel32CoreHost.complete_overlapped(handle, ov_va, status, n, false)
+        return fail_bool(ERROR_IO_PENDING)
+    }
+    if status == STATUS_SUCCESS {
+        let _ = guest_wr_u64(ov_va + 8u64, n)
+        let _ = guest_wr_u64(ov_va, status.cast_unsigned().to_u64())
+        Kernel32CoreHost.complete_overlapped(handle, ov_va, status, n, true)
+        return WIN32_TRUE
+    }
+    let _ = guest_wr_u64(ov_va + 8u64, n)
+    let _ = guest_wr_u64(ov_va, status.cast_unsigned().to_u64())
+    fail_bool(if status == STATUS_DISK_FULL { ERROR_DISK_FULL } else { ntstatus_to_dos_error(status) })
+}

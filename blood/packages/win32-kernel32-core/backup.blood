@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/backup.rs and
+// crates/win32-rt/src/kernel32/file/backup/restore.rs.
+// Copyright Port Factory contributors. Follows the Windows SDK WIN32_STREAM_ID
+// wire contract (`winbase.h`).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win32 `BackupRead`, `BackupSeek`, and `BackupWrite` for a guest VFS file's
+/// unnamed data stream (`WIN32_STREAM_ID` 20-byte header + raw payload).
+/// Context tokens are dense `u32` IDs (`1, 2, ...`, zero `*_TAG: u64` top byte).
+namespace win32_kernel32_core
+
+priv const BACKUP_HEADER_SIZE: u64 = 20u64
+priv const BACKUP_DATA: u32 = 1u32
+priv const BACKUP_CHUNK_MAX: u64 = 65_536u64
+
+priv fn backup_stream_open(info: DiskFileInfo, writing: bool) -> Result<BackupStream, u32> {
+    if !info.is_disk
+        || !info.is_local_owned_shared
+        || info.is_unc
+        || (info.flags & FILE_FLAG_OPEN_REPARSE_POINT) != 0u32
+    {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if (info.flags & (FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let access_mask = if writing {
+        GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA
+    } else {
+        GENERIC_READ | GENERIC_ALL | FILE_READ_DATA
+    }
+    if (info.access & access_mask) == 0u32
+        || (writing && info.is_append)
+        || info.is_protected_native
+    {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    if !info.is_regular_file || info.nlink != 1u64 {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let hdr = std.bytes.Bytes.with_capacity(BACKUP_HEADER_SIZE)
+    for _ in 0u64..BACKUP_HEADER_SIZE {
+        hdr.push_byte(0u8)
+    }
+    .Ok(BackupStream {
+        file_object_id: info.object_id
+        size: if writing { 0u64 } else { info.len }
+        position: 0u64
+        closed: false
+        writing
+        header: std.bytes.Bytes.into_vec(move hdr)
+    })
+}
+
+priv fn backup_stream_check_file(s: BackupStream, info: DiskFileInfo) -> Result<(), u32> {
+    if s.closed || s.file_object_id != info.object_id {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    .Ok(())
+}
+
+priv fn backup_stream_encode_header(size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(BACKUP_HEADER_SIZE)
+    b.push_u32_le(BACKUP_DATA)
+    b.push_u32_le(0u32)
+    b.push_u64_le(size)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn backup_stream_remaining(s: BackupStream) -> u64 {
+    let total = s.size + BACKUP_HEADER_SIZE
+    if s.position >= total { 0u64 } else { total - s.position }
+}
+
+priv fn backup_stream_skip(mut s: BackupStream, distance: u64) -> u64 {
+    if s.position < BACKUP_HEADER_SIZE { return 0u64 }
+    let rem = backup_stream_remaining(s)
+    let amount = if distance < rem { distance } else { rem }
+    s.position += amount
+    amount
+}
+
+priv fn backup_finish_restore(handle: u64, target_size: u64) -> Result<(), u32> needs { Kernel32CoreHost } {
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if info.len != target_size {
+        let rc = Kernel32CoreHost.disk_file_set_len(handle, target_size)
+        if rc != ERROR_SUCCESS { return .Err(rc) }
+    }
+    .Ok(())
+}
+
+priv fn backup_stream_read(
+    mut s: BackupStream,
+    handle: u64,
+    buf_va: u64,
+    amount: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let copied: u64 = 0u64
+    if s.position < BACKUP_HEADER_SIZE {
+        let start = s.position
+        let avail = BACKUP_HEADER_SIZE - start
+        copied = if amount < avail { amount } else { avail }
+        let hdr = backup_stream_encode_header(s.size)
+        let slice = hdr.slice(start, start + copied)
+        if guest_write_bytes(buf_va, slice.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+        s.position += copied
+    }
+    while copied < amount {
+        let left = amount - copied
+        let chunk = if left < BACKUP_CHUNK_MAX { left } else { BACKUP_CHUNK_MAX }
+        let offset = s.position - BACKUP_HEADER_SIZE
+        let data = match Kernel32CoreHost.disk_file_read_at(handle, offset, chunk) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let n = if data.len() < chunk { data.len() } else { chunk }
+        if n > 0u64 {
+            let .Ok(dst) = (try port_bytes.checked_add_u64(buf_va, copied)) else {
+                return .Err(ERROR_NOACCESS)
+            }
+            let part = if n == data.len() { move data } else { data.slice(0u64, n) }
+            if guest_write_bytes(dst, part.view_of()) is .Err(e) {
+                return .Err(e)
+            }
+            copied += n
+            s.position += n
+        }
+        if n < chunk {
+            return .Err(ERROR_HANDLE_EOF)
+        }
+    }
+    .Ok(())
+}
+
+priv fn backup_stream_restore(
+    mut s: BackupStream,
+    handle: u64,
+    buf_va: u64,
+    n: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let copied: u64 = 0u64
+    if s.position < BACKUP_HEADER_SIZE {
+        let start = s.position
+        let avail = BACKUP_HEADER_SIZE - start
+        copied = if n < avail { n } else { avail }
+        if copied != 0u64 {
+            let bytes = match guest_read_bytes(buf_va, copied) {
+                .Ok(v) => move v
+                .Err(e) => return .Err(e)
+            }
+            for i in 0u64..copied {
+                s.header[start + i] = bytes[i]
+            }
+        }
+        if start + copied == BACKUP_HEADER_SIZE {
+            let sid = rd_u32_le(s.header.view_of(), 0u64)
+            let attrs = rd_u32_le(s.header.view_of(), 4u64)
+            let name_sz = rd_u32_le(s.header.view_of(), 16u64)
+            if sid != BACKUP_DATA || attrs != 0u32 || name_sz != 0u32 {
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+            let length_i64 = rd_u64_le(s.header.view_of(), 8u64).cast_signed()
+            if length_i64 < 0i64 {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            let length = length_i64.cast_unsigned()
+            if (n - copied) > length {
+                return .Err(ERROR_NOT_SUPPORTED)
+            }
+            if (try port_bytes.checked_add_u64(length, BACKUP_HEADER_SIZE)).is_err() {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            s.size = length
+        }
+        s.position += copied
+    }
+    if (n - copied) > backup_stream_remaining(s) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    while copied < n {
+        let offset = s.position - BACKUP_HEADER_SIZE
+        let left = n - copied
+        let chunk = if left < BACKUP_CHUNK_MAX { left } else { BACKUP_CHUNK_MAX }
+        let .Ok(src) = (try port_bytes.checked_add_u64(buf_va, copied)) else {
+            return .Err(ERROR_NOACCESS)
+        }
+        let bytes = match guest_read_bytes(src, chunk) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        let written = match Kernel32CoreHost.disk_file_write_at(handle, offset, bytes.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if written == 0u64 {
+            return .Err(ERROR_GEN_FAILURE)
+        }
+        let step = if written < chunk { written } else { chunk }
+        copied += step
+        s.position += step
+    }
+    if backup_stream_remaining(s) == 0u64 {
+        return backup_finish_restore(handle, s.size)
+    }
+    .Ok(())
+}
+
+priv fn backup_check_writable(ptr: u64, bytes: u64) -> Result<(), u32> needs { Kernel32CoreHost } {
+    if bytes != 0u64 && ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(ptr, bytes, true) { return .Err(ERROR_NOACCESS) }
+    .Ok(())
+}
+
+priv fn backup_read_slot(slot_va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if slot_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    guest_rd_u64(slot_va)
+}
+
+priv fn backup_close_slot(
+    mut state: Kernel32CoreState,
+    id: u64,
+    slot_va: u64,
+    writing: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if id == 0u64 { return .Ok(()) }
+    let .Some(s) = state.backup_streams.get_view(id) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if s.closed || s.writing != writing {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if guest_wr_u64(slot_va, 0u64) is .Err(e) { return .Err(e) }
+    let _ = state.backup_streams.remove(id)
+    .Ok(())
+}
+
+priv fn backup_alloc_id(mut state: Kernel32CoreState) -> Result<u64, u32> {
+    if state.next_backup_id == std.u32.MAX {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let id = state.next_backup_id.to_u64()
+    state.next_backup_id += 1u32
+    .Ok(id)
+}
+
+priv fn backup_finish(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn backup_read_impl(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    buf_va: u64,
+    capacity: u32,
+    transferred_va: u64,
+    abort: i32,
+    security: i32,
+    slot_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let id = match backup_read_slot(slot_va) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if backup_check_writable(slot_va, 8u64) is .Err(e) { return .Err(e) }
+    if abort != WIN32_FALSE {
+        return backup_close_slot(mut state, id, slot_va, false)
+    }
+    if backup_check_writable(transferred_va, 4u64) is .Err(e) { return .Err(e) }
+    if spans_overlap(slot_va, 8u64, transferred_va, 4u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if guest_wr_u32(transferred_va, 0u32) is .Err(e) { return .Err(e) }
+    if security != WIN32_FALSE {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(ERROR_INVALID_HANDLE)
+    }
+    let (active_id, is_new, stream) = if id == 0u64 {
+        let s = match backup_stream_open(info, false) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        (0u64, true, move s)
+    } else {
+        let .Some(s) = state.backup_streams.remove(id) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        (id, false, move s)
+    }
+    if backup_stream_check_file(stream, info) is .Err(e) {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(e)
+    }
+    if stream.writing {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let rem = backup_stream_remaining(stream)
+    let cap64 = capacity.to_u64()
+    let amount = if rem < cap64 { rem } else { cap64 }
+    if backup_check_writable(buf_va, amount) is .Err(e) {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(e)
+    }
+    if spans_overlap(slot_va, 8u64, buf_va, amount)
+        || spans_overlap(transferred_va, 4u64, buf_va, amount)
+    {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let final_id = if is_new {
+        let nid = match backup_alloc_id(mut state) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if guest_wr_u64(slot_va, nid) is .Err(e) {
+            return .Err(e)
+        }
+        nid
+    } else {
+        active_id
+    }
+    let start = stream.position
+    let res = backup_stream_read(mut stream, handle, buf_va, amount)
+    let count = ((stream.position - start) & 0xFFFF_FFFFu64).to_u32()
+    state.backup_streams.insert(final_id, move stream)
+    if guest_wr_u32(transferred_va, count) is .Err(e) { return .Err(e) }
+    res
+}
+
+priv fn backup_write_impl(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    buf_va: u64,
+    amount: u32,
+    transferred_va: u64,
+    abort: i32,
+    security: i32,
+    slot_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let id = match backup_read_slot(slot_va) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if backup_check_writable(slot_va, 8u64) is .Err(e) { return .Err(e) }
+    if abort != WIN32_FALSE {
+        return backup_close_slot(mut state, id, slot_va, true)
+    }
+    if backup_check_writable(transferred_va, 4u64) is .Err(e) { return .Err(e) }
+    if spans_overlap(slot_va, 8u64, transferred_va, 4u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let n = amount.to_u64()
+    if n != 0u64 && (buf_va == 0u64 || !guest_accessible(buf_va, n, false)) {
+        return .Err(ERROR_NOACCESS)
+    }
+    if spans_overlap(slot_va, 8u64, buf_va, n) || spans_overlap(transferred_va, 4u64, buf_va, n) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if guest_wr_u32(transferred_va, 0u32) is .Err(e) { return .Err(e) }
+    if security != WIN32_FALSE {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(ERROR_INVALID_HANDLE)
+    }
+    let (active_id, is_new, stream) = if id == 0u64 {
+        let s = match backup_stream_open(info, true) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        (0u64, true, move s)
+    } else {
+        let .Some(s) = state.backup_streams.remove(id) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        (id, false, move s)
+    }
+    if backup_stream_check_file(stream, info) is .Err(e) {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(e)
+    }
+    if !stream.writing {
+        if !is_new { state.backup_streams.insert(active_id, move stream) }
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let final_id = if is_new {
+        let nid = match backup_alloc_id(mut state) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if guest_wr_u64(slot_va, nid) is .Err(e) {
+            return .Err(e)
+        }
+        nid
+    } else {
+        active_id
+    }
+    let start = stream.position
+    let res = backup_stream_restore(mut stream, handle, buf_va, n)
+    let count = ((stream.position - start) & 0xFFFF_FFFFu64).to_u32()
+    state.backup_streams.insert(final_id, move stream)
+    if guest_wr_u32(transferred_va, count) is .Err(e) { return .Err(e) }
+    res
+}
+
+priv fn backup_seek_impl(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    distance: u64,
+    low_va: u64,
+    high_va: u64,
+    slot_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let id = match backup_read_slot(slot_va) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if backup_check_writable(low_va, 4u64) is .Err(e) { return .Err(e) }
+    if backup_check_writable(high_va, 4u64) is .Err(e) { return .Err(e) }
+    if spans_overlap(low_va, 4u64, high_va, 4u64)
+        || spans_overlap(slot_va, 8u64, low_va, 4u64)
+        || spans_overlap(slot_va, 8u64, high_va, 4u64)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let info = match Kernel32CoreHost.disk_file_info(handle) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(ERROR_INVALID_HANDLE)
+    }
+    let .Some(s) = state.backup_streams.remove(id) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let stream = move s
+    if backup_stream_check_file(stream, info) is .Err(e) {
+        state.backup_streams.insert(id, move stream)
+        return .Err(e)
+    }
+    let skipped = backup_stream_skip(mut stream, distance)
+    let fin_res: Result<(), u32> = if stream.writing && backup_stream_remaining(stream) == 0u64 {
+        backup_finish_restore(handle, stream.size)
+    } else {
+        .Ok(())
+    }
+    state.backup_streams.insert(id, move stream)
+    if fin_res is .Err(e) { return .Err(e) }
+    if guest_wr_u32(low_va, (skipped & 0xFFFF_FFFFu64).to_u32()) is .Err(e) { return .Err(e) }
+    if guest_wr_u32(high_va, ((skipped >> 32u32) & 0xFFFF_FFFFu64).to_u32()) is .Err(e) { return .Err(e) }
+    if skipped != distance {
+        return .Err(ERROR_SEEK)
+    }
+    .Ok(())
+}
+
+/// `BackupRead`.
+pub fn op_backup_read(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    buf_va: u64,
+    capacity: u32,
+    transferred_va: u64,
+    abort: i32,
+    security: i32,
+    slot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    backup_finish(backup_read_impl(
+        mut state, handle, buf_va, capacity, transferred_va, abort, security, slot_va,
+    ))
+}
+
+/// `BackupWrite`.
+pub fn op_backup_write(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    buf_va: u64,
+    amount: u32,
+    transferred_va: u64,
+    abort: i32,
+    security: i32,
+    slot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    backup_finish(backup_write_impl(
+        mut state, handle, buf_va, amount, transferred_va, abort, security, slot_va,
+    ))
+}
+
+/// `BackupSeek`.
+pub fn op_backup_seek(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    seek_low: u32,
+    seek_high: u32,
+    skipped_low_va: u64,
+    skipped_high_va: u64,
+    slot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let distance = seek_low.to_u64() | (seek_high.to_u64() << 32u32)
+    backup_finish(backup_seek_impl(
+        mut state, handle, distance, skipped_low_va, skipped_high_va, slot_va,
+    ))
+}

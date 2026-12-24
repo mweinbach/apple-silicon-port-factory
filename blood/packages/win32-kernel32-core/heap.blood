@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/heap/ext.rs and
+// crates/win32-rt/src/heap/heap_usage.rs.
+// Copyright Port Factory contributors. Follows Windows NT 3.51-5.2 x64
+// `HeapExtend` / `HeapUsage` (`HEAP_USAGE` 128 B, `HEAP_USAGE_ENTRY` 32 B) ABI.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Extended heap exports (`HeapExtend`, `HeapUsage`) plus session retirement
+/// hook (`retire_heap_usage_sessions`) and sorted block delta helper.
+namespace win32_kernel32_core
+
+priv const HEAP_NO_SERIALIZE_FLAG: u32 = win32_rt_base.HEAP_NO_SERIALIZE
+priv const HEAP_USAGE_SIZE: u64 = 128u64
+priv const HEAP_USAGE_ENTRY_SIZE: u64 = 32u64
+priv const USAGE_PAGE_ALIGN: u64 = 0x1000u64
+priv const USAGE_GRANULARITY: u64 = 0x1_0000u64
+
+priv fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return .Some(val) }
+    let .Ok(added) = (try port_bytes.checked_add_u64(val, align - 1u64)) else { return .None }
+    .Some(added - (added % align))
+}
+
+priv fn fail_nt(status: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    fail_bool(ntstatus_to_dos_error(status))
+}
+
+/// `HeapExtend(hHeap, dwFlags, lpBase, dwBytes) -> BOOL`.
+pub fn op_heap_extend(
+    handle: u64,
+    flags: u32,
+    base: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if (flags & (HEAP_NO_SERIALIZE_FLAG ^ std.u32.MAX)) != 0u32 {
+        return fail_nt(STATUS_INVALID_PARAMETER)
+    }
+    let proc_heap = Kernel32CoreHost.process_heap()
+    if proc_heap != 0u64 && handle == proc_heap {
+        return fail_nt(STATUS_NOT_SUPPORTED)
+    }
+    let status = Kernel32CoreHost.rtl_extend_heap(handle, flags, base, size)
+    if status < 0i32 { fail_nt(status) } else { WIN32_TRUE }
+}
+
+/// Compute `(added, removed)` deltas between two ascending `(addr, size)` slices.
+pub fn diff_sorted_blocks(
+    prev: [(u64, u64)],
+    curr: [(u64, u64)],
+) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let added: Vec<(u64, u64)> = Vec.new()
+    let removed: Vec<(u64, u64)> = Vec.new()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < prev.len() && j < curr.len() {
+        let p = prev[i]
+        let c = curr[j]
+        if p.0 == c.0 && p.1 == c.1 {
+            i += 1u64
+            j += 1u64
+        } else if p.0 < c.0 {
+            removed.push(p)
+            i += 1u64
+        } else if c.0 < p.0 {
+            added.push(c)
+            j += 1u64
+        } else {
+            removed.push(p)
+            added.push(c)
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < prev.len() {
+        removed.push(prev[i])
+        i += 1u64
+    }
+    while j < curr.len() {
+        added.push(curr[j])
+        j += 1u64
+    }
+    (move added, move removed)
+}
+
+pub fn release_usage_buffer(alloc: UsageBufferAlloc) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if alloc.base == 0u64 || alloc.reserved_size == 0u64 { return }
+    if alloc.host_managed {
+        Kernel32CoreHost.free_usage_buffer(alloc)
+    } else {
+        let _ = (try port_guest_mem.vm_free(alloc.base, alloc.reserved_size)).is_ok()
+    }
+}
+
+priv fn write_entry_chain(
+    base: u64,
+    start_idx: u64,
+    items: [(u64, u64)],
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys } {
+    if items.is_empty() { return .Ok((0u64, start_idx)) }
+    let head = base + start_idx * HEAP_USAGE_ENTRY_SIZE
+    let idx = start_idx
+    let n = items.len()
+    for pos in 0u64..n {
+        let next = if pos + 1u64 < n {
+            base + (idx + 1u64) * HEAP_USAGE_ENTRY_SIZE
+        } else {
+            0u64
+        }
+        let item = items[pos]
+        let dst = base + idx * HEAP_USAGE_ENTRY_SIZE
+        if (try port_guest_mem.wr_u64(dst, next)).is_err()
+            || (try port_guest_mem.wr_u64(dst + 8u64, item.0)).is_err()
+            || (try port_guest_mem.wr_u64(dst + 16u64, item.1)).is_err()
+            || (try port_guest_mem.wr_u64(dst + 24u64, 0u64)).is_err()
+        {
+            return .Err(STATUS_NO_MEMORY)
+        }
+        idx += 1u64
+    }
+    .Ok((head, idx))
+}
+
+priv fn build_usage_entry_buffer(
+    entries: [(u64, u64)],
+    added: [(u64, u64)],
+    removed: [(u64, u64)],
+) -> Result<(UsageBufferAlloc, u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let .Ok(s1) = (try port_bytes.checked_add_u64(entries.len(), added.len())) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let .Ok(total) = (try port_bytes.checked_add_u64(s1, removed.len())) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let .Ok(needed) = (try port_bytes.checked_mul_u64(total, HEAP_USAGE_ENTRY_SIZE)) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let min_need = if needed < USAGE_PAGE_ALIGN { USAGE_PAGE_ALIGN } else { needed }
+    let .Some(committed) = align_up_u64(min_need, USAGE_PAGE_ALIGN) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let res_base = if committed > USAGE_GRANULARITY { committed } else { USAGE_GRANULARITY }
+    let .Some(reserved) = align_up_u64(res_base, USAGE_GRANULARITY) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let alloc = match Kernel32CoreHost.alloc_usage_buffer(committed, reserved) {
+        .Some(a) => a
+        .None => {
+            let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, reserved, port_guest_mem.PROT_RW, false)) else {
+                return .Err(STATUS_NO_MEMORY)
+            }
+            UsageBufferAlloc { base, reserved_size: reserved, committed_size: committed, host_managed: false }
+        }
+    }
+    let (h_entries, i1) = match write_entry_chain(alloc.base, 0u64, entries) {
+        .Ok(p) => p
+        .Err(st) => {
+            release_usage_buffer(alloc)
+            return .Err(st)
+        }
+    }
+    let (h_added, i2) = match write_entry_chain(alloc.base, i1, added) {
+        .Ok(p) => p
+        .Err(st) => {
+            release_usage_buffer(alloc)
+            return .Err(st)
+        }
+    }
+    let (h_removed, _) = match write_entry_chain(alloc.base, i2, removed) {
+        .Ok(p) => p
+        .Err(st) => {
+            release_usage_buffer(alloc)
+            return .Err(st)
+        }
+    }
+    .Ok((alloc, h_entries, h_added, h_removed))
+}
+
+priv fn write_heap_usage_struct(
+    out_va: u64,
+    allocated: u64,
+    committed: u64,
+    reserved: u64,
+    max_reserve: u64,
+    entries_va: u64,
+    added_va: u64,
+    removed_va: u64,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let b = std.bytes.Bytes.with_capacity(HEAP_USAGE_SIZE)
+    b.push_u32_le(HEAP_USAGE_SIZE.to_u32())
+    b.push_u32_le(0u32)
+    b.push_u64_le(allocated)
+    b.push_u64_le(committed)
+    b.push_u64_le(reserved)
+    b.push_u64_le(max_reserve)
+    b.push_u64_le(entries_va)
+    b.push_u64_le(added_va)
+    b.push_u64_le(removed_va)
+    b.push_u64_le(r0)
+    b.push_u64_le(r1)
+    b.push_u64_le(r2)
+    b.push_u64_le(r3)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    guest_write_bytes(out_va, raw.view_of())
+}
+
+/// Retire and free all active `HeapUsage` entry-buffer sessions owned by a
+/// destroyed private heap (`HeapDestroy` bridge hook).
+pub fn retire_heap_usage_sessions(
+    mut state: Kernel32CoreState,
+    heap_identity: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let victims: Vec<u64> = Vec.new()
+    for k in state.usage_sessions.keys_view() {
+        if state.usage_sessions.get_view(k) is .Some(sess) {
+            if sess.heap_identity == heap_identity {
+                victims.push(k)
+            }
+        }
+    }
+    for k in victims {
+        if state.usage_sessions.remove(k) is .Some(sess) {
+            release_usage_buffer(sess.alloc)
+        }
+    }
+}
+
+priv fn session_matches(
+    sess: HeapUsageSession,
+    identity: u64,
+    res_sz: u64,
+    commit_sz: u64,
+    cookie: u64,
+) -> bool {
+    sess.cookie == cookie
+        && sess.heap_identity == identity
+        && sess.alloc.reserved_size == res_sz
+        && sess.alloc.committed_size == commit_sz
+}
+
+/// `HeapUsage(hHeap, dwFlags, bFirstCall, bLastCall, lpUsage) -> BOOL`.
+pub fn op_heap_usage(
+    mut state: Kernel32CoreState,
+    h_heap: u64,
+    dw_flags: u32,
+    b_first_call: i32,
+    b_last_call: i32,
+    usage_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if usage_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let cb = match guest_rd_u32(usage_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    let first = b_first_call != WIN32_FALSE
+    let last = b_last_call != WIN32_FALSE
+    if cb.to_u64() != HEAP_USAGE_SIZE || (first && last) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !guest_accessible(usage_va, HEAP_USAGE_SIZE, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let (old_base, old_res_sz, old_commit_sz, old_cookie) = if first {
+        (0u64, 0u64, 0u64, 0u64)
+    } else {
+        let raw = match guest_read_bytes(usage_va, HEAP_USAGE_SIZE) {
+            .Ok(v) => move v
+            .Err(e) => return fail_bool(e)
+        }
+        (
+            rd_u64_le(raw.view_of(), 64u64),
+            rd_u64_le(raw.view_of(), 72u64),
+            rd_u64_le(raw.view_of(), 80u64),
+            rd_u64_le(raw.view_of(), 88u64),
+        )
+    }
+    let lock_flags = dw_flags & HEAP_NO_SERIALIZE_FLAG
+    let snap = match Kernel32CoreHost.snapshot_heap(h_heap, lock_flags) {
+        .Ok(s) => move s
+        .Err(st) => return fail_nt(st)
+    }
+    match move snap {
+        .Process { allocated, committed } => {
+            if write_heap_usage_struct(
+                usage_va, allocated, committed, committed, committed,
+                0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            ) is .Err(e) {
+                return fail_bool(e)
+            }
+            set_last_error(ERROR_SUCCESS)
+            WIN32_FALSE
+        }
+        .Private { identity_id, allocated, committed, reserved, max_reserve, blocks } => {
+            if last {
+                if write_heap_usage_struct(
+                    usage_va, allocated, committed, reserved, max_reserve,
+                    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                ) is .Err(e) {
+                    return fail_bool(e)
+                }
+                if old_base != 0u64 {
+                    let drop_old = match state.usage_sessions.get_view(old_base) {
+                        .Some(s) => session_matches(s, identity_id, old_res_sz, old_commit_sz, old_cookie)
+                        .None => false
+                    }
+                    if drop_old {
+                        if state.usage_sessions.remove(old_base) is .Some(s) {
+                            release_usage_buffer(s.alloc)
+                        }
+                    }
+                }
+                set_last_error(ERROR_SUCCESS)
+                return WIN32_FALSE
+            }
+            let (prev_blocks, had_old) = if !first && old_base != 0u64 {
+                match state.usage_sessions.get_view(old_base) {
+                    .Some(s) if session_matches(s, identity_id, old_res_sz, old_commit_sz, old_cookie) => {
+                        let copy_v: Vec<(u64, u64)> = Vec.with_capacity(s.blocks.len())
+                        for k in 0u64..s.blocks.len() {
+                            copy_v.push(s.blocks[k])
+                        }
+                        (move copy_v, true)
+                    }
+                    _ => (Vec.new<(u64, u64)>(), false)
+                }
+            } else {
+                (Vec.new<(u64, u64)>(), false)
+            }
+            let (added, removed) = diff_sorted_blocks(prev_blocks.view_of(), blocks.view_of())
+            let changed = !added.is_empty() || !removed.is_empty()
+            let has_entries = !blocks.is_empty() || changed
+            let new_buf: Option<(UsageBufferAlloc, u64, u64, u64)> = if has_entries {
+                match build_usage_entry_buffer(blocks.view_of(), added.view_of(), removed.view_of()) {
+                    .Ok(b) => .Some(b)
+                    .Err(st) => return fail_nt(st)
+                }
+            } else {
+                .None
+            }
+            let cookie = state.next_usage_cookie
+            state.next_usage_cookie += 1u64
+            let write_res = match new_buf {
+                .Some((alloc, he, ha, hr)) => write_heap_usage_struct(
+                    usage_va, allocated, committed, reserved, max_reserve,
+                    he, ha, hr, alloc.base, alloc.reserved_size, alloc.committed_size, cookie,
+                )
+                .None => write_heap_usage_struct(
+                    usage_va, allocated, committed, reserved, max_reserve,
+                    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                )
+            }
+            if write_res is .Err(e) {
+                if new_buf is .Some((alloc, _, _, _)) {
+                    release_usage_buffer(alloc)
+                }
+                return fail_bool(e)
+            }
+            if had_old {
+                let drop_old = match state.usage_sessions.get_view(old_base) {
+                    .Some(s) => session_matches(s, identity_id, old_res_sz, old_commit_sz, old_cookie)
+                    .None => false
+                }
+                if drop_old {
+                    if state.usage_sessions.remove(old_base) is .Some(s) {
+                        release_usage_buffer(s.alloc)
+                    }
+                }
+            }
+            if new_buf is .Some((alloc, _, _, _)) {
+                state.usage_sessions.insert(alloc.base, HeapUsageSession {
+                    cookie
+                    heap_identity: identity_id
+                    alloc
+                    blocks: move blocks
+                })
+            }
+            if changed {
+                WIN32_TRUE
+            } else {
+                set_last_error(ERROR_SUCCESS)
+                WIN32_FALSE
+            }
+        }
+    }
+}

@@ -1,0 +1,959 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/kernel32/{legacy,time}.rs,
+// crates/win32-rt/src/kernel32/file/{backup,mailslot,metadata,scatter}.rs,
+// crates/win32-rt/src/kernel32/time/settings.rs,
+// crates/win32-rt/src/kernel32/string/datetime.rs,
+// crates/win32-rt/src/heap/{ext,heap_usage}.rs,
+// crates/win32-rt/src/sync.rs, and crates/win32-rt/src/unwind.rs.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_kernel32_core` (Wave W2 slot `0x20`).
+namespace win32_kernel32_core
+
+priv const TEST_BUF_SIZE: u64 = 65_536u64
+priv const MOCK_DISK_FILE_RO: u64 = 0x2000_0004u64
+priv const MOCK_DISK_FILE_RW: u64 = 0x2000_0008u64
+priv const MOCK_DISK_FILE_SCATTER: u64 = 0x2000_000Cu64
+priv const MOCK_DISK_FILE_OTHER: u64 = 0x2000_0010u64
+priv const MOCK_PROC_HEAP: u64 = 0x3000_0000u64
+priv const MOCK_PRIV_HEAP: u64 = 0x3000_1000u64
+priv const MOCK_SEM_HANDLE: u64 = 0x4000_0004u64
+priv const MOCK_DIR_HANDLE: u64 = 0x4000_0008u64
+priv const MOCK_REG_CU: u64 = 0x5000_0004u64
+priv const MOCK_REG_TZ_ROOT: u64 = 0x5000_0008u64
+priv const MOCK_REG_TZ_PST: u64 = 0x5000_000Cu64
+priv const MOCK_REG_TZ_PST_DYN: u64 = 0x5000_0010u64
+priv const MOCK_GUEST_CB_VA: u64 = 0x1_4000_1000u64
+priv const MOCK_UNVALID_CB_VA: u64 = 0x0_0000_DEADu64
+priv const MOCK_BAD_VA: u64 = 0x7FFF_FFFF_0000u64
+priv const MOCK_PROC_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn t_get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_write_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move b)
+    t_write_bytes(va, v.view_of())
+}
+
+priv fn t_write_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let v = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, v.view_of())
+}
+
+priv fn t_read_ascii_z(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn t_make_disk_info(obj_id: u64, access: u32, flags: u32, len: u64) -> DiskFileInfo {
+    DiskFileInfo {
+        object_id: obj_id
+        is_disk: true
+        is_regular_file: true
+        is_local_owned_shared: true
+        is_unc: false
+        is_protected_native: false
+        is_append: false
+        nlink: 1u64
+        len
+        access
+        flags
+    }
+}
+
+priv fn t_pst_tzi_bytes(dst_month: u16, dst_nth: u16, std_month: u16, std_nth: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(44u64)
+    b.push_u32_le(480i32.cast_unsigned()) // UTC-8
+    b.push_u32_le(0u32)
+    b.push_u32_le((-60i32).cast_unsigned())
+    // StandardDate: wYear=0, month, dow=0 (Sun), day=nth, 02:00:00.000
+    b.push_u16_le(0u16)
+    b.push_u16_le(std_month)
+    b.push_u16_le(0u16)
+    b.push_u16_le(std_nth)
+    b.push_u16_le(2u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    // DaylightDate: wYear=0, month, dow=0 (Sun), day=nth, 02:00:00.000
+    b.push_u16_le(0u16)
+    b.push_u16_le(dst_month)
+    b.push_u16_le(0u16)
+    b.push_u16_le(dst_nth)
+    b.push_u16_le(2u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_dword_bytes(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_call(
+    mut st: Kernel32CoreState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    dispatch_by_name(mut st, name, a) ?? std.u64.MAX
+}
+
+priv fn t_write_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_OFFSET + k * 8u64, val)
+}
+
+// Deterministic mock host exercising all Kernel32CoreHost hooks without globals.
+priv layer MockHost: Kernel32CoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr == MOCK_BAD_VA { return false }
+        checked_va_span(addr, len)
+    }
+    fn current_process_id() -> u32 { 4242u32 }
+    fn current_thread_id() -> u32 { 77u32 }
+    fn is_terminate_requested() -> bool { false }
+    fn computer_name() -> str { "TESTBOX" }
+    fn get_acp() -> u32 { 1252u32 }
+    fn num_cpus() -> u32 { 2u32 }
+    fn session_id() -> Option<u32> { .Some(3u32) }
+
+    fn require_privilege(luid: u32) -> u32 {
+        if luid == 12u32 || luid == 28u32 { ERROR_SUCCESS } else { ERROR_PRIVILEGE_NOT_HELD }
+    }
+    fn has_systemtime_privilege() -> bool { true }
+
+    fn disk_file_info(handle: u64) -> Result<DiskFileInfo, u32> {
+        if handle == MOCK_DISK_FILE_RO {
+            return .Ok(t_make_disk_info(101u64, GENERIC_READ, 0u32, 16u64))
+        }
+        if handle == MOCK_DISK_FILE_RW {
+            return .Ok(t_make_disk_info(102u64, GENERIC_READ | GENERIC_WRITE, 0u32, 14u64))
+        }
+        if handle == MOCK_DISK_FILE_SCATTER {
+            return .Ok(t_make_disk_info(
+                103u64,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+                8192u64,
+            ))
+        }
+        if handle == MOCK_DISK_FILE_OTHER {
+            return .Ok(t_make_disk_info(104u64, GENERIC_READ, FILE_FLAG_OVERLAPPED, 4u64))
+        }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn disk_file_validate_write(_handle: u64) -> u32 { ERROR_SUCCESS }
+    fn disk_file_enable_nocache(_handle: u64) -> u32 { ERROR_SUCCESS }
+    fn disk_file_read_at(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32> {
+        if handle == MOCK_DISK_FILE_RO {
+            let src = std.bytes.of_str("0123456789abcdef")
+            if offset >= src.len() { return .Ok(Vec.new()) }
+            let end = if offset + len < src.len() { offset + len } else { src.len() }
+            return .Ok(src.slice(offset, end))
+        }
+        if handle == MOCK_DISK_FILE_SCATTER {
+            if offset >= 8192u64 { return .Ok(Vec.new()) }
+            let avail = 8192u64 - offset
+            let n = if len < avail { len } else { avail }
+            let b = std.bytes.Bytes.with_capacity(n)
+            for i in 0u64..n {
+                let pos = offset + i
+                b.push_byte(if pos < 4096u64 { 0xAAu8 } else { 0x55u8 })
+            }
+            return .Ok(std.bytes.Bytes.into_vec(move b))
+        }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn disk_file_write_at(handle: u64, _offset: u64, data: [u8]) -> Result<u64, u32> {
+        if handle == MOCK_DISK_FILE_RW || handle == MOCK_DISK_FILE_SCATTER {
+            return .Ok(data.len())
+        }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn disk_file_set_len(handle: u64, _new_len: u64) -> u32 {
+        if handle == MOCK_DISK_FILE_RW { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn complete_overlapped(_h: u64, _ov: u64, _st: i32, _bytes: u64, _skip: bool) {}
+    fn file_has_completion_sink(_handle: u64) -> bool { false }
+    fn queue_io_apc(_tid: u32, _cb: u64, _err: u32, _bytes: u32, _ov: u64) {}
+    fn set_overlapped_event(_ov_va: u64) {}
+    fn reset_overlapped_event(_ov_va: u64) {}
+
+    fn alloc_object_handle(_inherit: bool) -> u64 { 0u64 }
+    fn close_object_handle(_handle: u64) -> bool { true }
+    fn duplicate_handle_close_source(handle: u64) -> u64 {
+        if handle == 0x9000u64 { 0x9004u64 } else { INVALID_HANDLE_VALUE }
+    }
+    fn handle_identity(handle: u64) -> Option<u64> {
+        if handle == MOCK_SEM_HANDLE { return .Some(5001u64) }
+        if handle == MOCK_DIR_HANDLE { return .Some(5002u64) }
+        .None
+    }
+    fn create_semaphore(_initial: i32, _maximum: i32) -> Option<(u64, u64)> {
+        .Some((MOCK_SEM_HANDLE, 5001u64))
+    }
+    fn open_directory_object(path: str, access: u32) -> Result<(u64, u64), i32> {
+        if path == r"\Sessions\3\BaseNamedObjects" && access == 0x6u32 {
+            .Ok((MOCK_DIR_HANDLE, 5002u64))
+        } else {
+            .Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        }
+    }
+    fn reg_open_current_user(_access: u32) -> Result<u64, u32> { .Ok(MOCK_REG_CU) }
+    fn reg_close_key(key: u64) -> u32 {
+        if key != 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn guest_registry_bytes() -> u64 { 12_345u64 }
+    fn reg_open_subkey(root: u64, subkey: str) -> Result<u64, u32> {
+        if root == HKEY_LOCAL_MACHINE && subkey == r"Software\Microsoft\Windows NT\CurrentVersion\Time Zones" {
+            return .Ok(MOCK_REG_TZ_ROOT)
+        }
+        if (root == HKEY_LOCAL_MACHINE && subkey == r"Software\Microsoft\Windows NT\CurrentVersion\Time Zones\Pacific Standard Time")
+            || (root == MOCK_REG_TZ_ROOT && subkey == "Pacific Standard Time")
+        {
+            return .Ok(MOCK_REG_TZ_PST)
+        }
+        if root == MOCK_REG_TZ_PST && subkey == "Dynamic DST" {
+            return .Ok(MOCK_REG_TZ_PST_DYN)
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_query_value(key: u64, name: str) -> Result<RegValue, u32> {
+        if key == MOCK_REG_TZ_PST {
+            if name == "Std" { return .Ok(RegValue { ty: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z("Pacific Standard Time") }) }
+            if name == "Dlt" { return .Ok(RegValue { ty: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z("Pacific Daylight Time") }) }
+            if name == "TZI" { return .Ok(RegValue { ty: REG_BINARY, data: t_pst_tzi_bytes(3u16, 2u16, 11u16, 1u16) }) }
+        }
+        if key == MOCK_REG_TZ_PST_DYN {
+            if name == "FirstEntry" { return .Ok(RegValue { ty: REG_DWORD, data: t_dword_bytes(2006u32) }) }
+            if name == "LastEntry" { return .Ok(RegValue { ty: REG_DWORD, data: t_dword_bytes(2007u32) }) }
+            if name == "2006" { return .Ok(RegValue { ty: REG_BINARY, data: t_pst_tzi_bytes(4u16, 1u16, 10u16, 5u16) }) }
+            if name == "2007" { return .Ok(RegValue { ty: REG_BINARY, data: t_pst_tzi_bytes(3u16, 2u16, 11u16, 1u16) }) }
+        }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_enum_subkey(key: u64, index: u32) -> Result<str, u32> {
+        if key == MOCK_REG_TZ_ROOT && index == 0u32 { .Ok("Pacific Standard Time") } else { .Err(ERROR_NO_MORE_ITEMS) }
+    }
+    fn reg_load_mui_string(_key: u64, _name: str, _dir: str) -> Option<str> { .None }
+    fn on_appcompat_flush() {}
+
+    fn process_heap() -> u64 { MOCK_PROC_HEAP }
+    fn rtl_extend_heap(handle: u64, _flags: u32, base: u64, size: u64) -> i32 {
+        if handle == MOCK_PRIV_HEAP && base != 0u64 && size >= 4096u64 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_INVALID_PARAMETER
+        }
+    }
+    fn snapshot_heap(handle: u64, _lock_flags: u32) -> Result<HeapSnapshot, i32> {
+        if handle == MOCK_PROC_HEAP {
+            return .Ok(.Process { allocated: 128u64, committed: 4096u64 })
+        }
+        if handle == MOCK_PRIV_HEAP {
+            let blocks: Vec<(u64, u64)> = [(0x1_0000u64, 64u64), (0x1_0100u64, 128u64)]
+            return .Ok(.Private {
+                identity_id: 99u64
+                allocated: 192u64
+                committed: 4096u64
+                reserved: 65_536u64
+                max_reserve: 65_536u64
+                blocks: move blocks
+            })
+        }
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn alloc_usage_buffer(_committed: u64, _reserved: u64) -> Option<UsageBufferAlloc> { .None }
+    fn free_usage_buffer(_alloc: UsageBufferAlloc) {}
+
+    fn wait_addr_u64(_addr: u64, _expected: u64) -> WaitAddrResult { .Unavailable }
+    fn wait_addr_u64_hi32(_addr: u64, _expected_hi: u32) -> WaitAddrResult { .Unavailable }
+    fn wake_all_addr(_addr: u64) {}
+    fn raise_exception(_code: u32) {}
+    fn initialize_critical_section(_cs_va: u64) -> bool { false }
+    fn delete_critical_section(_cs_va: u64) -> bool { false }
+    fn validate_guest_callback(cb_va: u64) -> CallbackValidation {
+        if cb_va == MOCK_GUEST_CB_VA { .GuestPeCode } else { .Rejected }
+    }
+    fn install_function_table_callback(
+        _tid: u64, _base: u64, _len: u32, _cb: u64, _ctx: u64, _pe: bool,
+    ) -> CallbackInstallResult { .Installed }
+
+    fn monotonic_ms() -> u64 { 1000u64 }
+    fn continuous_time_100ns() -> Option<u64> { .Some(9_876_543_210u64) }
+    fn unbiased_time_100ns() -> Option<u64> { .Some(1_234_567_890u64) }
+    fn now_filetime() -> u64 { win32_abi_core.unix_to_filetime(1_700_000_000i64, 0i64) }
+    fn probe_local(unix_secs: i64) -> LocalTimeProbe {
+        // Fixed UTC-8 (-28800s), no DST except for July timestamp check.
+        let isdst = unix_secs >= 1_709_000_000i64 && unix_secs < 1_730_000_000i64
+        let off = if isdst { -25_200i64 } else { -28_800i64 }
+        let ymd = civil_from_days(div_euclid_i64(unix_secs + off, 86_400i64))
+        LocalTimeProbe { isdst, gmtoff: off, year: ymd.0, abbrev: if isdst { "PDT" } else { "PST" } }
+    }
+    fn host_windows_tz_key() -> Option<str> { .Some("Pacific Standard Time") }
+    fn tzres_string(resource_id: u16) -> Option<str> {
+        if resource_id == 160u16 { return .Some("China Standard Time") }
+        if resource_id == 161u16 { return .Some("China Daylight Time") }
+        if resource_id == 162u16 { return .Some("(UTC+08:00) Beijing") }
+        .None
+    }
+    fn on_invalidate_tz_cache() {}
+    fn query_process_times(handle: u64) -> Result<(u64, u64, u64, u64), i32> {
+        if handle == MOCK_PROC_HANDLE { .Ok((10u64, 0u64, 300u64, 700u64)) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn idle_processor_cycles() -> Option<Vec<u64>> { .Some([111_000u64, 222_000u64]) }
+    fn resolve_lcid(lcid: u32) -> HostLookup<u32> {
+        if lcid == 0x0409u32 || lcid == 0x007Fu32 { .Found(lcid) } else { .NotFound }
+    }
+    fn locale_info_str(_lcid: u32, _lctype: u32) -> HostLookup<str> { .Unavailable }
+    fn decode_ansi(_cp: u32, _bytes: [u8]) -> HostLookup<str> { .Unavailable }
+    fn encode_ansi(_cp: u32, _text: str) -> HostLookup<Vec<u8>> { .Unavailable }
+}
+
+test "export catalog bounds sorting uniqueness and registration" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_2000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 65u64
+    assert FORWARD_COUNT == 20u64
+    assert DISPATCH_END == 0xFFFF_4000_2000_0410u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+
+    let st = new()
+    assert data_exports(st).is_empty()
+
+    // Strict ASCII ordering and uniqueness across all 65 concrete and 20 forward entries.
+    let all_names: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if i > 0u64 {
+            assert EXPORT_NAMES[i - 1u64] < name
+        }
+        assert all_names.insert(name.clone())
+        assert export_name_by_id(i) == .Some(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        let .Some(va) = export_va_by_id(i) else { assert false; return }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    for i in 0u64..FORWARD_COUNT {
+        let spec = FORWARD_SPECS[i]
+        if i > 0u64 {
+            assert FORWARD_SPECS[i - 1u64].name < spec.name
+        }
+        assert all_names.insert(spec.name.clone())
+    }
+    assert all_names.len() == 85u64
+
+    // Registration preserves existing direct concrete entries and resolves forwards.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export("kernel32.dll", .Name("GlobalCompact"), .FnPtr(0x1234u64))
+    reg.register_export("winmm.dll", .Name("timeGetTime"), .FnPtr(0x5555u64))
+    reg.register_export("advapi32.dll", .Name("OpenThreadToken"), .FnPtr(0x6666u64))
+    reg.register_export("advapi32.dll", .Name("SetThreadToken"), .FnPtr(0x6677u64))
+    reg.register_export("shlwapi.dll", .Name("DelayLoadFailureHook"), .FnPtr(0x7777u64))
+    reg.register_export("kernelbase.dll", .Name("LoadAppInitDlls"), .FnPtr(0x8888u64))
+    reg.register_export("ntdll.dll", .Name("LdrResolveDelayLoadedAPI"), .FnPtr(0x9999u64))
+    reg.register_export("version.dll", .Name("VerLanguageNameW"), .FnPtr(0xAAAAu64))
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 64u64
+    assert stats.fwd_added == 20u64
+    assert stats.skipped_existing == 1u64
+    // Does not double-register onto kernelbase.dll.
+    assert !reg.contains_direct("kernelbase.dll", .Name("BackupRead"))
+    // Preserved concrete target and resolved forwards.
+    let r_gc = reg.resolve_detailed("kernel32.dll", .Name("GlobalCompact"))?
+    assert r_gc.target == .FnPtr(0x1234u64)
+    let r_tgt = reg.resolve_detailed("kernel32.dll", .Name("timeGetTime"))?
+    assert r_tgt.target == .FnPtr(0x5555u64)
+    let r_ott = reg.resolve_detailed("kernel32.dll", .Name("OpenThreadToken"))?
+    assert r_ott.target == .FnPtr(0x6666u64)
+    let r_stt = reg.resolve_detailed("kernel32.dll", .Name("SetThreadToken"))?
+    assert r_stt.target == .FnPtr(0x6677u64)
+    let r_dl = reg.resolve_detailed("kernel32.dll", .Name("DelayLoadFailureHook"))?
+    assert r_dl.target == .FnPtr(0x7777u64)
+    let r_la = reg.resolve_detailed("kernel32.dll", .Name("LoadAppInitDlls"))?
+    assert r_la.target == .FnPtr(0x8888u64)
+    let r_rd = reg.resolve_detailed("kernel32.dll", .Name("ResolveDelayLoadedAPI"))?
+    assert r_rd.target == .FnPtr(0x9999u64)
+    let r_vl = reg.resolve_detailed("kernel32.dll", .Name("VerLanguageNameW"))?
+    assert r_vl.target == .FnPtr(0xAAAAu64)
+
+    // register_exports_at error validation.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 15u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Idempotent destroy and post-destroy dispatch rejection.
+    provide { port_guest_mem.GuestMemSys } {
+        st.destroy()
+        st.destroy()
+        assert st.destroyed
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "backup read seek write roundtrip and unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = t_get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = new()
+        let rsp = page + 0x2000u64
+        provide { MockHost } {
+            let slot = page + 1u64
+            let lo = page + 11u64
+            let hi = page + 17u64
+            let data = page + 65u64
+            port_guest_mem.GuestMemSys.wr_u64(slot, 0u64)
+            // Read first 9 bytes of 20-byte WIN32_STREAM_ID header.
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 0u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(MOCK_DISK_FILE_RO, data, 9u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 9u32
+            let ctx_id = port_guest_mem.GuestMemSys.rd_u64(slot)
+            assert ctx_id != 0u64
+            assert (ctx_id >> 32u32) == 0u64
+            // Seek before header completes -> FALSE + ERROR_SEEK, (0, 0).
+            t_write_stack(rsp, 0u64, hi)
+            t_write_stack(rsp, 1u64, slot)
+            assert t_call(mut st, "BackupSeek", Win64Args.from_host_call(MOCK_DISK_FILE_RO, 1u64, 0u64, lo, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_SEEK
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(hi) == 0u32
+            // Read remaining 11 header bytes + 2 payload bytes ("01").
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 0u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(MOCK_DISK_FILE_RO, data + 9u64, 13u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 13u32
+            assert port_guest_mem.GuestMemSys.rd_u32(data) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(data + 8u64) == 16u64
+            assert port_guest_mem.GuestMemSys.rd_u8(data + 20u64) == 48u8
+            assert port_guest_mem.GuestMemSys.rd_u8(data + 21u64) == 49u8
+            // Seek forward 4 bytes, read "678".
+            t_write_stack(rsp, 0u64, hi)
+            t_write_stack(rsp, 1u64, slot)
+            assert t_call(mut st, "BackupSeek", Win64Args.from_host_call(MOCK_DISK_FILE_RO, 4u64, 0u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 4u32
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 0u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(MOCK_DISK_FILE_RO, data + 22u64, 3u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u8(data + 22u64) == 54u8
+            assert port_guest_mem.GuestMemSys.rd_u8(data + 23u64) == 55u8
+            assert port_guest_mem.GuestMemSys.rd_u8(data + 24u64) == 56u8
+            // Over-seek returns remaining 7 bytes + ERROR_SEEK.
+            t_write_stack(rsp, 0u64, hi)
+            t_write_stack(rsp, 1u64, slot)
+            assert t_call(mut st, "BackupSeek", Win64Args.from_host_call(MOCK_DISK_FILE_RO, 0u64, 1u64, lo, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_SEEK
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 7u32
+            // Abort succeeds even with INVALID_HANDLE_VALUE and zeroes slot.
+            t_write_stack(rsp, 0u64, 1u64)
+            t_write_stack(rsp, 1u64, 1u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(slot) == 0u64
+            // Security flag rejected.
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 1u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(MOCK_DISK_FILE_RO, data, 16u64, lo, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            // Overlapped file rejected for backup.
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 0u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupRead", Win64Args.from_host_call(MOCK_DISK_FILE_OTHER, data, 16u64, lo, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            // BackupWrite rejects foreign stream header, accepts split BACKUP_DATA.
+            let blob = page + 0x100u64
+            port_guest_mem.zero(blob, 32u64)?
+            port_guest_mem.GuestMemSys.wr_u32(blob, 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(blob + 8u64, 4u64)
+            t_write_stack(rsp, 0u64, 0u64)
+            t_write_stack(rsp, 1u64, 0u64)
+            t_write_stack(rsp, 2u64, slot)
+            assert t_call(mut st, "BackupWrite", Win64Args.from_host_call(MOCK_DISK_FILE_RW, blob, 24u64, lo, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            // Close failed write context and retry with valid BACKUP_DATA=1.
+            t_write_stack(rsp, 0u64, 1u64)
+            assert t_call(mut st, "BackupWrite", Win64Args.from_host_call(INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64, rsp)) == 1u64
+            port_guest_mem.GuestMemSys.wr_u32(blob, 1u32)
+            t_write_stack(rsp, 0u64, 0u64)
+            assert t_call(mut st, "BackupWrite", Win64Args.from_host_call(MOCK_DISK_FILE_RW, blob, 11u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 11u32
+            assert t_call(mut st, "BackupWrite", Win64Args.from_host_call(MOCK_DISK_FILE_RW, blob + 11u64, 13u64, lo, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(lo) == 13u32
+            t_write_stack(rsp, 0u64, 1u64)
+            assert t_call(mut st, "BackupWrite", Win64Args.from_host_call(INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64, rsp)) == 1u64
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "mailslot lifecycle validation async cancel and short reads" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = t_get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = new()
+        let rsp = page + 0x2000u64
+        provide { MockHost } {
+            let a_name = page + 1u64
+            let w_name = page + 129u64
+            let bad_name = page + 301u64
+            let rem_name = page + 401u64
+            let info = page + 501u64
+            let buf = page + 601u64
+            let ov = page + 701u64
+            t_write_ascii_z(a_name, r"\\.\mailslot\port-q\test")
+            t_write_wide_z(w_name, r"\\.\MAILSLOT\PORT-Q\Test")
+            t_write_ascii_z(bad_name, "local.txt")
+            t_write_ascii_z(rem_name, r"\\elsewhere\mailslot\test")
+            assert t_call(mut st, "CreateMailslotA", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == INVALID_HANDLE_VALUE
+            assert t_get_last_error() == ERROR_PATH_NOT_FOUND
+            assert t_call(mut st, "CreateMailslotA", Win64Args.from_host_call(bad_name, 0u64, 0u64, 0u64, rsp)) == INVALID_HANDLE_VALUE
+            assert t_get_last_error() == ERROR_INVALID_NAME
+            assert t_call(mut st, "CreateMailslotA", Win64Args.from_host_call(rem_name, 0u64, 0u64, 0u64, rsp)) == INVALID_HANDLE_VALUE
+            assert t_get_last_error() == ERROR_BAD_NETPATH
+            let reader = t_call(mut st, "CreateMailslotW", Win64Args.from_host_call(w_name, 4u64, 50u64, 0u64, rsp))
+            assert reader != INVALID_HANDLE_VALUE
+            assert (reader >> 56u32) == 0u64
+            // Duplicate create (case-insensitive) fails.
+            assert t_call(mut st, "CreateMailslotA", Win64Args.from_host_call(a_name, 4u64, 0u64, 0u64, rsp)) == INVALID_HANDLE_VALUE
+            assert t_get_last_error() == ERROR_ALREADY_EXISTS
+            // Open writer (missing FILE_SHARE_READ fails, valid share succeeds, matching computer name works).
+            assert mailslot_open_writer(mut st, r"\\.\mailslot\port-q\test", GENERIC_WRITE, 0u32, OPEN_EXISTING, 0u32) == .Some(.Err(ERROR_SHARING_VIOLATION))
+            let .Some(.Ok(writer)) = mailslot_open_writer(mut st, r"\\testbox\mailslot\port-q\test", GENERIC_WRITE, 3u32, OPEN_EXISTING, 0u32) else {
+                assert false
+                return
+            }
+            // GetMailslotInfo / SetMailslotInfo on reader vs writer.
+            t_write_stack(rsp, 0u64, info + 12u64)
+            assert t_call(mut st, "GetMailslotInfo", Win64Args.from_host_call(reader, info, info + 4u64, info + 8u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(info) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(info + 4u64) == std.u32.MAX
+            assert port_guest_mem.GuestMemSys.rd_u32(info + 8u64) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(info + 12u64) == 50u32
+            assert t_call(mut st, "SetMailslotInfo", Win64Args.from_host_call(writer, 7u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_HANDLE
+            assert t_call(mut st, "SetMailslotInfo", Win64Args.from_host_call(reader, 25u64, 0u64, 0u64, rsp)) == 1u64
+            // Oversized write rejected; valid write + undersized read preserves message.
+            t_write_ascii_z(buf, "hello")
+            assert mailslot_transfer(mut st, writer, false, buf, 5u32, info, 0u64, .None) == .Some(0i32)
+            assert t_get_last_error() == ERROR_MESSAGE_EXCEEDS_MAX_SIZE
+            assert mailslot_transfer(mut st, writer, false, buf, 3u32, info, 0u64, .None) == .Some(1i32)
+            assert mailslot_transfer(mut st, reader, true, buf + 32u64, 2u32, info, 0u64, .None) == .Some(0i32)
+            assert t_get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert mailslot_transfer(mut st, reader, true, buf + 32u64, 4u32, info, 0u64, .None) == .Some(1i32)
+            assert port_guest_mem.GuestMemSys.rd_u32(info) == 3u32
+            assert port_guest_mem.GuestMemSys.rd_u8(buf + 32u64) == 104u8
+            // Overlapped async read completes on write; second expires on deadline; third cancels.
+            assert mailslot_transfer(mut st, reader, true, buf + 48u64, 4u32, 0u64, ov, .None) == .Some(0i32)
+            assert t_get_last_error() == ERROR_IO_PENDING
+            assert mailslot_transfer(mut st, writer, false, buf, 2u32, info, 0u64, .None) == .Some(1i32)
+            assert port_guest_mem.GuestMemSys.rd_u64(ov) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ov + 8u64) == 2u64
+            assert mailslot_transfer(mut st, reader, true, buf + 48u64, 4u32, 0u64, ov, .None) == .Some(0i32)
+            assert mailslot_expire_deadlines(mut st, 1025u64) == 1u64
+            assert mailslot_transfer(mut st, reader, true, buf + 48u64, 4u32, 0u64, ov, .None) == .Some(0i32)
+            assert mailslot_cancel(mut st, reader, .Some(ov), .Some(77u32)) == .Some(true)
+            assert close_local_handle(mut st, reader)
+            // After reader close, writer sees ERROR_BROKEN_PIPE.
+            assert mailslot_transfer(mut st, writer, false, buf, 1u32, info, 0u64, .None) == .Some(0i32)
+            assert t_get_last_error() == ERROR_BROKEN_PIPE
+            assert close_local_handle(mut st, writer)
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "metadata scatter gather legacy heap sync and unwind" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = t_get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = new()
+        let rsp = page + 0x4000u64
+        provide { MockHost } {
+            // SetFileValidData / SetCachedSigningLevel
+            assert t_call(mut st, "SetFileValidData", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_HANDLE
+            assert t_call(mut st, "SetFileValidData", Win64Args.from_host_call(MOCK_DISK_FILE_RW, 8u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            let src_arr = page + 0x5001u64
+            port_guest_mem.GuestMemSys.wr_u64(src_arr, MOCK_DISK_FILE_RO)
+            assert t_call(mut st, "SetCachedSigningLevel", Win64Args.from_host_call(src_arr, 1u64, 0x80u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "SetCachedSigningLevel", Win64Args.from_host_call(src_arr, 1u64, 5u64, MOCK_DISK_FILE_RW, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+
+            // ReadFileScatter / WriteFileGather (4 KiB page-aligned segments, odd-aligned list & OVERLAPPED)
+            let p0 = page + 0x1000u64
+            let p1 = page + 0x2000u64
+            let segs = page + 0x5101u64
+            let ov = page + 0x5201u64
+            port_guest_mem.GuestMemSys.wr_u64(segs, p0)
+            port_guest_mem.GuestMemSys.wr_u64(segs + 8u64, p1)
+            port_guest_mem.zero(ov, 32u64)?
+            t_write_stack(rsp, 0u64, ov)
+            assert t_call(mut st, "WriteFileGather", Win64Args.from_host_call(MOCK_DISK_FILE_SCATTER, segs, 8192u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ov + 8u64) == 8192u64
+            assert t_call(mut st, "ReadFileScatter", Win64Args.from_host_call(MOCK_DISK_FILE_SCATTER, segs, 6144u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_IO_PENDING
+            assert port_guest_mem.GuestMemSys.rd_u64(ov + 8u64) == 6144u64
+            assert port_guest_mem.GuestMemSys.rd_u8(p0) == 0xAAu8
+            assert port_guest_mem.GuestMemSys.rd_u8(p1 + 2047u64) == 0x55u8
+            // Unaligned second segment rejected before I/O.
+            port_guest_mem.GuestMemSys.wr_u64(segs + 8u64, p1 + 1u64)
+            assert t_call(mut st, "WriteFileGather", Win64Args.from_host_call(MOCK_DISK_FILE_SCATTER, segs, 8192u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+
+            // Legacy 20 exports
+            set_last_error(0x1234_5678u32)
+            assert t_call(mut st, "GlobalCompact", Win64Args.from_host_call(99u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_call(mut st, "LocalCompact", Win64Args.from_host_call(99u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_call(mut st, "LocalShrink", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == 0x1234_5678u32
+            assert t_call(mut st, "SetCPGlobal", Win64Args.from_host_call(65001u64, 0u64, 0u64, 0u64, rsp)) == 1252u64
+            let q_allow = page + 0x5301u64
+            let q_used = page + 0x5307u64
+            assert t_call(mut st, "GetSystemRegistryQuota", Win64Args.from_host_call(q_allow, q_used, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(q_allow) == std.u32.MAX
+            assert port_guest_mem.GuestMemSys.rd_u32(q_used) == 12_345u32
+            let sh = t_call(mut st, "CreateSocketHandle", Win64Args {})
+            assert t_call(mut st, "SetHandleContext", Win64Args.from_host_call(sh, 0xAABB_CCDDu64, 0u64, 0u64, rsp)) == 1u64
+            let dup = t_call(mut st, "ConvertToGlobalHandle", Win64Args.from_host_call(sh, 0u64, 0u64, 0u64, rsp))
+            assert t_call(mut st, "GetHandleContext", Win64Args.from_host_call(sh, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_HANDLE
+            assert t_call(mut st, "GetHandleContext", Win64Args.from_host_call(dup, 0u64, 0u64, 0u64, rsp)) == 0xAABB_CCDDu64
+            assert close_local_handle(mut st, dup)
+            assert t_call(mut st, "ConvertToGlobalHandle", Win64Args.from_host_call(0x9000u64, 0u64, 0u64, 0u64, rsp)) == 0x9004u64
+            // Profile user mapping, enclave, termsrv, RegisterServiceProcess
+            assert t_call(mut st, "CloseProfileUserMapping", Win64Args {}) == 0u64
+            assert t_call(mut st, "OpenProfileUserMapping", Win64Args {}) == 1u64
+            assert t_call(mut st, "CloseProfileUserMapping", Win64Args {}) == 1u64
+            assert t_call(mut st, "IsEnclaveTypeSupported", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            assert t_call(mut st, "TermsrvAppInstallMode", Win64Args {}) == 0u64
+            assert t_call(mut st, "SetTermsrvAppInstallMode", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            assert t_call(mut st, "RegisterServiceProcess", Win64Args.from_host_call(9999u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "RegisterServiceProcess", Win64Args.from_host_call(4242u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            // Boundary descriptors
+            let bname = page + 0x5401u64
+            t_write_ascii_z(bname, "private")
+            let bh = t_call(mut st, "CreateBoundaryDescriptorA", Win64Args.from_host_call(bname, 0u64, 0u64, 0u64, rsp))
+            assert bh != 0u64
+            assert get_boundary_name(st, bh).is_some()
+            assert close_local_handle(mut st, bh)
+            let bbad = page + 0x5440u64
+            t_write_wide_z(bbad, r"a\b")
+            assert t_call(mut st, "CreateBoundaryDescriptorW", Win64Args.from_host_call(bbad, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_NAME
+            // Appcompat flush & BaseGetNamedObjectDirectory
+            set_last_error(0xABCu32)
+            assert appcompat_epoch(st) == 0u64
+            assert t_call(mut st, "BaseFlushAppcompatCache", Win64Args {}) == 1u64
+            assert appcompat_epoch(st) == 1u64
+            assert t_get_last_error() == 0xABCu32
+            let dir_out = page + 0x5501u64
+            assert t_call(mut st, "BaseGetNamedObjectDirectory", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == STATUS_ACCESS_VIOLATION.cast_unsigned().to_u64()
+            assert t_call(mut st, "BaseGetNamedObjectDirectory", Win64Args.from_host_call(dir_out, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dir_out) == MOCK_DIR_HANDLE
+            // Second call hits cache.
+            assert t_call(mut st, "BaseGetNamedObjectDirectory", Win64Args.from_host_call(dir_out, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(dir_out) == MOCK_DIR_HANDLE
+
+            // CriticalSection: MakeCriticalSectionGlobal, ReinitializeCriticalSection, UninitializeCriticalSection
+            let cs = page + 0x5601u64
+            port_guest_mem.zero(cs, 40u64)?
+            let _ = t_call(mut st, "ReinitializeCriticalSection", Win64Args.from_host_call(cs, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u32(cs + 8u64) == 0xFFFF_FFFFu32
+            let _ = t_call(mut st, "MakeCriticalSectionGlobal", Win64Args.from_host_call(cs, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u64(cs + 24u64) == MOCK_SEM_HANDLE
+            // Reinitialize must leave section with LockSemaphore != 0 untouched.
+            port_guest_mem.GuestMemSys.wr_u64(cs + 32u64, 99u64)
+            let _ = t_call(mut st, "ReinitializeCriticalSection", Win64Args.from_host_call(cs, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u64(cs + 32u64) == 99u64
+            let _ = t_call(mut st, "UninitializeCriticalSection", Win64Args.from_host_call(cs, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u64(cs + 24u64) == 0u64
+
+            // HeapExtend & HeapUsage
+            assert t_call(mut st, "HeapExtend", Win64Args.from_host_call(MOCK_PROC_HEAP, 0u64, page, 4096u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            assert t_call(mut st, "HeapExtend", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0xFFu64, page, 4096u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "HeapExtend", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0u64, page, 4096u64, rsp)) == 1u64
+            let hu = page + 0x5701u64
+            port_guest_mem.zero(hu, 128u64)?
+            port_guest_mem.GuestMemSys.wr_u32(hu, 128u32)
+            t_write_stack(rsp, 0u64, hu)
+            // Process heap returns FALSE + ERROR_SUCCESS.
+            assert t_call(mut st, "HeapUsage", Win64Args.from_host_call(MOCK_PROC_HEAP, 0u64, 1u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u64(hu + 8u64) == 128u64
+            // Both first & last rejected.
+            assert t_call(mut st, "HeapUsage", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0u64, 1u64, 1u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            // Private heap first call reports 2 added entries -> TRUE; second unchanged -> FALSE; last frees session.
+            assert t_call(mut st, "HeapUsage", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0u64, 1u64, 0u64, rsp)) == 1u64
+            let e_head = port_guest_mem.GuestMemSys.rd_u64(hu + 40u64)
+            assert e_head != 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e_head + 8u64) == 0x1_0000u64
+            assert port_guest_mem.GuestMemSys.rd_u64(e_head + 16u64) == 64u64
+            assert t_call(mut st, "HeapUsage", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_SUCCESS
+            assert t_call(mut st, "HeapUsage", Win64Args.from_host_call(MOCK_PRIV_HEAP, 0u64, 0u64, 1u64, rsp)) == 0u64
+            assert st.usage_sessions.is_empty()
+
+            // Synchronization barrier (1-thread completes immediately, increments generation)
+            let bar = page + 0x5900u64
+            assert t_call(mut st, "InitializeSynchronizationBarrier", Win64Args.from_host_call(bar, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "InitializeSynchronizationBarrier", Win64Args.from_host_call(bar, 1u64, -1i32.cast_unsigned().to_u64(), 0u64, rsp)) == 1u64
+            assert t_call(mut st, "EnterSynchronizationBarrier", Win64Args.from_host_call(bar, 0u64, 0u64, 0u64, rsp)) == 1u64
+            assert (port_guest_mem.GuestMemSys.rd_u64(bar + 8u64) >> 32u32) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(bar + 16u64) == 0u64
+            assert t_call(mut st, "DeleteSynchronizationBarrier", Win64Args.from_host_call(bar, 0u64, 0u64, 0u64, rsp)) == 1u64
+
+            // InterlockedPushListSList / Ex
+            let slh = page + 0x5A00u64
+            let n1 = page + 0x5A20u64
+            let n2 = page + 0x5A40u64
+            let n3 = page + 0x5A60u64
+            port_guest_mem.zero(slh, 16u64)?
+            port_guest_mem.GuestMemSys.wr_u64(n1, n2)
+            assert t_call(mut st, "InterlockedPushListSList", Win64Args.from_host_call(slh, n1, n2, 2u64, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(slh + 8u64) == n1
+            assert (port_guest_mem.GuestMemSys.rd_u64(slh) & 0xFFFFu64) == 2u64
+            assert t_call(mut st, "InterlockedPushListSListEx", Win64Args.from_host_call(slh, n3, n3, 1u64, rsp)) == n1
+            assert port_guest_mem.GuestMemSys.rd_u64(n3) == n1
+            assert (port_guest_mem.GuestMemSys.rd_u64(slh) & 0xFFFFu64) == 3u64
+
+            // RtlInstallFunctionTableCallback
+            t_write_stack(rsp, 0u64, 0xCAFEu64)
+            t_write_stack(rsp, 1u64, 0u64)
+            // Missing low 2 bits -> 0
+            assert t_call(mut st, "RtlInstallFunctionTableCallback", Win64Args.from_host_call(0x100u64, 0x1000u64, 0x200u64, MOCK_GUEST_CB_VA, rsp)) == 0u64
+            // Unvalidated callback -> 0
+            assert t_call(mut st, "RtlInstallFunctionTableCallback", Win64Args.from_host_call(0x103u64, 0x1000u64, 0x200u64, MOCK_UNVALID_CB_VA, rsp)) == 0u64
+            // Validated callback -> 1; duplicate -> 0; lookup & delete work
+            assert t_call(mut st, "RtlInstallFunctionTableCallback", Win64Args.from_host_call(0x103u64, 0x1000u64, 0x200u64, MOCK_GUEST_CB_VA, rsp)) == 1u64
+            assert t_call(mut st, "RtlInstallFunctionTableCallback", Win64Args.from_host_call(0x103u64, 0x1000u64, 0x200u64, MOCK_GUEST_CB_VA, rsp)) == 0u64
+            assert lookup_function_table_callback(st, 0x1050u64).is_some()
+            assert delete_function_table_callback(mut st, 0x103u64)
+            assert lookup_function_table_callback(st, 0x1050u64).is_none()
+
+            st.destroy_with_host()
+        }
+        // Verify fail-closed Unavailable rejects RtlInstallFunctionTableCallback & HeapExtend.
+        let st2 = new()
+        t_write_stack(rsp, 0u64, 0u64)
+        t_write_stack(rsp, 1u64, 0u64)
+        let .Some(cb_va) = export_va_by_id(export_id_by_name("RtlInstallFunctionTableCallback") ?? 0u64) else { assert false; return }
+        assert dispatch_va(mut st2, cb_va, Win64Args.from_host_call(0x103u64, 0x1000u64, 0x200u64, MOCK_GUEST_CB_VA, rsp)) == .Some(0u64)
+        st2.destroy()
+    }
+}
+
+test "time dos timezone dynamic dst cycles and GetTimeFormatA" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = t_get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_SIZE)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_SIZE)).is_ok()
+            set_last_error(saved)
+        }
+        let st = new()
+        let rsp = page + 0x2000u64
+        provide { MockHost } {
+            // Interrupt & unbiased interrupt times
+            let out64 = page + 1u64
+            let _ = t_call(mut st, "QueryInterruptTime", Win64Args.from_host_call(out64, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u64(out64) == 9_876_543_210u64
+            assert t_call(mut st, "QueryUnbiasedInterruptTime", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "QueryUnbiasedInterruptTime", Win64Args.from_host_call(out64, 0u64, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(out64) == 1_234_567_890u64
+            let _ = t_call(mut st, "QueryUnbiasedInterruptTimePrecise", Win64Args.from_host_call(out64, 0u64, 0u64, 0u64, rsp))
+            assert port_guest_mem.GuestMemSys.rd_u64(out64) == 1_234_567_890u64
+
+            // GetSystemTimeAdjustment / SetSystemTimeAdjustment
+            let a = page + 17u64
+            let b = page + 23u64
+            let c = page + 29u64
+            assert t_call(mut st, "GetSystemTimeAdjustment", Win64Args.from_host_call(a, b, 0u64, 0u64, rsp)) == 0u64
+            assert t_call(mut st, "GetSystemTimeAdjustment", Win64Args.from_host_call(a, b, c, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(a) == 156_250u32
+            assert port_guest_mem.GuestMemSys.rd_u32(b) == 156_250u32
+            assert port_guest_mem.GuestMemSys.rd_u32(c) == 1u32
+            assert t_call(mut st, "SetSystemTimeAdjustment", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "SetSystemTimeAdjustment", Win64Args.from_host_call(0u64, 1u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+
+            // DOS <-> FILETIME round-trip & invalid packed fields preserve LastError
+            let ft = page + 41u64
+            let fd = page + 51u64
+            let ftime = page + 55u64
+            let date_word = ((2024u32 - 1980u32) << 9u32) | (6u32 << 5u32) | 15u32
+            let time_word = (14u32 << 11u32) | (30u32 << 5u32) | 12u32 // 14:30:24
+            assert t_call(mut st, "DosDateTimeToFileTime", Win64Args.from_host_call(date_word.to_u64(), time_word.to_u64(), ft, 0u64, rsp)) == 1u64
+            assert t_call(mut st, "FileTimeToDosDateTime", Win64Args.from_host_call(ft, fd, ftime, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(fd) == date_word.to_u16()
+            assert port_guest_mem.GuestMemSys.rd_u16(ftime) == time_word.to_u16()
+            set_last_error(0x777u32)
+            assert t_call(mut st, "DosDateTimeToFileTime", Win64Args.from_host_call(0u64, 0u64, ft, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == 0x777u32
+
+            // FileTimeToLocalFileTime / LocalFileTimeToFileTime & GetDaylightFlag
+            let lft = page + 65u64
+            let rft = page + 75u64
+            assert t_call(mut st, "GetDaylightFlag", Win64Args {}) == 0u64
+            assert t_call(mut st, "FileTimeToLocalFileTime", Win64Args.from_host_call(ft, lft, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(lft) == port_guest_mem.GuestMemSys.rd_u64(ft) - (28_800u64 * 10_000_000u64)
+            assert t_call(mut st, "LocalFileTimeToFileTime", Win64Args.from_host_call(lft, rft, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(rft) == port_guest_mem.GuestMemSys.rd_u64(ft)
+
+            // SetLocalTime / SetSystemTime / SetTimeZoneInformation
+            let st_va = page + 101u64
+            assert write_guest_systime(st_va, SysTime { year: 2024u16, month: 6u16, day: 15u16, hour: 12u16 }).is_ok()
+            assert t_call(mut st, "SetLocalTime", Win64Args.from_host_call(st_va, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOT_SUPPORTED
+            assert st.tz_cache_epoch == 1u64
+            assert t_call(mut st, "SetSystemTime", Win64Args.from_host_call(MOCK_BAD_VA, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_NOACCESS
+            let tzi = page + 201u64
+            port_guest_mem.zero(tzi, 172u64)?
+            assert t_call(mut st, "SetTimeZoneInformation", Win64Args.from_host_call(tzi, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_PRIVILEGE_NOT_HELD
+            port_guest_mem.GuestMemSys.wr_u16(tzi + 70u64, 13u16)
+            assert t_call(mut st, "SetTimeZoneInformation", Win64Args.from_host_call(tzi, 0u64, 0u64, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+
+            // Dynamic DST effective years, GetTimeZoneInformationForYear, EnumDynamicTimeZoneInformation
+            let dtzi = page + 401u64
+            port_guest_mem.zero(dtzi, 432u64)?
+            t_write_wide_z(dtzi + 172u64, "Pacific Standard Time")
+            let fy = page + 901u64
+            let ly = page + 907u64
+            assert t_call(mut st, "GetDynamicTimeZoneInformationEffectiveYears", Win64Args.from_host_call(dtzi, fy, ly, 0u64, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(fy) == 2006u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ly) == 2007u32
+            assert t_call(mut st, "GetTimeZoneInformationForYear", Win64Args.from_host_call(2006u64, dtzi, tzi, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(tzi + 154u64) == 4u16 // April DST in 2006
+            assert t_call(mut st, "GetTimeZoneInformationForYear", Win64Args.from_host_call(2024u64, dtzi, tzi, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(tzi + 154u64) == 3u16 // March DST from 2007+
+            let ed = page + 1001u64
+            assert enum_dynamic_time_zone_information(0u32, ed) == ERROR_SUCCESS
+            assert enum_dynamic_time_zone_information(1u32, ed) == ERROR_NO_MORE_ITEMS
+
+            // SystemTimeToTzSpecificLocalTime / Ex & reverse (2024-03-10 10:00 UTC == 03:00 PDT)
+            let utc_va = page + 1501u64
+            let loc_va = page + 1521u64
+            let back_va = page + 1541u64
+            assert write_guest_systime(utc_va, SysTime { year: 2024u16, month: 3u16, day: 10u16, hour: 10u16, minute: 0u16 }).is_ok()
+            assert t_call(mut st, "SystemTimeToTzSpecificLocalTimeEx", Win64Args.from_host_call(dtzi, utc_va, loc_va, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(loc_va + 8u64) == 3u16
+            assert t_call(mut st, "TzSpecificLocalTimeToSystemTimeEx", Win64Args.from_host_call(dtzi, loc_va, back_va, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(back_va + 8u64) == 10u16
+            // In 2006, 2006-03-15 10:00 UTC was still PST (02:00).
+            assert write_guest_systime(utc_va, SysTime { year: 2006u16, month: 3u16, day: 15u16, hour: 10u16 }).is_ok()
+            assert t_call(mut st, "SystemTimeToTzSpecificLocalTimeEx", Win64Args.from_host_call(dtzi, utc_va, loc_va, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(loc_va + 8u64) == 2u16
+            // Static 2024 TZI treats 2024-03-10 09:59 UTC as PST (01:59).
+            assert write_guest_systime(utc_va, SysTime { year: 2024u16, month: 3u16, day: 10u16, hour: 9u16, minute: 59u16 }).is_ok()
+            assert t_call(mut st, "SystemTimeToTzSpecificLocalTime", Win64Args.from_host_call(tzi, utc_va, loc_va, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(loc_va + 8u64) == 1u16
+            assert port_guest_mem.GuestMemSys.rd_u16(loc_va + 10u64) == 59u16
+            assert t_call(mut st, "TzSpecificLocalTimeToSystemTime", Win64Args.from_host_call(tzi, loc_va, back_va, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u16(back_va + 8u64) == 9u16
+
+            // QueryProcessCycleTime & QueryIdleProcessorCycleTime{,Ex}
+            let sz = page + 1601u64
+            let cyc = page + 1609u64
+            port_guest_mem.GuestMemSys.wr_u32(sz, 0u32)
+            assert t_call(mut st, "QueryIdleProcessorCycleTime", Win64Args.from_host_call(sz, 0u64, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u32(sz) == 16u32
+            assert t_call(mut st, "QueryIdleProcessorCycleTimeEx", Win64Args.from_host_call(1u64, sz, cyc, 0u64, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "QueryIdleProcessorCycleTimeEx", Win64Args.from_host_call(0u64, sz, cyc, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cyc) == 111_000u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cyc + 8u64) == 222_000u64
+            assert t_call(mut st, "QueryProcessCycleTime", Win64Args.from_host_call(MOCK_PROC_HANDLE, cyc, 0u64, 0u64, rsp)) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cyc) == 100_000u64
+
+            // GetTimeFormatA (unaligned, quoting, flags, insufficient buffer)
+            let tf_st = page + 1701u64
+            let tf_fmt = page + 1721u64
+            let tf_out = page + 1801u64
+            assert write_guest_systime(tf_st, SysTime { month: 60u16, hour: 13u16, minute: 56u16, second: 7u16 }).is_ok()
+            t_write_ascii_z(tf_fmt, "h.@:m.@:s.@:tt")
+            t_write_stack(rsp, 0u64, tf_out)
+            t_write_stack(rsp, 1u64, 64u64)
+            let n1 = t_call(mut st, "GetTimeFormatA", Win64Args.from_host_call(0x0409u64, 2u64, tf_st, tf_fmt, rsp))
+            assert n1 == 9u64
+            assert t_read_ascii_z(tf_out, 64u64) == "1.@:56PM"
+            t_write_ascii_z(tf_fmt, "'h' h:m:s tt")
+            assert t_call(mut st, "GetTimeFormatA", Win64Args.from_host_call(0x0409u64, 8u64, tf_st, tf_fmt, rsp)) == 13u64
+            assert t_read_ascii_z(tf_out, 64u64) == "h 13:56:7 PM"
+            t_write_stack(rsp, 1u64, 5u64)
+            assert t_call(mut st, "GetTimeFormatA", Win64Args.from_host_call(0x0409u64, 8u64, tf_st, tf_fmt, rsp)) == 0u64
+            assert t_get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert t_read_ascii_z(tf_out, 64u64) == "h 13"
+
+            // zone_data & for_each_zone_value smoke check
+            assert TZ_ZONE_COUNT == 142u64
+            assert encode_zone_rule(0u16).len() == 44u64
+            let emitted: u64 = 0u64
+            for_each_zone_value { _p, _n, _ty, _d => emitted += 1u64 }
+            assert emitted >= 7u64
+
+            st.destroy_with_host()
+        }
+    }
+}

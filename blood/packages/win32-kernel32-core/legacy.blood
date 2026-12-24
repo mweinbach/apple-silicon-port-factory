@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/legacy.rs.
+// Legacy kernel entry points adapted from Wine 12.0-rc2 dlls/kernel32/process.c,
+// kernel_main.c and sync.c (Alexandre Julliard), heap.c (Alexandre Julliard,
+// Huw Davies, Ulrich Weigand), locale.c (Martin von Loewis, David Lee Lambert,
+// Julio Cesar Gazquez, Alexandre Julliard), and dlls/kernelbase/sync.c.
+// Copyright 1995-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy `kernel32.dll` entry points (`legacy.rs`, 20 exports):
+/// `GlobalCompact`, `LocalCompact`, `LocalShrink`, `SetCPGlobal`,
+/// `GetSystemRegistryQuota`, `CreateSocketHandle`, `SetHandleContext`,
+/// `GetHandleContext`, `ConvertToGlobalHandle`, `MakeCriticalSectionGlobal`,
+/// `OpenProfileUserMapping`, `CloseProfileUserMapping`,
+/// `IsEnclaveTypeSupported`, `TermsrvAppInstallMode`,
+/// `SetTermsrvAppInstallMode`, `RegisterServiceProcess`,
+/// `CreateBoundaryDescriptorA`, `CreateBoundaryDescriptorW`,
+/// `BaseFlushAppcompatCache`, `BaseGetNamedObjectDirectory`.
+namespace win32_kernel32_core
+
+priv const CRITSEC_SIZE_BYTES: u64 = 40u64
+priv const CRITSEC_OFF_SEM: u64 = 24u64
+priv const BOUNDARY_MAX_CHARS: u64 = 32_768u64
+priv const KEY_READ_ACCESS: u32 = 0x0002_0019u32
+priv const DIRECTORY_QUERY_TRAVERSE: u32 = 0x6u32
+
+/// `GetSystemRegistryQuota`.
+pub fn op_get_system_registry_quota(
+    allowed_va: u64,
+    used_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if (allowed_va != 0u64 && !guest_accessible(allowed_va, 4u64, true))
+        || (used_va != 0u64 && !guest_accessible(used_va, 4u64, true))
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if allowed_va != 0u64 {
+        if guest_wr_u32(allowed_va, std.u32.MAX) is .Err(e) { return fail_bool(e) }
+    }
+    if used_va != 0u64 {
+        let raw = Kernel32CoreHost.guest_registry_bytes()
+        let clamped = if raw > std.u32.MAX.to_u64() { std.u32.MAX } else { raw.to_u32() }
+        if guest_wr_u32(used_va, clamped) is .Err(e) { return fail_bool(e) }
+    }
+    WIN32_TRUE
+}
+
+/// `CreateSocketHandle`.
+pub fn op_create_socket_handle(mut state: Kernel32CoreState) -> u64 needs { Kernel32CoreHost } {
+    alloc_local_object(mut state, 0u32, .Socket { context: 0u32 })
+}
+
+/// `SetHandleContext`.
+pub fn op_set_handle_context(
+    mut state: Kernel32CoreState,
+    handle: u64,
+    value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.local_handles.lookup(handle) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let .Some(slot) = state.local_objects.remove(entry.obj_id) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let s = move slot
+    let ok = match s.obj {
+        .Socket { .. } => {
+            s.obj = .Socket { context: value }
+            true
+        }
+        _ => false
+    }
+    state.local_objects.insert(entry.obj_id, move s)
+    if !ok { return fail_bool(ERROR_INVALID_HANDLE) }
+    WIN32_TRUE
+}
+
+/// `GetHandleContext`.
+pub fn op_get_handle_context(
+    state: Kernel32CoreState,
+    handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.local_handles.lookup(handle) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(slot) = state.local_objects.get_view(entry.obj_id) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    match slot.obj {
+        .Socket { context } => context
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            0u32
+        }
+    }
+}
+
+/// `ConvertToGlobalHandle` (`DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE`).
+pub fn op_convert_to_global_handle(
+    mut state: Kernel32CoreState,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if state.local_handles.contains(src) {
+        match duplicate_local_handle(mut state, src, true) {
+            .Some(dst) => return dst
+            .None => {
+                set_last_error(ERROR_INVALID_HANDLE)
+                return INVALID_HANDLE_VALUE
+            }
+        }
+    }
+    let dst = Kernel32CoreHost.duplicate_handle_close_source(src)
+    if dst == INVALID_HANDLE_VALUE || dst == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    dst
+}
+
+/// Release any semaphore allocated by `MakeCriticalSectionGlobal` for `cs_va`,
+/// matching both handle and underlying kernel object identity so a reused or
+/// externally substituted handle is never closed.
+pub fn release_global_semaphore(
+    mut state: Kernel32CoreState,
+    cs_va: u64,
+) needs { Kernel32CoreHost } {
+    if state.global_semaphores.is_empty() { return }
+    let .Some(owned) = state.global_semaphores.remove(cs_va) else { return }
+    if Kernel32CoreHost.handle_identity(owned.handle) == .Some(owned.identity) {
+        let _ = Kernel32CoreHost.close_object_handle(owned.handle)
+    }
+}
+
+/// `MakeCriticalSectionGlobal`.
+pub fn op_make_critical_section_global(
+    mut state: Kernel32CoreState,
+    cs_va: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let bytes = match guest_read_bytes(cs_va, CRITSEC_SIZE_BYTES) {
+        .Ok(v) => move v
+        .Err(_) => {
+            set_last_error(ERROR_NOACCESS)
+            return
+        }
+    }
+    if !guest_accessible(cs_va, CRITSEC_SIZE_BYTES, true) {
+        set_last_error(ERROR_NOACCESS)
+        return
+    }
+    let debug = rd_u64_le(bytes.view_of(), 0u64)
+    let prior = rd_u64_le(bytes.view_of(), CRITSEC_OFF_SEM)
+    if prior != 0u64 {
+        if state.global_semaphores.lookup(cs_va) is .Some(owned) {
+            if owned.handle == prior
+                && Kernel32CoreHost.handle_identity(owned.handle) == .Some(owned.identity)
+            {
+                return
+            }
+        }
+    }
+    if (debug != 0u64 && debug != std.u64.MAX) || prior != 0u64 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return
+    }
+    let .Some((sem_handle, sem_identity)) = Kernel32CoreHost.create_semaphore(0i32, 1i32) else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return
+    }
+    if guest_wr_u64(cs_va, 0u64).is_err() || guest_wr_u64(cs_va + CRITSEC_OFF_SEM, sem_handle).is_err() {
+        let _ = Kernel32CoreHost.close_object_handle(sem_handle)
+        set_last_error(ERROR_NOACCESS)
+        return
+    }
+    let old = state.global_semaphores.remove(cs_va)
+    state.global_semaphores.insert(cs_va, OwnedGlobalSemaphore { handle: sem_handle, identity: sem_identity })
+    if old is .Some(prev) {
+        if Kernel32CoreHost.handle_identity(prev.handle) == .Some(prev.identity) {
+            let _ = Kernel32CoreHost.close_object_handle(prev.handle)
+        }
+    }
+}
+
+/// `OpenProfileUserMapping`.
+pub fn op_open_profile_user_mapping(
+    mut state: Kernel32CoreState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let key = match Kernel32CoreHost.reg_open_current_user(KEY_READ_ACCESS) {
+        .Ok(k) => k
+        .Err(code) => return fail_bool(code)
+    }
+    if state.profile_root == 0u64 {
+        state.profile_root = key
+    } else {
+        let _ = Kernel32CoreHost.reg_close_key(key)
+    }
+    WIN32_TRUE
+}
+
+/// `CloseProfileUserMapping`.
+pub fn op_close_profile_user_mapping(
+    mut state: Kernel32CoreState,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let key = state.profile_root
+    state.profile_root = 0u64
+    if key == 0u64 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let code = Kernel32CoreHost.reg_close_key(key)
+    if code == ERROR_SUCCESS { WIN32_TRUE } else { fail_bool(code) }
+}
+
+/// `IsEnclaveTypeSupported`.
+pub fn op_is_enclave_type_supported(_kind: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+/// `SetTermsrvAppInstallMode`.
+pub fn op_set_termsrv_app_install_mode(install: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if install != WIN32_FALSE {
+        set_last_error(ERROR_NOT_SUPPORTED)
+    }
+    0u32
+}
+
+/// `RegisterServiceProcess`.
+pub fn op_register_service_process(
+    pid: u32,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if kind > 1u32 || (pid != 0u32 && pid != Kernel32CoreHost.current_process_id()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u32
+}
+
+priv fn create_boundary_common(
+    mut state: Kernel32CoreState,
+    name_va: u64,
+    wide: bool,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if (flags & (1u32 ^ std.u32.MAX)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if flags == 1u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let units = if wide {
+        match guest_read_wide_units(name_va, BOUNDARY_MAX_CHARS) {
+            .Ok(u) => move u
+            .Err(e) => {
+                set_last_error(e)
+                return 0u64
+            }
+        }
+    } else {
+        match guest_read_ansi_bytes(name_va, BOUNDARY_MAX_CHARS) {
+            .Ok(bytes) => {
+                let s = std.text.from_utf8_lossy(bytes.view_of())
+                win32_rt_base.utf8_to_utf16_units(s)
+            }
+            .Err(e) => {
+                set_last_error(e)
+                return 0u64
+            }
+        }
+    }
+    if units.is_empty() {
+        set_last_error(ERROR_INVALID_NAME)
+        return 0u64
+    }
+    for i in 0u64..units.len() {
+        if units[i] == 92u16 {
+            set_last_error(ERROR_INVALID_NAME)
+            return 0u64
+        }
+    }
+    alloc_local_object(mut state, 0u32, .Boundary { name: move units })
+}
+
+/// `CreateBoundaryDescriptorW`.
+pub fn op_create_boundary_descriptor_w(
+    mut state: Kernel32CoreState,
+    name_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    create_boundary_common(mut state, name_va, true, flags)
+}
+
+/// `CreateBoundaryDescriptorA`.
+pub fn op_create_boundary_descriptor_a(
+    mut state: Kernel32CoreState,
+    name_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    create_boundary_common(mut state, name_va, false, flags)
+}
+
+/// Current process-local appcompat cache invalidation epoch.
+pub fn appcompat_epoch(state: Kernel32CoreState) -> u64 {
+    state.appcompat_epoch
+}
+
+/// `BaseFlushAppcompatCache`.
+@overflow(wrap)
+pub fn op_base_flush_appcompat_cache(mut state: Kernel32CoreState) -> i32 needs { Kernel32CoreHost } {
+    state.appcompat_epoch = state.appcompat_epoch + 1u64
+    Kernel32CoreHost.on_appcompat_flush()
+    WIN32_TRUE
+}
+
+priv fn read_session_id() -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if Kernel32CoreHost.session_id() is .Some(sid) {
+        return sid
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return 0u32 }
+    let .Some(peb_va) = guest_rd_u64_raw(teb_va + win32_abi_core.TEB_PEB) else { return 0u32 }
+    if peb_va == 0u64 { return 0u32 }
+    match (try port_guest_mem.rd_u32(peb_va + win32_abi_core.PEB_SESSION_ID)) {
+        .Ok(v) => v
+        .Err(_) => 0u32
+    }
+}
+
+/// `BaseGetNamedObjectDirectory`.
+pub fn op_base_get_named_object_directory(
+    mut state: Kernel32CoreState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(out_va, 8u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let session = read_session_id()
+    if state.named_root is .Some(cached) {
+        if cached.session == session
+            && Kernel32CoreHost.handle_identity(cached.handle) == .Some(cached.identity)
+        {
+            if guest_wr_u64(out_va, cached.handle).is_err() {
+                return STATUS_ACCESS_VIOLATION
+            }
+            return STATUS_SUCCESS
+        }
+    }
+    let dir_path = r"\Sessions\"
+    std.text.push_u64(mut dir_path, session.to_u64())
+    dir_path.push(r"\BaseNamedObjects")
+    match Kernel32CoreHost.open_directory_object(dir_path, DIRECTORY_QUERY_TRAVERSE) {
+        .Ok((h, identity)) => {
+            state.named_root = .Some(CachedNamedRoot { session, handle: h, identity })
+            if guest_wr_u64(out_va, h).is_err() {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        .Err(status) => {
+            let _ = guest_wr_u64(out_va, 0u64)
+            status
+        }
+    }
+}

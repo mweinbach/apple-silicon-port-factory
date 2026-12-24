@@ -1,0 +1,1191 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{mod,guest,legacy,time}.rs,
+// crates/win32-rt/src/kernel32/file/{backup,mailslot,metadata,scatter}.rs,
+// crates/win32-rt/src/heap/{ext,heap_usage}.rs, crates/win32-rt/src/sync.rs,
+// and crates/win32-rt/src/unwind.rs (including Wine 12.0-rc2 ports;
+// Copyright 1993-2026 the Wine project authors, Alexandre Julliard,
+// Marcus Meissner, and Port Factory contributors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Kernel32CoreState`), synthetic dispatch band constants (slot
+/// `0x20`, `0xFFFF_4000_2000_0000`, stride `16`), `Kernel32CoreHost` service
+/// (fail-closed `.Unavailable` default), `Win64Args`, Win32/NTSTATUS error
+/// codes, unaligned-safe `port_guest_mem` helpers, and dense `0x00`-top-byte
+/// local handle helpers for `win32_kernel32_core`.
+namespace win32_kernel32_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x20`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of concrete `.FnPtr` exports registered on `kernel32.dll`.
+pub const EXPORT_COUNT: u64 = 65u64
+/// Number of `.Forward` exports registered on `kernel32.dll`.
+pub const FORWARD_COUNT: u64 = 20u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper limit of the 16 MiB slot `0x20` reservation.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_2100_0000u64
+/// Number of `DataPtr` exports (none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed ordinal exports (none).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (after shadow home).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Maximum elements scanned when reading a bounded NUL-terminated guest string.
+pub const MAX_GUEST_STR_LEN: u64 = 32_768u64
+
+/// First dense 4-byte-aligned local object handle ID (top byte strictly `0x00`).
+pub const LOCAL_HANDLE_BASE: u32 = 0x0010_0004u32
+/// Stride between dense local object handle IDs (matches Win32 kernel alignment).
+pub const LOCAL_HANDLE_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, pseudo-handles, and error codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const CURRENT_PROCESS_HANDLE: u64 = win32_abi_core.CURRENT_PROCESS_HANDLE
+pub const CURRENT_THREAD_HANDLE: u64 = win32_abi_core.CURRENT_THREAD_HANDLE
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_SEEK: u32 = 25u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_LOCK_VIOLATION: u32 = 33u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+pub const ERROR_DISK_FULL: u32 = 112u32
+pub const ERROR_SEM_TIMEOUT: u32 = 121u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_INVALID_ADDRESS: u32 = 487u32
+pub const ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+pub const ERROR_MESSAGE_EXCEEDS_MAX_SIZE: u32 = 4336u32
+
+// NTSTATUS codes (stored as signed i32)
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_PENDING: i32 = 0x0000_0103i32
+pub const STATUS_MORE_ENTRIES: i32 = 0x0000_0105i32
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFF     // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFE  // 0xC000_0002
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB // 0xC000_0005
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8   // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3 // 0xC000_000D
+pub const STATUS_END_OF_FILE: i32 = -0x3FFF_FFEF      // 0xC000_0011
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9        // 0xC000_0017
+pub const STATUS_CONFLICTING_ADDRESSES: i32 = -0x3FFF_FFE8 // 0xC000_0018
+pub const STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDE    // 0xC000_0022
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -0x3FFF_FFDD // 0xC000_0023
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = -0x3FFF_FFDC // 0xC000_0024
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCD // 0xC000_0033
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC // 0xC000_0034
+pub const STATUS_OBJECT_PATH_INVALID: i32 = -0x3FFF_FFC7 // 0xC000_0039
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -0x3FFF_FFC6 // 0xC000_003A
+pub const STATUS_SHARING_VIOLATION: i32 = -0x3FFF_FFBD // 0xC000_0043
+pub const STATUS_PRIVILEGE_NOT_HELD: i32 = -0x3FFF_FF9F // 0xC000_0061
+pub const STATUS_DISK_FULL: i32 = -0x3FFF_FF81        // 0xC000_007F
+pub const STATUS_IO_TIMEOUT: i32 = -0x3FFF_FF4B       // 0xC000_00B5
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45    // 0xC000_00BB
+pub const STATUS_CANCELLED: i32 = -0x3FFF_FEE0        // 0xC000_0120
+pub const STATUS_FILE_LOCK_CONFLICT: i32 = -0x3FFF_FFAC // 0xC000_0054
+
+/// Generic file access and flag constants shared across backup/scatter/metadata/mailslot.
+pub const GENERIC_ALL: u32 = 0x1000_0000u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const FILE_READ_DATA: u32 = 0x0000_0001u32
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+pub const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000u32
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
+
+pub const DEFAULT_COMPUTER_NAME: str = "WIN64PORT"
+pub const SYSTEM_DIR: str = r"C:\Windows\System32"
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+
+/// Map `NTSTATUS` to a Win32 error code (subset needed by `kernel32-core`).
+pub fn ntstatus_to_dos_error(status: i32) -> u32 {
+    if status >= 0i32 { return ERROR_SUCCESS }
+    match status {
+        STATUS_ACCESS_VIOLATION => ERROR_NOACCESS
+        STATUS_INVALID_HANDLE => ERROR_INVALID_HANDLE
+        STATUS_INVALID_PARAMETER => ERROR_INVALID_PARAMETER
+        STATUS_END_OF_FILE => ERROR_HANDLE_EOF
+        STATUS_NO_MEMORY => ERROR_NOT_ENOUGH_MEMORY
+        STATUS_CONFLICTING_ADDRESSES => ERROR_INVALID_ADDRESS
+        STATUS_ACCESS_DENIED => ERROR_ACCESS_DENIED
+        STATUS_BUFFER_TOO_SMALL => ERROR_INSUFFICIENT_BUFFER
+        STATUS_OBJECT_TYPE_MISMATCH => ERROR_INVALID_HANDLE
+        STATUS_OBJECT_NAME_INVALID => ERROR_INVALID_NAME
+        STATUS_OBJECT_NAME_NOT_FOUND => ERROR_FILE_NOT_FOUND
+        STATUS_OBJECT_PATH_INVALID => ERROR_BAD_PATHNAME
+        STATUS_OBJECT_PATH_NOT_FOUND => ERROR_PATH_NOT_FOUND
+        STATUS_SHARING_VIOLATION => ERROR_SHARING_VIOLATION
+        STATUS_FILE_LOCK_CONFLICT => ERROR_LOCK_VIOLATION
+        STATUS_PRIVILEGE_NOT_HELD => ERROR_PRIVILEGE_NOT_HELD
+        STATUS_DISK_FULL => ERROR_DISK_FULL
+        STATUS_IO_TIMEOUT => ERROR_SEM_TIMEOUT
+        STATUS_NOT_SUPPORTED => ERROR_NOT_SUPPORTED
+        STATUS_NOT_IMPLEMENTED => ERROR_INVALID_FUNCTION
+        STATUS_CANCELLED => ERROR_OPERATION_ABORTED
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+/// Map a Win32 error code back to `NTSTATUS` for `OVERLAPPED.Internal`.
+pub fn win32_to_ntstatus(code: u32) -> i32 {
+    match code {
+        ERROR_SUCCESS => STATUS_SUCCESS
+        ERROR_NOACCESS => STATUS_ACCESS_VIOLATION
+        ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE
+        ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER
+        ERROR_HANDLE_EOF => STATUS_END_OF_FILE
+        ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY
+        ERROR_OUTOFMEMORY => STATUS_NO_MEMORY
+        ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED
+        ERROR_INSUFFICIENT_BUFFER => STATUS_BUFFER_TOO_SMALL
+        ERROR_SHARING_VIOLATION => STATUS_SHARING_VIOLATION
+        ERROR_LOCK_VIOLATION => STATUS_FILE_LOCK_CONFLICT
+        ERROR_DISK_FULL => STATUS_DISK_FULL
+        ERROR_SEM_TIMEOUT => STATUS_IO_TIMEOUT
+        ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED
+        ERROR_OPERATION_ABORTED => STATUS_CANCELLED
+        ERROR_IO_PENDING => STATUS_PENDING
+        _ => STATUS_UNSUCCESSFUL
+    }
+}
+
+/// Exported data symbol descriptor (empty for `win32_kernel32_core`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+/// Return exported `DataPtr` symbols (empty — `kernel32-core` has zero `DataPtr`s).
+pub fn data_exports(_state: Kernel32CoreState) -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Static `.Forward` entry installed on `kernel32.dll`.
+@derive(Eq, Show)
+pub struct ForwardSpec {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+// ---------------------------------------------------------------------------
+// Host service types and contract (`Kernel32CoreHost`)
+// ---------------------------------------------------------------------------
+
+/// Three-way lookup outcome distinguishing an unavailable host from a definite miss.
+@derive(Copy, Eq, Show)
+pub enum HostLookup<T> {
+    Found(T)
+    NotFound
+    Unavailable
+}
+
+/// Metadata for an open guest file handle inspected by backup/scatter/metadata APIs.
+@derive(Copy, Eq, Show)
+pub struct DiskFileInfo {
+    /// Stable unique identity of the underlying open file object (preserved across duplicates).
+    pub object_id: u64
+    /// `true` iff this handle is a `FileKind::Disk` regular handle.
+    pub is_disk: bool
+    /// `true` iff the underlying metadata describes a regular file (not directory/FIFO/socket).
+    pub is_regular_file: bool
+    /// `true` iff the handle owns a local host path with sharing metadata (eligible for backup).
+    pub is_local_owned_shared: bool
+    /// `true` iff the Win32 path is a UNC path.
+    pub is_unc: bool
+    /// `true` iff the file resides on a protected native system path.
+    pub is_protected_native: bool
+    /// `true` iff opened with append-only semantics.
+    pub is_append: bool
+    /// Hard-link count (`st_nlink`).
+    pub nlink: u64
+    /// Current file byte length.
+    pub len: u64
+    /// Win32 granted access mask.
+    pub access: u32
+    /// Win32 `CreateFile` flags (`FILE_FLAG_*`).
+    pub flags: u32
+}
+
+/// Snapshot of a guest heap returned by `Kernel32CoreHost.snapshot_heap`.
+@derive(Eq, Show)
+pub enum HeapSnapshot {
+    Process {
+        pub allocated: u64
+        pub committed: u64
+    }
+    Private {
+        pub identity_id: u64
+        pub allocated: u64
+        pub committed: u64
+        pub reserved: u64
+        pub max_reserve: u64
+        /// Live `(address, user_bytes)` pairs sorted ascending by `(address, user_bytes)`.
+        pub blocks: Vec<(u64, u64)>
+    }
+}
+
+/// Reserved/committed guest VM buffer returned for `HeapUsage` entry chains.
+@derive(Copy, Eq, Show)
+pub struct UsageBufferAlloc {
+    pub base: u64
+    pub reserved_size: u64
+    pub committed_size: u64
+    pub host_managed: bool
+}
+
+/// Validation result for a candidate `RtlInstallFunctionTableCallback` entry point.
+@derive(Copy, Eq, Show)
+pub enum CallbackValidation {
+    Rejected
+    GuestCode
+    GuestPeCode
+}
+
+/// Result of calling the host `install_function_table_callback` hook.
+@derive(Copy, Eq, Show)
+pub enum CallbackInstallResult {
+    Installed
+    Rejected
+    Unavailable
+}
+
+/// Result of a barrier address wait hook.
+@derive(Copy, Eq, Show)
+pub enum WaitAddrResult {
+    Woke
+    Terminated
+    Unavailable
+}
+
+/// Local timezone probe at a given Unix timestamp (seconds since 1970-01-01 UTC).
+@derive(Eq, Show)
+pub struct LocalTimeProbe {
+    pub isdst: bool
+    pub gmtoff: i64
+    pub year: i64
+    pub abbrev: str
+}
+
+/// Registry value returned by `Kernel32CoreHost.reg_query_value`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Optional host hooks connecting `win32_kernel32_core` to `port-runner`.
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Kernel32CoreHost default Kernel32CoreHost.Unavailable {
+    // Guest memory probing & thread/process identity
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u32
+    fn is_terminate_requested() -> bool
+    fn computer_name() -> str
+    fn get_acp() -> u32
+    fn num_cpus() -> u32
+    fn session_id() -> Option<u32>
+
+    // Security privileges (Win32 LUID low part, e.g. 12 = SeSystemtime, 28 = SeManageVolume, 34 = SeTimeZone)
+    fn require_privilege(luid: u32) -> u32
+    fn has_systemtime_privilege() -> bool
+
+    // Open disk file I/O (backup, scatter/gather, metadata)
+    fn disk_file_info(handle: u64) -> Result<DiskFileInfo, u32>
+    fn disk_file_validate_write(handle: u64) -> u32
+    fn disk_file_enable_nocache(handle: u64) -> u32
+    fn disk_file_read_at(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>, u32>
+    fn disk_file_write_at(handle: u64, offset: u64, data: [u8]) -> Result<u64, u32>
+    fn disk_file_set_len(handle: u64, new_len: u64) -> u32
+    fn complete_overlapped(handle: u64, ov_va: u64, status: i32, bytes: u64, skip_on_success: bool)
+    fn file_has_completion_sink(handle: u64) -> bool
+    fn queue_io_apc(tid: u32, callback: u64, win32_err: u32, bytes: u32, ov_va: u64)
+    fn set_overlapped_event(ov_va: u64)
+    fn reset_overlapped_event(ov_va: u64)
+
+    // Handles, semaphores, registry, and object directory
+    fn alloc_object_handle(inherit: bool) -> u64
+    fn close_object_handle(handle: u64) -> bool
+    fn duplicate_handle_close_source(handle: u64) -> u64
+    fn handle_identity(handle: u64) -> Option<u64>
+    fn create_semaphore(initial: i32, maximum: i32) -> Option<(u64, u64)>
+    fn open_directory_object(path: str, access: u32) -> Result<(u64, u64), i32>
+    fn reg_open_current_user(access: u32) -> Result<u64, u32>
+    fn reg_close_key(key: u64) -> u32
+    fn guest_registry_bytes() -> u64
+    fn reg_open_subkey(root: u64, subkey: str) -> Result<u64, u32>
+    fn reg_query_value(key: u64, name: str) -> Result<RegValue, u32>
+    fn reg_enum_subkey(key: u64, index: u32) -> Result<str, u32>
+    fn reg_load_mui_string(key: u64, name: str, dir: str) -> Option<str>
+    fn on_appcompat_flush()
+
+    // Heap hooks (`HeapExtend`, `HeapUsage`)
+    fn process_heap() -> u64
+    fn rtl_extend_heap(handle: u64, flags: u32, base: u64, size: u64) -> i32
+    fn snapshot_heap(handle: u64, lock_flags: u32) -> Result<HeapSnapshot, i32>
+    fn alloc_usage_buffer(committed: u64, reserved: u64) -> Option<UsageBufferAlloc>
+    fn free_usage_buffer(alloc: UsageBufferAlloc)
+
+    // Sync & unwind hooks
+    fn wait_addr_u64(addr: u64, expected: u64) -> WaitAddrResult
+    fn wait_addr_u64_hi32(addr: u64, expected_hi: u32) -> WaitAddrResult
+    fn wake_all_addr(addr: u64)
+    fn raise_exception(code: u32)
+    fn initialize_critical_section(cs_va: u64) -> bool
+    fn delete_critical_section(cs_va: u64) -> bool
+    fn validate_guest_callback(cb_va: u64) -> CallbackValidation
+    fn install_function_table_callback(
+        table_id: u64,
+        base: u64,
+        len: u32,
+        cb_va: u64,
+        ctx_va: u64,
+        guest_image_backed: bool,
+    ) -> CallbackInstallResult
+
+    // Clocks, time zones, and locale formatting
+    fn monotonic_ms() -> u64
+    fn continuous_time_100ns() -> Option<u64>
+    fn unbiased_time_100ns() -> Option<u64>
+    fn now_filetime() -> u64
+    fn probe_local(unix_secs: i64) -> LocalTimeProbe
+    fn host_windows_tz_key() -> Option<str>
+    fn tzres_string(resource_id: u16) -> Option<str>
+    fn on_invalidate_tz_cache()
+    fn query_process_times(handle: u64) -> Result<(u64, u64, u64, u64), i32>
+    fn idle_processor_cycles() -> Option<Vec<u64>>
+    fn resolve_lcid(lcid: u32) -> HostLookup<u32>
+    fn locale_info_str(lcid: u32, lctype: u32) -> HostLookup<str>
+    fn decode_ansi(cp: u32, bytes: [u8]) -> HostLookup<str>
+    fn encode_ansi(cp: u32, text: str) -> HostLookup<Vec<u8>>
+}
+
+/// Default fail-closed `Kernel32CoreHost` implementation.
+pub layer Kernel32CoreHost.Unavailable: Kernel32CoreHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn current_process_id() -> u32 { 1u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn is_terminate_requested() -> bool { false }
+    fn computer_name() -> str { DEFAULT_COMPUTER_NAME }
+    fn get_acp() -> u32 { win32_rt_base.CP_UTF8 }
+    fn num_cpus() -> u32 { 1u32 }
+    fn session_id() -> Option<u32> { .None }
+
+    fn require_privilege(_luid: u32) -> u32 { ERROR_PRIVILEGE_NOT_HELD }
+    fn has_systemtime_privilege() -> bool { false }
+
+    fn disk_file_info(_handle: u64) -> Result<DiskFileInfo, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn disk_file_validate_write(_handle: u64) -> u32 { ERROR_ACCESS_DENIED }
+    fn disk_file_enable_nocache(_handle: u64) -> u32 { ERROR_SUCCESS }
+    fn disk_file_read_at(_handle: u64, _offset: u64, _len: u64) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn disk_file_write_at(_handle: u64, _offset: u64, _data: [u8]) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn disk_file_set_len(_handle: u64, _new_len: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn complete_overlapped(_h: u64, _ov: u64, _st: i32, _bytes: u64, _skip: bool) {}
+    fn file_has_completion_sink(_handle: u64) -> bool { false }
+    fn queue_io_apc(_tid: u32, _cb: u64, _err: u32, _bytes: u32, _ov: u64) {}
+    fn set_overlapped_event(_ov_va: u64) {}
+    fn reset_overlapped_event(_ov_va: u64) {}
+
+    fn alloc_object_handle(_inherit: bool) -> u64 { 0u64 }
+    fn close_object_handle(_handle: u64) -> bool { false }
+    fn duplicate_handle_close_source(_handle: u64) -> u64 { INVALID_HANDLE_VALUE }
+    fn handle_identity(_handle: u64) -> Option<u64> { .None }
+    fn create_semaphore(_initial: i32, _maximum: i32) -> Option<(u64, u64)> { .None }
+    fn open_directory_object(_path: str, _access: u32) -> Result<(u64, u64), i32> {
+        .Err(STATUS_NOT_SUPPORTED)
+    }
+    fn reg_open_current_user(_access: u32) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn reg_close_key(_key: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn guest_registry_bytes() -> u64 { 0u64 }
+    fn reg_open_subkey(_root: u64, _subkey: str) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_query_value(_key: u64, _name: str) -> Result<RegValue, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_enum_subkey(_key: u64, _index: u32) -> Result<str, u32> { .Err(ERROR_NO_MORE_ITEMS) }
+    fn reg_load_mui_string(_key: u64, _name: str, _dir: str) -> Option<str> { .None }
+    fn on_appcompat_flush() {}
+
+    fn process_heap() -> u64 { 0u64 }
+    fn rtl_extend_heap(_h: u64, _flags: u32, _base: u64, _size: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn snapshot_heap(_h: u64, _lock_flags: u32) -> Result<HeapSnapshot, i32> {
+        .Err(STATUS_NOT_SUPPORTED)
+    }
+    fn alloc_usage_buffer(_committed: u64, _reserved: u64) -> Option<UsageBufferAlloc> { .None }
+    fn free_usage_buffer(_alloc: UsageBufferAlloc) {}
+
+    fn wait_addr_u64(_addr: u64, _expected: u64) -> WaitAddrResult { .Unavailable }
+    fn wait_addr_u64_hi32(_addr: u64, _expected_hi: u32) -> WaitAddrResult { .Unavailable }
+    fn wake_all_addr(_addr: u64) {}
+    fn raise_exception(_code: u32) {}
+    fn initialize_critical_section(_cs_va: u64) -> bool { false }
+    fn delete_critical_section(_cs_va: u64) -> bool { false }
+    fn validate_guest_callback(_cb_va: u64) -> CallbackValidation { .Rejected }
+    fn install_function_table_callback(
+        _tid: u64, _base: u64, _len: u32, _cb: u64, _ctx: u64, _pe: bool,
+    ) -> CallbackInstallResult { .Unavailable }
+
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn continuous_time_100ns() -> Option<u64> { .None }
+    fn unbiased_time_100ns() -> Option<u64> { .None }
+    fn now_filetime() -> u64 { win32_abi_core.unix_to_filetime(0i64, 0i64) }
+    fn probe_local(unix_secs: i64) -> LocalTimeProbe {
+        let days = div_euclid_i64(unix_secs, 86_400i64)
+        let ymd = civil_from_days(days)
+        LocalTimeProbe { isdst: false, gmtoff: 0i64, year: ymd.0, abbrev: "UTC" }
+    }
+    fn host_windows_tz_key() -> Option<str> { .None }
+    fn tzres_string(_resource_id: u16) -> Option<str> { .None }
+    fn on_invalidate_tz_cache() {}
+    fn query_process_times(_handle: u64) -> Result<(u64, u64, u64, u64), i32> {
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn idle_processor_cycles() -> Option<Vec<u64>> { .None }
+    fn resolve_lcid(_lcid: u32) -> HostLookup<u32> { .Unavailable }
+    fn locale_info_str(_lcid: u32, _lctype: u32) -> HostLookup<str> { .Unavailable }
+    fn decode_ansi(_cp: u32, _bytes: [u8]) -> HostLookup<str> { .Unavailable }
+    fn encode_ansi(_cp: u32, _text: str) -> HostLookup<Vec<u8>> { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument carrier & unaligned-safe guest memory helpers
+// ---------------------------------------------------------------------------
+
+/// Win64 integer call arguments (`rcx`, `rdx`, `r8`, `r9`, plus `rsp` for stack args).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    guest_rd_u64_raw(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { (v & 0xFFFF_FFFFu64).to_u32().cast_signed() }
+pub fn bool_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn status_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+    WIN32_FALSE
+}
+
+pub fn checked_va_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    (try port_bytes.checked_add_u64(addr, len)).is_ok()
+}
+
+pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let .Ok(a_end) = (try port_bytes.checked_add_u64(a, a_len)) else { return true }
+    let .Ok(b_end) = (try port_bytes.checked_add_u64(b, b_len)) else { return true }
+    a < b_end && b < a_end
+}
+
+pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32CoreHost } {
+    if !checked_va_span(addr, len) { return false }
+    if len == 0u64 { return true }
+    Kernel32CoreHost.is_accessible(addr, len, write)
+}
+
+pub fn guest_rd_u64_raw(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 8u64) { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 1u64, false) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.rd_u8(addr)) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 2u64, false) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.rd_u16(addr)) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 4u64, false) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.rd_u32(addr)) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 8u64, false) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.rd_u64(addr)) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 2u64, true) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.wr_u16(addr, v)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 4u64, true) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.wr_u32(addr, v)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if !guest_accessible(addr, 8u64, true) { return .Err(ERROR_NOACCESS) }
+    match (try port_guest_mem.wr_u64(addr, v)) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(ERROR_NOACCESS)
+    }
+}
+
+pub fn guest_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if len == 0u64 { return .Ok(Vec.new()) }
+    if !guest_accessible(addr, len, false) { return .Err(ERROR_NOACCESS) }
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        b.push_byte(0u8)
+    }
+    let out = std.bytes.Bytes.into_vec(move b)
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
+        return .Err(ERROR_NOACCESS)
+    }
+    .Ok(move out)
+}
+
+pub fn guest_write_bytes(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if !guest_accessible(addr, data.len(), true) { return .Err(ERROR_NOACCESS) }
+    if (try port_guest_mem.write_from(addr, data)).is_err() {
+        return .Err(ERROR_NOACCESS)
+    }
+    .Ok(())
+}
+
+/// Read a NUL-terminated ASCII/ANSI byte sequence capped at `limit` bytes (excluding NUL).
+pub fn guest_read_ansi_bytes(addr: u64, limit: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..limit {
+        let .Ok(p) = (try port_bytes.checked_add_u64(addr, i)) else { return .Err(ERROR_NOACCESS) }
+        let ch = match guest_rd_u8(p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if ch == 0u8 { return .Ok(std.bytes.Bytes.into_vec(move out)) }
+        out.push_byte(ch)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Read a NUL-terminated UTF-16LE code-unit slice capped at `limit` units (excluding NUL).
+pub fn guest_read_wide_units(addr: u64, limit: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..limit {
+        let .Ok(p) = (try port_bytes.checked_add_u64(addr, i * 2u64)) else { return .Err(ERROR_NOACCESS) }
+        let u = match guest_rd_u16(p) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+/// Decode UTF-16LE units strictly to UTF-8 (rejects unpaired surrogates).
+pub fn utf16_units_to_str_strict(units: [u16]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        let cp: u32 = if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i >= n { return .None }
+            let lo = units[i].to_u32()
+            if lo < 0xDC00u32 || lo > 0xDFFFu32 { return .None }
+            i += 1u64
+            0x1_0000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            return .None
+        } else {
+            u
+        }
+        push_utf8_cp(mut b, cp)
+    }
+    (try b.to_str()).ok()
+}
+
+/// Decode UTF-16LE units to UTF-8, replacing unpaired surrogates with U+FFFD.
+pub fn utf16_units_to_str_lossy(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        let cp: u32 = if u >= 0xD800u32 && u <= 0xDBFFu32 && i < n {
+            let lo = units[i].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 1u64
+                0x1_0000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            0xFFFDu32
+        } else {
+            u
+        }
+        push_utf8_cp(mut b, cp)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte((cp & 0x7Fu32).to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v)
+}
+
+pub fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+pub fn push_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+pub fn rd_u16_le(data: [u8], off: u64) -> u16 {
+    if off + 2u64 > data.len() { return 0u16 }
+    (data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32)).to_u16()
+}
+
+pub fn rd_u32_le(data: [u8], off: u64) -> u32 {
+    if off + 4u64 > data.len() { return 0u32 }
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn rd_u64_le(data: [u8], off: u64) -> u64 {
+    if off + 8u64 > data.len() { return 0u64 }
+    rd_u32_le(data, off).to_u64() | (rd_u32_le(data, off + 4u64).to_u64() << 32u32)
+}
+
+pub fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { q - 1i64 } else { q + 1i64 }
+    } else {
+        q
+    }
+}
+
+pub fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { r + b } else { r - b }
+    } else {
+        r
+    }
+}
+
+/// Truncated division toward -infinity for `u64` / `i64` used in `SYSTEMTIME` dates.
+pub fn div_trunc_floor_i64(a: i64, b: i64) -> i64 {
+    div_euclid_i64(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structs & owned aggregate `Kernel32CoreState`
+// ---------------------------------------------------------------------------
+
+/// Active `BackupRead` / `BackupWrite` context stream.
+pub struct BackupStream {
+    pub file_object_id: u64
+    pub size: u64
+    pub position: u64
+    pub closed: bool
+    pub writing: bool
+    pub header: Vec<u8>
+}
+
+/// Pending asynchronous mailslot read request.
+@derive(Copy, Eq, Show)
+pub struct MailReadRequest {
+    pub handle: u64
+    pub tid: u32
+    pub output_va: u64
+    pub capacity: u32
+    pub has_deadline: bool
+    pub deadline_ms: u64
+    pub ov_va: u64
+    pub has_apc: bool
+    pub apc_callback: u64
+}
+
+/// Process-local mailslot object state.
+pub struct MailSlot {
+    pub id: u64
+    pub name: str
+    pub max_size: u32
+    pub timeout: u32
+    pub messages: Vec<Vec<u8>>
+    pub readers: Vec<MailReadRequest>
+    pub closed: bool
+    pub reader_refs: u64
+    pub writers: u64
+    pub shared: bool
+}
+
+/// Underlying kernel object owned by `Kernel32CoreState` (refcounted across duplicates).
+pub enum LocalKernelObj {
+    Socket { pub context: u32 }
+    Boundary { pub name: Vec<u16> }
+    MailslotEndpoint { pub slot_id: u64, pub reader: bool }
+}
+
+/// One refcounted object table slot.
+pub struct LocalObjSlot {
+    pub refs: u64
+    pub host_allocated: bool
+    pub obj: LocalKernelObj
+}
+
+/// One open handle referencing a `LocalObjSlot`.
+@derive(Copy, Eq, Show)
+pub struct LocalHandleEntry {
+    pub obj_id: u64
+    pub flags: u32
+}
+
+/// Semaphore allocated by `MakeCriticalSectionGlobal` for a guest `CRITICAL_SECTION`.
+@derive(Copy, Eq, Show)
+pub struct OwnedGlobalSemaphore {
+    pub handle: u64
+    pub identity: u64
+}
+
+/// Cached `BaseGetNamedObjectDirectory` borrowed directory handle.
+@derive(Copy, Eq, Show)
+pub struct CachedNamedRoot {
+    pub session: u32
+    pub handle: u64
+    pub identity: u64
+}
+
+/// Active `HeapUsage` entry-buffer session keyed by `alloc.base`.
+pub struct HeapUsageSession {
+    pub cookie: u64
+    pub heap_identity: u64
+    pub alloc: UsageBufferAlloc
+    pub blocks: Vec<(u64, u64)>
+}
+
+/// Registered dynamic unwind callback table entry (`RtlInstallFunctionTableCallback`).
+@derive(Copy, Eq, Show)
+pub struct DynCallbackTable {
+    pub table_id: u64
+    pub base: u64
+    pub len: u32
+    pub callback: u64
+    pub context: u64
+    pub guest_image_backed: bool
+}
+
+/// Owned, global-free runtime state for `win32_kernel32_core`.
+pub struct Kernel32CoreState {
+    pub destroyed: bool
+    pub next_local_handle: u32
+    pub next_obj_id: u64
+    pub next_backup_id: u32
+    pub next_slot_id: u64
+    pub next_usage_cookie: u64
+    pub local_handles: Map<u64, LocalHandleEntry>
+    pub local_objects: Map<u64, LocalObjSlot>
+    pub backup_streams: Map<u64, BackupStream>
+    pub mailslots: Map<u64, MailSlot>
+    pub mailslot_by_name: Map<str, u64>
+    pub global_semaphores: Map<u64, OwnedGlobalSemaphore>
+    pub profile_root: u64
+    pub appcompat_epoch: u64
+    pub tz_cache_epoch: u64
+    pub named_root: Option<CachedNamedRoot>
+    pub usage_sessions: Map<u64, HeapUsageSession>
+    pub dyn_callbacks: Vec<DynCallbackTable>
+}
+
+/// Create a fresh, empty `Kernel32CoreState` (infallible, zero host allocation).
+pub fn Kernel32CoreState.new() -> Kernel32CoreState {
+    Kernel32CoreState {
+        destroyed: false
+        next_local_handle: LOCAL_HANDLE_BASE
+        next_obj_id: 1u64
+        next_backup_id: 1u32
+        next_slot_id: 1u64
+        next_usage_cookie: 1u64
+        local_handles: Map.new()
+        local_objects: Map.new()
+        backup_streams: Map.new()
+        mailslots: Map.new()
+        mailslot_by_name: Map.new()
+        global_semaphores: Map.new()
+        profile_root: 0u64
+        appcompat_epoch: 0u64
+        tz_cache_epoch: 0u64
+        named_root: .None
+        usage_sessions: Map.new()
+        dyn_callbacks: Vec.new()
+    }
+}
+
+/// Package-level constructor alias for `Kernel32CoreState.new()`.
+pub fn new() -> Kernel32CoreState {
+    Kernel32CoreState.new()
+}
+
+/// Idempotently release all owned state and any fallback `port_guest_mem` VM
+/// allocations belonging to active `HeapUsage` sessions.
+pub fn Kernel32CoreState.destroy(
+    mut state: Kernel32CoreState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    let session_keys: Vec<u64> = Vec.new()
+    for k in state.usage_sessions.keys_view() {
+        session_keys.push(k)
+    }
+    for k in session_keys {
+        if state.usage_sessions.remove(k) is .Some(sess) {
+            if !sess.alloc.host_managed && sess.alloc.base != 0u64 && sess.alloc.reserved_size != 0u64 {
+                let _ = (try port_guest_mem.vm_free(sess.alloc.base, sess.alloc.reserved_size)).is_ok()
+            }
+        }
+    }
+    state.local_handles = Map.new()
+    state.local_objects = Map.new()
+    state.backup_streams = Map.new()
+    state.mailslots = Map.new()
+    state.mailslot_by_name = Map.new()
+    state.global_semaphores = Map.new()
+    state.profile_root = 0u64
+    state.named_root = .None
+    state.usage_sessions = Map.new()
+    state.dyn_callbacks = Vec.new()
+}
+
+/// Host-aware teardown that also returns host-managed `HeapUsage` buffers and
+/// closes any pinned `profile_root` / global semaphore / host-backed handles.
+pub fn Kernel32CoreState.destroy_with_host(
+    mut state: Kernel32CoreState,
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if state.destroyed { return }
+    let session_keys: Vec<u64> = Vec.new()
+    for k in state.usage_sessions.keys_view() {
+        session_keys.push(k)
+    }
+    for k in session_keys {
+        if state.usage_sessions.remove(k) is .Some(sess) {
+            release_usage_buffer(sess.alloc)
+        }
+    }
+    if state.profile_root != 0u64 {
+        let _ = Kernel32CoreHost.reg_close_key(state.profile_root)
+        state.profile_root = 0u64
+    }
+    let sem_keys: Vec<u64> = Vec.new()
+    for k in state.global_semaphores.keys_view() {
+        sem_keys.push(k)
+    }
+    for k in sem_keys {
+        if state.global_semaphores.remove(k) is .Some(owned) {
+            if Kernel32CoreHost.handle_identity(owned.handle) == .Some(owned.identity) {
+                let _ = Kernel32CoreHost.close_object_handle(owned.handle)
+            }
+        }
+    }
+    state.destroy()
+}
+
+// ---------------------------------------------------------------------------
+// Dense `0x00`-top-byte local handle table (host-allocated when wired)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn next_dense_handle(mut state: Kernel32CoreState) -> u64 {
+    let raw = state.next_local_handle
+    state.next_local_handle = raw + LOCAL_HANDLE_STRIDE
+    if state.next_local_handle < LOCAL_HANDLE_BASE {
+        state.next_local_handle = LOCAL_HANDLE_BASE
+    }
+    raw.to_u64()
+}
+
+pub fn alloc_local_object(
+    mut state: Kernel32CoreState,
+    flags: u32,
+    move obj: LocalKernelObj,
+) -> u64 needs { Kernel32CoreHost } {
+    let inherit = (flags & 1u32) != 0u32
+    let host_h = Kernel32CoreHost.alloc_object_handle(inherit)
+    let host_allocated = host_h != 0u64
+    let handle = if host_allocated { host_h } else { next_dense_handle(mut state) }
+    let obj_id = state.next_obj_id
+    state.next_obj_id += 1u64
+    state.local_objects.insert(obj_id, LocalObjSlot { refs: 1u64, host_allocated, obj: move obj })
+    state.local_handles.insert(handle, LocalHandleEntry { obj_id, flags: flags & 3u32 })
+    handle
+}
+
+/// Return `true` iff `handle` is currently tracked as a `Kernel32CoreState` object.
+pub fn is_local_handle(state: Kernel32CoreState, handle: u64) -> bool {
+    state.local_handles.contains(handle)
+}
+
+/// Duplicate a local handle, incrementing the underlying object's refcount.
+pub fn duplicate_local_handle(
+    mut state: Kernel32CoreState,
+    src: u64,
+    close_source: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let .Some(entry) = state.local_handles.lookup(src) else { return .None }
+    let .Some(slot) = state.local_objects.remove(entry.obj_id) else { return .None }
+    let s = move slot
+    s.refs += 1u64
+    let is_host = s.host_allocated
+    if s.obj is .MailslotEndpoint { slot_id, reader } {
+        mailslot_on_ref_added(mut state, slot_id, reader)
+    }
+    state.local_objects.insert(entry.obj_id, move s)
+    let dst = if is_host && close_source {
+        let h = Kernel32CoreHost.duplicate_handle_close_source(src)
+        if h == INVALID_HANDLE_VALUE || h == 0u64 {
+            let _ = close_local_obj_ref(mut state, entry.obj_id)
+            return .None
+        }
+        h
+    } else if is_host {
+        let h = Kernel32CoreHost.alloc_object_handle((entry.flags & 1u32) != 0u32)
+        if h == 0u64 { next_dense_handle(mut state) } else { h }
+    } else {
+        next_dense_handle(mut state)
+    }
+    state.local_handles.insert(dst, LocalHandleEntry { obj_id: entry.obj_id, flags: entry.flags })
+    if close_source {
+        let _ = state.local_handles.remove(src)
+        let _ = close_local_obj_ref(mut state, entry.obj_id)
+    }
+    .Some(dst)
+}
+
+priv fn close_local_obj_ref(
+    mut state: Kernel32CoreState,
+    obj_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let .Some(slot) = state.local_objects.remove(obj_id) else { return false }
+    let s = move slot
+    if s.refs > 1u64 {
+        s.refs -= 1u64
+        if s.obj is .MailslotEndpoint { slot_id, reader } {
+            mailslot_on_ref_removed(mut state, slot_id, reader)
+        }
+        state.local_objects.insert(obj_id, move s)
+        return true
+    }
+    if s.obj is .MailslotEndpoint { slot_id, reader } {
+        mailslot_on_ref_removed(mut state, slot_id, reader)
+    }
+    true
+}
+
+/// Close a handle tracked by `Kernel32CoreState`. Returns `true` if owned and closed.
+pub fn close_local_handle(
+    mut state: Kernel32CoreState,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let .Some(entry) = state.local_handles.remove(handle) else { return false }
+    let host_owned = match state.local_objects.get_view(entry.obj_id) {
+        .Some(v) => v.host_allocated
+        .None => false
+    }
+    let ok = close_local_obj_ref(mut state, entry.obj_id)
+    if host_owned {
+        let _ = Kernel32CoreHost.close_object_handle(handle)
+    }
+    ok
+}
+
+/// Return the stored UTF-16 name of a `CreateBoundaryDescriptor{A,W}` handle, if owned.
+pub fn get_boundary_name(state: Kernel32CoreState, handle: u64) -> Option<Vec<u16>> {
+    let .Some(entry) = state.local_handles.lookup(handle) else { return .None }
+    let .Some(slot) = state.local_objects.get_view(entry.obj_id) else { return .None }
+    match slot.obj {
+        .Boundary { name } => .Some(name.clone())
+        _ => .None
+    }
+}

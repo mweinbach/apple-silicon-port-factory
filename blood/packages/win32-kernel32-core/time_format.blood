@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/string/datetime.rs and
+// crates/win32-rt/src/kernel32/time.rs.
+// Date and time pictures adapted from Wine 12.0-rc2 dlls/kernelbase/locale.c
+// and tools/make_unicode.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert,
+// 2000 Julio Cesar Gazquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2000, 2002, 2019 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `GetTimeFormatA` picture tokenizer, formatter, and ANSI encoder.
+namespace win32_kernel32_core
+
+priv const TIME_NOMINUTESORSECONDS: u32 = 0x0000_0001u32
+priv const TIME_NOSECONDS: u32 = 0x0000_0002u32
+priv const TIME_NOTIMEMARKER: u32 = 0x0000_0004u32
+priv const TIME_FORCE24HOURFORMAT: u32 = 0x0000_0008u32
+priv const LOCALE_NOUSEROVERRIDE: u32 = 0x8000_0000u32
+priv const LOCALE_USE_CP_ACP: u32 = 0x4000_0000u32
+priv const LOCALE_STIMEFORMAT: u32 = 0x0000_1003u32
+priv const LOCALE_S1159: u32 = 0x0000_0028u32
+priv const LOCALE_S2359: u32 = 0x0000_0029u32
+priv const LOCALE_IDEFAULTANSICODEPAGE: u32 = 0x0000_1004u32
+priv const TIME_VALID_FLAGS: u32 = LOCALE_NOUSEROVERRIDE | LOCALE_USE_CP_ACP | 0xFu32
+
+priv fn str_to_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            out.push(((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32))
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            out.push(((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32))
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            let b3 = s.byte(i + 3u64).to_u32()
+            out.push(((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `GetTimeFormatA` (exact port of `string/datetime.rs` time picture engine)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum TimeToken {
+    Literal { cp: u32, quoted: bool }
+    Field { ch: u32, count: u64 }
+}
+
+priv fn is_time_field_cp(cp: u32) -> bool {
+    cp == 72u32 || cp == 104u32 || cp == 109u32 || cp == 115u32 || cp == 116u32
+}
+
+priv fn tokenize_time_pic(pic: str) -> Vec<TimeToken> {
+    let cps = str_to_codepoints(pic)
+    let out: Vec<TimeToken> = Vec.new()
+    let i: u64 = 0u64
+    let n = cps.len()
+    while i < n {
+        let ch = cps[i]
+        i += 1u64
+        if ch == 39u32 { // '\''
+            while i < n {
+                let lit = cps[i]
+                i += 1u64
+                if lit == 39u32 {
+                    if i < n && cps[i] == 39u32 {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                out.push(.Literal { cp: lit, quoted: true })
+            }
+        } else if is_time_field_cp(ch) {
+            let cnt: u64 = 1u64
+            while i < n && cps[i] == ch {
+                cnt += 1u64
+                i += 1u64
+            }
+            out.push(.Field { ch, count: cnt })
+        } else {
+            out.push(.Literal { cp: ch, quoted: false })
+        }
+    }
+    out
+}
+
+priv fn resolve_time_lcid(lcid: u32) -> Option<u32> needs { Kernel32CoreHost } {
+    match Kernel32CoreHost.resolve_lcid(lcid) {
+        .Found(v) => .Some(v)
+        .NotFound => .None
+        .Unavailable => {
+            if lcid == 0u32 || lcid == 0x007Fu32 || lcid == 0x0400u32 || lcid == 0x0800u32 || lcid == 0x0409u32 {
+                .Some(if lcid == 0x007Fu32 { 0x007Fu32 } else { 0x0409u32 })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn query_time_locale_str(lcid: u32, lctype: u32) -> Option<str> needs { Kernel32CoreHost } {
+    match Kernel32CoreHost.locale_info_str(lcid, lctype) {
+        .Found(s) => .Some(move s)
+        .NotFound => .None
+        .Unavailable => {
+            let base = lctype & (LOCALE_NOUSEROVERRIDE ^ std.u32.MAX)
+            match base {
+                LOCALE_STIMEFORMAT => .Some(if lcid == 0x007Fu32 { "HH:mm:ss" } else { "h:mm:ss tt" })
+                LOCALE_S1159 => .Some("AM")
+                LOCALE_S2359 => .Some("PM")
+                LOCALE_IDEFAULTANSICODEPAGE => .Some("1252")
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn format_time_picture(
+    lcid: u32,
+    flags: u32,
+    st: SysTime,
+    pic: str,
+) -> Result<str, u32> needs { Kernel32CoreHost } {
+    if st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16 || st.ms > 999u16 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let toks = tokenize_time_pic(pic)
+    let out = ""
+    let last_number: u64 = 0u64
+    let skip = false
+    for tok in toks {
+        match tok {
+            .Literal { cp, quoted } => {
+                if !skip || (!quoted && cp == 32u32) {
+                    let b = std.bytes.Bytes.with_capacity(4u64)
+                    push_utf8_cp(mut b, cp)
+                    if (try b.to_str()) is .Ok(ch_s) { out.push(ch_s) }
+                }
+            }
+            .Field { ch, count } => {
+                let omit = if ch == 109u32 {
+                    (flags & TIME_NOMINUTESORSECONDS) != 0u32
+                } else if ch == 115u32 {
+                    (flags & (TIME_NOMINUTESORSECONDS | TIME_NOSECONDS)) != 0u32
+                } else if ch == 116u32 {
+                    (flags & TIME_NOTIMEMARKER) != 0u32
+                } else {
+                    false
+                }
+                if omit {
+                    out = out[0u64..last_number].clone()
+                    skip = true
+                    continue
+                }
+                skip = false
+                if ch == 116u32 {
+                    let field = if st.hour < 12u16 { LOCALE_S1159 } else { LOCALE_S2359 }
+                    let .Some(marker) = query_time_locale_str(lcid, field | (flags & LOCALE_NOUSEROVERRIDE)) else {
+                        return .Err(ERROR_INVALID_PARAMETER)
+                    }
+                    if count == 1u64 {
+                        let mcps = str_to_codepoints(marker)
+                        if !mcps.is_empty() {
+                            let b = std.bytes.Bytes.with_capacity(4u64)
+                            push_utf8_cp(mut b, mcps[0u64])
+                            if (try b.to_str()) is .Ok(ms) { out.push(ms) }
+                        }
+                    } else {
+                        out.push(marker)
+                    }
+                    continue
+                }
+                let val: u16 = if ch == 104u32 && (flags & TIME_FORCE24HOURFORMAT) == 0u32 {
+                    ((st.hour + 11u16) % 12u16) + 1u16
+                } else if ch == 104u32 || ch == 72u32 {
+                    st.hour
+                } else if ch == 109u32 {
+                    st.minute
+                } else if ch == 115u32 {
+                    st.second
+                } else {
+                    return .Err(ERROR_INVALID_FLAGS)
+                }
+                if val < 10u16 && count > 1u64 { out.push("0") }
+                std.text.push_u64(mut out, val.to_u64())
+                last_number = out.len()
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// `GetTimeFormatA`.
+pub fn op_get_time_format_a(
+    lcid: u32,
+    flags: u32,
+    time_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+    cap: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if cap < 0i32 || (cap > 0i32 && out_va == 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(resolved) = resolve_time_lcid(lcid) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & (TIME_VALID_FLAGS ^ std.u32.MAX)) != 0u32 {
+        return fail_bool(ERROR_INVALID_FLAGS)
+    }
+    let ov_flag = flags & LOCALE_NOUSEROVERRIDE
+    if fmt_va != 0u64 && ov_flag != 0u32 {
+        return fail_bool(ERROR_INVALID_FLAGS)
+    }
+    let cp: u32 = if (flags & LOCALE_USE_CP_ACP) != 0u32 {
+        Kernel32CoreHost.get_acp()
+    } else {
+        match query_time_locale_str(resolved, LOCALE_IDEFAULTANSICODEPAGE) {
+            .Some(s) => {
+                let parsed: u64 = std.num.parse_u64(s) catch {
+                    Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                if parsed > 0u64 && parsed <= std.u32.MAX.to_u64() {
+                    parsed.to_u32()
+                } else {
+                    Kernel32CoreHost.get_acp()
+                }
+            }
+            .None => Kernel32CoreHost.get_acp()
+        }
+    }
+    let pic = if fmt_va != 0u64 {
+        let raw = match guest_read_ansi_bytes(fmt_va, MAX_GUEST_STR_LEN) {
+            .Ok(b) => move b
+            .Err(e) => return fail_bool(e)
+        }
+        match Kernel32CoreHost.decode_ansi(cp, raw.view_of()) {
+            .Found(s) => move s
+            .NotFound => return fail_bool(ERROR_NO_UNICODE_TRANSLATION)
+            .Unavailable => std.text.from_utf8_lossy(raw.view_of())
+        }
+    } else {
+        match query_time_locale_str(resolved, LOCALE_STIMEFORMAT | ov_flag) {
+            .Some(s) => move s
+            .None => return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let st = if time_va != 0u64 {
+        match read_guest_systime(time_va) {
+            .Ok(v) => v
+            .Err(e) => return fail_bool(e)
+        }
+    } else {
+        let ft = Kernel32CoreHost.now_filetime()
+        let off = Kernel32CoreHost.probe_local(now_unix()).gmtoff
+        filetime_to_systemtime(add_signed_ticks(ft, off * TICKS_PER_SECOND))
+    }
+    let text = match format_time_picture(resolved, flags, st, pic) {
+        .Ok(s) => move s
+        .Err(e) => return fail_bool(e)
+    }
+    let encoded: Vec<u8> = match Kernel32CoreHost.encode_ansi(cp, text) {
+        .Found(v) => move v
+        .NotFound => return fail_bool(ERROR_NO_UNICODE_TRANSLATION)
+        .Unavailable => std.bytes.of_str(text)
+    }
+    let needed = encoded.len() + 1u64
+    if needed > std.i32.MAX.cast_unsigned().to_u64() {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if cap == 0i32 {
+        return needed.to_i32()
+    }
+    if needed > cap.cast_unsigned().to_u64() {
+        let prefix = (cap - 1i32).cast_unsigned().to_u64()
+        if prefix > 0u64 {
+            let p = encoded.slice(0u64, prefix)
+            let _ = guest_write_bytes(out_va, p.view_of())
+        }
+        let z: [u8; 1] = [0u8]
+        let _ = guest_write_bytes(out_va + prefix, z)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if encoded.len() > 0u64 {
+        if guest_write_bytes(out_va, encoded.view_of()) is .Err(e) { return fail_bool(e) }
+    }
+    let nul: [u8; 1] = [0u8]
+    if guest_write_bytes(out_va + encoded.len(), nul) is .Err(e) { return fail_bool(e) }
+    needed.to_i32()
+}

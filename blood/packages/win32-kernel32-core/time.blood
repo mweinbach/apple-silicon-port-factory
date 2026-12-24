@@ -1,0 +1,1176 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/time.rs,
+// crates/win32-rt/src/kernel32/time/{settings,zones}.rs, and
+// crates/win32-rt/src/kernel32/string/datetime.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/{file,locale,process,sync,thread}.c,
+// dlls/kernelbase/kernelbase.rgs, and dlls/ntdll/unix/system.c.
+// Copyright 1993 John Burton; 1995 Martin von Loewis; 1996-1998 Marcus Meissner;
+// 1998 David Lee Lambert; 2000 Julio Cesar Gazquez; 1996, 1998, 2000, 2002, 2004,
+// 2019 Alexandre Julliard (including CodeWeavers); 2003 Jon Griffiths;
+// 2005 Dmitry Timoshkov; 2008 Jeff Zaroyko.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Missing `kernel32.dll` time, timezone, Dynamic DST, clock control, cycle
+/// counter, and ANSI time formatting exports (`24` concrete exports; the `5`
+/// `time*` multimedia timer entry points are `.Forward`ed to `winmm.dll`).
+namespace win32_kernel32_core
+
+pub const SYSTEM_TIME_INCREMENT: u32 = 156_250u32
+priv const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000u64
+pub const TICKS_PER_SECOND: i64 = 10_000_000i64
+priv const TICKS_PER_MINUTE: i64 = 600_000_000i64
+priv const TICKS_PER_DAY: i64 = 864_000_000_000i64
+priv const DAYS_1601_TO_1970: i64 = 134_774i64
+priv const SYSTEMTIME_SIZE: u64 = 16u64
+priv const TZI_SIZE: u64 = 172u64
+priv const DTZI_SIZE: u64 = 432u64
+priv const REG_TZI_SIZE: u64 = 44u64
+priv const TIME_ZONES_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion\Time Zones"
+
+priv const SE_SYSTEMTIME_PRIVILEGE: u32 = 12u32
+priv const SE_TIME_ZONE_PRIVILEGE: u32 = 34u32
+
+priv const TIME_ZONE_ID_UNKNOWN: u32 = 0u32
+priv const TIME_ZONE_ID_STANDARD: u32 = 1u32
+priv const TIME_ZONE_ID_DAYLIGHT: u32 = 2u32
+priv const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+
+// ---------------------------------------------------------------------------
+// Two's-complement 128-bit signed integer (overflow-free FILETIME + bias math)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct I128 {
+    pub hi: i64
+    pub lo: u64
+}
+
+pub fn I128.from_u64(v: u64) -> I128 { I128 { hi: 0i64, lo: v } }
+pub fn I128.from_i64(v: i64) -> I128 {
+    I128 { hi: if v < 0i64 { -1i64 } else { 0i64 }, lo: v.cast_unsigned() }
+}
+
+@overflow(wrap)
+pub fn I128.neg(a: I128) -> I128 {
+    let lo = (a.lo ^ std.u64.MAX) + 1u64
+    let carry: i64 = if lo == 0u64 { 1i64 } else { 0i64 }
+    I128 { hi: (a.hi ^ -1i64) + carry, lo }
+}
+
+@overflow(wrap)
+pub fn I128.add(a: I128, b: I128) -> I128 {
+    let lo = a.lo + b.lo
+    let carry: i64 = if lo < a.lo { 1i64 } else { 0i64 }
+    I128 { hi: a.hi + b.hi + carry, lo }
+}
+
+pub fn I128.sub(a: I128, b: I128) -> I128 {
+    I128.add(a, I128.neg(b))
+}
+
+@overflow(wrap)
+pub fn u64_mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask = 0xFFFF_FFFFu64
+    let a0 = a & mask
+    let a1 = a >> 32u32
+    let b0 = b & mask
+    let b1 = b >> 32u32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32u32) + (p01 & mask) + (p10 & mask)
+    let lo = (p00 & mask) | (mid << 32u32)
+    let hi = p11 + (p01 >> 32u32) + (p10 >> 32u32) + (mid >> 32u32)
+    (hi, lo)
+}
+
+@overflow(wrap)
+pub fn i128_mul_i64(a: i64, b: i64) -> I128 {
+    let neg = (a < 0i64) != (b < 0i64)
+    let ua = if a < 0i64 { (0u64 - a.cast_unsigned()) } else { a.cast_unsigned() }
+    let ub = if b < 0i64 { (0u64 - b.cast_unsigned()) } else { b.cast_unsigned() }
+    let (hi, lo) = u64_mul_wide(ua, ub)
+    let mag = I128 { hi: hi.cast_signed(), lo }
+    if neg { I128.neg(mag) } else { mag }
+}
+
+pub fn i128_lt(a: I128, b: I128) -> bool {
+    if a.hi != b.hi { a.hi < b.hi } else { a.lo < b.lo }
+}
+
+pub fn i128_to_nonneg_i64(a: I128) -> Option<u64> {
+    if a.hi != 0i64 { return .None }
+    if a.lo > std.i64.MAX.cast_unsigned() { return .None }
+    .Some(a.lo)
+}
+
+/// Exact floor division of signed `I128` by positive `d: u64` (requires quotient fits in `i64`).
+@overflow(wrap)
+pub fn u128_div_u64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let q_hi = hi / d
+    let rem = hi % d
+    let q_lo: u64 = 0u64
+    let i: u32 = 64u32
+    while i > 0u32 {
+        i -= 1u32
+        let bit = (lo >> i) & 1u64
+        let top_set = (rem >> 63u32) != 0u64
+        rem = (rem << 1u32) | bit
+        if top_set || rem >= d {
+            rem = rem - d
+            q_lo = q_lo | (1u64 << i)
+        }
+    }
+    let _ = q_hi
+    (q_lo, rem)
+}
+
+@overflow(wrap)
+pub fn i128_div_euclid_pos(a: I128, d: u64) -> i64 {
+    if a.hi >= 0i64 {
+        let (q, _) = u128_div_u64(a.hi.cast_unsigned(), a.lo, d)
+        return q.cast_signed()
+    }
+    let pos = I128.neg(a)
+    let (q, r) = u128_div_u64(pos.hi.cast_unsigned(), pos.lo, d)
+    if r == 0u64 {
+        (0u64 - q).cast_signed()
+    } else {
+        (0u64 - q - 1u64).cast_signed()
+    }
+}
+
+/// Scale `ticks` (at `freq` Hz) to 100 ns (`10_000_000` Hz) without overflow.
+pub fn cntvct_to_100ns() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 { return 0u64 }
+    let ticks = port_guest_mem.cntvct()
+    let (hi, lo) = u64_mul_wide(ticks, 10_000_000u64)
+    let (q, _) = u128_div_u64(hi, lo, freq)
+    q
+}
+
+// ---------------------------------------------------------------------------
+// Civil calendar & SYSTEMTIME / FILETIME helpers (Howard Hinnant's algorithm)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct SysTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub dow: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub ms: u16 = 0u16
+}
+
+priv fn read_systime_from(data: [u8], off: u64) -> SysTime {
+    SysTime {
+        year: rd_u16_le(data, off)
+        month: rd_u16_le(data, off + 2u64)
+        dow: rd_u16_le(data, off + 4u64)
+        day: rd_u16_le(data, off + 6u64)
+        hour: rd_u16_le(data, off + 8u64)
+        minute: rd_u16_le(data, off + 10u64)
+        second: rd_u16_le(data, off + 12u64)
+        ms: rd_u16_le(data, off + 14u64)
+    }
+}
+
+priv fn push_systime(mut b: std.bytes.Bytes, st: SysTime) {
+    b.push_u16_le(st.year)
+    b.push_u16_le(st.month)
+    b.push_u16_le(st.dow)
+    b.push_u16_le(st.day)
+    b.push_u16_le(st.hour)
+    b.push_u16_le(st.minute)
+    b.push_u16_le(st.second)
+    b.push_u16_le(st.ms)
+}
+
+pub fn read_guest_systime(va: u64) -> Result<SysTime, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let raw = match guest_read_bytes(va, SYSTEMTIME_SIZE) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(read_systime_from(raw.view_of(), 0u64))
+}
+
+priv fn write_guest_systime(va: u64, st: SysTime) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let b = std.bytes.Bytes.with_capacity(SYSTEMTIME_SIZE)
+    push_systime(mut b, st)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    guest_write_bytes(va, raw.view_of())
+}
+
+pub fn days_from_civil(y_in: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2u32 { y_in - 1i64 } else { y_in }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = (m + 9u32) % 12u32
+    let doy = (153i64 * mp.to_i64() + 2i64) / 5i64 + d.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+pub fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u32()
+    let m = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u32()
+    (if m <= 2u32 { y + 1i64 } else { y }, m, d)
+}
+
+pub fn days_in_month(y: i64, m: u32) -> u32 {
+    let (ny, nm) = if m == 12u32 { (y + 1i64, 1u32) } else { (y, m + 1u32) }
+    (days_from_civil(ny, nm, 1u32) - days_from_civil(y, m, 1u32)).to_u32()
+}
+
+pub fn filetime_to_systemtime(ft: u64) -> SysTime {
+    let total_ms = ft / 10_000u64
+    let ms = (total_ms % 1000u64).to_u16()
+    let secs = total_ms / 1000u64
+    let days = secs / 86_400u64
+    let rem = secs % 86_400u64
+    let (y, m, d) = civil_from_days(days.cast_signed() - DAYS_1601_TO_1970)
+    SysTime {
+        year: (y.cast_unsigned() & 0xFFFFu64).to_u16()
+        month: m.to_u16()
+        dow: ((days + 1u64) % 7u64).to_u16()
+        day: d.to_u16()
+        hour: (rem / 3600u64).to_u16()
+        minute: ((rem % 3600u64) / 60u64).to_u16()
+        second: (rem % 60u64).to_u16()
+        ms
+    }
+}
+
+pub fn systemtime_to_filetime(st: SysTime) -> Option<u64> {
+    if st.month < 1u16 || st.month > 12u16
+        || st.day == 0u16
+        || st.day.to_u32() > days_in_month(st.year.to_i64(), st.month.to_u32())
+        || st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16
+        || st.ms > 999u16 || st.year < 1601u16
+    {
+        return .None
+    }
+    let days = (days_from_civil(st.year.to_i64(), st.month.to_u32(), st.day.to_u32()) + DAYS_1601_TO_1970).cast_unsigned()
+    let secs = days * 86_400u64 + st.hour.to_u64() * 3600u64 + st.minute.to_u64() * 60u64 + st.second.to_u64()
+    let .Ok(ms_total) = (try port_bytes.checked_mul_u64(secs, 1000u64)) else { return .None }
+    let .Ok(ms_sum) = (try port_bytes.checked_add_u64(ms_total, st.ms.to_u64())) else { return .None }
+    let .Ok(ticks) = (try port_bytes.checked_mul_u64(ms_sum, 10_000u64)) else { return .None }
+    if ticks <= std.i64.MAX.cast_unsigned() { .Some(ticks) } else { .None }
+}
+
+pub fn now_unix() -> i64 needs { Kernel32CoreHost } {
+    let ft = Kernel32CoreHost.now_filetime()
+    let diff = I128.sub(I128.from_u64(ft), I128.from_u64(EPOCH_DIFF_100NS))
+    i128_div_euclid_pos(diff, TICKS_PER_SECOND.cast_unsigned())
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt / adjustment / DOS / local FILETIME / cycle time exports
+// ---------------------------------------------------------------------------
+
+/// `QueryInterruptTime` and `QueryInterruptTimePrecise`.
+pub fn op_query_interrupt_time(out_va: u64) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if out_va == 0u64 { return }
+    let val = Kernel32CoreHost.continuous_time_100ns() ?? cntvct_to_100ns()
+    let _ = guest_wr_u64(out_va, val)
+}
+
+/// `QueryUnbiasedInterruptTime`.
+pub fn op_query_unbiased_interrupt_time(
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let val = Kernel32CoreHost.unbiased_time_100ns() ?? cntvct_to_100ns()
+    if guest_wr_u64(out_va, val) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `QueryUnbiasedInterruptTimePrecise`.
+pub fn op_query_unbiased_interrupt_time_precise(
+    out_va: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if out_va == 0u64 { return }
+    let val = Kernel32CoreHost.unbiased_time_100ns() ?? cntvct_to_100ns()
+    let _ = guest_wr_u64(out_va, val)
+}
+
+/// `GetSystemTimeAdjustment`.
+pub fn op_get_system_time_adjustment(
+    adj_va: u64,
+    inc_va: u64,
+    dis_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if adj_va == 0u64 || inc_va == 0u64 || dis_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if guest_wr_u32(adj_va, SYSTEM_TIME_INCREMENT) is .Err(e) { return fail_bool(e) }
+    if guest_wr_u32(inc_va, SYSTEM_TIME_INCREMENT) is .Err(e) { return fail_bool(e) }
+    if guest_wr_u32(dis_va, WIN32_TRUE.cast_unsigned()) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `SetSystemTimeAdjustment`.
+pub fn op_set_system_time_adjustment(
+    adjustment: u32,
+    disabled: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if disabled == WIN32_FALSE && adjustment == 0u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let pe = Kernel32CoreHost.require_privilege(SE_SYSTEMTIME_PRIVILEGE)
+    if pe != ERROR_SUCCESS { return fail_bool(pe) }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+/// `DosDateTimeToFileTime` (invalid packed fields return `FALSE` without changing `LastError`).
+pub fn op_dos_date_time_to_file_time(
+    date: u16,
+    time: u16,
+    ft_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if ft_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let st = SysTime {
+        year: (1980u32 + (date.to_u32() >> 9u32)).to_u16()
+        month: ((date.to_u32() >> 5u32) & 15u32).to_u16()
+        dow: 0u16
+        day: (date & 31u16)
+        hour: (time.to_u32() >> 11u32).to_u16()
+        minute: ((time.to_u32() >> 5u32) & 63u32).to_u16()
+        second: (time & 31u16) * 2u16
+        ms: 0u16
+    }
+    let .Some(ticks) = systemtime_to_filetime(st) else { return WIN32_FALSE }
+    if guest_wr_u64(ft_va, ticks) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `FileTimeToDosDateTime`.
+pub fn op_file_time_to_dos_date_time(
+    ft_va: u64,
+    date_va: u64,
+    time_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if ft_va == 0u64 || date_va == 0u64 || time_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let v = match guest_rd_u64(ft_va) {
+        .Ok(x) => x
+        .Err(e) => return fail_bool(e)
+    }
+    let .Ok(rounded) = (try port_bytes.checked_add_u64(v - (v % 10_000u64), 19_999_999u64)) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let st = filetime_to_systemtime(rounded)
+    if st.year < 1980u16 || st.year > 2107u16 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let d = (((st.year - 1980u16).to_u32() << 9u32) | (st.month.to_u32() << 5u32) | st.day.to_u32()).to_u16()
+    let t = ((st.hour.to_u32() << 11u32) | (st.minute.to_u32() << 5u32) | (st.second / 2u16).to_u32()).to_u16()
+    if guest_wr_u16(date_va, d) is .Err(e) { return fail_bool(e) }
+    if guest_wr_u16(time_va, t) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+@overflow(wrap)
+pub fn add_signed_ticks(ticks: u64, delta: i64) -> u64 {
+    ticks + delta.cast_unsigned()
+}
+
+priv fn convert_local_filetime(
+    ft_va: u64,
+    out_va: u64,
+    direction: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if ft_va == 0u64 || out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let ticks = match guest_rd_u64(ft_va) {
+        .Ok(x) => x
+        .Err(e) => return fail_bool(e)
+    }
+    let off = Kernel32CoreHost.probe_local(now_unix()).gmtoff
+    let delta = direction * off * TICKS_PER_SECOND
+    if guest_wr_u64(out_va, add_signed_ticks(ticks, delta)) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `FileTimeToLocalFileTime`.
+pub fn op_file_time_to_local_file_time(
+    ft_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    convert_local_filetime(ft_va, out_va, 1i64)
+}
+
+/// `LocalFileTimeToFileTime`.
+pub fn op_local_file_time_to_file_time(
+    ft_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    convert_local_filetime(ft_va, out_va, -1i64)
+}
+
+/// `GetDaylightFlag`.
+pub fn op_get_daylight_flag() -> i32 needs { Kernel32CoreHost } {
+    if Kernel32CoreHost.probe_local(now_unix()).isdst { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+/// `SetLocalTime` (`local = true`) and `SetSystemTime` (`local = false`).
+pub fn op_set_wall_time(
+    mut state: Kernel32CoreState,
+    st_va: u64,
+    local: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if st_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let st = match read_guest_systime(st_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    let offset = if local { Kernel32CoreHost.probe_local(now_unix()).gmtoff } else { 0i64 }
+    let valid_range = if st.year > 30_827u16 {
+        false
+    } else {
+        match systemtime_to_filetime(st) {
+            .Some(ticks) => {
+                let utc = I128.sub(I128.from_u64(ticks), i128_mul_i64(offset, TICKS_PER_SECOND))
+                i128_to_nonneg_i64(utc).is_some()
+            }
+            .None => false
+        }
+    }
+    let err = if !valid_range {
+        ERROR_INVALID_PARAMETER
+    } else if !Kernel32CoreHost.has_systemtime_privilege() {
+        ERROR_PRIVILEGE_NOT_HELD
+    } else {
+        ERROR_NOT_SUPPORTED
+    }
+    set_last_error(err)
+    if local {
+        state.tz_cache_epoch += 1u64
+        Kernel32CoreHost.on_invalidate_tz_cache()
+    }
+    WIN32_FALSE
+}
+
+/// `QueryProcessCycleTime`.
+pub fn op_query_process_cycle_time(
+    handle: u64,
+    cycles_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if cycles_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let (_, _, kernel, user) = match Kernel32CoreHost.query_process_times(handle) {
+        .Ok(t) => t
+        .Err(st) => return fail_bool(ntstatus_to_dos_error(st))
+    }
+    let sum = (try port_bytes.checked_add_u64(user, kernel)).ok() ?? std.u64.MAX
+    let cycles = (try port_bytes.checked_mul_u64(sum, 100u64)).ok() ?? std.u64.MAX
+    if guest_wr_u64(cycles_va, cycles) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `QueryIdleProcessorCycleTime` (`group = 0`) and `QueryIdleProcessorCycleTimeEx`.
+pub fn op_query_idle_processor_cycle_time_ex(
+    group: u16,
+    size_va: u64,
+    cycles_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if group != 0u16 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let cpus = Kernel32CoreHost.num_cpus()
+    let needed = cpus * 8u32
+    let capacity = match guest_rd_u32(size_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    if capacity == 0u32 {
+        if guest_wr_u32(size_va, needed) is .Err(e) { return fail_bool(e) }
+        return WIN32_TRUE
+    }
+    // Non-zero size with null output leaves both size and LastError untouched.
+    if cycles_va == 0u64 { return WIN32_TRUE }
+    if capacity < needed {
+        if guest_wr_u32(size_va, needed) is .Err(e) { return fail_bool(e) }
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let .Some(sample) = Kernel32CoreHost.idle_processor_cycles() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if sample.len() != cpus.to_u64() {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    for i in 0u64..sample.len() {
+        if guest_wr_u64(cycles_va + i * 8u64, sample[i]) is .Err(e) { return fail_bool(e) }
+    }
+    if guest_wr_u32(size_va, needed) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Time zone info, transition math, registry reader, and zone seeding
+// ---------------------------------------------------------------------------
+
+pub struct ZoneInfo {
+    pub bias: i32
+    pub standard_name: [u16; 32]
+    pub standard_date: SysTime
+    pub standard_bias: i32
+    pub daylight_name: [u16; 32]
+    pub daylight_date: SysTime
+    pub daylight_bias: i32
+}
+
+priv fn zone_info_from_bytes(raw: [u8]) -> ZoneInfo {
+    let sn: [u16; 32] = [0u16; 32]
+    let dn: [u16; 32] = [0u16; 32]
+    for i in 0u64..32u64 {
+        sn[i] = rd_u16_le(raw, 4u64 + i * 2u64)
+        dn[i] = rd_u16_le(raw, 88u64 + i * 2u64)
+    }
+    ZoneInfo {
+        bias: rd_u32_le(raw, 0u64).cast_signed()
+        standard_name: sn
+        standard_date: read_systime_from(raw, 68u64)
+        standard_bias: rd_u32_le(raw, 84u64).cast_signed()
+        daylight_name: dn
+        daylight_date: read_systime_from(raw, 152u64)
+        daylight_bias: rd_u32_le(raw, 168u64).cast_signed()
+    }
+}
+
+priv fn zone_info_to_bytes(z: ZoneInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(TZI_SIZE)
+    b.push_u32_le(z.bias.cast_unsigned())
+    for i in 0u64..32u64 { b.push_u16_le(z.standard_name[i]) }
+    push_systime(mut b, z.standard_date)
+    b.push_u32_le(z.standard_bias.cast_unsigned())
+    for i in 0u64..32u64 { b.push_u16_le(z.daylight_name[i]) }
+    push_systime(mut b, z.daylight_date)
+    b.push_u32_le(z.daylight_bias.cast_unsigned())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn str_to_fixed32(s: str) -> [u16; 32] {
+    let out: [u16; 32] = [0u16; 32]
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let lim = if units.len() < 31u64 { units.len() } else { 31u64 }
+    for i in 0u64..lim { out[i] = units[i] }
+    out
+}
+
+priv fn fixed32_to_str(arr: [u16; 32]) -> str {
+    let v: Vec<u16> = Vec.new()
+    for i in 0u64..32u64 {
+        if arr[i] == 0u16 { break }
+        v.push(arr[i])
+    }
+    utf16_units_to_str_lossy(v.view_of())
+}
+
+pub fn transition_ticks(rule: SysTime, year: i64) -> Option<I128> {
+    if rule.month < 1u16 || rule.month > 12u16 || rule.day == 0u16
+        || rule.hour > 23u16 || rule.minute > 59u16
+    {
+        return .None
+    }
+    let month = rule.month.to_u32()
+    let last = days_in_month(year, month)
+    let day = if rule.year == 0u16 {
+        if rule.day > 5u16 || rule.dow > 6u16 { return .None }
+        let first_dow = rem_euclid_i64(days_from_civil(year, month, 1u32) + 4i64, 7i64).to_u32()
+        let first = 1u32 + (7u32 + rule.dow.to_u32() - first_dow) % 7u32
+        let nth = first + 7u32 * (rule.day.to_u32() - 1u32)
+        if nth > last { nth - 7u32 } else { nth }
+    } else if rule.day.to_u32() <= last {
+        rule.day.to_u32()
+    } else {
+        return .None
+    }
+    let days = days_from_civil(year, month, day) + DAYS_1601_TO_1970
+    let minutes = rule.hour.to_i64() * 60i64 + rule.minute.to_i64()
+    .Some(I128.add(i128_mul_i64(days, TICKS_PER_DAY), i128_mul_i64(minutes, TICKS_PER_MINUTE)))
+}
+
+/// Shared `NtSetSystemInformation(SystemTimeZoneInformation)` validator.
+pub fn set_zone_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if info_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let raw = match guest_read_bytes(info_va, TZI_SIZE) {
+        .Ok(v) => move v
+        .Err(_) => return STATUS_ACCESS_VIOLATION
+    }
+    let std_rule = read_systime_from(raw.view_of(), 68u64)
+    let dst_rule = read_systime_from(raw.view_of(), 152u64)
+    if (std_rule.month == 0u16) != (dst_rule.month == 0u16) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if std_rule.month != 0u16 {
+        let sy = if std_rule.year == 0u16 { 2000i64 } else { std_rule.year.to_i64() }
+        let dy = if dst_rule.year == 0u16 { 2000i64 } else { dst_rule.year.to_i64() }
+        if std_rule.second >= 60u16 || std_rule.ms >= 1000u16
+            || dst_rule.second >= 60u16 || dst_rule.ms >= 1000u16
+            || transition_ticks(std_rule, sy).is_none()
+            || transition_ticks(dst_rule, dy).is_none()
+        {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let pe = Kernel32CoreHost.require_privilege(SE_TIME_ZONE_PRIVILEGE)
+    if pe == ERROR_SUCCESS {
+        STATUS_NOT_SUPPORTED
+    } else if pe == ERROR_PRIVILEGE_NOT_HELD {
+        STATUS_PRIVILEGE_NOT_HELD
+    } else {
+        STATUS_ACCESS_DENIED
+    }
+}
+
+/// `SetTimeZoneInformation`.
+pub fn op_set_time_zone_information(
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    let st = set_zone_info(info_va)
+    if st >= 0i32 { WIN32_TRUE } else { fail_bool(ntstatus_to_dos_error(st)) }
+}
+
+/// Encode rule `index` from `zone_data.blood` as a 44-byte `REG_TZI_FORMAT` blob.
+pub fn encode_zone_rule(index: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(REG_TZI_SIZE)
+    let rbase = index.to_u64() * 4u64
+    let bias = TZ_RULES[rbase]
+    let dst_bias = TZ_RULES[rbase + 1u64]
+    let std_idx = TZ_RULES[rbase + 2u64].cast_unsigned().to_u64()
+    let dst_idx = TZ_RULES[rbase + 3u64].cast_unsigned().to_u64()
+    b.push_u32_le(bias.cast_unsigned())
+    b.push_u32_le(0u32)
+    b.push_u32_le(dst_bias.cast_unsigned())
+    b.push_u16_le(0u16)
+    for k in 0u64..7u64 { b.push_u16_le(TZ_TRANSITIONS[std_idx * 7u64 + k]) }
+    b.push_u16_le(0u16)
+    for k in 0u64..7u64 { b.push_u16_le(TZ_TRANSITIONS[dst_idx * 7u64 + k]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Emit every Windows time zone registry value (`Std`, `Dlt`, `Display`, `MUI_*`,
+/// `TZI`, and `Dynamic DST\*`) using `Kernel32CoreHost.tzres_string` for seeding.
+pub fn for_each_zone_value(emit: (str, str, u32, [u8]) -> ()) needs { Kernel32CoreHost } {
+    for zi in 0u64..TZ_ZONE_COUNT {
+        let .Some(zone) = zone_record(zi) else { continue }
+        let .Some(standard) = Kernel32CoreHost.tzres_string(zone.resource) else { continue }
+        let key = if standard == "Coordinated Universal Time" { "UTC" } else { standard }
+        let zpath = r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\Time Zones\"
+        zpath.push(key)
+        for off in 0u16..3u16 {
+            let vname = if off == 0u16 { "Std" } else if off == 1u16 { "Dlt" } else { "Display" }
+            let id = zone.resource + off
+            let .Some(text) = Kernel32CoreHost.tzres_string(id) else { continue }
+            let tb = win32_rt_base.utf8_to_utf16le_z(text)
+            emit(zpath, vname, REG_SZ, tb.view_of())
+            let mui_name = "MUI_"
+            mui_name.push(vname)
+            let mui_val = "@tzres.dll,-"
+            std.text.push_u64(mut mui_val, id.to_u64())
+            let mb = win32_rt_base.utf8_to_utf16le_z(mui_val)
+            emit(zpath, mui_name, REG_SZ, mb.view_of())
+        }
+        let tzi = encode_zone_rule(zone.default_rule)
+        emit(zpath, "TZI", REG_BINARY, tzi.view_of())
+        if zone.changes_len == 0u16 { continue }
+        let cstart = zone.changes_start.to_u64()
+        let clen = zone.changes_len.to_u64()
+        let first = TZ_CHANGES[cstart * 2u64]
+        let last = TZ_CHANGES[(cstart + clen - 1u64) * 2u64]
+        let dyn_path = zpath.clone()
+        dyn_path.push(r"\Dynamic DST")
+        let fb = std.bytes.Bytes.with_capacity(4u64)
+        fb.push_u32_le(first.to_u32())
+        let fv = std.bytes.Bytes.into_vec(move fb)
+        emit(dyn_path, "FirstEntry", REG_DWORD, fv.view_of())
+        let lb = std.bytes.Bytes.with_capacity(4u64)
+        lb.push_u32_le(last.to_u32())
+        let lv = std.bytes.Bytes.into_vec(move lb)
+        emit(dyn_path, "LastEntry", REG_DWORD, lv.view_of())
+        for ci in 0u64..clen {
+            let start_y = TZ_CHANGES[(cstart + ci) * 2u64]
+            let rule_i = TZ_CHANGES[(cstart + ci) * 2u64 + 1u64]
+            let end_y = if ci + 1u64 < clen {
+                TZ_CHANGES[(cstart + ci + 1u64) * 2u64] - 1u16
+            } else {
+                last
+            }
+            let rbytes = encode_zone_rule(rule_i)
+            for y in start_y..=end_y {
+                let ystr = ""
+                std.text.push_u64(mut ystr, y.to_u64())
+                emit(dyn_path, ystr, REG_BINARY, rbytes.view_of())
+            }
+        }
+    }
+}
+
+priv fn reg_read_exact(key: u64, name: str, kind: u32, max_len: u64) -> Result<Vec<u8>, u32> needs { Kernel32CoreHost } {
+    let rv = match Kernel32CoreHost.reg_query_value(key, name) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if rv.ty != kind || rv.data.len() > max_len || (kind != REG_SZ && rv.data.len() != max_len) {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    .Ok(move rv.data)
+}
+
+priv fn reg_read_dword(key: u64, name: str) -> Result<u32, u32> needs { Kernel32CoreHost } {
+    let data = match reg_read_exact(key, name, REG_DWORD, 4u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(rd_u32_le(data.view_of(), 0u64))
+}
+
+priv fn reg_read_fixed32(key: u64, name: str, mui: str) -> Result<[u16; 32], u32> needs { Kernel32CoreHost } {
+    if Kernel32CoreHost.reg_load_mui_string(key, mui, SYSTEM_DIR) is .Some(s) {
+        return .Ok(str_to_fixed32(s))
+    }
+    let data = match reg_read_exact(key, name, REG_SZ, 64u64) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    if (data.len() % 2u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+    let out: [u16; 32] = [0u16; 32]
+    let n = data.len() / 2u64
+    let has_nul = false
+    for i in 0u64..32u64 {
+        let u = if i < n { rd_u16_le(data.view_of(), i * 2u64) } else { 0u16 }
+        out[i] = u
+        if u == 0u16 { has_nul = true }
+    }
+    if !has_nul { return .Err(ERROR_MORE_DATA) }
+    .Ok(out)
+}
+
+priv fn reg_read_zone_info(key: u64, year: u16, disabled: bool) -> Result<ZoneInfo, u32> needs { Kernel32CoreHost } {
+    let rule_opt: Option<Vec<u8>> = if !disabled {
+        match Kernel32CoreHost.reg_open_subkey(key, "Dynamic DST") {
+            .Ok(dyn_k) => {
+                let y32 = year.to_u32()
+                let selected = match reg_read_dword(dyn_k, "LastEntry") {
+                    .Ok(last) if y32 >= last => last
+                    _ => match reg_read_dword(dyn_k, "FirstEntry") {
+                        .Ok(first) if first > y32 => first
+                        _ => y32
+                    }
+                }
+                let ys = ""
+                std.text.push_u64(mut ys, selected.to_u64())
+                let r = reg_read_exact(dyn_k, ys, REG_BINARY, REG_TZI_SIZE).ok()
+                let _ = Kernel32CoreHost.reg_close_key(dyn_k)
+                move r
+            }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let rule = match move rule_opt {
+        .Some(v) => move v
+        .None => match reg_read_exact(key, "TZI", REG_BINARY, REG_TZI_SIZE) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+    }
+    let std_name = match reg_read_fixed32(key, "Std", "MUI_Std") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let dst_name = match reg_read_fixed32(key, "Dlt", "MUI_Dlt") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(ZoneInfo {
+        bias: rd_u32_le(rule.view_of(), 0u64).cast_signed()
+        standard_name: std_name
+        standard_date: read_systime_from(rule.view_of(), 12u64)
+        standard_bias: rd_u32_le(rule.view_of(), 4u64).cast_signed()
+        daylight_name: dst_name
+        daylight_date: read_systime_from(rule.view_of(), 28u64)
+        daylight_bias: rd_u32_le(rule.view_of(), 8u64).cast_signed()
+    })
+}
+
+priv fn open_zone_key(name: str) -> Result<u64, u32> needs { Kernel32CoreHost } {
+    if name.is_empty() { return .Err(ERROR_FILE_NOT_FOUND) }
+    let sub = TIME_ZONES_KEY.clone()
+    sub.push(r"\")
+    sub.push(name)
+    Kernel32CoreHost.reg_open_subkey(HKEY_LOCAL_MACHINE, sub)
+}
+
+priv fn encode_transition_systime(trans_unix: i64, pre_gmtoff: i64) -> (i64, SysTime) {
+    let local_secs = trans_unix + pre_gmtoff
+    let days = div_euclid_i64(local_secs, 86_400i64)
+    let sod = rem_euclid_i64(local_secs, 86_400i64)
+    let (y, m, d) = civil_from_days(days)
+    let dow = rem_euclid_i64(days + 4i64, 7i64).to_u16()
+    let dim = days_in_month(y, m)
+    let nth = if d + 7u32 > dim { 5u16 } else { ((d - 1u32) / 7u32 + 1u32).to_u16() }
+    (y, SysTime {
+        year: 0u16
+        month: m.to_u16()
+        dow
+        day: nth
+        hour: (sod / 3600i64).to_u16()
+        minute: ((sod % 3600i64) / 60i64).to_u16()
+        second: 0u16
+        ms: 0u16
+    })
+}
+
+priv fn probe_local_zone_at(now: i64) -> (ZoneInfo, u32) needs { Kernel32CoreHost } {
+    let np = Kernel32CoreHost.probe_local(now)
+    let year = np.year
+    let jan1 = days_from_civil(year, 1u32, 1u32) * 86_400i64
+    let next_jan1 = days_from_civil(year + 1i64, 1u32, 1u32) * 86_400i64
+    let scan_start = jan1 - 15i64 * 3600i64
+    let scan_end = next_jan1 + 15i64 * 3600i64
+    let std_date = SysTime {}
+    let dst_date = SysTime {}
+    let has_std = false
+    let has_dst = false
+    let std_sample: Option<(i64, i64)> = .None
+    let dst_sample: Option<(i64, i64)> = .None
+    let prev_t = scan_start
+    let prev_dst = Kernel32CoreHost.probe_local(prev_t).isdst
+    while prev_t < scan_end {
+        let next_t = prev_t + 86_400i64
+        let cur_t = if next_t < scan_end { next_t } else { scan_end }
+        let cur_dst = Kernel32CoreHost.probe_local(cur_t).isdst
+        if cur_dst != prev_dst {
+            let lo_m = div_euclid_i64(prev_t, 60i64)
+            let hi_m = div_euclid_i64(cur_t, 60i64)
+            while hi_m - lo_m > 1i64 {
+                let mid = lo_m + (hi_m - lo_m) / 2i64
+                if Kernel32CoreHost.probe_local(mid * 60i64).isdst == prev_dst {
+                    lo_m = mid
+                } else {
+                    hi_m = mid
+                }
+            }
+            let pre_t = lo_m * 60i64
+            let trans_t = hi_m * 60i64
+            let pre_p = Kernel32CoreHost.probe_local(pre_t)
+            let post_p = Kernel32CoreHost.probe_local(trans_t)
+            let (ty, st) = encode_transition_systime(trans_t, pre_p.gmtoff)
+            if ty == year {
+                if !pre_p.isdst && post_p.isdst {
+                    dst_date = st
+                    has_dst = true
+                    if std_sample.is_none() { std_sample = .Some((pre_t, pre_p.gmtoff)) }
+                    if dst_sample.is_none() { dst_sample = .Some((trans_t, post_p.gmtoff)) }
+                } else if pre_p.isdst && !post_p.isdst {
+                    std_date = st
+                    has_std = true
+                    if dst_sample.is_none() { dst_sample = .Some((pre_t, pre_p.gmtoff)) }
+                    if std_sample.is_none() { std_sample = .Some((trans_t, post_p.gmtoff)) }
+                }
+            }
+        }
+        prev_t = cur_t
+        prev_dst = cur_dst
+    }
+    if has_std || has_dst {
+        let (std_t, std_off) = std_sample ?? (now, np.gmtoff)
+        let (dst_t, dst_off) = dst_sample ?? (now, np.gmtoff)
+        let sname = Kernel32CoreHost.probe_local(std_t).abbrev
+        let dname = Kernel32CoreHost.probe_local(dst_t).abbrev
+        let zi = ZoneInfo {
+            bias: (-std_off / 60i64).to_i32()
+            standard_name: str_to_fixed32(sname)
+            standard_date: std_date
+            standard_bias: 0i32
+            daylight_name: str_to_fixed32(dname)
+            daylight_date: dst_date
+            daylight_bias: ((std_off - dst_off) / 60i64).to_i32()
+        }
+        (zi, if np.isdst { TIME_ZONE_ID_DAYLIGHT } else { TIME_ZONE_ID_STANDARD })
+    } else {
+        let zi = ZoneInfo {
+            bias: (-np.gmtoff / 60i64).to_i32()
+            standard_name: str_to_fixed32(np.abbrev)
+            standard_date: SysTime {}
+            standard_bias: 0i32
+            daylight_name: str_to_fixed32(np.abbrev)
+            daylight_date: SysTime {}
+            daylight_bias: 0i32
+        }
+        (zi, TIME_ZONE_ID_UNKNOWN)
+    }
+}
+
+priv fn local_zone(year: u16) -> ZoneInfo needs { Kernel32CoreHost } {
+    let ts = if year == 0u16 {
+        now_unix()
+    } else {
+        days_from_civil(year.to_i64(), 7u32, 1u32) * 86_400i64
+    }
+    probe_local_zone_at(ts).0
+}
+
+priv fn with_host_names(host: ZoneInfo, year: u16) -> ZoneInfo needs { Kernel32CoreHost } {
+    let .Some(key) = Kernel32CoreHost.host_windows_tz_key() else { return host }
+    let .Ok(rk) = open_zone_key(key) else { return host }
+    let named_res = reg_read_zone_info(rk, year, false)
+    let _ = Kernel32CoreHost.reg_close_key(rk)
+    let .Ok(named) = named_res else { return host }
+    if fixed32_to_str(named.standard_name) != key
+        || named.bias != host.bias
+        || named.standard_bias != host.standard_bias
+        || (host.daylight_date.month != 0u16 && named.daylight_bias != host.daylight_bias)
+    {
+        return host
+    }
+    let y = year.to_i64()
+    if !(host.standard_date.month == 0u16 && named.standard_date.month == 0u16) {
+        let .Some(lt) = transition_ticks(host.standard_date, y) else { return host }
+        let .Some(rt) = transition_ticks(named.standard_date, y) else { return host }
+        if lt != rt { return host }
+    }
+    if !(host.daylight_date.month == 0u16 && named.daylight_date.month == 0u16) {
+        let .Some(lt) = transition_ticks(host.daylight_date, y) else { return host }
+        let .Some(rt) = transition_ticks(named.daylight_date, y) else { return host }
+        if lt != rt { return host }
+    }
+    ZoneInfo {
+        bias: host.bias
+        standard_name: named.standard_name
+        standard_date: host.standard_date
+        standard_bias: host.standard_bias
+        daylight_name: named.daylight_name
+        daylight_date: host.daylight_date
+        daylight_bias: host.daylight_bias
+    }
+}
+
+priv fn read_zone_key(zone_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if zone_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if (try port_bytes.checked_add_u64(zone_va, 428u64)).is_err() {
+        return .Err(ERROR_NOACCESS)
+    }
+    let units = match guest_read_wide_units(zone_va + 172u64, 128u64) {
+        .Ok(u) => move u
+        .Err(e) => return .Err(e)
+    }
+    let .Some(key) = utf16_units_to_str_strict(units.view_of()) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if key.contains("/") || key.contains(r"\") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(move key)
+}
+
+priv fn zone_for_year(zone_va: u64, year: u16) -> Result<ZoneInfo, u32> needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if zone_va == 0u64 {
+        let host = local_zone(year)
+        let eff = if year == 0u16 {
+            let now = now_unix()
+            let p = Kernel32CoreHost.probe_local(now)
+            (p.year.cast_unsigned() & 0xFFFFu64).to_u16()
+        } else {
+            year
+        }
+        return .Ok(with_host_names(host, eff))
+    }
+    let key = match read_zone_key(zone_va) {
+        .Ok(k) => move k
+        .Err(e) => return .Err(e)
+    }
+    let dis_b = match guest_rd_u8(zone_va + 428u64) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    let disabled = dis_b != 0u8
+    let named_res: Result<ZoneInfo, u32> = match open_zone_key(key) {
+        .Ok(rk) => {
+            let r = reg_read_zone_info(rk, year, disabled)
+            let _ = Kernel32CoreHost.reg_close_key(rk)
+            move r
+        }
+        .Err(e) => .Err(e)
+    }
+    match move named_res {
+        .Ok(info) => .Ok(info)
+        .Err(ERROR_FILE_NOT_FOUND) => {
+            let cur = local_zone(0u16)
+            if !key.is_empty() && eq_ignore_ascii_case(key, fixed32_to_str(cur.standard_name)) {
+                return .Ok(if disabled { cur } else { local_zone(year) })
+            }
+            .Err(ERROR_FILE_NOT_FOUND)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn zone_info_convert(z: ZoneInfo, ticks: u64, to_utc: bool) -> Option<SysTime> {
+    let bias = i128_mul_i64(z.bias.to_i64(), TICKS_PER_MINUTE)
+    let raw = I128.from_u64(ticks)
+    let shift = bias
+    if z.daylight_date.month != 0u16 {
+        let base = if to_utc { raw } else { I128.sub(raw, bias) }
+        let day_idx = i128_div_euclid_pos(base, TICKS_PER_DAY.cast_unsigned()) - DAYS_1601_TO_1970
+        let year = civil_from_days(day_idx).0
+        let .Some(start) = transition_ticks(z.daylight_date, year) else { return .None }
+        let .Some(end) = transition_ticks(z.standard_date, year) else { return .None }
+        let daylight = i128_mul_i64(z.daylight_bias.to_i64(), TICKS_PER_MINUTE)
+        let standard = i128_mul_i64(z.standard_bias.to_i64(), TICKS_PER_MINUTE)
+        let cmp_start = if to_utc { base } else { I128.sub(base, standard) }
+        let cmp_end = if to_utc { base } else { I128.sub(base, daylight) }
+        let after_start = !i128_lt(cmp_start, start)
+        let before_end = i128_lt(cmp_end, end)
+        let dst = if i128_lt(start, end) {
+            after_start && before_end
+        } else {
+            after_start || before_end
+        }
+        shift = I128.add(shift, if dst { daylight } else { standard })
+    }
+    let adjusted = if to_utc { I128.add(raw, shift) } else { I128.sub(raw, shift) }
+    let .Some(final_ticks) = i128_to_nonneg_i64(adjusted) else { return .None }
+    .Some(filetime_to_systemtime(final_ticks))
+}
+
+/// `SystemTimeToTzSpecificLocalTime{,Ex}` and `TzSpecificLocalTimeToSystemTime{,Ex}`.
+priv fn op_convert_zone_time(
+    zone_va: u64,
+    src_va: u64,
+    dst_va: u64,
+    to_utc: bool,
+    dynamic: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if src_va == 0u64 || dst_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let date = match read_guest_systime(src_va) {
+        .Ok(v) => v
+        .Err(e) => return fail_bool(e)
+    }
+    let .Some(ticks) = systemtime_to_filetime(date) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let info = if dynamic || zone_va == 0u64 {
+        match zone_for_year(zone_va, if dynamic { date.year } else { 0u16 }) {
+            .Ok(v) => v
+            .Err(e) => return fail_bool(e)
+        }
+    } else {
+        match guest_read_bytes(zone_va, TZI_SIZE) {
+            .Ok(raw) => zone_info_from_bytes(raw.view_of())
+            .Err(e) => return fail_bool(e)
+        }
+    }
+    let .Some(result) = zone_info_convert(info, ticks, to_utc) else {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if dynamic && !to_utc && result.year != date.year {
+        let other = match zone_for_year(zone_va, result.year) {
+            .Ok(v) => v
+            .Err(e) => return fail_bool(e)
+        }
+        let .Some(corrected) = zone_info_convert(other, ticks, false) else {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        result = corrected
+    }
+    if write_guest_systime(dst_va, result) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+/// `GetDynamicTimeZoneInformationEffectiveYears` (returns Win32 status directly).
+pub fn op_get_dynamic_tz_effective_years(
+    zone_va: u64,
+    first_va: u64,
+    last_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if first_va == 0u64 || last_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let key = match read_zone_key(zone_va) {
+        .Ok(k) => move k
+        .Err(e) => return e
+    }
+    let .Ok(rk) = open_zone_key(key) else { return ERROR_FILE_NOT_FOUND }
+    let dyn_res = Kernel32CoreHost.reg_open_subkey(rk, "Dynamic DST")
+    let _ = Kernel32CoreHost.reg_close_key(rk)
+    let .Ok(dk) = dyn_res else { return ERROR_FILE_NOT_FOUND }
+    let first_r = reg_read_dword(dk, "FirstEntry")
+    let last_r = reg_read_dword(dk, "LastEntry")
+    let _ = Kernel32CoreHost.reg_close_key(dk)
+    let (.Ok(start), .Ok(end)) = (first_r, last_r) else { return ERROR_FILE_NOT_FOUND }
+    if guest_wr_u32(first_va, start) is .Err(e) { return e }
+    if guest_wr_u32(last_va, end) is .Err(e) { return e }
+    ERROR_SUCCESS
+}
+
+/// `EnumDynamicTimeZoneInformation` helper (exposed for `kernelbase`/`advapi32`
+/// bridges; intentionally not registered on `kernel32.dll`).
+pub fn enum_dynamic_time_zone_information(
+    index: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let root = match Kernel32CoreHost.reg_open_subkey(HKEY_LOCAL_MACHINE, TIME_ZONES_KEY) {
+        .Ok(k) => k
+        .Err(e) => return e
+    }
+    let sub_res = Kernel32CoreHost.reg_enum_subkey(root, index)
+    let subkey = match move sub_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _ = Kernel32CoreHost.reg_close_key(root)
+            return e
+        }
+    }
+    let zk_res = Kernel32CoreHost.reg_open_subkey(root, subkey)
+    let _ = Kernel32CoreHost.reg_close_key(root)
+    let .Ok(zk) = zk_res else { return ERROR_FILE_NOT_FOUND }
+    let info_res = reg_read_zone_info(zk, 0u16, true)
+    let _ = Kernel32CoreHost.reg_close_key(zk)
+    let info = match move info_res {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let raw = zone_info_to_bytes(info)
+    let b = std.bytes.Bytes.with_capacity(DTZI_SIZE)
+    b.push_bytes(raw.view_of())
+    let units = win32_rt_base.utf8_to_utf16_units(subkey)
+    for i in 0u64..128u64 {
+        b.push_u16_le(if i < units.len() && i < 127u64 { units[i] } else { 0u16 })
+    }
+    b.push_u32_le(0u32)
+    let dtzi = std.bytes.Bytes.into_vec(move b)
+    match guest_write_bytes(out_va, dtzi.view_of()) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(e) => e
+    }
+}
+
+/// `GetTimeZoneInformationForYear`.
+pub fn op_get_tz_info_for_year(
+    year: u16,
+    zone_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32CoreHost } {
+    if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    match zone_for_year(zone_va, year) {
+        .Ok(info) => {
+            let raw = zone_info_to_bytes(info)
+            if guest_write_bytes(out_va, raw.view_of()) is .Err(e) { return fail_bool(e) }
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e)
+    }
+}
