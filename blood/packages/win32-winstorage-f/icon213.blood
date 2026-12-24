@@ -1,0 +1,875 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/icon213.rs
+// (windows.storage.dll #873 RVA 0xd6550 -> 0xd65e4; Wine 12.0-rc2
+// dlls/windows.storage/windows.storage.spec line 58; Copyright the Wine
+// project authors).
+
+/// Ordinal-only `#873` (`SHIconIndexFromPIDL`) plus `CDummyUnknown`,
+/// `ProxyExtractor` (`IExtractIconW`), and `ProxyFolder` (`IShellFolder`).
+namespace win32_winstorage_f
+
+priv const GIL_OPENICON: u32 = 0x0001u32
+priv const GIL_FORSHELL: u32 = 0x0002u32
+priv const GIL_ASYNC: u32 = 0x0020u32
+priv const GIL_DEFAULTICON: u32 = 0x0040u32
+priv const GIL_ASYNC_HANDLER_FLAG: u32 = 0x0800u32
+priv const GIL_ASYNC_ONLY_FLAG: u32 = 0x4000u32
+
+priv const GIL_SIMULATEDOC: u32 = 0x0001u32
+priv const GIL_PERINSTANCE: u32 = 0x0002u32
+priv const GIL_NOTFILENAME: u32 = 0x0008u32
+priv const GIL_DONTCACHE: u32 = 0x0010u32
+priv const GIL_SHIELD: u32 = 0x0200u32
+priv const GIL_FORCENOSHIELD: u32 = 0x0400u32
+
+priv const SIID_DOCNOASSOC: i32 = 0i32
+priv const SIID_DOCASSOC: i32 = 1i32
+priv const SIID_APPLICATION: i32 = 2i32
+priv const SIID_FOLDER: i32 = 3i32
+
+priv const SFGAO_FOLDER: u32 = 0x2000_0000u32
+priv const SFGAO_FALLBACK_MASK: u32 = 0x2400_2000u32
+priv const SM_CXICON: i32 = 11i32
+priv const SM_CXSMICON: i32 = 49i32
+priv const ICON_MAX_PATH: u64 = 260u64
+priv const ICON_MAX_PIDL_BYTES: u64 = 0x10_0000u64
+priv const ICON_PROXY_ITEM_TYPE: u8 = 0x71u8
+
+priv fn icon_adopt_handle(raw: u64) -> u64 needs { WinStorageFHost } {
+    if raw != 0u64 && WinStorageFHost.is_valid_icon_handle(raw) { raw } else { 0u64 }
+}
+
+priv fn icon_drop_handle(h: u64) needs { WinStorageFHost } {
+    if h != 0u64 && WinStorageFHost.is_valid_icon_handle(h) {
+        WinStorageFHost.destroy_icon(h)
+    }
+}
+
+priv fn icon_adopt_com(raw: u64) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if raw == 0u64 { return 0u64 }
+    if com_method_hr(raw, 2u64) is .Err(_) { return 0u64 }
+    raw
+}
+
+priv fn icon_safe_qi(mut state: WinStorageFState, obj: u64, iid: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if obj == 0u64 { return 0u64 }
+    if com_method_hr(obj, 0u64) is .Err(_) { return 0u64 }
+    let (hr, out) = com_call_qi(mut state, obj, iid)
+    if hr < 0i32 { return 0u64 }
+    icon_adopt_com(out)
+}
+
+priv fn icon_write_out_index(state: WinStorageFState, pi_va: u64, value: i32) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !writable_guest_bytes(state, pi_va, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(pi_va, value.cast_unsigned())
+    true
+}
+
+priv fn icon_read_pidl_checked(state: WinStorageFState, pidl: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if pidl <= 0xFFFFu64 { return .None }
+    let extent = heap_block_size(state, pidl) ?? std.u64.MAX
+    let off: u64 = 0u64
+    loop {
+        let .Some(end2) = checked_add64(off, 2u64) else { return .None }
+        if end2 > extent { return .None }
+        let .Some(field) = checked_add64(pidl, off) else { return .None }
+        if !readable_range(field, 2u64) { return .None }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(field).to_u64()
+        if cb == 0u64 {
+            if !readable_range(pidl, end2) { return .None }
+            return .Some(guest_read_bytes_raw(pidl, end2))
+        }
+        let .Some(next) = checked_add64(off, cb) else { return .None }
+        if cb < 2u64 || next > ICON_MAX_PIDL_BYTES { return .None }
+        off = next
+    }
+}
+
+priv fn path_is_exe_units(units: [u16]) -> bool needs { WinStorageFHost } {
+    if WinStorageFHost.path_is_exe_w(units) is .Some(b) { return b }
+    let len: u64 = 0u64
+    while len < units.len() && units[len] != 0u16 { len += 1u64 }
+    let dot: Option<u64> = .None
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        let c = units[i]
+        if c == 46u16 {
+            dot = .Some(i)
+            break
+        }
+        if c == 92u16 || c == 47u16 || c == 58u16 || c == 32u16 { break }
+    }
+    let .Some(d) = dot else { return false }
+    if len - (d + 1u64) != 3u64 { return false }
+    let u0 = units[d + 1u64]
+    let u1 = units[d + 2u64]
+    let u2 = units[d + 3u64]
+    if u0 > 0x7Fu16 || u1 > 0x7Fu16 || u2 > 0x7Fu16 { return false }
+    let b0 = ascii_lower_byte(u0.to_u8())
+    let b1 = ascii_lower_byte(u1.to_u8())
+    let b2 = ascii_lower_byte(u2.to_u8())
+    (b0 == 101u8 && b1 == 120u8 && b2 == 101u8) // exe
+        || (b0 == 99u8 && b1 == 111u8 && b2 == 109u8) // com
+        || (b0 == 112u8 && b1 == 105u8 && b2 == 102u8) // pif
+        || (b0 == 99u8 && b1 == 109u8 && b2 == 100u8) // cmd
+        || (b0 == 98u8 && b1 == 97u8 && b2 == 116u8) // bat
+        || (b0 == 115u8 && b1 == 99u8 && b2 == 102u8) // scf
+        || (b0 == 115u8 && b1 == 99u8 && b2 == 114u8) // scr
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM objects: CDummyUnknown, ProxyExtractor, ProxyFolder
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_icon_dummy_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_rax(E_POINTER) }
+            if !state.icon_dummies.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN {
+                let _ = dispatch_icon_dummy_vtable(mut state, 1u64, a)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(o) = state.icon_dummies.remove(a.rcx) else { return 0u64 }
+            o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+            let r = o.refs
+            state.icon_dummies.insert(a.rcx, move o)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.icon_dummies.remove(a.rcx) else { return 0u64 }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                state.icon_dummies.insert(a.rcx, move o)
+                return r.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            0u64
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_icon_proxy_ext_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_rax(E_POINTER) }
+            if !state.icon_proxy_exts.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IEXTRACT_ICON_W {
+                let _ = dispatch_icon_proxy_ext_vtable(mut state, 1u64, a)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(o) = state.icon_proxy_exts.remove(a.rcx) else { return 0u64 }
+            o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+            let r = o.refs
+            state.icon_proxy_exts.insert(a.rcx, move o)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.icon_proxy_exts.remove(a.rcx) else { return 0u64 }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                state.icon_proxy_exts.insert(a.rcx, move o)
+                return r.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            icon_drop_handle(o.large_hicon)
+            icon_drop_handle(o.small_hicon)
+            0u64
+        }
+        3u64 => {
+            let psz_file = a.r8
+            let cch_max = a.u32(3u64).to_u64()
+            let pi_index = a.arg(4u64)
+            let pw_flags = a.arg(5u64)
+            if a.rcx == 0u64 || psz_file == 0u64 || pi_index == 0u64 || pw_flags == 0u64 {
+                return hr_rax(E_POINTER)
+            }
+            let cap = if cch_max < ICON_MAX_PATH { cch_max } else { ICON_MAX_PATH }
+            if cap == 0u64 { return hr_rax(E_INVALIDARG) }
+            if !writable_guest_bytes(state, psz_file, cap * 2u64)
+                || !writable_guest_bytes(state, pi_index, 4u64)
+                || !writable_guest_bytes(state, pw_flags, 4u64)
+            {
+                return hr_rax(E_POINTER)
+            }
+            let .Some(o) = state.icon_proxy_exts.get_view(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let n = if o.token.len() < cap { o.token.len() } else { cap }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u16(psz_file + i * 2u64, o.token[i])
+            }
+            for i in n..cap {
+                port_guest_mem.GuestMemSys.wr_u16(psz_file + i * 2u64, 0u16)
+            }
+            port_guest_mem.GuestMemSys.wr_u16(psz_file + (cap - 1u64) * 2u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u32(pi_index, o.index.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(pw_flags, o.gil_flags)
+            hr_rax(S_OK)
+        }
+        4u64 => {
+            let ph_large = a.r9
+            let ph_small = a.arg(4u64)
+            let n_icon_size = a.u32(5u64)
+            if a.rcx == 0u64 { return hr_rax(E_POINTER) }
+            let (large_h, small_h) = match state.icon_proxy_exts.get_view(a.rcx) {
+                .Some(o) => (o.large_hicon, o.small_hicon)
+                .None => return hr_rax(E_INVALIDARG)
+            }
+            if ph_large != 0u64 {
+                if !writable_guest_ptr(state, ph_large) { return hr_rax(E_POINTER) }
+                port_guest_mem.GuestMemSys.wr_u64(ph_large, 0u64)
+            }
+            if ph_small != 0u64 {
+                if !writable_guest_ptr(state, ph_small) { return hr_rax(E_POINTER) }
+                port_guest_mem.GuestMemSys.wr_u64(ph_small, 0u64)
+            }
+            let target_w = (n_icon_size & 0xFFFFu32).cast_signed()
+            let src_large = if target_w > 0i32 && target_w <= 16i32 && small_h != 0u64 {
+                small_h
+            } else if large_h != 0u64 {
+                large_h
+            } else {
+                small_h
+            }
+            if ph_large != 0u64 {
+                if src_large == 0u64 { return hr_rax(E_FAIL) }
+                let dup = WinStorageFHost.copy_icon(src_large)
+                if dup == 0u64 { return hr_rax(E_OUTOFMEMORY) }
+                port_guest_mem.GuestMemSys.wr_u64(ph_large, dup)
+            }
+            if ph_small != 0u64 {
+                let src_small = if small_h != 0u64 { small_h } else { large_h }
+                if src_small != 0u64 {
+                    let dup = WinStorageFHost.copy_icon(src_small)
+                    if dup != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ph_small, dup) }
+                }
+            }
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_icon_proxy_fld_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return hr_rax(E_POINTER) }
+            if !state.icon_proxy_flds.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_ISHELL_FOLDER {
+                let _ = dispatch_icon_proxy_fld_vtable(mut state, 1u64, a)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => {
+            let .Some(o) = state.icon_proxy_flds.remove(a.rcx) else { return 0u64 }
+            o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+            let r = o.refs
+            state.icon_proxy_flds.insert(a.rcx, move o)
+            r.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.icon_proxy_flds.remove(a.rcx) else { return 0u64 }
+            if o.refs > 1u32 {
+                o.refs -= 1u32
+                let r = o.refs
+                state.icon_proxy_flds.insert(a.rcx, move o)
+                return r.to_u64()
+            }
+            free_com_header(mut state, a.rcx)
+            let ext_va = o.extractor_va
+            if ext_va != 0u64 { com_call_release(mut state, ext_va) }
+            0u64
+        }
+        10u64 => {
+            let riid = a.arg(4u64)
+            let ppv = a.arg(6u64)
+            if init_out_ptr(state, ppv) is .Err(hr) { return hr_rax(hr) }
+            let .Some(o) = state.icon_proxy_flds.get_view(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let ext_va = o.extractor_va
+            let .Some(iid) = read_guest_guid(riid) else { return hr_rax(E_POINTER) }
+            if iid == IID_IEXTRACT_ICON_W {
+                let _ = com_call_add_ref(mut state, ext_va)
+                port_guest_mem.GuestMemSys.wr_u64(ppv, ext_va)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn icon_create_async_bind_ctx(mut state: WinStorageFState) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let raw_bc = match WinStorageFHost.create_bind_ctx(0u32) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let bc = icon_adopt_com(raw_bc)
+    if bc == 0u64 { return .Err(E_FAIL) }
+    let opts_va = priv_alloc_zero(mut state, 16u64)
+    if opts_va == 0u64 {
+        com_call_release(mut state, bc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(opts_va, 16u32)
+    let hr_opts = com_call_hr(mut state, bc, 6u64, [opts_va])
+    priv_free(mut state, opts_va)
+    if hr_opts < 0i32 {
+        com_call_release(mut state, bc)
+        return .Err(hr_opts)
+    }
+    if !ensure_vtables(mut state) {
+        com_call_release(mut state, bc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let dummy = alloc_com_header(mut state, [state.vtables.icon_dummy])
+    if dummy == 0u64 {
+        com_call_release(mut state, bc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    state.icon_dummies.insert(dummy, IconDummyObj { refs: 1u32 })
+    let key_va = alloc_priv_wide_str(mut state, "GetAsyncHandler")
+    if key_va == 0u64 {
+        com_call_release(mut state, dummy)
+        com_call_release(mut state, bc)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let hr_reg = com_call_hr(mut state, bc, 9u64, [key_va, dummy])
+    priv_free(mut state, key_va)
+    com_call_release(mut state, dummy)
+    if hr_reg < 0i32 {
+        com_call_release(mut state, bc)
+        return .Err(hr_reg)
+    }
+    .Ok(bc)
+}
+
+priv struct IconLocation {
+    wide: Vec<u16>
+    ansi: Vec<u8>
+    i_icon: i32
+    out_flags: u32
+}
+
+priv fn icon_loc_is_star(loc: IconLocation) -> bool {
+    loc.wide.len() >= 2u64 && loc.wide[0u64] == 42u16 && loc.wide[1u64] == 0u16
+}
+
+priv fn icon_get_location(
+    mut state: WinStorageFState,
+    ext_va: u64,
+    is_wide: bool,
+    req_flags: u32,
+) -> (i32, IconLocation) needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let wide: Vec<u16> = Vec.with_capacity(ICON_MAX_PATH + 1u64)
+    let ansi: Vec<u8> = Vec.with_capacity(ICON_MAX_PATH + 1u64)
+    for _ in 0u64..(ICON_MAX_PATH + 1u64) {
+        wide.push(0u16)
+        ansi.push(0u8)
+    }
+    let buf_bytes = if is_wide { (ICON_MAX_PATH + 1u64) * 2u64 } else { ICON_MAX_PATH + 1u64 }
+    let scratch = priv_alloc_zero(mut state, buf_bytes + 16u64)
+    if scratch == 0u64 {
+        return (E_OUTOFMEMORY, IconLocation { wide: move wide, ansi: move ansi, i_icon: -1i32, out_flags: 0u32 })
+    }
+    let idx_va = scratch + buf_bytes
+    let flg_va = scratch + buf_bytes + 8u64
+    port_guest_mem.GuestMemSys.wr_u32(idx_va, 0xFFFF_FFFFu32)
+    port_guest_mem.GuestMemSys.wr_u32(flg_va, 0u32)
+    let hr = com_call_hr(mut state, ext_va, 3u64, [req_flags.to_u64(), scratch, ICON_MAX_PATH, idx_va, flg_va])
+    let i_icon = port_guest_mem.GuestMemSys.rd_u32(idx_va).cast_signed()
+    let out_flags = port_guest_mem.GuestMemSys.rd_u32(flg_va)
+    if is_wide {
+        for i in 0u64..ICON_MAX_PATH {
+            wide[i] = port_guest_mem.GuestMemSys.rd_u16(scratch + i * 2u64)
+        }
+        wide[ICON_MAX_PATH] = 0u16
+    } else {
+        for i in 0u64..ICON_MAX_PATH {
+            ansi[i] = port_guest_mem.GuestMemSys.rd_u8(scratch + i)
+        }
+        ansi[ICON_MAX_PATH] = 0u8
+        let alen: u64 = 0u64
+        while alen < ICON_MAX_PATH && ansi[alen] != 0u8 { alen += 1u64 }
+        if alen > 0u64 {
+            match WinStorageFHost.multi_byte_to_wide_acp(ansi.view_of()[0u64..alen], ICON_MAX_PATH) {
+                .Some(conv) => {
+                    let n = if conv.len() < ICON_MAX_PATH { conv.len() } else { ICON_MAX_PATH }
+                    for i in 0u64..n { wide[i] = conv[i] }
+                    wide[n] = 0u16
+                }
+                .None => {
+                    for i in 0u64..alen { wide[i] = ansi[i].to_u16() }
+                    wide[alen] = 0u16
+                }
+            }
+        }
+    }
+    priv_free(mut state, scratch)
+    (hr, IconLocation { wide: move wide, ansi: move ansi, i_icon, out_flags })
+}
+
+priv fn icon_extract(
+    mut state: WinStorageFState,
+    ext_va: u64,
+    is_wide: bool,
+    loc: IconLocation,
+    icon_size: u32,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let path_va = if is_wide {
+        alloc_priv_wide_units(mut state, loc.wide.view_of()[0u64..ICON_MAX_PATH])
+    } else {
+        alloc_priv_bytes(mut state, loc.ansi.view_of())
+    }
+    let out_va = priv_alloc_zero(mut state, 16u64)
+    if path_va == 0u64 || out_va == 0u64 {
+        priv_free(mut state, path_va)
+        priv_free(mut state, out_va)
+        return (E_OUTOFMEMORY, 0u64, 0u64)
+    }
+    let hr = com_call_hr(
+        mut state,
+        ext_va,
+        4u64,
+        [path_va, loc.i_icon.cast_unsigned().to_u64(), out_va, out_va + 8u64, icon_size.to_u64()],
+    )
+    let raw_l = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    let raw_s = port_guest_mem.GuestMemSys.rd_u64(out_va + 8u64)
+    priv_free(mut state, path_va)
+    priv_free(mut state, out_va)
+    (hr, icon_adopt_handle(raw_l), icon_adopt_handle(raw_s))
+}
+
+@overflow(wrap)
+priv fn fnv1a_pair(data: [u8]) -> [u8; 16] {
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64
+    let h2: u64 = 0xAF63_DC4C_8601_EC8Cu64
+    let prime: u64 = 0x0100_0000_01B3u64
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        h1 = (h1 ^ b) * prime
+        h2 = (h2 * prime) ^ (b + 0x9Eu64)
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..8u64 {
+        out[i] = ((h1 >> (i * 8u64)) & 0xFFu64).to_u8()
+        out[8u64 + i] = ((h2 >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+priv fn build_proxy_pidl(
+    mut state: WinStorageFState,
+    pidl_key: [u8],
+    token_wide: [u16],
+    i_icon: i32,
+    dont_cache: bool,
+) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(48u64)
+    if dont_cache {
+        payload.push_byte(1u8)
+        let id = state.next_dontcache_id
+        state.next_dontcache_id += 1u64
+        payload.push_u64_le(id)
+    } else {
+        payload.push_byte(0u8)
+        let h_pidl = fnv1a_pair(pidl_key)
+        payload.push_bytes(h_pidl)
+        payload.push_u32_le(i_icon.cast_unsigned())
+        let tok_bytes = std.bytes.Bytes.with_capacity(64u64)
+        for i in 0u64..ICON_MAX_PATH {
+            if i >= token_wide.len() { break }
+            let u = token_wide[i]
+            if u == 0u16 || tok_bytes.len() + 2u64 > 64u64 { break }
+            tok_bytes.push_u16_le(u)
+        }
+        let h_tok = fnv1a_pair(tok_bytes.view_of())
+        payload.push_bytes(h_tok)
+    }
+    let cb = (3u64 + payload.len()).to_u16()
+    let pidl = std.bytes.Bytes.with_capacity(cb.to_u64() + 2u64)
+    pidl.push_u16_le(cb)
+    pidl.push_byte(ICON_PROXY_ITEM_TYPE)
+    pidl.push_bytes(payload.view_of())
+    pidl.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move pidl)
+}
+
+priv fn materialize_extracted_icon(
+    mut state: WinStorageFState,
+    pidl_key: [u8],
+    token_wide: [u16],
+    i_icon: i32,
+    out_flags: u32,
+    u_flags: u32,
+    large: u64,
+    small: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let dup_large = if large != 0u64 { icon_adopt_handle(WinStorageFHost.copy_icon(large)) } else { 0u64 }
+    let dup_small = if small != 0u64 { icon_adopt_handle(WinStorageFHost.copy_icon(small)) } else { 0u64 }
+    if dup_large == 0u64 && dup_small == 0u64 { return .None }
+    if !ensure_vtables(mut state) {
+        icon_drop_handle(dup_large)
+        icon_drop_handle(dup_small)
+        return .None
+    }
+    let token: Vec<u16> = []
+    for i in 0u64..(ICON_MAX_PATH - 1u64) {
+        if i >= token_wide.len() || token_wide[i] == 0u16 { break }
+        token.push(token_wide[i])
+    }
+    if token.is_empty() { token.push(95u16) } // '_'
+    let gil_flags = GIL_NOTFILENAME | (out_flags & GIL_SIMULATEDOC)
+    if (out_flags & (GIL_SHIELD | GIL_FORCENOSHIELD)) == GIL_SHIELD {
+        gil_flags = gil_flags | GIL_SHIELD
+    }
+    let ext_va = alloc_com_header(mut state, [state.vtables.icon_proxy_ext])
+    if ext_va == 0u64 {
+        icon_drop_handle(dup_large)
+        icon_drop_handle(dup_small)
+        return .None
+    }
+    state.icon_proxy_exts.insert(ext_va, IconProxyExtObj {
+        refs: 1u32, token: move token, index: i_icon, gil_flags, large_hicon: dup_large, small_hicon: dup_small
+    })
+    let fld_va = alloc_com_header(mut state, [state.vtables.icon_proxy_fld])
+    if fld_va == 0u64 {
+        com_call_release(mut state, ext_va)
+        return .None
+    }
+    state.icon_proxy_flds.insert(fld_va, IconProxyFldObj { refs: 1u32, extractor_va: ext_va })
+    let proxy_pidl = build_proxy_pidl(mut state, pidl_key, token_wide, i_icon, (out_flags & GIL_DONTCACHE) != 0u32)
+    let pidl_va = alloc_priv_bytes(mut state, proxy_pidl.view_of())
+    if pidl_va == 0u64 {
+        com_call_release(mut state, fld_va)
+        return .None
+    }
+    let (hr, idx) = WinStorageFHost.sh_map_id_list_to_image_list_index_async(
+        fld_va,
+        pidl_va,
+        u_flags & (GIL_OPENICON | GIL_FORSHELL),
+    )
+    priv_free(mut state, pidl_va)
+    com_call_release(mut state, fld_va)
+    if hr == S_OK && idx >= 0i32 { .Some(idx) } else { .None }
+}
+
+priv fn icon_query_folder_attrs(mut state: WinStorageFState, psf: u64, pidl: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if pidl == 0u64 || icon_read_pidl_checked(state, pidl).is_none() { return 0u32 }
+    let scratch = priv_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 { return 0u32 }
+    port_guest_mem.GuestMemSys.wr_u64(scratch, pidl)
+    port_guest_mem.GuestMemSys.wr_u32(scratch + 8u64, SFGAO_FALLBACK_MASK)
+    let hr = com_call_hr(mut state, psf, 9u64, [1u64, scratch, scratch + 8u64])
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+    priv_free(mut state, scratch)
+    if hr >= 0i32 { attrs } else { 0u32 }
+}
+
+priv fn icon_get_fallback(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    out_flags: u32,
+    icon_file: [u16],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let attrs = icon_query_folder_attrs(mut state, psf, pidl)
+    let siid = if (out_flags & GIL_SIMULATEDOC) != 0u32 {
+        SIID_DOCASSOC
+    } else if (out_flags & GIL_PERINSTANCE) != 0u32 && icon_file.len() > 0u64 && icon_file[0u64] != 0u16 && path_is_exe_units(icon_file) {
+        SIID_APPLICATION
+    } else if (attrs & SFGAO_FOLDER) != 0u32 {
+        SIID_FOLDER
+    } else {
+        SIID_DOCNOASSOC
+    }
+    WinStorageFHost.sh_get_stock_icon_info_index(siid)
+}
+
+priv fn icon_cached_lookup(mut state: WinStorageFState, wide: [u16], i_icon: i32, out_flags: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let p = alloc_priv_wide_units(mut state, wide[0u64..ICON_MAX_PATH])
+    if p == 0u64 { return -1i32 }
+    let idx = WinStorageFHost.shell_get_cached_image_index_w(p, i_icon, out_flags)
+    priv_free(mut state, p)
+    idx
+}
+
+priv fn icon_resolve_async_placeholder(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    loc_flags: u32,
+    ext_va: u64,
+    is_wide: bool,
+    first_loc: IconLocation,
+    default_idx: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let (hr_def, def_loc) = icon_get_location(mut state, ext_va, is_wide, loc_flags | GIL_DEFAULTICON)
+    let flags_for_fb = if hr_def >= 0i32 { def_loc.out_flags } else { first_loc.out_flags }
+    if hr_def == S_OK && def_loc.wide[0u64] != 0u16 && (def_loc.out_flags & GIL_NOTFILENAME) == 0u32 {
+        let cached = icon_cached_lookup(mut state, def_loc.wide.view_of(), def_loc.i_icon, def_loc.out_flags)
+        if cached >= 0i32 { return cached }
+    }
+    let fb = icon_get_fallback(mut state, psf, pidl, flags_for_fb, first_loc.wide.view_of())
+    if fb >= 0i32 { fb } else { default_idx }
+}
+
+priv fn icon_get_ui_object(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let scratch = priv_alloc_zero(mut state, 32u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(scratch, iid)
+    let child_va: u64 = 0u64
+    let cidl: u64 = 0u64
+    if pidl != 0u64 {
+        child_va = scratch + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(child_va, pidl)
+        cidl = 1u64
+    }
+    let out_va = scratch + 24u64
+    let hr = com_call_hr(mut state, psf, 10u64, [0u64, cidl, child_va, scratch, 0u64, out_va])
+    let raw = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    priv_free(mut state, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    let adopted = icon_adopt_com(raw)
+    if adopted == 0u64 { return .Err(E_FAIL) }
+    .Ok(adopted)
+}
+
+priv fn icon_acquire_extractor(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    u_flags: u32,
+) -> Result<(u64, bool), i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if pidl != 0u64 {
+        if icon_read_pidl_checked(state, pidl).is_none() { return .Err(E_POINTER) }
+        let async_req = (u_flags & (GIL_ASYNC | GIL_ASYNC_HANDLER_FLAG)) != 0u32
+        let thf = icon_safe_qi(mut state, psf, IID_ITHUMBNAIL_HANDLER_FACTORY)
+        if thf != 0u64 {
+            let pbc: u64 = 0u64
+            if async_req {
+                match icon_create_async_bind_ctx(mut state) {
+                    .Ok(b) => pbc = b
+                    .Err(hr) => {
+                        com_call_release(mut state, thf)
+                        return if (u_flags & GIL_ASYNC) != 0u32 { .Err(E_PENDING) } else { .Err(hr) }
+                    }
+                }
+            }
+            let scratch = priv_alloc_zero(mut state, 24u64)
+            let hr_thf = E_OUTOFMEMORY
+            let raw_w: u64 = 0u64
+            if scratch != 0u64 {
+                guest_write_guid_raw(scratch, IID_IEXTRACT_ICON_W)
+                hr_thf = com_call_hr(mut state, thf, 3u64, [pidl, pbc, scratch, scratch + 16u64])
+                raw_w = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+                priv_free(mut state, scratch)
+            }
+            if pbc != 0u64 { com_call_release(mut state, pbc) }
+            com_call_release(mut state, thf)
+            if hr_thf >= 0i32 {
+                let obj = icon_adopt_com(raw_w)
+                if obj != 0u64 { return .Ok((obj, true)) }
+            }
+        }
+        if !async_req {
+            if icon_read_pidl_checked(state, pidl).is_none() { return .Err(E_POINTER) }
+            if icon_get_ui_object(mut state, psf, pidl, IID_IEXTRACT_ICON_W) is .Ok(obj) {
+                return .Ok((obj, true))
+            }
+        }
+        if (u_flags & GIL_ASYNC) != 0u32 { return .Err(E_PENDING) }
+        if icon_read_pidl_checked(state, pidl).is_none() { return .Err(E_POINTER) }
+        match icon_get_ui_object(mut state, psf, pidl, IID_IEXTRACT_ICON_A) {
+            .Ok(obj) => return .Ok((obj, false))
+            .Err(hr) => return .Err(hr)
+        }
+    }
+    if icon_get_ui_object(mut state, psf, 0u64, IID_IEXTRACT_ICON_W) is .Ok(obj) {
+        return .Ok((obj, true))
+    }
+    match icon_get_ui_object(mut state, psf, 0u64, IID_IEXTRACT_ICON_A) {
+        .Ok(obj) => .Ok((obj, false))
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn icon_given_extractor(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    pidl_key: [u8],
+    u_flags: u32,
+    ext_va: u64,
+    is_wide: bool,
+    default_idx: i32,
+    pi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let loc_flags = u_flags | GIL_FORSHELL
+    let (hr_loc, loc) = icon_get_location(mut state, ext_va, is_wide, loc_flags)
+    if hr_loc >= 0i32 && (loc.out_flags & GIL_NOTFILENAME) != 0u32 && icon_loc_is_star(loc) {
+        return if icon_write_out_index(state, pi_va, loc.i_icon) { hr_loc } else { E_POINTER }
+    }
+    if hr_loc == E_PENDING {
+        if (u_flags & GIL_ASYNC) == 0u32 {
+            return if icon_write_out_index(state, pi_va, default_idx) { E_FAIL } else { E_POINTER }
+        }
+        let idx = icon_resolve_async_placeholder(mut state, psf, pidl, loc_flags, ext_va, is_wide, loc, default_idx)
+        return if icon_write_out_index(state, pi_va, idx) { E_PENDING } else { E_POINTER }
+    }
+    if hr_loc < 0i32 {
+        return if icon_write_out_index(state, pi_va, default_idx) { hr_loc } else { E_POINTER }
+    }
+    if loc.wide[0u64] == 0u16 {
+        loc.out_flags = loc.out_flags | GIL_NOTFILENAME
+    }
+    if hr_loc == S_OK && (loc.out_flags & GIL_DONTCACHE) == 0u32 && (loc.out_flags & GIL_NOTFILENAME) == 0u32 && loc.wide[0u64] != 0u16 {
+        let cached = icon_cached_lookup(mut state, loc.wide.view_of(), loc.i_icon, loc.out_flags)
+        if cached >= 0i32 {
+            return if icon_write_out_index(state, pi_va, cached) { S_OK } else { E_POINTER }
+        }
+    }
+    if hr_loc == S_FALSE {
+        return if icon_write_out_index(state, pi_va, default_idx) { S_FALSE } else { E_POINTER }
+    }
+    if (u_flags & GIL_ASYNC) != 0u32 {
+        let idx = icon_resolve_async_placeholder(mut state, psf, pidl, loc_flags, ext_va, is_wide, loc, default_idx)
+        return if icon_write_out_index(state, pi_va, idx) { E_PENDING } else { E_POINTER }
+    }
+    let ml = WinStorageFHost.get_system_metrics(SM_CXICON)
+    let cx_large: u32 = if ml >= 1i32 && ml <= 256i32 { ml.cast_unsigned() } else { 32u32 }
+    let ms = WinStorageFHost.get_system_metrics(SM_CXSMICON)
+    let cx_small: u32 = if ms >= 1i32 && ms <= 256i32 { ms.cast_unsigned() } else { 16u32 }
+    let icon_size = ((cx_small & 0xFFFFu32) << 16u32) | (cx_large & 0xFFFFu32)
+
+    let (hr_ext, large, small) = icon_extract(mut state, ext_va, is_wide, loc, icon_size)
+    if hr_ext == S_FALSE && (loc.out_flags & GIL_NOTFILENAME) == 0u32 && loc.wide[0u64] != 0u16 {
+        icon_drop_handle(large)
+        icon_drop_handle(small)
+        let p = alloc_priv_wide_units(mut state, loc.wide.view_of()[0u64..ICON_MAX_PATH])
+        if p != 0u64 {
+            let (hd, rl, rs) = WinStorageFHost.sh_def_extract_icon_w(p, loc.i_icon, loc.out_flags, icon_size)
+            priv_free(mut state, p)
+            hr_ext = hd
+            large = icon_adopt_handle(rl)
+            small = icon_adopt_handle(rs)
+        }
+    }
+    if hr_ext == S_OK && large != 0u64 {
+        let mat = materialize_extracted_icon(mut state, pidl_key, loc.wide.view_of(), loc.i_icon, loc.out_flags, u_flags, large, small)
+        icon_drop_handle(large)
+        icon_drop_handle(small)
+        if mat is .Some(idx) {
+            return if icon_write_out_index(state, pi_va, idx) { S_OK } else { E_POINTER }
+        }
+    } else {
+        icon_drop_handle(large)
+        icon_drop_handle(small)
+    }
+    let fb = icon_get_fallback(mut state, psf, pidl, loc.out_flags, loc.wide.view_of())
+    let final_idx = if fb >= 0i32 { fb } else { default_idx }
+    if icon_write_out_index(state, pi_va, final_idx) { S_FALSE } else { E_POINTER }
+}
+
+/// `#873` `SHIconIndexFromPIDL(IShellFolder *psf, PCUITEMID_CHILD pidl, UINT uFlags, int *piIconIndex)`.
+priv fn sh_icon_index_from_pidl(
+    mut state: WinStorageFState,
+    psf: u64,
+    pidl: u64,
+    u_flags: u32,
+    pi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if !icon_write_out_index(state, pi_va, -1i32) { return E_POINTER }
+    if psf == 0u64 { return E_POINTER }
+    if com_method_hr(psf, 0u64) is .Err(_) { return E_POINTER }
+    let pidl_key: Vec<u8> = if pidl != 0u64 {
+        let .Some(bytes) = icon_read_pidl_checked(state, pidl) else { return E_INVALIDARG }
+        move bytes
+    } else {
+        let b = std.bytes.Bytes.with_capacity(8u64)
+        b.push_u64_le(psf)
+        std.bytes.Bytes.into_vec(move b)
+    }
+
+    let psi = icon_safe_qi(mut state, psf, IID_ISHELL_ICON)
+    let hr = sh_icon_with_psi(mut state, psf, psi, pidl, pidl_key.view_of(), u_flags, pi_va)
+    if psi != 0u64 { com_call_release(mut state, psi) }
+    hr
+}
+
+priv fn sh_icon_with_psi(
+    mut state: WinStorageFState,
+    psf: u64,
+    psi: u64,
+    pidl: u64,
+    pidl_key: [u8],
+    u_flags: u32,
+    pi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if psi != 0u64 {
+        let idx_va = priv_alloc(mut state, 4u64)
+        if idx_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(idx_va, 0xFFFF_FFFFu32)
+            let hr_of = com_call_hr(mut state, psi, 3u64, [pidl, u_flags.to_u64(), idx_va])
+            let idx = port_guest_mem.GuestMemSys.rd_u32(idx_va).cast_signed()
+            priv_free(mut state, idx_va)
+            if idx != -1i32 && (hr_of == S_OK || hr_of == E_PENDING) {
+                return if icon_write_out_index(state, pi_va, idx) { hr_of } else { E_POINTER }
+            }
+        }
+    }
+    let default_idx = WinStorageFHost.sh_get_stock_icon_info_index(SIID_DOCNOASSOC)
+    if !icon_write_out_index(state, pi_va, default_idx) { return E_POINTER }
+    if (u_flags & GIL_ASYNC_ONLY_FLAG) != 0u32 { return E_PENDING }
+    let (ext_va, is_wide) = match icon_acquire_extractor(mut state, psf, pidl, u_flags) {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    let hr = icon_given_extractor(mut state, psf, pidl, pidl_key, u_flags, ext_va, is_wide, default_idx, pi_va)
+    com_call_release(mut state, ext_va)
+    hr
+}

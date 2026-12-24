@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/assoc213.rs
+// (windows.storage.dll #915 RVA 0x1ab530, #916 RVA 0x1ab400; Wine 12.0-rc2
+// dlls/windows.storage/windows.storage.spec lines 67-68; Copyright the Wine
+// project authors).
+
+/// Ordinal-only `#915` (`SHAssocEnumHandlersForUrl`) and `#916`
+/// (`SHAssocEnumHandlersForProtocolByApplicationInternal`) plus the
+/// `CEnumProtocolHandlers` (`IEnumAssocHandlers`) COM object.
+namespace win32_winstorage_f
+
+priv const RC_LAUNCHER_QUERY_INFO: str = "Windows.System.Internal.Launch.LauncherQueryInfo"
+priv const ASSOC_TYPE_PROTOCOL: u32 = 1u32
+priv const ASSOC_TYPE_URI: u32 = 2u32
+priv const ASSOC_FILTER_RECENTLY_INSTALLED: u32 = 0x1000u32
+priv const AHTYPE_PROGID: u32 = 0x40u32
+priv const ASSOC_MAX_SCHEME_CCH: u64 = 0x20u64
+priv const ASSOC_MAX_TOAST_VALUE_CCH: u64 = 0x104u64
+priv const ASSOC_MAX_HANDLERS: u64 = 16_384u64
+priv const ASSOC_MAX_ENUMS: u64 = 1024u64
+priv const ASSOC_MAX_QUERY_DEPTH: u32 = 16u32
+priv const ASSOC_MAX_PROGID_UNITS: u64 = 1024u64 * 1024u64
+priv const HSTRING_HEADER_BYTES: u64 = 24u64
+priv const TOASTS_REG_PATH: str = "Software\\Microsoft\\Windows\\CurrentVersion\\ApplicationAssociationToasts"
+
+priv fn assoc_read_wide_checked(ptr: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if ptr == 0u64 { return .Err(E_INVALIDARG) }
+    let units = match read_terminated_wide_units(ptr, MAX_WIDE_INPUT, E_INVALIDARG) {
+        .Ok(u) => move u
+        .Err(hr) => return .Err(hr)
+    }
+    if units.len() == MAX_WIDE_INPUT { return .Err(E_INVALIDARG) }
+    decode_utf16_strict(units.view_of())
+}
+
+priv fn valid_protocol_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0u64)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn extract_url_scheme(url: str) -> Option<str> needs { WinStorageFHost } {
+    let .Some(scheme) = WinStorageFHost.url_get_part_w_scheme(url) else { return .None }
+    let cch = win32_rt_base.utf16_code_unit_len(scheme)
+    if cch == 0u64 || cch >= ASSOC_MAX_SCHEME_CCH { return .None }
+    if valid_protocol_scheme(scheme) { .Some(move scheme) } else { .None }
+}
+
+priv fn assoc_create_hstring(text: str) -> Result<u64, i32> needs { WinStorageFHost } {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    if units.is_empty() { return .Ok(0u64) }
+    WinStorageFHost.windows_create_string(units.view_of())
+}
+
+priv fn assoc_delete_hstring(h: u64) needs { WinStorageFHost } {
+    if h != 0u64 { WinStorageFHost.windows_delete_string(h) }
+}
+
+priv fn assoc_copy_hstring_checked(h: u64) -> Result<str, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if h == 0u64 { return .Ok("") }
+    if !readable_range(h, HSTRING_HEADER_BYTES) { return .Err(E_POINTER) }
+    let .Some((raw, len_u32)) = WinStorageFHost.windows_get_string_raw_buffer(h) else {
+        return .Err(E_POINTER)
+    }
+    let len = len_u32.to_u64()
+    if len > MAX_WIDE_INPUT { return .Err(E_INVALIDARG) }
+    let .Some(need_bytes) = checked_mul64(len + 1u64, 2u64) else { return .Err(E_POINTER) }
+    if raw == 0u64 || !readable_range(raw, need_bytes) { return .Err(E_POINTER) }
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        units.push(port_guest_mem.GuestMemSys.rd_u16(raw + i * 2u64))
+    }
+    if port_guest_mem.GuestMemSys.rd_u16(raw + len * 2u64) != 0u16 { return .Err(E_INVALIDARG) }
+    decode_utf16_strict(units.view_of())
+}
+
+priv fn assoc_adopt_checked(
+    mut state: WinStorageFState,
+    raw: u64,
+    required_slots: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if raw == 0u64 { return .Err(E_NOINTERFACE) }
+    if com_method_hr(raw, 2u64) is .Err(hr) { return .Err(hr) }
+    for i in 0u64..required_slots.len() {
+        if com_method_hr(raw, required_slots[i]) is .Err(hr) {
+            com_call_release(mut state, raw)
+            return .Err(hr)
+        }
+    }
+    .Ok(raw)
+}
+
+priv fn query_state_repo_progids_inner(
+    mut state: WinStorageFState,
+    assoc_type: u32,
+    subject: str,
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let factory_raw = match WinStorageFHost.ro_get_activation_factory(
+        RC_LAUNCHER_QUERY_INFO,
+        IID_ILAUNCHER_QUERY_INFO_STATICS,
+    ) {
+        .Ok(p) => p
+        .Err(hr) => {
+            if hr == REGDB_E_CLASSNOTREG || hr == CLASS_E_CLASSNOTAVAILABLE {
+                return .Ok([])
+            }
+            return .Err(hr)
+        }
+    }
+    let factory = match assoc_adopt_checked(mut state, factory_raw, [11u64]) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let subject_hstr = match assoc_create_hstring(subject) {
+        .Ok(h) => h
+        .Err(hr) => {
+            com_call_release(mut state, factory)
+            return .Err(hr)
+        }
+    }
+    let out_va = priv_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 {
+        assoc_delete_hstring(subject_hstr)
+        com_call_release(mut state, factory)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let find_hr = com_call_hr(mut state, factory, 11u64, [assoc_type.to_u64(), subject_hstr, out_va])
+    let vec_raw = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    priv_free(mut state, out_va)
+    assoc_delete_hstring(subject_hstr)
+    com_call_release(mut state, factory)
+    if find_hr < 0i32 { return .Err(find_hr) }
+    if vec_raw == 0u64 { return .Ok([]) }
+
+    let vec = match assoc_adopt_checked(mut state, vec_raw, [6u64, 7u64]) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let scratch = priv_alloc_zero(mut state, 8u64)
+    if scratch == 0u64 {
+        com_call_release(mut state, vec)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let size_hr = com_call_hr(mut state, vec, 7u64, [scratch])
+    let size = port_guest_mem.GuestMemSys.rd_u32(scratch).to_u64()
+    if size_hr < 0i32 || size == 0u64 {
+        priv_free(mut state, scratch)
+        com_call_release(mut state, vec)
+        return .Ok([])
+    }
+    if size > ASSOC_MAX_HANDLERS {
+        priv_free(mut state, scratch)
+        com_call_release(mut state, vec)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let remaining = ASSOC_MAX_PROGID_UNITS
+    let progids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let fail_hr: i32 = S_OK
+    for idx in 0u64..size {
+        port_guest_mem.GuestMemSys.wr_u64(scratch, 0u64)
+        let get_hr = com_call_hr(mut state, vec, 6u64, [idx, scratch])
+        let raw_hstr = port_guest_mem.GuestMemSys.rd_u64(scratch)
+        if get_hr < 0i32 {
+            assoc_delete_hstring(raw_hstr)
+            break
+        }
+        let copied = assoc_copy_hstring_checked(raw_hstr)
+        assoc_delete_hstring(raw_hstr)
+        if copied is .Ok(progid) {
+            if progid.len() > remaining {
+                fail_hr = E_OUTOFMEMORY
+                break
+            }
+            remaining -= progid.len()
+            if !progid.is_empty() {
+                let lc = ascii_to_lower(progid)
+                if seen.insert(move lc) {
+                    progids.push(progid.clone())
+                }
+            }
+        }
+    }
+    priv_free(mut state, scratch)
+    com_call_release(mut state, vec)
+    if fail_hr < 0i32 { return .Err(fail_hr) }
+    .Ok(move progids)
+}
+
+priv fn query_state_repo_progids(
+    mut state: WinStorageFState,
+    assoc_type: u32,
+    subject: str,
+) -> Result<Vec<str>, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if state.assoc_query_depth >= ASSOC_MAX_QUERY_DEPTH { return .Err(E_OUTOFMEMORY) }
+    state.assoc_query_depth += 1u32
+    let res = query_state_repo_progids_inner(mut state, assoc_type, subject)
+    if state.assoc_query_depth > 0u32 { state.assoc_query_depth -= 1u32 }
+    res
+}
+
+priv fn is_recently_installed(progid: str, subject: str) -> bool needs { WinStorageFHost } {
+    if !progid.is_empty() && !subject.is_empty() {
+        let toast_name = "${progid}_${subject}"
+        if win32_rt_base.utf16_code_unit_len(toast_name) < ASSOC_MAX_TOAST_VALUE_CCH
+            && WinStorageFHost.reg_query_dword(HKEY_CURRENT_USER_VA, TOASTS_REG_PATH, toast_name) == .Some(0u32)
+        {
+            return false
+        }
+    }
+    if !progid.is_empty() && !str_contains_byte(progid, 92u8) && !str_contains_byte(progid, 47u8) && !str_contains_byte(progid, 0u8) {
+        let classes_path = "Software\\Classes\\${progid}"
+        if WinStorageFHost.reg_has_value(HKEY_CURRENT_USER_VA, classes_path, "NoRecentlyInstalledPrompt")
+            || WinStorageFHost.reg_has_value(HKEY_CLASSES_ROOT_VA, progid, "NoRecentlyInstalledPrompt")
+            || WinStorageFHost.reg_has_value(HKEY_LOCAL_MACHINE_VA, classes_path, "NoRecentlyInstalledPrompt")
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_handler_wide_slot(
+    mut state: WinStorageFState,
+    obj_va: u64,
+    slot: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let out_va = priv_alloc_zero(mut state, 8u64)
+    if out_va == 0u64 { return .None }
+    let hr = com_call_hr(mut state, obj_va, slot, [out_va])
+    let raw = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    priv_free(mut state, out_va)
+    if hr < 0i32 || raw == 0u64 { return .None }
+    let res = assoc_read_wide_checked(raw)
+    task_free(mut state, raw)
+    match res {
+        .Ok(s) => if s.is_empty() { .None } else { .Some(move s) }
+        .Err(_) => .None
+    }
+}
+
+priv fn query_handler_progid(mut state: WinStorageFState, item_va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Ok(owp) = com_call_qi_adopt(mut state, item_va, IID_IOBJECT_WITH_PROG_ID) else { return .None }
+    let res = query_handler_wide_slot(mut state, owp, 4u64)
+    com_call_release(mut state, owp)
+    res
+}
+
+priv struct HandlerCollector {
+    seen_progids: Set<str>
+    seen_exes: Set<str>
+    items: Vec<u64>
+}
+
+priv fn collector_try_push(
+    mut state: WinStorageFState,
+    mut col: HandlerCollector,
+    item_va: u64,
+    progid: Option<str>,
+    toast_subject: str,
+    filter: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if (filter & ASSOC_FILTER_RECENTLY_INSTALLED) != 0u32 {
+        let pid = match progid {
+            .Some(p) => p.clone()
+            .None => toast_subject.clone()
+        }
+        if !is_recently_installed(pid, toast_subject) {
+            com_call_release(mut state, item_va)
+            return S_OK
+        }
+    }
+    let progid_key: Option<str> = match progid {
+        .Some(p) => .Some(ascii_to_lower(p))
+        .None => .None
+    }
+    if progid_key is .Some(k) {
+        if col.seen_progids.contains(k) {
+            com_call_release(mut state, item_va)
+            return S_OK
+        }
+    }
+    let exe_key: Option<str> = match query_handler_wide_slot(mut state, item_va, 3u64) {
+        .Some(e) => .Some(ascii_to_lower(e))
+        .None => .None
+    }
+    if exe_key is .Some(k) {
+        if col.seen_exes.contains(k) {
+            com_call_release(mut state, item_va)
+            return S_OK
+        }
+    }
+    if col.items.len() >= ASSOC_MAX_HANDLERS {
+        com_call_release(mut state, item_va)
+        return E_OUTOFMEMORY
+    }
+    if progid_key is .Some(k) { let _ = col.seen_progids.insert(k.clone()) }
+    if exe_key is .Some(k) { let _ = col.seen_exes.insert(k.clone()) }
+    col.items.push(item_va)
+    S_OK
+}
+
+priv fn collect_protocol_handlers(
+    mut state: WinStorageFState,
+    protocol: str,
+    filter: u32,
+    mut col: HandlerCollector,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let enum_va = match WinStorageFHost.sh_assoc_enum_handlers_for_protocol_by_application(
+        protocol,
+        IID_IENUM_ASSOC_HANDLERS,
+    ) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if enum_va != 0u64 {
+        let scratch = priv_alloc_zero(mut state, 16u64)
+        if scratch == 0u64 {
+            com_call_release(mut state, enum_va)
+            return E_OUTOFMEMORY
+        }
+        let err_hr = S_OK
+        for _ in 0u64..ASSOC_MAX_HANDLERS {
+            guest_zero(scratch, 16u64)
+            let next_res = com_call_hr_res(mut state, enum_va, 3u64, [1u64, scratch, scratch + 8u64])
+            let next_hr = match next_res {
+                .Ok(h) => h
+                .Err(h) => {
+                    err_hr = h
+                    break
+                }
+            }
+            let raw_item = port_guest_mem.GuestMemSys.rd_u64(scratch)
+            let fetched = port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64)
+            if next_hr < 0i32 || fetched == 0u32 || raw_item == 0u64 {
+                if raw_item != 0u64 { com_call_release(mut state, raw_item) }
+                break
+            }
+            let progid = query_handler_progid(mut state, raw_item)
+            let phr = collector_try_push(mut state, mut col, raw_item, progid, protocol, filter)
+            if phr < 0i32 {
+                err_hr = phr
+                break
+            }
+        }
+        priv_free(mut state, scratch)
+        com_call_release(mut state, enum_va)
+        if err_hr < 0i32 { return err_hr }
+    }
+
+    if query_state_repo_progids(mut state, ASSOC_TYPE_PROTOCOL, protocol) is .Ok(progids) {
+        for i in 0u64..progids.len() {
+            let pid = progids[i].clone()
+            if col.seen_progids.contains(ascii_to_lower(pid)) { continue }
+            if WinStorageFHost.sh_create_assoc_handler(AHTYPE_PROGID, protocol, pid) is .Ok(raw_item) {
+                if raw_item != 0u64 {
+                    let phr = collector_try_push(mut state, mut col, raw_item, .Some(pid.clone()), protocol, filter)
+                    if phr < 0i32 { return phr }
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// CEnumProtocolHandlers COM object (4 vtable slots)
+// ---------------------------------------------------------------------------
+
+priv fn assoc_enum_pin(mut state: WinStorageFState, this: u64) -> bool {
+    let .Some(obj) = state.assoc_enums.remove(this) else { return false }
+    if obj.retired {
+        state.assoc_enums.insert(this, move obj)
+        return false
+    }
+    obj.pinned += 1u32
+    state.assoc_enums.insert(this, move obj)
+    true
+}
+
+priv fn assoc_enum_unpin(mut state: WinStorageFState, this: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(obj) = state.assoc_enums.remove(this) else { return }
+    if obj.pinned > 0u32 { obj.pinned -= 1u32 }
+    if obj.retired && obj.pinned == 0u32 {
+        free_com_header(mut state, this)
+        com_release_vec(mut state, obj.entries.view_of())
+        return
+    }
+    state.assoc_enums.insert(this, move obj)
+}
+
+priv fn assoc_enum_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
+    let .Some(obj) = state.assoc_enums.remove(this) else { return 0u32 }
+    if obj.retired {
+        state.assoc_enums.insert(this, move obj)
+        return 0u32
+    }
+    obj.refs = if obj.refs < MAX_COM_REFCOUNT { obj.refs + 1u32 } else { MAX_COM_REFCOUNT }
+    let r = obj.refs
+    state.assoc_enums.insert(this, move obj)
+    r
+}
+
+priv fn assoc_enum_release(mut state: WinStorageFState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(obj) = state.assoc_enums.remove(this) else { return 0u32 }
+    if obj.retired {
+        state.assoc_enums.insert(this, move obj)
+        return 0u32
+    }
+    if obj.refs > 1u32 {
+        obj.refs -= 1u32
+        let r = obj.refs
+        state.assoc_enums.insert(this, move obj)
+        return r
+    }
+    obj.refs = 0u32
+    obj.retired = true
+    if obj.pinned == 0u32 {
+        free_com_header(mut state, this)
+        com_release_vec(mut state, obj.entries.view_of())
+    } else {
+        state.assoc_enums.insert(this, move obj)
+    }
+    0u32
+}
+
+priv fn assoc_enum_qi(mut state: WinStorageFState, this: u64, riid: u64, out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, out) is .Err(hr) { return hr }
+    let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
+    let alive = match state.assoc_enums.get_view(this) {
+        .Some(o) => !o.retired
+        .None => false
+    }
+    if !alive { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IENUM_ASSOC_HANDLERS {
+        let _ = assoc_enum_add_ref(mut state, this)
+        port_guest_mem.GuestMemSys.wr_u64(out, this)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn assoc_enum_next(
+    mut state: WinStorageFState,
+    this: u64,
+    requested_u32: u32,
+    out: u64,
+    fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if !assoc_enum_pin(mut state, this) { return E_INVALIDARG }
+    let hr = assoc_enum_next_pinned(mut state, this, requested_u32, out, fetched)
+    assoc_enum_unpin(mut state, this)
+    hr
+}
+
+priv fn assoc_enum_next_pinned(
+    mut state: WinStorageFState,
+    this: u64,
+    requested_u32: u32,
+    out: u64,
+    fetched: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let requested = requested_u32.to_u64()
+    let out_bytes = sat_mul64(requested, 8u64)
+    if fetched != 0u64 {
+        if !writable_guest_bytes(state, fetched, 4u64) { return E_POINTER }
+        if requested != 0u64 && spans_overlap(fetched, 4u64, out, out_bytes) {
+            return E_INVALIDARG
+        }
+        port_guest_mem.GuestMemSys.wr_u32(fetched, 0u32)
+    } else if requested != 1u64 {
+        return E_POINTER
+    }
+    if requested == 0u64 { return S_OK }
+    if !writable_guest_bytes(state, out, out_bytes) { return E_POINTER }
+
+    let .Some(obj) = state.assoc_enums.remove(this) else { return E_INVALIDARG }
+    let start = obj.next
+    let avail = if obj.entries.len() > start { obj.entries.len() - start } else { 0u64 }
+    let take = if requested < avail { requested } else { avail }
+    obj.next = start + take
+    let slice: Vec<u64> = Vec.with_capacity(take)
+    for i in 0u64..take { slice.push(obj.entries[start + i]) }
+    state.assoc_enums.insert(this, move obj)
+
+    let staged: Vec<u64> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        let item = slice[i]
+        if com_method_hr(item, 0u64) is .Err(hr) {
+            com_release_vec(mut state, staged.view_of())
+            return hr
+        }
+        match com_call_qi_adopt(mut state, item, IID_IASSOC_HANDLER) {
+            .Ok(iface) => staged.push(iface)
+            .Err(hr) => {
+                com_release_vec(mut state, staged.view_of())
+                return hr
+            }
+        }
+    }
+    if !writable_guest_bytes(state, out, out_bytes) || (fetched != 0u64 && !writable_guest_bytes(state, fetched, 4u64)) {
+        com_release_vec(mut state, staged.view_of())
+        return E_POINTER
+    }
+    let written = staged.len()
+    for i in 0u64..written {
+        port_guest_mem.GuestMemSys.wr_u64(out + i * 8u64, staged[i])
+    }
+    if fetched != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(fetched, written.to_u32())
+    }
+    if written == requested { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_assoc_enum_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => hr_rax(assoc_enum_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => assoc_enum_add_ref(mut state, a.rcx).to_u64()
+        2u64 => assoc_enum_release(mut state, a.rcx).to_u64()
+        3u64 => hr_rax(assoc_enum_next(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn finish_assoc_enumerator(
+    mut state: WinStorageFState,
+    move entries: Vec<u64>,
+    riid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if entries.is_empty() { return HRESULT_NO_ASSOCIATION }
+    if riid != IID_IENUM_ASSOC_HANDLERS && riid != IID_IUNKNOWN {
+        com_release_vec(mut state, entries.view_of())
+        return E_NOINTERFACE
+    }
+    if !writable_guest_ptr(state, ppv) {
+        com_release_vec(mut state, entries.view_of())
+        return E_POINTER
+    }
+    if state.assoc_enums.len() >= ASSOC_MAX_ENUMS || !ensure_vtables(mut state) {
+        com_release_vec(mut state, entries.view_of())
+        return E_OUTOFMEMORY
+    }
+    let hdr = alloc_com_header(mut state, [state.vtables.assoc_enum])
+    if hdr == 0u64 {
+        com_release_vec(mut state, entries.view_of())
+        return E_OUTOFMEMORY
+    }
+    state.assoc_enums.insert(hdr, AssocEnumObj {
+        refs: 1u32, pinned: 0u32, retired: false, entries: move entries, next: 0u64
+    })
+    port_guest_mem.GuestMemSys.wr_u64(ppv, hdr)
+    S_OK
+}
+
+/// `#915` `SHAssocEnumHandlersForUrl(PCWSTR pszUrl, ASSOC_FILTER filter, bool fIncludeProtocolHandlers, REFIID riid, void **ppv)`.
+priv fn sh_assoc_enum_handlers_for_url(
+    mut state: WinStorageFState,
+    psz_url: u64,
+    filter: u32,
+    include_protocol_handlers: u8,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if init_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
+    let url = match assoc_read_wide_checked(psz_url) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let url_progids = match query_state_repo_progids(mut state, ASSOC_TYPE_URI, url) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let extracted_scheme = extract_url_scheme(url)
+    let col = HandlerCollector { seen_progids: Set.new(), seen_exes: Set.new(), items: [] }
+
+    if extracted_scheme is .Some(scheme) {
+        for i in 0u64..url_progids.len() {
+            let pid = url_progids[i].clone()
+            if WinStorageFHost.sh_create_assoc_handler(AHTYPE_PROGID, scheme, pid) is .Ok(raw_item) {
+                if raw_item != 0u64 {
+                    let phr = collector_try_push(mut state, mut col, raw_item, .Some(pid.clone()), url, filter)
+                    if phr < 0i32 {
+                        com_release_vec(mut state, col.items.view_of())
+                        return phr
+                    }
+                }
+            }
+        }
+        if include_protocol_handlers != 0u8 {
+            let chr = collect_protocol_handlers(mut state, scheme, filter, mut col)
+            if chr < 0i32 {
+                com_release_vec(mut state, col.items.view_of())
+                return chr
+            }
+        }
+    }
+    finish_assoc_enumerator(mut state, move col.items, iid, ppv)
+}
+
+/// `#916` `SHAssocEnumHandlersForProtocolByApplicationInternal(PCWSTR protocol, ASSOC_FILTER filter, REFIID riid, void **ppv)`.
+priv fn sh_assoc_enum_handlers_for_protocol_by_application_internal(
+    mut state: WinStorageFState,
+    protocol_va: u64,
+    filter: u32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if init_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Some(iid) = read_guest_guid(riid) else { return E_POINTER }
+    let proto = match assoc_read_wide_checked(protocol_va) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    if !valid_protocol_scheme(proto) { return E_INVALIDARG }
+    let col = HandlerCollector { seen_progids: Set.new(), seen_exes: Set.new(), items: [] }
+    let chr = collect_protocol_handlers(mut state, proto, filter, mut col)
+    if chr < 0i32 {
+        com_release_vec(mut state, col.items.view_of())
+        return chr
+    }
+    finish_assoc_enumerator(mut state, move col.items, iid, ppv)
+}

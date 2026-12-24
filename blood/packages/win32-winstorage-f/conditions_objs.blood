@@ -1,0 +1,1041 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/storage_conditions.rs
+// (structured query COM objects: ObjectCollection, EnumUnknown, Condition,
+// ConditionFactory; Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec;
+// Copyright the Wine project authors).
+
+/// Built-in structured-query COM objects for `storage_conditions`:
+/// `IObjectCollection` (9 slots), `IEnumUnknown` (7 slots), `ICondition2`
+/// (17 slots), and `IConditionFactory2` (16 slots), plus refcounted child lists
+/// and structured-query range-notation parsing.
+namespace win32_winstorage_f
+
+priv const CT_AND_CONDITION: u32 = 0u32
+priv const CT_OR_CONDITION: u32 = 1u32
+priv const CT_NOT_CONDITION: u32 = 2u32
+priv const CT_LEAF_CONDITION: u32 = 3u32
+
+priv const COP_IMPLICIT: u32 = 0u32
+priv const COP_LESSTHAN: u32 = 3u32
+priv const COP_GREATERTHAN: u32 = 4u32
+priv const COP_LESSTHANOREQUAL: u32 = 5u32
+priv const COP_GREATERTHANOREQUAL: u32 = 6u32
+priv const COP_APPLICATION_SPECIFIC: u32 = 14u32
+
+priv const CONDITION_CREATION_DEFAULT: u32 = 0u32
+priv const CONDITION_CREATION_SIMPLIFY: u32 = 0x1u32
+
+priv const SQRO_DONT_RESOLVE_DATETIME: u32 = 0x1u32
+priv const SQRO_DONT_SIMPLIFY_CONDITION_TREES: u32 = 0x4u32
+priv const SQRO_DONT_RESOLVE_RANGES: u32 = 0x10u32
+
+priv const COND_MAX_RANGE_CHARS: u64 = 1023u64
+priv const COND_MAX_DEPTH: u32 = 64u32
+
+priv fn cond_call_hr(
+    mut state: WinStorageFState,
+    obj: u64,
+    slot: u64,
+    extra: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if !readable_iface(state, obj, slot + 1u64) { return E_INVALIDARG }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let method = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    if method == 0u64 { return E_NOTIMPL }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj)
+    for i in 0u64..extra.len() { all.push(extra[i]) }
+    match invoke_target(mut state, method, all.view_of()) {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn cond_read_guid(ptr: u64) -> Result<port_bytes.Guid, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    match read_guest_guid(ptr) {
+        .Some(g) => .Ok(g)
+        .None => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn cond_read_pv_checked(ptr: u64) -> Result<[u8; 24], i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !readable_range(ptr, PROPVARIANT_SIZE) { return .Err(E_INVALIDARG) }
+    let raw = guest_read_pv_raw(ptr)
+    let vt = pv_vt(raw)
+    if vt == VT_LPWSTR {
+        let p = pv_u64_at(raw, 8u64)
+        if p != 0u64 {
+            if read_terminated_wide_units(p, MAX_WIDE_INPUT, E_INVALIDARG) is .Err(_) {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    } else if vt == VT_LPSTR {
+        let p = pv_u64_at(raw, 8u64)
+        if p != 0u64 {
+            if read_terminated_ansi_bytes(p, MAX_WIDE_INPUT, E_INVALIDARG) is .Err(_) {
+                return .Err(E_INVALIDARG)
+            }
+        }
+    } else if !is_inline_scalar_vt(vt) {
+        return .Err(E_INVALIDARG)
+    }
+    .Ok(raw)
+}
+
+priv fn cond_read_opt_wide(ptr: u64) -> Result<(bool, Vec<u16>), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if ptr == 0u64 { return .Ok((false, [])) }
+    match read_terminated_wide_units(ptr, MAX_WIDE_INPUT, E_INVALIDARG) {
+        .Ok(u) => .Ok((true, move u))
+        .Err(_) => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn cond_list_new(mut state: WinStorageFState, move items: Vec<u64>) -> u64 {
+    let id = state.next_cond_list_id
+    state.next_cond_list_id += 1u64
+    state.cond_lists.insert(id, CondListEntry { refs: 1u32, items: move items })
+    id
+}
+
+priv fn cond_list_add_ref(mut state: WinStorageFState, id: u64) {
+    let .Some(e) = state.cond_lists.remove(id) else { return }
+    e.refs = if e.refs < MAX_COM_REFCOUNT { e.refs + 1u32 } else { MAX_COM_REFCOUNT }
+    state.cond_lists.insert(id, move e)
+}
+
+priv fn cond_list_release(mut state: WinStorageFState, id: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(e) = state.cond_lists.remove(id) else { return }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        state.cond_lists.insert(id, move e)
+        return
+    }
+    com_release_vec(mut state, e.items.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. ObjectCollection (`IObjectArray` / `IObjectCollection`, 9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_object_collection(mut state: WinStorageFState, move items: Vec<u64>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let hdr = alloc_com_header(mut state, [state.vtables.obj_col])
+    if hdr == 0u64 { return 0u64 }
+    state.obj_cols.insert(hdr, ObjColObj { refs: 1u32, pinned: 0u32, retired: false, items: move items })
+    hdr
+}
+
+priv fn oc_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
+    let .Some(o) = state.obj_cols.remove(this) else { return 0u32 }
+    if o.retired {
+        state.obj_cols.insert(this, move o)
+        return 0u32
+    }
+    o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+    let r = o.refs
+    state.obj_cols.insert(this, move o)
+    r
+}
+
+priv fn oc_release(mut state: WinStorageFState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(o) = state.obj_cols.remove(this) else { return 0u32 }
+    if o.retired {
+        state.obj_cols.insert(this, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.obj_cols.insert(this, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if o.pinned == 0u32 {
+        free_com_header(mut state, this)
+        com_release_vec(mut state, o.items.view_of())
+    } else {
+        state.obj_cols.insert(this, move o)
+    }
+    0u32
+}
+
+priv fn oc_add_object(mut state: WinStorageFState, this: u64, punk: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if this == 0u64 || !readable_iface(state, punk, 3u64) { return E_INVALIDARG }
+    if !state.obj_cols.contains(this) { return E_INVALIDARG }
+    if com_call_add_ref(mut state, punk).is_none() { return E_INVALIDARG }
+    let .Some(o) = state.obj_cols.remove(this) else {
+        com_call_release(mut state, punk)
+        return E_INVALIDARG
+    }
+    if o.retired {
+        state.obj_cols.insert(this, move o)
+        com_call_release(mut state, punk)
+        return E_INVALIDARG
+    }
+    o.items.push(punk)
+    state.obj_cols.insert(this, move o)
+    S_OK
+}
+
+priv fn oc_get_at(mut state: WinStorageFState, this: u64, idx: u32, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Ok(iid) = cond_read_guid(riid) else { return E_INVALIDARG }
+    let entry: u64 = match state.obj_cols.get_view(this) {
+        .Some(o) => if !o.retired && idx.to_u64() < o.items.len() { o.items[idx.to_u64()] } else { return E_INVALIDARG }
+        .None => return E_INVALIDARG
+    }
+    if com_call_add_ref(mut state, entry).is_none() { return E_INVALIDARG }
+    let (hr, out) = com_call_qi(mut state, entry, iid)
+    com_call_release(mut state, entry)
+    if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, out) }
+    hr
+}
+
+priv fn dispatch_obj_col_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Ok(iid) = cond_read_guid(a.rdx) else { return hr_rax(E_INVALIDARG) }
+            let alive = match state.obj_cols.get_view(a.rcx) { .Some(o) => !o.retired, .None => false }
+            if !alive { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IOBJECT_ARRAY || iid == IID_IOBJECT_COLLECTION {
+                let _ = oc_add_ref(mut state, a.rcx)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => oc_add_ref(mut state, a.rcx).to_u64()
+        2u64 => oc_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            let cnt = match state.obj_cols.get_view(a.rcx) {
+                .Some(o) => if !o.retired { o.items.len().to_u32() } else { return hr_rax(E_INVALIDARG) }
+                .None => return hr_rax(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, cnt)
+            hr_rax(S_OK)
+        }
+        4u64 => hr_rax(oc_get_at(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        5u64 => hr_rax(oc_add_object(mut state, a.rcx, a.rdx))
+        6u64 => {
+            if a.rcx == 0u64 || !readable_iface(state, a.rdx, 5u64) { return hr_rax(E_INVALIDARG) }
+            let sc = priv_alloc_zero(mut state, 24u64)
+            if sc == 0u64 { return hr_rax(E_OUTOFMEMORY) }
+            let hr = cond_call_hr(mut state, a.rdx, 3u64, [sc])
+            let count = port_guest_mem.GuestMemSys.rd_u32(sc).to_u64()
+            if hr < 0i32 {
+                priv_free(mut state, sc)
+                return hr_rax(hr)
+            }
+            guest_write_guid_raw(sc, IID_IUNKNOWN)
+            let fetched: Vec<u64> = []
+            for i in 0u64..count {
+                port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+                let h = cond_call_hr(mut state, a.rdx, 4u64, [i, sc, sc + 16u64])
+                let item = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                if h < 0i32 {
+                    if item != 0u64 { com_call_release(mut state, item) }
+                    com_release_vec(mut state, fetched.view_of())
+                    priv_free(mut state, sc)
+                    return hr_rax(h)
+                }
+                if item != 0u64 { fetched.push(item) }
+            }
+            priv_free(mut state, sc)
+            let .Some(o) = state.obj_cols.remove(a.rcx) else {
+                com_release_vec(mut state, fetched.view_of())
+                return hr_rax(E_INVALIDARG)
+            }
+            for i in 0u64..fetched.len() { o.items.push(fetched[i]) }
+            state.obj_cols.insert(a.rcx, move o)
+            hr_rax(S_OK)
+        }
+        7u64 => {
+            let idx = a.u32(1u64).to_u64()
+            let .Some(o) = state.obj_cols.remove(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if o.retired || idx >= o.items.len() {
+                state.obj_cols.insert(a.rcx, move o)
+                return hr_rax(E_INVALIDARG)
+            }
+            let removed = o.items[idx]
+            let rebuilt: Vec<u64> = Vec.with_capacity(o.items.len() - 1u64)
+            for i in 0u64..o.items.len() { if i != idx { rebuilt.push(o.items[i]) } }
+            o.items = move rebuilt
+            state.obj_cols.insert(a.rcx, move o)
+            com_call_release(mut state, removed)
+            hr_rax(S_OK)
+        }
+        8u64 => {
+            let .Some(o) = state.obj_cols.remove(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            if o.retired {
+                state.obj_cols.insert(a.rcx, move o)
+                return hr_rax(E_INVALIDARG)
+            }
+            let drained = std.mem.take(mut o.items)
+            state.obj_cols.insert(a.rcx, move o)
+            com_release_vec(mut state, drained.view_of())
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. EnumUnknown (`IEnumUnknown`, 7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn create_enum_unknown(mut state: WinStorageFState, list_id: u64, pos: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return 0u64 }
+    let hdr = alloc_com_header(mut state, [state.vtables.enum_unk])
+    if hdr == 0u64 { return 0u64 }
+    state.enum_unks.insert(hdr, EnumUnkObj { refs: 1u32, pinned: 0u32, retired: false, list_id, pos })
+    hdr
+}
+
+priv fn eu_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
+    let .Some(o) = state.enum_unks.remove(this) else { return 0u32 }
+    if o.retired {
+        state.enum_unks.insert(this, move o)
+        return 0u32
+    }
+    o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+    let r = o.refs
+    state.enum_unks.insert(this, move o)
+    r
+}
+
+priv fn eu_release(mut state: WinStorageFState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(o) = state.enum_unks.remove(this) else { return 0u32 }
+    if o.retired {
+        state.enum_unks.insert(this, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.enum_unks.insert(this, move o)
+        return r
+    }
+    free_com_header(mut state, this)
+    cond_list_release(mut state, o.list_id)
+    0u32
+}
+
+priv fn dispatch_enum_unk_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Ok(iid) = cond_read_guid(a.rdx) else { return hr_rax(E_INVALIDARG) }
+            if !state.enum_unks.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IENUM_UNKNOWN {
+                let _ = eu_add_ref(mut state, a.rcx)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => eu_add_ref(mut state, a.rcx).to_u64()
+        2u64 => eu_release(mut state, a.rcx).to_u64()
+        3u64 => {
+            let celt = a.u32(1u64).to_u64()
+            let rgelt = a.r8
+            let fetched = a.r9
+            if !state.enum_unks.contains(a.rcx) { return hr_rax(E_INVALIDARG) }
+            if celt > 1u64 && fetched == 0u64 { return hr_rax(E_INVALIDARG) }
+            if fetched != 0u64 {
+                if !writable_guest_bytes(state, fetched, 4u64) { return hr_rax(E_POINTER) }
+                port_guest_mem.GuestMemSys.wr_u32(fetched, 0u32)
+            }
+            if celt > 0u64 && !writable_guest_bytes(state, rgelt, sat_mul64(celt, 8u64)) {
+                return hr_rax(E_POINTER)
+            }
+            let .Some(o) = state.enum_unks.remove(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let slice: Vec<u64> = []
+            if state.cond_lists.get_view(o.list_id) is .Some(lst) {
+                let avail = if lst.items.len() > o.pos { lst.items.len() - o.pos } else { 0u64 }
+                let take = if celt < avail { celt } else { avail }
+                for i in 0u64..take { slice.push(lst.items[o.pos + i]) }
+                o.pos += take
+            }
+            state.enum_unks.insert(a.rcx, move o)
+            for i in 0u64..slice.len() {
+                let _ = com_call_add_ref(mut state, slice[i])
+                port_guest_mem.GuestMemSys.wr_u64(rgelt + i * 8u64, slice[i])
+            }
+            if fetched != 0u64 { port_guest_mem.GuestMemSys.wr_u32(fetched, slice.len().to_u32()) }
+            hr_rax(if slice.len() == celt { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let celt = a.u32(1u64).to_u64()
+            let .Some(o) = state.enum_unks.remove(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            let total = match state.cond_lists.get_view(o.list_id) { .Some(l) => l.items.len(), .None => 0u64 }
+            let avail = if total > o.pos { total - o.pos } else { 0u64 }
+            let step = if celt < avail { celt } else { avail }
+            o.pos += step
+            state.enum_unks.insert(a.rcx, move o)
+            hr_rax(if step == celt { S_OK } else { S_FALSE })
+        }
+        5u64 => {
+            let .Some(o) = state.enum_unks.remove(a.rcx) else { return hr_rax(E_INVALIDARG) }
+            o.pos = 0u64
+            state.enum_unks.insert(a.rcx, move o)
+            hr_rax(S_OK)
+        }
+        6u64 => {
+            if init_out_ptr(state, a.rdx) is .Err(hr) { return hr_rax(hr) }
+            let (lid, pos) = match state.enum_unks.get_view(a.rcx) {
+                .Some(o) => (o.list_id, o.pos)
+                .None => return hr_rax(E_INVALIDARG)
+            }
+            cond_list_add_ref(mut state, lid)
+            let cl = create_enum_unknown(mut state, lid, pos)
+            if cl == 0u64 {
+                cond_list_release(mut state, lid)
+                return hr_rax(E_OUTOFMEMORY)
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a.rdx, cl)
+            hr_rax(S_OK)
+        }
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Condition (`ICondition2` / `ICondition` / `IPersistStream`, 17 slots)
+// ---------------------------------------------------------------------------
+
+priv fn cond_kind_drop(mut state: WinStorageFState, move kind: ConditionKind) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    match move kind {
+        .And(lid) => cond_list_release(mut state, lid)
+        .Or(lid) => cond_list_release(mut state, lid)
+        .Not(sub) => com_call_release(mut state, sub)
+        .Leaf { value, prop_term, op_term, val_term, .. } => {
+            prop_variant_clear_bytes(mut state, value)
+            if prop_term != 0u64 { com_call_release(mut state, prop_term) }
+            if op_term != 0u64 { com_call_release(mut state, op_term) }
+            if val_term != 0u64 { com_call_release(mut state, val_term) }
+        }
+    }
+}
+
+priv fn cond_matches_iid(iid: port_bytes.Guid) -> bool {
+    iid == IID_IUNKNOWN || iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM
+        || iid == IID_ICONDITION || iid == IID_ICONDITION2
+}
+
+priv fn create_condition_for_iid(
+    mut state: WinStorageFState,
+    move kind: ConditionKind,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if !cond_matches_iid(iid) {
+        cond_kind_drop(mut state, move kind)
+        return E_NOINTERFACE
+    }
+    if !ensure_vtables(mut state) {
+        cond_kind_drop(mut state, move kind)
+        return E_OUTOFMEMORY
+    }
+    let hdr = alloc_com_header(mut state, [state.vtables.cond])
+    if hdr == 0u64 {
+        cond_kind_drop(mut state, move kind)
+        return E_OUTOFMEMORY
+    }
+    state.conditions.insert(hdr, ConditionObj { refs: 1u32, pinned: 0u32, retired: false, kind: move kind })
+    port_guest_mem.GuestMemSys.wr_u64(ppv, hdr)
+    S_OK
+}
+
+priv fn cond_pin(mut state: WinStorageFState, this: u64) -> bool {
+    let .Some(o) = state.conditions.remove(this) else { return false }
+    if o.retired {
+        state.conditions.insert(this, move o)
+        return false
+    }
+    o.pinned += 1u32
+    state.conditions.insert(this, move o)
+    true
+}
+
+priv fn cond_unpin(mut state: WinStorageFState, this: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(o) = state.conditions.remove(this) else { return }
+    if o.pinned > 0u32 { o.pinned -= 1u32 }
+    if o.retired && o.pinned == 0u32 {
+        free_com_header(mut state, this)
+        cond_kind_drop(mut state, move o.kind)
+        return
+    }
+    state.conditions.insert(this, move o)
+}
+
+priv fn cond_add_ref(mut state: WinStorageFState, this: u64) -> u32 {
+    let .Some(o) = state.conditions.remove(this) else { return 0u32 }
+    if o.retired {
+        state.conditions.insert(this, move o)
+        return 0u32
+    }
+    o.refs = if o.refs < MAX_COM_REFCOUNT { o.refs + 1u32 } else { MAX_COM_REFCOUNT }
+    let r = o.refs
+    state.conditions.insert(this, move o)
+    r
+}
+
+priv fn cond_release(mut state: WinStorageFState, this: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(o) = state.conditions.remove(this) else { return 0u32 }
+    if o.retired {
+        state.conditions.insert(this, move o)
+        return 0u32
+    }
+    if o.refs > 1u32 {
+        o.refs -= 1u32
+        let r = o.refs
+        state.conditions.insert(this, move o)
+        return r
+    }
+    o.refs = 0u32
+    o.retired = true
+    if o.pinned == 0u32 {
+        free_com_header(mut state, this)
+        cond_kind_drop(mut state, move o.kind)
+    } else {
+        state.conditions.insert(this, move o)
+    }
+    0u32
+}
+
+priv fn cond_format_property_name(
+    mut state: WinStorageFState,
+    pk: PropertyKey,
+    has_explicit: bool,
+    explicit: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if has_explicit { return alloc_cotask_wide_units(mut state, explicit) }
+    if pk.fmtid == GUID_ZERO && pk.pid == 0u32 { return .Ok(0u64) }
+    let kva = priv_alloc(mut state, PROPERTYKEY_SIZE)
+    if kva != 0u64 {
+        guest_write_pkey_raw(kva, pk)
+        let host_res = WinStorageFHost.ps_get_name_from_property_key(kva)
+        priv_free(mut state, kva)
+        if host_res is .Ok(p) {
+            if p != 0u64 { return .Ok(p) }
+        }
+    }
+    let formatted = "${format_guid_braced_upper(pk.fmtid)} ${pk.pid}"
+    alloc_cotask_wide_str(mut state, formatted)
+}
+
+priv fn clone_child_condition(mut state: WinStorageFState, ptr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !readable_iface(state, ptr, 15u64) { return .Err(E_INVALIDARG) }
+    let sc = priv_alloc_zero(mut state, 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = cond_call_hr(mut state, ptr, 14u64, [sc])
+    let cloned = port_guest_mem.GuestMemSys.rd_u64(sc)
+    priv_free(mut state, sc)
+    if hr < 0i32 { return .Err(hr) }
+    if cloned == 0u64 { return .Err(E_FAIL) }
+    .Ok(cloned)
+}
+
+priv fn cond_get_sub_conditions(mut state: WinStorageFState, this: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, ppv) is .Err(hr) { return hr }
+    let .Ok(iid) = cond_read_guid(riid) else { return E_INVALIDARG }
+    if !cond_pin(mut state, this) { return E_INVALIDARG }
+    let hr = cond_get_sub_pinned(mut state, this, iid, ppv)
+    cond_unpin(mut state, this)
+    hr
+}
+
+priv fn cond_get_sub_pinned(
+    mut state: WinStorageFState,
+    this: u64,
+    iid: port_bytes.Guid,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let tag: u32 = 3u32
+    let val: u64 = 0u64
+    if state.conditions.get_view(this) is .Some(o) {
+        match o.kind {
+            .And(lid) => {
+                tag = 0u32
+                val = lid
+            }
+            .Or(lid) => {
+                tag = 1u32
+                val = lid
+            }
+            .Not(sub) => {
+                tag = 2u32
+                val = sub
+            }
+            .Leaf { .. } => {
+                tag = 3u32
+                val = 0u64
+            }
+        }
+    }
+    if tag == 3u32 { return E_FAIL }
+    if tag == 2u32 {
+        if iid == IID_IENUM_UNKNOWN {
+            let _ = com_call_add_ref(mut state, val)
+            let lid = cond_list_new(mut state, [val])
+            let en = create_enum_unknown(mut state, lid, 0u64)
+            if en == 0u64 {
+                cond_list_release(mut state, lid)
+                return E_OUTOFMEMORY
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ppv, en)
+            return S_OK
+        }
+        if iid == IID_IOBJECT_ARRAY || iid == IID_IOBJECT_COLLECTION {
+            let _ = com_call_add_ref(mut state, val)
+            let col = create_object_collection(mut state, [val])
+            if col == 0u64 {
+                com_call_release(mut state, val)
+                return E_OUTOFMEMORY
+            }
+            port_guest_mem.GuestMemSys.wr_u64(ppv, col)
+            return S_OK
+        }
+        let (hr, out) = com_call_qi(mut state, val, iid)
+        if hr >= 0i32 { port_guest_mem.GuestMemSys.wr_u64(ppv, out) }
+        return hr
+    }
+    if iid == IID_IENUM_UNKNOWN || iid == IID_IUNKNOWN {
+        cond_list_add_ref(mut state, val)
+        let en = create_enum_unknown(mut state, val, 0u64)
+        if en == 0u64 {
+            cond_list_release(mut state, val)
+            return E_OUTOFMEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ppv, en)
+        return S_OK
+    }
+    if iid == IID_IOBJECT_ARRAY || iid == IID_IOBJECT_COLLECTION {
+        let raw_items: Vec<u64> = match state.cond_lists.get_view(val) {
+            .Some(l) => l.items.clone()
+            .None => []
+        }
+        let empty_u64: Vec<u64> = []
+        let col = create_object_collection(mut state, move empty_u64)
+        if col == 0u64 { return E_OUTOFMEMORY }
+        for i in 0u64..raw_items.len() { let _ = com_call_add_ref(mut state, raw_items[i]) }
+        match state.obj_cols.remove(col) {
+            .Some(oc) => {
+                let updated = ObjColObj {
+                    refs: oc.refs
+                    pinned: oc.pinned
+                    retired: oc.retired
+                    items: move raw_items
+                }
+                state.obj_cols.insert(col, move updated)
+                port_guest_mem.GuestMemSys.wr_u64(ppv, col)
+                return S_OK
+            }
+            .None => {
+                for i in 0u64..raw_items.len() { com_call_release(mut state, raw_items[i]) }
+                return E_OUTOFMEMORY
+            }
+        }
+    }
+    E_NOINTERFACE
+}
+
+priv fn cond_clone_impl(mut state: WinStorageFState, this: u64, ppc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, ppc) is .Err(hr) { return hr }
+    if state.cond_clone_depth >= COND_MAX_DEPTH { return E_FAIL }
+    if !cond_pin(mut state, this) { return E_INVALIDARG }
+    state.cond_clone_depth += 1u32
+    let hr = cond_clone_inner(mut state, this, ppc)
+    if state.cond_clone_depth > 0u32 { state.cond_clone_depth -= 1u32 }
+    cond_unpin(mut state, this)
+    hr
+}
+
+priv fn cond_clone_inner(mut state: WinStorageFState, this: u64, ppc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let .Some(o) = state.conditions.remove(this) else { return E_INVALIDARG }
+    let tag: u32 = 3u32
+    let id_or_sub: u64 = 0u64
+    let pk = PropertyKey.zero()
+    let has_pn = false
+    let pn: Vec<u16> = []
+    let op: u32 = 0u32
+    let pv = pv_zero()
+    let has_vt = false
+    let vt: Vec<u16> = []
+    let has_loc = false
+    let loc: Vec<u16> = []
+    let pt: u64 = 0u64
+    let ot: u64 = 0u64
+    let vt_term: u64 = 0u64
+    match o.kind {
+        .And(lid) => {
+            tag = 0u32
+            id_or_sub = lid
+        }
+        .Or(lid) => {
+            tag = 1u32
+            id_or_sub = lid
+        }
+        .Not(sub) => {
+            tag = 2u32
+            id_or_sub = sub
+        }
+        .Leaf { propkey, has_prop_name, prop_name, op: lop, value, has_value_type, value_type, has_locale, locale, prop_term, op_term, val_term } => {
+            tag = 3u32
+            pk = propkey
+            has_pn = has_prop_name
+            pn = prop_name.clone()
+            op = lop
+            pv = value
+            has_vt = has_value_type
+            vt = value_type.clone()
+            has_loc = has_locale
+            loc = locale.clone()
+            pt = prop_term
+            ot = op_term
+            vt_term = val_term
+        }
+    }
+    state.conditions.insert(this, move o)
+
+    if tag == 0u32 || tag == 1u32 {
+        let src: Vec<u64> = match state.cond_lists.get_view(id_or_sub) { .Some(l) => l.items.clone(), .None => [] }
+        let cloned: Vec<u64> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() {
+            match clone_child_condition(mut state, src[i]) {
+                .Ok(c) => cloned.push(c)
+                .Err(hr) => {
+                    com_release_vec(mut state, cloned.view_of())
+                    return hr
+                }
+            }
+        }
+        let lid = cond_list_new(mut state, move cloned)
+        let k = if tag == 0u32 { ConditionKind.And(lid) } else { ConditionKind.Or(lid) }
+        return create_condition_for_iid(mut state, move k, IID_ICONDITION, ppc)
+    }
+    if tag == 2u32 {
+        let c = match clone_child_condition(mut state, id_or_sub) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        return create_condition_for_iid(mut state, .Not(c), IID_ICONDITION, ppc)
+    }
+    let pv_copy = match prop_variant_copy_bytes(mut state, pv) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if pt != 0u64 { let _ = com_call_add_ref(mut state, pt) }
+    if ot != 0u64 { let _ = com_call_add_ref(mut state, ot) }
+    if vt_term != 0u64 { let _ = com_call_add_ref(mut state, vt_term) }
+    let k = ConditionKind.Leaf {
+        propkey: pk, has_prop_name: has_pn, prop_name: move pn, op, value: pv_copy
+        has_value_type: has_vt, value_type: move vt, has_locale: has_loc, locale: move loc
+        prop_term: pt, op_term: ot, val_term: vt_term
+    }
+    create_condition_for_iid(mut state, move k, IID_ICONDITION, ppc)
+}
+
+priv fn dispatch_cond_vtable(
+    mut state: WinStorageFState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match slot {
+        0u64 => {
+            if init_out_ptr(state, a.r8) is .Err(hr) { return hr_rax(hr) }
+            let .Ok(iid) = cond_read_guid(a.rdx) else { return hr_rax(E_INVALIDARG) }
+            let alive = match state.conditions.get_view(a.rcx) { .Some(o) => !o.retired, .None => false }
+            if !alive { return hr_rax(E_INVALIDARG) }
+            if cond_matches_iid(iid) {
+                let _ = cond_add_ref(mut state, a.rcx)
+                port_guest_mem.GuestMemSys.wr_u64(a.r8, a.rcx)
+                return hr_rax(S_OK)
+            }
+            hr_rax(E_NOINTERFACE)
+        }
+        1u64 => cond_add_ref(mut state, a.rcx).to_u64()
+        2u64 => cond_release(mut state, a.rcx).to_u64()
+        3u64 => hr_rax(if writable_guest_bytes(state, a.rdx, GUID_SIZE) { E_NOTIMPL } else { E_POINTER })
+        4u64 => hr_rax(S_FALSE)
+        5u64 | 6u64 | 7u64 => hr_rax(E_NOTIMPL)
+        8u64 => {
+            if !writable_guest_bytes(state, a.rdx, 4u64) { return hr_rax(E_POINTER) }
+            let ct = match state.conditions.get_view(a.rcx) {
+                .Some(o) => if o.retired { return hr_rax(E_INVALIDARG) } else {
+                    match o.kind {
+                        .And(_) => CT_AND_CONDITION
+                        .Or(_) => CT_OR_CONDITION
+                        .Not(_) => CT_NOT_CONDITION
+                        .Leaf { .. } => CT_LEAF_CONDITION
+                    }
+                }
+                .None => return hr_rax(E_INVALIDARG)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(a.rdx, ct)
+            hr_rax(S_OK)
+        }
+        9u64 => hr_rax(cond_get_sub_conditions(mut state, a.rcx, a.rdx, a.r8))
+        10u64 => hr_rax(cond_get_comparison_info(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        11u64 => hr_rax(cond_get_value_type(mut state, a.rcx, a.rdx))
+        12u64 => hr_rax(cond_get_value_normalization(mut state, a.rcx, a.rdx))
+        13u64 => hr_rax(cond_get_input_terms(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        14u64 => hr_rax(cond_clone_impl(mut state, a.rcx, a.rdx))
+        15u64 => hr_rax(cond_get_locale(mut state, a.rcx, a.rdx))
+        16u64 => hr_rax(cond_get_leaf_info(mut state, a.rcx, a.rdx, a.r8, a.r9))
+        _ => hr_rax(E_NOTIMPL)
+    }
+}
+
+priv fn cond_get_comparison_info(
+    mut state: WinStorageFState,
+    this: u64,
+    ppsz_name: u64,
+    pcop: u64,
+    ppropvar: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if this == 0u64 { return E_INVALIDARG }
+    if ppsz_name != 0u64 {
+        if init_out_ptr(state, ppsz_name) is .Err(hr) { return hr }
+    }
+    if pcop != 0u64 && !writable_guest_bytes(state, pcop, 4u64) { return E_POINTER }
+    if ppropvar != 0u64 && !writable_guest_bytes(state, ppropvar, PROPVARIANT_SIZE) { return E_POINTER }
+    if !cond_pin(mut state, this) { return E_INVALIDARG }
+    let (is_leaf, pk, has_pn, pn, op, pv): (bool, PropertyKey, bool, Vec<u16>, u32, [u8; 24]) = match state.conditions.get_view(this) {
+        .Some(o) => match o.kind {
+            .Leaf { propkey, has_prop_name, prop_name, op: lop, value, .. } =>
+                (true, propkey, has_prop_name, prop_name.clone(), lop, value)
+            _ => (false, PropertyKey.zero(), false, Vec.new<u16>(), 0u32, pv_zero())
+        }
+        .None => (false, PropertyKey.zero(), false, Vec.new<u16>(), 0u32, pv_zero())
+    }
+    if !is_leaf {
+        cond_unpin(mut state, this)
+        return E_FAIL
+    }
+    let alloc_name: u64 = 0u64
+    if ppsz_name != 0u64 {
+        match cond_format_property_name(mut state, pk, has_pn, pn.view_of()) {
+            .Ok(p) => alloc_name = p
+            .Err(hr) => {
+                cond_unpin(mut state, this)
+                return hr
+            }
+        }
+    }
+    if ppropvar != 0u64 {
+        match prop_variant_copy_bytes(mut state, pv) {
+            .Ok(copied) => guest_write_pv_raw(ppropvar, copied)
+            .Err(hr) => {
+                task_free(mut state, alloc_name)
+                cond_unpin(mut state, this)
+                return hr
+            }
+        }
+    }
+    if ppsz_name != 0u64 { port_guest_mem.GuestMemSys.wr_u64(ppsz_name, alloc_name) }
+    if pcop != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcop, op) }
+    cond_unpin(mut state, this)
+    S_OK
+}
+
+priv fn cond_get_value_type(mut state: WinStorageFState, this: u64, out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, out) is .Err(hr) { return hr }
+    let (is_leaf, has_vt, vt): (bool, bool, Vec<u16>) = match state.conditions.get_view(this) {
+        .Some(o) => if o.retired { return E_INVALIDARG } else {
+            match o.kind {
+                .Leaf { has_value_type, value_type, .. } => (true, has_value_type, value_type.clone())
+                _ => (false, false, Vec.new<u16>())
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    if !is_leaf { return E_FAIL }
+    if has_vt {
+        let p = match alloc_cotask_wide_units(mut state, vt.view_of()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        port_guest_mem.GuestMemSys.wr_u64(out, p)
+    }
+    S_OK
+}
+
+priv fn cond_get_value_normalization(mut state: WinStorageFState, this: u64, out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, out) is .Err(hr) { return hr }
+    let (is_leaf, pv) = match state.conditions.get_view(this) {
+        .Some(o) => if o.retired { return E_INVALIDARG } else {
+            match o.kind { .Leaf { value, .. } => (true, value), _ => (false, pv_zero()) }
+        }
+        .None => return E_INVALIDARG
+    }
+    if !is_leaf { return E_FAIL }
+    let sc = priv_alloc(mut state, PROPVARIANT_SIZE)
+    if sc != 0u64 {
+        guest_write_pv_raw(sc, pv)
+        let hr_opt = WinStorageFHost.prop_variant_to_string_alloc(sc)
+        priv_free(mut state, sc)
+        if hr_opt is .Some(.Ok(p)) {
+            if p != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(out, p)
+                return S_OK
+            }
+        }
+    }
+    let fallback_units: Vec<u16> = if pv_vt(pv) == VT_LPWSTR {
+        let p = pv_u64_at(pv, 8u64)
+        if p != 0u64 {
+            match read_terminated_wide_units(p, MAX_WIDE_INPUT, E_INVALIDARG) {
+                .Ok(u) => move u
+                .Err(_) => []
+            }
+        } else { [] }
+    } else { [] }
+    let mem = match alloc_cotask_wide_units(mut state, fallback_units.view_of()) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out, mem)
+    S_OK
+}
+
+priv fn cond_get_input_terms(
+    mut state: WinStorageFState,
+    this: u64,
+    p_prop: u64,
+    p_op: u64,
+    p_val: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if this == 0u64 { return E_INVALIDARG }
+    if p_prop != 0u64 && init_out_ptr(state, p_prop) is .Err(hr) { return hr }
+    if p_op != 0u64 && init_out_ptr(state, p_op) is .Err(hr) { return hr }
+    if p_val != 0u64 && init_out_ptr(state, p_val) is .Err(hr) { return hr }
+    let (is_leaf, pt, ot, vt) = match state.conditions.get_view(this) {
+        .Some(o) => if o.retired { return E_INVALIDARG } else {
+            match o.kind {
+                .Leaf { prop_term, op_term, val_term, .. } => (true, prop_term, op_term, val_term)
+                _ => (false, 0u64, 0u64, 0u64)
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    if !is_leaf { return E_FAIL }
+    if p_prop != 0u64 && pt != 0u64 {
+        let _ = com_call_add_ref(mut state, pt)
+        port_guest_mem.GuestMemSys.wr_u64(p_prop, pt)
+    }
+    if p_op != 0u64 && ot != 0u64 {
+        let _ = com_call_add_ref(mut state, ot)
+        port_guest_mem.GuestMemSys.wr_u64(p_op, ot)
+    }
+    if p_val != 0u64 && vt != 0u64 {
+        let _ = com_call_add_ref(mut state, vt)
+        port_guest_mem.GuestMemSys.wr_u64(p_val, vt)
+    }
+    S_OK
+}
+
+priv fn cond_get_locale(mut state: WinStorageFState, this: u64, out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if init_out_ptr(state, out) is .Err(hr) { return hr }
+    let (is_leaf, loc): (bool, Vec<u16>) = match state.conditions.get_view(this) {
+        .Some(o) => if o.retired { return E_INVALIDARG } else {
+            match o.kind {
+                .Leaf { has_locale, locale, .. } => (true, if has_locale { locale.clone() } else { Vec.new<u16>() })
+                _ => (false, Vec.new<u16>())
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    if !is_leaf { return E_FAIL }
+    let mem = match alloc_cotask_wide_units(mut state, loc.view_of()) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out, mem)
+    S_OK
+}
+
+priv fn cond_get_leaf_info(
+    mut state: WinStorageFState,
+    this: u64,
+    ppk: u64,
+    pcop: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if this == 0u64 { return E_INVALIDARG }
+    if ppk != 0u64 && !writable_guest_bytes(state, ppk, PROPERTYKEY_SIZE) { return E_POINTER }
+    if pcop != 0u64 && !writable_guest_bytes(state, pcop, 4u64) { return E_POINTER }
+    if ppv != 0u64 && !writable_guest_bytes(state, ppv, PROPVARIANT_SIZE) { return E_POINTER }
+    let (is_leaf, pk, op, pv) = match state.conditions.get_view(this) {
+        .Some(o) => if o.retired { return E_INVALIDARG } else {
+            match o.kind {
+                .Leaf { propkey, op: lop, value, .. } => (true, propkey, lop, value)
+                _ => (false, PropertyKey.zero(), 0u32, pv_zero())
+            }
+        }
+        .None => return E_INVALIDARG
+    }
+    if !is_leaf { return E_FAIL }
+    if ppv != 0u64 {
+        let copied = match prop_variant_copy_bytes(mut state, pv) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        guest_write_pv_raw(ppv, copied)
+    }
+    if ppk != 0u64 { guest_write_pkey_raw(ppk, pk) }
+    if pcop != 0u64 { port_guest_mem.GuestMemSys.wr_u32(pcop, op) }
+    S_OK
+}
+

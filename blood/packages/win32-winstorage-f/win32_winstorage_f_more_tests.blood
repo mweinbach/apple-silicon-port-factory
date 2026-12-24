@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/{assoc213,dest411,
+// icon213,keys448,status182,storage_conditions,storage_properties,undo200}.rs
+// unit tests and Wine 12.0-rc2 dlls/windows.storage/ (Copyright the Wine
+// project authors).
+
+/// Comprehensive unit tests for `win32_winstorage_f` (slot `0x77`, 26
+/// `windows_storage.dll` exports: 7 named + 19 ordinal-only `-noname`).
+namespace win32_winstorage_f
+
+// ---------------------------------------------------------------------------
+// 3. assoc213 & icon213
+// ---------------------------------------------------------------------------
+
+test "assoc213 r8b bool dedup recent filter and enum overlap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = new()
+        let st = new()
+        let cfg = t_make_cfg(mut cfg_st)
+        let ha = t_new_obj(cfg, TK_ASSOC_HANDLER)
+        t_wr(ha, 0x18u64, t_wide_arena(cfg, "ProgA"))
+        t_wr(ha, 0x20u64, t_wide_arena(cfg, "C:\\appA.exe"))
+        let hb = t_new_obj(cfg, TK_ASSOC_HANDLER)
+        t_wr(hb, 0x18u64, t_wide_arena(cfg, "ProgB"))
+        t_wr(hb, 0x20u64, t_wide_arena(cfg, "C:\\appB.exe"))
+        t_wr(cfg, 0x80u64, ha)
+        t_wr(cfg, 0x88u64, hb)
+        let pe = t_new_obj(cfg, TK_ASSOC_ENUM)
+        t_wr(pe, 0x20u64, 2u64)
+        t_wr(pe, 0x28u64, ha)
+        t_wr(pe, 0x30u64, hb)
+        t_wr(cfg, 0x78u64, pe)
+        let vec = t_new_obj(cfg, TK_HSTRING_VEC)
+        t_wr(vec, 0x18u64, 1u64)
+        t_wr(vec, 0x20u64, t_make_hstr(cfg, "ProgA"))
+        let fac = t_new_obj(cfg, TK_LAUNCHER_STATICS)
+        t_wr(fac, 0x18u64, vec)
+        t_wr(cfg, 0x70u64, fac)
+        let iid_en = t_guid(mut st, IID_IENUM_ASSOC_HANDLERS)
+        let out = t_alloc(mut st, 16u64)
+        let url = t_wide(mut st, "myproto://open")
+        let sarg = t_stack(mut st, [out])
+        provide { MockWsHost(cfg) } {
+            // r8 = 0x100 -> low byte 0 -> protocol handlers NOT queried; REGDB_E_CLASSNOTREG -> HRESULT_NO_ASSOCIATION.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 915u16, Win64Args.from_regs(url, 0u64, 0x100u64, iid_en, sarg))) == HRESULT_NO_ASSOCIATION)
+            assert(t_rd(cfg, 0x198u64) == 0u64)
+            let fetched = t_alloc(mut st, 4u64)
+
+            // r8 = 0x101 -> low byte 1 -> combines StateRepo ProgA + protocol [ProgA(dup), ProgB] = 2.
+            t_wr(cfg, 0x68u64, 1u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 915u16, Win64Args.from_regs(url, 0u64, 0x101u64, iid_en, sarg))) == S_OK)
+            assert(t_rd(cfg, 0x148u64) == t_rd(cfg, 0x150u64))
+            let en1 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, en1, 3u64, [1u64, out + 8u64, out + 8u64]) == E_INVALIDARG)
+            let items = t_alloc(mut st, 24u64)
+            assert(t_vcall(mut st, en1, 3u64, [2u64, items, fetched]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(fetched) == 2u32)
+            assert(t_vcall(mut st, en1, 3u64, [1u64, items, fetched]) == S_FALSE)
+            let _ = t_vcall_u32(mut st, en1, 2u64)
+
+            // #916 invalid scheme -> E_INVALIDARG; valid with toast filter excludes ProgA, keeps ProgB.
+            let bad = t_wide(mut st, "1bad")
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 916u16, Win64Args.from_regs(bad, 0u64, iid_en, out, 0u64))) == E_INVALIDARG)
+            t_wr(pe, 0x18u64, 0u64)
+            t_wr(cfg, 0x90u64, 1u64)
+            let good = t_wide(mut st, "myproto")
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 916u16, Win64Args.from_regs(good, 0x1000u64, iid_en, out, 0u64))) == S_OK)
+            let en2 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, en2, 3u64, [2u64, items, fetched]) == S_FALSE)
+            assert(port_guest_mem.GuestMemSys.rd_u32(fetched) == 1u32)
+            let _ = t_vcall_u32(mut st, en2, 2u64)
+
+            // #916 empty -> HRESULT_NO_ASSOCIATION.
+            t_wr(cfg, 0x90u64, 2u64)
+            t_wr(pe, 0x18u64, 0u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 916u16, Win64Args.from_regs(good, 0x1000u64, iid_en, out, 0u64))) == HRESULT_NO_ASSOCIATION)
+        }
+        st.destroy()
+        cfg_st.destroy()
+    }
+}
+
+test "icon213 fast path async star fallback and proxy dontcache" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = new()
+        let st = new()
+        let cfg = t_make_cfg(mut cfg_st)
+        let sf = t_new_obj(cfg, TK_SHELL_FOLDER)
+        let si = t_new_obj(cfg, TK_SHELL_ICON)
+        let ext = t_new_obj(cfg, TK_EXTRACT_ICON_W)
+        t_wr(sf, 0x18u64, si)
+        t_wr(sf, 0x20u64, ext)
+        let unaligned_buf = t_alloc(mut st, 16u64)
+        let pi = unaligned_buf + 1u64
+        provide { MockWsHost(cfg) } {
+            // IShellIcon fast path.
+            t_wr(si, 0x18u64, 42u64)
+            t_wr(si, 0x20u64, 0u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0u64, pi, 0u64))) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pi) == 42u32)
+
+            // -1 falls through; GIL_ASYNC_ONLY_FLAG -> E_PENDING with default stock index.
+            t_wr(si, 0x18u64, 0xFFFF_FFFFu64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0x4000u64, pi, 0u64))) == E_PENDING)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pi) == 10u32)
+
+            // GIL_NOTFILENAME + "*" -> direct i_icon.
+            t_wr(ext, 0x18u64, t_wide_arena(cfg, "*"))
+            t_wr(ext, 0x20u64, 77u64)
+            t_wr(ext, 0x28u64, GIL_NOTFILENAME.to_u64())
+            t_wr(ext, 0x30u64, 0u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0u64, pi, 0u64))) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pi) == 77u32)
+
+            // E_PENDING without GIL_ASYNC -> E_FAIL; with GIL_ASYNC -> E_PENDING.
+            t_wr(ext, 0x18u64, t_wide_arena(cfg, "C:\\x.exe"))
+            t_wr(ext, 0x28u64, GIL_PERINSTANCE.to_u64())
+            t_wr(ext, 0x30u64, hr_rax(E_PENDING))
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0u64, pi, 0u64))) == E_FAIL)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, GIL_ASYNC.to_u64(), pi, 0u64))) == E_PENDING)
+
+            // Fallback precedence: GIL_PERINSTANCE + .exe -> SIID_APPLICATION (20).
+            t_wr(ext, 0x30u64, 0u64)
+            t_wr(ext, 0x48u64, hr_rax(E_FAIL))
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0u64, pi, 0u64))) == S_FALSE)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pi) == 20u32)
+
+            // ProxyFolder/ProxyExtractor materialization + GIL_DONTCACHE counter.
+            let before_id = st.next_dontcache_id
+            t_wr(ext, 0x28u64, (GIL_NOTFILENAME | GIL_DONTCACHE).to_u64())
+            t_wr(ext, 0x38u64, 0x101u64)
+            t_wr(ext, 0x40u64, 0x102u64)
+            t_wr(ext, 0x48u64, 0u64)
+            t_wr(cfg, 0xE8u64, 99u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 873u16, Win64Args.from_regs(sf, 0u64, 0u64, pi, 0u64))) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pi) == 99u32)
+            assert(st.next_dontcache_id == before_id + 1u64)
+            assert(t_rd(cfg, 0x140u64) > 0u64)
+            assert(t_rd(cfg, 0xA8u64) > 0u64)
+        }
+        st.destroy()
+        cfg_st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. status182
+// ---------------------------------------------------------------------------
+
+test "status182 provider overlap infobar menu and recorder lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = new()
+        let st = new()
+        let cfg = t_make_cfg(mut cfg_st)
+        let g_va = t_guid(mut st, T_GUID_MSG)
+        let ism = t_alloc(mut st, 16u64)
+        t_wr(ism, 0u64, g_va)
+        port_guest_mem.GuestMemSys.wr_u32(ism + 8u64, 17u32)
+        port_guest_mem.GuestMemSys.wr_u32(ism + 12u64, 7u32)
+        let cmd = t_new_obj(cfg, TK_CMD_TARGET)
+        let iid_ib = t_guid(mut st, IID_IINFOBAR_MESSAGE)
+        let out = t_alloc(mut st, 16u64)
+        provide { MockWsHost(cfg) } {
+            // Overlap between ppv and pism->pguidMessage must fail BEFORE zeroing *ppv.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 537u16, Win64Args.from_regs(ism, cmd, iid_ib, g_va, 0u64))) == E_INVALIDARG)
+            assert(guest_read_guid_raw(g_va) == T_GUID_MSG)
+
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 537u16, Win64Args.from_regs(ism, cmd, iid_ib, out, 0u64))) == S_OK)
+            let sp = t_rd(out, 0u64)
+            let out_g = t_alloc(mut st, 16u64)
+            let out_f = t_alloc(mut st, 4u64)
+            assert(t_vcall(mut st, sp, 3u64, [out_g, out_f]) == S_OK)
+            assert(guest_read_guid_raw(out_g) == T_GUID_MSG)
+            // Disabled IInfoBarManager -> E_FAIL.
+            let mgr = t_new_obj(cfg, TK_INFOBAR_MGR)
+            t_wr(mgr, 0x18u64, hr_rax(S_FALSE))
+            t_wr(cfg, 0x98u64, mgr)
+            assert(t_vcall(mut st, sp, 3u64, [out_g, out_f]) == E_FAIL)
+            // GetMessageW & CreateMenu & HandleMenu.
+            assert(t_vcall(mut st, sp, 4u64, [out + 8u64]) == S_OK)
+            let msg_ptr = t_rd(out, 8u64)
+            assert(t_read_wide(msg_ptr) == "Hello InfoBar")
+            assert(st.task_mem_free(msg_ptr))
+            assert(t_vcall(mut st, sp, 5u64, [out + 8u64]) == S_OK)
+            assert(t_rd(out, 8u64) == 0x7777u64)
+            assert(t_vcall(mut st, sp, 6u64, [0u64, 123u64]) == S_OK)
+            assert(t_rd(cfg, 0xB8u64) == 123u64)
+
+            // Recorder: overlap, 2-iface QI, GetResults before op -> E_UNEXPECTED.
+            let fld_pidl = t_pidl_bytes(cfg, 0x11u8)
+            let iid_sink = t_guid(mut st, IID_IFILE_OPERATION_PROGRESS_SINK)
+            let iid_rec = t_guid(mut st, IID_IFILE_OPERATION_RECORDER)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 112u16, Win64Args.from_regs(fld_pidl, 1u64, iid_sink, fld_pidl, 0u64))) == E_INVALIDARG)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 112u16, Win64Args.from_regs(fld_pidl, 1u64, iid_sink, out, 0u64))) == S_OK)
+            let sink = t_rd(out, 0u64)
+            assert(t_vcall(mut st, sink, 0u64, [iid_rec, out + 8u64]) == S_OK)
+            let rec = t_rd(out, 8u64)
+            assert(rec == sink + 8u64)
+            let cnt_va = t_alloc(mut st, 4u64)
+            let arr_va = t_alloc(mut st, 8u64)
+            assert(t_vcall(mut st, rec, 3u64, [cnt_va, arr_va]) == E_UNEXPECTED)
+
+            // Record PostCopyItem (slot 10: a5=hr, a6=psiItem) twice (appends both; second aliases child==parent).
+            let it = t_new_obj(cfg, TK_SHELL_ITEM)
+            t_wr(it, 0x18u64, fld_pidl)
+            t_wr(it, 0x20u64, t_pidl_bytes(cfg, 0x22u8))
+            assert(t_vcall(mut st, sink, 10u64, [0u64, 0u64, 0u64, 0u64, 0u64, it]) == S_OK)
+            let it_alias = t_new_obj(cfg, TK_SHELL_ITEM)
+            t_wr(it_alias, 0x18u64, fld_pidl)
+            t_wr(it_alias, 0x20u64, fld_pidl)
+            assert(t_vcall(mut st, sink, 10u64, [0u64, 0u64, 0u64, 0u64, 0u64, it_alias]) == S_OK)
+            // Disabled flag (MOVE=2, recorder flags=1) is ignored.
+            let it2 = t_new_obj(cfg, TK_SHELL_ITEM)
+            t_wr(it2, 0x18u64, fld_pidl)
+            t_wr(it2, 0x20u64, t_pidl_bytes(cfg, 0x33u8))
+            assert(t_vcall(mut st, sink, 8u64, [0u64, 0u64, 0u64, 0u64, 0u64, it2]) == S_OK)
+            assert(t_vcall(mut st, rec, 3u64, [cnt_va, arr_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 2u32)
+            assert(t_vcall(mut st, rec, 3u64, [cnt_va, arr_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cnt_va) == 0u32)
+            let _ = t_vcall_u32(mut st, rec, 2u64)
+            let _ = t_vcall_u32(mut st, sink, 2u64)
+            assert(st.total_recorder_pidl_bytes == 0u64)
+
+            // destroy_with_host frees cached shell32 HMODULE on live StatusProvider.
+            st.destroy_with_host()
+            assert(t_rd(cfg, 0xA0u64) == 1u64)
+        }
+        cfg_st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. storage_conditions (all 10 ordinals + format_msvc_g + range notation)
+// ---------------------------------------------------------------------------
+
+test "conditions factory leaves compounds range notation and format g" {
+    assert(format_msvc_g(0.0) == "0")
+    assert(format_msvc_g(-0.0) == "-0")
+    assert(format_msvc_g(1.5) == "1.5")
+    assert(format_msvc_g(1234567.0) == "1.23457e+06")
+    assert(format_msvc_g(0.000012) == "1.2e-05")
+    assert(format_msvc_g(std.f64.from_bits(0x7FF8_0000_0000_0000u64)) == "nan")
+    assert(format_msvc_g(std.f64.from_bits(0x7FF0_0000_0000_0000u64)) == "inf")
+    assert(format_msvc_g(std.f64.from_bits(0xFFF0_0000_0000_0000u64)) == "-inf")
+
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = new()
+        let st = new()
+        let cfg = t_make_cfg(mut cfg_st)
+        let iid_cf2 = t_guid(mut st, IID_ICONDITION_FACTORY2)
+        let iid_c = t_guid(mut st, IID_ICONDITION)
+        let iid_c2 = t_guid(mut st, IID_ICONDITION2)
+        let iid_en = t_guid(mut st, IID_IENUM_UNKNOWN)
+        let pk_va = t_pkey(mut st, T_PK_A)
+        let out = t_alloc(mut st, 32u64)
+        provide { MockWsHost(cfg) } {
+            // #849 falls back to built-in factory on REGDB_E_CLASSNOTREG.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 849u16, Win64Args.from_regs(iid_cf2, out, 0u64, 0u64, 0u64))) == S_OK)
+            let cf = t_rd(out, 0u64)
+
+            // CreateIntegerLeaf (slot 12) & #814/#817 & ICondition2 inspection.
+            assert(t_vcall(mut st, cf, 12u64, [pk_va, 1u64, 42u64, 0u64, iid_c2, out + 8u64]) == S_OK)
+            let leaf1 = t_rd(out, 8u64)
+            let ct_va = t_alloc(mut st, 4u64)
+            assert(t_vcall(mut st, leaf1, 8u64, [ct_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(ct_va) == CT_LEAF_CONDITION)
+            let pv_out = t_alloc(mut st, 24u64)
+            let cop_out = t_alloc(mut st, 4u64)
+            assert(t_vcall(mut st, leaf1, 10u64, [0u64, cop_out, pv_out]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pv_out + 8u64) == 42u32)
+
+            // #817 SHCreateLeafCondition + #844/#830 double negation simplify.
+            let loc = t_wide(mut st, "en-US")
+            let s817 = t_stack(mut st, [iid_c, out + 16u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 817u16, Win64Args.from_regs(pk_va, 1u64, pv_out, loc, s817))) == S_OK)
+            let leaf2 = t_rd(out, 16u64)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 844u16, Win64Args.from_regs(leaf1, iid_c, out + 24u64, 0u64, 0u64))) == S_OK)
+            let not1 = t_rd(out, 24u64)
+            assert(t_vcall(mut st, not1, 8u64, [ct_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(ct_va) == CT_NOT_CONDITION)
+            // CreateNegation with SIMPLIFY (1) unwraps double negation.
+            assert(t_vcall(mut st, cf, 8u64, [not1, 1u64, iid_c, out + 24u64]) == S_OK)
+            let simp = t_rd(out, 24u64)
+            assert(t_vcall(mut st, simp, 8u64, [ct_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(ct_va) == CT_LEAF_CONDITION)
+
+            // #825/#847 combine & #815/#816 & GetSubConditions (IEnumUnknown & IObjectArray).
+            let pair = t_stack(mut st, [leaf1, leaf2])
+            let s825 = t_stack(mut st, [out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 825u16, Win64Args.from_regs(0u64, pair, 2u64, iid_c, s825))) == S_OK)
+            let and_c = t_rd(out, 24u64)
+            assert(t_vcall(mut st, and_c, 9u64, [iid_en, out + 24u64]) == S_OK)
+            let en = t_rd(out, 24u64)
+            let sub_out = t_alloc(mut st, 16u64)
+            let got = t_alloc(mut st, 4u64)
+            assert(t_vcall(mut st, en, 3u64, [2u64, sub_out, got]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(got) == 2u32)
+
+            // #845 CreateConditionRange: Path A (Integer) & Path B (null semantic type).
+            let pv_min = t_alloc(mut st, 24u64)
+            let pv_max = t_alloc(mut st, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(pv_min, VT_I4)
+            port_guest_mem.GuestMemSys.wr_u32(pv_min + 8u64, 10u32)
+            port_guest_mem.GuestMemSys.wr_u16(pv_max, VT_I4)
+            port_guest_mem.GuestMemSys.wr_u32(pv_max + 8u64, 20u32)
+            let sem_int = t_wide(mut st, "System.StructuredQueryType.Integer")
+            let sr1 = t_stack(mut st, [pv_max, sem_int, 0u64, out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 845u16, Win64Args.from_regs(pk_va, 6u64, pv_min, 5u64, sr1))) == S_OK)
+            let rng1 = t_rd(out, 24u64)
+            assert(t_vcall(mut st, rng1, 8u64, [ct_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(ct_va) == CT_AND_CONDITION)
+
+            // Half-open [10|+F -> single leaf.
+            let pv_empty = t_alloc(mut st, 24u64)
+            let sr_ho = t_stack(mut st, [pv_empty, sem_int, 0u64, out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 845u16, Win64Args.from_regs(pk_va, 6u64, pv_min, 0u64, sr_ho))) == S_OK)
+            assert(t_vcall(mut st, t_rd(out, 24u64), 8u64, [ct_va]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(ct_va) == CT_LEAF_CONDITION)
+
+            // Path B fallback when semantic type is null.
+            let sr2 = t_stack(mut st, [pv_max, 0u64, 0u64, out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 845u16, Win64Args.from_regs(pk_va, 6u64, pv_min, 5u64, sr2))) == S_OK)
+
+            // #830 SHCreateNotConditionEx & #814 & #847 & #815 & #816 smoke.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 830u16, Win64Args.from_regs(leaf1, cf, iid_c, out + 24u64, 0u64))) == S_OK)
+            let s814 = t_stack(mut st, [0u64, 0u64, 0u64, 0u64, cf, iid_c, out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 814u16, Win64Args.from_regs(pk_va, 1u64, pv_min, 0u64, s814))) == S_OK)
+            let s847 = t_stack(mut st, [iid_c, out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 847u16, Win64Args.from_regs(1u64, pair, 2u64, cf, s847))) == S_OK)
+            let iid_oa = t_guid(mut st, IID_IOBJECT_ARRAY)
+            assert(t_vcall(mut st, and_c, 9u64, [iid_oa, out + 24u64]) == S_OK)
+            let oa = t_rd(out, 24u64)
+            let s815 = t_stack(mut st, [out + 24u64])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 815u16, Win64Args.from_regs(1u64, oa, cf, iid_c, s815))) == S_OK)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 816u16, Win64Args.from_regs(0u64, oa, iid_c, out + 24u64, 0u64))) == S_OK)
+        }
+        st.destroy()
+        cfg_st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. storage_properties (#243, #264, #781, #788, #789, #791, Volatile, Extrinsic)
+// ---------------------------------------------------------------------------
+
+test "properties related apply infotip volatile and extrinsic stores" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg_st = new()
+        let st = new()
+        let cfg = t_make_cfg(mut cfg_st)
+        let out = t_alloc(mut st, 32u64)
+        let iid_rel = t_guid(mut st, ALLOWED_RELATED_IIDS[0u64])
+        let iid_bad = t_guid(mut st, T_GUID_BAD)
+        let iid_qi = t_guid(mut st, IID_IQUERY_INFO)
+        let iid_ci = t_guid(mut st, IID_ICUSTOMIZE_INFO_TIP)
+        let iid_ps = t_guid(mut st, IID_IPROPERTY_STORE)
+        let iid_nps = t_guid(mut st, IID_INAMED_PROPERTY_STORE)
+        let iid_iwf = t_guid(mut st, IID_IINITIALIZE_WITH_FILE)
+        let iid_ag = t_guid(mut st, IID_IAGILE_OBJECT)
+        let item = t_new_obj(cfg, TK_SHELL_ITEM)
+        let ps = t_new_obj(cfg, TK_PROP_STORE)
+        t_wr(item, 0x28u64, ps)
+        t_wr(cfg, 0x130u64, item)
+        let pidl = t_pidl_bytes(cfg, 0x44u8)
+        let pk_a = t_pkey(mut st, T_PK_A)
+        let pk_in = t_pkey(mut st, T_PK_INNATE)
+        provide { MockWsHost(cfg) } {
+            // #791/#788/#789 RelatedItem whitelist.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 791u16, Win64Args.from_regs(item, iid_bad, out, 0u64, 0u64))) == E_INVALIDARG)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 791u16, Win64Args.from_regs(item, iid_rel, out, 0u64, 0u64))) == S_OK)
+            let rel = t_rd(out, 0u64)
+            assert(t_vcall(mut st, rel, 4u64, [out + 8u64]) == S_OK)
+            assert(t_rd(out, 8u64) == item)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 788u16, Win64Args.from_regs(pidl, iid_rel, out, 0u64, 0u64))) == S_OK)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 789u16, Win64Args.from_regs(0u64, pidl, iid_rel, out, 0u64))) == E_INVALIDARG)
+
+            // #243 SHGetPropertyStoreFromIDList.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 243u16, Win64Args.from_regs(pidl, 0u64, iid_ps, out, 0u64))) == S_OK)
+            assert(t_rd(out, 0u64) == ps)
+
+            // #781 SHApplyPropertiesToItem: STG_E_ACCESSDENIED + SFGAO_READONLY -> retry -> succeed + undo array.
+            let pca = t_new_obj(cfg, TK_PCA)
+            let ch = t_new_obj(cfg, TK_PROP_CHANGE)
+            guest_write_pkey_raw(ch + 0x18u64, T_PK_A)
+            port_guest_mem.GuestMemSys.wr_u16(ch + 0x30u64, VT_UI4)
+            port_guest_mem.GuestMemSys.wr_u32(ch + 0x38u64, 88u32)
+            t_wr(pca, 0x18u64, 1u64)
+            t_wr(pca, 0x20u64, ch)
+            let sink = t_new_obj(cfg, TK_APPLY_SINK)
+            t_wr(cfg, 0x110u64, 1u64)
+            t_wr(cfg, 0x118u64, hr_rax(STG_E_ACCESSDENIED))
+            t_wr(cfg, 0x120u64, 1u64)
+            t_wr(cfg, 0x128u64, hr_rax(COPYENGINE_S_RETRY))
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 781u16, Win64Args.from_regs(item, pca, sink, out, 0u64))) == S_OK)
+            assert(t_rd(cfg, 0x108u64) == hr_rax(COPYENGINE_E_ACCESS_DENIED_SRC))
+            assert(t_rd(out, 0u64) != 0u64)
+            assert(t_rd(t_rd(out, 0u64), 0x18u64) == 1u64)
+
+            // #264 CreateInfoTipFromItem2: integer resource -> E_NOTIMPL, @indirect + prefix + singleline.
+            let s264 = t_stack(mut st, [iid_qi, out])
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 264u16, Win64Args.from_regs(0u64, 0u64, 0u64, 5u64, s264))) == E_NOTIMPL)
+            let ind = t_wide(mut st, "@res.dll,-1")
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 264u16, Win64Args.from_regs(0u64, 0u64, 0u64, ind, s264))) == S_OK)
+            let tip = t_rd(out, 0u64)
+            assert(t_vcall(mut st, tip, 0u64, [iid_ci, out + 8u64]) == S_OK)
+            let ci = t_rd(out, 8u64)
+            let pfx = t_wide(mut st, "Pre")
+            assert(t_vcall(mut st, ci, 3u64, [pfx]) == S_OK)
+            assert(t_vcall(mut st, tip, 3u64, [QITIPF_SINGLELINE.to_u64(), out + 16u64]) == S_OK)
+            let tip_s = t_read_wide(t_rd(out, 16u64))
+            assert(tip_s.contains("Pre") && tip_s.contains("LoadedTip"))
+
+            // CreateVolatilePropertyStore: 4-iface QI, INamedPropertyStore E_NOTIMPL, double-init, commit, cross-instance.
+            assert(t_hr(dispatch_by_name_with_host(mut st, "CreateVolatilePropertyStore", Win64Args.from_regs(iid_ps, out, 0u64, 0u64, 0u64))) == S_OK)
+            let v1 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, v1, 0u64, [iid_nps, out + 8u64]) == S_OK)
+            assert(t_vcall(mut st, t_rd(out, 8u64), 3u64, [0u64, 0u64]) == E_NOTIMPL)
+            assert(t_vcall(mut st, v1, 0u64, [iid_ag, out + 8u64]) == S_OK)
+            assert(t_vcall(mut st, v1, 0u64, [iid_iwf, out + 8u64]) == S_OK)
+            let vi1 = t_rd(out, 8u64)
+            let path = t_wide(mut st, "C:\\temp\\vol.bin")
+            assert(t_vcall(mut st, vi1, 3u64, [path, 2u64]) == S_OK)
+            assert(t_vcall(mut st, vi1, 3u64, [path, 2u64]) == HRESULT_ALREADY_INITIALIZED)
+            let cnt = t_alloc(mut st, 4u64)
+            assert(t_vcall(mut st, v1, 3u64, [cnt]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cnt) == 0u32)
+            assert(t_vcall(mut st, v1, 4u64, [0u64, pk_a]) == E_UNEXPECTED)
+            let pk_tp = t_pkey(mut st, PropertyKey { fmtid: PKEY_FMTID_TRANSFER_PROGRESS, pid: PKEY_PID_TRANSFER_PROGRESS })
+            let pair_u32 = t_alloc(mut st, 8u64)
+            port_guest_mem.GuestMemSys.wr_u32(pair_u32, 9u32)
+            port_guest_mem.GuestMemSys.wr_u32(pair_u32 + 4u64, 5u32)
+            let pv_tp = t_alloc(mut st, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(pv_tp, VT_VECTOR | VT_UI4)
+            port_guest_mem.GuestMemSys.wr_u32(pv_tp + 8u64, 2u32)
+            t_wr(pv_tp, 16u64, pair_u32)
+            assert(t_vcall(mut st, v1, 6u64, [pk_tp, pv_tp]) == E_INVALIDARG)
+            port_guest_mem.GuestMemSys.wr_u32(pair_u32, 3u32)
+            assert(t_vcall(mut st, v1, 6u64, [pk_tp, pv_tp]) == S_OK)
+            let pk_us = t_pkey(mut st, PropertyKey { fmtid: PKEY_FMTID_UI_STATUS, pid: PKEY_PID_UI_STATUS })
+            let pv_us = t_alloc(mut st, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(pv_us, VT_UI4)
+            port_guest_mem.GuestMemSys.wr_u32(pv_us + 8u64, 7u32)
+            assert(t_vcall(mut st, v1, 6u64, [pk_us, pv_us]) == S_OK)
+            assert(t_vcall(mut st, v1, 7u64, []) == S_OK)
+            // Read-only second instance sees committed values and rejects Commit.
+            assert(t_hr(dispatch_by_name_with_host(mut st, "CreateVolatilePropertyStore", Win64Args.from_regs(iid_ps, out, 0u64, 0u64, 0u64))) == S_OK)
+            let v2 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, v2, 0u64, [iid_iwf, out + 8u64]) == S_OK)
+            let path_up = t_wide(mut st, "c:\\TEMP\\VOL.BIN")
+            assert(t_vcall(mut st, t_rd(out, 8u64), 3u64, [path_up, 0u64]) == S_OK)
+            let pv_rd = t_alloc(mut st, 24u64)
+            assert(t_vcall(mut st, v2, 5u64, [pk_us, pv_rd]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pv_rd + 8u64) == 7u32)
+            assert(t_vcall(mut st, v2, 7u64, []) == STG_E_ACCESSDENIED)
+
+            // CreateExtrinsicPropertyStore (@943): uninit E_UNEXPECTED, primary vs innate, Commit + cross-instance.
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 943u16, Win64Args.from_regs(iid_ps, out, 0u64, 0u64, 0u64))) == S_OK)
+            let e1 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, e1, 5u64, [pk_a, pv_rd]) == E_UNEXPECTED)
+            assert(t_vcall(mut st, e1, 0u64, [iid_iwf, out + 8u64]) == S_OK)
+            let epath = t_wide(mut st, "C:\\temp\\ext.bin")
+            assert(t_vcall(mut st, t_rd(out, 8u64), 3u64, [epath, 0x1002u64]) == S_OK)
+            assert(t_vcall(mut st, e1, 6u64, [pk_a, pv_us]) == S_OK)
+            assert(t_vcall(mut st, e1, 6u64, [pk_in, pv_us]) == S_OK)
+            assert(t_vcall(mut st, e1, 3u64, [cnt]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(cnt) == 2u32)
+            assert(t_vcall(mut st, e1, 7u64, []) == S_OK)
+            assert(t_hr(dispatch_by_ordinal_with_host(mut st, 943u16, Win64Args.from_regs(iid_ps, out, 0u64, 0u64, 0u64))) == S_OK)
+            let e2 = t_rd(out, 0u64)
+            assert(t_vcall(mut st, e2, 0u64, [iid_iwf, out + 8u64]) == S_OK)
+            assert(t_vcall(mut st, t_rd(out, 8u64), 3u64, [epath, 0u64]) == S_OK)
+            assert(t_vcall(mut st, e2, 5u64, [pk_in, pv_rd]) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pv_rd + 8u64) == 7u32)
+        }
+        st.destroy()
+        cfg_st.destroy()
+    }
+}

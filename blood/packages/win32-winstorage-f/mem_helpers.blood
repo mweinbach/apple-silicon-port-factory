@@ -1,0 +1,1147 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{assoc213,dest411,
+// icon213,keys448,status182,storage_conditions,storage_properties,undo200}.rs
+// and crates/win32-rt/src/misc/combase/interface.rs (Wine 11.23 / 12.0-rc2;
+// Copyright the Wine project authors).
+
+/// Checked arithmetic, unaligned-safe `port_guest_mem` primitives, lazy owned
+/// `GuestHeap` & `CoTaskMem` helpers, COM header/vtable allocation and overlap
+/// checks, UTF-16/UTF-8/ASCII helpers, `Guid` & `PropertyKey` codecs,
+/// `MethodWatch`, COM invocation, `PROPVARIANT` copy/clear/scalar helpers, and
+/// `format_msvc_g`.
+namespace win32_winstorage_f
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & spans
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    match try std.u64.checked_add(a, b) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    match try std.u64.checked_sub(a, b) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    match try std.u64.checked_mul(a, b) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    match try std.u32.checked_add(a, b) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn sat_add64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_mul64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn hr_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn win32_hr_ok0(code: u32) -> i32 {
+    if code == 0u32 { return S_OK }
+    if code.cast_signed() < 0i32 { return code.cast_signed() }
+    (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+}
+
+priv fn win32_hr_fail0(code: u32) -> i32 {
+    if code == 0u32 { return E_FAIL }
+    if code.cast_signed() > 0i32 {
+        return (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+    }
+    code.cast_signed()
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn spans_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let .Some(a_end) = checked_add64(a_start, a_len) else { return true }
+    let .Some(b_end) = checked_add64(b_start, b_len) else { return true }
+    a_start < b_end && b_start < a_end
+}
+
+priv fn readable_range(addr: u64, len: u64) -> bool needs { WinStorageFHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    WinStorageFHost.is_accessible(addr, len, false)
+}
+
+priv fn writable_range(addr: u64, len: u64) -> bool needs { WinStorageFHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    WinStorageFHost.is_accessible(addr, len, true)
+}
+
+priv fn overlaps_own_com_header(state: WinStorageFState, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    let keys = state.live_headers.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        let sz = state.live_headers.get_cloned(base) ?? 0u64
+        if spans_overlap(addr, len, base, sz) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn writable_guest_bytes(state: WinStorageFState, addr: u64, len: u64) -> bool needs {
+    WinStorageFHost
+} {
+    addr != 0u64 && writable_range(addr, len) && !overlaps_own_com_header(state, addr, len)
+}
+
+priv fn writable_guest_ptr(state: WinStorageFState, addr: u64) -> bool needs { WinStorageFHost } {
+    writable_guest_bytes(state, addr, 8u64)
+}
+
+priv fn init_out_ptr(state: WinStorageFState, ppv: u64) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !writable_guest_ptr(state, ppv) { return .Err(E_POINTER) }
+    port_guest_mem.GuestMemSys.wr_u64(ppv, 0u64)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` primitives
+// ---------------------------------------------------------------------------
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || !is_valid_guest_span(addr, len) { return }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+}
+
+priv fn guest_read_bytes_raw(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(port_guest_mem.GuestMemSys.rd_u8(addr + i))
+    }
+    out
+}
+
+priv fn guest_write_bytes_raw(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..data.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, data[i])
+    }
+}
+
+priv fn guest_read_guid_raw(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys } {
+    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
+    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4u64)
+    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6u64)
+    let d4: [u8; 8] = [
+        port_guest_mem.GuestMemSys.rd_u8(addr + 8u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 9u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 10u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 11u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 12u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 13u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 14u64)
+        port_guest_mem.GuestMemSys.rd_u8(addr + 15u64)
+    ]
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn guest_write_guid_raw(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, g.data1)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 4u64, g.data2)
+    port_guest_mem.GuestMemSys.wr_u16(addr + 6u64, g.data3)
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + 8u64 + i, g.data4[i])
+    }
+}
+
+priv fn read_guest_guid(addr: u64) -> Option<port_bytes.Guid> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !readable_range(addr, GUID_SIZE) { return .None }
+    .Some(guest_read_guid_raw(addr))
+}
+
+priv fn guest_read_pkey_raw(addr: u64) -> PropertyKey needs { port_guest_mem.GuestMemSys } {
+    PropertyKey {
+        fmtid: guest_read_guid_raw(addr)
+        pid: port_guest_mem.GuestMemSys.rd_u32(addr + 16u64)
+    }
+}
+
+priv fn guest_write_pkey_raw(addr: u64, k: PropertyKey) needs { port_guest_mem.GuestMemSys } {
+    guest_write_guid_raw(addr, k.fmtid)
+    port_guest_mem.GuestMemSys.wr_u32(addr + 16u64, k.pid)
+}
+
+priv fn read_guest_pkey(addr: u64) -> Option<PropertyKey> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !readable_range(addr, PROPERTYKEY_SIZE) { return .None }
+    .Some(guest_read_pkey_raw(addr))
+}
+
+priv fn guest_read_pv_raw(addr: u64) -> [u8; 24] needs { port_guest_mem.GuestMemSys } {
+    let out: [u8; 24] = [0u8; 24]
+    for i in 0u64..24u64 {
+        out[i] = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+    }
+    out
+}
+
+priv fn guest_write_pv_raw(addr: u64, raw: [u8; 24]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..24u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, raw[i])
+    }
+}
+
+priv fn pv_zero() -> [u8; 24] {
+    [0u8; 24]
+}
+
+priv fn pv_vt(raw: [u8; 24]) -> u16 {
+    raw[0u64].to_u16() | (raw[1u64].to_u16() << 8u16)
+}
+
+priv fn pv_u16_at(raw: [u8; 24], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn pv_u32_at(raw: [u8; 24], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn pv_u64_at(raw: [u8; 24], off: u64) -> u64 {
+    pv_u32_at(raw, off).to_u64() | (pv_u32_at(raw, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn pv_set_u16(mut raw: [u8; 24], off: u64, v: u16) -> [u8; 24] {
+    raw[off] = (v & 0xFFu16).to_u8()
+    raw[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+    raw
+}
+
+priv fn pv_set_u32(mut raw: [u8; 24], off: u64, v: u32) -> [u8; 24] {
+    raw[off] = (v & 0xFFu32).to_u8()
+    raw[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    raw[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    raw[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+    raw
+}
+
+priv fn pv_set_u64(mut raw: [u8; 24], off: u64, v: u64) -> [u8; 24] {
+    let r = pv_set_u32(mut raw, off, (v & 0xFFFF_FFFFu64).to_u32())
+    pv_set_u32(mut r, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Lazy owned `GuestHeap` & `CoTaskMem` helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_heap(mut state: WinStorageFState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.heaps.len() > 0u64 { return true }
+    let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return false }
+    state.heaps.push(move h)
+    true
+}
+
+priv fn priv_alloc(mut state: WinStorageFState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_heap(mut state) { return 0u64 }
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Ok(p) = (try state.heaps[0u64].alloc(0u32, req)) else { return 0u64 }
+    p
+}
+
+priv fn priv_alloc_zero(mut state: WinStorageFState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    let p = priv_alloc(mut state, req)
+    if p != 0u64 { guest_zero(p, req) }
+    p
+}
+
+priv fn priv_free(mut state: WinStorageFState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed || state.heaps.len() == 0u64 { return }
+    let _ = (try state.heaps[0u64].free(ptr)).is_ok()
+}
+
+priv fn task_alloc(mut state: WinStorageFState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if WinStorageFHost.co_task_mem_alloc(bytes) is .Handled(p) { return p }
+    let p = priv_alloc(mut state, bytes)
+    if p != 0u64 { state.task_ptrs.insert(p, bytes) }
+    p
+}
+
+priv fn task_free(mut state: WinStorageFState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if ptr == 0u64 { return }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return
+    }
+    let _ = WinStorageFHost.co_task_mem_free(ptr)
+}
+
+priv fn heap_block_size(state: WinStorageFState, start: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if state.task_ptrs.get_cloned(start) is .Some(sz) { return .Some(sz) }
+    if state.heaps.len() > 0u64 {
+        if (try state.heaps[0u64].size(start)) is .Ok(sz) { return .Some(sz) }
+    }
+    WinStorageFHost.process_heap_size(start)
+}
+
+priv fn alloc_cotask_wide_units(
+    mut state: WinStorageFState,
+    units: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let .Some(with_nul) = checked_add64(units.len(), 1u64) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(bytes) = checked_mul64(with_nul, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let p = task_alloc(mut state, bytes)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    .Ok(p)
+}
+
+priv fn alloc_cotask_wide_str(
+    mut state: WinStorageFState,
+    text: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    alloc_cotask_wide_units(mut state, units.view_of())
+}
+
+priv fn alloc_priv_bytes(mut state: WinStorageFState, data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = priv_alloc(mut state, data.len())
+    if p != 0u64 && data.len() > 0u64 {
+        guest_write_bytes_raw(p, data)
+    }
+    p
+}
+
+priv fn alloc_priv_wide_units(mut state: WinStorageFState, units: [u16]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(with_nul) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(with_nul, 2u64) else { return 0u64 }
+    let p = priv_alloc(mut state, bytes)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(p + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(p + units.len() * 2u64, 0u16)
+    p
+}
+
+priv fn alloc_priv_wide_str(mut state: WinStorageFState, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    alloc_priv_wide_units(mut state, units.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtables & object headers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_vtable(mut state: WinStorageFState, base_slot: u64, count: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = priv_alloc(mut state, count * 8u64)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, com_vtable_token(base_slot + i))
+    }
+    p
+}
+
+priv fn ensure_vtables(mut state: WinStorageFState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let v_ae = alloc_vtable(mut state, VT_ASSOC_ENUM_BASE, 4u64)
+    let v_id = alloc_vtable(mut state, VT_ICON_DUMMY_BASE, 3u64)
+    let v_ie = alloc_vtable(mut state, VT_ICON_PROXY_EXT_BASE, 5u64)
+    let v_if = alloc_vtable(mut state, VT_ICON_PROXY_FLD_BASE, 13u64)
+    let v_sm = alloc_vtable(mut state, VT_STATUS_MSG_BASE, 7u64)
+    let v_rs = alloc_vtable(mut state, VT_REC_SINK_BASE, 19u64)
+    let v_ri = alloc_vtable(mut state, VT_REC_IFACE_BASE, 4u64)
+    let v_oc = alloc_vtable(mut state, VT_OBJ_COL_BASE, 9u64)
+    let v_eu = alloc_vtable(mut state, VT_ENUM_UNK_BASE, 7u64)
+    let v_cd = alloc_vtable(mut state, VT_COND_BASE, 17u64)
+    let v_cf = alloc_vtable(mut state, VT_COND_FACTORY_BASE, 16u64)
+    let v_rl = alloc_vtable(mut state, VT_RELATED_BASE, 5u64)
+    let v_iq = alloc_vtable(mut state, VT_INFO_QUERY_BASE, 5u64)
+    let v_ic = alloc_vtable(mut state, VT_INFO_CUSTOM_BASE, 5u64)
+    let v_ip = alloc_vtable(mut state, VT_INFO_PARENT_BASE, 5u64)
+    let v_vs = alloc_vtable(mut state, VT_VOL_STORE_BASE, 8u64)
+    let v_vn = alloc_vtable(mut state, VT_VOL_NAMED_BASE, 7u64)
+    let v_vi = alloc_vtable(mut state, VT_VOL_INIT_BASE, 4u64)
+    let v_va = alloc_vtable(mut state, VT_VOL_AGILE_BASE, 3u64)
+    let v_es = alloc_vtable(mut state, VT_EXT_STORE_BASE, 8u64)
+    let v_en = alloc_vtable(mut state, VT_EXT_NAMED_BASE, 7u64)
+    let v_ei = alloc_vtable(mut state, VT_EXT_INIT_BASE, 4u64)
+    let v_ea = alloc_vtable(mut state, VT_EXT_AGILE_BASE, 3u64)
+    if v_ae == 0u64 || v_id == 0u64 || v_ie == 0u64 || v_if == 0u64
+        || v_sm == 0u64 || v_rs == 0u64 || v_ri == 0u64 || v_oc == 0u64
+        || v_eu == 0u64 || v_cd == 0u64 || v_cf == 0u64 || v_rl == 0u64
+        || v_iq == 0u64 || v_ic == 0u64 || v_ip == 0u64 || v_vs == 0u64
+        || v_vn == 0u64 || v_vi == 0u64 || v_va == 0u64 || v_es == 0u64
+        || v_en == 0u64 || v_ei == 0u64 || v_ea == 0u64
+    {
+        return false
+    }
+    state.vtables = ComVtables {
+        initialized: true
+        assoc_enum: v_ae, icon_dummy: v_id, icon_proxy_ext: v_ie, icon_proxy_fld: v_if
+        status_msg: v_sm, rec_sink: v_rs, rec_iface: v_ri
+        obj_col: v_oc, enum_unk: v_eu, cond: v_cd, cond_factory: v_cf
+        related: v_rl, info_query: v_iq, info_custom: v_ic, info_parent: v_ip
+        vol_store: v_vs, vol_named: v_vn, vol_init: v_vi, vol_agile: v_va
+        ext_store: v_es, ext_named: v_en, ext_init: v_ei, ext_agile: v_ea
+    }
+    true
+}
+
+priv fn alloc_com_header(mut state: WinStorageFState, vtbls: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let bytes = vtbls.len() * 8u64
+    let p = priv_alloc(mut state, bytes)
+    if p == 0u64 { return 0u64 }
+    for i in 0u64..vtbls.len() {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, vtbls[i])
+    }
+    state.live_headers.insert(p, bytes)
+    p
+}
+
+priv fn free_com_header(mut state: WinStorageFState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return }
+    let sz = state.live_headers.remove(base) ?? 0u64
+    if sz > 0u64 {
+        guest_zero(base, sz)
+    }
+    priv_free(mut state, base)
+}
+
+priv fn is_own_com_vtable_ptr(state: WinStorageFState, vt: u64) -> bool {
+    if !state.vtables.initialized || vt == 0u64 { return false }
+    vt == state.vtables.assoc_enum || vt == state.vtables.icon_dummy
+        || vt == state.vtables.icon_proxy_ext || vt == state.vtables.icon_proxy_fld
+        || vt == state.vtables.status_msg || vt == state.vtables.rec_sink
+        || vt == state.vtables.rec_iface || vt == state.vtables.obj_col
+        || vt == state.vtables.enum_unk || vt == state.vtables.cond
+        || vt == state.vtables.cond_factory || vt == state.vtables.related
+        || vt == state.vtables.info_query || vt == state.vtables.info_custom
+        || vt == state.vtables.info_parent || vt == state.vtables.vol_store
+        || vt == state.vtables.vol_named || vt == state.vtables.vol_init
+        || vt == state.vtables.vol_agile || vt == state.vtables.ext_store
+        || vt == state.vtables.ext_named || vt == state.vtables.ext_init
+        || vt == state.vtables.ext_agile
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 / ASCII / GUID formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_terminated_wide_units(
+    ptr: u64,
+    max_units: u64,
+    overflow_hr: i32,
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i <= max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(E_POINTER) }
+        let .Some(addr) = checked_add64(ptr, off) else { return .Err(E_POINTER) }
+        if !readable_range(addr, 2u64) { return .Err(E_POINTER) }
+        let ch = port_guest_mem.GuestMemSys.rd_u16(addr)
+        if ch == 0u16 { return .Ok(move units) }
+        if i == max_units { return .Err(overflow_hr) }
+        units.push(ch)
+        i += 1u64
+    }
+    .Err(overflow_hr)
+}
+
+priv fn read_terminated_ansi_bytes(
+    ptr: u64,
+    max_bytes: u64,
+    overflow_hr: i32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if ptr == 0u64 { return .Err(E_POINTER) }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i <= max_bytes {
+        let .Some(addr) = checked_add64(ptr, i) else { return .Err(E_POINTER) }
+        if !readable_range(addr, 1u64) { return .Err(E_POINTER) }
+        let b = port_guest_mem.GuestMemSys.rd_u8(addr)
+        if b == 0u8 { return .Ok(move out) }
+        if i == max_bytes { return .Err(overflow_hr) }
+        out.push(b)
+        i += 1u64
+    }
+    .Err(overflow_hr)
+}
+
+priv fn decode_utf16_strict(units: [u16]) -> Result<str, i32> {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= units.len() { return .Err(E_INVALIDARG) }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .Err(E_INVALIDARG) }
+            let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+            std.text.push_scalar(mut out, cp)
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return .Err(E_INVALIDARG)
+        } else {
+            std.text.push_scalar(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn decode_utf16_lossy(units: [u16]) -> str {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            std.text.push_scalar(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    match try out.to_str() {
+        .Ok(res) => res
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    win32_rt_base.ascii_eq_ignore_case(a, b)
+}
+
+priv fn str_contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+priv fn str_find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_rfind_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn format_guid_braced_upper(g: port_bytes.Guid) -> str {
+    let s = std.text.with_capacity(38u64)
+    s.push("{")
+    std.text.push_hex_u64_upper(mut s, g.data1.to_u64(), 8u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data2.to_u64(), 4u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data3.to_u64(), 4u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data4[0u64].to_u64(), 2u64)
+    std.text.push_hex_u64_upper(mut s, g.data4[1u64].to_u64(), 2u64)
+    s.push("-")
+    for i in 2u64..8u64 {
+        std.text.push_hex_u64_upper(mut s, g.data4[i].to_u64(), 2u64)
+    }
+    s.push("}")
+    s
+}
+
+/// Format an `f64` matching MSVC `%g` (6 significant digits, stripping trailing zeros).
+priv fn format_msvc_g(val: f64) -> str {
+    let bits = val.to_bits()
+    let neg = (bits >> 63u64) != 0u64
+    let abs_val = std.f64.from_bits(bits & 0x7FFF_FFFF_FFFF_FFFFu64)
+    if std.f64.is_nan(val) { return "nan" }
+    if std.f64.is_infinite(val) { return if neg { "-inf" } else { "inf" } }
+    if abs_val == 0.0 { return if neg { "-0" } else { "0" } }
+    let tmp: str = ""
+    std.text.push_f64_sci(mut tmp, abs_val, 5u8)
+    let e_idx = str_find_byte(tmp, 101u8) ?? tmp.len()
+    let exp_raw = if e_idx + 1u64 < tmp.len() { tmp[e_idx + 1u64..tmp.len()] } else { "0" }
+    let exp_str = if exp_raw.len() > 1u64 && exp_raw.byte(0u64) == 43u8 {
+        exp_raw[1u64..exp_raw.len()]
+    } else {
+        exp_raw
+    }
+    let exp_opt: Option<i64> = try std.num.parse_i64(exp_str)
+    let exp: i64 = exp_opt ?? 0i64
+    let digits: Vec<u8> = Vec.with_capacity(6u64)
+    for i in 0u64..e_idx {
+        let b = tmp.byte(i)
+        if b != 46u8 { digits.push(b) }
+    }
+    if digits.is_empty() { digits.push(48u8) }
+    let body = std.bytes.Bytes.with_capacity(24u64)
+    if neg { body.push_byte(45u8) }
+    if exp < -4i64 || exp >= 6i64 {
+        let keep = digits.len()
+        while keep > 1u64 && digits[keep - 1u64] == 48u8 { keep -= 1u64 }
+        body.push_byte(digits[0u64])
+        if keep > 1u64 {
+            body.push_byte(46u8)
+            for i in 1u64..keep { body.push_byte(digits[i]) }
+        }
+        body.push_byte(101u8)
+        let eabs: u64 = if exp < 0i64 {
+            body.push_byte(45u8)
+            (-exp).cast_unsigned()
+        } else {
+            body.push_byte(43u8)
+            exp.cast_unsigned()
+        }
+        if eabs < 10u64 { body.push_byte(48u8) }
+        body.push_u64(eabs)
+    } else if exp >= 0i64 {
+        let int_len = exp.cast_unsigned() + 1u64
+        for i in 0u64..int_len {
+            body.push_byte(if i < digits.len() { digits[i] } else { 48u8 })
+        }
+        let keep = digits.len()
+        while keep > int_len && digits[keep - 1u64] == 48u8 { keep -= 1u64 }
+        if keep > int_len {
+            body.push_byte(46u8)
+            for i in int_len..keep { body.push_byte(digits[i]) }
+        }
+    } else {
+        body.push_byte(48u8)
+        body.push_byte(46u8)
+        let zeros = (-exp - 1i64).cast_unsigned()
+        for _ in 0u64..zeros { body.push_byte(48u8) }
+        let keep = digits.len()
+        while keep > 1u64 && digits[keep - 1u64] == 48u8 { keep -= 1u64 }
+        for i in 0u64..keep { body.push_byte(digits[i]) }
+    }
+    match try body.to_str() {
+        .Ok(s) => s
+        .Err(_) => "0"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COM validation, `MethodWatch`, and invocation (up to 12 Win64 args)
+// ---------------------------------------------------------------------------
+
+priv fn readable_iface(state: WinStorageFState, ptr: u64, slots: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if ptr == 0u64 || !readable_range(ptr, 8u64) { return false }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(ptr)
+    if vtbl == 0u64 { return false }
+    let .Some(bytes) = checked_mul64(slots, 8u64) else { return false }
+    if is_own_com_vtable_ptr(state, vtbl) { return true }
+    readable_range(vtbl, bytes)
+}
+
+priv fn validate_function(target: u64) -> Result<u64, i32> needs { WinStorageFHost } {
+    if target == 0u64 { return .Err(E_NOTIMPL) }
+    if is_com_vtable_va(target) || WinStorageFHost.is_callable(target) {
+        .Ok(target)
+    } else {
+        .Err(E_POINTER)
+    }
+}
+
+priv fn com_method_hr(obj_va: u64, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if obj_va == 0u64 || !readable_range(obj_va, 8u64) { return .Err(E_POINTER) }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let .Some(count) = checked_add64(slot, 1u64) else { return .Err(E_POINTER) }
+    let .Some(bytes) = checked_mul64(count, 8u64) else { return .Err(E_POINTER) }
+    if !readable_range(vtbl, bytes) { return .Err(E_POINTER) }
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    validate_function(fn_va)
+}
+
+priv fn method_watch_capture(
+    obj_va: u64,
+    want_slots: [u64],
+) -> Result<MethodWatch, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if obj_va == 0u64 || !readable_range(obj_va, 8u64) { return .Err(E_POINTER) }
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let max_slot: u64 = 0u64
+    for i in 0u64..want_slots.len() {
+        if want_slots[i] > max_slot { max_slot = want_slots[i] }
+    }
+    let .Some(cnt) = checked_add64(max_slot, 1u64) else { return .Err(E_POINTER) }
+    let .Some(vtbl_bytes) = checked_mul64(cnt, 8u64) else { return .Err(E_POINTER) }
+    if !readable_range(vtbl, vtbl_bytes) { return .Err(E_POINTER) }
+    let captured: Vec<WatchedSlot> = Vec.with_capacity(want_slots.len())
+    for i in 0u64..want_slots.len() {
+        let s = want_slots[i]
+        let t = match com_method_hr(obj_va, s) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        captured.push(WatchedSlot { slot: s, target: t, gen: WinStorageFHost.callback_generation(t) })
+    }
+    .Ok(MethodWatch {
+        ptr: obj_va
+        obj_gen: WinStorageFHost.span_generation(obj_va, 8u64)
+        vtbl: vtbl
+        vtbl_bytes: vtbl_bytes
+        vtbl_gen: WinStorageFHost.span_generation(vtbl, vtbl_bytes)
+        slots: move captured
+    })
+}
+
+priv fn method_watch_target(w: MethodWatch, slot: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if !readable_range(w.ptr, 8u64) || WinStorageFHost.span_generation(w.ptr, 8u64) != w.obj_gen {
+        return .Err(E_POINTER)
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(w.ptr) != w.vtbl { return .Err(E_POINTER) }
+    if !readable_range(w.vtbl, w.vtbl_bytes) || WinStorageFHost.span_generation(w.vtbl, w.vtbl_bytes) != w.vtbl_gen {
+        return .Err(E_POINTER)
+    }
+    for i in 0u64..w.slots.len() {
+        let entry = w.slots[i]
+        if entry.slot == slot {
+            let cur = match com_method_hr(w.ptr, slot) {
+                .Ok(v) => v
+                .Err(hr) => return .Err(hr)
+            }
+            if cur != entry.target || WinStorageFHost.callback_generation(cur) != entry.gen {
+                return .Err(E_POINTER)
+            }
+            return .Ok(cur)
+        }
+    }
+    .Err(E_POINTER)
+}
+
+priv fn invoke_target(
+    mut state: WinStorageFState,
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    if is_com_vtable_va(fn_va) {
+        let s_idx = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let rdx = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let r8 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let r9 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if args.len() > 4u64 {
+            let n = args.len() - 4u64
+            let p = priv_alloc(mut state, n * 8u64)
+            if p == 0u64 { return .None }
+            for i in 0u64..n {
+                port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, args[4u64 + i])
+            }
+            stack_va = p
+        }
+        let a = Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+        let out = dispatch_com_vtable(mut state, s_idx, a)
+        priv_free(mut state, stack_va)
+        return out
+    }
+    WinStorageFHost.call_guest(fn_va, args)
+}
+
+priv fn com_call_checked(
+    mut state: WinStorageFState,
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let fn_va = match com_method_hr(obj_va, slot) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for i in 0u64..extra.len() {
+        all.push(extra[i])
+    }
+    match invoke_target(mut state, fn_va, all.view_of()) {
+        .Some(v) => .Ok(v)
+        .None => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn com_call_hr(
+    mut state: WinStorageFState,
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match com_call_checked(mut state, obj_va, slot, extra) {
+        .Ok(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .Err(hr) => hr
+    }
+}
+
+priv fn com_call_hr_res(
+    mut state: WinStorageFState,
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    match com_call_checked(mut state, obj_va, slot, extra) {
+        .Ok(raw) => .Ok((raw & 0xFFFF_FFFFu64).to_u32().cast_signed())
+        .Err(hr) => .Err(hr)
+    }
+}
+
+priv fn com_call_add_ref(mut state: WinStorageFState, obj_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if obj_va == 0u64 { return .None }
+    let empty: [u64; 0] = []
+    match com_call_checked(mut state, obj_va, 1u64, empty) {
+        .Ok(r) => .Some((r & 0xFFFF_FFFFu64).to_u32())
+        .Err(_) => .None
+    }
+}
+
+priv fn com_call_release(mut state: WinStorageFState, obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if obj_va == 0u64 || state.destroyed { return }
+    let empty: [u64; 0] = []
+    let _ = com_call_checked(mut state, obj_va, 2u64, empty)
+}
+
+priv fn com_release_vec(mut state: WinStorageFState, items: [u64]) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    for i in 0u64..items.len() {
+        com_call_release(mut state, items[i])
+    }
+}
+
+priv fn com_call_qi(mut state: WinStorageFState, obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if obj_va == 0u64 || state.destroyed { return (E_INVALIDARG, 0u64) }
+    let scratch = priv_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    guest_write_guid_raw(scratch, iid)
+    let hr = com_call_hr(mut state, obj_va, 0u64, [scratch, scratch + 16u64])
+    let out = if readable_range(scratch, 24u64) {
+        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    } else {
+        0u64
+    }
+    priv_free(mut state, scratch)
+    (hr, out)
+}
+
+priv fn com_call_qi_adopt(
+    mut state: WinStorageFState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let (hr, out) = com_call_qi(mut state, obj_va, iid)
+    if hr < 0i32 {
+        if out != 0u64 { com_call_release(mut state, out) }
+        return .Err(hr)
+    }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// `PROPVARIANT` copy / clear / scalar helpers (host-first with exact fallback)
+// ---------------------------------------------------------------------------
+
+priv fn is_inline_scalar_vt(vt: u16) -> bool {
+    (vt <= 7u16) || vt == 10u16 || vt == 11u16 || vt == 14u16
+        || (vt >= 16u16 && vt <= 23u16) || vt == 64u16
+}
+
+priv fn prop_variant_clear_guest(mut state: WinStorageFState, pv_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if pv_va == 0u64 { return S_OK }
+    if WinStorageFHost.prop_variant_clear(pv_va) is .Some(hr) { return hr }
+    if !writable_range(pv_va, PROPVARIANT_SIZE) { return E_POINTER }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    if is_inline_scalar_vt(vt) {
+        // nothing to free
+    } else if vt == VT_BSTR {
+        let _ = WinStorageFHost.sys_free_string(port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64))
+    } else if vt == VT_DISPATCH || vt == VT_UNKNOWN {
+        let p = port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        if p != 0u64 { com_call_release(mut state, p) }
+    } else if vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_CLSID {
+        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64))
+    } else if vt == VT_BLOB {
+        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64))
+    } else if vt == (VT_VECTOR | VT_UI4) || vt == (VT_VECTOR | VT_UI8) {
+        task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64))
+    } else if vt == (VT_VECTOR | VT_LPWSTR) {
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
+        let arr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+        if arr != 0u64 && cnt <= 65_536u64 && readable_range(arr, cnt * 8u64) {
+            for i in 0u64..cnt {
+                task_free(mut state, port_guest_mem.GuestMemSys.rd_u64(arr + i * 8u64))
+            }
+        }
+        task_free(mut state, arr)
+    } else {
+        return E_NOTIMPL
+    }
+    guest_zero(pv_va, PROPVARIANT_SIZE)
+    S_OK
+}
+
+priv fn variant_clear_guest(mut state: WinStorageFState, v_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if v_va == 0u64 { return S_OK }
+    if WinStorageFHost.variant_clear(v_va) is .Some(hr) { return hr }
+    prop_variant_clear_guest(mut state, v_va)
+}
+
+priv fn prop_variant_copy_bytes(
+    mut state: WinStorageFState,
+    src: [u8; 24],
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let scratch = priv_alloc_zero(mut state, 48u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_pv_raw(scratch, src)
+    if WinStorageFHost.prop_variant_copy(scratch + 24u64, scratch) is .Some(hr) {
+        let out = guest_read_pv_raw(scratch + 24u64)
+        priv_free(mut state, scratch)
+        if hr < 0i32 { return .Err(hr) }
+        return .Ok(out)
+    }
+    priv_free(mut state, scratch)
+    let vt = pv_vt(src)
+    if is_inline_scalar_vt(vt) {
+        return .Ok(src)
+    }
+    if vt == VT_LPWSTR {
+        let p = pv_u64_at(src, 8u64)
+        if p == 0u64 { return .Ok(src) }
+        let units = match read_terminated_wide_units(p, MAX_WIDE_INPUT, E_INVALIDARG) {
+            .Ok(u) => u
+            .Err(hr) => return .Err(hr)
+        }
+        let dup = match alloc_cotask_wide_units(mut state, units.view_of()) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let dst = pv_zero()
+        let d1 = pv_set_u16(mut dst, 0u64, VT_LPWSTR)
+        return .Ok(pv_set_u64(mut d1, 8u64, dup))
+    }
+    if vt == VT_LPSTR {
+        let p = pv_u64_at(src, 8u64)
+        if p == 0u64 { return .Ok(src) }
+        let bytes = match read_terminated_ansi_bytes(p, MAX_WIDE_INPUT, E_INVALIDARG) {
+            .Ok(b) => b
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(need) = checked_add64(bytes.len(), 1u64) else { return .Err(E_OUTOFMEMORY) }
+        let dup = task_alloc(mut state, need)
+        if dup == 0u64 { return .Err(E_OUTOFMEMORY) }
+        guest_write_bytes_raw(dup, bytes.view_of())
+        port_guest_mem.GuestMemSys.wr_u8(dup + bytes.len(), 0u8)
+        let dst = pv_zero()
+        let d1 = pv_set_u16(mut dst, 0u64, VT_LPSTR)
+        return .Ok(pv_set_u64(mut d1, 8u64, dup))
+    }
+    .Err(E_NOTIMPL)
+}
+
+priv fn prop_variant_clear_bytes(mut state: WinStorageFState, raw: [u8; 24]) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    let vt = pv_vt(raw)
+    if is_inline_scalar_vt(vt) { return }
+    let scratch = priv_alloc(mut state, 24u64)
+    if scratch == 0u64 { return }
+    guest_write_pv_raw(scratch, raw)
+    let _ = prop_variant_clear_guest(mut state, scratch)
+    priv_free(mut state, scratch)
+}
+
+priv fn prop_variant_to_uint32_bytes(
+    mut state: WinStorageFState,
+    raw: [u8; 24],
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let scratch = priv_alloc(mut state, 24u64)
+    if scratch != 0u64 {
+        guest_write_pv_raw(scratch, raw)
+        let host_res = WinStorageFHost.prop_variant_to_uint32(scratch)
+        priv_free(mut state, scratch)
+        if host_res is .Some(r) { return r }
+    }
+    let vt = pv_vt(raw)
+    match vt {
+        17u16 => .Ok(raw[8u64].to_u32())
+        18u16 => .Ok(pv_u16_at(raw, 8u64).to_u32())
+        19u16 | 23u16 => .Ok(pv_u32_at(raw, 8u64))
+        21u16 => {
+            let v = pv_u64_at(raw, 8u64)
+            if v <= std.u32.MAX.to_u64() { .Ok(v.to_u32()) } else { .Err(E_INVALIDARG) }
+        }
+        16u16 => {
+            let b = raw[8u64]
+            if b < 128u8 { .Ok(b.to_u32()) } else { .Err(E_INVALIDARG) }
+        }
+        2u16 => {
+            let w = pv_u16_at(raw, 8u64)
+            if w < 32_768u16 { .Ok(w.to_u32()) } else { .Err(E_INVALIDARG) }
+        }
+        3u16 | 22u16 => {
+            let v = pv_u32_at(raw, 8u64).cast_signed()
+            if v >= 0i32 { .Ok(v.cast_unsigned()) } else { .Err(E_INVALIDARG) }
+        }
+        20u16 => {
+            let v = pv_u64_at(raw, 8u64).cast_signed()
+            if v >= 0i64 && v <= std.u32.MAX.to_i64() { .Ok(v.cast_unsigned().to_u32()) } else { .Err(E_INVALIDARG) }
+        }
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn prop_variant_to_int64_bytes(
+    mut state: WinStorageFState,
+    raw: [u8; 24],
+) -> Result<i64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let scratch = priv_alloc(mut state, 24u64)
+    if scratch != 0u64 {
+        guest_write_pv_raw(scratch, raw)
+        let host_res = WinStorageFHost.prop_variant_to_int64(scratch)
+        priv_free(mut state, scratch)
+        if host_res is .Some(r) { return r }
+    }
+    match pv_vt(raw) {
+        16u16 => {
+            let b = raw[8u64]
+            .Ok(if b < 128u8 { b.to_i64() } else { b.to_i64() - 256i64 })
+        }
+        2u16 => {
+            let w = pv_u16_at(raw, 8u64)
+            .Ok(if w < 32_768u16 { w.to_i64() } else { w.to_i64() - 65_536i64 })
+        }
+        3u16 | 22u16 => .Ok(pv_u32_at(raw, 8u64).cast_signed().to_i64())
+        20u16 => .Ok(pv_u64_at(raw, 8u64).cast_signed())
+        _ => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn prop_variant_to_uint64_bytes(
+    mut state: WinStorageFState,
+    raw: [u8; 24],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost } {
+    let scratch = priv_alloc(mut state, 24u64)
+    if scratch != 0u64 {
+        guest_write_pv_raw(scratch, raw)
+        let host_res = WinStorageFHost.prop_variant_to_uint64(scratch)
+        priv_free(mut state, scratch)
+        if host_res is .Some(r) { return r }
+    }
+    match pv_vt(raw) {
+        17u16 => .Ok(raw[8u64].to_u64())
+        18u16 => .Ok(pv_u16_at(raw, 8u64).to_u64())
+        19u16 | 23u16 => .Ok(pv_u32_at(raw, 8u64).to_u64())
+        21u16 => .Ok(pv_u64_at(raw, 8u64))
+        _ => .Err(E_INVALIDARG)
+    }
+}

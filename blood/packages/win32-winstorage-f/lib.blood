@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage.rs and
+// crates/win32-rt/src/misc/windows_storage/{assoc213,dest411,icon213,keys448,
+// status182,storage_conditions,storage_properties,undo200}.rs (Wine 11.23 /
+// 12.0-rc2 dlls/windows.storage/; Copyright the Wine project authors).
+
+/// Core state (`WinStorageFState`), `Win64Args`, `RegisterError`,
+/// `WinStorageFDataExport`, `PropertyKey`, internal COM object records, and
+/// `new()` / `is_destroyed()` / `destroy()` / `destroy_with_host()` /
+/// `data_exports()`.
+namespace win32_winstorage_f
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Global PE data export descriptor (empty for `win32_winstorage_f`).
+@derive(Eq, Show)
+pub struct WinStorageFDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 `PROPERTYKEY` (20 bytes: 16-byte `fmtid` + 4-byte `pid`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+pub fn PropertyKey.zero() -> PropertyKey {
+    PropertyKey { fmtid: GUID_ZERO, pid: 0u32 }
+}
+
+/// Win64 integer/pointer call frame (`[rsp + 0x20]` = 5th arg at `HostCall`;
+/// max arg index `11` for `IConditionFactory2::CreateLeaf`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable pointer table & object records (owned by `WinStorageFState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct WatchedSlot {
+    slot: u64 = 0u64
+    target: u64 = 0u64
+    gen: u64 = 0u64
+}
+
+@derive(Eq, Show)
+priv struct MethodWatch {
+    ptr: u64
+    obj_gen: u64
+    vtbl: u64
+    vtbl_bytes: u64
+    vtbl_gen: u64
+    slots: Vec<WatchedSlot>
+}
+
+@derive(Default, Eq, Show)
+priv struct ComVtables {
+    initialized: bool = false
+    assoc_enum: u64 = 0u64
+    icon_dummy: u64 = 0u64
+    icon_proxy_ext: u64 = 0u64
+    icon_proxy_fld: u64 = 0u64
+    status_msg: u64 = 0u64
+    rec_sink: u64 = 0u64
+    rec_iface: u64 = 0u64
+    obj_col: u64 = 0u64
+    enum_unk: u64 = 0u64
+    cond: u64 = 0u64
+    cond_factory: u64 = 0u64
+    related: u64 = 0u64
+    info_query: u64 = 0u64
+    info_custom: u64 = 0u64
+    info_parent: u64 = 0u64
+    vol_store: u64 = 0u64
+    vol_named: u64 = 0u64
+    vol_init: u64 = 0u64
+    vol_agile: u64 = 0u64
+    ext_store: u64 = 0u64
+    ext_named: u64 = 0u64
+    ext_init: u64 = 0u64
+    ext_agile: u64 = 0u64
+}
+
+priv struct AssocEnumObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    entries: Vec<u64>
+    next: u64
+}
+
+@derive(Copy)
+priv struct IconDummyObj {
+    refs: u32
+}
+
+priv struct IconProxyExtObj {
+    refs: u32
+    token: Vec<u16>
+    index: i32
+    gil_flags: u32
+    large_hicon: u64
+    small_hicon: u64
+}
+
+@derive(Copy)
+priv struct IconProxyFldObj {
+    refs: u32
+    extractor_va: u64
+}
+
+@derive(Copy)
+priv struct StatusProviderObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    has_guid: bool
+    msg_guid: port_bytes.Guid
+    ids_message: u32
+    id_menu: u32
+    pct_va: u64
+    shell32_hmod: u64
+    shell32_owned: bool
+}
+
+priv struct RecorderObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    flags: u32
+    folder_pidl: Vec<u8>
+    hr_state: i32
+    items_initialized: bool
+    recorded_bytes: u64
+    items: Vec<Vec<u8>>
+}
+
+priv struct CondListEntry {
+    refs: u32
+    items: Vec<u64>
+}
+
+priv struct ObjColObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    items: Vec<u64>
+}
+
+@derive(Copy)
+priv struct EnumUnkObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    list_id: u64
+    pos: u64
+}
+
+priv enum ConditionKind {
+    And(u64)
+    Or(u64)
+    Not(u64)
+    Leaf {
+        propkey: PropertyKey
+        has_prop_name: bool
+        prop_name: Vec<u16>
+        op: u32
+        value: [u8; 24]
+        has_value_type: bool
+        value_type: Vec<u16>
+        has_locale: bool
+        locale: Vec<u16>
+        prop_term: u64
+        op_term: u64
+        val_term: u64
+    }
+}
+
+priv struct ConditionObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    kind: ConditionKind
+}
+
+@derive(Copy)
+priv struct CondFactoryObj {
+    refs: u32
+}
+
+@derive(Copy)
+priv struct RelatedItemObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    item_va: u64
+    related_iid: port_bytes.Guid
+}
+
+priv struct InfoTipObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    prop_list: str
+    prefix: str
+    extra_props: str
+    parent_va: u64
+    has_child_pidl: bool
+    child_pidl: Vec<u8>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct VolatileCommitted {
+    has_progress: bool = false
+    completed: u32 = 0u32
+    total: u32 = 0u32
+    has_status: bool = false
+    ui_status: u32 = 0u32
+}
+
+priv struct VolatileStoreObj {
+    refs: u32
+    has_path: bool
+    canonical_path: str
+    grf_mode: u32
+    staged_completed: u32
+    staged_total: u32
+    progress_dirty: bool
+    staged_status: u32
+    status_dirty: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ExtrinsicCommitted {
+    primary_va: u64
+    innate_va: u64
+}
+
+priv struct ExtrinsicStoreObj {
+    refs: u32
+    pinned: u32
+    retired: bool
+    has_path: bool
+    canonical_path: str
+    grf_mode: u32
+    initialized: bool
+    primary_va: u64
+    innate_va: u64
+}
+
+/// Owned, global-free state for `win32_winstorage_f`. Zero new TLS or global slots.
+pub struct WinStorageFState {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv live_headers: Map<u64, u64>
+    priv vtables: ComVtables
+    priv keys_reentrancy_depth: u32
+    priv assoc_query_depth: u32
+    priv cond_clone_depth: u32
+    priv next_dontcache_id: u64
+    priv total_recorder_pidl_bytes: u64
+    priv next_cond_list_id: u64
+    priv assoc_enums: Map<u64, AssocEnumObj>
+    priv icon_dummies: Map<u64, IconDummyObj>
+    priv icon_proxy_exts: Map<u64, IconProxyExtObj>
+    priv icon_proxy_flds: Map<u64, IconProxyFldObj>
+    priv status_providers: Map<u64, StatusProviderObj>
+    priv recorders: Map<u64, RecorderObj>
+    priv cond_lists: Map<u64, CondListEntry>
+    priv obj_cols: Map<u64, ObjColObj>
+    priv enum_unks: Map<u64, EnumUnkObj>
+    priv conditions: Map<u64, ConditionObj>
+    priv cond_factories: Map<u64, CondFactoryObj>
+    priv related_items: Map<u64, RelatedItemObj>
+    priv info_tips: Map<u64, InfoTipObj>
+    priv volatile_stores: Map<u64, VolatileStoreObj>
+    priv volatile_registry: Map<str, VolatileCommitted>
+    priv extrinsic_stores: Map<u64, ExtrinsicStoreObj>
+    priv extrinsic_registry: Map<str, ExtrinsicCommitted>
+    priv destroyed: bool
+}
+
+/// Construct a fresh, empty `WinStorageFState` (lazy guest heap, zero globals).
+pub fn WinStorageFState.new() -> WinStorageFState {
+    WinStorageFState {
+        heaps: []
+        task_ptrs: Map.new()
+        live_headers: Map.new()
+        vtables: ComVtables {}
+        keys_reentrancy_depth: 0u32
+        assoc_query_depth: 0u32
+        cond_clone_depth: 0u32
+        next_dontcache_id: 1u64
+        total_recorder_pidl_bytes: 0u64
+        next_cond_list_id: 1u64
+        assoc_enums: Map.new()
+        icon_dummies: Map.new()
+        icon_proxy_exts: Map.new()
+        icon_proxy_flds: Map.new()
+        status_providers: Map.new()
+        recorders: Map.new()
+        cond_lists: Map.new()
+        obj_cols: Map.new()
+        enum_unks: Map.new()
+        conditions: Map.new()
+        cond_factories: Map.new()
+        related_items: Map.new()
+        info_tips: Map.new()
+        volatile_stores: Map.new()
+        volatile_registry: Map.new()
+        extrinsic_stores: Map.new()
+        extrinsic_registry: Map.new()
+        destroyed: false
+    }
+}
+
+/// Top-level convenience constructor matching the uniform package contract.
+pub fn new() -> WinStorageFState {
+    WinStorageFState.new()
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has completed.
+pub fn WinStorageFState.is_destroyed(state: WinStorageFState) -> bool {
+    state.destroyed
+}
+
+/// Release the owned `GuestHeap` and clear all tables, freeing any cached
+/// host `HMODULE` or `HICON` handles without invoking guest COM `Release`
+/// callbacks. Safe to call repeatedly.
+pub fn WinStorageFState.destroy_with_host(mut state: WinStorageFState) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost
+} {
+    if state.destroyed {
+        return
+    }
+    let hmods: Vec<u64> = []
+    let sp_keys = state.status_providers.keys_view()
+    for i in 0u64..sp_keys.len() {
+        if state.status_providers.get_view(sp_keys[i]) is .Some(sp) {
+            if sp.shell32_owned && sp.shell32_hmod != 0u64 {
+                hmods.push(sp.shell32_hmod)
+            }
+        }
+    }
+    let hicons: Vec<u64> = []
+    let pe_keys = state.icon_proxy_exts.keys_view()
+    for i in 0u64..pe_keys.len() {
+        if state.icon_proxy_exts.get_view(pe_keys[i]) is .Some(pe) {
+            if pe.large_hicon != 0u64 { hicons.push(pe.large_hicon) }
+            if pe.small_hicon != 0u64 { hicons.push(pe.small_hicon) }
+        }
+    }
+    state.destroy()
+    for i in 0u64..hmods.len() {
+        WinStorageFHost.free_library(hmods[i])
+    }
+    for i in 0u64..hicons.len() {
+        WinStorageFHost.destroy_icon(hicons[i])
+    }
+}
+
+/// Release the owned `GuestHeap` and clear all tables. Safe to call repeatedly.
+/// Does not invoke guest `Release` callbacks during teardown.
+pub fn WinStorageFState.destroy(mut state: WinStorageFState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    state.task_ptrs.clear()
+    state.live_headers.clear()
+    state.vtables = ComVtables {}
+    state.keys_reentrancy_depth = 0u32
+    state.assoc_query_depth = 0u32
+    state.cond_clone_depth = 0u32
+    state.total_recorder_pidl_bytes = 0u64
+    state.assoc_enums.clear()
+    state.icon_dummies.clear()
+    state.icon_proxy_exts.clear()
+    state.icon_proxy_flds.clear()
+    state.status_providers.clear()
+    state.recorders.clear()
+    state.cond_lists.clear()
+    state.obj_cols.clear()
+    state.enum_unks.clear()
+    state.conditions.clear()
+    state.cond_factories.clear()
+    state.related_items.clear()
+    state.info_tips.clear()
+    state.volatile_stores.clear()
+    state.volatile_registry.clear()
+    state.extrinsic_stores.clear()
+    state.extrinsic_registry.clear()
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Free a fallback `CoTaskMem` pointer allocated by this state when no host
+/// allocator was wired. Returns `true` if the pointer was owned by this state.
+pub fn WinStorageFState.task_mem_free(mut state: WinStorageFState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return global PE `DataPtr` exports (`windows_storage.dll` has none).
+pub fn data_exports(_state: WinStorageFState) -> Vec<WinStorageFDataExport> {
+    []
+}

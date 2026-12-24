@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/{assoc213,dest411,
+// icon213,keys448,status182,storage_conditions,storage_properties,undo200}.rs
+// (Wine 11.23 / 12.0-rc2 dlls/windows.storage/; Copyright the Wine project authors).
+
+/// Decoupled fail-closed host service contract (`WinStorageFHost`, default
+/// `WinStorageFHost.Unavailable`) bridging `win32_winstorage_f` to `port-runner`,
+/// guest memory/callback probing, `ole32`, `oleaut32`, `combase`, `propsys`,
+/// `shell32`, `shlwapi`, `advapi32`, `user32`, `kernel32`/`ntdll`, VFS pinning
+/// for `dest411`, and sibling `0x72` (`SHCreateAssocHandler`).
+namespace win32_winstorage_f
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// One snapshotted entry inside a pinned `CustomDestinations` directory (`dest411`).
+@derive(Eq, Show)
+pub struct DestEntryInfo {
+    pub leaf: str
+    pub is_dir: bool
+    pub is_file: bool
+    pub nlink: u64
+    pub dev: u64
+    pub ino: u64
+    pub matches_checked_host: bool
+}
+
+/// Snapshot of a verified `CustomDestinations` host directory (`dest411`).
+@derive(Eq, Show)
+pub struct DestDirSnapshot {
+    pub host_under_root: bool
+    pub parent_is_dir: bool
+    pub parent_dev: u64
+    pub parent_ino: u64
+    pub truncated: bool
+    pub entries: Vec<DestEntryInfo>
+}
+
+/// Live non-builtin guest module descriptor for `RT_STRING` lookup (`undo200`).
+@derive(Eq, Show)
+pub struct LiveModuleInfo {
+    pub base: u64
+    pub win_path: str
+}
+
+/// Host hook service for `win32_winstorage_f`. Defaults to `WinStorageFHost.Unavailable`.
+pub service WinStorageFHost default WinStorageFHost.Unavailable {
+    // Guest memory safety, generations & Win64 callback invocation (up to 12 args)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_callable(fn_va: u64) -> bool
+    fn span_generation(addr: u64, len: u64) -> u64
+    fn callback_generation(fn_va: u64) -> u64
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // Allocators (`ole32` CoTaskMem, process heap, `oleaut32` BSTR)
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn process_heap_size(ptr: u64) -> Option<u64>
+    fn sys_free_string(bstr_va: u64) -> bool
+
+    // `ole32` / `oleaut32` / `combase`
+    fn co_create_instance(clsid: port_bytes.Guid, clsctx: u32, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn create_bind_ctx(reserved: u32) -> Result<u64, i32>
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> Option<i32>
+    fn prop_variant_clear(pv_va: u64) -> Option<i32>
+    fn variant_clear(v_va: u64) -> Option<i32>
+    fn ro_get_activation_factory(class_name: str, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn windows_create_string(units: [u16]) -> Result<u64, i32>
+    fn windows_delete_string(hstr: u64)
+    fn windows_get_string_raw_buffer(hstr: u64) -> Option<(u64, u32)>
+
+    // `propsys`
+    fn ps_create_memory_property_store(iid: port_bytes.Guid) -> Result<u64, i32>
+    fn ps_get_property_description(key_va: u64, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn ps_get_property_description_list_from_string(prop_list: str, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn ps_get_name_from_property_key(key_va: u64) -> Result<u64, i32>
+    fn ps_get_property_key_from_name(name: [u16]) -> Result<PropertyKey, i32>
+    fn ps_format_for_display_alloc(key_va: u64, pv_va: u64, flags: u32) -> Result<u64, i32>
+    fn prop_variant_to_string_alloc(pv_va: u64) -> Option<Result<u64, i32>>
+    fn prop_variant_to_int64(pv_va: u64) -> Option<Result<i64, i32>>
+    fn prop_variant_to_uint64(pv_va: u64) -> Option<Result<u64, i32>>
+    fn prop_variant_to_uint32(pv_va: u64) -> Option<Result<u32, i32>>
+    fn variant_to_prop_variant(var_va: u64, pv_va: u64) -> i32
+    fn ps_create_property_change_array(iid: port_bytes.Guid) -> Result<u64, i32>
+    fn ps_create_simple_property_change(
+        flags: i32,
+        key_va: u64,
+        pv_va: u64,
+        iid: port_bytes.Guid,
+    ) -> Result<u64, i32>
+
+    // `shell32` / `shlwapi` / sibling `0x72` (`windows_storage`)
+    fn sh_create_item_from_id_list(pidl_va: u64, iid: port_bytes.Guid) -> Result<u64, i32>
+    fn sh_create_item_with_parent(
+        psf_va: u64,
+        pidl_va: u64,
+        iid: port_bytes.Guid,
+    ) -> Result<u64, i32>
+    fn sh_get_id_list_from_object(punk_va: u64) -> Result<u64, i32>
+    fn il_is_equal(p1_va: u64, p2_va: u64) -> Option<bool>
+    fn il_clone(pidl_va: u64) -> Option<u64>
+    fn il_free(pidl_va: u64) -> bool
+    fn sh_get_folder_path_and_sub_dir_w(csidl: u32, flags: u32, sub_dir: str) -> Result<str, i32>
+    fn sh_get_stock_icon_info_index(siid: i32) -> i32
+    fn shell_get_cached_image_index_w(icon_file_va: u64, icon_index: i32, flags: u32) -> i32
+    fn sh_def_extract_icon_w(
+        icon_file_va: u64,
+        icon_index: i32,
+        flags: u32,
+        icon_size: u32,
+    ) -> (i32, u64, u64)
+    fn sh_map_id_list_to_image_list_index_async(psf_va: u64, pidl_va: u64, flags: u32) -> (i32, i32)
+    fn sh_assoc_enum_handlers_for_protocol_by_application(
+        protocol: str,
+        iid: port_bytes.Guid,
+    ) -> Result<u64, i32>
+    fn sh_create_assoc_handler(ahtype: u32, assoc: str, extra: str) -> Result<u64, i32>
+    fn sh_load_indirect_string(src: str) -> Result<str, i32>
+    fn url_get_part_w_scheme(url: str) -> Option<str>
+    fn path_compact_path_ex_w(units: [u16], max_cch: u32) -> Option<Vec<u16>>
+    fn path_is_exe_w(units: [u16]) -> Option<bool>
+
+    // `user32` / `advapi32` / `kernel32` / `ntdll`
+    fn get_system_metrics(index: i32) -> i32
+    fn is_valid_icon_handle(hicon: u64) -> bool
+    fn copy_icon(hicon: u64) -> u64
+    fn destroy_icon(hicon: u64)
+    fn load_menu_sub0(hmod: u64, menu_id: u16) -> u64
+    fn destroy_menu(hmenu: u64)
+    fn reg_has_value(root_hkey: u64, subkey: str, value_name: str) -> bool
+    fn reg_query_dword(root_hkey: u64, subkey: str, value_name: str) -> Option<u32>
+    fn multi_byte_to_wide_acp(bytes: [u8], max_units: u64) -> Option<Vec<u16>>
+    fn load_library_datafile(name: str) -> Result<u64, u32>
+    fn free_library(hmod: u64)
+    fn load_module_resource_bytes(hmod: u64, res_type: u32, res_id: u16, lang: u16) -> Result<Vec<u8>, u32>
+    fn get_thread_ui_language() -> u16
+    fn get_user_default_ui_language() -> u16
+    fn lcid_to_locale_name(lcid: u32) -> Option<str>
+    fn resource_language_order(lang: u32) -> Vec<u16>
+    fn get_system_directory_w() -> Option<str>
+    fn list_live_non_builtin_modules() -> Vec<LiveModuleInfo>
+    fn get_module_handle_non_builtin(name: str) -> Option<u64>
+    fn read_live_module_rt_string_block(
+        base: u64,
+        block_id: u16,
+        lang: u16,
+        max_bytes: u64,
+    ) -> Option<Vec<u8>>
+    fn read_guest_disk_file_bytes(win_path: str, max_bytes: u64) -> Option<Vec<u8>>
+
+    // VFS path normalization & TOCTOU-pinned `CustomDestinations` staging (`dest411`)
+    fn normalize_win_path(raw: str) -> Option<str>
+    fn fixed_mount_root(win_path: str) -> Option<str>
+    fn prepare_directory(win_path: str) -> bool
+    fn dest_snapshot_dir(win_dir: str, mount_root: str) -> Option<DestDirSnapshot>
+    fn dest_open_pinned_slot(
+        win_dir: str,
+        leaf: str,
+        expected_dev: u64,
+        expected_ino: u64,
+        parent_dev: u64,
+        parent_ino: u64,
+    ) -> Option<u64>
+    fn dest_slot_read_all(slot_id: u64, max_bytes: u64) -> Option<Vec<u8>>
+    fn dest_slot_remove(slot_id: u64) -> bool
+    fn dest_slot_replace(slot_id: u64, prefix: str, bytes: [u8]) -> bool
+    fn dest_slot_close(slot_id: u64)
+}
+
+/// Fail-closed default `WinStorageFHost` layer when no external host is wired.
+pub layer WinStorageFHost.Unavailable: WinStorageFHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_callable(_fn_va: u64) -> bool { false }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn sys_free_string(_bstr_va: u64) -> bool { false }
+
+    fn co_create_instance(_clsid: port_bytes.Guid, _clsctx: u32, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn create_bind_ctx(_reserved: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn prop_variant_copy(_dst_va: u64, _src_va: u64) -> Option<i32> { .None }
+    fn prop_variant_clear(_pv_va: u64) -> Option<i32> { .None }
+    fn variant_clear(_v_va: u64) -> Option<i32> { .None }
+    fn ro_get_activation_factory(_class_name: str, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn windows_create_string(_units: [u16]) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn windows_delete_string(_hstr: u64) {}
+    fn windows_get_string_raw_buffer(_hstr: u64) -> Option<(u64, u32)> { .None }
+
+    fn ps_create_memory_property_store(_iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn ps_get_property_description(_key_va: u64, _iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn ps_get_property_description_list_from_string(_prop_list: str, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn ps_get_name_from_property_key(_key_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn ps_get_property_key_from_name(_name: [u16]) -> Result<PropertyKey, i32> { .Err(E_NOTIMPL) }
+    fn ps_format_for_display_alloc(_key_va: u64, _pv_va: u64, _flags: u32) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn prop_variant_to_string_alloc(_pv_va: u64) -> Option<Result<u64, i32>> { .None }
+    fn prop_variant_to_int64(_pv_va: u64) -> Option<Result<i64, i32>> { .None }
+    fn prop_variant_to_uint64(_pv_va: u64) -> Option<Result<u64, i32>> { .None }
+    fn prop_variant_to_uint32(_pv_va: u64) -> Option<Result<u32, i32>> { .None }
+    fn variant_to_prop_variant(_var_va: u64, _pv_va: u64) -> i32 { E_NOTIMPL }
+    fn ps_create_property_change_array(_iid: port_bytes.Guid) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn ps_create_simple_property_change(
+        _flags: i32,
+        _key_va: u64,
+        _pv_va: u64,
+        _iid: port_bytes.Guid,
+    ) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+
+    fn sh_create_item_from_id_list(_pidl_va: u64, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_item_with_parent(_psf_va: u64, _pidl_va: u64, _iid: port_bytes.Guid) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_id_list_from_object(_punk_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn il_is_equal(_p1_va: u64, _p2_va: u64) -> Option<bool> { .None }
+    fn il_clone(_pidl_va: u64) -> Option<u64> { .None }
+    fn il_free(_pidl_va: u64) -> bool { false }
+    fn sh_get_folder_path_and_sub_dir_w(_csidl: u32, _flags: u32, _sub_dir: str) -> Result<str, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_get_stock_icon_info_index(_siid: i32) -> i32 { -1i32 }
+    fn shell_get_cached_image_index_w(_icon_file_va: u64, _icon_index: i32, _flags: u32) -> i32 { -1i32 }
+    fn sh_def_extract_icon_w(
+        _icon_file_va: u64,
+        _icon_index: i32,
+        _flags: u32,
+        _icon_size: u32,
+    ) -> (i32, u64, u64) {
+        (E_NOTIMPL, 0u64, 0u64)
+    }
+    fn sh_map_id_list_to_image_list_index_async(_psf_va: u64, _pidl_va: u64, _flags: u32) -> (i32, i32) {
+        (E_NOTIMPL, -1i32)
+    }
+    fn sh_assoc_enum_handlers_for_protocol_by_application(
+        _protocol: str,
+        _iid: port_bytes.Guid,
+    ) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_create_assoc_handler(_ahtype: u32, _assoc: str, _extra: str) -> Result<u64, i32> {
+        .Err(E_NOTIMPL)
+    }
+    fn sh_load_indirect_string(_src: str) -> Result<str, i32> { .Err(E_NOTIMPL) }
+    fn url_get_part_w_scheme(_url: str) -> Option<str> { .None }
+    fn path_compact_path_ex_w(_units: [u16], _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn path_is_exe_w(_units: [u16]) -> Option<bool> { .None }
+
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn is_valid_icon_handle(_hicon: u64) -> bool { false }
+    fn copy_icon(_hicon: u64) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) {}
+    fn load_menu_sub0(_hmod: u64, _menu_id: u16) -> u64 { 0u64 }
+    fn destroy_menu(_hmenu: u64) {}
+    fn reg_has_value(_root_hkey: u64, _subkey: str, _value_name: str) -> bool { false }
+    fn reg_query_dword(_root_hkey: u64, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn multi_byte_to_wide_acp(_bytes: [u8], _max_units: u64) -> Option<Vec<u16>> { .None }
+    fn load_library_datafile(_name: str) -> Result<u64, u32> { .Err(ERROR_MOD_NOT_FOUND) }
+    fn free_library(_hmod: u64) {}
+    fn load_module_resource_bytes(
+        _hmod: u64,
+        _res_type: u32,
+        _res_id: u16,
+        _lang: u16,
+    ) -> Result<Vec<u8>, u32> {
+        .Err(ERROR_MOD_NOT_FOUND)
+    }
+    fn get_thread_ui_language() -> u16 { 0u16 }
+    fn get_user_default_ui_language() -> u16 { 0u16 }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<str> { .None }
+    fn resource_language_order(_lang: u32) -> Vec<u16> { [] }
+    fn get_system_directory_w() -> Option<str> { .None }
+    fn list_live_non_builtin_modules() -> Vec<LiveModuleInfo> { [] }
+    fn get_module_handle_non_builtin(_name: str) -> Option<u64> { .None }
+    fn read_live_module_rt_string_block(
+        _base: u64,
+        _block_id: u16,
+        _lang: u16,
+        _max_bytes: u64,
+    ) -> Option<Vec<u8>> {
+        .None
+    }
+    fn read_guest_disk_file_bytes(_win_path: str, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+
+    fn normalize_win_path(_raw: str) -> Option<str> { .None }
+    fn fixed_mount_root(_win_path: str) -> Option<str> { .None }
+    fn prepare_directory(_win_path: str) -> bool { false }
+    fn dest_snapshot_dir(_win_dir: str, _mount_root: str) -> Option<DestDirSnapshot> { .None }
+    fn dest_open_pinned_slot(
+        _win_dir: str,
+        _leaf: str,
+        _expected_dev: u64,
+        _expected_ino: u64,
+        _parent_dev: u64,
+        _parent_ino: u64,
+    ) -> Option<u64> {
+        .None
+    }
+    fn dest_slot_read_all(_slot_id: u64, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn dest_slot_remove(_slot_id: u64) -> bool { false }
+    fn dest_slot_replace(_slot_id: u64, _prefix: str, _bytes: [u8]) -> bool { false }
+    fn dest_slot_close(_slot_id: u64) {}
+}

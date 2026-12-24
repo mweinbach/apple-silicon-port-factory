@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/dest411.rs
+// (windows.storage 10.0.26100.863 x64 RVA 0x51ea00 -> 0x517588; Wine 12.0-rc2
+// dlls/windows.storage/windows.storage.spec; Copyright the Wine project authors).
+
+/// `STORAGE_ClearDestinationsForAllApps` (named-only export) and version-2
+/// `.customDestinations-ms` known-category list validator.
+namespace win32_winstorage_f
+
+priv const DEST_MAX_CATEGORIES: u64 = 50u64
+priv const DEST_MAX_ENTRIES: u64 = 4096u64
+priv const DEST_MAX_BYTES: u64 = 12u64 + (DEST_MAX_CATEGORIES * 12u64)
+priv const DEST_SUFFIX: str = ".customDestinations-ms"
+priv const DEST_MAGIC_FOOTER: u32 = 0xBABF_FBABu32
+priv const CSIDL_RECENT_FLAG_CREATE_NONE: u32 = 0x4008u32
+
+priv fn dest_rd_u32(bytes: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, off)
+}
+
+/// Validates a version-2 custom destination list containing only known
+/// categories and zero trailing bytes or removed objects.
+pub fn dest_is_known_list(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 || dest_rd_u32(bytes, 0u64) != 2u32 || dest_rd_u32(bytes, 8u64) != 0u32 {
+        return false
+    }
+    let count = dest_rd_u32(bytes, 4u64).to_u64()
+    if count > DEST_MAX_CATEGORIES { return false }
+    if bytes.len() != 12u64 + (count * 12u64) { return false }
+    for i in 0u64..count {
+        let off = 12u64 + (i * 12u64)
+        if dest_rd_u32(bytes, off) != 1u32 { return false }
+        let kind = dest_rd_u32(bytes, off + 4u64)
+        if kind != 1u32 && kind != 2u32 && kind != std.u32.MAX { return false }
+        if dest_rd_u32(bytes, off + 8u64) != DEST_MAGIC_FOOTER { return false }
+    }
+    true
+}
+
+priv fn ends_with_ascii_ci(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() { return false }
+    let start = text.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if ascii_lower_byte(text.byte(start + i)) != ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dest_apply_slot(slot_id: u64, flags: u32) -> bool needs { WinStorageFHost } {
+    let .Some(bytes) = WinStorageFHost.dest_slot_read_all(slot_id, DEST_MAX_BYTES) else {
+        return false
+    }
+    if !dest_is_known_list(bytes.view_of()) {
+        return false
+    }
+    if (flags & 0x100u32) != 0u32 || bytes.len() == 12u64 {
+        return WinStorageFHost.dest_slot_remove(slot_id)
+    }
+    WinStorageFHost.dest_slot_replace(slot_id, "cdl", bytes.view_of())
+}
+
+priv fn dest_clear_dir(dir: str, flags: u32) -> bool needs { WinStorageFHost } {
+    let .Some(root) = WinStorageFHost.fixed_mount_root(dir) else { return false }
+    let .Some(snap) = WinStorageFHost.dest_snapshot_dir(dir, root) else { return false }
+    if !snap.parent_is_dir || !snap.host_under_root || snap.truncated || snap.entries.len() > DEST_MAX_ENTRIES {
+        return false
+    }
+    let failed = false
+    for i in 0u64..snap.entries.len() {
+        if snap.entries.get_view(i) is .Some(entry) {
+            let leaf = entry.leaf.clone()
+            if !ends_with_ascii_ci(leaf, DEST_SUFFIX) || entry.is_dir {
+                continue
+            }
+            let full = "${dir}\\${leaf}"
+            let leaf_bad = str_contains_byte(leaf, 92u8) || str_contains_byte(leaf, 37u8)
+                || win32_rt_base.utf16_code_unit_len(full) >= 260u64
+                || !entry.matches_checked_host
+                || !entry.is_file
+                || entry.nlink != 1u64
+            if leaf_bad {
+                failed = true
+                continue
+            }
+            let same_root = match WinStorageFHost.fixed_mount_root(full) {
+                .Some(r2) => r2 == root
+                .None => false
+            }
+            if !same_root {
+                failed = true
+                continue
+            }
+            let .Some(slot_id) = WinStorageFHost.dest_open_pinned_slot(
+                dir,
+                leaf,
+                entry.dev,
+                entry.ino,
+                snap.parent_dev,
+                snap.parent_ino,
+            ) else {
+                failed = true
+                continue
+            }
+            let ok = dest_apply_slot(slot_id, flags)
+            WinStorageFHost.dest_slot_close(slot_id)
+            if !ok { failed = true }
+        }
+    }
+    !failed
+}
+
+/// `HRESULT WINAPI STORAGE_ClearDestinationsForAllApps(DWORD flags)`.
+priv fn storage_clear_destinations_for_all_apps(flags: u32) -> i32 needs { WinStorageFHost } {
+    if (flags & 0x703u32) == 0u32 {
+        return E_INVALIDARG
+    }
+    if flags != 0x100u32 && flags != 0x200u32 && flags != 0x300u32 {
+        return E_NOTIMPL
+    }
+    let dir = match WinStorageFHost.sh_get_folder_path_and_sub_dir_w(
+        CSIDL_RECENT_FLAG_CREATE_NONE,
+        0u32,
+        "CustomDestinations",
+    ) {
+        .Ok(d) => d
+        .Err(_) => return DEST_E_FAILED_LIST
+    }
+    if win32_rt_base.utf16_code_unit_len(dir) >= 260u64 {
+        return DEST_E_FAILED_LIST
+    }
+    let .Some(slash) = str_rfind_byte(dir, 92u8) else {
+        return DEST_E_FAILED_LIST
+    }
+    let recent = dir[0u64..slash].clone()
+    let .Some(dir_root) = WinStorageFHost.fixed_mount_root(dir) else {
+        return DEST_E_FAILED_LIST
+    }
+    let .Some(recent_root) = WinStorageFHost.fixed_mount_root(recent) else {
+        return DEST_E_FAILED_LIST
+    }
+    if dir_root != recent_root {
+        return DEST_E_FAILED_LIST
+    }
+    if !WinStorageFHost.prepare_directory(dir) {
+        return DEST_E_FAILED_LIST
+    }
+    if !dest_clear_dir(dir, flags) {
+        return DEST_E_FAILED_LIST
+    }
+    S_OK
+}
