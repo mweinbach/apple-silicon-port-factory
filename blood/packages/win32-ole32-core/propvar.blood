@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32.rs (PropVariantClear, PropVariantCopy,
+// FreePropVariantArray) and Wine 11.23 / 12.0-rc2 dlls/combase/combase.c,
+// dlls/ole32/stg_prop.c, include/{propidl,wtypes}.idl.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Deep `PROPVARIANT` copy (`PropVariantCopy`), array clear (`FreePropVariantArray`),
+/// and internal full-coverage `propvariant_clear_internal` helper.
+namespace win32_ole32_core
+
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_NULL: u16 = 1u16
+priv const VT_I2: u16 = 2u16
+priv const VT_I4: u16 = 3u16
+priv const VT_R4: u16 = 4u16
+priv const VT_R8: u16 = 5u16
+priv const VT_CY: u16 = 6u16
+priv const VT_DATE: u16 = 7u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_DISPATCH: u16 = 9u16
+priv const VT_ERROR: u16 = 10u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_VARIANT: u16 = 12u16
+priv const VT_UNKNOWN: u16 = 13u16
+priv const VT_DECIMAL: u16 = 14u16
+priv const VT_I1: u16 = 16u16
+priv const VT_UI1: u16 = 17u16
+priv const VT_UI2: u16 = 18u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_I8: u16 = 20u16
+priv const VT_UI8: u16 = 21u16
+priv const VT_INT: u16 = 22u16
+priv const VT_UINT: u16 = 23u16
+priv const VT_LPSTR: u16 = 30u16
+priv const VT_LPWSTR: u16 = 31u16
+priv const VT_FILETIME: u16 = 64u16
+priv const VT_BLOB: u16 = 65u16
+priv const VT_STREAM: u16 = 66u16
+priv const VT_STORAGE: u16 = 67u16
+priv const VT_STREAMED_OBJECT: u16 = 68u16
+priv const VT_STORED_OBJECT: u16 = 69u16
+priv const VT_BLOB_OBJECT: u16 = 70u16
+priv const VT_CF: u16 = 71u16
+priv const VT_CLSID: u16 = 72u16
+priv const VT_VERSIONED_STREAM: u16 = 73u16
+priv const VT_BSTR_BLOB: u16 = 0x0FFFu16
+priv const VT_VECTOR: u16 = 0x1000u16
+priv const VT_ARRAY: u16 = 0x2000u16
+priv const VT_BYREF: u16 = 0x4000u16
+
+priv const PV_MAX_STR_SCAN: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn pv_is_scalar(vt: u16) -> bool {
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_ERROR
+        | VT_BOOL | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_I8 | VT_UI8
+        | VT_INT | VT_UINT | VT_FILETIME => true
+        _ => false
+    }
+}
+
+priv fn pv_scalar_vec_elem_size(base: u16) -> u64 {
+    match base {
+        VT_I1 | VT_UI1 => 1u64
+        VT_I2 | VT_UI2 | VT_BOOL => 2u64
+        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4u64
+        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME => 8u64
+        VT_DECIMAL | VT_CLSID => 16u64
+        _ => 0u64
+    }
+}
+
+priv fn pv_is_iface(vt: u16) -> bool {
+    match vt {
+        VT_DISPATCH | VT_UNKNOWN | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => true
+        _ => false
+    }
+}
+
+/// Full `PropVariantClear` semantics used by `FreePropVariantArray` and copy rollback.
+priv fn propvariant_clear_internal(
+    mut s: Ole32CoreState,
+    pv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pv == 0u64 { return S_OK }
+    if !is_valid_guest_span(pv, PROPVARIANT_SIZE) { return STG_E_INVALIDPARAMETER }
+    let vt = guest_rd_u16(pv) ?? 0u16
+    let hr = S_OK
+    if (vt & VT_BYREF) != 0u16 {
+        let _ = guest_zero(pv, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & 0x0FFFu16
+        let c_elems = (guest_rd_u32(pv + 8u64) ?? 0u32).to_u64()
+        let p_elems = guest_rd_u64(pv + 16u64) ?? 0u64
+        if p_elems != 0u64 {
+            match base {
+                VT_BSTR => {
+                    for i in 0u64..c_elems {
+                        let b = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+                        if b != 0u64 { Ole32CoreHost.bstr_free(b) }
+                    }
+                }
+                VT_LPSTR | VT_LPWSTR => {
+                    for i in 0u64..c_elems {
+                        let p = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+                        if p != 0u64 { Ole32CoreHost.task_mem_free(p) }
+                    }
+                }
+                VT_VARIANT => {
+                    for i in 0u64..c_elems {
+                        let ehr = propvariant_clear_internal(mut s, p_elems + i * PROPVARIANT_SIZE)
+                        if ehr < 0i32 && hr == S_OK { hr = ehr }
+                    }
+                }
+                VT_CF | VT_BSTR_BLOB => {
+                    for i in 0u64..c_elems {
+                        let cd = guest_rd_u64(p_elems + i * 16u64 + 8u64) ?? 0u64
+                        if cd != 0u64 { Ole32CoreHost.task_mem_free(cd) }
+                    }
+                }
+                VT_UNKNOWN | VT_DISPATCH => {
+                    for i in 0u64..c_elems {
+                        let obj = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+                        if obj != 0u64 { com_release(mut s, obj) }
+                    }
+                }
+                _ => {
+                    if pv_scalar_vec_elem_size(base) == 0u64 {
+                        hr = STG_E_INVALIDPARAMETER
+                    }
+                }
+            }
+            Ole32CoreHost.task_mem_free(p_elems)
+        }
+    } else if (vt & VT_ARRAY) != 0u16 {
+        let psa = guest_rd_u64(pv + 8u64) ?? 0u64
+        if psa != 0u64 {
+            let shr = Ole32CoreHost.safearray_destroy(psa)
+            if shr < 0i32 { hr = shr }
+        }
+    } else if pv_is_scalar(vt) {
+        hr = S_OK
+    } else if vt == VT_BSTR {
+        let b = guest_rd_u64(pv + 8u64) ?? 0u64
+        if b != 0u64 { Ole32CoreHost.bstr_free(b) }
+    } else if pv_is_iface(vt) {
+        let obj = guest_rd_u64(pv + 8u64) ?? 0u64
+        if obj != 0u64 { com_release(mut s, obj) }
+    } else if vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_CLSID {
+        let p = guest_rd_u64(pv + 8u64) ?? 0u64
+        if p != 0u64 { Ole32CoreHost.task_mem_free(p) }
+    } else if vt == VT_BLOB || vt == VT_BLOB_OBJECT || vt == VT_BSTR_BLOB {
+        let p = guest_rd_u64(pv + 16u64) ?? 0u64
+        if p != 0u64 { Ole32CoreHost.task_mem_free(p) }
+    } else if vt == VT_CF {
+        let clip = guest_rd_u64(pv + 8u64) ?? 0u64
+        if clip != 0u64 {
+            let cd = guest_rd_u64(clip + 8u64) ?? 0u64
+            if cd != 0u64 { Ole32CoreHost.task_mem_free(cd) }
+            Ole32CoreHost.task_mem_free(clip)
+        }
+    } else if vt == VT_VERSIONED_STREAM {
+        let vs = guest_rd_u64(pv + 8u64) ?? 0u64
+        if vs != 0u64 {
+            let pstm = guest_rd_u64(vs + 16u64) ?? 0u64
+            if pstm != 0u64 { com_release(mut s, pstm) }
+            Ole32CoreHost.task_mem_free(vs)
+        }
+    } else {
+        hr = STG_E_INVALIDPARAMETER
+    }
+    let _ = guest_zero(pv, PROPVARIANT_SIZE)
+    hr
+}
+
+priv fn pv_copy_cotask_bytes(
+    src: u64,
+    len: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if len != 0u64 && !mem_readable(src, len) {
+        fail HrErr { code: STG_E_INVALIDPARAMETER }
+    }
+    let dst = Ole32CoreHost.task_mem_alloc(len)
+    if dst == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    if len > 0u64 {
+        if !mem_readable(src, len) {
+            Ole32CoreHost.task_mem_free(dst)
+            fail HrErr { code: STG_E_INVALIDPARAMETER }
+        }
+        let _ = guest_copy(dst, src, len)
+    }
+    dst
+}
+
+priv fn pv_copy_binary_into(
+    dst_va: u64,
+    src_va: u64,
+    clip: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_readable(src_va, 16u64) { return STG_E_INVALIDPARAMETER }
+    let cb_size = guest_rd_u32(src_va) ?? 0u32
+    let ul_fmt = if clip { (guest_rd_u32(src_va + 4u64) ?? 0u32).cast_signed() } else { 0i32 }
+    let src_data = guest_rd_u64(src_va + 8u64) ?? 0u64
+    let data_len = if !clip || cb_size == 0u32 {
+        cb_size.to_u64()
+    } else if cb_size < 4u32 {
+        return STG_E_INVALIDPARAMETER
+    } else {
+        (cb_size - 4u32).to_u64()
+    }
+    let dst_data = if data_len == 0u64 {
+        0u64
+    } else if src_data == 0u64 {
+        return STG_E_INVALIDPARAMETER
+    } else {
+        try { pv_copy_cotask_bytes(src_data, data_len)? } catch { HrErr { code: hr } => return hr }
+    }
+    let _ = guest_wr_u32(dst_va, cb_size)
+    let _ = guest_wr_i32(dst_va + 4u64, ul_fmt)
+    let _ = guest_wr_u64(dst_va + 8u64, dst_data)
+    S_OK
+}
+
+priv fn pv_copy_bstr(
+    src_bstr: u64,
+) -> u64 needs { Ole32CoreHost } fails { HrErr } {
+    if src_bstr == 0u64 { return 0u64 }
+    let .Some(blen) = Ole32CoreHost.bstr_byte_len(src_bstr) else { fail HrErr { code: E_NOTIMPL } }
+    let dup = Ole32CoreHost.bstr_alloc_byte_len(src_bstr, blen)
+    if dup == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    dup
+}
+
+priv fn pv_copy_vector(
+    mut s: Ole32CoreState,
+    base: u16,
+    c_elems: u64,
+    p_elems: u64,
+    depth: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if c_elems == 0u64 { return 0u64 }
+    if p_elems == 0u64 { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+    let esz = pv_scalar_vec_elem_size(base)
+    if esz != 0u64 {
+        let .Some(bytes) = checked_mul64(c_elems, esz) else { fail HrErr { code: E_OUTOFMEMORY } }
+        return pv_copy_cotask_bytes(p_elems, bytes)?
+    }
+    if base == VT_BSTR {
+        let .Some(bytes) = checked_mul64(c_elems, 8u64) else { fail HrErr { code: E_OUTOFMEMORY } }
+        if !mem_readable(p_elems, bytes) { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+        let out_arr = Ole32CoreHost.task_mem_alloc(bytes)
+        if out_arr == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let _ = guest_zero(out_arr, bytes)
+        let err_hr = S_OK
+        for i in 0u64..c_elems {
+            let b = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+            let dup = try { pv_copy_bstr(b)? } catch { HrErr { code: hr } => {
+                err_hr = hr
+                break
+            } }
+            let _ = guest_wr_u64(out_arr + i * 8u64, dup)
+        }
+        if err_hr != S_OK {
+            for i in 0u64..c_elems {
+                let b = guest_rd_u64(out_arr + i * 8u64) ?? 0u64
+                if b != 0u64 { Ole32CoreHost.bstr_free(b) }
+            }
+            Ole32CoreHost.task_mem_free(out_arr)
+            fail HrErr { code: err_hr }
+        }
+        return out_arr
+    }
+    if base == VT_LPSTR || base == VT_LPWSTR {
+        let .Some(bytes) = checked_mul64(c_elems, 8u64) else { fail HrErr { code: E_OUTOFMEMORY } }
+        if !mem_readable(p_elems, bytes) { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+        let out_arr = Ole32CoreHost.task_mem_alloc(bytes)
+        if out_arr == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let _ = guest_zero(out_arr, bytes)
+        let err_hr = S_OK
+        for i in 0u64..c_elems {
+            let sp = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+            if sp == 0u64 { continue }
+            let need = if base == VT_LPSTR {
+                let .Ok(n) = (try win32_rt_base.cstr_len_u8(sp, PV_MAX_STR_SCAN)) else {
+                    err_hr = STG_E_INVALIDPARAMETER
+                    break
+                }
+                n + 1u64
+            } else {
+                let .Ok(n) = (try win32_rt_base.wstr_len_u16(sp, PV_MAX_STR_SCAN)) else {
+                    err_hr = STG_E_INVALIDPARAMETER
+                    break
+                }
+                (n + 1u64) * 2u64
+            }
+            let dup = try { pv_copy_cotask_bytes(sp, need)? } catch { HrErr { code: hr } => {
+                err_hr = hr
+                break
+            } }
+            let _ = guest_wr_u64(out_arr + i * 8u64, dup)
+        }
+        if err_hr != S_OK {
+            for i in 0u64..c_elems {
+                let p = guest_rd_u64(out_arr + i * 8u64) ?? 0u64
+                if p != 0u64 { Ole32CoreHost.task_mem_free(p) }
+            }
+            Ole32CoreHost.task_mem_free(out_arr)
+            fail HrErr { code: err_hr }
+        }
+        return out_arr
+    }
+    if base == VT_UNKNOWN || base == VT_DISPATCH {
+        let .Some(bytes) = checked_mul64(c_elems, 8u64) else { fail HrErr { code: E_OUTOFMEMORY } }
+        if !mem_readable(p_elems, bytes) { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+        let out_arr = Ole32CoreHost.task_mem_alloc(bytes)
+        if out_arr == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        for i in 0u64..c_elems {
+            let obj = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
+            if obj != 0u64 { let _ = com_add_ref(mut s, obj) }
+            let _ = guest_wr_u64(out_arr + i * 8u64, obj)
+        }
+        return out_arr
+    }
+    if base == VT_VARIANT {
+        let .Some(bytes) = checked_mul64(c_elems, PROPVARIANT_SIZE) else { fail HrErr { code: E_OUTOFMEMORY } }
+        if !mem_readable(p_elems, bytes) { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+        let out_arr = Ole32CoreHost.task_mem_alloc(bytes)
+        if out_arr == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let _ = guest_zero(out_arr, bytes)
+        let err_hr = S_OK
+        let built: u64 = 0u64
+        for i in 0u64..c_elems {
+            let hr_i = propvariant_copy_depth(mut s, out_arr + i * PROPVARIANT_SIZE, p_elems + i * PROPVARIANT_SIZE, depth + 1u8)
+            if hr_i != S_OK {
+                err_hr = hr_i
+                break
+            }
+            built += 1u64
+        }
+        if err_hr != S_OK {
+            for i in 0u64..built {
+                let _ = propvariant_clear_internal(mut s, out_arr + i * PROPVARIANT_SIZE)
+            }
+            Ole32CoreHost.task_mem_free(out_arr)
+            fail HrErr { code: err_hr }
+        }
+        return out_arr
+    }
+    if base == VT_CF || base == VT_BSTR_BLOB {
+        let .Some(bytes) = checked_mul64(c_elems, 16u64) else { fail HrErr { code: E_OUTOFMEMORY } }
+        if !mem_readable(p_elems, bytes) { fail HrErr { code: STG_E_INVALIDPARAMETER } }
+        let out_arr = Ole32CoreHost.task_mem_alloc(bytes)
+        if out_arr == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let _ = guest_zero(out_arr, bytes)
+        let err_hr = S_OK
+        let built: u64 = 0u64
+        for i in 0u64..c_elems {
+            let hr_i = pv_copy_binary_into(out_arr + i * 16u64, p_elems + i * 16u64, base == VT_CF)
+            if hr_i != S_OK {
+                err_hr = hr_i
+                break
+            }
+            built += 1u64
+        }
+        if err_hr != S_OK {
+            for i in 0u64..built {
+                let p = guest_rd_u64(out_arr + i * 16u64 + 8u64) ?? 0u64
+                if p != 0u64 { Ole32CoreHost.task_mem_free(p) }
+            }
+            Ole32CoreHost.task_mem_free(out_arr)
+            fail HrErr { code: err_hr }
+        }
+        return out_arr
+    }
+    fail HrErr { code: STG_E_INVALIDPARAMETER }
+}
+
+priv fn propvariant_copy_depth(
+    mut s: Ole32CoreState,
+    dst: u64,
+    src: u64,
+    depth: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
+    if dst == src { return S_OK }
+    if !mem_writable(dst, PROPVARIANT_SIZE) || !mem_readable(src, PROPVARIANT_SIZE) {
+        return E_INVALIDARG
+    }
+    if depth > 8u8 {
+        let _ = guest_zero(dst, PROPVARIANT_SIZE)
+        return E_INVALIDARG
+    }
+    let tmp = alloc_guest_obj(mut s, PROPVARIANT_SIZE)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let vt = guest_rd_u16(src) ?? 0u16
+    let _ = guest_wr_u16(tmp, vt)
+    let hr = S_OK
+    if (vt & VT_BYREF) != 0u16 || pv_is_scalar(vt) {
+        let _ = guest_copy(tmp, src, PROPVARIANT_SIZE)
+    } else if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & 0x0FFFu16
+        let c_elems = guest_rd_u32(src + 8u64) ?? 0u32
+        let p_elems = guest_rd_u64(src + 16u64) ?? 0u64
+        let _ = guest_wr_u32(tmp + 8u64, c_elems)
+        let out_arr = try {
+            pv_copy_vector(mut s, base, c_elems.to_u64(), p_elems, depth)?
+        } catch { HrErr { code: e } => {
+            hr = e
+            0u64
+        } }
+        if hr == S_OK {
+            let _ = guest_wr_u64(tmp + 16u64, out_arr)
+        }
+    } else if (vt & VT_ARRAY) != 0u16 {
+        let psa = guest_rd_u64(src + 8u64) ?? 0u64
+        if psa != 0u64 {
+            let r = Ole32CoreHost.safearray_copy(psa)
+            hr = r.hr
+            if hr == S_OK { let _ = guest_wr_u64(tmp + 8u64, r.ptr) }
+        }
+    } else if vt == VT_BSTR {
+        let b = guest_rd_u64(src + 8u64) ?? 0u64
+        let dup = try { pv_copy_bstr(b)? } catch { HrErr { code: e } => {
+            hr = e
+            0u64
+        } }
+        if hr == S_OK { let _ = guest_wr_u64(tmp + 8u64, dup) }
+    } else if pv_is_iface(vt) {
+        let obj = guest_rd_u64(src + 8u64) ?? 0u64
+        if obj != 0u64 { let _ = com_add_ref(mut s, obj) }
+        let _ = guest_wr_u64(tmp + 8u64, obj)
+    } else if vt == VT_LPSTR {
+        let sp = guest_rd_u64(src + 8u64) ?? 0u64
+        if sp != 0u64 {
+            let .Ok(n) = (try win32_rt_base.cstr_len_u8(sp, PV_MAX_STR_SCAN)) else {
+                hr = STG_E_INVALIDPARAMETER
+                let _ = guest_zero(dst, PROPVARIANT_SIZE)
+                free_guest_obj(mut s, tmp)
+                return hr
+            }
+            let dup = try { pv_copy_cotask_bytes(sp, n + 1u64)? } catch { HrErr { code: e } => {
+                hr = e
+                0u64
+            } }
+            if hr == S_OK { let _ = guest_wr_u64(tmp + 8u64, dup) }
+        }
+    } else if vt == VT_LPWSTR {
+        let sp = guest_rd_u64(src + 8u64) ?? 0u64
+        if sp != 0u64 {
+            let .Ok(n) = (try win32_rt_base.wstr_len_u16(sp, PV_MAX_STR_SCAN)) else {
+                hr = STG_E_INVALIDPARAMETER
+                let _ = guest_zero(dst, PROPVARIANT_SIZE)
+                free_guest_obj(mut s, tmp)
+                return hr
+            }
+            let dup = try { pv_copy_cotask_bytes(sp, (n + 1u64) * 2u64)? } catch { HrErr { code: e } => {
+                hr = e
+                0u64
+            } }
+            if hr == S_OK { let _ = guest_wr_u64(tmp + 8u64, dup) }
+        }
+    } else if vt == VT_CLSID {
+        let p = guest_rd_u64(src + 8u64) ?? 0u64
+        if p != 0u64 {
+            let dup = try { pv_copy_cotask_bytes(p, 16u64)? } catch { HrErr { code: e } => {
+                hr = e
+                0u64
+            } }
+            if hr == S_OK { let _ = guest_wr_u64(tmp + 8u64, dup) }
+        }
+    } else if vt == VT_BLOB || vt == VT_BLOB_OBJECT || vt == VT_BSTR_BLOB {
+        hr = pv_copy_binary_into(tmp + 8u64, src + 8u64, false)
+    } else if vt == VT_CF {
+        let clip = guest_rd_u64(src + 8u64) ?? 0u64
+        if clip != 0u64 {
+            let dup_clip = Ole32CoreHost.task_mem_alloc(16u64)
+            if dup_clip == 0u64 {
+                hr = E_OUTOFMEMORY
+            } else {
+                let _ = guest_zero(dup_clip, 16u64)
+                hr = pv_copy_binary_into(dup_clip, clip, true)
+                if hr != S_OK {
+                    Ole32CoreHost.task_mem_free(dup_clip)
+                } else {
+                    let _ = guest_wr_u64(tmp + 8u64, dup_clip)
+                }
+            }
+        }
+    } else if vt == VT_VERSIONED_STREAM {
+        let vs = guest_rd_u64(src + 8u64) ?? 0u64
+        if vs != 0u64 {
+            if !mem_readable(vs, 24u64) {
+                hr = STG_E_INVALIDPARAMETER
+            } else {
+                let dup_vs = Ole32CoreHost.task_mem_alloc(24u64)
+                if dup_vs == 0u64 {
+                    hr = E_OUTOFMEMORY
+                } else {
+                    let _ = guest_copy(dup_vs, vs, 24u64)
+                    let pstm = guest_rd_u64(vs + 16u64) ?? 0u64
+                    if pstm != 0u64 { let _ = com_add_ref(mut s, pstm) }
+                    let _ = guest_wr_u64(tmp + 8u64, dup_vs)
+                }
+            }
+        }
+    } else {
+        hr = STG_E_INVALIDPARAMETER
+    }
+    if hr == S_OK {
+        let _ = guest_copy(dst, tmp, PROPVARIANT_SIZE)
+    } else {
+        let _ = guest_zero(dst, PROPVARIANT_SIZE)
+    }
+    free_guest_obj(mut s, tmp)
+    hr
+}
+
+pub fn ole_prop_variant_copy(
+    mut s: Ole32CoreState,
+    dst: u64,
+    src: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    propvariant_copy_depth(mut s, dst, src, 0u8)
+}
+
+pub fn ole_free_prop_variant_array(
+    mut s: Ole32CoreState,
+    c_variants: u32,
+    rgvars: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if rgvars == 0u64 { return E_INVALIDARG }
+    let first_err = S_OK
+    for i in 0u64..c_variants.to_u64() {
+        let hr = propvariant_clear_internal(mut s, rgvars + i * PROPVARIANT_SIZE)
+        if hr < 0i32 && first_err == S_OK { first_err = hr }
+    }
+    first_err
+}

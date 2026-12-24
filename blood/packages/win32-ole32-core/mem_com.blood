@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Checked arithmetic, endian helpers, unaligned-safe `port_guest_mem` I/O,
+/// GUID formatting/parsing, and in-process COM vtable invocation helpers for
+/// `win32_ole32_core`.
+namespace win32_ole32_core
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, endian helpers, and unaligned guest memory I/O
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn align_up32(val: u32, align: u32) -> Option<u32> {
+    (try port_bytes.align_up_u32(val, align)).ok()
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { Ole32CoreHost } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(addr, len) { return false }
+    match Ole32CoreHost.check_guest_range(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+priv fn mem_readable(addr: u64, len: u64) -> bool needs { Ole32CoreHost } {
+    addr != 0u64 && mem_accessible(addr, len, false)
+}
+
+priv fn mem_writable(addr: u64, len: u64) -> bool needs { Ole32CoreHost } {
+    addr != 0u64 && mem_accessible(addr, len, true)
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push(0u8)
+    }
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(addr, mut buf.items.slice_mut(0u64, len), len)
+    }
+    .Some(move buf)
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn guest_copy(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(dst, src, len)
+    }
+    true
+}
+
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !is_valid_guest_span(addr, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16u64)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+priv fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || !is_valid_guest_span(addr, 16u64) { return false }
+    let raw = g.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(addr, raw, 16u64)
+    true
+}
+
+priv fn guest_read_wstr_units(addr: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .None }
+        let .Some(cur) = checked_add64(addr, off) else { return .None }
+        let .Some(u) = guest_rd_u16(cur) else { return .None }
+        if u == 0u16 {
+            return .Some(move out)
+        }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn guest_read_cstr_raw(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .None }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 {
+            return .Some(move out)
+        }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn units_to_utf8_lossy(units: [u16]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for u in units {
+        raw.push_u16_le(u)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn units_to_utf8_strict(units: [u16]) -> Option<str> {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for u in units {
+        raw.push_u16_le(u)
+    }
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+priv fn le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn le_u64(b: [u8], off: u64) -> u64 {
+    le_u32(b, off).to_u64() | (le_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn put_u16_vec(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn put_u32_vec(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_vec(mut b: Vec<u8>, off: u64, v: u64) {
+    put_u32_vec(mut b, off, low_u32(v))
+    put_u32_vec(mut b, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn push_u16_vec(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_vec(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_slice_vec(mut b: Vec<u8>, src: [u8]) {
+    for x in src {
+        b.push(x)
+    }
+}
+
+priv fn zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    move out
+}
+
+priv fn hex_upper_digit(n: u8) -> u8 {
+    let d = n & 0xFu8
+    if d < 10u8 { 48u8 + d } else { 55u8 + d }
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(hex_upper_digit(v >> 4u8))
+    out.push_byte(hex_upper_digit(v))
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    push_hex_u8(mut out, ((v >> 8u16) & 0xFFu16).to_u8())
+    push_hex_u8(mut out, (v & 0xFFu16).to_u8())
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    push_hex_u16(mut out, ((v >> 16u32) & 0xFFFFu32).to_u16())
+    push_hex_u16(mut out, (v & 0xFFFFu32).to_u16())
+}
+
+/// Format `g` as uppercase `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (38 ASCII bytes).
+priv fn format_braced_guid_upper(g: port_bytes.Guid) -> str {
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte('{')
+    push_hex_u32(mut out, g.data1)
+    out.push_byte('-')
+    push_hex_u16(mut out, g.data2)
+    out.push_byte('-')
+    push_hex_u16(mut out, g.data3)
+    out.push_byte('-')
+    push_hex_u8(mut out, g.data4[0])
+    push_hex_u8(mut out, g.data4[1])
+    out.push_byte('-')
+    for i in 2u64..8u64 {
+        push_hex_u8(mut out, g.data4[i])
+    }
+    out.push_byte('}')
+    (try out.to_str()).ok() ?? "{00000000-0000-0000-0000-000000000000}"
+}
+
+priv fn parse_guid_braced(s: str) -> Option<port_bytes.Guid> {
+    if s.len() != 38u64 || s.byte(0u64) != '{' || s.byte(37u64) != '}' {
+        return .None
+    }
+    (try port_bytes.Guid.parse(s)).ok()
+}
+
+priv fn parse_guid_flex(s: str) -> Option<port_bytes.Guid> {
+    let t = s.trim()
+    if parse_guid_braced(t) is .Some(g) { return .Some(g) }
+    (try port_bytes.Guid.parse(t)).ok()
+}
+
+priv fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_rd_u64(tid_va) is .Some(tid) && tid != 0u64 {
+                return tid
+            }
+        }
+    }
+    let os_tid = port_guest_mem.thr_self_id()
+    if os_tid == 0u64 || os_tid == std.u64.MAX { 1u64 } else { os_tid }
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+// ---------------------------------------------------------------------------
+// In-process + host-backed COM vtable invocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn com_method_va(obj_va: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if obj_va == 0u64 || !mem_readable(obj_va, 8u64) { return .None }
+    let .Some(vtbl) = guest_rd_u64(obj_va) else { return .None }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .None }
+    let .Some(entry) = checked_add64(vtbl, off) else { return .None }
+    if vtbl == 0u64 || !mem_readable(entry, 8u64) { return .None }
+    let .Some(target) = guest_rd_u64(entry) else { return .None }
+    if target == 0u64 { return .None }
+    if is_vthunk_va(target) || Ole32CoreHost.is_valid_callback(target) {
+        return .Some(target)
+    }
+    .None
+}
+
+priv fn com_call_raw(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(target) = com_method_va(obj_va, slot) else { return .None }
+    if is_vthunk_va(target) {
+        let tid = ((target - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        return .Some(dispatch_vthunk_args(mut s, tid, obj_va, a1, a2, a3, a4, a5, a6, 0u64, 0u64, 0u64, 0u64).rax)
+    }
+    Ole32CoreHost.call_guest(target, obj_va, a1, a2, a3, a4, a5, a6, 0u64)
+}
+
+priv fn com_call_hr(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match com_call_raw(mut s, obj_va, slot, a1, a2, a3, a4, a5, a6) {
+        .Some(v) => low_i32(v)
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn com_add_ref(mut s: Ole32CoreState, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if obj_va == 0u64 { return true }
+    com_call_raw(mut s, obj_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn com_release(mut s: Ole32CoreState, obj_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if obj_va == 0u64 { return }
+    let _ = com_call_raw(mut s, obj_va, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn com_qi_va(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u64(out_va, 0u64)
+    }
+    com_call_hr(mut s, obj_va, 0u64, iid_va, out_va, 0u64, 0u64, 0u64, 0u64)
+}
+
+/// Allocate a temporary guest buffer via `s.heap` for staging outbound COM args.
+priv fn stage_bytes(mut s: Ole32CoreState, bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = if bytes.len() == 0u64 { 8u64 } else { bytes.len() }
+    let va = alloc_guest_obj(mut s, n)
+    if va != 0u64 && bytes.len() > 0u64 {
+        let _ = guest_write_bytes(va, bytes)
+    }
+    va
+}
+
+priv fn stage_guid(mut s: Ole32CoreState, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = alloc_guest_obj(mut s, 16u64)
+    if va != 0u64 {
+        let _ = guest_write_guid(va, g)
+    }
+    va
+}
+
+priv fn stage_wstr(mut s: Ole32CoreState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(text)
+    stage_bytes(mut s, enc.view_of())
+}
+
+priv fn com_qi_guid(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> HostHrPtr needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let tmp = alloc_guest_obj(mut s, 24u64)
+    if tmp == 0u64 { return HostHrPtr { hr: E_OUTOFMEMORY, ptr: 0u64 } }
+    let _ = guest_write_guid(tmp, iid)
+    let _ = guest_wr_u64(tmp + 16u64, 0u64)
+    let hr = com_call_hr(mut s, obj_va, 0u64, tmp, tmp + 16u64, 0u64, 0u64, 0u64, 0u64)
+    let ptr = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_guest_obj(mut s, tmp)
+    HostHrPtr { hr, ptr }
+}
+
+priv fn com_adopt(
+    hr: i32,
+    raw: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if hr < 0i32 { fail HrErr { code: hr } }
+    if raw == 0u64 { fail HrErr { code: E_NOINTERFACE } }
+    if com_method_va(raw, 2u64).is_none() { fail HrErr { code: E_POINTER } }
+    raw
+}
+
+priv fn com_query_owned(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if com_method_va(obj_va, 0u64).is_none() { fail HrErr { code: E_POINTER } }
+    let r = com_qi_guid(mut s, obj_va, iid)
+    com_adopt(r.hr, r.ptr)?
+}
+
+/// Shared `ReleaseStgMedium` helper used internally (delegates to host first).
+pub fn release_stg_medium_internal(
+    mut s: Ole32CoreState,
+    medium_va: u64,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if medium_va == 0u64 || !is_valid_guest_span(medium_va, STGMEDIUM_SIZE) { return }
+    let tymed = guest_rd_u32(medium_va) ?? TYMED_NULL
+    let data = guest_rd_u64(medium_va + 8u64) ?? 0u64
+    let rel = guest_rd_u64(medium_va + 16u64) ?? 0u64
+    if tymed == TYMED_NULL && rel == 0u64 { return }
+    if rel != 0u64 && is_local_com_obj(s, rel) {
+        let _ = guest_wr_u32(medium_va, TYMED_NULL)
+        let _ = guest_wr_u64(medium_va + 8u64, 0u64)
+        let _ = guest_wr_u64(medium_va + 16u64, 0u64)
+        com_release(mut s, rel)
+        return
+    }
+    if rel == 0u64 && (tymed == TYMED_ISTREAM || tymed == TYMED_ISTORAGE) && data != 0u64 && is_local_com_obj(s, data) {
+        let _ = guest_wr_u32(medium_va, TYMED_NULL)
+        let _ = guest_wr_u64(medium_va + 8u64, 0u64)
+        com_release(mut s, data)
+        return
+    }
+    if Ole32CoreHost.release_stg_medium(medium_va) {
+        return
+    }
+    let _ = guest_wr_u32(medium_va, TYMED_NULL)
+    let _ = guest_wr_u64(medium_va + 8u64, 0u64)
+    let _ = guest_wr_u64(medium_va + 16u64, 0u64)
+    if rel != 0u64 {
+        com_release(mut s, rel)
+        return
+    }
+    match tymed {
+        TYMED_HGLOBAL => {
+            if data != 0u64 { let _ = Ole32CoreHost.global_free(data) }
+        }
+        TYMED_FILE => {
+            if data != 0u64 { Ole32CoreHost.task_mem_free(data) }
+        }
+        TYMED_GDI => {
+            if data != 0u64 { let _ = Ole32CoreHost.delete_gdi_object(data) }
+        }
+        TYMED_MFPICT => {
+            if data != 0u64 { let _ = (try marshal_free_metafile_pict(data)).is_ok() }
+        }
+        TYMED_ENHMF => {
+            if data != 0u64 { let _ = Ole32CoreHost.delete_enh_metafile(data) }
+        }
+        TYMED_ISTREAM | TYMED_ISTORAGE => {
+            if data != 0u64 { com_release(mut s, data) }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_local_com_obj(s: Ole32CoreState, va: u64) -> bool {
+    s.ftm_by_va.contains(va)
+        || s.stream_by_va.contains(va)
+        || s.adv_holder_by_va.contains(va)
+        || s.adv_enum_by_va.contains(va)
+        || s.adv_relay_by_va.contains(va)
+        || s.clip_snap_by_va.contains(va)
+        || s.clip_enum_by_va.contains(va)
+        || s.cache_by_va.contains(va)
+        || s.cache_listener_by_va.contains(va)
+}
+
+/// Shared `ReadClassStg` helper (host override, else `IStorage::Stat` slot 17).
+priv fn helper_read_class_stg(
+    mut s: Ole32CoreState,
+    storage_va: u64,
+) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if Ole32CoreHost.read_class_stg(storage_va) is .Some(g) {
+        return g
+    }
+    if storage_va == 0u64 { fail HrErr { code: E_INVALIDARG } }
+    let stat_va = alloc_guest_obj(mut s, 80u64)
+    if stat_va == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    let hr = com_call_hr(mut s, storage_va, 17u64, stat_va, 1u64, 0u64, 0u64, 0u64, 0u64)
+    let g = guest_read_guid(stat_va + 56u64)
+    free_guest_obj(mut s, stat_va)
+    if hr < 0i32 { fail HrErr { code: hr } }
+    let .Some(clsid) = g else { fail HrErr { code: E_FAIL } }
+    clsid
+}
+
+/// Shared `WriteClassStg` helper (host override, else `IStorage::SetClass` slot 15).
+priv fn helper_write_class_stg(
+    mut s: Ole32CoreState,
+    storage_va: u64,
+    clsid: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if Ole32CoreHost.write_class_stg(storage_va, clsid) is .Some(hr) {
+        return hr
+    }
+    if storage_va == 0u64 { return E_INVALIDARG }
+    let g_va = stage_guid(mut s, clsid)
+    if g_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, storage_va, 15u64, g_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    free_guest_obj(mut s, g_va)
+    hr
+}
+
+/// Shared `ReadClassStm` helper (host override, else `IStream::Read` slot 3).
+priv fn helper_read_class_stm(
+    mut s: Ole32CoreState,
+    stream_va: u64,
+) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if Ole32CoreHost.read_class_stm(stream_va) is .Some(g) {
+        return g
+    }
+    if stream_va == 0u64 { fail HrErr { code: E_INVALIDARG } }
+    let tmp = alloc_guest_obj(mut s, 24u64)
+    if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    let hr = com_call_hr(mut s, stream_va, 3u64, tmp, 16u64, tmp + 16u64, 0u64, 0u64, 0u64)
+    let got = guest_rd_u32(tmp + 16u64) ?? 0u32
+    let g = guest_read_guid(tmp)
+    free_guest_obj(mut s, tmp)
+    if hr < 0i32 { fail HrErr { code: hr } }
+    if got != 16u32 { fail HrErr { code: STG_E_READFAULT } }
+    let .Some(clsid) = g else { fail HrErr { code: STG_E_READFAULT } }
+    clsid
+}
+
+/// Shared `WriteClassStm` helper (host override, else `IStream::Write` slot 4).
+priv fn helper_write_class_stm(
+    mut s: Ole32CoreState,
+    stream_va: u64,
+    clsid: port_bytes.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if Ole32CoreHost.write_class_stm(stream_va, clsid) is .Some(hr) {
+        return hr
+    }
+    if stream_va == 0u64 { return E_INVALIDARG }
+    let tmp = alloc_guest_obj(mut s, 24u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(tmp, clsid)
+    let hr = com_call_hr(mut s, stream_va, 4u64, tmp, 16u64, tmp + 16u64, 0u64, 0u64, 0u64)
+    let wrote = guest_rd_u32(tmp + 16u64) ?? 0u32
+    free_guest_obj(mut s, tmp)
+    if hr < 0i32 { return hr }
+    if wrote != 16u32 { return STG_E_MEDIUMFULL }
+    S_OK
+}
+
+/// Copy `FORMATETC` from guest memory into an owned `OleFormat` (validating `ptd`).
+priv fn read_owned_format(
+    fmt_va: u64,
+) -> OleFormat needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if !mem_readable(fmt_va, FORMATETC_SIZE) { fail HrErr { code: E_INVALIDARG } }
+    let cf = guest_rd_u16(fmt_va) ?? 0u16
+    let ptd = guest_rd_u64(fmt_va + 8u64) ?? 0u64
+    let aspect = guest_rd_u32(fmt_va + 16u64) ?? 0u32
+    let index = (guest_rd_u32(fmt_va + 20u64) ?? 0u32).cast_signed()
+    let tymed = guest_rd_u32(fmt_va + 24u64) ?? 0u32
+    let target = copy_target_device(ptd)?
+    OleFormat { cf, target: move target, aspect, index, tymed }
+}
+
+priv fn write_format_etc(
+    fmt_va: u64,
+    cf: u16,
+    ptd: u64,
+    aspect: u32,
+    index: i32,
+    tymed: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_zero(fmt_va, FORMATETC_SIZE) { return false }
+    let _ = guest_wr_u16(fmt_va, cf)
+    let _ = guest_wr_u64(fmt_va + 8u64, ptd)
+    let _ = guest_wr_u32(fmt_va + 16u64, aspect)
+    let _ = guest_wr_i32(fmt_va + 20u64, index)
+    let _ = guest_wr_u32(fmt_va + 24u64, tymed)
+    true
+}
+
+priv fn read_medium(med_va: u64) -> OleMedium needs { port_guest_mem.GuestMemSys } fails { HrErr } {
+    if med_va == 0u64 || !is_valid_guest_span(med_va, STGMEDIUM_SIZE) { fail HrErr { code: E_INVALIDARG } }
+    OleMedium {
+        tymed: guest_rd_u32(med_va) ?? 0u32
+        data: guest_rd_u64(med_va + 8u64) ?? 0u64
+        release: guest_rd_u64(med_va + 16u64) ?? 0u64
+    }
+}
+
+priv fn write_medium(med_va: u64, m: OleMedium) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_zero(med_va, STGMEDIUM_SIZE) { return false }
+    let _ = guest_wr_u32(med_va, m.tymed)
+    let _ = guest_wr_u64(med_va + 8u64, m.data)
+    let _ = guest_wr_u64(med_va + 16u64, m.release)
+    true
+}
+
+priv fn is_power_of_two_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn copy_vec_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for x in src {
+        out.push(x)
+    }
+    move out
+}
+
+priv fn is_remote_or_device_path(p: str) -> bool {
+    if p.starts_with("\\\\") || p.starts_with("//") { return true }
+    let n = p.len()
+    let last_sep = n
+    let found_sep = false
+    for i in 0u64..n {
+        let c = p.byte(i)
+        if c == '\\' || c == '/' {
+            last_sep = i
+            found_sep = true
+        }
+    }
+    let start = if found_sep { last_sep + 1u64 } else { 0u64 }
+    let base_end = n
+    for i in start..n {
+        if p.byte(i) == '.' {
+            base_end = i
+            break
+        }
+    }
+    let blen = base_end - start
+    if blen < 3u64 || blen > 4u64 { return false }
+    let seg = p[start..base_end]
+    if ascii_eq_ignore_case(seg, "CON")
+        || ascii_eq_ignore_case(seg, "PRN")
+        || ascii_eq_ignore_case(seg, "AUX")
+        || ascii_eq_ignore_case(seg, "NUL")
+    {
+        return true
+    }
+    if blen == 4u64 {
+        let last = seg.byte(3u64)
+        if last >= '1' && last <= '9' {
+            let pfx = seg[0u64..3u64]
+            if ascii_eq_ignore_case(pfx, "COM") || ascii_eq_ignore_case(pfx, "LPT") {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/data_cache.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{datacache.c,ole2.c},
+// include/{objidl.idl,oleidl.idl}, libs/uuid/uuid.c and dlls/ole32/ole32.spec.
+// Copyright 1999 Francis Beaudet, 2000 Abey George,
+// 2000 Alexandre Julliard and Francois Gouget.
+// Copyright 1995 Martin von Loewis, 1999 Noel Borthwick,
+// 1999-2000 Marcus Meissner, 2005 Juan Lang, 2011 Adam Martinson for CodeWeavers
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local OLE presentation cache (`CreateDataCache`) supporting `IOleCache2`,
+/// `IDataObject`, `IOleCacheControl`, `IViewObject2`, `IPersistStorage` (in
+/// `data_cache_persist.blood`), and COM aggregation across 6 tear-off vtable
+/// pointers backed by a single 48-byte guest object slot.
+namespace win32_ole32_core
+
+priv const UPDFCACHE_NODATACACHE: u32 = 1u32
+priv const UPDFCACHE_ONSAVECACHE: u32 = 2u32
+priv const UPDFCACHE_ONSTOPCACHE: u32 = 4u32
+priv const UPDFCACHE_NORMALCACHE: u32 = 8u32
+priv const UPDFCACHE_IFBLANK: u32 = 16u32
+priv const UPDFCACHE_ONLYIFBLANK: u32 = 0x8000_0000u32
+priv const UPDFCACHE_ALLBUTNODATACACHE: u32 = std.u32.MAX ^ (UPDFCACHE_ONLYIFBLANK | UPDFCACHE_NODATACACHE)
+priv const DISCARDCACHE_SAVEIFDIRTY: u32 = 0u32
+priv const DISCARDCACHE_NOSAVE: u32 = 1u32
+priv const OBJ_BITMAP: u32 = 7u32
+priv const STG_E_WRITEFAULT: i32 = -0x7FFC_FFE3
+
+@derive(Eq, Show)
+pub enum DcPayload {
+    Bytes(Vec<u8>)
+    Wmf { pub metrics: [i32; 3], pub bits: Vec<u8> }
+}
+
+priv struct DcPresentation {
+    payload: DcPayload
+    transfer: Option<OleMedium>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DcSub {
+    source_va: u64
+    cookie: u32
+}
+
+priv struct DcEntry {
+    id: u32
+    format: OleFormat
+    flags: u32
+    value: Option<DcPresentation>
+    saved: Option<DcPayload>
+    sub: Option<DcSub>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DcViewSink {
+    listener_va: u64
+    aspects: u32
+    flags: u32
+}
+
+priv struct DcFrozen {
+    token: u32
+    aspect: u32
+    index: i32
+    payload: DcPayload
+    changed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct DcRunning {
+    gen: u64
+    source_va: u64
+    sink_va: u64
+}
+
+priv struct DcFrame {
+    format: OleFormat
+    flags: u32
+    payload: Option<DcPayload>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DcDib {
+    width: i32
+    height: i32
+    pixels: u64
+    colors: u64
+}
+
+/// Owned `CreateDataCache` object stored in `Ole32CoreState.caches`.
+/// Tear-off guest addresses are `base_va + {0, 8, 16, 24, 32, 40}` for
+/// `{inner, cache, data, control, view, persist}`.
+pub struct DataCacheRecord {
+    pub base_va: u64
+    pub refs: u32
+    pub outer_va: u64
+    pub class: port_bytes.Guid
+    pub next_id: u32
+    priv entries: Vec<DcEntry>
+    pub dirty: bool
+    pub revision: u64
+    pub storage_va: u64
+    pub saved_count: u64
+    priv view: Option<DcViewSink>
+    pub next_token: u32
+    priv frozen: Vec<DcFrozen>
+    priv running: Option<DcRunning>
+    pub next_run_gen: u64
+}
+
+/// Owned `IAdviseSink` listener attached to a running `IDataObject` source.
+@derive(Copy, Eq, Show)
+pub struct CacheListenerRecord {
+    pub va: u64
+    pub refs: u32
+    pub cache_id: u32
+    pub run_gen: u64
+}
+
+priv fn dc_clone_payload(p: DcPayload) -> DcPayload {
+    match p {
+        .Bytes(b) => .Bytes(copy_vec_u8(b.view_of()))
+        .Wmf { metrics, bits } => .Wmf { metrics, bits: copy_vec_u8(bits.view_of()) }
+    }
+}
+
+priv fn dc_payload_extent(p: DcPayload, round: bool) -> [i32; 2] needs { Ole32CoreHost } fails { HrErr } {
+    match p {
+        .Bytes(b) => {
+            let dib = dc_dib_parse(b.view_of())?
+            dc_dib_extent(b.view_of(), dib, round)?
+        }
+        .Wmf { metrics, bits: _ } => [metrics[1], metrics[2]]
+    }
+}
+
+priv fn dc_payload_from_picture(handle: u64) -> DcPayload needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let pair = marshal_read_metafile_pict(handle) catch { RpcErr { code: _ } => fail HrErr { code: DV_E_STGMEDIUM } }
+    let .Some(bits) = Ole32CoreHost.metafile_bits(pair.1) else { fail HrErr { code: DV_E_STGMEDIUM } }
+    .Wmf { metrics: pair.0, bits: move bits }
+}
+
+priv fn dc_payload_from_wmf(bits: [u8], x: i32, y: i32) -> DcPayload fails { HrErr } {
+    let .Some(vlen) = validated_wmf_len(bits) else { fail HrErr { code: STG_E_READFAULT } }
+    if vlen != bits.len() { fail HrErr { code: STG_E_READFAULT } }
+    .Wmf { metrics: [MM_ANISOTROPIC, x, y], bits: copy_vec_u8(bits) }
+}
+
+priv fn dc_new_entry(id: u32, move format: OleFormat, flags: u32) -> DcEntry {
+    DcEntry { id, format: move format, flags, value: .None, saved: .None, sub: .None }
+}
+
+priv fn dc_entry_payload(e: DcEntry) -> Option<DcPayload> {
+    if e.value is .Some(v) { return .Some(dc_clone_payload(v.payload)) }
+    if e.saved is .Some(sv) { return .Some(dc_clone_payload(sv)) }
+    .None
+}
+
+priv fn dc_entry_eligible(e: DcEntry, mode: u32) -> bool {
+    let blank = e.value.is_none()
+    if !blank && (mode & UPDFCACHE_ONLYIFBLANK) != 0u32 { return false }
+    ((mode & UPDFCACHE_NODATACACHE) != 0u32 && (e.flags & ADVF_NODATA) != 0u32)
+        || ((mode & UPDFCACHE_ONSAVECACHE) != 0u32 && (e.flags & ADVFCACHE_ONSAVE) != 0u32)
+        || ((mode & UPDFCACHE_ONSTOPCACHE) != 0u32 && (e.flags & ADVF_DATAONSTOP) != 0u32)
+        || ((mode & UPDFCACHE_NORMALCACHE) != 0u32 && (e.flags & (std.u32.MAX ^ ADVF_PRIMEFIRST)) == 0u32)
+        || ((mode & UPDFCACHE_IFBLANK) != 0u32 && blank && (e.flags & ADVF_NODATA) == 0u32)
+}
+
+@overflow(wrap)
+priv fn dc_touch(mut rec: DataCacheRecord) {
+    rec.dirty = true
+    rec.revision = rec.revision + 1u64
+}
+
+priv fn dc_canonical(mut fmt: OleFormat) {
+    if fmt.cf == CF_BITMAP && fmt.tymed == TYMED_GDI {
+        fmt.cf = CF_DIB
+        fmt.tymed = TYMED_HGLOBAL
+    }
+    if fmt.cf == 0u16 && fmt.aspect == DVASPECT_ICON {
+        fmt.cf = CF_METAFILEPICT
+        fmt.tymed = TYMED_MFPICT
+    }
+}
+
+priv fn dc_format_status(fmt: OleFormat) -> i32 {
+    if fmt.aspect == DVASPECT_ICON && fmt.cf != CF_METAFILEPICT { return DV_E_FORMATETC }
+    if fmt.cf == 0u16 || (fmt.cf == CF_DIB && fmt.tymed == TYMED_HGLOBAL)
+        || (fmt.cf == CF_METAFILEPICT && fmt.tymed == TYMED_MFPICT)
+    {
+        return S_OK
+    }
+    if (fmt.cf == CF_ENHMETAFILE && fmt.tymed == TYMED_ENHMF) || fmt.tymed == TYMED_HGLOBAL {
+        return CACHE_S_FORMATETC_NOTSUPPORTED
+    }
+    DV_E_TYMED
+}
+
+priv fn dc_matches_format(left: OleFormat, right: OleFormat) -> bool {
+    left.cf == right.cf
+        && left.aspect == right.aspect
+        && left.index == right.index
+        && (left.cf == 0u16 || left.tymed == right.tymed)
+        && bytes_eq(left.target.view_of(), right.target.view_of())
+}
+
+priv fn dc_static_format(class: port_bytes.Guid) -> Option<OleFormat> {
+    if class == CLSID_PICTURE_DIB {
+        return .Some(OleFormat { cf: CF_DIB, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_HGLOBAL })
+    }
+    if class == CLSID_PICTURE_METAFILE {
+        return .Some(OleFormat { cf: CF_METAFILEPICT, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_MFPICT })
+    }
+    if class == CLSID_PICTURE_ENHMETAFILE {
+        return .Some(OleFormat { cf: CF_ENHMETAFILE, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_ENHMF })
+    }
+    .None
+}
+
+priv fn dc_dword(data: [u8], off: u64) -> u32 fails { HrErr } {
+    if off > data.len() || data.len() - off < 4u64 { fail HrErr { code: DV_E_STGMEDIUM } }
+    le_u32(data, off)
+}
+
+priv fn dc_dib_parse(bytes: [u8]) -> DcDib fails { HrErr } {
+    let header = dc_dword(bytes, 0u64)?.to_u64()
+    if !(header == 40u64 || header == 52u64 || header == 56u64 || header == 108u64 || header == 124u64)
+        || header > bytes.len()
+    {
+        fail HrErr { code: DV_E_STGMEDIUM }
+    }
+    let width = dc_dword(bytes, 4u64)?.cast_signed()
+    let height = dc_dword(bytes, 8u64)?.cast_signed()
+    let planes = le_u16(bytes, 12u64)
+    let bpp = le_u16(bytes, 14u64)
+    let comp = dc_dword(bytes, 16u64)?
+    let bpp_ok = bpp == 1u16 || bpp == 4u16 || bpp == 8u16 || bpp == 16u16 || bpp == 24u16 || bpp == 32u16
+    let comp_ok = comp == 0u32 || (comp == 3u32 && (bpp == 16u16 || bpp == 32u16))
+    if width <= 0i32 || height == 0i32 || height == std.i32.MIN || planes != 1u16 || !bpp_ok || !comp_ok {
+        fail HrErr { code: DV_E_STGMEDIUM }
+    }
+    let raw_colors = dc_dword(bytes, 32u64)?.to_u64()
+    let colors = raw_colors
+    if bpp == 1u16 || bpp == 4u16 || bpp == 8u16 {
+        let cap = 1u64 << bpp.to_u64()
+        if raw_colors == 0u64 {
+            colors = cap
+        } else if raw_colors > cap {
+            fail HrErr { code: DV_E_STGMEDIUM }
+        }
+    } else if raw_colors > 65535u64 {
+        fail HrErr { code: DV_E_STGMEDIUM }
+    }
+    let masks = if comp == 3u32 && header == 40u64 { 12u64 } else { 0u64 }
+    let pixels = header + masks + colors * 4u64
+    let bits_per_row = width.to_u64() * bpp.to_u64()
+    let stride = ((bits_per_row + 31u64) / 32u64) * 4u64
+    let abs_h = if height < 0i32 { (0i64 - height.to_i64()).to_u64() } else { height.to_u64() }
+    let .Some(raster) = checked_mul64(stride, abs_h) else { fail HrErr { code: DV_E_STGMEDIUM } }
+    let .Some(total) = checked_add64(raster, pixels) else { fail HrErr { code: DV_E_STGMEDIUM } }
+    if total > bytes.len() { fail HrErr { code: DV_E_STGMEDIUM } }
+    DcDib { width, height, pixels, colors }
+}
+
+priv fn dc_scale_dim(value: i32, scale: i64, divisor: i32, round: bool) -> i32 fails { HrErr } {
+    if divisor == 0i32 { fail HrErr { code: VIEW_E_DRAW } }
+    let n = value.to_i64() * scale
+    let div64 = divisor.to_i64()
+    let offset = if round {
+        let sign = if n < 0i64 { -1i64 } else if n > 0i64 { 1i64 } else { 0i64 }
+        let abs_d = if div64 < 0i64 { -div64 } else { div64 }
+        (sign * abs_d) / 2i64
+    } else {
+        0i64
+    }
+    let q = (n + offset) / div64
+    if q < std.i32.MIN.to_i64() || q > std.i32.MAX.to_i64() { fail HrErr { code: VIEW_E_DRAW } }
+    q.to_i32()
+}
+
+priv fn dc_dib_extent(bytes: [u8], dib: DcDib, round: bool) -> [i32; 2] needs { Ole32CoreHost } fails { HrErr } {
+    let x = dc_dword(bytes, 24u64)?.cast_signed()
+    let y = dc_dword(bytes, 28u64)?.cast_signed()
+    let scale = 100_000i64
+    let dx = x
+    let dy = y
+    if x == 0i32 || y == 0i32 {
+        let dpi = Ole32CoreHost.desktop_dpi()
+        scale = 2540i64
+        dx = dpi.cx
+        dy = dpi.cy
+    }
+    [dc_scale_dim(dib.width, scale, dx, round)?, dc_scale_dim(dib.height, scale, dy, round)?]
+}
+
+priv fn dc_dib_bitmap(bytes: [u8], dib: DcDib) -> u64 needs { Ole32CoreHost } fails { HrErr } {
+    let hbm = Ole32CoreHost.dib_to_bitmap(bytes, dib.pixels)
+    if hbm == 0u64 { fail HrErr { code: VIEW_E_DRAW } }
+    hbm
+}
+
+priv fn dc_read_global(handle: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if handle == 0u64 { fail HrErr { code: DV_E_STGMEDIUM } }
+    let ptr = Ole32CoreHost.global_lock(handle)
+    if ptr == 0u64 { fail HrErr { code: DV_E_STGMEDIUM } }
+    let size = Ole32CoreHost.global_size(handle)
+    let res: Result<Vec<u8>, HrErr> = try {
+        if size == 0u64 || size > std.u32.MAX.to_u64() || !mem_readable(ptr, size) {
+            fail HrErr { code: DV_E_STGMEDIUM }
+        }
+        let .Some(buf) = guest_read_vec(ptr, size) else { fail HrErr { code: DV_E_STGMEDIUM } }
+        move buf
+    }
+    Ole32CoreHost.global_unlock(handle)
+    res?
+}
+
+priv fn dc_write_global(handle: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if handle == 0u64 { fail HrErr { code: DV_E_STGMEDIUM } }
+    let ptr = Ole32CoreHost.global_lock(handle)
+    if ptr == 0u64 { fail HrErr { code: DV_E_STGMEDIUM } }
+    let res: Result<(), HrErr> = try {
+        if Ole32CoreHost.global_size(handle) < bytes.len() { fail HrErr { code: STG_E_MEDIUMFULL } }
+        if !mem_accessible(ptr, bytes.len(), true) || !guest_write_bytes(ptr, bytes) {
+            fail HrErr { code: DV_E_STGMEDIUM }
+        }
+    }
+    Ole32CoreHost.global_unlock(handle)
+    res?
+}
+
+priv fn dc_new_global(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let h = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, bytes.len())
+    if h == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    if (try dc_write_global(h, bytes)) is .Err(HrErr { code: hr }) {
+        let _ = Ole32CoreHost.global_free(h)
+        fail HrErr { code: hr }
+    }
+    h
+}
+
+priv fn dc_release_medium(mut s: Ole32CoreState, med: OleMedium) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if med.tymed == TYMED_NULL && med.release == 0u64 { return }
+    let tmp = alloc_guest_obj(mut s, STGMEDIUM_SIZE)
+    if tmp == 0u64 { return }
+    let _ = write_medium(tmp, med)
+    release_stg_medium_internal(mut s, tmp)
+    free_guest_obj(mut s, tmp)
+}
+
+priv fn dc_drop_presentation(mut s: Ole32CoreState, pres: DcPresentation) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pres.transfer is .Some(m) {
+        dc_release_medium(mut s, m)
+    }
+}
+
+priv fn dc_drop_sub(mut s: Ole32CoreState, sub: DcSub) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let _ = com_call_raw(mut s, sub.source_va, 10u64, sub.cookie.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    com_release(mut s, sub.source_va)
+}
+
+priv fn dc_drop_entry(mut s: Ole32CoreState, entry: DcEntry) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if entry.value is .Some(v) { dc_drop_presentation(mut s, v) }
+    if entry.sub is .Some(sub) { dc_drop_sub(mut s, sub) }
+}
+
+priv fn dc_drop_entries(mut s: Ole32CoreState, move entries: Vec<DcEntry>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    for e in move entries {
+        dc_drop_entry(mut s, e)
+    }
+}
+
+priv fn dc_drop_running(mut s: Ole32CoreState, run: DcRunning) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    com_release(mut s, run.source_va)
+    com_release(mut s, run.sink_va)
+}
+
+priv fn dc_formats_snapshot(rec: DataCacheRecord) -> Vec<(OleFormat, u32, u32)> {
+    let out: Vec<(OleFormat, u32, u32)> = Vec.new()
+    for i in 0u64..rec.entries.len() {
+        let f = clone_format(rec.entries[i].format)
+        let fl = rec.entries[i].flags
+        let id = rec.entries[i].id
+        let is_dib = f.cf == CF_DIB
+        out.push((move f, fl, id))
+        if is_dib {
+            let bm = clone_format(rec.entries[i].format)
+            bm.cf = CF_BITMAP
+            bm.tymed = TYMED_GDI
+            out.push((move bm, fl, id))
+        }
+    }
+    move out
+}
+
+priv fn dc_picture(rec: DataCacheRecord, aspect: u32, index: i32) -> DcPayload fails { HrErr } {
+    for i in 0u64..rec.frozen.len() {
+        if rec.frozen[i].aspect == aspect && rec.frozen[i].index == index {
+            return dc_clone_payload(rec.frozen[i].payload)
+        }
+    }
+    for i in 0u64..rec.entries.len() {
+        let f = rec.entries[i].format
+        let ok = f.aspect == aspect
+            && f.index == index
+            && ((f.cf == CF_DIB && f.tymed == TYMED_HGLOBAL)
+                || (f.cf == CF_METAFILEPICT && f.tymed == TYMED_MFPICT))
+        if ok {
+            if dc_entry_payload(rec.entries[i]) is .Some(p) { return p }
+        }
+    }
+    fail HrErr { code: OLE_E_BLANK }
+}
+
+priv fn ensure_dc_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.dc_inner != 0u64 { return true }
+    let inner_s: [u32; 3] = [VT_DC_INNER_QI, VT_DC_INNER_ADDREF, VT_DC_INNER_RELEASE]
+    let cache_s: [u32; 10] = [
+        VT_DC_QI, VT_DC_ADDREF, VT_DC_RELEASE,
+        VT_DC_CACHE, VT_DC_UNCACHE, VT_DC_ENUM_CACHE, VT_DC_INIT_CACHE,
+        VT_DC_CACHE_SET, VT_DC_UPDATE_CACHE, VT_DC_DISCARD,
+    ]
+    let data_s: [u32; 12] = [
+        VT_DC_QI, VT_DC_ADDREF, VT_DC_RELEASE,
+        VT_DC_GET_DATA, VT_DC_GET_HERE, VT_DC_QUERY_DATA, VT_DC_CANONICAL,
+        VT_DC_DATA_SET, VT_DC_ENUM_FORMATS, VT_DC_DATA_ADVISE, VT_DC_DATA_UNADVISE, VT_DC_ENUM_ADVISE,
+    ]
+    let ctrl_s: [u32; 5] = [VT_DC_QI, VT_DC_ADDREF, VT_DC_RELEASE, VT_DC_ON_RUN, VT_DC_ON_STOP]
+    let view_s: [u32; 10] = [
+        VT_DC_QI, VT_DC_ADDREF, VT_DC_RELEASE,
+        VT_DC_DRAW, VT_DC_COLOR_SET, VT_DC_FREEZE, VT_DC_UNFREEZE,
+        VT_DC_SET_ADVISE, VT_DC_GET_ADVISE, VT_DC_EXTENT,
+    ]
+    let pers_s: [u32; 10] = [
+        VT_DC_QI, VT_DC_ADDREF, VT_DC_RELEASE,
+        VT_DC_GET_CLASS, VT_DC_DIRTY, VT_DC_INIT_NEW, VT_DC_LOAD,
+        VT_DC_SAVE, VT_DC_SAVE_COMPLETED, VT_DC_HANDS_OFF,
+    ]
+    let vi = alloc_vtable(mut s, inner_s)
+    let vc = alloc_vtable(mut s, cache_s)
+    let vd = alloc_vtable(mut s, data_s)
+    let vk = alloc_vtable(mut s, ctrl_s)
+    let vv = alloc_vtable(mut s, view_s)
+    let vp = alloc_vtable(mut s, pers_s)
+    if vi == 0u64 || vc == 0u64 || vd == 0u64 || vk == 0u64 || vv == 0u64 || vp == 0u64 {
+        return false
+    }
+    s.vtables.dc_inner = vi
+    s.vtables.dc_cache = vc
+    s.vtables.dc_data = vd
+    s.vtables.dc_control = vk
+    s.vtables.dc_view = vv
+    s.vtables.dc_persist = vp
+    true
+}
+
+priv fn ensure_dc_listener_vtable(mut s: Ole32CoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.dc_listener != 0u64 { return s.vtables.dc_listener }
+    let slots: [u32; 8] = [
+        VT_DC_LIS_QI, VT_DC_LIS_ADDREF, VT_DC_LIS_RELEASE,
+        VT_DC_LIS_ON_DATA, VT_DC_LIS_ON_VIEW, VT_DC_LIS_ON_RENAME, VT_DC_LIS_ON_SAVE, VT_DC_LIS_ON_CLOSE,
+    ]
+    let v = alloc_vtable(mut s, slots)
+    s.vtables.dc_listener = v
+    v
+}
+
+/// `ole32!CreateDataCache`.
+pub fn ole_create_data_cache(
+    mut s: Ole32CoreState,
+    outer_va: u64,
+    class_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed { return E_FAIL }
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !mem_readable(class_va, 16u64) || !mem_readable(iid_va, 16u64) { return E_INVALIDARG }
+    let .Some(class) = guest_read_guid(class_va) else { return E_INVALIDARG }
+    let .Some(req) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if outer_va != 0u64 && req != IID_IUNKNOWN { return E_INVALIDARG }
+    if !ensure_dc_vtables(mut s) { return E_OUTOFMEMORY }
+    let base = alloc_guest_obj(mut s, 48u64)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(base, s.vtables.dc_inner)
+    let _ = guest_wr_u64(base + 8u64, s.vtables.dc_cache)
+    let _ = guest_wr_u64(base + 16u64, s.vtables.dc_data)
+    let _ = guest_wr_u64(base + 24u64, s.vtables.dc_control)
+    let _ = guest_wr_u64(base + 32u64, s.vtables.dc_view)
+    let _ = guest_wr_u64(base + 40u64, s.vtables.dc_persist)
+    let entries: Vec<DcEntry> = Vec.new()
+    if dc_static_format(class) is .Some(fmt) {
+        entries.push(dc_new_entry(1u32, move fmt, 0u32))
+    }
+    let dirty = entries.len() > 0u64
+    let cid = alloc_obj_id(mut s)
+    s.caches.insert(cid, DataCacheRecord {
+        base_va: base
+        refs: 1u32
+        outer_va
+        class
+        next_id: 2u32
+        entries: move entries
+        dirty
+        revision: 0u64
+        storage_va: 0u64
+        saved_count: 0u64
+        view: .None
+        next_token: 1u32
+        frozen: Vec.new()
+        running: .None
+        next_run_gen: 1u64
+    })
+    for i in 0u64..6u64 {
+        s.cache_by_va.insert(base + i * 8u64, cid)
+    }
+    let hr = dc_inner_qi(mut s, base, iid_va, out_va)
+    let _ = dc_inner_release(mut s, base)
+    hr
+}
+
+priv fn dc_inner_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.caches.remove(cid) else { return 0u32 }
+    rec.refs += 1u32
+    let r = rec.refs
+    s.caches.insert(cid, move rec)
+    r
+}
+
+priv fn dc_inner_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.caches.remove(cid) else { return 0u32 }
+    if rec.refs > 1u32 {
+        rec.refs -= 1u32
+        let r = rec.refs
+        s.caches.insert(cid, move rec)
+        return r
+    }
+    let base = rec.base_va
+    for i in 0u64..6u64 {
+        let _ = s.cache_by_va.remove(base + i * 8u64)
+    }
+    let storage = rec.storage_va
+    let view = rec.view
+    let run = rec.running
+    let entries = move rec.entries
+    free_guest_obj(mut s, base)
+    dc_drop_entries(mut s, move entries)
+    if run is .Some(r) { dc_drop_running(mut s, r) }
+    if view is .Some(v) { com_release(mut s, v.listener_va) }
+    if storage != 0u64 { com_release(mut s, storage) }
+    0u32
+}
+
+priv fn dc_inner_qi(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if !mem_readable(iid_va, 16u64) { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.caches.get_view(cid) else { return E_INVALIDARG }
+    let base = rec.base_va
+    let outer = rec.outer_va
+    if iid == IID_IUNKNOWN && outer != 0u64 {
+        let _ = dc_inner_add_ref(mut s, base)
+        let _ = guest_wr_u64(out_va, base)
+        return S_OK
+    }
+    let ptr = if iid == IID_IUNKNOWN || iid == IID_IOLECACHE || iid == IID_IOLECACHE2 {
+        base + 8u64
+    } else if iid == IID_IDATAOBJECT {
+        base + 16u64
+    } else if iid == IID_IOLECACHECONTROL {
+        base + 24u64
+    } else if iid == IID_IVIEWOBJECT || iid == IID_IVIEWOBJECT2 {
+        base + 32u64
+    } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTORAGE {
+        base + 40u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let _ = dc_add_ref(mut s, ptr)
+    let _ = guest_wr_u64(out_va, ptr)
+    S_OK
+}
+
+priv fn dc_outer_of(s: Ole32CoreState, this_va: u64) -> Option<u64> {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return .None }
+    let .Some(rec) = s.caches.get_view(cid) else { return .None }
+    .Some(rec.outer_va)
+}
+
+priv fn dc_qi(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(outer) = dc_outer_of(s, this_va) else { return E_INVALIDARG }
+    if outer == 0u64 {
+        dc_inner_qi(mut s, this_va, iid_va, out_va)
+    } else {
+        com_qi_va(mut s, outer, iid_va, out_va)
+    }
+}
+
+priv fn dc_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(outer) = dc_outer_of(s, this_va) else { return 0u32 }
+    if outer == 0u64 {
+        dc_inner_add_ref(mut s, this_va)
+    } else {
+        match com_call_raw(mut s, outer, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => low_u32(v)
+            .None => 0u32
+        }
+    }
+}
+
+priv fn dc_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(outer) = dc_outer_of(s, this_va) else { return 0u32 }
+    if outer == 0u64 {
+        dc_inner_release(mut s, this_va)
+    } else {
+        match com_call_raw(mut s, outer, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => low_u32(v)
+            .None => 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IOleCache2
+// ---------------------------------------------------------------------------
+
+priv fn dc_cache(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    raw_va: u64,
+    flags: u32,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if raw_va == 0u64 || !mem_writable(cookie_va, 4u64) { return E_INVALIDARG }
+    let _ = guest_wr_u32(cookie_va, 0u32)
+    let fmt = read_owned_format(raw_va) catch { HrErr { code: hr } => return hr }
+    dc_canonical(mut fmt)
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.caches.remove(cid) else { return E_INVALIDARG }
+    for i in 0u64..rec.entries.len() {
+        if dc_matches_format(rec.entries[i].format, fmt) {
+            let id = rec.entries[i].id
+            s.caches.insert(cid, move rec)
+            let _ = guest_wr_u32(cookie_va, id)
+            return CACHE_S_SAMECACHE
+        }
+    }
+    if dc_static_format(rec.class).is_some() && fmt.aspect != DVASPECT_ICON {
+        s.caches.insert(cid, move rec)
+        return DV_E_FORMATETC
+    }
+    let hr = dc_format_status(fmt)
+    if hr < 0i32 {
+        s.caches.insert(cid, move rec)
+        return hr
+    }
+    let id = rec.next_id
+    let .Some(next) = checked_add32(id, 1u32) else {
+        s.caches.insert(cid, move rec)
+        return E_OUTOFMEMORY
+    }
+    rec.entries.push(dc_new_entry(id, move fmt, flags))
+    rec.next_id = next
+    dc_touch(mut rec)
+    s.caches.insert(cid, move rec)
+    let _ = guest_wr_u32(cookie_va, id)
+    dc_connect_entry(mut s, cid, id)
+    hr
+}
+
+priv fn dc_take_entry_at(mut entries: Vec<DcEntry>, idx: u64) -> Option<DcEntry> {
+    if idx >= entries.len() { return .None }
+    let old = std.mem.take(mut entries)
+    let out: Vec<DcEntry> = Vec.with_capacity(old.len() - 1u64)
+    let found: Option<DcEntry> = .None
+    let i = 0u64
+    for e in move old {
+        if i == idx {
+            found = .Some(move e)
+        } else {
+            out.push(move e)
+        }
+        i += 1u64
+    }
+    entries = move out
+    move found
+}
+
+priv fn dc_uncache(mut s: Ole32CoreState, this_va: u64, cookie: u32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.caches.remove(cid) else { return E_INVALIDARG }
+    let pos = rec.entries.len()
+    for i in 0u64..rec.entries.len() {
+        if rec.entries[i].id == cookie {
+            pos = i
+            break
+        }
+    }
+    if pos == rec.entries.len() {
+        s.caches.insert(cid, move rec)
+        return OLE_E_NOCONNECTION
+    }
+    let removed = dc_take_entry_at(mut rec.entries, pos)
+    dc_touch(mut rec)
+    s.caches.insert(cid, move rec)
+    if removed is .Some(e) { dc_drop_entry(mut s, e) }
+    S_OK
+}
+
+priv fn dc_enum_cache(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.caches.get_view(cid) else { return E_INVALIDARG }
+    let fmts = dc_formats_snapshot(rec)
+    let eva = adv_cache_enum(mut s, fmts)
+    if eva == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, eva)
+    S_OK
+}
+
+priv fn dc_store(
+    mut s: Ole32CoreState,
+    cid: u32,
+    cookie: u32,
+    move fmt_in: OleFormat,
+    med: OleMedium,
+    transfer: bool,
+    notify: bool,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let fmt = move fmt_in
+    if med.tymed == TYMED_NULL || fmt.cf == 0u16 { fail HrErr { code: DV_E_FORMATETC } }
+    if med.tymed != fmt.tymed { fail HrErr { code: DV_E_TYMED } }
+    if med.data == 0u64 || (transfer && med.release != 0u64 && com_method_va(med.release, 2u64).is_none()) {
+        fail HrErr { code: DV_E_STGMEDIUM }
+    }
+    let payload: DcPayload = if fmt.cf == CF_BITMAP && med.tymed == TYMED_GDI {
+        let .Some(dib) = Ole32CoreHost.bitmap_to_dib(med.data) else { fail HrErr { code: DV_E_STGMEDIUM } }
+        .Bytes(move dib)
+    } else if med.tymed == TYMED_HGLOBAL {
+        .Bytes(dc_read_global(med.data)?)
+    } else if fmt.cf == CF_METAFILEPICT && med.tymed == TYMED_MFPICT {
+        dc_payload_from_picture(med.data)?
+    } else if fmt.cf == CF_ENHMETAFILE && med.tymed == TYMED_ENHMF {
+        fail HrErr { code: E_NOTIMPL }
+    } else {
+        fail HrErr { code: DV_E_TYMED }
+    }
+    dc_canonical(mut fmt)
+    let aspect = fmt.aspect
+    let index = fmt.index
+    let .Some(rec) = s.caches.remove(cid) else { fail HrErr { code: OLE_E_BLANK } }
+    let old_entries = std.mem.take(mut rec.entries)
+    let new_entries: Vec<DcEntry> = Vec.with_capacity(old_entries.len())
+    let prev: Option<DcPresentation> = .None
+    let matched = false
+    let err_hr = S_OK
+    let new_pres: Option<DcPresentation> = .Some(DcPresentation {
+        payload: move payload
+        transfer: if transfer { .Some(med) } else { .None }
+    })
+    for e in move old_entries {
+        if !matched && err_hr == S_OK && e.id == cookie {
+            if e.format.cf == 0u16 {
+                e.format.cf = fmt.cf
+                e.format.tymed = fmt.tymed
+                prev = std.mem.replace(mut e.value, std.mem.take(mut new_pres))
+                matched = true
+            } else if dc_matches_format(e.format, fmt) {
+                prev = std.mem.replace(mut e.value, std.mem.take(mut new_pres))
+                matched = true
+            } else {
+                err_hr = OLE_E_BLANK
+            }
+        }
+        new_entries.push(move e)
+    }
+    rec.entries = move new_entries
+    if matched && err_hr == S_OK {
+        dc_touch(mut rec)
+    }
+    s.caches.insert(cid, move rec)
+    if err_hr != S_OK || !matched { fail HrErr { code: OLE_E_BLANK } }
+    if prev is .Some(p) { dc_drop_presentation(mut s, p) }
+    if notify {
+        dc_view_change(mut s, cid, aspect, index)
+    }
+}
+
+priv fn dc_set_medium(
+    mut s: Ole32CoreState,
+    cid: u32,
+    fmt_va: u64,
+    med_va: u64,
+    transfer: bool,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let fmt = read_owned_format(fmt_va)?
+    let key = clone_format(fmt)
+    dc_canonical(mut key)
+    let id = 0u32
+    let found = false
+    if s.caches.get_view(cid) is .Some(rec) {
+        for i in 0u64..rec.entries.len() {
+            if dc_matches_format(rec.entries[i].format, key) {
+                id = rec.entries[i].id
+                found = true
+                break
+            }
+        }
+    }
+    if !found { fail HrErr { code: OLE_E_BLANK } }
+    let med = read_medium(med_va)?
+    dc_store(mut s, cid, id, move fmt, med, transfer, true)?
+}
+
+priv fn dc_cache_set(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    fmt_va: u64,
+    med_va: u64,
+    transfer: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    try {
+        dc_set_medium(mut s, cid, fmt_va, med_va, transfer != 0i32)?
+        S_OK
+    } catch { HrErr { code: hr } => hr }
+}
+
+priv fn dc_fetch(
+    mut s: Ole32CoreState,
+    cid: u32,
+    source_va: u64,
+    id: u32,
+    move fmt_in: OleFormat,
+) -> bool needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let fmt = move fmt_in
+    let is_view = fmt.cf == 0u16
+    let opts: Vec<(u16, u32)> = Vec.new()
+    if is_view {
+        opts.push((CF_METAFILEPICT, TYMED_MFPICT))
+        opts.push((CF_DIB, TYMED_HGLOBAL))
+        opts.push((CF_BITMAP, TYMED_GDI))
+    } else if fmt.cf == CF_DIB && fmt.tymed == TYMED_HGLOBAL {
+        opts.push((CF_DIB, TYMED_HGLOBAL))
+        opts.push((CF_BITMAP, TYMED_GDI))
+    } else {
+        opts.push((fmt.cf, fmt.tymed))
+    }
+    for i in 0u64..opts.len() {
+        let cf = opts[i].0
+        let tymed = opts[i].1
+        if !(tymed == TYMED_GDI || tymed == TYMED_HGLOBAL || tymed == TYMED_MFPICT) { continue }
+        fmt.cf = cf
+        fmt.tymed = tymed
+        if is_view {
+            if com_method_va(source_va, 5u64).is_none() { continue }
+            let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
+            let qva = alloc_guest_obj(mut s, FORMATETC_SIZE)
+            let qok = false
+            if qva != 0u64 {
+                let _ = write_format_etc(qva, cf, ptd_va, fmt.aspect, fmt.index, tymed)
+                qok = com_call_hr(mut s, source_va, 5u64, qva, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+                free_guest_obj(mut s, qva)
+            }
+            if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+            if !qok { continue }
+        }
+        let med = adv_request_medium(mut s, source_va, clone_format(fmt)) catch { HrErr { code: _ } => continue }
+        if (try dc_store(mut s, cid, id, clone_format(fmt), med, true, false)).is_ok() {
+            return true
+        }
+        dc_release_medium(mut s, med)
+    }
+    false
+}
+
+priv fn dc_update(
+    mut s: Ole32CoreState,
+    cid: u32,
+    source_va: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let total = 0u64
+    let work: Vec<(u32, OleFormat)> = Vec.new()
+    if s.caches.get_view(cid) is .Some(rec) {
+        total = rec.entries.len()
+        for i in 0u64..total {
+            if dc_entry_eligible(rec.entries[i], mode) {
+                work.push((rec.entries[i].id, clone_format(rec.entries[i].format)))
+            }
+        }
+    }
+    if work.len() == 0u64 { return S_OK }
+    if com_method_va(source_va, 3u64).is_none() { return E_INVALIDARG }
+    let done = work.len() < total
+    for item in move work {
+        if dc_fetch(mut s, cid, source_va, item.0, move item.1) {
+            done = true
+        }
+    }
+    if done { S_OK } else { CACHE_E_NOCACHE_UPDATED }
+}
+
+priv fn dc_init_cache(mut s: Ole32CoreState, this_va: u64, source_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    dc_update(mut s, cid, source_va, UPDFCACHE_ALLBUTNODATACACHE)
+}
+
+priv fn dc_update_cache(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    source_va: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let retained = 0u64
+    let data_va = source_va
+    if source_va == 0u64 {
+        if s.caches.get_view(cid) is .Some(rec) {
+            if rec.running is .Some(run) {
+                data_va = run.source_va
+            }
+        }
+        if data_va != 0u64 && com_add_ref(mut s, data_va) {
+            retained = data_va
+        }
+    }
+    let hr = dc_update(mut s, cid, data_va, mode)
+    if retained != 0u64 { com_release(mut s, retained) }
+    hr
+}
+
+priv fn dc_discard(mut s: Ole32CoreState, this_va: u64, option: u32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if option != DISCARDCACHE_SAVEIFDIRTY && option != DISCARDCACHE_NOSAVE { return E_INVALIDARG }
+    let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
+    if option == DISCARDCACHE_SAVEIFDIRTY {
+        let storage_va = 0u64
+        let is_dirty = false
+        if s.caches.get_view(cid) is .Some(rec) {
+            is_dirty = rec.dirty
+            storage_va = rec.storage_va
+        }
+        if is_dirty {
+            if storage_va == 0u64 { return E_FAIL }
+            let _ = com_add_ref(mut s, storage_va)
+            let shr = try { dc_save_to(mut s, cid, storage_va, true)? }
+            com_release(mut s, storage_va)
+            if shr is .Err(HrErr { code: hr }) { return hr }
+        }
+    }
+    let dropped: Vec<DcPresentation> = Vec.new()
+    if s.caches.remove(cid) is .Some(rec) {
+        let old = std.mem.take(mut rec.entries)
+        let kept: Vec<DcEntry> = Vec.with_capacity(old.len())
+        for e in move old {
+            if std.mem.take(mut e.value) is .Some(p) {
+                dropped.push(move p)
+            }
+            kept.push(move e)
+        }
+        rec.entries = move kept
+        s.caches.insert(cid, move rec)
+    }
+    for p in move dropped { dc_drop_presentation(mut s, p) }
+    S_OK
+}
+

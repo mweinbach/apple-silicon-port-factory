@@ -1,0 +1,1321 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/advisory.rs (and DVTARGETDEVICE/
+// EnumCursor helpers from clipboard.rs).
+// Adapted from Wine 12.0-rc2 dlls/ole32/{oleobj.c,ole2.c,clipboard.c},
+// include/{oleidl.idl,objidl.idl} and ole32.spec.
+// Copyright 1995 Martin von Loewis, 1998 Eric Kohl, 1999 Francis Beaudet,
+// 1999 Noel Borthwick, 1999-2000 Marcus Meissner and Abey George,
+// 2005 Juan Lang, 2011 Adam Martinson for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local OLE advisory connections (`CreateOleAdviseHolder`,
+/// `CreateDataAdviseHolder`, `IEnumSTATDATA`, `IAdviseSink` relay),
+/// `OleDraw`, `OleDuplicateData`, `OleQueryCreateFromData`,
+/// `OleQueryLinkFromData`, and `DVTARGETDEVICE` / `EnumCursor` helpers.
+namespace win32_ole32_core
+
+priv const TARGET_LIMIT: u64 = 1u64 << 20u64
+priv const WINE_ADVF_REMOTE: u32 = 0x8000_0000u32
+
+/// Re-entrancy-safe cursor state shared by `IEnumSTATDATA` and `IEnumFORMATETC`.
+@derive(Copy, Eq, Show)
+pub struct EnumCursor {
+    pub pos: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct CursorReserve {
+    start: u64
+    count: u64
+    generation: u64
+}
+
+@overflow(wrap)
+priv fn cursor_reserve(cur: EnumCursor, requested: u32, length: u64) -> (EnumCursor, CursorReserve) {
+    let start = if cur.pos < length { cur.pos } else { length }
+    let avail = length - start
+    let req = requested.to_u64()
+    let count = if req < avail { req } else { avail }
+    if count != 0u64 {
+        let gen = cur.generation + 1u64
+        (EnumCursor { pos: start + count, generation: gen }, CursorReserve { start, count, generation: gen })
+    } else {
+        (cur, CursorReserve { start, count: 0u64, generation: cur.generation })
+    }
+}
+
+@overflow(wrap)
+priv fn cursor_rollback(cur: EnumCursor, r: CursorReserve) -> EnumCursor {
+    if r.count != 0u64 && cur.generation == r.generation {
+        EnumCursor { pos: r.start, generation: cur.generation + 1u64 }
+    } else {
+        cur
+    }
+}
+
+@overflow(wrap)
+priv fn cursor_reset(cur: EnumCursor) -> EnumCursor {
+    EnumCursor { pos: 0u64, generation: cur.generation + 1u64 }
+}
+
+/// Snapshot entry stored in `AdvHolderRecord` and `AdvEnumRecord`.
+@derive(Eq, Show)
+pub struct AdvSub {
+    pub sub_id: u32
+    pub format: OleFormat
+    pub sink_va: u64
+    pub flags: u32
+    pub cookie: u32
+    pub notifying_once: bool
+    pub remote_source: u64
+    pub remote_cookie: u32
+    pub remote_relay_id: u32
+}
+
+/// Owned `IOleAdviseHolder` or `IDataAdviseHolder` COM object state.
+@derive(Eq, Show)
+pub struct AdvHolderRecord {
+    pub va: u64
+    pub refs: u32
+    pub is_data: bool
+    pub entries: Vec<Option<AdvSub>>
+    pub delegate_source: u64
+    pub connecting: bool
+}
+
+/// Owned `IEnumSTATDATA` COM object state.
+@derive(Eq, Show)
+pub struct AdvEnumRecord {
+    pub va: u64
+    pub refs: u32
+    pub holder_va: u64
+    pub records: Vec<AdvSub>
+    pub cursor: EnumCursor
+}
+
+/// Weak-style relay `IAdviseSink` forwarding from a delegate `IDataObject`.
+@derive(Copy, Eq, Show)
+pub struct AdvRelayRecord {
+    pub va: u64
+    pub refs: u32
+    pub holder_id: u32
+    pub sub_id: u32
+    pub cookie: u32
+    pub active: bool
+}
+
+priv fn clone_format(f: OleFormat) -> OleFormat {
+    OleFormat {
+        cf: f.cf
+        target: copy_vec_u8(f.target.view_of())
+        aspect: f.aspect
+        index: f.index
+        tymed: f.tymed
+    }
+}
+
+priv fn clone_sub_shallow(sub: AdvSub) -> AdvSub {
+    AdvSub {
+        sub_id: sub.sub_id
+        format: clone_format(sub.format)
+        sink_va: sub.sink_va
+        flags: sub.flags
+        cookie: sub.cookie
+        notifying_once: sub.notifying_once
+        remote_source: 0u64
+        remote_cookie: 0u32
+        remote_relay_id: 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DVTARGETDEVICE validation, copy, and MS-OLEDS ANSI/UTF-16 codec
+// ---------------------------------------------------------------------------
+
+priv fn target_name_slice(target: [u8], field: u64) -> Option<Vec<u8>> {
+    if field + 2u64 > target.len() { return .None }
+    let offset = le_u16(target, field).to_u64()
+    if offset == 0u64 { return .Some(Vec.new()) }
+    if offset < 12u64 || offset + 2u64 > target.len() { return .None }
+    let i = offset
+    while i + 2u64 <= target.len() {
+        if target[i] == 0u8 && target[i + 1u64] == 0u8 {
+            let out: Vec<u8> = Vec.with_capacity(i - offset + 2u64)
+            for k in offset..(i + 2u64) { out.push(target[k]) }
+            return .Some(move out)
+        }
+        i += 2u64
+    }
+    .None
+}
+
+priv fn valid_target_device(target: [u8]) -> bool {
+    if target.len() < 12u64 || target.len() > TARGET_LIMIT { return false }
+    let mode = le_u16(target, 10u64).to_u64()
+    if mode != 0u64 {
+        if mode < 12u64 || mode >= target.len() { return false }
+        let tail = copy_vec_u8(target).slice(mode, target.len())
+        if !dvtd_is_valid_dm_w(tail.view_of()) { return false }
+    }
+    target_name_slice(target, 4u64).is_some()
+        && target_name_slice(target, 6u64).is_some()
+        && target_name_slice(target, 8u64).is_some()
+}
+
+priv fn copy_target_device(
+    ptr: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if ptr == 0u64 { return Vec.new() }
+    if !mem_readable(ptr, 4u64) { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let size = (guest_rd_u32(ptr) ?? 0u32).to_u64()
+    if size < 12u64 || size > TARGET_LIMIT || !mem_readable(ptr, size) {
+        fail HrErr { code: DV_E_DVTARGETDEVICE }
+    }
+    let .Some(buf) = guest_read_vec(ptr, size) else { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    if !valid_target_device(buf.view_of()) { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    move buf
+}
+
+priv fn target_convert_name(data: [u8], to_ansi: bool, fixed: bool) -> Vec<u8> needs { Ole32CoreHost } fails { HrErr } {
+    let unit = if to_ansi { 2u64 } else { 1u64 }
+    let count_units = data.len() / unit
+    let nul_pos: Option<u64> = .None
+    for i in 0u64..count_units {
+        let is_z = if to_ansi {
+            data[i * 2u64] == 0u8 && data[i * 2u64 + 1u64] == 0u8
+        } else {
+            data[i] == 0u8
+        }
+        if is_z {
+            nul_pos = .Some(i)
+            break
+        }
+    }
+    let n = match nul_pos {
+        .Some(k) => k
+        .None => if fixed { count_units } else { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    }
+    let out: Vec<u8> = Vec.new()
+    if n > 0u64 {
+        if to_ansi {
+            let wide: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n { wide.push(le_u16(data, i * 2u64)) }
+            let .Some(r) = nls_wide_to_mb(0u32, wide.view_of()) else { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+            if r.used_default { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+            out = move r.bytes
+        } else {
+            let raw = copy_vec_u8(data).slice(0u64, n)
+            let .Some(w) = nls_mb_to_wide(0u32, raw.view_of()) else { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+            for u in w { push_u16_vec(mut out, u) }
+        }
+    }
+    let out_unit = if to_ansi { 1u64 } else { 2u64 }
+    let final_len = if fixed {
+        if out.len() > 32u64 * out_unit { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+        32u64 * out_unit
+    } else {
+        out.len() + out_unit
+    }
+    if out.len() < final_len {
+        let pad = final_len - out.len()
+        out.reserve(pad)
+        for _ in 0u64..pad { out.push(0u8) }
+    }
+    move out
+}
+
+priv fn target_convert_mode(data: [u8], to_ansi: bool) -> Vec<u8> needs { Ole32CoreHost } fails { HrErr } {
+    let valid = if to_ansi { dvtd_is_valid_dm_w(data) } else { dvtd_is_valid_dm_a(data) }
+    if !valid { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let name_len = if to_ansi { 64u64 } else { 32u64 }
+    let enc_len = if to_ansi { 32u64 } else { 64u64 }
+    let size = le_u16(data, name_len + 4u64).to_u64()
+    let extra = le_u16(data, name_len + 6u64).to_u64()
+    let v = copy_vec_u8(data)
+    let first = v.slice(0u64, name_len)
+    let res = target_convert_name(first.view_of(), to_ansi, true)?
+    let form = name_len + 38u64
+    if size <= form {
+        for i in name_len..size { res.push(data[i]) }
+    } else {
+        if size < form + name_len { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+        for i in name_len..form { res.push(data[i]) }
+        let fname = v.slice(form, form + name_len)
+        let fconv = target_convert_name(fname.view_of(), to_ansi, true)?
+        push_slice_vec(mut res, fconv.view_of())
+        for i in (form + name_len)..size { res.push(data[i]) }
+    }
+    if res.len() > std.u16.MAX.to_u64() { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    put_u16_vec(mut res, enc_len + 4u64, res.len().to_u16())
+    for i in size..(size + extra) { res.push(data[i]) }
+    move res
+}
+
+priv fn target_convert(data: [u8], to_ansi: bool) -> Vec<u8> needs { Ole32CoreHost } fails { HrErr } {
+    let base = if to_ansi { 4u64 } else { 0u64 }
+    if data.len() < base + 8u64 || data.len() > TARGET_LIMIT { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let offsets: [u64; 4] = [
+        le_u16(data, base).to_u64(),
+        le_u16(data, base + 2u64).to_u64(),
+        le_u16(data, base + 4u64).to_u64(),
+        le_u16(data, base + 6u64).to_u64(),
+    ]
+    let res = zero_vec(12u64)
+    let v = copy_vec_u8(data)
+    for i in 0u64..4u64 {
+        let off = offsets[i]
+        if off == 0u64 { continue }
+        if off < base + 8u64 || off >= data.len() { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+        let end = data.len()
+        for j in 0u64..4u64 {
+            if offsets[j] > off && offsets[j] < end { end = offsets[j] }
+        }
+        let rel = if to_ansi { res.len() - 4u64 } else { res.len() }
+        if rel > std.u16.MAX.to_u64() { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+        put_u16_vec(mut res, 4u64 + i * 2u64, rel.to_u16())
+        let field = v.slice(off, end)
+        let conv = if i == 3u64 {
+            target_convert_mode(field.view_of(), to_ansi)?
+        } else {
+            target_convert_name(field.view_of(), to_ansi, false)?
+        }
+        push_slice_vec(mut res, conv.view_of())
+    }
+    if res.len() > TARGET_LIMIT { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let sz = if to_ansi { res.len() - 4u64 } else { res.len() }
+    put_u32_vec(mut res, 0u64, sz.to_u32())
+    move res
+}
+
+priv fn encode_target_device(target: [u8]) -> Vec<u8> needs { Ole32CoreHost } fails { HrErr } {
+    if target.len() == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity(4u64)
+        push_u32_vec(mut out, 4u32)
+        return move out
+    }
+    if target.len() < 12u64 || le_u32(target, 0u64).to_u64() != target.len() {
+        fail HrErr { code: DV_E_DVTARGETDEVICE }
+    }
+    target_convert(target, true)?
+}
+
+priv fn decode_target_device(bytes: [u8]) -> (Vec<u8>, u64) needs { Ole32CoreHost } fails { HrErr } {
+    if bytes.len() < 4u64 { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let size = le_u32(bytes, 0u64).to_u64()
+    if size == 4u64 { return (Vec.new(), 4u64) }
+    let .Some(end) = checked_add64(4u64, size) else { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    if end > bytes.len() { fail HrErr { code: DV_E_DVTARGETDEVICE } }
+    let sub = copy_vec_u8(bytes).slice(4u64, end)
+    (target_convert(sub.view_of(), false)?, end)
+}
+
+// ---------------------------------------------------------------------------
+// Vtables & holder/enum creation
+// ---------------------------------------------------------------------------
+
+priv fn ensure_adv_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.adv_ole == 0u64 {
+        let slots: [u32; 9] = [
+            VT_ADV_HOLDER_QI, VT_ADV_HOLDER_ADDREF, VT_ADV_HOLDER_RELEASE,
+            VT_ADV_OLE_ADVISE, VT_ADV_UNADVISE, VT_ADV_ENUM_ADVISE,
+            VT_ADV_RENAMED, VT_ADV_SAVED, VT_ADV_CLOSED,
+        ]
+        s.vtables.adv_ole = alloc_vtable(mut s, slots)
+    }
+    if s.vtables.adv_data == 0u64 {
+        let slots: [u32; 7] = [
+            VT_ADV_HOLDER_QI, VT_ADV_HOLDER_ADDREF, VT_ADV_HOLDER_RELEASE,
+            VT_ADV_DATA_ADVISE, VT_ADV_UNADVISE, VT_ADV_ENUM_ADVISE,
+            VT_ADV_DATA_CHANGED,
+        ]
+        s.vtables.adv_data = alloc_vtable(mut s, slots)
+    }
+    if s.vtables.adv_enum == 0u64 {
+        let slots: [u32; 7] = [
+            VT_ADV_ENUM_QI, VT_ADV_ENUM_ADDREF, VT_ADV_ENUM_RELEASE,
+            VT_ADV_ENUM_NEXT, VT_ADV_ENUM_SKIP, VT_ADV_ENUM_RESET, VT_ADV_ENUM_CLONE,
+        ]
+        s.vtables.adv_enum = alloc_vtable(mut s, slots)
+    }
+    if s.vtables.adv_relay == 0u64 {
+        let slots: [u32; 8] = [
+            VT_ADV_RELAY_QI, VT_ADV_RELAY_ADDREF, VT_ADV_RELAY_RELEASE,
+            VT_ADV_RELAY_DATA, VT_ADV_RELAY_VIEW, VT_ADV_RELAY_RENAME,
+            VT_ADV_RELAY_SAVE, VT_ADV_RELAY_CLOSE,
+        ]
+        s.vtables.adv_relay = alloc_vtable(mut s, slots)
+    }
+    s.vtables.adv_ole != 0u64 && s.vtables.adv_data != 0u64
+        && s.vtables.adv_enum != 0u64 && s.vtables.adv_relay != 0u64
+}
+
+priv fn adv_create_holder(
+    mut s: Ole32CoreState,
+    is_data: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || !mem_writable(out_va, 8u64) { return E_POINTER }
+    if !ensure_adv_vtables(mut s) { return E_OUTOFMEMORY }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, if is_data { s.vtables.adv_data } else { s.vtables.adv_ole })
+    let id = alloc_obj_id(mut s)
+    s.adv_holders.insert(id, AdvHolderRecord {
+        va, refs: 1u32, is_data, entries: Vec.new(), delegate_source: 0u64, connecting: false
+    })
+    s.adv_holder_by_va.insert(va, id)
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+pub fn ole_create_ole_advise_holder(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    adv_create_holder(mut s, false, out_va)
+}
+
+pub fn ole_create_data_advise_holder(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    adv_create_holder(mut s, true, out_va)
+}
+
+priv fn adv_release_delegation(
+    mut s: Ole32CoreState,
+    source: u64,
+    cookie: u32,
+    relay_id: u32,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if relay_id != 0u32 {
+        if s.adv_relays.lookup(relay_id) is .Some(r) {
+            s.adv_relays.insert(relay_id, AdvRelayRecord {
+                va: r.va, refs: r.refs, holder_id: r.holder_id, sub_id: r.sub_id, cookie: r.cookie, active: false
+            })
+            com_release(mut s, r.va)
+        }
+    }
+    if source != 0u64 {
+        if com_method_va(source, 10u64).is_some() {
+            let _ = com_call_raw(mut s, source, 10u64, cookie.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+        com_release(mut s, source)
+    }
+}
+
+priv fn adv_holder_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if this_va == 0u64 { return E_INVALIDARG }
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(hv) = s.adv_holders.get_view(hid) else { return E_INVALIDARG }
+    let want = if hv.is_data { IID_IDATAADVISEHOLDER } else { IID_IOLEADVISEHOLDER }
+    if out_va == 0u64 { return if hv.is_data { E_INVALIDARG } else { E_POINTER } }
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == want {
+        let _ = adv_holder_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn adv_holder_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(h) = s.adv_holders.remove(hid) else { return 0u32 }
+    let next = h.refs + 1u32
+    h.refs = next
+    s.adv_holders.insert(hid, move h)
+    next
+}
+
+priv fn adv_holder_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(h) = s.adv_holders.remove(hid) else { return 0u32 }
+    if h.refs > 1u32 {
+        let rem = h.refs - 1u32
+        h.refs = rem
+        s.adv_holders.insert(hid, move h)
+        return rem
+    }
+    let _ = s.adv_holder_by_va.remove(this_va)
+    free_guest_obj(mut s, this_va)
+    for slot in h.entries {
+        if slot is .Some(sub) {
+            if sub.remote_source != 0u64 {
+                adv_release_delegation(mut s, sub.remote_source, sub.remote_cookie, sub.remote_relay_id)
+            }
+            if sub.sink_va != 0u64 { com_release(mut s, sub.sink_va) }
+        }
+    }
+    if h.delegate_source != 0u64 { com_release(mut s, h.delegate_source) }
+    0u32
+}
+
+priv fn adv_insert(
+    mut s: Ole32CoreState,
+    hid: u32,
+    sink_va: u64,
+    move format: OleFormat,
+    flags: u32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if com_method_va(sink_va, 1u64).is_none() || com_method_va(sink_va, 2u64).is_none() {
+        fail HrErr { code: E_POINTER }
+    }
+    if !com_add_ref(mut s, sink_va) { fail HrErr { code: E_POINTER } }
+    let sub_id = alloc_obj_id(mut s)
+    let .Some(h) = s.adv_holders.remove(hid) else {
+        com_release(mut s, sink_va)
+        fail HrErr { code: E_POINTER }
+    }
+    let idx = h.entries.len()
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].is_none() {
+            idx = i
+            break
+        }
+    }
+    if idx >= std.u32.MAX.to_u64() {
+        s.adv_holders.insert(hid, move h)
+        com_release(mut s, sink_va)
+        fail HrErr { code: E_OUTOFMEMORY }
+    }
+    let cookie = idx.to_u32() + 1u32
+    let sub = AdvSub {
+        sub_id, format: move format, sink_va, flags, cookie, notifying_once: false,
+        remote_source: 0u64, remote_cookie: 0u32, remote_relay_id: 0u32
+    }
+    if idx == h.entries.len() {
+        h.entries.push(.Some(move sub))
+    } else {
+        h.entries[idx] = .Some(move sub)
+    }
+    s.adv_holders.insert(hid, move h)
+    (cookie, sub_id)
+}
+
+priv fn adv_remove_entry(
+    mut s: Ole32CoreState,
+    hid: u32,
+    cookie: u32,
+    expected_sub_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if cookie == 0u32 { return OLE_E_NOCONNECTION }
+    let .Some(h) = s.adv_holders.remove(hid) else { return OLE_E_NOCONNECTION }
+    let idx = (cookie - 1u32).to_u64()
+    if idx >= h.entries.len() {
+        s.adv_holders.insert(hid, move h)
+        return OLE_E_NOCONNECTION
+    }
+    let removed = std.mem.replace(mut h.entries[idx], .None)
+    let .Some(sub) = move removed else {
+        s.adv_holders.insert(hid, move h)
+        return OLE_E_NOCONNECTION
+    }
+    if expected_sub_id != 0u32 && sub.sub_id != expected_sub_id {
+        h.entries[idx] = .Some(move sub)
+        s.adv_holders.insert(hid, move h)
+        return OLE_E_NOCONNECTION
+    }
+    s.adv_holders.insert(hid, move h)
+    if sub.remote_source != 0u64 {
+        adv_release_delegation(mut s, sub.remote_source, sub.remote_cookie, sub.remote_relay_id)
+    }
+    if sub.sink_va != 0u64 { com_release(mut s, sub.sink_va) }
+    S_OK
+}
+
+priv fn adv_snapshot_sinks(mut s: Ole32CoreState, hid: u32) -> Vec<AdvSub> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let out: Vec<AdvSub> = Vec.new()
+    let .Some(h) = s.adv_holders.remove(hid) else { return move out }
+    for i in 0u64..h.entries.len() {
+        if h.entries[i] is .Some(sub) {
+            out.push(clone_sub_shallow(sub))
+        }
+    }
+    s.adv_holders.insert(hid, move h)
+    for i in 0u64..out.len() {
+        if out[i].sink_va != 0u64 { let _ = com_add_ref(mut s, out[i].sink_va) }
+    }
+    move out
+}
+
+priv fn adv_release_snapshot(mut s: Ole32CoreState, move snap: Vec<AdvSub>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    for sub in snap {
+        if sub.sink_va != 0u64 { com_release(mut s, sub.sink_va) }
+    }
+}
+
+priv fn adv_ole_advise(mut s: Ole32CoreState, this_va: u64, sink_va: u64, cookie_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(cookie_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(cookie_va, 0u32)
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let empty = OleFormat { cf: 0u16, target: Vec.new(), aspect: 0u32, index: -1i32, tymed: 0u32 }
+    let hr = try {
+        let pair = adv_insert(mut s, hid, sink_va, move empty, 0u32)?
+        let _ = guest_wr_u32(cookie_va, pair.0)
+        S_OK
+    } catch { HrErr { code: e } => e }
+    let _ = adv_holder_release(mut s, this_va)
+    hr
+}
+
+priv fn adv_data_advise(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    data_va: u64,
+    fmt_va: u64,
+    flags: u32,
+    sink_va: u64,
+    cookie_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(cookie_va, 4u64) { return E_POINTER }
+    let _ = guest_wr_u32(cookie_va, 0u32)
+    if !mem_readable(fmt_va, FORMATETC_SIZE) { return E_POINTER }
+    let fmt = try { read_owned_format(fmt_va)? } catch { HrErr { code: hr } => return hr }
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let clean_flags = flags & (std.u32.MAX ^ WINE_ADVF_REMOTE)
+    let inserted = try { adv_insert(mut s, hid, sink_va, move fmt, clean_flags)? } catch { HrErr { code: hr } => {
+        let _ = adv_holder_release(mut s, this_va)
+        return hr
+    } }
+    let cookie = inserted.0
+    let sub_id = inserted.1
+    if (flags & ADVF_PRIMEFIRST) != 0u32 {
+        let hr = adv_data_changed(mut s, this_va, data_va, 0u32, flags)
+        if hr < 0i32 {
+            let _ = adv_remove_entry(mut s, hid, cookie, sub_id)
+            let _ = adv_holder_release(mut s, this_va)
+            return hr
+        }
+    }
+    adv_subscribe_remote(mut s, hid, sub_id, cookie)
+    let _ = guest_wr_u32(cookie_va, cookie)
+    let _ = adv_holder_release(mut s, this_va)
+    S_OK
+}
+
+priv fn adv_subscribe_remote(
+    mut s: Ole32CoreState,
+    hid: u32,
+    sub_id: u32,
+    cookie: u32,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(h) = s.adv_holders.remove(hid) else { return }
+    let idx = (cookie - 1u32).to_u64()
+    if h.delegate_source == 0u64 || h.connecting || idx >= h.entries.len() {
+        s.adv_holders.insert(hid, move h)
+        return
+    }
+    let fmt_opt: Option<(OleFormat, u32)> = match h.entries[idx] {
+        .Some(sub) => {
+            if sub.sub_id == sub_id && sub.remote_source == 0u64 {
+                .Some((clone_format(sub.format), sub.flags))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(info) = move fmt_opt else {
+        s.adv_holders.insert(hid, move h)
+        return
+    }
+    let source = h.delegate_source
+    h.connecting = true
+    s.adv_holders.insert(hid, move h)
+    let _ = com_add_ref(mut s, source)
+    let relay_va = alloc_guest_obj(mut s, 8u64)
+    if relay_va == 0u64 {
+        if s.adv_holders.remove(hid) is .Some(h2) {
+            h2.connecting = false
+            s.adv_holders.insert(hid, move h2)
+        }
+        com_release(mut s, source)
+        return
+    }
+    let _ = guest_wr_u64(relay_va, s.vtables.adv_relay)
+    let relay_id = alloc_obj_id(mut s)
+    s.adv_relays.insert(relay_id, AdvRelayRecord { va: relay_va, refs: 1u32, holder_id: hid, sub_id, cookie, active: true })
+    s.adv_relay_by_va.insert(relay_va, relay_id)
+    let f = info.0
+    let ptd_va = if f.target.len() > 0u64 { stage_bytes(mut s, f.target.view_of()) } else { 0u64 }
+    let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + 8u64)
+    let rhr = E_OUTOFMEMORY
+    let rcookie = 0u32
+    if tmp != 0u64 {
+        let _ = write_format_etc(tmp, f.cf, ptd_va, f.aspect, f.index, f.tymed)
+        let rflags = info.1 & (std.u32.MAX ^ ADVF_PRIMEFIRST)
+        rhr = com_call_hr(mut s, source, 9u64, tmp, rflags.to_u64(), relay_va, tmp + FORMATETC_SIZE, 0u64, 0u64)
+        rcookie = guest_rd_u32(tmp + FORMATETC_SIZE) ?? 0u32
+        free_guest_obj(mut s, tmp)
+    }
+    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+    let installed = false
+    if s.adv_holders.remove(hid) is .Some(h3) {
+        h3.connecting = false
+        if rhr >= 0i32 && rcookie != 0u32 && h3.delegate_source == source && idx < h3.entries.len() {
+            if h3.entries[idx] is .Some(sub) && sub.sub_id == sub_id && sub.remote_source == 0u64 {
+                let .Some(mut_sub) = std.mem.replace(mut h3.entries[idx], .None) else { return }
+                mut_sub.remote_source = source
+                mut_sub.remote_cookie = rcookie
+                mut_sub.remote_relay_id = relay_id
+                h3.entries[idx] = .Some(move mut_sub)
+                installed = true
+            }
+        }
+        s.adv_holders.insert(hid, move h3)
+    }
+    if !installed {
+        adv_release_delegation(mut s, if rhr >= 0i32 && rcookie != 0u32 { source } else { 0u64 }, rcookie, relay_id)
+        if !(rhr >= 0i32 && rcookie != 0u32) { com_release(mut s, source) }
+    }
+}
+
+priv fn adv_unadvise(mut s: Ole32CoreState, this_va: u64, cookie: u32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let hr = adv_remove_entry(mut s, hid, cookie, 0u32)
+    let _ = adv_holder_release(mut s, this_va)
+    hr
+}
+
+priv fn adv_enum_advise(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let snap = adv_snapshot_sinks(mut s, hid)
+    let eva = adv_new_enum(mut s, this_va, move snap, 0u64)
+    if eva == 0u64 {
+        let _ = adv_holder_release(mut s, this_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, eva)
+    S_OK
+}
+
+priv fn adv_notify_ole(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    slot: u64,
+    arg1: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let snap = adv_snapshot_sinks(mut s, hid)
+    let hr = S_OK
+    for i in 0u64..snap.len() {
+        let sink = snap[i].sink_va
+        if com_method_va(sink, slot).is_none() {
+            hr = E_POINTER
+            break
+        }
+        if com_call_raw(mut s, sink, slot, arg1, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+            hr = E_NOTIMPL
+            break
+        }
+    }
+    adv_release_snapshot(mut s, move snap)
+    let _ = adv_holder_release(mut s, this_va)
+    hr
+}
+
+/// Checked `IDataObject::GetData` helper preserving caller's `tymed` mask.
+priv fn adv_request_medium(
+    mut s: Ole32CoreState,
+    source_va: u64,
+    fmt: OleFormat,
+) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if com_method_va(source_va, 3u64).is_none() { fail HrErr { code: E_INVALIDARG } }
+    let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
+    let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
+    if tmp == 0u64 {
+        if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+        fail HrErr { code: E_OUTOFMEMORY }
+    }
+    let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, fmt.tymed)
+    let med_va = tmp + FORMATETC_SIZE
+    let raw = com_call_raw(mut s, source_va, 3u64, tmp, med_va, 0u64, 0u64, 0u64, 0u64)
+    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+    let .Some(rv) = raw else {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: E_NOTIMPL }
+    }
+    let hr = low_i32(rv)
+    if hr < 0i32 {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: hr }
+    }
+    let med = read_medium(med_va) catch { HrErr { code: e } => {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: e }
+    } }
+    let is_iface = med.tymed == TYMED_ISTREAM || med.tymed == TYMED_ISTORAGE
+    let invalid_owner = med.release != 0u64 && com_method_va(med.release, 2u64).is_none()
+    let wrong_type = !is_power_of_two_u32(med.tymed) || (med.tymed & fmt.tymed) == 0u32
+    let data = med.data
+    let rel = med.release
+    if med.tymed == TYMED_FILE && (wrong_type || hr != S_OK || invalid_owner) {
+        if data != 0u64 && (Ole32CoreHost.task_mem_owns(data) ?? false) {
+            Ole32CoreHost.task_mem_free(data)
+        }
+        data = 0u64
+    }
+    if invalid_owner {
+        rel = 0u64
+        if !is_iface { data = 0u64 }
+    }
+    if is_iface && com_method_va(data, 2u64).is_none() { data = 0u64 }
+    let reason = if hr != S_OK {
+        E_FAIL
+    } else if wrong_type {
+        DV_E_TYMED
+    } else if invalid_owner || data == 0u64 {
+        DV_E_STGMEDIUM
+    } else {
+        free_guest_obj(mut s, tmp)
+        return OleMedium { tymed: med.tymed, data, release: rel }
+    }
+    let _ = write_medium(med_va, OleMedium { tymed: med.tymed, data, release: rel })
+    release_stg_medium_internal(mut s, med_va)
+    free_guest_obj(mut s, tmp)
+    fail HrErr { code: reason }
+}
+
+priv fn adv_try_claim_once(mut s: Ole32CoreState, hid: u32, cookie: u32, sub_id: u32) -> bool {
+    let .Some(h) = s.adv_holders.remove(hid) else { return false }
+    let idx = (cookie - 1u32).to_u64()
+    let claimed = false
+    if idx < h.entries.len() {
+        if std.mem.replace(mut h.entries[idx], .None) is .Some(sub) {
+            if sub.sub_id == sub_id && !sub.notifying_once {
+                sub.notifying_once = true
+                claimed = true
+            }
+            h.entries[idx] = .Some(move sub)
+        }
+    }
+    s.adv_holders.insert(hid, move h)
+    claimed
+}
+
+priv fn adv_clear_once(mut s: Ole32CoreState, hid: u32, cookie: u32, sub_id: u32) {
+    let .Some(h) = s.adv_holders.remove(hid) else { return }
+    let idx = (cookie - 1u32).to_u64()
+    if idx < h.entries.len() {
+        if std.mem.replace(mut h.entries[idx], .None) is .Some(sub) {
+            if sub.sub_id == sub_id { sub.notifying_once = false }
+            h.entries[idx] = .Some(move sub)
+        }
+    }
+    s.adv_holders.insert(hid, move h)
+}
+
+priv fn adv_data_changed(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    data_va: u64,
+    _reserved: u32,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_holder_add_ref(mut s, this_va)
+    let snap = adv_snapshot_sinks(mut s, hid)
+    let needs_data = false
+    for i in 0u64..snap.len() {
+        if (snap[i].flags & ADVF_NODATA) == 0u32 { needs_data = true }
+    }
+    if needs_data && com_method_va(data_va, 3u64).is_none() {
+        adv_release_snapshot(mut s, move snap)
+        let _ = adv_holder_release(mut s, this_va)
+        return E_POINTER
+    }
+    let hr = S_OK
+    for i in 0u64..snap.len() {
+        let sink = snap[i].sink_va
+        let flags = snap[i].flags
+        let cookie = snap[i].cookie
+        let sub_id = snap[i].sub_id
+        if com_method_va(sink, 3u64).is_none() {
+            hr = E_POINTER
+            break
+        }
+        let once = (flags & ADVF_ONLYONCE) != 0u32
+        if once && !adv_try_claim_once(mut s, hid, cookie, sub_id) { continue }
+        let fmt = clone_format(snap[i].format)
+        let med = if (flags & ADVF_NODATA) == 0u32 {
+            (try adv_request_medium(mut s, data_va, clone_format(fmt))).ok() ?? OleMedium.default()
+        } else {
+            OleMedium.default()
+        }
+        let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
+        let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
+        let notified = false
+        if tmp != 0u64 {
+            let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, fmt.tymed)
+            let med_va = tmp + FORMATETC_SIZE
+            let _ = write_medium(med_va, med)
+            notified = com_call_raw(mut s, sink, 3u64, tmp, med_va, 0u64, 0u64, 0u64, 0u64).is_some()
+            let _ = write_medium(med_va, med)
+            release_stg_medium_internal(mut s, med_va)
+            free_guest_obj(mut s, tmp)
+        }
+        if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+        if once {
+            if notified {
+                let _ = adv_remove_entry(mut s, hid, cookie, sub_id)
+            } else {
+                adv_clear_once(mut s, hid, cookie, sub_id)
+            }
+        }
+        if !notified {
+            hr = E_NOTIMPL
+            break
+        }
+    }
+    adv_release_snapshot(mut s, move snap)
+    let _ = adv_holder_release(mut s, this_va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// IEnumSTATDATA & IAdviseSink relay
+// ---------------------------------------------------------------------------
+
+priv fn adv_new_enum(
+    mut s: Ole32CoreState,
+    holder_va: u64,
+    move records: Vec<AdvSub>,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_adv_vtables(mut s) { return 0u64 }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, s.vtables.adv_enum)
+    let eid = alloc_obj_id(mut s)
+    s.adv_enums.insert(eid, AdvEnumRecord {
+        va, refs: 1u32, holder_va, records: move records, cursor: EnumCursor { pos: index, generation: 0u64 }
+    })
+    s.adv_enum_by_va.insert(va, eid)
+    va
+}
+
+priv fn adv_cache_enum(
+    mut s: Ole32CoreState,
+    formats: Vec<(OleFormat, u32, u32)>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let recs: Vec<AdvSub> = Vec.with_capacity(formats.len())
+    for item in formats {
+        recs.push(AdvSub {
+            sub_id: 0u32, format: move item.0, sink_va: 0u64, flags: item.1, cookie: item.2,
+            notifying_once: false, remote_source: 0u64, remote_cookie: 0u32, remote_relay_id: 0u32
+        })
+    }
+    adv_new_enum(mut s, 0u64, move recs, 0u64)
+}
+
+priv fn adv_enum_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IENUMSTATDATA {
+        let _ = adv_enum_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn adv_enum_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(e) = s.adv_enums.remove(eid) else { return 0u32 }
+    let next = e.refs + 1u32
+    e.refs = next
+    s.adv_enums.insert(eid, move e)
+    next
+}
+
+priv fn adv_enum_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(e) = s.adv_enums.remove(eid) else { return 0u32 }
+    if e.refs > 1u32 {
+        let rem = e.refs - 1u32
+        e.refs = rem
+        s.adv_enums.insert(eid, move e)
+        return rem
+    }
+    let _ = s.adv_enum_by_va.remove(this_va)
+    free_guest_obj(mut s, this_va)
+    adv_release_snapshot(mut s, move e.records)
+    if e.holder_va != 0u64 { com_release(mut s, e.holder_va) }
+    0u32
+}
+
+priv fn adv_enum_next(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    requested: u32,
+    out_va: u64,
+    fetched_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if fetched_va != 0u64 {
+        if !mem_writable(fetched_va, 4u64) { return E_POINTER }
+        let _ = guest_wr_u32(fetched_va, 0u32)
+    }
+    if requested != 0u32 && out_va == 0u64 { return E_POINTER }
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return E_POINTER }
+    let _ = adv_enum_add_ref(mut s, this_va)
+    let .Some(e) = s.adv_enums.remove(eid) else {
+        let _ = adv_enum_release(mut s, this_va)
+        return E_POINTER
+    }
+    let pair = cursor_reserve(e.cursor, requested, e.records.len())
+    e.cursor = pair.0
+    let range = pair.1
+    let slice: Vec<AdvSub> = Vec.with_capacity(range.count)
+    for i in range.start..(range.start + range.count) {
+        slice.push(clone_sub_shallow(e.records[i]))
+    }
+    s.adv_enums.insert(eid, move e)
+    let .Some(bytes) = checked_mul64(range.count, STATDATA_SIZE) else {
+        adv_enum_rollback(mut s, eid, range)
+        let _ = adv_enum_release(mut s, this_va)
+        return E_POINTER
+    }
+    if (bytes > 0u64 && !mem_writable(out_va, bytes)) || (fetched_va != 0u64 && !mem_writable(fetched_va, 4u64)) {
+        adv_enum_rollback(mut s, eid, range)
+        let _ = adv_enum_release(mut s, this_va)
+        return E_POINTER
+    }
+    let ptds: Vec<u64> = Vec.with_capacity(range.count)
+    let err_hr = S_OK
+    for i in 0u64..range.count {
+        let tlen = slice[i].format.target.len()
+        let ptd = 0u64
+        if tlen > 0u64 {
+            ptd = Ole32CoreHost.task_mem_alloc(tlen)
+            if ptd == 0u64 {
+                err_hr = E_OUTOFMEMORY
+                break
+            }
+            let _ = guest_write_bytes(ptd, slice[i].format.target.view_of())
+        }
+        ptds.push(ptd)
+    }
+    if err_hr != S_OK {
+        for p in ptds { if p != 0u64 { Ole32CoreHost.task_mem_free(p) } }
+        adv_enum_rollback(mut s, eid, range)
+        let _ = adv_enum_release(mut s, this_va)
+        return err_hr
+    }
+    for i in 0u64..range.count {
+        let dst = out_va + i * STATDATA_SIZE
+        let _ = guest_zero(dst, STATDATA_SIZE)
+        let f = slice[i].format
+        let _ = write_format_etc(dst, f.cf, ptds[i], f.aspect, f.index, f.tymed)
+        let _ = guest_wr_u32(dst + 32u64, slice[i].flags)
+        let sink = slice[i].sink_va
+        if sink != 0u64 { let _ = com_add_ref(mut s, sink) }
+        let _ = guest_wr_u64(dst + 40u64, sink)
+        let _ = guest_wr_u32(dst + 48u64, slice[i].cookie)
+    }
+    if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, range.count.to_u32()) }
+    let _ = adv_enum_release(mut s, this_va)
+    if range.count == requested.to_u64() { S_OK } else { S_FALSE }
+}
+
+priv fn adv_enum_rollback(mut s: Ole32CoreState, eid: u32, range: CursorReserve) {
+    if s.adv_enums.remove(eid) is .Some(e) {
+        e.cursor = cursor_rollback(e.cursor, range)
+        s.adv_enums.insert(eid, move e)
+    }
+}
+
+priv fn adv_enum_skip(mut s: Ole32CoreState, this_va: u64, requested: u32) -> i32 {
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.adv_enums.remove(eid) else { return E_INVALIDARG }
+    let len = e.records.len()
+    let pair = cursor_reserve(e.cursor, requested, len)
+    e.cursor = pair.0
+    s.adv_enums.insert(eid, move e)
+    if pair.1.start + pair.1.count == len { S_FALSE } else { S_OK }
+}
+
+priv fn adv_enum_reset(mut s: Ole32CoreState, this_va: u64) -> i32 {
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.adv_enums.remove(eid) else { return E_INVALIDARG }
+    e.cursor = cursor_reset(e.cursor)
+    s.adv_enums.insert(eid, move e)
+    S_OK
+}
+
+priv fn adv_enum_clone(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(eid) = s.adv_enum_by_va.lookup(this_va) else { return E_POINTER }
+    let .Some(e) = s.adv_enums.remove(eid) else { return E_POINTER }
+    let pos = e.cursor.pos
+    let holder_va = e.holder_va
+    let recs: Vec<AdvSub> = Vec.with_capacity(e.records.len())
+    for i in 0u64..e.records.len() { recs.push(clone_sub_shallow(e.records[i])) }
+    s.adv_enums.insert(eid, move e)
+    if holder_va != 0u64 { let _ = com_add_ref(mut s, holder_va) }
+    for i in 0u64..recs.len() {
+        if recs[i].sink_va != 0u64 { let _ = com_add_ref(mut s, recs[i].sink_va) }
+    }
+    let eva = adv_new_enum(mut s, holder_va, move recs, pos)
+    if eva == 0u64 {
+        if holder_va != 0u64 { com_release(mut s, holder_va) }
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, eva)
+    S_OK
+}
+
+priv fn adv_relay_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IADVISESINK {
+        let _ = adv_relay_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn adv_relay_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(rid) = s.adv_relay_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(r) = s.adv_relays.lookup(rid) else { return 0u32 }
+    let next = r.refs + 1u32
+    s.adv_relays.insert(rid, AdvRelayRecord { va: r.va, refs: next, holder_id: r.holder_id, sub_id: r.sub_id, cookie: r.cookie, active: r.active })
+    next
+}
+
+priv fn adv_relay_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rid) = s.adv_relay_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(r) = s.adv_relays.lookup(rid) else { return 0u32 }
+    if r.refs <= 1u32 {
+        let _ = s.adv_relays.remove(rid)
+        let _ = s.adv_relay_by_va.remove(this_va)
+        free_guest_obj(mut s, this_va)
+        return 0u32
+    }
+    let rem = r.refs - 1u32
+    s.adv_relays.insert(rid, AdvRelayRecord { va: r.va, refs: rem, holder_id: r.holder_id, sub_id: r.sub_id, cookie: r.cookie, active: r.active })
+    rem
+}
+
+priv fn adv_relay_deliver(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(rid) = s.adv_relay_by_va.lookup(this_va) else { return }
+    let .Some(r) = s.adv_relays.lookup(rid) else { return }
+    if !r.active { return }
+    let _ = adv_relay_add_ref(mut s, this_va)
+    let sink_va = 0u64
+    let flags = 0u32
+    if s.adv_holders.get_view(r.holder_id) is .Some(h) {
+        let idx = (r.cookie - 1u32).to_u64()
+        if idx < h.entries.len() {
+            if h.entries[idx] is .Some(sub) && sub.sub_id == r.sub_id {
+                sink_va = sub.sink_va
+                flags = sub.flags
+            }
+        }
+    }
+    if sink_va != 0u64 && com_method_va(sink_va, slot).is_some() {
+        let once = slot == 3u64 && (flags & ADVF_ONLYONCE) != 0u32
+        if !once || adv_try_claim_once(mut s, r.holder_id, r.cookie, r.sub_id) {
+            let _ = com_add_ref(mut s, sink_va)
+            let ok = com_call_raw(mut s, sink_va, slot, a1, a2, 0u64, 0u64, 0u64, 0u64).is_some()
+            com_release(mut s, sink_va)
+            if once {
+                if ok {
+                    let _ = adv_remove_entry(mut s, r.holder_id, r.cookie, r.sub_id)
+                } else {
+                    adv_clear_once(mut s, r.holder_id, r.cookie, r.sub_id)
+                }
+            }
+        }
+    }
+    let _ = adv_relay_release(mut s, this_va)
+}
+
+// ---------------------------------------------------------------------------
+// OleDraw / OleQueryCreateFromData / OleQueryLinkFromData / OleDuplicateData
+// ---------------------------------------------------------------------------
+
+pub fn ole_draw(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    aspect: u32,
+    hdc: u64,
+    bounds_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if obj_va == 0u64 { return E_INVALIDARG }
+    if com_method_va(obj_va, 0u64).is_none() { return DV_E_NOIVIEWOBJECT }
+    let r = com_qi_guid(mut s, obj_va, IID_IVIEWOBJECT)
+    if r.hr < 0i32 || r.ptr == 0u64 || com_method_va(r.ptr, 2u64).is_none() {
+        return DV_E_NOIVIEWOBJECT
+    }
+    let view = r.ptr
+    let .Some(draw_fn) = com_method_va(view, 3u64) else {
+        com_release(mut s, view)
+        return DV_E_NOIVIEWOBJECT
+    }
+    let out = if is_vthunk_va(draw_fn) {
+        let tid = ((draw_fn - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+        low_i32(dispatch_vthunk_args(
+            mut s, tid, view, aspect.to_u64(), 0xFFFF_FFFFu64, 0u64, 0u64, 0u64, hdc, bounds_va, 0u64, 0u64, 0u64,
+        ).rax)
+    } else {
+        match Ole32CoreHost.call_guest11(
+            draw_fn, view, aspect.to_u64(), 0xFFFF_FFFFu64, 0u64, 0u64, 0u64, hdc, bounds_va, 0u64, 0u64, 0u64,
+        ) {
+            .Some(v) => low_i32(v)
+            .None => E_NOTIMPL
+        }
+    }
+    com_release(mut s, view)
+    out
+}
+
+priv fn adv_enum_formats_scan(
+    mut s: Ole32CoreState,
+    data_va: u64,
+    mode_link: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if com_method_va(data_va, 8u64).is_none() { return E_POINTER }
+    let out_va = alloc_guest_obj(mut s, FORMATETC_SIZE + 8u64)
+    if out_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, data_va, 8u64, DATADIR_GET.to_u64(), out_va, 0u64, 0u64, 0u64, 0u64)
+    let enum_va = guest_rd_u64(out_va) ?? 0u64
+    if hr < 0i32 {
+        free_guest_obj(mut s, out_va)
+        return hr
+    }
+    if enum_va == 0u64 || com_method_va(enum_va, 2u64).is_none() || com_method_va(enum_va, 3u64).is_none() {
+        free_guest_obj(mut s, out_va)
+        return E_FAIL
+    }
+    let cf_emb = Ole32CoreHost.register_clipboard_format("Embedded Object")
+    let cf_src = Ole32CoreHost.register_clipboard_format("Embed Source")
+    let cf_fn = Ole32CoreHost.register_clipboard_format("FileName")
+    let cf_fnw = Ole32CoreHost.register_clipboard_format("FileNameW")
+    let cf_lnk = Ole32CoreHost.register_clipboard_format("Link Source")
+    let fmt_va = out_va + 8u64
+    let result = S_FALSE
+    for _ in 0u64..65536u64 {
+        let _ = guest_zero(fmt_va, FORMATETC_SIZE)
+        let nhr = com_call_hr(mut s, enum_va, 3u64, 1u64, fmt_va, 0u64, 0u64, 0u64, 0u64)
+        if nhr == S_FALSE {
+            com_release(mut s, enum_va)
+            free_guest_obj(mut s, out_va)
+            return result
+        }
+        if nhr != S_OK {
+            com_release(mut s, enum_va)
+            free_guest_obj(mut s, out_va)
+            return if nhr < 0i32 { nhr } else { E_FAIL }
+        }
+        let cf = guest_rd_u16(fmt_va) ?? 0u16
+        let ptd = guest_rd_u64(fmt_va + 8u64) ?? 0u64
+        let aspect = guest_rd_u32(fmt_va + 16u64) ?? 0u32
+        let index = (guest_rd_u32(fmt_va + 20u64) ?? 0u32).cast_signed()
+        let tymed = guest_rd_u32(fmt_va + 24u64) ?? 0u32
+        if ptd != 0u64 { Ole32CoreHost.task_mem_free(ptd) }
+        if mode_link {
+            let ok = cf != 0u16 && aspect == DVASPECT_CONTENT && index == -1i32
+                && ((cf == cf_lnk && (tymed & TYMED_ISTREAM) != 0u32)
+                    || (cf == cf_fnw && (tymed & TYMED_HGLOBAL) != 0u32)
+                    || (cf == cf_fn && (tymed & TYMED_HGLOBAL) != 0u32))
+            if ok {
+                com_release(mut s, enum_va)
+                free_guest_obj(mut s, out_va)
+                return S_OK
+            }
+        } else {
+            if cf != 0u16 && (cf == cf_emb || cf == cf_src || cf == cf_fn) {
+                com_release(mut s, enum_va)
+                free_guest_obj(mut s, out_va)
+                return S_OK
+            }
+            if cf == CF_METAFILEPICT || cf == CF_BITMAP || cf == CF_DIB {
+                result = OLE_S_STATIC
+            }
+        }
+    }
+    com_release(mut s, enum_va)
+    free_guest_obj(mut s, out_va)
+    E_FAIL
+}
+
+pub fn ole_query_create_from_data(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    adv_enum_formats_scan(mut s, data_va, false)
+}
+
+pub fn ole_query_link_from_data(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if data_va == 0u64 { return E_POINTER }
+    let cands: [(u16, u32); 3] = [
+        (Ole32CoreHost.register_clipboard_format("Link Source"), TYMED_ISTREAM),
+        (Ole32CoreHost.register_clipboard_format("FileNameW"), TYMED_HGLOBAL),
+        (Ole32CoreHost.register_clipboard_format("FileName"), TYMED_HGLOBAL),
+    ]
+    if com_method_va(data_va, 5u64).is_some() {
+        let fmt_va = alloc_guest_obj(mut s, FORMATETC_SIZE)
+        if fmt_va != 0u64 {
+            let implemented = false
+            for c in cands {
+                if c.0 == 0u16 { continue }
+                let _ = write_format_etc(fmt_va, c.0, 0u64, DVASPECT_CONTENT, -1i32, c.1)
+                let hr = com_call_hr(mut s, data_va, 5u64, fmt_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+                if hr == S_OK {
+                    free_guest_obj(mut s, fmt_va)
+                    return S_OK
+                }
+                if hr != E_NOTIMPL { implemented = true }
+            }
+            free_guest_obj(mut s, fmt_va)
+            if implemented { return S_FALSE }
+        }
+    }
+    if adv_enum_formats_scan(mut s, data_va, true) == S_OK { S_OK } else { S_FALSE }
+}
+
+pub fn ole_duplicate_data(
+    source: u64,
+    format: u16,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match format {
+        CF_BITMAP => return Ole32CoreHost.duplicate_bitmap(source)
+        CF_PALETTE => return Ole32CoreHost.duplicate_palette(source)
+        CF_METAFILEPICT => return Ole32CoreHost.copy_metafile(source)
+        CF_ENHMETAFILE => return Ole32CoreHost.copy_enh_metafile(source)
+        _ => {}
+    }
+    let size = Ole32CoreHost.global_size(source)
+    if size == 0u64 { return 0u64 }
+    let src = Ole32CoreHost.global_lock(source)
+    if src == 0u64 { return 0u64 }
+    let eff_flags = if flags == 0u32 { GMEM_MOVEABLE } else { flags }
+    let copy = Ole32CoreHost.global_alloc(eff_flags, size)
+    if copy == 0u64 {
+        Ole32CoreHost.global_unlock(source)
+        return 0u64
+    }
+    let dst = Ole32CoreHost.global_lock(copy)
+    if dst == 0u64 {
+        Ole32CoreHost.global_unlock(source)
+        let _ = Ole32CoreHost.global_free(copy)
+        return 0u64
+    }
+    let _ = guest_copy(dst, src, size)
+    Ole32CoreHost.global_unlock(copy)
+    Ole32CoreHost.global_unlock(source)
+    copy
+}

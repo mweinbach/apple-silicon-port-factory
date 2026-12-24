@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled host hook service (`Ole32CoreHost`) and DTOs for `win32_ole32_core`.
+// Defaults to `Ole32CoreHost.Unavailable` (strictly fail-closed, never fakes success).
+
+namespace win32_ole32_core
+
+/// Nominal HRESULT error wrapper (Blood `fails { ... }` requires nominal types).
+@derive(Copy, Eq, Show)
+pub struct HrErr {
+    pub code: i32
+}
+
+/// Nominal RPC exception status wrapper for `*_User{Size,Marshal,Unmarshal,Free}`.
+@derive(Copy, Eq, Show)
+pub struct RpcErr {
+    pub code: u32
+}
+
+/// COM apartment concurrency kind.
+@derive(Copy, Eq, Hash, Show)
+pub enum HostApartmentKind {
+    Sta
+    Mta
+}
+
+/// Unique identifier for the calling thread's active COM apartment.
+@derive(Copy, Eq, Hash, Show)
+pub struct HostApartmentId {
+    pub kind: HostApartmentKind
+    pub id: u64
+}
+
+/// Paired `(HRESULT, interface_va)` returned by WinRT activation factory lookups.
+@derive(Copy, Eq, Show)
+pub struct HostHrPtr {
+    pub hr: i32
+    pub ptr: u64
+}
+
+/// Result of converting UTF-16LE units to a single-byte/MBCS code page.
+@derive(Eq, Show)
+pub struct HostMbResult {
+    pub bytes: Vec<u8>
+    pub used_default: bool
+}
+
+/// Single Windows `ACCEL` entry (6-byte Win64 wire layout).
+@derive(Copy, Default, Eq, Show)
+pub struct HostAccel {
+    pub virt: u8 = 0u8
+    pub key: u16 = 0u16
+    pub cmd: u16 = 0u16
+}
+
+/// 2D integer dimension `(cx, cy)`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSize {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// Decoded top-down icon frame (BGRA color bytes + monochrome 1-bpp AND mask).
+@derive(Eq, Show)
+pub struct HostIconFrame {
+    pub width: u32
+    pub height: u32
+    pub colors: Vec<u8>
+    pub mask: Vec<u8>
+}
+
+/// Result of `ExtractAssociatedIconExW`.
+@derive(Eq, Show)
+pub struct HostAssocIcon {
+    pub hicon: u64
+    pub source_units: Vec<u16>
+    pub index: u32
+}
+
+/// Minimal `NdrGetUserMarshalInfo` snapshot needed for `SNB`/`STGMEDIUM` wire ops.
+@derive(Copy, Default, Eq, Show)
+pub struct HostNdrInfo {
+    /// Available byte window remaining from `buffer` (`0` if unbounded by RPC stub).
+    pub buf_size: u64 = 0u64
+    pub has_buf_size: bool = false
+    /// RPC stub `pfnAllocate` address.
+    pub alloc_fn: u64 = 0u64
+    /// RPC stub `pfnFree` address.
+    pub free_fn: u64 = 0u64
+    /// Checked `pStubMsg` base address (`0` if none).
+    pub stub_msg_va: u64 = 0u64
+}
+
+/// Result of `HBITMAP` user-marshal unmarshaling.
+@derive(Copy, Default, Eq, Show)
+pub struct HostUnmarshalHandle {
+    pub consumed: u64 = 0u64
+    pub handle: u64 = 0u64
+}
+
+/// Paired `(backing_token, istorage_va)` for a transient compound-file transfer.
+@derive(Copy, Default, Eq, Show)
+pub struct HostCompound {
+    pub backing: u64 = 0u64
+    pub storage_va: u64 = 0u64
+}
+
+/// Decoupled host hook service connecting `win32_ole32_core` to `port-runner`,
+/// `win32-com-shell`, `win32-kernel32`, `win32-user-gdi-advapi`, `win32-registry`,
+/// `combase`, `coml2`, and `rpcrt4` without cross-package cycles or global locks.
+///
+/// The default `Ole32CoreHost.Unavailable` layer fails closed for every external
+/// operation (never faking success or forging cross-package handles).
+pub service Ole32CoreHost default Ole32CoreHost.Unavailable {
+    // Guest memory validation & callback invocation
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_valid_callback(target: u64) -> bool
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn call_guest11(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+        a8: u64,
+        a9: u64,
+        a10: u64,
+    ) -> Option<u64>
+
+    // Cross-package allocators (CoTaskMem, BSTR, SAFEARRAY, HGLOBAL)
+    fn task_mem_alloc(bytes: u64) -> u64
+    fn task_mem_free(ptr: u64)
+    fn task_mem_owns(ptr: u64) -> Option<bool>
+    fn task_mem_extent(ptr: u64) -> Option<u64>
+    fn bstr_byte_len(bstr: u64) -> Option<u32>
+    fn bstr_alloc_byte_len(src_va: u64, byte_len: u32) -> u64
+    fn bstr_free(bstr: u64)
+    fn safearray_copy(psa: u64) -> HostHrPtr
+    fn safearray_destroy(psa: u64) -> i32
+    fn global_alloc(flags: u32, bytes: u64) -> u64
+    fn global_realloc(h: u64, bytes: u64, flags: u32) -> u64
+    fn global_free(h: u64) -> u64
+    fn global_lock(h: u64) -> u64
+    fn global_unlock(h: u64)
+    fn global_size(h: u64) -> u64
+    fn is_global_handle(h: u64) -> bool
+
+    // COM runtime, activation, WinRT, registry, FTM, streams & storage
+    fn co_initialize_ex(reserved: u64, co_init: u32) -> i32
+    fn co_uninitialize()
+    fn is_ole_initialized() -> bool
+    fn current_apartment_id() -> Option<HostApartmentId>
+    fn co_create_instance(clsid: port_bytes.Guid, outer: u64, ctx: u32, iid: port_bytes.Guid) -> HostHrPtr
+    fn co_lock_object_external(punk: u64, lock: bool, last_unlock_releases: bool) -> i32
+    fn resolve_activation_filter(source: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails { HrErr }
+    fn reg_read_hkcr_default(subkey: str) -> Option<str>
+    fn ro_read_hstring(hstr: u64) -> Option<str>
+    fn ro_get_activation_factory(class_name: str, hstr: u64, iid: port_bytes.Guid) -> Option<HostHrPtr>
+    fn ole_tls_refresh()
+    fn get_hglobal_from_stream(pstm: u64) -> Option<HostHrPtr>
+    fn create_stream_on_hglobal(hglobal: u64, delete_on_release: bool) -> HostHrPtr
+    fn release_stg_medium(medium_va: u64) -> bool
+    fn ftm_class(dest_ctx: u32, dest_data: u64, mshlflags: u32) -> port_bytes.Guid fails { HrErr }
+    fn ftm_size(dest_ctx: u32, dest_data: u64, mshlflags: u32) -> u32 fails { HrErr }
+    fn ftm_marshal(pstm: u64, iid: port_bytes.Guid, pv: u64, dest_ctx: u32, dest_data: u64, mshlflags: u32) -> i32
+    fn ftm_unmarshal(pstm: u64, iid: port_bytes.Guid) -> HostHrPtr
+    fn ftm_release(pstm: u64) -> i32
+    fn ole_create_default_handler(clsid: port_bytes.Guid, outer: u64, iid: port_bytes.Guid) -> HostHrPtr
+    fn ole_storage_activate(source: u32, storage: u64, clsid: port_bytes.Guid, iid: port_bytes.Guid, site: u64, create: bool) -> HostHrPtr
+    fn ole_storage_load_from(source: u32, storage: u64, iid: port_bytes.Guid, site: u64) -> HostHrPtr
+    fn create_file_moniker(path_va: u64) -> HostHrPtr
+    fn bind_moniker(moniker: u64, opt: u32, iid: port_bytes.Guid) -> HostHrPtr
+    fn get_class_file(path_va: u64) -> port_bytes.Guid fails { HrErr }
+    fn ole_reg_get_user_type(clsid: port_bytes.Guid, form: u32) -> Option<str>
+    fn package_on_file_drop(path_va: u64) -> bool
+    fn write_fmt_user_type_stg(storage: u64, cf: u16, user_type_va: u64) -> i32
+    fn read_class_stg(storage: u64) -> Option<port_bytes.Guid>
+    fn write_class_stg(storage: u64, clsid: port_bytes.Guid) -> Option<i32>
+    fn read_class_stm(stream: u64) -> Option<port_bytes.Guid>
+    fn write_class_stm(stream: u64, clsid: port_bytes.Guid) -> Option<i32>
+    fn storage_new_compound() -> HostCompound fails { HrErr }
+    fn storage_finish_compound(backing: u64, storage_va: u64) -> Vec<u8> fails { HrErr }
+    fn storage_serialize(storage_va: u64) -> Vec<u8> fails { HrErr }
+    fn storage_deserialize(bytes: [u8]) -> u64 fails { HrErr }
+    fn storage_transfer_compound(src_va: u64, dst_va: u64) -> i32
+
+    // Loader & monotonic clock
+    fn has_loader() -> bool
+    fn load_library_ex(name_va: u64, name: str, flags: u32) -> u64
+    fn free_library(module: u64) -> bool
+    fn get_proc_address(module: u64, name: str) -> u64
+    fn is_module_live(module: u64) -> bool
+    fn is_builtin_module(module: u64) -> bool
+    fn is_guest_pe_code(target: u64, module: u64) -> bool
+    fn monotonic_ms() -> u64
+    fn now_filetime() -> u64
+
+    // Codepage & path helpers
+    fn are_file_apis_ansi() -> bool
+    fn mb_to_wide(cp: u32, bytes: [u8]) -> Option<Vec<u16>>
+    fn wide_to_mb(cp: u32, units: [u16]) -> Option<HostMbResult>
+    fn abs_path(path: str) -> str
+
+    // User32 clipboard, windows, menus, accelerators & hooks
+    fn register_clipboard_format(name: str) -> u16
+    fn get_clipboard_format_name(cf: u16) -> Option<str>
+    fn open_clipboard(hwnd: u64) -> bool
+    fn close_clipboard() -> bool
+    fn empty_clipboard() -> bool
+    fn set_clipboard_data(cf: u32, handle: u64) -> u64
+    fn get_clipboard_data(cf: u32) -> u64
+    fn is_clipboard_format_available(cf: u32) -> bool
+    fn enum_clipboard_formats(prev: u32) -> u32
+    fn get_clipboard_owner() -> u64
+    fn get_clipboard_sequence_number() -> u32
+    fn ensure_clipboard_owner_window(wndproc_va: u64) -> u64
+    fn window_exists(hwnd: u64) -> bool
+    fn window_thread_id(hwnd: u64) -> u64
+    fn destroy_window(hwnd: u64)
+    fn def_window_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn get_prop(hwnd: u64, name: str) -> u64
+    fn set_prop(hwnd: u64, name: str, val: u64) -> bool
+    fn remove_prop(hwnd: u64, name: str) -> u64
+    fn copy_accelerator_table(haccel: u64) -> Option<Vec<HostAccel>>
+    fn get_key_state(vk: i32) -> i16
+    fn is_menu(hmenu: u64) -> bool
+    fn get_menu_item_count(hmenu: u64) -> i32
+    fn get_sub_menu(hmenu: u64, pos: i32) -> u64
+    fn get_menu_state(hmenu: u64, id: u32, flags: u32) -> u32
+    fn set_windows_hook(hook_type: i32, proc_va: u64, tid: u32) -> u64
+    fn unhook_windows_hook(hhook: u64) -> bool
+    fn call_next_hook(code: i32, wp: u64, lp: u64) -> u64
+    fn send_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool
+
+    // GDI, icon, shell & system metrics
+    fn get_system_metrics(index: i32) -> i32
+    fn get_icon_title_logfont() -> Option<Vec<u8>>
+    fn icon_frame(hicon: u64) -> Option<HostIconFrame>
+    fn icon_only_valid(hicon: u64) -> bool
+    fn measure_icon_label(logfont92: [u8], text_units: [u16]) -> Option<HostSize>
+    fn desktop_dpi() -> HostSize
+    fn icon_group_index(path: str, neg_id: i32) -> Option<i32>
+    fn extract_icon(path: str, index: i32) -> u64
+    fn extract_associated_icon(path: str) -> Option<HostAssocIcon>
+    fn destroy_icon(hicon: u64)
+    fn get_object_type(h: u64) -> u32
+    fn delete_gdi_object(h: u64) -> bool
+    fn duplicate_bitmap(hbm: u64) -> u64
+    fn duplicate_palette(hpal: u64) -> u64
+    fn copy_metafile(hmf: u64) -> u64
+    fn copy_enh_metafile(hemf: u64) -> u64
+    fn metafile_bits(hmf: u64) -> Option<Vec<u8>>
+    fn enh_metafile_bits(hemf: u64) -> Option<Vec<u8>>
+    fn set_metafile_bits(bits: [u8]) -> u64
+    fn set_enh_metafile_bits(bits: [u8]) -> u64
+    fn delete_metafile(hmf: u64) -> bool
+    fn delete_enh_metafile(hemf: u64) -> bool
+    fn bitmap_to_dib(hbm: u64) -> Option<Vec<u8>>
+    fn dib_to_bitmap(dib: [u8], pixels_off: u64) -> u64
+    fn draw_dib(
+        hdc: u64,
+        dst_l: i32,
+        dst_t: i32,
+        dst_w: i32,
+        dst_h: i32,
+        dib: [u8],
+        pixels_off: u64,
+        src_w: i32,
+        src_h: i32,
+    ) -> bool
+    fn draw_wmf(
+        hdc: u64,
+        dst_l: i32,
+        dst_t: i32,
+        dst_w: i32,
+        dst_h: i32,
+        mode: i32,
+        ext_x: i32,
+        ext_y: i32,
+        bits: [u8],
+    ) -> bool
+    fn bitmap_user_size(flags: u32, hbm: u64) -> u64 fails { RpcErr }
+    fn bitmap_user_marshal(flags: u32, buf_va: u64, limit: u64, hbm: u64) -> u64 fails { RpcErr }
+    fn bitmap_user_unmarshal(flags: u32, buf_va: u64, limit: u64) -> HostUnmarshalHandle fails { RpcErr }
+    fn bitmap_user_free(flags: u32, hbm: u64) fails { RpcErr }
+
+    // NDR user-marshal & interface wire hooks
+    fn ndr_user_marshal_info(flags_va: u64) -> Option<HostNdrInfo>
+    fn is_builtin_task_alloc(target: u64) -> bool
+    fn is_builtin_task_free(target: u64) -> bool
+    fn wdtp_prepare_interface(flags_va: u64, punk: u64, iid: port_bytes.Guid) fails { RpcErr }
+    fn wdtp_marshal_interface(flags_va: u64, punk: u64, iid: port_bytes.Guid, out_buf_va: u64) fails { RpcErr }
+    fn wdtp_unmarshal_interface(flags_va: u64, in_buf_va: u64, iid: port_bytes.Guid) -> u64 fails { RpcErr }
+}
+
+/// Honest fail-closed default `Ole32CoreHost` layer when no runner layer is wired.
+pub layer Ole32CoreHost.Unavailable: Ole32CoreHost {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn call_guest(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        .None
+    }
+    fn call_guest11(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64, _a9: u64, _a10: u64) -> Option<u64> {
+        .None
+    }
+
+    fn task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn task_mem_free(_ptr: u64) {}
+    fn task_mem_owns(_ptr: u64) -> Option<bool> { .None }
+    fn task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn bstr_byte_len(_bstr: u64) -> Option<u32> { .None }
+    fn bstr_alloc_byte_len(_src_va: u64, _byte_len: u32) -> u64 { 0u64 }
+    fn bstr_free(_bstr: u64) {}
+    fn safearray_copy(_psa: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn safearray_destroy(_psa: u64) -> i32 { E_NOTIMPL }
+    fn global_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
+    fn global_realloc(_h: u64, _bytes: u64, _flags: u32) -> u64 { 0u64 }
+    fn global_free(h: u64) -> u64 { h }
+    fn global_lock(_h: u64) -> u64 { 0u64 }
+    fn global_unlock(_h: u64) {}
+    fn global_size(_h: u64) -> u64 { 0u64 }
+    fn is_global_handle(_h: u64) -> bool { false }
+
+    fn co_initialize_ex(_reserved: u64, _co_init: u32) -> i32 { E_NOTIMPL }
+    fn co_uninitialize() {}
+    fn is_ole_initialized() -> bool { false }
+    fn current_apartment_id() -> Option<HostApartmentId> { .None }
+    fn co_create_instance(_clsid: port_bytes.Guid, _outer: u64, _ctx: u32, _iid: port_bytes.Guid) -> HostHrPtr {
+        HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 }
+    }
+    fn co_lock_object_external(punk: u64, _lock: bool, _last: bool) -> i32 {
+        if punk == 0u64 { E_INVALIDARG } else { E_NOTIMPL }
+    }
+    fn resolve_activation_filter(_source: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails { HrErr } {
+        clsid
+    }
+    fn reg_read_hkcr_default(_subkey: str) -> Option<str> { .None }
+    fn ro_read_hstring(_hstr: u64) -> Option<str> { .None }
+    fn ro_get_activation_factory(_class_name: str, _hstr: u64, _iid: port_bytes.Guid) -> Option<HostHrPtr> {
+        .None
+    }
+    fn ole_tls_refresh() {}
+    fn get_hglobal_from_stream(_pstm: u64) -> Option<HostHrPtr> { .None }
+    fn create_stream_on_hglobal(_hglobal: u64, _delete_on_release: bool) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn release_stg_medium(_medium_va: u64) -> bool { false }
+    fn ftm_class(_dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> port_bytes.Guid fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn ftm_size(_dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> u32 fails { HrErr } {
+        fail HrErr { code: E_NOTIMPL }
+    }
+    fn ftm_marshal(_pstm: u64, _iid: port_bytes.Guid, _pv: u64, _dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> i32 {
+        E_NOTIMPL
+    }
+    fn ftm_unmarshal(_pstm: u64, _iid: port_bytes.Guid) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn ftm_release(_pstm: u64) -> i32 { E_NOTIMPL }
+    fn ole_create_default_handler(_clsid: port_bytes.Guid, _outer: u64, _iid: port_bytes.Guid) -> HostHrPtr {
+        HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 }
+    }
+    fn ole_storage_activate(_source: u32, _storage: u64, _clsid: port_bytes.Guid, _iid: port_bytes.Guid, _site: u64, _create: bool) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn ole_storage_load_from(_source: u32, _storage: u64, _iid: port_bytes.Guid, _site: u64) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn create_file_moniker(_path_va: u64) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn bind_moniker(_moniker: u64, _opt: u32, _iid: port_bytes.Guid) -> HostHrPtr {
+        HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 }
+    }
+    fn get_class_file(_path_va: u64) -> port_bytes.Guid fails { HrErr } {
+        fail HrErr { code: MK_E_INVALIDEXTENSION }
+    }
+    fn ole_reg_get_user_type(_clsid: port_bytes.Guid, _form: u32) -> Option<str> { .None }
+    fn package_on_file_drop(_path_va: u64) -> bool { false }
+    fn write_fmt_user_type_stg(_storage: u64, _cf: u16, _user_type_va: u64) -> i32 { E_NOTIMPL }
+    fn read_class_stg(_storage: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stg(_storage: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn read_class_stm(_stream: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stm(_stream: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn storage_new_compound() -> HostCompound fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_finish_compound(_backing: u64, _storage_va: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_serialize(_storage_va: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_deserialize(_bytes: [u8]) -> u64 fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_transfer_compound(_src_va: u64, _dst_va: u64) -> i32 { E_NOTIMPL }
+
+    fn has_loader() -> bool { false }
+    fn load_library_ex(_name_va: u64, _name: str, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_module: u64) -> bool { false }
+    fn get_proc_address(_module: u64, _name: str) -> u64 { 0u64 }
+    fn is_module_live(_module: u64) -> bool { false }
+    fn is_builtin_module(_module: u64) -> bool { true }
+    fn is_guest_pe_code(_target: u64, _module: u64) -> bool { false }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn now_filetime() -> u64 { 0u64 }
+
+    fn are_file_apis_ansi() -> bool { true }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<HostMbResult> { .None }
+    fn abs_path(path: str) -> str { path.clone() }
+
+    fn register_clipboard_format(_name: str) -> u16 { 0u16 }
+    fn get_clipboard_format_name(_cf: u16) -> Option<str> { .None }
+    fn open_clipboard(_hwnd: u64) -> bool { false }
+    fn close_clipboard() -> bool { false }
+    fn empty_clipboard() -> bool { false }
+    fn set_clipboard_data(_cf: u32, _handle: u64) -> u64 { 0u64 }
+    fn get_clipboard_data(_cf: u32) -> u64 { 0u64 }
+    fn is_clipboard_format_available(_cf: u32) -> bool { false }
+    fn enum_clipboard_formats(_prev: u32) -> u32 { 0u32 }
+    fn get_clipboard_owner() -> u64 { 0u64 }
+    fn get_clipboard_sequence_number() -> u32 { 0u32 }
+    fn ensure_clipboard_owner_window(_wndproc_va: u64) -> u64 { 0u64 }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_thread_id(_hwnd: u64) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) {}
+    fn def_window_proc(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn get_prop(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop(_hwnd: u64, _name: str, _val: u64) -> bool { false }
+    fn remove_prop(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn copy_accelerator_table(_haccel: u64) -> Option<Vec<HostAccel>> { .None }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn is_menu(_hmenu: u64) -> bool { false }
+    fn get_menu_item_count(_hmenu: u64) -> i32 { -1i32 }
+    fn get_sub_menu(_hmenu: u64, _pos: i32) -> u64 { 0u64 }
+    fn get_menu_state(_hmenu: u64, _id: u32, _flags: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn set_windows_hook(_hook_type: i32, _proc_va: u64, _tid: u32) -> u64 { 0u64 }
+    fn unhook_windows_hook(_hhook: u64) -> bool { false }
+    fn call_next_hook(_code: i32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> u64 { 0u64 }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool { false }
+
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_icon_title_logfont() -> Option<Vec<u8>> { .None }
+    fn icon_frame(_hicon: u64) -> Option<HostIconFrame> { .None }
+    fn icon_only_valid(_hicon: u64) -> bool { false }
+    fn measure_icon_label(_logfont92: [u8], _text_units: [u16]) -> Option<HostSize> { .None }
+    fn desktop_dpi() -> HostSize { HostSize { cx: 0i32, cy: 0i32 } }
+    fn icon_group_index(_path: str, _neg_id: i32) -> Option<i32> { .None }
+    fn extract_icon(_path: str, _index: i32) -> u64 { 0u64 }
+    fn extract_associated_icon(_path: str) -> Option<HostAssocIcon> { .None }
+    fn destroy_icon(_hicon: u64) {}
+    fn get_object_type(_h: u64) -> u32 { 0u32 }
+    fn delete_gdi_object(_h: u64) -> bool { false }
+    fn duplicate_bitmap(_hbm: u64) -> u64 { 0u64 }
+    fn duplicate_palette(_hpal: u64) -> u64 { 0u64 }
+    fn copy_metafile(_hmf: u64) -> u64 { 0u64 }
+    fn copy_enh_metafile(_hemf: u64) -> u64 { 0u64 }
+    fn metafile_bits(_hmf: u64) -> Option<Vec<u8>> { .None }
+    fn enh_metafile_bits(_hemf: u64) -> Option<Vec<u8>> { .None }
+    fn set_metafile_bits(_bits: [u8]) -> u64 { 0u64 }
+    fn set_enh_metafile_bits(_bits: [u8]) -> u64 { 0u64 }
+    fn delete_metafile(_hmf: u64) -> bool { false }
+    fn delete_enh_metafile(_hemf: u64) -> bool { false }
+    fn bitmap_to_dib(_hbm: u64) -> Option<Vec<u8>> { .None }
+    fn dib_to_bitmap(_dib: [u8], _pixels_off: u64) -> u64 { 0u64 }
+    fn draw_dib(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _dib: [u8], _off: u64, _sw: i32, _sh: i32) -> bool {
+        false
+    }
+    fn draw_wmf(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _mode: i32, _ex: i32, _ey: i32, _bits: [u8]) -> bool {
+        false
+    }
+    fn bitmap_user_size(_flags: u32, _hbm: u64) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_marshal(_flags: u32, _buf_va: u64, _limit: u64, _hbm: u64) -> u64 fails { RpcErr } {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    fn bitmap_user_unmarshal(_flags: u32, _buf_va: u64, _limit: u64) -> HostUnmarshalHandle fails { RpcErr } {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    fn bitmap_user_free(_flags: u32, _hbm: u64) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+
+    fn ndr_user_marshal_info(_flags_va: u64) -> Option<HostNdrInfo> { .None }
+    fn is_builtin_task_alloc(_target: u64) -> bool { false }
+    fn is_builtin_task_free(_target: u64) -> bool { false }
+    fn wdtp_prepare_interface(_flags_va: u64, _punk: u64, _iid: port_bytes.Guid) fails { RpcErr } {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    fn wdtp_marshal_interface(_flags_va: u64, _punk: u64, _iid: port_bytes.Guid, _out_buf_va: u64) fails { RpcErr } {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    fn wdtp_unmarshal_interface(_flags_va: u64, _in_buf_va: u64, _iid: port_bytes.Guid) -> u64 fails { RpcErr } {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+}

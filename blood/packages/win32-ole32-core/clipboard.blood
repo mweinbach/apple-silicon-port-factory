@@ -1,0 +1,1162 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/clipboard.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/clipboard.c
+// (Copyright 1999 Noel Borthwick, 2000 Abey George) and tests/clipboard.c
+// (Copyright 2006 Kevin Koltzau).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local OLE clipboard: `OleSetClipboard`, `OleGetClipboard`,
+/// `OleIsCurrentClipboard`, `OleFlushClipboard`, read-only snapshot `IDataObject`,
+/// `IEnumFORMATETC`, `Ole Private Data` codec, and owner window proc.
+namespace win32_ole32_core
+
+priv const CLIP_WM_RENDERFORMAT: u32 = 0x0305u32
+priv const CLIP_WM_RENDERALLFORMATS: u32 = 0x0306u32
+priv const CLIP_WM_DESTROYCLIPBOARD: u32 = 0x0307u32
+priv const CLIP_WM_NCDESTROY: u32 = 0x0082u32
+priv const CLIP_FLAT_MEDIA: u32 = TYMED_HGLOBAL | TYMED_ISTREAM
+priv const CLIP_BYTE_MEDIA: u32 = CLIP_FLAT_MEDIA | TYMED_ISTORAGE
+priv const CLIP_META_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const CLIP_HDR_SIZE: u64 = 24u64
+priv const CLIP_ENTRY_SIZE: u64 = 48u64
+
+/// Per-apartment clipboard publisher state (keyed by TID in `Ole32CoreState.clip_threads`).
+@derive(Eq, Show)
+pub struct ClipThreadState {
+    pub owner_hwnd: u64
+    pub source_window: u64
+    pub source_obj_va: u64
+    pub source_gen: u64
+    pub source_formats: Vec<OleFormat>
+    pub mutating: bool
+    pub getting_data: bool
+}
+
+/// Owned read-only `IDataObject` clipboard snapshot COM object.
+@derive(Copy, Eq, Show)
+pub struct ClipSnapRecord {
+    pub va: u64
+    pub refs: u32
+    pub cached_data_va: u64
+    pub apartment_tid: u64
+}
+
+/// Owned `IEnumFORMATETC` COM object.
+@derive(Eq, Show)
+pub struct ClipEnumRecord {
+    pub va: u64
+    pub refs: u32
+    pub formats: Vec<OleFormat>
+    pub cursor: EnumCursor
+}
+
+priv fn default_clip_thread() -> ClipThreadState {
+    ClipThreadState {
+        owner_hwnd: 0u64, source_window: 0u64, source_obj_va: 0u64, source_gen: 0u64,
+        source_formats: Vec.new(), mutating: false, getting_data: false
+    }
+}
+
+priv fn clip_is_global_format(cf: u16) -> bool {
+    if cf == 1u16 || cf == 0x81u16 { return true }
+    if cf >= 4u16 && cf <= 8u16 { return true }
+    if cf >= 10u16 && cf <= 13u16 { return true }
+    if cf >= 15u16 && cf <= 17u16 { return true }
+    cf >= 0xC000u16
+}
+
+priv fn clip_supported_media(cf: u16) -> u32 {
+    if clip_is_global_format(cf) { return CLIP_BYTE_MEDIA }
+    if cf == 2u16 || cf == 9u16 || cf == 0x82u16 { return TYMED_GDI }
+    if cf == 3u16 || cf == 0x83u16 { return TYMED_MFPICT }
+    0u32
+}
+
+priv fn read_global_bytes(handle: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let size = Ole32CoreHost.global_size(handle)
+    if size == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let src = Ole32CoreHost.global_lock(handle)
+    if src == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let buf = guest_read_vec(src, size)
+    Ole32CoreHost.global_unlock(handle)
+    let .Some(v) = move buf else { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    move v
+}
+
+priv fn write_global_bytes(handle: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if Ole32CoreHost.global_size(handle) < bytes.len() { fail HrErr { code: E_FAIL } }
+    let dst = Ole32CoreHost.global_lock(handle)
+    if dst == 0u64 { fail HrErr { code: E_FAIL } }
+    let ok = guest_write_bytes(dst, bytes)
+    Ole32CoreHost.global_unlock(handle)
+    if !ok { fail HrErr { code: E_FAIL } }
+}
+
+priv fn alloc_global_bytes(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if bytes.len() == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let h = Ole32CoreHost.global_alloc(GMEM_DDESHARE | GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())
+    if h == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    if (try write_global_bytes(h, bytes)) is .Err(HrErr { code: hr }) {
+        let _ = Ole32CoreHost.global_free(h)
+        fail HrErr { code: hr }
+    }
+    h
+}
+
+priv fn clip_publish(cf: u32, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let h = alloc_global_bytes(bytes)?
+    if Ole32CoreHost.set_clipboard_data(cf, h) == 0u64 {
+        let _ = Ole32CoreHost.global_free(h)
+        fail HrErr { code: CLIPBRD_E_CANT_SET }
+    }
+}
+
+priv fn clip_encode_formats(formats: [OleFormat]) -> Vec<u8> {
+    let out = zero_vec(CLIP_HDR_SIZE + CLIP_ENTRY_SIZE * (formats.len() + 1u64))
+    put_u32_vec(mut out, 8u64, 1u32)
+    put_u32_vec(mut out, 12u64, formats.len().to_u32())
+    let seen: Set<u16> = Set.new()
+    for i in 0u64..formats.len() {
+        let p = CLIP_HDR_SIZE + i * CLIP_ENTRY_SIZE
+        let fmt = formats[i]
+        put_u16_vec(mut out, p, fmt.cf)
+        if fmt.target.len() > 0u64 {
+            let off = out.len()
+            put_u64_vec(mut out, p + 8u64, off)
+            push_slice_vec(mut out, fmt.target.view_of())
+        }
+        put_u32_vec(mut out, p + 16u64, fmt.aspect)
+        put_u32_vec(mut out, p + 20u64, fmt.index.cast_unsigned())
+        put_u32_vec(mut out, p + 24u64, fmt.tymed)
+        out[p + 32u64] = if seen.insert(fmt.cf) { 1u8 } else { 0u8 }
+    }
+    for _ in 0u64..CLIP_ENTRY_SIZE { out.push(0u8) }
+    put_u32_vec(mut out, 4u64, out.len().to_u32())
+    move out
+}
+
+priv fn clip_decode_formats(data: [u8]) -> Option<Vec<OleFormat>> {
+    if data.len() < CLIP_HDR_SIZE { return .None }
+    let size = le_u32(data, 4u64).to_u64()
+    if size > data.len() || size > CLIP_META_LIMIT { return .None }
+    let count = le_u32(data, 12u64).to_u64()
+    if count > 65535u64 { return .None }
+    let end = CLIP_HDR_SIZE + count * CLIP_ENTRY_SIZE
+    if end > size { return .None }
+    let raw = copy_vec_u8(data)
+    let out: Vec<OleFormat> = Vec.with_capacity(count)
+    let target_bytes = 0u64
+    for i in 0u64..count {
+        let p = CLIP_HDR_SIZE + i * CLIP_ENTRY_SIZE
+        let off = le_u64(data, p + 8u64)
+        let target: Vec<u8> = if off == 0u64 {
+            Vec.new()
+        } else {
+            if off < end || off + 4u64 > size { return .None }
+            let len = le_u32(data, off).to_u64()
+            let .Some(tend) = checked_add64(off, len) else { return .None }
+            if tend > size { return .None }
+            target_bytes += len
+            let t = raw.slice(off, tend)
+            if target_bytes > CLIP_META_LIMIT || !valid_target_device(t.view_of()) { return .None }
+            move t
+        }
+        out.push(OleFormat {
+            cf: le_u16(data, p)
+            target: move target
+            aspect: le_u32(data, p + 16u64)
+            index: le_u32(data, p + 20u64).cast_signed()
+            tymed: le_u32(data, p + 24u64)
+        })
+    }
+    .Some(move out)
+}
+
+priv fn ensure_clip_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.clip_snap == 0u64 {
+        let slots: [u32; 12] = [
+            VT_CLIP_SNAP_QI, VT_CLIP_SNAP_ADDREF, VT_CLIP_SNAP_RELEASE,
+            VT_CLIP_SNAP_GET_DATA, VT_CLIP_SNAP_GET_HERE, VT_CLIP_SNAP_QUERY,
+            VT_CLIP_SNAP_CANONICAL, VT_CLIP_SNAP_SET_DATA, VT_CLIP_SNAP_ENUM,
+            VT_CLIP_SNAP_DADVISE, VT_CLIP_SNAP_DUNADVISE, VT_CLIP_SNAP_ENUM_DADVISE,
+        ]
+        s.vtables.clip_snap = alloc_vtable(mut s, slots)
+    }
+    if s.vtables.clip_enum == 0u64 {
+        let slots: [u32; 7] = [
+            VT_CLIP_ENUM_QI, VT_CLIP_ENUM_ADDREF, VT_CLIP_ENUM_RELEASE,
+            VT_CLIP_ENUM_NEXT, VT_CLIP_ENUM_SKIP, VT_CLIP_ENUM_RESET, VT_CLIP_ENUM_CLONE,
+        ]
+        s.vtables.clip_enum = alloc_vtable(mut s, slots)
+    }
+    s.vtables.clip_snap != 0u64 && s.vtables.clip_enum != 0u64
+}
+
+priv fn clip_replace_source(
+    mut s: Ole32CoreState,
+    tid: u64,
+    win: u64,
+    obj: u64,
+    move fmts: Vec<OleFormat>,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
+    let old_win = ts.source_window
+    let old_obj = ts.source_obj_va
+    ts.source_window = win
+    ts.source_obj_va = obj
+    ts.source_gen = ts.source_gen + 1u64
+    ts.source_formats = move fmts
+    s.clip_threads.insert(tid, move ts)
+    if obj != 0u64 {
+        s.clip_current_window = win
+        s.clip_current_object = obj
+    } else if old_obj != 0u64 && s.clip_current_window == old_win {
+        s.clip_current_window = 0u64
+        s.clip_current_object = 0u64
+    }
+    if old_obj != 0u64 { com_release(mut s, old_obj) }
+}
+
+priv fn clip_active_source_obj(mut s: Ole32CoreState, tid: u64) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let info: Option<(u64, u64, u64)> = match s.clip_threads.get_view(tid) {
+        .Some(ts) => if ts.source_obj_va != 0u64 { .Some((ts.source_window, ts.source_obj_va, ts.source_gen)) } else { .None }
+        .None => .None
+    }
+    let .Some(pair) = info else { return .None }
+    if Ole32CoreHost.get_clipboard_owner() != pair.0 {
+        clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
+        return .None
+    }
+    .Some(pair)
+}
+
+priv fn clip_is_busy(s: Ole32CoreState, tid: u64) -> bool {
+    match s.clip_threads.get_view(tid) {
+        .Some(ts) => ts.getting_data || ts.mutating
+        .None => false
+    }
+}
+
+priv fn clip_set_mutating(mut s: Ole32CoreState, tid: u64, val: bool) {
+    let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
+    ts.mutating = val
+    s.clip_threads.insert(tid, move ts)
+}
+
+priv fn clip_set_getting(mut s: Ole32CoreState, tid: u64, val: bool) {
+    let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
+    ts.getting_data = val
+    s.clip_threads.insert(tid, move ts)
+}
+
+priv fn clip_read_stream_all(mut s: Ole32CoreState, stm: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if com_method_va(stm, 3u64).is_none() || com_method_va(stm, 5u64).is_none() { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let tmp = alloc_guest_obj(mut s, 8208u64)
+    if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    let hr = com_call_hr(mut s, stm, 5u64, 0u64, 2u64, tmp, 0u64, 0u64, 0u64)
+    let size = guest_rd_u64(tmp) ?? 0u64
+    if hr < 0i32 || size == 0u64 || size > std.u32.MAX.to_u64() {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: if hr < 0i32 { hr } else { CLIPBRD_E_BAD_DATA } }
+    }
+    let hr0 = com_call_hr(mut s, stm, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if hr0 < 0i32 {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: hr0 }
+    }
+    let out: Vec<u8> = Vec.new()
+    let chunk_va = tmp + 16u64
+    while out.len() < size {
+        let rem = size - out.len()
+        let count = if rem < 8192u64 { rem.to_u32() } else { 8192u32 }
+        let _ = guest_wr_u32(tmp, 0u32)
+        let rhr = com_call_hr(mut s, stm, 3u64, chunk_va, count.to_u64(), tmp, 0u64, 0u64, 0u64)
+        let got = guest_rd_u32(tmp) ?? 0u32
+        if rhr < 0i32 || got == 0u32 || got > count {
+            free_guest_obj(mut s, tmp)
+            fail HrErr { code: if rhr < 0i32 { rhr } else { CLIPBRD_E_BAD_DATA } }
+        }
+        let .Some(part) = guest_read_vec(chunk_va, got.to_u64()) else {
+            free_guest_obj(mut s, tmp)
+            fail HrErr { code: CLIPBRD_E_BAD_DATA }
+        }
+        push_slice_vec(mut out, part.view_of())
+    }
+    free_guest_obj(mut s, tmp)
+    move out
+}
+
+priv fn clip_duplicate_picture(src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let pair = marshal_read_metafile_pict(src_h) catch { RpcErr { code: _ } => fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let .Some(bits) = Ole32CoreHost.metafile_bits(pair.1) else { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    let copy = marshal_create_metafile_pict(pair.0, bits.view_of()) catch { RpcErr { code: _ } => fail HrErr { code: E_OUTOFMEMORY } }
+    OleMedium { tymed: TYMED_MFPICT, data: copy, release: 0u64 }
+}
+
+priv fn clip_duplicate_gdi(cf: u16, src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let kind = if cf == 0x82u16 { 2u16 } else { cf }
+    if (kind != 2u16 && kind != 9u16) || src_h == 0u64 { fail HrErr { code: DV_E_TYMED } }
+    let copy = ole_duplicate_data(src_h, kind, 0u32)
+    if copy == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+    OleMedium { tymed: TYMED_GDI, data: copy, release: 0u64 }
+}
+
+priv fn clip_source_handle(
+    mut s: Ole32CoreState,
+    data_va: u64,
+    fmt: OleFormat,
+) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
+    let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
+    if tmp == 0u64 {
+        if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+        fail HrErr { code: E_OUTOFMEMORY }
+    }
+    let med_va = tmp + FORMATETC_SIZE
+    let requested = TYMED_HGLOBAL
+    if (fmt.tymed & TYMED_ISTORAGE) != 0u32 {
+        requested = TYMED_ISTORAGE
+        if (try Ole32CoreHost.storage_new_compound()) is .Ok(c) {
+            let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, TYMED_ISTORAGE)
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_ISTORAGE, data: c.storage_va, release: 0u64 })
+            let hr = com_call_hr(mut s, data_va, 4u64, tmp, med_va, 0u64, 0u64, 0u64, 0u64)
+            if hr == S_OK {
+                let bytes = Ole32CoreHost.storage_finish_compound(c.backing, c.storage_va) catch { HrErr { code: e } => {
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    fail HrErr { code: e }
+                } }
+                let h = alloc_global_bytes(bytes.view_of()) catch { HrErr { code: e } => {
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    fail HrErr { code: e }
+                } }
+                free_guest_obj(mut s, tmp)
+                if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                return OleMedium { tymed: TYMED_HGLOBAL, data: h, release: 0u64 }
+            }
+            com_release(mut s, c.storage_va)
+        }
+    } else if (fmt.tymed & TYMED_ISTREAM) != 0u32 {
+        requested = TYMED_ISTREAM
+        let stm = memory_stream_from_bytes(mut s, [])
+        if stm != 0u64 {
+            let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, TYMED_ISTREAM)
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_ISTREAM, data: stm, release: 0u64 })
+            let hr = com_call_hr(mut s, data_va, 4u64, tmp, med_va, 0u64, 0u64, 0u64, 0u64)
+            if hr == S_OK {
+                let bytes = clip_read_stream_all(mut s, stm) catch { HrErr { code: e } => {
+                    com_release(mut s, stm)
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    fail HrErr { code: e }
+                } }
+                com_release(mut s, stm)
+                let h = alloc_global_bytes(bytes.view_of()) catch { HrErr { code: e } => {
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    fail HrErr { code: e }
+                } }
+                free_guest_obj(mut s, tmp)
+                if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                return OleMedium { tymed: TYMED_HGLOBAL, data: h, release: 0u64 }
+            }
+            com_release(mut s, stm)
+        }
+    } else if (fmt.tymed & TYMED_MFPICT) != 0u32 {
+        requested = TYMED_MFPICT
+    } else if (fmt.tymed & TYMED_GDI) != 0u32 {
+        requested = TYMED_GDI
+    }
+    if ptd_va != 0u64 { let _ = guest_write_bytes(ptd_va, fmt.target.view_of()) }
+    let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, requested)
+    let _ = write_medium(med_va, OleMedium.default())
+    let hr = com_call_hr(mut s, data_va, 3u64, tmp, med_va, 0u64, 0u64, 0u64, 0u64)
+    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+    if hr != S_OK {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: if hr < 0i32 { hr } else { DV_E_FORMATETC } }
+    }
+    let got = read_medium(med_va) catch { HrErr { code: e } => {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: e }
+    } }
+    let res: Result<OleMedium, HrErr> = if got.data == 0u64 || got.tymed != requested {
+        .Err(HrErr { code: DV_E_TYMED })
+    } else if requested == TYMED_MFPICT {
+        try clip_duplicate_picture(got.data)
+    } else if requested == TYMED_GDI {
+        try clip_duplicate_gdi(fmt.cf, got.data)
+    } else if requested == TYMED_ISTORAGE {
+        try {
+            let bytes = Ole32CoreHost.storage_serialize(got.data)?
+            OleMedium { tymed: TYMED_HGLOBAL, data: alloc_global_bytes(bytes.view_of())?, release: 0u64 }
+        }
+    } else if requested == TYMED_ISTREAM {
+        try {
+            let bytes = clip_read_stream_all(mut s, got.data)?
+            OleMedium { tymed: TYMED_HGLOBAL, data: alloc_global_bytes(bytes.view_of())?, release: 0u64 }
+        }
+    } else {
+        try {
+            let bytes = read_global_bytes(got.data)?
+            OleMedium { tymed: TYMED_HGLOBAL, data: alloc_global_bytes(bytes.view_of())?, release: 0u64 }
+        }
+    }
+    if got.release != 0u64
+        || got.tymed == TYMED_HGLOBAL || got.tymed == TYMED_ISTREAM
+        || got.tymed == TYMED_ISTORAGE || got.tymed == TYMED_GDI || got.tymed == TYMED_MFPICT
+    {
+        release_stg_medium_internal(mut s, med_va)
+    }
+    free_guest_obj(mut s, tmp)
+    res?
+}
+
+priv fn clip_owner_wndproc(
+    mut s: Ole32CoreState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let tid = current_tid()
+    if msg == CLIP_WM_RENDERFORMAT {
+        let cf_id = low_u32(wp)
+        if clip_active_source_obj(mut s, tid) is .Some(info) && info.0 == hwnd {
+            let fmt_opt: Option<OleFormat> = .None
+            let busy = false
+            if s.clip_threads.get_view(tid) is .Some(ts) {
+                busy = ts.getting_data
+                for i in 0u64..ts.source_formats.len() {
+                    if ts.source_formats[i].cf.to_u32() == cf_id {
+                        fmt_opt = .Some(clone_format(ts.source_formats[i]))
+                        break
+                    }
+                }
+            }
+            if !busy {
+                if fmt_opt is .Some(fmt) {
+                    let _ = com_add_ref(mut s, info.1)
+                    clip_set_getting(mut s, tid, true)
+                    let rendered = try clip_source_handle(mut s, info.1, fmt)
+                    clip_set_getting(mut s, tid, false)
+                    com_release(mut s, info.1)
+                    if rendered is .Ok(med) {
+                        let still = clip_active_source_obj(mut s, tid) is .Some(i2) && i2.2 == info.2
+                        if !still || Ole32CoreHost.set_clipboard_data(cf_id, med.data) == 0u64 {
+                            let tmp = alloc_guest_obj(mut s, STGMEDIUM_SIZE)
+                            if tmp != 0u64 {
+                                let _ = write_medium(tmp, med)
+                                release_stg_medium_internal(mut s, tmp)
+                                free_guest_obj(mut s, tmp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 0u64
+    }
+    if msg == CLIP_WM_RENDERALLFORMATS {
+        if clip_active_source_obj(mut s, tid) is .Some(info) && info.0 == hwnd {
+            let _ = clip_render_all(mut s, tid, info.2)
+        }
+        return 0u64
+    }
+    if msg == CLIP_WM_DESTROYCLIPBOARD || msg == CLIP_WM_NCDESTROY {
+        let is_owner = s.clip_threads.get_view(tid) is .Some(ts) && ts.owner_hwnd == hwnd
+        if is_owner {
+            if msg == CLIP_WM_NCDESTROY {
+                let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
+                ts.owner_hwnd = 0u64
+                s.clip_threads.insert(tid, move ts)
+            }
+            clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
+        }
+        return 0u64
+    }
+    Ole32CoreHost.def_window_proc(hwnd, msg, wp, lp)
+}
+
+priv fn clip_render_all(mut s: Ole32CoreState, tid: u64, gen: u64) -> i32 needs { Ole32CoreHost } {
+    let cfs: Vec<u16> = Vec.new()
+    if s.clip_threads.get_view(tid) is .Some(ts) && ts.source_gen == gen {
+        for i in 0u64..ts.source_formats.len() { cfs.push(ts.source_formats[i].cf) }
+    }
+    let seen: Set<u16> = Set.new()
+    for cf in cfs {
+        if seen.insert(cf) && Ole32CoreHost.get_clipboard_data(cf.to_u32()) == 0u64 {
+            return CLIPBRD_E_CANT_SET
+        }
+    }
+    S_OK
+}
+
+priv fn clip_source_formats(mut s: Ole32CoreState, data_va: u64) -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + 8u64)
+    if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    let hr = com_call_hr(mut s, data_va, 8u64, DATADIR_GET.to_u64(), tmp, 0u64, 0u64, 0u64, 0u64)
+    let enum_va = guest_rd_u64(tmp) ?? 0u64
+    if hr < 0i32 {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: hr }
+    }
+    if enum_va == 0u64 || com_method_va(enum_va, 2u64).is_none() || com_method_va(enum_va, 3u64).is_none() {
+        free_guest_obj(mut s, tmp)
+        fail HrErr { code: CLIPBRD_E_BAD_DATA }
+    }
+    let cf_obj = Ole32CoreHost.register_clipboard_format("DataObject")
+    let cf_priv = Ole32CoreHost.register_clipboard_format("Ole Private Data")
+    let fmt_va = tmp + 8u64
+    let formats: Vec<OleFormat> = Vec.new()
+    let needed = CLIP_HDR_SIZE + 2u64 * CLIP_ENTRY_SIZE
+    let skipped = false
+    for _ in 0u64..65536u64 {
+        let _ = guest_zero(fmt_va, FORMATETC_SIZE)
+        let nhr = com_call_hr(mut s, enum_va, 3u64, 1u64, fmt_va, 0u64, 0u64, 0u64, 0u64)
+        if nhr == S_FALSE {
+            com_release(mut s, enum_va)
+            free_guest_obj(mut s, tmp)
+            if skipped && formats.len() == 0u64 { fail HrErr { code: DV_E_TYMED } }
+            return move formats
+        }
+        if nhr != S_OK {
+            com_release(mut s, enum_va)
+            free_guest_obj(mut s, tmp)
+            fail HrErr { code: if nhr < 0i32 { nhr } else { CLIPBRD_E_BAD_DATA } }
+        }
+        let cf = guest_rd_u16(fmt_va) ?? 0u16
+        let ptd = guest_rd_u64(fmt_va + 8u64) ?? 0u64
+        let aspect = guest_rd_u32(fmt_va + 16u64) ?? 0u32
+        let index = (guest_rd_u32(fmt_va + 20u64) ?? 0u32).cast_signed()
+        let tymed = guest_rd_u32(fmt_va + 24u64) ?? 0u32
+        let tres = try copy_target_device(ptd)
+        if ptd != 0u64 { Ole32CoreHost.task_mem_free(ptd) }
+        let target = match move tres {
+            .Ok(v) => move v
+            .Err(HrErr { code: e }) => {
+                com_release(mut s, enum_va)
+                free_guest_obj(mut s, tmp)
+                fail HrErr { code: e }
+            }
+        }
+        let supported = tymed & clip_supported_media(cf)
+        if supported == 0u32 || cf == cf_obj || cf == cf_priv {
+            skipped = true
+            continue
+        }
+        needed += CLIP_ENTRY_SIZE + target.len()
+        if needed > CLIP_META_LIMIT {
+            com_release(mut s, enum_va)
+            free_guest_obj(mut s, tmp)
+            fail HrErr { code: E_OUTOFMEMORY }
+        }
+        formats.push(OleFormat { cf, target: move target, aspect, index, tymed: supported })
+    }
+    com_release(mut s, enum_va)
+    free_guest_obj(mut s, tmp)
+    fail HrErr { code: CLIPBRD_E_BAD_DATA }
+}
+
+priv fn clip_owner_window(mut s: Ole32CoreState, tid: u64) -> u64 needs { Ole32CoreHost } fails { HrErr } {
+    if s.clip_threads.get_view(tid) is .Some(ts) {
+        if ts.owner_hwnd != 0u64 && Ole32CoreHost.window_exists(ts.owner_hwnd) {
+            return ts.owner_hwnd
+        }
+    }
+    let hwnd = Ole32CoreHost.ensure_clipboard_owner_window(vthunk_va(VT_CLIP_OWNER_WNDPROC))
+    if hwnd == 0u64 { fail HrErr { code: E_FAIL } }
+    let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
+    ts.owner_hwnd = hwnd
+    s.clip_threads.insert(tid, move ts)
+    hwnd
+}
+
+pub fn ole_set_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || !Ole32CoreHost.is_ole_initialized() { return CO_E_NOTINITIALIZED }
+    let tid = current_tid()
+    if clip_is_busy(s, tid) { return CLIPBRD_E_CANT_OPEN }
+    clip_set_mutating(mut s, tid, true)
+    let hr = try {
+        let fmts: Vec<OleFormat> = Vec.new()
+        let retained = 0u64
+        if data_va != 0u64 {
+            if com_method_va(data_va, 1u64).is_none()
+                || com_method_va(data_va, 2u64).is_none()
+                || com_method_va(data_va, 8u64).is_none()
+            {
+                fail HrErr { code: E_INVALIDARG }
+            }
+            let _ = ensure_clip_vtables(mut s)
+            if (guest_rd_u64(data_va) ?? 0u64) == s.vtables.clip_snap && s.vtables.clip_snap != 0u64 {
+                fail HrErr { code: E_INVALIDARG }
+            }
+            if !com_add_ref(mut s, data_va) { fail HrErr { code: E_INVALIDARG } }
+            retained = data_va
+            fmts = clip_source_formats(mut s, data_va) catch { HrErr { code: e } => {
+                com_release(mut s, data_va)
+                fail HrErr { code: e }
+            } }
+        }
+        if !Ole32CoreHost.is_ole_initialized() {
+            if retained != 0u64 { com_release(mut s, retained) }
+            fail HrErr { code: CO_E_NOTINITIALIZED }
+        }
+        let hwnd = clip_owner_window(mut s, tid) catch { HrErr { code: e } => {
+            if retained != 0u64 { com_release(mut s, retained) }
+            fail HrErr { code: e }
+        } }
+        if !Ole32CoreHost.open_clipboard(hwnd) {
+            if retained != 0u64 { com_release(mut s, retained) }
+            fail HrErr { code: CLIPBRD_E_CANT_OPEN }
+        }
+        let inner = try {
+            if !Ole32CoreHost.empty_clipboard() { fail HrErr { code: CLIPBRD_E_CANT_EMPTY } }
+            clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
+            if retained != 0u64 {
+                let seen: Set<u16> = Set.new()
+                for i in 0u64..fmts.len() {
+                    let cf = fmts[i].cf
+                    if seen.insert(cf) {
+                        let _ = Ole32CoreHost.set_clipboard_data(cf.to_u32(), 0u64)
+                        if !Ole32CoreHost.is_clipboard_format_available(cf.to_u32()) {
+                            let _ = Ole32CoreHost.empty_clipboard()
+                            fail HrErr { code: CLIPBRD_E_CANT_SET }
+                        }
+                    }
+                }
+                let cf_obj = Ole32CoreHost.register_clipboard_format("DataObject").to_u32()
+                let cf_priv = Ole32CoreHost.register_clipboard_format("Ole Private Data").to_u32()
+                let enc = clip_encode_formats(fmts.view_of())
+                if (try clip_publish(cf_priv, enc.view_of())) is .Err(HrErr { code: e }) {
+                    let _ = Ole32CoreHost.empty_clipboard()
+                    fail HrErr { code: e }
+                }
+                let hbytes = zero_vec(8u64)
+                put_u64_vec(mut hbytes, 0u64, hwnd)
+                if (try clip_publish(cf_obj, hbytes.view_of())) is .Err(HrErr { code: e }) {
+                    let _ = Ole32CoreHost.empty_clipboard()
+                    fail HrErr { code: e }
+                }
+                clip_replace_source(mut s, tid, hwnd, retained, move fmts)
+                retained = 0u64
+            }
+            S_OK
+        }
+        let closed = Ole32CoreHost.close_clipboard()
+        if retained != 0u64 { com_release(mut s, retained) }
+        if !closed { fail HrErr { code: CLIPBRD_E_CANT_CLOSE } }
+        inner?
+    } catch { HrErr { code: e } => e }
+    clip_set_mutating(mut s, tid, false)
+    hr
+}
+
+pub fn ole_is_current_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if data_va == 0u64 { return S_FALSE }
+    let _ = Ole32CoreHost.get_clipboard_sequence_number()
+    let _ = clip_active_source_obj(mut s, current_tid())
+    let owner = Ole32CoreHost.get_clipboard_owner()
+    if owner != 0u64 && s.clip_current_window == owner && s.clip_current_object == data_va {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+pub fn ole_flush_clipboard(mut s: Ole32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || !Ole32CoreHost.is_ole_initialized() { return E_FAIL }
+    let tid = current_tid()
+    if clip_is_busy(s, tid) { return CLIPBRD_E_CANT_OPEN }
+    clip_set_mutating(mut s, tid, true)
+    let hr = try {
+        let _ = Ole32CoreHost.get_clipboard_sequence_number()
+        let active = clip_active_source_obj(mut s, tid)
+        match active {
+            .None => {
+                let owner = Ole32CoreHost.get_clipboard_owner()
+                if owner != 0u64 && owner == s.clip_current_window { fail HrErr { code: E_FAIL } }
+                S_OK
+            }
+            .Some(info) => {
+                if !Ole32CoreHost.open_clipboard(info.0) { fail HrErr { code: CLIPBRD_E_CANT_OPEN } }
+                let inner: Result<i32, HrErr> = try {
+                    if Ole32CoreHost.get_clipboard_owner() != info.0 {
+                        clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
+                        S_OK
+                    } else {
+                        let rhr = clip_render_all(mut s, tid, info.2)
+                        if rhr < 0i32 { fail HrErr { code: rhr } }
+                        let still = clip_active_source_obj(mut s, tid) is .Some(i2) && i2.2 == info.2
+                        if !still { fail HrErr { code: CLIPBRD_E_CANT_SET } }
+                        let cf_obj = Ole32CoreHost.register_clipboard_format("DataObject").to_u32()
+                        let z = zero_vec(8u64)
+                        clip_publish(cf_obj, z.view_of())?
+                        clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
+                        S_OK
+                    }
+                }
+                if !Ole32CoreHost.close_clipboard() { fail HrErr { code: CLIPBRD_E_CANT_CLOSE } }
+                inner?
+            }
+        }
+    } catch { HrErr { code: e } => e }
+    clip_set_mutating(mut s, tid, false)
+    hr
+}
+
+pub fn ole_get_clipboard(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || !mem_writable(out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let seq = Ole32CoreHost.get_clipboard_sequence_number()
+    let tid = current_tid()
+    if !ensure_clip_vtables(mut s) { return E_OUTOFMEMORY }
+    if s.clip_has_latest && s.clip_latest_seq == seq {
+        if s.clip_snap_by_va.lookup(s.clip_latest_va) is .Some(sid) {
+            if s.clip_snaps.lookup(sid) is .Some(rec) && rec.apartment_tid == tid {
+                let _ = clip_snap_add_ref(mut s, rec.va)
+                let _ = guest_wr_u64(out_va, rec.va)
+                return S_OK
+            }
+        }
+    }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, s.vtables.clip_snap)
+    let sid = alloc_obj_id(mut s)
+    s.clip_snaps.insert(sid, ClipSnapRecord { va, refs: 1u32, cached_data_va: 0u64, apartment_tid: tid })
+    s.clip_snap_by_va.insert(va, sid)
+    s.clip_has_latest = true
+    s.clip_latest_seq = seq
+    s.clip_latest_va = va
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot IDataObject & IEnumFORMATETC
+// ---------------------------------------------------------------------------
+
+priv fn clip_snap_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IDATAOBJECT {
+        let _ = clip_snap_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn clip_snap_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(sid) = s.clip_snap_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(r) = s.clip_snaps.lookup(sid) else { return 0u32 }
+    let next = r.refs + 1u32
+    s.clip_snaps.insert(sid, ClipSnapRecord { va: r.va, refs: next, cached_data_va: r.cached_data_va, apartment_tid: r.apartment_tid })
+    next
+}
+
+priv fn clip_snap_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(sid) = s.clip_snap_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(r) = s.clip_snaps.lookup(sid) else { return 0u32 }
+    if r.refs > 1u32 {
+        let rem = r.refs - 1u32
+        s.clip_snaps.insert(sid, ClipSnapRecord { va: r.va, refs: rem, cached_data_va: r.cached_data_va, apartment_tid: r.apartment_tid })
+        return rem
+    }
+    if s.clip_has_latest && s.clip_latest_va == this_va {
+        s.clip_has_latest = false
+        s.clip_latest_va = 0u64
+    }
+    let _ = s.clip_snaps.remove(sid)
+    let _ = s.clip_snap_by_va.remove(this_va)
+    free_guest_obj(mut s, this_va)
+    if r.cached_data_va != 0u64 { com_release(mut s, r.cached_data_va) }
+    0u32
+}
+
+priv fn clip_enumerate_current_formats() -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let cf_obj = Ole32CoreHost.register_clipboard_format("DataObject").to_u32()
+    let cf_priv = Ole32CoreHost.register_clipboard_format("Ole Private Data").to_u32()
+    if cf_priv != 0u32 && Ole32CoreHost.is_clipboard_format_available(cf_priv) {
+        let h = Ole32CoreHost.get_clipboard_data(cf_priv)
+        if h == 0u64 || Ole32CoreHost.global_size(h) > CLIP_META_LIMIT { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+        let bytes = read_global_bytes(h)?
+        let .Some(fmts) = clip_decode_formats(bytes.view_of()) else { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
+        return move fmts
+    }
+    let out: Vec<OleFormat> = Vec.new()
+    let id = 0u32
+    for _ in 0u64..65536u64 {
+        id = Ole32CoreHost.enum_clipboard_formats(id)
+        if id == 0u32 { break }
+        if id <= 65535u32 && id != cf_obj {
+            let tymed = clip_supported_media(id.to_u16()) & (std.u32.MAX ^ TYMED_ISTORAGE)
+            if tymed != 0u32 {
+                out.push(OleFormat { cf: id.to_u16(), target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed })
+            }
+        }
+    }
+    move out
+}
+
+priv fn clip_snap_get_data_open(
+    mut s: Ole32CoreState,
+    sid: u32,
+    tid: u64,
+    req: OleFormat,
+    init_med: OleMedium,
+    here: bool,
+) -> (i32, OleMedium) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+        // Delegate to live source in the same apartment first.
+        let rec_opt = s.clip_snaps.lookup(sid)
+        if rec_opt is .Some(rec) && rec.apartment_tid == tid {
+            let obj = rec.cached_data_va
+            if obj == 0u64 {
+                if clip_active_source_obj(mut s, tid) is .Some(info) {
+                    if com_add_ref(mut s, info.1) {
+                        if s.clip_snaps.lookup(sid) is .Some(r2) && r2.cached_data_va == 0u64 {
+                            s.clip_snaps.insert(sid, ClipSnapRecord { va: r2.va, refs: r2.refs, cached_data_va: info.1, apartment_tid: r2.apartment_tid })
+                            obj = info.1
+                        } else {
+                            com_release(mut s, info.1)
+                            if s.clip_snaps.lookup(sid) is .Some(r3) { obj = r3.cached_data_va }
+                        }
+                    }
+                }
+            }
+            if obj != 0u64 {
+                let ptd_va = if req.target.len() > 0u64 { stage_bytes(mut s, req.target.view_of()) } else { 0u64 }
+                let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
+                if tmp != 0u64 {
+                    let _ = write_format_etc(tmp, req.cf, ptd_va, req.aspect, req.index, req.tymed)
+                    let mva = tmp + FORMATETC_SIZE
+                    let _ = write_medium(mva, init_med)
+                    let slot = if here { 4u64 } else { 3u64 }
+                    clip_set_getting(mut s, tid, true)
+                    let dhr = com_call_hr(mut s, obj, slot, tmp, mva, 0u64, 0u64, 0u64, 0u64)
+                    clip_set_getting(mut s, tid, false)
+                    let fwd = (try read_medium(mva)).ok() ?? init_med
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    if dhr >= 0i32 { return (dhr, fwd) }
+                } else if ptd_va != 0u64 {
+                    free_guest_obj(mut s, ptd_va)
+                }
+            }
+        }
+        // Fallback to rendered clipboard handle.
+        if (!here && req.index != -1i32) || !Ole32CoreHost.is_clipboard_format_available(req.cf.to_u32()) {
+            fail HrErr { code: DV_E_FORMATETC }
+        }
+        let allowed = clip_supported_media(req.cf)
+        if allowed == 0u32 { fail HrErr { code: DV_E_TYMED } }
+        let fmts = clip_enumerate_current_formats()?
+        let supported = allowed & (std.u32.MAX ^ TYMED_ISTORAGE)
+        for i in 0u64..fmts.len() {
+            if fmts[i].cf == req.cf {
+                if (fmts[i].target.len() == 0u64) != (req.target.len() == 0u64) { fail HrErr { code: DV_E_FORMATETC } }
+                let fields: [u64; 3] = [4u64, 6u64, 8u64]
+                for fl in fields {
+                    let a = target_name_slice(fmts[i].target.view_of(), fl)
+                    let b = target_name_slice(req.target.view_of(), fl)
+                    if a != b { fail HrErr { code: DV_E_FORMATETC } }
+                }
+                supported = fmts[i].tymed & allowed
+                break
+            }
+        }
+        let requested = if here { init_med.tymed } else { req.tymed }
+        let mask = requested & supported
+        if mask == 0u32 && (supported & CLIP_BYTE_MEDIA) != 0u32 {
+            mask = requested & CLIP_BYTE_MEDIA
+        }
+        if mask == 0u32 || (here && init_med.tymed != TYMED_HGLOBAL && init_med.tymed != TYMED_ISTREAM && init_med.tymed != TYMED_ISTORAGE) {
+            fail HrErr { code: DV_E_TYMED }
+        }
+        if here && mask == TYMED_ISTORAGE && (supported & TYMED_ISTORAGE) == 0u32 { fail HrErr { code: E_FAIL } }
+        let h = Ole32CoreHost.get_clipboard_data(req.cf.to_u32())
+        if h == 0u64 { fail HrErr { code: DV_E_FORMATETC } }
+        if mask == TYMED_MFPICT { return (S_OK, clip_duplicate_picture(h)?) }
+        if mask == TYMED_GDI { return (S_OK, clip_duplicate_gdi(req.cf, h)?) }
+        let bytes = read_global_bytes(h)?
+        if here {
+            if init_med.data == 0u64 { fail HrErr { code: E_INVALIDARG } }
+            if mask == TYMED_HGLOBAL {
+                write_global_bytes(init_med.data, bytes.view_of())?
+                return (S_OK, init_med)
+            }
+            if mask == TYMED_ISTORAGE {
+                let stg = Ole32CoreHost.storage_deserialize(bytes.view_of()) catch { HrErr { code: _ } => fail HrErr { code: E_FAIL } }
+                let thr = Ole32CoreHost.storage_transfer_compound(stg, init_med.data)
+                com_release(mut s, stg)
+                if thr < 0i32 { fail HrErr { code: thr } }
+                return (S_OK, init_med)
+            }
+            if com_method_va(init_med.data, 4u64).is_none() { fail HrErr { code: E_INVALIDARG } }
+            if bytes.len() > std.u32.MAX.to_u64() { fail HrErr { code: E_OUTOFMEMORY } }
+            let buf_va = alloc_guest_obj(mut s, bytes.len() + 8u64)
+            if buf_va == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+            let _ = guest_write_bytes(buf_va, bytes.view_of())
+            let wout = buf_va + bytes.len()
+            let whr = com_call_hr(mut s, init_med.data, 4u64, buf_va, bytes.len(), wout, 0u64, 0u64, 0u64)
+            let wrote = guest_rd_u32(wout) ?? 0u32
+            free_guest_obj(mut s, buf_va)
+            if whr < 0i32 { fail HrErr { code: whr } }
+            if wrote.to_u64() != bytes.len() { fail HrErr { code: E_FAIL } }
+            return (S_OK, init_med)
+        }
+        if (mask & TYMED_HGLOBAL) != 0u32 {
+            return (S_OK, OleMedium { tymed: TYMED_HGLOBAL, data: alloc_global_bytes(bytes.view_of())?, release: 0u64 })
+        }
+        if (mask & TYMED_ISTREAM) != 0u32 {
+            let stm = memory_stream_from_bytes(mut s, bytes.view_of())
+            if stm == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+            return (S_OK, OleMedium { tymed: TYMED_ISTREAM, data: stm, release: 0u64 })
+        }
+        let stg = Ole32CoreHost.storage_deserialize(bytes.view_of()) catch { HrErr { code: _ } => fail HrErr { code: E_FAIL } }
+        (S_OK, OleMedium { tymed: TYMED_ISTORAGE, data: stg, release: 0u64 })
+}
+
+priv fn clip_snap_get_data(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    fmt_va: u64,
+    out_med_va: u64,
+    here: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_med_va, STGMEDIUM_SIZE) { return E_INVALIDARG }
+    let .Some(sid) = s.clip_snap_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let _ = clip_snap_add_ref(mut s, this_va)
+    let req = read_owned_format(fmt_va) catch { HrErr { code: hr } => {
+        let _ = clip_snap_release(mut s, this_va)
+        return hr
+    } }
+    let init_med = if here {
+        read_medium(out_med_va) catch { HrErr { code: hr } => {
+            let _ = clip_snap_release(mut s, this_va)
+            return hr
+        } }
+    } else {
+        let _ = write_medium(out_med_va, OleMedium.default())
+        OleMedium.default()
+    }
+    let tid = current_tid()
+    if s.clip_threads.get_view(tid) is .Some(ts) && ts.getting_data {
+        let _ = clip_snap_release(mut s, this_va)
+        return CLIPBRD_E_CANT_OPEN
+    }
+    if !Ole32CoreHost.open_clipboard(0u64) {
+        let _ = clip_snap_release(mut s, this_va)
+        return CLIPBRD_E_CANT_OPEN
+    }
+    let res = try clip_snap_get_data_open(mut s, sid, tid, req, init_med, here)
+    let closed = Ole32CoreHost.close_clipboard()
+    let _ = clip_snap_release(mut s, this_va)
+    if !closed {
+        if !here {
+            if res is .Ok(pair) {
+                let _ = write_medium(out_med_va, pair.1)
+                release_stg_medium_internal(mut s, out_med_va)
+            }
+        }
+        return CLIPBRD_E_CANT_CLOSE
+    }
+    match res {
+        .Ok(pair) => {
+            let _ = write_medium(out_med_va, pair.1)
+            pair.0
+        }
+        .Err(HrErr { code: hr }) => hr
+    }
+}
+
+priv fn clip_snap_query(fmt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_readable(fmt_va, FORMATETC_SIZE) { return E_INVALIDARG }
+    let cf = guest_rd_u16(fmt_va) ?? 0u16
+    let aspect = guest_rd_u32(fmt_va + 16u64) ?? 0u32
+    let index = (guest_rd_u32(fmt_va + 20u64) ?? 0u32).cast_signed()
+    if aspect != DVASPECT_CONTENT || index != -1i32 { return DV_E_FORMATETC }
+    if !Ole32CoreHost.is_clipboard_format_available(cf.to_u32()) { return DV_E_CLIPFORMAT }
+    S_OK
+}
+
+priv fn clip_snap_canonical(in_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_readable(in_va, FORMATETC_SIZE) || !mem_writable(out_va, FORMATETC_SIZE) {
+        return E_INVALIDARG
+    }
+    if in_va != out_va {
+        let _ = guest_copy(out_va, in_va, FORMATETC_SIZE)
+        let _ = guest_wr_u64(out_va + 8u64, 0u64)
+    }
+    DATA_S_SAMEFORMATETC
+}
+
+priv fn clip_snap_enum(mut s: Ole32CoreState, dir: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if dir != DATADIR_GET { return E_NOTIMPL }
+    let tid = current_tid()
+    if s.clip_threads.get_view(tid) is .Some(ts) && ts.getting_data { return CLIPBRD_E_CANT_OPEN }
+    if !Ole32CoreHost.open_clipboard(0u64) { return CLIPBRD_E_CANT_OPEN }
+    let res = try clip_enumerate_current_formats()
+    if !Ole32CoreHost.close_clipboard() { return CLIPBRD_E_CANT_CLOSE }
+    let fmts = match move res {
+        .Ok(v) => move v
+        .Err(HrErr { code: hr }) => return hr
+    }
+    let eva = clip_new_enum_formatetc(mut s, move fmts, 0u64)
+    if eva == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, eva)
+    S_OK
+}
+
+priv fn clip_new_enum_formatetc(
+    mut s: Ole32CoreState,
+    move formats: Vec<OleFormat>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_clip_vtables(mut s) { return 0u64 }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, s.vtables.clip_enum)
+    let eid = alloc_obj_id(mut s)
+    s.clip_enums.insert(eid, ClipEnumRecord { va, refs: 1u32, formats: move formats, cursor: EnumCursor { pos, generation: 0u64 } })
+    s.clip_enum_by_va.insert(va, eid)
+    va
+}
+
+priv fn clip_enum_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IENUMFORMATETC {
+        let _ = clip_enum_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(out_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn clip_enum_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(e) = s.clip_enums.remove(eid) else { return 0u32 }
+    let next = e.refs + 1u32
+    e.refs = next
+    s.clip_enums.insert(eid, move e)
+    next
+}
+
+priv fn clip_enum_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(e) = s.clip_enums.remove(eid) else { return 0u32 }
+    if e.refs > 1u32 {
+        let rem = e.refs - 1u32
+        e.refs = rem
+        s.clip_enums.insert(eid, move e)
+        return rem
+    }
+    let _ = s.clip_enum_by_va.remove(this_va)
+    free_guest_obj(mut s, this_va)
+    0u32
+}
+
+priv fn clip_enum_next(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    requested: u32,
+    out_va: u64,
+    fetched_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if fetched_va != 0u64 {
+        if !mem_writable(fetched_va, 4u64) { return E_INVALIDARG }
+        let _ = guest_wr_u32(fetched_va, 0u32)
+    } else if requested > 1u32 {
+        return E_INVALIDARG
+    }
+    if !mem_writable(out_va, FORMATETC_SIZE) { return E_INVALIDARG }
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.clip_enums.remove(eid) else { return E_INVALIDARG }
+    let pair = cursor_reserve(e.cursor, requested, e.formats.len())
+    e.cursor = pair.0
+    let range = pair.1
+    let slice: Vec<OleFormat> = Vec.with_capacity(range.count)
+    for i in range.start..(range.start + range.count) { slice.push(clone_format(e.formats[i])) }
+    s.clip_enums.insert(eid, move e)
+    let .Some(total) = checked_mul64(range.count, FORMATETC_SIZE) else {
+        if s.clip_enums.remove(eid) is .Some(e2) {
+            e2.cursor = cursor_rollback(e2.cursor, range)
+            s.clip_enums.insert(eid, move e2)
+        }
+        return E_INVALIDARG
+    }
+    if total > 0u64 && !mem_writable(out_va, total) {
+        if s.clip_enums.remove(eid) is .Some(e2) {
+            e2.cursor = cursor_rollback(e2.cursor, range)
+            s.clip_enums.insert(eid, move e2)
+        }
+        return E_INVALIDARG
+    }
+    let ptds: Vec<u64> = Vec.with_capacity(range.count)
+    let err_hr = S_OK
+    for i in 0u64..range.count {
+        let tlen = slice[i].target.len()
+        let ptd = 0u64
+        if tlen > 0u64 {
+            ptd = Ole32CoreHost.task_mem_alloc(tlen)
+            if ptd == 0u64 {
+                err_hr = E_OUTOFMEMORY
+                break
+            }
+            let _ = guest_write_bytes(ptd, slice[i].target.view_of())
+        }
+        ptds.push(ptd)
+    }
+    if err_hr != S_OK {
+        for p in ptds { if p != 0u64 { Ole32CoreHost.task_mem_free(p) } }
+        if s.clip_enums.remove(eid) is .Some(e2) {
+            e2.cursor = cursor_rollback(e2.cursor, range)
+            s.clip_enums.insert(eid, move e2)
+        }
+        return err_hr
+    }
+    for i in 0u64..range.count {
+        let f = slice[i]
+        let _ = write_format_etc(out_va + i * FORMATETC_SIZE, f.cf, ptds[i], f.aspect, f.index, f.tymed)
+    }
+    if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, range.count.to_u32()) }
+    if range.count == requested.to_u64() { S_OK } else { S_FALSE }
+}
+
+priv fn clip_enum_skip(mut s: Ole32CoreState, this_va: u64, count: u32) -> i32 {
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.clip_enums.remove(eid) else { return E_INVALIDARG }
+    let pair = cursor_reserve(e.cursor, count, e.formats.len())
+    e.cursor = pair.0
+    s.clip_enums.insert(eid, move e)
+    if pair.1.count == count.to_u64() { S_OK } else { S_FALSE }
+}
+
+priv fn clip_enum_reset(mut s: Ole32CoreState, this_va: u64) -> i32 {
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.clip_enums.remove(eid) else { return E_INVALIDARG }
+    e.cursor = cursor_reset(e.cursor)
+    s.clip_enums.insert(eid, move e)
+    S_OK
+}
+
+priv fn clip_enum_clone(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if !mem_writable(out_va, 8u64) { return E_INVALIDARG }
+    let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(e) = s.clip_enums.remove(eid) else { return E_INVALIDARG }
+    let pos = e.cursor.pos
+    let fmts: Vec<OleFormat> = Vec.with_capacity(e.formats.len())
+    for i in 0u64..e.formats.len() { fmts.push(clone_format(e.formats[i])) }
+    s.clip_enums.insert(eid, move e)
+    let eva = clip_new_enum_formatetc(mut s, move fmts, pos)
+    if eva == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, eva)
+    S_OK
+}

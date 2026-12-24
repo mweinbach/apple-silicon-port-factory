@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/combase/instance.rs (the 5 ole32.dll-only
+// OleCreate* exports re-exported in crates/win32-rt/src/misc/ole32.rs).
+// Adapted from Wine 12.0-rc2 dlls/combase/combase.c, dlls/ole32/{ole2.c,tests/compobj.c},
+// and include/{objidl.idl,oleidl.idl,objbase.h,ole2.h}.
+// Copyright 1995 Martin von Loewis, 1998-1999 Francois Gouget, 1999 Francis Beaudet,
+// Noel Borthwick and Paul Quinn, 1999-2000 Marcus Meissner and Abey George,
+// 2002 Ove Kaaven, 2003 Alexandre Julliard, 2005 Juan Lang,
+// 2005-2006 Robert Shearman for CodeWeavers, 2011 Adam Martinson for CodeWeavers
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `OleCreateEx`, `OleCreateFromData`, `OleCreateFromDataEx`,
+/// `OleCreateFromFile`, and `OleCreateFromFileEx`.
+namespace win32_ole32_core
+
+priv const OLECREATE_LEAVERUNNING: u32 = 1u32
+priv const ACT_SOURCE_UNSPECIFIED: u32 = 0u32
+priv const ACT_SOURCE_FILE: u32 = 1u32
+priv const ACT_SOURCE_DATA: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+priv enum EmbedKind {
+    NewClass
+    FromData
+    FromFile
+}
+
+priv struct RenderRequest {
+    format: OleFormat
+    flags: u32
+    inherited: bool
+}
+
+priv struct RenderPlan {
+    draw: bool
+    requests: Vec<RenderRequest>
+    sink_va: u64
+    connections_va: u64
+}
+
+priv fn embed_local_filename(
+    filename_va: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if !mem_readable(filename_va, 2u64) { fail HrErr { code: E_INVALIDARG } }
+    let .Some(units) = guest_read_wstr_units(filename_va, 32768u64) else { fail HrErr { code: E_INVALIDARG } }
+    let name = units_to_utf8_lossy(units.view_of())
+    let abs = Ole32CoreHost.abs_path(name)
+    if name.is_empty()
+        || name.contains("://")
+        || is_remote_or_device_path(name)
+        || is_remote_or_device_path(abs)
+    {
+        fail HrErr { code: MK_E_CANTOPENFILE }
+    }
+    move units
+}
+
+priv fn embed_file_data(
+    mut s: Ole32CoreState,
+    filename_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let units = embed_local_filename(filename_va)?
+    let name = units_to_utf8_lossy(units.view_of())
+    let pva = stage_wstr(mut s, name)
+    if pva == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+    if Ole32CoreHost.package_on_file_drop(pva) {
+        free_guest_obj(mut s, pva)
+        fail HrErr { code: OLE_E_CANT_BINDTOSOURCE }
+    }
+    let mr = Ole32CoreHost.create_file_moniker(pva)
+    free_guest_obj(mut s, pva)
+    let mon = com_adopt(mr.hr, mr.ptr)?
+    let br = Ole32CoreHost.bind_moniker(mon, 0u32, IID_IDATAOBJECT)
+    com_release(mut s, mon)
+    com_adopt(br.hr, br.ptr)?
+}
+
+priv fn embed_no_format(
+    mut s: Ole32CoreState,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if com_method_va(data_va, 5u64).is_some() {
+        let fmt_va = alloc_guest_obj(mut s, FORMATETC_SIZE)
+        if fmt_va != 0u64 {
+            let names: [str; 2] = ["FileNameW", "FileName"]
+            for nm in names {
+                let cf = Ole32CoreHost.register_clipboard_format(nm)
+                if cf == 0u16 { continue }
+                let _ = write_format_etc(fmt_va, cf, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+                if com_call_hr(mut s, data_va, 5u64, fmt_va, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK {
+                    free_guest_obj(mut s, fmt_va)
+                    return DV_E_FORMATETC
+                }
+            }
+            free_guest_obj(mut s, fmt_va)
+        }
+    }
+    if com_method_va(data_va, 8u64).is_some() && ole_query_create_from_data(mut s, data_va) == OLE_S_STATIC {
+        OLE_E_STATIC
+    } else {
+        DV_E_FORMATETC
+    }
+}
+
+// Returns 0 = Embedded Object, 1 = Embed Source, 2 = Persisted.
+priv fn embed_copy_storage(
+    mut s: Ole32CoreState,
+    data_va: u64,
+    storage_va: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let has_here = com_method_va(data_va, 4u64).is_some()
+    let has_get = com_method_va(data_va, 3u64).is_some()
+    if has_here || has_get {
+        let pairs: [(str, u8); 2] = [("Embedded Object", 0u8), ("Embed Source", 1u8)]
+        for pair in pairs {
+            let cf = Ole32CoreHost.register_clipboard_format(pair.0)
+            if cf == 0u16 { continue }
+            if has_here {
+                let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
+                if tmp != 0u64 {
+                    let _ = write_format_etc(tmp, cf, 0u64, DVASPECT_CONTENT, -1i32, TYMED_ISTORAGE)
+                    let mva = tmp + FORMATETC_SIZE
+                    let _ = write_medium(mva, OleMedium { tymed: TYMED_ISTORAGE, data: storage_va, release: 0u64 })
+                    let hr = com_call_hr(mut s, data_va, 4u64, tmp, mva, 0u64, 0u64, 0u64, 0u64)
+                    free_guest_obj(mut s, tmp)
+                    if hr == S_OK { return pair.1 }
+                }
+            }
+            if has_get {
+                let fmt = OleFormat { cf, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_ISTORAGE }
+                if (try adv_request_medium(mut s, data_va, fmt)) is .Ok(med) {
+                    let orig = med.data
+                    let mtmp = alloc_guest_obj(mut s, STGMEDIUM_SIZE)
+                    if mtmp != 0u64 { let _ = write_medium(mtmp, med) }
+                    let res: Result<u8, HrErr> = try {
+                        if com_method_va(orig, 7u64).is_none()
+                            || com_method_va(orig, 17u64).is_none()
+                            || com_method_va(storage_va, 15u64).is_none()
+                        {
+                            fail HrErr { code: E_POINTER }
+                        }
+                        let id = helper_read_class_stg(mut s, orig)?
+                        if orig != storage_va {
+                            let chr = com_call_hr(mut s, orig, 7u64, 0u64, 0u64, 0u64, storage_va, 0u64, 0u64)
+                            if chr < 0i32 { fail HrErr { code: chr } }
+                            let whr = helper_write_class_stg(mut s, storage_va, id)
+                            if whr < 0i32 { fail HrErr { code: whr } }
+                        }
+                        pair.1
+                    }
+                    if mtmp != 0u64 {
+                        release_stg_medium_internal(mut s, mtmp)
+                        free_guest_obj(mut s, mtmp)
+                    }
+                    return res?
+                }
+            }
+        }
+    }
+    if com_method_va(data_va, 0u64).is_none() { fail HrErr { code: E_POINTER } }
+    let r = com_qi_guid(mut s, data_va, IID_IPERSISTSTORAGE)
+    if r.hr == E_NOINTERFACE { fail HrErr { code: DV_E_FORMATETC } }
+    let persist = com_adopt(r.hr, r.ptr)?
+    let res: Result<u8, HrErr> = try {
+        if com_method_va(persist, 3u64).is_none()
+            || com_method_va(persist, 7u64).is_none()
+            || com_method_va(persist, 8u64).is_none()
+            || com_method_va(storage_va, 15u64).is_none()
+        {
+            fail HrErr { code: E_NOINTERFACE }
+        }
+        let gva = alloc_guest_obj(mut s, 16u64)
+        if gva == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let ghr = com_call_hr(mut s, persist, 3u64, gva, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let id = guest_read_guid(gva)
+        free_guest_obj(mut s, gva)
+        if ghr < 0i32 { fail HrErr { code: ghr } }
+        let .Some(cid) = id else { fail HrErr { code: E_FAIL } }
+        let whr = helper_write_class_stg(mut s, storage_va, cid)
+        if whr < 0i32 { fail HrErr { code: whr } }
+        let shr = com_call_hr(mut s, persist, 7u64, storage_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if shr < 0i32 { fail HrErr { code: shr } }
+        let chr = com_call_hr(mut s, persist, 8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if chr < 0i32 { fail HrErr { code: chr } }
+        2u8
+    }
+    com_release(mut s, persist)
+    res?
+}
+
+priv fn embed_capture_plan(
+    extended: bool,
+    render: u32,
+    count: u32,
+    advisory_va: u64,
+    formats_va: u64,
+    sink_va: u64,
+    connections_va: u64,
+    transfer_source: bool,
+    single_default_advf: bool,
+) -> RenderPlan needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if extended && render != OLERENDER_FORMAT
+        && (count != 0u32 || advisory_va != 0u64 || formats_va != 0u64 || sink_va != 0u64)
+    {
+        fail HrErr { code: E_INVALIDARG }
+    }
+    if connections_va != 0u64 && sink_va == 0u64 { fail HrErr { code: E_INVALIDARG } }
+    if sink_va != 0u64 && com_method_va(sink_va, 0u64).is_none() { fail HrErr { code: E_POINTER } }
+    let draw = render == OLERENDER_DRAW
+    let reqs: Vec<RenderRequest> = Vec.new()
+    if render == OLERENDER_NONE || render == OLERENDER_ASIS {
+        return RenderPlan { draw: false, requests: move reqs, sink_va, connections_va }
+    }
+    if draw && count == 0u32 {
+        reqs.push(RenderRequest {
+            format: OleFormat { cf: 0u16, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: 0u32 }
+            flags: ADVF_PRIMEFIRST
+            inherited: false
+        })
+        return RenderPlan { draw: true, requests: move reqs, sink_va, connections_va: 0u64 }
+    }
+    if render != OLERENDER_DRAW && render != OLERENDER_FORMAT { fail HrErr { code: E_INVALIDARG } }
+    if count == 0u32 || formats_va == 0u64 || (!single_default_advf && advisory_va == 0u64) {
+        fail HrErr { code: E_INVALIDARG }
+    }
+    let n = count.to_u64()
+    let .Some(fbytes) = checked_mul64(n, FORMATETC_SIZE) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(abytes) = checked_mul64(n, 4u64) else { fail HrErr { code: E_INVALIDARG } }
+    if !mem_readable(formats_va, fbytes)
+        || (!single_default_advf && !mem_readable(advisory_va, abytes))
+        || (connections_va != 0u64 && !mem_writable(connections_va, abytes))
+    {
+        fail HrErr { code: E_POINTER }
+    }
+    let transfer = transfer_source && sink_va == 0u64 && !draw
+    for i in 0u64..n {
+        let base = formats_va + i * FORMATETC_SIZE
+        let cf = if draw { 0u16 } else { guest_rd_u16(base) ?? 0u16 }
+        let ptd = guest_rd_u64(base + 8u64) ?? 0u64
+        let aspect = guest_rd_u32(base + 16u64) ?? 0u32
+        let index = if draw { -1i32 } else { (guest_rd_u32(base + 20u64) ?? 0u32).cast_signed() }
+        let tymed = if draw { 0u32 } else { guest_rd_u32(base + 24u64) ?? 0u32 }
+        if (!draw && cf == 0u16) || aspect == 0u32 { fail HrErr { code: DV_E_FORMATETC } }
+        if !draw && (tymed == 0u32 || (tymed & 0xFFFF_FF80u32) != 0u32) { fail HrErr { code: DV_E_TYMED } }
+        if transfer {
+            tymed &= std.u32.MAX ^ TYMED_ENHMF
+            if tymed == 0u32 { fail HrErr { code: DV_E_TYMED } }
+        }
+        let target = copy_target_device(ptd)?
+        let advf = if single_default_advf { ADVF_PRIMEFIRST } else { guest_rd_u32(advisory_va + i * 4u64) ?? 0u32 }
+        reqs.push(RenderRequest {
+            format: OleFormat { cf, target: move target, aspect, index, tymed }
+            flags: advf
+            inherited: false
+        })
+    }
+    if connections_va != 0u64 { let _ = guest_zero(connections_va, abytes) }
+    RenderPlan { draw, requests: move reqs, sink_va, connections_va }
+}
+
+priv fn embed_select_inherited(
+    mut s: Ole32CoreState,
+    mut plan: RenderPlan,
+    loaded_va: u64,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    let cache_va = com_query_owned(mut s, loaded_va, IID_IOLECACHE) catch { HrErr { code: hr } => {
+        if hr == E_NOINTERFACE { return }
+        fail HrErr { code: hr }
+    } }
+    let res: Result<(), HrErr> = try {
+        if com_method_va(cache_va, 5u64).is_none() { fail HrErr { code: E_POINTER } }
+        let ova = alloc_guest_obj(mut s, 8u64)
+        if ova == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+        let hr = com_call_hr(mut s, cache_va, 5u64, ova, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let raw = guest_rd_u64(ova) ?? 0u64
+        free_guest_obj(mut s, ova)
+        if hr < 0i32 { fail HrErr { code: hr } }
+        if hr == S_OK && raw == 0u64 {
+            // Empty cache without a cursor.
+        } else {
+        let cur_va = com_adopt(hr, raw)?
+        let keep: Map<u32, bool> = Map.new()
+        let seen: Set<u64> = Set.new()
+        let scan = try {
+            if com_method_va(cur_va, 3u64).is_none() { fail HrErr { code: E_POINTER } }
+            loop {
+                let tmp = alloc_guest_obj(mut s, STATDATA_SIZE + 8u64)
+                if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
+                let fva = tmp + STATDATA_SIZE
+                let next = com_call_hr(mut s, cur_va, 3u64, 1u64, tmp, fva, 0u64, 0u64, 0u64)
+                let fetched = guest_rd_u32(fva) ?? 0u32
+                let r_cf = guest_rd_u16(tmp) ?? 0u16
+                let r_ptd = guest_rd_u64(tmp + 8u64) ?? 0u64
+                let r_aspect = guest_rd_u32(tmp + 16u64) ?? 0u32
+                let r_index = (guest_rd_u32(tmp + 20u64) ?? 0u32).cast_signed()
+                let r_tymed = guest_rd_u32(tmp + 24u64) ?? 0u32
+                let r_sink = guest_rd_u64(tmp + 40u64) ?? 0u64
+                let r_cookie = guest_rd_u32(tmp + 48u64) ?? 0u32
+                free_guest_obj(mut s, tmp)
+                if next < 0i32 { fail HrErr { code: next } }
+                if fetched == 0u32 && next == S_FALSE { break }
+                let dev_res = try copy_target_device(r_ptd)
+                if r_ptd != 0u64 && (Ole32CoreHost.task_mem_owns(r_ptd) ?? false) {
+                    Ole32CoreHost.task_mem_free(r_ptd)
+                }
+                if r_sink != 0u64 {
+                    if com_method_va(r_sink, 2u64).is_none() { fail HrErr { code: E_POINTER } }
+                    com_release(mut s, r_sink)
+                }
+                let dev = dev_res?
+                let seen_key = (r_cookie.to_u64() << 16u64) | r_cf.to_u64()
+                if next != S_OK || fetched != 1u32 || !seen.insert(seen_key) { fail HrErr { code: E_FAIL } }
+                let retained = keep.lookup(r_cookie) ?? false
+                if plan.sink_va == 0u64 {
+                    let old_reqs = std.mem.take(mut plan.requests)
+                    let new_reqs: Vec<RenderRequest> = Vec.with_capacity(old_reqs.len())
+                    for req in move old_reqs {
+                        let fmt = req.format
+                        if fmt.aspect == r_aspect
+                            && bytes_eq(fmt.target.view_of(), dev.view_of())
+                            && (plan.draw
+                                || (fmt.cf == r_cf && fmt.index == r_index && (fmt.tymed & r_tymed) != 0u32))
+                        {
+                            retained = true
+                            req.inherited = true
+                        }
+                        new_reqs.push(move req)
+                    }
+                    plan.requests = move new_reqs
+                }
+                keep.insert(r_cookie, retained)
+            }
+        }
+        com_release(mut s, cur_va)
+        scan?
+        let keys = keep.keys_view()
+        for cookie in keys {
+            if !(keep.lookup(cookie) ?? false) {
+                if com_method_va(cache_va, 4u64).is_none() { fail HrErr { code: E_POINTER } }
+                let uhr = com_call_hr(mut s, cache_va, 4u64, cookie.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+                if uhr < 0i32 { fail HrErr { code: uhr } }
+            }
+        }
+        let old_reqs = std.mem.take(mut plan.requests)
+        let kept_reqs: Vec<RenderRequest> = Vec.new()
+        for req in move old_reqs {
+            if !req.inherited { kept_reqs.push(move req) }
+        }
+        plan.requests = move kept_reqs
+        }
+    }
+    com_release(mut s, cache_va)
+    res?
+}
+
+priv fn embed_apply_plan(
+    mut s: Ole32CoreState,
+    move plan: RenderPlan,
+    source_va: u64,
+    loaded_va: u64,
+    allow_empty: bool,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    if plan.requests.len() == 0u64 { return }
+    let advising = plan.sink_va != 0u64
+    let ep = com_query_owned(mut s, loaded_va, if advising { IID_IDATAOBJECT } else { IID_IOLECACHE })?
+    let slot = if advising { 9u64 } else { 3u64 }
+    if com_method_va(ep, slot).is_none() {
+        com_release(mut s, ep)
+        fail HrErr { code: E_POINTER }
+    }
+    let conns: Vec<(u32, bool)> = Vec.with_capacity(plan.requests.len())
+    let res: Result<(), HrErr> = try {
+        for i in 0u64..plan.requests.len() {
+            let fmt = clone_format(plan.requests[i].format)
+            let flags = plan.requests[i].flags
+            let has_med = false
+            let med = OleMedium.default()
+            if source_va != 0u64 && !advising && !plan.draw {
+                match try adv_request_medium(mut s, source_va, clone_format(fmt)) {
+                    .Ok(m) => {
+                        has_med = true
+                        med = m
+                    }
+                    .Err(HrErr { code: e }) => {
+                        if !(allow_empty && (e == DV_E_FORMATETC || e == DV_E_CLIPFORMAT)) { fail HrErr { code: e } }
+                    }
+                }
+            }
+            let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
+            let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE + 8u64)
+            if tmp == 0u64 {
+                if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                fail HrErr { code: E_OUTOFMEMORY }
+            }
+            let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, fmt.tymed)
+            let cva = tmp + FORMATETC_SIZE + STGMEDIUM_SIZE
+            let hr = if advising {
+                com_call_hr(mut s, ep, 9u64, tmp, flags.to_u64(), plan.sink_va, cva, 0u64, 0u64)
+            } else {
+                com_call_hr(mut s, ep, 3u64, tmp, flags.to_u64(), cva, 0u64, 0u64, 0u64)
+            }
+            let cookie = guest_rd_u32(cva) ?? 0u32
+            if hr < 0i32 {
+                if has_med {
+                    let _ = write_medium(tmp + FORMATETC_SIZE, med)
+                    release_stg_medium_internal(mut s, tmp + FORMATETC_SIZE)
+                }
+                free_guest_obj(mut s, tmp)
+                if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                fail HrErr { code: hr }
+            }
+            conns.push((cookie, advising || hr != CACHE_S_SAMECACHE))
+            if has_med {
+                let _ = write_format_etc(tmp, fmt.cf, ptd_va, fmt.aspect, fmt.index, med.tymed)
+                let mva = tmp + FORMATETC_SIZE
+                let _ = write_medium(mva, med)
+                let shr = com_call_hr(mut s, ep, 7u64, tmp, mva, 1u64, 0u64, 0u64, 0u64)
+                if shr < 0i32 {
+                    let _ = write_medium(mva, med)
+                    release_stg_medium_internal(mut s, mva)
+                    free_guest_obj(mut s, tmp)
+                    if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+                    fail HrErr { code: shr }
+                }
+            }
+            free_guest_obj(mut s, tmp)
+            if ptd_va != 0u64 { free_guest_obj(mut s, ptd_va) }
+        }
+        if plan.draw && source_va != 0u64 {
+            if com_method_va(ep, 6u64).is_none() { fail HrErr { code: E_POINTER } }
+            let ihr = com_call_hr(mut s, ep, 6u64, source_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+            if ihr < 0i32 { fail HrErr { code: ihr } }
+        }
+    }
+    if res is .Err(HrErr { code: hr }) {
+        let undo = if advising { 10u64 } else { 4u64 }
+        if com_method_va(ep, undo).is_some() {
+            let i = conns.len()
+            while i > 0u64 {
+                i -= 1u64
+                if conns[i].1 && conns[i].0 != 0u32 {
+                    let _ = com_call_raw(mut s, ep, undo, conns[i].0.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+        com_release(mut s, ep)
+        fail HrErr { code: hr }
+    }
+    if plan.connections_va != 0u64 {
+        for i in 0u64..conns.len() {
+            let _ = guest_wr_u32(plan.connections_va + i * 4u64, conns[i].0)
+        }
+    }
+    com_release(mut s, ep)
+}
+
+priv fn embed_run(
+    mut s: Ole32CoreState,
+    extended: bool,
+    kind: EmbedKind,
+    primary_va: u64,
+    iid_va: u64,
+    flags: u32,
+    render: u32,
+    count: u32,
+    advisory_va: u64,
+    formats_va: u64,
+    sink_va: u64,
+    connections_va: u64,
+    site_va: u64,
+    storage_va: u64,
+    out_va: u64,
+    single_default_advf: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    if !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    try {
+        if storage_va == 0u64 || !mem_readable(iid_va, 16u64) { fail HrErr { code: E_INVALIDARG } }
+        if (flags & (std.u32.MAX ^ OLECREATE_LEAVERUNNING)) != 0u32 { fail HrErr { code: E_INVALIDARG } }
+        let .Some(iid) = guest_read_guid(iid_va) else { fail HrErr { code: E_INVALIDARG } }
+        let is_new = kind == .NewClass
+        let allow_empty = kind == .FromData
+        let plan = embed_capture_plan(
+            extended, render, count, advisory_va, formats_va, sink_va, connections_va, !is_new, single_default_advf,
+        )?
+        let bound_va = 0u64
+        let source_va = 0u64
+        let obj_va = 0u64
+        match kind {
+            .NewClass => {
+                if !mem_readable(primary_va, 16u64) { fail HrErr { code: E_INVALIDARG } }
+                let .Some(clsid) = guest_read_guid(primary_va) else { fail HrErr { code: E_INVALIDARG } }
+                if com_method_va(storage_va, 15u64).is_none() { fail HrErr { code: E_POINTER } }
+                let r = Ole32CoreHost.ole_storage_activate(ACT_SOURCE_UNSPECIFIED, storage_va, clsid, iid, site_va, true)
+                obj_va = com_adopt(r.hr, r.ptr)?
+            }
+            .FromFile | .FromData => {
+                if com_method_va(storage_va, 17u64).is_none() { fail HrErr { code: E_POINTER } }
+                let data_va = if kind == .FromFile {
+                    bound_va = embed_file_data(mut s, primary_va)?
+                    bound_va
+                } else {
+                    if primary_va == 0u64 { fail HrErr { code: E_INVALIDARG } }
+                    primary_va
+                }
+                let origin = embed_copy_storage(mut s, data_va, storage_va) catch { HrErr { code: e } => {
+                    let final_e = if allow_empty && e == DV_E_FORMATETC { embed_no_format(mut s, data_va) } else { e }
+                    if bound_va != 0u64 { com_release(mut s, bound_va) }
+                    fail HrErr { code: final_e }
+                } }
+                let act_src = if allow_empty { ACT_SOURCE_DATA } else { ACT_SOURCE_FILE }
+                let load_iid = if kind == .FromFile { IID_IUNKNOWN } else { iid }
+                let lr = Ole32CoreHost.ole_storage_load_from(act_src, storage_va, load_iid, site_va)
+                let loaded = com_adopt(lr.hr, lr.ptr) catch { HrErr { code: e } => {
+                    if bound_va != 0u64 { com_release(mut s, bound_va) }
+                    fail HrErr { code: e }
+                } }
+                if load_iid == iid {
+                    obj_va = loaded
+                } else {
+                    obj_va = com_query_owned(mut s, loaded, iid) catch { HrErr { code: e } => {
+                        com_release(mut s, loaded)
+                        if bound_va != 0u64 { com_release(mut s, bound_va) }
+                        fail HrErr { code: e }
+                    } }
+                    com_release(mut s, loaded)
+                }
+                if !(allow_empty && origin == 0u8) {
+                    source_va = data_va
+                }
+            }
+        }
+        let step = try {
+            if (flags & OLECREATE_LEAVERUNNING) != 0u32 || (is_new && plan.requests.len() > 0u64) {
+                let rhr = ole_run(mut s, obj_va)
+                if rhr < 0i32 { fail HrErr { code: rhr } }
+            }
+            if source_va == 0u64 && !is_new && render != OLERENDER_ASIS {
+                embed_select_inherited(mut s, mut plan, obj_va)?
+            }
+            embed_apply_plan(mut s, move plan, source_va, obj_va, allow_empty)?
+        }
+        if bound_va != 0u64 { com_release(mut s, bound_va) }
+        if step is .Err(HrErr { code: e }) {
+            com_release(mut s, obj_va)
+            fail HrErr { code: e }
+        }
+        let _ = guest_wr_u64(out_va, obj_va)
+        S_OK
+    } catch { HrErr { code: hr } => hr }
+}
+
+pub fn ole_create_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    embed_run(
+        mut s, true, .NewClass, a.arg(0u64), a.arg(1u64), low_u32(a.arg(2u64)), low_u32(a.arg(3u64)),
+        low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        a.arg(10u64), a.arg(11u64), false,
+    )
+}
+
+pub fn ole_create_from_file_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    embed_run(
+        mut s, true, .FromFile, a.arg(1u64), a.arg(2u64), low_u32(a.arg(3u64)), low_u32(a.arg(4u64)),
+        low_u32(a.arg(5u64)), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
+        a.arg(11u64), a.arg(12u64), false,
+    )
+}
+
+pub fn ole_create_from_file(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let render = low_u32(a.arg(3u64))
+    let fmt = a.arg(4u64)
+    let provided = fmt != 0u64 && (render == OLERENDER_DRAW || render == OLERENDER_FORMAT)
+    embed_run(
+        mut s, false, .FromFile, a.arg(1u64), a.arg(2u64), 0u32, render,
+        if provided { 1u32 } else { 0u32 }, 0u64, if provided { fmt } else { 0u64 },
+        0u64, 0u64, a.arg(5u64), a.arg(6u64), a.arg(7u64), true,
+    )
+}
+
+pub fn ole_create_from_data_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    embed_run(
+        mut s, true, .FromData, a.arg(0u64), a.arg(1u64), low_u32(a.arg(2u64)), low_u32(a.arg(3u64)),
+        low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
+        a.arg(10u64), a.arg(11u64), false,
+    )
+}
+
+pub fn ole_create_from_data(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let render = low_u32(a.arg(2u64))
+    let fmt = a.arg(3u64)
+    let provided = fmt != 0u64 && (render == OLERENDER_DRAW || render == OLERENDER_FORMAT)
+    embed_run(
+        mut s, false, .FromData, a.arg(0u64), a.arg(1u64), 0u32, render,
+        if provided { 1u32 } else { 0u32 }, 0u64, if provided { fmt } else { 0u64 },
+        0u64, 0u64, a.arg(4u64), a.arg(5u64), a.arg(6u64), true,
+    )
+}

@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Comprehensive unit tests (part 2: advisory holders, clipboard snapshot/flush,
+/// `CreateDataCache` tear-offs/DIB/WMF/freeze/persist, `OleCreateStaticFromData`,
+/// `OleCreate{Ex,FromData*,FromFile*}`, icons, and NDR user-marshal) for
+/// `win32_ole32_core`.
+namespace win32_ole32_core
+
+priv fn t_minimal_wmf() -> Vec<u8> {
+    let b = zero_vec(24u64)
+    put_u16_vec(mut b, 0u64, 1u16) // MT_MEMORY
+    put_u16_vec(mut b, 2u64, 9u16) // header size in words
+    put_u16_vec(mut b, 4u64, 0x0300u16) // version
+    put_u32_vec(mut b, 6u64, 12u32) // 24 bytes / 2
+    put_u32_vec(mut b, 12u64, 3u32) // max record = EOF (3 words)
+    put_u32_vec(mut b, 18u64, 3u32) // EOF record size
+    put_u16_vec(mut b, 22u64, 0u16) // META_EOF
+    move b
+}
+
+priv fn t_minimal_emf() -> Vec<u8> {
+    // EMR_HEADER (88) + EMR_EOF (20) = 108 bytes
+    let b = zero_vec(108u64)
+    put_u32_vec(mut b, 0u64, 1u32) // EMR_HEADER
+    put_u32_vec(mut b, 4u64, 88u32)
+    put_u32_vec(mut b, 40u64, 0x464D_4520u32) // " EMF"
+    put_u32_vec(mut b, 48u64, 108u32) // nBytes
+    put_u32_vec(mut b, 52u64, 2u32) // nRecords
+    put_u32_vec(mut b, 88u64, 14u32) // EMR_EOF
+    put_u32_vec(mut b, 92u64, 20u32)
+    put_u32_vec(mut b, 104u64, 20u32)
+    move b
+}
+
+priv fn t_paletted_dib_2x2() -> Vec<u8> {
+    // 40-byte header + 2-color palette (8 bytes) + 2 rows of 1-bpp (4 bytes each) = 56 bytes
+    let b = zero_vec(56u64)
+    put_u32_vec(mut b, 0u64, 40u32)
+    put_u32_vec(mut b, 4u64, 2u32) // width
+    put_u32_vec(mut b, 8u64, 2u32) // height
+    put_u16_vec(mut b, 12u64, 1u16) // planes
+    put_u16_vec(mut b, 14u64, 1u16) // bpp
+    put_u32_vec(mut b, 24u64, 1000u32) // x ppm
+    put_u32_vec(mut b, 28u64, 2000u32) // y ppm
+    put_u32_vec(mut b, 32u64, 2u32) // biClrUsed
+    // Color 0: BGRA = (0x10, 0x20, 0x30, 0)
+    b[40u64] = 0x10u8
+    b[41u64] = 0x20u8
+    b[42u64] = 0x30u8
+    // Color 1: white
+    b[44u64] = 0xFFu8
+    b[45u64] = 0xFFu8
+    b[46u64] = 0xFFu8
+    move b
+}
+
+test "advisory holders OleDuplicateData OleQueryCreateFromData and OleDraw" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        let (sink_va, src_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            m.src_dib = t_paletted_dib_2x2()
+            let sk_s: [u64; 8] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SINK_ON_DATA, CB_SINK_ON_VIEW, CB_SINK_ON_RENAME, CB_SINK_ON_SAVE, CB_SINK_ON_CLOSE,
+            ]
+            let sr_s: [u64; 9] = [
+                CB_SRC_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SRC_GET_DATA, CB_SRC_GET_HERE, CB_SRC_QUERY_DATA, CB_NOOP_OK, CB_NOOP_OK, CB_SRC_ENUM,
+            ]
+            (mock_make_obj(mut m, sk_s), mock_make_obj(mut m, sr_s))
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            // IOleAdviseHolder
+            assert low_i32(t_call(mut st, "CreateOleAdviseHolder", slab, 0u64, 0u64, 0u64).rax) == S_OK
+            let oah = guest_rd_u64(slab) ?? 0u64
+            assert com_call_hr(mut st, oah, 3u64, sink_va, slab + 16u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let cookie = guest_rd_u32(slab + 16u64) ?? 0u32
+            assert cookie != 0u32
+            assert com_call_hr(mut st, oah, 6u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, oah, 7u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, oah, 8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, oah, 4u64, cookie.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, oah, 4u64, 9999u64, 0u64, 0u64, 0u64, 0u64, 0u64) == OLE_E_NOCONNECTION
+            com_release(mut st, oah)
+
+            // IDataAdviseHolder with ADVF_ONLYONCE
+            assert low_i32(t_call(mut st, "CreateDataAdviseHolder", slab, 0u64, 0u64, 0u64).rax) == S_OK
+            let dah = guest_rd_u64(slab) ?? 0u64
+            let _ = write_format_etc(slab + 64u64, CF_DIB, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+            assert com_call_hr(mut st, dah, 3u64, 0u64, slab + 64u64, (ADVF_ONLYONCE | ADVF_NODATA).to_u64(), sink_va, slab + 100u64, 0u64) == S_OK
+            assert com_call_hr(mut st, dah, 6u64, src_va, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, dah, 6u64, src_va, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            com_release(mut st, dah)
+
+            // OleDuplicateData for HGLOBAL
+            let h = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, 4u64)
+            let p = Ole32CoreHost.global_lock(h)
+            let _ = guest_wr_u32(p, 0xCAFE_BABEu32)
+            Ole32CoreHost.global_unlock(h)
+            let dup = t_call(mut st, "OleDuplicateData", h, 1u64, 0u64, 0u64).rax
+            assert dup != 0u64 && dup != h
+            assert (guest_rd_u32(Ole32CoreHost.global_lock(dup)) ?? 0u32) == 0xCAFE_BABEu32
+
+            // OleQueryCreateFromData (CF_DIB -> OLE_S_STATIC)
+            let fmts: Vec<OleFormat> = Vec.new()
+            fmts.push(OleFormat { cf: CF_DIB, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_HGLOBAL })
+            let ev = clip_new_enum_formatetc(mut st, move fmts, 0u64)
+            std.sync.Shared.with_mutex(mh) { mut m => m.src_enum_va = ev }
+            assert low_i32(t_call(mut st, "OleQueryCreateFromData", src_va, 0u64, 0u64, 0u64).rax) == OLE_S_STATIC
+            assert low_i32(t_call(mut st, "OleQueryLinkFromData", 0u64, 0u64, 0u64, 0u64).rax) == E_POINTER
+        }
+        let (dc, or_, os, oc) = std.sync.Shared.with_mutex(mh) { mut m =>
+            (m.data_changes, m.ole_renames, m.ole_saves, m.ole_closes)
+        }
+        assert dc == 1u32 && or_ == 1u32 && os == 1u32 && oc == 1u32
+    }
+}
+
+test "clipboard Set Get IsCurrent and Flush" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        let src_va = std.sync.Shared.with_mutex(mh) { mut m =>
+            let txt: Vec<u8> = Vec.new()
+            push_slice_vec(mut txt, std.bytes.of_str("clip!").view_of())
+            txt.push(0u8)
+            m.src_text = move txt
+            let sr_s: [u64; 9] = [
+                CB_SRC_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SRC_GET_DATA, CB_SRC_GET_HERE, CB_SRC_QUERY_DATA, CB_NOOP_OK, CB_NOOP_OK, CB_SRC_ENUM,
+            ]
+            mock_make_obj(mut m, sr_s)
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            let fmts: Vec<OleFormat> = Vec.new()
+            fmts.push(OleFormat { cf: 1u16, target: Vec.new(), aspect: DVASPECT_CONTENT, index: -1i32, tymed: TYMED_HGLOBAL })
+            let ev = clip_new_enum_formatetc(mut st, move fmts, 0u64)
+            std.sync.Shared.with_mutex(mh) { mut m => m.src_enum_va = ev }
+
+            assert low_i32(t_call(mut st, "OleSetClipboard", src_va, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "OleIsCurrentClipboard", src_va, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "OleIsCurrentClipboard", 0u64, 0u64, 0u64, 0u64).rax) == S_FALSE
+
+            assert low_i32(t_call(mut st, "OleGetClipboard", slab, 0u64, 0u64, 0u64).rax) == S_OK
+            let got = guest_rd_u64(slab) ?? 0u64
+            assert got != 0u64
+
+            let _ = write_format_etc(slab + 64u64, 1u16, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+            assert com_call_hr(mut st, got, 3u64, slab + 64u64, slab + 128u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let h = guest_rd_u64(slab + 136u64) ?? 0u64
+            assert (guest_rd_u8(h) ?? 0u8) == 'c'
+            release_stg_medium_internal(mut st, slab + 128u64)
+            com_release(mut st, got)
+
+            // Simulate User32 delivering WM_RENDERFORMAT (0x0305) to the owner window
+            // during GetClipboardData before OleFlushClipboard completes.
+            let _ = dispatch_vthunk_args(mut st, VT_CLIP_OWNER_WNDPROC, 0x1234u64, 0x0305u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert low_i32(t_call(mut st, "OleFlushClipboard", 0u64, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "OleIsCurrentClipboard", src_va, 0u64, 0u64, 0u64).rax) == S_FALSE
+        }
+    }
+}
+
+test "CreateDataCache tear offs DIB WMF freeze persist and OleCreateStaticFromData" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        let (outer_va, sink_va, stg_va, src_va, dh_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            m.src_dib = t_paletted_dib_2x2()
+            m.stg_clsid = CLSID_PICTURE_DIB
+            let o_s: [u64; 3] = [CB_OUTER_QI, CB_OUTER_ADDREF, CB_OUTER_RELEASE]
+            let sk_s: [u64; 8] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SINK_ON_DATA, CB_SINK_ON_VIEW, CB_SINK_ON_RENAME, CB_SINK_ON_SAVE, CB_SINK_ON_CLOSE,
+            ]
+            let stg_s: [u64; 18] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_STG_CREATE_STM, CB_STG_OPEN_STM, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_STG_DESTROY, CB_NOOP_OK, CB_NOOP_OK, CB_STG_SET_CLASS, CB_NOOP_OK, CB_STG_STAT,
+            ]
+            let sr_s: [u64; 9] = [
+                CB_SRC_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SRC_GET_DATA, CB_SRC_GET_HERE, CB_SRC_QUERY_DATA, CB_NOOP_OK, CB_NOOP_OK, CB_SRC_ENUM,
+            ]
+            let dh_s: [u64; 17] = [
+                CB_DH_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_DH_SET_SITE, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_DH_GET_USER_TYPE,
+            ]
+            let o = mock_make_obj(mut m, o_s)
+            let sk = mock_make_obj(mut m, sk_s)
+            let stg = mock_make_obj(mut m, stg_s)
+            let sr = mock_make_obj(mut m, sr_s)
+            let dh = mock_make_obj(mut m, dh_s)
+            m.dh_obj_va = dh
+            (o, sk, stg, sr, dh)
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            let _ = guest_write_guid(slab, CLSID_PICTURE_DIB)
+            let _ = guest_write_guid(slab + 16u64, IID_IOLECACHE2)
+            assert low_i32(t_call(mut st, "CreateDataCache", 0u64, slab, slab + 16u64, slab + 32u64).rax) == S_OK
+            let cache = guest_rd_u64(slab + 32u64) ?? 0u64
+            let data = com_query_owned(mut st, cache, IID_IDATAOBJECT)?
+            let view = com_query_owned(mut st, cache, IID_IVIEWOBJECT2)?
+            let pers = com_query_owned(mut st, cache, IID_IPERSISTSTORAGE)?
+
+            // SetData with 2x2 1-bpp paletted DIB
+            let dib = t_paletted_dib_2x2()
+            let hdib = dc_new_global(dib.view_of())?
+            let fmt_va = slab + 64u64
+            let med_va = slab + 128u64
+            let _ = write_format_etc(fmt_va, CF_DIB, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_HGLOBAL, data: hdib, release: 0u64 })
+            assert com_call_hr(mut st, cache, 3u64, fmt_va, 0u64, slab + 160u64, 0u64, 0u64, 0u64) == CACHE_S_SAMECACHE
+            assert com_call_hr(mut st, cache, 7u64, fmt_va, med_va, 1u64, 0u64, 0u64, 0u64) == S_OK
+
+            // GetExtent: 2 * 100000 / 1000 = 200, 2 * 100000 / 2000 = 100
+            assert com_call_hr(mut st, view, 9u64, DVASPECT_CONTENT.to_u64(), (-1i32).cast_unsigned().to_u64(), 0u64, slab + 176u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(slab + 176u64) ?? 0u32) == 200u32
+            assert (guest_rd_u32(slab + 180u64) ?? 0u32) == 100u32
+
+            // GetColorSet: RGB=(0x30, 0x20, 0x10)
+            assert com_call_hr(mut st, view, 4u64, DVASPECT_CONTENT.to_u64(), (-1i32).cast_unsigned().to_u64(), 0u64, 0u64, 0u64, slab + 192u64) == S_OK
+            let pal = guest_rd_u64(slab + 192u64) ?? 0u64
+            assert (guest_rd_u16(pal) ?? 0u16) == 0x0300u16
+            assert (guest_rd_u16(pal + 2u64) ?? 0u16) == 2u16
+            assert (guest_rd_u8(pal + 4u64) ?? 0u8) == 0x30u8
+
+            // Freeze + SetData + Unfreeze defers OnViewChange until Unfreeze
+            assert com_call_hr(mut st, view, 7u64, DVASPECT_CONTENT.to_u64(), 0u64, sink_va, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, view, 5u64, DVASPECT_CONTENT.to_u64(), (-1i32).cast_unsigned().to_u64(), 0u64, slab + 208u64, 0u64, 0u64) == S_OK
+            let ftok = guest_rd_u32(slab + 208u64) ?? 0u32
+            let hdib2 = dc_new_global(dib.view_of())?
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_HGLOBAL, data: hdib2, release: 0u64 })
+            assert com_call_hr(mut st, cache, 7u64, fmt_va, med_va, 1u64, 0u64, 0u64, 0u64) == S_OK
+            assert std.sync.Shared.with_mutex(mh) { mut m => m.view_changes } == 0u32
+            assert com_call_hr(mut st, view, 6u64, ftok.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert std.sync.Shared.with_mutex(mh) { mut m => m.view_changes } == 1u32
+
+            // Draw via direct vthunk (11 args): keep_going=0 -> E_ABORT, keep_going=1 -> S_OK
+            let rect = slab + 224u64
+            let _ = guest_wr_i32(rect + 8u64, 10i32)
+            let _ = guest_wr_i32(rect + 12u64, 10i32)
+            std.sync.Shared.with_mutex(mh) { mut m => m.keep_going_ret = 0u64 }
+            assert low_i32(dispatch_vthunk_args(mut st, VT_DC_DRAW, view, 1u64, (-1i32).cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0x33u64, rect, 0u64, CB_KEEP_GOING, 0u64).rax) == E_ABORT
+            std.sync.Shared.with_mutex(mh) { mut m => m.keep_going_ret = 1u64 }
+            assert low_i32(dispatch_vthunk_args(mut st, VT_DC_DRAW, view, 1u64, (-1i32).cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0x33u64, rect, 0u64, CB_KEEP_GOING, 0u64).rax) == S_OK
+            // OleDraw wrapper
+            assert low_i32(t_call(mut st, "OleDraw", view, 1u64, 0x33u64, rect).rax) == S_OK
+
+            // Save -> DiscardCache -> GetData (still served from saved) -> HandsOffStorage -> Load into fresh cache
+            assert com_call_hr(mut st, pers, 5u64, stg_va, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, pers, 7u64, stg_va, 1u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, pers, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE
+            assert com_call_hr(mut st, cache, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, data, 3u64, fmt_va, slab + 256u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            release_stg_medium_internal(mut st, slab + 256u64)
+            assert com_call_hr(mut st, pers, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+
+            // Load into second cache from saved CONTENTS BMP
+            assert low_i32(t_call(mut st, "CreateDataCache", 0u64, slab, slab + 16u64, slab + 300u64).rax) == S_OK
+            let cache2 = guest_rd_u64(slab + 300u64) ?? 0u64
+            let pers2 = com_query_owned(mut st, cache2, IID_IPERSISTSTORAGE)?
+            let view2 = com_query_owned(mut st, cache2, IID_IVIEWOBJECT2)?
+            assert com_call_hr(mut st, pers2, 6u64, stg_va, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, view2, 9u64, 1u64, (-1i32).cast_unsigned().to_u64(), 0u64, slab + 320u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(slab + 320u64) ?? 0u32) == 200u32
+
+            // Aggregated cache rejects non-IUnknown and delegates AddRef to outer
+            assert low_i32(t_call(mut st, "CreateDataCache", outer_va, slab, slab + 16u64, slab + 340u64).rax) == E_INVALIDARG
+            let _ = guest_write_guid(slab + 356u64, IID_IUNKNOWN)
+            assert low_i32(t_call(mut st, "CreateDataCache", outer_va, slab, slab + 356u64, slab + 340u64).rax) == S_OK
+            let inner = guest_rd_u64(slab + 340u64) ?? 0u64
+            let agg_c = com_qi_guid(mut st, inner, IID_IOLECACHE2)
+            assert agg_c.hr == S_OK
+            com_release(mut st, agg_c.ptr)
+            com_release(mut st, inner)
+
+            // Wire OleCreateStaticFromData using fresh cache inside mock default handler
+            std.sync.Shared.with_mutex(mh) { mut m =>
+                m.dh_cache_va = cache2
+                m.dh_persist_va = pers2
+                let _ = m.stg_streams.remove("CONTENTS")
+            }
+            // Release storage on pers2 before re-init via OleCreateStaticFromData
+            assert com_call_hr(mut st, pers2, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_OK
+            let _ = write_format_etc(fmt_va, CF_DIB, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+            let sargs = slab + 400u64
+            let _ = guest_wr_u64(sargs, 0x9999u64) // site
+            let _ = guest_wr_u64(sargs + 8u64, stg_va)
+            let _ = guest_wr_u64(sargs + 16u64, slab + 440u64)
+            let sr = dispatch_by_name(mut st, "OleCreateStaticFromData", Win64Args.from_regs(src_va, slab + 356u64, OLERENDER_FORMAT.to_u64(), fmt_va, sargs))
+            assert sr is .Some(r) && low_i32(r.rax) == S_OK
+            assert (guest_rd_u64(slab + 440u64) ?? 0u64) == dh_va
+            assert std.sync.Shared.with_mutex(mh) { mut m => m.dh_site_va == 0x9999u64 && m.fmt_user_type_cf == CF_DIB }
+
+            com_release(mut st, view2)
+            com_release(mut st, pers2)
+            com_release(mut st, cache2)
+            com_release(mut st, pers)
+            com_release(mut st, view)
+            com_release(mut st, data)
+            com_release(mut st, cache)
+        }
+    }
+}
+
+test "OleCreateEx instance validation select_inherited icons and NDR user marshal" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(16384u64)
+        defer t_free_slab(slab, 16384u64)
+
+        let (stg_va, src_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            m.src_embedded_stg = true
+            let _ = mock_reg_cf(mut m, "Embedded Object")
+            m.user_types.insert("{00000315-0000-0000-C000-000000000046}", "MyMeta")
+            m.reg.insert("CLSID\\{00000315-0000-0000-C000-000000000046}\\DefaultIcon", "C:\\app.exe,0")
+            let stg_s: [u64; 18] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_STG_CREATE_STM, CB_STG_OPEN_STM, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_STG_DESTROY, CB_NOOP_OK, CB_NOOP_OK, CB_STG_SET_CLASS, CB_NOOP_OK, CB_STG_STAT,
+            ]
+            let sr_s: [u64; 9] = [
+                CB_SRC_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_SRC_GET_DATA, CB_SRC_GET_HERE, CB_SRC_QUERY_DATA, CB_NOOP_OK, CB_NOOP_OK, CB_SRC_ENUM,
+            ]
+            (mock_make_obj(mut m, stg_s), mock_make_obj(mut m, sr_s))
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            // OleCreateFromFile rejects UNC path with MK_E_CANTOPENFILE
+            let unc = win32_rt_base.utf8_to_utf16le_z("\\\\server\\share\\x.doc")
+            let _ = guest_write_bytes(slab, unc.view_of())
+            let _ = guest_write_guid(slab + 128u64, IID_IUNKNOWN)
+            let sargs = slab + 256u64
+            let _ = guest_wr_u64(sargs, 0u64) // pFormatEtc
+            let _ = guest_wr_u64(sargs + 8u64, 0u64) // site
+            let _ = guest_wr_u64(sargs + 16u64, stg_va) // storage
+            let _ = guest_wr_u64(sargs + 24u64, slab + 320u64) // out
+            let ff = dispatch_by_name(mut st, "OleCreateFromFile", Win64Args.from_regs(slab + 128u64, slab, slab + 128u64, 0u64, sargs))
+            assert ff is .Some(r) && low_i32(r.rax) == MK_E_CANTOPENFILE
+
+            // OleCreateFromData with Embedded Object exercises select_inherited (prunes CF_TEXT)
+            let _ = guest_write_guid(slab + 360u64, port_bytes.Guid.nil())
+            assert low_i32(t_call(mut st, "CreateDataCache", 0u64, slab + 360u64, slab + 128u64, slab + 384u64).rax) == S_OK
+            let inh_cache = guest_rd_u64(slab + 384u64) ?? 0u64
+            let _ = write_format_etc(slab + 400u64, 1u16, 0u64, DVASPECT_CONTENT, -1i32, TYMED_HGLOBAL)
+            assert com_call_hr(mut st, inh_cache, 3u64, slab + 400u64, 0u64, slab + 440u64, 0u64, 0u64, 0u64) == CACHE_S_FORMATETC_NOTSUPPORTED
+            std.sync.Shared.with_mutex(mh) { mut m => m.load_from_va = inh_cache }
+            let fd_sargs = slab + 480u64
+            let _ = guest_wr_u64(fd_sargs, 0u64)
+            let _ = guest_wr_u64(fd_sargs + 8u64, stg_va)
+            let _ = guest_wr_u64(fd_sargs + 16u64, slab + 520u64)
+            let fd = dispatch_by_name(mut st, "OleCreateFromData", Win64Args.from_regs(src_va, slab + 128u64, OLERENDER_NONE.to_u64(), 0u64, fd_sargs))
+            assert fd is .Some(r) && low_i32(r.rax) == S_OK
+            let loaded = guest_rd_u64(slab + 520u64) ?? 0u64
+            assert loaded == inh_cache
+            let inh_data = com_query_owned(mut st, inh_cache, IID_IDATAOBJECT)?
+            // CF_TEXT should have been pruned by select_inherited under OLERENDER_NONE
+            assert com_call_hr(mut st, inh_data, 5u64, slab + 400u64, 0u64, 0u64, 0u64, 0u64, 0u64) == S_FALSE
+            com_release(mut st, inh_data)
+            com_release(mut st, loaded)
+
+            // Icons: OleMetafilePictFromIconAndLabel + OleGetIconOfClass + UNC rejection
+            let lbl = win32_rt_base.utf8_to_utf16le_z("Hello")
+            let _ = guest_write_bytes(slab + 600u64, lbl.view_of())
+            let mp = t_call(mut st, "OleMetafilePictFromIconAndLabel", 0x7001u64, slab + 600u64, 0u64, 0u64).rax
+            assert mp != 0u64
+            assert (try marshal_free_metafile_pict(mp)).is_ok()
+            let _ = guest_write_guid(slab + 640u64, CLSID_PICTURE_METAFILE)
+            let ic = t_call(mut st, "OleGetIconOfClass", slab + 640u64, 0u64, 1u64, 0u64).rax
+            assert ic != 0u64
+            assert (try marshal_free_metafile_pict(ic)).is_ok()
+            assert t_call(mut st, "OleGetIconOfFile", slab, 1u64, 0u64, 0u64).rax == 0u64
+
+            // NDR SNB_User{Size,Marshal,Unmarshal,Free} with unaligned buffer +1
+            let flags_va = slab + 700u64
+            let _ = guest_wr_u32(flags_va, 1u32) // MSHCTX_DIFFERENTMACHINE (remote)
+            let s1 = Ole32CoreHost.task_mem_alloc(8u64)
+            let _ = guest_write_bytes(s1, win32_rt_base.utf8_to_utf16le_z("ab").view_of())
+            let s2 = Ole32CoreHost.task_mem_alloc(8u64)
+            let _ = guest_write_bytes(s2, win32_rt_base.utf8_to_utf16le_z("c").view_of())
+            let snb_arr = slab + 720u64
+            let _ = guest_wr_u64(snb_arr, s1)
+            let _ = guest_wr_u64(snb_arr + 8u64, s2)
+            let _ = guest_wr_u64(snb_arr + 16u64, 0u64)
+            let snb_slot = slab + 760u64
+            let _ = guest_wr_u64(snb_slot, snb_arr)
+            let sz_r = t_call(mut st, "SNB_UserSize", flags_va, 1u64, snb_slot, 0u64)
+            assert sz_r.rax == 4u64 + 12u64 + (3u64 + 2u64) * 2u64
+            let wire = slab + 801u64 // unaligned +1
+            let end_m = t_call(mut st, "SNB_UserMarshal", flags_va, wire, snb_slot, 0u64).rax
+            assert end_m == slab + 804u64 + 22u64
+            let out_snb_slot = slab + 900u64
+            let _ = guest_wr_u64(out_snb_slot, 0u64)
+            let end_u = t_call(mut st, "SNB_UserUnmarshal", flags_va, wire, out_snb_slot, 0u64).rax
+            assert end_u == end_m
+            let unm = guest_rd_u64(out_snb_slot) ?? 0u64
+            assert unm != 0u64
+            let p0 = guest_rd_u64(unm) ?? 0u64
+            let p1 = guest_rd_u64(unm + 8u64) ?? 0u64
+            assert (guest_rd_u64(unm + 16u64) ?? 1u64) == 0u64
+            assert (guest_rd_u16(p0) ?? 0u16) == 97u16
+            assert (guest_rd_u16(p1) ?? 0u16) == 99u16
+            let _ = t_call(mut st, "SNB_UserFree", flags_va, out_snb_slot, 0u64, 0u64)
+
+            // STGMEDIUM_User*: TYMED_FILE -> RaiseException RPC_S_CANNOT_SUPPORT, remote TYMED_HGLOBAL round-trip
+            let med_va = slab + 1000u64
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_FILE, data: 0u64, release: 0u64 })
+            let bad_m = t_call(mut st, "STGMEDIUM_UserSize", flags_va, 0u64, med_va, 0u64)
+            assert bad_m.outcome == .RaiseException { code: RPC_S_CANNOT_SUPPORT, fallback: 0u64 }
+            let hg = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, 4u64)
+            let _ = guest_wr_u32(hg, 0x0102_0304u32)
+            let _ = write_medium(med_va, OleMedium { tymed: TYMED_HGLOBAL, data: hg, release: 0u64 })
+            let msz = t_call(mut st, "STGMEDIUM_UserSize", flags_va, 0u64, med_va, 0u64).rax
+            assert msz > 0u64
+            let mwire = slab + 1200u64
+            let mend = t_call(mut st, "STGMEDIUM_UserMarshal", flags_va, mwire, med_va, 0u64).rax
+            assert mend - mwire == msz
+            let med_out = slab + 1400u64
+            let _ = write_medium(med_out, OleMedium.default())
+            let muend = t_call(mut st, "STGMEDIUM_UserUnmarshal", flags_va, mwire, med_out, 0u64).rax
+            assert muend == mend
+            assert (guest_rd_u32(med_out) ?? 0u32) == TYMED_HGLOBAL
+            let hg2 = guest_rd_u64(med_out + 8u64) ?? 0u64
+            assert hg2 != 0u64 && hg2 != hg
+            assert (guest_rd_u32(hg2) ?? 0u32) == 0x0102_0304u32
+            let _ = t_call(mut st, "STGMEDIUM_UserFree", flags_va, med_out, 0u64, 0u64)
+
+            // HMETAFILE & HMETAFILEPICT & HENHMETAFILE remote round-trip
+            let wmf = t_minimal_wmf()
+            let hmf = Ole32CoreHost.set_metafile_bits(wmf.view_of())
+            let slot_a = slab + 1500u64
+            let slot_b = slab + 1516u64
+            let _ = guest_wr_u64(slot_a, hmf)
+            let w_end = t_call(mut st, "HMETAFILE_UserMarshal", flags_va, mwire, slot_a, 0u64).rax
+            assert w_end > mwire
+            assert t_call(mut st, "HMETAFILE_UserUnmarshal", flags_va, mwire, slot_b, 0u64).rax == w_end
+            assert (guest_rd_u64(slot_b) ?? 0u64) != 0u64
+            let _ = t_call(mut st, "HMETAFILE_UserFree", flags_va, slot_b, 0u64, 0u64)
+
+            let emf = t_minimal_emf()
+            let hemf = Ole32CoreHost.set_enh_metafile_bits(emf.view_of())
+            let _ = guest_wr_u64(slot_a, hemf)
+            let e_end = t_call(mut st, "HENHMETAFILE_UserMarshal", flags_va, mwire, slot_a, 0u64).rax
+            assert e_end > mwire
+            assert t_call(mut st, "HENHMETAFILE_UserUnmarshal", flags_va, mwire, slot_b, 0u64).rax == e_end
+            assert (guest_rd_u64(slot_b) ?? 0u64) != 0u64
+            let _ = t_call(mut st, "HENHMETAFILE_UserFree", flags_va, slot_b, 0u64, 0u64)
+
+            let hmfp = (try marshal_create_metafile_pict([MM_ANISOTROPIC, 100i32, 200i32], wmf.view_of())).ok() ?? 0u64
+            assert hmfp != 0u64
+            let _ = guest_wr_u64(slot_a, hmfp)
+            let p_end = t_call(mut st, "HMETAFILEPICT_UserMarshal", flags_va, mwire, slot_a, 0u64).rax
+            assert p_end > mwire
+            assert t_call(mut st, "HMETAFILEPICT_UserUnmarshal", flags_va, mwire, slot_b, 0u64).rax == p_end
+            assert (guest_rd_u64(slot_b) ?? 0u64) != 0u64
+            let _ = t_call(mut st, "HMETAFILEPICT_UserFree", flags_va, slot_b, 0u64, 0u64)
+        }
+    }
+}

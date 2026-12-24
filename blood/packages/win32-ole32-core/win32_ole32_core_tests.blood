@@ -1,0 +1,1347 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Comprehensive unit tests (part 1: registry contract, lifecycle, fail-closed
+/// host, shared `TestOleHost` harness, core/FTM/stream/WinRT, PropVariant,
+/// libraries/foreground, retail50 DVTD16/32, and menu descriptors) for
+/// `win32_ole32_core`.
+namespace win32_ole32_core
+
+priv const MOCK_SLAB_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+// Fake guest callback tokens recognized by `TestOleHost.call_guest`.
+priv const CB_BASE: u64 = 0x0000_0000_5500_0000u64
+priv const CB_NOOP_OK: u64 = 0x55000010u64
+priv const CB_ADDREF_1: u64 = 0x55000020u64
+priv const CB_RELEASE_0: u64 = 0x55000030u64
+priv const CB_OUTER_ADDREF: u64 = 0x55000040u64
+priv const CB_OUTER_RELEASE: u64 = 0x55000050u64
+priv const CB_OUTER_QI: u64 = 0x55000060u64
+priv const CB_CAN_UNLOAD: u64 = 0x55000070u64
+priv const CB_FG_QI: u64 = 0x55000080u64
+priv const CB_FG_ALLOW: u64 = 0x55000090u64
+priv const CB_SINK_ON_DATA: u64 = 0x550000A0u64
+priv const CB_SINK_ON_VIEW: u64 = 0x550000B0u64
+priv const CB_SINK_ON_RENAME: u64 = 0x550000C0u64
+priv const CB_SINK_ON_SAVE: u64 = 0x550000D0u64
+priv const CB_SINK_ON_CLOSE: u64 = 0x550000E0u64
+priv const CB_KEEP_GOING: u64 = 0x550000F0u64
+priv const CB_FRAME_TRANSLATE: u64 = 0x55000100u64
+priv const CB_FACTORY_ACTIVATE: u64 = 0x55000110u64
+priv const CB_CI_QI: u64 = 0x55000120u64
+priv const CB_SRC_GET_DATA: u64 = 0x55000130u64
+priv const CB_SRC_ENUM: u64 = 0x55000140u64
+priv const CB_STG_CREATE_STM: u64 = 0x55000150u64
+priv const CB_STG_OPEN_STM: u64 = 0x55000160u64
+priv const CB_STG_DESTROY: u64 = 0x55000170u64
+priv const CB_STG_SET_CLASS: u64 = 0x55000180u64
+priv const CB_STG_STAT: u64 = 0x55000190u64
+priv const CB_MSTM_READ: u64 = 0x550001A0u64
+priv const CB_MSTM_WRITE: u64 = 0x550001B0u64
+priv const CB_MSTM_STAT: u64 = 0x550001C0u64
+priv const CB_MSTM_RELEASE: u64 = 0x550001D0u64
+priv const CB_PS_QI: u64 = 0x550001E0u64
+priv const CB_PS_GET_CLASS: u64 = 0x550001F0u64
+priv const CB_PS_SAVE: u64 = 0x55000200u64
+priv const CB_PS_LOAD: u64 = 0x55000210u64
+priv const CB_PS_SAVE_DONE: u64 = 0x55000220u64
+priv const CB_TASK_ALLOC_FN: u64 = 0x55000230u64
+priv const CB_TASK_FREE_FN: u64 = 0x55000240u64
+priv const CB_DH_QI: u64 = 0x55000250u64
+priv const CB_DH_SET_SITE: u64 = 0x55000260u64
+priv const CB_DH_GET_USER_TYPE: u64 = 0x55000270u64
+priv const CB_SRC_QUERY_DATA: u64 = 0x55000280u64
+priv const CB_SRC_GET_HERE: u64 = 0x55000290u64
+priv const CB_SRC_QI: u64 = 0x550002A0u64
+priv const CB_END: u64 = 0x55000300u64
+
+priv struct MockOpenStream {
+    name: str
+    pos: u64
+    write: bool
+    vtbl_va: u64
+}
+
+priv struct MockHost {
+    slab_base: u64
+    slab_pos: u64
+    task_sizes: Map<u64, u64>
+    task_frees: u32
+    task_fail_after: i32
+    global_sizes: Map<u64, u64>
+    bstr_lens: Map<u64, u32>
+    reg: Map<str, str>
+    hstrings: Map<u64, str>
+    ole_init: bool
+    apt: Option<HostApartmentId>
+    clip_open: bool
+    clip_owner: u64
+    clip_seq: u32
+    clip_window: u64
+    clip_next_cf: u16
+    clip_by_name: Map<str, u16>
+    clip_by_id: Map<u16, str>
+    clip_data: Map<u32, u64>
+    props: Map<str, u64>
+    next_gdi: u64
+    wmfs: Map<u64, Vec<u8>>
+    emfs: Map<u64, Vec<u8>>
+    accels: Vec<HostAccel>
+    hooks_next: u64
+    hooks_live: Set<u64>
+    menus_live: Set<u64>
+    can_unload_hr: i32
+    live_mods: Set<u64>
+    freed_mods: Vec<u64>
+    now_ms: u64
+    outer_addrefs: u32
+    outer_releases: u32
+    fg_calls: u32
+    data_changes: u32
+    view_changes: u32
+    ole_renames: u32
+    ole_saves: u32
+    ole_closes: u32
+    draw_calls: u32
+    keep_going_ret: u64
+    frame_cmd_seen: u32
+    factory_inst: u64
+    ci_ptr: u64
+    ci_hr: i32
+    ci_reject_second: bool
+    ci_qi_calls: u32
+    src_text: Vec<u8>
+    src_enum_va: u64
+    src_dib: Vec<u8>
+    src_embedded_stg: bool
+    stg_clsid: port_bytes.Guid
+    stg_streams: Map<str, Vec<u8>>
+    stg_open: Map<u64, MockOpenStream>
+    persist_clsid: port_bytes.Guid
+    persist_saved_val: u32
+    persist_loaded_val: u32
+    dh_cache_va: u64
+    dh_persist_va: u64
+    dh_site_va: u64
+    dh_obj_va: u64
+    load_from_va: u64
+    fmt_user_type_cf: u16
+    ndr_has_size: bool
+    ndr_buf_size: u64
+    user_types: Map<str, str>
+    class_files: Map<str, port_bytes.Guid>
+    class_icon_h: u64
+    assoc_icon_h: u64
+}
+
+priv fn mock_new() -> std.sync.Shared<std.sync.Mutex<MockHost>> needs { port_guest_mem.GuestMemSys } {
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, MOCK_SLAB_BYTES, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, MOCK_SLAB_BYTES)
+    std.sync.Shared.new_mutex(MockHost {
+        slab_base: base
+        slab_pos: 16u64
+        task_sizes: Map.new()
+        task_frees: 0u32
+        task_fail_after: -1i32
+        global_sizes: Map.new()
+        bstr_lens: Map.new()
+        reg: Map.new()
+        hstrings: Map.new()
+        ole_init: true
+        apt: .Some(HostApartmentId { kind: .Sta, id: 1u64 })
+        clip_open: false
+        clip_owner: 0u64
+        clip_seq: 1u32
+        clip_window: 0x1234u64
+        clip_next_cf: 0xC001u16
+        clip_by_name: Map.new()
+        clip_by_id: Map.new()
+        clip_data: Map.new()
+        props: Map.new()
+        next_gdi: 0x2001u64
+        wmfs: Map.new()
+        emfs: Map.new()
+        accels: Vec.new()
+        hooks_next: 100u64
+        hooks_live: Set.new()
+        menus_live: Set.new()
+        can_unload_hr: S_OK
+        live_mods: Set.new()
+        freed_mods: Vec.new()
+        now_ms: 1000u64
+        outer_addrefs: 0u32
+        outer_releases: 0u32
+        fg_calls: 0u32
+        data_changes: 0u32
+        view_changes: 0u32
+        ole_renames: 0u32
+        ole_saves: 0u32
+        ole_closes: 0u32
+        draw_calls: 0u32
+        keep_going_ret: 1u64
+        frame_cmd_seen: 0u32
+        factory_inst: 0u64
+        ci_ptr: 0u64
+        ci_hr: S_OK
+        ci_reject_second: false
+        ci_qi_calls: 0u32
+        src_text: Vec.new()
+        src_enum_va: 0u64
+        src_dib: Vec.new()
+        src_embedded_stg: false
+        stg_clsid: port_bytes.Guid.nil()
+        stg_streams: Map.new()
+        stg_open: Map.new()
+        persist_clsid: port_bytes.Guid.nil()
+        persist_saved_val: 0x4142_4344u32
+        persist_loaded_val: 0u32
+        dh_cache_va: 0u64
+        dh_persist_va: 0u64
+        dh_site_va: 0u64
+        dh_obj_va: 0u64
+        load_from_va: 0u64
+        fmt_user_type_cf: 0u16
+        ndr_has_size: false
+        ndr_buf_size: 0u64
+        user_types: Map.new()
+        class_files: Map.new()
+        class_icon_h: 0x7001u64
+        assoc_icon_h: 0x7002u64
+    })
+}
+
+priv fn mock_bump(mut m: MockHost, bytes: u64) -> u64 {
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let aligned = align_up64(m.slab_pos, 16u64) ?? MOCK_SLAB_BYTES
+    if aligned + need > MOCK_SLAB_BYTES { return 0u64 }
+    m.slab_pos = aligned + need
+    m.slab_base + aligned
+}
+
+priv fn mock_task_alloc_inner(mut m: MockHost, bytes: u64) -> u64 {
+    if m.task_fail_after == 0i32 { return 0u64 }
+    if m.task_fail_after > 0i32 { m.task_fail_after -= 1i32 }
+    let va = mock_bump(mut m, bytes)
+    if va != 0u64 { m.task_sizes.insert(va, bytes) }
+    va
+}
+
+priv fn mock_destroy(move h: std.sync.Shared<std.sync.Mutex<MockHost>>) needs { port_guest_mem.GuestMemSys } {
+    let base = std.sync.Shared.with_mutex(h) { mut m =>
+        let b = m.slab_base
+        m.slab_base = 0u64
+        b
+    }
+    if base != 0u64 {
+        let _ = port_guest_mem.GuestMemSys.vm_free(base, MOCK_SLAB_BYTES)
+    }
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mock_release_handle(move h: std.sync.Shared<std.sync.Mutex<MockHost>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mock_reg_cf(mut m: MockHost, name: str) -> u16 {
+    if m.clip_by_name.get_cloned_str(name) is .Some(id) { return id }
+    let id = m.clip_next_cf
+    m.clip_next_cf += 1u16
+    m.clip_by_name.insert(name.clone(), id)
+    m.clip_by_id.insert(id, name.clone())
+    id
+}
+
+priv fn mock_make_obj(mut m: MockHost, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = mock_bump(mut m, slots.len() * 8u64)
+    let obj = mock_bump(mut m, 8u64)
+    for i in 0u64..slots.len() {
+        port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, slots[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn mock_call_guest(
+    mut m: MockHost,
+    target: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match target {
+        CB_NOOP_OK => .Some(0u64)
+        CB_ADDREF_1 => .Some(1u64)
+        CB_RELEASE_0 => .Some(0u64)
+        CB_OUTER_ADDREF => {
+            m.outer_addrefs += 1u32
+            .Some(m.outer_addrefs.to_u64())
+        }
+        CB_OUTER_RELEASE => {
+            m.outer_releases += 1u32
+            .Some(0u64)
+        }
+        CB_OUTER_QI => .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+        CB_CAN_UNLOAD => .Some(m.can_unload_hr.cast_unsigned().to_u64())
+        CB_FG_QI => {
+            if guest_read_guid(a1) == .Some(IID_IFOREGROUNDTRANSFER) {
+                let _ = guest_wr_u64(a2, a0)
+                return .Some(0u64)
+            }
+            .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+        }
+        CB_FG_ALLOW => {
+            m.fg_calls += 1u32
+            .Some(0u64)
+        }
+        CB_SINK_ON_DATA => {
+            m.data_changes += 1u32
+            .Some(0u64)
+        }
+        CB_SINK_ON_VIEW => {
+            m.view_changes += 1u32
+            .Some(0u64)
+        }
+        CB_SINK_ON_RENAME => {
+            m.ole_renames += 1u32
+            .Some(0u64)
+        }
+        CB_SINK_ON_SAVE => {
+            m.ole_saves += 1u32
+            .Some(0u64)
+        }
+        CB_SINK_ON_CLOSE => {
+            m.ole_closes += 1u32
+            .Some(0u64)
+        }
+        CB_KEEP_GOING => .Some(m.keep_going_ret)
+        CB_FRAME_TRANSLATE => {
+            m.frame_cmd_seen = low_u32(a2)
+            .Some(0u64)
+        }
+        CB_FACTORY_ACTIVATE => {
+            let _ = guest_wr_u64(a1, m.factory_inst)
+            .Some(0u64)
+        }
+        CB_CI_QI => {
+            m.ci_qi_calls += 1u32
+            if m.ci_reject_second && m.ci_qi_calls >= 2u32 {
+                return .Some(E_NOINTERFACE.cast_unsigned().to_u64())
+            }
+            let _ = guest_wr_u64(a2, a0)
+            .Some(0u64)
+        }
+        CB_SRC_QI => {
+            let _ = guest_wr_u64(a2, a0)
+            .Some(0u64)
+        }
+        CB_SRC_GET_DATA => {
+            let cf = guest_rd_u16(a1) ?? 0u16
+            let bytes = if cf == 1u16 {
+                copy_vec_u8(m.src_text.view_of())
+            } else if cf == CF_DIB {
+                copy_vec_u8(m.src_dib.view_of())
+            } else {
+                return .Some(DV_E_FORMATETC.cast_unsigned().to_u64())
+            }
+            let h = mock_bump(mut m, bytes.len())
+            if h == 0u64 { return .Some(E_OUTOFMEMORY.cast_unsigned().to_u64()) }
+            let _ = guest_write_bytes(h, bytes.view_of())
+            m.global_sizes.insert(h, bytes.len())
+            let _ = write_medium(a2, OleMedium { tymed: TYMED_HGLOBAL, data: h, release: 0u64 })
+            .Some(0u64)
+        }
+        CB_SRC_GET_HERE => {
+            if m.src_embedded_stg { .Some(0u64) } else { .Some(DV_E_FORMATETC.cast_unsigned().to_u64()) }
+        }
+        CB_SRC_QUERY_DATA => {
+            let cf = guest_rd_u16(a1) ?? 0u16
+            let ok = (cf == 1u16 && m.src_text.len() > 0u64) || (cf == CF_DIB && m.src_dib.len() > 0u64)
+            .Some(if ok { 0u64 } else { DV_E_FORMATETC.cast_unsigned().to_u64() })
+        }
+        CB_SRC_ENUM => {
+            if m.src_enum_va == 0u64 { return .Some(E_FAIL.cast_unsigned().to_u64()) }
+            let _ = guest_wr_u64(a2, m.src_enum_va)
+            .Some(0u64)
+        }
+        CB_STG_CREATE_STM => {
+            let .Some(u) = guest_read_wstr_units(a1, 256u64) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let nm = units_to_utf8_lossy(u.view_of())
+            m.stg_streams.insert(nm.clone(), Vec.new())
+            let slots: [u64; 14] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_MSTM_RELEASE,
+                CB_MSTM_READ, CB_MSTM_WRITE, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_MSTM_STAT, CB_NOOP_OK,
+            ]
+            let obj = mock_make_obj(mut m, slots)
+            m.stg_open.insert(obj, MockOpenStream { name: move nm, pos: 0u64, write: true, vtbl_va: obj })
+            let _ = guest_wr_u64(a5, obj)
+            .Some(0u64)
+        }
+        CB_STG_OPEN_STM => {
+            let .Some(u) = guest_read_wstr_units(a1, 256u64) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let nm = units_to_utf8_lossy(u.view_of())
+            if !m.stg_streams.contains_str(nm) {
+                return .Some(STG_E_FILENOTFOUND.cast_unsigned().to_u64())
+            }
+            let slots: [u64; 14] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_MSTM_RELEASE,
+                CB_MSTM_READ, CB_MSTM_WRITE, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_MSTM_STAT, CB_NOOP_OK,
+            ]
+            let obj = mock_make_obj(mut m, slots)
+            m.stg_open.insert(obj, MockOpenStream { name: move nm, pos: 0u64, write: false, vtbl_va: obj })
+            let _ = guest_wr_u64(a5, obj)
+            .Some(0u64)
+        }
+        CB_STG_DESTROY => {
+            let .Some(u) = guest_read_wstr_units(a1, 256u64) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let nm = units_to_utf8_lossy(u.view_of())
+            if m.stg_streams.remove(nm).is_some() { .Some(0u64) } else { .Some(STG_E_FILENOTFOUND.cast_unsigned().to_u64()) }
+        }
+        CB_STG_SET_CLASS => {
+            if guest_read_guid(a1) is .Some(g) { m.stg_clsid = g }
+            .Some(0u64)
+        }
+        CB_STG_STAT => {
+            let _ = guest_zero(a1, 80u64)
+            let _ = guest_write_guid(a1 + 56u64, m.stg_clsid)
+            .Some(0u64)
+        }
+        CB_MSTM_READ => {
+            let .Some(os) = m.stg_open.remove(a0) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let data = m.stg_streams.get_cloned_str(os.name) ?? Vec.new()
+            let rem = if os.pos < data.len() { data.len() - os.pos } else { 0u64 }
+            let take = if a2 < rem { a2 } else { rem }
+            if take > 0u64 {
+                let _ = guest_write_bytes(a1, data.view_of()[os.pos..(os.pos + take)])
+                os.pos += take
+            }
+            if a3 != 0u64 { let _ = guest_wr_u32(a3, take.to_u32()) }
+            m.stg_open.insert(a0, move os)
+            .Some(if take == a2 { 0u64 } else { S_FALSE.cast_unsigned().to_u64() })
+        }
+        CB_MSTM_WRITE => {
+            let .Some(os) = m.stg_open.remove(a0) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let chunk = guest_read_vec(a1, a2) ?? Vec.new()
+            let data = m.stg_streams.remove(os.name) ?? Vec.new()
+            push_slice_vec(mut data, chunk.view_of())
+            os.pos += chunk.len()
+            m.stg_streams.insert(os.name.clone(), move data)
+            if a3 != 0u64 { let _ = guest_wr_u32(a3, chunk.len().to_u32()) }
+            m.stg_open.insert(a0, move os)
+            .Some(0u64)
+        }
+        CB_MSTM_STAT => {
+            let .Some(os) = m.stg_open.get_view(a0) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let len = if m.stg_streams.get_view_str(os.name) is .Some(d) { d.len() } else { 0u64 }
+            let _ = guest_zero(a1, 80u64)
+            let _ = guest_wr_u64(a1 + 16u64, len)
+            .Some(0u64)
+        }
+        CB_MSTM_RELEASE => {
+            let _ = m.stg_open.remove(a0)
+            .Some(0u64)
+        }
+        CB_PS_QI => {
+            let _ = guest_wr_u64(a2, a0)
+            .Some(0u64)
+        }
+        CB_PS_GET_CLASS => {
+            let _ = guest_write_guid(a1, m.persist_clsid)
+            .Some(0u64)
+        }
+        CB_PS_SAVE => {
+            let v = m.persist_saved_val
+            if a1 != 0u64 && m.stg_open.len() == 0u64 {
+                m.persist_loaded_val = v
+            }
+            let _ = a4
+            .Some(0u64)
+        }
+        CB_PS_LOAD => {
+            m.persist_loaded_val = 0x5566_7788u32
+            .Some(0u64)
+        }
+        CB_PS_SAVE_DONE => .Some(0u64)
+        CB_DH_QI => {
+            let .Some(iid) = guest_read_guid(a1) else { return .Some(E_INVALIDARG.cast_unsigned().to_u64()) }
+            let ptr = if iid == IID_IOLECACHE || iid == IID_IOLECACHE2 {
+                m.dh_cache_va
+            } else if iid == IID_IPERSIST || iid == IID_IPERSISTSTORAGE {
+                m.dh_persist_va
+            } else {
+                a0
+            }
+            let _ = guest_wr_u64(a2, ptr)
+            .Some(0u64)
+        }
+        CB_DH_SET_SITE => {
+            m.dh_site_va = a1
+            .Some(0u64)
+        }
+        CB_DH_GET_USER_TYPE => {
+            let enc = win32_rt_base.utf8_to_utf16le_z("StaticBmp")
+            let p = mock_task_alloc_inner(mut m, enc.len())
+            if p != 0u64 { let _ = guest_write_bytes(p, enc.view_of()) }
+            let _ = guest_wr_u64(a2, p)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv layer TestOleHost(move mh: std.sync.Shared<std.sync.Mutex<MockHost>>): Ole32CoreHost needs { port_guest_mem.GuestMemSys } {
+    defer mock_release_handle(move mh)
+
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(true) }
+    fn is_valid_callback(target: u64) -> bool { target >= CB_BASE && target < CB_END }
+    fn call_guest(t: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(mh) { mut m => mock_call_guest(mut m, t, a0, a1, a2, a3, a4, a5) }
+    }
+    fn call_guest11(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64, _a9: u64, _a10: u64) -> Option<u64> { .None }
+
+    fn task_mem_alloc(bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => mock_task_alloc_inner(mut m, bytes) }
+    }
+    fn task_mem_free(ptr: u64) {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.task_sizes.remove(ptr).is_some() { m.task_frees += 1u32 }
+        }
+    }
+    fn task_mem_owns(ptr: u64) -> Option<bool> {
+        .Some(std.sync.Shared.with_mutex(mh) { mut m => m.task_sizes.contains(ptr) })
+    }
+    fn task_mem_extent(ptr: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.task_sizes.lookup(ptr) }
+    }
+    fn bstr_byte_len(bstr: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.bstr_lens.lookup(bstr) }
+    }
+    fn bstr_alloc_byte_len(src_va: u64, byte_len: u32) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let bl = byte_len.to_u64()
+            let va = mock_bump(mut m, bl + 2u64)
+            if va == 0u64 { return 0u64 }
+            if src_va != 0u64 && bl > 0u64 { let _ = guest_copy(va, src_va, bl) }
+            let _ = guest_wr_u16(va + bl, 0u16)
+            m.bstr_lens.insert(va, byte_len)
+            va
+        }
+    }
+    fn bstr_free(bstr: u64) {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let _ = m.bstr_lens.remove(bstr)
+        }
+    }
+    fn safearray_copy(_psa: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn safearray_destroy(_psa: u64) -> i32 { E_NOTIMPL }
+    fn global_alloc(_flags: u32, bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let va = mock_bump(mut m, bytes)
+            if va != 0u64 { m.global_sizes.insert(va, bytes) }
+            va
+        }
+    }
+    fn global_realloc(h: u64, bytes: u64, _flags: u32) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let old = m.global_sizes.lookup(h) ?? 0u64
+            let va = mock_bump(mut m, bytes)
+            if va == 0u64 { return 0u64 }
+            let cp = if old < bytes { old } else { bytes }
+            if cp > 0u64 { let _ = guest_copy(va, h, cp) }
+            let _ = m.global_sizes.remove(h)
+            m.global_sizes.insert(va, bytes)
+            va
+        }
+    }
+    fn global_free(h: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let _ = m.global_sizes.remove(h)
+        }
+        0u64
+    }
+    fn global_lock(h: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => if m.global_sizes.contains(h) { h } else { 0u64 } }
+    }
+    fn global_unlock(_h: u64) {}
+    fn global_size(h: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.global_sizes.lookup(h) ?? 0u64 }
+    }
+    fn is_global_handle(h: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.global_sizes.contains(h) }
+    }
+
+    fn co_initialize_ex(_r: u64, _ci: u32) -> i32 { S_OK }
+    fn co_uninitialize() {}
+    fn is_ole_initialized() -> bool { std.sync.Shared.with_mutex(mh) { mut m => m.ole_init } }
+    fn current_apartment_id() -> Option<HostApartmentId> { std.sync.Shared.with_mutex(mh) { mut m => m.apt } }
+    fn co_create_instance(_clsid: port_bytes.Guid, _o: u64, _c: u32, _iid: port_bytes.Guid) -> HostHrPtr {
+        std.sync.Shared.with_mutex(mh) { mut m => HostHrPtr { hr: m.ci_hr, ptr: m.ci_ptr } }
+    }
+    fn co_lock_object_external(punk: u64, _lock: bool, _last: bool) -> i32 {
+        if punk == 0u64 { E_INVALIDARG } else { S_OK }
+    }
+    fn resolve_activation_filter(_src: u32, clsid: port_bytes.Guid) -> port_bytes.Guid fails { HrErr } { clsid }
+    fn reg_read_hkcr_default(subkey: str) -> Option<str> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.reg.get_cloned_str(subkey) }
+    }
+    fn ro_read_hstring(hstr: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.hstrings.get_cloned(hstr) }
+    }
+    fn ro_get_activation_factory(_cn: str, _hs: u64, _iid: port_bytes.Guid) -> Option<HostHrPtr> { .None }
+    fn ole_tls_refresh() {}
+    fn get_hglobal_from_stream(_pstm: u64) -> Option<HostHrPtr> { .None }
+    fn create_stream_on_hglobal(_hg: u64, _dor: bool) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn release_stg_medium(_mva: u64) -> bool { false }
+    fn ftm_class(_dc: u32, _dd: u64, _mf: u32) -> port_bytes.Guid fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn ftm_size(_dc: u32, _dd: u64, _mf: u32) -> u32 fails { HrErr } { 68u32 }
+    fn ftm_marshal(_ps: u64, _iid: port_bytes.Guid, _pv: u64, _dc: u32, _dd: u64, _mf: u32) -> i32 { S_OK }
+    fn ftm_unmarshal(_ps: u64, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn ftm_release(_ps: u64) -> i32 { S_OK }
+    fn ole_create_default_handler(_clsid: port_bytes.Guid, _o: u64, _iid: port_bytes.Guid) -> HostHrPtr {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.dh_obj_va != 0u64 { HostHrPtr { hr: S_OK, ptr: m.dh_obj_va } } else { HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 } }
+        }
+    }
+    fn ole_storage_activate(_src: u32, _stg: u64, _clsid: port_bytes.Guid, _iid: port_bytes.Guid, _site: u64, _cr: bool) -> HostHrPtr {
+        HostHrPtr { hr: REGDB_E_CLASSNOTREG, ptr: 0u64 }
+    }
+    fn ole_storage_load_from(_src: u32, _stg: u64, _iid: port_bytes.Guid, _site: u64) -> HostHrPtr {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.load_from_va != 0u64 { HostHrPtr { hr: S_OK, ptr: m.load_from_va } } else { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+        }
+    }
+    fn create_file_moniker(_pva: u64) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn bind_moniker(_mon: u64, _opt: u32, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn get_class_file(pva: u64) -> port_bytes.Guid fails { HrErr } {
+        let .Some(u) = guest_read_wstr_units(pva, 512u64) else { fail HrErr { code: MK_E_INVALIDEXTENSION } }
+        let nm = units_to_utf8_lossy(u.view_of())
+        let got = std.sync.Shared.with_mutex(mh) { mut m => m.class_files.get_cloned_str(nm) }
+        let .Some(g) = got else { fail HrErr { code: MK_E_INVALIDEXTENSION } }
+        g
+    }
+    fn ole_reg_get_user_type(clsid: port_bytes.Guid, _form: u32) -> Option<str> {
+        let key = format_braced_guid_upper(clsid)
+        std.sync.Shared.with_mutex(mh) { mut m => m.user_types.get_cloned_str(key) }
+    }
+    fn package_on_file_drop(_pva: u64) -> bool { false }
+    fn write_fmt_user_type_stg(_stg: u64, cf: u16, _ut: u64) -> i32 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.fmt_user_type_cf = cf }
+        S_OK
+    }
+    fn read_class_stg(_stg: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stg(_stg: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn read_class_stm(_stm: u64) -> Option<port_bytes.Guid> { .None }
+    fn write_class_stm(_stm: u64, _clsid: port_bytes.Guid) -> Option<i32> { .None }
+    fn storage_new_compound() -> HostCompound fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_finish_compound(_b: u64, _s: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_serialize(_s: u64) -> Vec<u8> fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_deserialize(_b: [u8]) -> u64 fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
+    fn storage_transfer_compound(_src: u64, _dst: u64) -> i32 { E_NOTIMPL }
+
+    fn has_loader() -> bool { true }
+    fn load_library_ex(_nva: u64, name: str, _flags: u32) -> u64 {
+        if name == "demo.dll" { 0x6000_0000u64 } else { 0u64 }
+    }
+    fn free_library(module: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            m.freed_mods.push(module)
+            m.live_mods.remove(module)
+        }
+    }
+    fn get_proc_address(module: u64, name: str) -> u64 {
+        if module == 0x6000_0000u64 && name == "DllCanUnloadNow" { CB_CAN_UNLOAD } else { 0u64 }
+    }
+    fn is_module_live(module: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.live_mods.contains(module) }
+    }
+    fn is_builtin_module(_module: u64) -> bool { false }
+    fn is_guest_pe_code(target: u64, _module: u64) -> bool { target >= CB_BASE && target < CB_END }
+    fn monotonic_ms() -> u64 { std.sync.Shared.with_mutex(mh) { mut m => m.now_ms } }
+    fn now_filetime() -> u64 { 0u64 }
+
+    fn are_file_apis_ansi() -> bool { true }
+    fn mb_to_wide(_cp: u32, bytes: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for b in bytes { out.push(b.to_u16()) }
+        .Some(move out)
+    }
+    fn wide_to_mb(_cp: u32, units: [u16]) -> Option<HostMbResult> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        let used_def = false
+        for u in units {
+            if u < 0x100u16 {
+                out.push(u.to_u8())
+            } else {
+                out.push('?')
+                used_def = true
+            }
+        }
+        .Some(HostMbResult { bytes: move out, used_default: used_def })
+    }
+    fn abs_path(p: str) -> str { p.clone() }
+
+    fn register_clipboard_format(name: str) -> u16 {
+        std.sync.Shared.with_mutex(mh) { mut m => mock_reg_cf(mut m, name) }
+    }
+    fn get_clipboard_format_name(cf: u16) -> Option<str> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.clip_by_id.get_cloned(cf) }
+    }
+    fn open_clipboard(_hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.clip_open { return false }
+            m.clip_open = true
+            true
+        }
+    }
+    fn close_clipboard() -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            m.clip_open = false
+            true
+        }
+    }
+    fn empty_clipboard() -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            m.clip_data = Map.new()
+            m.clip_owner = m.clip_window
+            m.clip_seq += 1u32
+            true
+        }
+    }
+    fn set_clipboard_data(cf: u32, handle: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            m.clip_data.insert(cf, handle)
+            if handle == 0u64 { 0u64 } else { handle }
+        }
+    }
+    fn get_clipboard_data(cf: u32) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.clip_data.lookup(cf) ?? 0u64 }
+    }
+    fn is_clipboard_format_available(cf: u32) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.clip_data.contains(cf) }
+    }
+    fn enum_clipboard_formats(prev: u32) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let keys = m.clip_data.keys_view()
+            let best = std.u32.MAX
+            let found = false
+            for k in keys {
+                if k > prev && (!found || k < best) {
+                    best = k
+                    found = true
+                }
+            }
+            if found { best } else { 0u32 }
+        }
+    }
+    fn get_clipboard_owner() -> u64 { std.sync.Shared.with_mutex(mh) { mut m => m.clip_owner } }
+    fn get_clipboard_sequence_number() -> u32 { std.sync.Shared.with_mutex(mh) { mut m => m.clip_seq } }
+    fn ensure_clipboard_owner_window(_wp: u64) -> u64 { std.sync.Shared.with_mutex(mh) { mut m => m.clip_window } }
+    fn window_exists(hwnd: u64) -> bool { hwnd != 0u64 }
+    fn window_thread_id(hwnd: u64) -> u64 { if hwnd != 0u64 { current_tid() } else { 0u64 } }
+    fn destroy_window(_hwnd: u64) {}
+    fn def_window_proc(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn get_prop(_hwnd: u64, name: str) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.props.get_cloned_str(name) ?? 0u64 }
+    }
+    fn set_prop(_hwnd: u64, name: str, val: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.props.insert(name.clone(), val) }
+        true
+    }
+    fn remove_prop(_hwnd: u64, name: str) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.props.remove(name) ?? 0u64 }
+    }
+    fn copy_accelerator_table(haccel: u64) -> Option<Vec<HostAccel>> {
+        if haccel == 0u64 { return .None }
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let out: Vec<HostAccel> = Vec.with_capacity(m.accels.len())
+            for a in m.accels { out.push(a) }
+            .Some(move out)
+        }
+    }
+    fn get_key_state(_vk: i32) -> i16 { 0i16 }
+    fn is_menu(hmenu: u64) -> bool { std.sync.Shared.with_mutex(mh) { mut m => m.menus_live.contains(hmenu) } }
+    fn get_menu_item_count(_hm: u64) -> i32 { 0i32 }
+    fn get_sub_menu(_hm: u64, _pos: i32) -> u64 { 0u64 }
+    fn get_menu_state(_hm: u64, _id: u32, _fl: u32) -> u32 { 0u32 }
+    fn set_windows_hook(_ht: i32, _pv: u64, _tid: u32) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = m.hooks_next
+            m.hooks_next += 1u64
+            let _ = m.hooks_live.insert(h)
+            h
+        }
+    }
+    fn unhook_windows_hook(hhook: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.hooks_live.remove(hhook) }
+    }
+    fn call_next_hook(_c: i32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn send_message(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn post_message(_h: u64, _m: u32, _w: u64, _l: u64) -> bool { true }
+
+    fn get_system_metrics(_i: i32) -> i32 { 32i32 }
+    fn get_icon_title_logfont() -> Option<Vec<u8>> {
+        let lf = zero_vec(92u64)
+        put_u32_vec(mut lf, 0u64, (-12i32).cast_unsigned())
+        put_u16_vec(mut lf, 28u64, 65u16)
+        .Some(move lf)
+    }
+    fn icon_frame(hicon: u64) -> Option<HostIconFrame> {
+        if hicon == 0u64 { return .None }
+        let colors = zero_vec(2u64 * 2u64 * 4u64)
+        colors[0u64] = 0xFFu8
+        let mask = zero_vec(2u64 * 2u64)
+        .Some(HostIconFrame { width: 2u32, height: 2u32, colors: move colors, mask: move mask })
+    }
+    fn icon_only_valid(hicon: u64) -> bool { hicon != 0u64 }
+    fn measure_icon_label(_lf: [u8], text_units: [u16]) -> Option<HostSize> {
+        .Some(HostSize { cx: (text_units.len() * 6u64).to_i32(), cy: 12i32 })
+    }
+    fn desktop_dpi() -> HostSize { HostSize { cx: 96i32, cy: 96i32 } }
+    fn icon_group_index(_p: str, _nid: i32) -> Option<i32> { .Some(0i32) }
+    fn extract_icon(_p: str, _idx: i32) -> u64 { std.sync.Shared.with_mutex(mh) { mut m => m.class_icon_h } }
+    fn extract_associated_icon(_p: str) -> Option<HostAssocIcon> {
+        let h = std.sync.Shared.with_mutex(mh) { mut m => m.assoc_icon_h }
+        if h == 0u64 { return .None }
+        .Some(HostAssocIcon { hicon: h, source_units: win32_rt_base.utf8_to_utf16_units("C:\\app.exe"), index: 0u32 })
+    }
+    fn destroy_icon(_h: u64) {}
+    fn get_object_type(_h: u64) -> u32 { 0u32 }
+    fn delete_gdi_object(_h: u64) -> bool { true }
+    fn duplicate_bitmap(h: u64) -> u64 { h }
+    fn duplicate_palette(h: u64) -> u64 { h }
+    fn copy_metafile(hmf: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(b) = m.wmfs.get_cloned(hmf) else { return 0u64 }
+            let id = m.next_gdi
+            m.next_gdi += 1u64
+            m.wmfs.insert(id, move b)
+            id
+        }
+    }
+    fn copy_enh_metafile(hemf: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(b) = m.emfs.get_cloned(hemf) else { return 0u64 }
+            let id = m.next_gdi
+            m.next_gdi += 1u64
+            m.emfs.insert(id, move b)
+            id
+        }
+    }
+    fn metafile_bits(hmf: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.wmfs.get_cloned(hmf) }
+    }
+    fn enh_metafile_bits(hemf: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(mh) { mut m => m.emfs.get_cloned(hemf) }
+    }
+    fn set_metafile_bits(bits: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let id = m.next_gdi
+            m.next_gdi += 1u64
+            m.wmfs.insert(id, copy_vec_u8(bits))
+            id
+        }
+    }
+    fn set_enh_metafile_bits(bits: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let id = m.next_gdi
+            m.next_gdi += 1u64
+            m.emfs.insert(id, copy_vec_u8(bits))
+            id
+        }
+    }
+    fn delete_metafile(hmf: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.wmfs.remove(hmf).is_some() }
+    }
+    fn delete_enh_metafile(hemf: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.emfs.remove(hemf).is_some() }
+    }
+    fn bitmap_to_dib(_h: u64) -> Option<Vec<u8>> { .None }
+    fn dib_to_bitmap(_d: [u8], _off: u64) -> u64 { 0u64 }
+    fn draw_dib(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _d: [u8], _off: u64, _sw: i32, _sh: i32) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.draw_calls += 1u32 }
+        true
+    }
+    fn draw_wmf(_hdc: u64, _l: i32, _t: i32, _w: i32, _h: i32, _mm: i32, _ex: i32, _ey: i32, _b: [u8]) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.draw_calls += 1u32 }
+        true
+    }
+    fn bitmap_user_size(_fl: u32, _h: u64) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_marshal(_fl: u32, _b: u64, _l: u64, _h: u64) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_unmarshal(_fl: u32, _b: u64, _l: u64) -> HostUnmarshalHandle fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn bitmap_user_free(_fl: u32, _h: u64) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+
+    fn ndr_user_marshal_info(_fva: u64) -> Option<HostNdrInfo> {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            .Some(HostNdrInfo {
+                buf_size: m.ndr_buf_size
+                has_buf_size: m.ndr_has_size
+                alloc_fn: CB_TASK_ALLOC_FN
+                free_fn: CB_TASK_FREE_FN
+                stub_msg_va: 0u64
+            })
+        }
+    }
+    fn is_builtin_task_alloc(target: u64) -> bool { target == CB_TASK_ALLOC_FN }
+    fn is_builtin_task_free(target: u64) -> bool { target == CB_TASK_FREE_FN }
+    fn wdtp_prepare_interface(_f: u64, _p: u64, _iid: port_bytes.Guid) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn wdtp_marshal_interface(_f: u64, _p: u64, _iid: port_bytes.Guid, _o: u64) fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    fn wdtp_unmarshal_interface(_f: u64, _i: u64, _iid: port_bytes.Guid) -> u64 fails { RpcErr } { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+}
+
+priv fn t_call(
+    mut s: Ole32CoreState,
+    name: str,
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(r) = dispatch_by_name(mut s, name, Win64Args.from_regs(r0, r1, r2, r3, 0u64)) else {
+        assert false
+        return res_hr(E_FAIL)
+    }
+    r
+}
+
+priv fn t_alloc_slab(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, rounded, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, rounded)
+    base
+}
+
+priv fn t_free_slab(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
+}
+
+test "registry exports bounds sorting uniqueness and zero overlap" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_0D00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 81u64
+    assert FORWARD_COUNT == 132u64
+    assert TOTAL_REGISTRY_ENTRIES == 213u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 81u64 * 16u64
+    assert DISPATCH_END < VTHUNK_BASE
+    assert VTHUNK_END <= BAND_LIMIT
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(tok)
+        assert is_any_token(tok)
+        assert !is_vthunk_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        if i > 0u64 {
+            assert EXPORT_NAMES[i - 1u64] < nm
+        }
+    }
+    assert export_name_by_id(81u32).is_none()
+    assert export_token(81u32).is_none()
+    assert is_vthunk_va(vthunk_va(0u32))
+    assert is_vthunk_va(vthunk_va(120u32))
+    assert !is_vthunk_va(vthunk_va(121u32))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+
+    // Pre-register a concrete FnPtr (preserved) and a WineStub (upgraded).
+    reg.register_export("ole32.dll", .Name("OleRun"), .FnPtr(0x1111_2222u64))
+    reg.register_export("ole32.dll", .Name("OleSave"), .WineStub { module: "ole32", key: .Name("OleSave"), syscall: false })
+    let added = register_exports(mut reg)
+    assert added == 212u64
+    assert reg.resolve_name("ole32.dll", "OleRun")? == .FnPtr(0x1111_2222u64)
+    assert reg.resolve_name("ole32.dll", "OleSave")? == .FnPtr(export_token(export_id_by_name("OleSave") ?? 99u32) ?? 0u64)
+
+    // Live forward chain resolution.
+    reg.register_export("oleaut32.dll", .Name("SysAllocString"), .FnPtr(0xAAAAu64))
+    reg.register_export("kernel32.dll", .Name("DosDateTimeToFileTime"), .FnPtr(0xBBBBu64))
+    reg.register_export("combase.dll", .Name("WindowsCreateString"), .FnPtr(0xCCCCu64))
+    reg.register_export("coml2.dll", .Name("ReadClassStg"), .FnPtr(0xDDDDu64))
+    assert reg.resolve_name("ole32.dll", "PropSysAllocString")? == .FnPtr(0xAAAAu64)
+    assert reg.resolve_name("ole32.dll", "CoDosDateTimeToFileTime")? == .FnPtr(0xBBBBu64)
+    assert reg.resolve_name("ole32.dll", "WindowsCreateString")? == .FnPtr(0xCCCCu64)
+    assert reg.resolve_name("ole32.dll", "ReadClassStg")? == .FnPtr(0xDDDDu64)
+
+    // Ensure win32-com-shell (27), sibling 0x0E samples, and failing/stub exports are excluded.
+    let excluded: [str; 12] = [
+        "CoInitialize", "CoInitializeEx", "CoCreateInstance", "CoTaskMemAlloc",
+        "CreateStreamOnHGlobal", "PropVariantClear", "ReleaseStgMedium",
+        "OleCreateDefaultHandler", "CreateFileMoniker", "ReadOleStg",
+        "CoGetActivationState", "OleInitializeWOW",
+    ]
+    for sym in excluded {
+        assert !reg.contains_direct("ole32.dll", .Name(sym.clone()))
+    }
+}
+
+test "lifecycle idempotent destroy and fail closed unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        assert !st.is_destroyed()
+        assert st.arena_mapped_bytes() > 0u64
+        assert data_exports(st).is_empty()
+
+        let bv_id = export_id_by_name("CoBuildVersion") ?? 999u32
+        let obv_id = export_id_by_name("OleBuildVersion") ?? 999u32
+        let bv = dispatch_va(mut st, export_token(bv_id) ?? 0u64, Win64Args.default())
+        let obv = dispatch_va(mut st, export_token(obv_id) ?? 0u64, Win64Args.default())
+        let expect_ver = ((23u32 << 16u32) | 824u32).to_u64()
+        assert bv is .Some(r) && r.rax == expect_ver
+        assert obv is .Some(r) && r.rax == expect_ver
+
+        let cis_tok = export_token(export_id_by_name("CoInitializeSecurity") ?? 999u32) ?? 0u64
+        assert dispatch_va(mut st, cis_tok, Win64Args.default()) is .Some(r) && r.rax == 0u64
+
+        let slab = t_alloc_slab(4096u64)
+        defer t_free_slab(slab, 4096u64)
+        let _ = guest_write_guid(slab, IID_IMARSHAL)
+        let sfi_tok = export_token(export_id_by_name("StringFromIID") ?? 999u32) ?? 0u64
+        let sfi = dispatch_va(mut st, sfi_tok, Win64Args.from_regs(slab, slab + 32u64, 0u64, 0u64, 0u64))
+        assert sfi is .Some(r) && low_i32(r.rax) == E_OUTOFMEMORY
+
+        let ro_tok = export_token(export_id_by_name("RoInitialize") ?? 999u32) ?? 0u64
+        assert dispatch_va(mut st, ro_tok, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) is .Some(r) && low_i32(r.rax) == E_NOTIMPL
+
+        let cl_tok = export_token(export_id_by_name("OleSetClipboard") ?? 999u32) ?? 0u64
+        assert dispatch_va(mut st, cl_tok, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) is .Some(r) && low_i32(r.rax) == CO_E_NOTINITIALIZED
+
+        let snb_tok = export_token(export_id_by_name("SNB_UserSize") ?? 999u32) ?? 0u64
+        let snb = dispatch_va(mut st, snb_tok, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+        assert snb is .Some(r) && r.outcome == .RaiseException { code: RPC_X_BAD_STUB_DATA, fallback: 0u64 }
+
+        assert dispatch_va(mut st, 0x1234u64, Win64Args.default()).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, cis_tok, Win64Args.default()).is_none()
+    }
+}
+
+test "core StringFromIID CLSIDFromProgID FTM state stream WinRT and persist" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        let (outer_va, ci_va, fac_va, ps_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            m.reg.insert("Demo.Prog\\CLSID", "{00000315-0000-0000-C000-000000000046}")
+            m.hstrings.insert(0x9001u64, "Demo.Widget")
+            let o_slots: [u64; 3] = [CB_OUTER_QI, CB_OUTER_ADDREF, CB_OUTER_RELEASE]
+            let c_slots: [u64; 3] = [CB_CI_QI, CB_ADDREF_1, CB_RELEASE_0]
+            let f_slots: [u64; 7] = [CB_PS_QI, CB_ADDREF_1, CB_RELEASE_0, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_FACTORY_ACTIVATE]
+            let p_slots: [u64; 9] = [CB_PS_QI, CB_ADDREF_1, CB_RELEASE_0, CB_PS_GET_CLASS, CB_NOOP_OK, CB_PS_LOAD, CB_PS_SAVE, CB_PS_SAVE, CB_PS_SAVE_DONE]
+            let o = mock_make_obj(mut m, o_slots)
+            let c = mock_make_obj(mut m, c_slots)
+            let f = mock_make_obj(mut m, f_slots)
+            let p = mock_make_obj(mut m, p_slots)
+            m.ci_ptr = c
+            m.ci_reject_second = true
+            m.factory_inst = 0xDEAD_0001u64
+            m.persist_clsid = CLSID_PICTURE_METAFILE
+            (o, c, f, p)
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            // StringFromIID at unaligned +1 destination
+            let _ = guest_write_guid(slab + 1u64, IID_IMARSHAL)
+            assert low_i32(t_call(mut st, "StringFromIID", slab + 1u64, slab + 33u64, 0u64, 0u64).rax) == S_OK
+            let str_va = guest_rd_u64(slab + 33u64) ?? 0u64
+            let units = guest_read_wstr_units(str_va, 64u64) ?? Vec.new()
+            assert units_to_utf8_lossy(units.view_of()) == "{00000003-0000-0000-C000-000000000046}"
+
+            // CLSIDFromProgID via registry & braced GUID
+            let prog = win32_rt_base.utf8_to_utf16le_z("Demo.Prog")
+            let _ = guest_write_bytes(slab + 129u64, prog.view_of())
+            assert low_i32(t_call(mut st, "CLSIDFromProgID", slab + 129u64, slab + 201u64, 0u64, 0u64).rax) == S_OK
+            assert guest_read_guid(slab + 201u64) == .Some(CLSID_PICTURE_METAFILE)
+            assert low_i32(t_call(mut st, "CLSIDFromProgIDEx", slab + 129u64, slab + 240u64, 0u64, 0u64).rax) == S_OK
+            assert guest_read_guid(slab + 240u64) == .Some(CLSID_PICTURE_METAFILE)
+            assert low_i32(t_call(mut st, "CLSIDFromProgIDEx", str_va, slab + 240u64, 0u64, 0u64).rax) == CO_E_CLASSSTRING
+
+            // Free-Threaded Marshaler (unaggregated + aggregated)
+            assert low_i32(t_call(mut st, "CoCreateFreeThreadedMarshaler", 0u64, slab + 300u64, 0u64, 0u64).rax) == S_OK
+            let ftm = guest_rd_u64(slab + 300u64) ?? 0u64
+            assert ftm != 0u64
+            let r_agile = com_qi_guid(mut st, ftm, IID_IAGILEOBJECT)
+            assert r_agile.hr == S_OK && r_agile.ptr != 0u64
+            com_release(mut st, r_agile.ptr)
+
+            // CoSetState / CoGetState
+            assert low_i32(t_call(mut st, "CoSetState", ftm, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "CoGetState", slab + 312u64, 0u64, 0u64, 0u64).rax) == S_OK
+            let got_st = guest_rd_u64(slab + 312u64) ?? 0u64
+            assert got_st == ftm
+            com_release(mut st, got_st)
+            clear_thread_state(mut st)
+            assert low_i32(t_call(mut st, "CoGetState", slab + 312u64, 0u64, 0u64, 0u64).rax) == S_OK
+            assert (guest_rd_u64(slab + 312u64) ?? 1u64) == 0u64
+            com_release(mut st, ftm)
+
+            // Aggregated FTM delegates IMarshal::AddRef/Release to outer
+            assert low_i32(t_call(mut st, "CoCreateFreeThreadedMarshaler", outer_va, slab + 320u64, 0u64, 0u64).rax) == S_OK
+            let aftm = guest_rd_u64(slab + 320u64) ?? 0u64
+            let am = com_qi_guid(mut st, aftm, IID_IMARSHAL)
+            assert am.hr == S_OK
+            assert com_add_ref(mut st, am.ptr)
+            com_release(mut st, am.ptr)
+            com_release(mut st, am.ptr)
+            com_release(mut st, aftm)
+
+            // CoCreateInstanceEx & CoCreateInstanceFromApp
+            let _ = guest_write_guid(slab + 400u64, IID_IUNKNOWN)
+            let _ = guest_write_guid(slab + 416u64, IID_ISTREAM)
+            let mqi = slab + 448u64
+            let _ = guest_wr_u64(mqi, slab + 400u64)
+            let _ = guest_wr_u64(mqi + 24u64, slab + 416u64)
+            let sargs = slab + 512u64
+            let _ = guest_wr_u64(sargs, 2u64)
+            let _ = guest_wr_u64(sargs + 8u64, mqi)
+            let ci_res = dispatch_by_name(mut st, "CoCreateInstanceEx", Win64Args.from_regs(slab + 1u64, 0u64, 1u64, 0u64, sargs))
+            assert ci_res is .Some(r) && low_i32(r.rax) == CO_S_NOTALLINTERFACES
+            assert (guest_rd_u64(mqi + 8u64) ?? 0u64) == ci_va
+            assert (guest_rd_u32(mqi + 40u64) ?? 0u32).cast_signed() == E_NOINTERFACE
+            let app_bad = dispatch_by_name(mut st, "CoCreateInstanceFromApp", Win64Args.from_regs(slab + 1u64, 0u64, 1u64, 0u64, 0u64))
+            assert app_bad is .Some(r) && low_i32(r.rax) == E_INVALIDARG
+            std.sync.Shared.with_mutex(mh) { mut m => m.ci_qi_calls = 0u32 }
+            let app_ok = dispatch_by_name(mut st, "CoCreateInstanceFromApp", Win64Args.from_regs(slab + 1u64, 0u64, 1u64, 0u64, sargs))
+            assert app_ok is .Some(r) && low_i32(r.rax) == CO_S_NOTALLINTERFACES
+
+            // HGLOBAL IStream helper + GetHGlobalFromStream + Write/Seek/Read/Stat
+            let sr = create_hglobal_stream_helper(mut st, 0u64, true)
+            assert sr.hr == S_OK && sr.ptr != 0u64
+            let stm = sr.ptr
+            assert low_i32(t_call(mut st, "GetHGlobalFromStream", stm, slab + 600u64, 0u64, 0u64).rax) == S_OK
+            assert (guest_rd_u64(slab + 600u64) ?? 0u64) != 0u64
+            let msg: [u8; 5] = ['h', 'e', 'l', 'l', 'o']
+            let _ = guest_write_bytes(slab + 640u64, msg)
+            assert com_call_hr(mut st, stm, 4u64, slab + 640u64, 5u64, slab + 656u64, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u32(slab + 656u64) ?? 0u32) == 5u32
+            assert com_call_hr(mut st, stm, 5u64, 0u64, 0u64, slab + 664u64, 0u64, 0u64, 0u64) == S_OK
+            assert com_call_hr(mut st, stm, 3u64, slab + 680u64, 5u64, slab + 696u64, 0u64, 0u64, 0u64) == S_OK
+            assert (guest_rd_u8(slab + 680u64) ?? 0u8) == 'h'
+            assert (guest_rd_u8(slab + 684u64) ?? 0u8) == 'o'
+            assert com_call_hr(mut st, stm, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == STG_E_INVALIDFUNCTION
+
+            // OleSaveToStream / OleLoadFromStream / OleSave / OleNoteObjectVisible
+            assert low_i32(t_call(mut st, "OleSaveToStream", ps_va, stm, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "OleSave", ps_va, 0u64, 1u64, 0u64).rax) == E_POINTER
+            assert low_i32(t_call(mut st, "OleNoteObjectVisible", ps_va, 1u64, 0u64, 0u64).rax) == S_OK
+            com_release(mut st, stm)
+
+            // WinRT Ro*
+            assert low_i32(t_call(mut st, "RoInitialize", 0u64, 0u64, 0u64, 0u64).rax) == S_OK
+            register_winrt_factory(mut st, "Demo.Widget", fac_va)
+            assert low_i32(t_call(mut st, "RoActivateInstance", 0x9001u64, slab + 720u64, 0u64, 0u64).rax) == S_OK
+            assert (guest_rd_u64(slab + 720u64) ?? 0u64) == 0xDEAD_0001u64
+            let _ = t_call(mut st, "RoUninitialize", 0u64, 0u64, 0u64, 0u64)
+        }
+        let (oa, or_) = std.sync.Shared.with_mutex(mh) { mut m => (m.outer_addrefs, m.outer_releases) }
+        assert oa >= 1u32 && or_ >= 1u32
+    }
+}
+
+test "PropVariantCopy and FreePropVariantArray scalars strings vectors and rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        provide { TestOleHost(move mh_ref) } {
+            // VT_LPSTR + VT_LPWSTR + VT_VECTOR|VT_UI4 + VT_VECTOR|VT_LPWSTR + VT_BLOB
+            let src = slab
+            let dst = slab + 256u64
+            // Scalar VT_I4 (3)
+            let _ = guest_wr_u16(src, 3u16)
+            let _ = guest_wr_u32(src + 8u64, 0x1234_5678u32)
+            assert low_i32(t_call(mut st, "PropVariantCopy", dst, src, 0u64, 0u64).rax) == S_OK
+            assert (guest_rd_u16(dst) ?? 0u16) == 3u16
+            assert (guest_rd_u32(dst + 8u64) ?? 0u32) == 0x1234_5678u32
+
+            // VT_LPSTR (30)
+            let cstr = slab + 512u64
+            let _ = guest_write_bytes(cstr, std.bytes.of_str("abc").view_of())
+            let _ = guest_wr_u8(cstr + 3u64, 0u8)
+            let _ = guest_zero(src, 24u64)
+            let _ = guest_wr_u16(src, 30u16)
+            let _ = guest_wr_u64(src + 8u64, cstr)
+            assert low_i32(t_call(mut st, "PropVariantCopy", dst + 24u64, src, 0u64, 0u64).rax) == S_OK
+            let dup_s = guest_rd_u64(dst + 32u64) ?? 0u64
+            assert dup_s != 0u64 && dup_s != cstr
+            assert (guest_rd_u8(dup_s + 2u64) ?? 0u8) == 'c'
+
+            // VT_VECTOR | VT_UI4 (0x1013)
+            let vec_va = slab + 600u64
+            let _ = guest_wr_u32(vec_va, 11u32)
+            let _ = guest_wr_u32(vec_va + 4u64, 22u32)
+            let _ = guest_zero(src, 24u64)
+            let _ = guest_wr_u16(src, 0x1013u16)
+            let _ = guest_wr_u32(src + 8u64, 2u32)
+            let _ = guest_wr_u64(src + 16u64, vec_va)
+            assert low_i32(t_call(mut st, "PropVariantCopy", dst + 48u64, src, 0u64, 0u64).rax) == S_OK
+            let dup_v = guest_rd_u64(dst + 64u64) ?? 0u64
+            assert dup_v != 0u64 && dup_v != vec_va
+            assert (guest_rd_u32(dup_v + 4u64) ?? 0u32) == 22u32
+
+            // VT_BLOB (65)
+            let _ = guest_zero(src, 24u64)
+            let _ = guest_wr_u16(src, 65u16)
+            let _ = guest_wr_u32(src + 8u64, 3u32)
+            let _ = guest_wr_u64(src + 16u64, cstr)
+            assert low_i32(t_call(mut st, "PropVariantCopy", dst + 72u64, src, 0u64, 0u64).rax) == S_OK
+
+            // VT_BSTR (8)
+            let w = win32_rt_base.utf8_to_utf16le_z("ok")
+            let _ = guest_write_bytes(slab + 700u64, w.view_of())
+            let bs = Ole32CoreHost.bstr_alloc_byte_len(slab + 700u64, 4u32)
+            let _ = guest_zero(src, 24u64)
+            let _ = guest_wr_u16(src, 8u16)
+            let _ = guest_wr_u64(src + 8u64, bs)
+            assert low_i32(t_call(mut st, "PropVariantCopy", dst + 96u64, src, 0u64, 0u64).rax) == S_OK
+            let dup_bs = guest_rd_u64(dst + 104u64) ?? 0u64
+            assert dup_bs != 0u64 && dup_bs != bs
+            Ole32CoreHost.bstr_free(bs)
+
+            // FreePropVariantArray frees all 5 entries and zeroes their vt tags.
+            assert low_i32(t_call(mut st, "FreePropVariantArray", 5u64, dst, 0u64, 0u64).rax) == S_OK
+            assert (guest_rd_u16(dst + 24u64) ?? 1u16) == 0u16
+            assert (guest_rd_u16(dst + 48u64) ?? 1u16) == 0u16
+            assert (guest_rd_u16(dst + 72u64) ?? 1u16) == 0u16
+            assert (guest_rd_u16(dst + 96u64) ?? 1u16) == 0u16
+
+            // Null validation
+            assert low_i32(t_call(mut st, "PropVariantCopy", 0u64, src, 0u64, 0u64).rax) == E_INVALIDARG
+            assert low_i32(t_call(mut st, "FreePropVariantArray", 0u64, dst, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "FreePropVariantArray", 0u64, 0u64, 0u64, 0u64).rax) == E_INVALIDARG
+            assert low_i32(t_call(mut st, "FreePropVariantArray", 1u64, 0u64, 0u64, 0u64).rax) == E_INVALIDARG
+        }
+    }
+}
+
+test "libraries foreground retail50 DVTD16/32 unaligned and menus" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(8192u64)
+        defer t_free_slab(slab, 8192u64)
+
+        let (fg_va, frame_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let _ = m.live_mods.insert(0x6000_0000u64)
+            let _ = m.menus_live.insert(0x4001u64)
+            m.accels.push(HostAccel { virt: 1u8, key: 0x41u16, cmd: 777u16 })
+            let fg_s: [u64; 4] = [CB_FG_QI, CB_ADDREF_1, CB_RELEASE_0, CB_FG_ALLOW]
+            let fr_s: [u64; 15] = [
+                CB_OUTER_QI, CB_ADDREF_1, CB_RELEASE_0,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_FRAME_TRANSLATE,
+            ]
+            (mock_make_obj(mut m, fg_s), mock_make_obj(mut m, fr_s))
+        }
+
+        provide { TestOleHost(move mh_ref) } {
+            // CoAllowSetForegroundWindow
+            assert low_i32(t_call(mut st, "CoAllowSetForegroundWindow", 0u64, 0u64, 0u64, 0u64).rax) == E_INVALIDARG
+            assert low_i32(t_call(mut st, "CoAllowSetForegroundWindow", fg_va, 1u64, 0u64, 0u64).rax) == E_INVALIDARG
+            assert low_i32(t_call(mut st, "CoAllowSetForegroundWindow", fg_va, 0u64, 0u64, 0u64).rax) == S_OK
+
+            // CoLoadLibrary + CoFreeUnusedLibrariesEx
+            let dll_w = win32_rt_base.utf8_to_utf16le_z("demo.dll")
+            let _ = guest_write_bytes(slab, dll_w.view_of())
+            assert t_call(mut st, "CoLoadLibrary", slab, 1u64, 0u64, 0u64).rax == 0x6000_0000u64
+            register_com_server_module(mut st, "demo.dll", 0x6000_0000u64, CB_NOOP_OK, CB_CAN_UNLOAD, .Some(HostApartmentId { kind: .Sta, id: 1u64 }))
+            let _ = t_call(mut st, "CoFreeUnusedLibrariesEx", 0u64, 0u64, 0u64, 0u64)
+
+            // retail50 DVTD16 -> DVTD32 -> DVTD16 at unaligned +1 offsets
+            let td16 = slab + 129u64
+            // 12-byte header + "drv\0" (4) + "dev\0" (4) + "LPT\0" (4) = 24 bytes
+            let _ = guest_wr_u32(td16, 24u32)
+            let _ = guest_wr_u16(td16 + 4u64, 12u16)
+            let _ = guest_wr_u16(td16 + 6u64, 16u16)
+            let _ = guest_wr_u16(td16 + 8u64, 20u16)
+            let _ = guest_wr_u16(td16 + 10u64, 0u16)
+            let _ = guest_write_bytes(td16 + 12u64, std.bytes.of_str("drv").view_of())
+            let _ = guest_write_bytes(td16 + 16u64, std.bytes.of_str("dev").view_of())
+            let _ = guest_write_bytes(td16 + 20u64, std.bytes.of_str("LPT").view_of())
+            let info16 = slab + 257u64
+            assert low_i32(t_call(mut st, "UtGetDvtd16Info", td16, info16, 0u64, 0u64).rax) == S_OK
+            let cb32 = guest_rd_u32(info16) ?? 0u32
+            assert cb32 == 36u32
+            let td32 = slab + 321u64
+            assert low_i32(t_call(mut st, "UtConvertDvtd16toDvtd32", td16, info16, td32, 0u64).rax) == S_OK
+            assert (guest_rd_u32(td32) ?? 0u32) == 36u32
+            assert (guest_rd_u16(td32 + 12u64) ?? 0u16) == 100u16
+            let info32 = slab + 449u64
+            assert low_i32(t_call(mut st, "UtGetDvtd32Info", td32, info32, 0u64, 0u64).rax) == S_OK
+            // Worst-case DBCS sizing reserves 2 bytes per WCHAR (12 + 4*2*3 = 36).
+            assert (guest_rd_u32(info32) ?? 0u32) == 36u32
+            let td16_rt = slab + 513u64
+            assert low_i32(t_call(mut st, "UtConvertDvtd32toDvtd16", td32, info32, td16_rt, 0u64).rax) == S_OK
+            assert (guest_rd_u8(td16_rt + 20u64) ?? 0u8) == 'L'
+
+            // Menu descriptors & accelerators
+            let msg = slab + 640u64
+            let _ = guest_wr_u32(msg + 8u64, 0x0100u32) // WM_KEYDOWN
+            let _ = guest_wr_u64(msg + 16u64, 0x41u64) // 'A'
+            assert low_i32(t_call(mut st, "IsAccelerator", 0x5001u64, 1u64, msg, slab + 700u64).rax) == TRUE
+            assert (guest_rd_u16(slab + 700u64) ?? 0u16) == 777u16
+
+            let ainfo = slab + 720u64
+            let _ = guest_wr_u32(ainfo, 28u32)
+            let _ = guest_wr_u64(ainfo + 16u64, 0x5001u64)
+            let _ = guest_wr_u32(ainfo + 24u64, 1u32)
+            assert low_i32(t_call(mut st, "OleTranslateAccelerator", frame_va, ainfo, msg, 0u64).rax) == S_OK
+
+            let widths = slab + 768u64
+            let _ = guest_wr_i32(widths, 1i32)
+            let desc = t_call(mut st, "OleCreateMenuDescriptor", 0x4001u64, widths, 0u64, 0u64).rax
+            assert desc != 0u64
+            let sargs = slab + 800u64
+            let _ = guest_wr_u64(sargs, 0u64)
+            let sm = dispatch_by_name(mut st, "OleSetMenuDescriptor", Win64Args.from_regs(desc, 0x8001u64, 0x8002u64, 0u64, sargs))
+            assert sm is .Some(r) && low_i32(r.rax) == S_OK
+            let detach = dispatch_by_name(mut st, "OleSetMenuDescriptor", Win64Args.from_regs(0u64, 0x8001u64, 0u64, 0u64, sargs))
+            assert detach is .Some(r) && low_i32(r.rax) == S_OK
+            assert low_i32(t_call(mut st, "OleDestroyMenuDescriptor", desc, 0u64, 0u64, 0u64).rax) == S_OK
+            assert low_i32(t_call(mut st, "OleDestroyMenuDescriptor", desc, 0u64, 0u64, 0u64).rax) == E_INVALIDARG
+        }
+        let (fg_n, freed_n, cmd) = std.sync.Shared.with_mutex(mh) { mut m => (m.fg_calls, m.freed_mods.len(), m.frame_cmd_seen) }
+        assert fg_n == 1u32
+        assert freed_n == 1u64
+        assert cmd == 777u32
+    }
+}

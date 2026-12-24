@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Export table (`EXPORT_NAMES`, 81 ASCII-sorted `FnPtr` exports), registry
+/// installation (`register_exports`, `register_exports_at`, 213 total entries),
+/// token helpers, and Win64 ABI dispatch for both exported functions (`0..81`)
+/// and internal COM vtable/callback thunks (`0..121`), split into `<= 45`-arm
+/// `match` blocks.
+namespace win32_ole32_core
+
+/// All 81 locally dispatched `ole32.dll` `FnPtr` export names in ascending ASCII order.
+/// Indices `0..81` map 1:1 to `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub const EXPORT_NAMES: [str; 81] = [
+    "CLSIDFromProgID"
+    "CLSIDFromProgIDEx"
+    "CoAllowSetForegroundWindow"
+    "CoBuildVersion"
+    "CoCreateFreeThreadedMarshaler"
+    "CoCreateInstanceEx"
+    "CoCreateInstanceFromApp"
+    "CoFreeAllLibraries"
+    "CoFreeLibrary"
+    "CoFreeUnusedLibraries"
+    "CoFreeUnusedLibrariesEx"
+    "CoGetState"
+    "CoInitializeSecurity"
+    "CoLoadLibrary"
+    "CoSetState"
+    "CreateDataAdviseHolder"
+    "CreateDataCache"
+    "CreateOleAdviseHolder"
+    "FreePropVariantArray"
+    "GetHGlobalFromStream"
+    "HENHMETAFILE_UserFree"
+    "HENHMETAFILE_UserMarshal"
+    "HENHMETAFILE_UserSize"
+    "HENHMETAFILE_UserUnmarshal"
+    "HMETAFILEPICT_UserFree"
+    "HMETAFILEPICT_UserMarshal"
+    "HMETAFILEPICT_UserSize"
+    "HMETAFILEPICT_UserUnmarshal"
+    "HMETAFILE_UserFree"
+    "HMETAFILE_UserMarshal"
+    "HMETAFILE_UserSize"
+    "HMETAFILE_UserUnmarshal"
+    "IsAccelerator"
+    "OleBuildVersion"
+    "OleCreateEx"
+    "OleCreateFromData"
+    "OleCreateFromDataEx"
+    "OleCreateFromFile"
+    "OleCreateFromFileEx"
+    "OleCreateMenuDescriptor"
+    "OleCreateStaticFromData"
+    "OleDestroyMenuDescriptor"
+    "OleDraw"
+    "OleDuplicateData"
+    "OleFlushClipboard"
+    "OleGetClipboard"
+    "OleGetIconOfClass"
+    "OleGetIconOfFile"
+    "OleIsCurrentClipboard"
+    "OleIsRunning"
+    "OleLoadFromStream"
+    "OleLockRunning"
+    "OleMetafilePictFromIconAndLabel"
+    "OleNoteObjectVisible"
+    "OleQueryCreateFromData"
+    "OleQueryLinkFromData"
+    "OleRun"
+    "OleSave"
+    "OleSaveToStream"
+    "OleSetClipboard"
+    "OleSetContainedObject"
+    "OleSetMenuDescriptor"
+    "OleTranslateAccelerator"
+    "PropVariantCopy"
+    "RoActivateInstance"
+    "RoGetActivationFactory"
+    "RoInitialize"
+    "RoUninitialize"
+    "SNB_UserFree"
+    "SNB_UserMarshal"
+    "SNB_UserSize"
+    "SNB_UserUnmarshal"
+    "STGMEDIUM_UserFree"
+    "STGMEDIUM_UserMarshal"
+    "STGMEDIUM_UserSize"
+    "STGMEDIUM_UserUnmarshal"
+    "StringFromIID"
+    "UtConvertDvtd16toDvtd32"
+    "UtConvertDvtd32toDvtd16"
+    "UtGetDvtd16Info"
+    "UtGetDvtd32Info"
+]
+
+/// Return the canonical `ole32.dll` export name for dispatch index `id` (`0..81`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Binary-search `EXPORT_NAMES` for `name` (exact case-sensitive ASCII match).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = EXPORT_NAMES[mid]
+        if cur == name {
+            return .Some(mid.to_u32())
+        }
+        if cur < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch token for export index `id` (`0..81`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode an export index `0..81` from a synthetic VA at `(base, stride)`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if delta % stride != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True when `va` falls on an aligned slot inside `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True when `va` falls on an aligned slot inside `[VTHUNK_BASE, VTHUNK_END)`.
+pub fn is_vthunk_va(va: u64) -> bool {
+    if va < VTHUNK_BASE || va >= VTHUNK_END { return false }
+    (va - VTHUNK_BASE) % DISPATCH_STRIDE == 0u64
+}
+
+/// True when `va` is either a default export token or an internal vtable/callback thunk.
+pub fn is_any_token(va: u64) -> bool {
+    is_dispatch_va(va) || is_vthunk_va(va)
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    if !reg.contains_direct(OLE32_DLL, .Name(name.clone())) { return false }
+    match try reg.resolve_detailed(OLE32_DLL, .Name(name.clone())) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) | .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+/// Register all 81 local `FnPtr` exports at `(base, stride)` plus all 132
+/// `.Forward` entries on `ole32.dll`, preserving any existing direct concrete
+/// `FnPtr`/`DataPtr` entries while upgrading unimplemented stub slots.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let added = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if !has_direct_concrete(reg, name) {
+            reg.register_export(OLE32_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            added += 1u64
+        }
+    }
+    added + register_forwards(mut reg)
+}
+
+/// Register all 213 `win32_ole32_core` entries at the default slot `0x0D` band.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) catch {
+        RegisterError.NullBase | RegisterError.ZeroStride | RegisterError.AddressOverflow => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export dispatch (split into two <= 41-arm sub-matchers)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_export_lo(
+    mut s: Ole32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match id {
+        0u32 => res_hr(ole_clsid_from_prog_id(a.rcx, a.rdx)) // CLSIDFromProgID
+        1u32 => res_hr(ole_clsid_from_prog_id(a.rcx, a.rdx)) // CLSIDFromProgIDEx
+        2u32 => res_hr(ole_co_allow_set_foreground_window(mut s, a.rcx, a.rdx)) // CoAllowSetForegroundWindow
+        3u32 => res_u32(ole_co_build_version()) // CoBuildVersion
+        4u32 => res_hr(ole_co_create_free_threaded_marshaler(mut s, a.rcx, a.rdx)) // CoCreateFreeThreadedMarshaler
+        5u32 => res_hr(ole_co_create_instance_ex(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64)))
+        6u32 => res_hr(ole_co_create_instance_from_app(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64)))
+        7u32 => {
+            ole_co_free_all_libraries()
+            res_u32(0u32)
+        }
+        8u32 => {
+            ole_co_free_library(a.rcx)
+            res_u32(0u32)
+        }
+        9u32 => {
+            ole_co_free_unused_libraries(mut s)
+            res_u32(0u32)
+        }
+        10u32 => {
+            ole_co_free_unused_libraries_ex(mut s, low_u32(a.rcx), low_u32(a.rdx))
+            res_u32(0u32)
+        }
+        11u32 => res_hr(ole_co_get_state(mut s, a.rcx))
+        12u32 => res_hr(ole_co_initialize_security())
+        13u32 => res_u64(ole_co_load_library(a.rcx, low_i32(a.rdx)))
+        14u32 => res_hr(ole_co_set_state(mut s, a.rcx))
+        15u32 => res_hr(ole_create_data_advise_holder(mut s, a.rcx))
+        16u32 => res_hr(ole_create_data_cache(mut s, a.rcx, a.rdx, a.r8, a.r9))
+        17u32 => res_hr(ole_create_ole_advise_holder(mut s, a.rcx))
+        18u32 => res_hr(ole_free_prop_variant_array(mut s, low_u32(a.rcx), a.rdx))
+        19u32 => res_hr(ole_get_hglobal_from_stream(s, a.rcx, a.rdx))
+        20u32 => ole_ndr_user_marshal(mut s, .Metafile(.Enhanced), 3u32, a.rcx, 0u64, a.rdx)
+        21u32 => ole_ndr_user_marshal(mut s, .Metafile(.Enhanced), 1u32, a.rcx, a.rdx, a.r8)
+        22u32 => ole_ndr_user_marshal(mut s, .Metafile(.Enhanced), 0u32, a.rcx, a.rdx, a.r8)
+        23u32 => ole_ndr_user_marshal(mut s, .Metafile(.Enhanced), 2u32, a.rcx, a.rdx, a.r8)
+        24u32 => ole_ndr_user_marshal(mut s, .Metafile(.Picture), 3u32, a.rcx, 0u64, a.rdx)
+        25u32 => ole_ndr_user_marshal(mut s, .Metafile(.Picture), 1u32, a.rcx, a.rdx, a.r8)
+        26u32 => ole_ndr_user_marshal(mut s, .Metafile(.Picture), 0u32, a.rcx, a.rdx, a.r8)
+        27u32 => ole_ndr_user_marshal(mut s, .Metafile(.Picture), 2u32, a.rcx, a.rdx, a.r8)
+        28u32 => ole_ndr_user_marshal(mut s, .Metafile(.Classic), 3u32, a.rcx, 0u64, a.rdx)
+        29u32 => ole_ndr_user_marshal(mut s, .Metafile(.Classic), 1u32, a.rcx, a.rdx, a.r8)
+        30u32 => ole_ndr_user_marshal(mut s, .Metafile(.Classic), 0u32, a.rcx, a.rdx, a.r8)
+        31u32 => ole_ndr_user_marshal(mut s, .Metafile(.Classic), 2u32, a.rcx, a.rdx, a.r8)
+        32u32 => res_i32(ole_is_accelerator(a.rcx, low_i32(a.rdx), a.r8, a.r9))
+        33u32 => res_u32(ole_co_build_version()) // OleBuildVersion
+        34u32 => res_hr(ole_create_ex(mut s, a))
+        35u32 => res_hr(ole_create_from_data(mut s, a))
+        36u32 => res_hr(ole_create_from_data_ex(mut s, a))
+        37u32 => res_hr(ole_create_from_file(mut s, a))
+        38u32 => res_hr(ole_create_from_file_ex(mut s, a))
+        39u32 => res_u64(ole_create_menu_descriptor(mut s, a.rcx, a.rdx))
+        40u32 => res_hr(ole_create_static_from_data(mut s, a))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_export_hi(
+    mut s: Ole32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match id {
+        41u32 => res_hr(ole_destroy_menu_descriptor(mut s, a.rcx))
+        42u32 => res_hr(ole_draw(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        43u32 => res_u64(ole_duplicate_data(a.rcx, low_u16(a.rdx), low_u32(a.r8)))
+        44u32 => res_hr(ole_flush_clipboard(mut s))
+        45u32 => res_hr(ole_get_clipboard(mut s, a.rcx))
+        46u32 => res_u64(ole_get_icon_of_class(a.rcx, a.rdx, low_i32(a.r8)))
+        47u32 => res_u64(ole_get_icon_of_file(mut s, a.rcx, low_i32(a.rdx)))
+        48u32 => res_hr(ole_is_current_clipboard(mut s, a.rcx))
+        49u32 => res_i32(ole_is_running(mut s, a.rcx))
+        50u32 => res_hr(ole_load_from_stream(mut s, a.rcx, a.rdx, a.r8))
+        51u32 => res_hr(ole_lock_running(mut s, a.rcx, low_i32(a.rdx), low_i32(a.r8)))
+        52u32 => res_u64(ole_metafile_pict_from_icon_and_label(a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        53u32 => res_hr(ole_note_object_visible(a.rcx, low_i32(a.rdx)))
+        54u32 => res_hr(ole_query_create_from_data(mut s, a.rcx))
+        55u32 => res_hr(ole_query_link_from_data(mut s, a.rcx))
+        56u32 => res_hr(ole_run(mut s, a.rcx))
+        57u32 => res_hr(ole_save(mut s, a.rcx, a.rdx, low_i32(a.r8)))
+        58u32 => res_hr(ole_save_to_stream(mut s, a.rcx, a.rdx))
+        59u32 => res_hr(ole_set_clipboard(mut s, a.rcx))
+        60u32 => res_hr(ole_set_contained_object(mut s, a.rcx, low_i32(a.rdx)))
+        61u32 => res_hr(ole_set_menu_descriptor(mut s, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        62u32 => res_hr(ole_translate_accelerator(mut s, a.rcx, a.rdx, a.r8))
+        63u32 => res_hr(ole_prop_variant_copy(mut s, a.rcx, a.rdx))
+        64u32 => res_hr(ole_ro_activate_instance(mut s, a.rcx, a.rdx))
+        65u32 => res_hr(ole_ro_get_activation_factory(mut s, a.rcx, a.rdx, a.r8))
+        66u32 => res_hr(ole_ro_initialize(low_u32(a.rcx)))
+        67u32 => {
+            ole_ro_uninitialize()
+            res_u32(0u32)
+        }
+        68u32 => ole_ndr_user_marshal(mut s, .Snb, 3u32, a.rcx, 0u64, a.rdx)
+        69u32 => ole_ndr_user_marshal(mut s, .Snb, 1u32, a.rcx, a.rdx, a.r8)
+        70u32 => ole_ndr_user_marshal(mut s, .Snb, 0u32, a.rcx, a.rdx, a.r8)
+        71u32 => ole_ndr_user_marshal(mut s, .Snb, 2u32, a.rcx, a.rdx, a.r8)
+        72u32 => ole_ndr_user_marshal(mut s, .StgMedium, 3u32, a.rcx, 0u64, a.rdx)
+        73u32 => ole_ndr_user_marshal(mut s, .StgMedium, 1u32, a.rcx, a.rdx, a.r8)
+        74u32 => ole_ndr_user_marshal(mut s, .StgMedium, 0u32, a.rcx, a.rdx, a.r8)
+        75u32 => ole_ndr_user_marshal(mut s, .StgMedium, 2u32, a.rcx, a.rdx, a.r8)
+        76u32 => res_hr(ole_string_from_iid(a.rcx, a.rdx))
+        77u32 => res_hr(ole_ut_convert_dvtd16_to_32(a.rcx, a.rdx, a.r8))
+        78u32 => res_hr(ole_ut_convert_dvtd32_to_16(a.rcx, a.rdx, a.r8))
+        79u32 => res_hr(ole_ut_get_dvtd16_info(a.rcx, a.rdx))
+        80u32 => res_hr(ole_ut_get_dvtd32_info(a.rcx, a.rdx))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+/// Dispatch an exported function by index `0..81` under the active `Ole32CoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut s: Ole32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id <= 40u32 {
+        .Some(dispatch_export_lo(mut s, id, a))
+    } else {
+        .Some(dispatch_export_hi(mut s, id, a))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable / callback thunk dispatch (0..121, <= 42 arms each)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_vthunk_0(
+    mut s: Ole32CoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match tid {
+        0u32 => res_hr(ftm_unk_qi(mut s, a0, a1, a2))
+        1u32 => res_u32(ftm_unk_add_ref(mut s, a0))
+        2u32 => res_u32(ftm_unk_release(mut s, a0))
+        3u32 => res_hr(ftm_marshal_qi(mut s, a0, a1, a2))
+        4u32 => res_u32(ftm_marshal_add_ref(mut s, a0))
+        5u32 => res_u32(ftm_marshal_release(mut s, a0))
+        6u32 => res_hr(ftm_get_unmarshal_class(low_u32(a3), a4, low_u32(a5), a6))
+        7u32 => res_hr(ftm_get_marshal_size_max(low_u32(a3), a4, low_u32(a5), a6))
+        8u32 => res_hr(ftm_marshal_interface(a1, a2, a3, low_u32(a4), a5, low_u32(a6)))
+        9u32 => res_hr(ftm_unmarshal_interface(a1, a2, a3))
+        10u32 => res_hr(if a1 == 0u64 { E_INVALIDARG } else { Ole32CoreHost.ftm_release(a1) })
+        11u32 => res_hr(S_OK)
+        12u32 => res_hr(adv_holder_qi(mut s, a0, a1, a2))
+        13u32 => res_u32(adv_holder_add_ref(mut s, a0))
+        14u32 => res_u32(adv_holder_release(mut s, a0))
+        15u32 => res_hr(adv_ole_advise(mut s, a0, a1, a2))
+        16u32 => res_hr(adv_data_advise(mut s, a0, a1, a2, low_u32(a3), a4, a5))
+        17u32 => res_hr(adv_unadvise(mut s, a0, low_u32(a1)))
+        18u32 => res_hr(adv_enum_advise(mut s, a0, a1))
+        19u32 => res_hr(adv_notify_ole(mut s, a0, 5u64, a1))
+        20u32 => res_hr(adv_notify_ole(mut s, a0, 6u64, 0u64))
+        21u32 => res_hr(adv_notify_ole(mut s, a0, 7u64, 0u64))
+        22u32 => res_hr(adv_data_changed(mut s, a0, a1, low_u32(a2), low_u32(a3)))
+        23u32 => res_hr(adv_enum_qi(mut s, a0, a1, a2))
+        24u32 => res_u32(adv_enum_add_ref(mut s, a0))
+        25u32 => res_u32(adv_enum_release(mut s, a0))
+        26u32 => res_hr(adv_enum_next(mut s, a0, low_u32(a1), a2, a3))
+        27u32 => res_hr(adv_enum_skip(mut s, a0, low_u32(a1)))
+        28u32 => res_hr(adv_enum_reset(mut s, a0))
+        29u32 => res_hr(adv_enum_clone(mut s, a0, a1))
+        30u32 => res_hr(adv_relay_qi(mut s, a0, a1, a2))
+        31u32 => res_u32(adv_relay_add_ref(mut s, a0))
+        32u32 => res_u32(adv_relay_release(mut s, a0))
+        33u32 => {
+            adv_relay_deliver(mut s, a0, 3u64, a1, a2)
+            res_u32(0u32)
+        }
+        34u32 => {
+            adv_relay_deliver(mut s, a0, 4u64, a1, a2)
+            res_u32(0u32)
+        }
+        35u32 => {
+            adv_relay_deliver(mut s, a0, 5u64, a1, 0u64)
+            res_u32(0u32)
+        }
+        36u32 => {
+            adv_relay_deliver(mut s, a0, 6u64, 0u64, 0u64)
+            res_u32(0u32)
+        }
+        37u32 => {
+            adv_relay_deliver(mut s, a0, 7u64, 0u64, 0u64)
+            res_u32(0u32)
+        }
+        38u32 => res_hr(clip_snap_qi(mut s, a0, a1, a2))
+        39u32 => res_u32(clip_snap_add_ref(mut s, a0))
+        40u32 => res_u32(clip_snap_release(mut s, a0))
+        41u32 => res_hr(clip_snap_get_data(mut s, a0, a1, a2, false))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vthunk_1(
+    mut s: Ole32CoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match tid {
+        42u32 => res_hr(clip_snap_get_data(mut s, a0, a1, a2, true))
+        43u32 => res_hr(clip_snap_query(a1))
+        44u32 => res_hr(clip_snap_canonical(a1, a2))
+        45u32 => res_hr(E_NOTIMPL)
+        46u32 => res_hr(clip_snap_enum(mut s, low_u32(a1), a2))
+        47u32 => res_hr(dc_data_advise(a4))
+        48u32 => res_hr(OLE_E_NOCONNECTION)
+        49u32 => res_hr(dc_enum_advise(a1))
+        50u32 => res_hr(clip_enum_qi(mut s, a0, a1, a2))
+        51u32 => res_u32(clip_enum_add_ref(mut s, a0))
+        52u32 => res_u32(clip_enum_release(mut s, a0))
+        53u32 => res_hr(clip_enum_next(mut s, a0, low_u32(a1), a2, a3))
+        54u32 => res_hr(clip_enum_skip(mut s, a0, low_u32(a1)))
+        55u32 => res_hr(clip_enum_reset(mut s, a0))
+        56u32 => res_hr(clip_enum_clone(mut s, a0, a1))
+        57u32 => res_u64(clip_owner_wndproc(mut s, a0, low_u32(a1), a2, a3))
+        58u32 => res_u64(menu_get_hook_fn(s, low_i32(a0), a1, a2))
+        59u32 => res_u64(menu_call_hook_fn(mut s, low_i32(a0), a1, a2))
+        60u32 => res_u64(menu_help_hook_fn(mut s, low_i32(a0), a1, a2))
+        61u32 => res_hr(dc_inner_qi(mut s, a0, a1, a2))
+        62u32 => res_u32(dc_inner_add_ref(mut s, a0))
+        63u32 => res_u32(dc_inner_release(mut s, a0))
+        64u32 => res_hr(dc_qi(mut s, a0, a1, a2))
+        65u32 => res_u32(dc_add_ref(mut s, a0))
+        66u32 => res_u32(dc_release(mut s, a0))
+        67u32 => res_hr(dc_cache(mut s, a0, a1, low_u32(a2), a3))
+        68u32 => res_hr(dc_uncache(mut s, a0, low_u32(a1)))
+        69u32 => res_hr(dc_enum_cache(mut s, a0, a1))
+        70u32 => res_hr(dc_init_cache(mut s, a0, a1))
+        71u32 => res_hr(dc_cache_set(mut s, a0, a1, a2, low_i32(a3)))
+        72u32 => res_hr(dc_update_cache(mut s, a0, a1, low_u32(a2)))
+        73u32 => res_hr(dc_discard(mut s, a0, low_u32(a1)))
+        74u32 => res_hr(dc_get_data(s, a0, a1, a2))
+        75u32 => res_hr(dc_get_here(s, a0, a1, a2))
+        76u32 => res_hr(dc_query_data(s, a0, a1))
+        77u32 => res_hr(dc_canonical_format(a1, a2))
+        78u32 => res_hr(dc_data_set(mut s, a0, a1, a2, low_i32(a3)))
+        79u32 => res_hr(dc_enum_formats(mut s, a0, low_u32(a1), a2))
+        80u32 => res_hr(dc_data_advise(a4))
+        81u32 => res_hr(OLE_E_NOCONNECTION)
+        82u32 => res_hr(dc_enum_advise(a1))
+        83u32 => res_hr(dc_on_run(mut s, a0, a1))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_vthunk_2(
+    mut s: Ole32CoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a6: u64,
+    a7: u64,
+    a9: u64,
+    a10: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    match tid {
+        84u32 => res_hr(dc_on_stop(mut s, a0))
+        85u32 => res_hr(dc_draw(mut s, a0, low_u32(a1), low_i32(a2), a6, a7, a9, a10))
+        86u32 => res_hr(dc_color_set(s, a0, low_u32(a1), low_i32(a2), a6))
+        87u32 => res_hr(dc_freeze(mut s, a0, low_u32(a1), low_i32(a2), a4))
+        88u32 => res_hr(dc_unfreeze(mut s, a0, low_u32(a1)))
+        89u32 => res_hr(dc_set_advise(mut s, a0, low_u32(a1), low_u32(a2), a3))
+        90u32 => res_hr(dc_get_advise(mut s, a0, a1, a2, a3))
+        91u32 => res_hr(dc_extent(s, a0, low_u32(a1), low_i32(a2), a4))
+        92u32 => res_hr(dc_get_class(s, a0, a1))
+        93u32 => res_hr(dc_dirty(s, a0))
+        94u32 => res_hr(dc_init_new(mut s, a0, a1))
+        95u32 => res_hr(dc_load(mut s, a0, a1))
+        96u32 => res_hr(dc_save(mut s, a0, a1, low_i32(a2)))
+        97u32 => res_hr(dc_save_completed(mut s, a0, a1))
+        98u32 => res_hr(dc_hands_off(mut s, a0))
+        99u32 => res_hr(dc_lis_qi(mut s, a0, a1, a2))
+        100u32 => res_u32(dc_lis_add_ref(mut s, a0))
+        101u32 => res_u32(dc_lis_release(mut s, a0))
+        102u32 => {
+            dc_lis_on_data(mut s, a0, a1, a2)
+            res_u32(0u32)
+        }
+        103u32 => {
+            dc_lis_on_view(mut s, a0, low_u32(a1), low_i32(a2))
+            res_u32(0u32)
+        }
+        104u32 => res_u32(0u32)
+        105u32 => {
+            dc_lis_on_save(mut s, a0)
+            res_u32(0u32)
+        }
+        106u32 => {
+            dc_lis_on_close(mut s, a0)
+            res_u32(0u32)
+        }
+        107u32 => res_hr(stm_qi(mut s, a0, a1, a2))
+        108u32 => res_u32(stm_add_ref(mut s, a0))
+        109u32 => res_u32(stm_release(mut s, a0))
+        110u32 => res_hr(stm_read(mut s, a0, a1, low_u32(a2), a3))
+        111u32 => res_hr(stm_write(mut s, a0, a1, low_u32(a2), a3))
+        112u32 => res_hr(stm_seek(mut s, a0, a1.cast_signed(), low_u32(a2), a3))
+        113u32 => res_hr(stm_set_size(mut s, a0, a1))
+        114u32 => res_hr(stm_copy_to(mut s, a0, a1, a2, a3, a4))
+        115u32 => res_hr(S_OK)
+        116u32 => res_hr(S_OK)
+        117u32 => res_hr(STG_E_INVALIDFUNCTION)
+        118u32 => res_hr(STG_E_INVALIDFUNCTION)
+        119u32 => res_hr(stm_stat(s, a0, a1, low_u32(a2)))
+        120u32 => res_hr(stm_clone(mut s, a0, a1))
+        _ => res_hr(E_NOTIMPL)
+    }
+}
+
+/// Dispatch an internal COM vtable/callback thunk by raw 11-argument tuple.
+/// Used both by `dispatch_vthunk_with_host` and internally by `com_call_raw`
+/// so self-calls on package-owned COM objects never re-enter the host bridge.
+pub fn dispatch_vthunk_args(
+    mut s: Ole32CoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    _a8: u64,
+    a9: u64,
+    a10: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || tid.to_u64() >= VTHUNK_COUNT { return res_hr(E_FAIL) }
+    if tid < 42u32 {
+        dispatch_vthunk_0(mut s, tid, a0, a1, a2, a3, a4, a5, a6)
+    } else if tid < 84u32 {
+        dispatch_vthunk_1(mut s, tid, a0, a1, a2, a3, a4)
+    } else {
+        dispatch_vthunk_2(mut s, tid, a0, a1, a2, a3, a4, a6, a7, a9, a10)
+    }
+}
+
+/// Dispatch an internal vtable/callback thunk VA from a Win64 argument envelope.
+pub fn dispatch_vthunk_with_host(
+    mut s: Ole32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || !is_vthunk_va(va) { return .None }
+    let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+    .Some(dispatch_vthunk_args(
+        mut s, tid, a.rcx, a.rdx, a.r8, a.r9,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
+    ))
+}
+
+/// Dispatch any slot `0x0D` export VA or internal vtable/callback thunk VA under
+/// the active `Ole32CoreHost`. Returns `.None` if `va` is outside this package
+/// or `s` has been destroyed.
+pub fn dispatch_va_with_host(
+    mut s: Ole32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed { return .None }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut s, id, a)
+    }
+    if is_vthunk_va(va) {
+        return dispatch_vthunk_with_host(mut s, va, a)
+    }
+    .None
+}
+
+/// Dispatch any slot `0x0D` VA under the fail-closed `Ole32CoreHost.Unavailable` layer.
+pub fn dispatch_va(
+    mut s: Ole32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { Ole32CoreHost.Unavailable } {
+        dispatch_va_with_host(mut s, va, a)
+    }
+}
+
+/// Alias matching sibling `win32-*` packages.
+pub fn dispatch_token(
+    mut s: Ole32CoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut s, token, a)
+}
+
+/// Dispatch an `ole32.dll` export by exact name under the active `Ole32CoreHost`.
+pub fn dispatch_by_name(
+    mut s: Ole32CoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut s, id, a)
+}

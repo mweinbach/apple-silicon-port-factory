@@ -1,0 +1,1011 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32.rs and Wine 11.23 / 12.0-rc2
+// dlls/combase/{combase.c,hglobalstream.c} and dlls/ole32/ole2.c.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core `ole32.dll` runtime exports defined in `ole32.rs`:
+/// `CoCreateInstanceEx`, `CoCreateInstanceFromApp`, `CoCreateFreeThreadedMarshaler`,
+/// `CoInitializeSecurity`, `StringFromIID`, `GetHGlobalFromStream` (plus internal
+/// HGLOBAL `IStream` helper), `RoInitialize`, `RoUninitialize`,
+/// `RoGetActivationFactory`, `RoActivateInstance`, `CLSIDFromProgID`,
+/// `CLSIDFromProgIDEx`, `CoGetState`, `CoSetState`, `CoBuildVersion`,
+/// `OleBuildVersion`, `OleRun`, `OleIsRunning`, `OleLockRunning`,
+/// `OleSetContainedObject`, `OleNoteObjectVisible`, `OleSaveToStream`,
+/// `OleLoadFromStream`, and `OleSave`.
+namespace win32_ole32_core
+
+/// Shared backing state for internal HGLOBAL-backed `IStream` instances.
+@derive(Copy, Eq, Show)
+pub struct StreamBacking {
+    pub refs: u32
+    pub hglobal: u64
+    pub size: u64
+    pub capacity: u64
+    pub delete_on_release: bool
+    pub ctime: u64
+    pub mtime: u64
+    pub atime: u64
+}
+
+/// Per-view `IStream` cursor pointing at a shared `StreamBacking`.
+@derive(Copy, Eq, Show)
+pub struct StreamView {
+    pub va: u64
+    pub refs: u32
+    pub pos: u64
+    pub backing_id: u32
+}
+
+priv const STREAM_SEEK_SET: u32 = 0u32
+priv const STREAM_SEEK_CUR: u32 = 1u32
+priv const STREAM_SEEK_END: u32 = 2u32
+priv const STATFLAG_DEFAULT: u32 = 0u32
+priv const STATFLAG_NONAME: u32 = 1u32
+priv const STGTY_STREAM: u32 = 2u32
+priv const STGM_READWRITE: u32 = 2u32
+priv const ACT_SOURCE_STREAM: u32 = 3u32
+
+// ---------------------------------------------------------------------------
+// CoCreateInstanceEx / CoCreateInstanceFromApp
+// ---------------------------------------------------------------------------
+
+pub fn ole_co_create_instance_ex(
+    mut s: Ole32CoreState,
+    clsid_va: u64,
+    outer_va: u64,
+    ctx: u32,
+    _server_info: u64,
+    count: u32,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || count == 0u32 || results_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let n = count.to_u64()
+    let .Some(total_bytes) = checked_mul64(n, MULTI_QI_SIZE) else { return E_INVALIDARG }
+    if !mem_writable(results_va, total_bytes) || !mem_readable(results_va, total_bytes) {
+        return E_POINTER
+    }
+    let iids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let entry = results_va + i * MULTI_QI_SIZE
+        let piid = guest_rd_u64(entry) ?? 0u64
+        let _ = guest_wr_u64(entry + 8u64, 0u64)
+        let _ = guest_wr_i32(entry + 16u64, E_NOINTERFACE)
+        if piid == 0u64 {
+            return E_INVALIDARG
+        }
+        iids.push(piid)
+    }
+    let .Some(clsid) = guest_read_guid(clsid_va) else {
+        for i in 0u64..n {
+            let _ = guest_wr_i32(results_va + i * MULTI_QI_SIZE + 16u64, E_INVALIDARG)
+        }
+        return E_INVALIDARG
+    }
+    let created = Ole32CoreHost.co_create_instance(clsid, outer_va, ctx, IID_IUNKNOWN)
+    if created.hr < 0i32 || created.ptr == 0u64 {
+        let err_hr = if created.hr < 0i32 { created.hr } else { E_NOINTERFACE }
+        for i in 0u64..n {
+            let _ = guest_wr_i32(results_va + i * MULTI_QI_SIZE + 16u64, err_hr)
+        }
+        return err_hr
+    }
+    let punk = created.ptr
+    let succeeded: u64 = 0u64
+    for i in 0u64..n {
+        let entry = results_va + i * MULTI_QI_SIZE
+        let piid = iids[i]
+        let qhr = com_qi_va(mut s, punk, piid, entry + 8u64)
+        let _ = guest_wr_i32(entry + 16u64, qhr)
+        if qhr >= 0i32 {
+            succeeded += 1u64
+        }
+    }
+    com_release(mut s, punk)
+    if succeeded == n {
+        S_OK
+    } else if succeeded > 0u64 {
+        CO_S_NOTALLINTERFACES
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+pub fn ole_co_create_instance_from_app(
+    mut s: Ole32CoreState,
+    clsid_va: u64,
+    outer_va: u64,
+    ctx: u32,
+    reserved: u64,
+    count: u32,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    ole_co_create_instance_ex(mut s, clsid_va, outer_va, ctx, reserved, count, results_va)
+}
+
+// ---------------------------------------------------------------------------
+// Free-Threaded Marshaler (CoCreateFreeThreadedMarshaler)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_ftm_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.ftm_unk != 0u64 && s.vtables.ftm_marshal != 0u64 {
+        return true
+    }
+    let unk_slots: [u32; 9] = [
+        VT_FTM_UNK_QI, VT_FTM_UNK_ADDREF, VT_FTM_UNK_RELEASE,
+        VT_FTM_GET_UNMARSHAL_CLASS, VT_FTM_GET_MARSHAL_SIZE_MAX, VT_FTM_MARSHAL_INTERFACE,
+        VT_FTM_UNMARSHAL_INTERFACE, VT_FTM_RELEASE_MARSHAL_DATA, VT_FTM_DISCONNECT_OBJECT,
+    ]
+    let mar_slots: [u32; 9] = [
+        VT_FTM_MARSHAL_QI, VT_FTM_MARSHAL_ADDREF, VT_FTM_MARSHAL_RELEASE,
+        VT_FTM_GET_UNMARSHAL_CLASS, VT_FTM_GET_MARSHAL_SIZE_MAX, VT_FTM_MARSHAL_INTERFACE,
+        VT_FTM_UNMARSHAL_INTERFACE, VT_FTM_RELEASE_MARSHAL_DATA, VT_FTM_DISCONNECT_OBJECT,
+    ]
+    let u = alloc_vtable(mut s, unk_slots)
+    if u == 0u64 { return false }
+    let m = alloc_vtable(mut s, mar_slots)
+    if m == 0u64 { return false }
+    s.vtables.ftm_unk = u
+    s.vtables.ftm_marshal = m
+    true
+}
+
+pub fn ole_co_create_free_threaded_marshaler(
+    mut s: Ole32CoreState,
+    outer_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed || out_va == 0u64 || !mem_writable(out_va, 8u64) {
+        return E_INVALIDARG
+    }
+    if !ensure_ftm_vtables(mut s) {
+        return E_OUTOFMEMORY
+    }
+    // Two adjacent 8-byte vtable pointer slots: +0 non-delegating IUnknown, +8 delegating IMarshal.
+    let va = alloc_guest_obj(mut s, 16u64)
+    if va == 0u64 {
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(va, s.vtables.ftm_unk)
+    let _ = guest_wr_u64(va + 8u64, s.vtables.ftm_marshal)
+    let id = alloc_obj_id(mut s)
+    let rec = FtmRecord { unk_va: va, marshal_va: va + 8u64, refs: 1u32, outer_va }
+    s.ftms.insert(id, rec)
+    s.ftm_by_va.insert(va, id)
+    s.ftm_by_va.insert(va + 8u64, id)
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn ftm_unk_qi(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if ppv_va == 0u64 || !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.ftms.lookup(id) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN {
+        s.ftms.insert(id, FtmRecord {
+            unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: rec.refs + 1u32, outer_va: rec.outer_va
+        })
+        let _ = guest_wr_u64(ppv_va, rec.unk_va)
+        return S_OK
+    }
+    if iid == IID_IMARSHAL || iid == IID_IAGILEOBJECT {
+        if rec.outer_va != 0u64 {
+            let _ = com_add_ref(mut s, rec.outer_va)
+            let _ = guest_wr_u64(ppv_va, rec.marshal_va)
+        } else {
+            s.ftms.insert(id, FtmRecord {
+                unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: rec.refs + 1u32, outer_va: rec.outer_va
+            })
+            let _ = guest_wr_u64(ppv_va, rec.unk_va)
+        }
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ftm_unk_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.ftms.lookup(id) else { return 0u32 }
+    let next = rec.refs + 1u32
+    s.ftms.insert(id, FtmRecord {
+        unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: next, outer_va: rec.outer_va
+    })
+    next
+}
+
+priv fn ftm_unk_release(
+    mut s: Ole32CoreState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.ftms.lookup(id) else { return 0u32 }
+    if rec.refs <= 1u32 {
+        let _ = s.ftms.remove(id)
+        let _ = s.ftm_by_va.remove(rec.unk_va)
+        let _ = s.ftm_by_va.remove(rec.marshal_va)
+        free_guest_obj(mut s, rec.unk_va)
+        return 0u32
+    }
+    let rem = rec.refs - 1u32
+    s.ftms.insert(id, FtmRecord {
+        unk_va: rec.unk_va, marshal_va: rec.marshal_va, refs: rem, outer_va: rec.outer_va
+    })
+    rem
+}
+
+priv fn ftm_marshal_qi(
+    mut s: Ole32CoreState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(rec) = s.ftms.lookup(id) else { return E_INVALIDARG }
+    if rec.outer_va != 0u64 {
+        return com_qi_va(mut s, rec.outer_va, riid_va, ppv_va)
+    }
+    ftm_unk_qi(mut s, rec.unk_va, riid_va, ppv_va)
+}
+
+priv fn ftm_marshal_add_ref(
+    mut s: Ole32CoreState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.ftms.lookup(id) else { return 0u32 }
+    if rec.outer_va != 0u64 {
+        return low_u32(com_call_raw(mut s, rec.outer_va, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    }
+    ftm_unk_add_ref(mut s, rec.unk_va)
+}
+
+priv fn ftm_marshal_release(
+    mut s: Ole32CoreState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(id) = s.ftm_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(rec) = s.ftms.lookup(id) else { return 0u32 }
+    if rec.outer_va != 0u64 {
+        return low_u32(com_call_raw(mut s, rec.outer_va, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    }
+    ftm_unk_release(mut s, rec.unk_va)
+}
+
+priv fn ftm_get_unmarshal_class(
+    dest_ctx: u32,
+    dest_data: u64,
+    mshlflags: u32,
+    pcid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pcid_va == 0u64 || !mem_writable(pcid_va, 16u64) { return E_INVALIDARG }
+    let g = try { Ole32CoreHost.ftm_class(dest_ctx, dest_data, mshlflags)? } catch { HrErr { code: hr } => return hr }
+    let _ = guest_write_guid(pcid_va, g)
+    S_OK
+}
+
+priv fn ftm_get_marshal_size_max(
+    dest_ctx: u32,
+    dest_data: u64,
+    mshlflags: u32,
+    psize_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if psize_va == 0u64 || !mem_writable(psize_va, 4u64) { return E_INVALIDARG }
+    let sz = try { Ole32CoreHost.ftm_size(dest_ctx, dest_data, mshlflags)? } catch { HrErr { code: hr } => return hr }
+    let _ = guest_wr_u32(psize_va, sz)
+    S_OK
+}
+
+priv fn ftm_marshal_interface(
+    pstm: u64,
+    riid_va: u64,
+    pv: u64,
+    dest_ctx: u32,
+    dest_data: u64,
+    mshlflags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pstm == 0u64 || pv == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    Ole32CoreHost.ftm_marshal(pstm, iid, pv, dest_ctx, dest_data, mshlflags)
+}
+
+priv fn ftm_unmarshal_interface(
+    pstm: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if ppv_va == 0u64 || !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if pstm == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let r = Ole32CoreHost.ftm_unmarshal(pstm, iid)
+    if r.hr >= 0i32 {
+        let _ = guest_wr_u64(ppv_va, r.ptr)
+    }
+    r.hr
+}
+
+// ---------------------------------------------------------------------------
+// CoInitializeSecurity / StringFromIID / CLSIDFromProgID* / BuildVersion
+// ---------------------------------------------------------------------------
+
+pub fn ole_co_initialize_security() -> i32 { S_OK }
+
+pub fn ole_co_build_version() -> u32 { (23u32 << 16u32) | 824u32 }
+
+pub fn ole_string_from_iid(
+    riid_va: u64,
+    lplpsz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if lplpsz_va == 0u64 || !mem_writable(lplpsz_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(lplpsz_va, 0u64)
+    let .Some(g) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    let formatted = format_braced_guid_upper(g)
+    let enc = win32_rt_base.utf8_to_utf16le_z(formatted)
+    let mem = Ole32CoreHost.task_mem_alloc(enc.len())
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    if !guest_write_bytes(mem, enc.view_of()) {
+        Ole32CoreHost.task_mem_free(mem)
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(lplpsz_va, mem)
+    S_OK
+}
+
+pub fn ole_clsid_from_prog_id(
+    progid_va: u64,
+    lpclsid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if lpclsid_va == 0u64 || !mem_writable(lpclsid_va, 16u64) { return E_INVALIDARG }
+    let _ = guest_zero(lpclsid_va, 16u64)
+    if progid_va == 0u64 { return E_INVALIDARG }
+    let .Ok(name) = (try win32_rt_base.read_wstr_u16_lossy(progid_va, 4096u64)) else {
+        return CO_E_CLASSSTRING
+    }
+    if name.is_empty() { return CO_E_CLASSSTRING }
+    let subkey = "${name}\\CLSID"
+    let .Some(val) = Ole32CoreHost.reg_read_hkcr_default(subkey) else {
+        return CO_E_CLASSSTRING
+    }
+    let .Some(g) = parse_guid_flex(val) else { return CO_E_CLASSSTRING }
+    let _ = guest_write_guid(lpclsid_va, g)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Internal HGLOBAL-backed IStream + GetHGlobalFromStream
+// ---------------------------------------------------------------------------
+
+priv fn ensure_stream_vtable(mut s: Ole32CoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.vtables.istream != 0u64 { return s.vtables.istream }
+    let slots: [u32; 14] = [
+        VT_STM_QI, VT_STM_ADDREF, VT_STM_RELEASE,
+        VT_STM_READ, VT_STM_WRITE, VT_STM_SEEK, VT_STM_SET_SIZE,
+        VT_STM_COPY_TO, VT_STM_COMMIT, VT_STM_REVERT,
+        VT_STM_LOCK_REGION, VT_STM_UNLOCK_REGION, VT_STM_STAT, VT_STM_CLONE,
+    ]
+    let v = alloc_vtable(mut s, slots)
+    s.vtables.istream = v
+    v
+}
+
+priv fn new_stream_view(
+    mut s: Ole32CoreState,
+    backing_id: u32,
+    initial_pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = ensure_stream_vtable(mut s)
+    if vtbl == 0u64 { return 0u64 }
+    let va = alloc_guest_obj(mut s, 8u64)
+    if va == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(va, vtbl)
+    let vid = alloc_obj_id(mut s)
+    s.streams.insert(vid, StreamView { va, refs: 1u32, pos: initial_pos, backing_id })
+    s.stream_by_va.insert(va, vid)
+    va
+}
+
+/// Optional internal/host helper creating a full 14-slot HGLOBAL-backed `IStream`.
+/// Not registered as a `DllRegistry` export (owned by `win32_com_shell`).
+pub fn create_hglobal_stream_helper(
+    mut s: Ole32CoreState,
+    hglobal: u64,
+    delete_on_release: bool,
+) -> HostHrPtr needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed { return HostHrPtr { hr: E_FAIL, ptr: 0u64 } }
+    let h = hglobal
+    let size = 0u64
+    let cap = 0u64
+    if h == 0u64 {
+        let alloc = Ole32CoreHost.global_alloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 0u64)
+        if alloc == 0u64 { return HostHrPtr { hr: E_OUTOFMEMORY, ptr: 0u64 } }
+        h = alloc
+        cap = Ole32CoreHost.global_size(alloc)
+    } else {
+        if !Ole32CoreHost.is_global_handle(h) {
+            return HostHrPtr { hr: E_INVALIDARG, ptr: 0u64 }
+        }
+        size = Ole32CoreHost.global_size(h)
+        cap = size
+    }
+    let now = Ole32CoreHost.now_filetime()
+    let bid = alloc_obj_id(mut s)
+    s.stream_backings.insert(bid, StreamBacking {
+        refs: 1u32, hglobal: h, size, capacity: cap, delete_on_release, ctime: now, mtime: now, atime: now
+    })
+    let va = new_stream_view(mut s, bid, 0u64)
+    if va == 0u64 {
+        let _ = s.stream_backings.remove(bid)
+        if hglobal == 0u64 && delete_on_release { let _ = Ole32CoreHost.global_free(h) }
+        return HostHrPtr { hr: E_OUTOFMEMORY, ptr: 0u64 }
+    }
+    HostHrPtr { hr: S_OK, ptr: va }
+}
+
+priv fn memory_stream_from_bytes(
+    mut s: Ole32CoreState,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if bytes.len() > std.u32.MAX.to_u64() { return 0u64 }
+    let r = create_hglobal_stream_helper(mut s, 0u64, true)
+    if r.hr < 0i32 || r.ptr == 0u64 { return 0u64 }
+    if bytes.len() > 0u64 {
+        let buf_va = stage_bytes(mut s, bytes)
+        if buf_va == 0u64 {
+            com_release(mut s, r.ptr)
+            return 0u64
+        }
+        let hr = stm_write(mut s, r.ptr, buf_va, bytes.len().to_u32(), 0u64)
+        free_guest_obj(mut s, buf_va)
+        if hr < 0i32 {
+            com_release(mut s, r.ptr)
+            return 0u64
+        }
+        if s.stream_by_va.lookup(r.ptr) is .Some(vid) {
+            if s.streams.lookup(vid) is .Some(v) {
+                s.streams.insert(vid, StreamView { va: v.va, refs: v.refs, pos: 0u64, backing_id: v.backing_id })
+            }
+        }
+    }
+    r.ptr
+}
+
+pub fn ole_get_hglobal_from_stream(
+    s: Ole32CoreState,
+    pstm: u64,
+    phglobal_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pstm == 0u64 || phglobal_va == 0u64 || !mem_writable(phglobal_va, 8u64) {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(phglobal_va, 0u64)
+    if s.stream_by_va.lookup(pstm) is .Some(vid) {
+        if s.streams.lookup(vid) is .Some(v) {
+            if s.stream_backings.lookup(v.backing_id) is .Some(b) {
+                let _ = guest_wr_u64(phglobal_va, b.hglobal)
+                return S_OK
+            }
+        }
+    }
+    if Ole32CoreHost.get_hglobal_from_stream(pstm) is .Some(r) {
+        if r.hr >= 0i32 {
+            let _ = guest_wr_u64(phglobal_va, r.ptr)
+        }
+        return r.hr
+    }
+    E_INVALIDARG
+}
+
+priv fn stm_resize_backing(
+    mut s: Ole32CoreState,
+    bid: u32,
+    new_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(b) = s.stream_backings.lookup(bid) else { return E_INVALIDARG }
+    let now = Ole32CoreHost.now_filetime()
+    if new_size == b.size && b.hglobal != 0u64 {
+        s.stream_backings.insert(bid, StreamBacking {
+            refs: b.refs, hglobal: b.hglobal, size: b.size, capacity: b.capacity,
+            delete_on_release: b.delete_on_release, ctime: b.ctime, mtime: now, atime: b.atime
+        })
+        return S_OK
+    }
+    let new_h = if b.hglobal == 0u64 {
+        Ole32CoreHost.global_alloc(GMEM_MOVEABLE | GMEM_ZEROINIT, new_size)
+    } else {
+        Ole32CoreHost.global_realloc(b.hglobal, new_size, GMEM_MOVEABLE | GMEM_ZEROINIT)
+    }
+    if new_h == 0u64 { return E_OUTOFMEMORY }
+    let raw_cap = Ole32CoreHost.global_size(new_h)
+    let new_cap = if raw_cap > new_size { raw_cap } else { new_size }
+    if new_size > b.size {
+        let zero_end = if new_size < b.capacity { new_size } else { b.capacity }
+        if zero_end > b.size {
+            let locked = Ole32CoreHost.global_lock(new_h)
+            if locked != 0u64 {
+                let _ = guest_zero(locked + b.size, zero_end - b.size)
+                Ole32CoreHost.global_unlock(new_h)
+            }
+        }
+    }
+    s.stream_backings.insert(bid, StreamBacking {
+        refs: b.refs, hglobal: new_h, size: new_size, capacity: new_cap,
+        delete_on_release: b.delete_on_release, ctime: b.ctime, mtime: now, atime: b.atime
+    })
+    S_OK
+}
+
+priv fn stm_qi(mut s: Ole32CoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if ppv_va == 0u64 || !mem_writable(ppv_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_ISEQUENTIALSTREAM || iid == IID_ISTREAM {
+        let _ = stm_add_ref(mut s, this_va)
+        let _ = guest_wr_u64(ppv_va, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn stm_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(v) = s.streams.lookup(vid) else { return 0u32 }
+    let next = v.refs + 1u32
+    s.streams.insert(vid, StreamView { va: v.va, refs: next, pos: v.pos, backing_id: v.backing_id })
+    next
+}
+
+priv fn stm_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return 0u32 }
+    let .Some(v) = s.streams.lookup(vid) else { return 0u32 }
+    if v.refs > 1u32 {
+        let rem = v.refs - 1u32
+        s.streams.insert(vid, StreamView { va: v.va, refs: rem, pos: v.pos, backing_id: v.backing_id })
+        return rem
+    }
+    let _ = s.streams.remove(vid)
+    let _ = s.stream_by_va.remove(this_va)
+    free_guest_obj(mut s, this_va)
+    if s.stream_backings.lookup(v.backing_id) is .Some(b) {
+        if b.refs <= 1u32 {
+            let _ = s.stream_backings.remove(v.backing_id)
+            if b.delete_on_release && b.hglobal != 0u64 {
+                let _ = Ole32CoreHost.global_free(b.hglobal)
+            }
+        } else {
+            s.stream_backings.insert(v.backing_id, StreamBacking {
+                refs: b.refs - 1u32, hglobal: b.hglobal, size: b.size, capacity: b.capacity,
+                delete_on_release: b.delete_on_release, ctime: b.ctime, mtime: b.mtime, atime: b.atime
+            })
+        }
+    }
+    0u32
+}
+
+priv fn stm_read(mut s: Ole32CoreState, this_va: u64, pv: u64, cb: u32, pcb_read: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, 0u32) }
+    if pv == 0u64 && cb > 0u32 { return STG_E_INVALIDPOINTER }
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let avail = if v.pos < b.size { b.size - v.pos } else { 0u64 }
+    let want = cb.to_u64()
+    let to_read = if want < avail { want } else { avail }
+    if to_read > 0u64 && b.hglobal != 0u64 {
+        let locked = Ole32CoreHost.global_lock(b.hglobal)
+        if locked == 0u64 { return STG_E_READFAULT }
+        port_guest_mem.GuestMemSys.move_bytes(pv, locked + v.pos, to_read)
+        Ole32CoreHost.global_unlock(b.hglobal)
+    }
+    let next_pos = checked_add64(v.pos, to_read) ?? std.u64.MAX
+    s.streams.insert(vid, StreamView { va: v.va, refs: v.refs, pos: next_pos, backing_id: v.backing_id })
+    s.stream_backings.insert(v.backing_id, StreamBacking {
+        refs: b.refs, hglobal: b.hglobal, size: b.size, capacity: b.capacity,
+        delete_on_release: b.delete_on_release, ctime: b.ctime, mtime: b.mtime, atime: Ole32CoreHost.now_filetime()
+    })
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, to_read.to_u32()) }
+    if to_read == want { S_OK } else { S_FALSE }
+}
+
+priv fn stm_write(mut s: Ole32CoreState, this_va: u64, pv: u64, cb: u32, pcb_written: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, 0u32) }
+    if pv == 0u64 && cb > 0u32 { return STG_E_INVALIDPOINTER }
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let .Some(end_pos) = checked_add64(v.pos, cb.to_u64()) else { return STG_E_MEDIUMFULL }
+    if end_pos > b.size {
+        let rhr = stm_resize_backing(mut s, v.backing_id, end_pos)
+        if rhr < 0i32 { return rhr }
+    }
+    let .Some(b2) = s.stream_backings.lookup(v.backing_id) else { return E_FAIL }
+    if cb > 0u32 && b2.hglobal != 0u64 {
+        let locked = Ole32CoreHost.global_lock(b2.hglobal)
+        if locked == 0u64 { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.move_bytes(locked + v.pos, pv, cb.to_u64())
+        Ole32CoreHost.global_unlock(b2.hglobal)
+    }
+    s.streams.insert(vid, StreamView { va: v.va, refs: v.refs, pos: end_pos, backing_id: v.backing_id })
+    s.stream_backings.insert(v.backing_id, StreamBacking {
+        refs: b2.refs, hglobal: b2.hglobal, size: b2.size, capacity: b2.capacity,
+        delete_on_release: b2.delete_on_release, ctime: b2.ctime, mtime: Ole32CoreHost.now_filetime(), atime: b2.atime
+    })
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, cb) }
+    S_OK
+}
+
+priv fn stm_seek(mut s: Ole32CoreState, this_va: u64, dlib_move: i64, origin: u32, out_pos: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let base = match origin {
+        STREAM_SEEK_SET => 0u64
+        STREAM_SEEK_CUR => v.pos
+        STREAM_SEEK_END => b.size
+        _ => {
+            if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, v.pos) }
+            return STG_E_SEEKERROR
+        }
+    }
+    let new_pos = if dlib_move >= 0i64 {
+        let .Some(sum) = checked_add64(base, dlib_move.cast_unsigned()) else {
+            if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, v.pos) }
+            return STG_E_SEEKERROR
+        }
+        sum
+    } else {
+        let mag = if dlib_move == std.i64.MIN {
+            0x8000_0000_0000_0000u64
+        } else {
+            (-dlib_move).cast_unsigned()
+        }
+        if mag > base {
+            if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, v.pos) }
+            return STG_E_SEEKERROR
+        }
+        base - mag
+    }
+    if new_pos > std.i64.MAX.cast_unsigned() {
+        if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, v.pos) }
+        return STG_E_SEEKERROR
+    }
+    s.streams.insert(vid, StreamView { va: v.va, refs: v.refs, pos: new_pos, backing_id: v.backing_id })
+    if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, new_pos) }
+    S_OK
+}
+
+priv fn stm_set_size(mut s: Ole32CoreState, this_va: u64, new_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    stm_resize_backing(mut s, v.backing_id, new_size)
+}
+
+priv fn stm_copy_to(mut s: Ole32CoreState, this_va: u64, dst_stm: u64, cb: u64, pcb_read: u64, pcb_written: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, 0u64) }
+    if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, 0u64) }
+    if dst_stm == 0u64 { return STG_E_INVALIDPOINTER }
+    if cb == 0u64 { return S_OK }
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let avail = if v.pos < b.size { b.size - v.pos } else { 0u64 }
+    let to_copy = if cb < avail { cb } else { avail }
+    if to_copy == 0u64 { return S_OK }
+    let buf = alloc_guest_obj(mut s, to_copy + 8u64)
+    if buf == 0u64 { return E_OUTOFMEMORY }
+    let locked = Ole32CoreHost.global_lock(b.hglobal)
+    if locked == 0u64 {
+        free_guest_obj(mut s, buf)
+        return STG_E_READFAULT
+    }
+    let _ = guest_copy(buf, locked + v.pos, to_copy)
+    Ole32CoreHost.global_unlock(b.hglobal)
+    s.streams.insert(vid, StreamView { va: v.va, refs: v.refs, pos: v.pos + to_copy, backing_id: v.backing_id })
+    let total_written: u64 = 0u64
+    let off: u64 = 0u64
+    let final_hr = S_OK
+    let wout = buf + to_copy
+    while off < to_copy {
+        let rem = to_copy - off
+        let chunk = if rem > std.u32.MAX.to_u64() { std.u32.MAX } else { rem.to_u32() }
+        let _ = guest_wr_u32(wout, 0u32)
+        let hr = com_call_hr(mut s, dst_stm, 4u64, buf + off, chunk.to_u64(), wout, 0u64, 0u64, 0u64)
+        let wrote = guest_rd_u32(wout) ?? 0u32
+        total_written += wrote.to_u64()
+        off += chunk.to_u64()
+        if hr < 0i32 {
+            final_hr = hr
+            break
+        }
+        if wrote < chunk { break }
+    }
+    free_guest_obj(mut s, buf)
+    if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, to_copy) }
+    if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, total_written) }
+    final_hr
+}
+
+priv fn stm_stat(s: Ole32CoreState, this_va: u64, pstat: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pstat == 0u64 || !is_valid_guest_span(pstat, 80u64) { return STG_E_INVALIDPOINTER }
+    if flags != STATFLAG_DEFAULT && flags != STATFLAG_NONAME { return STG_E_INVALIDFLAG }
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let _ = guest_zero(pstat, 80u64)
+    let _ = guest_wr_u32(pstat + 8u64, STGTY_STREAM)
+    let _ = guest_wr_u64(pstat + 16u64, b.size)
+    let _ = guest_wr_u64(pstat + 24u64, b.mtime)
+    let _ = guest_wr_u64(pstat + 32u64, b.ctime)
+    let _ = guest_wr_u64(pstat + 40u64, b.atime)
+    let _ = guest_wr_u32(pstat + 48u64, STGM_READWRITE)
+    S_OK
+}
+
+priv fn stm_clone(mut s: Ole32CoreState, this_va: u64, ppstm: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppstm == 0u64 || !is_valid_guest_span(ppstm, 8u64) { return STG_E_INVALIDPOINTER }
+    let _ = guest_wr_u64(ppstm, 0u64)
+    let .Some(vid) = s.stream_by_va.lookup(this_va) else { return E_INVALIDARG }
+    let .Some(v) = s.streams.lookup(vid) else { return E_INVALIDARG }
+    let .Some(b) = s.stream_backings.lookup(v.backing_id) else { return E_INVALIDARG }
+    let cloned = new_stream_view(mut s, v.backing_id, v.pos)
+    if cloned == 0u64 { return E_OUTOFMEMORY }
+    s.stream_backings.insert(v.backing_id, StreamBacking {
+        refs: b.refs + 1u32, hglobal: b.hglobal, size: b.size, capacity: b.capacity,
+        delete_on_release: b.delete_on_release, ctime: b.ctime, mtime: b.mtime, atime: b.atime
+    })
+    let _ = guest_wr_u64(ppstm, cloned)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// WinRT activation entry points (Ro*)
+// ---------------------------------------------------------------------------
+
+pub fn ole_ro_initialize(init_type: u32) -> i32 needs { Ole32CoreHost } {
+    match init_type {
+        0u32 => Ole32CoreHost.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        1u32 => Ole32CoreHost.co_initialize_ex(0u64, 0u32)
+        _ => E_INVALIDARG
+    }
+}
+
+pub fn ole_ro_uninitialize() needs { Ole32CoreHost } {
+    Ole32CoreHost.co_uninitialize()
+}
+
+/// Register a custom WinRT activation factory pointer on `s` (for host/tests).
+pub fn register_winrt_factory(mut s: Ole32CoreState, class_name: str, factory_va: u64) {
+    if factory_va == 0u64 {
+        let _ = s.winrt_factories.remove(class_name)
+    } else {
+        s.winrt_factories.insert(class_name.clone(), factory_va)
+    }
+}
+
+pub fn ole_ro_get_activation_factory(
+    mut s: Ole32CoreState,
+    hstr: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va == 0u64 || !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if iid_va == 0u64 { return E_INVALIDARG }
+    let .Some(class_name) = Ole32CoreHost.ro_read_hstring(hstr) else {
+        return REGDB_E_CLASSNOTREG
+    }
+    if class_name.is_empty() { return REGDB_E_CLASSNOTREG }
+    if s.winrt_factories.get_cloned_str(class_name) is .Some(factory_va) {
+        return com_qi_va(mut s, factory_va, iid_va, out_va)
+    }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
+    if Ole32CoreHost.ro_get_activation_factory(class_name, hstr, iid) is .Some(r) {
+        if r.hr >= 0i32 {
+            let _ = guest_wr_u64(out_va, r.ptr)
+        }
+        return r.hr
+    }
+    REGDB_E_CLASSNOTREG
+}
+
+pub fn ole_ro_activate_instance(
+    mut s: Ole32CoreState,
+    hstr: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va == 0u64 || !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let tmp = alloc_guest_obj(mut s, 24u64)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_write_guid(tmp, IID_IACTIVATIONFACTORY)
+    let hr = ole_ro_get_activation_factory(mut s, hstr, tmp, tmp + 16u64)
+    let factory = guest_rd_u64(tmp + 16u64) ?? 0u64
+    free_guest_obj(mut s, tmp)
+    if hr < 0i32 || factory == 0u64 {
+        return if hr < 0i32 { hr } else { REGDB_E_CLASSNOTREG }
+    }
+    let ahr = com_call_hr(mut s, factory, 6u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    com_release(mut s, factory)
+    ahr
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread state (CoGetState / CoSetState) & runnable / persistence helpers
+// ---------------------------------------------------------------------------
+
+pub fn ole_co_get_state(
+    mut s: Ole32CoreState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va == 0u64 || !mem_writable(out_va, 8u64) { return E_POINTER }
+    let tid = current_tid()
+    let obj = match s.thread_objs.lookup(tid) {
+        .Some(t) => if t.closing { 0u64 } else { t.object_va }
+        .None => 0u64
+    }
+    let _ = com_add_ref(mut s, obj)
+    let _ = guest_wr_u64(out_va, obj)
+    S_OK
+}
+
+pub fn ole_co_set_state(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if s.destroyed { return E_UNEXPECTED }
+    let tid = current_tid()
+    let cur = s.thread_objs.lookup(tid)
+    if cur is .Some(t) && t.closing {
+        return if obj_va == 0u64 { S_OK } else { E_UNEXPECTED }
+    }
+    let _ = com_add_ref(mut s, obj_va)
+    let old = match cur {
+        .Some(t) => t.object_va
+        .None => 0u64
+    }
+    s.thread_objs.insert(tid, ThreadOleObj { closing: false, object_va: obj_va })
+    Ole32CoreHost.ole_tls_refresh()
+    com_release(mut s, old)
+    S_OK
+}
+
+/// Mark the calling thread's state closing and release its `CoSetState` object.
+pub fn clear_thread_state(
+    mut s: Ole32CoreState,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let tid = current_tid()
+    let old = match s.thread_objs.lookup(tid) {
+        .Some(t) => t.object_va
+        .None => 0u64
+    }
+    s.thread_objs.insert(tid, ThreadOleObj { closing: true, object_va: 0u64 })
+    com_release(mut s, old)
+}
+
+priv fn runnable_call(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    slot: u64,
+    first: u64,
+    second: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let is_running = slot == 5u64
+    if com_method_va(obj_va, 0u64).is_none() {
+        return if is_running { FALSE } else { E_POINTER }
+    }
+    let r = com_qi_guid(mut s, obj_va, IID_IRUNNABLEOBJECT)
+    if r.hr < 0i32 {
+        return if is_running { TRUE } else { S_OK }
+    }
+    if r.ptr == 0u64 || com_method_va(r.ptr, 2u64).is_none() {
+        return if is_running { FALSE } else { E_NOINTERFACE }
+    }
+    let out = match com_call_raw(mut s, r.ptr, slot, first, second, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => low_i32(v)
+        .None => if is_running { FALSE } else { E_POINTER }
+    }
+    com_release(mut s, r.ptr)
+    out
+}
+
+pub fn ole_run(mut s: Ole32CoreState, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    runnable_call(mut s, obj_va, 4u64, 0u64, 0u64)
+}
+
+pub fn ole_is_running(mut s: Ole32CoreState, obj_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    runnable_call(mut s, obj_va, 5u64, 0u64, 0u64)
+}
+
+pub fn ole_lock_running(mut s: Ole32CoreState, obj_va: u64, lock: i32, last_closes: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    runnable_call(mut s, obj_va, 6u64, lock.cast_unsigned().to_u64(), last_closes.cast_unsigned().to_u64())
+}
+
+pub fn ole_set_contained_object(mut s: Ole32CoreState, obj_va: u64, contained: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    runnable_call(mut s, obj_va, 7u64, contained.cast_unsigned().to_u64(), 0u64)
+}
+
+pub fn ole_note_object_visible(obj_va: u64, visible: i32) -> i32 needs { Ole32CoreHost } {
+    Ole32CoreHost.co_lock_object_external(obj_va, visible != 0i32, true)
+}
+
+pub fn ole_save_to_stream(
+    mut s: Ole32CoreState,
+    persist_va: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if stream_va == 0u64 || persist_va == 0u64 { return E_POINTER }
+    let g_va = alloc_guest_obj(mut s, 16u64)
+    if g_va == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_call_hr(mut s, persist_va, 3u64, g_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let clsid = guest_read_guid(g_va)
+    free_guest_obj(mut s, g_va)
+    if hr < 0i32 { return hr }
+    let .Some(c) = clsid else { return E_FAIL }
+    let whr = helper_write_class_stm(mut s, stream_va, c)
+    if whr < 0i32 { return whr }
+    com_call_hr(mut s, persist_va, 6u64, stream_va, TRUE.to_u64(), 0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn ole_load_from_stream(
+    mut s: Ole32CoreState,
+    stream_va: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if out_va == 0u64 || !mem_writable(out_va, 8u64) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if iid_va == 0u64 || stream_va == 0u64 { return E_POINTER }
+    let .Some(iid) = guest_read_guid(iid_va) else { return E_POINTER }
+    let raw_clsid = try { helper_read_class_stm(mut s, stream_va)? } catch { HrErr { code: hr } => return hr }
+    let clsid = try {
+        Ole32CoreHost.resolve_activation_filter(ACT_SOURCE_STREAM, raw_clsid)?
+    } catch { HrErr { code: hr } => return hr }
+    let created = Ole32CoreHost.co_create_instance(clsid, 0u64, CLSCTX_INPROC_SERVER, iid)
+    if created.hr < 0i32 { return created.hr }
+    if created.ptr == 0u64 { return E_NOINTERFACE }
+    let obj = created.ptr
+    let p = com_qi_guid(mut s, obj, IID_IPERSISTSTREAM)
+    let hr = p.hr
+    if hr >= 0i32 {
+        hr = com_call_hr(mut s, p.ptr, 5u64, stream_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        com_release(mut s, p.ptr)
+    }
+    if hr < 0i32 {
+        com_release(mut s, obj)
+    } else {
+        let _ = guest_wr_u64(out_va, obj)
+    }
+    hr
+}
+
+pub fn ole_save(
+    mut s: Ole32CoreState,
+    persist_va: u64,
+    storage_va: u64,
+    same_as_load: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if persist_va == 0u64 || storage_va == 0u64 { return E_POINTER }
+    let g_va = alloc_guest_obj(mut s, 16u64)
+    if g_va != 0u64 {
+        let ghr = com_call_hr(mut s, persist_va, 3u64, g_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if ghr >= 0i32 {
+            if guest_read_guid(g_va) is .Some(c) {
+                let _ = helper_write_class_stg(mut s, storage_va, c)
+            }
+        }
+        free_guest_obj(mut s, g_va)
+    }
+    let hr = com_call_hr(mut s, persist_va, 7u64, storage_va, same_as_load.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)
+    if hr >= 0i32 {
+        let _ = com_call_hr(mut s, storage_va, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    hr
+}

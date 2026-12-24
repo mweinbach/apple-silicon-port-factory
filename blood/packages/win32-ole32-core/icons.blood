@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/icons.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{ole32_main.c,tests/ole2.c} and
+// dlls/win32u/cursoricon.c.
+// Copyright 2000 Huw D M Davies for CodeWeavers, 2005 Robert Shearman,
+// 1995 Alexandre Julliard, 1996 Martin Von Loewis, 1997 Alex Korobka,
+// 1998 Turchanov Sergey, 2007 Henri Verbeet, 2009 Vincent Povirk for
+// CodeWeavers, 2016-2017 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// OLE icon presentations: `OleMetafilePictFromIconAndLabel`,
+/// `OleGetIconOfClass`, `OleGetIconOfFile`, and classic WMF record writer.
+namespace win32_ole32_core
+
+@derive(Copy, Eq, Show)
+priv struct Win32Err { code: u32 }
+
+priv const ICON_SRCAND: u32 = 0x0088_00C6u32
+priv const ICON_SRCINVERT: u32 = 0x0066_0046u32
+priv const ICON_MFCOMMENT: u16 = 15u16
+priv const ICON_MAX_PATH_UNITS: u64 = 32768u64
+
+priv struct WmfBuilder {
+    bytes: Vec<u8>
+    largest: u32
+}
+
+priv fn wmf_new(has_font: bool) -> WmfBuilder {
+    let bytes = zero_vec(18u64)
+    bytes[0] = 1u8
+    bytes[2] = 9u8
+    bytes[5] = 3u8
+    bytes[10] = if has_font { 1u8 } else { 0u8 }
+    WmfBuilder { bytes: move bytes, largest: 0u32 }
+}
+
+priv fn wmf_record(mut b: WmfBuilder, op: u16, fixed: [u16], extra: [u8]) {
+    let extra_words = (extra.len() + 1u64) / 2u64
+    let size = (3u64 + fixed.len() + extra_words).to_u32()
+    if size > b.largest { b.largest = size }
+    push_u32_vec(mut b.bytes, size)
+    push_u16_vec(mut b.bytes, op)
+    for w in fixed { push_u16_vec(mut b.bytes, w) }
+    push_slice_vec(mut b.bytes, extra)
+    if (extra.len() % 2u64) != 0u64 { b.bytes.push(0u8) }
+}
+
+priv fn wmf_word(n: i32) -> u16 fails { Win32Err } {
+    if n < -32768i32 || n > 32767i32 { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    (n.cast_unsigned() & 0xFFFFu32).to_u16()
+}
+
+priv fn icon_ansi(units: [u16]) -> Vec<u8> needs { Ole32CoreHost } fails { Win32Err } {
+    let .Some(r) = nls_wide_to_mb(0u32, units) else { fail Win32Err { code: ERROR_INVALID_DATA } }
+    if r.bytes.len() > std.u16.MAX.to_u64() { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    move r.bytes
+}
+
+priv fn wmf_comment(mut b: WmfBuilder, data: [u8]) fails { Win32Err } {
+    if data.len() > std.u16.MAX.to_u64() { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    let hdr: [u16; 2] = [ICON_MFCOMMENT, data.len().to_u16()]
+    wmf_record(mut b, 0x0626u16, hdr, data)
+}
+
+priv fn wmf_font(mut b: WmfBuilder, lf: [u8]) needs { Ole32CoreHost } fails { Win32Err } {
+    if lf.len() < 92u64 { fail Win32Err { code: ERROR_INVALID_DATA } }
+    let font: Vec<u8> = Vec.with_capacity(50u64)
+    for i in 0u64..5u64 {
+        let n = le_u32(lf, i * 4u64).cast_signed()
+        push_u16_vec(mut font, wmf_word(n)?)
+    }
+    for i in 20u64..28u64 { font.push(lf[i]) }
+    let face: Vec<u16> = Vec.new()
+    for i in 0u64..32u64 {
+        let u = le_u16(lf, 28u64 + i * 2u64)
+        if u == 0u16 { break }
+        face.push(u)
+    }
+    let name = icon_ansi(face.view_of())?
+    if name.len() >= 32u64 { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    push_slice_vec(mut font, name.view_of())
+    if font.len() < 50u64 {
+        let pad = 50u64 - font.len()
+        font.reserve(pad)
+        for _ in 0u64..pad { font.push(0u8) }
+    }
+    wmf_record(mut b, 0x02FBu16, [], font.view_of())
+    let sel: [u16; 1] = [0u16]
+    wmf_record(mut b, 0x012Du16, sel, [])
+}
+
+priv fn wmf_text(mut b: WmfBuilder, x: i32, y: i32, label: [u16]) needs { Ole32CoreHost } fails { Win32Err } {
+    let data = icon_ansi(label)?
+    let count = data.len().to_u16()
+    if (count % 2u16) != 0u16 { data.push(0u8) }
+    push_u16_vec(mut data, wmf_word(y)?)
+    push_u16_vec(mut data, wmf_word(x)?)
+    let hdr: [u16; 1] = [count]
+    wmf_record(mut b, 0x0521u16, hdr, data.view_of())
+}
+
+@overflow(wrap)
+priv fn neg_bit_u8(bit: u8) -> u8 {
+    0u8 - bit
+}
+
+priv fn wmf_icon(mut b: WmfBuilder, handle: u64, x: i32, width: i32, height: i32) needs { Ole32CoreHost } fails { Win32Err } {
+    let .Some(frame) = Ole32CoreHost.icon_frame(handle) else { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let stride = ((w + 15u64) / 16u64) * 2u64
+    let .Some(wh) = checked_mul64(w, h) else { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+    let .Some(cbytes) = checked_mul64(wh, 4u64) else { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+    let .Some(mbytes) = checked_mul64(stride, h) else { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+    if w == 0u64 || h == 0u64 || cbytes != frame.colors.len() || mbytes != frame.mask.len() {
+        fail Win32Err { code: ERROR_INVALID_ICON_HANDLE }
+    }
+    let cx = wmf_word(width)?
+    let cy = wmf_word(height)?
+    let dx = cx.to_u64()
+    let dy = cy.to_u64()
+    let len = dx * dy * 4u64
+    if dx == 0u64 || dy == 0u64 || len > 16u64 * 1024u64 * 1024u64 { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    let dib = zero_vec(40u64 + len)
+    put_u32_vec(mut dib, 0u64, 40u32)
+    put_u32_vec(mut dib, 4u64, width.cast_unsigned())
+    put_u32_vec(mut dib, 8u64, height.cast_unsigned())
+    dib[12] = 1u8
+    dib[14] = 32u8
+    put_u32_vec(mut dib, 20u64, len.to_u32())
+    let rops: [u32; 2] = [ICON_SRCAND, ICON_SRCINVERT]
+    for rop in rops {
+        for row in 0u64..dy {
+            let dst_row = dy - 1u64 - row
+            let sy = (row * h) / dy
+            for col in 0u64..dx {
+                let sx = (col * w) / dx
+                let dp = 40u64 + (dst_row * dx + col) * 4u64
+                if rop == ICON_SRCAND {
+                    let shift = (7u64 - (sx % 8u64)).to_u8()
+                    let bit = (frame.mask[sy * stride + sx / 8u64] >> shift) & 1u8
+                    let fill = neg_bit_u8(bit)
+                    dib[dp] = fill
+                    dib[dp + 1u64] = fill
+                    dib[dp + 2u64] = fill
+                    dib[dp + 3u64] = 0u8
+                } else {
+                    let sp = 4u64 * (sy * w + sx)
+                    dib[dp] = frame.colors[sp]
+                    dib[dp + 1u64] = frame.colors[sp + 1u64]
+                    dib[dp + 2u64] = frame.colors[sp + 2u64]
+                    dib[dp + 3u64] = 0u8
+                }
+            }
+        }
+        let fixed: [u16; 11] = [
+            (rop & 0xFFFFu32).to_u16(),
+            ((rop >> 16u32) & 0xFFFFu32).to_u16(),
+            0u16, cy, cx, 0u16, 0u16, cy, cx, 0u16, wmf_word(x)?,
+        ]
+        wmf_record(mut b, 0x0F43u16, fixed, dib.view_of())
+    }
+}
+
+priv fn wmf_close(move b: WmfBuilder) -> Vec<u8> {
+    wmf_record(mut b, 0u16, [], [])
+    let words = (b.bytes.len() / 2u64).to_u32()
+    put_u32_vec(mut b.bytes, 6u64, words)
+    put_u32_vec(mut b.bytes, 12u64, b.largest)
+    move b.bytes
+}
+
+priv fn icon_build_metafile(
+    icon: u64,
+    label: Option<Vec<u16>>,
+    source: Option<Vec<u16>>,
+    index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { Win32Err } {
+    if !Ole32CoreHost.icon_only_valid(icon) { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+    let cx = Ole32CoreHost.get_system_metrics(11i32)
+    let cy = Ole32CoreHost.get_system_metrics(12i32)
+    if cx <= 0i32 || cy <= 0i32 { fail Win32Err { code: ERROR_INVALID_DATA } }
+    let dpi = Ole32CoreHost.desktop_dpi()
+    if dpi.cx <= 0i32 || dpi.cy <= 0i32 { fail Win32Err { code: ERROR_INVALID_DATA } }
+    let has_label = label.is_some()
+    let lf: Vec<u8> = Vec.new()
+    let sz_cx = 0i32
+    let sz_cy = 0i32
+    if label is .Some(lbl) {
+        let .Some(got_lf) = Ole32CoreHost.get_icon_title_logfont() else { fail Win32Err { code: ERROR_INVALID_DATA } }
+        if got_lf.len() < 92u64 { fail Win32Err { code: ERROR_INVALID_DATA } }
+        let .Some(msz) = Ole32CoreHost.measure_icon_label(got_lf.view_of(), lbl.view_of()) else {
+            fail Win32Err { code: ERROR_INVALID_DATA }
+        }
+        lf = move got_lf
+        sz_cx = msz.cx
+        sz_cy = msz.cy
+    }
+    let width = if has_label {
+        let .Some(w) = (try std.i32.checked_mul(cx, 3i32)).ok() else { fail Win32Err { code: ERROR_BAD_LENGTH } }
+        w
+    } else {
+        cx
+    }
+    let .Some(height) = (try std.i32.checked_add(cy, sz_cy)).ok() else { fail Win32Err { code: ERROR_BAD_LENGTH } }
+    let mf = wmf_new(has_label)
+    if has_label { wmf_font(mut mf, lf.view_of())? }
+    let tag_bytes = std.bytes.of_str("IconOnly\0")
+    wmf_comment(mut mf, tag_bytes.view_of())?
+    let mm: [u16; 1] = [MM_ANISOTROPIC.to_u16()]
+    wmf_record(mut mf, 0x0103u16, mm, [])
+    let org: [u16; 2] = [0u16, 0u16]
+    wmf_record(mut mf, 0x020Bu16, org, [])
+    let ext: [u16; 2] = [wmf_word(height)?, wmf_word(width)?]
+    wmf_record(mut mf, 0x020Cu16, ext, [])
+    wmf_icon(mut mf, icon, (width - cx) / 2i32, cx, cy)?
+    if label is .Some(lbl2) {
+        wmf_text(mut mf, (width - sz_cx) / 2i32, cy, lbl2.view_of())?
+    }
+    if source is .Some(src) {
+        if src.len() > 0u64 {
+            let name = icon_ansi(src.view_of())?
+            name.push(0u8)
+            wmf_comment(mut mf, name.view_of())?
+        }
+        let idx_str = "$index\0"
+        let idx_bytes = std.bytes.of_str(idx_str)
+        wmf_comment(mut mf, idx_bytes.view_of())?
+    }
+    let hx = ((width.to_i64() * 2540i64 + dpi.cx.to_i64() / 2i64) / dpi.cx.to_i64()).to_i32()
+    let hy = ((height.to_i64() * 2540i64 + dpi.cy.to_i64() / 2i64) / dpi.cy.to_i64()).to_i32()
+    let metrics: [i32; 3] = [MM_ANISOTROPIC, hx, hy]
+    let bits = wmf_close(move mf)
+    marshal_create_metafile_pict(metrics, bits.view_of()) catch { RpcErr { code: _ } => fail Win32Err { code: ERROR_NOT_ENOUGH_MEMORY } }
+}
+
+priv fn icon_optional_units(ptr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { Win32Err } {
+    if ptr == 0u64 { return .None }
+    if !mem_readable(ptr, 2u64) { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
+    let .Some(u) = guest_read_wstr_units(ptr, ICON_MAX_PATH_UNITS) else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
+    .Some(move u)
+}
+
+priv fn icon_check_local_path(p: str) needs { Ole32CoreHost } fails { Win32Err } {
+    if p.is_empty() || p.ends_with("\\") || p.ends_with("/") { fail Win32Err { code: ERROR_INVALID_NAME } }
+    if is_remote_or_device_path(p) || is_remote_or_device_path(Ole32CoreHost.abs_path(p)) {
+        fail Win32Err { code: ERROR_NOT_SUPPORTED }
+    }
+}
+
+priv fn icon_class_lookup(clsid: port_bytes.Guid) -> (u64, Vec<u16>, u32) needs { Ole32CoreHost } fails { Win32Err } {
+    let id = format_braced_guid_upper(clsid)
+    let subkey = "CLSID\\$id\\DefaultIcon"
+    let .Some(val) = Ole32CoreHost.reg_read_hkcr_default(subkey) else { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+    let comma_pos: Option<u64> = .None
+    for i in 0u64..val.len() {
+        if val.byte(i) == ',' { comma_pos = .Some(i) }
+    }
+    let file_raw = val.trim()
+    let group = 0i32
+    if comma_pos is .Some(cp) {
+        let after = val[(cp + 1u64)..val.len()]
+        if !after.contains("\"") {
+            let parsed_opt: Option<i64> = try std.num.parse_i64(after.trim())
+            let .Some(parsed) = parsed_opt else { fail Win32Err { code: ERROR_INVALID_DATA } }
+            if parsed < std.i32.MIN.to_i64() || parsed > std.i32.MAX.to_i64() { fail Win32Err { code: ERROR_INVALID_DATA } }
+            group = parsed.to_i32()
+            file_raw = val[0u64..cp].trim().clone()
+        }
+    }
+    let file = file_raw.clone()
+    if file.len() >= 2u64 && file.starts_with("\"") && file.ends_with("\"") {
+        let trimmed = file[1u64..(file.len() - 1u64)].clone()
+        file = move trimmed
+    }
+    if file.contains("\"") || file == "%1" { fail Win32Err { code: ERROR_INVALID_DATA } }
+    icon_check_local_path(file)?
+    let index = if group < 0i32 {
+        let .Some(gi) = Ole32CoreHost.icon_group_index(file, group) else { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+        gi
+    } else {
+        group
+    }
+    let hicon = Ole32CoreHost.extract_icon(file, index)
+    if hicon == 0u64 { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+    (hicon, win32_rt_base.utf8_to_utf16_units(file), index.cast_unsigned())
+}
+
+pub fn ole_metafile_pict_from_icon_and_label(
+    icon: u64,
+    label_va: u64,
+    source_va: u64,
+    index: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        if icon == 0u64 { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
+        let label = icon_optional_units(label_va)?
+        let source = icon_optional_units(source_va)?
+        icon_build_metafile(icon, label, source, index)?
+    } catch { Win32Err { code: err } => {
+        set_last_error(err)
+        0u64
+    } }
+}
+
+pub fn ole_get_icon_of_class(
+    class_va: u64,
+    label_va: u64,
+    use_type: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        if !mem_readable(class_va, 16u64) { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
+        let .Some(clsid) = guest_read_guid(class_va) else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
+        let label: Option<Vec<u16>> = if use_type != FALSE {
+            let .Some(ut) = Ole32CoreHost.ole_reg_get_user_type(clsid, 1u32) else { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+            .Some(win32_rt_base.utf8_to_utf16_units(ut))
+        } else {
+            icon_optional_units(label_va)?
+        }
+        let found = icon_class_lookup(clsid)?
+        let res = try icon_build_metafile(found.0, label, .Some(move found.1), found.2)
+        Ole32CoreHost.destroy_icon(found.0)
+        res?
+    } catch { Win32Err { code: err } => {
+        set_last_error(err)
+        0u64
+    } }
+}
+
+pub fn ole_get_icon_of_file(
+    mut s: Ole32CoreState,
+    file_va: u64,
+    use_file: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        let .Some(units) = icon_optional_units(file_va)? else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
+        let .Some(name) = units_to_utf8_strict(units.view_of()) else { fail Win32Err { code: ERROR_INVALID_NAME } }
+        icon_check_local_path(name)?
+        if units.len() >= 260u64 { fail Win32Err { code: ERROR_BAD_LENGTH } }
+        let path_va = stage_wstr(mut s, name)
+        let cls_res: Result<port_bytes.Guid, HrErr> = if path_va != 0u64 { try Ole32CoreHost.get_class_file(path_va) } else { .Err(HrErr { code: E_OUTOFMEMORY }) }
+        if path_va != 0u64 { free_guest_obj(mut s, path_va) }
+        let class_known = cls_res.is_ok()
+        let clsid = cls_res.ok() ?? port_bytes.Guid.nil()
+        let label: Vec<u16> = if use_file != FALSE {
+            let last_sep: Option<u64> = .None
+            for i in 0u64..name.len() {
+                let c = name.byte(i)
+                if c == '\\' || c == '/' { last_sep = .Some(i) }
+            }
+            let base = if last_sep is .Some(k) { name[(k + 1u64)..name.len()] } else { name }
+            win32_rt_base.utf8_to_utf16_units(base)
+        } else if class_known {
+            let .Some(ut) = Ole32CoreHost.ole_reg_get_user_type(clsid, 1u32) else { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+            win32_rt_base.utf8_to_utf16_units(ut)
+        } else {
+            win32_rt_base.utf8_to_utf16_units("Document")
+        }
+        let built: Option<u64> = .None
+        if class_known {
+            if (try icon_class_lookup(clsid)) is .Ok(found) {
+                let res = try icon_build_metafile(found.0, .Some(label.clone()), .Some(move found.1), found.2)
+                Ole32CoreHost.destroy_icon(found.0)
+                built = .Some(res?)
+            }
+        }
+        if built is .Some(h) {
+            h
+        } else {
+            let .Some(assoc) = Ole32CoreHost.extract_associated_icon(name) else { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+            if assoc.hicon == 0u64 { fail Win32Err { code: ERROR_FILE_NOT_FOUND } }
+            let res = try icon_build_metafile(assoc.hicon, .Some(move label), .Some(move assoc.source_units), assoc.index)
+            Ole32CoreHost.destroy_icon(assoc.hicon)
+            res?
+        }
+    } catch { Win32Err { code: err } => {
+        set_last_error(err)
+        0u64
+    } }
+}

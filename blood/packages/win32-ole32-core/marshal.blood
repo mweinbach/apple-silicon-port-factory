@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/marshal.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{usrmarshal.c,tests/usrmarshal.c,ole2.c,
+// ole32.spec}, dlls/combase/usrmarshal.c and include/{objidl.idl,rpcndr.h}.
+// Copyright 2005 Robert Shearman and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// OLE storage user-marshal exports (20 total): `SNB_User*`, `STGMEDIUM_User*`,
+/// `HMETAFILE_User*`, `HMETAFILEPICT_User*`, `HENHMETAFILE_User*`, plus shared
+/// `METAFILEPICT` and `HGLOBAL` wire helpers.
+///
+/// Errors return `Ole32Outcome.RaiseException { code, fallback }` carrying the
+/// exact Windows RPC exception status (`1733`, `1734`, `1764`, `1783`, `14`,
+/// or `0x8004_0069`).
+namespace win32_ole32_core
+
+priv const MSHCTX_INPROC: u16 = 3u16
+priv const WDT_INPROC64_CALL: u32 = 0x5074_6457u32
+priv const WDT_REMOTE_CALL: u32 = 0x5274_6457u32
+priv const USER_MARKER_U32: u32 = 0x7265_7355u32 // "User" little-endian
+priv const WIRE_DV_E_TYMED: u32 = 0x8004_0069u32
+priv const WIRE_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const PICT_SIZE: u64 = 24u64
+priv const WDTP_BYTES: u64 = 76u64 // 8 + OBJREF_BYTES (68)
+
+@derive(Copy, Eq, Show)
+pub enum MetafileKind {
+    Classic
+    Picture
+    Enhanced
+}
+
+@derive(Copy, Eq, Show)
+pub enum NdrStorageKind {
+    Snb
+    StgMedium
+    Metafile(MetafileKind)
+}
+
+priv fn wire_check(ptr: u64, bytes: u64, write: bool) needs { Ole32CoreHost } fails { RpcErr } {
+    if bytes == 0u64 { return }
+    if ptr == 0u64 || !mem_accessible(ptr, bytes, write) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+}
+
+priv fn wire_bounded(ptr: u64, bytes: u64, available: u64, write: bool) needs { Ole32CoreHost } fails { RpcErr } {
+    if bytes > available { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    wire_check(ptr, bytes, write)?
+}
+
+priv fn wire_sized(start: u32, bytes: u64) -> u32 fails { RpcErr } {
+    if bytes > std.u32.MAX.to_u64() { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    let .Some(aligned) = align_up32(start, 4u32) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    let .Some(total) = checked_add32(aligned, bytes.to_u32()) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    total
+}
+
+priv fn wire_context(flags_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(flags_va, 4u64, false)?
+    guest_rd_u32(flags_va) ?? 0u32
+}
+
+priv fn wire_window(
+    flags_va: u64,
+    buffer_va: u64,
+    limit: u64,
+    write: bool,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if limit == 0u64 || buffer_va == 0u64 { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    let _ = wire_context(flags_va)?
+    let cap = limit
+    if Ole32CoreHost.ndr_user_marshal_info(flags_va) is .Some(info) && info.has_buf_size {
+        if info.buf_size < cap { cap = info.buf_size }
+    }
+    let rem = buffer_va & 3u64
+    let pad = if rem == 0u64 { 0u64 } else { 4u64 - rem }
+    if pad > cap { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    let .Some(p) = checked_add64(buffer_va, pad) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    if write && cap - pad > 0u64 { wire_check(p, 0u64, true)? }
+    (p, cap - pad)
+}
+
+/// Strict WMF length validator (standard memory `METAHEADER` + complete record stream).
+priv fn validated_wmf_len(bits: [u8]) -> Option<u64> {
+    if bits.len() < 18u64 { return .None }
+    let header_words = le_u16(bits, 2u64).to_u64()
+    if header_words != 9u64 { return .None }
+    let file_words = le_u32(bits, 6u64).to_u64()
+    let total = file_words * 2u64
+    if total < 18u64 || total > bits.len() { return .None }
+    let pos = 18u64
+    let saw_eof = false
+    while pos < total {
+        if pos + 6u64 > total { return .None }
+        let rwords = le_u32(bits, pos).to_u64()
+        let rfunc = le_u16(bits, pos + 4u64)
+        if rwords < 3u64 { return .None }
+        let rbytes = rwords * 2u64
+        if rbytes > total - pos { return .None }
+        pos += rbytes
+        if rfunc == 0u16 {
+            saw_eof = true
+            break
+        }
+    }
+    if saw_eof && pos == total { .Some(total) } else { .None }
+}
+
+/// Strict EMF length validator (`EMR_HEADER` type 1 + `nBytes` + `ENHMETA_SIGNATURE`).
+priv fn validated_emf_len(bits: [u8]) -> Option<u64> {
+    if bits.len() < 88u64 { return .None }
+    if le_u32(bits, 0u64) != 1u32 { return .None }
+    if le_u32(bits, 40u64) != 0x464D_4520u32 { return .None } // " EMF"
+    let nbytes = le_u32(bits, 48u64).to_u64()
+    if nbytes < 88u64 || (nbytes & 3u64) != 0u64 || nbytes > bits.len() { return .None }
+    let pos = 0u64
+    let saw_eof = false
+    while pos < nbytes {
+        if pos + 8u64 > nbytes { return .None }
+        let rtype = le_u32(bits, pos)
+        let rsize = le_u32(bits, pos + 4u64).to_u64()
+        if rsize < 8u64 || (rsize & 3u64) != 0u64 || rsize > nbytes - pos { return .None }
+        pos += rsize
+        if rtype == 14u32 {
+            saw_eof = true
+            break
+        }
+    }
+    if saw_eof && pos == nbytes { .Some(nbytes) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// SNB user marshaling
+// ---------------------------------------------------------------------------
+
+priv fn snb_name_units(name_va: u64, max_units: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if name_va == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let ext_units = (Ole32CoreHost.task_mem_extent(name_va) ?? WIRE_LIMIT) / 2u64
+    let cap = if max_units < ext_units { max_units } else { ext_units }
+    let pos = 0u64
+    while pos < cap {
+        let .Some(p) = checked_add64(name_va, pos * 2u64) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+        let page_rem = (4096u64 - (p & 4095u64)) / 2u64
+        let step = if page_rem == 0u64 { 1u64 } else { page_rem }
+        let count = if step < cap - pos { step } else { cap - pos }
+        wire_check(p, count * 2u64, false)?
+        for i in 0u64..count {
+            if (guest_rd_u16(p + i * 2u64) ?? 0u16) == 0u16 {
+                return pos + i + 1u64
+            }
+        }
+        pos += count
+    }
+    fail RpcErr { code: RPC_S_INVALID_BOUND }
+}
+
+priv fn snb_encode(slot_va: u64, copy: bool) -> (u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(slot_va, 8u64, false)?
+    let list_va = guest_rd_u64(slot_va) ?? 0u64
+    let bytes = 12u64
+    let count = 0u64
+    let wire = if copy { zero_vec(12u64) } else { Vec.new() }
+    if list_va != 0u64 {
+        let raw_ext = Ole32CoreHost.task_mem_extent(list_va) ?? WIRE_LIMIT
+        let extent = (if raw_ext < WIRE_LIMIT { raw_ext } else { WIRE_LIMIT }) / 8u64
+        loop {
+            if count >= extent { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+            let .Some(entry_va) = checked_add64(list_va, count * 8u64) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+            wire_check(entry_va, 8u64, false)?
+            let name_va = guest_rd_u64(entry_va) ?? 0u64
+            if name_va == 0u64 { break }
+            let size = 2u64 * snb_name_units(name_va, (WIRE_LIMIT - bytes) / 2u64)?
+            count += 1u64
+            if bytes + size - 12u64 + 8u64 * (count + 1u64) > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+            if copy {
+                let .Some(part) = guest_read_vec(name_va, size) else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+                push_slice_vec(mut wire, part.view_of())
+            }
+            bytes += size
+        }
+    }
+    if copy {
+        let units = ((bytes - 12u64) / 2u64).to_u32()
+        put_u32_vec(mut wire, 0u64, units)
+        put_u32_vec(mut wire, 4u64, count.to_u32())
+        put_u32_vec(mut wire, 8u64, units)
+    }
+    (bytes, move wire)
+}
+
+@derive(Copy, Eq, Show)
+priv struct StubAlloc {
+    alloc_fn: u64
+    free_fn: u64
+    native_alloc: bool
+    native_free: bool
+    stub_msg_va: u64
+}
+
+priv fn stub_alloc_get(flags_va: u64, allocating: bool) -> StubAlloc needs { Ole32CoreHost } fails { RpcErr } {
+    wire_check(flags_va, 32u64, false)?
+    let .Some(info) = Ole32CoreHost.ndr_user_marshal_info(flags_va) else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let na = info.alloc_fn != 0u64 && Ole32CoreHost.is_builtin_task_alloc(info.alloc_fn)
+    let nf = info.free_fn != 0u64 && Ole32CoreHost.is_builtin_task_free(info.free_fn)
+    if allocating && !na && !Ole32CoreHost.is_valid_callback(info.alloc_fn) {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    if !nf && !Ole32CoreHost.is_valid_callback(info.free_fn) {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    StubAlloc { alloc_fn: info.alloc_fn, free_fn: info.free_fn, native_alloc: na, native_free: nf, stub_msg_va: info.stub_msg_va }
+}
+
+priv fn stub_can_free(a: StubAlloc, block: u64) needs { Ole32CoreHost } fails { RpcErr } {
+    if a.native_free && !(Ole32CoreHost.task_mem_owns(block) ?? false) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    wire_check(block, 8u64, false)?
+}
+
+priv fn stub_release(a: StubAlloc, block: u64) needs { Ole32CoreHost } fails { RpcErr } {
+    if a.native_free {
+        Ole32CoreHost.task_mem_free(block)
+    } else {
+        if !Ole32CoreHost.is_valid_callback(a.free_fn) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+        let _ = Ole32CoreHost.call_guest(a.free_fn, block, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    let aend = checked_add64(a, alen) ?? std.u64.MAX
+    let bend = checked_add64(b, blen) ?? std.u64.MAX
+    a < bend && b < aend
+}
+
+priv fn snb_free(flags_va: u64, slot_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(slot_va, 8u64, true)?
+    let old = guest_rd_u64(slot_va) ?? 0u64
+    if old != 0u64 {
+        let a = stub_alloc_get(flags_va, false)?
+        stub_can_free(a, old)?
+        let _ = guest_wr_u64(slot_va, 0u64)
+        stub_release(a, old)?
+    }
+}
+
+priv fn snb_unmarshal(
+    flags_va: u64,
+    buffer_va: u64,
+    limit: u64,
+    slot_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(slot_va, 8u64, true)?
+    let win = wire_window(flags_va, buffer_va, limit, false)?
+    let p = win.0
+    let avail = win.1
+    wire_bounded(p, 12u64, avail, false)?
+    let units = (guest_rd_u32(p) ?? 0u32).to_u64()
+    let count = (guest_rd_u32(p + 4u64) ?? 0u32).to_u64()
+    let rep = (guest_rd_u32(p + 8u64) ?? 0u32).to_u64()
+    if rep != units || count > units || (units == 0u64) != (count == 0u64) { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    let bytes = units * 2u64
+    let pointers = 8u64 * (count + 1u64)
+    if bytes + pointers > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    wire_bounded(p, 12u64 + bytes, avail, false)?
+    let end = p + 12u64 + bytes
+    if units == 0u64 {
+        snb_free(flags_va, slot_va)?
+        return end
+    }
+    let .Some(data) = guest_read_vec(p + 12u64, bytes) else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if bytes < 2u64 || data[bytes - 2u64] != 0u8 || data[bytes - 1u64] != 0u8 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let nuls = 0u64
+    for i in 0u64..units {
+        if data[i * 2u64] == 0u8 && data[i * 2u64 + 1u64] == 0u8 { nuls += 1u64 }
+    }
+    if nuls != count { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let a = stub_alloc_get(flags_va, true)?
+    let old = guest_rd_u64(slot_va) ?? 0u64
+    if old != 0u64 { stub_can_free(a, old)? }
+    let total_sz = pointers + bytes
+    let block = if a.native_alloc {
+        Ole32CoreHost.task_mem_alloc(total_sz)
+    } else {
+        Ole32CoreHost.call_guest(a.alloc_fn, total_sz, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    }
+    if block == 0u64 { fail RpcErr { code: RPC_S_OUT_OF_MEMORY } }
+    if a.native_free && !(Ole32CoreHost.task_mem_owns(block) ?? false) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if spans_overlap(block, total_sz, slot_va, 8u64)
+        || spans_overlap(block, total_sz, buffer_va, end - buffer_va)
+        || spans_overlap(block, total_sz, flags_va, 32u64)
+        || (a.stub_msg_va != 0u64 && spans_overlap(block, total_sz, a.stub_msg_va, 232u64))
+        || (old != 0u64 && spans_overlap(block, total_sz, old, Ole32CoreHost.task_mem_extent(old) ?? 8u64))
+    {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    if !mem_writable(block, total_sz) || !mem_writable(slot_va, 8u64) || (guest_rd_u64(slot_va) ?? 0u64) != old {
+        let _ = (try stub_release(a, block)).is_ok()
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    let text_va = block + pointers
+    let _ = guest_write_bytes(text_va, data.view_of())
+    let idx = 0u64
+    let off = 0u64
+    for i in 0u64..units {
+        if data[i * 2u64] == 0u8 && data[i * 2u64 + 1u64] == 0u8 {
+            let _ = guest_wr_u64(block + idx * 8u64, text_va + off)
+            idx += 1u64
+            off = (i + 1u64) * 2u64
+        }
+    }
+    let _ = guest_wr_u64(block + idx * 8u64, 0u64)
+    let _ = guest_wr_u64(slot_va, block)
+    if old != 0u64 { stub_release(a, old)? }
+    end
+}
+
+// ---------------------------------------------------------------------------
+// HGLOBAL & METAFILEPICT / HMETAFILE / HENHMETAFILE helpers
+// ---------------------------------------------------------------------------
+
+priv fn wire_global_size(flags: u32, value: u64) -> u64 needs { Ole32CoreHost } fails { RpcErr } {
+    if value != 0u64 && !Ole32CoreHost.is_global_handle(value) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC { return 12u64 }
+    if value == 0u64 { return 8u64 }
+    let .Some(total) = checked_add64(Ole32CoreHost.global_size(value), 20u64) else { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    if total > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    total
+}
+
+priv fn wire_global_marshal(flags: u32, buf_va: u64, limit: u64, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let bytes = wire_global_size(flags, value)?
+    wire_bounded(buf_va, bytes, limit, true)?
+    if (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC {
+        let _ = guest_wr_u32(buf_va, WDT_INPROC64_CALL)
+        let _ = guest_wr_u64(buf_va + 4u64, value)
+        return bytes
+    }
+    if value == 0u64 {
+        let _ = guest_wr_u32(buf_va, WDT_REMOTE_CALL)
+        let _ = guest_wr_u32(buf_va + 4u64, 0u32)
+        return bytes
+    }
+    let len = bytes - 20u64
+    if len != 0u64 {
+        let src = Ole32CoreHost.global_lock(value)
+        if src == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+        let ok = mem_readable(src, len)
+        if ok { port_guest_mem.GuestMemSys.move_bytes(buf_va + 20u64, src, len) }
+        Ole32CoreHost.global_unlock(value)
+        if !ok { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    }
+    let raw_id = low_u32(value)
+    let id = if raw_id == 0u32 { 1u32 } else { raw_id }
+    let _ = guest_wr_u32(buf_va, WDT_REMOTE_CALL)
+    let _ = guest_wr_u32(buf_va + 4u64, id)
+    let _ = guest_wr_u32(buf_va + 8u64, len.to_u32())
+    let _ = guest_wr_u32(buf_va + 12u64, id)
+    let _ = guest_wr_u32(buf_va + 16u64, len.to_u32())
+    bytes
+}
+
+priv fn wire_global_unmarshal(flags: u32, buf_va: u64, limit: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_bounded(buf_va, 8u64, limit, false)?
+    let disc = guest_rd_u32(buf_va) ?? 0u32
+    let id = guest_rd_u32(buf_va + 4u64) ?? 0u32
+    if (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC {
+        if disc != WDT_INPROC64_CALL { fail RpcErr { code: RPC_S_INVALID_TAG } }
+        wire_bounded(buf_va, 12u64, limit, false)?
+        let val = guest_rd_u64(buf_va + 4u64) ?? 0u64
+        if val != 0u64 && !Ole32CoreHost.is_global_handle(val) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+        return (12u64, val)
+    }
+    if disc != WDT_REMOTE_CALL { fail RpcErr { code: RPC_S_INVALID_TAG } }
+    if id == 0u32 { return (8u64, 0u64) }
+    wire_bounded(buf_va, 20u64, limit, false)?
+    let count = guest_rd_u32(buf_va + 8u64) ?? 0u32
+    let id2 = guest_rd_u32(buf_va + 12u64) ?? 0u32
+    let c2 = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    if id != id2 || count != c2 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let len = count.to_u64()
+    wire_bounded(buf_va, 20u64 + len, limit, false)?
+    let copy = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, len)
+    if copy == 0u64 { fail RpcErr { code: RPC_S_OUT_OF_MEMORY } }
+    if len != 0u64 {
+        let dst = Ole32CoreHost.global_lock(copy)
+        if dst == 0u64 {
+            let _ = Ole32CoreHost.global_free(copy)
+            fail RpcErr { code: RPC_S_OUT_OF_MEMORY }
+        }
+        let _ = guest_copy(dst, buf_va + 20u64, len)
+        Ole32CoreHost.global_unlock(copy)
+    }
+    (20u64 + len, copy)
+}
+
+priv fn wire_global_free(flags: u32, value: u64) needs { Ole32CoreHost } fails { RpcErr } {
+    if value != 0u64 && (flags & 0xFFFFu32).to_u16() != MSHCTX_INPROC {
+        if !Ole32CoreHost.is_global_handle(value) || Ole32CoreHost.global_free(value) != 0u64 {
+            fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+        }
+    }
+}
+
+priv fn marshal_read_metafile_pict(value: u64) -> ([i32; 3], u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if !Ole32CoreHost.is_global_handle(value) || Ole32CoreHost.global_size(value) < PICT_SIZE {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    let p = Ole32CoreHost.global_lock(value)
+    if p == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let ok = mem_readable(p, PICT_SIZE)
+    let m0 = if ok { (guest_rd_u32(p) ?? 0u32).cast_signed() } else { 0i32 }
+    let m1 = if ok { (guest_rd_u32(p + 4u64) ?? 0u32).cast_signed() } else { 0i32 }
+    let m2 = if ok { (guest_rd_u32(p + 8u64) ?? 0u32).cast_signed() } else { 0i32 }
+    let file = if ok { guest_rd_u64(p + 16u64) ?? 0u64 } else { 0u64 }
+    Ole32CoreHost.global_unlock(value)
+    if !ok { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if file != 0u64 && Ole32CoreHost.metafile_bits(file).is_none() { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    ([m0, m1, m2], file)
+}
+
+priv fn marshal_create_wmf(bits: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if bits.len() < 10u64 || le_u32(bits, 6u64).to_u64() * 2u64 != bits.len() {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    let file = Ole32CoreHost.set_metafile_bits(bits)
+    if file != 0u64 { return file }
+    if get_last_error() == ERROR_NOT_ENOUGH_MEMORY { fail RpcErr { code: RPC_S_OUT_OF_MEMORY } }
+    fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+}
+
+priv fn marshal_create_metafile_pict(metrics: [i32; 3], bits: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let file = if bits.len() == 0u64 { 0u64 } else { marshal_create_wmf(bits)? }
+    let h = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, PICT_SIZE)
+    if h != 0u64 {
+        let p = Ole32CoreHost.global_lock(h)
+        if p != 0u64 {
+            let _ = guest_wr_i32(p, metrics[0])
+            let _ = guest_wr_i32(p + 4u64, metrics[1])
+            let _ = guest_wr_i32(p + 8u64, metrics[2])
+            let _ = guest_wr_u32(p + 12u64, 0u32)
+            let _ = guest_wr_u64(p + 16u64, file)
+            Ole32CoreHost.global_unlock(h)
+            return h
+        }
+        let _ = Ole32CoreHost.global_free(h)
+    }
+    if file != 0u64 { let _ = Ole32CoreHost.delete_metafile(file) }
+    fail RpcErr { code: RPC_S_OUT_OF_MEMORY }
+}
+
+priv fn marshal_free_metafile_pict(value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if value == 0u64 { return }
+    let pair = marshal_read_metafile_pict(value)?
+    if Ole32CoreHost.global_free(value) != 0u64 || (pair.1 != 0u64 && !Ole32CoreHost.delete_metafile(pair.1)) {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+}
+
+priv fn wire_encode_metafile(
+    kind: MetafileKind,
+    flags: u32,
+    dst_va: u64,
+    limit: u64,
+    value: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let has_metrics = false
+    let metrics: [i32; 3] = [0i32; 3]
+    let file = value
+    if kind == .Picture && value != 0u64 {
+        let pair = marshal_read_metafile_pict(value)?
+        has_metrics = true
+        metrics = pair.0
+        file = pair.1
+    }
+    let has_bits = false
+    let bits: Vec<u8> = Vec.new()
+    if file != 0u64 {
+        let got = match kind {
+            .Enhanced => Ole32CoreHost.enh_metafile_bits(file)
+            _ => Ole32CoreHost.metafile_bits(file)
+        }
+        let .Some(b) = move got else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+        has_bits = true
+        bits = move b
+    }
+    let borrowed = (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC
+    let bytes = if borrowed {
+        12u64
+    } else {
+        let pfx = if has_metrics { 24u64 } else { 0u64 }
+        pfx + (if has_bits { 16u64 + bits.len() } else { 8u64 })
+    }
+    if bytes > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    if dst_va == 0u64 { return bytes }
+    wire_bounded(dst_va, bytes, limit, true)?
+    if borrowed {
+        let _ = guest_wr_u32(dst_va, WDT_INPROC64_CALL)
+        let _ = guest_wr_u64(dst_va + 4u64, value)
+        return bytes
+    }
+    let p = dst_va
+    if has_metrics {
+        let id = if low_u32(value) == 0u32 { 1u32 } else { low_u32(value) }
+        let _ = guest_wr_u32(p, WDT_REMOTE_CALL)
+        let _ = guest_wr_u32(p + 4u64, id)
+        let _ = guest_wr_i32(p + 8u64, metrics[0])
+        let _ = guest_wr_i32(p + 12u64, metrics[1])
+        let _ = guest_wr_i32(p + 16u64, metrics[2])
+        let _ = guest_wr_u32(p + 20u64, USER_MARKER_U32)
+        p += 24u64
+    }
+    if has_bits {
+        let fid = if low_u32(file) == 0u32 { 1u32 } else { low_u32(file) }
+        let cnt = bits.len().to_u32()
+        let _ = guest_wr_u32(p, WDT_REMOTE_CALL)
+        let _ = guest_wr_u32(p + 4u64, fid)
+        let _ = guest_wr_u32(p + 8u64, cnt)
+        let _ = guest_wr_u32(p + 12u64, cnt)
+        let _ = guest_write_bytes(p + 16u64, bits.view_of())
+    } else {
+        let _ = guest_wr_u32(p, WDT_REMOTE_CALL)
+        let _ = guest_wr_u32(p + 4u64, 0u32)
+    }
+    bytes
+}
+
+priv fn wire_unmarshal_metafile(
+    kind: MetafileKind,
+    flags: u32,
+    buf_va: u64,
+    limit: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_bounded(buf_va, 8u64, limit, false)?
+    let disc = guest_rd_u32(buf_va) ?? 0u32
+    let id = guest_rd_u32(buf_va + 4u64) ?? 0u32
+    if (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC {
+        if disc != WDT_INPROC64_CALL { fail RpcErr { code: RPC_S_INVALID_TAG } }
+        wire_bounded(buf_va, 12u64, limit, false)?
+        let h = guest_rd_u64(buf_va + 4u64) ?? 0u64
+        let _ = wire_encode_metafile(kind, flags, 0u64, 0u64, h)?
+        return (12u64, h)
+    }
+    if disc != WDT_REMOTE_CALL { fail RpcErr { code: RPC_S_INVALID_TAG } }
+    if id == 0u32 { return (8u64, 0u64) }
+    let off = 0u64
+    let metrics: [i32; 3] = [0i32; 3]
+    if kind == .Picture {
+        wire_bounded(buf_va, 32u64, limit, false)?
+        let pfx = guest_rd_u32(buf_va + 20u64) ?? 0u32
+        let ndisc = guest_rd_u32(buf_va + 24u64) ?? 0u32
+        let nid = guest_rd_u32(buf_va + 28u64) ?? 0u32
+        if pfx != USER_MARKER_U32 || ndisc != WDT_REMOTE_CALL { fail RpcErr { code: RPC_S_INVALID_TAG } }
+        metrics = [
+            (guest_rd_u32(buf_va + 8u64) ?? 0u32).cast_signed(),
+            (guest_rd_u32(buf_va + 12u64) ?? 0u32).cast_signed(),
+            (guest_rd_u32(buf_va + 16u64) ?? 0u32).cast_signed(),
+        ]
+        if nid == 0u32 {
+            return (32u64, marshal_create_metafile_pict(metrics, [])?)
+        }
+        off = 24u64
+    }
+    wire_bounded(buf_va, off + 16u64, limit, false)?
+    let bcnt = guest_rd_u32(buf_va + off + 8u64) ?? 0u32
+    let bdup = guest_rd_u32(buf_va + off + 12u64) ?? 0u32
+    if bcnt != bdup || bcnt == 0u32 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let len = bcnt.to_u64()
+    let total = off + 16u64 + len
+    wire_bounded(buf_va, total, limit, false)?
+    let .Some(bits) = guest_read_vec(buf_va + off + 16u64, len) else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let bv = bits.view_of()
+    if kind == .Enhanced {
+        if validated_emf_len(bv) != .Some(len) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+        let h = Ole32CoreHost.set_enh_metafile_bits(bv)
+        if h == 0u64 {
+            if get_last_error() == ERROR_NOT_ENOUGH_MEMORY { fail RpcErr { code: RPC_S_OUT_OF_MEMORY } }
+            fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+        }
+        return (total, h)
+    }
+    if bv.len() < 6u64 || bv[0] != 1u8 || bv[1] != 0u8 || bv[2] != 9u8 || bv[3] != 0u8 || bv[4] != 0u8 || bv[5] != 3u8
+        || validated_wmf_len(bv) != .Some(len)
+    {
+        fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+    }
+    let h = if kind == .Picture {
+        marshal_create_metafile_pict(metrics, bv)?
+    } else {
+        marshal_create_wmf(bv)?
+    }
+    (total, h)
+}
+
+priv fn wire_free_metafile(kind: MetafileKind, flags: u32, value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if value == 0u64 || (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC { return }
+    match kind {
+        .Picture => marshal_free_metafile_pict(value)?
+        .Enhanced => { if !Ole32CoreHost.delete_enh_metafile(value) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } } }
+        .Classic => { if !Ole32CoreHost.delete_metafile(value) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STGMEDIUM user marshaling
+// ---------------------------------------------------------------------------
+
+priv fn stg_header_size(tymed: u32) -> u64 fails { RpcErr } {
+    match tymed {
+        TYMED_NULL => 8u64
+        TYMED_FILE => fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+        TYMED_HGLOBAL | TYMED_ISTREAM | TYMED_ISTORAGE | TYMED_GDI | TYMED_MFPICT | TYMED_ENHMF => 12u64
+        _ => fail RpcErr { code: WIRE_DV_E_TYMED }
+    }
+}
+
+priv fn stg_iface_iid(tymed: u32) -> Option<port_bytes.Guid> {
+    if tymed == TYMED_ISTREAM { return .Some(IID_ISTREAM) }
+    if tymed == TYMED_ISTORAGE { return .Some(IID_ISTORAGE) }
+    .None
+}
+
+priv fn stg_read_wire(med_va: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(med_va, STGMEDIUM_SIZE, false)?
+    let tymed = guest_rd_u32(med_va) ?? 0u32
+    let _ = stg_header_size(tymed)?
+    OleMedium {
+        tymed
+        data: if tymed == TYMED_NULL { 0u64 } else { guest_rd_u64(med_va + 8u64) ?? 0u64 }
+        release: guest_rd_u64(med_va + 16u64) ?? 0u64
+    }
+}
+
+priv fn stg_payload_bytes(m: OleMedium, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let is_handle = m.tymed == TYMED_HGLOBAL || m.tymed == TYMED_GDI || m.tymed == TYMED_MFPICT || m.tymed == TYMED_ENHMF
+    if m.release != 0u64 && m.data != 0u64 && is_handle && (flags & 0xFFFFu32).to_u16() != MSHCTX_INPROC {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    if m.data == 0u64 { return 0u64 }
+    match m.tymed {
+        TYMED_HGLOBAL => wire_global_size(flags, m.data)?
+        TYMED_GDI => Ole32CoreHost.bitmap_user_size(flags, m.data)?
+        TYMED_MFPICT => wire_encode_metafile(.Picture, flags, 0u64, 0u64, m.data)?
+        TYMED_ENHMF => wire_encode_metafile(.Enhanced, flags, 0u64, 0u64, m.data)?
+        TYMED_ISTREAM | TYMED_ISTORAGE => WDTP_BYTES
+        _ => fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+}
+
+priv fn stg_release_handle(m: OleMedium, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    if m.data == 0u64 { return }
+    let is_handle = m.tymed == TYMED_HGLOBAL || m.tymed == TYMED_GDI || m.tymed == TYMED_MFPICT || m.tymed == TYMED_ENHMF
+    if is_handle && m.release != 0u64 { return }
+    match m.tymed {
+        TYMED_HGLOBAL => wire_global_free(flags, m.data)?
+        TYMED_GDI => Ole32CoreHost.bitmap_user_free(flags, m.data)?
+        TYMED_MFPICT => wire_free_metafile(.Picture, flags, m.data)?
+        TYMED_ENHMF => wire_free_metafile(.Enhanced, flags, m.data)?
+        _ => fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+}
+
+priv fn stg_size(flags_va: u64, start: u32, med_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let src = stg_read_wire(med_va)?
+    let flags = wire_context(flags_va)?
+    let hdr = stg_header_size(src.tymed)?
+    let pay = stg_payload_bytes(src, flags)?
+    let rel = if src.release == 0u64 { 0u64 } else { WDTP_BYTES }
+    let total = hdr + pay + rel
+    if total > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    if stg_iface_iid(src.tymed) is .Some(iid) && src.data != 0u64 {
+        Ole32CoreHost.wdtp_prepare_interface(flags_va, src.data, iid)?
+    }
+    if src.release != 0u64 {
+        Ole32CoreHost.wdtp_prepare_interface(flags_va, src.release, IID_IUNKNOWN)?
+    }
+    let after = stg_read_wire(med_va)?
+    if after != src { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    wire_sized(start, total)?
+}
+
+priv fn stg_marshal(flags_va: u64, buf_va: u64, limit: u64, med_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    let win = wire_window(flags_va, buf_va, limit, true)?
+    let p = win.0
+    let avail = win.1
+    let flags = wire_context(flags_va)?
+    let src = stg_read_wire(med_va)?
+    let hdr = stg_header_size(src.tymed)?
+    let pay = stg_payload_bytes(src, flags)?
+    let rel = if src.release == 0u64 { 0u64 } else { WDTP_BYTES }
+    let bytes = hdr + pay + rel
+    if bytes > WIRE_LIMIT { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+    wire_bounded(p, bytes, avail, true)?
+    if stg_iface_iid(src.tymed) is .Some(iid) && src.data != 0u64 {
+        Ole32CoreHost.wdtp_prepare_interface(flags_va, src.data, iid)?
+    }
+    if src.release != 0u64 {
+        Ole32CoreHost.wdtp_prepare_interface(flags_va, src.release, IID_IUNKNOWN)?
+    }
+    let _ = guest_zero(p, bytes)
+    let _ = guest_wr_u32(p, src.tymed)
+    let _ = guest_wr_u32(p + hdr - 4u64, if src.release != 0u64 { 1u32 } else { 0u32 })
+    let content = p + hdr
+    if src.data != 0u64 {
+        let marker = if stg_iface_iid(src.tymed).is_some() { 1u32 } else if low_u32(src.data) == 0u32 { 1u32 } else { low_u32(src.data) }
+        let _ = guest_wr_u32(p + 4u64, marker)
+        match src.tymed {
+            TYMED_HGLOBAL => { let _ = wire_global_marshal(flags, content, pay, src.data)? }
+            TYMED_GDI => { let _ = Ole32CoreHost.bitmap_user_marshal(flags, content, pay, src.data)? }
+            TYMED_MFPICT => { let _ = wire_encode_metafile(.Picture, flags, content, pay, src.data)? }
+            TYMED_ENHMF => { let _ = wire_encode_metafile(.Enhanced, flags, content, pay, src.data)? }
+            TYMED_ISTREAM => Ole32CoreHost.wdtp_marshal_interface(flags_va, src.data, IID_ISTREAM, content)?
+            TYMED_ISTORAGE => Ole32CoreHost.wdtp_marshal_interface(flags_va, src.data, IID_ISTORAGE, content)?
+            _ => fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+        }
+    }
+    if src.release != 0u64 {
+        Ole32CoreHost.wdtp_marshal_interface(flags_va, src.release, IID_IUNKNOWN, content + pay)?
+    }
+    p + bytes
+}
+
+priv fn stg_unmarshal(
+    mut s: Ole32CoreState,
+    flags_va: u64,
+    buf_va: u64,
+    limit: u64,
+    med_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(med_va, STGMEDIUM_SIZE, true)?
+    let win = wire_window(flags_va, buf_va, limit, false)?
+    let p = win.0
+    let avail = win.1
+    let flags = wire_context(flags_va)?
+    wire_bounded(p, 8u64, avail, false)?
+    let tymed = guest_rd_u32(p) ?? 0u32
+    let hdr = stg_header_size(tymed)?
+    wire_bounded(p, hdr, avail, false)?
+    let present = tymed != TYMED_NULL && (guest_rd_u32(p + 4u64) ?? 0u32) != 0u32
+    let replace_owner = (guest_rd_u32(p + hdr - 4u64) ?? 0u32) != 0u32
+    let iid_opt = stg_iface_iid(tymed)
+    let old = stg_read_wire(med_va)?
+    if old.data != 0u64 && (iid_opt.is_none() || old.tymed != tymed) { fail RpcErr { code: RPC_S_CANNOT_SUPPORT } }
+    if present && iid_opt.is_none() && (replace_owner || old.release != 0u64) && (flags & 0xFFFFu32).to_u16() != MSHCTX_INPROC {
+        fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+    }
+    if old.data != 0u64 && com_method_va(old.data, 2u64).is_none() { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if old.release != 0u64 && com_method_va(old.release, 2u64).is_none() { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    let content = p + hdr
+    let rem = avail - hdr
+    let used = 0u64
+    let new_val = 0u64
+    let new_is_iface = false
+    if present {
+        if iid_opt is .Some(iid) {
+            wire_bounded(content, WDTP_BYTES, rem, false)?
+            new_val = Ole32CoreHost.wdtp_unmarshal_interface(flags_va, content, iid)?
+            used = WDTP_BYTES
+            new_is_iface = true
+        } else {
+            let pair = match tymed {
+                TYMED_HGLOBAL => wire_global_unmarshal(flags, content, rem)?
+                TYMED_GDI => {
+                    let r = Ole32CoreHost.bitmap_user_unmarshal(flags, content, rem)?
+                    (r.consumed, r.handle)
+                }
+                TYMED_MFPICT => wire_unmarshal_metafile(.Picture, flags, content, rem)?
+                TYMED_ENHMF => wire_unmarshal_metafile(.Enhanced, flags, content, rem)?
+                _ => fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
+            }
+            if pair.1 == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+            used = pair.0
+            new_val = pair.1
+        }
+    }
+    let total = hdr + used
+    let new_owner = old.release
+    if replace_owner {
+        total += WDTP_BYTES
+        wire_bounded(p, total, avail, false)?
+        new_owner = Ole32CoreHost.wdtp_unmarshal_interface(flags_va, content + used, IID_IUNKNOWN) catch { RpcErr { code: e } => {
+            if new_val != 0u64 {
+                if new_is_iface { com_release(mut s, new_val) } else { let _ = (try stg_release_handle(OleMedium { tymed, data: new_val, release: 0u64 }, flags)).is_ok() }
+            }
+            fail RpcErr { code: e }
+        } }
+    }
+    let _ = write_medium(med_va, OleMedium { tymed, data: new_val, release: new_owner })
+    if old.data != 0u64 { com_release(mut s, old.data) }
+    if replace_owner && old.release != 0u64 { com_release(mut s, old.release) }
+    p + total
+}
+
+priv fn stg_free(mut s: Ole32CoreState, flags_va: u64, med_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+    wire_check(med_va, STGMEDIUM_SIZE, true)?
+    let old = stg_read_wire(med_va)?
+    let flags = wire_context(flags_va)?
+    let is_iface = stg_iface_iid(old.tymed).is_some() && old.data != 0u64
+    if old.release != 0u64 && com_method_va(old.release, 2u64).is_none() { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    if is_iface {
+        if com_method_va(old.data, 2u64).is_none() { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
+    } else {
+        stg_release_handle(old, flags)?
+    }
+    let _ = write_medium(med_va, OleMedium.default())
+    if is_iface { com_release(mut s, old.data) }
+    if old.release != 0u64 { com_release(mut s, old.release) }
+}
+
+/// Dispatch any of the 20 `*_User{Size,Marshal,Unmarshal,Free}` exports (`op`: 0..=3).
+priv fn ole_ndr_user_marshal(
+    mut s: Ole32CoreState,
+    kind: NdrStorageKind,
+    op: u32,
+    flags_va: u64,
+    start: u64,
+    value_va: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    let limit = WIRE_LIMIT
+    let r: Result<u64, RpcErr> = try {
+        if op == 0u32 {
+            if start > std.u32.MAX.to_u64() { fail RpcErr { code: RPC_S_INVALID_BOUND } }
+            let st32 = start.to_u32()
+            let out32 = match kind {
+                .Snb => wire_sized(st32, snb_encode(value_va, false)?.0)?
+                .StgMedium => stg_size(flags_va, st32, value_va)?
+                .Metafile(mk) => {
+                    wire_check(value_va, 8u64, false)?
+                    let h = guest_rd_u64(value_va) ?? 0u64
+                    let ctx = wire_context(flags_va)?
+                    wire_sized(st32, wire_encode_metafile(mk, ctx, 0u64, 0u64, h)?)?
+                }
+            }
+            out32.to_u64()
+        } else if op == 1u32 {
+            match kind {
+                .Snb => {
+                    let win = wire_window(flags_va, start, limit, true)?
+                    let enc = snb_encode(value_va, true)?
+                    wire_bounded(win.0, enc.0, win.1, true)?
+                    let _ = guest_write_bytes(win.0, enc.1.view_of())
+                    win.0 + enc.0
+                }
+                .StgMedium => stg_marshal(flags_va, start, limit, value_va)?
+                .Metafile(mk) => {
+                    wire_check(value_va, 8u64, false)?
+                    let h = guest_rd_u64(value_va) ?? 0u64
+                    let ctx = wire_context(flags_va)?
+                    let win = wire_window(flags_va, start, limit, true)?
+                    let used = wire_encode_metafile(mk, ctx, win.0, win.1, h)?
+                    win.0 + used
+                }
+            }
+        } else if op == 2u32 {
+            match kind {
+                .Snb => snb_unmarshal(flags_va, start, limit, value_va)?
+                .StgMedium => stg_unmarshal(mut s, flags_va, start, limit, value_va)?
+                .Metafile(mk) => {
+                    wire_check(value_va, 8u64, true)?
+                    let ctx = wire_context(flags_va)?
+                    let win = wire_window(flags_va, start, limit, false)?
+                    let pair = wire_unmarshal_metafile(mk, ctx, win.0, win.1)?
+                    let _ = guest_wr_u64(value_va, pair.1)
+                    win.0 + pair.0
+                }
+            }
+        } else if op == 3u32 {
+            if value_va != 0u64 {
+                match kind {
+                    .Snb => snb_free(flags_va, value_va)?
+                    .StgMedium => stg_free(mut s, flags_va, value_va)?
+                    .Metafile(mk) => {
+                        wire_check(value_va, 8u64, false)?
+                        let h = guest_rd_u64(value_va) ?? 0u64
+                        let ctx = wire_context(flags_va)?
+                        wire_free_metafile(mk, ctx, h)?
+                    }
+                }
+            }
+            0u64
+        } else {
+            fail RpcErr { code: RPC_X_BAD_STUB_DATA }
+        }
+    }
+    match r {
+        .Ok(v) => if op == 0u32 || op == 3u32 { res_u32(low_u32(v)) } else { res_u64(v) }
+        .Err(RpcErr { code: code }) => res_raise(code, if op == 3u32 { 0u64 } else { start })
+    }
+}

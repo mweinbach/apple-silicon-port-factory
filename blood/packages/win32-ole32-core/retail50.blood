@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/ole32/retail50.rs.
+// Public Windows SDK objidl.h / wingdi.h DVTARGETDEVICE and DEVMODEA/DEVMODEW
+// 16/32-bit conversion helpers (UtGetDvtd16Info, UtGetDvtd32Info,
+// UtConvertDvtd16toDvtd32, UtConvertDvtd32toDvtd16).
+
+namespace win32_ole32_core
+
+priv const CP_ACP: u32 = 0u32
+priv const CP_OEMCP: u32 = 1u32
+priv const DVTD_HEADER_SIZE: u64 = 0x0Cu64
+priv const DVTDINFO_SIZE: u64 = 0x10u64
+priv const CCH_DEVMODE_NAME: u64 = 32u64
+
+priv const DEVMODEA_MIN_SIZE: u64 = 0x28u64
+priv const DEVMODEA_FORM_OFFSET: u64 = 0x46u64
+priv const DEVMODEA_POST_FORM_OFFSET: u64 = 0x66u64
+priv const DEVMODEA_STD_SIZE: u64 = 0x9Cu64
+
+priv const DEVMODEW_MIN_SIZE: u64 = 0x48u64
+priv const DEVMODEW_FORM_OFFSET: u64 = 0x66u64
+priv const DEVMODEW_POST_FORM_OFFSET: u64 = 0xA6u64
+priv const DEVMODEW_STD_SIZE: u64 = 0xDCu64
+
+priv const DEVMODE_FIXED_MID_LEN: u64 = 0x26u64
+priv const DEVMODE_WIDE_DELTA: u64 = 0x40u64
+priv const MAX_DVTD_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct DvtdHeader {
+    driver_off: u16
+    device_off: u16
+    port_off: u16
+    ext_devmode_off: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct DvtdInfo {
+    cb_convert_size: u32
+    cch_drv_name: u32
+    cch_dev_name: u32
+    cch_port_name: u32
+}
+
+priv fn dvtd_check_guest(ptr: u64, len: u64, write: bool) needs { Ole32CoreHost } fails { HrErr } {
+    if len == 0u64 || len > MAX_DVTD_BYTES || ptr == 0u64 || !mem_accessible(ptr, len, write) {
+        fail HrErr { code: E_INVALIDARG }
+    }
+    if Ole32CoreHost.task_mem_extent(ptr) is .Some(ext) && ext < len {
+        fail HrErr { code: E_INVALIDARG }
+    }
+}
+
+priv fn dvtd_read_buf(ptr: u64) -> (DvtdHeader, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    dvtd_check_guest(ptr, DVTD_HEADER_SIZE, false)?
+    let td_size = (guest_rd_u32(ptr) ?? 0u32).to_u64()
+    if td_size < DVTD_HEADER_SIZE || td_size > MAX_DVTD_BYTES { fail HrErr { code: E_INVALIDARG } }
+    dvtd_check_guest(ptr, td_size, false)?
+    let .Some(raw) = guest_read_vec(ptr, td_size) else { fail HrErr { code: E_INVALIDARG } }
+    let hdr = DvtdHeader {
+        driver_off: le_u16(raw.view_of(), 0x04u64)
+        device_off: le_u16(raw.view_of(), 0x06u64)
+        port_off: le_u16(raw.view_of(), 0x08u64)
+        ext_devmode_off: le_u16(raw.view_of(), 0x0Au64)
+    }
+    (hdr, move raw)
+}
+
+priv fn dvtd_measure_ansi(buf: [u8], off: u16) -> u32 fails { HrErr } {
+    if off == 0u16 { return 0u32 }
+    let start = off.to_u64()
+    if start < DVTD_HEADER_SIZE || start >= buf.len() { fail HrErr { code: E_INVALIDARG } }
+    for i in start..buf.len() {
+        if buf[i] == 0u8 {
+            let n = i - start + 1u64
+            if n > std.u32.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            return n.to_u32()
+        }
+    }
+    fail HrErr { code: E_INVALIDARG }
+}
+
+priv fn dvtd_measure_wide(buf: [u8], off: u16) -> u32 fails { HrErr } {
+    if off == 0u16 { return 0u32 }
+    let start = off.to_u64()
+    if start < DVTD_HEADER_SIZE || start + 2u64 > buf.len() { fail HrErr { code: E_INVALIDARG } }
+    let i = start
+    while i + 2u64 <= buf.len() {
+        if buf[i] == 0u8 && buf[i + 1u64] == 0u8 {
+            let n = (i - start) / 2u64 + 1u64
+            if n > std.u32.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            return n.to_u32()
+        }
+        i += 2u64
+    }
+    fail HrErr { code: E_INVALIDARG }
+}
+
+priv fn dvtd_validate_dm_a(buf: [u8], ext_off: u16) -> (u64, u64, u64) fails { HrErr } {
+    let off = ext_off.to_u64()
+    if off < DVTD_HEADER_SIZE { fail HrErr { code: E_INVALIDARG } }
+    let .Some(min_end) = checked_add64(off, DEVMODEA_MIN_SIZE) else { fail HrErr { code: E_INVALIDARG } }
+    if min_end > buf.len() { fail HrErr { code: E_INVALIDARG } }
+    let dm_size = le_u16(buf, off + 0x24u64).to_u64()
+    let dm_extra = le_u16(buf, off + 0x26u64).to_u64()
+    if dm_size < DEVMODEA_MIN_SIZE { fail HrErr { code: E_INVALIDARG } }
+    if dm_size > DEVMODEA_FORM_OFFSET && dm_size < DEVMODEA_POST_FORM_OFFSET { fail HrErr { code: E_INVALIDARG } }
+    let .Some(mid) = checked_add64(off, dm_size) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(end) = checked_add64(mid, dm_extra) else { fail HrErr { code: E_INVALIDARG } }
+    if end > buf.len() { fail HrErr { code: E_INVALIDARG } }
+    (off, dm_size, dm_extra)
+}
+
+priv fn dvtd_validate_dm_w(buf: [u8], ext_off: u16) -> (u64, u64, u64) fails { HrErr } {
+    let off = ext_off.to_u64()
+    if off < DVTD_HEADER_SIZE { fail HrErr { code: E_INVALIDARG } }
+    let .Some(min_end) = checked_add64(off, DEVMODEW_MIN_SIZE) else { fail HrErr { code: E_INVALIDARG } }
+    if min_end > buf.len() { fail HrErr { code: E_INVALIDARG } }
+    let dm_size = le_u16(buf, off + 0x44u64).to_u64()
+    let dm_extra = le_u16(buf, off + 0x46u64).to_u64()
+    if dm_size < DEVMODEW_MIN_SIZE { fail HrErr { code: E_INVALIDARG } }
+    if dm_size > DEVMODEW_FORM_OFFSET && dm_size < DEVMODEW_POST_FORM_OFFSET { fail HrErr { code: E_INVALIDARG } }
+    let .Some(mid) = checked_add64(off, dm_size) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(end) = checked_add64(mid, dm_extra) else { fail HrErr { code: E_INVALIDARG } }
+    if end > buf.len() { fail HrErr { code: E_INVALIDARG } }
+    (off, dm_size, dm_extra)
+}
+
+priv fn dvtd_is_valid_dm_a(buf: [u8]) -> bool {
+    if buf.len() < DEVMODEA_MIN_SIZE { return false }
+    let dm_size = le_u16(buf, 0x24u64).to_u64()
+    let dm_extra = le_u16(buf, 0x26u64).to_u64()
+    if dm_size < DEVMODEA_MIN_SIZE { return false }
+    if dm_size > DEVMODEA_FORM_OFFSET && dm_size < DEVMODEA_POST_FORM_OFFSET { return false }
+    let .Some(total) = checked_add64(dm_size, dm_extra) else { return false }
+    total <= buf.len()
+}
+
+priv fn dvtd_is_valid_dm_w(buf: [u8]) -> bool {
+    if buf.len() < DEVMODEW_MIN_SIZE { return false }
+    let dm_size = le_u16(buf, 0x44u64).to_u64()
+    let dm_extra = le_u16(buf, 0x46u64).to_u64()
+    if dm_size < DEVMODEW_MIN_SIZE { return false }
+    if dm_size > DEVMODEW_FORM_OFFSET && dm_size < DEVMODEW_POST_FORM_OFFSET { return false }
+    let .Some(total) = checked_add64(dm_size, dm_extra) else { return false }
+    total <= buf.len()
+}
+
+/// Convert MBCS bytes to UTF-16LE units via host NLS (strict ASCII fallback when unwired).
+priv fn nls_mb_to_wide(cp: u32, bytes: [u8]) -> Option<Vec<u16>> needs { Ole32CoreHost } {
+    if Ole32CoreHost.mb_to_wide(cp, bytes) is .Some(w) { return .Some(move w) }
+    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 0x80u8 { return .None }
+        out.push(b.to_u16())
+    }
+    .Some(move out)
+}
+
+/// Convert UTF-16LE units to MBCS bytes via host NLS (strict ASCII fallback when unwired).
+priv fn nls_wide_to_mb(cp: u32, units: [u16]) -> Option<HostMbResult> needs { Ole32CoreHost } {
+    if Ole32CoreHost.wide_to_mb(cp, units) is .Some(r) { return .Some(move r) }
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    let used = false
+    for u in units {
+        if u >= 0x80u16 {
+            out.push('?')
+            used = true
+        } else {
+            out.push(u.to_u8())
+        }
+    }
+    .Some(HostMbResult { bytes: move out, used_default: used })
+}
+
+priv fn dvtd_add_cch(cb: u32, cch: u32) -> u32 fails { HrErr } {
+    if cch == 0u32 { return cb }
+    let .Some(d) = checked_mul32(cch, 2u32) else { fail HrErr { code: E_INVALIDARG } }
+    let .Some(s) = checked_add32(cb, d) else { fail HrErr { code: E_INVALIDARG } }
+    s
+}
+
+priv fn dvtd_write_info(ptr: u64, info: DvtdInfo) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    dvtd_check_guest(ptr, DVTDINFO_SIZE, true)?
+    let _ = guest_wr_u32(ptr, info.cb_convert_size)
+    let _ = guest_wr_u32(ptr + 4u64, info.cch_drv_name)
+    let _ = guest_wr_u32(ptr + 8u64, info.cch_dev_name)
+    let _ = guest_wr_u32(ptr + 12u64, info.cch_port_name)
+}
+
+priv fn dvtd_read_info(ptr: u64) -> DvtdInfo needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+    dvtd_check_guest(ptr, DVTDINFO_SIZE, false)?
+    DvtdInfo {
+        cb_convert_size: guest_rd_u32(ptr) ?? 0u32
+        cch_drv_name: guest_rd_u32(ptr + 4u64) ?? 0u32
+        cch_dev_name: guest_rd_u32(ptr + 8u64) ?? 0u32
+        cch_port_name: guest_rd_u32(ptr + 12u64) ?? 0u32
+    }
+}
+
+priv fn dvtd_get_info(ptr: u64, out_ptr: u64, is_wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        dvtd_check_guest(out_ptr, DVTDINFO_SIZE, true)?
+        let pair = dvtd_read_buf(ptr)?
+        let hdr = pair.0
+        let raw = pair.1
+        let cch_drv = if is_wide { dvtd_measure_wide(raw.view_of(), hdr.driver_off)? } else { dvtd_measure_ansi(raw.view_of(), hdr.driver_off)? }
+        let cch_dev = if is_wide { dvtd_measure_wide(raw.view_of(), hdr.device_off)? } else { dvtd_measure_ansi(raw.view_of(), hdr.device_off)? }
+        let cch_port = if is_wide { dvtd_measure_wide(raw.view_of(), hdr.port_off)? } else { dvtd_measure_ansi(raw.view_of(), hdr.port_off)? }
+        let cb = DVTD_HEADER_SIZE.to_u32()
+        cb = dvtd_add_cch(cb, cch_drv)?
+        cb = dvtd_add_cch(cb, cch_dev)?
+        cb = dvtd_add_cch(cb, cch_port)?
+        if hdr.ext_devmode_off != 0u16 {
+            let dm = if is_wide { dvtd_validate_dm_w(raw.view_of(), hdr.ext_devmode_off)? } else { dvtd_validate_dm_a(raw.view_of(), hdr.ext_devmode_off)? }
+            let .Some(aligned) = align_up32(cb, 4u32) else { fail HrErr { code: E_INVALIDARG } }
+            cb = aligned
+            let dst_std = if is_wide { DEVMODEA_STD_SIZE } else { DEVMODEW_STD_SIZE }
+            let src_std = if is_wide { DEVMODEW_STD_SIZE } else { DEVMODEA_STD_SIZE }
+            let .Some(c1) = checked_add32(cb, dst_std.to_u32()) else { fail HrErr { code: E_INVALIDARG } }
+            cb = c1
+            if dm.1 > src_std {
+                let .Some(c2) = checked_add32(cb, (dm.1 - src_std).to_u32()) else { fail HrErr { code: E_INVALIDARG } }
+                cb = c2
+            }
+            let .Some(c3) = checked_add32(cb, dm.2.to_u32()) else { fail HrErr { code: E_INVALIDARG } }
+            cb = c3
+        }
+        dvtd_write_info(out_ptr, DvtdInfo { cb_convert_size: cb, cch_drv_name: cch_drv, cch_dev_name: cch_dev, cch_port_name: cch_port })?
+        S_OK
+    } catch { HrErr { code: hr } => hr }
+}
+
+pub fn ole_ut_get_dvtd16_info(pdvtd16: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    dvtd_get_info(pdvtd16, out_info, false)
+}
+
+pub fn ole_ut_get_dvtd32_info(pdvtd32: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    dvtd_get_info(pdvtd32, out_info, true)
+}
+
+priv fn dvtd_copy_range(mut dst: Vec<u8>, dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[dst_off + i] = src[src_off + i]
+    }
+}
+
+priv fn dvtd_write_units(mut dst: Vec<u8>, dst_off: u64, units: [u16]) {
+    for i in 0u64..units.len() {
+        put_u16_vec(mut dst, dst_off + i * 2u64, units[i])
+    }
+}
+
+priv fn dvtd_dm_name_a_to_w(cp: u32, src: [u8], src_off: u64) -> Vec<u16> needs { Ole32CoreHost } fails { HrErr } {
+    let chunk: Vec<u8> = Vec.with_capacity(CCH_DEVMODE_NAME)
+    for i in 0u64..CCH_DEVMODE_NAME { chunk.push(src[src_off + i]) }
+    let .Some(w) = nls_mb_to_wide(cp, chunk.view_of()) else { fail HrErr { code: E_UNEXPECTED } }
+    if w.len() == 0u64 || w.len() > CCH_DEVMODE_NAME { fail HrErr { code: E_UNEXPECTED } }
+    if w.len() < CCH_DEVMODE_NAME {
+        let pad = CCH_DEVMODE_NAME - w.len()
+        w.reserve(pad)
+        for _ in 0u64..pad { w.push(0u16) }
+    }
+    move w
+}
+
+priv fn dvtd_dm_name_w_to_a(cp: u32, src: [u8], src_off: u64) -> Vec<u8> needs { Ole32CoreHost } fails { HrErr } {
+    let units: Vec<u16> = Vec.with_capacity(CCH_DEVMODE_NAME)
+    for i in 0u64..CCH_DEVMODE_NAME {
+        units.push(le_u16(src, src_off + i * 2u64))
+    }
+    if nls_wide_to_mb(cp, units.view_of()) is .Some(r) && r.bytes.len() > 0u64 && r.bytes.len() <= CCH_DEVMODE_NAME {
+        let out = move r.bytes
+        if out.len() < CCH_DEVMODE_NAME {
+            let pad = CCH_DEVMODE_NAME - out.len()
+            out.reserve(pad)
+            for _ in 0u64..pad { out.push(0u8) }
+        }
+        return move out
+    }
+    // Retry with NUL-terminated length bounded strictly to the 32 WCHARs.
+    let nul_idx: Option<u64> = .None
+    for i in 0u64..CCH_DEVMODE_NAME {
+        if units[i] == 0u16 {
+            nul_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ni) = nul_idx else { fail HrErr { code: E_UNEXPECTED } }
+    let prefix = units.slice(0u64, ni + 1u64)
+    let .Some(r2) = nls_wide_to_mb(cp, prefix.view_of()) else { fail HrErr { code: E_UNEXPECTED } }
+    if r2.bytes.len() == 0u64 || r2.bytes.len() > CCH_DEVMODE_NAME { fail HrErr { code: E_UNEXPECTED } }
+    let out2 = move r2.bytes
+    if out2.len() < CCH_DEVMODE_NAME {
+        let pad = CCH_DEVMODE_NAME - out2.len()
+        out2.reserve(pad)
+        for _ in 0u64..pad { out2.push(0u8) }
+    }
+    move out2
+}
+
+pub fn ole_ut_convert_dvtd16_to_32(
+    pdvtd16: u64,
+    info_va: u64,
+    pdvtd32: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        let pair = dvtd_read_buf(pdvtd16)?
+        let hdr = pair.0
+        let src = pair.1
+        let info = dvtd_read_info(info_va)?
+        let dst_len = info.cb_convert_size.to_u64()
+        if dst_len < DVTD_HEADER_SIZE || dst_len > MAX_DVTD_BYTES { fail HrErr { code: E_INVALIDARG } }
+        dvtd_check_guest(pdvtd32, dst_len, true)?
+        let file_cp = if Ole32CoreHost.are_file_apis_ansi() { CP_ACP } else { CP_OEMCP }
+        let out = zero_vec(dst_len)
+        let pos = DVTD_HEADER_SIZE
+        let fields: [(u32, u16, u64, u32); 3] = [
+            (info.cch_drv_name, hdr.driver_off, 0x04u64, CP_ACP),
+            (info.cch_dev_name, hdr.device_off, 0x06u64, file_cp),
+            (info.cch_port_name, hdr.port_off, 0x08u64, file_cp),
+        ]
+        for f in fields {
+            if f.0 == 0u32 { continue }
+            let cch = f.0.to_u64()
+            let soff = f.1.to_u64()
+            if soff < DVTD_HEADER_SIZE || cch > std.i32.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            let .Some(send) = checked_add64(soff, cch) else { fail HrErr { code: E_INVALIDARG } }
+            if send > src.len() || pos > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            put_u16_vec(mut out, f.2, pos.to_u16())
+            let slice = src.slice(soff, send)
+            let .Some(wide) = nls_mb_to_wide(f.3, slice.view_of()) else { fail HrErr { code: E_UNEXPECTED } }
+            if wide.len() == 0u64 || wide.len() > cch { fail HrErr { code: E_UNEXPECTED } }
+            let .Some(blen) = checked_mul64(wide.len(), 2u64) else { fail HrErr { code: E_INVALIDARG } }
+            let .Some(end) = checked_add64(pos, blen) else { fail HrErr { code: E_INVALIDARG } }
+            if end > out.len() { fail HrErr { code: E_INVALIDARG } }
+            dvtd_write_units(mut out, pos, wide.view_of())
+            pos = end
+        }
+        if hdr.ext_devmode_off != 0u16 {
+            let dm = dvtd_validate_dm_a(src.view_of(), hdr.ext_devmode_off)?
+            let .Some(ap) = align_up64(pos, 4u64) else { fail HrErr { code: E_INVALIDARG } }
+            pos = ap
+            if pos > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            put_u16_vec(mut out, 0x0Au64, pos.to_u16())
+            let dst_dm_size = if dm.1 > DEVMODEA_STD_SIZE {
+                let .Some(x) = checked_add64(dm.1, DEVMODE_WIDE_DELTA) else { fail HrErr { code: E_INVALIDARG } }
+                x
+            } else {
+                DEVMODEW_STD_SIZE
+            }
+            if dst_dm_size > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            let .Some(dm_total) = checked_add64(dst_dm_size, dm.2) else { fail HrErr { code: E_INVALIDARG } }
+            let .Some(dm_end) = checked_add64(pos, dm_total) else { fail HrErr { code: E_INVALIDARG } }
+            if dm_end > out.len() { fail HrErr { code: E_INVALIDARG } }
+            let dev_w = dvtd_dm_name_a_to_w(file_cp, src.view_of(), dm.0)?
+            dvtd_write_units(mut out, pos, dev_w.view_of())
+            if dm.1 <= DEVMODEA_FORM_OFFSET {
+                dvtd_copy_range(mut out, pos + 0x40u64, src.view_of(), dm.0 + 0x20u64, dm.1 - CCH_DEVMODE_NAME)
+            } else {
+                dvtd_copy_range(mut out, pos + 0x40u64, src.view_of(), dm.0 + 0x20u64, DEVMODE_FIXED_MID_LEN)
+                let form_w = dvtd_dm_name_a_to_w(CP_ACP, src.view_of(), dm.0 + DEVMODEA_FORM_OFFSET)?
+                dvtd_write_units(mut out, pos + 0x66u64, form_w.view_of())
+                if dm.1 > DEVMODEA_POST_FORM_OFFSET {
+                    dvtd_copy_range(mut out, pos + 0xA6u64, src.view_of(), dm.0 + DEVMODEA_POST_FORM_OFFSET, dm.1 - DEVMODEA_POST_FORM_OFFSET)
+                }
+            }
+            put_u16_vec(mut out, pos + 0x44u64, dst_dm_size.to_u16())
+            if dm.2 > 0u64 {
+                dvtd_copy_range(mut out, pos + dst_dm_size, src.view_of(), dm.0 + dm.1, dm.2)
+            }
+            pos = dm_end
+        }
+        put_u32_vec(mut out, 0u64, pos.to_u32())
+        let _ = guest_write_bytes(pdvtd32, out.view_of())
+        S_OK
+    } catch { HrErr { code: hr } => hr }
+}
+
+pub fn ole_ut_convert_dvtd32_to_16(
+    pdvtd32: u64,
+    info_va: u64,
+    pdvtd16: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    try {
+        let pair = dvtd_read_buf(pdvtd32)?
+        let hdr = pair.0
+        let src = pair.1
+        let info = dvtd_read_info(info_va)?
+        let dst_len = info.cb_convert_size.to_u64()
+        if dst_len < DVTD_HEADER_SIZE || dst_len > MAX_DVTD_BYTES { fail HrErr { code: E_INVALIDARG } }
+        dvtd_check_guest(pdvtd16, dst_len, true)?
+        let file_cp = if Ole32CoreHost.are_file_apis_ansi() { CP_ACP } else { CP_OEMCP }
+        let out = zero_vec(dst_len)
+        let pos = DVTD_HEADER_SIZE
+        let fields: [(u32, u16, u64, u32); 3] = [
+            (info.cch_drv_name, hdr.driver_off, 0x04u64, CP_ACP),
+            (info.cch_dev_name, hdr.device_off, 0x06u64, file_cp),
+            (info.cch_port_name, hdr.port_off, 0x08u64, file_cp),
+        ]
+        for f in fields {
+            if f.0 == 0u32 { continue }
+            let cch = f.0.to_u64()
+            let .Some(cap) = checked_mul64(cch, 2u64) else { fail HrErr { code: E_INVALIDARG } }
+            let soff = f.1.to_u64()
+            if soff < DVTD_HEADER_SIZE || cap > std.i32.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            let .Some(send) = checked_add64(soff, cap) else { fail HrErr { code: E_INVALIDARG } }
+            if send > src.len() || pos > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            put_u16_vec(mut out, f.2, pos.to_u16())
+            let units: Vec<u16> = Vec.with_capacity(cch)
+            for i in 0u64..cch {
+                units.push(le_u16(src.view_of(), soff + i * 2u64))
+            }
+            let .Some(mb) = nls_wide_to_mb(f.3, units.view_of()) else { fail HrErr { code: E_UNEXPECTED } }
+            if mb.bytes.len() == 0u64 || mb.bytes.len() > cap { fail HrErr { code: E_UNEXPECTED } }
+            let .Some(end) = checked_add64(pos, mb.bytes.len()) else { fail HrErr { code: E_INVALIDARG } }
+            if end > out.len() { fail HrErr { code: E_INVALIDARG } }
+            dvtd_copy_range(mut out, pos, mb.bytes.view_of(), 0u64, mb.bytes.len())
+            pos = end
+        }
+        if hdr.ext_devmode_off != 0u16 {
+            let dm = dvtd_validate_dm_w(src.view_of(), hdr.ext_devmode_off)?
+            let .Some(ap) = align_up64(pos, 4u64) else { fail HrErr { code: E_INVALIDARG } }
+            pos = ap
+            if pos > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            put_u16_vec(mut out, 0x0Au64, pos.to_u16())
+            let dst_dm_size = if dm.1 > DEVMODEW_STD_SIZE { dm.1 - DEVMODE_WIDE_DELTA } else { DEVMODEA_STD_SIZE }
+            if dst_dm_size > std.u16.MAX.to_u64() { fail HrErr { code: E_INVALIDARG } }
+            let .Some(dm_total) = checked_add64(dst_dm_size, dm.2) else { fail HrErr { code: E_INVALIDARG } }
+            let .Some(dm_end) = checked_add64(pos, dm_total) else { fail HrErr { code: E_INVALIDARG } }
+            if dm_end > out.len() { fail HrErr { code: E_INVALIDARG } }
+            let dev_a = dvtd_dm_name_w_to_a(file_cp, src.view_of(), dm.0)?
+            dvtd_copy_range(mut out, pos, dev_a.view_of(), 0u64, CCH_DEVMODE_NAME)
+            if dm.1 <= DEVMODEW_FORM_OFFSET {
+                dvtd_copy_range(mut out, pos + 0x20u64, src.view_of(), dm.0 + 0x40u64, dm.1 - 0x40u64)
+            } else {
+                dvtd_copy_range(mut out, pos + 0x20u64, src.view_of(), dm.0 + 0x40u64, DEVMODE_FIXED_MID_LEN)
+                let form_a = dvtd_dm_name_w_to_a(CP_ACP, src.view_of(), dm.0 + DEVMODEW_FORM_OFFSET)?
+                dvtd_copy_range(mut out, pos + DEVMODEA_FORM_OFFSET, form_a.view_of(), 0u64, CCH_DEVMODE_NAME)
+                if dm.1 > DEVMODEW_POST_FORM_OFFSET {
+                    dvtd_copy_range(mut out, pos + DEVMODEA_POST_FORM_OFFSET, src.view_of(), dm.0 + DEVMODEW_POST_FORM_OFFSET, dm.1 - DEVMODEW_POST_FORM_OFFSET)
+                }
+            }
+            put_u16_vec(mut out, pos + 0x24u64, dst_dm_size.to_u16())
+            if dm.2 > 0u64 {
+                dvtd_copy_range(mut out, pos + dst_dm_size, src.view_of(), dm.0 + dm.1, dm.2)
+            }
+            pos = dm_end
+        }
+        put_u32_vec(mut out, 0u64, pos.to_u32())
+        let _ = guest_write_bytes(pdvtd16, out.view_of())
+        S_OK
+    } catch { HrErr { code: hr } => hr }
+}

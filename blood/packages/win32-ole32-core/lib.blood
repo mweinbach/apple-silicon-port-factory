@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core state (`Ole32CoreState`), dispatch band constants (slot `0x0D`), Win64
+/// ABI argument envelope, outcome/result types, GUID/HRESULT constants,
+/// unaligned-safe `port_guest_mem` helpers, and in-process COM helpers for
+/// `win32_ole32_core`.
+///
+/// Zero new TLS or process-global slots; zero top-byte handle tag constants
+/// (all internal object tables use dense `u32` IDs keyed by guest VA).
+namespace win32_ole32_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const OLE32_DLL: str = "ole32.dll"
+
+/// Reserved 16 MiB synthetic dispatch band for slice `0x0D`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0D00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of locally dispatched `FnPtr` exports (`0..81`).
+pub const EXPORT_COUNT: u64 = 81u64
+/// Exclusive upper bound of the default exported-function dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Total `(dll, symbol)` entries registered by `register_exports` (`81 + 132 = 213`).
+pub const TOTAL_REGISTRY_ENTRIES: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of `DataPtr` exports (`0` for `ole32.dll`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Base VA for internal COM vtable methods, clipboard wndproc, and menu hooks
+/// (strictly inside `[DISPATCH_BASE, BAND_LIMIT)`).
+pub const VTHUNK_BASE: u64 = 0xFFFF_4000_0D10_0000u64
+/// Total internal vtable/callback thunk slots (`0..121`).
+pub const VTHUNK_COUNT: u64 = 121u64
+/// Exclusive upper bound of the internal vtable/callback thunk sub-band.
+pub const VTHUNK_END: u64 = VTHUNK_BASE + (VTHUNK_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper limit of the 16 MiB `0x0D` dispatch band.
+pub const BAND_LIMIT: u64 = 0xFFFF_4000_0E00_0000u64
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope & dispatch outcome
+// ---------------------------------------------------------------------------
+
+/// Offset from `RSP` to the 5th Win64 argument at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Win64 integer/pointer argument reader (40 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument index 4 (first stack slot past the 32-byte shadow space).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+
+/// Outcome returned by a `win32_ole32_core` export or COM vtable method.
+@derive(Copy, Eq, Show)
+pub enum Ole32Outcome {
+    /// 32-bit return value (`HRESULT`, `BOOL`, `DWORD`, `ULONG`, `int`, or `void` -> `0`).
+    Return(u32)
+    /// Full 64-bit return value (`HANDLE`, `HINSTANCE`, pointer, `LRESULT`).
+    Return64(u64)
+    /// Structured exception raised by `*_User{Size,Marshal,Unmarshal,Free}` RPC stubs.
+    RaiseException { pub code: u32, pub fallback: u64 }
+}
+
+/// Dispatch result envelope matching sibling `win32-*` packages.
+@derive(Copy, Eq, Show)
+pub struct DispatchResult {
+    pub outcome: Ole32Outcome
+    pub rax: u64
+}
+
+pub fn res_hr(hr: i32) -> DispatchResult {
+    let bits = hr.cast_unsigned()
+    DispatchResult { outcome: .Return(bits), rax: bits.to_u64() }
+}
+
+pub fn res_u32(v: u32) -> DispatchResult {
+    DispatchResult { outcome: .Return(v), rax: v.to_u64() }
+}
+
+pub fn res_i32(v: i32) -> DispatchResult {
+    res_hr(v)
+}
+
+pub fn res_u64(v: u64) -> DispatchResult {
+    DispatchResult { outcome: .Return64(v), rax: v }
+}
+
+pub fn res_raise(code: u32, fallback: u64) -> DispatchResult {
+    DispatchResult { outcome: .RaiseException { code, fallback }, rax: fallback }
+}
+
+/// Empty `DataPtr` export descriptor (for uniform package contract).
+@derive(Eq, Show)
+pub struct Ole32DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `Ole32CoreState.new`.
+@derive(Copy, Eq, Show)
+pub enum Ole32CoreError {
+    OutOfMemory
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// HRESULT, Win32, RPC, OLE, CLIPFORMAT, TYMED, and GUID constants
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_ABORT: i32 = win32_abi_core.E_ABORT
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const REGDB_E_CLASSNOTREG: i32 = win32_abi_core.REGDB_E_CLASSNOTREG
+pub const CO_E_NOTINITIALIZED: i32 = win32_abi_core.CO_E_NOTINITIALIZED
+
+pub const CO_S_NOTALLINTERFACES: i32 = 0x0008_0012
+pub const OLE_S_STATIC: i32 = 0x0004_0001
+pub const DATA_S_SAMEFORMATETC: i32 = 0x0004_0130
+pub const CACHE_S_FORMATETC_NOTSUPPORTED: i32 = 0x0004_0170
+pub const CACHE_S_SAMECACHE: i32 = 0x0004_0171
+pub const RPC_E_CHANGED_MODE: i32 = -0x7FFE_FEFA
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFF
+pub const STG_E_FILENOTFOUND: i32 = -0x7FFC_FFFE
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7
+pub const STG_E_SEEKERROR: i32 = -0x7FFC_FFE7
+pub const STG_E_READFAULT: i32 = -0x7FFC_FFE2
+pub const STG_E_INVALIDPARAMETER: i32 = -0x7FFC_FFA9
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90
+pub const STG_E_INVALIDFLAG: i32 = -0x7FFC_FF01
+pub const OLE_E_ADVISENOTSUPPORTED: i32 = -0x7FFB_FFFD
+pub const OLE_E_NOCONNECTION: i32 = -0x7FFB_FFFC
+pub const OLE_E_BLANK: i32 = -0x7FFB_FFF9
+pub const OLE_E_CANT_BINDTOSOURCE: i32 = -0x7FFB_FFF6
+pub const OLE_E_STATIC: i32 = -0x7FFB_FFF5
+pub const DV_E_FORMATETC: i32 = -0x7FFB_FF9C
+pub const DV_E_DVTARGETDEVICE: i32 = -0x7FFB_FF9B
+pub const DV_E_STGMEDIUM: i32 = -0x7FFB_FF9A
+pub const DV_E_TYMED: i32 = -0x7FFB_FF97
+pub const DV_E_CLIPFORMAT: i32 = -0x7FFB_FF96
+pub const DV_E_NOIVIEWOBJECT: i32 = -0x7FFB_FF93
+pub const VIEW_E_DRAW: i32 = -0x7FFB_FEC0
+pub const CACHE_E_NOCACHE_UPDATED: i32 = -0x7FFB_FE90
+pub const CLIPBRD_E_CANT_OPEN: i32 = -0x7FFB_FE30
+pub const CLIPBRD_E_CANT_EMPTY: i32 = -0x7FFB_FE2F
+pub const CLIPBRD_E_CANT_SET: i32 = -0x7FFB_FE2E
+pub const CLIPBRD_E_BAD_DATA: i32 = -0x7FFB_FE2D
+pub const CLIPBRD_E_CANT_CLOSE: i32 = -0x7FFB_FE2C
+pub const MK_E_INVALIDEXTENSION: i32 = -0x7FFB_FE1A
+pub const MK_E_CANTOPENFILE: i32 = -0x7FFB_FE16
+pub const CO_E_ALREADYINITIALIZED: i32 = -0x7FFB_FE0F
+pub const CO_E_CLASSSTRING: i32 = -0x7FFB_FE0D
+
+pub const RPC_S_INVALID_TAG: u32 = 1733u32
+pub const RPC_S_INVALID_BOUND: u32 = 1734u32
+pub const RPC_S_CANNOT_SUPPORT: u32 = 1764u32
+pub const RPC_X_BAD_STUB_DATA: u32 = 1783u32
+pub const RPC_S_OUT_OF_MEMORY: u32 = 14u32
+
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_BAD_LENGTH: u32 = 24u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_INVALID_ICON_HANDLE: u32 = 1414u32
+
+pub const TRUE: i32 = 1i32
+pub const FALSE: i32 = 0i32
+pub const INFINITE: u32 = 0xFFFF_FFFFu32
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+pub const GMEM_ZEROINIT: u32 = 0x0040u32
+pub const GMEM_DDESHARE: u32 = 0x2000u32
+pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008u32
+
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+
+pub const CF_BITMAP: u16 = 2u16
+pub const CF_METAFILEPICT: u16 = 3u16
+pub const CF_DIB: u16 = 8u16
+pub const CF_PALETTE: u16 = 9u16
+pub const CF_ENHMETAFILE: u16 = 14u16
+
+pub const TYMED_NULL: u32 = 0u32
+pub const TYMED_HGLOBAL: u32 = 1u32
+pub const TYMED_FILE: u32 = 2u32
+pub const TYMED_ISTREAM: u32 = 4u32
+pub const TYMED_ISTORAGE: u32 = 8u32
+pub const TYMED_GDI: u32 = 16u32
+pub const TYMED_MFPICT: u32 = 32u32
+pub const TYMED_ENHMF: u32 = 64u32
+
+pub const DVASPECT_CONTENT: u32 = 1u32
+pub const DVASPECT_ICON: u32 = 4u32
+pub const DATADIR_GET: u32 = 1u32
+pub const DATADIR_SET: u32 = 2u32
+
+pub const ADVF_NODATA: u32 = 1u32
+pub const ADVF_PRIMEFIRST: u32 = 2u32
+pub const ADVF_ONLYONCE: u32 = 4u32
+pub const ADVFCACHE_ONSAVE: u32 = 32u32
+pub const ADVF_DATAONSTOP: u32 = 64u32
+
+pub const OLERENDER_NONE: u32 = 0u32
+pub const OLERENDER_DRAW: u32 = 1u32
+pub const OLERENDER_FORMAT: u32 = 2u32
+pub const OLERENDER_ASIS: u32 = 3u32
+
+pub const FORMATETC_SIZE: u64 = 32u64
+pub const STGMEDIUM_SIZE: u64 = 24u64
+pub const STATDATA_SIZE: u64 = 56u64
+pub const PROPVARIANT_SIZE: u64 = 24u64
+pub const MULTI_QI_SIZE: u64 = 24u64
+pub const MM_ANISOTROPIC: i32 = 8i32
+
+// Canonical standard COM IIDs and CLSIDs
+priv fn std_ole_guid(d1: u32) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: d1
+        data2: 0u16
+        data3: 0u16
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+    }
+}
+
+pub const IID_IUNKNOWN: port_bytes.Guid = std_ole_guid(0x0000_0000u32)
+pub const IID_IMARSHAL: port_bytes.Guid = std_ole_guid(0x0000_0003u32)
+pub const IID_ISEQUENTIALSTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C73_3A30u32
+    data2: 0x2A1Cu16
+    data3: 0x11CEu16
+    data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]
+}
+pub const IID_ISTREAM: port_bytes.Guid = std_ole_guid(0x0000_000Cu32)
+pub const IID_ISTORAGE: port_bytes.Guid = std_ole_guid(0x0000_000Bu32)
+pub const IID_IENUMFORMATETC: port_bytes.Guid = std_ole_guid(0x0000_0103u32)
+pub const IID_IENUMSTATDATA: port_bytes.Guid = std_ole_guid(0x0000_0105u32)
+pub const IID_IPERSIST: port_bytes.Guid = std_ole_guid(0x0000_010Cu32)
+pub const IID_IPERSISTSTREAM: port_bytes.Guid = std_ole_guid(0x0000_0109u32)
+pub const IID_IPERSISTSTORAGE: port_bytes.Guid = std_ole_guid(0x0000_010Au32)
+pub const IID_IVIEWOBJECT: port_bytes.Guid = std_ole_guid(0x0000_010Du32)
+pub const IID_IDATAOBJECT: port_bytes.Guid = std_ole_guid(0x0000_010Eu32)
+pub const IID_IADVISESINK: port_bytes.Guid = std_ole_guid(0x0000_010Fu32)
+pub const IID_IDATAADVISEHOLDER: port_bytes.Guid = std_ole_guid(0x0000_0110u32)
+pub const IID_IOLEADVISEHOLDER: port_bytes.Guid = std_ole_guid(0x0000_0111u32)
+pub const IID_IOLEOBJECT: port_bytes.Guid = std_ole_guid(0x0000_0112u32)
+pub const IID_IOLECACHE: port_bytes.Guid = std_ole_guid(0x0000_011Eu32)
+pub const IID_IRUNNABLEOBJECT: port_bytes.Guid = std_ole_guid(0x0000_0126u32)
+pub const IID_IVIEWOBJECT2: port_bytes.Guid = std_ole_guid(0x0000_0127u32)
+pub const IID_IOLECACHE2: port_bytes.Guid = std_ole_guid(0x0000_0128u32)
+pub const IID_IOLECACHECONTROL: port_bytes.Guid = std_ole_guid(0x0000_0129u32)
+pub const IID_IFOREGROUNDTRANSFER: port_bytes.Guid = std_ole_guid(0x0000_0145u32)
+pub const IID_IAGILEOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x94EA_2B94u32
+    data2: 0xE9CCu16
+    data3: 0x49E0u16
+    data4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8]
+}
+pub const IID_IACTIVATIONFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0035u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const CLSID_PICTURE_METAFILE: port_bytes.Guid = std_ole_guid(0x0000_0315u32)
+pub const CLSID_PICTURE_DIB: port_bytes.Guid = std_ole_guid(0x0000_0316u32)
+pub const CLSID_PICTURE_ENHMETAFILE: port_bytes.Guid = std_ole_guid(0x0000_0319u32)
+
+// ---------------------------------------------------------------------------
+// Internal vtable/callback thunk slot IDs (0..VTHUNK_COUNT)
+// ---------------------------------------------------------------------------
+
+pub const VT_FTM_UNK_QI: u32 = 0u32
+pub const VT_FTM_UNK_ADDREF: u32 = 1u32
+pub const VT_FTM_UNK_RELEASE: u32 = 2u32
+pub const VT_FTM_MARSHAL_QI: u32 = 3u32
+pub const VT_FTM_MARSHAL_ADDREF: u32 = 4u32
+pub const VT_FTM_MARSHAL_RELEASE: u32 = 5u32
+pub const VT_FTM_GET_UNMARSHAL_CLASS: u32 = 6u32
+pub const VT_FTM_GET_MARSHAL_SIZE_MAX: u32 = 7u32
+pub const VT_FTM_MARSHAL_INTERFACE: u32 = 8u32
+pub const VT_FTM_UNMARSHAL_INTERFACE: u32 = 9u32
+pub const VT_FTM_RELEASE_MARSHAL_DATA: u32 = 10u32
+pub const VT_FTM_DISCONNECT_OBJECT: u32 = 11u32
+
+pub const VT_ADV_HOLDER_QI: u32 = 12u32
+pub const VT_ADV_HOLDER_ADDREF: u32 = 13u32
+pub const VT_ADV_HOLDER_RELEASE: u32 = 14u32
+pub const VT_ADV_OLE_ADVISE: u32 = 15u32
+pub const VT_ADV_DATA_ADVISE: u32 = 16u32
+pub const VT_ADV_UNADVISE: u32 = 17u32
+pub const VT_ADV_ENUM_ADVISE: u32 = 18u32
+pub const VT_ADV_RENAMED: u32 = 19u32
+pub const VT_ADV_SAVED: u32 = 20u32
+pub const VT_ADV_CLOSED: u32 = 21u32
+pub const VT_ADV_DATA_CHANGED: u32 = 22u32
+pub const VT_ADV_ENUM_QI: u32 = 23u32
+pub const VT_ADV_ENUM_ADDREF: u32 = 24u32
+pub const VT_ADV_ENUM_RELEASE: u32 = 25u32
+pub const VT_ADV_ENUM_NEXT: u32 = 26u32
+pub const VT_ADV_ENUM_SKIP: u32 = 27u32
+pub const VT_ADV_ENUM_RESET: u32 = 28u32
+pub const VT_ADV_ENUM_CLONE: u32 = 29u32
+pub const VT_ADV_RELAY_QI: u32 = 30u32
+pub const VT_ADV_RELAY_ADDREF: u32 = 31u32
+pub const VT_ADV_RELAY_RELEASE: u32 = 32u32
+pub const VT_ADV_RELAY_DATA: u32 = 33u32
+pub const VT_ADV_RELAY_VIEW: u32 = 34u32
+pub const VT_ADV_RELAY_RENAME: u32 = 35u32
+pub const VT_ADV_RELAY_SAVE: u32 = 36u32
+pub const VT_ADV_RELAY_CLOSE: u32 = 37u32
+
+pub const VT_CLIP_SNAP_QI: u32 = 38u32
+pub const VT_CLIP_SNAP_ADDREF: u32 = 39u32
+pub const VT_CLIP_SNAP_RELEASE: u32 = 40u32
+pub const VT_CLIP_SNAP_GET_DATA: u32 = 41u32
+pub const VT_CLIP_SNAP_GET_HERE: u32 = 42u32
+pub const VT_CLIP_SNAP_QUERY: u32 = 43u32
+pub const VT_CLIP_SNAP_CANONICAL: u32 = 44u32
+pub const VT_CLIP_SNAP_SET_DATA: u32 = 45u32
+pub const VT_CLIP_SNAP_ENUM: u32 = 46u32
+pub const VT_CLIP_SNAP_DADVISE: u32 = 47u32
+pub const VT_CLIP_SNAP_DUNADVISE: u32 = 48u32
+pub const VT_CLIP_SNAP_ENUM_DADVISE: u32 = 49u32
+pub const VT_CLIP_ENUM_QI: u32 = 50u32
+pub const VT_CLIP_ENUM_ADDREF: u32 = 51u32
+pub const VT_CLIP_ENUM_RELEASE: u32 = 52u32
+pub const VT_CLIP_ENUM_NEXT: u32 = 53u32
+pub const VT_CLIP_ENUM_SKIP: u32 = 54u32
+pub const VT_CLIP_ENUM_RESET: u32 = 55u32
+pub const VT_CLIP_ENUM_CLONE: u32 = 56u32
+pub const VT_CLIP_OWNER_WNDPROC: u32 = 57u32
+
+pub const VT_MENU_GET_HOOK: u32 = 58u32
+pub const VT_MENU_CALL_HOOK: u32 = 59u32
+pub const VT_MENU_HELP_HOOK: u32 = 60u32
+
+pub const VT_DC_INNER_QI: u32 = 61u32
+pub const VT_DC_INNER_ADDREF: u32 = 62u32
+pub const VT_DC_INNER_RELEASE: u32 = 63u32
+pub const VT_DC_QI: u32 = 64u32
+pub const VT_DC_ADDREF: u32 = 65u32
+pub const VT_DC_RELEASE: u32 = 66u32
+pub const VT_DC_CACHE: u32 = 67u32
+pub const VT_DC_UNCACHE: u32 = 68u32
+pub const VT_DC_ENUM_CACHE: u32 = 69u32
+pub const VT_DC_INIT_CACHE: u32 = 70u32
+pub const VT_DC_CACHE_SET: u32 = 71u32
+pub const VT_DC_UPDATE_CACHE: u32 = 72u32
+pub const VT_DC_DISCARD: u32 = 73u32
+pub const VT_DC_GET_DATA: u32 = 74u32
+pub const VT_DC_GET_HERE: u32 = 75u32
+pub const VT_DC_QUERY_DATA: u32 = 76u32
+pub const VT_DC_CANONICAL: u32 = 77u32
+pub const VT_DC_DATA_SET: u32 = 78u32
+pub const VT_DC_ENUM_FORMATS: u32 = 79u32
+pub const VT_DC_DATA_ADVISE: u32 = 80u32
+pub const VT_DC_DATA_UNADVISE: u32 = 81u32
+pub const VT_DC_ENUM_ADVISE: u32 = 82u32
+pub const VT_DC_ON_RUN: u32 = 83u32
+pub const VT_DC_ON_STOP: u32 = 84u32
+pub const VT_DC_DRAW: u32 = 85u32
+pub const VT_DC_COLOR_SET: u32 = 86u32
+pub const VT_DC_FREEZE: u32 = 87u32
+pub const VT_DC_UNFREEZE: u32 = 88u32
+pub const VT_DC_SET_ADVISE: u32 = 89u32
+pub const VT_DC_GET_ADVISE: u32 = 90u32
+pub const VT_DC_EXTENT: u32 = 91u32
+pub const VT_DC_GET_CLASS: u32 = 92u32
+pub const VT_DC_DIRTY: u32 = 93u32
+pub const VT_DC_INIT_NEW: u32 = 94u32
+pub const VT_DC_LOAD: u32 = 95u32
+pub const VT_DC_SAVE: u32 = 96u32
+pub const VT_DC_SAVE_COMPLETED: u32 = 97u32
+pub const VT_DC_HANDS_OFF: u32 = 98u32
+pub const VT_DC_LIS_QI: u32 = 99u32
+pub const VT_DC_LIS_ADDREF: u32 = 100u32
+pub const VT_DC_LIS_RELEASE: u32 = 101u32
+pub const VT_DC_LIS_ON_DATA: u32 = 102u32
+pub const VT_DC_LIS_ON_VIEW: u32 = 103u32
+pub const VT_DC_LIS_ON_RENAME: u32 = 104u32
+pub const VT_DC_LIS_ON_SAVE: u32 = 105u32
+pub const VT_DC_LIS_ON_CLOSE: u32 = 106u32
+
+pub const VT_STM_QI: u32 = 107u32
+pub const VT_STM_ADDREF: u32 = 108u32
+pub const VT_STM_RELEASE: u32 = 109u32
+pub const VT_STM_READ: u32 = 110u32
+pub const VT_STM_WRITE: u32 = 111u32
+pub const VT_STM_SEEK: u32 = 112u32
+pub const VT_STM_SET_SIZE: u32 = 113u32
+pub const VT_STM_COPY_TO: u32 = 114u32
+pub const VT_STM_COMMIT: u32 = 115u32
+pub const VT_STM_REVERT: u32 = 116u32
+pub const VT_STM_LOCK_REGION: u32 = 117u32
+pub const VT_STM_UNLOCK_REGION: u32 = 118u32
+pub const VT_STM_STAT: u32 = 119u32
+pub const VT_STM_CLONE: u32 = 120u32
+
+/// Return the synthetic VA for internal vtable/callback thunk `id` (`0..VTHUNK_COUNT`).
+pub fn vthunk_va(id: u32) -> u64 {
+    VTHUNK_BASE + id.to_u64() * DISPATCH_STRIDE
+}
+
+/// Shared owned format description (`FORMATETC` + owned `DVTARGETDEVICE` bytes).
+@derive(Eq, Show)
+pub struct OleFormat {
+    pub cf: u16
+    pub target: Vec<u8>
+    pub aspect: u32
+    pub index: i32
+    pub tymed: u32
+}
+
+/// Shared `STGMEDIUM` value copy.
+@derive(Copy, Default, Eq, Show)
+pub struct OleMedium {
+    pub tymed: u32 = 0u32
+    pub data: u64 = 0u64
+    pub release: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Owned guest arena (for static COM vtables) and `Ole32CoreState`
+// ---------------------------------------------------------------------------
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 8u64 * 1024u64
+
+pub struct OleArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn OleArena.new() -> OleArena {
+    OleArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+priv fn OleArena.alloc(
+    mut a: OleArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+priv fn OleArena.destroy(mut a: OleArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Cached RW guest addresses of our immutable COM vtables (0 = unallocated).
+@derive(Default, Eq, Show)
+pub struct VtableBank {
+    pub ftm_unk: u64 = 0u64
+    pub ftm_marshal: u64 = 0u64
+    pub adv_ole: u64 = 0u64
+    pub adv_data: u64 = 0u64
+    pub adv_enum: u64 = 0u64
+    pub adv_relay: u64 = 0u64
+    pub clip_snap: u64 = 0u64
+    pub clip_enum: u64 = 0u64
+    pub dc_inner: u64 = 0u64
+    pub dc_cache: u64 = 0u64
+    pub dc_data: u64 = 0u64
+    pub dc_control: u64 = 0u64
+    pub dc_view: u64 = 0u64
+    pub dc_persist: u64 = 0u64
+    pub dc_listener: u64 = 0u64
+    pub istream: u64 = 0u64
+}
+
+/// Owned Free-Threaded Marshaler record.
+@derive(Copy, Eq, Show)
+pub struct FtmRecord {
+    pub unk_va: u64
+    pub marshal_va: u64
+    pub refs: u32
+    pub outer_va: u64
+}
+
+/// Per-thread `CoGetState`/`CoSetState` slot (keyed by logical TID).
+@derive(Copy, Eq, Show)
+pub struct ThreadOleObj {
+    pub closing: bool
+    pub object_va: u64
+}
+
+/// Owned, global-free runtime state for `win32_ole32_core`.
+/// Call `.destroy()` to release mapped guest arena/heap slabs (idempotent).
+pub struct Ole32CoreState {
+    pub arena: OleArena
+    pub heap: win32_rt_base.GuestHeap
+    pub vtables: VtableBank
+    pub destroyed: bool
+    pub next_obj_id: u32
+    pub scratch_va: u64
+
+    // Core per-thread state & WinRT dynamic factories
+    pub thread_objs: Map<u64, ThreadOleObj>
+    pub winrt_factories: Map<str, u64>
+
+    // Free-Threaded Marshaler instances (keyed by dense u32 ID)
+    pub ftms: Map<u32, FtmRecord>
+    pub ftm_by_va: Map<u64, u32>
+
+    // Internal HGLOBAL-backed IStream instances
+    pub stream_backings: Map<u32, StreamBacking>
+    pub streams: Map<u32, StreamView>
+    pub stream_by_va: Map<u64, u32>
+
+    // COM library loader tracking (CoFreeUnusedLibraries*)
+    pub servers: Vec<ComServerEntry>
+
+    // Menu descriptors & per-thread installed hook records
+    pub menu_descriptors: Set<u64>
+    pub menu_hooks: Map<u64, InstalledMenuHooks>
+
+    // Advisory holders, enumerators, and relays
+    pub adv_holders: Map<u32, AdvHolderRecord>
+    pub adv_holder_by_va: Map<u64, u32>
+    pub adv_enums: Map<u32, AdvEnumRecord>
+    pub adv_enum_by_va: Map<u64, u32>
+    pub adv_relays: Map<u32, AdvRelayRecord>
+    pub adv_relay_by_va: Map<u64, u32>
+
+    // Clipboard state (per-thread + shared identity + snapshot/enum COM objects)
+    pub clip_threads: Map<u64, ClipThreadState>
+    pub clip_current_window: u64
+    pub clip_current_object: u64
+    pub clip_latest_seq: u32
+    pub clip_latest_va: u64
+    pub clip_has_latest: bool
+    pub clip_snaps: Map<u32, ClipSnapRecord>
+    pub clip_snap_by_va: Map<u64, u32>
+    pub clip_enums: Map<u32, ClipEnumRecord>
+    pub clip_enum_by_va: Map<u64, u32>
+
+    // DataCache instances and advise listeners
+    pub caches: Map<u32, DataCacheRecord>
+    pub cache_by_va: Map<u64, u32>
+    pub cache_listeners: Map<u32, CacheListenerRecord>
+    pub cache_listener_by_va: Map<u64, u32>
+
+    // Pending SEH exception from helper calls (used by marshal)
+    pub pending_exception: Option<u32>
+}
+
+/// Construct a fresh `Ole32CoreState`.
+pub fn Ole32CoreState.new() -> Ole32CoreState needs { port_guest_mem.GuestMemSys } fails { Ole32CoreError } {
+    let arena = OleArena.new()
+    let heap = try { win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)? } catch { e => {
+        arena.destroy()
+        fail .Heap(e)
+    } }
+    let .Some(scratch_va) = arena.alloc(4096u64, 16u64) else {
+        arena.destroy()
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    Ole32CoreState {
+        arena: move arena
+        heap: move heap
+        vtables: VtableBank.default()
+        destroyed: false
+        next_obj_id: 1u32
+        scratch_va
+        thread_objs: Map.new()
+        winrt_factories: Map.new()
+        ftms: Map.new()
+        ftm_by_va: Map.new()
+        stream_backings: Map.new()
+        streams: Map.new()
+        stream_by_va: Map.new()
+        servers: Vec.new()
+        menu_descriptors: Set.new()
+        menu_hooks: Map.new()
+        adv_holders: Map.new()
+        adv_holder_by_va: Map.new()
+        adv_enums: Map.new()
+        adv_enum_by_va: Map.new()
+        adv_relays: Map.new()
+        adv_relay_by_va: Map.new()
+        clip_threads: Map.new()
+        clip_current_window: 0u64
+        clip_current_object: 0u64
+        clip_latest_seq: 0u32
+        clip_latest_va: 0u64
+        clip_has_latest: false
+        clip_snaps: Map.new()
+        clip_snap_by_va: Map.new()
+        clip_enums: Map.new()
+        clip_enum_by_va: Map.new()
+        caches: Map.new()
+        cache_by_va: Map.new()
+        cache_listeners: Map.new()
+        cache_listener_by_va: Map.new()
+        pending_exception: .None
+    }
+}
+
+/// Package-level constructor alias matching uniform contract.
+pub fn new() -> Ole32CoreState needs { port_guest_mem.GuestMemSys } fails { Ole32CoreError } {
+    Ole32CoreState.new()?
+}
+
+pub fn Ole32CoreState.is_destroyed(s: Ole32CoreState) -> bool { s.destroyed }
+
+pub fn Ole32CoreState.arena_mapped_bytes(s: Ole32CoreState) -> u64 { s.arena.mapped_bytes }
+
+/// Release all mapped guest memory and clear tracked maps. Idempotent.
+pub fn Ole32CoreState.destroy(mut s: Ole32CoreState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.vtables = VtableBank.default()
+    s.scratch_va = 0u64
+    s.thread_objs = Map.new()
+    s.winrt_factories = Map.new()
+    s.ftms = Map.new()
+    s.ftm_by_va = Map.new()
+    s.stream_backings = Map.new()
+    s.streams = Map.new()
+    s.stream_by_va = Map.new()
+    s.servers = Vec.new()
+    s.menu_descriptors = Set.new()
+    s.menu_hooks = Map.new()
+    s.adv_holders = Map.new()
+    s.adv_holder_by_va = Map.new()
+    s.adv_enums = Map.new()
+    s.adv_enum_by_va = Map.new()
+    s.adv_relays = Map.new()
+    s.adv_relay_by_va = Map.new()
+    s.clip_threads = Map.new()
+    s.clip_current_window = 0u64
+    s.clip_current_object = 0u64
+    s.clip_latest_va = 0u64
+    s.clip_has_latest = false
+    s.clip_snaps = Map.new()
+    s.clip_snap_by_va = Map.new()
+    s.clip_enums = Map.new()
+    s.clip_enum_by_va = Map.new()
+    s.caches = Map.new()
+    s.cache_by_va = Map.new()
+    s.cache_listeners = Map.new()
+    s.cache_listener_by_va = Map.new()
+    s.pending_exception = .None
+    s.arena.destroy()
+    let _ = (try s.heap.destroy()).is_ok()
+}
+
+/// Return the global data exports owned by `win32_ole32_core` (always empty).
+pub fn data_exports(_s: Ole32CoreState) -> Vec<Ole32DataExport> {
+    Vec.new()
+}
+
+@overflow(wrap)
+priv fn alloc_obj_id(mut s: Ole32CoreState) -> u32 {
+    let id = if s.next_obj_id == 0u32 { 1u32 } else { s.next_obj_id }
+    let next = id + 1u32
+    s.next_obj_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn alloc_vtable(
+    mut s: Ole32CoreState,
+    slots: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = slots.len() * 8u64
+    let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
+    for i in 0u64..slots.len() {
+        let _ = guest_wr_u64(va + i * 8u64, vthunk_va(slots[i]))
+    }
+    va
+}
+
+priv fn alloc_guest_obj(
+    mut s: Ole32CoreState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let va = (try s.heap.alloc(0u32, bytes)).ok() ?? 0u64
+    if va != 0u64 {
+        let _ = guest_zero(va, bytes)
+    }
+    va
+}
+
+priv fn free_guest_obj(
+    mut s: Ole32CoreState,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    let _ = (try s.heap.free(va)).is_ok()
+}
+

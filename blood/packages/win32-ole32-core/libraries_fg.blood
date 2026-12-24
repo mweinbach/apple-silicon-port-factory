@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ole32/{foreground,libraries}.rs.
+// Adapted from Wine 12.0-rc2 dlls/ole32/{compobj.c,tests/compobj.c,ole32.spec},
+// dlls/combase/{apartment.c,combase.c}, and include/objidl.idl.
+// Copyright 1995 Martin von Loewis, 1998 Justin Bradford, 1999 Francis Beaudet
+// and Sylvain St-Germain, 2002 Marcus Meissner, 2002 Ove Kaaven, 2004 Mike Hearn,
+// 2005 Juan Lang, 2005-2006 Robert Shearman (for CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `CoAllowSetForegroundWindow` and `CoLoadLibrary` / `CoFreeLibrary` /
+/// `CoFreeAllLibraries` / `CoFreeUnusedLibraries` / `CoFreeUnusedLibrariesEx`.
+namespace win32_ole32_core
+
+/// Apartment ownership deadline record for an in-process COM server DLL.
+@derive(Copy, Eq, Show)
+pub struct ServerOwner {
+    pub apt: HostApartmentId
+    pub has_deadline: bool
+    pub deadline_ms: u64
+}
+
+/// Tracked COM in-process server DLL entry inside `Ole32CoreState.servers`.
+@derive(Eq, Show)
+pub struct ComServerEntry {
+    pub names: Vec<str>
+    pub module: u64
+    pub get_class: u64
+    pub can_unload: u64
+    pub in_flight: u32
+    pub used_during_query: bool
+    pub owners: Vec<ServerOwner>
+}
+
+pub fn ole_co_allow_set_foreground_window(
+    mut s: Ole32CoreState,
+    obj_va: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if reserved != 0u64 || obj_va == 0u64 {
+        return E_INVALIDARG
+    }
+    if com_method_va(obj_va, 0u64).is_none() {
+        return E_POINTER
+    }
+    let proxy = try {
+        com_query_owned(mut s, obj_va, IID_IFOREGROUNDTRANSFER)?
+    } catch { HrErr { code: hr } => return hr }
+    let hr = com_call_hr(mut s, proxy, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    com_release(mut s, proxy)
+    hr
+}
+
+pub fn ole_co_load_library(
+    name_va: u64,
+    _auto_free: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if name_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !Ole32CoreHost.has_loader() {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return 0u64
+    }
+    let .Ok(name) = (try win32_rt_base.read_wstr_u16_lossy(name_va, 32768u64)) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    Ole32CoreHost.load_library_ex(name_va, name, LOAD_WITH_ALTERED_SEARCH_PATH)
+}
+
+pub fn ole_co_free_library(library: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if Ole32CoreHost.has_loader() {
+        let _ = Ole32CoreHost.free_library(library)
+    } else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+    }
+}
+
+pub fn ole_co_free_all_libraries() {}
+
+priv fn unload_delay_ms(apt: HostApartmentId, delay: u32) -> u64 {
+    if delay == INFINITE {
+        match apt.kind {
+            .Mta => 10u64 * 60u64 * 1000u64
+            .Sta => 0u64
+        }
+    } else {
+        delay.to_u64()
+    }
+}
+
+priv fn server_has_owner(owners: [ServerOwner], apt: HostApartmentId) -> Option<u64> {
+    for i in 0u64..owners.len() {
+        if owners[i].apt == apt { return .Some(i) }
+    }
+    .None
+}
+
+priv fn server_is_guest_export(module: u64, target: u64) -> bool needs { Ole32CoreHost } {
+    target != 0u64
+        && Ole32CoreHost.is_module_live(module)
+        && !Ole32CoreHost.is_builtin_module(module)
+        && Ole32CoreHost.is_guest_pe_code(target, module)
+}
+
+/// Record a loaded COM server DLL for `apt` (helper for `CoGetClassObject` / tests).
+pub fn register_com_server_module(
+    mut s: Ole32CoreState,
+    name: str,
+    module: u64,
+    get_class: u64,
+    can_unload: u64,
+    apt: Option<HostApartmentId>,
+) {
+    let idx: Option<u64> = .None
+    for i in 0u64..s.servers.len() {
+        if s.servers[i].module == module {
+            idx = .Some(i)
+            break
+        }
+    }
+    let owners: Vec<ServerOwner> = Vec.new()
+    if apt is .Some(a) {
+        owners.push(ServerOwner { apt: a, has_deadline: false, deadline_ms: 0u64 })
+    }
+    let names: Vec<str> = Vec.new()
+    names.push(name.clone())
+    if idx is .Some(pos) {
+        let .Ok(entry) = (try s.servers.remove(pos)) else { return }
+        entry.used_during_query = true
+        let found = for existing in entry.names {
+            if ascii_eq_ignore_case(existing, name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { entry.names.push(name.clone()) }
+        if apt is .Some(a) {
+            if server_has_owner(entry.owners.view_of(), a) is .Some(oi) {
+                entry.owners[oi] = ServerOwner { apt: a, has_deadline: false, deadline_ms: 0u64 }
+            } else {
+                entry.owners.push(ServerOwner { apt: a, has_deadline: false, deadline_ms: 0u64 })
+            }
+        }
+        s.servers.push(move entry)
+    } else {
+        s.servers.push(ComServerEntry {
+            names: move names
+            module
+            get_class
+            can_unload
+            in_flight: 0u32
+            used_during_query: false
+            owners: move owners
+        })
+    }
+}
+
+priv fn free_unused_for_apt(
+    mut s: Ole32CoreState,
+    apt: HostApartmentId,
+    delay: u32,
+) needs { Ole32CoreHost } {
+    if s.destroyed || !Ole32CoreHost.has_loader() { return }
+    let delay_ms = unload_delay_ms(apt, delay)
+    let pending_mods: Vec<(u64, u64)> = Vec.new()
+    let old_servers = std.mem.take(mut s.servers)
+    let rebuilt: Vec<ComServerEntry> = Vec.with_capacity(old_servers.len())
+    for entry in move old_servers {
+        if entry.can_unload != 0u64
+            && entry.in_flight == 0u32
+            && server_has_owner(entry.owners.view_of(), apt).is_some()
+        {
+            entry.used_during_query = false
+            entry.in_flight += 1u32
+            pending_mods.push((entry.module, entry.can_unload))
+        }
+        rebuilt.push(move entry)
+    }
+    s.servers = move rebuilt
+
+    for pair in pending_mods {
+        let module = pair.0
+        let target = pair.1
+        if !server_is_guest_export(module, target) {
+            finish_server_query(mut s, module, apt, false, delay_ms, Ole32CoreHost.monotonic_ms())
+            continue
+        }
+        let allowed = match Ole32CoreHost.call_guest(target, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Some(v) => low_i32(v) == S_OK
+            .None => false
+        }
+        let release = finish_server_query(mut s, module, apt, allowed, delay_ms, Ole32CoreHost.monotonic_ms())
+        if release {
+            let _ = Ole32CoreHost.free_library(module)
+        }
+    }
+}
+
+priv fn finish_server_query(
+    mut s: Ole32CoreState,
+    module: u64,
+    apt: HostApartmentId,
+    permitted: bool,
+    delay_ms: u64,
+    now_ms: u64,
+) -> bool {
+    let pos: Option<u64> = .None
+    for i in 0u64..s.servers.len() {
+        if s.servers[i].module == module {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = pos else { return false }
+    let .Ok(entry) = (try s.servers.remove(idx)) else { return false }
+    let was_sole = entry.in_flight == 1u32
+    if entry.in_flight > 0u32 { entry.in_flight -= 1u32 }
+    let oi_opt = server_has_owner(entry.owners.view_of(), apt)
+    let .Some(oi) = oi_opt else {
+        s.servers.push(move entry)
+        return false
+    }
+    let owner = entry.owners[oi]
+    if !permitted || entry.used_during_query || !was_sole {
+        entry.owners[oi] = ServerOwner { apt, has_deadline: false, deadline_ms: 0u64 }
+        s.servers.push(move entry)
+        return false
+    }
+    if delay_ms != 0u64 && !(owner.has_deadline && now_ms >= owner.deadline_ms) {
+        if checked_add64(now_ms, delay_ms) is .Some(dl) {
+            entry.owners[oi] = ServerOwner { apt, has_deadline: true, deadline_ms: dl }
+        }
+        s.servers.push(move entry)
+        return false
+    }
+    let _ = (try entry.owners.remove(oi)).is_ok()
+    if entry.owners.len() > 0u64 {
+        s.servers.push(move entry)
+        return false
+    }
+    true
+}
+
+pub fn ole_co_free_unused_libraries_ex(
+    mut s: Ole32CoreState,
+    delay: u32,
+    _reserved: u32,
+) needs { Ole32CoreHost } {
+    if Ole32CoreHost.current_apartment_id() is .Some(apt) {
+        free_unused_for_apt(mut s, apt, delay)
+    }
+}
+
+pub fn ole_co_free_unused_libraries(mut s: Ole32CoreState) needs { Ole32CoreHost } {
+    ole_co_free_unused_libraries_ex(mut s, INFINITE, 0u32)
+}
