@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{chakra,dispex,
+// ieframe,ieproxy,itircl,jscript,mshtml,msident,msxml2,msxml6,npmshtml,
+// opcservices,scrrun}.rs (Wine 11.23 / 12.0-rc2 .spec files).
+// Copyright (C) 2026 Mohamad Al-Jaf; Copyright 2010 Huw Davies;
+// Copyright 2005-2012 Jacek Caban for CodeWeavers; Copyright 2018 Nikolay Sivov
+// for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Static export tables, fixed-ordinal descriptors, `BUILTIN_DLL_NAMES` lists,
+/// VA-to-slot helpers, XMM0 input predicate (`chakra.dll!JsDoubleToNumber`),
+/// and concrete-preserving `DllRegistry` registration for `win32_t3_web_xml_2`
+/// (slot `0xAB`).
+namespace win32_t3_web_xml_2
+
+/// All 13 canonical lowercase DLL keys owned by slot `0xAB` (matching
+/// `db/win32_apis.tsv` and `port_manifest.dll_map.canonical_dll`).
+pub const SLICE_DLL_NAMES: [str; 13] = [
+    DLL_CHAKRA
+    DLL_DISPEX
+    DLL_IEFRAME
+    DLL_IEPROXY
+    DLL_ITIRCL
+    DLL_JSCRIPT
+    DLL_MSHTML
+    DLL_MSIDENT
+    DLL_MSXML2
+    DLL_MSXML6
+    DLL_NPMSHTML
+    DLL_OPCSERVICES
+    DLL_SCRRUN
+]
+
+/// The 12 canonical DLL keys newly required in `port-runner`'s `BUILTIN_DLL_NAMES`
+/// (`msxml6.dll` is already listed at `port-runner/bands.blood:726`).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 12] = [
+    DLL_CHAKRA
+    DLL_DISPEX
+    DLL_IEFRAME
+    DLL_IEPROXY
+    DLL_ITIRCL
+    DLL_JSCRIPT
+    DLL_MSHTML
+    DLL_MSIDENT
+    DLL_MSXML2
+    DLL_NPMSHTML
+    DLL_OPCSERVICES
+    DLL_SCRRUN
+]
+
+priv struct ExportEntry {
+    dll: str
+    name: str
+    ordinal: u16
+}
+
+priv fn ex(dll: str, name: str) -> ExportEntry {
+    ExportEntry { dll: dll.clone(), name: name.clone(), ordinal: 0u16 }
+}
+
+priv fn ex_ord(dll: str, name: str, ordinal: u16) -> ExportEntry {
+    ExportEntry { dll: dll.clone(), name: name.clone(), ordinal }
+}
+
+priv fn entry_at_lo(id: u32) -> Option<ExportEntry> {
+    match id {
+        0u32 => .Some(ex(DLL_CHAKRA, "CreateChakraEngine"))
+        1u32 => .Some(ex(DLL_CHAKRA, "DllCanUnloadNow"))
+        2u32 => .Some(ex(DLL_CHAKRA, "DllGetClassObject"))
+        3u32 => .Some(ex(DLL_CHAKRA, "DllRegisterServer"))
+        4u32 => .Some(ex(DLL_CHAKRA, "DllUnregisterServer"))
+        5u32 => .Some(ex(DLL_CHAKRA, "DumpDiagInfo"))
+        6u32 => .Some(ex(DLL_CHAKRA, "JsAddRef"))
+        7u32 => .Some(ex(DLL_CHAKRA, "JsBoolToBoolean"))
+        8u32 => .Some(ex(DLL_CHAKRA, "JsBooleanToBool"))
+        9u32 => .Some(ex(DLL_CHAKRA, "JsCallFunction"))
+        10u32 => .Some(ex(DLL_CHAKRA, "JsCollectGarbage"))
+        11u32 => .Some(ex(DLL_CHAKRA, "JsConstructObject"))
+        12u32 => .Some(ex(DLL_CHAKRA, "JsConvertValueToBoolean"))
+        13u32 => .Some(ex(DLL_CHAKRA, "JsConvertValueToNumber"))
+        14u32 => .Some(ex(DLL_CHAKRA, "JsConvertValueToObject"))
+        15u32 => .Some(ex(DLL_CHAKRA, "JsConvertValueToString"))
+        16u32 => .Some(ex(DLL_CHAKRA, "JsCreateArray"))
+        17u32 => .Some(ex(DLL_CHAKRA, "JsCreateArrayBuffer"))
+        18u32 => .Some(ex(DLL_CHAKRA, "JsCreateContext"))
+        19u32 => .Some(ex(DLL_CHAKRA, "JsCreateDataView"))
+        20u32 => .Some(ex(DLL_CHAKRA, "JsCreateError"))
+        21u32 => .Some(ex(DLL_CHAKRA, "JsCreateExternalArrayBuffer"))
+        22u32 => .Some(ex(DLL_CHAKRA, "JsCreateExternalObject"))
+        23u32 => .Some(ex(DLL_CHAKRA, "JsCreateFunction"))
+        24u32 => .Some(ex(DLL_CHAKRA, "JsCreateNamedFunction"))
+        25u32 => .Some(ex(DLL_CHAKRA, "JsCreateObject"))
+        26u32 => .Some(ex(DLL_CHAKRA, "JsCreateRangeError"))
+        27u32 => .Some(ex(DLL_CHAKRA, "JsCreateReferenceError"))
+        28u32 => .Some(ex(DLL_CHAKRA, "JsCreateRuntime"))
+        29u32 => .Some(ex(DLL_CHAKRA, "JsCreateSymbol"))
+        30u32 => .Some(ex(DLL_CHAKRA, "JsCreateSyntaxError"))
+        31u32 => .Some(ex(DLL_CHAKRA, "JsCreateThreadService"))
+        32u32 => .Some(ex(DLL_CHAKRA, "JsCreateTypeError"))
+        33u32 => .Some(ex(DLL_CHAKRA, "JsCreateTypedArray"))
+        34u32 => .Some(ex(DLL_CHAKRA, "JsCreateURIError"))
+        35u32 => .Some(ex(DLL_CHAKRA, "JsDefineProperty"))
+        36u32 => .Some(ex(DLL_CHAKRA, "JsDeleteIndexedProperty"))
+        37u32 => .Some(ex(DLL_CHAKRA, "JsDeleteProperty"))
+        38u32 => .Some(ex(DLL_CHAKRA, "JsDisableRuntimeExecution"))
+        39u32 => .Some(ex(DLL_CHAKRA, "JsDiscardBackgroundParse"))
+        40u32 => .Some(ex(DLL_CHAKRA, "JsDisposeRuntime"))
+        41u32 => .Some(ex(DLL_CHAKRA, "JsDoubleToNumber"))
+        42u32 => .Some(ex(DLL_CHAKRA, "JsEnableRuntimeExecution"))
+        43u32 => .Some(ex(DLL_CHAKRA, "JsEnumerateHeap"))
+        44u32 => .Some(ex(DLL_CHAKRA, "JsEquals"))
+        45u32 => .Some(ex(DLL_CHAKRA, "JsGetAndClearException"))
+        46u32 => .Some(ex(DLL_CHAKRA, "JsGetArrayBufferStorage"))
+        47u32 => .Some(ex(DLL_CHAKRA, "JsGetContextData"))
+        48u32 => .Some(ex(DLL_CHAKRA, "JsGetContextOfObject"))
+        49u32 => .Some(ex(DLL_CHAKRA, "JsGetCurrentContext"))
+        50u32 => .Some(ex(DLL_CHAKRA, "JsGetDataViewStorage"))
+        51u32 => .Some(ex(DLL_CHAKRA, "JsGetExtensionAllowed"))
+        52u32 => .Some(ex(DLL_CHAKRA, "JsGetExternalData"))
+        53u32 => .Some(ex(DLL_CHAKRA, "JsGetFalseValue"))
+        54u32 => .Some(ex(DLL_CHAKRA, "JsGetGlobalObject"))
+        55u32 => .Some(ex(DLL_CHAKRA, "JsGetIndexedPropertiesExternalData"))
+        56u32 => .Some(ex(DLL_CHAKRA, "JsGetIndexedProperty"))
+        57u32 => .Some(ex(DLL_CHAKRA, "JsGetNullValue"))
+        58u32 => .Some(ex(DLL_CHAKRA, "JsGetOwnPropertyDescriptor"))
+        59u32 => .Some(ex(DLL_CHAKRA, "JsGetOwnPropertyNames"))
+        60u32 => .Some(ex(DLL_CHAKRA, "JsGetOwnPropertySymbols"))
+        61u32 => .Some(ex(DLL_CHAKRA, "JsGetProperty"))
+        62u32 => .Some(ex(DLL_CHAKRA, "JsGetPropertyIdFromName"))
+        63u32 => .Some(ex(DLL_CHAKRA, "JsGetPropertyIdFromSymbol"))
+        64u32 => .Some(ex(DLL_CHAKRA, "JsGetPropertyIdType"))
+        65u32 => .Some(ex(DLL_CHAKRA, "JsGetPropertyNameFromId"))
+        66u32 => .Some(ex(DLL_CHAKRA, "JsGetPrototype"))
+        67u32 => .Some(ex(DLL_CHAKRA, "JsGetRuntime"))
+        68u32 => .Some(ex(DLL_CHAKRA, "JsGetRuntimeMemoryLimit"))
+        69u32 => .Some(ex(DLL_CHAKRA, "JsGetRuntimeMemoryUsage"))
+        70u32 => .Some(ex(DLL_CHAKRA, "JsGetStringLength"))
+        71u32 => .Some(ex(DLL_CHAKRA, "JsGetSymbolFromPropertyId"))
+        72u32 => .Some(ex(DLL_CHAKRA, "JsGetTrueValue"))
+        73u32 => .Some(ex(DLL_CHAKRA, "JsGetTypedArrayInfo"))
+        74u32 => .Some(ex(DLL_CHAKRA, "JsGetTypedArrayStorage"))
+        75u32 => .Some(ex(DLL_CHAKRA, "JsGetUndefinedValue"))
+        76u32 => .Some(ex(DLL_CHAKRA, "JsGetValueType"))
+        77u32 => .Some(ex(DLL_CHAKRA, "JsHasException"))
+        78u32 => .Some(ex(DLL_CHAKRA, "JsHasExternalData"))
+        79u32 => .Some(ex(DLL_CHAKRA, "JsHasIndexedPropertiesExternalData"))
+        80u32 => .Some(ex(DLL_CHAKRA, "JsHasIndexedProperty"))
+        81u32 => .Some(ex(DLL_CHAKRA, "JsHasProperty"))
+        82u32 => .Some(ex(DLL_CHAKRA, "JsIdle"))
+        83u32 => .Some(ex(DLL_CHAKRA, "JsInitializeJITServer"))
+        84u32 => .Some(ex(DLL_CHAKRA, "JsInspectableToObject"))
+        85u32 => .Some(ex(DLL_CHAKRA, "JsInstanceOf"))
+        86u32 => .Some(ex(DLL_CHAKRA, "JsIntToNumber"))
+        87u32 => .Some(ex(DLL_CHAKRA, "JsIsEnumeratingHeap"))
+        88u32 => .Some(ex(DLL_CHAKRA, "JsIsRuntimeExecutionDisabled"))
+        89u32 => .Some(ex(DLL_CHAKRA, "JsNumberToDouble"))
+        90u32 => .Some(ex(DLL_CHAKRA, "JsNumberToInt"))
+        91u32 => .Some(ex(DLL_CHAKRA, "JsObjectToInspectable"))
+        92u32 => .Some(ex(DLL_CHAKRA, "JsParseScript"))
+        93u32 => .Some(ex(DLL_CHAKRA, "JsParseScriptWithAttributes"))
+        94u32 => .Some(ex(DLL_CHAKRA, "JsParseSerializedScript"))
+        95u32 => .Some(ex(DLL_CHAKRA, "JsParseSerializedScriptWithCallback"))
+        96u32 => .Some(ex(DLL_CHAKRA, "JsPointerToString"))
+        97u32 => .Some(ex(DLL_CHAKRA, "JsPreventExtension"))
+        98u32 => .Some(ex(DLL_CHAKRA, "JsProjectWinRTNamespace"))
+        99u32 => .Some(ex(DLL_CHAKRA, "JsQueueBackgroundParse"))
+        100u32 => .Some(ex(DLL_CHAKRA, "JsRelease"))
+        101u32 => .Some(ex(DLL_CHAKRA, "JsRunScript"))
+        102u32 => .Some(ex(DLL_CHAKRA, "JsRunSerializedScript"))
+        103u32 => .Some(ex(DLL_CHAKRA, "JsRunSerializedScriptWithCallback"))
+        104u32 => .Some(ex(DLL_CHAKRA, "JsSerializeScript"))
+        105u32 => .Some(ex(DLL_CHAKRA, "JsSetContextData"))
+        106u32 => .Some(ex(DLL_CHAKRA, "JsSetCurrentContext"))
+        107u32 => .Some(ex(DLL_CHAKRA, "JsSetException"))
+        108u32 => .Some(ex(DLL_CHAKRA, "JsSetExternalData"))
+        109u32 => .Some(ex(DLL_CHAKRA, "JsSetIndexedPropertiesToExternalData"))
+        110u32 => .Some(ex(DLL_CHAKRA, "JsSetIndexedProperty"))
+        111u32 => .Some(ex(DLL_CHAKRA, "JsSetObjectBeforeCollectCallback"))
+        112u32 => .Some(ex(DLL_CHAKRA, "JsSetProjectionEnqueueCallback"))
+        113u32 => .Some(ex(DLL_CHAKRA, "JsSetPromiseContinuationCallback"))
+        114u32 => .Some(ex(DLL_CHAKRA, "JsSetProperty"))
+        115u32 => .Some(ex(DLL_CHAKRA, "JsSetPrototype"))
+        116u32 => .Some(ex(DLL_CHAKRA, "JsSetRuntimeBeforeCollectCallback"))
+        117u32 => .Some(ex(DLL_CHAKRA, "JsSetRuntimeMemoryAllocationCallback"))
+        118u32 => .Some(ex(DLL_CHAKRA, "JsSetRuntimeMemoryLimit"))
+        119u32 => .Some(ex(DLL_CHAKRA, "JsStartDebugging"))
+        _ => .None
+    }
+}
+
+priv fn entry_at_hi(id: u32) -> Option<ExportEntry> {
+    match id {
+        120u32 => .Some(ex(DLL_CHAKRA, "JsStartProfiling"))
+        121u32 => .Some(ex(DLL_CHAKRA, "JsStopProfiling"))
+        122u32 => .Some(ex(DLL_CHAKRA, "JsStrictEquals"))
+        123u32 => .Some(ex(DLL_CHAKRA, "JsStringToPointer"))
+        124u32 => .Some(ex(DLL_CHAKRA, "JsValueToVariant"))
+        125u32 => .Some(ex(DLL_CHAKRA, "JsVarAddRef"))
+        126u32 => .Some(ex(DLL_CHAKRA, "JsVarRelease"))
+        127u32 => .Some(ex(DLL_CHAKRA, "JsVarToExtension"))
+        128u32 => .Some(ex(DLL_CHAKRA, "JsVarToScriptDirect"))
+        129u32 => .Some(ex(DLL_CHAKRA, "JsVariantToValue"))
+        130u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapAddRootSection"))
+        131u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapCollect"))
+        132u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapCreate"))
+        133u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapDestroy"))
+        134u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapDisableCollection"))
+        135u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapIsValidObject"))
+        136u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapMemSize"))
+        137u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapNotifyCurrentThreadDetach"))
+        138u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapProtectCurrentThread"))
+        139u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapRemoveRootSection"))
+        140u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapReportHeapSize"))
+        141u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapRootAlloc"))
+        142u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapRootAllocLeaf"))
+        143u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapRootRealloc"))
+        144u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapRootReallocLeaf"))
+        145u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapSynchronizeWithCollector"))
+        146u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapUnprotectCurrentThread"))
+        147u32 => .Some(ex(DLL_CHAKRA, "MemProtectHeapUnrootAndZero"))
+        148u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapAddExternalMemoryUsage"))
+        149u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapAllocLeaf"))
+        150u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapAllocLeafFinalized"))
+        151u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapAllocTraced"))
+        152u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapAllocTracedFinalized"))
+        153u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapCollectGarbageInThread"))
+        154u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapCreateWeakReference"))
+        155u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapGetRealAddressFromInterior"))
+        156u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapGetStrongReference"))
+        157u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapHasWeakReferenceCleanupOccurred"))
+        158u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapRootAddRef"))
+        159u32 => .Some(ex(DLL_CHAKRA, "RecyclerNativeHeapRootRelease"))
+        160u32 => .Some(ex(DLL_DISPEX, "DllCanUnloadNow"))
+        161u32 => .Some(ex(DLL_DISPEX, "DllGetClassObject"))
+        162u32 => .Some(ex(DLL_DISPEX, "DllRegisterServer"))
+        163u32 => .Some(ex(DLL_DISPEX, "DllUnregisterServer"))
+        164u32 => .Some(ex(DLL_IEFRAME, "DllCanUnloadNow"))
+        165u32 => .Some(ex(DLL_IEFRAME, "DllGetClassObject"))
+        166u32 => .Some(ex(DLL_IEFRAME, "DllRegisterServer"))
+        167u32 => .Some(ex(DLL_IEFRAME, "DllUnregisterServer"))
+        168u32 => .Some(ex(DLL_IEFRAME, "IEGetProtectedModeCookie"))
+        169u32 => .Some(ex(DLL_IEFRAME, "IEGetWriteableHKCU"))
+        170u32 => .Some(ex(DLL_IEFRAME, "IEIsProtectedModeProcess"))
+        171u32 => .Some(ex(DLL_IEFRAME, "IEIsProtectedModeURL"))
+        172u32 => .Some(ex(DLL_IEFRAME, "IERefreshElevationPolicy"))
+        173u32 => .Some(ex(DLL_IEFRAME, "IESetProtectedModeCookie"))
+        174u32 => .Some(ex_ord(DLL_IEFRAME, "IEWinMain", 101u16)) // Wine 12 ieframe.spec: -noname; TSV/Rust/shdocvw export dual name+ord
+        175u32 => .Some(ex(DLL_IEFRAME, "OpenURL"))
+        176u32 => .Some(ex(DLL_IEFRAME, "SetQueryNetSessionCount"))
+        177u32 => .Some(ex(DLL_IEPROXY, "DllCanUnloadNow"))
+        178u32 => .Some(ex(DLL_IEPROXY, "DllGetClassObject"))
+        179u32 => .Some(ex(DLL_IEPROXY, "DllRegisterServer"))
+        180u32 => .Some(ex(DLL_IEPROXY, "DllUnregisterServer"))
+        181u32 => .Some(ex_ord(DLL_IEPROXY, "GetProxyDllInfo", 3u16))
+        182u32 => .Some(ex(DLL_ITIRCL, "DllCanUnloadNow"))
+        183u32 => .Some(ex(DLL_ITIRCL, "DllGetClassObject"))
+        184u32 => .Some(ex(DLL_ITIRCL, "DllRegisterServer"))
+        185u32 => .Some(ex(DLL_ITIRCL, "DllUnregisterServer"))
+        186u32 => .Some(ex(DLL_JSCRIPT, "DllCanUnloadNow"))
+        187u32 => .Some(ex(DLL_JSCRIPT, "DllGetClassObject"))
+        188u32 => .Some(ex(DLL_JSCRIPT, "DllRegisterServer"))
+        189u32 => .Some(ex(DLL_JSCRIPT, "DllUnregisterServer"))
+        190u32 => .Some(ex(DLL_MSHTML, "CreateHTMLPropertyPage"))
+        191u32 => .Some(ex(DLL_MSHTML, "DllCanUnloadNow"))
+        192u32 => .Some(ex(DLL_MSHTML, "DllEnumClassObjects"))
+        193u32 => .Some(ex(DLL_MSHTML, "DllGetClassObject"))
+        194u32 => .Some(ex(DLL_MSHTML, "DllInstall"))
+        195u32 => .Some(ex(DLL_MSHTML, "DllRegisterServer"))
+        196u32 => .Some(ex(DLL_MSHTML, "DllUnregisterServer"))
+        197u32 => .Some(ex(DLL_MSHTML, "MatchExactGetIDsOfNames"))
+        198u32 => .Some(ex(DLL_MSHTML, "NP_GetEntryPoints"))
+        199u32 => .Some(ex(DLL_MSHTML, "PrintHTML"))
+        200u32 => .Some(ex(DLL_MSHTML, "RNIGetCompatibleVersion"))
+        201u32 => .Some(ex(DLL_MSHTML, "RunHTMLApplication"))
+        202u32 => .Some(ex(DLL_MSHTML, "ShowHTMLDialog"))
+        203u32 => .Some(ex(DLL_MSHTML, "ShowHTMLDialogEx"))
+        204u32 => .Some(ex(DLL_MSHTML, "ShowModalDialog"))
+        205u32 => .Some(ex(DLL_MSHTML, "ShowModelessHTMLDialog"))
+        206u32 => .Some(ex(DLL_MSIDENT, "DllCanUnloadNow"))
+        207u32 => .Some(ex(DLL_MSIDENT, "DllGetClassObject"))
+        208u32 => .Some(ex(DLL_MSIDENT, "DllRegisterServer"))
+        209u32 => .Some(ex(DLL_MSIDENT, "DllUnregisterServer"))
+        210u32 => .Some(ex(DLL_MSXML2, "DllCanUnloadNow"))
+        211u32 => .Some(ex(DLL_MSXML2, "DllGetClassObject"))
+        212u32 => .Some(ex(DLL_MSXML2, "DllRegisterServer"))
+        213u32 => .Some(ex(DLL_MSXML2, "DllUnregisterServer"))
+        214u32 => .Some(ex(DLL_MSXML6, "DllRegisterServer"))
+        215u32 => .Some(ex(DLL_MSXML6, "DllUnregisterServer"))
+        216u32 => .Some(ex_ord(DLL_NPMSHTML, "NP_GetEntryPoints", 1u16))
+        217u32 => .Some(ex_ord(DLL_NPMSHTML, "NP_Initialize", 2u16))
+        218u32 => .Some(ex_ord(DLL_NPMSHTML, "NP_Shutdown", 3u16))
+        219u32 => .Some(ex(DLL_OPCSERVICES, "DllCanUnloadNow"))
+        220u32 => .Some(ex(DLL_OPCSERVICES, "DllGetClassObject"))
+        221u32 => .Some(ex(DLL_OPCSERVICES, "DllRegisterServer"))
+        222u32 => .Some(ex(DLL_OPCSERVICES, "DllUnregisterServer"))
+        223u32 => .Some(ex(DLL_SCRRUN, "DLLGetDocumentation"))
+        224u32 => .Some(ex(DLL_SCRRUN, "DllCanUnloadNow"))
+        225u32 => .Some(ex(DLL_SCRRUN, "DllGetClassObject"))
+        226u32 => .Some(ex(DLL_SCRRUN, "DllRegisterServer"))
+        227u32 => .Some(ex(DLL_SCRRUN, "DllUnregisterServer"))
+        228u32 => .Some(ex(DLL_SCRRUN, "DoOpenPipeStream"))
+        _ => .None
+    }
+}
+
+priv fn entry_at(id: u32) -> Option<ExportEntry> {
+    if id < 120u32 { entry_at_lo(id) } else { entry_at_hi(id) }
+}
+
+/// Return the exported symbol name for slot `id` (`.None` if out of range).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let .Some(e) = entry_at(id) else { return .None }
+    .Some(e.name)
+}
+
+/// Return the canonical DLL key owning slot `id`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let .Some(e) = entry_at(id) else { return .None }
+    .Some(e.dll)
+}
+
+/// Return the human-readable TSV label for slot `id`.
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    export_name_by_id(id)
+}
+
+/// Return `true` iff slot `id` is an anonymous `#N`-only export (`false` for all
+/// 229 entries; `ieframe.dll!IEWinMain` is `-noname` in Wine 12 `ieframe.spec`
+/// but registered dual `.Name("IEWinMain")` + `.Ordinal(101)` matching
+/// `db/win32_apis.tsv`, `crates/win32-rt/src/misc/ieframe.rs`, and `win32-shdocvw-core`).
+pub fn is_ordinal_only(_id: u32) -> bool { false }
+
+/// Return the fixed ordinal for slot `id`, if one is declared.
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let .Some(e) = entry_at(id) else { return .None }
+    if e.ordinal == 0u16 { .None } else { .Some(e.ordinal) }
+}
+
+/// Look up slot ID by canonical (or alias) `dll` and exact symbol `name`.
+pub fn export_id_by_name(dll: str, name: str) -> Option<u32> {
+    if name.is_empty() { return .None }
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        if entry_at(id) is .Some(e) && e.dll == canon && e.name == name {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Look up slot ID by canonical (or alias) `dll` and fixed `ordinal`.
+pub fn export_id_by_ordinal(dll: str, ordinal: u16) -> Option<u32> {
+    if ordinal == 0u16 { return .None }
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        if entry_at(id) is .Some(e) && e.ordinal == ordinal && e.dll == canon {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Return the default dispatch VA for primary export slot `id`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    if id.to_u64() < EXPORT_COUNT {
+        .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+    } else {
+        .None
+    }
+}
+
+/// Decode a primary export slot ID from `va` relative to `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if delta % stride != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+/// Decode a primary export slot ID from `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode an internal COM vtable / NPAPI token (`0..VTABLE_SLOT_COUNT`) from
+/// `va` relative to `(base, stride)`.
+pub fn vtable_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if delta % stride != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= VTABLE_BASE_INDEX && idx < VTABLE_END_INDEX {
+        .Some(low_u32(idx - VTABLE_BASE_INDEX))
+    } else {
+        .None
+    }
+}
+
+/// Return `true` iff primary export `id` reads a scalar `f64` from Win64 `XMM0`.
+/// True only for `chakra.dll!JsDoubleToNumber` (`id == 41`).
+pub fn export_uses_xmm0(id: u32) -> bool {
+    id == EXPORT_ID_JS_DOUBLE_TO_NUMBER
+}
+
+/// Return `true` iff `va` (at `(DISPATCH_BASE, DISPATCH_STRIDE)`) reads `XMM0`.
+pub fn dispatch_va_uses_xmm0(va: u64) -> bool {
+    match export_id_from_va(va) {
+        .Some(id) => export_uses_xmm0(id)
+        .None => false
+    }
+}
+
+/// Return `true` iff `va` is any primary export or internal COM/NPAPI token
+/// at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+        || vtable_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// Enumerate all `VTABLE_SLOT_COUNT` internal COM vtable and NPAPI dispatch VAs
+/// at `(base, stride)` (for host JIT/AOT thunk registration).
+pub fn all_internal_dispatch_vas(base: u64, stride: u64) -> Vec<u64> {
+    if base == 0u64 || stride == 0u64 { return [] }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX, stride) else { return [] }
+    if checked_add64(base, span).is_none() { return [] }
+    let out: Vec<u64> = Vec.with_capacity(VTABLE_SLOT_COUNT)
+    for i in 0u64..VTABLE_SLOT_COUNT {
+        out.push(base + (VTABLE_BASE_INDEX + i) * stride)
+    }
+    move out
+}
+
+/// Return all exported global data symbols (empty; slot `0xAB` has `0` data exports).
+pub fn data_exports() -> Vec<DataExport> { [] }
+
+/// Return all 5 fixed-ordinal descriptors (`ieframe@101`, `ieproxy@3`, `npmshtml@1,2,3`).
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(ORDINAL_EXPORT_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        if entry_at(id) is .Some(e) && e.ordinal != 0u16 {
+            out.push(OrdinalExport {
+                dll: e.dll
+                ordinal: e.ordinal
+                name: .Some(e.name)
+                ordinal_only: false
+                id
+            })
+        }
+    }
+    move out
+}
+
+priv fn direct_concrete_target(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> Option<win32_abi_core.ExportTarget> {
+    if !reg.contains_direct(dll, key) { return .None }
+    match try reg.resolve_detailed(dll, key) {
+        .Ok(r) => {
+            if r.hops == 0u64 && (r.target is .FnPtr(_) || r.target is .DataPtr(_)) {
+                .Some(r.target)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Register all 229 primary exports (`229` `.Name` + `5` `.Ordinal` = `234`
+/// bindings on an empty `DllRegistry`) at `(base, stride)`. Atomically validates
+/// `[base, base + VTABLE_END_INDEX * stride)` before mutating `reg`, preserves
+/// existing direct 0-hop `.FnPtr`/`.DataPtr` entries (inheriting an existing
+/// `.FnPtr` VA across a dual named+ordinal pair), upgrades `.WineStub`/`.Forward`,
+/// and never registers `.Name("#N")`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(VTABLE_END_INDEX, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(e) = entry_at(id) else { continue }
+        let default_va = base + i * stride
+        let k_name = win32_abi_core.ExportKey.Name(e.name.clone())
+        let existing_name = direct_concrete_target(reg, e.dll, k_name)
+        let existing_ord: Option<win32_abi_core.ExportTarget> = if e.ordinal != 0u16 {
+            direct_concrete_target(reg, e.dll, .Ordinal(e.ordinal))
+        } else {
+            .None
+        }
+        let bind_va = match existing_name {
+            .Some(.FnPtr(v)) => v
+            _ => match existing_ord {
+                .Some(.FnPtr(v)) => v
+                _ => default_va
+            }
+        }
+        if existing_name.is_some() {
+            stats.names_skipped += 1u64
+        } else {
+            reg.register_export(e.dll, .Name(e.name), .FnPtr(bind_va))
+            stats.names_added += 1u64
+        }
+        if e.ordinal != 0u16 {
+            if existing_ord.is_some() {
+                stats.ordinals_skipped += 1u64
+            } else {
+                reg.register_export(e.dll, .Ordinal(e.ordinal), .FnPtr(bind_va))
+                stats.ordinals_added += 1u64
+            }
+        }
+    }
+    stats
+}
+
+/// Register all 229 primary exports at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}

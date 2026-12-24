@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mshtml.rs (Wine 11.23 / 12.0-rc2 dlls/mshtml/).
+// Copyright 2006-2011 Jacek Caban for CodeWeavers; Copyright 2015 Alex Henrie;
+// and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `mshtml.dll` (part 2/2): `IHTMLWindow2` and `IHTMLDocument2` vtable dispatch.
+namespace win32_t3_web_xml_2
+
+priv const MAX_DOC_WRITE_ELEMS: i64 = 1_048_576i64
+
+priv fn doc_write_impl(
+    mut st: WebXml2State,
+    doc_id: u32,
+    psa: u64,
+    newline: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let appended = ""
+    if psa != 0u64 {
+        let lb = WebXml2Host.safe_array_get_lbound(psa, 1u32)
+        if !lb.handled { return E_NOTIMPL }
+        let ub = WebXml2Host.safe_array_get_ubound(psa, 1u32)
+        if !ub.handled { return E_NOTIMPL }
+        if lb.hr == S_OK && ub.hr == S_OK && ub.value >= lb.value {
+            let .Some(scratch) = local_heap_alloc(mut st, VARIANT_SIZE, true) else {
+                return E_OUTOFMEMORY
+            }
+            let count = ub.value.to_i64() - lb.value.to_i64() + 1i64
+            let capped = if count > MAX_DOC_WRITE_ELEMS { MAX_DOC_WRITE_ELEMS } else { count }
+            for k in 0i64..capped {
+                let idx = (lb.value.to_i64() + k).to_i32()
+                variant_init(scratch)
+                let er = WebXml2Host.safe_array_get_element(psa, idx, scratch)
+                if !er.handled {
+                    let _ = local_heap_free(mut st, scratch)
+                    return E_NOTIMPL
+                }
+                if er.hr == S_OK {
+                    let vt = guest_rd_u16(scratch) ?? 0u16
+                    if vt == VT_BSTR {
+                        let b = guest_rd_u64(scratch + 8u64) ?? 0u64
+                        appended.push(read_wstr_or_empty(b))
+                    } else if vt == VT_I4 {
+                        let n = (guest_rd_u32(scratch + 8u64) ?? 0u32).cast_signed()
+                        appended.push(i64_to_str(n.to_i64()))
+                    }
+                    variant_clear_local(mut st, scratch)
+                }
+            }
+            let _ = local_heap_free(mut st, scratch)
+        }
+    }
+    if newline {
+        appended.push("\n")
+    }
+    let di = doc_id.to_u64()
+    st.html_docs[di].html_content.push(appended)
+    if extract_html_title(st.html_docs[di].html_content) is .Some(t) {
+        st.html_docs[di].title = t
+    }
+    S_OK
+}
+
+priv fn dispatch_vt_mshtml_win(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if slot >= VT_MSH_WIN_EV_PUT && slot < VT_MSH_WIN_EV_PUT + 9u32 {
+        let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+        let k = (slot - VT_MSH_WIN_EV_PUT).to_u8()
+        let sv = svar_from_raw(a.rdx)
+        st.html_docs[doc_id.to_u64()].win_events.insert(k, move sv)
+        return hr_some(S_OK)
+    }
+    if slot >= VT_MSH_WIN_EV_GET && slot < VT_MSH_WIN_EV_GET + 9u32 {
+        let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+        if a.rdx == 0u64 { return hr_some(E_POINTER) }
+        let k = (slot - VT_MSH_WIN_EV_GET).to_u8()
+        let sv = st.html_docs[doc_id.to_u64()].win_events.get_cloned(k) ?? SimpleVar.Empty
+        return hr_some(svar_write_raw(mut st, sv, a.rdx))
+    }
+    match slot {
+        200u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            variant_init(a.r8)
+            hr_some(DISP_E_MEMBERNOTFOUND)
+        }
+        201u32 => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = com_add_ref_va(mut st, a.rcx)
+            let _ = guest_wr_u64(a.rdx, a.rcx)
+            hr_some(S_OK)
+        }
+        202u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[doc_id.to_u64()].default_status = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        203u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[doc_id.to_u64()].default_status.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        204u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[doc_id.to_u64()].status = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        205u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[doc_id.to_u64()].status.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        206u32 => {
+            // setTimeout / setInterval(expr, msec, lang, ptimer)
+            let ptimer = a.arg(4u64)
+            if ptimer == 0u64 { return hr_some(E_POINTER) }
+            let id = st.next_timer_id
+            st.next_timer_id = std.u32.wrapping_add(st.next_timer_id, 1u32)
+            let _ = guest_wr_i32(ptimer, id.cast_signed())
+            hr_some(S_OK)
+        }
+        207u32 => hr_some(wr_vbool(a.r8, false))
+        208u32 => {
+            // prompt(msg, defstr, textdata)
+            if a.r9 == 0u64 { return hr_some(E_POINTER) }
+            let def = read_wstr_or_empty(a.r8)
+            hr_some(svar_write_raw(mut st, .Bstr(def), a.r9))
+        }
+        209u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(loc) = spawn_html_location(mut st, doc_id) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, loc)
+            hr_some(S_OK)
+        }
+        210u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[doc_id.to_u64()].closed = true
+            hr_some(S_OK)
+        }
+        211u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let sv = svar_from_raw(a.rdx)
+            st.html_docs[doc_id.to_u64()].opener = move sv
+            hr_some(S_OK)
+        }
+        212u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let sv = st.html_docs[doc_id.to_u64()].opener.clone()
+            hr_some(svar_write_raw(mut st, sv, a.rdx))
+        }
+        213u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[doc_id.to_u64()].window_name = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        214u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[doc_id.to_u64()].window_name.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        215u32 => {
+            // open(url, name, features, replace, out_win)
+            if resolve_kind_data(st, a.rcx, .HtmlWindow).is_none() { return hr_some(E_INVALIDARG) }
+            let out_win = a.arg(5u64)
+            if out_win == 0u64 { return hr_some(S_OK) }
+            let d = new_html_doc_data()
+            let u = read_wstr_or_empty(a.rdx)
+            if !u.is_empty() { d.url = u }
+            d.window_name = read_wstr_or_empty(a.r8)
+            let nid = low_u32(st.html_docs.len())
+            st.html_docs.push(move d)
+            let w_opt = spawn_html_window(mut st, nid)
+            html_doc_release(mut st, nid)
+            let .Some(w) = w_opt else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(out_win, w)
+            hr_some(S_OK)
+        }
+        216u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let u = read_wstr_or_empty(a.rdx)
+            let hn = parse_url_part(u, 2u32)
+            let di = doc_id.to_u64()
+            st.html_docs[di].url = u
+            if !hn.is_empty() { st.html_docs[di].domain = hn }
+            hr_some(S_OK)
+        }
+        217u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(doc) = spawn_html_doc_with_id(mut st, doc_id, 0u8) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, doc)
+            hr_some(S_OK)
+        }
+        218u32 => {
+            let arg_out = a.arg(4u64)
+            if arg_out != 0u64 { variant_init(arg_out) }
+            hr_some(E_NOTIMPL)
+        }
+        219u32 => hr_some(E_NOTIMPL)
+        220u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            hr_some(wr_vbool(a.rdx, st.html_docs[doc_id.to_u64()].closed))
+        }
+        221u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            st.html_docs[di].scroll_x = a.i32(1u64)
+            st.html_docs[di].scroll_y = a.i32(2u64)
+            hr_some(S_OK)
+        }
+        222u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            st.html_docs[di].scroll_x = std.i32.saturating_add(st.html_docs[di].scroll_x, a.i32(1u64))
+            st.html_docs[di].scroll_y = std.i32.saturating_add(st.html_docs[di].scroll_y, a.i32(2u64))
+            hr_some(S_OK)
+        }
+        223u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            st.html_docs[di].win_x = a.i32(1u64)
+            st.html_docs[di].win_y = a.i32(2u64)
+            hr_some(S_OK)
+        }
+        224u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            st.html_docs[di].win_x = std.i32.saturating_add(st.html_docs[di].win_x, a.i32(1u64))
+            st.html_docs[di].win_y = std.i32.saturating_add(st.html_docs[di].win_y, a.i32(2u64))
+            hr_some(S_OK)
+        }
+        225u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            let w = a.i32(1u64)
+            let h = a.i32(2u64)
+            st.html_docs[di].win_w = if w > 0i32 { w } else { 0i32 }
+            st.html_docs[di].win_h = if h > 0i32 { h } else { 0i32 }
+            hr_some(S_OK)
+        }
+        226u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let di = doc_id.to_u64()
+            let w = std.i32.saturating_add(st.html_docs[di].win_w, a.i32(1u64))
+            let h = std.i32.saturating_add(st.html_docs[di].win_h, a.i32(2u64))
+            st.html_docs[di].win_w = if w > 0i32 { w } else { 0i32 }
+            st.html_docs[di].win_h = if h > 0i32 { h } else { 0i32 }
+            hr_some(S_OK)
+        }
+        227u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_INVALIDARG) }
+            let sv = svar_from_raw(a.rdx)
+            st.html_docs[doc_id.to_u64()].offscreen_buffering = move sv
+            hr_some(S_OK)
+        }
+        228u32 => {
+            let .Some(doc_id) = resolve_kind_data(st, a.rcx, .HtmlWindow) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let sv = st.html_docs[doc_id.to_u64()].offscreen_buffering.clone()
+            hr_some(svar_write_raw(mut st, sv, a.rdx))
+        }
+        229u32 => {
+            if a.r9 != 0u64 { variant_init(a.r9) }
+            hr_some(S_OK)
+        }
+        230u32 => hr_some(write_bstr_out(mut st, a.rdx, "[object Window]"))
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_mshtml_win_doc(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if slot < 250u32 {
+        return dispatch_vt_mshtml_win(mut st, slot, a)
+    }
+    if slot >= VT_MSH_DOC_COL_PUT && slot < VT_MSH_DOC_COL_PUT + 5u32 {
+        let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+        let k = (slot - VT_MSH_DOC_COL_PUT).to_u8()
+        let sv = svar_from_raw(a.rdx)
+        st.html_docs[h.doc_id.to_u64()].colors.insert(k, move sv)
+        return hr_some(S_OK)
+    }
+    if slot >= VT_MSH_DOC_COL_GET && slot < VT_MSH_DOC_COL_GET + 5u32 {
+        let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+        if a.rdx == 0u64 { return hr_some(E_POINTER) }
+        let k = (slot - VT_MSH_DOC_COL_GET).to_u8()
+        let sv = st.html_docs[h.doc_id.to_u64()].colors.get_cloned(k) ?? SimpleVar.Bstr("")
+        return hr_some(svar_write_raw(mut st, sv, a.rdx))
+    }
+    if slot >= VT_MSH_DOC_EV_PUT && slot < VT_MSH_DOC_EV_PUT + 19u32 {
+        let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+        let k = (slot - VT_MSH_DOC_EV_PUT).to_u8()
+        let sv = svar_from_raw(a.rdx)
+        st.html_docs[h.doc_id.to_u64()].doc_events.insert(k, move sv)
+        return hr_some(S_OK)
+    }
+    if slot >= VT_MSH_DOC_EV_GET && slot < VT_MSH_DOC_EV_GET + 19u32 {
+        let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+        if a.rdx == 0u64 { return hr_some(E_POINTER) }
+        let k = (slot - VT_MSH_DOC_EV_GET).to_u8()
+        let sv = st.html_docs[h.doc_id.to_u64()].doc_events.get_cloned(k) ?? SimpleVar.Empty
+        return hr_some(svar_write_raw(mut st, sv, a.rdx))
+    }
+    match slot {
+        250u32 => {
+            // Script / frames / parentWindow
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(w) = spawn_html_window(mut st, h.doc_id) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, w)
+            hr_some(S_OK)
+        }
+        251u32 => {
+            // body
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(el) = spawn_html_element(mut st, "BODY", h.doc_id, true) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, el)
+            hr_some(S_OK)
+        }
+        252u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].title = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        253u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].title.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        254u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let s = read_wstr_or_empty(a.rdx)
+            let norm = if eq_ascii_ci(s, "on") {
+                "On"
+            } else if eq_ascii_ci(s, "off") {
+                "Off"
+            } else {
+                "Inherit"
+            }
+            st.html_docs[h.doc_id.to_u64()].design_mode = norm
+            hr_some(S_OK)
+        }
+        255u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].design_mode.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        256u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].ready_state.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        257u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].referrer.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        258u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(loc) = spawn_html_location(mut st, h.doc_id) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, loc)
+            hr_some(S_OK)
+        }
+        259u32 => hr_some(write_bstr_out(mut st, a.rdx, ""))
+        260u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let u = read_wstr_or_empty(a.rdx)
+            let hn = parse_url_part(u, 2u32)
+            let di = h.doc_id.to_u64()
+            st.html_docs[di].url = u
+            if !hn.is_empty() { st.html_docs[di].domain = hn }
+            hr_some(S_OK)
+        }
+        261u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].url.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        262u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].domain = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        263u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].domain.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        264u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].cookie = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        265u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].cookie.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        266u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].expando = a.i16(1u64) != 0i16
+            hr_some(S_OK)
+        }
+        267u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            hr_some(wr_vbool(a.rdx, st.html_docs[h.doc_id.to_u64()].expando))
+        }
+        268u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].charset = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        269u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].charset.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        270u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].default_charset = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        271u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let s = st.html_docs[h.doc_id.to_u64()].default_charset.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        272u32 => hr_some(write_bstr_out(mut st, a.rdx, "HTML Document"))
+        273u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let n = st.html_docs[h.doc_id.to_u64()].html_content.len()
+            hr_some(write_bstr_out(mut st, a.rdx, u64_to_str(n)))
+        }
+        274u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            let u = st.html_docs[h.doc_id.to_u64()].url.clone()
+            let proto = if u.starts_with("https:") {
+                "HyperText Transfer Protocol with Privacy"
+            } else if u.starts_with("http:") {
+                "HyperText Transfer Protocol"
+            } else if u.starts_with("file:") {
+                "File Protocol"
+            } else {
+                "Unknown Protocol"
+            }
+            hr_some(write_bstr_out(mut st, a.rdx, proto))
+        }
+        275u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            hr_some(doc_write_impl(mut st, h.doc_id, a.rdx, false))
+        }
+        276u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            hr_some(doc_write_impl(mut st, h.doc_id, a.rdx, true))
+        }
+        277u32 => {
+            // open(url, name, features, replace, out_win)
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let di = h.doc_id.to_u64()
+            st.html_docs[di].html_content = ""
+            st.html_docs[di].ready_state = "loading"
+            let out_win = a.arg(5u64)
+            if out_win != 0u64 {
+                let .Some(w) = spawn_html_window(mut st, h.doc_id) else { return hr_some(E_OUTOFMEMORY) }
+                let _ = guest_wr_u64(out_win, w)
+            }
+            hr_some(S_OK)
+        }
+        278u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].ready_state = "complete"
+            hr_some(S_OK)
+        }
+        279u32 => {
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            st.html_docs[h.doc_id.to_u64()].html_content = ""
+            hr_some(S_OK)
+        }
+        280u32 => hr_some(wr_vbool(a.r8, false))
+        281u32 => hr_some(write_bstr_out(mut st, a.r8, ""))
+        282u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            variant_init(a.r8)
+            hr_some(S_OK)
+        }
+        283u32 => {
+            let pf_ret = a.arg(4u64)
+            if pf_ret != 0u64 {
+                let _ = guest_wr_i16(pf_ret, VARIANT_FALSE)
+            }
+            hr_some(S_OK)
+        }
+        284u32 => {
+            // createElement(tag, new_elem)
+            let .Some(h) = resolve_doc_handle(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let tag = read_wstr_or_empty(a.rdx)
+            if tag.is_empty() {
+                write_null_out(a.r8)
+                return hr_some(E_INVALIDARG)
+            }
+            let .Some(el) = spawn_html_element(mut st, tag, h.doc_id, false) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, el)
+            hr_some(S_OK)
+        }
+        285u32 => {
+            // elementFromPoint(x, y, elem_hit)
+            if a.r9 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r9)
+            hr_some(S_OK)
+        }
+        286u32 => hr_some(write_bstr_out(mut st, a.rdx, "[object HTMLDocument]"))
+        287u32 => {
+            // createStyleSheet(href, index, out)
+            write_null_out(a.r9)
+            hr_some(E_NOTIMPL)
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,928 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{chakra,dispex,ieframe,ieproxy,itircl,
+// jscript,mshtml,msident,msxml2,msxml6,npmshtml,opcservices,scrrun}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/ and include/ IDLs).
+// Copyright (C) 2026 Mohamad Al-Jaf; Copyright 2010 Huw Davies;
+// Copyright 2005-2012 Jacek Caban for CodeWeavers; Copyright 2015-2018 Nikolay Sivov
+// for CodeWeavers; Copyright (C) 2012 Alistair Leslie-Hughes; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Public ABI constants, slot `0xAB` dispatch-band bounds, canonical DLL keys,
+/// HRESULT/Win32/JsRT/OPC/CTL status codes, CLSID/IID builders, interface vtable
+/// indices, deduplicated internal dispatch token IDs, and `Win64Args` for
+/// `win32_t3_web_xml_2`.
+///
+/// Defines zero top-byte handle-tag constants; all internal identifiers
+/// are dense `u16`/`u32` or `0x00`-top-byte `u64` values.
+namespace win32_t3_web_xml_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Dispatch-band reservation (Wave W5 slot 0xAB, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+/// Reserved Wave W5 slot `0xAB` synthetic dispatch VA base (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_AB00_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0xAB` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_AC00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` primary exports across all 13 DLLs (0 overlap with
+/// `win32-media-extra`, which owns `msxml6.dll!DllCanUnloadNow` and
+/// `msxml6.dll!DllGetClassObject`).
+pub const EXPORT_COUNT: u64 = 229u64
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Total fixed-ordinal bindings (`ieframe.dll` `101`, `ieproxy.dll` `3`,
+/// `npmshtml.dll` `1, 2, 3`; all 5 are dual named+ordinal sharing one VA).
+pub const ORDINAL_EXPORT_COUNT: u64 = 5u64
+/// Total `(dll, ExportKey)` registry bindings written on an empty `DllRegistry` (`229 + 5`).
+pub const TOTAL_REGISTRY_BINDINGS: u64 = 234u64
+/// Exclusive upper bound of the 229 primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// First dense slot index reserved for internal COM vtable and NPAPI tokens.
+pub const VTABLE_BASE_INDEX: u64 = 0x100u64
+/// Number of internal COM vtable and NPAPI callback tokens (`0..512`).
+pub const VTABLE_SLOT_COUNT: u64 = 512u64
+/// Exclusive upper slot index of internal dispatch tokens.
+pub const VTABLE_END_INDEX: u64 = VTABLE_BASE_INDEX + VTABLE_SLOT_COUNT
+/// Base VA of the internal COM vtable / NPAPI callback sub-band.
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+/// Exclusive upper VA of the internal COM vtable / NPAPI callback sub-band.
+pub const VTABLE_END: u64 = DISPATCH_BASE + (VTABLE_END_INDEX * DISPATCH_STRIDE)
+
+/// Primary export index of `chakra.dll!JsDoubleToNumber` (takes `f64` in `XMM0`).
+pub const EXPORT_ID_JS_DOUBLE_TO_NUMBER: u32 = 41u32
+/// Maximum Win64 argument arity across primary exports (`7`: `MatchExactGetIDsOfNames`).
+pub const MAX_EXPORT_ARITY: u64 = 7u64
+/// Maximum Win64 argument arity across internal COM vtable methods (`12`: `IActiveScriptParse64::AddScriptlet`).
+pub const MAX_VTABLE_ARITY: u64 = 12u64
+/// Offset from `rsp` to the 5th Win64 argument (`k = 0`) at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `rsp` to the 5th Win64 argument on raw callee entry (return VA at `[rsp]`).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Sealed read-only static guest page layout (16 KiB minimum).
+priv const STATIC_PAGE_MIN_BYTES: u64 = 16384u64
+priv const STATIC_OFF_EMPTY_WSTR: u64 = 0u64
+priv const STATIC_OFF_PROXY_FILE_LIST: u64 = 16u64
+priv const STATIC_OFF_IEPROXY_CLSID: u64 = 32u64
+priv const STATIC_OFF_VTABLES: u64 = 64u64
+
+// Dense 0x00-top-byte handle/ID seeds (not top-byte handle tags).
+priv const JSRT_ID_SEED: u64 = 0x0000_0000_0000_1000u64
+priv const MP_HEAP_ID_SEED: u64 = 0x0000_0000_0000_5000u64
+priv const DEFAULT_MAX_STR_LEN: u64 = 65536u64
+priv const MAX_JS_STRING_LEN: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_JS_ARRAY_LEN: u64 = 1024u64 * 1024u64
+priv const MAX_JS_EVAL_DEPTH: u32 = 128u32
+priv const MAX_OPC_INFLATE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Canonical lowercase DLL keys (matching `db/win32_apis.tsv` & `port_manifest`)
+// ---------------------------------------------------------------------------
+
+pub const DLL_CHAKRA: str = "chakra.dll"
+pub const DLL_DISPEX: str = "dispex.dll"
+pub const DLL_IEFRAME: str = "ieframe.dll"
+pub const DLL_IEPROXY: str = "ieproxy.dll"
+pub const DLL_ITIRCL: str = "itircl.dll"
+pub const DLL_JSCRIPT: str = "jscript.dll"
+pub const DLL_MSHTML: str = "mshtml.dll"
+pub const DLL_MSIDENT: str = "msident.dll"
+pub const DLL_MSXML2: str = "msxml2.dll"
+pub const DLL_MSXML6: str = "msxml6.dll"
+pub const DLL_NPMSHTML: str = "npmshtml.dll"
+pub const DLL_OPCSERVICES: str = "opcservices.dll"
+pub const DLL_SCRRUN: str = "scrrun.dll"
+
+// Per-DLL live-object / server-lock group indices (`0..9`) for `DllCanUnloadNow`.
+pub const DLL_GRP_CHAKRA: u8 = 0u8
+pub const DLL_GRP_DISPEX: u8 = 1u8
+pub const DLL_GRP_IEFRAME: u8 = 2u8
+pub const DLL_GRP_IEPROXY: u8 = 3u8
+pub const DLL_GRP_JSCRIPT: u8 = 4u8
+pub const DLL_GRP_MSHTML: u8 = 5u8
+pub const DLL_GRP_MSIDENT: u8 = 6u8
+pub const DLL_GRP_OPCSERVICES: u8 = 7u8
+pub const DLL_GRP_SCRRUN: u8 = 8u8
+priv const DLL_GRP_COUNT: u64 = 9u64
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / COM / ActiveScript / JsRT / OPC / CTL status codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_UNEXPECTED: i32 = win32_abi_core.E_UNEXPECTED
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFA    // 0x8002_0006
+pub const DISP_E_BADPARAMCOUNT: i32 = -0x7FFD_FFF2  // 0x8002_000E
+pub const SCRIPT_E_REPORTED: i32 = -0x7FFD_FEFF     // 0x8002_0101
+pub const STG_E_ACCESSDENIED: i32 = -0x7FFC_FFFB    // 0x8003_0005
+pub const OLECMDERR_E_NOTSUPPORTED: i32 = -0x7FFB_FF00 // 0x8004_0100
+
+pub const E_USER_CANCELLED: i32 = -0x7FFF_8EEE      // 0x8000_7112
+pub const E_IDENTITY_NOT_FOUND: i32 = -0x7FFF_8EEC  // 0x8000_7114
+
+pub const OPC_E_NONCONFORMING_URI: i32 = -0x7FAE_FFFF      // 0x8051_0001
+pub const OPC_E_RELATIVE_URI_REQUIRED: i32 = -0x7FAE_FFFE  // 0x8051_0002
+pub const OPC_E_RELATIONSHIP_URI_REQUIRED: i32 = -0x7FAE_FFFD // 0x8051_0003
+pub const OPC_E_PART_CANNOT_BE_DIRECTORY: i32 = -0x7FAE_FFFC  // 0x8051_0004
+pub const OPC_E_NO_SUCH_PART: i32 = -0x7FAE_FFF8           // 0x8051_0008
+pub const OPC_E_DUPLICATE_PART: i32 = -0x7FAE_FFF7         // 0x8051_0009
+pub const OPC_E_NO_SUCH_RELATIONSHIP: i32 = -0x7FAE_FFF0   // 0x8051_0010
+pub const OPC_E_DUPLICATE_RELATIONSHIP: i32 = -0x7FAE_FFEF // 0x8051_0011
+pub const OPC_E_ENUM_INVALID_POSITION: i32 = -0x7FAE_FFEA  // 0x8051_0016
+pub const OPC_E_ZIP_CORRUPTED_ARCHIVE: i32 = -0x7FAE_EFF6  // 0x8051_100A
+
+pub const CTL_E_ILLEGALFUNCTIONCALL: i32 = -0x7FF5_FFFB  // 0x800A_0005
+pub const CTL_E_FILENOTFOUND: i32 = -0x7FF5_FFCB         // 0x800A_0035
+pub const CTL_E_BADFILEMODE: i32 = -0x7FF5_FFCA          // 0x800A_0036
+pub const CTL_E_FILEALREADYEXISTS: i32 = -0x7FF5_FFC6    // 0x800A_003A
+pub const CTL_E_ENDOFFILE: i32 = -0x7FF5_FFC2            // 0x800A_003E
+pub const CTL_E_DEVICEUNAVAILABLE: i32 = -0x7FF5_FFBC    // 0x800A_0044
+pub const CTL_E_PERMISSIONDENIED: i32 = -0x7FF5_FFBA     // 0x800A_0046
+pub const CTL_E_PATHNOTFOUND: i32 = -0x7FF5_FFB4         // 0x800A_004C
+pub const CTL_E_KEY_ALREADY_EXISTS: i32 = -0x7FF5_FE37   // 0x800A_01C9
+pub const CTL_E_ELEMENT_NOT_FOUND: i32 = -0x7FF5_7FD5    // 0x800A_802B
+
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+
+// VARIANT / IDispatchEx / ActiveScript constants
+priv const VARIANT_SIZE: u64 = 24u64
+priv const VT_EMPTY: u16 = 0u16
+priv const VT_NULL: u16 = 1u16
+priv const VT_I2: u16 = 2u16
+priv const VT_I4: u16 = 3u16
+priv const VT_R4: u16 = 4u16
+priv const VT_R8: u16 = 5u16
+priv const VT_BSTR: u16 = 8u16
+priv const VT_DISPATCH: u16 = 9u16
+priv const VT_BOOL: u16 = 11u16
+priv const VT_VARIANT: u16 = 12u16
+priv const VT_UNKNOWN: u16 = 13u16
+priv const VT_UI4: u16 = 19u16
+priv const VT_I8: u16 = 20u16
+priv const VT_ARRAY: u16 = 0x2000u16
+priv const VARIANT_TRUE: i16 = -1i16
+priv const VARIANT_FALSE: i16 = 0i16
+
+pub const FDEX_NAME_CASE_SENSITIVE: u32 = 0x0000_0001u32
+pub const FDEX_NAME_ENSURE: u32 = 0x0000_0002u32
+pub const FDEX_NAME_CASE_INSENSITIVE: u32 = 0x0000_0008u32
+pub const FDEX_PROP_CAN_GET: u32 = 0x0000_0001u32
+pub const FDEX_PROP_CAN_PUT: u32 = 0x0000_0004u32
+pub const FDEX_PROP_CAN_PUT_REF: u32 = 0x0000_0010u32
+pub const FDEX_PROP_DYNAMIC_TYPE: u32 = 0x0000_0080u32
+pub const DISPID_UNKNOWN: i32 = -1i32
+pub const DISPID_STARTENUM: i32 = -1i32
+pub const DISPATCH_METHOD: u16 = 0x1u16
+pub const DISPATCH_PROPERTYGET: u16 = 0x2u16
+pub const DISPATCH_PROPERTYPUT: u16 = 0x4u16
+pub const DISPATCH_PROPERTYPUTREF: u16 = 0x8u16
+
+pub const SCRIPTSTATE_UNINITIALIZED: i32 = 0i32
+pub const SCRIPTSTATE_STARTED: i32 = 1i32
+pub const SCRIPTSTATE_CONNECTED: i32 = 2i32
+pub const SCRIPTSTATE_CLOSED: i32 = 4i32
+pub const SCRIPTSTATE_INITIALIZED: i32 = 5i32
+pub const SCRIPTTHREADSTATE_NOTINSCRIPT: i32 = 0i32
+pub const SCRIPTPROP_NAME: u32 = 0u32
+pub const SCRIPTPROP_MAJORVERSION: u32 = 1u32
+pub const SCRIPTPROP_MINORVERSION: u32 = 2u32
+pub const SCRIPTPROP_BUILDNUMBER: u32 = 3u32
+pub const SCRIPTPROP_INVOKEVERSIONING: u32 = 0x4000u32
+pub const SCRIPTTEXT_ISEXPRESSION: u32 = 0x20u32
+
+// JsRT error codes & value types (chakra.dll)
+pub const JS_NO_ERROR: u32 = 0u32
+pub const JS_ERROR_INVALID_ARGUMENT: u32 = 0x10001u32
+pub const JS_ERROR_NULL_ARGUMENT: u32 = 0x10002u32
+pub const JS_ERROR_NO_CURRENT_CONTEXT: u32 = 0x10003u32
+pub const JS_ERROR_NOT_IMPLEMENTED: u32 = 0x10005u32
+pub const JS_ERROR_IN_DISABLED_STATE: u32 = 0x10009u32
+pub const JS_ERROR_ARGUMENT_NOT_OBJECT: u32 = 0x1000Cu32
+pub const JS_ERROR_PROPERTY_NOT_SYMBOL: u32 = 0x1000Fu32
+pub const JS_ERROR_PROPERTY_NOT_STRING: u32 = 0x10010u32
+pub const JS_ERROR_SCRIPT_EXCEPTION: u32 = 0x30001u32
+pub const JS_ERROR_SCRIPT_COMPILE: u32 = 0x30002u32
+pub const JS_ERROR_FATAL: u32 = 0x40001u32
+
+pub const JS_UNDEFINED: i32 = 0i32
+pub const JS_NULL: i32 = 1i32
+pub const JS_NUMBER: i32 = 2i32
+pub const JS_STRING: i32 = 3i32
+pub const JS_BOOLEAN: i32 = 4i32
+pub const JS_OBJECT: i32 = 5i32
+pub const JS_FUNCTION: i32 = 6i32
+pub const JS_ERROR: i32 = 7i32
+pub const JS_ARRAY: i32 = 8i32
+pub const JS_SYMBOL: i32 = 9i32
+pub const JS_ARRAY_BUFFER: i32 = 10i32
+pub const JS_TYPED_ARRAY: i32 = 11i32
+pub const JS_DATA_VIEW: i32 = 12i32
+
+// ieframe / mshtml / opcservices / scrrun constants
+priv const READYSTATE_UNINITIALIZED: i32 = 0i32
+priv const READYSTATE_COMPLETE: i32 = 4i32
+priv const SESSION_QUERY: u32 = 0u32
+priv const SESSION_INCREMENT: u32 = 1u32
+priv const SESSION_DECREMENT: u32 = 2u32
+priv const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+priv const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+priv const NPERR_NO_ERROR: i16 = 0i16
+priv const NPERR_INVALID_FUNCTABLE_ERROR: i16 = 2i16
+priv const NP_PLUGIN_FUNCS_SIZE: u64 = 136u64
+
+priv const OPC_COMPRESSION_NONE: i32 = -1i32
+priv const OPC_COMPRESSION_NORMAL: i32 = 0i32
+priv const OPC_STREAM_IO_READ: u32 = 1u32
+priv const OPC_STREAM_IO_WRITE: u32 = 2u32
+priv const OPC_URI_TARGET_MODE_INTERNAL: u32 = 0u32
+priv const URI_PROPERTY_ABSOLUTE_URI: u32 = 0u32
+priv const URI_PROPERTY_DISPLAY_URI: u32 = 2u32
+priv const URI_PROPERTY_EXTENSION: u32 = 4u32
+priv const URI_PROPERTY_PATH: u32 = 8u32
+priv const URI_PROPERTY_PATH_AND_QUERY: u32 = 9u32
+priv const URI_PROPERTY_RAW_URI: u32 = 11u32
+priv const STATSTG_SIZE: u64 = 80u64
+
+priv const IOMODE_FOR_READING: i32 = 1i32
+priv const IOMODE_FOR_WRITING: i32 = 2i32
+priv const IOMODE_FOR_APPENDING: i32 = 8i32
+priv const COMPARE_BINARY: i32 = 0i32
+priv const COMPARE_TEXT: i32 = 1i32
+priv const SPECIAL_WINDOWS_FOLDER: i32 = 0i32
+priv const SPECIAL_SYSTEM_FOLDER: i32 = 1i32
+priv const SPECIAL_TEMP_FOLDER: i32 = 2i32
+priv const DRIVE_FIXED: i32 = 2i32
+priv const FILE_ATTR_READONLY: i32 = 1i32
+priv const FILE_ATTR_DIRECTORY: i32 = 16i32
+priv const FILE_ATTR_ARCHIVE: i32 = 32i32
+
+// ---------------------------------------------------------------------------
+// 128-bit Windows GUIDs (mixed-endian wire layout via `port_bytes.Guid`)
+// ---------------------------------------------------------------------------
+
+priv fn mk_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn iid_iunknown() -> port_bytes.Guid { mk_guid(0x0000_0000u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_iclass_factory() -> port_bytes.Guid { mk_guid(0x0000_0001u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_idispatch() -> port_bytes.Guid { mk_guid(0x0002_0400u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_ienum_variant() -> port_bytes.Guid { mk_guid(0x0002_0404u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_ipersist() -> port_bytes.Guid { mk_guid(0x0000_010Cu32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_ipersist_stream_init() -> port_bytes.Guid { mk_guid(0x7FD5_2380u32, 0x4E07u16, 0x101Bu16, [0xAEu8, 0x2Du8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Eu8, 0xC7u8, 0x13u8]) }
+priv fn iid_iseq_stream() -> port_bytes.Guid { mk_guid(0x0C73_3A30u32, 0x2A1Cu16, 0x11CEu16, [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8]) }
+priv fn iid_istream() -> port_bytes.Guid { mk_guid(0x0000_000Cu32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_ips_factory_buffer() -> port_bytes.Guid { mk_guid(0xD5F5_69D0u32, 0x593Bu16, 0x101Au16, [0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8]) }
+priv fn iid_iobject_safety() -> port_bytes.Guid { mk_guid(0xCB5B_DC81u32, 0x93C1u16, 0x11CFu16, [0x8Fu8, 0x20u8, 0x00u8, 0x80u8, 0x5Fu8, 0x2Cu8, 0xD0u8, 0x64u8]) }
+
+priv fn clsid_ieproxy_ps() -> port_bytes.Guid { mk_guid(0xA4A1_A128u32, 0x768Fu16, 0x41E0u16, [0xBFu8, 0x75u8, 0xE4u8, 0xFDu8, 0xDDu8, 0x70u8, 0x1Cu8, 0xBAu8]) }
+priv fn clsid_user_ident_mgr() -> port_bytes.Guid { mk_guid(0xA9AE_6C91u32, 0x1D1Bu16, 0x11D2u16, [0xB2u8, 0x1Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x57u8, 0xFAu8]) }
+priv fn iid_ienum_user_ident() -> port_bytes.Guid { mk_guid(0xA9AE_6C8Fu32, 0x1D1Bu16, 0x11D2u16, [0xB2u8, 0x1Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x57u8, 0xFAu8]) }
+priv fn iid_iuser_ident_mgr() -> port_bytes.Guid { mk_guid(0xA9AE_6C90u32, 0x1D1Bu16, 0x11D2u16, [0xB2u8, 0x1Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0xA3u8, 0x57u8, 0xFAu8]) }
+priv fn iid_idispatch_ex() -> port_bytes.Guid { mk_guid(0xA6EF_9860u32, 0xC720u16, 0x11D0u16, [0x93u8, 0x37u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Du8, 0xCAu8, 0xA9u8]) }
+
+priv fn clsid_jscript() -> port_bytes.Guid { mk_guid(0xF414_C260u32, 0x6AC0u16, 0x11CFu16, [0xB6u8, 0xD1u8, 0x00u8, 0xAAu8, 0x00u8, 0xBBu8, 0xBBu8, 0x58u8]) }
+priv fn clsid_jscript_author() -> port_bytes.Guid { mk_guid(0xF414_C261u32, 0x6AC0u16, 0x11CFu16, [0xB6u8, 0xD1u8, 0x00u8, 0xAAu8, 0x00u8, 0xBBu8, 0xBBu8, 0x58u8]) }
+priv fn clsid_jscript_encode() -> port_bytes.Guid { mk_guid(0xF414_C262u32, 0x6AC0u16, 0x11CFu16, [0xB6u8, 0xD1u8, 0x00u8, 0xAAu8, 0x00u8, 0xBBu8, 0xBBu8, 0x58u8]) }
+priv fn clsid_jscript9() -> port_bytes.Guid { mk_guid(0x16D5_1579u32, 0xA30Bu16, 0x4C8Bu16, [0xA2u8, 0x76u8, 0x0Fu8, 0xF4u8, 0xDCu8, 0x41u8, 0xE7u8, 0x55u8]) }
+priv fn clsid_chakra_edge() -> port_bytes.Guid { mk_guid(0x1B7C_D997u32, 0xE5FFu16, 0x4932u16, [0xA7u8, 0xA6u8, 0x2Au8, 0x9Eu8, 0x63u8, 0x6Du8, 0xA3u8, 0x85u8]) }
+priv fn iid_iactive_script() -> port_bytes.Guid { mk_guid(0xBB1A_2AE1u32, 0xA4F9u16, 0x11CFu16, [0x8Fu8, 0x20u8, 0x00u8, 0x80u8, 0x5Fu8, 0x2Cu8, 0xD0u8, 0x64u8]) }
+priv fn iid_iactive_script_parse64() -> port_bytes.Guid { mk_guid(0xC7EF_7658u32, 0xE1EEu16, 0x480Eu16, [0x97u8, 0xEAu8, 0xD5u8, 0x2Cu8, 0xB4u8, 0xD7u8, 0x6Du8, 0x17u8]) }
+priv fn iid_iactive_script_prop() -> port_bytes.Guid { mk_guid(0x4954_E0D0u32, 0xFBC7u16, 0x11D1u16, [0x84u8, 0x10u8, 0x00u8, 0x60u8, 0x08u8, 0xC3u8, 0xFBu8, 0xFCu8]) }
+
+priv fn clsid_web_browser() -> port_bytes.Guid { mk_guid(0x8856_F961u32, 0x340Au16, 0x11D0u16, [0xA9u8, 0x6Bu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD7u8, 0x05u8, 0xA2u8]) }
+priv fn clsid_web_browser_v1() -> port_bytes.Guid { mk_guid(0xEAB2_2AC3u32, 0x30C1u16, 0x11CFu16, [0xA7u8, 0xEBu8, 0x00u8, 0x00u8, 0xC0u8, 0x5Bu8, 0xAEu8, 0x0Bu8]) }
+priv fn clsid_ie() -> port_bytes.Guid { mk_guid(0x0002_DF01u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn clsid_ie_medium() -> port_bytes.Guid { mk_guid(0xD5E8_041Du32, 0x920Fu16, 0x45E9u16, [0xB8u8, 0xFBu8, 0xB1u8, 0xDEu8, 0xB8u8, 0x2Cu8, 0x6Eu8, 0x5Eu8]) }
+priv fn clsid_url_history() -> port_bytes.Guid { mk_guid(0x3C37_4A40u32, 0xBAE4u16, 0x11CFu16, [0xBFu8, 0x7Du8, 0x00u8, 0xAAu8, 0x00u8, 0x69u8, 0x46u8, 0xEEu8]) }
+priv fn clsid_internet_shortcut() -> port_bytes.Guid { mk_guid(0xFBF2_3B40u32, 0xE3F0u16, 0x101Bu16, [0x84u8, 0x88u8, 0x00u8, 0xAAu8, 0x00u8, 0x3Eu8, 0x56u8, 0xF8u8]) }
+priv fn iid_iweb_browser() -> port_bytes.Guid { mk_guid(0xEAB2_2AC1u32, 0x30C1u16, 0x11CFu16, [0xA7u8, 0xEBu8, 0x00u8, 0x00u8, 0xC0u8, 0x5Bu8, 0xAEu8, 0x0Bu8]) }
+priv fn iid_iweb_browser_app() -> port_bytes.Guid { mk_guid(0x0002_DF05u32, 0x0000u16, 0x0000u16, [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]) }
+priv fn iid_iweb_browser2() -> port_bytes.Guid { mk_guid(0xD30C_1661u32, 0xCDAFu16, 0x11D0u16, [0x8Au8, 0x3Eu8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC9u8, 0xE2u8, 0x6Eu8]) }
+priv fn iid_iurl_history_stg() -> port_bytes.Guid { mk_guid(0x3C37_4A41u32, 0xBAE4u16, 0x11CFu16, [0xBFu8, 0x7Du8, 0x00u8, 0xAAu8, 0x00u8, 0x69u8, 0x46u8, 0xEEu8]) }
+priv fn iid_iurl_history_stg2() -> port_bytes.Guid { mk_guid(0xAFA0_DC11u32, 0xC313u16, 0x11D0u16, [0x83u8, 0x1Au8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD5u8, 0xAEu8, 0x38u8]) }
+priv fn iid_iurl_locator_w() -> port_bytes.Guid { mk_guid(0xCABB_0DA0u32, 0xDA57u16, 0x11CFu16, [0x99u8, 0x74u8, 0x00u8, 0x20u8, 0xAFu8, 0xD7u8, 0x97u8, 0x62u8]) }
+
+priv fn clsid_html_doc() -> port_bytes.Guid { mk_guid(0x2533_6920u32, 0x03F9u16, 0x11CFu16, [0x8Fu8, 0xD0u8, 0x00u8, 0xAAu8, 0x00u8, 0x68u8, 0x6Fu8, 0x13u8]) }
+priv fn clsid_html_plugin_doc() -> port_bytes.Guid { mk_guid(0x2533_6921u32, 0x03F9u16, 0x11CFu16, [0x8Fu8, 0xD0u8, 0x00u8, 0xAAu8, 0x00u8, 0x68u8, 0x6Fu8, 0x13u8]) }
+priv fn clsid_mhtml_doc() -> port_bytes.Guid { mk_guid(0x3050_F3D9u32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_hta_doc() -> port_bytes.Guid { mk_guid(0x3050_F5C8u32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_html_load_opts() -> port_bytes.Guid { mk_guid(0x1884_5040u32, 0x0FA5u16, 0x11D1u16, [0xBAu8, 0x19u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x12u8, 0xD0u8]) }
+priv fn clsid_about_proto() -> port_bytes.Guid { mk_guid(0x3050_F406u32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_js_proto() -> port_bytes.Guid { mk_guid(0x3050_F3B2u32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_mailto_proto() -> port_bytes.Guid { mk_guid(0x3050_F3DAu32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_res_proto() -> port_bytes.Guid { mk_guid(0x3050_F3BCu32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn clsid_sysimage_proto() -> port_bytes.Guid { mk_guid(0x76E6_7A63u32, 0x06E9u16, 0x11D2u16, [0xA8u8, 0x40u8, 0x00u8, 0x60u8, 0x08u8, 0x05u8, 0x93u8, 0x82u8]) }
+priv fn iid_ihtml_doc() -> port_bytes.Guid { mk_guid(0x626F_C520u32, 0xA41Eu16, 0x11CFu16, [0xA7u8, 0x31u8, 0x00u8, 0xA0u8, 0xC9u8, 0x08u8, 0x26u8, 0x37u8]) }
+priv fn iid_ihtml_doc2() -> port_bytes.Guid { mk_guid(0x332C_4425u32, 0x26CBu16, 0x11D0u16, [0xB4u8, 0x83u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x01u8, 0x19u8]) }
+priv fn iid_ihtml_frames2() -> port_bytes.Guid { mk_guid(0x332C_4426u32, 0x26CBu16, 0x11D0u16, [0xB4u8, 0x83u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x01u8, 0x19u8]) }
+priv fn iid_ihtml_win2() -> port_bytes.Guid { mk_guid(0x332C_4427u32, 0x26CBu16, 0x11D0u16, [0xB4u8, 0x83u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x01u8, 0x19u8]) }
+priv fn iid_ihtml_loc() -> port_bytes.Guid { mk_guid(0x163B_B1E0u32, 0x6E00u16, 0x11CFu16, [0x83u8, 0x7Au8, 0x48u8, 0xDCu8, 0x04u8, 0xC1u8, 0x00u8, 0x00u8]) }
+priv fn iid_ihtml_elem() -> port_bytes.Guid { mk_guid(0x3050_F1FFu32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn iid_ihtml_elem_col() -> port_bytes.Guid { mk_guid(0x3050_F21Fu32, 0x98B5u16, 0x11CFu16, [0xBBu8, 0x82u8, 0x00u8, 0xAAu8, 0x00u8, 0xBDu8, 0xCEu8, 0x0Bu8]) }
+priv fn iid_ihtml_load_opts() -> port_bytes.Guid { mk_guid(0xA71A_0808u32, 0x0F88u16, 0x11D1u16, [0xBAu8, 0x19u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x12u8, 0xD0u8]) }
+priv fn iid_ioption_array() -> port_bytes.Guid { mk_guid(0x22B6_D492u32, 0x0F88u16, 0x11D1u16, [0xBAu8, 0x19u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xD9u8, 0x12u8, 0xD0u8]) }
+
+priv fn clsid_opc_factory() -> port_bytes.Guid { mk_guid(0x6B2D_6BA0u32, 0x9F3Eu16, 0x4F27u16, [0x92u8, 0x0Bu8, 0x31u8, 0x3Cu8, 0xC4u8, 0x26u8, 0xA3u8, 0x9Eu8]) }
+priv fn iid_iopc_factory() -> port_bytes.Guid { mk_guid(0x6D0B_4446u32, 0xCD73u16, 0x4AB3u16, [0x94u8, 0xF4u8, 0x8Cu8, 0xCDu8, 0xF6u8, 0x11u8, 0x61u8, 0x54u8]) }
+priv fn iid_iuri() -> port_bytes.Guid { mk_guid(0xA39E_E748u32, 0x6A27u16, 0x4817u16, [0xA6u8, 0xF2u8, 0x13u8, 0x91u8, 0x4Bu8, 0xEFu8, 0x58u8, 0x90u8]) }
+priv fn iid_iopc_uri() -> port_bytes.Guid { mk_guid(0xBC9C_1B9Bu32, 0xD62Cu16, 0x49EBu16, [0xAEu8, 0xF0u8, 0x3Bu8, 0x4Eu8, 0x0Bu8, 0x28u8, 0xEBu8, 0xEDu8]) }
+priv fn iid_iopc_part_uri() -> port_bytes.Guid { mk_guid(0x7D3B_ABE7u32, 0x88B2u16, 0x46BAu16, [0x85u8, 0xCBu8, 0x42u8, 0x03u8, 0xCBu8, 0x01u8, 0x6Cu8, 0x87u8]) }
+priv fn iid_iopc_package() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x70u8]) }
+priv fn iid_iopc_part() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x71u8]) }
+priv fn iid_iopc_rel() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x72u8]) }
+priv fn iid_iopc_part_set() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x73u8]) }
+priv fn iid_iopc_rel_set() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x74u8]) }
+priv fn iid_iopc_part_enum() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x75u8]) }
+priv fn iid_iopc_rel_enum() -> port_bytes.Guid { mk_guid(0x4219_5949u32, 0x3B79u16, 0x4FC8u16, [0x89u8, 0xC6u8, 0xFCu8, 0x7Fu8, 0xB9u8, 0x79u8, 0xEEu8, 0x76u8]) }
+
+priv fn clsid_fso() -> port_bytes.Guid { mk_guid(0x0D43_FE01u32, 0xF093u16, 0x11CFu16, [0x89u8, 0x40u8, 0x00u8, 0xA0u8, 0xC9u8, 0x05u8, 0x42u8, 0x28u8]) }
+priv fn clsid_dictionary() -> port_bytes.Guid { mk_guid(0xEE09_B103u32, 0x97E0u16, 0x11CFu16, [0x97u8, 0x8Fu8, 0x00u8, 0xA0u8, 0x24u8, 0x63u8, 0xE0u8, 0x6Fu8]) }
+priv fn iid_idictionary() -> port_bytes.Guid { mk_guid(0x42C6_42C1u32, 0x97E1u16, 0x11CFu16, [0x97u8, 0x8Fu8, 0x00u8, 0xA0u8, 0x24u8, 0x63u8, 0xE0u8, 0x6Fu8]) }
+priv fn iid_idrive() -> port_bytes.Guid { mk_guid(0xC7C3_F5A0u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_idrive_col() -> port_bytes.Guid { mk_guid(0xC7C3_F5A1u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifolder() -> port_bytes.Guid { mk_guid(0xC7C3_F5A2u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifolder_col() -> port_bytes.Guid { mk_guid(0xC7C3_F5A3u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifile() -> port_bytes.Guid { mk_guid(0xC7C3_F5A4u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifile_col() -> port_bytes.Guid { mk_guid(0xC7C3_F5A5u32, 0x88A3u16, 0x11D0u16, [0xABu8, 0xCBu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifilesystem() -> port_bytes.Guid { mk_guid(0x0AB5_A3D0u32, 0xE5B6u16, 0x11D0u16, [0xABu8, 0xF5u8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0xFFu8, 0xC0u8]) }
+priv fn iid_ifilesystem3() -> port_bytes.Guid { mk_guid(0x2A0B_9D10u32, 0x4B87u16, 0x11D3u16, [0xA9u8, 0x7Au8, 0x00u8, 0x10u8, 0x4Bu8, 0x36u8, 0x5Cu8, 0x9Fu8]) }
+priv fn iid_itext_stream() -> port_bytes.Guid { mk_guid(0x53BA_D8C1u32, 0xE718u16, 0x11CFu16, [0x89u8, 0x3Du8, 0x00u8, 0xA0u8, 0xC9u8, 0x05u8, 0x42u8, 0x28u8]) }
+
+// ---------------------------------------------------------------------------
+// Static interface vtable indices (`0..36`)
+// ---------------------------------------------------------------------------
+
+priv const IFACE_CF: u64 = 0u64
+priv const IFACE_PS_FAC: u64 = 1u64
+priv const IFACE_OBJ_SAFETY: u64 = 2u64
+priv const IFACE_DISP_EX: u64 = 3u64
+priv const IFACE_MSID_ENUM: u64 = 4u64
+priv const IFACE_MSID_MGR: u64 = 5u64
+priv const IFACE_ACT_SCRIPT: u64 = 6u64
+priv const IFACE_ACT_SCRIPT_PARSE: u64 = 7u64
+priv const IFACE_ACT_SCRIPT_PROP: u64 = 8u64
+priv const IFACE_WEB_BROWSER2: u64 = 9u64
+priv const IFACE_URL_HISTORY: u64 = 10u64
+priv const IFACE_SHORTCUT: u64 = 11u64
+priv const IFACE_HTML_LOC: u64 = 12u64
+priv const IFACE_HTML_ELEM: u64 = 13u64
+priv const IFACE_HTML_ELEM_COL: u64 = 14u64
+priv const IFACE_HTML_WIN2: u64 = 15u64
+priv const IFACE_HTML_DOC2: u64 = 16u64
+priv const IFACE_PERSIST_STREAM_INIT: u64 = 17u64
+priv const IFACE_HTML_LOAD_OPTS: u64 = 18u64
+priv const IFACE_OPC_URI: u64 = 19u64
+priv const IFACE_OPC_STREAM: u64 = 20u64
+priv const IFACE_OPC_REL: u64 = 21u64
+priv const IFACE_OPC_REL_ENUM: u64 = 22u64
+priv const IFACE_OPC_REL_SET: u64 = 23u64
+priv const IFACE_OPC_PART: u64 = 24u64
+priv const IFACE_OPC_PART_ENUM: u64 = 25u64
+priv const IFACE_OPC_PART_SET: u64 = 26u64
+priv const IFACE_OPC_PKG: u64 = 27u64
+priv const IFACE_OPC_FAC: u64 = 28u64
+priv const IFACE_ENUM_VAR: u64 = 29u64
+priv const IFACE_DICT: u64 = 30u64
+priv const IFACE_TEXT_STREAM: u64 = 31u64
+priv const IFACE_DRIVE: u64 = 32u64
+priv const IFACE_DRIVE_COL: u64 = 33u64
+priv const IFACE_FOLDER_COL: u64 = 34u64
+priv const IFACE_FILE_COL: u64 = 35u64
+priv const IFACE_FOLDER: u64 = 36u64
+priv const IFACE_FILE: u64 = 37u64
+priv const IFACE_FS3: u64 = 38u64
+priv const IFACE_COUNT: u64 = 39u64
+
+// ---------------------------------------------------------------------------
+// Deduplicated internal COM vtable & NPAPI callback token IDs (`0..512`)
+// ---------------------------------------------------------------------------
+
+// Common (0..16)
+priv const VT_QI: u32 = 0u32
+priv const VT_ADD_REF: u32 = 1u32
+priv const VT_RELEASE: u32 = 2u32
+priv const VT_CF_CREATE: u32 = 3u32
+priv const VT_CF_LOCK: u32 = 4u32
+priv const VT_DISP_GET_TIC: u32 = 5u32
+priv const VT_DISP_GET_TI: u32 = 6u32
+priv const VT_DISP_GET_IDS_NONE: u32 = 7u32
+priv const VT_DISP_INVOKE_NONE: u32 = 8u32
+priv const VT_PS_CREATE_PROXY: u32 = 9u32
+priv const VT_PS_CREATE_STUB: u32 = 10u32
+priv const VT_SAFETY_GET: u32 = 11u32
+priv const VT_SAFETY_SET: u32 = 12u32
+
+// dispex (16..26) & msident (26..36) & ActiveScript (36..54)
+priv const VT_DEX_GET_IDS: u32 = 16u32
+priv const VT_DEX_INVOKE: u32 = 17u32
+priv const VT_DEX_GET_DISP_ID: u32 = 18u32
+priv const VT_DEX_INVOKE_EX: u32 = 19u32
+priv const VT_DEX_DEL_NAME: u32 = 20u32
+priv const VT_DEX_DEL_ID: u32 = 21u32
+priv const VT_DEX_GET_PROPS: u32 = 22u32
+priv const VT_DEX_GET_NAME: u32 = 23u32
+priv const VT_DEX_GET_NEXT: u32 = 24u32
+priv const VT_DEX_GET_NS_PARENT: u32 = 25u32
+
+priv const VT_MSID_E_NEXT: u32 = 26u32
+priv const VT_MSID_E_SKIP: u32 = 27u32
+priv const VT_MSID_E_RESET: u32 = 28u32
+priv const VT_MSID_E_CLONE: u32 = 29u32
+priv const VT_MSID_E_COUNT: u32 = 30u32
+priv const VT_MSID_M_ENUM: u32 = 31u32
+priv const VT_MSID_M_MANAGE: u32 = 32u32
+priv const VT_MSID_M_LOGON: u32 = 33u32
+priv const VT_MSID_M_LOGOFF: u32 = 34u32
+priv const VT_MSID_M_BY_COOKIE: u32 = 35u32
+
+priv const VT_AS_SET_SITE: u32 = 36u32
+priv const VT_AS_GET_SITE: u32 = 37u32
+priv const VT_AS_SET_STATE: u32 = 38u32
+priv const VT_AS_GET_STATE: u32 = 39u32
+priv const VT_AS_CLOSE: u32 = 40u32
+priv const VT_AS_ADD_ITEM: u32 = 41u32
+priv const VT_AS_ADD_TYPELIB: u32 = 42u32
+priv const VT_AS_GET_DISP: u32 = 43u32
+priv const VT_AS_GET_CUR_TID: u32 = 44u32
+priv const VT_AS_GET_TID: u32 = 45u32
+priv const VT_AS_GET_THR_STATE: u32 = 46u32
+priv const VT_AS_INTERRUPT: u32 = 47u32
+priv const VT_AS_CLONE: u32 = 48u32
+priv const VT_ASP_INIT_NEW: u32 = 49u32
+priv const VT_ASP_ADD_SCRIPTLET: u32 = 50u32
+priv const VT_ASP_PARSE: u32 = 51u32
+priv const VT_ASPR_GET: u32 = 52u32
+priv const VT_ASPR_SET: u32 = 53u32
+
+// ieframe (64..144)
+priv const VT_WB_BASE: u32 = 64u32
+// IWebBrowser2 slots 7..=70 mapped directly to 64 + (slot - 7) -> 64..128 (64 slots!)
+priv const VT_HIST_ADD: u32 = 128u32
+priv const VT_HIST_DEL: u32 = 129u32
+priv const VT_HIST_QUERY: u32 = 130u32
+priv const VT_HIST_BIND: u32 = 131u32
+priv const VT_HIST_ENUM: u32 = 132u32
+priv const VT_HIST_ADD_NOTIFY: u32 = 133u32
+priv const VT_HIST_CLEAR: u32 = 134u32
+priv const VT_SC_SET_URL: u32 = 135u32
+priv const VT_SC_GET_URL: u32 = 136u32
+priv const VT_SC_INVOKE: u32 = 137u32
+
+// mshtml (144..340) + NPAPI (340..344)
+priv const VT_MSH_LOC_PUT_HREF: u32 = 144u32
+priv const VT_MSH_LOC_GET_HREF: u32 = 145u32
+priv const VT_MSH_LOC_PUT_NOOP: u32 = 146u32
+priv const VT_MSH_LOC_PART_BASE: u32 = 147u32 // 147..154: proto,host,hostname,port,path,search,hash
+priv const VT_MSH_LOC_RELOAD: u32 = 154u32
+
+priv const VT_MSH_EL_SET_ATTR: u32 = 155u32
+priv const VT_MSH_EL_GET_ATTR: u32 = 156u32
+priv const VT_MSH_EL_REM_ATTR: u32 = 157u32
+priv const VT_MSH_EL_PUT_CLASS: u32 = 158u32
+priv const VT_MSH_EL_GET_CLASS: u32 = 159u32
+priv const VT_MSH_EL_PUT_ID: u32 = 160u32
+priv const VT_MSH_EL_GET_ID: u32 = 161u32
+priv const VT_MSH_EL_GET_TAG: u32 = 162u32
+priv const VT_MSH_NULL_OBJ: u32 = 163u32
+priv const VT_MSH_PUT_VAR_NOOP: u32 = 164u32
+priv const VT_MSH_GET_VAR_EMPTY: u32 = 165u32
+priv const VT_MSH_EL_GET_DOC: u32 = 166u32
+priv const VT_MSH_EL_PUT_TITLE: u32 = 167u32
+priv const VT_MSH_EL_GET_TITLE: u32 = 168u32
+priv const VT_MSH_EL_PUT_LANGUAGE: u32 = 169u32
+priv const VT_MSH_EL_GET_LANGUAGE: u32 = 170u32
+priv const VT_MSH_EL_CONTAINS: u32 = 171u32
+priv const VT_MSH_ZERO_I32: u32 = 172u32
+priv const VT_MSH_EL_PUT_LANG: u32 = 173u32
+priv const VT_MSH_EL_GET_LANG: u32 = 174u32
+priv const VT_MSH_EL_PUT_IHTML: u32 = 175u32
+priv const VT_MSH_EL_GET_IHTML: u32 = 176u32
+priv const VT_MSH_EL_PUT_ITEXT: u32 = 177u32
+priv const VT_MSH_EL_GET_ITEXT: u32 = 178u32
+priv const VT_MSH_EL_GET_OHTML: u32 = 179u32
+priv const VT_MSH_EL_INS_ADJ: u32 = 180u32
+priv const VT_MSH_EL_IS_TEDIT: u32 = 181u32
+priv const VT_MSH_NOOP: u32 = 182u32
+priv const VT_MSH_EL_TO_STR: u32 = 183u32
+priv const VT_MSH_GET_COL: u32 = 184u32
+
+priv const VT_MSH_COL_TO_STR: u32 = 185u32
+priv const VT_MSH_COL_PUT_LEN: u32 = 186u32
+priv const VT_MSH_COL_NEW_ENUM: u32 = 187u32
+priv const VT_MSH_COL_ITEM: u32 = 188u32
+priv const VT_MSH_COL_TAGS: u32 = 189u32
+
+priv const VT_MSH_PS_CLSID: u32 = 190u32
+priv const VT_MSH_PS_DIRTY: u32 = 191u32
+priv const VT_MSH_PS_SIZE_MAX: u32 = 192u32
+priv const VT_MSH_PS_INIT_NEW: u32 = 193u32
+priv const VT_MSH_LO_QUERY: u32 = 194u32
+priv const VT_MSH_LO_SET: u32 = 195u32
+priv const VT_MSH_LO_SET_CP: u32 = 196u32
+
+// IHTMLWindow2 (200..248)
+priv const VT_MSH_WIN_FRAMES_ITEM: u32 = 200u32
+priv const VT_MSH_WIN_SELF: u32 = 201u32
+priv const VT_MSH_WIN_PUT_DSTAT: u32 = 202u32
+priv const VT_MSH_WIN_GET_DSTAT: u32 = 203u32
+priv const VT_MSH_WIN_PUT_STAT: u32 = 204u32
+priv const VT_MSH_WIN_GET_STAT: u32 = 205u32
+priv const VT_MSH_WIN_SET_TIMER: u32 = 206u32
+priv const VT_MSH_WIN_CONFIRM: u32 = 207u32
+priv const VT_MSH_WIN_PROMPT: u32 = 208u32
+priv const VT_MSH_WIN_GET_LOC: u32 = 209u32
+priv const VT_MSH_WIN_CLOSE: u32 = 210u32
+priv const VT_MSH_WIN_PUT_OPENER: u32 = 211u32
+priv const VT_MSH_WIN_GET_OPENER: u32 = 212u32
+priv const VT_MSH_WIN_PUT_NAME: u32 = 213u32
+priv const VT_MSH_WIN_GET_NAME: u32 = 214u32
+priv const VT_MSH_WIN_OPEN: u32 = 215u32
+priv const VT_MSH_WIN_NAVIGATE: u32 = 216u32
+priv const VT_MSH_WIN_GET_DOC: u32 = 217u32
+priv const VT_MSH_WIN_SHOW_MODAL: u32 = 218u32
+priv const VT_MSH_WIN_SHOW_HELP: u32 = 219u32
+priv const VT_MSH_WIN_GET_CLOSED: u32 = 220u32
+priv const VT_MSH_WIN_SCROLL_TO: u32 = 221u32
+priv const VT_MSH_WIN_SCROLL_BY: u32 = 222u32
+priv const VT_MSH_WIN_MOVE_TO: u32 = 223u32
+priv const VT_MSH_WIN_MOVE_BY: u32 = 224u32
+priv const VT_MSH_WIN_RESIZE_TO: u32 = 225u32
+priv const VT_MSH_WIN_RESIZE_BY: u32 = 226u32
+priv const VT_MSH_WIN_PUT_OFFSCR: u32 = 227u32
+priv const VT_MSH_WIN_GET_OFFSCR: u32 = 228u32
+priv const VT_MSH_WIN_EXEC_SCRIPT: u32 = 229u32
+priv const VT_MSH_WIN_TO_STR: u32 = 230u32
+// 9 window event pairs: put = 232 + i, get = 241 + i (i in 0..9)
+priv const VT_MSH_WIN_EV_PUT: u32 = 232u32
+priv const VT_MSH_WIN_EV_GET: u32 = 241u32
+
+// IHTMLDocument2 (250..336)
+priv const VT_MSH_DOC_GET_SCRIPT: u32 = 250u32
+priv const VT_MSH_DOC_GET_BODY: u32 = 251u32
+priv const VT_MSH_DOC_PUT_TITLE: u32 = 252u32
+priv const VT_MSH_DOC_GET_TITLE: u32 = 253u32
+priv const VT_MSH_DOC_PUT_DMODE: u32 = 254u32
+priv const VT_MSH_DOC_GET_DMODE: u32 = 255u32
+priv const VT_MSH_DOC_GET_READY: u32 = 256u32
+priv const VT_MSH_DOC_GET_REFERRER: u32 = 257u32
+priv const VT_MSH_DOC_GET_LOC: u32 = 258u32
+priv const VT_MSH_DOC_EMPTY_BSTR: u32 = 259u32
+priv const VT_MSH_DOC_PUT_URL: u32 = 260u32
+priv const VT_MSH_DOC_GET_URL: u32 = 261u32
+priv const VT_MSH_DOC_PUT_DOMAIN: u32 = 262u32
+priv const VT_MSH_DOC_GET_DOMAIN: u32 = 263u32
+priv const VT_MSH_DOC_PUT_COOKIE: u32 = 264u32
+priv const VT_MSH_DOC_GET_COOKIE: u32 = 265u32
+priv const VT_MSH_DOC_PUT_EXPANDO: u32 = 266u32
+priv const VT_MSH_DOC_GET_EXPANDO: u32 = 267u32
+priv const VT_MSH_DOC_PUT_CHARSET: u32 = 268u32
+priv const VT_MSH_DOC_GET_CHARSET: u32 = 269u32
+priv const VT_MSH_DOC_PUT_DCHARSET: u32 = 270u32
+priv const VT_MSH_DOC_GET_DCHARSET: u32 = 271u32
+priv const VT_MSH_DOC_GET_MIME: u32 = 272u32
+priv const VT_MSH_DOC_GET_FSIZE: u32 = 273u32
+priv const VT_MSH_DOC_GET_PROTO: u32 = 274u32
+priv const VT_MSH_DOC_WRITE: u32 = 275u32
+priv const VT_MSH_DOC_WRITELN: u32 = 276u32
+priv const VT_MSH_DOC_OPEN: u32 = 277u32
+priv const VT_MSH_DOC_CLOSE: u32 = 278u32
+priv const VT_MSH_DOC_CLEAR: u32 = 279u32
+priv const VT_MSH_DOC_QCMD_BOOL: u32 = 280u32
+priv const VT_MSH_DOC_QCMD_TEXT: u32 = 281u32
+priv const VT_MSH_DOC_QCMD_VAL: u32 = 282u32
+priv const VT_MSH_DOC_EXEC_CMD: u32 = 283u32
+priv const VT_MSH_DOC_CREATE_EL: u32 = 284u32
+priv const VT_MSH_DOC_EL_AT_PT: u32 = 285u32
+priv const VT_MSH_DOC_TO_STR: u32 = 286u32
+priv const VT_MSH_DOC_CREATE_SS: u32 = 287u32
+// 5 doc color pairs: put = 288 + i, get = 293 + i (i in 0..5)
+priv const VT_MSH_DOC_COL_PUT: u32 = 288u32
+priv const VT_MSH_DOC_COL_GET: u32 = 293u32
+// 19 doc event pairs: put = 298 + i, get = 317 + i (i in 0..19)
+priv const VT_MSH_DOC_EV_PUT: u32 = 298u32
+priv const VT_MSH_DOC_EV_GET: u32 = 317u32
+
+// NPAPI callbacks (340..344)
+priv const VT_NPP_NOOP_ERR: u32 = 340u32
+priv const VT_NPP_NOOP_VOID: u32 = 341u32
+priv const VT_NPP_WRITE_READY: u32 = 342u32
+priv const VT_NPP_WRITE: u32 = 343u32
+
+// opcservices (344..408)
+priv const VT_OPC_URI_PROP_BSTR: u32 = 344u32
+priv const VT_OPC_URI_PROP_LEN: u32 = 345u32
+priv const VT_OPC_URI_PROP_DW: u32 = 346u32
+priv const VT_OPC_URI_HAS_PROP: u32 = 347u32
+priv const VT_OPC_URI_PATH_PROP: u32 = 348u32
+priv const VT_OPC_URI_EMPTY_PROP: u32 = 349u32
+priv const VT_OPC_URI_EXT: u32 = 350u32
+priv const VT_OPC_URI_ZERO_DW: u32 = 351u32
+priv const VT_OPC_URI_PROPS: u32 = 352u32
+priv const VT_OPC_URI_IS_EQ: u32 = 353u32
+priv const VT_OPC_URI_GET_RELS: u32 = 354u32
+priv const VT_OPC_URI_GET_REL: u32 = 355u32
+priv const VT_OPC_URI_COMBINE: u32 = 356u32
+priv const VT_OPC_URI_COMPARE: u32 = 357u32
+priv const VT_OPC_URI_GET_SRC: u32 = 358u32
+priv const VT_OPC_URI_IS_RELS: u32 = 359u32
+priv const VT_OPC_STM_READ: u32 = 360u32
+priv const VT_OPC_STM_WRITE: u32 = 361u32
+priv const VT_OPC_STM_SEEK: u32 = 362u32
+priv const VT_OPC_STM_SET_SIZE: u32 = 363u32
+priv const VT_OPC_STM_COPY_TO: u32 = 364u32
+priv const VT_OPC_STM_COMMIT: u32 = 365u32
+priv const VT_OPC_STM_REVERT: u32 = 366u32
+priv const VT_OPC_STM_LOCK: u32 = 367u32
+priv const VT_OPC_STM_STAT: u32 = 368u32
+priv const VT_OPC_STM_CLONE: u32 = 369u32
+priv const VT_OPC_REL_ID: u32 = 370u32
+priv const VT_OPC_REL_TYPE: u32 = 371u32
+priv const VT_OPC_REL_SRC: u32 = 372u32
+priv const VT_OPC_REL_TGT: u32 = 373u32
+priv const VT_OPC_REL_MODE: u32 = 374u32
+priv const VT_OPC_ENUM_NEXT: u32 = 375u32
+priv const VT_OPC_ENUM_PREV: u32 = 376u32
+priv const VT_OPC_ENUM_CUR: u32 = 377u32
+priv const VT_OPC_ENUM_CLONE: u32 = 378u32
+priv const VT_OPC_RSET_GET: u32 = 379u32
+priv const VT_OPC_RSET_CREATE: u32 = 380u32
+priv const VT_OPC_RSET_DEL: u32 = 381u32
+priv const VT_OPC_RSET_EXISTS: u32 = 382u32
+priv const VT_OPC_RSET_ENUM: u32 = 383u32
+priv const VT_OPC_RSET_ENUM_TYPE: u32 = 384u32
+priv const VT_OPC_RSET_STREAM: u32 = 385u32
+priv const VT_OPC_PART_RELS: u32 = 386u32
+priv const VT_OPC_PART_STREAM: u32 = 387u32
+priv const VT_OPC_PART_NAME: u32 = 388u32
+priv const VT_OPC_PART_CTYPE: u32 = 389u32
+priv const VT_OPC_PART_COMP: u32 = 390u32
+priv const VT_OPC_PSET_GET: u32 = 391u32
+priv const VT_OPC_PSET_CREATE: u32 = 392u32
+priv const VT_OPC_PSET_DEL: u32 = 393u32
+priv const VT_OPC_PSET_EXISTS: u32 = 394u32
+priv const VT_OPC_PSET_ENUM: u32 = 395u32
+priv const VT_OPC_PKG_PARTS: u32 = 396u32
+priv const VT_OPC_PKG_RELS: u32 = 397u32
+priv const VT_OPC_FAC_ROOT_URI: u32 = 398u32
+priv const VT_OPC_FAC_PART_URI: u32 = 399u32
+priv const VT_OPC_FAC_FILE_STM: u32 = 400u32
+priv const VT_OPC_FAC_CREATE_PKG: u32 = 401u32
+priv const VT_OPC_FAC_READ_PKG: u32 = 402u32
+priv const VT_OPC_FAC_WRITE_PKG: u32 = 403u32
+priv const VT_OPC_FAC_DSIG: u32 = 404u32
+
+// scrrun (408..512)
+priv const VT_SCR_EV_NEXT: u32 = 408u32
+priv const VT_SCR_EV_SKIP: u32 = 409u32
+priv const VT_SCR_EV_RESET: u32 = 410u32
+priv const VT_SCR_EV_CLONE: u32 = 411u32
+priv const VT_SCR_DICT_PUT: u32 = 412u32
+priv const VT_SCR_DICT_GET: u32 = 413u32
+priv const VT_SCR_DICT_ADD: u32 = 414u32
+priv const VT_SCR_DICT_COUNT: u32 = 415u32
+priv const VT_SCR_DICT_EXISTS: u32 = 416u32
+priv const VT_SCR_DICT_ITEMS: u32 = 417u32
+priv const VT_SCR_DICT_PUT_KEY: u32 = 418u32
+priv const VT_SCR_DICT_KEYS: u32 = 419u32
+priv const VT_SCR_DICT_REMOVE: u32 = 420u32
+priv const VT_SCR_DICT_REMOVE_ALL: u32 = 421u32
+priv const VT_SCR_DICT_PUT_CMP: u32 = 422u32
+priv const VT_SCR_DICT_GET_CMP: u32 = 423u32
+priv const VT_SCR_DICT_ENUM: u32 = 424u32
+priv const VT_SCR_DICT_HASH: u32 = 425u32
+priv const VT_SCR_TS_LINE: u32 = 426u32
+priv const VT_SCR_TS_COL: u32 = 427u32
+priv const VT_SCR_TS_AT_EOS: u32 = 428u32
+priv const VT_SCR_TS_AT_EOL: u32 = 429u32
+priv const VT_SCR_TS_READ: u32 = 430u32
+priv const VT_SCR_TS_READ_LINE: u32 = 431u32
+priv const VT_SCR_TS_READ_ALL: u32 = 432u32
+priv const VT_SCR_TS_WRITE: u32 = 433u32
+priv const VT_SCR_TS_WRITE_LINE: u32 = 434u32
+priv const VT_SCR_TS_WRITE_BLANK: u32 = 435u32
+priv const VT_SCR_TS_SKIP: u32 = 436u32
+priv const VT_SCR_TS_SKIP_LINE: u32 = 437u32
+priv const VT_SCR_TS_CLOSE: u32 = 438u32
+priv const VT_SCR_DRV_PATH: u32 = 439u32
+priv const VT_SCR_DRV_LETTER: u32 = 440u32
+priv const VT_SCR_DRV_SHARE: u32 = 441u32
+priv const VT_SCR_DRV_TYPE: u32 = 442u32
+priv const VT_SCR_DRV_ROOT: u32 = 443u32
+priv const VT_SCR_DRV_SPACE: u32 = 444u32
+priv const VT_SCR_DRV_GET_VOL: u32 = 445u32
+priv const VT_SCR_DRV_PUT_VOL: u32 = 446u32
+priv const VT_SCR_DRV_FS: u32 = 447u32
+priv const VT_SCR_DRV_SERIAL: u32 = 448u32
+priv const VT_SCR_DRV_READY: u32 = 449u32
+priv const VT_SCR_COL_ITEM: u32 = 450u32
+priv const VT_SCR_COL_ENUM: u32 = 451u32
+priv const VT_SCR_COL_COUNT: u32 = 452u32
+priv const VT_SCR_FCOL_ADD: u32 = 453u32
+priv const VT_SCR_ITEM_PATH: u32 = 454u32
+priv const VT_SCR_ITEM_GET_NAME: u32 = 455u32
+priv const VT_SCR_ITEM_PUT_NAME: u32 = 456u32
+priv const VT_SCR_ITEM_DRIVE: u32 = 457u32
+priv const VT_SCR_ITEM_PARENT: u32 = 458u32
+priv const VT_SCR_ITEM_GET_ATTRS: u32 = 459u32
+priv const VT_SCR_ITEM_PUT_ATTRS: u32 = 460u32
+priv const VT_SCR_ITEM_DATE: u32 = 461u32
+priv const VT_SCR_ITEM_TYPE: u32 = 462u32
+priv const VT_SCR_ITEM_DEL: u32 = 463u32
+priv const VT_SCR_ITEM_COPY: u32 = 464u32
+priv const VT_SCR_ITEM_MOVE: u32 = 465u32
+priv const VT_SCR_ITEM_SIZE: u32 = 466u32
+priv const VT_SCR_FLD_IS_ROOT: u32 = 467u32
+priv const VT_SCR_FLD_SUBFOLDERS: u32 = 468u32
+priv const VT_SCR_FLD_FILES: u32 = 469u32
+priv const VT_SCR_FLD_CREATE_TS: u32 = 470u32
+priv const VT_SCR_FL_OPEN_TS: u32 = 471u32
+// IFileSystem3 slots 7..=33 mapped to 472 + (slot - 7) -> 472..499 (27 slots!)
+priv const VT_SCR_FS_BASE: u32 = 472u32
+
+// ---------------------------------------------------------------------------
+// ABI descriptors, errors, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub names_added: u64 = 0u64
+    pub names_skipped: u64 = 0u64
+    pub ordinals_added: u64 = 0u64
+    pub ordinals_skipped: u64 = 0u64
+}
+
+/// Descriptor for an exported global data symbol (none in slot `0xAB`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a fixed-ordinal export in slot `0xAB`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: Option<str>
+    pub ordinal_only: bool
+    pub id: u32
+}
+
+/// Win64 call argument frame (56 bytes, `Copy`).
+///
+/// Arguments `0..=3` arrive in `rcx..r9`; arguments `4 + k` (`k >= 0`) reside at
+/// `[stack_args_va + k * 8]`. Exactly one export in slot `0xAB`
+/// (`chakra.dll!JsDoubleToNumber`, id `41`) reads its first parameter (`f64`)
+/// from the low 64 bits of Win64 `XMM0` (`xmm0`). Zero exports or COM methods
+/// return values in `XMM0`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20 + k * 8]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0: 0u64, xmm1: 0u64 }
+}
+
+/// Construct `Win64Args` for a `HostCall` frame carrying low-64-bit `xmm0` and `xmm1`.
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0, xmm1 }
+}
+
+/// Construct `Win64Args` for raw callee entry (`5th arg = [rsp + 0x28 + k * 8]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0: 0u64, xmm1: 0u64 }
+}
+
+/// Construct `Win64Args` for raw callee entry carrying low-64-bit `xmm0` and `xmm1`.
+pub fn Win64Args.from_callee_entry_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va, xmm0, xmm1 }
+}
+
+/// Construct `Win64Args` from a Win64 `Context` (`HostCall` stack offset `0x20`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        ctx.xmm(0u64).low,
+        ctx.xmm(1u64).low,
+    )
+}
+
+/// Return a copy of `a` with `xmm0` set to IEEE-754 `f64` bit pattern `bits`.
+pub fn Win64Args.with_xmm0(a: Win64Args, bits: u64) -> Win64Args {
+    Win64Args {
+        rcx: a.rcx
+        rdx: a.rdx
+        r8: a.r8
+        r9: a.r9
+        stack_args_va: a.stack_args_va
+        xmm0: bits
+        xmm1: a.xmm1
+    }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16(low_u16(a.arg(index)))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}

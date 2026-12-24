@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `WebXml2Host` service contract and fail-closed `.Unavailable`
+// default layer for `win32_t3_web_xml_2` (slot 0xAB).
+
+/// Optional host bridge wired by `port-runner` (or test layers) so
+/// `win32_t3_web_xml_2` stays a strict `caps: []` leaf with zero circular
+/// dependencies on sibling `win32-*` packages.
+///
+/// The default `WebXml2Host.Unavailable` layer fails closed without faking
+/// success.
+namespace win32_t3_web_xml_2
+
+/// Result of an optional host call returning an `HRESULT`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHresult {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+}
+
+/// Result of an optional host call returning `(HRESULT, i32)`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostHresultI32 {
+    pub handled: bool = false
+    pub hr: i32 = E_NOTIMPL
+    pub value: i32 = 0i32
+}
+
+/// Result of `WebXml2Host.reg_create_key_ex_w`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRegResult {
+    pub handled: bool = false
+    pub win32_err: u32 = ERROR_NOT_SUPPORTED
+    pub hkey: u64 = 0u64
+}
+
+/// Metadata snapshot returned by `WebXml2Host.fs_stat`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFsStat {
+    pub handled: bool = false
+    pub exists: bool = false
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub readonly: bool = false
+    pub size: u64 = 0u64
+}
+
+/// Single directory entry returned by `WebXml2Host.fs_read_dir`.
+@derive(Default, Eq, Show)
+pub struct HostFsDirEntry {
+    pub name: str = ""
+    pub is_dir: bool = false
+    pub is_file: bool = false
+    pub size: u64 = 0u64
+}
+
+/// Outcome of a host VFS operation carrying no payload.
+/// `err_kind`: 0 = ok, 1 = not_found, 2 = already_exists, 3 = permission_denied, 4 = other.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFsStatus {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+}
+
+/// Outcome of reading a file or opening/reading bytes from the host VFS.
+@derive(Default, Eq, Show)
+pub struct HostFsBytes {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+    pub bytes: Vec<u8> = []
+}
+
+/// Outcome of `WebXml2Host.fs_open_file` (`opcservices` `CreateStreamOnFile`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostFsOpen {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+    pub handle: u64 = 0u64
+}
+
+/// Outcome of `WebXml2Host.fs_file_seek`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFsSeek {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+    pub pos: u64 = 0u64
+}
+
+/// Outcome of `WebXml2Host.fs_file_len`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFsLen {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+    pub len: u64 = 0u64
+}
+
+/// Outcome of `WebXml2Host.fs_read_dir`.
+@derive(Default, Eq, Show)
+pub struct HostFsDir {
+    pub handled: bool = false
+    pub err_kind: u8 = 0u8
+    pub entries: Vec<HostFsDirEntry> = []
+}
+
+/// Decoupled host bridge for `win32_t3_web_xml_2`.
+///
+/// Re-entrancy note: `call_guest8` may invoke arbitrary guest COM methods or
+/// JsRT callbacks while `dispatch_va_with_host` holds `mut st`. Hosts wrapping
+/// `WebXml2State` in a non-reentrant mutex must release/swap around calls.
+pub service WebXml2Host default WebXml2Host.Unavailable {
+    // Guest memory probing & Win64 callback invocation (up to 8 args).
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>>
+    fn is_unregistered_host_text(addr: u64) -> Option<bool>
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // Current Win32 thread ID (used to key per-thread JsRT current context
+    // without allocating any TLS slot, and `IActiveScript::GetCurrentScriptThreadID`).
+    fn current_tid() -> u32
+
+    // Optional process heap, `ole32` CoTaskMem, and `oleaut32` BSTR sharing.
+    // Return `.None` when unavailable so the package uses its owned `GuestHeap`
+    // fallback; return `.Some(0)` to signal genuine host OOM.
+    fn heap_alloc(size: u64, zero: bool) -> Option<u64>
+    fn heap_realloc(ptr: u64, size: u64, zero: bool) -> Option<u64>
+    fn heap_free(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64>
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string(text: str) -> Option<u64>
+    fn sys_free_string(bstr: u64) -> bool
+
+    // `oleaut32` SAFEARRAY & VARIANT interop (strictly fail-closed when unhandled).
+    fn safe_array_get_lbound(psa: u64, dim: u32) -> HostHresultI32
+    fn safe_array_get_ubound(psa: u64, dim: u32) -> HostHresultI32
+    fn safe_array_get_element(psa: u64, idx: i32, out_va: u64) -> HostHresult
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> Option<u64>
+    fn safe_array_put_element(psa: u64, idx: i32, elem_va: u64) -> HostHresult
+    fn safe_array_destroy(psa: u64) -> HostHresult
+    fn variant_clear(var_va: u64) -> HostHresult
+
+    // `msxml2.dll` / `msxml6.dll` forwarding hooks to `msxml3.dll` (slot 0xAA).
+    fn msxml3_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> HostHresult
+    fn msxml3_dll_can_unload_now() -> HostHresult
+    fn msxml3_dll_register_server() -> HostHresult
+    fn msxml3_dll_unregister_server() -> HostHresult
+
+    // `ieframe.dll!IEGetWriteableHKCU` registry hook (`advapi32!RegCreateKeyExW`).
+    fn reg_create_key_ex_w(hkey: u64, subkey: str, access: u32) -> HostRegResult
+
+    // Confined virtual-filesystem hooks (`scrrun.dll` FSO & `opcservices.dll` file streams).
+    // All paths are Windows-style strings (e.g. `C:\dir\file.txt`).
+    fn fs_cwd() -> Option<str>
+    fn fs_absolute(win_path: str) -> Option<str>
+    fn fs_list_drive_letters() -> Option<Vec<u8>>
+    fn fs_stat(win_path: str) -> HostFsStat
+    fn fs_read_all(win_path: str) -> HostFsBytes
+    fn fs_write_all(win_path: str, data: [u8], append: bool) -> HostFsStatus
+    fn fs_read_dir(win_path: str) -> HostFsDir
+    fn fs_create_dir(win_path: str, recursive: bool) -> HostFsStatus
+    fn fs_remove_file(win_path: str) -> HostFsStatus
+    fn fs_remove_dir_all(win_path: str) -> HostFsStatus
+    fn fs_rename(src_win: str, dst_win: str) -> HostFsStatus
+    fn fs_copy_file(src_win: str, dst_win: str) -> HostFsStatus
+
+    // Streaming file handles for `opcservices.dll!IOpcFactory::CreateStreamOnFile`.
+    // `write_mode`: `false` = read-only open; `true` = create/truncate read-write.
+    fn fs_open_file(win_path: str, write_mode: bool) -> HostFsOpen
+    fn fs_close_file(handle: u64)
+    fn fs_file_read(handle: u64, max_bytes: u32) -> HostFsBytes
+    fn fs_file_write(handle: u64, data: [u8]) -> HostFsStatus
+    fn fs_file_seek(handle: u64, offset: i64, origin: u32) -> HostFsSeek
+    fn fs_file_set_len(handle: u64, new_len: u64) -> HostFsStatus
+    fn fs_file_flush(handle: u64) -> HostFsStatus
+    fn fs_file_len(handle: u64) -> HostFsLen
+}
+
+/// Fail-closed default `WebXml2Host` layer used by `dispatch_va` / `destroy`.
+pub layer WebXml2Host.Unavailable: WebXml2Host {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+    fn current_tid() -> u32 { 0u32 }
+    fn heap_alloc(_s: u64, _z: bool) -> Option<u64> { .None }
+    fn heap_realloc(_p: u64, _s: u64, _z: bool) -> Option<u64> { .None }
+    fn heap_free(_p: u64) -> bool { false }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> Option<u64> { .None }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn safe_array_get_lbound(_p: u64, _d: u32) -> HostHresultI32 { HostHresultI32.default() }
+    fn safe_array_get_ubound(_p: u64, _d: u32) -> HostHresultI32 { HostHresultI32.default() }
+    fn safe_array_get_element(_p: u64, _i: i32, _o: u64) -> HostHresult { HostHresult.default() }
+    fn safe_array_create_vector(_vt: u16, _lb: i32, _c: u32) -> Option<u64> { .None }
+    fn safe_array_put_element(_p: u64, _i: i32, _e: u64) -> HostHresult { HostHresult.default() }
+    fn safe_array_destroy(_p: u64) -> HostHresult { HostHresult.default() }
+    fn variant_clear(_v: u64) -> HostHresult { HostHresult.default() }
+    fn msxml3_dll_get_class_object(_c: u64, _i: u64, _p: u64) -> HostHresult {
+        HostHresult { handled: false, hr: CLASS_E_CLASSNOTAVAILABLE }
+    }
+    fn msxml3_dll_can_unload_now() -> HostHresult {
+        HostHresult { handled: false, hr: S_FALSE }
+    }
+    fn msxml3_dll_register_server() -> HostHresult { HostHresult.default() }
+    fn msxml3_dll_unregister_server() -> HostHresult { HostHresult.default() }
+    fn reg_create_key_ex_w(_h: u64, _s: str, _a: u32) -> HostRegResult { HostRegResult.default() }
+    fn fs_cwd() -> Option<str> { .None }
+    fn fs_absolute(_p: str) -> Option<str> { .None }
+    fn fs_list_drive_letters() -> Option<Vec<u8>> { .None }
+    fn fs_stat(_p: str) -> HostFsStat { HostFsStat.default() }
+    fn fs_read_all(_p: str) -> HostFsBytes { HostFsBytes.default() }
+    fn fs_write_all(_p: str, _d: [u8], _a: bool) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_read_dir(_p: str) -> HostFsDir { HostFsDir.default() }
+    fn fs_create_dir(_p: str, _r: bool) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_remove_file(_p: str) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_remove_dir_all(_p: str) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_rename(_s: str, _d: str) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_copy_file(_s: str, _d: str) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_open_file(_p: str, _w: bool) -> HostFsOpen { HostFsOpen.default() }
+    fn fs_close_file(_h: u64) {}
+    fn fs_file_read(_h: u64, _m: u32) -> HostFsBytes { HostFsBytes.default() }
+    fn fs_file_write(_h: u64, _d: [u8]) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_file_seek(_h: u64, _o: i64, _orig: u32) -> HostFsSeek { HostFsSeek.default() }
+    fn fs_file_set_len(_h: u64, _n: u64) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_file_flush(_h: u64) -> HostFsStatus { HostFsStatus.default() }
+    fn fs_file_len(_h: u64) -> HostFsLen { HostFsLen.default() }
+}

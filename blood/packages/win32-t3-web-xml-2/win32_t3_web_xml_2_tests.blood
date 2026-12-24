@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for `win32_t3_web_xml_2` (Wave W5 slot `0xAB`): dispatch-band and
+// registry contract (229 exports, 5 dual ordinals, 0 overlap with
+// `win32-media-extra`), fail-closed `WebXml2Host.Unavailable`, and coverage
+// across all 13 DLLs including `XMM0` `JsDoubleToNumber`, unaligned pointers,
+// per-TID JsRT isolation, NPAPI 136-byte layout, raw DEFLATE ZIP round-trip,
+// and mock host `SafeArray` / registry / `msxml3` / VFS hooks.
+// Derived from crates/win32-rt/src/misc/{chakra,dispex,ieframe,ieproxy,itircl,
+// jscript,mshtml,msident,msxml2,msxml6,npmshtml,opcservices,scrrun}.rs (Wine 11.23 / 12.0-rc2).
+// Copyright (C) 2026 Mohamad Al-Jaf; Copyright 2010 Huw Davies;
+// Copyright 2005-2012 Jacek Caban for CodeWeavers; Copyright 2015-2018 Nikolay Sivov
+// for CodeWeavers; Copyright (C) 2012 Alistair Leslie-Hughes; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+namespace win32_t3_web_xml_2
+
+priv const CFG_TID: u64 = 0x00u64
+priv const CFG_CALL_CNT: u64 = 0x04u64
+priv const CFG_CALL_FN: u64 = 0x08u64
+priv const CFG_CALL_A1: u64 = 0x10u64
+priv const CFG_CALL_A3: u64 = 0x18u64
+priv const CFG_CALL_RET: u64 = 0x20u64
+priv const CFG_SA_BSTR0: u64 = 0x28u64
+priv const CFG_SA_PUT_CNT: u64 = 0x30u64
+priv const CFG_SA_LAST_VT: u64 = 0x34u64
+priv const CFG_MSXML_CNT: u64 = 0x38u64
+priv const CFG_FILE_OPEN: u64 = 0x3Cu64
+priv const CFG_FILE_CLOSED: u64 = 0x40u64
+priv const CFG_FILE_POS: u64 = 0x44u64
+priv const CFG_FILE_LEN: u64 = 0x48u64
+priv const CFG_FILE_DATA: u64 = 0x100u64
+priv const CFG_TXT_EXISTS: u64 = 0x4Cu64
+priv const CFG_TXT_LEN: u64 = 0x50u64
+priv const CFG_TXT_DATA: u64 = 0x400u64
+
+priv fn c_r32(cfg: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(cfg + off)).ok() ?? 0u32
+}
+
+priv fn c_w32(cfg: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u32(cfg + off, v)).is_ok()
+}
+
+priv fn c_r64(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(cfg + off)).ok() ?? 0u64
+}
+
+priv fn c_w64(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u64(cfg + off, v)).is_ok()
+}
+
+priv fn c_r8(cfg: u64, off: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(cfg + off)).ok() ?? 0u8
+}
+
+priv fn c_w8(cfg: u64, off: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u8(cfg + off, v)).is_ok()
+}
+
+priv layer MockWebXml2Host(cfg: u64): WebXml2Host needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .Some(.None) }
+    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
+    fn call_guest8(
+        fn_va: u64, _a0: u64, a1: u64, _a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        c_w32(cfg, CFG_CALL_CNT, c_r32(cfg, CFG_CALL_CNT) + 1u32)
+        c_w64(cfg, CFG_CALL_FN, fn_va)
+        c_w64(cfg, CFG_CALL_A1, a1)
+        c_w64(cfg, CFG_CALL_A3, a3)
+        .Some(c_r64(cfg, CFG_CALL_RET))
+    }
+    fn current_tid() -> u32 { c_r32(cfg, CFG_TID) }
+    fn heap_alloc(_s: u64, _z: bool) -> Option<u64> { .None }
+    fn heap_realloc(_p: u64, _s: u64, _z: bool) -> Option<u64> { .None }
+    fn heap_free(_p: u64) -> bool { false }
+    fn co_task_mem_alloc(_b: u64) -> Option<u64> { .None }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> Option<u64> { .None }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn safe_array_get_lbound(psa: u64, dim: u32) -> HostHresultI32 {
+        if psa == 0x2000u64 && dim == 1u32 {
+            return HostHresultI32 { handled: true, hr: S_OK, value: 0i32 }
+        }
+        HostHresultI32.default()
+    }
+    fn safe_array_get_ubound(psa: u64, dim: u32) -> HostHresultI32 {
+        if psa == 0x2000u64 && dim == 1u32 {
+            return HostHresultI32 { handled: true, hr: S_OK, value: 1i32 }
+        }
+        HostHresultI32.default()
+    }
+    fn safe_array_get_element(psa: u64, idx: i32, out_va: u64) -> HostHresult {
+        if psa != 0x2000u64 { return HostHresult.default() }
+        if idx == 0i32 {
+            let _ = (try port_guest_mem.wr_u16(out_va, VT_BSTR)).is_ok()
+            c_w64(out_va, 8u64, c_r64(cfg, CFG_SA_BSTR0))
+            return HostHresult { handled: true, hr: S_OK }
+        }
+        if idx == 1i32 {
+            let _ = (try port_guest_mem.wr_u16(out_va, VT_I4)).is_ok()
+            c_w32(out_va, 8u64, 42u32)
+            return HostHresult { handled: true, hr: S_OK }
+        }
+        HostHresult { handled: true, hr: E_INVALIDARG }
+    }
+    fn safe_array_create_vector(vt: u16, _lb: i32, _c: u32) -> Option<u64> {
+        c_w32(cfg, CFG_SA_LAST_VT, vt.to_u32())
+        c_w32(cfg, CFG_SA_PUT_CNT, 0u32)
+        .Some(0x3000u64)
+    }
+    fn safe_array_put_element(psa: u64, _idx: i32, _elem_va: u64) -> HostHresult {
+        if psa != 0x3000u64 { return HostHresult.default() }
+        c_w32(cfg, CFG_SA_PUT_CNT, c_r32(cfg, CFG_SA_PUT_CNT) + 1u32)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn safe_array_destroy(_psa: u64) -> HostHresult { HostHresult { handled: true, hr: S_OK } }
+    fn variant_clear(_v: u64) -> HostHresult { HostHresult { handled: true, hr: S_OK } }
+    fn msxml3_dll_get_class_object(_c: u64, _i: u64, ppv: u64) -> HostHresult {
+        c_w32(cfg, CFG_MSXML_CNT, c_r32(cfg, CFG_MSXML_CNT) + 1u32)
+        if ppv != 0u64 { c_w64(ppv, 0u64, 0xCAFEu64) }
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn msxml3_dll_can_unload_now() -> HostHresult {
+        c_w32(cfg, CFG_MSXML_CNT, c_r32(cfg, CFG_MSXML_CNT) + 1u32)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn msxml3_dll_register_server() -> HostHresult {
+        c_w32(cfg, CFG_MSXML_CNT, c_r32(cfg, CFG_MSXML_CNT) + 1u32)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn msxml3_dll_unregister_server() -> HostHresult {
+        c_w32(cfg, CFG_MSXML_CNT, c_r32(cfg, CFG_MSXML_CNT) + 1u32)
+        HostHresult { handled: true, hr: S_OK }
+    }
+    fn reg_create_key_ex_w(_h: u64, _s: str, _a: u32) -> HostRegResult {
+        HostRegResult { handled: true, win32_err: 0u32, hkey: 0x0000_0000_0000_BEEFu64 }
+    }
+    fn fs_cwd() -> Option<str> { .Some("C:\\Work") }
+    fn fs_absolute(win_path: str) -> Option<str> {
+        if win_path.contains(":") { .Some(win_path.clone()) } else { .Some("C:\\Work\\$win_path") }
+    }
+    fn fs_list_drive_letters() -> Option<Vec<u8>> { .Some([0x64u8, 0x43u8]) }
+    fn fs_stat(win_path: str) -> HostFsStat {
+        if eq_ascii_ci(win_path, "C:\\Work") || eq_ascii_ci(win_path, "C:\\") {
+            return HostFsStat { handled: true, exists: true, is_file: false, is_dir: true, readonly: false, size: 0u64 }
+        }
+        if eq_ascii_ci(win_path, "C:\\Work\\note.txt") && c_r32(cfg, CFG_TXT_EXISTS) != 0u32 {
+            let sz = c_r32(cfg, CFG_TXT_LEN).to_u64()
+            return HostFsStat { handled: true, exists: true, is_file: true, is_dir: false, readonly: false, size: sz }
+        }
+        HostFsStat { handled: true, exists: false, is_file: false, is_dir: false, readonly: false, size: 0u64 }
+    }
+    fn fs_read_all(win_path: str) -> HostFsBytes {
+        if eq_ascii_ci(win_path, "C:\\Work\\note.txt") && c_r32(cfg, CFG_TXT_EXISTS) != 0u32 {
+            let n = c_r32(cfg, CFG_TXT_LEN).to_u64()
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { out.push(c_r8(cfg, CFG_TXT_DATA + i)) }
+            return HostFsBytes { handled: true, err_kind: 0u8, bytes: move out }
+        }
+        HostFsBytes { handled: true, err_kind: 1u8, bytes: [] }
+    }
+    fn fs_write_all(win_path: str, data: [u8], append: bool) -> HostFsStatus {
+        if !eq_ascii_ci(win_path, "C:\\Work\\note.txt") {
+            return HostFsStatus { handled: true, err_kind: 4u8 }
+        }
+        let base = if append { c_r32(cfg, CFG_TXT_LEN).to_u64() } else { 0u64 }
+        let take = min64(data.len(), 512u64 - min64(base, 512u64))
+        for i in 0u64..take { c_w8(cfg, CFG_TXT_DATA + base + i, data[i]) }
+        c_w32(cfg, CFG_TXT_LEN, low_u32(base + take))
+        c_w32(cfg, CFG_TXT_EXISTS, 1u32)
+        HostFsStatus { handled: true, err_kind: 0u8 }
+    }
+    fn fs_read_dir(_p: str) -> HostFsDir { HostFsDir { handled: true, err_kind: 0u8, entries: [] } }
+    fn fs_create_dir(_p: str, _r: bool) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_remove_file(_p: str) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_remove_dir_all(_p: str) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_rename(_s: str, _d: str) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_copy_file(_s: str, _d: str) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_open_file(win_path: str, write_mode: bool) -> HostFsOpen {
+        if eq_ascii_ci(win_path, "C:\\missing.pkg") {
+            return HostFsOpen { handled: true, err_kind: 1u8, handle: 0u64 }
+        }
+        c_w32(cfg, CFG_FILE_OPEN, 1u32)
+        c_w32(cfg, CFG_FILE_POS, 0u32)
+        if write_mode { c_w32(cfg, CFG_FILE_LEN, 0u32) }
+        HostFsOpen { handled: true, err_kind: 0u8, handle: 0x77u64 }
+    }
+    fn fs_close_file(handle: u64) {
+        if handle == 0x77u64 {
+            c_w32(cfg, CFG_FILE_CLOSED, c_r32(cfg, CFG_FILE_CLOSED) + 1u32)
+        }
+    }
+    fn fs_file_read(_h: u64, max_bytes: u32) -> HostFsBytes {
+        let pos = c_r32(cfg, CFG_FILE_POS).to_u64()
+        let len = c_r32(cfg, CFG_FILE_LEN).to_u64()
+        let avail = if len > pos { len - pos } else { 0u64 }
+        let n = min64(avail, max_bytes.to_u64())
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(c_r8(cfg, CFG_FILE_DATA + pos + i)) }
+        c_w32(cfg, CFG_FILE_POS, low_u32(pos + n))
+        HostFsBytes { handled: true, err_kind: 0u8, bytes: move out }
+    }
+    fn fs_file_write(_h: u64, data: [u8]) -> HostFsStatus {
+        let pos = c_r32(cfg, CFG_FILE_POS).to_u64()
+        let take = min64(data.len(), 512u64 - min64(pos, 512u64))
+        for i in 0u64..take { c_w8(cfg, CFG_FILE_DATA + pos + i, data[i]) }
+        let end = pos + take
+        c_w32(cfg, CFG_FILE_POS, low_u32(end))
+        if end > c_r32(cfg, CFG_FILE_LEN).to_u64() { c_w32(cfg, CFG_FILE_LEN, low_u32(end)) }
+        HostFsStatus { handled: true, err_kind: 0u8 }
+    }
+    fn fs_file_seek(_h: u64, offset: i64, origin: u32) -> HostFsSeek {
+        let base = match origin {
+            0u32 => 0i64
+            1u32 => c_r32(cfg, CFG_FILE_POS).to_i64()
+            _ => c_r32(cfg, CFG_FILE_LEN).to_i64()
+        }
+        let target = base + offset
+        if target < 0i64 { return HostFsSeek { handled: true, err_kind: 4u8, pos: 0u64 } }
+        c_w32(cfg, CFG_FILE_POS, low_u32(target.cast_unsigned()))
+        HostFsSeek { handled: true, err_kind: 0u8, pos: target.cast_unsigned() }
+    }
+    fn fs_file_set_len(_h: u64, new_len: u64) -> HostFsStatus {
+        c_w32(cfg, CFG_FILE_LEN, low_u32(min64(new_len, 512u64)))
+        HostFsStatus { handled: true, err_kind: 0u8 }
+    }
+    fn fs_file_flush(_h: u64) -> HostFsStatus { HostFsStatus { handled: true, err_kind: 0u8 } }
+    fn fs_file_len(_h: u64) -> HostFsLen {
+        HostFsLen { handled: true, err_kind: 0u8, len: c_r32(cfg, CFG_FILE_LEN).to_u64() }
+    }
+}
+
+priv fn t_page() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    let _ = (try port_guest_mem.zero(va, 16384u64)).is_ok()
+    va
+}
+
+priv fn t_unmap(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, 16384u64)).is_ok()
+}
+
+priv fn t_a(rcx: u64, rdx: u64, r8: u64, r9: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: 0u64, xmm0: 0u64, xmm1: 0u64 }
+}
+
+priv fn t_a_stk(rcx: u64, rdx: u64, r8: u64, r9: u64, stk: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stk, xmm0: 0u64, xmm1: 0u64 }
+}
+
+priv fn t_wr_wstr(dst: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert (try port_guest_mem.write_from(dst, raw.view_of())).is_ok()
+    dst
+}
+
+priv fn t_call_exp(
+    mut st: WebXml2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(r) = dispatch_by_name(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_vt(
+    mut st: WebXml2State,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let vtbl = c_r64(obj, 0u64)
+    let fn_va = c_r64(vtbl, slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut st, fn_va, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_rel(
+    mut st: WebXml2State,
+    obj: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    low_u32(t_call_vt(mut st, obj, 2u64, t_a(obj, 0u64, 0u64, 0u64)))
+}
+
+priv fn t_qi(
+    mut st: WebXml2State,
+    obj: u64,
+    iid: port_bytes.Guid,
+    scratch: u64,
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    assert write_guid(scratch, iid)
+    c_w64(scratch, 16u64, 0u64)
+    let hr = low_u32(t_call_vt(mut st, obj, 0u64, t_a(obj, scratch, scratch + 16u64, 0u64))).cast_signed()
+    (hr, c_r64(scratch, 16u64))
+}
+
+priv fn t_cocreate(
+    mut st: WebXml2State,
+    dll: str,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+    scratch: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    assert write_guid(scratch, clsid)
+    assert write_guid(scratch + 16u64, iid_iclass_factory())
+    assert write_guid(scratch + 32u64, iid)
+    c_w64(scratch, 48u64, 0u64)
+    let hr = low_u32(t_call_exp(mut st, dll, "DllGetClassObject", t_a(scratch, scratch + 16u64, scratch + 48u64, 0u64))).cast_signed()
+    assert hr == S_OK
+    let cf = c_r64(scratch, 48u64)
+    c_w64(scratch, 56u64, 0u64)
+    let hr2 = low_u32(t_call_vt(mut st, cf, 3u64, t_a(cf, 0u64, scratch + 32u64, scratch + 56u64))).cast_signed()
+    assert hr2 == S_OK
+    assert t_rel(mut st, cf) == 0u32
+    c_r64(scratch, 56u64)
+}
+
+test "contract, 229 exports, 5 dual ordinals, msxml6 skip, preserve and upgrade" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_AB00_0000u64
+    assert DISPATCH_BAND_LIMIT == 0xFFFF_4000_AC00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 229u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 5u64
+    assert TOTAL_REGISTRY_BINDINGS == 234u64
+    assert DISPATCH_END == DISPATCH_BASE + (229u64 * 16u64)
+    assert VTABLE_BASE == DISPATCH_BASE + (0x100u64 * 16u64)
+    assert VTABLE_END < DISPATCH_BAND_LIMIT
+    assert SLICE_DLL_NAMES.len() == 13u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 12u64
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 5u64
+    assert all_internal_dispatch_vas(DISPATCH_BASE, DISPATCH_STRIDE).len() == VTABLE_SLOT_COUNT
+
+    // Exact overlap exclusion for msxml6.dll
+    assert export_id_by_name(DLL_MSXML6, "DllCanUnloadNow").is_none()
+    assert export_id_by_name(DLL_MSXML6, "DllGetClassObject").is_none()
+    assert export_id_by_name(DLL_MSXML6, "DllRegisterServer").is_some()
+    assert export_id_by_name(DLL_MSXML6, "DllUnregisterServer").is_some()
+
+    // Sole XMM0 export: chakra.dll!JsDoubleToNumber (id 41)
+    let xmm_cnt: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        if export_uses_xmm0(id) {
+            assert id == 41u32
+            assert export_name_by_id(id) == .Some("JsDoubleToNumber")
+            xmm_cnt += 1u64
+        }
+        assert export_id_from_va(DISPATCH_BASE + (i * 16u64)) == .Some(id)
+    }
+    assert xmm_cnt == 1u64
+    assert !export_uses_xmm0(89u32)
+    assert dispatch_va_uses_xmm0(DISPATCH_BASE + (41u64 * 16u64))
+    assert !dispatch_va_uses_xmm0(DISPATCH_BASE + (41u64 * 16u64) + 1u64)
+
+    // Register errors
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert (try WebXml2State.new_at(0u64, 16u64)) is .Err(.NullBase)
+    assert (try WebXml2State.new_at(0x1000u64, 0u64)) is .Err(.ZeroStride)
+
+    // Empty registry -> 229 names + 5 dual ordinals, zero .Name("#N")
+    let stats = register_exports(mut reg)
+    assert stats.names_added == 229u64
+    assert stats.names_skipped == 0u64
+    assert stats.ordinals_added == 5u64
+    assert stats.ordinals_skipped == 0u64
+    assert !reg.contains_direct(DLL_IEFRAME, .Name("#101"))
+    assert !reg.contains_direct(DLL_IEPROXY, .Name("#3"))
+    assert !reg.contains_direct(DLL_NPMSHTML, .Name("#1"))
+    let iewm_va = DISPATCH_BASE + (174u64 * 16u64)
+    assert (try reg.resolve_name(DLL_IEFRAME, "IEWinMain")) == .Ok(.FnPtr(iewm_va))
+    assert (try reg.resolve_ordinal(DLL_IEFRAME, 101u16)) == .Ok(.FnPtr(iewm_va))
+    let gpdi_va = DISPATCH_BASE + (181u64 * 16u64)
+    assert (try reg.resolve_ordinal(DLL_IEPROXY, 3u16)) == .Ok(.FnPtr(gpdi_va))
+    assert (try reg.resolve_ordinal(DLL_NPMSHTML, 1u16)) == .Ok(.FnPtr(DISPATCH_BASE + (216u64 * 16u64)))
+    assert (try reg.resolve_ordinal(DLL_NPMSHTML, 2u16)) == .Ok(.FnPtr(DISPATCH_BASE + (217u64 * 16u64)))
+    assert (try reg.resolve_ordinal(DLL_NPMSHTML, 3u16)) == .Ok(.FnPtr(DISPATCH_BASE + (218u64 * 16u64)))
+
+    // Idempotent re-register
+    let stats2 = register_exports(mut reg)
+    assert stats2.names_added == 0u64
+    assert stats2.names_skipped == 229u64
+    assert stats2.ordinals_added == 0u64
+    assert stats2.ordinals_skipped == 5u64
+
+    // Preserve .FnPtr (dual ordinal inherits VA) & .DataPtr; upgrade .WineStub & .Forward
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(DLL_IEFRAME, .Name("IEWinMain"), .FnPtr(0x1234u64))
+    reg2.register_export(DLL_ITIRCL, .Name("DllRegisterServer"), .DataPtr(0x5678u64))
+    reg2.register_export(DLL_ITIRCL, .Name("DllUnregisterServer"), .WineStub { module: DLL_ITIRCL, key: .Name("DllUnregisterServer"), syscall: false })
+    reg2.register_forward(DLL_NPMSHTML, .Ordinal(2u16), "other.dll", .Name("NP_Initialize"))
+    let s2 = register_exports(mut reg2)
+    assert s2.names_added == 227u64
+    assert s2.names_skipped == 2u64
+    assert s2.ordinals_added == 5u64
+    assert (try reg2.resolve_ordinal(DLL_IEFRAME, 101u16)) == .Ok(.FnPtr(0x1234u64))
+    assert (try reg2.resolve_name(DLL_ITIRCL, "DllRegisterServer")) == .Ok(.DataPtr(0x5678u64))
+    assert (try reg2.resolve_name(DLL_ITIRCL, "DllUnregisterServer")) == .Ok(.FnPtr(DISPATCH_BASE + (185u64 * 16u64)))
+    assert (try reg2.resolve_ordinal(DLL_NPMSHTML, 2u16)) == .Ok(.FnPtr(DISPATCH_BASE + (217u64 * 16u64)))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = WebXml2State.new()
+        assert !st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_END, t_a(0u64, 0u64, 0u64, 0u64)).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + 1u64, t_a(0u64, 0u64, 0u64, 0u64)).is_none()
+        assert dispatch_va(mut st, VTABLE_END, t_a(0u64, 0u64, 0u64, 0u64)).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE + (182u64 * 16u64), t_a(0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_BASE + (182u64 * 16u64), t_a(0u64, 0u64, 0u64, 0u64)).is_none()
+        st.destroy()
+    }
+}
+
+test "chakra jsrt lifecycle, per-tid context, xmm0, unaligned, buffers, eval, memprotect" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+        provide { MockWebXml2Host(cfg) } {
+            c_w32(cfg, CFG_TID, 1u32)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateRuntime", t_a(0u64, 0u64, sc, 0u64))) == JS_NO_ERROR
+            let rt = c_r64(sc, 0u64)
+            assert rt != 0u64
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateContext", t_a(rt, sc + 8u64, 0u64, 0u64))) == JS_NO_ERROR
+            let ctx = c_r64(sc, 8u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsSetCurrentContext", t_a(ctx, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+
+            // Per-TID isolation: TID 2 has no current context
+            c_w32(cfg, CFG_TID, 2u32)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetCurrentContext", t_a(sc + 16u64, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r64(sc, 16u64) == 0u64
+            c_w32(cfg, CFG_TID, 1u32)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetCurrentContext", t_a(sc + 16u64, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r64(sc, 16u64) == ctx
+
+            // XMM0 JsDoubleToNumber + unaligned JsNumberToDouble
+            let bits = std.f64.to_bits(3.25)
+            let dargs = t_a(0u64, sc + 25u64, 0u64, 0u64).with_xmm0(bits)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsDoubleToNumber", dargs)) == JS_NO_ERROR
+            let dval = c_r64(sc, 25u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsNumberToDouble", t_a(dval, sc + 35u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r64(sc, 35u64) == bits
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsNumberToInt", t_a(dval, sc + 45u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r32(sc, 45u64) == 3u32
+
+            // PointerToString / StringToPointer + OOB rejection
+            let ws = t_wr_wstr(sc + 0x100u64, "hello")
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsPointerToString", t_a(ws, 5u64, sc + 64u64, 0u64))) == JS_NO_ERROR
+            let sval = c_r64(sc, 64u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsStringToPointer", t_a(sval, sc + 72u64, sc + 80u64, 0u64))) == JS_NO_ERROR
+            assert c_r64(sc, 80u64) == 5u64
+            assert read_wstr_or_empty(c_r64(sc, 72u64)) == "hello"
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsPointerToString", t_a(ws, MAX_JS_STRING_LEN + 1u64, sc + 64u64, 0u64))) == JS_ERROR_INVALID_ARGUMENT
+
+            // Equality: null == undefined, null !== undefined
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetNullValue", t_a(sc + 88u64, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetUndefinedValue", t_a(sc + 96u64, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            let nv = c_r64(sc, 88u64)
+            let uv = c_r64(sc, 96u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsEquals", t_a(nv, uv, sc + 104u64, 0u64))) == JS_NO_ERROR
+            assert c_r8(sc, 104u64) == 1u8
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsStrictEquals", t_a(nv, uv, sc + 104u64, 0u64))) == JS_NO_ERROR
+            assert c_r8(sc, 104u64) == 0u8
+
+            // ArrayBuffer + TypedArray + OOB check
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateArrayBuffer", t_a(16u64, sc + 112u64, 0u64, 0u64))) == JS_NO_ERROR
+            let ab = c_r64(sc, 112u64)
+            let stk = sc + 0x200u64
+            c_w64(stk, 0u64, sc + 120u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateTypedArray", t_a_stk(5u64, ab, 4u64, 2u64, stk))) == JS_NO_ERROR
+            let ta = c_r64(sc, 120u64)
+            c_w64(stk, 0u64, sc + 140u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetTypedArrayStorage", t_a_stk(ta, sc + 128u64, sc + 136u64, 0u64, stk))) == JS_NO_ERROR
+            assert c_r32(sc, 136u64) == 8u32
+            assert c_r32(sc, 140u64) == 4u32
+            c_w64(stk, 0u64, sc + 144u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateTypedArray", t_a_stk(5u64, ab, 12u64, 4u64, stk))) == JS_NO_ERROR
+            let oob_ta = c_r64(sc, 144u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetTypedArrayStorage", t_a_stk(oob_ta, sc + 128u64, sc + 136u64, 0u64, 0u64))) == JS_ERROR_INVALID_ARGUMENT
+
+            // JsRunScript & JsDisableRuntimeExecution
+            let src_va = t_wr_wstr(sc + 0x300u64, "var x = 10; x + 32;")
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsRunScript", t_a(src_va, 0u64, 0u64, sc + 152u64))) == JS_NO_ERROR
+            let rv = c_r64(sc, 152u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsNumberToInt", t_a(rv, sc + 160u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r32(sc, 160u64) == 42u32
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsDisableRuntimeExecution", t_a(rt, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsRunScript", t_a(src_va, 0u64, 0u64, sc + 152u64))) == JS_ERROR_IN_DISABLED_STATE
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsEnableRuntimeExecution", t_a(rt, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+
+            // Native function callback via mock host
+            c_w64(cfg, CFG_CALL_RET, rv)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCreateFunction", t_a(0x4000u64, 0x99u64, sc + 168u64, 0u64))) == JS_NO_ERROR
+            let fnv = c_r64(sc, 168u64)
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsCallFunction", t_a(fnv, 0u64, 2u64, sc + 176u64))) == JS_NO_ERROR
+            assert c_r32(cfg, CFG_CALL_CNT) == 1u32
+            assert c_r64(cfg, CFG_CALL_FN) == 0x4000u64
+            assert c_r64(cfg, CFG_CALL_A3) == 2u64
+            assert c_r64(sc, 176u64) == rv
+
+            // MemProtectHeap alloc & free
+            let mh = t_call_exp(mut st, DLL_CHAKRA, "MemProtectHeapCreate", t_a(0u64, 0u64, 0u64, 0u64))
+            assert mh != 0u64
+            let ptr = t_call_exp(mut st, DLL_CHAKRA, "MemProtectHeapRootAlloc", t_a(mh, 32u64, 0u64, 0u64))
+            assert ptr != 0u64
+            c_w64(ptr, 0u64, 0x1122_3344_5566_7788u64)
+            let ptr2 = t_call_exp(mut st, DLL_CHAKRA, "MemProtectHeapRootRealloc", t_a(mh, ptr, 64u64, 0u64))
+            assert ptr2 != 0u64
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "MemProtectHeapUnrootAndZero", t_a(mh, ptr2, 0u64, 0u64))) == 1u32
+
+            // Dispose clears TID 1 current context
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsDisposeRuntime", t_a(rt, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert low_u32(t_call_exp(mut st, DLL_CHAKRA, "JsGetCurrentContext", t_a(sc + 16u64, 0u64, 0u64, 0u64))) == JS_NO_ERROR
+            assert c_r64(sc, 16u64) == 0u64
+        }
+        st.destroy()
+        t_unmap(mem)
+    }
+}
+
+test "dispex, jscript, chakra COM, ieproxy, itircl, msident, msxml2/6" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+
+        // msxml2 & msxml6 fail-closed under Unavailable
+        let r_msxml = dispatch_va(mut st, DISPATCH_BASE + (210u64 * 16u64), t_a(0u64, 0u64, 0u64, 0u64))
+        assert r_msxml == .Some(i32_to_rax(S_FALSE))
+        c_w64(sc, 0u64, 0x9999u64)
+        let r_msxml_co = dispatch_va(mut st, DISPATCH_BASE + (211u64 * 16u64), t_a(0u64, 0u64, sc, 0u64))
+        assert r_msxml_co == .Some(i32_to_rax(CLASS_E_CLASSNOTAVAILABLE))
+        assert c_r64(sc, 0u64) == 0u64
+        assert dispatch_va(mut st, DISPATCH_BASE + (214u64 * 16u64), t_a(0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(E_NOTIMPL))
+
+        provide { MockWebXml2Host(cfg) } {
+            // msxml2/6 forwarded under mock host
+            assert low_u32(t_call_exp(mut st, DLL_MSXML2, "DllGetClassObject", t_a(0u64, 0u64, sc, 0u64))).cast_signed() == S_OK
+            assert c_r64(sc, 0u64) == 0xCAFEu64
+            assert low_u32(t_call_exp(mut st, DLL_MSXML6, "DllRegisterServer", t_a(0u64, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert c_r32(cfg, CFG_MSXML_CNT) == 2u32
+
+            // itircl
+            assert low_u32(t_call_exp(mut st, DLL_ITIRCL, "DllCanUnloadNow", t_a(0u64, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_exp(mut st, DLL_ITIRCL, "DllGetClassObject", t_a(0u64, 0u64, sc, 0u64))).cast_signed() == CLASS_E_CLASSNOTAVAILABLE
+            assert c_r64(sc, 0u64) == 0u64
+
+            // ieproxy GetProxyDllInfo @3 + IPSFactoryBuffer
+            let _ = dispatch_by_ordinal(mut st, DLL_IEPROXY, 3u16, t_a(sc + 8u64, sc + 16u64, 0u64, 0u64))
+            let pfl = c_r64(sc, 8u64)
+            let pcl = c_r64(sc, 16u64)
+            assert pfl != 0u64 && c_r64(pfl, 0u64) == 0u64
+            assert read_guid(pcl) == .Some(clsid_ieproxy_ps())
+            let ps = t_cocreate(mut st, DLL_IEPROXY, clsid_ieproxy_ps(), iid_ips_factory_buffer(), sc + 32u64)
+            assert low_u32(t_call_vt(mut st, ps, 3u64, t_a_stk(ps, 0u64, 0u64, sc + 128u64, sc + 136u64))).cast_signed() == E_NOTIMPL
+            assert t_rel(mut st, ps) == 0u32
+
+            // dispex: IDispatchEx GetDispID + Delete (CLSID_PSFactoryBuffer == IID_IDispatchEx)
+            let dex = t_cocreate(mut st, DLL_DISPEX, iid_idispatch_ex(), iid_idispatch_ex(), sc + 32u64)
+            assert low_u32(t_call_exp(mut st, DLL_DISPEX, "DllCanUnloadNow", t_a(0u64, 0u64, 0u64, 0u64))).cast_signed() == S_FALSE
+            let nm = t_wr_wstr(sc + 0x200u64, "foo")
+            assert low_u32(t_call_vt(mut st, dex, 7u64, t_a(dex, nm, FDEX_NAME_ENSURE.to_u64(), sc + 144u64))).cast_signed() == S_OK
+            let did = c_r32(sc, 144u64).cast_signed()
+            assert did != DISPID_UNKNOWN
+            assert low_u32(t_call_vt(mut st, dex, 9u64, t_a(dex, nm, 0u64, 0u64))).cast_signed() == S_OK
+            assert t_rel(mut st, dex) == 0u32
+            assert low_u32(t_call_exp(mut st, DLL_DISPEX, "DllCanUnloadNow", t_a(0u64, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+
+            // jscript ActiveScript + ParseScriptText
+            let js = t_cocreate(mut st, DLL_JSCRIPT, clsid_jscript(), iid_iactive_script(), sc + 32u64)
+            let (hr_p, parse) = t_qi(mut st, js, iid_iactive_script_parse64(), sc + 160u64)
+            assert hr_p == S_OK && parse == js + 8u64
+            assert low_u32(t_call_vt(mut st, parse, 3u64, t_a(parse, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            let code = t_wr_wstr(sc + 0x300u64, "var a = 6; a * 7")
+            let stk = sc + 0x400u64
+            let res_var = sc + 0x500u64
+            c_w64(stk, 0u64, 0u64)
+            c_w64(stk, 8u64, 0u64)
+            c_w64(stk, 16u64, 1u64)
+            c_w64(stk, 24u64, SCRIPTTEXT_ISEXPRESSION.to_u64())
+            c_w64(stk, 32u64, res_var)
+            c_w64(stk, 40u64, 0u64)
+            assert low_u32(t_call_vt(mut st, parse, 5u64, t_a_stk(parse, code, 0u64, 0u64, stk))).cast_signed() == S_OK
+            assert (try port_guest_mem.rd_u16(res_var)).ok() == .Some(VT_I4)
+            assert c_r32(res_var, 8u64) == 42u32
+            assert t_rel(mut st, parse) == 1u32
+            assert low_u32(t_call_vt(mut st, js, 7u64, t_a(js, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert t_rel(mut st, js) == 0u32
+            assert low_u32(t_call_exp(mut st, DLL_JSCRIPT, "DllCanUnloadNow", t_a(0u64, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+
+            // msident
+            let mgr = t_cocreate(mut st, DLL_MSIDENT, clsid_user_ident_mgr(), iid_iuser_ident_mgr(), sc + 32u64)
+            assert low_u32(t_call_vt(mut st, mgr, 3u64, t_a(mgr, sc + 200u64, 0u64, 0u64))).cast_signed() == S_OK
+            let en = c_r64(sc, 200u64)
+            assert low_u32(t_call_vt(mut st, en, 7u64, t_a(en, sc + 208u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert c_r32(sc, 208u64) == 0u32
+            assert low_u32(t_call_vt(mut st, mgr, 5u64, t_a(mgr, 0u64, 0u64, sc + 216u64))).cast_signed() == E_USER_CANCELLED
+            assert t_rel(mut st, en) == 0u32
+            assert t_rel(mut st, mgr) == 0u32
+        }
+        st.destroy()
+        t_unmap(mem)
+    }
+}
+
+test "ieframe and mshtml and npmshtml" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+
+        // IEGetWriteableHKCU fail-closed
+        assert dispatch_va(mut st, DISPATCH_BASE + (169u64 * 16u64), t_a(sc, 0u64, 0u64, 0u64))
+            == .Some(i32_to_rax(hresult_from_win32(ERROR_NOT_SUPPORTED)))
+
+        provide { MockWebXml2Host(cfg) } {
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "IEGetWriteableHKCU", t_a(sc, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert c_r64(sc, 0u64) == 0xBEEFu64
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "SetQueryNetSessionCount", t_a(1u64, 0u64, 0u64, 0u64))) == 1u32
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "SetQueryNetSessionCount", t_a(1u64, 0u64, 0u64, 0u64))) == 2u32
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "SetQueryNetSessionCount", t_a(2u64, 0u64, 0u64, 0u64))) == 1u32
+
+            // Cookies
+            let u_va = t_wr_wstr(sc + 0x100u64, "https://Example.COM:443/path")
+            let d_va = t_wr_wstr(sc + 0x180u64, "sid=abc; HttpOnly")
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "IESetProtectedModeCookie", t_a(u_va, 0u64, d_va, 0u64))).cast_signed() == S_OK
+            c_w32(sc, 8u64, 2u32)
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "IEGetProtectedModeCookie", t_a(u_va, 0u64, sc + 0x200u64, sc + 8u64))).cast_signed()
+                == hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+            assert c_r32(sc, 8u64) == 8u32
+            assert low_u32(t_call_exp(mut st, DLL_IEFRAME, "IEGetProtectedModeCookie", t_a(u_va, 0u64, sc + 0x200u64, sc + 8u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(sc + 0x200u64) == "sid=abc"
+
+            // WebBrowser2 navigate + GoBack + Document
+            let wb = t_cocreate(mut st, DLL_IEFRAME, clsid_web_browser(), iid_iweb_browser2(), sc + 16u64)
+            let u1 = t_wr_wstr(sc + 0x280u64, "https://a.test/1")
+            let u2 = t_wr_wstr(sc + 0x300u64, "https://b.test/2")
+            assert low_u32(t_call_vt(mut st, wb, 11u64, t_a(wb, u1, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, wb, 11u64, t_a(wb, u2, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, wb, 7u64, t_a(wb, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, wb, 30u64, t_a(wb, sc + 96u64, 0u64, 0u64))).cast_signed() == S_OK
+            let cur_bstr = c_r64(sc, 96u64)
+            assert read_wstr_or_empty(cur_bstr) == "https://a.test/1"
+            assert st.free_bstr(cur_bstr)
+            assert low_u32(t_call_vt(mut st, wb, 18u64, t_a(wb, sc + 104u64, 0u64, 0u64))).cast_signed() == S_OK
+            let doc = c_r64(sc, 104u64)
+            assert doc != 0u64
+
+            // mshtml URL parts + SafeArray write
+            let full_u = t_wr_wstr(sc + 0x380u64, "https://host.test:8443/p?x=1#h")
+            assert low_u32(t_call_vt(mut st, doc, 39u64, t_a(doc, full_u, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, doc, 42u64, t_a(doc, sc + 112u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(c_r64(sc, 112u64)) == "host.test"
+            let html_b = t_wr_wstr(sc + 0x400u64, "<TITLE>Hi</TITLE>")
+            c_w64(cfg, CFG_SA_BSTR0, html_b)
+            assert low_u32(t_call_vt(mut st, doc, 59u64, t_a(doc, 0x2000u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, doc, 17u64, t_a(doc, sc + 120u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(c_r64(sc, 120u64)) == "Hi"
+            assert t_rel(mut st, doc) == 1u32
+            assert t_rel(mut st, wb) == 0u32
+
+            // mshtml DllEnumClassObjects
+            assert low_u32(t_call_exp(mut st, DLL_MSHTML, "DllEnumClassObjects", t_a(0u64, sc + 128u64, sc + 144u64, 0u64))).cast_signed() == S_OK
+            assert read_guid(sc + 128u64) == .Some(clsid_html_doc())
+            let _ = t_rel(mut st, c_r64(sc, 144u64))
+            assert low_u32(t_call_exp(mut st, DLL_MSHTML, "DllEnumClassObjects", t_a(10u64, sc + 128u64, sc + 144u64, 0u64))).cast_signed() == S_FALSE
+
+            // npmshtml NP_GetEntryPoints @1 (136 bytes)
+            let np = sc + 0x600u64
+            let _ = (try port_guest_mem.wr_u16(np, 16u16)).is_ok()
+            assert dispatch_by_ordinal(mut st, DLL_NPMSHTML, 1u16, t_a(np, 0u64, 0u64, 0u64)) == .Some(2u64)
+            let _ = (try port_guest_mem.wr_u16(np, 0u16)).is_ok()
+            assert dispatch_by_ordinal(mut st, DLL_NPMSHTML, 1u16, t_a(np, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert (try port_guest_mem.rd_u16(np)).ok() == .Some(136u16)
+            assert (try port_guest_mem.rd_u16(np + 2u64)).ok() == .Some(22u16)
+            let write_fn = c_r64(np, 8u64 + (7u64 * 8u64))
+            assert dispatch_va_with_host(mut st, write_fn, t_a(0u64, 0u64, 0u64, 77u64)) == .Some(77u64)
+            assert dispatch_by_ordinal(mut st, DLL_NPMSHTML, 2u16, t_a(0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_ordinal(mut st, DLL_NPMSHTML, 3u16, t_a(0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        }
+        st.destroy()
+        t_unmap(mem)
+    }
+}
+
+test "opcservices uris, raw deflate zip round-trip, corrupt zip, file stream" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+        let fac = provide { WebXml2Host.Unavailable } {
+            t_cocreate(mut st, DLL_OPCSERVICES, clsid_opc_factory(), iid_iopc_factory(), sc)
+        }
+
+        // CreateStreamOnFile fails closed under Unavailable
+        let fn_va = t_wr_wstr(sc + 0x100u64, "C:\\out.pkg")
+        let stk = sc + 0x180u64
+        c_w64(stk, 0u64, 0u64)
+        c_w64(stk, 8u64, sc + 64u64)
+        let f_hr = provide { WebXml2Host.Unavailable } {
+            low_u32(t_call_vt(mut st, fac, 5u64, t_a_stk(fac, fn_va, 2u64, 0u64, stk))).cast_signed()
+        }
+        assert f_hr == E_NOTIMPL
+
+        provide { MockWebXml2Host(cfg) } {
+            // Part URI normalization
+            let raw_u = t_wr_wstr(sc + 0x200u64, "\\word\\../doc/main.xml")
+            assert low_u32(t_call_vt(mut st, fac, 4u64, t_a(fac, raw_u, sc + 72u64, 0u64))).cast_signed() == S_OK
+            let puri = c_r64(sc, 72u64)
+            assert low_u32(t_call_vt(mut st, puri, 18u64, t_a(puri, sc + 80u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(c_r64(sc, 80u64)) == "/doc/main.xml"
+
+            // Create package + compressible part + write ZIP to a host file stream? Use helper VecStream!
+            assert low_u32(t_call_vt(mut st, fac, 6u64, t_a(fac, sc + 88u64, 0u64, 0u64))).cast_signed() == S_OK
+            let pkg = c_r64(sc, 88u64)
+            assert low_u32(t_call_vt(mut st, pkg, 3u64, t_a(pkg, sc + 96u64, 0u64, 0u64))).cast_signed() == S_OK
+            let pset = c_r64(sc, 96u64)
+            let ct = t_wr_wstr(sc + 0x280u64, "application/xml")
+            c_w64(stk, 0u64, sc + 104u64)
+            assert low_u32(t_call_vt(mut st, pset, 4u64, t_a_stk(pset, puri, ct, 0u64, stk))).cast_signed() == S_OK
+            let part = c_r64(sc, 104u64)
+            assert low_u32(t_call_vt(mut st, part, 4u64, t_a(part, sc + 112u64, 0u64, 0u64))).cast_signed() == S_OK
+            let pstm = c_r64(sc, 112u64)
+            let payload = sc + 0x300u64
+            for i in 0u64..256u64 { c_w8(payload, i, 0x41u8) }
+            assert low_u32(t_call_vt(mut st, pstm, 4u64, t_a(pstm, payload, 256u64, sc + 120u64))).cast_signed() == S_OK
+
+            // Build raw ZIP and verify method=8 and round-trip
+            let pkg_id = resolve_kind_data(st, pkg, .OpcPackage) ?? 999u32
+            let zip = build_opc_zip(st, pkg_id)
+            assert zip.len() > 30u64
+            assert rd_u32_le_slice(zip.view_of(), 0u64) == 0x0403_4B50u32
+            let .Ok(pkg2_id) = parse_opc_zip(mut st, zip.view_of()) else {
+                assert false
+                return
+            }
+            let .Some(p2_id) = st.opc_pkgs[pkg2_id.to_u64()].parts.get_cloned_str("/doc/main.xml") else {
+                assert false
+                return
+            }
+            assert st.opc_bufs[st.opc_parts[p2_id.to_u64()].buf_id.to_u64()].data.len() == 256u64
+            assert st.opc_bufs[st.opc_parts[p2_id.to_u64()].buf_id.to_u64()].data[255u64] == 0x41u8
+            assert st.opc_parts[p2_id.to_u64()].content_type == "application/xml"
+            opc_pkg_release(mut st, pkg2_id)
+
+            // Corrupt ZIP rejected
+            let bad = std.bytes.of_str("not a zip")
+            assert parse_opc_zip(mut st, bad.view_of()) == .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE)
+
+            // File stream closes on destroy_with_host
+            c_w64(stk, 0u64, 0u64)
+            c_w64(stk, 8u64, sc + 128u64)
+            assert low_u32(t_call_vt(mut st, fac, 5u64, t_a_stk(fac, fn_va, 2u64, 0u64, stk))).cast_signed() == S_OK
+            let fstm = c_r64(sc, 128u64)
+            assert low_u32(t_call_vt(mut st, fstm, 4u64, t_a(fstm, payload, 4u64, 0u64))).cast_signed() == S_OK
+            assert c_r32(cfg, CFG_FILE_LEN) == 4u32
+            st.destroy_with_host()
+            assert c_r32(cfg, CFG_FILE_CLOSED) == 1u32
+        }
+        t_unmap(mem)
+    }
+}
+
+test "scrrun dictionary, path helpers, fail-closed and mock vfs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_page()
+        let cfg = mem
+        let sc = mem + 0x1000u64
+        let st = WebXml2State.new()
+        let dict = provide { WebXml2Host.Unavailable } {
+            t_cocreate(mut st, DLL_SCRRUN, clsid_dictionary(), iid_idictionary(), sc)
+        }
+        let fso = provide { WebXml2Host.Unavailable } {
+            t_cocreate(mut st, DLL_SCRRUN, clsid_fso(), iid_ifilesystem3(), sc)
+        }
+
+        // Dictionary Keys fails closed without SafeArray host
+        let k_hr = provide { WebXml2Host.Unavailable } {
+            low_u32(t_call_vt(mut st, dict, 15u64, t_a(dict, sc + 64u64, 0u64, 0u64))).cast_signed()
+        }
+        assert k_hr == E_NOTIMPL
+
+        // FSO Drives fails closed without VFS host
+        let d_hr = provide { WebXml2Host.Unavailable } {
+            low_u32(t_call_vt(mut st, fso, 7u64, t_a(fso, sc + 64u64, 0u64, 0u64))).cast_signed()
+        }
+        assert d_hr == E_NOTIMPL
+
+        provide { MockWebXml2Host(cfg) } {
+            // Dictionary compare mode text + Add + Keys SafeArray
+            assert low_u32(t_call_vt(mut st, dict, 18u64, t_a(dict, 1u64, 0u64, 0u64))).cast_signed() == S_OK
+            let kv = sc + 0x100u64
+            let vv = sc + 0x120u64
+            let ks = t_wr_wstr(sc + 0x200u64, "Alpha")
+            let ks2 = t_wr_wstr(sc + 0x240u64, "alpha")
+            let _ = (try port_guest_mem.wr_u16(kv, VT_BSTR)).is_ok()
+            c_w64(kv, 8u64, ks)
+            let _ = (try port_guest_mem.wr_u16(vv, VT_I4)).is_ok()
+            c_w32(vv, 8u64, 99u32)
+            assert low_u32(t_call_vt(mut st, dict, 10u64, t_a(dict, kv, vv, 0u64))).cast_signed() == S_OK
+            c_w64(kv, 8u64, ks2)
+            assert low_u32(t_call_vt(mut st, dict, 10u64, t_a(dict, kv, vv, 0u64))).cast_signed() == CTL_E_KEY_ALREADY_EXISTS
+            assert low_u32(t_call_vt(mut st, dict, 15u64, t_a(dict, sc + 64u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert c_r32(cfg, CFG_SA_PUT_CNT) == 1u32
+            assert c_r32(cfg, CFG_SA_LAST_VT) == VT_VARIANT.to_u32()
+
+            // Pure FSO path helper
+            let p_va = t_wr_wstr(sc + 0x280u64, "C:\\Dir\\sub\\file.txt")
+            assert low_u32(t_call_vt(mut st, fso, 12u64, t_a(fso, p_va, sc + 96u64, 0u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(c_r64(sc, 96u64)) == "file"
+
+            // Mock VFS CreateTextFile + WriteLine + Close + OpenTextFile + ReadLine
+            let np = t_wr_wstr(sc + 0x300u64, "C:\\Work\\note.txt")
+            let stk = sc + 0x380u64
+            c_w64(stk, 0u64, sc + 104u64)
+            assert low_u32(t_call_vt(mut st, fso, 30u64, t_a_stk(fso, np, 1u64, 0u64, stk))).cast_signed() == S_OK
+            let ts = c_r64(sc, 104u64)
+            let line = t_wr_wstr(sc + 0x400u64, "hello world")
+            assert low_u32(t_call_vt(mut st, ts, 15u64, t_a(ts, line, 0u64, 0u64))).cast_signed() == S_OK
+            assert low_u32(t_call_vt(mut st, ts, 19u64, t_a(ts, 0u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert t_rel(mut st, ts) == 0u32
+
+            c_w64(stk, 0u64, 0u64)
+            c_w64(stk, 8u64, sc + 112u64)
+            assert low_u32(t_call_vt(mut st, fso, 31u64, t_a_stk(fso, np, 1u64, 0u64, stk))).cast_signed() == S_OK
+            let rts = c_r64(sc, 112u64)
+            assert low_u32(t_call_vt(mut st, rts, 12u64, t_a(rts, sc + 120u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert read_wstr_or_empty(c_r64(sc, 120u64)) == "hello world"
+            assert low_u32(t_call_vt(mut st, rts, 12u64, t_a(rts, sc + 120u64, 0u64, 0u64))).cast_signed() == CTL_E_ENDOFFILE
+            assert t_rel(mut st, rts) == 0u32
+
+            // Drives sorted & uppercase
+            assert low_u32(t_call_vt(mut st, fso, 7u64, t_a(fso, sc + 128u64, 0u64, 0u64))).cast_signed() == S_OK
+            let dcol = c_r64(sc, 128u64)
+            assert low_u32(t_call_vt(mut st, dcol, 9u64, t_a(dcol, sc + 136u64, 0u64, 0u64))).cast_signed() == S_OK
+            assert c_r32(sc, 136u64) == 2u32
+            assert t_rel(mut st, dcol) == 0u32
+        }
+        st.destroy()
+        t_unmap(mem)
+    }
+}

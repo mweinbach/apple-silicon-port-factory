@@ -1,0 +1,1262 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/chakra.rs (Wine 11.23 / 12.0-rc2 dlls/chakra/).
+// Copyright (C) 2026 Mohamad Al-Jaf; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `chakra.dll` (part 2/2): JsRT objects, external data, arrays, typed arrays,
+/// `ArrayBuffer` / `DataView`, symbols, property IDs, properties, indexed
+/// properties, prototypes, native/parsed functions, exceptions, script parsing
+/// and evaluation, `VARIANT` interop, and `MemProtectHeap*` /
+/// `RecyclerNativeHeap*` helpers.
+namespace win32_t3_web_xml_2
+
+priv const MAX_JS_ARRAY_BUFFER_BYTES: u32 = 268_435_456u32
+
+priv fn typed_array_elem_size(array_type: i32) -> u32 {
+    match array_type {
+        0i32 | 1i32 | 2i32 => 1u32
+        3i32 | 4i32 => 2u32
+        5i32 | 6i32 | 7i32 => 4u32
+        8i32 => 8u32
+        _ => 1u32
+    }
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    let p = a.to_u64() * b.to_u64()
+    if p > 0xFFFF_FFFFu64 { .None } else { .Some(p.to_u32()) }
+}
+
+priv fn js_alloc_array_buf_val(
+    mut st: WebXml2State,
+    ctx_id: u64,
+    byte_len: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if byte_len > MAX_JS_ARRAY_BUFFER_BYTES { return .None }
+    let va = local_heap_alloc(mut st, byte_len.to_u64(), true)?
+    let res = js_alloc_val(mut st, ctx_id, .ArrayBuffer {
+        buf_va: va
+        byte_len
+        is_external: false
+    })
+    if res.is_none() {
+        let _ = local_heap_free(mut st, va)
+    }
+    res
+}
+
+priv fn js_index_of(st: WebXml2State, index_id: u64) -> u64 {
+    let .Some(s) = js_val_slot(st, index_id) else { return 0u64 }
+    f64_to_nonneg_u64(js_to_number(st, s))
+}
+
+priv fn js_instance_of(out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let _ = guest_wr_u8(out, 0u8)
+    JS_NO_ERROR
+}
+
+priv fn js_create_object(
+    mut st: WebXml2State,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_val(mut st, cid, js_mk_empty_obj(false, .None)) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_create_external_object(
+    mut st: WebXml2State,
+    data: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_val(mut st, cid, js_mk_empty_obj(false, .Some(data))) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_external_data(
+    st: WebXml2State,
+    obj_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    match st.js_values[s].kind {
+        .Object { external_data: .Some(d), .. } => {
+            let _ = guest_wr_u64(out, d)
+            JS_NO_ERROR
+        }
+        _ => JS_ERROR_INVALID_ARGUMENT
+    }
+}
+
+priv fn js_set_external_data(mut st: WebXml2State, obj_id: u64, data: u64) -> u32 {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let mut_rc = JS_ERROR_INVALID_ARGUMENT
+    let next = match move prev {
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            let new_ext: Option<u64> = if external_data.is_some() {
+                mut_rc = JS_NO_ERROR
+                .Some(data)
+            } else {
+                .None
+            }
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data: new_ext
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => move other
+    }
+    st.js_values[s].kind = move next
+    mut_rc
+}
+
+priv fn js_has_external_data(
+    st: WebXml2State,
+    obj_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let has = match st.js_values[s].kind {
+        .Object { external_data: .Some(_), .. } => true
+        _ => false
+    }
+    let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_create_array(
+    mut st: WebXml2State,
+    length: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_cloned(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let cap = min64(length.to_u64(), MAX_JS_ARRAY_LEN)
+    let elems: Vec<u64> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        elems.push(ctx.undefined_val)
+    }
+    let .Some(id) = js_alloc_val(mut st, cid, .Array { elems: move elems, props: Map.new() }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_create_array_buffer(
+    mut st: WebXml2State,
+    byte_len: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_array_buf_val(mut st, cid, byte_len) else {
+        return JS_ERROR_FATAL
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_create_external_array_buffer(
+    mut st: WebXml2State,
+    data: u64,
+    byte_len: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_val(mut st, cid, .ArrayBuffer {
+        buf_va: data
+        byte_len
+        is_external: true
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_array_buffer_storage(
+    st: WebXml2State,
+    ab_id: u64,
+    out_buf: u64,
+    out_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf == 0u64 || out_len == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, ab_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    match st.js_values[s].kind {
+        .ArrayBuffer { buf_va, byte_len, .. } => {
+            let _ = guest_wr_u64(out_buf, buf_va)
+            let _ = guest_wr_u32(out_len, byte_len)
+            JS_NO_ERROR
+        }
+        _ => JS_ERROR_INVALID_ARGUMENT
+    }
+}
+
+priv fn js_create_typed_array(
+    mut st: WebXml2State,
+    array_type: i32,
+    base_array: u64,
+    byte_offset: u32,
+    element_length: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(total_bytes) = checked_mul32(element_length, typed_array_elem_size(array_type)) else {
+        return JS_ERROR_INVALID_ARGUMENT
+    }
+    let buf_id = if base_array == 0u64 {
+        let .Some(bid) = js_alloc_array_buf_val(mut st, cid, total_bytes) else {
+            return JS_ERROR_FATAL
+        }
+        bid
+    } else {
+        base_array
+    }
+    let .Some(id) = js_alloc_val(mut st, cid, .TypedArray {
+        array_type
+        buffer_id: buf_id
+        byte_offset
+        element_length
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_typed_array_info(
+    st: WebXml2State,
+    ta_id: u64,
+    out_type: u64,
+    out_buf: u64,
+    out_off: u64,
+    out_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = js_val_slot(st, ta_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let (t, bid, off, elen) = match st.js_values[s].kind {
+        .TypedArray { array_type, buffer_id, byte_offset, element_length } => {
+            (array_type, buffer_id, byte_offset, element_length)
+        }
+        _ => return JS_ERROR_INVALID_ARGUMENT
+    }
+    let .Some(blen) = checked_mul32(elen, typed_array_elem_size(t)) else {
+        return JS_ERROR_INVALID_ARGUMENT
+    }
+    if out_type != 0u64 {
+        let _ = guest_wr_i32(out_type, t)
+    }
+    if out_buf != 0u64 {
+        let _ = guest_wr_u64(out_buf, bid)
+    }
+    if out_off != 0u64 {
+        let _ = guest_wr_u32(out_off, off)
+    }
+    if out_len != 0u64 {
+        let _ = guest_wr_u32(out_len, blen)
+    }
+    JS_NO_ERROR
+}
+
+priv fn js_resolve_ab_slice(
+    st: WebXml2State,
+    buf_id: u64,
+    off: u32,
+    byte_len: u32,
+) -> Option<u64> {
+    let bs = js_val_slot(st, buf_id)?
+    let (base_va, total_len, is_ext) = match st.js_values[bs].kind {
+        .ArrayBuffer { buf_va, byte_len: bl, is_external } => (buf_va, bl, is_external)
+        _ => return .None
+    }
+    if is_ext && base_va == 0u64 { return .None }
+    let end = checked_add64(off.to_u64(), byte_len.to_u64())?
+    if end > total_len.to_u64() { return .None }
+    checked_add64(base_va, off.to_u64())
+}
+
+priv fn js_get_typed_array_storage(
+    st: WebXml2State,
+    ta_id: u64,
+    out_buf: u64,
+    out_len: u64,
+    out_type: u64,
+    out_esz: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf == 0u64 || out_len == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, ta_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let (t, bid, off, elen) = match st.js_values[s].kind {
+        .TypedArray { array_type, buffer_id, byte_offset, element_length } => {
+            (array_type, buffer_id, byte_offset, element_length)
+        }
+        _ => return JS_ERROR_INVALID_ARGUMENT
+    }
+    let esz = typed_array_elem_size(t)
+    let .Some(blen) = checked_mul32(elen, esz) else { return JS_ERROR_INVALID_ARGUMENT }
+    let .Some(ptr) = js_resolve_ab_slice(st, bid, off, blen) else {
+        return JS_ERROR_INVALID_ARGUMENT
+    }
+    let _ = guest_wr_u64(out_buf, ptr)
+    let _ = guest_wr_u32(out_len, blen)
+    if out_type != 0u64 {
+        let _ = guest_wr_i32(out_type, t)
+    }
+    if out_esz != 0u64 {
+        let _ = guest_wr_i32(out_esz, esz.cast_signed())
+    }
+    JS_NO_ERROR
+}
+
+priv fn js_create_data_view(
+    mut st: WebXml2State,
+    ab_id: u64,
+    byte_offset: u32,
+    byte_length: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_val(mut st, cid, .DataView {
+        buffer_id: ab_id
+        byte_offset
+        byte_length
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_data_view_storage(
+    st: WebXml2State,
+    dv_id: u64,
+    out_buf: u64,
+    out_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_buf == 0u64 || out_len == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, dv_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let (bid, off, blen) = match st.js_values[s].kind {
+        .DataView { buffer_id, byte_offset, byte_length } => (buffer_id, byte_offset, byte_length)
+        _ => return JS_ERROR_INVALID_ARGUMENT
+    }
+    let .Some(ptr) = js_resolve_ab_slice(st, bid, off, blen) else {
+        return JS_ERROR_INVALID_ARGUMENT
+    }
+    let _ = guest_wr_u64(out_buf, ptr)
+    let _ = guest_wr_u32(out_len, blen)
+    JS_NO_ERROR
+}
+
+priv fn js_create_symbol(
+    mut st: WebXml2State,
+    desc_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let desc = if js_val_slot(st, desc_id) is .Some(s) { js_to_string(st, s) } else { "" }
+    let .Some(id) = js_alloc_val(mut st, cid, .Symbol { desc: move desc }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_prop_id_from_name(
+    mut st: WebXml2State,
+    name_va: u64,
+    out_pid: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || out_pid == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let name = read_wstr_or_empty(name_va)
+    let .Some(id) = js_ensure_prop_name(mut st, name) else { return JS_ERROR_FATAL }
+    let _ = guest_wr_u64(out_pid, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_prop_name_from_id(
+    st: WebXml2State,
+    pid: u64,
+    out_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_name == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(k) = st.js_prop_ids.get_view(pid) else { return JS_ERROR_INVALID_ARGUMENT }
+    if k.is_symbol { return JS_ERROR_PROPERTY_NOT_STRING }
+    let _ = guest_wr_u64(out_name, k.buf_va)
+    JS_NO_ERROR
+}
+
+priv fn js_get_prop_id_type(
+    st: WebXml2State,
+    pid: u64,
+    out_type: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_type == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(k) = st.js_prop_ids.get_view(pid) else { return JS_ERROR_INVALID_ARGUMENT }
+    let _ = guest_wr_i32(out_type, if k.is_symbol { 1i32 } else { 0i32 })
+    JS_NO_ERROR
+}
+
+priv fn js_get_prop_id_from_symbol(
+    mut st: WebXml2State,
+    sym_id: u64,
+    out_pid: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_pid == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let id = js_ensure_prop_symbol(mut st, sym_id)
+    let _ = guest_wr_u64(out_pid, id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_symbol_from_prop_id(
+    st: WebXml2State,
+    pid: u64,
+    out_sym: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_sym == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(k) = st.js_prop_ids.get_view(pid) else { return JS_ERROR_INVALID_ARGUMENT }
+    if !k.is_symbol { return JS_ERROR_PROPERTY_NOT_SYMBOL }
+    let _ = guest_wr_u64(out_sym, k.sym_id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_property(
+    st: WebXml2State,
+    obj_id: u64,
+    pid: u64,
+    out_val: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_val == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let found = match st.js_values[s].kind {
+        .Object { props, .. } => props.get_cloned(pid)
+        .Array { props, .. } => props.get_cloned(pid)
+        .Function { props, .. } => props.get_cloned(pid)
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let _ = guest_wr_u64(out_val, found ?? ctx.undefined_val)
+    JS_NO_ERROR
+}
+
+priv fn js_set_property(mut st: WebXml2State, obj_id: u64, pid: u64, val_id: u64) -> u32 {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            props.insert(pid, val_id)
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        .Array { elems, props } => {
+            props.insert(pid, val_id)
+            JsValKind.Array { elems: move elems, props: move props }
+        }
+        .Function { native_cb, cb_state, parsed_source, props } => {
+            props.insert(pid, val_id)
+            JsValKind.Function {
+                native_cb
+                cb_state
+                parsed_source: move parsed_source
+                props: move props
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_has_property(
+    st: WebXml2State,
+    obj_id: u64,
+    pid: u64,
+    out_has: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_has == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let has = match st.js_values[s].kind {
+        .Object { props, .. } => props.contains(pid)
+        .Array { props, .. } => props.contains(pid)
+        .Function { props, .. } => props.contains(pid)
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let _ = guest_wr_u8(out_has, if has { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_delete_property(
+    mut st: WebXml2State,
+    obj_id: u64,
+    pid: u64,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            let _ = props.remove(pid)
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        .Array { elems, props } => {
+            let _ = props.remove(pid)
+            JsValKind.Array { elems: move elems, props: move props }
+        }
+        .Function { native_cb, cb_state, parsed_source, props } => {
+            let _ = props.remove(pid)
+            JsValKind.Function {
+                native_cb
+                cb_state
+                parsed_source: move parsed_source
+                props: move props
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    if rc == JS_NO_ERROR && out_res != 0u64 {
+        let _ = guest_wr_u64(out_res, ctx.true_val)
+    }
+    rc
+}
+
+priv fn js_define_property(
+    mut st: WebXml2State,
+    obj_id: u64,
+    pid: u64,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            if !props.contains(pid) {
+                props.insert(pid, ctx.undefined_val)
+            }
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    if rc == JS_NO_ERROR && out_res != 0u64 {
+        let _ = guest_wr_u8(out_res, 1u8)
+    }
+    rc
+}
+
+priv fn js_get_own_property_names(
+    mut st: WebXml2State,
+    obj_id: u64,
+    out_arr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_arr == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let pids: Vec<u64> = []
+    match st.js_values[s].kind {
+        .Object { props, .. } => {
+            for k in props.keys_view() { pids.push(k) }
+        }
+        .Array { props, .. } => {
+            for k in props.keys_view() { pids.push(k) }
+        }
+        .Function { props, .. } => {
+            for k in props.keys_view() { pids.push(k) }
+        }
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let names: Vec<str> = []
+    for i in 0u64..pids.len() {
+        if st.js_prop_ids.get_view(pids[i]) is .Some(pk) && !pk.is_symbol {
+            names.push(pk.name.clone())
+        }
+    }
+    let elems: Vec<u64> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        if js_alloc_string_val(mut st, cid, names[i]) is .Some(sid) {
+            elems.push(sid)
+        }
+    }
+    let .Some(arr_id) = js_alloc_val(mut st, cid, .Array { elems: move elems, props: Map.new() }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out_arr, arr_id)
+    JS_NO_ERROR
+}
+
+priv fn js_get_indexed_property(
+    st: WebXml2State,
+    obj_id: u64,
+    idx_id: u64,
+    out_val: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_val == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let idx = js_index_of(st, idx_id)
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let val = match st.js_values[s].kind {
+        .Array { elems, .. } => if idx < elems.len() { elems[idx] } else { ctx.undefined_val }
+        .Object { indexed, .. } => indexed.get_cloned(idx) ?? ctx.undefined_val
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let _ = guest_wr_u64(out_val, val)
+    JS_NO_ERROR
+}
+
+priv fn js_set_indexed_property(
+    mut st: WebXml2State,
+    obj_id: u64,
+    idx_id: u64,
+    val_id: u64,
+) -> u32 needs { WebXml2Host } {
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let idx = js_index_of(st, idx_id)
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Array { elems, props } => {
+            if idx < MAX_JS_ARRAY_LEN {
+                let need = idx + 1u64
+                if elems.len() < need {
+                    elems.reserve(need - elems.len())
+                    while elems.len() < need {
+                        elems.push(ctx.undefined_val)
+                    }
+                }
+            }
+            if idx < elems.len() {
+                elems[idx] = val_id
+            }
+            JsValKind.Array { elems: move elems, props: move props }
+        }
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            indexed.insert(idx, val_id)
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_has_indexed_property(
+    st: WebXml2State,
+    obj_id: u64,
+    idx_id: u64,
+    out_has: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_has == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let idx = js_index_of(st, idx_id)
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let has = match st.js_values[s].kind {
+        .Array { elems, .. } => idx < elems.len()
+        .Object { indexed, .. } => indexed.contains(idx)
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let _ = guest_wr_u8(out_has, if has { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_delete_indexed_property(
+    mut st: WebXml2State,
+    obj_id: u64,
+    idx_id: u64,
+) -> u32 needs { WebXml2Host } {
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let idx = js_index_of(st, idx_id)
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Array { elems, props } => {
+            if idx < elems.len() {
+                elems[idx] = ctx.undefined_val
+            }
+            JsValKind.Array { elems: move elems, props: move props }
+        }
+        .Object {
+            props, indexed, proto, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error,
+        } => {
+            let _ = indexed.remove(idx)
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_set_indexed_ext_data(
+    mut st: WebXml2State,
+    obj_id: u64,
+    data: u64,
+    arr_type: u32,
+    elem_len: u32,
+) -> u32 {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object { props, indexed, proto, extensible, external_data, is_error, .. } => {
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible
+                external_data
+                has_ext_indexed: true
+                ext_idx_ptr: data
+                ext_idx_type: arr_type
+                ext_idx_len: elem_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_get_indexed_ext_data(
+    st: WebXml2State,
+    obj_id: u64,
+    out_data: u64,
+    out_type: u64,
+    out_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    match st.js_values[s].kind {
+        .Object { has_ext_indexed: true, ext_idx_ptr, ext_idx_type, ext_idx_len, .. } => {
+            if out_data != 0u64 {
+                let _ = guest_wr_u64(out_data, ext_idx_ptr)
+            }
+            if out_type != 0u64 {
+                let _ = guest_wr_u32(out_type, ext_idx_type)
+            }
+            if out_len != 0u64 {
+                let _ = guest_wr_u32(out_len, ext_idx_len)
+            }
+            JS_NO_ERROR
+        }
+        _ => JS_ERROR_INVALID_ARGUMENT
+    }
+}
+
+priv fn js_has_indexed_ext_data(
+    st: WebXml2State,
+    obj_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let has = if js_val_slot(st, obj_id) is .Some(s) {
+        match st.js_values[s].kind {
+            .Object { has_ext_indexed, .. } => has_ext_indexed
+            _ => false
+        }
+    } else {
+        false
+    }
+    let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_get_prototype(
+    st: WebXml2State,
+    obj_id: u64,
+    out_proto: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_proto == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_view(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let p = if js_val_slot(st, obj_id) is .Some(s) {
+        match st.js_values[s].kind {
+            .Object { proto: .Some(pv), .. } => pv
+            _ => ctx.null_val
+        }
+    } else {
+        ctx.null_val
+    }
+    let _ = guest_wr_u64(out_proto, p)
+    JS_NO_ERROR
+}
+
+priv fn js_set_prototype(mut st: WebXml2State, obj_id: u64, proto_id: u64) -> u32 {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object {
+            props, indexed, extensible, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error, ..
+        } => {
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto: .Some(proto_id)
+                extensible
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_prevent_extension(mut st: WebXml2State, obj_id: u64) -> u32 {
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let prev = std.mem.replace(mut st.js_values[s].kind, .Undefined)
+    let rc = JS_NO_ERROR
+    let next = match move prev {
+        .Object {
+            props, indexed, proto, external_data,
+            has_ext_indexed, ext_idx_ptr, ext_idx_type, ext_idx_len, is_error, ..
+        } => {
+            JsValKind.Object {
+                props: move props
+                indexed: move indexed
+                proto
+                extensible: false
+                external_data
+                has_ext_indexed
+                ext_idx_ptr
+                ext_idx_type
+                ext_idx_len
+                is_error
+            }
+        }
+        other => {
+            rc = JS_ERROR_ARGUMENT_NOT_OBJECT
+            move other
+        }
+    }
+    st.js_values[s].kind = move next
+    rc
+}
+
+priv fn js_get_extension_allowed(
+    st: WebXml2State,
+    obj_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(s) = js_val_slot(st, obj_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let ok = match st.js_values[s].kind {
+        .Object { extensible, .. } => extensible
+        _ => return JS_ERROR_ARGUMENT_NOT_OBJECT
+    }
+    let _ = guest_wr_u8(out, if ok { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_create_function(
+    mut st: WebXml2State,
+    native_cb: u64,
+    cb_state: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 || native_cb == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(id) = js_alloc_val(mut st, cid, .Function {
+        native_cb
+        cb_state
+        parsed_source: .None
+        props: Map.new()
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_eval_in_ctx(
+    mut st: WebXml2State,
+    cid: u64,
+    src: str,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(ctx) = st.js_contexts.get_cloned(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let dis = if st.js_runtimes.get_view(ctx.runtime_id) is .Some(r) { r.disabled } else { false }
+    if dis { return JS_ERROR_IN_DISABLED_STATE }
+    match eval_js_source(mut st, src, ctx.globals_sid) {
+        .Ok(sv) => {
+            if out_res != 0u64 {
+                if js_sv_to_val(mut st, cid, sv) is .Some(vid) {
+                    let _ = guest_wr_u64(out_res, vid)
+                }
+            }
+            sv_drop_release(mut st, sv)
+            JS_NO_ERROR
+        }
+        .Err(msg) => {
+            if js_alloc_string_val(mut st, cid, msg) is .Some(msg_id) {
+                let props: Map<u64, u64> = Map.new()
+                if js_ensure_prop_name(mut st, "message") is .Some(mpid) {
+                    props.insert(mpid, msg_id)
+                }
+                if js_alloc_val(mut st, cid, .Object {
+                    props: move props
+                    indexed: Map.new()
+                    proto: .None
+                    extensible: true
+                    external_data: .None
+                    has_ext_indexed: false
+                    ext_idx_ptr: 0u64
+                    ext_idx_type: 0u32
+                    ext_idx_len: 0u32
+                    is_error: true
+                }) is .Some(err_id) {
+                    if st.js_contexts.remove(cid) is .Some(c) {
+                        let c2 = c
+                        c2.exception = .Some(err_id)
+                        st.js_contexts.insert(cid, move c2)
+                    }
+                }
+            }
+            JS_ERROR_SCRIPT_COMPILE
+        }
+    }
+}
+
+priv fn js_call_function(
+    mut st: WebXml2State,
+    fn_id: u64,
+    args_va: u64,
+    argc: u16,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.get_cloned(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, fn_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let (cb, cb_st, has_src, src_text) = match st.js_values[s].kind {
+        .Function { native_cb, cb_state, parsed_source, .. } => {
+            match parsed_source {
+                .Some(t) => (native_cb, cb_state, true, t.clone())
+                .None => (native_cb, cb_state, false, "")
+            }
+        }
+        _ => return JS_ERROR_INVALID_ARGUMENT
+    }
+    if cb == 0u64 {
+        return if has_src {
+            js_eval_in_ctx(mut st, cid, src_text, out_res)
+        } else {
+            JS_ERROR_INVALID_ARGUMENT
+        }
+    }
+    if !is_callable(cb) { return JS_ERROR_INVALID_ARGUMENT }
+    let .Some(ret) = WebXml2Host.call_guest8(
+        cb, fn_id, 0u64, args_va, argc.to_u64(), cb_st, 0u64, 0u64, 0u64,
+    ) else {
+        write_null_out(out_res)
+        return JS_ERROR_NOT_IMPLEMENTED
+    }
+    if out_res != 0u64 {
+        let _ = guest_wr_u64(out_res, if ret == 0u64 { ctx.undefined_val } else { ret })
+    }
+    JS_NO_ERROR
+}
+
+priv fn js_construct_object(
+    mut st: WebXml2State,
+    fn_id: u64,
+    args_va: u64,
+    argc: u16,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_res == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    if js_cur_ctx(st).is_none() { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(s) = js_val_slot(st, fn_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let (cb, cb_st) = match st.js_values[s].kind {
+        .Function { native_cb, cb_state, .. } => (native_cb, cb_state)
+        _ => return JS_ERROR_INVALID_ARGUMENT
+    }
+    if cb == 0u64 || !is_callable(cb) { return JS_ERROR_INVALID_ARGUMENT }
+    let .Some(ret) = WebXml2Host.call_guest8(
+        cb, fn_id, 1u64, args_va, argc.to_u64(), cb_st, 0u64, 0u64, 0u64,
+    ) else {
+        write_null_out(out_res)
+        return JS_ERROR_NOT_IMPLEMENTED
+    }
+    if ret == 0u64 {
+        js_create_object(mut st, out_res)
+    } else {
+        let _ = guest_wr_u64(out_res, ret)
+        JS_NO_ERROR
+    }
+}
+
+priv fn js_create_error_obj(
+    mut st: WebXml2State,
+    msg_id: u64,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let props: Map<u64, u64> = Map.new()
+    if msg_id != 0u64 {
+        let .Some(mpid) = js_ensure_prop_name(mut st, "message") else { return JS_ERROR_FATAL }
+        props.insert(mpid, msg_id)
+    }
+    let .Some(id) = js_alloc_val(mut st, cid, .Object {
+        props: move props
+        indexed: Map.new()
+        proto: .None
+        extensible: true
+        external_data: .None
+        has_ext_indexed: false
+        ext_idx_ptr: 0u64
+        ext_idx_type: 0u32
+        ext_idx_len: 0u32
+        is_error: true
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out, id)
+    JS_NO_ERROR
+}
+
+priv fn js_has_exception(
+    st: WebXml2State,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let has = if st.js_contexts.get_view(cid) is .Some(c) { c.exception.is_some() } else { false }
+    let _ = guest_wr_u8(out, if has { 1u8 } else { 0u8 })
+    JS_NO_ERROR
+}
+
+priv fn js_get_and_clear_exception(
+    mut st: WebXml2State,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.remove(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let ex = ctx.exception ?? 0u64
+    ctx.exception = .None
+    st.js_contexts.insert(cid, move ctx)
+    let _ = guest_wr_u64(out, ex)
+    JS_NO_ERROR
+}
+
+priv fn js_set_exception(mut st: WebXml2State, ex_id: u64) -> u32 needs { WebXml2Host } {
+    if ex_id == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let .Some(ctx) = st.js_contexts.remove(cid) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    ctx.exception = .Some(ex_id)
+    st.js_contexts.insert(cid, move ctx)
+    JS_NO_ERROR
+}
+
+priv fn js_run_script(
+    mut st: WebXml2State,
+    script_va: u64,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if script_va == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let src = read_wstr_or_empty(script_va)
+    js_eval_in_ctx(mut st, cid, src, out_res)
+}
+
+priv fn js_parse_script(
+    mut st: WebXml2State,
+    script_va: u64,
+    out_res: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if script_va == 0u64 || out_res == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let src = read_wstr_or_empty(script_va)
+    let .Some(id) = js_alloc_val(mut st, cid, .Function {
+        native_cb: 0u64
+        cb_state: 0u64
+        parsed_source: .Some(move src)
+        props: Map.new()
+    }) else {
+        return JS_ERROR_NO_CURRENT_CONTEXT
+    }
+    let _ = guest_wr_u64(out_res, id)
+    JS_NO_ERROR
+}
+
+priv fn js_value_to_variant(
+    mut st: WebXml2State,
+    val_id: u64,
+    var_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if var_va == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(sv) = js_val_to_sv(st, val_id) else { return JS_ERROR_INVALID_ARGUMENT }
+    let hr = sv_write_variant(mut st, sv, var_va)
+    sv_drop_release(mut st, sv)
+    if hr == S_OK { JS_NO_ERROR } else { JS_ERROR_FATAL }
+}
+
+priv fn js_variant_to_value(
+    mut st: WebXml2State,
+    var_va: u64,
+    out_val: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if var_va == 0u64 || out_val == 0u64 { return JS_ERROR_NULL_ARGUMENT }
+    let .Some(cid) = js_cur_ctx(st) else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let sv = sv_from_variant(mut st, var_va)
+    let vid_opt = js_sv_to_val(mut st, cid, sv)
+    sv_drop_release(mut st, sv)
+    let .Some(vid) = vid_opt else { return JS_ERROR_NO_CURRENT_CONTEXT }
+    let _ = guest_wr_u64(out_val, vid)
+    JS_NO_ERROR
+}
+
+priv fn js_idle(out_tick: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_tick != 0u64 {
+        let _ = guest_wr_u32(out_tick, 0xFFFF_FFFFu32)
+    }
+    JS_NO_ERROR
+}
+
+priv fn js_not_impl_null(out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(out)
+    JS_ERROR_NOT_IMPLEMENTED
+}
+
+priv fn mp_heap_create_handle(mut st: WebXml2State) -> u64 {
+    let h = st.mp_next_id
+    st.mp_next_id = wrap_add64(st.mp_next_id, 8u64)
+    if st.mp_next_id == 0u64 {
+        st.mp_next_id = MP_HEAP_ID_SEED
+    }
+    h
+}

@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/opcservices.rs (Wine 11.23 / 12.0-rc2 dlls/opcservices/).
+// Copyright 2018 Nikolay Sivov for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `opcservices.dll` (part 2/2): `IStream`, enumerator, relationship-set, and
+/// part-set method bodies plus pure-Blood ZIP / raw RFC 1951 DEFLATE OPC
+/// archive serialization and deserialization (`std.hash.crc32`,
+/// `std.compress.deflate`).
+namespace win32_t3_web_xml_2
+
+priv struct ZipEntry {
+    name: str
+    data: Vec<u8>
+    want_deflate: bool
+}
+
+priv fn opc_stm_read(
+    mut st: WebXml2State,
+    this: u64,
+    pv: u64,
+    cb: u32,
+    pcb_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, 0u32) }
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    if cb > 0u32 && pv == 0u64 { return E_POINTER }
+    let si = sid.to_u64()
+    if st.opc_streams[si].is_file {
+        let r = WebXml2Host.fs_file_read(st.opc_streams[si].file_handle, cb)
+        if !r.handled { return E_NOTIMPL }
+        if r.err_kind != 0u8 { return E_FAIL }
+        let n = min64(r.bytes.len(), cb.to_u64())
+        if n > 0u64 {
+            let chunk = r.bytes.slice(0u64, n)
+            if !guest_write_bytes(pv, chunk.view_of()) { return E_POINTER }
+        }
+        if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, low_u32(n)) }
+        return if n < cb.to_u64() { S_FALSE } else { S_OK }
+    }
+    let bi = st.opc_streams[si].buf_id.to_u64()
+    let dlen = st.opc_bufs[bi].data.len()
+    let off = min64(st.opc_streams[si].pos, dlen)
+    let n = min64(dlen - off, cb.to_u64())
+    if n > 0u64 {
+        let chunk = st.opc_bufs[bi].data.slice(off, off + n)
+        if !guest_write_bytes(pv, chunk.view_of()) { return E_POINTER }
+        st.opc_streams[si].pos += n
+    }
+    if pcb_read != 0u64 { let _ = guest_wr_u32(pcb_read, low_u32(n)) }
+    if n < cb.to_u64() { S_FALSE } else { S_OK }
+}
+
+priv fn opc_stm_write(
+    mut st: WebXml2State,
+    this: u64,
+    pv: u64,
+    cb: u32,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, 0u32) }
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    if cb > 0u32 && pv == 0u64 { return E_POINTER }
+    let si = sid.to_u64()
+    if st.opc_streams[si].is_file && !st.opc_streams[si].writable { return STG_E_ACCESSDENIED }
+    if cb == 0u32 { return S_OK }
+    if cb.to_u64() > MAX_OPC_INFLATE_BYTES { return E_OUTOFMEMORY }
+    let .Some(src) = guest_read_vec(pv, cb.to_u64()) else { return E_POINTER }
+    let hr = opc_stream_write_slice(mut st, sid, src.view_of())
+    if hr == S_OK && pcb_written != 0u64 {
+        let _ = guest_wr_u32(pcb_written, cb)
+    }
+    hr
+}
+
+priv fn opc_stm_seek(
+    mut st: WebXml2State,
+    this: u64,
+    dlib_move: i64,
+    origin: u32,
+    plib_new_pos: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    let si = sid.to_u64()
+    if st.opc_streams[si].is_file {
+        if origin == 0u32 && dlib_move < 0i64 { return E_INVALIDARG }
+        if origin > 2u32 { return E_INVALIDARG }
+        let r = WebXml2Host.fs_file_seek(st.opc_streams[si].file_handle, dlib_move, origin)
+        if !r.handled { return E_NOTIMPL }
+        if r.err_kind != 0u8 { return E_FAIL }
+        if plib_new_pos != 0u64 { let _ = guest_wr_u64(plib_new_pos, r.pos) }
+        return S_OK
+    }
+    let bi = st.opc_streams[si].buf_id.to_u64()
+    let base: i64 = match origin {
+        0u32 => 0i64
+        1u32 => st.opc_streams[si].pos.cast_signed()
+        2u32 => st.opc_bufs[bi].data.len().cast_signed()
+        _ => return E_INVALIDARG
+    }
+    if dlib_move < 0i64 && base < 0i64 - dlib_move { return E_INVALIDARG }
+    let target = if dlib_move >= 0i64 {
+        let .Some(t) = checked_add64(base.cast_unsigned(), dlib_move.cast_unsigned()) else {
+            return E_INVALIDARG
+        }
+        t
+    } else {
+        base.cast_unsigned() - (0i64 - dlib_move).cast_unsigned()
+    }
+    st.opc_streams[si].pos = target
+    if plib_new_pos != 0u64 { let _ = guest_wr_u64(plib_new_pos, target) }
+    S_OK
+}
+
+priv fn opc_stm_set_size(
+    mut st: WebXml2State,
+    this: u64,
+    new_size: u64,
+) -> i32 needs { WebXml2Host } {
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    let si = sid.to_u64()
+    if st.opc_streams[si].is_file {
+        let r = WebXml2Host.fs_file_set_len(st.opc_streams[si].file_handle, new_size)
+        if !r.handled { return E_NOTIMPL }
+        return if r.err_kind == 0u8 { S_OK } else { E_FAIL }
+    }
+    if new_size > MAX_OPC_INFLATE_BYTES { return E_OUTOFMEMORY }
+    let bi = st.opc_streams[si].buf_id.to_u64()
+    st.opc_bufs[bi].data.resize_u8(new_size, 0u8)
+    S_OK
+}
+
+priv fn opc_stm_copy_to(
+    mut st: WebXml2State,
+    this: u64,
+    pstm: u64,
+    cb: u64,
+    pcb_read: u64,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, 0u64) }
+    if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, 0u64) }
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    if st.opc_streams[sid.to_u64()].is_file { return E_NOTIMPL }
+    if pstm == 0u64 { return E_POINTER }
+    let si = sid.to_u64()
+    let bi = st.opc_streams[si].buf_id.to_u64()
+    let dlen = st.opc_bufs[bi].data.len()
+    let off = min64(st.opc_streams[si].pos, dlen)
+    let n = min64(dlen - off, cb)
+    let chunk = if n > 0u64 { st.opc_bufs[bi].data.slice(off, off + n) } else { [] }
+    st.opc_streams[si].pos += n
+    if n == 0u64 { return S_OK }
+    let (hr, written) = opc_write_bytes_to_any_stream(mut st, pstm, chunk.view_of())
+    if pcb_read != 0u64 { let _ = guest_wr_u64(pcb_read, n) }
+    if pcb_written != 0u64 { let _ = guest_wr_u64(pcb_written, written) }
+    hr
+}
+
+priv fn opc_write_bytes_to_any_stream(
+    mut st: WebXml2State,
+    stream_va: u64,
+    bytes: [u8],
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if resolve_kind_data(st, stream_va, .OpcStream) is .Some(dsid) {
+        let hr = opc_stream_write_slice(mut st, dsid, bytes)
+        return if hr == S_OK { (S_OK, bytes.len()) } else { (hr, 0u64) }
+    }
+    let .Some(buf_va) = local_heap_alloc(mut st, bytes.len(), false) else {
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    let .Some(wr_va) = local_heap_alloc(mut st, 4u64, true) else {
+        let _ = local_heap_free(mut st, buf_va)
+        return (E_OUTOFMEMORY, 0u64)
+    }
+    let _ = guest_write_bytes(buf_va, bytes)
+    let hr_opt = call_ext_com3(stream_va, 4u64, buf_va, bytes.len(), wr_va)
+    let written = (guest_rd_u32(wr_va) ?? 0u32).to_u64()
+    let _ = local_heap_free(mut st, wr_va)
+    let _ = local_heap_free(mut st, buf_va)
+    match hr_opt {
+        .Some(raw) => (low_u32(raw).cast_signed(), written)
+        .None => (E_NOTIMPL, 0u64)
+    }
+}
+
+priv fn opc_stm_stat(
+    st: WebXml2State,
+    this: u64,
+    pstatstg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    if pstatstg == 0u64 { return E_POINTER }
+    let si = sid.to_u64()
+    let len = if st.opc_streams[si].is_file {
+        let r = WebXml2Host.fs_file_len(st.opc_streams[si].file_handle)
+        if !r.handled { return E_NOTIMPL }
+        if r.err_kind == 0u8 { r.len } else { 0u64 }
+    } else {
+        st.opc_bufs[st.opc_streams[si].buf_id.to_u64()].data.len()
+    }
+    let _ = guest_zero(pstatstg, STATSTG_SIZE)
+    let _ = guest_wr_u32(pstatstg + 8u64, 2u32)
+    let _ = guest_wr_u64(pstatstg + 16u64, len)
+    S_OK
+}
+
+priv fn opc_stm_clone(
+    mut st: WebXml2State,
+    this: u64,
+    ppstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppstm == 0u64 { return E_POINTER }
+    write_null_out(ppstm)
+    let .Some(sid) = resolve_kind_data(st, this, .OpcStream) else { return E_POINTER }
+    let si = sid.to_u64()
+    if st.opc_streams[si].is_file { return E_NOTIMPL }
+    let bid = st.opc_streams[si].buf_id
+    let pos = st.opc_streams[si].pos
+    let .Some(obj) = spawn_opc_vec_stream(mut st, bid, pos) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ppstm, obj)
+    S_OK
+}
+
+priv fn opc_enum_step(
+    mut st: WebXml2State,
+    this: u64,
+    forward: bool,
+    out_has: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_has == 0u64 { return E_POINTER }
+    if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let len = st.opc_rel_enums[i].items.len().cast_signed()
+        let p = st.opc_rel_enums[i].pos
+        if forward {
+            if p < len { p += 1i64 }
+        } else if p >= 0i64 {
+            p -= 1i64
+        }
+        st.opc_rel_enums[i].pos = p
+        let _ = guest_wr_i32(out_has, if p >= 0i64 && p < len { WIN32_TRUE } else { WIN32_FALSE })
+        return S_OK
+    }
+    if resolve_kind_data(st, this, .OpcPartEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let len = st.opc_part_enums[i].items.len().cast_signed()
+        let p = st.opc_part_enums[i].pos
+        if forward {
+            if p < len { p += 1i64 }
+        } else if p >= 0i64 {
+            p -= 1i64
+        }
+        st.opc_part_enums[i].pos = p
+        let _ = guest_wr_i32(out_has, if p >= 0i64 && p < len { WIN32_TRUE } else { WIN32_FALSE })
+        return S_OK
+    }
+    E_POINTER
+}
+
+priv fn opc_enum_current(
+    mut st: WebXml2State,
+    this: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let p = st.opc_rel_enums[i].pos
+        if p < 0i64 || p.cast_unsigned() >= st.opc_rel_enums[i].items.len() {
+            return OPC_E_ENUM_INVALID_POSITION
+        }
+        let item = st.opc_rel_enums[i].items[p.cast_unsigned()].clone()
+        let .Some(obj) = spawn_opc_rel(mut st, move item) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(out, obj)
+        return S_OK
+    }
+    if resolve_kind_data(st, this, .OpcPartEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let p = st.opc_part_enums[i].pos
+        if p < 0i64 || p.cast_unsigned() >= st.opc_part_enums[i].items.len() {
+            return OPC_E_ENUM_INVALID_POSITION
+        }
+        let pid = st.opc_part_enums[i].items[p.cast_unsigned()]
+        let .Some(obj) = spawn_opc_part(mut st, pid) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(out, obj)
+        return S_OK
+    }
+    E_POINTER
+}
+
+priv fn opc_enum_clone(
+    mut st: WebXml2State,
+    this: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    write_null_out(out)
+    if resolve_kind_data(st, this, .OpcRelEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let items: Vec<OpcRelItem> = Vec.with_capacity(st.opc_rel_enums[i].items.len())
+        for k in 0u64..st.opc_rel_enums[i].items.len() {
+            items.push(st.opc_rel_enums[i].items[k].clone())
+        }
+        let pos = st.opc_rel_enums[i].pos
+        let .Some(obj) = spawn_opc_rel_enum(mut st, move items, pos) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(out, obj)
+        return S_OK
+    }
+    if resolve_kind_data(st, this, .OpcPartEnum) is .Some(eid) {
+        let i = eid.to_u64()
+        let items: Vec<u32> = Vec.with_capacity(st.opc_part_enums[i].items.len())
+        for k in 0u64..st.opc_part_enums[i].items.len() {
+            items.push(st.opc_part_enums[i].items[k])
+        }
+        let pos = st.opc_part_enums[i].pos
+        let .Some(obj) = spawn_opc_part_enum(mut st, move items, pos) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(out, obj)
+        return S_OK
+    }
+    E_POINTER
+}
+
+priv fn opc_rset_get(
+    mut st: WebXml2State,
+    this: u64,
+    rel_id_va: u64,
+    pp_rel: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_rel == 0u64 { return E_POINTER }
+    write_null_out(pp_rel)
+    let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
+    if rel_id_va == 0u64 { return E_POINTER }
+    let want = read_wstr_or_empty(rel_id_va)
+    let i = rsid.to_u64()
+    for k in 0u64..st.opc_rel_sets[i].rels.len() {
+        if st.opc_rel_sets[i].rels[k].id == want {
+            let item = st.opc_rel_sets[i].rels[k].clone()
+            let .Some(obj) = spawn_opc_rel(mut st, move item) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pp_rel, obj)
+            return S_OK
+        }
+    }
+    OPC_E_NO_SUCH_RELATIONSHIP
+}
+
+priv fn opc_rset_create(
+    mut st: WebXml2State,
+    this: u64,
+    rel_id_va: u64,
+    rel_type_va: u64,
+    target_va: u64,
+    target_mode: u32,
+    pp_rel: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    write_null_out(pp_rel)
+    let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
+    if rel_type_va == 0u64 || target_va == 0u64 { return E_POINTER }
+    let rtype = read_wstr_or_empty(rel_type_va)
+    if rtype.is_empty() { return E_INVALIDARG }
+    let .Some(target) = extract_uri_path(mut st, target_va) else { return E_INVALIDARG }
+    let req_id = read_wstr_or_empty(rel_id_va)
+    let id = if !req_id.is_empty() {
+        req_id
+    } else {
+        let n = st.next_rel_id
+        st.next_rel_id = std.u32.wrapping_add(st.next_rel_id, 1u32)
+        let hx = fmt_hex_u32_fixed(n, 8u64)
+        "R$hx"
+    }
+    let i = rsid.to_u64()
+    for k in 0u64..st.opc_rel_sets[i].rels.len() {
+        if st.opc_rel_sets[i].rels[k].id == id {
+            return OPC_E_DUPLICATE_RELATIONSHIP
+        }
+    }
+    let item = OpcRelItem {
+        id
+        rel_type: rtype
+        source_path: st.opc_rel_sets[i].source_path.clone()
+        target_uri: target
+        target_mode
+    }
+    st.opc_rel_sets[i].rels.push(item.clone())
+    if pp_rel != 0u64 {
+        let .Some(obj) = spawn_opc_rel(mut st, move item) else { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(pp_rel, obj)
+    }
+    S_OK
+}
+
+priv fn opc_rset_delete(
+    mut st: WebXml2State,
+    this: u64,
+    rel_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
+    if rel_id_va == 0u64 { return E_POINTER }
+    let want = read_wstr_or_empty(rel_id_va)
+    let i = rsid.to_u64()
+    let old = std.mem.replace(mut st.opc_rel_sets[i].rels, [])
+    let removed = false
+    let kept: Vec<OpcRelItem> = Vec.with_capacity(old.len())
+    for k in 0u64..old.len() {
+        if old[k].id == want {
+            removed = true
+        } else {
+            kept.push(old[k].clone())
+        }
+    }
+    st.opc_rel_sets[i].rels = move kept
+    if removed { S_OK } else { OPC_E_NO_SUCH_RELATIONSHIP }
+}
+
+priv fn opc_rset_exists(
+    st: WebXml2State,
+    this: u64,
+    rel_id_va: u64,
+    pf_exists: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
+    if rel_id_va == 0u64 || pf_exists == 0u64 { return E_POINTER }
+    let want = read_wstr_or_empty(rel_id_va)
+    let i = rsid.to_u64()
+    let found = for k in 0u64..st.opc_rel_sets[i].rels.len() {
+        if st.opc_rel_sets[i].rels[k].id == want {
+            break true
+        }
+    } else {
+        false
+    }
+    let _ = guest_wr_i32(pf_exists, if found { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn opc_rset_enum(
+    mut st: WebXml2State,
+    this: u64,
+    filter_type: Option<str>,
+    pp_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_enum == 0u64 { return E_POINTER }
+    write_null_out(pp_enum)
+    let .Some(rsid) = resolve_kind_data(st, this, .OpcRelSet) else { return E_POINTER }
+    let i = rsid.to_u64()
+    let items: Vec<OpcRelItem> = []
+    for k in 0u64..st.opc_rel_sets[i].rels.len() {
+        let keep = match filter_type {
+            .Some(ft) => st.opc_rel_sets[i].rels[k].rel_type == ft
+            .None => true
+        }
+        if keep {
+            items.push(st.opc_rel_sets[i].rels[k].clone())
+        }
+    }
+    let .Some(obj) = spawn_opc_rel_enum(mut st, move items, -1i64) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_enum, obj)
+    S_OK
+}
+
+priv fn opc_pset_get(
+    mut st: WebXml2State,
+    this: u64,
+    name_va: u64,
+    pp_part: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pp_part == 0u64 { return E_POINTER }
+    write_null_out(pp_part)
+    let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
+    if name_va == 0u64 { return E_POINTER }
+    let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
+    let key = to_ascii_lower(path)
+    let .Some(pid) = st.opc_pkgs[pkg_id.to_u64()].parts.get_cloned_str(key) else {
+        return OPC_E_NO_SUCH_PART
+    }
+    let .Some(obj) = spawn_opc_part(mut st, pid) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_part, obj)
+    S_OK
+}
+
+priv fn opc_pset_create(
+    mut st: WebXml2State,
+    this: u64,
+    name_va: u64,
+    ctype_va: u64,
+    compression: i32,
+    pp_part: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pp_part == 0u64 { return E_POINTER }
+    write_null_out(pp_part)
+    let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
+    if name_va == 0u64 || ctype_va == 0u64 { return E_POINTER }
+    let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
+    let ctype = read_wstr_or_empty(ctype_va)
+    let key = to_ascii_lower(path)
+    let pi = pkg_id.to_u64()
+    if st.opc_pkgs[pi].parts.contains(key) { return OPC_E_DUPLICATE_PART }
+    let pid = opc_part_alloc(mut st, path, ctype, compression, [])
+    let .Some(obj) = spawn_opc_part(mut st, pid) else {
+        opc_part_release(mut st, pid)
+        return E_OUTOFMEMORY
+    }
+    st.opc_pkgs[pi].parts.insert(key, pid)
+    let _ = guest_wr_u64(pp_part, obj)
+    S_OK
+}
+
+priv fn opc_pset_delete(
+    mut st: WebXml2State,
+    this: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
+    if name_va == 0u64 { return E_POINTER }
+    let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
+    let key = to_ascii_lower(path)
+    let .Some(pid) = st.opc_pkgs[pkg_id.to_u64()].parts.remove(key) else {
+        return OPC_E_NO_SUCH_PART
+    }
+    opc_part_release(mut st, pid)
+    S_OK
+}
+
+priv fn opc_pset_exists(
+    mut st: WebXml2State,
+    this: u64,
+    name_va: u64,
+    pf_exists: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(pkg_id) = resolve_kind_data(st, this, .OpcPartSet) else { return E_POINTER }
+    if name_va == 0u64 || pf_exists == 0u64 { return E_POINTER }
+    let .Some(path) = extract_uri_path(mut st, name_va) else { return E_INVALIDARG }
+    let exists = st.opc_pkgs[pkg_id.to_u64()].parts.contains(to_ascii_lower(path))
+    let _ = guest_wr_i32(pf_exists, if exists { WIN32_TRUE } else { WIN32_FALSE })
+    S_OK
+}
+
+priv fn opc_fac_create_stream_on_file(
+    mut st: WebXml2State,
+    filename_va: u64,
+    io_mode: u32,
+    pp_stream: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pp_stream == 0u64 { return E_POINTER }
+    write_null_out(pp_stream)
+    let .Some(win_path) = read_wstr_opt(filename_va) else { return E_POINTER }
+    let writable = match io_mode {
+        1u32 => false
+        2u32 => true
+        _ => return E_INVALIDARG
+    }
+    let r = WebXml2Host.fs_open_file(win_path, writable)
+    if !r.handled { return E_NOTIMPL }
+    if r.err_kind != 0u8 || r.handle == 0u64 {
+        return hresult_from_win32(ERROR_FILE_NOT_FOUND)
+    }
+    let .Some(obj) = spawn_opc_file_stream(mut st, r.handle, writable) else {
+        WebXml2Host.fs_close_file(r.handle)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(pp_stream, obj)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// ZIP / raw RFC 1951 DEFLATE writer & reader
+// ---------------------------------------------------------------------------
+
+priv fn build_opc_zip(st: WebXml2State, pkg_id: u32) -> Vec<u8> {
+    let entries: Vec<ZipEntry> = []
+    let ct_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n"
+    let root_rid = st.opc_pkgs[pkg_id.to_u64()].rset_id.to_u64()
+    if !st.opc_rel_sets[root_rid].rels.is_empty() {
+        entries.push(ZipEntry {
+            name: "_rels/.rels"
+            data: serialize_rels_xml(st.opc_rel_sets[root_rid].rels.view_of())
+            want_deflate: true
+        })
+    }
+    let part_ids = opc_pkg_sorted_part_ids(st, pkg_id)
+    for k in 0u64..part_ids.len() {
+        let pi = part_ids[k].to_u64()
+        let ep = xml_escape(st.opc_parts[pi].path)
+        let ec = xml_escape(st.opc_parts[pi].content_type)
+        ct_xml.push("<Override PartName=\"$ep\" ContentType=\"$ec\"/>\n")
+        let bi = st.opc_parts[pi].buf_id.to_u64()
+        let data = st.opc_bufs[bi].data.slice(0u64, st.opc_bufs[bi].data.len())
+        entries.push(ZipEntry {
+            name: trim_start_byte(st.opc_parts[pi].path, 0x2Fu8)
+            data: move data
+            want_deflate: st.opc_parts[pi].compression != OPC_COMPRESSION_NONE
+        })
+        let prid = st.opc_parts[pi].rset_id.to_u64()
+        if !st.opc_rel_sets[prid].rels.is_empty() {
+            let rpath = trim_start_byte(opc_compute_rels_path(st.opc_parts[pi].path), 0x2Fu8)
+            entries.push(ZipEntry {
+                name: rpath
+                data: serialize_rels_xml(st.opc_rel_sets[prid].rels.view_of())
+                want_deflate: true
+            })
+        }
+    }
+    ct_xml.push("</Types>\n")
+    let ordered: Vec<ZipEntry> = Vec.with_capacity(entries.len() + 1u64)
+    ordered.push(ZipEntry {
+        name: "[Content_Types].xml"
+        data: std.bytes.of_str(ct_xml)
+        want_deflate: true
+    })
+    for k in 0u64..entries.len() {
+        let d = entries[k].data.slice(0u64, entries[k].data.len())
+        ordered.push(ZipEntry {
+            name: entries[k].name.clone()
+            data: move d
+            want_deflate: entries[k].want_deflate
+        })
+    }
+
+    let archive = std.bytes.Bytes.new()
+    let cd = std.bytes.Bytes.new()
+    for k in 0u64..ordered.len() {
+        let local_off = low_u32(archive.len())
+        let data_view = ordered[k].data.view_of()
+        let crc = std.hash.crc32(data_view)
+        let (method, payload): (u16, Vec<u8>) = if ordered[k].want_deflate && data_view.len() > 0u64 {
+            let def = std.compress.deflate.deflate_level(data_view, 6u8)
+            if def.len() < data_view.len() {
+                (8u16, move def)
+            } else {
+                (0u16, ordered[k].data.slice(0u64, data_view.len()))
+            }
+        } else {
+            (0u16, ordered[k].data.slice(0u64, data_view.len()))
+        }
+        let name_b = std.bytes.of_str(ordered[k].name)
+        let nlen = low_u16(name_b.len())
+        let comp_len = low_u32(payload.len())
+        let uncomp_len = low_u32(data_view.len())
+
+        archive.push_u32_le(0x0403_4B50u32)
+        archive.push_u16_le(20u16)
+        archive.push_u16_le(0u16)
+        archive.push_u16_le(method)
+        archive.push_u16_le(0u16)
+        archive.push_u16_le(0u16)
+        archive.push_u32_le(crc)
+        archive.push_u32_le(comp_len)
+        archive.push_u32_le(uncomp_len)
+        archive.push_u16_le(nlen)
+        archive.push_u16_le(0u16)
+        archive.push_bytes(name_b.view_of())
+        archive.push_bytes(payload.view_of())
+
+        cd.push_u32_le(0x0201_4B50u32)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(method)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(comp_len)
+        cd.push_u32_le(uncomp_len)
+        cd.push_u16_le(nlen)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(local_off)
+        cd.push_bytes(name_b.view_of())
+    }
+    let cd_off = low_u32(archive.len())
+    let cd_sz = low_u32(cd.len())
+    archive.push_bytes(cd.view_of())
+    let count = low_u16(ordered.len())
+    archive.push_u32_le(0x0605_4B50u32)
+    archive.push_u16_le(0u16)
+    archive.push_u16_le(0u16)
+    archive.push_u16_le(count)
+    archive.push_u16_le(count)
+    archive.push_u32_le(cd_sz)
+    archive.push_u32_le(cd_off)
+    archive.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move archive)
+}
+
+priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let start = (try tag.find(needle)).ok()? + needle.len()
+    let end = (try tag.find_from("\"", start)).ok()?
+    let val = str_slice_owned(tag, start, end)
+    .Some(val.replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
+}
+
+priv fn rd_u16_le_slice(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32_le_slice(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn copy_slice_range(b: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    for i in from..to {
+        out.push(b[i])
+    }
+    move out
+}
+
+priv fn parse_opc_zip(mut st: WebXml2State, bytes: [u8]) -> Result<u32, i32> {
+    let blen = bytes.len()
+    if blen < 22u64 { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+    let search_start = if blen > 65557u64 { blen - 65557u64 } else { 0u64 }
+    let eocd_opt: Option<u64> = .None
+    let cur = blen - 22u64
+    while true {
+        if rd_u32_le_slice(bytes, cur) == 0x0605_4B50u32 {
+            eocd_opt = .Some(cur)
+            break
+        }
+        if cur == search_start { break }
+        cur -= 1u64
+    }
+    let .Some(ep) = eocd_opt else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+    let entry_count = rd_u16_le_slice(bytes, ep + 10u64).to_u64()
+    let cd_offset = rd_u32_le_slice(bytes, ep + 16u64).to_u64()
+
+    let raw_files: Map<str, Vec<u8>> = Map.new()
+    let pos = cd_offset
+    for _ in 0u64..entry_count {
+        let .Some(hdr_end) = checked_add64(pos, 46u64) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        if hdr_end > blen || rd_u32_le_slice(bytes, pos) != 0x0201_4B50u32 {
+            return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE)
+        }
+        let method = rd_u16_le_slice(bytes, pos + 10u64)
+        let comp_sz = rd_u32_le_slice(bytes, pos + 20u64).to_u64()
+        let uncomp_sz = rd_u32_le_slice(bytes, pos + 24u64).to_u64()
+        let name_len = rd_u16_le_slice(bytes, pos + 28u64).to_u64()
+        let extra_len = rd_u16_le_slice(bytes, pos + 30u64).to_u64()
+        let comment_len = rd_u16_le_slice(bytes, pos + 32u64).to_u64()
+        let local_off = rd_u32_le_slice(bytes, pos + 42u64).to_u64()
+        let .Some(name_end) = checked_add64(hdr_end, name_len) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let .Some(extra_end) = checked_add64(name_end, extra_len) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let .Some(next_pos) = checked_add64(extra_end, comment_len) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        if next_pos > blen { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let name_vec = copy_slice_range(bytes, hdr_end, name_end)
+        let name = bytes_to_str_lossy(name_vec.view_of())
+        pos = next_pos
+
+        let .Some(lh_end) = checked_add64(local_off, 30u64) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        if lh_end > blen || rd_u32_le_slice(bytes, local_off) != 0x0403_4B50u32 {
+            return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE)
+        }
+        let l_name_len = rd_u16_le_slice(bytes, local_off + 26u64).to_u64()
+        let l_extra_len = rd_u16_le_slice(bytes, local_off + 28u64).to_u64()
+        let .Some(d0) = checked_add64(lh_end, l_name_len) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let .Some(data_start) = checked_add64(d0, l_extra_len) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let .Some(data_end) = checked_add64(data_start, comp_sz) else { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        if data_end > blen { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+        let comp_vec = copy_slice_range(bytes, data_start, data_end)
+        let content: Vec<u8> = match method {
+            0u16 => move comp_vec
+            8u16 => {
+                if uncomp_sz > MAX_OPC_INFLATE_BYTES { return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE) }
+                let max_out = if uncomp_sz > 0u64 { uncomp_sz } else { MAX_OPC_INFLATE_BYTES }
+                match (try std.compress.deflate.inflate_raw(comp_vec.view_of(), max_out)) {
+                    .Ok(dec) => move dec
+                    .Err(_) => return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE)
+                }
+            }
+            _ => return .Err(OPC_E_ZIP_CORRUPTED_ARCHIVE)
+        }
+        raw_files.insert(name, move content)
+    }
+
+    let overrides: Map<str, str> = Map.new()
+    let defaults: Map<str, str> = Map.new()
+    if raw_files.get_view("[Content_Types].xml") is .Some(ct_bytes) {
+        let ct_str = bytes_to_str_lossy(ct_bytes.view_of())
+        let chunks = ct_str.split("<")
+        for i in 0u64..chunks.len() {
+            let ch = chunks[i].clone()
+            if ch.starts_with("Override ") {
+                if extract_xml_attr(ch, "PartName") is .Some(pn)
+                    && extract_xml_attr(ch, "ContentType") is .Some(ct)
+                {
+                    overrides.insert(to_ascii_lower(pn), ct)
+                }
+            } else if ch.starts_with("Default ") {
+                if extract_xml_attr(ch, "Extension") is .Some(ext)
+                    && extract_xml_attr(ch, "ContentType") is .Some(ct)
+                {
+                    defaults.insert(to_ascii_lower(ext), ct)
+                }
+            }
+        }
+    }
+
+    let pkg_id = opc_pkg_alloc(mut st)
+    let names: Vec<str> = []
+    for k in raw_files.keys_view() {
+        names.push(k.clone())
+    }
+    sort_str_vec(mut names)
+    let rels_paths: Vec<str> = []
+    let rels_data: Vec<Vec<u8>> = []
+    for k in 0u64..names.len() {
+        let nm = names[k].clone()
+        let .Some(data) = raw_files.remove(nm.clone()) else { continue }
+        if eq_ascii_ci(nm, "[Content_Types].xml") || nm.ends_with("/") { continue }
+        let trimmed = trim_start_byte(nm, 0x2Fu8)
+        let norm_path = "/$trimmed"
+        if opc_is_rels_path(norm_path) {
+            rels_paths.push(norm_path)
+            rels_data.push(move data)
+            continue
+        }
+        let lower = to_ascii_lower(norm_path)
+        let ctype = if overrides.get_cloned_str(lower) is .Some(ov) {
+            ov
+        } else if opc_uri_extension(norm_path) is .Some(ext) {
+            let ek = to_ascii_lower(trim_start_byte(ext, 0x2Eu8))
+            defaults.get_cloned_str(ek) ?? "application/octet-stream"
+        } else {
+            "application/octet-stream"
+        }
+        let pid = opc_part_alloc(mut st, norm_path, ctype, OPC_COMPRESSION_NORMAL, move data)
+        if st.opc_pkgs[pkg_id.to_u64()].parts.remove(lower.clone()) is .Some(old_pid) {
+            opc_part_release(mut st, old_pid)
+        }
+        st.opc_pkgs[pkg_id.to_u64()].parts.insert(lower, pid)
+    }
+
+    for k in 0u64..rels_paths.len() {
+        let .Some(src_path) = opc_source_from_rels(rels_paths[k]) else { continue }
+        let xml = bytes_to_str_lossy(rels_data[k].view_of())
+        let chunks = xml.split("<")
+        let target_rid_opt: Option<u32> = if src_path == "/" {
+            .Some(st.opc_pkgs[pkg_id.to_u64()].rset_id)
+        } else if st.opc_pkgs[pkg_id.to_u64()].parts.get_cloned_str(to_ascii_lower(src_path)) is .Some(pid) {
+            .Some(st.opc_parts[pid.to_u64()].rset_id)
+        } else {
+            .None
+        }
+        let .Some(trid) = target_rid_opt else { continue }
+        let tri = trid.to_u64()
+        for ci in 0u64..chunks.len() {
+            let ch = chunks[ci].clone()
+            if ch.starts_with("Relationship ") {
+                if extract_xml_attr(ch, "Id") is .Some(rid)
+                    && extract_xml_attr(ch, "Type") is .Some(rt)
+                    && extract_xml_attr(ch, "Target") is .Some(tgt)
+                {
+                    let mode = match extract_xml_attr(ch, "TargetMode") {
+                        .Some(m) if m == "External" => 1u32
+                        _ => OPC_URI_TARGET_MODE_INTERNAL
+                    }
+                    st.opc_rel_sets[tri].rels.push(OpcRelItem {
+                        id: rid
+                        rel_type: rt
+                        source_path: src_path.clone()
+                        target_uri: tgt
+                        target_mode: mode
+                    })
+                }
+            }
+        }
+    }
+    .Ok(pkg_id)
+}
+
+priv fn opc_read_package_from_stream(
+    mut st: WebXml2State,
+    stream_va: u64,
+    pp_package: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pp_package == 0u64 { return E_POINTER }
+    write_null_out(pp_package)
+    if stream_va == 0u64 { return E_POINTER }
+    let data: Vec<u8> = []
+    if resolve_kind_data(st, stream_va, .OpcStream) is .Some(sid) {
+        let si = sid.to_u64()
+        if st.opc_streams[si].is_file {
+            let h = st.opc_streams[si].file_handle
+            let sr = WebXml2Host.fs_file_seek(h, 0i64, 0u32)
+            if !sr.handled { return E_NOTIMPL }
+            let buf = std.bytes.Bytes.new()
+            while true {
+                let rr = WebXml2Host.fs_file_read(h, 65536u32)
+                if !rr.handled { return E_NOTIMPL }
+                if rr.err_kind != 0u8 { return E_FAIL }
+                if rr.bytes.is_empty() { break }
+                buf.push_bytes(rr.bytes.view_of())
+                if buf.len() > MAX_OPC_INFLATE_BYTES { return E_OUTOFMEMORY }
+            }
+            data = std.bytes.Bytes.into_vec(move buf)
+        } else {
+            let bi = st.opc_streams[si].buf_id.to_u64()
+            let len = st.opc_bufs[bi].data.len()
+            data = st.opc_bufs[bi].data.slice(0u64, len)
+            st.opc_streams[si].pos = len
+        }
+    } else {
+        let .Some(chunk_va) = local_heap_alloc(mut st, 4096u64, false) else { return E_OUTOFMEMORY }
+        let .Some(nr_va) = local_heap_alloc(mut st, 4u64, true) else {
+            let _ = local_heap_free(mut st, chunk_va)
+            return E_OUTOFMEMORY
+        }
+        let _ = call_ext_com3(stream_va, 5u64, 0u64, 0u64, 0u64)
+        let buf = std.bytes.Bytes.new()
+        let read_hr = S_OK
+        while true {
+            let _ = guest_wr_u32(nr_va, 0u32)
+            let .Some(raw_hr) = call_ext_com3(stream_va, 3u64, chunk_va, 4096u64, nr_va) else {
+                read_hr = E_NOTIMPL
+                break
+            }
+            let hr = low_u32(raw_hr).cast_signed()
+            if hr < 0i32 {
+                read_hr = hr
+                break
+            }
+            let got = min64((guest_rd_u32(nr_va) ?? 0u32).to_u64(), 4096u64)
+            if got == 0u64 { break }
+            let .Some(part) = guest_read_vec(chunk_va, got) else {
+                read_hr = E_FAIL
+                break
+            }
+            buf.push_bytes(part.view_of())
+            if buf.len() > MAX_OPC_INFLATE_BYTES {
+                read_hr = E_OUTOFMEMORY
+                break
+            }
+        }
+        let _ = local_heap_free(mut st, nr_va)
+        let _ = local_heap_free(mut st, chunk_va)
+        if read_hr < 0i32 { return read_hr }
+        data = std.bytes.Bytes.into_vec(move buf)
+    }
+    match parse_opc_zip(mut st, data.view_of()) {
+        .Ok(pkg_id) => {
+            let obj_opt = spawn_opc_pkg(mut st, pkg_id)
+            opc_pkg_release(mut st, pkg_id)
+            let .Some(obj) = obj_opt else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pp_package, obj)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn opc_write_package_to_stream(
+    mut st: WebXml2State,
+    pkg_va: u64,
+    stream_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pkg_va == 0u64 || stream_va == 0u64 { return E_POINTER }
+    let .Some(pkg_id) = resolve_kind_data(st, pkg_va, .OpcPackage) else { return E_INVALIDARG }
+    let zip_bytes = build_opc_zip(st, pkg_id)
+    let (hr, _) = opc_write_bytes_to_any_stream(mut st, stream_va, zip_bytes.view_of())
+    hr
+}

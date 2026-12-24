@@ -1,0 +1,1074 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/jscript.rs (Wine 11.23 dlls/jscript/).
+// Copyright 2008-2012 Jacek Caban for CodeWeavers; Copyright 2009 Piotr Caban;
+// Copyright 2024 Gabriel Ivăncescu for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `jscript.dll`: Lightweight JS expression/statement lexer and evaluator
+/// (depth-capped at `MAX_JS_EVAL_DEPTH`) plus reusable multi-interface
+/// ActiveScript COM engine (`IActiveScript`, `IActiveScriptParse64`,
+/// `IActiveScriptProperty`, `IObjectSafety`) shared with `chakra.dll`.
+namespace win32_t3_web_xml_2
+
+// ---------------------------------------------------------------------------
+// Lexer & Recursive-Descent JS Evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum JsTok {
+    Ident(str)
+    Num(f64)
+    Str(str)
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Comma
+    Semi
+    Dot
+    Question
+    Colon
+    Assign
+    EqEq
+    EqEqEq
+    NotEq
+    NotEqEq
+    Lt
+    Le
+    Gt
+    Ge
+    AndAnd
+    OrOr
+    Bang
+}
+
+priv fn collect_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        out.push(cp)
+        i += if d.len == 0u64 { 1u64 } else { d.len }
+    }
+    move out
+}
+
+priv fn scalars_to_str(chars: [u32], from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to {
+        std.text.push_scalar(mut s, chars[i])
+    }
+    move s
+}
+
+priv fn is_js_ws(c: u32) -> bool {
+    c == 0x20u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Du32 || c == 0x0Cu32 || c == 0x0Bu32 || c == 0xA0u32
+}
+
+priv fn is_js_alpha(c: u32) -> bool {
+    (c >= 0x41u32 && c <= 0x5Au32) || (c >= 0x61u32 && c <= 0x7Au32) || c == 0x5Fu32 || c == 0x24u32
+}
+
+priv fn is_js_digit(c: u32) -> bool { c >= 0x30u32 && c <= 0x39u32 }
+
+priv fn is_js_hex(c: u32) -> bool {
+    is_js_digit(c) || (c >= 0x41u32 && c <= 0x46u32) || (c >= 0x61u32 && c <= 0x66u32)
+}
+
+priv fn lex_js(src: str) -> Result<Vec<JsTok>, str> {
+    let chars = collect_scalars(src)
+    let n = chars.len()
+    let i: u64 = 0u64
+    let out: Vec<JsTok> = []
+    while i < n {
+        let c = chars[i]
+        if is_js_ws(c) {
+            i += 1u64
+            continue
+        }
+        // Line comment
+        if c == 0x2Fu32 && i + 1u64 < n && chars[i + 1u64] == 0x2Fu32 {
+            i += 2u64
+            while i < n && chars[i] != 0x0Au32 { i += 1u64 }
+            continue
+        }
+        // Block comment (slash-star .. star-slash)
+        if c == 0x2Fu32 && i + 1u64 < n && chars[i + 1u64] == 0x2Au32 {
+            i += 2u64
+            while i + 1u64 < n && !(chars[i] == 0x2Au32 && chars[i + 1u64] == 0x2Fu32) {
+                i += 1u64
+            }
+            i = min64(i + 2u64, n)
+            continue
+        }
+        // String literal ('...' or "...")
+        if c == 0x22u32 || c == 0x27u32 {
+            let quote = c
+            i += 1u64
+            let s = ""
+            while i < n && chars[i] != quote {
+                if chars[i] == 0x5Cu32 && i + 1u64 < n {
+                    i += 1u64
+                    let esc = chars[i]
+                    if esc == 0x6Eu32 { std.text.push_scalar(mut s, 0x0Au32) }
+                    else if esc == 0x72u32 { std.text.push_scalar(mut s, 0x0Du32) }
+                    else if esc == 0x74u32 { std.text.push_scalar(mut s, 0x09u32) }
+                    else { std.text.push_scalar(mut s, esc) }
+                } else {
+                    std.text.push_scalar(mut s, chars[i])
+                }
+                i += 1u64
+            }
+            if i >= n { return .Err("unterminated string") }
+            i += 1u64
+            out.push(.Str(move s))
+            continue
+        }
+        // Number literal
+        if is_js_digit(c) || (c == 0x2Eu32 && i + 1u64 < n && is_js_digit(chars[i + 1u64])) {
+            let start = i
+            if c == 0x30u32 && i + 1u64 < n && (chars[i + 1u64] == 0x78u32 || chars[i + 1u64] == 0x58u32) {
+                i += 2u64
+                let hstart = i
+                while i < n && is_js_hex(chars[i]) { i += 1u64 }
+                let hs = scalars_to_str(chars.view_of(), hstart, i)
+                let pv: Option<u64> = try std.num.parse_u64_radix(hs, 16u8)
+                let .Some(v) = pv else {
+                    return .Err("invalid hex literal")
+                }
+                out.push(.Num(v.to_f64()))
+                continue
+            }
+            while i < n && (is_js_digit(chars[i]) || chars[i] == 0x2Eu32) { i += 1u64 }
+            if i < n && (chars[i] == 0x65u32 || chars[i] == 0x45u32) {
+                i += 1u64
+                if i < n && (chars[i] == 0x2Bu32 || chars[i] == 0x2Du32) { i += 1u64 }
+                while i < n && is_js_digit(chars[i]) { i += 1u64 }
+            }
+            let ns = scalars_to_str(chars.view_of(), start, i)
+            let .Ok(v) = (try std.num.parse_f64(ns)) else { return .Err("invalid number literal") }
+            out.push(.Num(v))
+            continue
+        }
+        // Identifier
+        if is_js_alpha(c) {
+            let start = i
+            while i < n && (is_js_alpha(chars[i]) || is_js_digit(chars[i])) { i += 1u64 }
+            out.push(.Ident(scalars_to_str(chars.view_of(), start, i)))
+            continue
+        }
+        // Operators & punctuation
+        let c1 = if i + 1u64 < n { chars[i + 1u64] } else { 0u32 }
+        let c2 = if i + 2u64 < n { chars[i + 2u64] } else { 0u32 }
+        if c == 0x3Du32 && c1 == 0x3Du32 && c2 == 0x3Du32 { out.push(.EqEqEq); i += 3u64 }
+        else if c == 0x21u32 && c1 == 0x3Du32 && c2 == 0x3Du32 { out.push(.NotEqEq); i += 3u64 }
+        else if c == 0x3Du32 && c1 == 0x3Du32 { out.push(.EqEq); i += 2u64 }
+        else if c == 0x21u32 && c1 == 0x3Du32 { out.push(.NotEq); i += 2u64 }
+        else if c == 0x3Cu32 && c1 == 0x3Du32 { out.push(.Le); i += 2u64 }
+        else if c == 0x3Eu32 && c1 == 0x3Du32 { out.push(.Ge); i += 2u64 }
+        else if c == 0x26u32 && c1 == 0x26u32 { out.push(.AndAnd); i += 2u64 }
+        else if c == 0x7Cu32 && c1 == 0x7Cu32 { out.push(.OrOr); i += 2u64 }
+        else if c == 0x2Bu32 { out.push(.Plus); i += 1u64 }
+        else if c == 0x2Du32 { out.push(.Minus); i += 1u64 }
+        else if c == 0x2Au32 { out.push(.Star); i += 1u64 }
+        else if c == 0x2Fu32 { out.push(.Slash); i += 1u64 }
+        else if c == 0x25u32 { out.push(.Percent); i += 1u64 }
+        else if c == 0x28u32 { out.push(.LParen); i += 1u64 }
+        else if c == 0x29u32 { out.push(.RParen); i += 1u64 }
+        else if c == 0x7Bu32 { out.push(.LBrace); i += 1u64 }
+        else if c == 0x7Du32 { out.push(.RBrace); i += 1u64 }
+        else if c == 0x2Cu32 { out.push(.Comma); i += 1u64 }
+        else if c == 0x3Bu32 { out.push(.Semi); i += 1u64 }
+        else if c == 0x2Eu32 { out.push(.Dot); i += 1u64 }
+        else if c == 0x3Fu32 { out.push(.Question); i += 1u64 }
+        else if c == 0x3Au32 { out.push(.Colon); i += 1u64 }
+        else if c == 0x3Du32 { out.push(.Assign); i += 1u64 }
+        else if c == 0x3Cu32 { out.push(.Lt); i += 1u64 }
+        else if c == 0x3Eu32 { out.push(.Gt); i += 1u64 }
+        else if c == 0x21u32 { out.push(.Bang); i += 1u64 }
+        else { return .Err("unexpected character") }
+    }
+    .Ok(move out)
+}
+
+priv struct JsEvalCtx {
+    toks: Vec<JsTok>
+    pos: u64
+    sid: u32
+    depth: u32
+}
+
+priv fn je_peek(ev: JsEvalCtx) -> Option<JsTok> {
+    if ev.pos < ev.toks.len() { .Some(ev.toks[ev.pos].clone()) } else { .None }
+}
+
+priv fn je_bump(mut ev: JsEvalCtx) -> Option<JsTok> {
+    if ev.pos < ev.toks.len() {
+        let t = ev.toks[ev.pos].clone()
+        ev.pos += 1u64
+        .Some(move t)
+    } else {
+        .None
+    }
+}
+
+priv fn je_eval_stmt(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if je_peek(ev) is .Some(.Ident(kw)) {
+        if kw == "var" || kw == "let" || kw == "const" {
+            let _ = je_bump(mut ev)
+            let .Some(.Ident(name)) = je_bump(mut ev) else {
+                return .Err("expected identifier after var")
+            }
+            let val = if je_peek(ev) is .Some(.Assign) {
+                let _ = je_bump(mut ev)
+                je_eval_expr(mut st, mut ev)?
+            } else {
+                ScriptVal.Empty
+            }
+            let stored = sv_clone_addref(mut st, val)
+            disp_store_set_by_name(mut st, ev.sid, name, move stored)
+            return .Ok(move val)
+        }
+        if kw == "return" {
+            let _ = je_bump(mut ev)
+            match je_peek(ev) {
+                .None | .Some(.Semi) | .Some(.RBrace) => return .Ok(.Empty)
+                _ => return je_eval_expr(mut st, mut ev)
+            }
+        }
+    }
+    je_eval_expr(mut st, mut ev)
+}
+
+priv fn je_eval_expr(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ev.depth >= MAX_JS_EVAL_DEPTH { return .Err("max recursion depth exceeded") }
+    ev.depth += 1u32
+    let res = je_eval_expr_inner(mut st, mut ev)
+    ev.depth -= 1u32
+    res
+}
+
+priv fn je_eval_expr_inner(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ev.pos + 1u64 < ev.toks.len() {
+        if ev.toks[ev.pos] is .Ident(name) && ev.toks[ev.pos + 1u64] is .Assign {
+            let nm = name.clone()
+            ev.pos += 2u64
+            let val = je_eval_expr(mut st, mut ev)?
+            let stored = sv_clone_addref(mut st, val)
+            disp_store_set_by_name(mut st, ev.sid, nm, move stored)
+            return .Ok(move val)
+        }
+    }
+    let cond = je_eval_or(mut st, mut ev)?
+    if je_peek(ev) is .Some(.Question) {
+        let _ = je_bump(mut ev)
+        let tv = je_eval_expr(mut st, mut ev)?
+        if !(je_bump(mut ev) is .Some(.Colon)) {
+            sv_drop_release(mut st, cond)
+            sv_drop_release(mut st, tv)
+            return .Err("expected ':' in ternary expression")
+        }
+        let fv = je_eval_expr(mut st, mut ev)?
+        let take_t = sv_as_bool(cond)
+        sv_drop_release(mut st, cond)
+        if take_t {
+            sv_drop_release(mut st, fv)
+            return .Ok(move tv)
+        }
+        sv_drop_release(mut st, tv)
+        return .Ok(move fv)
+    }
+    .Ok(move cond)
+}
+
+priv fn je_eval_or(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_and(mut st, mut ev)?
+    while je_peek(ev) is .Some(.OrOr) {
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_and(mut st, mut ev)?
+        if !sv_as_bool(lhs) {
+            sv_drop_release(mut st, lhs)
+            lhs = move rhs
+        } else {
+            sv_drop_release(mut st, rhs)
+        }
+    }
+    .Ok(move lhs)
+}
+
+priv fn je_eval_and(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_eq(mut st, mut ev)?
+    while je_peek(ev) is .Some(.AndAnd) {
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_eq(mut st, mut ev)?
+        if sv_as_bool(lhs) {
+            sv_drop_release(mut st, lhs)
+            lhs = move rhs
+        } else {
+            sv_drop_release(mut st, rhs)
+        }
+    }
+    .Ok(move lhs)
+}
+
+priv fn sv_is_num(v: ScriptVal) -> bool {
+    v is .Int(_) || v is .Float(_)
+}
+
+priv fn je_eval_eq(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_rel(mut st, mut ev)?
+    while je_peek(ev) is .Some(op) {
+        let is_loose = op is .EqEq || op is .NotEq
+        let is_neg = op is .NotEq || op is .NotEqEq
+        if !is_loose && !(op is .EqEqEq || op is .NotEqEq) { break }
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_rel(mut st, mut ev)?
+        let eq = if (lhs is .Empty && rhs is .Empty) || (lhs is .Null && rhs is .Null) {
+            true
+        } else if (lhs is .Empty && rhs is .Null) || (lhs is .Null && rhs is .Empty) {
+            is_loose
+        } else if lhs is .Bool(a) && rhs is .Bool(b) {
+            a == b
+        } else if lhs is .Str(a) && rhs is .Str(b) {
+            a == b
+        } else if lhs is .Int(a) && rhs is .Int(b) {
+            a == b
+        } else if sv_is_num(lhs) && sv_is_num(rhs) {
+            sv_as_f64(lhs) == sv_as_f64(rhs)
+        } else if is_loose {
+            sv_to_js_str(lhs) == sv_to_js_str(rhs)
+        } else {
+            false
+        }
+        sv_drop_release(mut st, lhs)
+        sv_drop_release(mut st, rhs)
+        lhs = .Bool(if is_neg { !eq } else { eq })
+    }
+    .Ok(move lhs)
+}
+
+priv fn je_eval_rel(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_add(mut st, mut ev)?
+    while je_peek(ev) is .Some(op) {
+        let kind: u8 = match op {
+            .Lt => 1u8
+            .Le => 2u8
+            .Gt => 3u8
+            .Ge => 4u8
+            _ => 0u8
+        }
+        if kind == 0u8 { break }
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_add(mut st, mut ev)?
+        let b = if lhs is .Str(a) && rhs is .Str(bb) {
+            match kind {
+                1u8 => a < bb
+                2u8 => a <= bb
+                3u8 => a > bb
+                _ => a >= bb
+            }
+        } else {
+            let fa = sv_as_f64(lhs)
+            let fb = sv_as_f64(rhs)
+            match kind {
+                1u8 => fa < fb
+                2u8 => fa <= fb
+                3u8 => fa > fb
+                _ => fa >= fb
+            }
+        }
+        sv_drop_release(mut st, lhs)
+        sv_drop_release(mut st, rhs)
+        lhs = .Bool(b)
+    }
+    .Ok(move lhs)
+}
+
+priv fn je_eval_add(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_mul(mut st, mut ev)?
+    while je_peek(ev) is .Some(op) {
+        let is_add = op is .Plus
+        if !is_add && !(op is .Minus) { break }
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_mul(mut st, mut ev)?
+        let next = if is_add && (lhs is .Str(_) || rhs is .Str(_)) {
+            let s = sv_to_js_str(lhs)
+            s.push(sv_to_js_str(rhs))
+            ScriptVal.Str(move s)
+        } else if is_add {
+            num_to_sv(sv_as_f64(lhs) + sv_as_f64(rhs))
+        } else {
+            num_to_sv(sv_as_f64(lhs) - sv_as_f64(rhs))
+        }
+        sv_drop_release(mut st, lhs)
+        sv_drop_release(mut st, rhs)
+        lhs = move next
+    }
+    .Ok(move lhs)
+}
+
+priv fn je_eval_mul(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let lhs = je_eval_unary(mut st, mut ev)?
+    while je_peek(ev) is .Some(op) {
+        let kind: u8 = match op {
+            .Star => 1u8
+            .Slash => 2u8
+            .Percent => 3u8
+            _ => 0u8
+        }
+        if kind == 0u8 { break }
+        let _ = je_bump(mut ev)
+        let rhs = je_eval_unary(mut st, mut ev)?
+        let fa = sv_as_f64(lhs)
+        let fb = sv_as_f64(rhs)
+        let next = match kind {
+            1u8 => num_to_sv(fa * fb)
+            2u8 => num_to_sv(fa / fb)
+            _ => num_to_sv(fa % fb)
+        }
+        sv_drop_release(mut st, lhs)
+        sv_drop_release(mut st, rhs)
+        lhs = move next
+    }
+    .Ok(move lhs)
+}
+
+priv fn je_eval_unary(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ev.depth >= MAX_JS_EVAL_DEPTH { return .Err("max recursion depth exceeded") }
+    ev.depth += 1u32
+    let res = match je_peek(ev) {
+        .Some(.Minus) => {
+            let _ = je_bump(mut ev)
+            match je_eval_unary(mut st, mut ev) {
+                .Ok(v) => {
+                    let r = num_to_sv(-sv_as_f64(v))
+                    sv_drop_release(mut st, v)
+                    .Ok(move r)
+                }
+                .Err(e) => .Err(move e)
+            }
+        }
+        .Some(.Plus) => {
+            let _ = je_bump(mut ev)
+            match je_eval_unary(mut st, mut ev) {
+                .Ok(v) => {
+                    let r = num_to_sv(sv_as_f64(v))
+                    sv_drop_release(mut st, v)
+                    .Ok(move r)
+                }
+                .Err(e) => .Err(move e)
+            }
+        }
+        .Some(.Bang) => {
+            let _ = je_bump(mut ev)
+            match je_eval_unary(mut st, mut ev) {
+                .Ok(v) => {
+                    let r = !sv_as_bool(v)
+                    sv_drop_release(mut st, v)
+                    .Ok(.Bool(r))
+                }
+                .Err(e) => .Err(move e)
+            }
+        }
+        .Some(.Ident(kw)) if kw == "typeof" => {
+            let _ = je_bump(mut ev)
+            match je_eval_unary(mut st, mut ev) {
+                .Ok(v) => {
+                    let t = match v {
+                        ScriptVal.Empty => "undefined"
+                        .Null => "object"
+                        .Bool(_) => "boolean"
+                        .Int(_) | .Float(_) => "number"
+                        .Str(_) => "string"
+                        .Dispatch(_) | .Unknown(_) => "object"
+                    }
+                    sv_drop_release(mut st, v)
+                    .Ok(.Str(t))
+                }
+                .Err(e) => .Err(move e)
+            }
+        }
+        _ => je_eval_postfix(mut st, mut ev)
+    }
+    ev.depth -= 1u32
+    res
+}
+
+priv fn je_eval_args(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<Vec<ScriptVal>, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let args: Vec<ScriptVal> = []
+    if !(je_peek(ev) is .Some(.RParen)) {
+        loop {
+            match je_eval_expr(mut st, mut ev) {
+                .Ok(v) => args.push(move v)
+                .Err(e) => {
+                    for k in 0u64..args.len() { sv_drop_release(mut st, args[k].clone()) }
+                    return .Err(move e)
+                }
+            }
+            if je_peek(ev) is .Some(.Comma) {
+                let _ = je_bump(mut ev)
+            } else {
+                break
+            }
+        }
+    }
+    if !(je_bump(mut ev) is .Some(.RParen)) {
+        for k in 0u64..args.len() { sv_drop_release(mut st, args[k].clone()) }
+        return .Err("expected ')'")
+    }
+    .Ok(move args)
+}
+
+priv fn eval_js_method(recv: ScriptVal, method: str, args: [ScriptVal]) -> ScriptVal {
+    if recv is .Str(s) {
+        if method == "toUpperCase" { return .Str(to_unicode_upper(s)) }
+        if method == "toLowerCase" { return .Str(to_unicode_lower(s)) }
+        if method == "trim" { return .Str(s.trim()) }
+        if method == "indexOf" {
+            let needle = if args.len() > 0u64 { sv_to_js_str(args[0u64].clone()) } else { "" }
+            if (try s.find(needle)) is .Ok(bidx) {
+                return .Int(low_u32(win32_rt_base.utf16_code_unit_len(str_slice_owned(s, 0u64, bidx))).cast_signed())
+            }
+            return .Int(-1i32)
+        }
+        if method == "substring" || method == "slice" {
+            let raw = win32_rt_base.utf8_to_utf16le(s)
+            let ulen = (raw.len() / 2u64).to_i32()
+            let a0 = if args.len() > 0u64 { std.f64.to_i32_sat(sv_as_f64(args[0u64].clone())) } else { 0i32 }
+            let a1 = if args.len() > 1u64 { std.f64.to_i32_sat(sv_as_f64(args[1u64].clone())) } else { ulen }
+            let ca = if a0 < 0i32 { 0i32 } else if a0 > ulen { ulen } else { a0 }
+            let cb = if a1 < 0i32 { 0i32 } else if a1 > ulen { ulen } else { a1 }
+            let lo = (if ca <= cb { ca } else { cb }).to_u64() * 2u64
+            let hi = (if ca <= cb { cb } else { ca }).to_u64() * 2u64
+            let sub = raw.slice(lo, hi)
+            return .Str((try win32_rt_base.utf16le_to_utf8_lossy(sub.view_of())).ok() ?? "")
+        }
+    }
+    .Empty
+}
+
+priv fn je_eval_postfix(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let val = je_eval_primary(mut st, mut ev)?
+    while je_peek(ev) is .Some(.Dot) {
+        let _ = je_bump(mut ev)
+        let .Some(.Ident(prop)) = je_bump(mut ev) else {
+            sv_drop_release(mut st, val)
+            return .Err("expected property name")
+        }
+        if je_peek(ev) is .Some(.LParen) {
+            let _ = je_bump(mut ev)
+            let args = match je_eval_args(mut st, mut ev) {
+                .Ok(xs) => move xs
+                .Err(e) => {
+                    sv_drop_release(mut st, val)
+                    return .Err(move e)
+                }
+            }
+            let next = eval_js_method(val, prop, args.view_of())
+            for k in 0u64..args.len() { sv_drop_release(mut st, args[k].clone()) }
+            sv_drop_release(mut st, val)
+            val = move next
+        } else {
+            let next = if val is .Str(s) && prop == "length" {
+                ScriptVal.Int(low_u32(win32_rt_base.utf16_code_unit_len(s)).cast_signed())
+            } else {
+                ScriptVal.Empty
+            }
+            sv_drop_release(mut st, val)
+            val = move next
+        }
+    }
+    .Ok(move val)
+}
+
+priv fn je_eval_primary(
+    mut st: WebXml2State,
+    mut ev: JsEvalCtx,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    match je_bump(mut ev) {
+        .Some(.Num(x)) => .Ok(num_to_sv(x))
+        .Some(.Str(s)) => .Ok(.Str(move s))
+        .Some(.LParen) => {
+            let v = je_eval_expr(mut st, mut ev)?
+            if !(je_bump(mut ev) is .Some(.RParen)) {
+                sv_drop_release(mut st, v)
+                return .Err("expected ')'")
+            }
+            .Ok(move v)
+        }
+        .Some(.Ident(id)) => {
+            if id == "Math" && je_peek(ev) is .Some(.Dot) {
+                let _ = je_bump(mut ev)
+                let .Some(.Ident(m)) = je_bump(mut ev) else { return .Err("expected Math property") }
+                if je_peek(ev) is .Some(.LParen) {
+                    let _ = je_bump(mut ev)
+                    let args = je_eval_args(mut st, mut ev)?
+                    let a0 = if args.len() > 0u64 { sv_as_f64(args[0u64].clone()) } else { std.f64.NAN }
+                    let a1 = if args.len() > 1u64 { sv_as_f64(args[1u64].clone()) } else { std.f64.NAN }
+                    let r = if m == "abs" { std.f64.abs(a0) }
+                        else if m == "floor" { std.f64.floor(a0) }
+                        else if m == "ceil" { std.f64.ceil(a0) }
+                        else if m == "round" { std.f64.round(a0) }
+                        else if m == "sqrt" { std.f64.sqrt(a0) }
+                        else if m == "pow" { std.f64.pow(a0, a1) }
+                        else if m == "min" {
+                            let acc = std.f64.INFINITY
+                            for k in 0u64..args.len() { acc = std.f64.min(acc, sv_as_f64(args[k].clone())) }
+                            acc
+                        } else if m == "max" {
+                            let acc = std.f64.NEG_INFINITY
+                            for k in 0u64..args.len() { acc = std.f64.max(acc, sv_as_f64(args[k].clone())) }
+                            acc
+                        } else { std.f64.NAN }
+                    for k in 0u64..args.len() { sv_drop_release(mut st, args[k].clone()) }
+                    return .Ok(num_to_sv(r))
+                }
+                if m == "PI" { return .Ok(.Float(std.f64.PI)) }
+                if m == "E" { return .Ok(.Float(std.f64.E)) }
+                return .Ok(.Empty)
+            }
+            if je_peek(ev) is .Some(.LParen) {
+                let _ = je_bump(mut ev)
+                let args = je_eval_args(mut st, mut ev)?
+                let out: ScriptVal = if id == "parseInt" {
+                    let s = if args.len() > 0u64 { sv_to_js_str(args[0u64].clone()) } else { "" }
+                    let rraw = if args.len() > 1u64 { std.f64.to_i32_sat(sv_as_f64(args[1u64].clone())) } else { 10i32 }
+                    let radix = if rraw >= 2i32 && rraw <= 36i32 { rraw.to_u8() } else { 10u8 }
+                    let pi: Option<i64> = try std.num.parse_i64_radix(s.trim(), radix)
+                    match pi {
+                        .Some(nv) => num_to_sv(nv.to_f64())
+                        .None => .Float(std.f64.NAN)
+                    }
+                } else if id == "parseFloat" {
+                    let s = if args.len() > 0u64 { sv_to_js_str(args[0u64].clone()) } else { "" }
+                    .Float((try std.num.parse_f64(s.trim())).ok() ?? std.f64.NAN)
+                } else if id == "Number" {
+                    num_to_sv(if args.len() > 0u64 { sv_as_f64(args[0u64].clone()) } else { 0.0 })
+                } else if id == "String" {
+                    .Str(if args.len() > 0u64 { sv_to_js_str(args[0u64].clone()) } else { "" })
+                } else if id == "Boolean" {
+                    .Bool(if args.len() > 0u64 { sv_as_bool(args[0u64].clone()) } else { false })
+                } else if id == "isNaN" {
+                    .Bool(std.f64.is_nan(if args.len() > 0u64 { sv_as_f64(args[0u64].clone()) } else { std.f64.NAN }))
+                } else {
+                    ScriptVal.Empty
+                }
+                for k in 0u64..args.len() { sv_drop_release(mut st, args[k].clone()) }
+                return .Ok(move out)
+            }
+            if id == "true" { return .Ok(.Bool(true)) }
+            if id == "false" { return .Ok(.Bool(false)) }
+            if id == "null" { return .Ok(.Null) }
+            if id == "undefined" { return .Ok(.Empty) }
+            if id == "NaN" { return .Ok(.Float(std.f64.NAN)) }
+            if id == "Infinity" { return .Ok(.Float(std.f64.INFINITY)) }
+            .Ok(disp_store_get_by_name(mut st, ev.sid, id) ?? .Empty)
+        }
+        _ => .Err("unexpected token")
+    }
+}
+
+priv fn eval_js_source(
+    mut st: WebXml2State,
+    src: str,
+    sid: u32,
+) -> Result<ScriptVal, str> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let toks = lex_js(src)?
+    let ev = JsEvalCtx { toks: move toks, pos: 0u64, sid, depth: 0u32 }
+    let last: ScriptVal = .Empty
+    while ev.pos < ev.toks.len() {
+        while je_peek(ev) is .Some(.Semi) { let _ = je_bump(mut ev) }
+        if ev.pos >= ev.toks.len() { break }
+        match je_eval_stmt(mut st, mut ev) {
+            .Ok(v) => {
+                sv_drop_release(mut st, last)
+                last = move v
+            }
+            .Err(e) => {
+                sv_drop_release(mut st, last)
+                return .Err(move e)
+            }
+        }
+        while je_peek(ev) is .Some(.Semi) { let _ = je_bump(mut ev) }
+    }
+    .Ok(move last)
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Multi-Interface ActiveScript Engine (jscript.dll & chakra.dll)
+// ---------------------------------------------------------------------------
+
+priv struct ActiveScriptData {
+    live: bool
+    engine_name: str
+    major: i32
+    minor: i32
+    build: i32
+    script_state: i32
+    site_va: u64
+    named_items: Map<str, u32>
+    props: Map<u32, ScriptVal>
+    owner_tid: u32
+    pending_code: Vec<str>
+    globals_sid: u32
+}
+
+priv fn notify_site_state(
+    site_va: u64,
+    new_state: i32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if site_va != 0u64 {
+        let _ = call_ext_com3(site_va, 7u64, i32_to_rax(new_state), 0u64, 0u64)
+    }
+}
+
+priv fn create_active_script_engine(
+    mut st: WebXml2State,
+    dll_grp: u8,
+    engine_name: str,
+    major: i32,
+    minor: i32,
+    build: i32,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let sid = alloc_disp_store(mut st, false)
+    let did = low_u32(st.active_scripts.len())
+    let tid = WebXml2Host.current_tid()
+    st.active_scripts.push(ActiveScriptData {
+        live: true
+        engine_name: engine_name.clone()
+        major
+        minor
+        build
+        script_state: SCRIPTSTATE_UNINITIALIZED
+        site_va: 0u64
+        named_items: Map.new()
+        props: Map.new()
+        owner_tid: tid
+        pending_code: []
+        globals_sid: sid
+    })
+    let ifaces: [u64; 4] = [IFACE_ACT_SCRIPT, IFACE_ACT_SCRIPT_PARSE, IFACE_ACT_SCRIPT_PROP, IFACE_OBJ_SAFETY]
+    let .Some(base) = spawn_com_multi(mut st, dll_grp, .ActiveScript, ifaces, did) else {
+        st.active_scripts[did.to_u64()].live = false
+        disp_store_release(mut st, sid)
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, base, riid, ppv)
+    let _ = com_release_va(mut st, base)
+    hr
+}
+
+priv fn release_active_script_data(
+    mut st: WebXml2State,
+    did: u32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = did.to_u64()
+    if i >= st.active_scripts.len() || !st.active_scripts[i].live { return }
+    st.active_scripts[i].live = false
+    let site = st.active_scripts[i].site_va
+    st.active_scripts[i].site_va = 0u64
+    let sid = st.active_scripts[i].globals_sid
+    let keys: Vec<u32> = []
+    for pk in st.active_scripts[i].props.keys_view() {
+        keys.push(pk)
+    }
+    let old_props: Vec<ScriptVal> = []
+    for k in 0u64..keys.len() {
+        if st.active_scripts[i].props.remove(keys[k]) is .Some(v) {
+            old_props.push(move v)
+        }
+    }
+    st.active_scripts[i].named_items.clear()
+    st.active_scripts[i].pending_code.clear()
+    if site != 0u64 { com_ptr_release(mut st, site) }
+    for k in 0u64..old_props.len() { sv_drop_release(mut st, old_props[k].clone()) }
+    disp_store_release(mut st, sid)
+}
+
+priv fn dispatch_vt_active_script(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(did) = resolve_kind_data(st, a.rcx, .ActiveScript) else {
+        return hr_some(E_INVALIDARG)
+    }
+    let idx = did.to_u64()
+    match slot {
+        36u32 => {
+            // SetScriptSite(pass)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            if st.active_scripts[idx].script_state == SCRIPTSTATE_CLOSED { return hr_some(E_UNEXPECTED) }
+            com_ptr_add_ref(mut st, a.rdx)
+            let old = st.active_scripts[idx].site_va
+            st.active_scripts[idx].site_va = a.rdx
+            let changed = st.active_scripts[idx].script_state == SCRIPTSTATE_UNINITIALIZED
+            if changed { st.active_scripts[idx].script_state = SCRIPTSTATE_INITIALIZED }
+            if old != 0u64 { com_ptr_release(mut st, old) }
+            if changed { notify_site_state(a.rdx, SCRIPTSTATE_INITIALIZED) }
+            hr_some(S_OK)
+        }
+        37u32 => {
+            // GetScriptSite(riid, ppv)
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            let site = st.active_scripts[idx].site_va
+            if site == 0u64 { return hr_some(S_FALSE) }
+            let hr = match call_ext_com3(site, 0u64, a.rdx, a.r8, 0u64) {
+                .Some(r) => low_u32(r).cast_signed()
+                .None => E_NOINTERFACE
+            }
+            hr_some(hr)
+        }
+        38u32 => {
+            // SetScriptState(ss)
+            if st.active_scripts[idx].script_state == SCRIPTSTATE_CLOSED { return hr_some(E_UNEXPECTED) }
+            let ss = low_u32(a.rdx).cast_signed()
+            st.active_scripts[idx].script_state = ss
+            let site = st.active_scripts[idx].site_va
+            let sid = st.active_scripts[idx].globals_sid
+            let pending: Vec<str> = if ss == SCRIPTSTATE_STARTED || ss == SCRIPTSTATE_CONNECTED {
+                std.mem.take(mut st.active_scripts[idx].pending_code)
+            } else {
+                []
+            }
+            notify_site_state(site, ss)
+            for k in 0u64..pending.len() {
+                if site != 0u64 { let _ = call_ext_com3(site, 9u64, 0u64, 0u64, 0u64) }
+                if eval_js_source(mut st, pending[k], sid) is .Ok(v) {
+                    sv_drop_release(mut st, v)
+                }
+                if site != 0u64 { let _ = call_ext_com3(site, 10u64, 0u64, 0u64, 0u64) }
+            }
+            hr_some(S_OK)
+        }
+        39u32 => {
+            // GetScriptState(pss)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_i32(a.rdx, st.active_scripts[idx].script_state)
+            hr_some(S_OK)
+        }
+        40u32 => {
+            // Close()
+            st.active_scripts[idx].script_state = SCRIPTSTATE_CLOSED
+            st.active_scripts[idx].named_items.clear()
+            st.active_scripts[idx].pending_code.clear()
+            let old = st.active_scripts[idx].site_va
+            st.active_scripts[idx].site_va = 0u64
+            if old != 0u64 {
+                notify_site_state(old, SCRIPTSTATE_CLOSED)
+                com_ptr_release(mut st, old)
+            }
+            hr_some(S_OK)
+        }
+        41u32 => {
+            // AddNamedItem(pstrName, dwFlags)
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            let nm = read_wstr_or_empty(a.rdx)
+            st.active_scripts[idx].named_items.insert(nm.clone(), low_u32(a.r8))
+            let site = st.active_scripts[idx].site_va
+            let sid = st.active_scripts[idx].globals_sid
+            if site != 0u64 {
+                if local_heap_alloc(mut st, 8u64, true) is .Some(unk_slot) {
+                    let hr = match call_ext_com8(site, 4u64, a.rdx, 1u64, unk_slot, 0u64, 0u64, 0u64, 0u64) {
+                        .Some(r) => low_u32(r).cast_signed()
+                        .None => E_FAIL
+                    }
+                    let unk = guest_rd_u64(unk_slot) ?? 0u64
+                    let _ = local_heap_free(mut st, unk_slot)
+                    if hr == S_OK && unk != 0u64 {
+                        disp_store_set_by_name(mut st, sid, nm, .Unknown(unk))
+                    }
+                }
+            }
+            hr_some(S_OK)
+        }
+        42u32 => hr_some(S_OK) // AddTypeLib
+        43u32 => {
+            // GetScriptDispatch(pstrItemName, ppdisp)
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let sid = st.active_scripts[idx].globals_sid
+            let .Some(disp) = spawn_dispatch_ex_with_store(mut st, sid) else {
+                write_null_out(a.r8)
+                return hr_some(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.r8, disp)
+            hr_some(S_OK)
+        }
+        44u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, st.active_scripts[idx].owner_tid)
+            hr_some(S_OK)
+        }
+        45u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u32(a.r8, low_u32(a.rdx))
+            hr_some(S_OK)
+        }
+        46u32 => {
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_i32(a.r8, SCRIPTTHREADSTATE_NOTINSCRIPT)
+            hr_some(S_OK)
+        }
+        47u32 => hr_some(S_OK) // InterruptScriptThread
+        48u32 => {
+            write_null_out(a.rdx)
+            hr_some(E_NOTIMPL)
+        }
+        49u32 => {
+            // IActiveScriptParse64::InitNew()
+            if st.active_scripts[idx].script_state == SCRIPTSTATE_CLOSED { return hr_some(E_UNEXPECTED) }
+            let site = st.active_scripts[idx].site_va
+            if st.active_scripts[idx].script_state == SCRIPTSTATE_UNINITIALIZED && site != 0u64 {
+                st.active_scripts[idx].script_state = SCRIPTSTATE_INITIALIZED
+                notify_site_state(site, SCRIPTSTATE_INITIALIZED)
+            }
+            hr_some(S_OK)
+        }
+        50u32 => {
+            // IActiveScriptParse64::AddScriptlet (arg 10 = pbstrName)
+            let pbstr = a.arg(10u64)
+            if pbstr != 0u64 {
+                let nm = if a.rdx == 0u64 { "scriptlet" } else { read_wstr_or_empty(a.rdx) }
+                let _ = write_bstr_out(mut st, pbstr, nm)
+            }
+            hr_some(S_OK)
+        }
+        51u32 => {
+            // IActiveScriptParse64::ParseScriptText(code, item, ctx, delim, cookie, startLine, flags, pvarRes, pexcep)
+            let flags = a.u32(7u64)
+            let pvar_res = a.arg(8u64)
+            if pvar_res != 0u64 { variant_init(pvar_res) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            if st.active_scripts[idx].script_state == SCRIPTSTATE_CLOSED { return hr_some(E_UNEXPECTED) }
+            let src = read_wstr_or_empty(a.rdx)
+            let ss = st.active_scripts[idx].script_state
+            let run_now = (flags & SCRIPTTEXT_ISEXPRESSION) != 0u32
+                || ss == SCRIPTSTATE_STARTED
+                || ss == SCRIPTSTATE_CONNECTED
+                || pvar_res != 0u64
+            if !run_now {
+                st.active_scripts[idx].pending_code.push(move src)
+                return hr_some(S_OK)
+            }
+            let site = st.active_scripts[idx].site_va
+            let sid = st.active_scripts[idx].globals_sid
+            if site != 0u64 { let _ = call_ext_com3(site, 9u64, 0u64, 0u64, 0u64) }
+            let ev_res = eval_js_source(mut st, src, sid)
+            if site != 0u64 { let _ = call_ext_com3(site, 10u64, 0u64, 0u64, 0u64) }
+            match ev_res {
+                .Ok(val) => {
+                    let hr = if pvar_res != 0u64 { sv_write_variant(mut st, val, pvar_res) } else { S_OK }
+                    sv_drop_release(mut st, val)
+                    hr_some(hr)
+                }
+                .Err(_) => hr_some(SCRIPT_E_REPORTED)
+            }
+        }
+        52u32 => {
+            // IActiveScriptProperty::GetProperty(dwProp, pvarIndex, pvarValue)
+            if a.r9 == 0u64 { return hr_some(E_POINTER) }
+            let dp = low_u32(a.rdx)
+            if st.active_scripts[idx].props.get_cloned(dp) is .Some(cv) {
+                return hr_some(sv_write_variant(mut st, cv, a.r9))
+            }
+            if dp == SCRIPTPROP_NAME {
+                let nm = st.active_scripts[idx].engine_name.clone()
+                return hr_some(sv_write_variant(mut st, .Str(move nm), a.r9))
+            }
+            if dp == SCRIPTPROP_MAJORVERSION {
+                return hr_some(sv_write_variant(mut st, .Int(st.active_scripts[idx].major), a.r9))
+            }
+            if dp == SCRIPTPROP_MINORVERSION {
+                return hr_some(sv_write_variant(mut st, .Int(st.active_scripts[idx].minor), a.r9))
+            }
+            if dp == SCRIPTPROP_BUILDNUMBER {
+                return hr_some(sv_write_variant(mut st, .Int(st.active_scripts[idx].build), a.r9))
+            }
+            if dp == SCRIPTPROP_INVOKEVERSIONING {
+                return hr_some(sv_write_variant(mut st, .Int(2i32), a.r9))
+            }
+            variant_init(a.r9)
+            hr_some(E_NOTIMPL)
+        }
+        53u32 => {
+            // IActiveScriptProperty::SetProperty(dwProp, pvarIndex, pvarValue)
+            let dp = low_u32(a.rdx)
+            let nv = sv_from_variant(mut st, a.r9)
+            if st.active_scripts[idx].props.remove(dp) is .Some(prev) {
+                sv_drop_release(mut st, prev)
+            }
+            st.active_scripts[idx].props.insert(dp, move nv)
+            hr_some(S_OK)
+        }
+        _ => .None
+    }
+}
+
+priv fn jscript_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    let kind_data: u32 = if clsid == clsid_jscript() || clsid == clsid_jscript_author() || clsid == clsid_jscript_encode() {
+        0u32
+    } else if clsid == clsid_jscript9() {
+        1u32
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_JSCRIPT, .JScriptClassFactory, IFACE_CF, kind_data) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}

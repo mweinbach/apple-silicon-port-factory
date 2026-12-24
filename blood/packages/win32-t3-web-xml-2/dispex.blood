@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dispex.rs (Wine 11.23 dlls/dispex/).
+// Copyright 2010 Huw Davies; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `dispex.dll`: Dynamic Dispatch Extensions (`IDispatchEx`, refcounted
+/// expando `DispExStore` shared with `jscript` and `chakra`, and
+/// `CLSID_PSFactoryBuffer` / `IPSFactoryBuffer`).
+namespace win32_t3_web_xml_2
+
+priv struct DispMember {
+    dispid: i32
+    name: str
+    value: ScriptVal
+    deleted: bool
+}
+
+priv struct DispExStore {
+    live: bool
+    refs: u32
+    members: Vec<DispMember>
+    next_dispid: i32
+    case_insensitive_default: bool
+}
+
+priv fn alloc_disp_store(mut st: WebXml2State, case_insensitive: bool) -> u32 {
+    let idx = low_u32(st.disp_stores.len())
+    st.disp_stores.push(DispExStore {
+        live: true
+        refs: 1u32
+        members: []
+        next_dispid: 1i32
+        case_insensitive_default: case_insensitive
+    })
+    idx
+}
+
+priv fn disp_store_add_ref(mut st: WebXml2State, sid: u32) {
+    let i = sid.to_u64()
+    if i < st.disp_stores.len() && st.disp_stores[i].live {
+        st.disp_stores[i].refs = std.u32.saturating_add(st.disp_stores[i].refs, 1u32)
+    }
+}
+
+priv fn disp_store_release(
+    mut st: WebXml2State,
+    sid: u32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
+    if st.disp_stores[i].refs > 1u32 {
+        st.disp_stores[i].refs -= 1u32
+        return
+    }
+    st.disp_stores[i].live = false
+    st.disp_stores[i].refs = 0u32
+    let old = std.mem.take(mut st.disp_stores[i].members)
+    for k in 0u64..old.len() {
+        sv_drop_release(mut st, old[k].value.clone())
+    }
+}
+
+priv fn disp_store_find_idx(store: DispExStore, name: str, ci: bool) -> Option<u64> {
+    for i in 0u64..store.members.len() {
+        if !store.members[i].deleted {
+            let hit = if ci {
+                eq_ascii_ci(store.members[i].name, name)
+            } else {
+                store.members[i].name == name
+            }
+            if hit { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn disp_store_get_or_ensure(
+    mut st: WebXml2State,
+    sid: u32,
+    name: str,
+    ensure: bool,
+    ci: bool,
+) -> Option<i32> {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
+    if disp_store_find_idx(st.disp_stores[i], name, ci) is .Some(idx) {
+        return .Some(st.disp_stores[i].members[idx].dispid)
+    }
+    if !ensure { return .None }
+    let id = st.disp_stores[i].next_dispid
+    st.disp_stores[i].next_dispid = std.i32.saturating_add(id, 1i32)
+    st.disp_stores[i].members.push(DispMember {
+        dispid: id
+        name: name.clone()
+        value: .Empty
+        deleted: false
+    })
+    .Some(id)
+}
+
+priv fn disp_store_set_by_name(
+    mut st: WebXml2State,
+    sid: u32,
+    name: str,
+    move val: ScriptVal,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live {
+        sv_drop_release(mut st, val)
+        return
+    }
+    let ci = st.disp_stores[i].case_insensitive_default
+    if disp_store_find_idx(st.disp_stores[i], name, ci) is .Some(idx) {
+        let prev = std.mem.replace(mut st.disp_stores[i].members[idx].value, move val)
+        sv_drop_release(mut st, prev)
+        return
+    }
+    let id = st.disp_stores[i].next_dispid
+    st.disp_stores[i].next_dispid = std.i32.saturating_add(id, 1i32)
+    st.disp_stores[i].members.push(DispMember {
+        dispid: id
+        name: name.clone()
+        value: move val
+        deleted: false
+    })
+}
+
+priv fn disp_store_get_by_name(
+    mut st: WebXml2State,
+    sid: u32,
+    name: str,
+) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
+    let ci = st.disp_stores[i].case_insensitive_default
+    let .Some(idx) = disp_store_find_idx(st.disp_stores[i], name, ci) else { return .None }
+    let raw = st.disp_stores[i].members[idx].value.clone()
+    .Some(sv_clone_addref(mut st, raw))
+}
+
+priv fn disp_store_get_by_id(
+    mut st: WebXml2State,
+    sid: u32,
+    dispid: i32,
+) -> Option<ScriptVal> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if !st.disp_stores[i].members[k].deleted && st.disp_stores[i].members[k].dispid == dispid {
+            let raw = st.disp_stores[i].members[k].value.clone()
+            return .Some(sv_clone_addref(mut st, raw))
+        }
+    }
+    .None
+}
+
+priv fn disp_store_exists_id(st: WebXml2State, sid: u32, dispid: i32) -> bool {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return false }
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if !st.disp_stores[i].members[k].deleted && st.disp_stores[i].members[k].dispid == dispid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn disp_store_set_by_id(
+    mut st: WebXml2State,
+    sid: u32,
+    dispid: i32,
+    move val: ScriptVal,
+) -> bool needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live {
+        sv_drop_release(mut st, val)
+        return false
+    }
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if !st.disp_stores[i].members[k].deleted && st.disp_stores[i].members[k].dispid == dispid {
+            let prev = std.mem.replace(mut st.disp_stores[i].members[k].value, move val)
+            sv_drop_release(mut st, prev)
+            return true
+        }
+    }
+    sv_drop_release(mut st, val)
+    false
+}
+
+priv fn disp_store_delete_by_name(
+    mut st: WebXml2State,
+    sid: u32,
+    name: str,
+    ci: bool,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
+    if disp_store_find_idx(st.disp_stores[i], name, ci) is .Some(idx) {
+        st.disp_stores[i].members[idx].deleted = true
+        let prev = std.mem.replace(mut st.disp_stores[i].members[idx].value, .Empty)
+        sv_drop_release(mut st, prev)
+    }
+}
+
+priv fn disp_store_delete_by_id(
+    mut st: WebXml2State,
+    sid: u32,
+    dispid: i32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return }
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if !st.disp_stores[i].members[k].deleted && st.disp_stores[i].members[k].dispid == dispid {
+            st.disp_stores[i].members[k].deleted = true
+            let prev = std.mem.replace(mut st.disp_stores[i].members[k].value, .Empty)
+            sv_drop_release(mut st, prev)
+            return
+        }
+    }
+}
+
+priv fn disp_store_member_name(st: WebXml2State, sid: u32, dispid: i32) -> Option<str> {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if !st.disp_stores[i].members[k].deleted && st.disp_stores[i].members[k].dispid == dispid {
+            return .Some(st.disp_stores[i].members[k].name.clone())
+        }
+    }
+    .None
+}
+
+priv fn disp_store_next_dispid(st: WebXml2State, sid: u32, cur: i32) -> Option<i32> {
+    let i = sid.to_u64()
+    if i >= st.disp_stores.len() || !st.disp_stores[i].live { return .None }
+    if cur == DISPID_STARTENUM {
+        for k in 0u64..st.disp_stores[i].members.len() {
+            if !st.disp_stores[i].members[k].deleted {
+                return .Some(st.disp_stores[i].members[k].dispid)
+            }
+        }
+        return .None
+    }
+    let found = false
+    for k in 0u64..st.disp_stores[i].members.len() {
+        if found {
+            if !st.disp_stores[i].members[k].deleted {
+                return .Some(st.disp_stores[i].members[k].dispid)
+            }
+        } else if st.disp_stores[i].members[k].dispid == cur {
+            found = true
+        }
+    }
+    .None
+}
+
+priv fn spawn_dispatch_ex_with_store(
+    mut st: WebXml2State,
+    sid: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = spawn_com_single(mut st, DLL_GRP_DISPEX, .DispatchEx, IFACE_DISP_EX, sid)?
+    disp_store_add_ref(mut st, sid)
+    .Some(va)
+}
+
+priv fn dex_ci_for_flags(st: WebXml2State, sid: u32, grfdex: u32) -> bool {
+    if (grfdex & FDEX_NAME_CASE_SENSITIVE) != 0u32 { return false }
+    if (grfdex & FDEX_NAME_CASE_INSENSITIVE) != 0u32 { return true }
+    let i = sid.to_u64()
+    if i < st.disp_stores.len() { st.disp_stores[i].case_insensitive_default } else { false }
+}
+
+priv fn dex_invoke_ex_impl(
+    mut st: WebXml2State,
+    sid: u32,
+    dispid: i32,
+    flags: u16,
+    params: u64,
+    result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF)) != 0u16 {
+        if params == 0u64 || !is_valid_span(params, 24u64) { return DISP_E_BADPARAMCOUNT }
+        let rgvarg = guest_rd_u64(params) ?? 0u64
+        let c_args = guest_rd_u32(params + 16u64) ?? 0u32
+        if c_args < 1u32 || rgvarg == 0u64 { return DISP_E_BADPARAMCOUNT }
+        let nv = sv_from_variant(mut st, rgvarg)
+        return if disp_store_set_by_id(mut st, sid, dispid, move nv) { S_OK } else { DISP_E_MEMBERNOTFOUND }
+    }
+    if (flags & (DISPATCH_PROPERTYGET | DISPATCH_METHOD)) != 0u16 {
+        let .Some(v) = disp_store_get_by_id(mut st, sid, dispid) else { return DISP_E_MEMBERNOTFOUND }
+        let hr = if result != 0u64 { sv_write_variant(mut st, v, result) } else { S_OK }
+        sv_drop_release(mut st, v)
+        return hr
+    }
+    DISP_E_MEMBERNOTFOUND
+}
+
+priv fn dispatch_vt_dispex(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let .Some(sid) = resolve_kind_data(st, a.rcx, .DispatchEx) else {
+        return hr_some(if a.rcx == 0u64 { E_POINTER } else { E_INVALIDARG })
+    }
+    match slot {
+        16u32 => {
+            // GetIDsOfNames(riid, rgszNames, cNames, lcid, rgDispId)
+            let names = a.r8
+            let cnames = low_u32(a.r9).to_u64()
+            let rgdispid = a.arg(5u64)
+            if rgdispid == 0u64 || (cnames > 0u64 && names == 0u64) { return hr_some(E_POINTER) }
+            if cnames == 0u64 { return hr_some(S_OK) }
+            let ci = st.disp_stores[sid.to_u64()].case_insensitive_default
+            let hr = S_OK
+            for k in 0u64..cnames {
+                let np = guest_rd_u64(names + k * 8u64) ?? 0u64
+                let nm = read_wstr_or_empty(np)
+                if disp_store_get_or_ensure(mut st, sid, nm, false, ci) is .Some(id) {
+                    let _ = guest_wr_i32(rgdispid + k * 4u64, id)
+                } else {
+                    let _ = guest_wr_i32(rgdispid + k * 4u64, DISPID_UNKNOWN)
+                    hr = DISP_E_UNKNOWNNAME
+                }
+            }
+            hr_some(hr)
+        }
+        17u32 => {
+            // Invoke(dispid, riid, lcid, wFlags, pDispParams, pVarResult, pExcep, puArgErr)
+            let dispid = low_u32(a.rdx).cast_signed()
+            let flags = a.u16(4u64)
+            let params = a.arg(5u64)
+            let result = a.arg(6u64)
+            hr_some(dex_invoke_ex_impl(mut st, sid, dispid, flags, params, result))
+        }
+        18u32 => {
+            // GetDispID(bstrName, grfdex, pid)
+            let pid = a.r9
+            if pid == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_i32(pid, DISPID_UNKNOWN)
+            if a.rdx == 0u64 { return hr_some(DISP_E_UNKNOWNNAME) }
+            let nm = read_wstr_or_empty(a.rdx)
+            let grfdex = low_u32(a.r8)
+            let ensure = (grfdex & FDEX_NAME_ENSURE) != 0u32
+            let ci = dex_ci_for_flags(st, sid, grfdex)
+            match disp_store_get_or_ensure(mut st, sid, nm, ensure, ci) {
+                .Some(id) => {
+                    let _ = guest_wr_i32(pid, id)
+                    hr_some(S_OK)
+                }
+                .None => hr_some(DISP_E_UNKNOWNNAME)
+            }
+        }
+        19u32 => {
+            // InvokeEx(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller)
+            let dispid = low_u32(a.rdx).cast_signed()
+            let flags = low_u16(a.r9)
+            let params = a.arg(4u64)
+            let result = a.arg(5u64)
+            hr_some(dex_invoke_ex_impl(mut st, sid, dispid, flags, params, result))
+        }
+        20u32 => {
+            // DeleteMemberByName(bstrName, grfdex)
+            if a.rdx != 0u64 {
+                let nm = read_wstr_or_empty(a.rdx)
+                let ci = dex_ci_for_flags(st, sid, low_u32(a.r8))
+                disp_store_delete_by_name(mut st, sid, nm, ci)
+            }
+            hr_some(S_OK)
+        }
+        21u32 => {
+            // DeleteMemberByDispID(id)
+            disp_store_delete_by_id(mut st, sid, low_u32(a.rdx).cast_signed())
+            hr_some(S_OK)
+        }
+        22u32 => {
+            // GetMemberProperties(id, grfdexFetch, pgrfdex)
+            let pgrf = a.r9
+            if pgrf == 0u64 { return hr_some(E_POINTER) }
+            let dispid = low_u32(a.rdx).cast_signed()
+            if !disp_store_exists_id(st, sid, dispid) {
+                let _ = guest_wr_u32(pgrf, 0u32)
+                return hr_some(DISP_E_MEMBERNOTFOUND)
+            }
+            let props = (FDEX_PROP_CAN_GET | FDEX_PROP_CAN_PUT | FDEX_PROP_CAN_PUT_REF | FDEX_PROP_DYNAMIC_TYPE)
+                & low_u32(a.r8)
+            let _ = guest_wr_u32(pgrf, props)
+            hr_some(S_OK)
+        }
+        23u32 => {
+            // GetMemberName(id, pbstrName)
+            let pbstr = a.r8
+            if pbstr == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(pbstr)
+            let dispid = low_u32(a.rdx).cast_signed()
+            let .Some(nm) = disp_store_member_name(st, sid, dispid) else {
+                return hr_some(DISP_E_MEMBERNOTFOUND)
+            }
+            hr_some(write_bstr_out(mut st, pbstr, nm))
+        }
+        24u32 => {
+            // GetNextDispID(grfdex, id, pid)
+            let pid = a.r9
+            if pid == 0u64 { return hr_some(E_POINTER) }
+            let cur = low_u32(a.r8).cast_signed()
+            match disp_store_next_dispid(st, sid, cur) {
+                .Some(next) => {
+                    let _ = guest_wr_i32(pid, next)
+                    hr_some(S_OK)
+                }
+                .None => {
+                    let _ = guest_wr_i32(pid, DISPID_UNKNOWN)
+                    hr_some(S_FALSE)
+                }
+            }
+        }
+        25u32 => {
+            // GetNameSpaceParent(ppunk)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            hr_some(S_OK)
+        }
+        _ => .None
+    }
+}
+
+priv fn dispex_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != iid_idispatch_ex() { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = read_guid(riid) else { return E_INVALIDARG }
+    if iid == iid_ips_factory_buffer() {
+        let .Some(obj) = spawn_com_single(mut st, DLL_GRP_DISPEX, .DispExPsFactory, IFACE_PS_FAC, 0u32) else {
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(ppv, obj)
+        return S_OK
+    }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_DISPEX, .DispExClassFactory, IFACE_CF, 0u32) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}

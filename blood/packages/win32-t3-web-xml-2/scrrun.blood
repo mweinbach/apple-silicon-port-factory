@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/scrrun.rs (Wine 11.23 / 12.0-rc2 dlls/scrrun/).
+// Copyright 2011 Hans Leidekker for CodeWeavers;
+// Copyright (C) 2012 Alistair Leslie-Hughes;
+// Copyright 2015 Nikolay Sivov for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `scrrun.dll` (part 1/2): FSO path helpers, `IEnumVARIANT`, `IDictionary`
+/// (`Scripting.Dictionary`), `ITextStream`, and `scrrun.dll` exports.
+namespace win32_t3_web_xml_2
+
+priv struct EnumVariantData {
+    live: bool
+    items: Vec<ScriptVal>
+    pos: u64
+}
+
+priv struct DictEntry {
+    key: ScriptVal
+    val: ScriptVal
+}
+
+priv struct DictData {
+    live: bool
+    compare_mode: i32
+    entries: Vec<DictEntry>
+}
+
+priv struct TextStreamData {
+    live: bool
+    mode: i32
+    unicode: bool
+    closed: bool
+    win_path: Option<str>
+    read_chars: Vec<u32>
+    read_pos: u64
+    line: i32
+    column: i32
+    write_buf: str
+}
+
+// ---------------------------------------------------------------------------
+// Path & error helpers
+// ---------------------------------------------------------------------------
+
+priv fn fso_drive_name(path: str) -> str {
+    let norm = path.replace("/", "\\")
+    if norm.len() >= 2u64 && is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == 0x3Au8 {
+        return str_slice_owned(norm, 0u64, 2u64)
+    }
+    if norm.starts_with("\\\\") {
+        let rest = str_slice_owned(norm, 2u64, norm.len())
+        let parts = rest.split("\\")
+        if parts.len() >= 2u64 && !parts[0u64].is_empty() && !parts[1u64].is_empty() {
+            let srv = parts[0u64].clone()
+            let sh = parts[1u64].clone()
+            return "\\\\$srv\\$sh"
+        }
+    }
+    ""
+}
+
+priv fn fso_file_name(path: str) -> str {
+    let norm = path.replace("/", "\\")
+    let trimmed = trim_end_byte(norm, 0x5Cu8)
+    if trimmed.is_empty() || (trimmed.len() == 2u64 && trimmed.byte(1u64) == 0x3Au8) {
+        return ""
+    }
+    if (try std.text.rfind(trimmed, "\\")).ok() is .Some(idx) {
+        return str_slice_owned(trimmed, idx + 1u64, trimmed.len())
+    }
+    if (try std.text.rfind(trimmed, ":")).ok() is .Some(idx) {
+        return str_slice_owned(trimmed, idx + 1u64, trimmed.len())
+    }
+    trimmed
+}
+
+priv fn fso_parent_folder(path: str) -> str {
+    let norm = path.replace("/", "\\")
+    let trimmed = trim_end_byte(norm, 0x5Cu8)
+    if trimmed.len() <= 2u64 && trimmed.len() == 2u64 && trimmed.byte(1u64) == 0x3Au8 {
+        return ""
+    }
+    match (try std.text.rfind(trimmed, "\\")).ok() {
+        .Some(0u64) => "\\"
+        .Some(idx) => {
+            let parent = str_slice_owned(trimmed, 0u64, idx)
+            if parent.len() == 2u64 && parent.byte(1u64) == 0x3Au8 {
+                "$parent\\"
+            } else {
+                parent
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn fso_base_name(path: str) -> str {
+    let fname = fso_file_name(path)
+    match (try std.text.rfind(fname, ".")).ok() {
+        .Some(idx) => str_slice_owned(fname, 0u64, idx)
+        .None => fname
+    }
+}
+
+priv fn fso_extension_name(path: str) -> str {
+    let fname = fso_file_name(path)
+    match (try std.text.rfind(fname, ".")).ok() {
+        .Some(idx) => str_slice_owned(fname, idx + 1u64, fname.len())
+        .None => ""
+    }
+}
+
+priv fn fso_build_path(base: str, name: str) -> str {
+    if base.is_empty() { return name.clone() }
+    if name.is_empty() { return base.clone() }
+    let bi = base.len()
+    while bi > 0u64 && (base.byte(bi - 1u64) == 0x5Cu8 || base.byte(bi - 1u64) == 0x2Fu8) {
+        bi -= 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < name.len() && (name.byte(ni) == 0x5Cu8 || name.byte(ni) == 0x2Fu8) {
+        ni += 1u64
+    }
+    let b = str_slice_owned(base, 0u64, bi)
+    let n = str_slice_owned(name, ni, name.len())
+    "$b\\$n"
+}
+
+priv fn ensure_win_path(path: str) -> Result<str, i32> needs { WebXml2Host } {
+    if path.is_empty() {
+        match WebXml2Host.fs_cwd() {
+            .Some(c) => .Ok(c)
+            .None => .Err(E_NOTIMPL)
+        }
+    } else {
+        match WebXml2Host.fs_absolute(path) {
+            .Some(a) => .Ok(a)
+            .None => .Err(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn map_fs_err(handled: bool, err_kind: u8) -> i32 {
+    if !handled { return E_NOTIMPL }
+    match err_kind {
+        0u8 => S_OK
+        1u8 => CTL_E_FILENOTFOUND
+        2u8 => CTL_E_FILEALREADYEXISTS
+        3u8 => CTL_E_PERMISSIONDENIED
+        _ => E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release helpers
+// ---------------------------------------------------------------------------
+
+priv fn release_enum_var_data(
+    mut st: WebXml2State,
+    eid: u32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = eid.to_u64()
+    if i >= st.enum_vars.len() || !st.enum_vars[i].live { return }
+    st.enum_vars[i].live = false
+    let items = std.mem.replace(mut st.enum_vars[i].items, [])
+    for k in 0u64..items.len() {
+        sv_drop_release(mut st, items[k])
+    }
+}
+
+priv fn release_dict_data(
+    mut st: WebXml2State,
+    did: u32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = did.to_u64()
+    if i >= st.dicts.len() || !st.dicts[i].live { return }
+    st.dicts[i].live = false
+    let entries = std.mem.replace(mut st.dicts[i].entries, [])
+    for k in 0u64..entries.len() {
+        sv_drop_release(mut st, entries[k].key)
+        sv_drop_release(mut st, entries[k].val)
+    }
+}
+
+priv fn ts_flush(mut st: WebXml2State, ti: u64) -> i32 needs { WebXml2Host } {
+    if st.text_streams[ti].mode == IOMODE_FOR_READING { return S_OK }
+    let wp = match st.text_streams[ti].win_path {
+        .Some(p) => p.clone()
+        .None => return S_OK
+    }
+    if st.text_streams[ti].write_buf.is_empty() { return S_OK }
+    let buf_text = std.mem.replace(mut st.text_streams[ti].write_buf, "")
+    let raw: Vec<u8> = if st.text_streams[ti].unicode {
+        let z = win32_rt_base.utf8_to_utf16le_z(buf_text)
+        let n = if z.len() >= 2u64 { z.len() - 2u64 } else { 0u64 }
+        z.slice(0u64, n)
+    } else {
+        std.bytes.of_str(buf_text)
+    }
+    let r = WebXml2Host.fs_write_all(wp, raw.view_of(), true)
+    map_fs_err(r.handled, r.err_kind)
+}
+
+priv fn release_text_stream_data(mut st: WebXml2State, tid: u32) needs { WebXml2Host } {
+    let i = tid.to_u64()
+    if i >= st.text_streams.len() || !st.text_streams[i].live { return }
+    if !st.text_streams[i].closed {
+        let _ = ts_flush(mut st, i)
+        st.text_streams[i].closed = true
+    }
+    st.text_streams[i].live = false
+    st.text_streams[i].read_chars.clear()
+    st.text_streams[i].write_buf = ""
+}
+
+// ---------------------------------------------------------------------------
+// Spawn helpers
+// ---------------------------------------------------------------------------
+
+priv fn spawn_enum_variant(
+    mut st: WebXml2State,
+    move items: Vec<ScriptVal>,
+    pos: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let id = low_u32(st.enum_vars.len())
+    st.enum_vars.push(EnumVariantData { live: true, items: move items, pos })
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .EnumVariant, IFACE_ENUM_VAR, id)
+    if res.is_none() {
+        release_enum_var_data(mut st, id)
+        return .None
+    }
+    res
+}
+
+priv fn spawn_dictionary(
+    mut st: WebXml2State,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = low_u32(st.dicts.len())
+    st.dicts.push(DictData { live: true, compare_mode: COMPARE_BINARY, entries: [] })
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .Dictionary, IFACE_DICT, id)
+    if res.is_none() { st.dicts[id.to_u64()].live = false }
+    res
+}
+
+priv fn spawn_text_stream(
+    mut st: WebXml2State,
+    move data: TextStreamData,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = low_u32(st.text_streams.len())
+    st.text_streams.push(move data)
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .TextStream, IFACE_TEXT_STREAM, id)
+    if res.is_none() { st.text_streams[id.to_u64()].live = false }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// IDictionary & SAFEARRAY helpers
+// ---------------------------------------------------------------------------
+
+priv fn dict_keys_equal(a: ScriptVal, b: ScriptVal, mode: i32) -> bool {
+    match a {
+        .Empty => b is .Empty
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Int(x) => match b {
+            .Int(y) => x == y
+            .Float(y) => x.to_f64() == y
+            _ => false
+        }
+        .Float(x) => match b {
+            .Int(y) => x == y.to_f64()
+            .Float(y) => x == y
+            _ => false
+        }
+        .Str(x) => match b {
+            .Str(y) => if mode == COMPARE_TEXT { eq_ascii_ci(x, y) } else { x == y }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn dict_find_idx(st: WebXml2State, di: u64, key: ScriptVal) -> Option<u64> {
+    let mode = st.dicts[di].compare_mode
+    for k in 0u64..st.dicts[di].entries.len() {
+        if dict_keys_equal(st.dicts[di].entries[k].key, key, mode) {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn vec_to_variant_safearray(
+    mut st: WebXml2State,
+    vals: [ScriptVal],
+    out_var: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if out_var == 0u64 { return E_POINTER }
+    variant_init(out_var)
+    let .Some(psa) = WebXml2Host.safe_array_create_vector(VT_VARIANT, 0i32, low_u32(vals.len())) else {
+        return E_NOTIMPL
+    }
+    if psa == 0u64 { return E_OUTOFMEMORY }
+    let .Some(elem_va) = local_heap_alloc(mut st, VARIANT_SIZE, true) else {
+        let _ = WebXml2Host.safe_array_destroy(psa)
+        return E_OUTOFMEMORY
+    }
+    for i in 0u64..vals.len() {
+        let hr = sv_write_variant(mut st, vals[i], elem_va)
+        if hr < 0i32 {
+            let _ = local_heap_free(mut st, elem_va)
+            let _ = WebXml2Host.safe_array_destroy(psa)
+            return hr
+        }
+        let pr = WebXml2Host.safe_array_put_element(psa, low_u32(i).cast_signed(), elem_va)
+        variant_clear_local(mut st, elem_va)
+        if !pr.handled {
+            let _ = local_heap_free(mut st, elem_va)
+            let _ = WebXml2Host.safe_array_destroy(psa)
+            return E_NOTIMPL
+        }
+        if pr.hr < 0i32 {
+            let _ = local_heap_free(mut st, elem_va)
+            let _ = WebXml2Host.safe_array_destroy(psa)
+            return pr.hr
+        }
+    }
+    let _ = local_heap_free(mut st, elem_va)
+    let _ = guest_wr_u16(out_var, VT_ARRAY | VT_VARIANT)
+    let _ = guest_wr_u64(out_var + 8u64, psa)
+    S_OK
+}
+
+priv fn dispatch_vt_scrrun_core(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    match slot {
+        408u32 => {
+            // IEnumVARIANT::Next(celt, rgvar, pfetched)
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, 0u32) }
+            let .Some(eid) = resolve_kind_data(st, a.rcx, .EnumVariant) else { return hr_some(E_INVALIDARG) }
+            let celt = a.u32(1u64).to_u64()
+            if celt > 0u64 && a.r8 == 0u64 { return hr_some(E_INVALIDARG) }
+            let i = eid.to_u64()
+            let p = st.enum_vars[i].pos
+            let avail = if st.enum_vars[i].items.len() > p { st.enum_vars[i].items.len() - p } else { 0u64 }
+            let n = min64(celt, avail)
+            let slice: Vec<ScriptVal> = Vec.with_capacity(n)
+            for k in 0u64..n {
+                slice.push(sv_clone_addref(mut st, st.enum_vars[i].items[p + k]))
+            }
+            st.enum_vars[i].pos = p + n
+            let hr_out = S_OK
+            for k in 0u64..n {
+                let hr = sv_write_variant(mut st, slice[k], a.r8 + (k * VARIANT_SIZE))
+                if hr < 0i32 && hr_out == S_OK { hr_out = hr }
+            }
+            for k in 0u64..n {
+                sv_drop_release(mut st, slice[k])
+            }
+            if hr_out < 0i32 { return hr_some(hr_out) }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, low_u32(n)) }
+            hr_some(if n == celt { S_OK } else { S_FALSE })
+        }
+        409u32 => {
+            let .Some(eid) = resolve_kind_data(st, a.rcx, .EnumVariant) else { return hr_some(E_INVALIDARG) }
+            let celt = a.u32(1u64).to_u64()
+            let i = eid.to_u64()
+            let p = st.enum_vars[i].pos
+            let avail = if st.enum_vars[i].items.len() > p { st.enum_vars[i].items.len() - p } else { 0u64 }
+            let step = min64(celt, avail)
+            st.enum_vars[i].pos = p + step
+            hr_some(if step == celt { S_OK } else { S_FALSE })
+        }
+        410u32 => {
+            let .Some(eid) = resolve_kind_data(st, a.rcx, .EnumVariant) else { return hr_some(E_INVALIDARG) }
+            st.enum_vars[eid.to_u64()].pos = 0u64
+            hr_some(S_OK)
+        }
+        411u32 => {
+            let .Some(eid) = resolve_kind_data(st, a.rcx, .EnumVariant) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let i = eid.to_u64()
+            let items: Vec<ScriptVal> = Vec.with_capacity(st.enum_vars[i].items.len())
+            for k in 0u64..st.enum_vars[i].items.len() {
+                items.push(sv_clone_addref(mut st, st.enum_vars[i].items[k]))
+            }
+            let pos = st.enum_vars[i].pos
+            let .Some(obj) = spawn_enum_variant(mut st, move items, pos) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        412u32 => {
+            // IDictionary::put_Item / putref_Item
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_INVALIDARG) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let v = sv_from_variant(mut st, a.r8)
+            let di = did.to_u64()
+            if dict_find_idx(st, di, k) is .Some(idx) {
+                let old = std.mem.replace(mut st.dicts[di].entries[idx].val, move v)
+                sv_drop_release(mut st, old)
+                sv_drop_release(mut st, k)
+            } else {
+                st.dicts[di].entries.push(DictEntry { key: move k, val: move v })
+            }
+            hr_some(S_OK)
+        }
+        413u32 => {
+            // IDictionary::get_Item (inserts VT_EMPTY if missing)
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let di = did.to_u64()
+            let found = if dict_find_idx(st, di, k) is .Some(idx) {
+                sv_drop_release(mut st, k)
+                sv_clone_addref(mut st, st.dicts[di].entries[idx].val)
+            } else {
+                st.dicts[di].entries.push(DictEntry { key: move k, val: .Empty })
+                ScriptVal.Empty
+            }
+            let hr = sv_write_variant(mut st, found, a.r8)
+            sv_drop_release(mut st, found)
+            hr_some(hr)
+        }
+        414u32 => {
+            // IDictionary::Add
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_INVALIDARG) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let v = sv_from_variant(mut st, a.r8)
+            let di = did.to_u64()
+            if dict_find_idx(st, di, k).is_some() {
+                sv_drop_release(mut st, k)
+                sv_drop_release(mut st, v)
+                return hr_some(CTL_E_KEY_ALREADY_EXISTS)
+            }
+            st.dicts[di].entries.push(DictEntry { key: move k, val: move v })
+            hr_some(S_OK)
+        }
+        415u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            hr_some(wr_i32_ptr(a.rdx, low_u32(st.dicts[did.to_u64()].entries.len()).cast_signed()))
+        }
+        416u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let hit = dict_find_idx(st, did.to_u64(), k).is_some()
+            sv_drop_release(mut st, k)
+            hr_some(wr_vbool(a.r8, hit))
+        }
+        417u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let di = did.to_u64()
+            let vals: Vec<ScriptVal> = Vec.with_capacity(st.dicts[di].entries.len())
+            for k in 0u64..st.dicts[di].entries.len() {
+                vals.push(sv_clone_addref(mut st, st.dicts[di].entries[k].val))
+            }
+            let hr = vec_to_variant_safearray(mut st, vals.view_of(), a.rdx)
+            for k in 0u64..vals.len() { sv_drop_release(mut st, vals[k]) }
+            hr_some(hr)
+        }
+        418u32 => {
+            // IDictionary::put_Key
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_INVALIDARG) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let nk = sv_from_variant(mut st, a.r8)
+            let di = did.to_u64()
+            let hr = if dict_find_idx(st, di, nk).is_some() {
+                sv_drop_release(mut st, nk)
+                CTL_E_KEY_ALREADY_EXISTS
+            } else if dict_find_idx(st, di, k) is .Some(idx) {
+                let old_k = std.mem.replace(mut st.dicts[di].entries[idx].key, move nk)
+                sv_drop_release(mut st, old_k)
+                S_OK
+            } else {
+                sv_drop_release(mut st, nk)
+                CTL_E_ELEMENT_NOT_FOUND
+            }
+            sv_drop_release(mut st, k)
+            hr_some(hr)
+        }
+        419u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let di = did.to_u64()
+            let keys: Vec<ScriptVal> = Vec.with_capacity(st.dicts[di].entries.len())
+            for k in 0u64..st.dicts[di].entries.len() {
+                keys.push(sv_clone_addref(mut st, st.dicts[di].entries[k].key))
+            }
+            let hr = vec_to_variant_safearray(mut st, keys.view_of(), a.rdx)
+            for k in 0u64..keys.len() { sv_drop_release(mut st, keys[k]) }
+            hr_some(hr)
+        }
+        420u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let di = did.to_u64()
+            let hr = if dict_find_idx(st, di, k) is .Some(idx) {
+                let n = st.dicts[di].entries.len()
+                let rm_k = std.mem.replace(mut st.dicts[di].entries[idx].key, .Empty)
+                let rm_v = std.mem.replace(mut st.dicts[di].entries[idx].val, .Empty)
+                for j in (idx + 1u64)..n {
+                    let mk = std.mem.replace(mut st.dicts[di].entries[j].key, .Empty)
+                    let mv = std.mem.replace(mut st.dicts[di].entries[j].val, .Empty)
+                    st.dicts[di].entries[j - 1u64].key = move mk
+                    st.dicts[di].entries[j - 1u64].val = move mv
+                }
+                let _ = (try st.dicts[di].entries.pop()).is_ok()
+                sv_drop_release(mut st, rm_k)
+                sv_drop_release(mut st, rm_v)
+                S_OK
+            } else {
+                CTL_E_ELEMENT_NOT_FOUND
+            }
+            sv_drop_release(mut st, k)
+            hr_some(hr)
+        }
+        421u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            let old = std.mem.replace(mut st.dicts[did.to_u64()].entries, [])
+            for k in 0u64..old.len() {
+                sv_drop_release(mut st, old[k].key)
+                sv_drop_release(mut st, old[k].val)
+            }
+            hr_some(S_OK)
+        }
+        422u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_INVALIDARG) }
+            let di = did.to_u64()
+            if !st.dicts[di].entries.is_empty() { return hr_some(CTL_E_ILLEGALFUNCTIONCALL) }
+            st.dicts[di].compare_mode = a.i32(1u64)
+            hr_some(S_OK)
+        }
+        423u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            hr_some(wr_i32_ptr(a.rdx, st.dicts[did.to_u64()].compare_mode))
+        }
+        424u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let di = did.to_u64()
+            let keys: Vec<ScriptVal> = Vec.with_capacity(st.dicts[di].entries.len())
+            for k in 0u64..st.dicts[di].entries.len() {
+                keys.push(sv_clone_addref(mut st, st.dicts[di].entries[k].key))
+            }
+            let .Some(obj) = spawn_enum_variant(mut st, move keys, 0u64) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        425u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Dictionary) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_some(E_POINTER) }
+            let k = sv_from_variant(mut st, a.rdx)
+            let ci = st.dicts[did.to_u64()].compare_mode == COMPARE_TEXT
+            let h = (fnv1a_32_ci(sv_to_js_str(k), ci) & 0x7FFF_FFFFu32).cast_signed()
+            sv_drop_release(mut st, k)
+            hr_some(sv_write_variant(mut st, .Int(h), a.r8))
+        }
+        _ => dispatch_vt_text_stream(mut st, slot, a)
+    }
+}
+
+priv fn dispatch_vt_text_stream(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    match slot {
+        426u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            hr_some(wr_i32_ptr(a.rdx, st.text_streams[tid.to_u64()].line))
+        }
+        427u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            hr_some(wr_i32_ptr(a.rdx, st.text_streams[tid.to_u64()].column))
+        }
+        428u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let i = tid.to_u64()
+            if st.text_streams[i].mode != IOMODE_FOR_READING { return hr_some(CTL_E_BADFILEMODE) }
+            hr_some(wr_vbool(a.rdx, st.text_streams[i].read_pos >= st.text_streams[i].read_chars.len()))
+        }
+        429u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let i = tid.to_u64()
+            if st.text_streams[i].mode != IOMODE_FOR_READING { return hr_some(CTL_E_BADFILEMODE) }
+            let p = st.text_streams[i].read_pos
+            let eol = p >= st.text_streams[i].read_chars.len()
+                || st.text_streams[i].read_chars[p] == 0x0Au32
+                || st.text_streams[i].read_chars[p] == 0x0Du32
+            hr_some(wr_vbool(a.rdx, eol))
+        }
+        430u32 => {
+            // Read(chars, out)
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            let chars = a.i32(1u64)
+            if chars < 0i32 { return hr_some(E_INVALIDARG) }
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode != IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            let p = st.text_streams[i].read_pos
+            let len = st.text_streams[i].read_chars.len()
+            if p >= len { return hr_some(CTL_E_ENDOFFILE) }
+            let end = min64(p + chars.cast_unsigned().to_u64(), len)
+            let s = scalars_to_str(st.text_streams[i].read_chars.view_of(), p, end)
+            for k in p..end {
+                if st.text_streams[i].read_chars[k] == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                } else {
+                    st.text_streams[i].column += 1i32
+                }
+            }
+            st.text_streams[i].read_pos = end
+            hr_some(write_bstr_out(mut st, a.r8, s))
+        }
+        431u32 => {
+            // ReadLine(out)
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode != IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            let len = st.text_streams[i].read_chars.len()
+            if st.text_streams[i].read_pos >= len { return hr_some(CTL_E_ENDOFFILE) }
+            let start = st.text_streams[i].read_pos
+            let end = start
+            let p = start
+            while p < len {
+                let ch = st.text_streams[i].read_chars[p]
+                p += 1u64
+                if ch == 0x0Du32 {
+                    if p < len && st.text_streams[i].read_chars[p] == 0x0Au32 { p += 1u64 }
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                    break
+                } else if ch == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                    break
+                } else {
+                    end = p
+                    st.text_streams[i].column += 1i32
+                }
+            }
+            let s = scalars_to_str(st.text_streams[i].read_chars.view_of(), start, end)
+            st.text_streams[i].read_pos = p
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        432u32 => {
+            // ReadAll(out)
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode != IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            let p = st.text_streams[i].read_pos
+            let len = st.text_streams[i].read_chars.len()
+            if p >= len { return hr_some(CTL_E_ENDOFFILE) }
+            let s = scalars_to_str(st.text_streams[i].read_chars.view_of(), p, len)
+            for k in p..len {
+                if st.text_streams[i].read_chars[k] == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                } else {
+                    st.text_streams[i].column += 1i32
+                }
+            }
+            st.text_streams[i].read_pos = len
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        433u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let s = read_wstr_or_empty(a.rdx)
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode == IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            for ch in s.chars() {
+                if ch == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                } else {
+                    st.text_streams[i].column += 1i32
+                }
+            }
+            st.text_streams[i].write_buf.push(s)
+            hr_some(ts_flush(mut st, i))
+        }
+        434u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let s = read_wstr_or_empty(a.rdx)
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode == IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            st.text_streams[i].line += 1i32
+            st.text_streams[i].column = 1i32
+            st.text_streams[i].write_buf.push(s)
+            st.text_streams[i].write_buf.push("\r\n")
+            hr_some(ts_flush(mut st, i))
+        }
+        435u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let lines = a.i32(1u64)
+            if lines < 0i32 { return hr_some(E_INVALIDARG) }
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode == IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            for _ in 0i32..lines {
+                st.text_streams[i].write_buf.push("\r\n")
+                st.text_streams[i].line += 1i32
+                st.text_streams[i].column = 1i32
+            }
+            hr_some(ts_flush(mut st, i))
+        }
+        436u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let chars = a.i32(1u64)
+            if chars < 0i32 { return hr_some(E_INVALIDARG) }
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode != IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            let p = st.text_streams[i].read_pos
+            let end = min64(p + chars.cast_unsigned().to_u64(), st.text_streams[i].read_chars.len())
+            for k in p..end {
+                if st.text_streams[i].read_chars[k] == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                } else {
+                    st.text_streams[i].column += 1i32
+                }
+            }
+            st.text_streams[i].read_pos = end
+            hr_some(S_OK)
+        }
+        437u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let i = tid.to_u64()
+            if st.text_streams[i].closed || st.text_streams[i].mode != IOMODE_FOR_READING {
+                return hr_some(CTL_E_BADFILEMODE)
+            }
+            let len = st.text_streams[i].read_chars.len()
+            while st.text_streams[i].read_pos < len {
+                let ch = st.text_streams[i].read_chars[st.text_streams[i].read_pos]
+                st.text_streams[i].read_pos += 1u64
+                if ch == 0x0Du32 {
+                    if st.text_streams[i].read_pos < len
+                        && st.text_streams[i].read_chars[st.text_streams[i].read_pos] == 0x0Au32
+                    {
+                        st.text_streams[i].read_pos += 1u64
+                    }
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                    break
+                } else if ch == 0x0Au32 {
+                    st.text_streams[i].line += 1i32
+                    st.text_streams[i].column = 1i32
+                    break
+                }
+            }
+            hr_some(S_OK)
+        }
+        438u32 => {
+            let .Some(tid) = resolve_kind_data(st, a.rcx, .TextStream) else { return hr_some(E_INVALIDARG) }
+            let i = tid.to_u64()
+            if !st.text_streams[i].closed {
+                let _ = ts_flush(mut st, i)
+                st.text_streams[i].closed = true
+            }
+            hr_some(S_OK)
+        }
+        _ => .None
+    }
+}
+
+priv fn scrrun_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    let kind_data: u32 = if clsid == clsid_fso() {
+        0u32
+    } else if clsid == clsid_dictionary() {
+        1u32
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_SCRRUN, .ScrrunClassFactory, IFACE_CF, kind_data) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}
+
+priv fn scrrun_do_open_pipe_stream(
+    mut st: WebXml2State,
+    mode: i32,
+    ret: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret == 0u64 { return E_POINTER }
+    let .Some(ts) = spawn_text_stream(mut st, TextStreamData {
+        live: true
+        mode
+        unicode: false
+        closed: false
+        win_path: .None
+        read_chars: []
+        read_pos: 0u64
+        line: 1i32
+        column: 1i32
+        write_buf: ""
+    }) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ret, ts)
+    S_OK
+}

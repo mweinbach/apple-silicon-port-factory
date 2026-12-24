@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/scrrun.rs (Wine 11.23 / 12.0-rc2 dlls/scrrun/).
+// Copyright 2011 Hans Leidekker for CodeWeavers;
+// Copyright (C) 2012 Alistair Leslie-Hughes;
+// Copyright 2015 Nikolay Sivov for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `scrrun.dll` (part 2/2): `IDrive`, `IDriveCollection`, `IFolderCollection`,
+/// `IFileCollection`, `IFolder`, `IFile`, and `IFileSystem3` backed by
+/// fail-closed `WebXml2Host.fs_*` hooks.
+namespace win32_t3_web_xml_2
+
+priv struct DriveData {
+    live: bool
+    letter: u8
+    vol_name: str
+}
+
+priv struct DriveColData {
+    live: bool
+    drives: Vec<u8>
+}
+
+priv struct PathColData {
+    live: bool
+    dir_win: str
+    is_folder: bool
+    entries: Vec<str>
+}
+
+priv struct PathItemData {
+    live: bool
+    win_path: str
+    is_folder: bool
+}
+
+priv fn decode_text_bytes(bytes: [u8], unicode: bool) -> str {
+    if bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+        let rest = copy_slice_range(bytes, 2u64, bytes.len())
+        let even = rest.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+        let trimmed = rest.slice(0u64, even)
+        return (try win32_rt_base.utf16le_to_utf8_lossy(trimmed.view_of())).ok() ?? ""
+    }
+    if unicode {
+        let even = bytes.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+        let trimmed = copy_slice_range(bytes, 0u64, even)
+        return (try win32_rt_base.utf16le_to_utf8_lossy(trimmed.view_of())).ok() ?? ""
+    }
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        let rest = copy_slice_range(bytes, 3u64, bytes.len())
+        return bytes_to_str_lossy(rest.view_of())
+    }
+    bytes_to_str_lossy(bytes)
+}
+
+priv fn new_text_stream_file(
+    mut st: WebXml2State,
+    win_path: str,
+    mode: i32,
+    create: bool,
+    unicode: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let stat = WebXml2Host.fs_stat(win_path)
+    if !stat.handled { return .Err(E_NOTIMPL) }
+    let read_chars: Vec<u32> = []
+    match mode {
+        1i32 => {
+            if !stat.exists {
+                if create {
+                    let wr = WebXml2Host.fs_write_all(win_path, [], false)
+                    let hr = map_fs_err(wr.handled, wr.err_kind)
+                    if hr < 0i32 { return .Err(hr) }
+                } else {
+                    return .Err(CTL_E_FILENOTFOUND)
+                }
+            }
+            let rd = WebXml2Host.fs_read_all(win_path)
+            let hr = map_fs_err(rd.handled, rd.err_kind)
+            if hr < 0i32 { return .Err(hr) }
+            read_chars = collect_scalars(decode_text_bytes(rd.bytes.view_of(), unicode))
+        }
+        2i32 => {
+            if !create && !stat.exists { return .Err(CTL_E_FILENOTFOUND) }
+            let init: Vec<u8> = if unicode { [0xFFu8, 0xFEu8] } else { [] }
+            let wr = WebXml2Host.fs_write_all(win_path, init.view_of(), false)
+            let hr = map_fs_err(wr.handled, wr.err_kind)
+            if hr < 0i32 { return .Err(hr) }
+        }
+        8i32 => {
+            if !stat.exists {
+                if !create { return .Err(CTL_E_FILENOTFOUND) }
+                let init: Vec<u8> = if unicode { [0xFFu8, 0xFEu8] } else { [] }
+                let wr = WebXml2Host.fs_write_all(win_path, init.view_of(), false)
+                let hr = map_fs_err(wr.handled, wr.err_kind)
+                if hr < 0i32 { return .Err(hr) }
+            }
+        }
+        _ => return .Err(E_INVALIDARG)
+    }
+    match spawn_text_stream(mut st, TextStreamData {
+        live: true
+        mode
+        unicode
+        closed: false
+        win_path: .Some(win_path.clone())
+        read_chars: move read_chars
+        read_pos: 0u64
+        line: 1i32
+        column: 1i32
+        write_buf: ""
+    }) {
+        .Some(va) => .Ok(va)
+        .None => .Err(E_OUTOFMEMORY)
+    }
+}
+
+priv fn copy_dir_recursive(src: str, dst: str, overwrite: bool, depth: u32) -> i32 needs { WebXml2Host } {
+    if depth > 64u32 { return E_FAIL }
+    let ss = WebXml2Host.fs_stat(src)
+    if !ss.handled { return E_NOTIMPL }
+    if !ss.is_dir { return CTL_E_PATHNOTFOUND }
+    let ds = WebXml2Host.fs_stat(dst)
+    if !ds.handled { return E_NOTIMPL }
+    if ds.exists && !overwrite { return CTL_E_FILEALREADYEXISTS }
+    let mk = WebXml2Host.fs_create_dir(dst, true)
+    let mhr = map_fs_err(mk.handled, mk.err_kind)
+    if mhr < 0i32 { return mhr }
+    let rd = WebXml2Host.fs_read_dir(src)
+    let rhr = map_fs_err(rd.handled, rd.err_kind)
+    if rhr < 0i32 { return rhr }
+    for i in 0u64..rd.entries.len() {
+        let sp = fso_build_path(src, rd.entries[i].name)
+        let dp = fso_build_path(dst, rd.entries[i].name)
+        if rd.entries[i].is_dir {
+            let hr = copy_dir_recursive(sp, dp, overwrite, depth + 1u32)
+            if hr < 0i32 { return hr }
+        } else {
+            let cds = WebXml2Host.fs_stat(dp)
+            if !cds.handled { return E_NOTIMPL }
+            if cds.exists && !overwrite { return CTL_E_FILEALREADYEXISTS }
+            let cp = WebXml2Host.fs_copy_file(sp, dp)
+            let chr = map_fs_err(cp.handled, cp.err_kind)
+            if chr < 0i32 { return chr }
+        }
+    }
+    S_OK
+}
+
+priv fn mounted_drive_letters() -> Result<Vec<u8>, i32> needs { WebXml2Host } {
+    let .Some(raw) = WebXml2Host.fs_list_drive_letters() else { return .Err(E_NOTIMPL) }
+    let out: Vec<u8> = []
+    for i in 0u64..raw.len() {
+        if is_ascii_alpha(raw[i]) {
+            let ch = ascii_upper_byte(raw[i])
+            let seen = for j in 0u64..out.len() {
+                if out[j] == ch {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen { out.push(ch) }
+        }
+    }
+    sort_u8_vec(mut out)
+    .Ok(move out)
+}
+
+priv fn byte_to_ascii_str(b: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(1u64)
+    out.push_byte(b)
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn spawn_drive_obj(
+    mut st: WebXml2State,
+    letter: u8,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = low_u32(st.drives.len())
+    st.drives.push(DriveData { live: true, letter: ascii_upper_byte(letter), vol_name: "Local Disk" })
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .Drive, IFACE_DRIVE, id)
+    if res.is_none() { st.drives[id.to_u64()].live = false }
+    res
+}
+
+priv fn spawn_drive_col(
+    mut st: WebXml2State,
+    move drives: Vec<u8>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = low_u32(st.drive_cols.len())
+    st.drive_cols.push(DriveColData { live: true, drives: move drives })
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, .DriveCol, IFACE_DRIVE_COL, id)
+    if res.is_none() { st.drive_cols[id.to_u64()].live = false }
+    res
+}
+
+priv fn spawn_path_item(
+    mut st: WebXml2State,
+    win_path: str,
+    is_folder: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let id = low_u32(st.path_items.len())
+    st.path_items.push(PathItemData { live: true, win_path: win_path.clone(), is_folder })
+    let kind: ObjKind = if is_folder { .Folder } else { .File }
+    let iface = if is_folder { IFACE_FOLDER } else { IFACE_FILE }
+    let res = spawn_com_single(mut st, DLL_GRP_SCRRUN, kind, iface, id)
+    if res.is_none() { st.path_items[id.to_u64()].live = false }
+    res
+}
+
+priv fn spawn_path_collection(
+    mut st: WebXml2State,
+    dir_win: str,
+    is_folder: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let rd = WebXml2Host.fs_read_dir(dir_win)
+    if !rd.handled { return .Err(E_NOTIMPL) }
+    let entries: Vec<str> = []
+    if rd.err_kind == 0u8 {
+        for i in 0u64..rd.entries.len() {
+            if (is_folder && rd.entries[i].is_dir) || (!is_folder && rd.entries[i].is_file) {
+                entries.push(fso_build_path(dir_win, rd.entries[i].name))
+            }
+        }
+    }
+    let id = low_u32(st.path_cols.len())
+    st.path_cols.push(PathColData { live: true, dir_win: dir_win.clone(), is_folder, entries: move entries })
+    let kind: ObjKind = if is_folder { .FolderCol } else { .FileCol }
+    let iface = if is_folder { IFACE_FOLDER_COL } else { IFACE_FILE_COL }
+    match spawn_com_single(mut st, DLL_GRP_SCRRUN, kind, iface, id) {
+        .Some(va) => .Ok(va)
+        .None => {
+            st.path_cols[id.to_u64()].live = false
+            .Err(E_OUTOFMEMORY)
+        }
+    }
+}
+
+priv fn resolve_path_item(st: WebXml2State, va: u64) -> Option<u32> {
+    if resolve_kind_data(st, va, .Folder) is .Some(id) { return .Some(id) }
+    resolve_kind_data(st, va, .File)
+}
+
+priv fn resolve_path_col(st: WebXml2State, va: u64) -> Option<u32> {
+    if resolve_kind_data(st, va, .FolderCol) is .Some(id) { return .Some(id) }
+    resolve_kind_data(st, va, .FileCol)
+}
+
+priv fn dispatch_vt_scrrun_fs(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if slot >= VT_SCR_FS_BASE && slot < VT_SCR_FS_BASE + 27u32 {
+        return hr_some(dispatch_vt_fs3(mut st, slot - VT_SCR_FS_BASE, a))
+    }
+    match slot {
+        439u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Drive) else { return hr_some(E_INVALIDARG) }
+            let ch = byte_to_ascii_str(st.drives[did.to_u64()].letter)
+            hr_some(write_bstr_out(mut st, a.rdx, "$ch:"))
+        }
+        440u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Drive) else { return hr_some(E_INVALIDARG) }
+            hr_some(write_bstr_out(mut st, a.rdx, byte_to_ascii_str(st.drives[did.to_u64()].letter)))
+        }
+        441u32 => hr_some(write_bstr_out(mut st, a.rdx, ""))
+        442u32 => hr_some(wr_i32_ptr(a.rdx, DRIVE_FIXED))
+        443u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Drive) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let ch = byte_to_ascii_str(st.drives[did.to_u64()].letter)
+            let .Some(obj) = spawn_path_item(mut st, "$ch:\\", true) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        444u32 => hr_some(sv_write_variant(mut st, .Float(64.0 * 1024.0 * 1024.0 * 1024.0), a.rdx))
+        445u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Drive) else { return hr_some(E_INVALIDARG) }
+            let s = st.drives[did.to_u64()].vol_name.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        446u32 => {
+            let .Some(did) = resolve_kind_data(st, a.rcx, .Drive) else { return hr_some(E_INVALIDARG) }
+            st.drives[did.to_u64()].vol_name = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        447u32 => hr_some(write_bstr_out(mut st, a.rdx, "NTFS"))
+        448u32 => hr_some(wr_i32_ptr(a.rdx, 0x1234_5678i32))
+        449u32 => hr_some(wr_vbool(a.rdx, true))
+        450u32 => {
+            // Collection::Item(key, out)
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            if resolve_kind_data(st, a.rcx, .DriveCol) is .Some(cid) {
+                let kv = sv_from_variant(mut st, a.rdx)
+                let s = sv_to_js_str(kv)
+                sv_drop_release(mut st, kv)
+                if s.is_empty() { return hr_some(CTL_E_DEVICEUNAVAILABLE) }
+                let ch = ascii_upper_byte(s.byte(0u64))
+                let ci = cid.to_u64()
+                for k in 0u64..st.drive_cols[ci].drives.len() {
+                    if st.drive_cols[ci].drives[k] == ch {
+                        let .Some(obj) = spawn_drive_obj(mut st, ch) else { return hr_some(E_OUTOFMEMORY) }
+                        let _ = guest_wr_u64(a.r8, obj)
+                        return hr_some(S_OK)
+                    }
+                }
+                return hr_some(CTL_E_DEVICEUNAVAILABLE)
+            }
+            let .Some(cid) = resolve_path_col(st, a.rcx) else { return hr_some(E_POINTER) }
+            let kv = sv_from_variant(mut st, a.rdx)
+            let target = sv_to_js_str(kv)
+            sv_drop_release(mut st, kv)
+            let ci = cid.to_u64()
+            let is_f = st.path_cols[ci].is_folder
+            for k in 0u64..st.path_cols[ci].entries.len() {
+                if eq_ascii_ci(fso_file_name(st.path_cols[ci].entries[k]), target) {
+                    let p = st.path_cols[ci].entries[k].clone()
+                    let .Some(obj) = spawn_path_item(mut st, p, is_f) else { return hr_some(E_OUTOFMEMORY) }
+                    let _ = guest_wr_u64(a.r8, obj)
+                    return hr_some(S_OK)
+                }
+            }
+            hr_some(if is_f { CTL_E_PATHNOTFOUND } else { CTL_E_FILENOTFOUND })
+        }
+        451u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(obj) = spawn_enum_variant(mut st, [], 0u64) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        452u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            if resolve_kind_data(st, a.rcx, .DriveCol) is .Some(cid) {
+                return hr_some(wr_i32_ptr(a.rdx, low_u32(st.drive_cols[cid.to_u64()].drives.len()).cast_signed()))
+            }
+            let .Some(cid) = resolve_path_col(st, a.rcx) else { return hr_some(E_POINTER) }
+            hr_some(wr_i32_ptr(a.rdx, low_u32(st.path_cols[cid.to_u64()].entries.len()).cast_signed()))
+        }
+        453u32 => {
+            // IFolderCollection::Add(name, out)
+            let .Some(cid) = resolve_kind_data(st, a.rcx, .FolderCol) else { return hr_some(E_POINTER) }
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            let full = fso_build_path(st.path_cols[cid.to_u64()].dir_win, read_wstr_or_empty(a.rdx))
+            let ds = WebXml2Host.fs_stat(full)
+            if !ds.handled { return hr_some(E_NOTIMPL) }
+            if ds.exists { return hr_some(CTL_E_FILEALREADYEXISTS) }
+            let mk = WebXml2Host.fs_create_dir(full, false)
+            let mhr = map_fs_err(mk.handled, mk.err_kind)
+            if mhr < 0i32 { return hr_some(mhr) }
+            let .Some(obj) = spawn_path_item(mut st, full, true) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            hr_some(S_OK)
+        }
+        454u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let s = st.path_items[pid.to_u64()].win_path.clone()
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        455u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let s = fso_file_name(st.path_items[pid.to_u64()].win_path)
+            hr_some(write_bstr_out(mut st, a.rdx, s))
+        }
+        456u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let pi = pid.to_u64()
+            let cur = st.path_items[pi].win_path.clone()
+            let nw = fso_build_path(fso_parent_folder(cur), read_wstr_or_empty(a.rdx))
+            let rn = WebXml2Host.fs_rename(cur, nw)
+            let hr = map_fs_err(rn.handled, rn.err_kind)
+            if hr < 0i32 { return hr_some(hr) }
+            st.path_items[pi].win_path = nw
+            hr_some(S_OK)
+        }
+        457u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let s = st.path_items[pid.to_u64()].win_path.clone()
+            let ch = if !s.is_empty() { s.byte(0u64) } else { 0x43u8 }
+            let .Some(obj) = spawn_drive_obj(mut st, ch) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        458u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.rdx)
+            let pi = pid.to_u64()
+            let p = fso_parent_folder(st.path_items[pi].win_path)
+            if st.path_items[pi].is_folder && p.is_empty() { return hr_some(S_OK) }
+            let .Some(obj) = spawn_path_item(mut st, p, true) else { return hr_some(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        459u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let pi = pid.to_u64()
+            if st.path_items[pi].is_folder {
+                return hr_some(wr_i32_ptr(a.rdx, FILE_ATTR_DIRECTORY))
+            }
+            let st_r = WebXml2Host.fs_stat(st.path_items[pi].win_path)
+            if !st_r.handled { return hr_some(E_NOTIMPL) }
+            let attr = if st_r.readonly { FILE_ATTR_READONLY | FILE_ATTR_ARCHIVE } else { FILE_ATTR_ARCHIVE }
+            hr_some(wr_i32_ptr(a.rdx, attr))
+        }
+        460u32 => hr_some(S_OK)
+        461u32 => {
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_f64(a.rdx, 0.0)
+            hr_some(S_OK)
+        }
+        462u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_POINTER) }
+            let label = if st.path_items[pid.to_u64()].is_folder { "File Folder" } else { "File" }
+            hr_some(write_bstr_out(mut st, a.rdx, label))
+        }
+        463u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let pi = pid.to_u64()
+            let r = if st.path_items[pi].is_folder {
+                WebXml2Host.fs_remove_dir_all(st.path_items[pi].win_path)
+            } else {
+                WebXml2Host.fs_remove_file(st.path_items[pi].win_path)
+            }
+            hr_some(map_fs_err(r.handled, r.err_kind))
+        }
+        464u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let pi = pid.to_u64()
+            let src = st.path_items[pi].win_path.clone()
+            let dst = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(d) => d
+                .Err(hr) => return hr_some(hr)
+            }
+            let ow = a.i16(2u64) != 0i16
+            if st.path_items[pi].is_folder {
+                return hr_some(copy_dir_recursive(src, dst, ow, 0u32))
+            }
+            let ds = WebXml2Host.fs_stat(dst)
+            if !ds.handled { return hr_some(E_NOTIMPL) }
+            if ds.exists && !ow { return hr_some(CTL_E_FILEALREADYEXISTS) }
+            let cp = WebXml2Host.fs_copy_file(src, dst)
+            hr_some(map_fs_err(cp.handled, cp.err_kind))
+        }
+        465u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let pi = pid.to_u64()
+            let src = st.path_items[pi].win_path.clone()
+            let dst = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(d) => d
+                .Err(hr) => return hr_some(hr)
+            }
+            let rn = WebXml2Host.fs_rename(src, dst)
+            let hr = map_fs_err(rn.handled, rn.err_kind)
+            if hr < 0i32 { return hr_some(hr) }
+            st.path_items[pi].win_path = dst
+            hr_some(S_OK)
+        }
+        466u32 => {
+            let .Some(pid) = resolve_path_item(st, a.rcx) else { return hr_some(E_INVALIDARG) }
+            let pi = pid.to_u64()
+            if st.path_items[pi].is_folder {
+                let rd = WebXml2Host.fs_read_dir(st.path_items[pi].win_path)
+                if !rd.handled { return hr_some(E_NOTIMPL) }
+                let total: u64 = 0u64
+                if rd.err_kind == 0u8 {
+                    for k in 0u64..rd.entries.len() {
+                        if rd.entries[k].is_file {
+                            total = std.u64.saturating_add(total, rd.entries[k].size)
+                        }
+                    }
+                }
+                return hr_some(sv_write_variant(mut st, .Float(total.to_f64()), a.rdx))
+            }
+            let sr = WebXml2Host.fs_stat(st.path_items[pi].win_path)
+            if !sr.handled { return hr_some(E_NOTIMPL) }
+            let sz = if sr.exists { sr.size } else { 0u64 }
+            let sv: ScriptVal = if sz <= 0x7FFF_FFFFu64 { .Int(low_u32(sz).cast_signed()) } else { .Float(sz.to_f64()) }
+            hr_some(sv_write_variant(mut st, sv, a.rdx))
+        }
+        467u32 => {
+            let .Some(pid) = resolve_kind_data(st, a.rcx, .Folder) else { return hr_some(E_POINTER) }
+            let s = st.path_items[pid.to_u64()].win_path.clone()
+            hr_some(wr_vbool(a.rdx, s.len() <= 3u64 && s.ends_with("\\")))
+        }
+        468u32 | 469u32 => {
+            let .Some(pid) = resolve_kind_data(st, a.rcx, .Folder) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let s = st.path_items[pid.to_u64()].win_path.clone()
+            match spawn_path_collection(mut st, s, slot == 468u32) {
+                .Ok(obj) => {
+                    let _ = guest_wr_u64(a.rdx, obj)
+                    hr_some(S_OK)
+                }
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        470u32 => {
+            // IFolder::CreateTextFile(fname, overwrite, unicode, out)
+            let .Some(pid) = resolve_kind_data(st, a.rcx, .Folder) else { return hr_some(E_POINTER) }
+            let out = a.arg(4u64)
+            if out == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(out)
+            let full = fso_build_path(st.path_items[pid.to_u64()].win_path, read_wstr_or_empty(a.rdx))
+            let ds = WebXml2Host.fs_stat(full)
+            if !ds.handled { return hr_some(E_NOTIMPL) }
+            if ds.exists && a.i16(2u64) == 0i16 { return hr_some(CTL_E_FILEALREADYEXISTS) }
+            match new_text_stream_file(mut st, full, IOMODE_FOR_WRITING, true, a.i16(3u64) != 0i16) {
+                .Ok(ts) => {
+                    let _ = guest_wr_u64(out, ts)
+                    hr_some(S_OK)
+                }
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        471u32 => {
+            // IFile::OpenAsTextStream(iomode, format, out)
+            let .Some(pid) = resolve_kind_data(st, a.rcx, .File) else { return hr_some(E_POINTER) }
+            if a.r9 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r9)
+            let s = st.path_items[pid.to_u64()].win_path.clone()
+            match new_text_stream_file(mut st, s, a.i32(1u64), false, a.i32(2u64) == -1i32) {
+                .Ok(ts) => {
+                    let _ = guest_wr_u64(a.r9, ts)
+                    hr_some(S_OK)
+                }
+                .Err(hr) => hr_some(hr)
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_vt_fs3(
+    mut st: WebXml2State,
+    rel: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    match rel {
+        0u32 => {
+            // 7: Drives
+            if a.rdx == 0u64 { return E_POINTER }
+            let drives = match mounted_drive_letters() {
+                .Ok(d) => move d
+                .Err(hr) => return hr
+            }
+            let .Some(col) = spawn_drive_col(mut st, move drives) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, col)
+            S_OK
+        }
+        1u32 => write_bstr_out(mut st, a.r9, fso_build_path(read_wstr_or_empty(a.rdx), read_wstr_or_empty(a.r8)))
+        2u32 => write_bstr_out(mut st, a.r8, fso_drive_name(read_wstr_or_empty(a.rdx)))
+        3u32 => write_bstr_out(mut st, a.r8, fso_parent_folder(read_wstr_or_empty(a.rdx)))
+        4u32 => write_bstr_out(mut st, a.r8, fso_file_name(read_wstr_or_empty(a.rdx)))
+        5u32 => write_bstr_out(mut st, a.r8, fso_base_name(read_wstr_or_empty(a.rdx)))
+        6u32 => write_bstr_out(mut st, a.r8, fso_extension_name(read_wstr_or_empty(a.rdx)))
+        7u32 => {
+            // 14: GetAbsolutePathName
+            match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(abs) => write_bstr_out(mut st, a.r8, abs)
+                .Err(hr) => hr
+            }
+        }
+        8u32 => {
+            // 15: GetTempName
+            let n = st.temp_counter
+            st.temp_counter = std.u32.wrapping_add(st.temp_counter, 1u32)
+            let hx = fmt_hex_u32_fixed(n, 5u64)
+            write_bstr_out(mut st, a.rdx, "rad$hx.tmp")
+        }
+        9u32 => {
+            // 16: DriveExists
+            if a.r8 == 0u64 { return E_POINTER }
+            let drives = match mounted_drive_letters() {
+                .Ok(d) => move d
+                .Err(hr) => return hr
+            }
+            let s = read_wstr_or_empty(a.rdx)
+            let exists = false
+            if !s.is_empty() {
+                let ch = ascii_upper_byte(s.byte(0u64))
+                for k in 0u64..drives.len() {
+                    if drives[k] == ch {
+                        exists = true
+                        break
+                    }
+                }
+            }
+            wr_vbool(a.r8, exists)
+        }
+        10u32 | 11u32 => {
+            // 17: FileExists, 18: FolderExists
+            if a.r8 == 0u64 { return E_POINTER }
+            let s = read_wstr_or_empty(a.rdx)
+            if s.is_empty() { return wr_vbool(a.r8, false) }
+            let win = match ensure_win_path(s) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let sr = WebXml2Host.fs_stat(win)
+            if !sr.handled { return E_NOTIMPL }
+            wr_vbool(a.r8, if rel == 10u32 { sr.is_file } else { sr.is_dir })
+        }
+        12u32 => {
+            // 19: GetDrive
+            if a.r8 == 0u64 { return E_POINTER }
+            write_null_out(a.r8)
+            let s = read_wstr_or_empty(a.rdx)
+            if s.is_empty() { return E_INVALIDARG }
+            let drives = match mounted_drive_letters() {
+                .Ok(d) => move d
+                .Err(hr) => return hr
+            }
+            let ch = ascii_upper_byte(s.byte(0u64))
+            let found = for k in 0u64..drives.len() {
+                if drives[k] == ch {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { return CTL_E_DEVICEUNAVAILABLE }
+            let .Some(obj) = spawn_drive_obj(mut st, ch) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        13u32 | 14u32 => {
+            // 20: GetFile, 21: GetFolder
+            if a.r8 == 0u64 { return E_POINTER }
+            write_null_out(a.r8)
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let sr = WebXml2Host.fs_stat(win)
+            if !sr.handled { return E_NOTIMPL }
+            let is_f = rel == 14u32
+            if is_f && !sr.is_dir { return CTL_E_PATHNOTFOUND }
+            if !is_f && !sr.is_file { return CTL_E_FILENOTFOUND }
+            let .Some(obj) = spawn_path_item(mut st, win, is_f) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        15u32 => {
+            // 22: GetSpecialFolder
+            if a.r8 == 0u64 { return E_POINTER }
+            write_null_out(a.r8)
+            let win = match a.i32(1u64) {
+                0i32 => "C:\\Windows"
+                1i32 => "C:\\Windows\\System32"
+                2i32 => "C:\\Windows\\Temp"
+                _ => return E_INVALIDARG
+            }
+            let mk = WebXml2Host.fs_create_dir(win, true)
+            if !mk.handled { return E_NOTIMPL }
+            let .Some(obj) = spawn_path_item(mut st, win, true) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        16u32 => {
+            // 23: DeleteFile
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let r = WebXml2Host.fs_remove_file(win)
+            map_fs_err(r.handled, r.err_kind)
+        }
+        17u32 => {
+            // 24: DeleteFolder
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let sr = WebXml2Host.fs_stat(win)
+            if !sr.handled { return E_NOTIMPL }
+            if !sr.is_dir { return CTL_E_PATHNOTFOUND }
+            let r = WebXml2Host.fs_remove_dir_all(win)
+            map_fs_err(r.handled, r.err_kind)
+        }
+        18u32 | 19u32 => {
+            // 25: MoveFile, 26: MoveFolder
+            let src = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let dst = match ensure_win_path(read_wstr_or_empty(a.r8)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let ss = WebXml2Host.fs_stat(src)
+            if !ss.handled { return E_NOTIMPL }
+            let is_f = rel == 19u32
+            if is_f && !ss.is_dir { return CTL_E_PATHNOTFOUND }
+            if !is_f && !ss.is_file { return CTL_E_FILENOTFOUND }
+            let ds = WebXml2Host.fs_stat(dst)
+            if !ds.handled { return E_NOTIMPL }
+            if ds.exists { return CTL_E_FILEALREADYEXISTS }
+            let r = WebXml2Host.fs_rename(src, dst)
+            map_fs_err(r.handled, r.err_kind)
+        }
+        20u32 => {
+            // 27: CopyFile
+            let src = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let dst = match ensure_win_path(read_wstr_or_empty(a.r8)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let ss = WebXml2Host.fs_stat(src)
+            if !ss.handled { return E_NOTIMPL }
+            if !ss.is_file { return CTL_E_FILENOTFOUND }
+            let ds = WebXml2Host.fs_stat(dst)
+            if !ds.handled { return E_NOTIMPL }
+            if ds.exists && a.i16(3u64) == 0i16 { return CTL_E_FILEALREADYEXISTS }
+            let r = WebXml2Host.fs_copy_file(src, dst)
+            map_fs_err(r.handled, r.err_kind)
+        }
+        21u32 => {
+            // 28: CopyFolder
+            let src = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let dst = match ensure_win_path(read_wstr_or_empty(a.r8)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            copy_dir_recursive(src, dst, a.i16(3u64) != 0i16, 0u32)
+        }
+        22u32 => {
+            // 29: CreateFolder
+            if a.r8 == 0u64 { return E_POINTER }
+            write_null_out(a.r8)
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let ds = WebXml2Host.fs_stat(win)
+            if !ds.handled { return E_NOTIMPL }
+            if ds.exists { return CTL_E_FILEALREADYEXISTS }
+            let mk = WebXml2Host.fs_create_dir(win, false)
+            let hr = map_fs_err(mk.handled, mk.err_kind)
+            if hr < 0i32 { return hr }
+            let .Some(obj) = spawn_path_item(mut st, win, true) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        23u32 => {
+            // 30: CreateTextFile(fname, overwrite, unicode, out)
+            let out = a.arg(4u64)
+            if out == 0u64 { return E_POINTER }
+            write_null_out(out)
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            let ds = WebXml2Host.fs_stat(win)
+            if !ds.handled { return E_NOTIMPL }
+            if ds.exists && a.i16(2u64) == 0i16 { return CTL_E_FILEALREADYEXISTS }
+            match new_text_stream_file(mut st, win, IOMODE_FOR_WRITING, true, a.i16(3u64) != 0i16) {
+                .Ok(ts) => {
+                    let _ = guest_wr_u64(out, ts)
+                    S_OK
+                }
+                .Err(hr) => hr
+            }
+        }
+        24u32 => {
+            // 31: OpenTextFile(fname, iomode, create, format, out)
+            let out = a.arg(5u64)
+            if out == 0u64 { return E_POINTER }
+            write_null_out(out)
+            let win = match ensure_win_path(read_wstr_or_empty(a.rdx)) {
+                .Ok(w) => w
+                .Err(hr) => return hr
+            }
+            match new_text_stream_file(mut st, win, a.i32(2u64), a.i16(3u64) != 0i16, a.i32(4u64) == -1i32) {
+                .Ok(ts) => {
+                    let _ = guest_wr_u64(out, ts)
+                    S_OK
+                }
+                .Err(hr) => hr
+            }
+        }
+        25u32 => {
+            // 32: GetStandardStream(stream_type, unicode, out)
+            if a.r9 == 0u64 { return E_POINTER }
+            let mode = if a.i32(1u64) == 0i32 { IOMODE_FOR_READING } else { IOMODE_FOR_WRITING }
+            let .Some(ts) = spawn_text_stream(mut st, TextStreamData {
+                live: true
+                mode
+                unicode: a.i16(2u64) != 0i16
+                closed: false
+                win_path: .None
+                read_chars: []
+                read_pos: 0u64
+                line: 1i32
+                column: 1i32
+                write_buf: ""
+            }) else { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.r9, ts)
+            S_OK
+        }
+        26u32 => write_bstr_out(mut st, a.r8, "") // 33: GetFileVersion
+        _ => E_NOTIMPL
+    }
+}

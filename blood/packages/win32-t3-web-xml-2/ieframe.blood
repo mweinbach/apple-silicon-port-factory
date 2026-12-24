@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/ieframe.rs (Wine 11.23 / 12.0-rc2 dlls/ieframe/).
+// Copyright 2001 John R. Sheets (for CodeWeavers);
+// Copyright 2005-2011 Jacek Caban for CodeWeavers; and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `ieframe.dll`: `IWebBrowser` / `IWebBrowserApp` / `IWebBrowser2`,
+/// `CUrlHistory` (`IUrlHistoryStg2`), `InternetShortcut`
+/// (`IUniformResourceLocatorW`), Protected Mode cookie jar, `IEGetWriteableHKCU`,
+/// `SetQueryNetSessionCount`, `IEWinMain` (ordinal 101), and `OpenURL`.
+namespace win32_t3_web_xml_2
+
+priv struct CookiePair {
+    name: str
+    value: str
+}
+
+priv struct WebBrowserData {
+    live: bool
+    history: Vec<str>
+    history_idx: Option<u64>
+    location_name: str
+    ready_state: i32
+    busy: bool
+    left: i32
+    top: i32
+    width: i32
+    height: i32
+    visible: bool
+    status_bar: bool
+    status_text: str
+    tool_bar: i32
+    menu_bar: bool
+    full_screen: bool
+    offline: bool
+    silent: bool
+    register_as_browser: bool
+    register_as_drop_target: bool
+    theater_mode: bool
+    address_bar: bool
+    resizable: bool
+    props: Map<str, SimpleVar>
+    document_va: u64
+}
+
+priv struct UrlHistoryData {
+    live: bool
+    entries: Map<str, str>
+}
+
+priv struct ShortcutData {
+    live: bool
+    url: str
+}
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+priv fn new_web_browser_data() -> WebBrowserData {
+    WebBrowserData {
+        live: true
+        history: []
+        history_idx: .None
+        location_name: ""
+        ready_state: READYSTATE_UNINITIALIZED
+        busy: false
+        left: 0i32
+        top: 0i32
+        width: 800i32
+        height: 600i32
+        visible: false
+        status_bar: true
+        status_text: ""
+        tool_bar: 1i32
+        menu_bar: true
+        full_screen: false
+        offline: false
+        silent: false
+        register_as_browser: false
+        register_as_drop_target: true
+        theater_mode: false
+        address_bar: true
+        resizable: true
+        props: Map.new()
+        document_va: 0u64
+    }
+}
+
+priv fn release_web_browser_data(
+    mut st: WebXml2State,
+    did: u32,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let i = did.to_u64()
+    if i >= st.web_browsers.len() || !st.web_browsers[i].live { return }
+    st.web_browsers[i].live = false
+    let doc = st.web_browsers[i].document_va
+    st.web_browsers[i].document_va = 0u64
+    st.web_browsers[i].history.clear()
+    st.web_browsers[i].props.clear()
+    if doc != 0u64 {
+        let _ = com_release_va(mut st, doc)
+    }
+}
+
+priv fn spawn_web_browser(
+    mut st: WebXml2State,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let did = low_u32(st.web_browsers.len())
+    st.web_browsers.push(new_web_browser_data())
+    let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .WebBrowser, IFACE_WEB_BROWSER2, did)
+    if res.is_none() {
+        st.web_browsers[did.to_u64()].live = false
+    }
+    res
+}
+
+priv fn spawn_url_history(
+    mut st: WebXml2State,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let did = low_u32(st.url_histories.len())
+    st.url_histories.push(UrlHistoryData { live: true, entries: Map.new() })
+    let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .UrlHistory, IFACE_URL_HISTORY, did)
+    if res.is_none() {
+        st.url_histories[did.to_u64()].live = false
+    }
+    res
+}
+
+priv fn spawn_shortcut(
+    mut st: WebXml2State,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let did = low_u32(st.shortcuts.len())
+    st.shortcuts.push(ShortcutData { live: true, url: "" })
+    let res = spawn_com_single(mut st, DLL_GRP_IEFRAME, .InternetShortcut, IFACE_SHORTCUT, did)
+    if res.is_none() {
+        st.shortcuts[did.to_u64()].live = false
+    }
+    res
+}
+
+priv fn wb_current_url(st: WebXml2State, i: u64) -> str {
+    match st.web_browsers[i].history_idx {
+        .Some(idx) if idx < st.web_browsers[i].history.len() => {
+            st.web_browsers[i].history[idx].clone()
+        }
+        _ => ""
+    }
+}
+
+priv fn wb_replace_doc(
+    mut st: WebXml2State,
+    i: u64,
+    url: str,
+) needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let new_doc = create_html_document(mut st, .Some(url.clone())) ?? 0u64
+    let old_doc = st.web_browsers[i].document_va
+    st.web_browsers[i].document_va = new_doc
+    if old_doc != 0u64 {
+        let _ = com_release_va(mut st, old_doc)
+    }
+}
+
+priv fn wb_navigate_to(
+    mut st: WebXml2State,
+    i: u64,
+    url: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if st.web_browsers[i].history_idx is .Some(idx) {
+        let keep = idx + 1u64
+        while st.web_browsers[i].history.len() > keep {
+            let _ = (try st.web_browsers[i].history.pop()).is_ok()
+        }
+    }
+    st.web_browsers[i].history.push(url.clone())
+    st.web_browsers[i].history_idx = .Some(st.web_browsers[i].history.len() - 1u64)
+    st.web_browsers[i].location_name = url.clone()
+    st.web_browsers[i].ready_state = READYSTATE_COMPLETE
+    st.web_browsers[i].busy = false
+    wb_replace_doc(mut st, i, url)
+    S_OK
+}
+
+priv fn wr_vbool(out: u64, b: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_i16(out, if b { VARIANT_TRUE } else { VARIANT_FALSE })
+    S_OK
+}
+
+priv fn wr_i32_ptr(out: u64, v: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    let _ = guest_wr_i32(out, v)
+    S_OK
+}
+
+priv fn dispatch_vt_web_browser(
+    mut st: WebXml2State,
+    rel: u32,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let this = a.rcx
+    let .Some(did) = resolve_kind_data(st, this, .WebBrowser) else { return E_INVALIDARG }
+    let i = did.to_u64()
+    if i >= st.web_browsers.len() || !st.web_browsers[i].live { return E_INVALIDARG }
+    match rel {
+        0u32 => {
+            // 7: GoBack
+            let target: Option<str> = match st.web_browsers[i].history_idx {
+                .Some(idx) if idx > 0u64 => {
+                    let ni = idx - 1u64
+                    st.web_browsers[i].history_idx = .Some(ni)
+                    let u = st.web_browsers[i].history[ni].clone()
+                    st.web_browsers[i].location_name = u.clone()
+                    .Some(u)
+                }
+                _ => .None
+            }
+            let .Some(u) = target else { return E_FAIL }
+            wb_replace_doc(mut st, i, u)
+            S_OK
+        }
+        1u32 => {
+            // 8: GoForward
+            let target: Option<str> = match st.web_browsers[i].history_idx {
+                .Some(idx) if idx + 1u64 < st.web_browsers[i].history.len() => {
+                    let ni = idx + 1u64
+                    st.web_browsers[i].history_idx = .Some(ni)
+                    let u = st.web_browsers[i].history[ni].clone()
+                    st.web_browsers[i].location_name = u.clone()
+                    .Some(u)
+                }
+                _ => .None
+            }
+            let .Some(u) = target else { return E_FAIL }
+            wb_replace_doc(mut st, i, u)
+            S_OK
+        }
+        2u32 | 3u32 => wb_navigate_to(mut st, i, "about:blank") // 9: GoHome, 10: GoSearch
+        4u32 => {
+            // 11: Navigate
+            let u = if a.rdx == 0u64 { "about:blank" } else { read_wstr_or_empty(a.rdx) }
+            wb_navigate_to(mut st, i, u)
+        }
+        5u32 | 6u32 => S_OK // 12: Refresh, 13: Refresh2
+        7u32 => {
+            // 14: Stop
+            st.web_browsers[i].busy = false
+            S_OK
+        }
+        8u32 | 9u32 => {
+            // 15: Application, 16: Parent
+            if a.rdx == 0u64 { return E_POINTER }
+            let _ = com_add_ref_va(mut st, this)
+            let _ = guest_wr_u64(a.rdx, this)
+            S_OK
+        }
+        10u32 => {
+            // 17: Container
+            if a.rdx == 0u64 { return E_POINTER }
+            write_null_out(a.rdx)
+            E_NOINTERFACE
+        }
+        11u32 => {
+            // 18: Document
+            if a.rdx == 0u64 { return E_POINTER }
+            write_null_out(a.rdx)
+            let doc = st.web_browsers[i].document_va
+            if doc != 0u64 {
+                let _ = com_add_ref_va(mut st, doc)
+                let _ = guest_wr_u64(a.rdx, doc)
+            }
+            S_OK
+        }
+        12u32 => wr_vbool(a.rdx, true) // 19: TopLevelContainer
+        13u32 => write_bstr_out(mut st, a.rdx, "HTML Document") // 20: Type
+        14u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].left)
+        15u32 => {
+            st.web_browsers[i].left = a.i32(1u64)
+            S_OK
+        }
+        16u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].top)
+        17u32 => {
+            st.web_browsers[i].top = a.i32(1u64)
+            S_OK
+        }
+        18u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].width)
+        19u32 => {
+            st.web_browsers[i].width = a.i32(1u64)
+            S_OK
+        }
+        20u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].height)
+        21u32 => {
+            st.web_browsers[i].height = a.i32(1u64)
+            S_OK
+        }
+        22u32 => {
+            // 29: LocationName
+            let s = st.web_browsers[i].location_name.clone()
+            write_bstr_out(mut st, a.rdx, s)
+        }
+        23u32 => {
+            // 30: LocationURL
+            let s = wb_current_url(st, i)
+            write_bstr_out(mut st, a.rdx, s)
+        }
+        24u32 => wr_vbool(a.rdx, st.web_browsers[i].busy) // 31: Busy
+        25u32 => {
+            // 32: Quit
+            st.web_browsers[i].visible = false
+            S_OK
+        }
+        26u32 => if a.rdx == 0u64 || a.r8 == 0u64 { E_POINTER } else { S_OK } // 33: ClientToWindow
+        27u32 => {
+            // 34: PutProperty
+            if a.rdx == 0u64 { return E_INVALIDARG }
+            let k = read_wstr_or_empty(a.rdx)
+            let v = svar_from_raw(a.r8)
+            st.web_browsers[i].props.insert(k, move v)
+            S_OK
+        }
+        28u32 => {
+            // 35: GetProperty
+            if a.r8 == 0u64 { return E_POINTER }
+            let k = read_wstr_or_empty(a.rdx)
+            let v = st.web_browsers[i].props.get_cloned_str(k) ?? SimpleVar.Empty
+            svar_write_raw(mut st, v, a.r8)
+        }
+        29u32 => write_bstr_out(mut st, a.rdx, "Windows Internet Explorer") // 36: Name
+        30u32 => {
+            // 37: HWND
+            if a.rdx == 0u64 { return E_POINTER }
+            let _ = guest_wr_u64(a.rdx, 0u64)
+            S_OK
+        }
+        31u32 => write_bstr_out(mut st, a.rdx, "C:\\Program Files\\Internet Explorer\\iexplore.exe")
+        32u32 => write_bstr_out(mut st, a.rdx, "C:\\Program Files\\Internet Explorer\\")
+        33u32 => wr_vbool(a.rdx, st.web_browsers[i].visible)
+        34u32 => {
+            st.web_browsers[i].visible = a.i16(1u64) != 0i16
+            S_OK
+        }
+        35u32 => wr_vbool(a.rdx, st.web_browsers[i].status_bar)
+        36u32 => {
+            st.web_browsers[i].status_bar = a.i16(1u64) != 0i16
+            S_OK
+        }
+        37u32 => {
+            let s = st.web_browsers[i].status_text.clone()
+            write_bstr_out(mut st, a.rdx, s)
+        }
+        38u32 => {
+            st.web_browsers[i].status_text = read_wstr_or_empty(a.rdx)
+            S_OK
+        }
+        39u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].tool_bar)
+        40u32 => {
+            st.web_browsers[i].tool_bar = a.i32(1u64)
+            S_OK
+        }
+        41u32 => wr_vbool(a.rdx, st.web_browsers[i].menu_bar)
+        42u32 => {
+            st.web_browsers[i].menu_bar = a.i16(1u64) != 0i16
+            S_OK
+        }
+        43u32 => wr_vbool(a.rdx, st.web_browsers[i].full_screen)
+        44u32 => {
+            st.web_browsers[i].full_screen = a.i16(1u64) != 0i16
+            S_OK
+        }
+        45u32 => {
+            // 52: Navigate2
+            if a.rdx == 0u64 || !is_valid_span(a.rdx, 16u64) { return E_INVALIDARG }
+            let vt = guest_rd_u16(a.rdx) ?? 0u16
+            if vt != VT_BSTR { return E_INVALIDARG }
+            let bstr = guest_rd_u64(a.rdx + 8u64) ?? 0u64
+            let u = if bstr == 0u64 { "about:blank" } else { read_wstr_or_empty(bstr) }
+            wb_navigate_to(mut st, i, u)
+        }
+        46u32 => wr_i32_ptr(a.r8, 0i32) // 53: QueryStatusWB
+        47u32 => {
+            // 54: ExecWB
+            let pva_out = a.arg(4u64)
+            if pva_out != 0u64 { variant_init(pva_out) }
+            OLECMDERR_E_NOTSUPPORTED
+        }
+        48u32 => S_OK // 55: ShowBrowserBar
+        49u32 => wr_i32_ptr(a.rdx, st.web_browsers[i].ready_state) // 56: ReadyState
+        50u32 => wr_vbool(a.rdx, st.web_browsers[i].offline)
+        51u32 => {
+            st.web_browsers[i].offline = a.i16(1u64) != 0i16
+            S_OK
+        }
+        52u32 => wr_vbool(a.rdx, st.web_browsers[i].silent)
+        53u32 => {
+            st.web_browsers[i].silent = a.i16(1u64) != 0i16
+            S_OK
+        }
+        54u32 => wr_vbool(a.rdx, st.web_browsers[i].register_as_browser)
+        55u32 => {
+            st.web_browsers[i].register_as_browser = a.i16(1u64) != 0i16
+            S_OK
+        }
+        56u32 => wr_vbool(a.rdx, st.web_browsers[i].register_as_drop_target)
+        57u32 => {
+            st.web_browsers[i].register_as_drop_target = a.i16(1u64) != 0i16
+            S_OK
+        }
+        58u32 => wr_vbool(a.rdx, st.web_browsers[i].theater_mode)
+        59u32 => {
+            st.web_browsers[i].theater_mode = a.i16(1u64) != 0i16
+            S_OK
+        }
+        60u32 => wr_vbool(a.rdx, st.web_browsers[i].address_bar)
+        61u32 => {
+            st.web_browsers[i].address_bar = a.i16(1u64) != 0i16
+            S_OK
+        }
+        62u32 => wr_vbool(a.rdx, st.web_browsers[i].resizable)
+        63u32 => {
+            st.web_browsers[i].resizable = a.i16(1u64) != 0i16
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn dispatch_vt_ieframe(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if slot >= VT_WB_BASE && slot < VT_WB_BASE + 64u32 {
+        return hr_some(dispatch_vt_web_browser(mut st, slot - VT_WB_BASE, a))
+    }
+    match slot {
+        128u32 | 133u32 => {
+            // IUrlHistoryStg::AddUrl / IUrlHistoryStg2::AddUrlAndNotify
+            let .Some(did) = resolve_kind_data(st, a.rcx, .UrlHistory) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            let u = read_wstr_or_empty(a.rdx)
+            let t = read_wstr_or_empty(a.r8)
+            st.url_histories[did.to_u64()].entries.insert(u, t)
+            hr_some(S_OK)
+        }
+        129u32 => {
+            // DeleteUrl
+            let .Some(did) = resolve_kind_data(st, a.rcx, .UrlHistory) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            let u = read_wstr_or_empty(a.rdx)
+            let ok = st.url_histories[did.to_u64()].entries.remove(u).is_some()
+            hr_some(if ok { S_OK } else { E_FAIL })
+        }
+        130u32 => {
+            // QueryUrl
+            let .Some(did) = resolve_kind_data(st, a.rcx, .UrlHistory) else { return hr_some(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            let u = read_wstr_or_empty(a.rdx)
+            let has = st.url_histories[did.to_u64()].entries.contains(u)
+            hr_some(if has { S_OK } else { hresult_from_win32(ERROR_FILE_NOT_FOUND) })
+        }
+        131u32 => {
+            write_null_out(a.r9)
+            hr_some(E_NOTIMPL)
+        }
+        132u32 => {
+            write_null_out(a.rdx)
+            hr_some(E_NOTIMPL)
+        }
+        134u32 => {
+            // ClearHistory
+            let .Some(did) = resolve_kind_data(st, a.rcx, .UrlHistory) else { return hr_some(E_INVALIDARG) }
+            st.url_histories[did.to_u64()].entries.clear()
+            hr_some(S_OK)
+        }
+        135u32 => {
+            // IUniformResourceLocatorW::SetURL
+            let .Some(did) = resolve_kind_data(st, a.rcx, .InternetShortcut) else { return hr_some(E_INVALIDARG) }
+            st.shortcuts[did.to_u64()].url = read_wstr_or_empty(a.rdx)
+            hr_some(S_OK)
+        }
+        136u32 => {
+            // IUniformResourceLocatorW::GetURL
+            let .Some(did) = resolve_kind_data(st, a.rcx, .InternetShortcut) else { return hr_some(E_POINTER) }
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let s = st.shortcuts[did.to_u64()].url.clone()
+            let mem = alloc_cotask_wstr(mut st, s)
+            if mem == 0u64 {
+                write_null_out(a.rdx)
+                return hr_some(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.rdx, mem)
+            hr_some(S_OK)
+        }
+        137u32 => hr_some(S_OK) // InvokeCommand
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ieframe.dll exports & cookie origin helpers
+// ---------------------------------------------------------------------------
+
+priv fn cookie_origin_key(url: str) -> str {
+    let lower = to_ascii_lower(url.trim())
+    if (try lower.find("://")) is .Ok(pos) {
+        let after = str_slice_owned(lower, pos + 3u64, lower.len())
+        let host_end = (try after.find("/")).ok() ?? after.len()
+        let host = str_slice_owned(after, 0u64, host_end)
+        let colon = (try host.find(":")).ok() ?? host.len()
+        str_slice_owned(host, 0u64, colon)
+    } else {
+        lower
+    }
+}
+
+priv fn split_cookie_kv(raw: str) -> (str, str) {
+    if (try raw.find("=")) is .Ok(eq) {
+        let k = str_slice_owned(raw, 0u64, eq).trim()
+        let v = str_slice_owned(raw, eq + 1u64, raw.len()).trim()
+        (k, v)
+    } else {
+        (raw.clone(), "")
+    }
+}
+
+priv fn ieframe_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    let kind_data: u32 = if clsid == clsid_web_browser()
+        || clsid == clsid_ie()
+        || clsid == clsid_ie_medium()
+        || clsid == clsid_web_browser_v1()
+    {
+        0u32
+    } else if clsid == clsid_url_history() {
+        1u32
+    } else if clsid == clsid_internet_shortcut() {
+        2u32
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_IEFRAME, .IeFrameClassFactory, IFACE_CF, kind_data) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}
+
+priv fn ieframe_get_writeable_hkcu(
+    pkey: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if pkey == 0u64 { return E_INVALIDARG }
+    write_null_out(pkey)
+    let r = WebXml2Host.reg_create_key_ex_w(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Internet Explorer\\LowRegistry",
+        KEY_ALL_ACCESS,
+    )
+    if r.handled && r.win32_err == 0u32 {
+        let _ = guest_wr_u64(pkey, r.hkey)
+        return S_OK
+    }
+    hresult_from_win32(r.win32_err)
+}
+
+priv fn ieframe_set_query_net_session_count(mut st: WebXml2State, op: u32) -> i32 {
+    match op {
+        0u32 => st.net_session_count
+        1u32 => {
+            st.net_session_count = wrap_add_i32(st.net_session_count, 1i32)
+            st.net_session_count
+        }
+        2u32 => {
+            st.net_session_count = wrap_add_i32(st.net_session_count, -1i32)
+            st.net_session_count
+        }
+        _ => 0i32
+    }
+}
+
+priv fn ieframe_is_protected_mode_process(
+    pb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pb == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_i32(pb, WIN32_FALSE)
+    S_OK
+}
+
+priv fn ieframe_set_protected_mode_cookie(
+    mut st: WebXml2State,
+    url_va: u64,
+    name_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0u64 || data_va == 0u64 {
+        return hresult_from_win32(ERROR_INVALID_PARAMETER)
+    }
+    let url = read_wstr_or_empty(url_va)
+    if url.is_empty() {
+        return hresult_from_win32(ERROR_INVALID_PARAMETER)
+    }
+    let raw_data = read_wstr_or_empty(data_va)
+    let semi = (try raw_data.find(";")).ok() ?? raw_data.len()
+    let main_part = str_slice_owned(raw_data, 0u64, semi).trim()
+    let (name, value) = if name_va != 0u64 {
+        let n = read_wstr_or_empty(name_va)
+        if n.is_empty() { split_cookie_kv(main_part) } else { (n, main_part) }
+    } else {
+        split_cookie_kv(main_part)
+    }
+    if name.is_empty() {
+        return hresult_from_win32(ERROR_INVALID_PARAMETER)
+    }
+    let key = cookie_origin_key(url)
+    let list: Vec<CookiePair> = st.protected_cookies.remove(key.clone()) ?? []
+    let updated = for idx in 0u64..list.len() {
+        if eq_ascii_ci(list[idx].name, name) {
+            list[idx].value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        list.push(CookiePair { name: move name, value: move value })
+    }
+    st.protected_cookies.insert(key, move list)
+    S_OK
+}
+
+priv fn ieframe_get_protected_mode_cookie(
+    st: WebXml2State,
+    url_va: u64,
+    name_va: u64,
+    out_va: u64,
+    pcch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url_va == 0u64 || pcch_va == 0u64 {
+        return hresult_from_win32(ERROR_INVALID_PARAMETER)
+    }
+    let url = read_wstr_or_empty(url_va)
+    if url.is_empty() {
+        return hresult_from_win32(ERROR_INVALID_PARAMETER)
+    }
+    let want_name = read_wstr_or_empty(name_va)
+    let key = cookie_origin_key(url)
+    let .Some(list) = st.protected_cookies.get_view(key) else {
+        return hresult_from_win32(ERROR_NO_MORE_ITEMS)
+    }
+    let formatted = ""
+    if !want_name.is_empty() {
+        let found = for idx in 0u64..list.len() {
+            if eq_ascii_ci(list[idx].name, want_name) {
+                formatted.push(list[idx].name)
+                if !list[idx].value.is_empty() {
+                    formatted.push("=")
+                    formatted.push(list[idx].value)
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return hresult_from_win32(ERROR_NO_MORE_ITEMS)
+        }
+    } else {
+        if list.len() == 0u64 {
+            return hresult_from_win32(ERROR_NO_MORE_ITEMS)
+        }
+        for idx in 0u64..list.len() {
+            if idx > 0u64 {
+                formatted.push("; ")
+            }
+            formatted.push(list[idx].name)
+            if !list[idx].value.is_empty() {
+                formatted.push("=")
+                formatted.push(list[idx].value)
+            }
+        }
+    }
+    let raw = win32_rt_base.utf8_to_utf16le_z(formatted)
+    let needed = low_u32(raw.len() / 2u64)
+    let cap = guest_rd_u32(pcch_va) ?? 0u32
+    let _ = guest_wr_u32(pcch_va, needed)
+    if out_va == 0u64 || cap < needed {
+        return hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    let _ = guest_write_bytes(out_va, raw.view_of())
+    S_OK
+}

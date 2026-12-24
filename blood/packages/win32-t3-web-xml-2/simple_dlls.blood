@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{itircl,msxml2,msxml6,ieproxy,msident,npmshtml}.rs
+// (adapted from Wine 11.23 / 12.0-rc2 dlls/{itircl,msxml2,msxml6,ieproxy,msident,npmshtml}/).
+// Copyright 2010 Jacek Caban for CodeWeavers; Copyright 2012 Jacek Caban for CodeWeavers;
+// and the Wine project authors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Entry points and COM servers for `itircl.dll`, `msxml2.dll`, `msxml6.dll`,
+/// `ieproxy.dll`, `msident.dll`, and `npmshtml.dll`.
+namespace win32_t3_web_xml_2
+
+// ---------------------------------------------------------------------------
+// itircl.dll (4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn itircl_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// msxml2.dll (4 exports) & msxml6.dll (2 remaining exports)
+// Forward to `msxml3.dll` (slot 0xAA) via `WebXml2Host`; fail closed when unhandled.
+// ---------------------------------------------------------------------------
+
+priv fn msxml_fwd_get_class_object(
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    let r = WebXml2Host.msxml3_dll_get_class_object(rclsid, riid, ppv)
+    if r.handled { return r.hr }
+    write_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn msxml_fwd_can_unload_now() -> i32 needs { WebXml2Host } {
+    let r = WebXml2Host.msxml3_dll_can_unload_now()
+    if r.handled { r.hr } else { S_FALSE }
+}
+
+priv fn msxml_fwd_register_server() -> i32 needs { WebXml2Host } {
+    let r = WebXml2Host.msxml3_dll_register_server()
+    if r.handled { r.hr } else { E_NOTIMPL }
+}
+
+priv fn msxml_fwd_unregister_server() -> i32 needs { WebXml2Host } {
+    let r = WebXml2Host.msxml3_dll_unregister_server()
+    if r.handled { r.hr } else { E_NOTIMPL }
+}
+
+// ---------------------------------------------------------------------------
+// ieproxy.dll (5 exports, ordinal 3 = GetProxyDllInfo)
+// ---------------------------------------------------------------------------
+
+priv fn ieproxy_get_proxy_dll_info(
+    mut st: WebXml2State,
+    pp_proxy_file_list: u64,
+    p_clsid: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(page_va) = ensure_static_page(mut st) else {
+        write_null_out(pp_proxy_file_list)
+        write_null_out(p_clsid)
+        return
+    }
+    if pp_proxy_file_list != 0u64 && is_valid_span(pp_proxy_file_list, 8u64) {
+        let _ = guest_wr_u64(pp_proxy_file_list, page_va + STATIC_OFF_PROXY_FILE_LIST)
+    }
+    if p_clsid != 0u64 && is_valid_span(p_clsid, 8u64) {
+        let _ = guest_wr_u64(p_clsid, page_va + STATIC_OFF_IEPROXY_CLSID)
+    }
+}
+
+priv fn ieproxy_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != clsid_ieproxy_ps() { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = read_guid(riid) else { return E_INVALIDARG }
+    if iid == iid_ips_factory_buffer() {
+        let .Some(obj) = spawn_com_single(mut st, DLL_GRP_IEPROXY, .IeProxyPsFactory, IFACE_PS_FAC, 0u32) else {
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(ppv, obj)
+        return S_OK
+    }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_IEPROXY, .IeProxyClassFactory, IFACE_CF, 0u32) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// msident.dll (4 exports) + IUserIdentityManager / IEnumUserIdentity
+// ---------------------------------------------------------------------------
+
+priv fn msident_dll_get_class_object(
+    mut st: WebXml2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml2Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
+    if clsid != clsid_user_ident_mgr() { return CLASS_E_CLASSNOTAVAILABLE }
+    if riid == 0u64 || read_guid(riid).is_none() { return E_INVALIDARG }
+    let .Some(fac) = spawn_com_single(mut st, DLL_GRP_MSIDENT, .MsIdentClassFactory, IFACE_CF, 0u32) else {
+        return E_OUTOFMEMORY
+    }
+    let hr = com_qi_va(mut st, fac, riid, ppv)
+    let _ = com_release_va(mut st, fac)
+    hr
+}
+
+priv fn dispatch_vt_msident(
+    mut st: WebXml2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match slot {
+        26u32 => {
+            // IEnumUserIdentity::Next(celt, rgelt, pceltFetched)
+            let celt = low_u32(a.rdx)
+            if celt > 1u32 && a.r9 == 0u64 { return hr_some(E_INVALIDARG) }
+            if celt > 0u32 && a.r8 == 0u64 { return hr_some(E_POINTER) }
+            if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, 0u32) }
+            hr_some(if celt == 0u32 { S_OK } else { S_FALSE })
+        }
+        27u32 => {
+            // IEnumUserIdentity::Skip(celt)
+            hr_some(if low_u32(a.rdx) == 0u32 { S_OK } else { S_FALSE })
+        }
+        28u32 => hr_some(S_OK) // IEnumUserIdentity::Reset
+        29u32 => {
+            // IEnumUserIdentity::Clone(ppenum)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(obj) = spawn_com_single(mut st, DLL_GRP_MSIDENT, .MsIdentEnum, IFACE_MSID_ENUM, 0u32) else {
+                write_null_out(a.rdx)
+                return hr_some(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        30u32 => {
+            // IEnumUserIdentity::GetCount(pnCount)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hr_some(S_OK)
+        }
+        31u32 => {
+            // IUserIdentityManager::EnumIdentities(ppEnumUser)
+            if a.rdx == 0u64 { return hr_some(E_POINTER) }
+            let .Some(obj) = spawn_com_single(mut st, DLL_GRP_MSIDENT, .MsIdentEnum, IFACE_MSID_ENUM, 0u32) else {
+                write_null_out(a.rdx)
+                return hr_some(E_OUTOFMEMORY)
+            }
+            let _ = guest_wr_u64(a.rdx, obj)
+            hr_some(S_OK)
+        }
+        32u32 => hr_some(E_NOTIMPL) // ManageIdentities
+        33u32 => {
+            // Logon(hwndParent, flags, ppIdentity)
+            write_null_out(a.r9)
+            hr_some(E_USER_CANCELLED)
+        }
+        34u32 => hr_some(E_NOTIMPL) // Logoff
+        35u32 => {
+            // GetIdentityByCookie(uidCookie, ppIdentity)
+            if a.r8 == 0u64 { return hr_some(E_POINTER) }
+            write_null_out(a.r8)
+            if a.rdx == 0u64 { return hr_some(E_INVALIDARG) }
+            hr_some(E_IDENTITY_NOT_FOUND)
+        }
+        _ => .None
+    }
+}
