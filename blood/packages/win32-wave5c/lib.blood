@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Stage 2 (`--emit staticlib --rt-prefix wave5c`) Win32 wave shard wrapping
+/// the 22 staticlib-safe Wave W5c packages (`0x9D..0xB6`, excluding `0x9E`,
+/// `0xA1`, `0xA2`, and `0xA3`).
+///
+/// Only the 10 `.DataPtr`-exporting packages are initialized eagerly at
+/// `wave5c_create()`; the remaining 12 stay empty `Vec<T>`s until first
+/// dispatch. All per-package states are plain 0-or-1 `Vec<T>`s with zero
+/// `std.Unsafe`, zero new TLS/global slots, and zero synchronization wrappers.
+namespace win32_wave5c
+
+priv const WAVE5C_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const WAVE5C_PREFIX_VAL: u64 = 0xFFFF_4000_0000_0000u64
+priv const WAVE5C_EXIT_FAULT: u32 = 125u32
+
+/// Owned runtime state for the `win32_wave5c` staticlib shard.
+/// Each slot holds 0 or 1 heap-resident package state.
+priv struct Wave5cState {
+    exports: port_wave_abi.FlatExportTable
+    gaming_2: Vec<win32_t3_gaming_2.Gaming2State>
+    middleware_2: Vec<win32_t3_middleware_2.Middleware2State>
+    dotnet_aux: Vec<win32_t3_dotnet_aux.DotnetAuxState>
+    net_ras_1: Vec<win32_t3_net_ras_1.Win32T3NetRas1State>
+    net_ras_2: Vec<win32_t3_net_ras_2.Win32T3NetRas2State>
+    net_ras_3: Vec<win32_t3_net_ras_3.Win32T3NetRas3State>
+    net_ras_4: Vec<win32_t3_net_ras_4.NetRas4State>
+    net_ras_5: Vec<win32_t3_net_ras_5.NetRas5State>
+    ad_clus: Vec<win32_t3_ad_clus.AdClusState>
+    web_xml_1: Vec<win32_t3_web_xml_1.WebXml1State>
+    web_xml_2: Vec<win32_t3_web_xml_2.WebXml2State>
+    com_atl_1: Vec<win32_t3_com_atl_1.Win32T3ComAtl1State>
+    com_atl_2: Vec<win32_t3_com_atl_2.Win32T3ComAtl2State>
+    text_ui_1: Vec<win32_t3_text_ui_1.Win32T3TextUi1State>
+    text_ui_2: Vec<win32_t3_text_ui_2.TextUi2State>
+    diag_wmi_1: Vec<win32_t3_diag_wmi_1.DiagWmi1State>
+    diag_wmi_2: Vec<win32_t3_diag_wmi_2.DiagWmi2State>
+    diag_wmi_3: Vec<win32_t3_diag_wmi_3.DiagWmi3State>
+    dev_stor_1: Vec<win32_t3_dev_stor_1.DevStor1State>
+    dev_stor_2: Vec<win32_t3_dev_stor_2.DevStor2State>
+    os_admin_1: Vec<win32_t3_os_admin_1.OsAdmin1State>
+    os_admin_2: Vec<win32_t3_os_admin_2.OsAdmin2State>
+}
+
+priv fn empty_wave5c_state() -> Wave5cState {
+    Wave5cState {
+        exports: port_wave_abi.FlatExportTable.new()
+        gaming_2: []
+        middleware_2: []
+        dotnet_aux: []
+        net_ras_1: []
+        net_ras_2: []
+        net_ras_3: []
+        net_ras_4: []
+        net_ras_5: []
+        ad_clus: []
+        web_xml_1: []
+        web_xml_2: []
+        com_atl_1: []
+        com_atl_2: []
+        text_ui_1: []
+        text_ui_2: []
+        diag_wmi_1: []
+        diag_wmi_2: []
+        diag_wmi_3: []
+        dev_stor_1: []
+        dev_stor_2: []
+        os_admin_1: []
+        os_admin_2: []
+    }
+}
+
+/// Tear down every initialized package state in reverse slot order (`0xB6..0x9D`).
+priv fn destroy_wave5c_state(mut s: Wave5cState) needs { port_guest_mem.GuestMemSys } {
+    if !s.os_admin_2.is_empty() { s.os_admin_2[0].destroy() }
+    if !s.os_admin_1.is_empty() { s.os_admin_1[0].destroy() }
+    if !s.dev_stor_2.is_empty() { s.dev_stor_2[0].destroy() }
+    if !s.dev_stor_1.is_empty() { s.dev_stor_1[0].destroy() }
+    if !s.diag_wmi_3.is_empty() { s.diag_wmi_3[0].destroy() }
+    if !s.diag_wmi_2.is_empty() { s.diag_wmi_2[0].destroy() }
+    if !s.diag_wmi_1.is_empty() { s.diag_wmi_1[0].destroy() }
+    if !s.text_ui_2.is_empty() { s.text_ui_2[0].destroy() }
+    if !s.text_ui_1.is_empty() { s.text_ui_1[0].destroy() }
+    if !s.com_atl_2.is_empty() { s.com_atl_2[0].destroy() }
+    if !s.com_atl_1.is_empty() { s.com_atl_1[0].destroy() }
+    if !s.web_xml_2.is_empty() { s.web_xml_2[0].destroy() }
+    if !s.web_xml_1.is_empty() { s.web_xml_1[0].destroy() }
+    if !s.ad_clus.is_empty() { s.ad_clus[0].destroy() }
+    if !s.net_ras_5.is_empty() { s.net_ras_5[0].destroy() }
+    if !s.net_ras_4.is_empty() { s.net_ras_4[0].destroy() }
+    if !s.net_ras_3.is_empty() { s.net_ras_3[0].destroy() }
+    if !s.net_ras_2.is_empty() { s.net_ras_2[0].destroy() }
+    if !s.net_ras_1.is_empty() { s.net_ras_1[0].destroy() }
+    if !s.dotnet_aux.is_empty() { s.dotnet_aux[0].destroy() }
+    if !s.middleware_2.is_empty() { s.middleware_2[0].destroy() }
+    if !s.gaming_2.is_empty() { s.gaming_2[0].destroy() }
+}
+
+priv fn wave5c_slot_of(va: u64) -> u64 {
+    (va >> 24u32) & 0xFFu64
+}
+
+/// True iff `va` belongs to any of the 22 `win32_wave5c` packages (primary
+/// exports, internal COM vtables/callbacks, and `0xAC` `atlthunk` slots).
+priv fn contains_wave5c_va(va: u64) -> bool {
+    if (va & WAVE5C_PREFIX_MASK) != WAVE5C_PREFIX_VAL {
+        return false
+    }
+    match wave5c_slot_of(va) {
+        0x9Du64 => win32_t3_gaming_2.is_dispatch_va(va)
+        0x9Fu64 => win32_t3_middleware_2.is_dispatch_va(va)
+        0xA0u64 => win32_t3_dotnet_aux.is_dispatch_va(va)
+        0xA4u64 => win32_t3_net_ras_1.is_dispatch_va(va)
+        0xA5u64 => win32_t3_net_ras_2.is_dispatch_va(va)
+        0xA6u64 => win32_t3_net_ras_3.is_dispatch_va(va)
+        0xA7u64 => win32_t3_net_ras_4.is_dispatch_va(va)
+        0xA8u64 => win32_t3_net_ras_5.is_dispatch_va(va)
+        0xA9u64 => win32_t3_ad_clus.is_dispatch_va(va)
+        0xAAu64 => win32_t3_web_xml_1.is_dispatch_va(va)
+        0xABu64 => win32_t3_web_xml_2.is_dispatch_va(va)
+        0xACu64 => win32_t3_com_atl_1.is_dispatch_va(va)
+        0xADu64 => win32_t3_com_atl_2.is_dispatch_va(va)
+        0xAEu64 => win32_t3_text_ui_1.is_dispatch_va(va)
+        0xAFu64 => win32_t3_text_ui_2.is_dispatch_va(va)
+        0xB0u64 => win32_t3_diag_wmi_1.is_dispatch_va(va)
+        0xB1u64 => win32_t3_diag_wmi_2.is_dispatch_va(va)
+        0xB2u64 => win32_t3_diag_wmi_3.is_dispatch_va(va)
+        0xB3u64 => win32_t3_dev_stor_1.is_dispatch_va(va)
+        0xB4u64 => win32_t3_dev_stor_2.is_dispatch_va(va)
+        0xB5u64 => win32_t3_os_admin_1.is_dispatch_va(va)
+        0xB6u64 => win32_t3_os_admin_2.is_dispatch_va(va)
+        _ => false
+    }
+}
+
+priv fn api_probe_bounds(out_begin: u64, out_end: u64) needs { port_guest_mem.GuestMemSys } {
+    port_wave_abi.write_probe_bounds(out_begin, out_end)
+}
+
+priv fn api_create() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st) = create_wave5c_state() else { return 0u64 }
+    port_wave_abi.handle_create<Wave5cState>(move st)
+}
+
+priv fn api_export_count(handle: u64) -> u32 {
+    match (port_wave_abi.handle_with<Wave5cState, u32>(handle) { st => st.exports.len() }) {
+        .Ok(n) => n
+        .Invalid | .Busy => 0u32
+    }
+}
+
+priv fn api_get_export(
+    handle: u64,
+    idx: u32,
+    out_rec: u64,
+    str_buf: u64,
+    str_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 || out_rec == 0u64 {
+        return -1i32
+    }
+    match port_wave_abi.handle_lease<Wave5cState>(handle) {
+        .Claimed { value } => {
+            let (lease, st) = value
+            let rc = st.exports.write_rec(idx, out_rec, str_buf, str_cap)
+            port_wave_abi.handle_restore<Wave5cState>(move lease, move st)
+            rc
+        }
+        .Invalid | .Busy => -1i32
+    }
+}
+
+priv fn api_contains_va(handle: u64, va: u64) -> u32 {
+    if handle == 0u64 || !contains_wave5c_va(va) {
+        return 0u32
+    }
+    match (port_wave_abi.handle_with<Wave5cState, bool>(handle) { _ => true }) {
+        .Ok(_) | .Busy => 1u32
+        .Invalid => 0u32
+    }
+}
+
+priv fn api_dispatch(
+    handle: u64,
+    req_ptr: u64,
+    reply_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 || req_ptr == 0u64 || reply_ptr == 0u64 {
+        return port_wave_abi.WAVE_DISPATCH_INVALID
+    }
+    match port_wave_abi.handle_lease<Wave5cState>(handle) {
+        .Claimed { value } => {
+            let (lease, st) = value
+            let .Some((req, saved)) = port_wave_abi.begin_dispatch(req_ptr) else {
+                port_wave_abi.handle_restore<Wave5cState>(move lease, move st)
+                return port_wave_abi.WAVE_DISPATCH_INVALID
+            }
+            let reply = dispatch_wave5c(mut st, req)
+            port_wave_abi.handle_restore<Wave5cState>(move lease, move st)
+            port_wave_abi.finish_dispatch(reply_ptr, mut reply, saved)
+        }
+        .Invalid => port_wave_abi.WAVE_DISPATCH_INVALID
+        .Busy => port_wave_abi.WAVE_DISPATCH_BUSY
+    }
+}
+
+priv fn api_destroy(handle: u64) needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 {
+        return
+    }
+    if port_wave_abi.handle_take<Wave5cState>(handle) is .Some(st) {
+        destroy_wave5c_state(mut st)
+    }
+}
+
+/// Write this shard's localized guarded-probe `[begin, end)` range to the
+/// non-null `u64` output addresses.
+@export("wave5c_probe_bounds")
+pub fn wave5c_probe_bounds(out_begin: u64, out_end: u64) {
+    provide { port_guest_mem.GuestMemSys } {
+        api_probe_bounds(out_begin, out_end)
+    }
+}
+
+/// Create a `win32_wave5c` instance, eagerly initializing the 10 `.DataPtr`
+/// packages and building the sorted `FlatExportTable`. Returns an opaque
+/// non-zero handle, or `0` on initialization failure.
+@export("wave5c_create")
+pub fn wave5c_create() -> u64 {
+    provide { port_guest_mem.GuestMemSys } {
+        api_create()
+    }
+}
+
+/// Return the number of flattened export records owned by `handle` (`0` if invalid).
+@export("wave5c_export_count")
+pub fn wave5c_export_count(handle: u64) -> u32 {
+    api_export_count(handle)
+}
+
+/// Serialize export record `idx` into `out_rec` and copy its UTF-8 strings into
+/// `str_buf[0..str_cap]`. Returns `0` on success, `-1` on invalid handle, OOB
+/// index, or null pointer, and `<= -2` for negative required `str_buf` length.
+@export("wave5c_get_export")
+pub fn wave5c_get_export(
+    handle: u64,
+    idx: u32,
+    out_rec: u64,
+    str_buf: u64,
+    str_cap: u32,
+) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        api_get_export(handle, idx, out_rec, str_buf, str_cap)
+    }
+}
+
+/// Return `1` if `handle` is live and `va` falls within a dispatchable slot
+/// (export, COM vtable, callback, or `0xAC` `atlthunk`) of this shard, else `0`.
+@export("wave5c_contains_va")
+pub fn wave5c_contains_va(handle: u64, va: u64) -> u32 {
+    api_contains_va(handle, va)
+}
+
+/// Dispatch a flat `WaveCallReq` at `req_ptr` and write `WaveCallReply` to
+/// `reply_ptr`, mirroring `win32_rt_base` TLS slots `0..3` around the call.
+/// Returns `0` (`WAVE_DISPATCH_OK`), `-1` (`WAVE_DISPATCH_INVALID`), or
+/// `-2` (`WAVE_DISPATCH_BUSY`).
+@export("wave5c_dispatch")
+pub fn wave5c_dispatch(handle: u64, req_ptr: u64, reply_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        api_dispatch(handle, req_ptr, reply_ptr)
+    }
+}
+
+/// Destroy `handle` and all initialized package states in reverse slot order.
+/// Safe no-op on `0` or already-destroyed handles.
+@export("wave5c_destroy")
+pub fn wave5c_destroy(handle: u64) {
+    provide { port_guest_mem.GuestMemSys } {
+        api_destroy(handle)
+    }
+}

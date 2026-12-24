@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Verification tests for the `win32_wave5c` Stage 2 staticlib shard.
+namespace win32_wave5c
+
+priv fn read_one_export(
+    h: u64,
+    idx: u32,
+    rec_va: u64,
+    str_va: u64,
+    str_cap: u32,
+) -> (port_wave_abi.WaveExportRec, Vec<u8>) needs { port_guest_mem.GuestMemSys } {
+    let probe = api_get_export(h, idx, rec_va, str_va, 0u32)
+    assert probe <= -2i32
+    let need = (0i32 - probe).to_u32()
+    assert need <= str_cap
+    assert api_get_export(h, idx, rec_va, str_va, need - 1u32) == probe
+    assert api_get_export(h, idx, rec_va, 0u64, need) == -1i32
+    assert api_get_export(h, idx, rec_va, str_va, need) == 0i32
+    let .Some(rec) = port_wave_abi.read_export_rec(rec_va) else {
+        assert false
+        return (port_wave_abi.WaveExportRec.zero(), [])
+    }
+    let buf: Vec<u8> = Vec.with_capacity(need.to_u64())
+    for _ in 0u32..need { buf.push(0u8) }
+    let ok = (try port_guest_mem.read_into(str_va, mut buf)).is_ok()
+    assert ok
+    (rec, move buf)
+}
+
+priv fn call_shard(
+    h: u64,
+    req_va: u64,
+    rep_va: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    assert port_wave_abi.write_call_req(req_va, req)
+    assert api_dispatch(h, req_va, rep_va) == port_wave_abi.WAVE_DISPATCH_OK
+    let .Some(rep) = port_wave_abi.read_call_reply(rep_va) else {
+        assert false
+        return port_wave_abi.WaveCallReply.unhandled()
+    }
+    rep
+}
+
+priv fn check_data_spec(
+    specs: Map<str, (u64, u64, Option<u16>)>,
+    key: str,
+    expected_size: u64,
+    expected_ord: Option<u16>,
+) {
+    let .Some((va, sz, ord)) = specs.lookup(key) else {
+        dbg("MISSING_DATA_SPEC: $key")
+        assert false
+        return
+    }
+    assert va != 0u64
+    assert sz == expected_size
+    assert ord == expected_ord
+}
+
+priv fn build_direct_ref_registry(
+    h: u64,
+) -> win32_abi_core.DllRegistry needs { port_guest_mem.GuestMemSys } {
+    let ref_reg = win32_abi_core.DllRegistry.new()
+    match port_wave_abi.handle_lease<Wave5cState>(h) {
+        .Claimed { value } => {
+            let (lease, st) = value
+            let _ = win32_t3_gaming_2.register_all_exports(mut ref_reg, st.gaming_2[0])
+            let _ = win32_t3_middleware_2.register_all_exports(mut ref_reg, mut st.middleware_2[0])
+            let _ = win32_t3_dotnet_aux.register_exports(mut ref_reg)
+            let _ = win32_t3_net_ras_1.register_exports(mut ref_reg)
+            let _ = win32_t3_net_ras_2.register_exports(mut ref_reg)
+            let _ = win32_t3_net_ras_3.register_all_exports(mut ref_reg, st.net_ras_3[0])
+            let _ = win32_t3_net_ras_4.register_exports(mut ref_reg)
+            let _ = win32_t3_net_ras_5.register_exports(mut ref_reg)
+            let _ = win32_t3_ad_clus.register_exports(mut ref_reg)
+            let _ = win32_t3_web_xml_1.register_exports(mut ref_reg)
+            let _ = win32_t3_web_xml_2.register_exports(mut ref_reg)
+            let _ = win32_t3_com_atl_1.register_exports(mut ref_reg)
+            let _ = win32_t3_com_atl_2.register_exports_with_state(st.com_atl_2[0], mut ref_reg)
+            let _ = win32_t3_text_ui_1.register_all_exports(mut ref_reg, st.text_ui_1[0])
+            let _ = win32_t3_text_ui_2.register_exports_with_state(mut st.text_ui_2[0], mut ref_reg)
+            let _ = win32_t3_diag_wmi_1.register_exports(mut ref_reg)
+            let _ = win32_t3_diag_wmi_2.register_all(st.diag_wmi_2[0], mut ref_reg)
+            let _ = win32_t3_diag_wmi_3.register_exports(mut ref_reg)
+            let _ = win32_t3_dev_stor_1.register_all(mut st.dev_stor_1[0], mut ref_reg)
+            let _ = win32_t3_dev_stor_2.register_exports(mut ref_reg)
+            let _ = win32_t3_os_admin_1.register_all(mut st.os_admin_1[0], mut ref_reg)
+            let _ = win32_t3_os_admin_2.register_all(mut st.os_admin_2[0], mut ref_reg)
+            port_wave_abi.handle_restore<Wave5cState>(move lease, move st)
+        }
+        .Invalid | .Busy => assert false
+    }
+    ref_reg
+}
+
+priv fn assert_all_26_data_exports(data_specs: Map<str, (u64, u64, Option<u16>)>) {
+    assert data_specs.len() == 26u64
+    // 0x9D (1)
+    check_data_spec(data_specs, "dplayx.dll!gdwDPlaySPRefCount", 4u64, .Some(6u16))
+    // 0x9F (1)
+    let pb_sym = win32_t3_middleware_2.PROTOBUF_EMPTY_STRING_SYMBOL
+    check_data_spec(data_specs, "libprotobuf.dll!$pb_sym", 32u64, .None)
+    // 0xA6 (2)
+    check_data_spec(data_specs, "wpcap.dll!eproto_db", 112u64, .None)
+    check_data_spec(data_specs, "wpcap.dll!pcap_version", 28u64, .None)
+    // 0xAD (3)
+    check_data_spec(data_specs, "oleacc.dll!IID_IAccessible", 16u64, .None)
+    check_data_spec(data_specs, "oleacc.dll!IID_IAccessibleHandler", 16u64, .None)
+    check_data_spec(data_specs, "oleacc.dll!LIBID_Accessibility", 16u64, .None)
+    // 0xAE (5)
+    check_data_spec(data_specs, "riched20.dll!IID_IRichEditOle", 16u64, .Some(2u16))
+    check_data_spec(data_specs, "riched20.dll!IID_IRichEditOleCallback", 16u64, .Some(3u16))
+    check_data_spec(data_specs, "riched20.dll!IID_ITextServices", 16u64, .Some(5u16))
+    check_data_spec(data_specs, "riched20.dll!IID_ITextHost", 16u64, .Some(6u16))
+    check_data_spec(data_specs, "riched20.dll!IID_ITextHost2", 16u64, .Some(7u16))
+    // 0xAF (5)
+    check_data_spec(data_specs, "msftedit.dll!IID_IRichEditOle", 16u64, .Some(2u16))
+    check_data_spec(data_specs, "msftedit.dll!IID_IRichEditOleCallback", 16u64, .Some(3u16))
+    check_data_spec(data_specs, "msftedit.dll!IID_ITextServices", 16u64, .Some(5u16))
+    check_data_spec(data_specs, "msftedit.dll!IID_ITextHost", 16u64, .Some(6u16))
+    check_data_spec(data_specs, "msftedit.dll!IID_ITextHost2", 16u64, .Some(7u16))
+    // 0xB1 (2)
+    check_data_spec(data_specs, "wdscore.dll!g_Kernel32", 8u64, .None)
+    check_data_spec(data_specs, "wdscore.dll!g_bEnableDiagnosticMode", 4u64, .None)
+    // 0xB3 (1)
+    check_data_spec(data_specs, "hal.dll!KdComPortInUse", 8u64, .None)
+    // 0xB5 (4)
+    check_data_spec(data_specs, "wow64cpu.dll!TurboDispatchJumpAddressStart", 16u64, .None)
+    check_data_spec(data_specs, "wow64cpu.dll!TurboDispatchJumpAddressEnd", 0u64, .None)
+    check_data_spec(data_specs, "wow64win.dll!sdwhwin32", 32u64, .None)
+    check_data_spec(data_specs, "wow64win.dll!sdwhcon", 32u64, .None)
+    // 0xB6 (2)
+    check_data_spec(data_specs, "w32skrnl.dll!WIN32SYSDLL", 8u64, .Some(21u16))
+    check_data_spec(data_specs, "w32skrnl.dll!_lmaUserBase", 8u64, .Some(272u16))
+}
+
+test "wave5c eager-vs-lazy init initializes only the 10 data packages" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = create_wave5c_state() else { assert false; return }
+        // 10 eager DataPtr packages
+        assert st.gaming_2.len() == 1u64
+        assert st.middleware_2.len() == 1u64
+        assert st.net_ras_3.len() == 1u64
+        assert st.com_atl_2.len() == 1u64
+        assert st.text_ui_1.len() == 1u64
+        assert st.text_ui_2.len() == 1u64
+        assert st.diag_wmi_2.len() == 1u64
+        assert st.dev_stor_1.len() == 1u64
+        assert st.os_admin_1.len() == 1u64
+        assert st.os_admin_2.len() == 1u64
+        // 12 lazy non-data packages
+        assert st.dotnet_aux.is_empty()
+        assert st.net_ras_1.is_empty()
+        assert st.net_ras_2.is_empty()
+        assert st.net_ras_4.is_empty()
+        assert st.net_ras_5.is_empty()
+        assert st.ad_clus.is_empty()
+        assert st.web_xml_1.is_empty()
+        assert st.web_xml_2.is_empty()
+        assert st.com_atl_1.is_empty()
+        assert st.diag_wmi_1.is_empty()
+        assert st.diag_wmi_3.is_empty()
+        assert st.dev_stor_2.is_empty()
+        destroy_wave5c_state(mut st)
+    }
+}
+
+test "wave5c FlatExportTable round-trips 1:1 with all 22 packages and 26 DataPtrs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = api_create()
+        assert h != 0u64
+        defer api_destroy(h)
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let rec_va = page
+        let str_va = page + 0x100u64
+        let str_cap = (ps - 0x100u64).to_u32()
+
+        let ref_reg = build_direct_ref_registry(h)
+        let rt_reg = win32_abi_core.DllRegistry.new()
+        let count = api_export_count(h)
+        assert count > 0u32
+
+        let fn_recs: u64 = 0u64
+        let data_recs: u64 = 0u64
+        let fwd_recs: u64 = 0u64
+        let ord_only_recs: u64 = 0u64
+        let dual_ord_recs: u64 = 0u64
+        let data_specs: Map<str, (u64, u64, Option<u16>)> = Map.new()
+
+        for idx in 0u32..count {
+            let (rec, buf) = read_one_export(h, idx, rec_va, str_va, str_cap)
+            let .Some(dec) = port_wave_abi.decode_export_rec(rec, buf.view_of()) else {
+                assert false
+                return
+            }
+            if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR {
+                fn_recs += 1u64
+                assert api_contains_va(h, dec.va) == 1u32
+            } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_DATA_PTR {
+                data_recs += 1u64
+                let nm = dec.name ?? ""
+                data_specs.insert("${dec.dll}!$nm", (dec.va, dec.data_size, dec.ordinal))
+            } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FORWARD {
+                fwd_recs += 1u64
+            } else {
+                assert false
+            }
+            if dec.name.is_none() && dec.ordinal.is_some() { ord_only_recs += 1u64 }
+            if dec.name.is_some() && dec.ordinal.is_some() { dual_ord_recs += 1u64 }
+            assert port_wave_abi.apply_export_rec(mut rt_reg, rec, buf.view_of())
+        }
+
+        // Exact 1:1 parity against direct `register_*` across all 22 packages.
+        let ref_count = ref_reg.builtin_count()
+        let rt_count = rt_reg.builtin_count()
+        let ref_fn: u64 = 0u64
+        let ref_data: u64 = 0u64
+        let ref_fwd: u64 = 0u64
+        let ref_ord_keys: u64 = 0u64
+        let ref_name_keys: u64 = 0u64
+        ref_reg.for_each_builtin { dll, key, target =>
+            match key {
+                .Name(_) => ref_name_keys += 1u64
+                .Ordinal(_) => ref_ord_keys += 1u64
+            }
+            match target {
+                .FnPtr(_) => ref_fn += 1u64
+                .DataPtr(_) => ref_data += 1u64
+                .Forward { .. } => ref_fwd += 1u64
+                .WineStub { .. } => assert false
+            }
+            let got = rt_reg.lookup_direct(dll, key)
+            assert got == .Some(target.clone())
+        }
+        rt_reg.for_each_builtin { dll, key, target =>
+            assert ref_reg.lookup_direct(dll, key) == .Some(target.clone())
+        }
+        assert ref_count == rt_count
+        assert data_recs == 26u64
+        assert_all_26_data_exports(data_specs)
+
+        // Spot-check 0xA6 libcurl, 0xB5 sfc.dll #1..#9, and 0xB6 w32skrnl @21/@272.
+        assert rt_reg.lookup_direct("libcurl.dll", .Name("curl_version")).is_some()
+        assert rt_reg.lookup_direct("libcurl.dll", .Name("curl_version_info")).is_some()
+        assert rt_reg.lookup_direct("srvcli.dll", .Name("NetShareAdd")).is_some()
+        for ord in 1u16..=9u16 {
+            assert rt_reg.lookup_direct("sfc.dll", .Ordinal(ord)).is_some()
+        }
+        assert rt_reg.lookup_direct("sfc.dll", .Name("#1")).is_none()
+        let w32_n21 = rt_reg.lookup_direct("w32skrnl.dll", .Name("WIN32SYSDLL"))
+        let w32_o21 = rt_reg.lookup_direct("w32skrnl.dll", .Ordinal(21u16))
+        assert w32_n21.is_some() && w32_n21 == w32_o21
+        let w32_n272 = rt_reg.lookup_direct("w32skrnl.dll", .Name("_lmaUserBase"))
+        let w32_o272 = rt_reg.lookup_direct("w32skrnl.dll", .Ordinal(272u16))
+        assert w32_n272.is_some() && w32_n272 == w32_o272
+
+        let _ = dbg("WAVE5C_COUNTS flat=$count (fn=$fn_recs data=$data_recs fwd=$fwd_recs ord_only=$ord_only_recs dual_ord=$dual_ord_recs) reg=$rt_count (name=$ref_name_keys ord=$ref_ord_keys fn=$ref_fn data=$ref_data fwd=$ref_fwd)")
+    }
+}
+
+test "wave5c contains_va covers all 22 bands internal sub-bands atlthunk and rejects excluded" {
+    provide { port_guest_mem.GuestMemSys } {
+    let h = api_create()
+    assert h != 0u64
+    defer api_destroy(h)
+
+    // Primary export 0 for all 22 slots.
+    let valid_vas: [u64; 22] = [
+        win32_t3_gaming_2.DISPATCH_BASE
+        win32_t3_middleware_2.DISPATCH_BASE
+        win32_t3_dotnet_aux.DISPATCH_BASE
+        win32_t3_net_ras_1.DISPATCH_BASE
+        win32_t3_net_ras_2.DISPATCH_BASE
+        win32_t3_net_ras_3.DISPATCH_BASE
+        win32_t3_net_ras_4.DISPATCH_BASE
+        win32_t3_net_ras_5.DISPATCH_BASE
+        win32_t3_ad_clus.DISPATCH_BASE
+        win32_t3_web_xml_1.DISPATCH_BASE
+        win32_t3_web_xml_2.DISPATCH_BASE
+        win32_t3_com_atl_1.DISPATCH_BASE
+        win32_t3_com_atl_2.DISPATCH_BASE
+        win32_t3_text_ui_1.DISPATCH_BASE
+        win32_t3_text_ui_2.DISPATCH_BASE
+        win32_t3_diag_wmi_1.DISPATCH_BASE
+        win32_t3_diag_wmi_2.DISPATCH_BASE
+        win32_t3_diag_wmi_3.DISPATCH_BASE
+        win32_t3_dev_stor_1.DISPATCH_BASE
+        win32_t3_dev_stor_2.DISPATCH_BASE
+        win32_t3_os_admin_1.DISPATCH_BASE
+        win32_t3_os_admin_2.DISPATCH_BASE
+    ]
+    for va in valid_vas {
+        assert api_contains_va(h, va) == 1u32
+        assert api_contains_va(h, va + 1u64) == 0u32
+        assert api_contains_va(0u64, va) == 0u32
+    }
+
+    // 0xAC atlthunk sub-band (524,288 slots: 0xAC80_0000..0xAD00_0000) + COM/WndProcs.
+    assert api_contains_va(h, 0xFFFF_4000_AC80_0000u64) == 1u32
+    assert api_contains_va(h, 0xFFFF_4000_AC80_0010u64) == 1u32
+    assert api_contains_va(h, 0xFFFF_4000_ACFF_FFF0u64) == 1u32
+    assert api_contains_va(h, 0xFFFF_4000_AC80_0001u64) == 0u32
+    assert api_contains_va(h, win32_t3_com_atl_1.COM_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_com_atl_1.ATL_AX_WIN_WNDPROC_VA) == 1u32
+    assert api_contains_va(h, win32_t3_com_atl_1.IOCS_WNDPROC_VA) == 1u32
+
+    // Representative internal COM / vtable / callback sub-bands.
+    let g2_vtbl = win32_t3_gaming_2.DISPATCH_BASE + win32_t3_gaming_2.VTABLE_BASE_INDEX * win32_t3_gaming_2.DISPATCH_STRIDE
+    assert api_contains_va(h, g2_vtbl) == 1u32
+    assert api_contains_va(h, win32_t3_middleware_2.VTHUNK_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_dotnet_aux.INTERNAL_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_dotnet_aux.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_net_ras_1.COM_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_net_ras_3.COM_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_net_ras_4.VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_net_ras_5.VTABLE_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_net_ras_5.CALLBACK_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_ad_clus.VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_web_xml_1.COM_DISPATCH_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_web_xml_2.VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_com_atl_2.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_text_ui_1.COMDLG_FIND_PROC_VA) == 1u32
+    assert api_contains_va(h, win32_t3_text_ui_2.CALLBACK_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_text_ui_2.VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_diag_wmi_1.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_diag_wmi_2.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_diag_wmi_3.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_os_admin_1.WOW64WIN_THUNK_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_os_admin_1.COM_VTABLE_BASE) == 1u32
+    assert api_contains_va(h, win32_t3_os_admin_2.COM_VTABLE_BASE) == 1u32
+
+    // Excluded slots & out-of-range VAs.
+    assert api_contains_va(h, 0u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_9C00_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_9E00_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_A100_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_A200_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_A300_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_B700_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4001_9D00_0000u64) == 0u32
+    assert api_contains_va(h, 0xFFFF_4000_A0FF_FFF0u64) == 0u32
+    }
+}
+
+test "wave5c dispatch probe_bounds error paths and post-destroy lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let orig_tls = port_wave_abi.SavedTls {
+            tls0: port_guest_mem.GuestMemSys.tls_get(0u32)
+            tls1: port_guest_mem.GuestMemSys.tls_get(1u32)
+            tls2: port_guest_mem.GuestMemSys.tls_get(2u32)
+            tls3: port_guest_mem.GuestMemSys.tls_get(3u32)
+        }
+        defer port_wave_abi.restore_tls(orig_tls)
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let b_va = page
+        let e_va = page + 8u64
+        let rec_va = page + 0x40u64
+        let str_va = page + 0x100u64
+        let req_va = page + 0x400u64
+        let rep_va = page + 0x600u64
+        let scratch = page + 0x800u64
+
+        // Probe bounds (including null-pointer tolerance).
+        api_probe_bounds(0u64, 0u64)
+        api_probe_bounds(b_va, e_va)
+        let pb = port_guest_mem.probe_bounds()
+        assert port_guest_mem.GuestMemSys.rd_u64(b_va) == pb.begin
+        assert port_guest_mem.GuestMemSys.rd_u64(e_va) == pb.end
+        assert pb.begin < pb.end
+
+        // Invalid-handle checks before create.
+        assert api_export_count(0u64) == 0u32
+        assert api_export_count(0xDEAD_BEEFu64) == 0u32
+        assert api_get_export(0u64, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert api_get_export(0xDEAD_BEEFu64, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert api_dispatch(0u64, req_va, rep_va) == -1i32
+        assert api_dispatch(0xDEAD_BEEFu64, req_va, rep_va) == -1i32
+        api_destroy(0u64)
+        api_destroy(0xDEAD_BEEFu64)
+
+        let h = api_create()
+        assert h != 0u64
+        let cnt = api_export_count(h)
+        assert cnt > 0u32
+
+        // Null/OOB checks on live handle.
+        assert api_get_export(h, 0u32, 0u64, str_va, 256u32) == -1i32
+        assert api_get_export(h, cnt, rec_va, str_va, 256u32) == -1i32
+        assert api_dispatch(h, 0u64, rep_va) == -1i32
+        assert api_dispatch(h, req_va, 0u64) == -1i32
+
+        // Busy handle returns WAVE_DISPATCH_BUSY (-2), while contains_va stays 1.
+        match port_wave_abi.handle_lease<Wave5cState>(h) {
+            .Claimed { value } => {
+                let (lease, st) = value
+                assert api_dispatch(h, req_va, rep_va) == port_wave_abi.WAVE_DISPATCH_BUSY
+                assert api_contains_va(h, win32_t3_gaming_2.DISPATCH_BASE) == 1u32
+                port_wave_abi.handle_restore<Wave5cState>(move lease, move st)
+            }
+            .Invalid | .Busy => assert false
+        }
+
+        // Unhandled excluded slot & invalid VA in lazy slot 0xA0.
+        let r_excl = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: 0xFFFF_4000_9E00_0000u64 })
+        assert r_excl.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+        let r_gap = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: 0xFFFF_4000_A0FF_FFF0u64 })
+        assert r_gap.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+
+        // 0xA6 libcurl!curl_version + TLS 0..3 preservation.
+        port_guest_mem.GuestMemSys.tls_set(3u32, 55u64)
+        let .Some(curl_ver_va) = win32_t3_net_ras_3.export_va(54u32) else { assert false; return }
+        let r_curl = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: curl_ver_va
+            tls0: 0u64
+            tls1: 0x1111u64
+            tls2: 0x2222u64
+            tls3: 87u64
+        })
+        assert r_curl.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        assert r_curl.rax != 0u64
+        assert r_curl.tls1 == 0x1111u64 && r_curl.tls2 == 0x2222u64
+        assert port_guest_mem.GuestMemSys.tls_get(3u32) == 55u64
+
+        // 0x9F PhysX3 internal vthunk returning 1.0f32 via ContinueXmm.
+        let px_va = win32_t3_middleware_2.vthunk_va(
+            win32_t3_middleware_2.VTHUNK_PHYSX3_BASE + win32_t3_middleware_2.VT_PX3_RET_F32_ONE,
+        )
+        let r_px = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: px_va })
+        assert r_px.status == port_wave_abi.WAVE_STATUS_CONTINUE_XMM
+        assert r_px.xmm0_lo == std.f32.to_bits(1.0f32).to_u64()
+        assert r_px.xmm0_hi == 0u64
+
+        // 0xAF MagInitialize + MagSetFullscreenTransform(f32 in xmm0) + MagGetFullscreenTransform.
+        let .Some(mag_init_va) = win32_t3_text_ui_2.export_va_by_id(82u32) else { assert false; return }
+        let .Some(mag_set_va) = win32_t3_text_ui_2.export_va_by_id(85u32) else { assert false; return }
+        let .Some(mag_get_va) = win32_t3_text_ui_2.export_va_by_id(76u32) else { assert false; return }
+        assert call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: mag_init_va }).rax == 1u64
+        let neg4: i32 = -4i32
+        let r_mset = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: mag_set_va
+            rdx: 10u64
+            r8: neg4.cast_unsigned().to_u64()
+            xmm0_lo: std.f32.to_bits(2.5f32).to_u64()
+        })
+        assert r_mset.status == port_wave_abi.WAVE_STATUS_CONTINUE && r_mset.rax == 1u64
+        let r_mget = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: mag_get_va
+            rcx: scratch
+            rdx: scratch + 4u64
+            r8: scratch + 8u64
+        })
+        assert r_mget.rax == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch) == std.f32.to_bits(2.5f32)
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch + 4u64) == 10u32
+        assert port_guest_mem.GuestMemSys.rd_u32(scratch + 8u64) == neg4.cast_unsigned()
+
+        // 0xAB chakra!JsDoubleToNumber (f64 in xmm0).
+        let .Some(js_rt_va) = win32_t3_web_xml_2.export_va_by_id(28u32) else { assert false; return }
+        let .Some(js_ctx_va) = win32_t3_web_xml_2.export_va_by_id(18u32) else { assert false; return }
+        let .Some(js_set_va) = win32_t3_web_xml_2.export_va_by_id(106u32) else { assert false; return }
+        let .Some(js_dbl_va) = win32_t3_web_xml_2.export_va_by_id(41u32) else { assert false; return }
+        let rt_out = scratch + 0x20u64
+        let ctx_out = scratch + 0x28u64
+        let val_out = scratch + 0x30u64
+        assert call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: js_rt_va, r8: rt_out }).rax == 0u64
+        let rt = port_guest_mem.GuestMemSys.rd_u64(rt_out)
+        assert rt != 0u64
+        assert call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: js_ctx_va, rcx: rt, rdx: ctx_out }).rax == 0u64
+        let ctx = port_guest_mem.GuestMemSys.rd_u64(ctx_out)
+        assert ctx != 0u64
+        assert call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: js_set_va, rcx: ctx }).rax == 0u64
+        let r_dbl = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: js_dbl_va
+            rdx: val_out
+            xmm0_lo: std.f64.to_bits(42.5)
+        })
+        assert r_dbl.status == port_wave_abi.WAVE_STATUS_CONTINUE && r_dbl.rax == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(val_out) != 0u64
+
+        // 0xB3 vssapi hidden sret GUID (rdx -> zeroed 16B + returned in rax).
+        let sret_va = scratch + 0x40u64
+        port_guest_mem.GuestMemSys.wr_u64(sret_va, 0xAAAA_BBBB_CCCC_DDDDu64)
+        port_guest_mem.GuestMemSys.wr_u64(sret_va + 8u64, 0x1111_2222_3333_4444u64)
+        let .Some(vss_id) = win32_t3_dev_stor_1.export_id_by_name(
+            "vssapi.dll",
+            "?GetCurrentSnapshotSetId@CVssWriter@@IEBA?AU_GUID@@XZ",
+        ) else { assert false; return }
+        let .Some(vss_va) = win32_t3_dev_stor_1.export_va_by_id(vss_id) else { assert false; return }
+        let r_vss = call_shard(h, req_va, rep_va, port_wave_abi.WaveCallReq { va: vss_va, rcx: 1u64, rdx: sret_va })
+        assert r_vss.status == port_wave_abi.WAVE_STATUS_CONTINUE && r_vss.rax == sret_va
+        assert port_guest_mem.GuestMemSys.rd_u64(sret_va) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(sret_va + 8u64) == 0u64
+
+        // Clean post-destroy invalidation (and safe double-destroy).
+        api_destroy(h)
+        api_destroy(h)
+        assert api_export_count(h) == 0u32
+        assert api_contains_va(h, win32_t3_gaming_2.DISPATCH_BASE) == 0u32
+        assert api_get_export(h, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert api_dispatch(h, req_va, rep_va) == -1i32
+    }
+}
