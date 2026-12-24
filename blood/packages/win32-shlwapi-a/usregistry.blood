@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/usregistry.rs.
+// User-specific shell registry keys, adapted from Wine 12.0-rc2,
+// dlls/kernelbase/registry.c and dlls/shlwapi/reg.c.
+// Copyright 1996 Marcus Meissner, 1998 Matthew Becker, 1999 Sylvain St-Germain,
+// 1999 Alexandre Julliard, 2017 Dmitry Timoshkov, 2019 Nikolay Sivov for
+// CodeWeavers, 1998 Juergen Schmied, 2001 Guy Albertelli.
+
+/// User-specific shell registry key (`HUSKEY`) exports (27 exports:
+/// `SHRegOpenUSKey{A,W}`, `SHRegCreateUSKey{A,W}`, `SHRegCloseUSKey`,
+/// `SHRegQueryUSValue{A,W}`, `SHRegGetUSValue{A,W}`, `SHRegGetBoolUSValue{A,W}`,
+/// `SHRegWriteUSValue{A,W}`, `SHRegSetUSValue{A,W}`, `SHRegEnumUSKey{A,W}`,
+/// `SHRegEnumUSValue{A,W}`, `SHRegQueryInfoUSKey{A,W}`,
+/// `SHRegDeleteUSValue{A,W}`, `SHRegDeleteEmptyUSKey{A,W}`,
+/// `SHRegGetCLSIDKey{A,W}`).
+namespace win32_shlwapi_a
+
+priv const SET_USER: u32 = 1u32
+priv const FORCE_USER: u32 = 2u32
+priv const SET_MACHINE: u32 = 4u32
+priv const FORCE_MACHINE: u32 = 8u32
+priv const US_USER: u32 = 1u32
+priv const US_MACHINE: u32 = 0x10u32
+priv const US_BOTH: u32 = 0x11u32
+priv const MAX_US_VALUE_BYTES: u32 = 1024u32 * 1024u32
+
+priv fn bad_out(p: u64, size: u64) -> bool needs { ShlwapiAHost } {
+    p != 0u64 && !ShlwapiAHost.is_accessible(p, size, true)
+}
+
+priv fn us_read_name_wide(p: u64, wide: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if p == 0u64 { return .Ok([]) }
+    if wide {
+        let .Some(u) = checked_wstr_units(p, 0x8000u64) else { return .Err(ERROR_NOACCESS) }
+        if u.len() > 0x7FFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
+        .Ok(move u)
+    } else {
+        let .Some(b) = checked_cstr_bytes(p, 0x8000u64) else { return .Err(ERROR_NOACCESS) }
+        if b.len() > 0x7FFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let s = utf8_bytes_to_str_lossy(b.view_of())
+        .Ok(str_to_wunits(s))
+    }
+}
+
+priv fn us_name_opt_str(p: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if p == 0u64 { return .Ok(.None) }
+    match us_read_name_wide(p, wide) {
+        .Ok(u) => .Ok(.Some(wunits_to_str_lossy(u.view_of())))
+        .Err(c) => .Err(c)
+    }
+}
+
+priv fn hive_root(mut st: ShlwapiAState, root: u64) -> HiveBranch {
+    let id = skey_insert(mut st, root)
+    HiveBranch { base_id: id, suffix: [], opened_id: id }
+}
+
+priv fn hive_child(mut st: ShlwapiAState, parent: HiveBranch, path: [u16]) -> Result<HiveBranch, u32> {
+    let base_id = if parent.opened_id != 0u64 {
+        skey_clone(mut st, parent.opened_id)
+    } else {
+        skey_clone(mut st, parent.base_id)
+    }
+    let suf: Vec<u16> = []
+    if parent.opened_id == 0u64 {
+        for i in 0u64..parent.suffix.len() { suf.push(parent.suffix[i]) }
+    }
+    if !suf.is_empty() && !path.is_empty() { suf.push(0x5Cu16) }
+    for i in 0u64..path.len() { suf.push(path[i]) }
+    if suf.len() > 0x7FFFu64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(HiveBranch { base_id, suffix: move suf, opened_id: 0u64 })
+}
+
+priv fn hive_open(
+    mut st: ShlwapiAState,
+    mut h: HiveBranch,
+    access: u32,
+    create: bool,
+) -> Result<u64, u32> needs { ShlwapiAHost } {
+    if h.opened_id != 0u64 { return .Ok(skey_raw(st, h.opened_id)) }
+    let base = skey_raw(st, h.base_id)
+    let sub = wunits_to_str_lossy(h.suffix.view_of())
+    let r = if create {
+        try ShlwapiAHost.reg_create_key_w(base, sub, access, false)
+    } else {
+        try ShlwapiAHost.reg_open_key_w(base, sub, access)
+    }
+    match r {
+        .Ok(hk) => {
+            h.opened_id = skey_insert(mut st, hk)
+            .Ok(hk)
+        }
+        .Err(.Code(c)) => .Err(c)
+    }
+}
+
+priv fn release_hive(mut st: ShlwapiAState, h: HiveBranch) needs { ShlwapiAHost } {
+    if h.opened_id != 0u64 && h.opened_id != h.base_id {
+        skey_release(mut st, h.opened_id)
+    }
+    skey_release(mut st, h.base_id)
+}
+
+priv fn release_user_key(mut st: ShlwapiAState, uk: UserKeyEntry) needs { ShlwapiAHost } {
+    release_hive(mut st, uk.user)
+    release_hive(mut st, uk.machine)
+}
+
+priv fn clone_hive(mut st: ShlwapiAState, h: HiveBranch) -> HiveBranch {
+    let b = skey_clone(mut st, h.base_id)
+    let o = if h.opened_id == 0u64 {
+        0u64
+    } else if h.opened_id == h.base_id {
+        b
+    } else {
+        skey_clone(mut st, h.opened_id)
+    }
+    let suf: Vec<u16> = Vec.with_capacity(h.suffix.len())
+    for i in 0u64..h.suffix.len() { suf.push(h.suffix[i]) }
+    HiveBranch { base_id: b, suffix: move suf, opened_id: o }
+}
+
+priv fn clone_user_key(mut st: ShlwapiAState, uk: UserKeyEntry) -> UserKeyEntry {
+    UserKeyEntry {
+        user: clone_hive(mut st, uk.user)
+        machine: clone_hive(mut st, uk.machine)
+        access: uk.access
+    }
+}
+
+priv fn us_allows(access: u32, perm: u32) -> bool {
+    let gen: u32 = if perm == KEY_SET_VALUE { 0x4000_0000u32 } else { 0xA000_0000u32 }
+    (access & (perm | gen | 0x1200_0000u32)) != 0u32
+}
+
+priv fn lookup_user_key_copy(mut st: ShlwapiAState, handle: u64) -> Result<UserKeyEntry, u32> {
+    if handle == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if is_predefined_hkey(handle) {
+        return .Ok(UserKeyEntry {
+            user: hive_root(mut st, handle)
+            machine: hive_root(mut st, handle)
+            access: KEY_ALL_ACCESS
+        })
+    }
+    let .Some(uk) = st.huskeys.remove(handle) else { return .Err(ERROR_INVALID_HANDLE) }
+    let copy = clone_user_key(mut st, uk)
+    st.huskeys.insert(handle, move uk)
+    .Ok(move copy)
+}
+
+priv fn open_user_key_entry(
+    mut st: ShlwapiAState,
+    path_va: u64,
+    wide: bool,
+    access: u32,
+    relative: u64,
+    is_create: bool,
+    ignore_user: bool,
+    create_flags: u32,
+) -> Result<UserKeyEntry, u32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let parent = if relative == 0u64 {
+        UserKeyEntry { user: hive_root(mut st, HKCU), machine: hive_root(mut st, HKLM), access: KEY_ALL_ACCESS }
+    } else {
+        match lookup_user_key_copy(mut st, relative) {
+            .Ok(p) => move p
+            .Err(c) => return .Err(c)
+        }
+    }
+    let path = match us_read_name_wide(path_va, wide) {
+        .Ok(u) => move u
+        .Err(c) => {
+            release_user_key(mut st, parent)
+            return .Err(c)
+        }
+    }
+    let u_br = match hive_child(mut st, parent.user, path.view_of()) {
+        .Ok(h) => move h
+        .Err(c) => {
+            release_user_key(mut st, parent)
+            return .Err(c)
+        }
+    }
+    let m_br = match hive_child(mut st, parent.machine, path.view_of()) {
+        .Ok(h) => move h
+        .Err(c) => {
+            release_hive(mut st, u_br)
+            release_user_key(mut st, parent)
+            return .Err(c)
+        }
+    }
+    release_user_key(mut st, parent)
+    if !is_create {
+        let found_user = !ignore_user && hive_open(mut st, mut u_br, access, false).is_ok()
+        let mr = hive_open(mut st, mut m_br, access, false)
+        if mr is .Err(rc) && !found_user {
+            release_hive(mut st, u_br)
+            release_hive(mut st, m_br)
+            return .Err(rc)
+        }
+    } else {
+        if create_flags == 0u32 || (create_flags & (std.u32.MAX ^ 0xFu32)) != 0u32 {
+            release_hive(mut st, u_br)
+            release_hive(mut st, m_br)
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if (create_flags & (SET_USER | FORCE_USER)) != 0u32 {
+            if hive_open(mut st, mut u_br, access, true) is .Err(rc) {
+                release_hive(mut st, u_br)
+                release_hive(mut st, m_br)
+                return .Err(rc)
+            }
+        }
+        if (create_flags & (SET_MACHINE | FORCE_MACHINE)) != 0u32 {
+            if hive_open(mut st, mut m_br, access, true) is .Err(rc) {
+                release_hive(mut st, u_br)
+                release_hive(mut st, m_br)
+                return .Err(rc)
+            }
+        }
+    }
+    .Ok(UserKeyEntry { user: move u_br, machine: move m_br, access })
+}
+
+priv fn open_us_api(
+    mut st: ShlwapiAState,
+    path: u64,
+    wide: bool,
+    access: u32,
+    rel: u64,
+    out: u64,
+    is_create: bool,
+    ignore_user: bool,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 { return ERROR_INVALID_PARAMETER }
+    if bad_out(out, 8u64) { return ERROR_NOACCESS }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    match open_user_key_entry(mut st, path, wide, access, rel, is_create, ignore_user, flags) {
+        .Ok(uk) => {
+            let h = HUSKEY_HANDLE_PREFIX | (st.alloc_id() & 0x0000_0000_FFFF_FFFFu64)
+            st.huskeys.insert(h, move uk)
+            port_guest_mem.GuestMemSys.wr_u64(out, h)
+            ERROR_SUCCESS
+        }
+        .Err(rc) => rc
+    }
+}
+
+pub fn sh_reg_open_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    open_us_api(mut st, p, false, acc, rel, out, false, ign != 0i32, 0u32)
+}
+
+pub fn sh_reg_open_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, ign: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    open_us_api(mut st, p, true, acc, rel, out, false, ign != 0i32, 0u32)
+}
+
+pub fn sh_reg_create_us_key_a(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    open_us_api(mut st, p, false, acc, rel, out, true, false, flags)
+}
+
+pub fn sh_reg_create_us_key_w(mut st: ShlwapiAState, p: u64, acc: u32, rel: u64, out: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    open_us_api(mut st, p, true, acc, rel, out, true, false, flags)
+}
+
+pub fn sh_reg_close_us_key(mut st: ShlwapiAState, key: u64) -> u32 needs { ShlwapiAHost } {
+    if key == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(uk) = st.huskeys.remove(key) else { return ERROR_INVALID_HANDLE }
+    release_user_key(mut st, uk)
+    ERROR_SUCCESS
+}
+
+priv fn copy_default_us(
+    data: u64,
+    bytes: u64,
+    cap: u32,
+    fb: u64,
+    fb_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let n = if data == 0u64 { fb_size } else if fb_size < cap { fb_size } else { cap }
+    if data != 0u64 && n != 0u32 {
+        if !ShlwapiAHost.is_accessible(fb, n.to_u64(), false) || !ShlwapiAHost.is_accessible(data, n.to_u64(), true) {
+            return ERROR_NOACCESS
+        }
+        port_guest_mem.GuestMemSys.move_bytes(data, fb, n.to_u64())
+    }
+    if bytes != 0u64 { port_guest_mem.GuestMemSys.wr_u32(bytes, n) }
+    ERROR_SUCCESS
+}
+
+priv fn query_us_core(
+    mut st: ShlwapiAState,
+    uk: UserKeyEntry,
+    name_va: u64,
+    wide: bool,
+    ty_va: u64,
+    data: u64,
+    bytes_va: u64,
+    ignore_user: i32,
+    fb: u64,
+    fb_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if data != 0u64 && bytes_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if bad_out(ty_va, 4u64) || bad_out(bytes_va, 4u64) { return ERROR_NOACCESS }
+    let cap: u32 = if data == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(bytes_va) }
+    if cap != 0u32 && !ShlwapiAHost.is_accessible(data, cap.to_u64(), true) { return ERROR_NOACCESS }
+    let name_opt = match us_name_opt_str(name_va, wide) {
+        .Ok(o) => move o
+        .Err(c) => return c
+    }
+    let rc = ERROR_FILE_NOT_FOUND
+    let scratch = state_heap_alloc(mut st, 8u64, true)
+    if scratch == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let sty = scratch
+    let sbytes = scratch + 4u64
+    let found_ty: u32 = 0u32
+    let needed: u32 = cap
+    if !us_allows(uk.access, KEY_QUERY_VALUE) {
+        rc = ERROR_ACCESS_DENIED
+    } else {
+        let uh = if ignore_user == 0i32 && uk.user.opened_id != 0u64 { skey_raw(st, uk.user.opened_id) } else { 0u64 }
+        let mh = if uk.machine.opened_id != 0u64 { skey_raw(st, uk.machine.opened_id) } else { 0u64 }
+        let handles: [u64; 2] = [uh, mh]
+        for i in 0u64..2u64 {
+            let h = handles[i]
+            if h == 0u64 { continue }
+            port_guest_mem.GuestMemSys.wr_u32(sty, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(sbytes, cap)
+            let no: Option<str> = match name_opt {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            rc = if wide {
+                reg_query_value_ex_w_to_guest(h, no, false, sty, data, sbytes)
+            } else {
+                reg_query_value_ex_a_to_guest(h, no, sty, data, sbytes)
+            }
+            found_ty = port_guest_mem.GuestMemSys.rd_u32(sty)
+            needed = port_guest_mem.GuestMemSys.rd_u32(sbytes)
+            if rc != ERROR_FILE_NOT_FOUND { break }
+        }
+    }
+    state_heap_free(mut st, scratch)
+    if rc != ERROR_SUCCESS && fb != 0u64 && fb_size != 0u32 {
+        return copy_default_us(data, bytes_va, cap, fb, fb_size)
+    }
+    if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA {
+        if ty_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(ty_va, found_ty) }
+        if bytes_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(bytes_va, needed) }
+    }
+    rc
+}
+
+pub fn sh_reg_query_us_value(
+    mut st: ShlwapiAState,
+    key: u64,
+    name: u64,
+    wide: bool,
+    ty: u64,
+    data: u64,
+    bytes: u64,
+    ign: i32,
+    fb: u64,
+    fb_sz: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let uk = match lookup_user_key_copy(mut st, key) {
+        .Ok(u) => move u
+        .Err(c) => return c
+    }
+    let rc = query_us_core(mut st, uk, name, wide, ty, data, bytes, ign, fb, fb_sz)
+    release_user_key(mut st, uk)
+    rc
+}
+
+priv fn get_us_core(
+    mut st: ShlwapiAState,
+    path: u64,
+    name: u64,
+    wide: bool,
+    ty: u64,
+    data: u64,
+    bytes: u64,
+    ign: i32,
+    fb: u64,
+    fb_sz: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if data != 0u64 && bytes == 0u64 { return ERROR_INVALID_PARAMETER }
+    match open_user_key_entry(mut st, path, wide, KEY_QUERY_VALUE, 0u64, false, ign != 0i32, 0u32) {
+        .Ok(uk) => {
+            let rc = query_us_core(mut st, uk, name, wide, ty, data, bytes, ign, fb, fb_sz)
+            release_user_key(mut st, uk)
+            rc
+        }
+        .Err(rc) => {
+            if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) && fb != 0u64 && fb_sz != 0u32 {
+                if bad_out(bytes, 4u64) { return ERROR_NOACCESS }
+                let cap: u32 = if data == 0u64 { 0u32 } else { port_guest_mem.GuestMemSys.rd_u32(bytes) }
+                return copy_default_us(data, bytes, cap, fb, fb_sz)
+            }
+            rc
+        }
+    }
+}
+
+pub fn sh_reg_get_us_value_a(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    get_us_core(mut st, p, n, false, ty, d, b, ign, fb, fs)
+}
+
+pub fn sh_reg_get_us_value_w(mut st: ShlwapiAState, p: u64, n: u64, ty: u64, d: u64, b: u64, ign: i32, fb: u64, fs: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ty == 0u64 && d == 0u64 && b == 0u64 { return ERROR_SUCCESS }
+    get_us_core(mut st, p, n, true, ty, d, b, ign, fb, fs)
+}
+
+pub fn sh_reg_get_bool_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ign: i32, fb: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let scratch = state_heap_alloc(mut st, 32u64, true)
+    if scratch == 0u64 { return fb }
+    let ty_va = scratch
+    let sz_va = scratch + 4u64
+    let buf_va = scratch + 8u64
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, if wide { 18u32 } else { 9u32 })
+    let rc = get_us_core(mut st, path, name, wide, ty_va, buf_va, sz_va, ign, 0u64, 0u32)
+    let ty = port_guest_mem.GuestMemSys.rd_u32(ty_va)
+    let sz = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+    let res = fb
+    if rc == ERROR_SUCCESS {
+        if ty == REG_DWORD && sz == 4u32 {
+            res = if port_guest_mem.GuestMemSys.rd_u32(buf_va) != 0u32 { TRUE } else { FALSE }
+        } else if ty == REG_BINARY && sz == 1u32 {
+            res = if port_guest_mem.GuestMemSys.rd_u8(buf_va) != 0u8 { TRUE } else { FALSE }
+        } else if ty == REG_SZ {
+            let text = if wide { read_wide_as_str_lossy(buf_va, 10u64) } else { read_ansi_as_str_lossy(buf_va, 20u64) }
+            if ascii_eq_ignore_case_str(text, "yes") || ascii_eq_ignore_case_str(text, "true") {
+                res = TRUE
+            } else if ascii_eq_ignore_case_str(text, "no") || ascii_eq_ignore_case_str(text, "false") {
+                res = FALSE
+            } else {
+                res = fb
+            }
+        } else {
+            res = FALSE
+        }
+    }
+    state_heap_free(mut st, scratch)
+    res
+}
+
+priv fn write_us_one(
+    mut st: ShlwapiAState,
+    mut hive: HiveBranch,
+    access: u32,
+    name_opt: Option<str>,
+    wide: bool,
+    ty: u32,
+    payload: [u8],
+    force: bool,
+) -> u32 needs { ShlwapiAHost } {
+    let hk = match hive_open(mut st, mut hive, access, true) {
+        .Ok(h) => h
+        .Err(rc) => return rc
+    }
+    if !force {
+        let no: Option<str> = match name_opt {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        match try ShlwapiAHost.reg_query_value_w(hk, no) {
+            .Ok(_) => return ERROR_SUCCESS
+            .Err(.Code(c)) => {
+                if c != ERROR_FILE_NOT_FOUND { return c }
+            }
+        }
+    }
+    let _ = wide
+    ShlwapiAHost.reg_set_value_w(hk, name_opt, ty, payload)
+}
+
+priv fn write_us_entry(
+    mut st: ShlwapiAState,
+    mut uk: UserKeyEntry,
+    name_va: u64,
+    wide: bool,
+    ty: u32,
+    data: u64,
+    bytes: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if flags == 0u32 || (flags & (std.u32.MAX ^ 0xFu32)) != 0u32 || (bytes != 0u32 && data == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !us_allows(uk.access, KEY_SET_VALUE) { return ERROR_ACCESS_DENIED }
+    if bytes > MAX_US_VALUE_BYTES { return ERROR_NOT_ENOUGH_MEMORY }
+    if bytes != 0u32 && !ShlwapiAHost.is_accessible(data, bytes.to_u64(), false) { return ERROR_NOACCESS }
+    let name_opt = match us_name_opt_str(name_va, wide) {
+        .Ok(o) => move o
+        .Err(c) => return c
+    }
+    let raw = if bytes == 0u32 { [] } else { read_guest_bytes(data, bytes.to_u64()) }
+    let payload = if !wide && (ty == REG_SZ || ty == REG_EXPAND_SZ || ty == REG_MULTI_SZ) {
+        let wu = mb_to_wide_cp(CP_ACP, raw.view_of()) ?? bytes_to_u16_vec(raw.view_of())
+        wunits_to_le_bytes(wu.view_of())
+    } else {
+        move raw
+    }
+    if (flags & (SET_USER | FORCE_USER)) != 0u32 {
+        let no: Option<str> = match name_opt {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        let rc = write_us_one(mut st, mut uk.user, uk.access, no, wide, ty, payload.view_of(), (flags & FORCE_USER) != 0u32)
+        if rc != ERROR_SUCCESS { return rc }
+    }
+    if (flags & (SET_MACHINE | FORCE_MACHINE)) != 0u32 {
+        let rc = write_us_one(mut st, mut uk.machine, uk.access, name_opt, wide, ty, payload.view_of(), (flags & FORCE_MACHINE) != 0u32)
+        if rc != ERROR_SUCCESS { return rc }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn sh_reg_write_us_value(mut st: ShlwapiAState, key: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if key == 0u64 { return ERROR_INVALID_PARAMETER }
+    if is_predefined_hkey(key) {
+        let uk = UserKeyEntry { user: hive_root(mut st, key), machine: hive_root(mut st, key), access: KEY_ALL_ACCESS }
+        let rc = write_us_entry(mut st, mut uk, name, wide, ty, data, bytes, flags)
+        release_user_key(mut st, uk)
+        return rc
+    }
+    let .Some(uk) = st.huskeys.remove(key) else { return ERROR_INVALID_HANDLE }
+    let rc = write_us_entry(mut st, mut uk, name, wide, ty, data, bytes, flags)
+    st.huskeys.insert(key, move uk)
+    rc
+}
+
+pub fn sh_reg_set_us_value(mut st: ShlwapiAState, path: u64, name: u64, wide: bool, ty: u32, data: u64, bytes: u32, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if data == 0u64 { return ERROR_INVALID_FUNCTION }
+    let ign = (flags & (SET_USER | FORCE_USER)) == 0u32
+    let uk = match open_user_key_entry(mut st, path, wide, KEY_ALL_ACCESS, 0u64, false, ign, 0u32) {
+        .Ok(u) => move u
+        .Err(rc) => return rc
+    }
+    let rc = write_us_entry(mut st, mut uk, name, wide, ty, data, bytes, flags)
+    release_user_key(mut st, uk)
+    rc
+}
+
+priv fn select_enum_branch(mut st: ShlwapiAState, key: u64, flags: u32, access: u32) -> Result<u64, u32> needs { ShlwapiAHost } {
+    let uk = match lookup_user_key_copy(mut st, key) {
+        .Ok(u) => move u
+        .Err(c) => return .Err(c)
+    }
+    if !us_allows(uk.access, access) {
+        release_user_key(mut st, uk)
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    let bid: u64 = if flags == 0u32 {
+        if uk.user.opened_id != 0u64 { uk.user.opened_id } else { uk.machine.opened_id }
+    } else if flags == US_USER {
+        uk.user.opened_id
+    } else if flags == US_MACHINE {
+        uk.machine.opened_id
+    } else {
+        0u64
+    }
+    let raw = if bid != 0u64 { skey_raw(st, bid) } else { 0u64 }
+    release_user_key(mut st, uk)
+    if raw == 0u64 { .Err(ERROR_INVALID_FUNCTION) } else { .Ok(raw) }
+}
+
+priv fn bad_counted_buf(buf: u64, cnt_va: u64, unit_sz: u64) -> bool needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bad_out(cnt_va, 4u64) { return true }
+    if buf == 0u64 || cnt_va == 0u64 { return false }
+    let c = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
+    if c == 0u64 { return false }
+    !accessible_units(buf, c, unit_sz, true)
+}
+
+pub fn sh_reg_enum_us_key(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bad_counted_buf(name, chars_va, if wide { 2u64 } else { 1u64 }) { return ERROR_NOACCESS }
+    let hk = match select_enum_branch(mut st, key, flags, KEY_ENUMERATE_SUB_KEYS) {
+        .Ok(h) => h
+        .Err(c) => return c
+    }
+    if name == 0u64 || chars_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(chars_va).to_u64()
+    let er = try ShlwapiAHost.reg_enum_key_w(hk, idx)
+    let wu = match er {
+        .Ok(v) => v.clone()
+        .Err(.Code(c)) => return c
+    }
+    if wide {
+        if wu.len() >= cap {
+            port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(wu.len() + 1u64))
+            return ERROR_MORE_DATA
+        }
+        write_wstr_units_z(name, wu.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(wu.len()))
+        ERROR_SUCCESS
+    } else {
+        let .Some(b) = wide_to_mb_cp(CP_ACP, wu.view_of()) else { return ERROR_NO_UNICODE_TRANSLATION }
+        if b.len() >= cap {
+            port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(b.len() + 1u64))
+            return ERROR_MORE_DATA
+        }
+        write_cstr_bytes_z(name, b.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(b.len()))
+        ERROR_SUCCESS
+    }
+}
+
+pub fn sh_reg_enum_us_value(mut st: ShlwapiAState, key: u64, idx: u32, name: u64, chars_va: u64, ty_va: u64, data: u64, bytes_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bad_counted_buf(name, chars_va, if wide { 2u64 } else { 1u64 }) || bad_out(ty_va, 4u64) || bad_counted_buf(data, bytes_va, 1u64) {
+        return ERROR_NOACCESS
+    }
+    let hk = match select_enum_branch(mut st, key, flags, KEY_QUERY_VALUE) {
+        .Ok(h) => h
+        .Err(c) => return c
+    }
+    if name == 0u64 || chars_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let er = try ShlwapiAHost.reg_enum_value_w(hk, idx)
+    let ev = match er {
+        .Ok(v) => RegEnumValue { name: v.name.clone(), ty: v.ty, data: v.data.clone() }
+        .Err(.Code(c)) => return c
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(chars_va).to_u64()
+    if wide {
+        if ev.name.len() >= cap { return ERROR_MORE_DATA }
+        write_wstr_units_z(name, ev.name.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(ev.name.len()))
+    } else {
+        let .Some(nb) = wide_to_mb_cp(CP_ACP, ev.name.view_of()) else { return ERROR_NO_UNICODE_TRANSLATION }
+        if nb.len() >= cap { return ERROR_MORE_DATA }
+        write_cstr_bytes_z(name, nb.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(chars_va, low_u32(nb.len()))
+    }
+    if ty_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(ty_va, ev.ty) }
+    let dbytes = if !wide && (ev.ty == REG_SZ || ev.ty == REG_EXPAND_SZ) && (ev.data.len() % 2u64) == 0u64 {
+        let du = le_bytes_to_wunits(ev.data.view_of())
+        wide_to_mb_cp(CP_ACP, du.view_of()) ?? ev.data.clone()
+    } else {
+        ev.data.clone()
+    }
+    if bytes_va != 0u64 {
+        let dcap = port_guest_mem.GuestMemSys.rd_u32(bytes_va).to_u64()
+        port_guest_mem.GuestMemSys.wr_u32(bytes_va, low_u32(dbytes.len()))
+        if data != 0u64 {
+            if dcap < dbytes.len() { return ERROR_MORE_DATA }
+            write_guest_bytes(data, dbytes.view_of())
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn sh_reg_query_info_us_key(mut st: ShlwapiAState, key: u64, subkeys: u64, max_sub: u64, values: u64, max_val: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bad_out(subkeys, 4u64) || bad_out(max_sub, 4u64) || bad_out(values, 4u64) || bad_out(max_val, 4u64) {
+        return ERROR_NOACCESS
+    }
+    let hk = match select_enum_branch(mut st, key, flags, KEY_QUERY_VALUE) {
+        .Ok(h) => h
+        .Err(c) => return c
+    }
+    let r = try ShlwapiAHost.reg_query_info_key(hk)
+    match r {
+        .Ok(info) => {
+            if subkeys != 0u64 { port_guest_mem.GuestMemSys.wr_u32(subkeys, info.subkeys) }
+            if max_sub != 0u64 { port_guest_mem.GuestMemSys.wr_u32(max_sub, info.max_subkey_len) }
+            if values != 0u64 { port_guest_mem.GuestMemSys.wr_u32(values, info.values) }
+            if max_val != 0u64 { port_guest_mem.GuestMemSys.wr_u32(max_val, info.max_value_name_len) }
+            ERROR_SUCCESS
+        }
+        .Err(.Code(c)) => c
+    }
+}
+
+priv fn delete_in_hive(st: ShlwapiAState, h: HiveBranch, name: str, is_null_name: bool, subkey: bool) -> u32 needs { ShlwapiAHost } {
+    if h.opened_id == 0u64 { return ERROR_FILE_NOT_FOUND }
+    let hk = skey_raw(st, h.opened_id)
+    if subkey {
+        reg_delete_empty_key_w(hk, name)
+    } else {
+        let no: Option<str> = if is_null_name { .None } else { .Some(name.clone()) }
+        ShlwapiAHost.reg_delete_value_w(hk, no)
+    }
+}
+
+pub fn sh_reg_delete_us_value(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    delete_us_inner(mut st, key, name_va, wide, flags, false)
+}
+
+pub fn sh_reg_delete_empty_us_key(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    delete_us_inner(mut st, key, name_va, wide, flags, true)
+}
+
+priv fn delete_us_inner(mut st: ShlwapiAState, key: u64, name_va: u64, wide: bool, flags: u32, subkey: bool) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let uk = match lookup_user_key_copy(mut st, key) {
+        .Ok(u) => move u
+        .Err(c) => return c
+    }
+    if !us_allows(uk.access, KEY_SET_VALUE) {
+        release_user_key(mut st, uk)
+        return ERROR_ACCESS_DENIED
+    }
+    let nu = match us_read_name_wide(name_va, wide) {
+        .Ok(u) => move u
+        .Err(c) => {
+            release_user_key(mut st, uk)
+            return c
+        }
+    }
+    if subkey && nu.is_empty() {
+        release_user_key(mut st, uk)
+        return ERROR_INVALID_PARAMETER
+    }
+    let ns = wunits_to_str_lossy(nu.view_of())
+    let is_null = name_va == 0u64
+    let rc: u32 = if flags == US_USER {
+        delete_in_hive(st, uk.user, ns, is_null, subkey)
+    } else if flags == US_MACHINE {
+        delete_in_hive(st, uk.machine, ns, is_null, subkey)
+    } else if flags == 0u32 {
+        let ur = delete_in_hive(st, uk.user, ns, is_null, subkey)
+        if ur == ERROR_FILE_NOT_FOUND { delete_in_hive(st, uk.machine, ns, is_null, subkey) } else { ur }
+    } else if flags == US_BOTH {
+        let ur = delete_in_hive(st, uk.user, ns, is_null, subkey)
+        let mr = delete_in_hive(st, uk.machine, ns, is_null, subkey)
+        if (ur == ERROR_FILE_NOT_FOUND || ur == ERROR_SUCCESS) && mr != ERROR_FILE_NOT_FOUND { mr } else { ur }
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+    release_user_key(mut st, uk)
+    rc
+}
+
+pub fn sh_reg_get_clsid_key(guid_va: u64, suffix_va: u64, wide: bool, user: i32, create: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 || bad_out(out, 8u64) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if guid_va == 0u64 || !ShlwapiAHost.is_accessible(guid_va, 16u64, false) { return E_POINTER }
+    let asc = guid_to_ascii38(read_guid(guid_va))
+    let gstr = utf8_bytes_to_str_lossy(asc.view_of())
+    let path: str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\"
+    path.push(gstr)
+    match us_read_name_wide(suffix_va, wide) {
+        .Ok(su) => {
+            if !su.is_empty() {
+                path.push(r"\")
+                path.push(wunits_to_str_lossy(su.view_of()))
+            }
+        }
+        .Err(rc) => return win32_to_hr(rc)
+    }
+    if win32_rt_base.utf16_code_unit_len(path) > 0x7FFFu64 { return E_INVALIDARG }
+    let root = if user != 0i32 { HKCU } else { HKCR }
+    let r = if create != 0i32 {
+        try ShlwapiAHost.reg_create_key_w(root, path, KEY_ALL_ACCESS, false)
+    } else {
+        try ShlwapiAHost.reg_open_key_w(root, path, KEY_READ)
+    }
+    match r {
+        .Ok(hk) => {
+            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            S_OK
+        }
+        .Err(.Code(c)) => win32_to_hr(c)
+    }
+}

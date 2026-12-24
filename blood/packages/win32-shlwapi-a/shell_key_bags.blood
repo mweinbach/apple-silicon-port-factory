@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{wine_shell_key,wine_reg_bag,wine_bag}.rs.
+// Shell registry paths and SHLWAPI.471 adapted from Wine 12.0-rc2 dlls/shlwapi/ordinal.c,
+// Copyright 1997 Marcus Meissner, 1998-2000 Jürgen Schmied, 2001-2003 Jon Griffiths.
+// Registry bag mappings adapted from dlls/devenum/mediacatenum.c, Copyright 2002 Robert Shearman.
+// IPropertyBag ABI from include/oaidl.idl, Copyright 2002 Ove Kaaven.
+
+/// Shell key helpers (`SHGetShellKey` #491, `SKGetValueW` #516, `SKSetValueW` #517,
+/// `SKDeleteValueW` #518, `SKAllocValueW` #519), registry-backed `IPropertyBag`
+/// (`SHCreatePropertyBagOnRegKey` #471), and view-state `IPropertyBag`
+/// (`SHGetViewStatePropertyBag` #515) with COM vtable dispatchers.
+namespace win32_shlwapi_a
+
+priv const VARIANT_SIZE: u64 = 24u64
+priv const BAG_PERUSER: u32 = 1u32
+priv const BAG_ALLUSERS: u32 = 2u32
+priv const BAG_PERFOLDER: u32 = 4u32
+priv const BAG_ALLFOLDERS: u32 = 8u32
+priv const BAG_INHERIT: u32 = 16u32
+priv const BAG_ROAM: u32 = 32u32
+priv const BAG_NOAUTODEFAULTS: u32 = 0x8000_0000u32
+priv const SIGDN_FILESYSPATH: u32 = 0x8005_8000u32
+
+// ---------------------------------------------------------------------------
+// `SHGetShellKey` & `SK*ValueW` (#491, #516..#519)
+// ---------------------------------------------------------------------------
+
+priv struct ShellKeyPath {
+    hive: u64
+    path: str
+}
+
+priv fn build_shell_path(flags_in: u32, sub: u64) -> Option<ShellKeyPath> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let flags = if flags_in == 0x1FFFFu32 { 0x21u32 } else { flags_in }
+    let hive = if (flags & 0xFu32) == 2u32 { HKLM } else { HKCU }
+    let kbits = flags & 0xFF0u32
+    let key = if kbits == 0u32 {
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\"
+    } else if kbits == 0x10u32 {
+        r"Software\Microsoft\Windows\Shell\"
+    } else if kbits == 0x20u32 {
+        r"Software\Microsoft\Windows\ShellNoRoam\"
+    } else if kbits == 0x30u32 {
+        r"Software\Classes\"
+    } else {
+        return .None
+    }
+    let bbits = flags & 0xFF000u32
+    let branch = if bbits == 0u32 {
+        ""
+    } else if bbits == 0x1000u32 {
+        r"LocalizedResourceName\"
+    } else if bbits == 0x2000u32 {
+        r"Handlers\"
+    } else if bbits == 0x3000u32 {
+        r"Associations\"
+    } else if bbits == 0x4000u32 {
+        r"Volatile\"
+    } else if bbits == 0x5000u32 {
+        r"MUICache\"
+    } else if bbits == 0x6000u32 {
+        r"FileExts\"
+    } else {
+        return .None
+    }
+    let full: str = key.clone()
+    full.push(branch)
+    if sub != 0u64 {
+        let .Some(su) = checked_wstr_z(sub, DEFAULT_MAX_STR_LEN) else { return .None }
+        full.push(wunits_to_str_lossy(su.view_of()))
+    }
+    .Some(ShellKeyPath { hive, path: move full })
+}
+
+pub fn sh_get_shell_key(flags: u32, sub: u64, create: i32) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(skp) = build_shell_path(flags, sub) else { return 0u64 }
+    let r = if create != FALSE {
+        try ShlwapiAHost.reg_create_key_w(skp.hive, skp.path, MAXIMUM_ALLOWED, true)
+    } else {
+        try ShlwapiAHost.reg_open_key_w(skp.hive, skp.path, MAXIMUM_ALLOWED)
+    }
+    match r {
+        .Ok(hk) => hk
+        .Err(_) => 0u64
+    }
+}
+
+priv fn sk_read_val_name(value: u64) -> Option<Option<str>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if value == 0u64 { return .Some(.None) }
+    let .Some(u) = checked_wstr_z(value, DEFAULT_MAX_STR_LEN) else { return .None }
+    .Some(.Some(wunits_to_str_lossy(u.view_of())))
+}
+
+pub fn sk_get_value_w(flags: u32, sub: u64, value: u64, ty: u64, data: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if (ty != 0u64 && !valid_buffer(ty, 4u64, true))
+        || (count != 0u64 && !valid_buffer(count, 4u64, true))
+    {
+        return E_POINTER
+    }
+    if data != 0u64 && count != 0u64 && !valid_buffer(data, port_guest_mem.GuestMemSys.rd_u32(count).to_u64(), true) {
+        return E_POINTER
+    }
+    let .Some(name_opt) = sk_read_val_name(value) else { return E_POINTER }
+    let hk = sh_get_shell_key(flags, sub, FALSE)
+    if hk == 0u64 { return win32_to_hr(ERROR_FILE_NOT_FOUND) }
+    let rc = reg_query_value_ex_w_to_guest(hk, name_opt, true, ty, data, count)
+    if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+    win32_to_hr(rc)
+}
+
+pub fn sk_set_value_w(flags: u32, sub: u64, value: u64, ty: u32, data: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_buffer(data, count.to_u64(), false) { return E_POINTER }
+    let .Some(name_opt) = sk_read_val_name(value) else { return E_POINTER }
+    let hk = sh_get_shell_key(flags, sub, TRUE)
+    if hk == 0u64 { return win32_to_hr(ERROR_FILE_NOT_FOUND) }
+    let bytes = if count == 0u32 { [] } else { read_guest_bytes(data, count.to_u64()) }
+    let rc = ShlwapiAHost.reg_set_value_w(hk, name_opt, ty, bytes.view_of())
+    if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+    win32_to_hr(rc)
+}
+
+pub fn sk_delete_value_w(flags: u32, sub: u64, value: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(name_opt) = sk_read_val_name(value) else { return E_POINTER }
+    let hk = sh_get_shell_key(flags, sub, FALSE)
+    if hk == 0u64 { return win32_to_hr(ERROR_FILE_NOT_FOUND) }
+    let rc = ShlwapiAHost.reg_delete_value_w(hk, name_opt)
+    if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+    win32_to_hr(rc)
+}
+
+pub fn sk_alloc_value_w(mut st: ShlwapiAState, flags: u32, sub: u64, value: u64, ty: u64, data_out: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if (ty != 0u64 && !valid_buffer(ty, 4u64, true))
+        || (count != 0u64 && !valid_buffer(count, 4u64, true))
+        || !valid_buffer(data_out, 8u64, true)
+    {
+        return E_POINTER
+    }
+    let .Some(name_opt) = sk_read_val_name(value) else { return E_POINTER }
+    let hk = sh_get_shell_key(flags, sub, FALSE)
+    if hk == 0u64 { return win32_to_hr(ERROR_FILE_NOT_FOUND) }
+    let q = reg_get_value_w(hk, .None, name_opt, true)
+    if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+    let val = match q {
+        .Ok(v) => move v
+        .Err(c) => return win32_to_hr(c)
+    }
+    if val.data.len() > std.u32.MAX.to_u64() - 2u64 { return win32_to_hr(ERROR_OUTOFMEMORY) }
+    let sz = low_u32(val.data.len())
+    let buf = alloc_local(mut st, (sz + 2u32).to_u64(), true)
+    if buf == 0u64 { return win32_to_hr(ERROR_OUTOFMEMORY) }
+    write_guest_bytes(buf, val.data.view_of())
+    if ty != 0u64 { port_guest_mem.GuestMemSys.wr_u32(ty, val.ty) }
+    if count != 0u64 { port_guest_mem.GuestMemSys.wr_u32(count, sz) }
+    port_guest_mem.GuestMemSys.wr_u64(data_out, buf)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Variant local fallback helpers (used when host Variant* hooks are unavailable)
+// ---------------------------------------------------------------------------
+
+priv fn local_variant_clear(mut st: ShlwapiAState, va: u64) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ShlwapiAHost.variant_clear(va).is_some() { return }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(va)
+    if vt == VT_BSTR {
+        free_bstr(mut st, port_guest_mem.GuestMemSys.rd_u64(va + 8u64))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(va + 16u64, 0u64)
+}
+
+priv fn local_variant_copy(mut st: ShlwapiAState, dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ShlwapiAHost.variant_copy(dst, src) is .Some(hr) { return hr }
+    local_variant_clear(mut st, dst)
+    let vt = port_guest_mem.GuestMemSys.rd_u16(src)
+    if vt == VT_EMPTY { return S_OK }
+    if vt == VT_I4 || vt == VT_UI4 || vt == VT_BOOL {
+        port_guest_mem.GuestMemSys.wr_u64(dst, port_guest_mem.GuestMemSys.rd_u64(src))
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, port_guest_mem.GuestMemSys.rd_u64(src + 8u64))
+        return S_OK
+    }
+    if vt == VT_BSTR {
+        let sb = port_guest_mem.GuestMemSys.rd_u64(src + 8u64)
+        let nb: u64 = if sb == 0u64 {
+            0u64
+        } else {
+            let blen = bstr_byte_len(sb).to_u64()
+            let wu = le_bytes_to_wunits(read_guest_bytes(sb, blen).view_of())
+            let dup = alloc_bstr_units(mut st, wu.view_of())
+            if dup == 0u64 { return E_OUTOFMEMORY }
+            dup
+        }
+        port_guest_mem.GuestMemSys.wr_u64(dst, VT_BSTR.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, nb)
+        return S_OK
+    }
+    DISP_E_BADVARTYPE
+}
+
+priv fn local_variant_change_type(mut st: ShlwapiAState, dst: u64, src: u64, req: u16) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ShlwapiAHost.variant_change_type(dst, src, 0u16, req) is .Some(hr) { return hr }
+    let svt = port_guest_mem.GuestMemSys.rd_u16(src)
+    if svt == req || req == VT_EMPTY { return local_variant_copy(mut st, dst, src) }
+    if (svt == VT_I4 || svt == VT_UI4) && (req == VT_I4 || req == VT_UI4) {
+        let v = port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
+        local_variant_clear(mut st, dst)
+        port_guest_mem.GuestMemSys.wr_u64(dst, req.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, v.to_u64())
+        return S_OK
+    }
+    if (svt == VT_I4 || svt == VT_UI4) && req == VT_BOOL {
+        let v = port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
+        local_variant_clear(mut st, dst)
+        port_guest_mem.GuestMemSys.wr_u64(dst, VT_BOOL.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, if v != 0u32 { 0xFFFFu64 } else { 0u64 })
+        return S_OK
+    }
+    if svt == VT_BSTR && (req == VT_I4 || req == VT_UI4) {
+        let sb = port_guest_mem.GuestMemSys.rd_u64(src + 8u64)
+        let s = read_wide_as_str_lossy(sb, 64u64)
+        let parsed_i: Option<i64> = try std.num.parse_i64(s.trim())
+        if parsed_i is .Some(iv) {
+            local_variant_clear(mut st, dst)
+            port_guest_mem.GuestMemSys.wr_u64(dst, req.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, low_u32(iv.cast_unsigned()).to_u64())
+            return S_OK
+        }
+        return DISP_E_TYPEMISMATCH
+    }
+    if (svt == VT_I4 || svt == VT_UI4) && req == VT_BSTR {
+        let v = port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
+        let s: str = ""
+        if svt == VT_I4 { std.text.push_i64(mut s, v.cast_signed().to_i64()) } else { std.text.push_u64(mut s, v.to_u64()) }
+        let b = alloc_bstr_units(mut st, str_to_wunits(s).view_of())
+        if b == 0u64 { return E_OUTOFMEMORY }
+        local_variant_clear(mut st, dst)
+        port_guest_mem.GuestMemSys.wr_u64(dst, VT_BSTR.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(dst + 8u64, b)
+        return S_OK
+    }
+    DISP_E_TYPEMISMATCH
+}
+
+priv fn report_error_log(mut st: ShlwapiAState, errors: u64, name: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if errors == 0u64 || hr >= 0i32 { return hr }
+    if !valid_vtable(errors, 3u64) { return E_POINTER }
+    let ex = state_heap_alloc(mut st, 64u64, true)
+    if ex != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(ex + 56u64, hr.cast_unsigned())
+        let _ = com_call_slot3(errors, 3u64, name, ex, 0u64)
+        state_heap_free(mut st, ex)
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// `SHCreatePropertyBagOnRegKey` (#471) & `RegBag` COM methods
+// ---------------------------------------------------------------------------
+
+pub fn sh_create_property_bag_on_reg_key(
+    mut st: ShlwapiAState,
+    root: u64,
+    sub: u64,
+    mode_in: u32,
+    iid_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_buffer(out, 8u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if !valid_buffer(iid_va, 16u64, false) { return E_POINTER }
+    let sub_s: str = ""
+    if sub != 0u64 {
+        let .Some(su) = checked_wstr_z(sub, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+        sub_s = wunits_to_str_lossy(su.view_of())
+    }
+    let req = read_guid(iid_va)
+    if req != IID_IPROPERTYBAG && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    let create = (mode_in & STGM_CREATE) != 0u32
+    let mode = mode_in & (std.u32.MAX ^ (STGM_SHARE_DENY_NONE | STGM_CREATE))
+    let rights: u32 = if mode == STGM_READ {
+        1u32
+    } else if mode == STGM_WRITE {
+        2u32
+    } else if mode == STGM_READWRITE {
+        3u32
+    } else {
+        return STG_E_INVALIDFLAG
+    }
+    let r = if !create && (mode == STGM_READ || sub == 0u64) {
+        try ShlwapiAHost.reg_open_key_w(root, sub_s, rights)
+    } else {
+        try ShlwapiAHost.reg_create_key_w(root, sub_s, rights, true)
+    }
+    let hk = match r {
+        .Ok(h) => h
+        .Err(.Code(c)) => return win32_to_hr(c)
+    }
+    if !ensure_com_vtables(mut st) {
+        if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+        return E_OUTOFMEMORY
+    }
+    let obj = alloc_com_obj(mut st, st.vtables.reg_bag)
+    if obj == 0u64 {
+        if !is_predefined_hkey(hk) { let _ = ShlwapiAHost.reg_close_key(hk) }
+        return E_OUTOFMEMORY
+    }
+    st.reg_bags.insert(obj, RegBagEntry { hkey: hk, mode, refs: 1u32 })
+    port_guest_mem.GuestMemSys.wr_u64(out, obj)
+    S_OK
+}
+
+pub fn regbag_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if iid_va == 0u64 || !st.reg_bags.contains(this) { return E_POINTER }
+    let req = read_guid(iid_va)
+    if req != IID_IPROPERTYBAG && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    let _ = regbag_addref(mut st, this)
+    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    S_OK
+}
+
+pub fn regbag_addref(mut st: ShlwapiAState, this: u64) -> u32 {
+    let .Some(e) = st.reg_bags.remove(this) else { return 0u32 }
+    let nr = e.refs + 1u32
+    st.reg_bags.insert(this, RegBagEntry { hkey: e.hkey, mode: e.mode, refs: nr })
+    nr
+}
+
+pub fn regbag_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(e) = st.reg_bags.remove(this) else { return 0u32 }
+    if e.refs > 1u32 {
+        let nr = e.refs - 1u32
+        st.reg_bags.insert(this, RegBagEntry { hkey: e.hkey, mode: e.mode, refs: nr })
+        return nr
+    }
+    if !is_predefined_hkey(e.hkey) { let _ = ShlwapiAHost.reg_close_key(e.hkey) }
+    state_heap_free(mut st, this)
+    0u32
+}
+
+pub fn regbag_read(mut st: ShlwapiAState, this: u64, name: u64, out: u64, errors: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if this == 0u64 || !valid_buffer(out, VARIANT_SIZE, true) { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let .Some(entry) = st.reg_bags.get_cloned(this) else { return E_POINTER }
+    let hr = regbag_read_inner(mut st, entry, wunits_to_str_lossy(nu.view_of()), out)
+    report_error_log(mut st, errors, name, hr)
+}
+
+priv fn regbag_read_inner(mut st: ShlwapiAState, entry: RegBagEntry, name_s: str, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if entry.mode == STGM_WRITE { return STG_E_ACCESSDENIED }
+    let req = port_guest_mem.GuestMemSys.rd_u16(out)
+    if (req & 0xD000u16) != 0u16 { return DISP_E_BADVARTYPE }
+    let q = reg_get_value_w(entry.hkey, .None, .Some(name_s.clone()), false)
+    let val = match q {
+        .Ok(v) => move v
+        .Err(c) => return win32_to_hr(c)
+    }
+    let tmp = state_heap_alloc(mut st, VARIANT_SIZE, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    if val.ty == REG_DWORD && val.data.len() == 4u64 {
+        let vt = if req == VT_UI4 { VT_UI4 } else { VT_I4 }
+        let dv = val.data[0].to_u32() | (val.data[1].to_u32() << 8u32) | (val.data[2].to_u32() << 16u32) | (val.data[3].to_u32() << 24u32)
+        port_guest_mem.GuestMemSys.wr_u64(tmp, vt.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, dv.to_u64())
+    } else if val.ty == REG_SZ && (val.data.len() % 2u64) == 0u64 {
+        let wu = le_bytes_to_wunits(val.data.view_of())
+        let end = if !wu.is_empty() && wu[wu.len() - 1u64] == 0u16 { wu.len() - 1u64 } else { wu.len() }
+        let bstr = alloc_bstr_units(mut st, wu.slice(0u64, end).view_of())
+        if bstr == 0u64 {
+            state_heap_free(mut st, tmp)
+            return E_OUTOFMEMORY
+        }
+        port_guest_mem.GuestMemSys.wr_u64(tmp, VT_BSTR.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, bstr)
+    } else if val.ty == REG_BINARY {
+        let ihr = ShlwapiAHost.init_variant_from_buffer(val.data.view_of(), tmp)
+        if ihr < 0i32 {
+            state_heap_free(mut st, tmp)
+            return ihr
+        }
+    } else if val.ty == REG_DWORD || val.ty == REG_SZ {
+        state_heap_free(mut st, tmp)
+        return win32_to_hr(ERROR_INVALID_DATA)
+    } else {
+        state_heap_free(mut st, tmp)
+        return DISP_E_TYPEMISMATCH
+    }
+    let tvt = port_guest_mem.GuestMemSys.rd_u16(tmp)
+    let hr = if req == VT_EMPTY || req == tvt {
+        local_variant_copy(mut st, out, tmp)
+    } else {
+        local_variant_change_type(mut st, out, tmp, req)
+    }
+    local_variant_clear(mut st, tmp)
+    state_heap_free(mut st, tmp)
+    hr
+}
+
+pub fn regbag_write(st: ShlwapiAState, this: u64, name: u64, val_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if this == 0u64 || !valid_buffer(val_va, VARIANT_SIZE, false) { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let .Some(entry) = st.reg_bags.get_cloned(this) else { return E_POINTER }
+    if entry.mode == STGM_READ { return STG_E_ACCESSDENIED }
+    let ns = wunits_to_str_lossy(nu.view_of())
+    let vt = port_guest_mem.GuestMemSys.rd_u16(val_va)
+    if vt == VT_I4 || vt == VT_UI4 {
+        let b = read_guest_bytes(val_va + 8u64, 4u64)
+        return win32_to_hr(ShlwapiAHost.reg_set_value_w(entry.hkey, .Some(ns), REG_DWORD, b.view_of()))
+    }
+    if vt == VT_BSTR {
+        let text = port_guest_mem.GuestMemSys.rd_u64(val_va + 8u64)
+        if text == 0u64 {
+            return win32_to_hr(ShlwapiAHost.reg_set_value_w(entry.hkey, .Some(ns), REG_SZ, [0u8, 0u8]))
+        }
+        let pref = wrapping_sub_u64(text, 4u64)
+        if !ShlwapiAHost.is_accessible(pref, 4u64, false) { return E_POINTER }
+        let blen = bstr_byte_len(text).to_u64()
+        let .Some(sz) = checked_add64(blen, 2u64) else { return E_INVALIDARG }
+        if (sz % 2u64) != 0u64 { return E_INVALIDARG }
+        if !ShlwapiAHost.is_accessible(text, sz, false) { return E_POINTER }
+        if port_guest_mem.GuestMemSys.rd_u16(text + blen) != 0u16 { return E_INVALIDARG }
+        let b = read_guest_bytes(text, sz)
+        return win32_to_hr(ShlwapiAHost.reg_set_value_w(entry.hkey, .Some(ns), REG_SZ, b.view_of()))
+    }
+    if vt == VT_BYTES {
+        let arr = port_guest_mem.GuestMemSys.rd_u64(val_va + 8u64)
+        if !valid_buffer(arr, 32u64, true) { return E_POINTER }
+        match try ShlwapiAHost.variant_get_bytes(val_va) {
+            .Ok(b) => return win32_to_hr(ShlwapiAHost.reg_set_value_w(entry.hkey, .Some(ns), REG_BINARY, b.view_of()))
+            .Err(.Hr(hr)) => return hr
+        }
+    }
+    E_INVALIDARG
+}
+
+// ---------------------------------------------------------------------------
+// `SHGetViewStatePropertyBag` (#515) & `ViewBag` / `MemBag` COM methods
+// ---------------------------------------------------------------------------
+
+priv fn pidl_get_size(pidl: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if pidl == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    let cur = pidl
+    for _ in 0u64..4096u64 {
+        if !ShlwapiAHost.is_accessible(cur, 2u64, false) { return 0u64 }
+        let cb = port_guest_mem.GuestMemSys.rd_u16(cur).to_u64()
+        let .Some(nt) = checked_add64(total, 2u64) else { return 0u64 }
+        if cb == 0u64 { return nt }
+        if cb < 2u64 { return 0u64 }
+        let .Some(next_tot) = checked_add64(total, cb) else { return 0u64 }
+        if !ShlwapiAHost.is_accessible(cur, cb, false) { return 0u64 }
+        total = next_tot
+        cur = wrapping_add_u64(cur, cb)
+    }
+    0u64
+}
+
+priv fn clone_bag_location(loc: BagLocation) -> BagLocation {
+    match loc {
+        .All => .All
+        .File(v) => .File(v.clone())
+        .Namespace(v) => .Namespace(v.clone())
+    }
+}
+
+priv fn clone_view_key(k: ViewBagKey) -> ViewBagKey {
+    ViewBagKey { name: k.name.clone(), flags: k.flags, location: clone_bag_location(k.location) }
+}
+
+pub fn sh_get_view_state_property_bag(
+    mut st: ShlwapiAState,
+    pidl: u64,
+    name: u64,
+    flags: u32,
+    riid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out != 0u64 { port_guest_mem.GuestMemSys.wr_u64(out, 0u64) }
+    if out == 0u64 || riid == 0u64 { return E_POINTER }
+    let user = flags & (BAG_PERUSER | BAG_ALLUSERS)
+    let scope = flags & (BAG_PERFOLDER | BAG_ALLFOLDERS | BAG_INHERIT)
+    if (flags & (std.u32.MAX ^ (BAG_PERUSER | BAG_ALLUSERS | BAG_PERFOLDER | BAG_ALLFOLDERS | BAG_INHERIT | BAG_ROAM | BAG_NOAUTODEFAULTS))) != 0u32
+        || (user != BAG_PERUSER && user != BAG_ALLUSERS)
+        || (scope != BAG_PERFOLDER && scope != BAG_ALLFOLDERS && scope != BAG_INHERIT)
+        || (scope == BAG_ALLFOLDERS && (pidl != 0u64 || (flags & BAG_ROAM) != 0u32))
+    {
+        return E_INVALIDARG
+    }
+    let name_u: Vec<u16> = []
+    if name != 0u64 {
+        let .Some(nu) = checked_wstr_z(name, 0x10000u64) else { return E_INVALIDARG }
+        for i in 0u64..nu.len() { name_u.push(wupper(nu[i])) }
+    }
+    let items: Vec<u8> = []
+    let loc = if scope == BAG_ALLFOLDERS {
+        BagLocation.All
+    } else if pidl == 0u64 {
+        BagLocation.Namespace([])
+    } else {
+        let sz = pidl_get_size(pidl)
+        if sz < 2u64 { return E_INVALIDARG }
+        items = read_guest_bytes(pidl, sz - 2u64)
+        match try ShlwapiAHost.sh_get_name_from_idlist(pidl, SIGDN_FILESYSPATH) {
+            .Ok(path_s) => {
+                let pu = str_to_wunits(path_s)
+                for ch in mut pu { ch = wupper(ch) }
+                while !pu.is_empty() && pu[pu.len() - 1u64] == 92u16 {
+                    let _ = (try pu.pop()).is_ok()
+                }
+                BagLocation.File(move pu)
+            }
+            .Err(.Hr(hr)) => {
+                if hr == E_INVALIDARG || hr == E_NOTIMPL {
+                    BagLocation.Namespace(items.clone())
+                } else {
+                    return if hr < 0i32 { hr } else { E_FAIL }
+                }
+            }
+        }
+    }
+    let req = read_guid(riid)
+    if req != IID_IPROPERTYBAG && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    if !ensure_com_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_obj(mut st, st.vtables.view_bag)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    let target = ViewBagKey { name: move name_u, flags: flags & (std.u32.MAX ^ BAG_NOAUTODEFAULTS), location: move loc }
+    st.view_bags.insert(obj, ViewBagEntry {
+        target: move target
+        defaults: scope == BAG_PERFOLDER && (flags & BAG_NOAUTODEFAULTS) == 0u32
+        items: move items
+        refs: 1u32
+    })
+    port_guest_mem.GuestMemSys.wr_u64(out, obj)
+    S_OK
+}
+
+priv fn new_saved_bag(mut st: ShlwapiAState) -> u64 needs { ShlwapiAHost } {
+    let id = st.alloc_id()
+    let host_va = ShlwapiAHost.create_memory_property_bag() ?? 0u64
+    st.saved_bags.insert(id, SavedBagEntry { id, host_bag_va: host_va, values: Map.new(), populated: false, refs: 1u32 })
+    id
+}
+
+priv fn saved_bag_read_local(mut st: ShlwapiAState, saved_id: u64, name: str, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let key = ascii_lower_str(name)
+    let .Some(sb) = st.saved_bags.remove(saved_id) else { return E_INVALIDARG }
+    let found = sb.values.remove(key)
+    let sv = match found {
+        .Some(v) => {
+            let cp = clone_stored_var(v)
+            sb.values.insert(key, move v)
+            st.saved_bags.insert(saved_id, move sb)
+            move cp
+        }
+        .None => {
+            st.saved_bags.insert(saved_id, move sb)
+            return E_INVALIDARG
+        }
+    }
+    let tmp = state_heap_alloc(mut st, VARIANT_SIZE, true)
+    if tmp == 0u64 { return E_OUTOFMEMORY }
+    match move sv {
+        .Empty => {}
+        .I4(v) => {
+            port_guest_mem.GuestMemSys.wr_u64(tmp, VT_I4.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, v.to_u64())
+        }
+        .Ui4(v) => {
+            port_guest_mem.GuestMemSys.wr_u64(tmp, VT_UI4.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, v.to_u64())
+        }
+        .Bool(v) => {
+            port_guest_mem.GuestMemSys.wr_u64(tmp, VT_BOOL.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, v.to_u64())
+        }
+        .Bstr(u) => {
+            let b = alloc_bstr_units(mut st, u.view_of())
+            if b == 0u64 {
+                state_heap_free(mut st, tmp)
+                return E_OUTOFMEMORY
+            }
+            port_guest_mem.GuestMemSys.wr_u64(tmp, VT_BSTR.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(tmp + 8u64, b)
+        }
+        .Bytes(b) => {
+            let ihr = ShlwapiAHost.init_variant_from_buffer(b.view_of(), tmp)
+            if ihr < 0i32 {
+                state_heap_free(mut st, tmp)
+                return ihr
+            }
+        }
+    }
+    let req = port_guest_mem.GuestMemSys.rd_u16(out)
+    let hr = if req == VT_EMPTY || req == port_guest_mem.GuestMemSys.rd_u16(tmp) {
+        local_variant_copy(mut st, out, tmp)
+    } else {
+        local_variant_change_type(mut st, out, tmp, req)
+    }
+    local_variant_clear(mut st, tmp)
+    state_heap_free(mut st, tmp)
+    hr
+}
+
+priv fn clone_stored_var(v: StoredVar) -> StoredVar {
+    match v {
+        .Empty => .Empty
+        .I4(x) => .I4(x)
+        .Ui4(x) => .Ui4(x)
+        .Bool(x) => .Bool(x)
+        .Bstr(u) => .Bstr(u.clone())
+        .Bytes(b) => .Bytes(b.clone())
+    }
+}
+
+priv fn saved_bag_write_local(mut st: ShlwapiAState, saved_id: u64, name: str, val_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let vt = port_guest_mem.GuestMemSys.rd_u16(val_va)
+    let sv = if vt == VT_EMPTY {
+        StoredVar.Empty
+    } else if vt == VT_I4 {
+        StoredVar.I4(port_guest_mem.GuestMemSys.rd_u32(val_va + 8u64))
+    } else if vt == VT_UI4 {
+        StoredVar.Ui4(port_guest_mem.GuestMemSys.rd_u32(val_va + 8u64))
+    } else if vt == VT_BOOL {
+        StoredVar.Bool(port_guest_mem.GuestMemSys.rd_u16(val_va + 8u64))
+    } else if vt == VT_BSTR {
+        let b = port_guest_mem.GuestMemSys.rd_u64(val_va + 8u64)
+        let u: Vec<u16> = if b == 0u64 { [] } else { le_bytes_to_wunits(read_guest_bytes(b, bstr_byte_len(b).to_u64()).view_of()) }
+        StoredVar.Bstr(move u)
+    } else if vt == VT_BYTES {
+        match try ShlwapiAHost.variant_get_bytes(val_va) {
+            .Ok(b) => StoredVar.Bytes(b.clone())
+            .Err(.Hr(hr)) => return hr
+        }
+    } else {
+        return DISP_E_BADVARTYPE
+    }
+    let .Some(sb) = st.saved_bags.remove(saved_id) else { return E_FAIL }
+    sb.values.insert(ascii_lower_str(name), move sv)
+    sb.populated = true
+    st.saved_bags.insert(saved_id, move sb)
+    S_OK
+}
+
+priv fn view_exact_populated(st: ShlwapiAState, key: ViewBagKey) -> u64 {
+    let .Some(sid) = st.view_profile.get_cloned(key) else { return 0u64 }
+    let .Some(sb) = st.saved_bags.get_view(sid) else { return 0u64 }
+    if sb.populated { sid } else { 0u64 }
+}
+
+priv fn view_ancestor_score(parent: BagLocation, target: BagLocation, items: [u8]) -> Option<u64> {
+    match parent {
+        .File(base) => {
+            match target {
+                .File(path) => {
+                    if path.len() > base.len() && path[base.len()] == 92u16 {
+                        for i in 0u64..base.len() {
+                            if path[i] != base[i] { return .None }
+                        }
+                        return .Some(0x8000_0000_0000_0000u64 | base.len())
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Namespace(base) => {
+            if base.len() < items.len() {
+                for i in 0u64..base.len() {
+                    if items[i] != base[i] { return .None }
+                }
+                return .Some(base.len())
+            }
+            .None
+        }
+        .All => .None
+    }
+}
+
+priv fn view_lookup_bag(st: ShlwapiAState, vb: ViewBagEntry) -> u64 {
+    let direct = view_exact_populated(st, clone_view_key(vb.target))
+    if direct != 0u64 || !vb.defaults { return direct }
+    let inherited = (vb.target.flags & (BAG_PERUSER | BAG_ALLUSERS | BAG_ROAM)) | BAG_INHERIT
+    let best_id: u64 = 0u64
+    let best_score: u64 = 0u64
+    let has_best = false
+    for k in st.view_profile.keys_view() {
+        if k.flags != inherited || k.name != vb.target.name { continue }
+        let .Some(sid) = st.view_profile.get_cloned(k) else { continue }
+        let .Some(sb) = st.saved_bags.get_view(sid) else { continue }
+        if !sb.populated { continue }
+        if view_ancestor_score(clone_bag_location(k.location), clone_bag_location(vb.target.location), vb.items.view_of()) is .Some(sc) {
+            if !has_best || sc >= best_score {
+                has_best = true
+                best_score = sc
+                best_id = sid
+            }
+        }
+    }
+    if has_best { return best_id }
+    if (vb.target.flags & BAG_PERUSER) != 0u32 {
+        let fb = ViewBagKey { name: vb.target.name.clone(), flags: BAG_PERUSER | BAG_ALLFOLDERS, location: .All }
+        let id = view_exact_populated(st, fb)
+        if id != 0u64 { return id }
+    }
+    let fb2 = ViewBagKey { name: vb.target.name.clone(), flags: BAG_ALLUSERS | BAG_ALLFOLDERS, location: .All }
+    view_exact_populated(st, fb2)
+}
+
+pub fn viewbag_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if iid_va == 0u64 || !st.view_bags.contains(this) { return E_POINTER }
+    let req = read_guid(iid_va)
+    if req != IID_IPROPERTYBAG && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    let _ = viewbag_addref(mut st, this)
+    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    S_OK
+}
+
+pub fn viewbag_addref(mut st: ShlwapiAState, this: u64) -> u32 {
+    let .Some(vb) = st.view_bags.remove(this) else { return 0u32 }
+    vb.refs += 1u32
+    let nr = vb.refs
+    st.view_bags.insert(this, move vb)
+    nr
+}
+
+pub fn viewbag_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(vb) = st.view_bags.remove(this) else { return 0u32 }
+    if vb.refs > 1u32 {
+        vb.refs -= 1u32
+        let nr = vb.refs
+        st.view_bags.insert(this, move vb)
+        return nr
+    }
+    state_heap_free(mut st, this)
+    0u32
+}
+
+pub fn viewbag_read(mut st: ShlwapiAState, this: u64, name: u64, var_va: u64, errors: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if name == 0u64 || var_va == 0u64 { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let .Some(vb) = st.view_bags.remove(this) else { return E_POINTER }
+    let sid = view_lookup_bag(st, vb)
+    st.view_bags.insert(this, move vb)
+    if sid == 0u64 {
+        return report_error_log(mut st, errors, name, E_INVALIDARG)
+    }
+    let host_va: u64 = 0u64
+    if st.saved_bags.get_view(sid) is .Some(sb) { host_va = sb.host_bag_va }
+    if host_va != 0u64 {
+        return com_call_slot3(host_va, 3u64, name, var_va, errors)
+    }
+    let hr = saved_bag_read_local(mut st, sid, wunits_to_str_lossy(nu.view_of()), var_va)
+    report_error_log(mut st, errors, name, hr)
+}
+
+pub fn viewbag_write(mut st: ShlwapiAState, this: u64, name: u64, var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if name == 0u64 || var_va == 0u64 { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let .Some(vb) = st.view_bags.remove(this) else { return E_POINTER }
+    let tkey = clone_view_key(vb.target)
+    st.view_bags.insert(this, move vb)
+    let created = false
+    let sid = st.view_profile.get_cloned(clone_view_key(tkey)) ?? 0u64
+    if sid == 0u64 {
+        sid = new_saved_bag(mut st)
+        st.view_profile.insert(clone_view_key(tkey), sid)
+        created = true
+    }
+    let host_va: u64 = 0u64
+    if st.saved_bags.get_view(sid) is .Some(sb) { host_va = sb.host_bag_va }
+    let hr = if host_va != 0u64 {
+        let r = com_call_slot3(host_va, 4u64, name, var_va, 0u64)
+        if r >= 0i32 {
+            if st.saved_bags.remove(sid) is .Some(sb) {
+                sb.populated = true
+                st.saved_bags.insert(sid, move sb)
+            }
+        }
+        r
+    } else {
+        saved_bag_write_local(mut st, sid, wunits_to_str_lossy(nu.view_of()), var_va)
+    }
+    if hr < 0i32 && created {
+        let _ = st.view_profile.remove(tkey)
+        if st.saved_bags.remove(sid) is .Some(sb) && sb.host_bag_va != 0u64 {
+            let _ = com_release(sb.host_bag_va)
+        }
+    }
+    hr
+}
+
+// `MemBag` COM slots (reserved vtable slots 10..15)
+pub fn membag_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if iid_va == 0u64 || !st.mem_bags.contains(this) { return E_POINTER }
+    let req = read_guid(iid_va)
+    if req != IID_IPROPERTYBAG && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    let _ = membag_addref(mut st, this)
+    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    S_OK
+}
+
+pub fn membag_addref(mut st: ShlwapiAState, this: u64) -> u32 {
+    let .Some(mb) = st.mem_bags.remove(this) else { return 0u32 }
+    mb.refs += 1u32
+    let nr = mb.refs
+    st.mem_bags.insert(this, move mb)
+    nr
+}
+
+pub fn membag_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(mb) = st.mem_bags.remove(this) else { return 0u32 }
+    if mb.refs > 1u32 {
+        mb.refs -= 1u32
+        let nr = mb.refs
+        st.mem_bags.insert(this, move mb)
+        return nr
+    }
+    let _ = st.saved_bags.remove(mb.saved_id)
+    state_heap_free(mut st, this)
+    0u32
+}
+
+pub fn membag_read(mut st: ShlwapiAState, this: u64, name: u64, var_va: u64, errors: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if name == 0u64 || var_va == 0u64 { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let sid: u64 = 0u64
+    if st.mem_bags.get_view(this) is .Some(mb) { sid = mb.saved_id }
+    let hr = saved_bag_read_local(mut st, sid, wunits_to_str_lossy(nu.view_of()), var_va)
+    report_error_log(mut st, errors, name, hr)
+}
+
+pub fn membag_write(mut st: ShlwapiAState, this: u64, name: u64, var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if name == 0u64 || var_va == 0u64 { return E_POINTER }
+    let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    let sid: u64 = 0u64
+    if st.mem_bags.get_view(this) is .Some(mb) { sid = mb.saved_id }
+    saved_bag_write_local(mut st, sid, wunits_to_str_lossy(nu.view_of()), var_va)
+}

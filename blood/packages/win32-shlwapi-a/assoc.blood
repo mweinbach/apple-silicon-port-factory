@@ -1,0 +1,1059 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{assoc,wine_perceived}.rs.
+// Registry-backed file and protocol associations & perceived types adapted from
+// Wine 12.0-rc2 dlls/{shell32,shlwapi}/assoc.c and include/shlwapi.h,
+// Copyright 2002 Jon Griffiths; include/shtypes.idl, Copyright 1999 Juergen
+// Schmied and 2003 Alexandre Julliard.
+
+/// File and protocol associations (`AssocCreate`, `AssocIsDangerous`,
+/// `AssocQueryKey{A,W}`, `AssocQueryString{A,W}`, `AssocQueryStringByKey{A,W}`,
+/// `SHVerbExistsNA` #196, `SHPinDllOfCLSID` #236, `AssocGetPerceivedType`),
+/// plus `IQueryAssociations` COM vtable methods.
+/// (Note: `shell32.dll`-only `assoc/{handlers,registration}.rs` exports are out
+/// of scope for `shlwapi.dll`.)
+namespace win32_shlwapi_a
+
+priv const AF_NO_REMAP_CLSID: u32 = 0x0001u32
+priv const AF_BY_EXE: u32 = 0x0002u32
+priv const AF_DEFAULT_STAR: u32 = 0x0004u32
+priv const AF_DEFAULT_FOLDER: u32 = 0x0008u32
+priv const AF_NO_USER_SETTINGS: u32 = 0x0010u32
+priv const AF_NO_TRUNCATE: u32 = 0x0020u32
+priv const AF_VERIFY: u32 = 0x0040u32
+priv const AF_REMAP_RUNDLL: u32 = 0x0080u32
+priv const AF_IGNORE_BASE_CLASS: u32 = 0x0200u32
+priv const AF_IGNORE_UNKNOWN: u32 = 0x0400u32
+priv const AF_FIXED_PROGID: u32 = 0x0800u32
+priv const AF_IS_PROTOCOL: u32 = 0x1000u32
+priv const AF_FULL_URI: u32 = 0x4000u32
+priv const AF_PER_MACHINE: u32 = 0x8000u32
+priv const AF_NO_USER: u32 = AF_NO_USER_SETTINGS | AF_PER_MACHINE
+pub const ASSOC_STR_LIMIT: u64 = 32768u64
+
+pub fn assoc_key_open(root: u64, sub: str) -> Result<u64, i32> needs { ShlwapiAHost } {
+    if root == 0u64 { return .Err(E_INVALIDARG) }
+    match try ShlwapiAHost.reg_open_key_w(root, sub, KEY_READ) {
+        .Ok(h) => .Ok(h)
+        .Err(.Code(c)) => .Err(win32_to_hr(c))
+    }
+}
+
+pub fn assoc_key_close(hk: u64) needs { ShlwapiAHost } {
+    if hk != 0u64 && !is_predefined_hkey(hk) {
+        let _ = ShlwapiAHost.reg_close_key(hk)
+    }
+}
+
+pub fn assoc_open_class(name: str, flags: u32) -> Option<u64> needs { ShlwapiAHost } {
+    if name.is_empty() { return .None }
+    let path: str = r"Software\Classes\"
+    path.push(name)
+    if (flags & AF_NO_USER) == 0u32 {
+        if assoc_key_open(HKCU, path) is .Ok(h) { return .Some(h) }
+    }
+    if assoc_key_open(HKCR, name) is .Ok(h) { return .Some(h) }
+    assoc_key_open(HKLM, path).ok()
+}
+
+pub fn assoc_key_text(hk: u64, sub: str, name: Option<str>) -> Option<str> needs { ShlwapiAHost } {
+    let .Some(u) = reg_get_string_w(hk, sub, name) else { return .None }
+    wunits_to_str_strict(u.view_of())
+}
+
+pub fn assoc_key_subkey_name(hk: u64, idx: u32) -> Option<str> needs { ShlwapiAHost } {
+    let .Ok(u) = (try ShlwapiAHost.reg_enum_key_w(hk, idx)) else { return .None }
+    wunits_to_str_strict(u.view_of())
+}
+
+pub fn valid_assoc_component(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '/' || b == 0u8 { return false }
+    }
+    true
+}
+
+pub fn assoc_app_name(path: str) -> str {
+    let k = path.len()
+    while k > 0u64 {
+        k -= 1u64
+        let b = path.byte(k)
+        if b == '\\' || b == '/' { return path[(k + 1u64)..path.len()].clone() }
+    }
+    path.clone()
+}
+
+priv fn assoc_user_choice(value: str, ty: u32) -> Option<str> needs { ShlwapiAHost } {
+    let path: str = ""
+    if ty == 0u32 && value.starts_with(".") && valid_assoc_component(value) {
+        path.push(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\")
+        path.push(value)
+        path.push(r"\UserChoice")
+    } else if ty == 1u32 && valid_assoc_component(value) {
+        path.push(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\")
+        path.push(value)
+        path.push(r"\UserChoice")
+    } else {
+        return .None
+    }
+    let .Some(p) = assoc_key_text(HKCU, path, .Some("ProgId")) else { return .None }
+    if valid_assoc_component(p) { .Some(move p) } else { .None }
+}
+
+priv fn assoc_uri_scheme(uri: str) -> Result<str, i32> {
+    let col: Option<u64> = .None
+    for i in 0u64..uri.len() {
+        if uri.byte(i) == ':' {
+            col = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = col else { return .Err(E_INVALIDARG) }
+    if ci == 0u64 || !is_ascii_alpha_u8(uri.byte(0u64)) { return .Err(E_INVALIDARG) }
+    for i in 1u64..ci {
+        let b = uri.byte(i)
+        if !(is_ascii_alnum_u8(b) || b == '+' || b == '-' || b == '.') { return .Err(E_INVALIDARG) }
+    }
+    .Ok(uri[0u64..ci].clone())
+}
+
+priv fn release_assoc_data(mut st: ShlwapiAState, ad: AssocData) needs { ShlwapiAHost } {
+    if ad.source_id != 0u64 { skey_release(mut st, ad.source_id) }
+    if ad.class_id != 0u64 { skey_release(mut st, ad.class_id) }
+}
+
+priv fn clone_assoc_data(mut st: ShlwapiAState, ad: AssocData) -> AssocData {
+    let pg: Option<str> = match ad.progid {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    AssocData {
+        source_id: skey_clone(mut st, ad.source_id)
+        class_id: skey_clone(mut st, ad.class_id)
+        progid: move pg
+        flags: ad.flags
+    }
+}
+
+priv fn assoc_from_key(mut st: ShlwapiAState, key: u64, flags: u32) -> Result<AssocData, i32> needs { ShlwapiAHost } {
+    let hk = match assoc_key_open(key, "") {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let id = skey_insert(mut st, hk)
+    let id2 = skey_clone(mut st, id)
+    .Ok(AssocData { source_id: id, class_id: id2, progid: .None, flags })
+}
+
+priv fn assoc_by_name(mut st: ShlwapiAState, flags_in: u32, name_in: str) -> Result<AssocData, i32> needs { ShlwapiAHost } {
+    if (flags_in & (std.u32.MAX ^ 0xFFFFu32)) != 0u32 { return .Err(E_NOTIMPL) }
+    let flags = flags_in
+    if (flags & AF_FIXED_PROGID) != 0u32 { flags = flags | AF_NO_USER_SETTINGS }
+    let name: str = name_in.clone()
+    if (flags & AF_FULL_URI) != 0u32 {
+        name = match assoc_uri_scheme(name) {
+            .Ok(s) => move s
+            .Err(hr) => return .Err(hr)
+        }
+        flags = flags | AF_IS_PROTOCOL
+    }
+    if (flags & AF_BY_EXE) != 0u32 {
+        let leaf = assoc_app_name(name)
+        if !valid_assoc_component(leaf) { return .Err(E_INVALIDARG) }
+        let p: str = r"Applications\"
+        p.push(leaf)
+        name = move p
+    } else if name.starts_with("{") && (flags & AF_FIXED_PROGID) == 0u32 {
+        let p: str = r"CLSID\"
+        p.push(name)
+        if assoc_open_class(p, flags) is .Some(h) {
+            assoc_key_close(h)
+            name = move p
+        }
+    }
+    let src_id: u64 = 0u64
+    if assoc_open_class(name, flags) is .Some(h) { src_id = skey_insert(mut st, h) }
+    let progid: Option<str> = .None
+    if (flags & AF_FIXED_PROGID) == 0u32 && name.starts_with(".") {
+        if (flags & AF_NO_USER) == 0u32 { progid = assoc_user_choice(name, 0u32) }
+        if progid.is_none() && src_id != 0u64 {
+            if assoc_key_text(skey_raw(st, src_id), "", .None) is .Some(p) && valid_assoc_component(p) {
+                progid = .Some(move p)
+            }
+        }
+    } else if (flags & AF_FIXED_PROGID) == 0u32 && (flags & AF_IS_PROTOCOL) != 0u32 && (flags & AF_NO_USER) == 0u32 {
+        progid = assoc_user_choice(name, 1u32)
+    } else if (flags & (AF_FIXED_PROGID | AF_NO_REMAP_CLSID)) == 0u32
+        && (name.starts_with("{") || name.starts_with(r"CLSID\"))
+        && src_id != 0u64
+    {
+        if assoc_key_text(skey_raw(st, src_id), "ProgID", .None) is .Some(p) && valid_assoc_component(p) {
+            progid = .Some(move p)
+        }
+    }
+    let eff_name: str = match progid {
+        .Some(p) => p.clone()
+        .None => name.clone()
+    }
+    if (flags & AF_IGNORE_UNKNOWN) != 0u32 && ascii_eq_ignore_case_str(eff_name, "Unknown") {
+        skey_release(mut st, src_id)
+        return .Err(HR_NO_ASSOCIATION)
+    }
+    let cls_id: u64 = 0u64
+    if progid is .Some(id_s) {
+        if assoc_open_class(id_s, flags) is .Some(h) { cls_id = skey_insert(mut st, h) }
+    } else if !name.starts_with(".") || (flags & AF_FIXED_PROGID) != 0u32 {
+        if src_id != 0u64 { progid = .Some(name.clone()) }
+        cls_id = skey_clone(mut st, src_id)
+    }
+    if cls_id == 0u64 && (flags & (AF_DEFAULT_STAR | AF_DEFAULT_FOLDER)) != 0u32 {
+        let fb = if (flags & AF_DEFAULT_STAR) != 0u32 { "*" } else { "Folder" }
+        if assoc_open_class(fb, flags) is .Some(h) {
+            cls_id = skey_insert(mut st, h)
+            progid = .Some(fb.clone())
+        }
+    }
+    if src_id == 0u64 { src_id = skey_clone(mut st, cls_id) }
+    if src_id == 0u64 && (flags & AF_IGNORE_UNKNOWN) != 0u32 {
+        skey_release(mut st, cls_id)
+        return .Err(HR_NO_ASSOCIATION)
+    }
+    .Ok(AssocData { source_id: src_id, class_id: cls_id, progid: move progid, flags })
+}
+
+priv fn assoc_root_hk(st: ShlwapiAState, ad: AssocData) -> Result<u64, i32> {
+    let id = if ad.class_id != 0u64 { ad.class_id } else { ad.source_id }
+    if id == 0u64 { return .Err(HR_NO_ASSOCIATION) }
+    .Ok(skey_raw(st, id))
+}
+
+priv fn assoc_open_base(st: ShlwapiAState, ad: AssocData) -> Option<u64> needs { ShlwapiAHost } {
+    if (ad.flags & AF_IGNORE_BASE_CLASS) != 0u32 { return .None }
+    let .Ok(root) = assoc_root_hk(st, ad) else { return .None }
+    let .Some(bname) = assoc_key_text(root, "", .Some("BaseClass")) else { return .None }
+    assoc_open_class(bname, ad.flags)
+}
+
+priv fn assoc_open_shell_key(st: ShlwapiAState, ad: AssocData) -> Result<u64, i32> needs { ShlwapiAHost } {
+    let root = match assoc_root_hk(st, ad) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if assoc_key_open(root, "shell") is .Ok(h) { return .Ok(h) }
+    if assoc_key_text(root, "", .None) is .Some(id) && valid_assoc_component(id) {
+        if assoc_open_class(id, ad.flags) is .Some(ck) {
+            let sr = assoc_key_open(ck, "shell")
+            assoc_key_close(ck)
+            if sr is .Ok(h) { return .Ok(h) }
+        }
+    }
+    if ad.source_id != 0u64 {
+        if assoc_key_open(skey_raw(st, ad.source_id), "shell") is .Ok(h) { return .Ok(h) }
+    }
+    if assoc_open_base(st, ad) is .Some(bk) {
+        let sr = assoc_key_open(bk, "shell")
+        assoc_key_close(bk)
+        if sr is .Ok(h) { return .Ok(h) }
+    }
+    .Err(HR_FILE_NOT_FOUND)
+}
+
+priv fn assoc_open_verb(st: ShlwapiAState, ad: AssocData, extra: Option<str>) -> Result<u64, i32> needs { ShlwapiAHost } {
+    let shell = match assoc_open_shell_key(st, ad) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if extra is .Some(verb) && !verb.is_empty() {
+        if !valid_assoc_component(verb) {
+            assoc_key_close(shell)
+            return .Err(E_INVALIDARG)
+        }
+        let r = assoc_key_open(shell, verb)
+        assoc_key_close(shell)
+        return r
+    }
+    if assoc_key_text(shell, "", .None) is .Some(verbs) {
+        let parts = verbs.split(",")
+        for i in 0u64..parts.len() {
+            let v = parts[i].trim()
+            if valid_assoc_component(v) {
+                if assoc_key_open(shell, v) is .Ok(vk) {
+                    assoc_key_close(shell)
+                    return .Ok(vk)
+                }
+            }
+        }
+    }
+    if assoc_key_open(shell, "open") is .Ok(vk) {
+        assoc_key_close(shell)
+        return .Ok(vk)
+    }
+    if assoc_key_subkey_name(shell, 0u32) is .Some(first) {
+        let r = assoc_key_open(shell, first)
+        assoc_key_close(shell)
+        return r
+    }
+    assoc_key_close(shell)
+    .Err(HR_FILE_NOT_FOUND)
+}
+
+priv fn assoc_find_file(name: str) -> Option<str> needs { ShlwapiAHost } {
+    if name.is_empty() { return .None }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '*' || b == '?' || b == '"' || b == 0u8 { return .None }
+    }
+    let .Some(found) = ShlwapiAHost.search_path_w(name) else { return .None }
+    if win32_rt_base.utf16_code_unit_len(found) >= MAX_PATH { return .None }
+    let a = ShlwapiAHost.get_file_attributes_w(found)
+    if a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) != 0u32 { return .None }
+    .Some(move found)
+}
+
+priv struct CmdImage {
+    exe: str
+    rest: str
+}
+
+priv fn assoc_command_image(cmd_in: str) -> Result<CmdImage, i32> needs { ShlwapiAHost } {
+    let i: u64 = 0u64
+    while i < cmd_in.len() && (cmd_in.byte(i) == ' ' || cmd_in.byte(i) == '\t') { i += 1u64 }
+    let cmd = cmd_in[i..cmd_in.len()]
+    if cmd.starts_with("\"") {
+        let j: u64 = 1u64
+        while j < cmd.len() && cmd.byte(j) != '"' { j += 1u64 }
+        if j >= cmd.len() { return .Err(HR_FILE_NOT_FOUND) }
+        let exe_s = cmd[1u64..j]
+        let rest_s = cmd[(j + 1u64)..cmd.len()].clone()
+        let .Some(p) = assoc_find_file(exe_s) else { return .Err(HR_FILE_NOT_FOUND) }
+        return .Ok(CmdImage { exe: move p, rest: move rest_s })
+    }
+    for k in 0u64..cmd.len() {
+        let b = cmd.byte(k)
+        if b == ' ' || b == '\t' {
+            let pref = cmd[0u64..k]
+            if win32_rt_base.utf16_code_unit_len(pref) >= MAX_PATH { return .Err(HR_FILE_NOT_FOUND) }
+            if assoc_find_file(pref) is .Some(p) {
+                return .Ok(CmdImage { exe: move p, rest: cmd[k..cmd.len()].clone() })
+            }
+        }
+    }
+    let .Some(p) = assoc_find_file(cmd) else { return .Err(HR_FILE_NOT_FOUND) }
+    .Ok(CmdImage { exe: move p, rest: "" })
+}
+
+priv fn assoc_executable(st: ShlwapiAState, ad: AssocData, flags: u32, extra: Option<str>) -> Result<str, i32> needs { ShlwapiAHost } {
+    let vk = match assoc_open_verb(st, ad, extra) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let cmd_opt = assoc_key_text(vk, "command", .None)
+    assoc_key_close(vk)
+    let .Some(cmd) = cmd_opt else { return .Err(HR_FILE_NOT_FOUND) }
+    let ci = match assoc_command_image(cmd) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let leaf = assoc_app_name(ci.exe)
+    if (flags & AF_REMAP_RUNDLL) != 0u32
+        && (ascii_eq_ignore_case_str(leaf, "rundll.exe") || ascii_eq_ignore_case_str(leaf, "rundll32.exe"))
+    {
+        let r = ci.rest.trim()
+        let dll: str = ""
+        if r.starts_with("\"") {
+            let j: u64 = 1u64
+            while j < r.len() && r.byte(j) != '"' { j += 1u64 }
+            if j >= r.len() { return .Err(HR_FILE_NOT_FOUND) }
+            dll = r[1u64..j].clone()
+        } else {
+            let j: u64 = 0u64
+            while j < r.len() && r.byte(j) != ',' { j += 1u64 }
+            if j >= r.len() { return .Err(HR_FILE_NOT_FOUND) }
+            dll = r[0u64..j].trim().clone()
+        }
+        let .Some(p) = assoc_find_file(dll) else { return .Err(HR_FILE_NOT_FOUND) }
+        return .Ok(move p)
+    }
+    .Ok(move ci.exe)
+}
+
+priv fn assoc_value_with_base(st: ShlwapiAState, ad: AssocData, root: u64, name: str) -> Option<str> needs { ShlwapiAHost } {
+    if assoc_key_text(root, "", .Some(name.clone())) is .Some(v) { return .Some(move v) }
+    let .Some(bk) = assoc_open_base(st, ad) else { return .None }
+    let r = assoc_key_text(bk, "", .Some(name.clone()))
+    assoc_key_close(bk)
+    r
+}
+
+priv fn assoc_localize(val: str) -> Option<str> needs { ShlwapiAHost } {
+    if !val.starts_with("@") { return .Some(val.clone()) }
+    let wu = str_to_wunits(val)
+    let .Some(lu) = load_indirect_string_u16(wu.view_of()) else { return .None }
+    wunits_to_str_strict(lu.view_of())
+}
+
+priv fn assoc_get_text(st: ShlwapiAState, ad: AssocData, flags: u32, kind: u32, extra: Option<str>) -> Result<str, i32> needs { ShlwapiAHost } {
+    let root = match assoc_root_hk(st, ad) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let src = if ad.source_id != 0u64 { skey_raw(st, ad.source_id) } else { root }
+    if kind == 1u32 {
+        let vk = match assoc_open_verb(st, ad, extra) {
+            .Ok(h) => h
+            .Err(hr) => return .Err(hr)
+        }
+        let cmd_opt = assoc_key_text(vk, "command", .None)
+        assoc_key_close(vk)
+        let .Some(cmd) = cmd_opt else { return .Err(HR_FILE_NOT_FOUND) }
+        if (flags & AF_VERIFY) != 0u32 {
+            if assoc_command_image(cmd) is .Err(hr) { return .Err(hr) }
+        }
+        return .Ok(move cmd)
+    }
+    if kind == 2u32 { return assoc_executable(st, ad, flags, extra) }
+    let res: Option<str> = .None
+    if kind == 3u32 {
+        if assoc_value_with_base(st, ad, root, "FriendlyTypeName") is .Some(v) {
+            res = assoc_localize(v)
+        }
+        if res.is_none() { res = assoc_key_text(root, "", .None) }
+    } else if kind == 4u32 {
+        let path = match assoc_executable(st, ad, flags, extra) {
+            .Ok(p) => move p
+            .Err(hr) => return .Err(hr)
+        }
+        let leaf = assoc_app_name(path)
+        let app_k: str = r"Applications\"
+        app_k.push(leaf)
+        if assoc_open_class(app_k, ad.flags) is .Some(ak) {
+            if assoc_key_text(ak, "", .Some("FriendlyAppName")) is .Some(v) {
+                res = assoc_localize(v)
+            }
+            assoc_key_close(ak)
+        }
+        if res.is_none() {
+            if ShlwapiAHost.load_version_string(path, .None, "FileDescription") is .Some(vu) {
+                res = wunits_to_str_strict(vu.view_of())
+            }
+        }
+        if res.is_none() {
+            let dot = leaf.len()
+            let k = leaf.len()
+            while k > 0u64 {
+                k -= 1u64
+                if leaf.byte(k) == '.' {
+                    dot = k
+                    break
+                }
+            }
+            res = .Some(leaf[0u64..dot].clone())
+        }
+    } else if kind == 5u32 {
+        res = assoc_value_with_base(st, ad, root, "NoOpen")
+    } else if kind == 6u32 {
+        res = assoc_key_text(src, "ShellNew", extra)
+    } else if kind >= 7u32 && kind <= 10u32 {
+        let vk = match assoc_open_verb(st, ad, extra) {
+            .Ok(h) => h
+            .Err(hr) => return .Err(hr)
+        }
+        let sub = if kind == 7u32 { "ddeexec" }
+            else if kind == 8u32 { r"ddeexec\ifexec" }
+            else if kind == 9u32 { r"ddeexec\application" }
+            else { r"ddeexec\topic" }
+        res = assoc_key_text(vk, sub, .None)
+        assoc_key_close(vk)
+    } else if kind == 11u32 {
+        if assoc_value_with_base(st, ad, root, "InfoTip") is .Some(v) { res = assoc_localize(v) }
+    } else if kind == 12u32 {
+        res = assoc_value_with_base(st, ad, root, "QuickTip")
+    } else if kind == 13u32 {
+        res = assoc_value_with_base(st, ad, root, "TileInfo")
+    } else if kind == 14u32 {
+        let .Some(v) = assoc_key_text(src, "", .Some("Content Type")) else { return .Err(HR_FILE_NOT_FOUND) }
+        return .Ok(move v)
+    } else if kind == 15u32 {
+        res = assoc_key_text(root, "DefaultIcon", .None)
+        if res.is_none() && ad.class_id == 0u64 { res = .Some("shell32.dll,0") }
+    } else if kind == 16u32 {
+        let .Some(id) = extra else { return .Err(E_INVALIDARG) }
+        if parse_guid_units(str_to_wunits(id).view_of()).is_none() { return .Err(CO_E_CLASSSTRING) }
+        let p: str = r"ShellEx\"
+        p.push(id)
+        res = assoc_key_text(src, p, .None)
+        if res.is_none() { res = assoc_key_text(root, p, .None) }
+    } else if kind == 17u32 {
+        let vk = match assoc_open_verb(st, ad, extra) {
+            .Ok(h) => h
+            .Err(hr) => return .Err(hr)
+        }
+        res = assoc_key_text(vk, "DropTarget", .Some("CLSID"))
+        assoc_key_close(vk)
+    } else if kind == 18u32 {
+        let vk = match assoc_open_verb(st, ad, extra) {
+            .Ok(h) => h
+            .Err(hr) => return .Err(hr)
+        }
+        res = assoc_key_text(vk, "command", .Some("DelegateExecute"))
+        assoc_key_close(vk)
+    } else if kind == 20u32 {
+        if ad.progid is .Some(p) { res = .Some(p.clone()) }
+    } else if kind == 21u32 {
+        res = assoc_value_with_base(st, ad, root, "AppUserModelID")
+    } else {
+        return .Err(E_NOTIMPL)
+    }
+    match res {
+        .Some(v) => .Ok(move v)
+        .None => .Err(HR_NO_ASSOCIATION)
+    }
+}
+
+priv fn assoc_get_key_hk(st: ShlwapiAState, ad: AssocData, flags: u32, kind: u32, extra: Option<str>) -> Result<u64, i32> needs { ShlwapiAHost } {
+    let root = match assoc_root_hk(st, ad) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    if kind == 1u32 || kind == 3u32 { return assoc_key_open(root, "") }
+    if kind == 2u32 {
+        let path = match assoc_executable(st, ad, flags, extra) {
+            .Ok(p) => move p
+            .Err(hr) => return .Err(hr)
+        }
+        let app: str = r"Applications\"
+        app.push(assoc_app_name(path))
+        let .Some(h) = assoc_open_class(app, ad.flags) else { return .Err(HR_NO_ASSOCIATION) }
+        return .Ok(h)
+    }
+    if kind == 4u32 {
+        let .Some(h) = assoc_open_base(st, ad) else { return .Err(HR_NO_ASSOCIATION) }
+        return .Ok(h)
+    }
+    .Err(E_INVALIDARG)
+}
+
+pub fn assoc_read_input(ptr: u64, wide: bool) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ptr == 0u64 { return .Ok(.None) }
+    if wide {
+        let .Some(u) = checked_wstr_z(ptr, ASSOC_STR_LIMIT) else { return .Err(E_INVALIDARG) }
+        let .Some(s) = wunits_to_str_strict(u.view_of()) else { return .Err(E_INVALIDARG) }
+        .Ok(.Some(move s))
+    } else {
+        let .Some(b) = checked_cstr_z(ptr, ASSOC_STR_LIMIT) else { return .Err(E_INVALIDARG) }
+        let .Some(s) = utf8_bytes_to_str_strict(b.view_of()) else { return .Err(E_INVALIDARG) }
+        .Ok(.Some(move s))
+    }
+}
+
+priv fn assoc_copy_out_str(text: str, flags: u32, dst: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if wide {
+        let u = str_to_wunits(text)
+        u.push(0u16)
+        let req = low_u32(u.len())
+        if dst == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+            return S_FALSE
+        }
+        let cap = port_guest_mem.GuestMemSys.rd_u32(count_va)
+        let to_w: u32 = if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
+            if cap < 1u32 { cap } else { 1u32 }
+        } else if cap < req { cap } else { req }
+        if to_w > 0u32 && !accessible_units(dst, to_w.to_u64(), 2u64, true) { return E_POINTER }
+        port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+        if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
+            if cap > 0u32 { port_guest_mem.GuestMemSys.wr_u16(dst, 0u16) }
+            return E_POINTER
+        }
+        let n = if cap < req { cap.to_u64() } else { req.to_u64() }
+        write_wstr_units(dst, u.slice(0u64, n).view_of())
+        if cap < req { E_NOT_SUFFICIENT_BUFFER } else { S_OK }
+    } else {
+        let b = std.bytes.of_str(text)
+        b.push(0u8)
+        let req = low_u32(b.len())
+        if dst == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+            return S_FALSE
+        }
+        let cap = port_guest_mem.GuestMemSys.rd_u32(count_va)
+        let to_w: u32 = if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
+            if cap < 1u32 { cap } else { 1u32 }
+        } else if cap < req { cap } else { req }
+        if to_w > 0u32 && !accessible_bytes(dst, to_w.to_u64(), true) { return E_POINTER }
+        port_guest_mem.GuestMemSys.wr_u32(count_va, req)
+        if cap < req && (flags & AF_NO_TRUNCATE) != 0u32 {
+            if cap > 0u32 { port_guest_mem.GuestMemSys.wr_u8(dst, 0u8) }
+            return E_POINTER
+        }
+        let n = if cap < req { cap.to_u64() } else { req.to_u64() }
+        write_guest_bytes(dst, b.slice(0u64, n).view_of())
+        if cap < req { E_NOT_SUFFICIENT_BUFFER } else { S_OK }
+    }
+}
+
+priv fn assoc_query_str_core(st: ShlwapiAState, ad_res: Result<AssocData, i32>, flags: u32, kind: u32, extra_va: u64, out: u64, count_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if count_va == 0u64 { return E_UNEXPECTED }
+    if !accessible_bytes(count_va, 4u64, true) { return E_POINTER }
+    match ad_res {
+        .Ok(ad) => {
+            let extra = match assoc_read_input(extra_va, wide) {
+                .Ok(o) => move o
+                .Err(hr) => return hr
+            }
+            match assoc_get_text(st, ad, flags, kind, extra) {
+                .Ok(text) => assoc_copy_out_str(text, flags, out, count_va, wide)
+                .Err(hr) => hr
+            }
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn assoc_query_string_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if count == 0u64 { return E_UNEXPECTED }
+    let ad_res: Result<AssocData, i32> = match assoc_read_input(name_va, wide) {
+        .Ok(.Some(nm)) => assoc_by_name(mut st, flags, nm)
+        .Ok(.None) => .Err(E_INVALIDARG)
+        .Err(hr) => .Err(hr)
+    }
+    let hr = assoc_query_str_core(st, ad_res, flags, kind, extra, out, count, wide)
+    if ad_res is .Ok(ad) { release_assoc_data(mut st, ad) }
+    hr
+}
+
+pub fn assoc_query_string_by_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, key: u64, extra: u64, out: u64, count: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let ad_res = assoc_from_key(mut st, key, flags)
+    let hr = assoc_query_str_core(st, ad_res, flags, kind, extra, out, count, wide)
+    if ad_res is .Ok(ad) { release_assoc_data(mut st, ad) }
+    hr
+}
+
+pub fn assoc_query_key_fn(mut st: ShlwapiAState, flags: u32, kind: u32, name_va: u64, extra_va: u64, out: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(out, 8u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let ad = match assoc_read_input(name_va, wide) {
+        .Ok(.Some(nm)) => match assoc_by_name(mut st, flags, nm) {
+            .Ok(v) => move v
+            .Err(hr) => return hr
+        }
+        .Ok(.None) => return E_INVALIDARG
+        .Err(hr) => return hr
+    }
+    let extra = match assoc_read_input(extra_va, wide) {
+        .Ok(o) => move o
+        .Err(hr) => {
+            release_assoc_data(mut st, ad)
+            return hr
+        }
+    }
+    let r = assoc_get_key_hk(st, ad, flags, kind, extra)
+    release_assoc_data(mut st, ad)
+    match r {
+        .Ok(hk) => {
+            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn assoc_create(mut st: ShlwapiAState, clsid_va: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 { return E_INVALIDARG }
+    if !accessible_bytes(out, 8u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if !accessible_bytes(clsid_va, 16u64, false) || !accessible_bytes(iid_va, 16u64, false) { return E_POINTER }
+    if read_guid(clsid_va) != CLSID_QUERYASSOCIATIONS { return CLASS_E_CLASSNOTAVAILABLE }
+    let req = read_guid(iid_va)
+    if req != IID_IQUERYASSOCIATIONS && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    if !ensure_com_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_obj(mut st, st.vtables.assoc)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.query_assocs.insert(obj, QueryAssocEntry { assoc: .None, refs: 1u32 })
+    port_guest_mem.GuestMemSys.wr_u64(out, obj)
+    S_OK
+}
+
+// `IQueryAssociations` COM methods (slots 15..23)
+pub fn qassoc_qi(mut st: ShlwapiAState, this: u64, iid_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if iid_va == 0u64 || !st.query_assocs.contains(this) { return E_POINTER }
+    let req = read_guid(iid_va)
+    if req != IID_IQUERYASSOCIATIONS && req != IID_IUNKNOWN { return E_NOINTERFACE }
+    let _ = qassoc_addref(mut st, this)
+    port_guest_mem.GuestMemSys.wr_u64(out, this)
+    S_OK
+}
+
+pub fn qassoc_addref(mut st: ShlwapiAState, this: u64) -> u32 {
+    let .Some(e) = st.query_assocs.remove(this) else { return 0u32 }
+    e.refs += 1u32
+    let nr = e.refs
+    st.query_assocs.insert(this, move e)
+    nr
+}
+
+pub fn qassoc_release(mut st: ShlwapiAState, this: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(e) = st.query_assocs.remove(this) else { return 0u32 }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let nr = e.refs
+        st.query_assocs.insert(this, move e)
+        return nr
+    }
+    if e.assoc is .Some(ad) { release_assoc_data(mut st, ad) }
+    state_heap_free(mut st, this)
+    0u32
+}
+
+pub fn qassoc_init(mut st: ShlwapiAState, this: u64, flags: u32, name_va: u64, key: u64, _hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if this == 0u64 || !st.query_assocs.contains(this) { return E_INVALIDARG }
+    let ad_res: Result<AssocData, i32> = match assoc_read_input(name_va, true) {
+        .Ok(.Some(nm)) => assoc_by_name(mut st, flags, nm)
+        .Ok(.None) => assoc_from_key(mut st, key, flags)
+        .Err(hr) => .Err(hr)
+    }
+    let .Some(e) = st.query_assocs.remove(this) else { return E_INVALIDARG }
+    let old = std.mem.replace(mut e.assoc, .None)
+    let status = match move ad_res {
+        .Ok(ad) => {
+            e.assoc = .Some(move ad)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+    st.query_assocs.insert(this, move e)
+    if old is .Some(oad) { release_assoc_data(mut st, oad) }
+    status
+}
+
+priv fn qassoc_clone_cur(mut st: ShlwapiAState, this: u64) -> Result<AssocData, i32> {
+    if this == 0u64 { return .Err(E_INVALIDARG) }
+    let .Some(e) = st.query_assocs.remove(this) else { return .Err(E_INVALIDARG) }
+    let out: Result<AssocData, i32> = match e.assoc {
+        .Some(ad) => .Ok(clone_assoc_data(mut st, ad))
+        .None => .Err(HR_NO_ASSOCIATION)
+    }
+    st.query_assocs.insert(this, move e)
+    out
+}
+
+pub fn qassoc_get_string(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra: u64, out: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let ad_res = qassoc_clone_cur(mut st, this)
+    let hr = assoc_query_str_core(st, ad_res, flags, kind, extra, out, count, true)
+    if ad_res is .Ok(ad) { release_assoc_data(mut st, ad) }
+    hr
+}
+
+pub fn qassoc_get_key(mut st: ShlwapiAState, this: u64, flags: u32, kind: u32, extra_va: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(out, 8u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let ad = match qassoc_clone_cur(mut st, this) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let extra = match assoc_read_input(extra_va, true) {
+        .Ok(o) => move o
+        .Err(hr) => {
+            release_assoc_data(mut st, ad)
+            return hr
+        }
+    }
+    let r = assoc_get_key_hk(st, ad, flags, kind, extra)
+    release_assoc_data(mut st, ad)
+    match r {
+        .Ok(hk) => {
+            port_guest_mem.GuestMemSys.wr_u64(out, hk)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn qassoc_get_data(mut st: ShlwapiAState, this: u64, _flags: u32, kind: u32, extra_va: u64, out: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let ad = match qassoc_clone_cur(mut st, this) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let root = match assoc_root_hk(st, ad) {
+        .Ok(h) => h
+        .Err(hr) => {
+            release_assoc_data(mut st, ad)
+            return hr
+        }
+    }
+    let vname: str = if kind == 5u32 {
+        "EditFlags"
+    } else if kind == 6u32 {
+        match assoc_read_input(extra_va, true) {
+            .Ok(.Some(s)) => move s
+            .Ok(.None) => {
+                release_assoc_data(mut st, ad)
+                return E_INVALIDARG
+            }
+            .Err(hr) => {
+                release_assoc_data(mut st, ad)
+                return hr
+            }
+        }
+    } else {
+        release_assoc_data(mut st, ad)
+        return E_NOTIMPL
+    }
+    let q = reg_get_value_w(root, .None, .Some(vname), false)
+    release_assoc_data(mut st, ad)
+    let rv = match q {
+        .Ok(v) => move v
+        .Err(c) => return win32_to_hr(c)
+    }
+    if size_va == 0u64 { return if out == 0u64 { S_OK } else { E_POINTER } }
+    if !accessible_bytes(size_va, 4u64, true) { return E_POINTER }
+    let len = low_u32(rv.data.len())
+    if out == 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(size_va, len)
+        return S_FALSE
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+    port_guest_mem.GuestMemSys.wr_u32(size_va, len)
+    if cap < len || !accessible_bytes(out, rv.data.len(), true) { return E_POINTER }
+    write_guest_bytes(out, rv.data.view_of())
+    S_OK
+}
+
+pub fn qassoc_get_enum(_this: u64, _flags: u32, kind: u32, _extra: u64, _iid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(out, 8u64, true) { return E_POINTER }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    if kind != 0u32 { E_INVALIDARG } else { E_NOTIMPL }
+}
+
+pub fn sh_verb_exists_na(mut st: ShlwapiAState, name_va: u64, first: u64, second: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if first != 0u64 || second != 0u64 || flags != 0u32 { return 0i32 }
+    let .Ok(.Some(nm)) = assoc_read_input(name_va, false) else { return 0i32 }
+    if !valid_assoc_component(nm) { return 0i32 }
+    let .Ok(ad) = assoc_by_name(mut st, 0u32, nm) else { return 0i32 }
+    let ok = match assoc_open_verb(st, ad, .None) {
+        .Ok(vk) => {
+            assoc_key_close(vk)
+            true
+        }
+        .Err(_) => false
+    }
+    release_assoc_data(mut st, ad)
+    if ok { 1i32 } else { 0i32 }
+}
+
+priv fn known_unsafe_type(name: str) -> bool {
+    let low = ascii_lower_str(name)
+    low == "exefile" || low == "comfile" || low == "batfile" || low == "cmdfile"
+        || low == "scrfile" || low == "piffile" || low == "lnkfile" || low == "msifile"
+        || low == "regfile" || low == "vbsfile" || low == "jsfile" || low == "htafile"
+        || low == "wshfile" || low == "wsffile" || low == ".lnk" || low == ".msi"
+        || low == ".msp" || low == ".reg" || low == ".vbs" || low == ".vbe"
+        || low == ".js" || low == ".jse" || low == ".hta" || low == ".wsh"
+        || low == ".wsf" || low == ".cpl" || low == ".msc" || low == ".ps1"
+        || path_is_exe_str(name)
+}
+
+priv fn key_always_unsafe(hk: u64) -> bool needs { ShlwapiAHost } {
+    let .Ok(rv) = reg_get_value_w(hk, .None, .Some("EditFlags"), false) else { return false }
+    if (rv.ty != REG_BINARY && rv.ty != REG_DWORD) || rv.data.len() != 4u64 { return false }
+    let f = rv.data[0].to_u32() | (rv.data[1].to_u32() << 8u32) | (rv.data[2].to_u32() << 16u32) | (rv.data[3].to_u32() << 24u32)
+    (f & 0x0002_0000u32) != 0u32
+}
+
+pub fn assoc_is_dangerous(mut st: ShlwapiAState, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Ok(.Some(nm)) = assoc_read_input(name_va, true) else { return FALSE }
+    if !valid_assoc_component(nm) { return FALSE }
+    if known_unsafe_type(nm) { return TRUE }
+    let .Ok(ad) = assoc_by_name(mut st, 0u32, nm) else { return FALSE }
+    let bad = (ad.progid is .Some(p) && known_unsafe_type(p))
+        || (ad.source_id != 0u64 && key_always_unsafe(skey_raw(st, ad.source_id)))
+        || (ad.class_id != 0u64 && key_always_unsafe(skey_raw(st, ad.class_id)))
+    release_assoc_data(mut st, ad)
+    if bad { TRUE } else { FALSE }
+}
+
+pub fn sh_pin_dll_of_clsid(id_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(id_va, 16u64, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let gid = utf8_bytes_to_str_lossy(guid_to_ascii38(read_guid(id_va)).view_of())
+    let path: str = r"CLSID\"
+    path.push(gid)
+    path.push(r"\InprocServer32")
+    let .Some(hk) = assoc_open_class(path, 0u32) else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return 0u64
+    }
+    let q = reg_get_value_w(hk, .None, .None, false)
+    assoc_key_close(hk)
+    let rv = match q {
+        .Ok(v) => move v
+        .Err(c) => {
+            set_last_error(c)
+            return 0u64
+        }
+    }
+    if rv.ty != REG_SZ || rv.data.len() < 4u64 || (rv.data.len() % 2u64) != 0u64 || rv.data.len() > 520u64 {
+        set_last_error(ERROR_INVALID_DATA)
+        return 0u64
+    }
+    let wu = le_bytes_to_wunits(rv.data.view_of())
+    if wu[wu.len() - 1u64] != 0u16 {
+        set_last_error(ERROR_INVALID_DATA)
+        return 0u64
+    }
+    let .Some(name) = wunits_to_str_strict(wu.slice(0u64, wu.len() - 1u64).view_of()) else {
+        set_last_error(ERROR_INVALID_NAME)
+        return 0u64
+    }
+    if name.is_empty() || name == "." || name == ".." || name.trim() != name {
+        set_last_error(ERROR_INVALID_NAME)
+        return 0u64
+    }
+    let has_sep = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == '"' || b == '*' || b == '?' || b == '<' || b == '>' || b == '|' || b == '\r' || b == '\n' {
+            set_last_error(ERROR_INVALID_NAME)
+            return 0u64
+        }
+        if b == '\\' || b == '/' || b == ':' { has_sep = true }
+    }
+    if !has_sep {
+        if !ShlwapiAHost.is_loaded_or_builtin_module(name) {
+            set_last_error(ERROR_MOD_NOT_FOUND)
+            return 0u64
+        }
+        return ShlwapiAHost.load_library_ex_w(name, 0u32)
+    }
+    let norm = name.replace("/", r"\")
+    if norm.len() < 4u64 || !is_ascii_alpha_u8(norm.byte(0u64)) || norm.byte(1u64) != ':' || norm.byte(2u64) != '\\' {
+        set_last_error(ERROR_INVALID_NAME)
+        return 0u64
+    }
+    let rest = norm[3u64..norm.len()].clone()
+    let parts = rest.split(r"\")
+    for i in 0u64..parts.len() {
+        let pt = parts[i]
+        if pt.is_empty() || pt == "." || pt == ".." || pt.contains(":") {
+            set_last_error(ERROR_INVALID_NAME)
+            return 0u64
+        }
+    }
+    if !ShlwapiAHost.is_loaded_or_builtin_module(norm) {
+        let chk = ShlwapiAHost.check_host_path(norm, false)
+        if chk != ERROR_SUCCESS {
+            set_last_error(chk)
+            return 0u64
+        }
+        if !ShlwapiAHost.is_regular_host_file(norm) {
+            set_last_error(ERROR_MOD_NOT_FOUND)
+            return 0u64
+        }
+    }
+    ShlwapiAHost.load_library_ex_w(norm, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// `AssocGetPerceivedType` (from `wine_perceived.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct PerceivedInfo {
+    id: i32
+    flags: u32
+    label: str
+}
+
+priv fn lookup_perceived(ext: str) -> Option<PerceivedInfo> needs { ShlwapiAHost } {
+    if !ext.starts_with(".") || ext.len() == 1u64 || ext.contains(r"\") || ext.contains("/") || ext.contains(":") {
+        return .None
+    }
+    let low = ascii_lower_str(ext)
+    let name: str = ""
+    let flags: u32 = 0u32
+    if low == ".bmp" || low == ".gif" || low == ".jpg" || low == ".jpeg" || low == ".png" || low == ".tif" || low == ".tiff" {
+        name = "image"
+        flags = 0x16u32 // HARDCODED | NATIVE_SUPPORT | GDIPLUS
+    } else if low == ".wma" || low == ".mp3" {
+        name = "audio"
+        flags = 0x26u32 // HARDCODED | NATIVE_SUPPORT | WMSDK
+    } else if low == ".wmv" {
+        name = "video"
+        flags = 0x26u32
+    } else if low == ".zip" {
+        name = "compressed"
+        flags = 0x42u32 // HARDCODED | ZIPFOLDER
+    } else {
+        let .Some(hk) = assoc_open_class(ext, 0u32) else { return .None }
+        let kv = assoc_key_text(hk, "", .Some("PerceivedType"))
+        assoc_key_close(hk)
+        let .Some(k) = kv else { return .None }
+        if k.trim().is_empty() { return .None }
+        name = move k
+        flags = 0x01u32 // SOFTCODED
+    }
+    let std_names: [str; 11] = [
+        "folder", "text", "image", "audio", "video", "compressed",
+        "document", "system", "application", "gamemedia", "contacts",
+    ]
+    let std_ids: [i32; 11] = [-1i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32]
+    for i in 0u64..11u64 {
+        if ascii_eq_ignore_case_str(name, std_names[i]) {
+            return .Some(PerceivedInfo { id: std_ids[i], flags, label: std_names[i].clone() })
+        }
+    }
+    .Some(PerceivedInfo { id: -3i32, flags, label: move name })
+}
+
+priv fn ranges_overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
+    a != 0u64 && b != 0u64 && a < b + bl && b < a + al
+}
+
+pub fn assoc_get_perceived_type(mut st: ShlwapiAState, ext_va: u64, kind_va: u64, flags_va: u64, name_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(kind_va, 4u64, true) || !accessible_bytes(flags_va, 4u64, true)
+        || (name_va != 0u64 && !accessible_bytes(name_va, 8u64, true))
+    {
+        return E_POINTER
+    }
+    if ranges_overlap(kind_va, 4u64, flags_va, 4u64)
+        || ranges_overlap(kind_va, 4u64, name_va, 8u64)
+        || ranges_overlap(flags_va, 4u64, name_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    let ext_res: Result<str, i32> = if ext_va == 0u64 {
+        .Err(HR_FILE_NOT_FOUND)
+    } else {
+        match checked_wstr_units(ext_va, 256u64) {
+            .None => .Err(E_POINTER)
+            .Some(u) => if u.len() == 256u64 {
+                .Err(E_INVALIDARG)
+            } else {
+                match wunits_to_str_strict(u.view_of()) {
+                    .Some(s) => .Ok(move s)
+                    .None => .Err(E_INVALIDARG)
+                }
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(kind_va, (-2i32).cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(flags_va, 0u32)
+    if name_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(name_va, 0u64) }
+    let ext = match move ext_res {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let .Some(info) = lookup_perceived(ext) else { return HR_FILE_NOT_FOUND }
+    if name_va != 0u64 {
+        let dup = co_dup_w_units(mut st, str_to_wunits(info.label).view_of())
+        if dup == 0u64 { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.wr_u64(name_va, dup)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(kind_va, info.id.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(flags_va, info.flags)
+    S_OK
+}

@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi.rs and associated modules
+// (Wine 12.0-rc2 dlls/shlwapi/ and dlls/kernelbase/, Copyright 1993-2026
+// the Wine project authors; ReactOS dll/win32/shlwapi/, Copyright 2023-2026
+// Katayama Hirofumi MZ).
+
+/// Core constants, `ShlwapiAHost` fail-closed host service, owned
+/// `ShlwapiAState` lifetime, Win64 argument reader, dispatch outcome types,
+/// refcounted registry-handle pool, and synthetic COM object/vtable tables
+/// for `win32_shlwapi_a` (`shlwapi.dll` part A).
+namespace win32_shlwapi_a
+
+/// Package ABI contract version for `win32_shlwapi_a`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const SHLWAPI_DLL: str = "shlwapi.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slice `08`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_0800_0000
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+/// Exclusive upper bound of the reserved 16 MiB Wave W2 band.
+pub const BAND_END: u64 = 0xFFFF_4000_0900_0000
+
+/// Starting token index for synthetic COM vtable methods (`0xFFFF_4000_0801_0000`).
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000
+/// Default base VA of synthetic COM vtable method tokens.
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Synthetic COM vtable method offsets relative to `COM_VTABLE_BASE_INDEX`.
+pub const COM_REGBAG_BASE: u32 = 0
+pub const COM_REGBAG_COUNT: u32 = 5
+pub const COM_VIEWBAG_BASE: u32 = 5
+pub const COM_VIEWBAG_COUNT: u32 = 5
+pub const COM_MEMBAG_BASE: u32 = 10
+pub const COM_MEMBAG_COUNT: u32 = 5
+pub const COM_ASSOC_BASE: u32 = 15
+pub const COM_ASSOC_COUNT: u32 = 8
+pub const COM_QSRC_VISTA_BASE: u32 = 23
+pub const COM_QSRC_XP_BASE: u32 = 34
+pub const COM_QSRC_COUNT: u32 = 11
+pub const COM_QREG_VISTA_BASE: u32 = 45
+pub const COM_QREG_XP_BASE: u32 = 50
+pub const COM_QREG_COUNT: u32 = 5
+pub const COM_ENUM_BASE: u32 = 55
+pub const COM_ENUM_COUNT: u32 = 7
+/// Total synthetic COM vtable method slots (`0..62`).
+pub const COM_METHOD_COUNT: u64 = 62
+
+/// Exclusive upper bound of the active default dispatch band (exports + COM slots).
+pub const DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+/// Unique opaque handle prefix (`0x00` top byte, slice `08` + `"US"`) for `HUSKEY` handles.
+/// Uses `0x00` top byte to preserve the global 254-slot handle-tag budget.
+pub const HUSKEY_HANDLE_PREFIX: u64 = 0x0008_5553_0000_0000u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64 * 1024
+
+/// Errors returned when constructing `ShlwapiAState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for a `.DataPtr` export (empty for `win32_shlwapi_a`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a fixed PE32+ ordinal export (`FnPtr` or `Forward`).
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    /// Internal/canonical name (or `#N` for ordinal-only entries).
+    pub name: str
+    /// True iff this export must be registered by ordinal only (no `.Name`).
+    pub ordinal_only: bool
+    /// True iff this ordinal is a `.Forward` rather than a local `.FnPtr`.
+    pub is_forward: bool
+    /// Local slot ID when `is_forward == false`, else forward table index.
+    pub index: u32
+}
+
+/// Descriptor for a `.Forward` export registered on `shlwapi.dll`.
+@derive(Eq, Show)
+pub struct ForwardExport {
+    /// Symbol name on `shlwapi.dll` (or `""` when `ordinal_only` is true).
+    pub name: str
+    /// Fixed ordinal on `shlwapi.dll` (`0` = name-only).
+    pub ordinal: u16
+    pub ordinal_only: bool
+    /// Target DLL name (lowercase, with `.dll`).
+    pub target_dll: str
+    /// Target symbol name (empty when `target_ordinal != 0`).
+    pub target_name: str
+    /// Target ordinal (`0` when forwarding by `target_name`).
+    pub target_ordinal: u16
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    /// Guest `rsp` pointing at the 32-byte Win64 shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+/// Outcome returned by `dispatch_va_outcome` / `dispatch_by_id`.
+@derive(Copy, Eq, Show)
+pub enum DispatchOutcome {
+    /// Normal return with `rax` value.
+    Return(u64)
+    /// Raise a non-continuable Win64 exception (used by `DelayLoadFailureHook`).
+    RaiseException {
+        pub code: u32
+        pub flags: u32
+        pub arg0: u64
+        pub arg1: u64
+    }
+}
+
+/// Registry value returned by `ShlwapiAHost.reg_query_value_w`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Registry error carrying a Win32 error code (`ERROR_*`).
+@derive(Copy, Eq, Show)
+pub enum RegError {
+    Code(u32)
+}
+
+/// Enumerated registry value returned by `ShlwapiAHost.reg_enum_value_w`.
+@derive(Eq, Show)
+pub struct RegEnumValue {
+    pub name: Vec<u16>
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Key metadata returned by `ShlwapiAHost.reg_query_info_key`.
+@derive(Copy, Eq, Show)
+pub struct RegKeyInfo {
+    pub subkeys: u32
+    pub max_subkey_len: u32
+    pub values: u32
+    pub max_value_name_len: u32
+}
+
+/// Win32 `SYSTEMTIME` returned by `ShlwapiAHost.filetime_to_local_systemtime`.
+@derive(Copy, Default, Eq, Show)
+pub struct SysTime {
+    pub year: u16 = 0
+    pub month: u16 = 0
+    pub day_of_week: u16 = 0
+    pub day: u16 = 0
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub second: u16 = 0
+    pub millisecond: u16 = 0
+}
+
+/// Error carrying a raw Win32 `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// UI language pair `(system_lang_id, user_lang_id)`.
+@derive(Copy, Eq, Show)
+pub struct UiLanguages {
+    pub system: u16
+    pub user: u16
+}
+
+/// Optional host hooks connecting `win32_shlwapi_a` to `port-runner` for
+/// registry, COM, heap, filesystem, NLS, module, formatting, and callback ops.
+///
+/// The default `ShlwapiAHost.Unavailable` layer fails closed without faking
+/// success (allocations fall back to `ShlwapiAState.heap` for owned memory).
+pub service ShlwapiAHost default ShlwapiAHost.Unavailable {
+    // Memory validation & allocators
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    fn local_alloc(bytes: u64, zero: bool) -> u64
+    fn local_free(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string_len(src_w: u64, cch: u32) -> u64
+    fn sys_free_string(bstr: u64) -> bool
+    fn sys_string_byte_len(bstr: u64) -> Option<u32>
+
+    // Registry operations (UTF-8 key/value names, raw UTF-16LE/DWORD/BINARY bytes)
+    fn reg_open_key_w(hkey: u64, subkey: str, access: u32) -> u64 fails { RegError }
+    fn reg_create_key_w(hkey: u64, subkey: str, access: u32, inherit_volatile: bool) -> u64 fails { RegError }
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value_w(hkey: u64, name: Option<str>) -> RegValue fails { RegError }
+    fn reg_set_value_w(hkey: u64, name: Option<str>, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value_w(hkey: u64, name: Option<str>) -> u32
+    fn reg_delete_key_w(hkey: u64, subkey: str) -> u32
+    fn reg_delete_tree_w(hkey: u64, subkey: str) -> u32
+    fn reg_copy_tree_w(src: u64, dst: u64) -> u32
+    fn reg_enum_key_w(hkey: u64, index: u32) -> Vec<u16> fails { RegError }
+    fn reg_enum_value_w(hkey: u64, index: u32) -> RegEnumValue fails { RegError }
+    fn reg_query_info_key(hkey: u64) -> RegKeyInfo fails { RegError }
+
+    // Filesystem, environment, process, and modules
+    fn get_file_attributes_w(path: str) -> u32
+    fn set_file_attributes_w(path: str, attrs: u32) -> bool
+    fn get_drive_type_w(root: str) -> u32
+    fn is_directory_empty_w(path: str) -> bool
+    /// Returns `0` (`ERROR_SUCCESS`) when `path` is a safe VFS path (optionally writable), else Win32 error.
+    fn check_host_path(path: str, write: bool) -> u32
+    /// Returns `true` iff `path` resolves to a regular (non-symlink) file on the VFS host.
+    fn is_regular_host_file(path: str) -> bool
+    fn absolute_path(path: str) -> Option<str>
+    fn search_path_w(file: str) -> Option<str>
+    fn get_full_path_name_w(path: str) -> Option<str>
+    fn get_env(name: str) -> Option<str>
+    fn get_system_directory_w() -> Option<str>
+    fn get_windows_directory_w() -> Option<str>
+    fn get_system_windows_directory_w() -> Option<str>
+    fn get_module_file_name_w(hmodule: u64) -> Option<str>
+    fn load_library_ex_w(name: str, flags: u32) -> u64
+    fn ml_load_library_w(name: str, caller: u64, flags: u32) -> u64
+    fn free_library(hmodule: u64) -> bool
+    fn is_loaded_or_builtin_module(name: str) -> bool
+    fn load_string_w(hmodule: u64, id: u32) -> Option<Vec<u16>>
+    fn load_version_string(path: str, explicit_key: Option<str>, field: str) -> Option<Vec<u16>>
+    fn get_process_version() -> Option<u32>
+    fn get_os_major_version() -> u32
+    fn appcompat_epoch() -> u64
+    fn has_legacy_shell_window() -> bool
+    fn get_hw_profile_dock_info() -> Option<u32>
+    fn shell32_major_version() -> u32
+
+    // NLS, codepages, date/time, and CRT formatting
+    /// Returns `CSTR_LESS_THAN` (1), `CSTR_EQUAL` (2), `CSTR_GREATER_THAN` (3), or `0` on failure.
+    fn compare_string_w(a: [u16], b: [u16], ignore_case: bool) -> Option<i32>
+    fn mb_to_wide(cp: u32, bytes: [u8]) -> Option<Vec<u16>>
+    fn wide_to_mb(cp: u32, units: [u16]) -> Option<Vec<u8>>
+    fn resolve_cp(cp: u32) -> u32
+    fn is_dbcs_lead_byte(cp: u32, b: u8) -> bool
+    fn get_user_default_lcid() -> Option<u32>
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<str>
+    fn get_ui_languages() -> UiLanguages
+    fn get_string_type_3_w(units: [u16]) -> Option<Vec<u16>>
+    fn filetime_to_local_systemtime(ft_lo: u32, ft_hi: u32) -> Option<SysTime>
+    fn get_local_systemtime() -> Option<SysTime>
+    fn get_date_format_w(st: SysTime, long_date: bool) -> Option<str>
+    fn get_time_format_w(st: SysTime, long_time: bool) -> Option<str>
+    fn vsnprintf_a(dst_va: u64, cap: u64, fmt_va: u64, va_list_va: u64) -> Option<i32>
+    fn vsnprintf_w(dst_va: u64, cap: u64, fmt_va: u64, va_list_va: u64) -> Option<i32>
+
+    // COM, PIDL, URLMON, Variant, wrappers, callbacks, and exception hook
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn create_security_manager() -> u64 fails { HrError }
+    fn clsid_from_progid(progid: str, out_guid_va: u64) -> i32
+    fn sh_get_name_from_idlist(pidl_va: u64, sigdn: u32) -> str fails { HrError }
+    fn variant_copy(dst_va: u64, src_va: u64) -> Option<i32>
+    fn variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> Option<i32>
+    fn variant_clear(var_va: u64) -> Option<i32>
+    fn init_variant_from_buffer(data: [u8], var_va: u64) -> i32
+    fn variant_get_bytes(var_va: u64) -> Vec<u8> fails { HrError }
+    fn create_memory_property_bag() -> Option<u64>
+    fn sh_get_file_info_w(path_va: u64, attrs: u32, info_va: u64, size: u32, flags: u32) -> Option<u32>
+    fn ver_query_value_w(data_va: u64, query_va: u64, out_va: u64, len_va: u64) -> Option<u16>
+    fn raise_delay_load_failure(module_va: u64, proc_va: u64)
+}
+
+/// Fail-closed default `ShlwapiAHost` layer when no host is wired.
+pub layer ShlwapiAHost.Unavailable: ShlwapiAHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string_len(_src_w: u64, _cch: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn sys_string_byte_len(_bstr: u64) -> Option<u32> { .None }
+
+    fn reg_open_key_w(_hkey: u64, _subkey: str, _access: u32) -> u64 fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_key_w(_hkey: u64, _subkey: str, _access: u32, _inherit_volatile: bool) -> u64 fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_value_w(_hkey: u64, _name: Option<str>) -> RegValue fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn reg_delete_value_w(_hkey: u64, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key_w(_hkey: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree_w(_hkey: u64, _subkey: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_copy_tree_w(_src: u64, _dst: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> Vec<u16> fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_enum_value_w(_hkey: u64, _index: u32) -> RegEnumValue fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_query_info_key(_hkey: u64) -> RegKeyInfo fails { RegError } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+
+    fn get_file_attributes_w(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn set_file_attributes_w(_path: str, _attrs: u32) -> bool { false }
+    fn get_drive_type_w(_root: str) -> u32 { 0u32 }
+    fn is_directory_empty_w(_path: str) -> bool { false }
+    fn check_host_path(_path: str, _write: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn is_regular_host_file(_path: str) -> bool { false }
+    fn absolute_path(_path: str) -> Option<str> { .None }
+    fn search_path_w(_file: str) -> Option<str> { .None }
+    fn get_full_path_name_w(_path: str) -> Option<str> { .None }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn get_system_directory_w() -> Option<str> { .None }
+    fn get_windows_directory_w() -> Option<str> { .None }
+    fn get_system_windows_directory_w() -> Option<str> { .None }
+    fn get_module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+    fn load_library_ex_w(_name: str, _flags: u32) -> u64 { 0u64 }
+    fn ml_load_library_w(_name: str, _caller: u64, _flags: u32) -> u64 { 0u64 }
+    fn free_library(_hmodule: u64) -> bool { false }
+    fn is_loaded_or_builtin_module(_name: str) -> bool { false }
+    fn load_string_w(_hmodule: u64, _id: u32) -> Option<Vec<u16>> { .None }
+    fn load_version_string(_path: str, _explicit_key: Option<str>, _field: str) -> Option<Vec<u16>> { .None }
+    fn get_process_version() -> Option<u32> { .None }
+    fn get_os_major_version() -> u32 { 6u32 }
+    fn appcompat_epoch() -> u64 { 0u64 }
+    fn has_legacy_shell_window() -> bool { false }
+    fn get_hw_profile_dock_info() -> Option<u32> { .None }
+    fn shell32_major_version() -> u32 { 0u32 }
+
+    fn compare_string_w(_a: [u16], _b: [u16], _ignore_case: bool) -> Option<i32> { .None }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<Vec<u8>> { .None }
+    fn resolve_cp(cp: u32) -> u32 {
+        if cp == 0u32 || cp == 1u32 || cp == 65001u32 { 65001u32 } else { cp }
+    }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn get_user_default_lcid() -> Option<u32> { .None }
+    fn get_locale_info_w(_lcid: u32, _lctype: u32) -> Option<str> { .None }
+    fn get_ui_languages() -> UiLanguages { UiLanguages { system: 0x0409u16, user: 0x0409u16 } }
+    fn get_string_type_3_w(_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn filetime_to_local_systemtime(_ft_lo: u32, _ft_hi: u32) -> Option<SysTime> { .None }
+    fn get_local_systemtime() -> Option<SysTime> { .None }
+    fn get_date_format_w(_st: SysTime, _long_date: bool) -> Option<str> { .None }
+    fn get_time_format_w(_st: SysTime, _long_time: bool) -> Option<str> { .None }
+    fn vsnprintf_a(_dst_va: u64, _cap: u64, _fmt_va: u64, _va_list_va: u64) -> Option<i32> { .None }
+    fn vsnprintf_w(_dst_va: u64, _cap: u64, _fmt_va: u64, _va_list_va: u64) -> Option<i32> { .None }
+
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn create_security_manager() -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn clsid_from_progid(_progid: str, _out_guid_va: u64) -> i32 { CO_E_CLASSSTRING }
+    fn sh_get_name_from_idlist(_pidl_va: u64, _sigdn: u32) -> str fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn variant_clear(_var_va: u64) -> Option<i32> { .None }
+    fn init_variant_from_buffer(_data: [u8], _var_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_get_bytes(_var_va: u64) -> Vec<u8> fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn create_memory_property_bag() -> Option<u64> { .None }
+    fn sh_get_file_info_w(_path_va: u64, _attrs: u32, _info_va: u64, _size: u32, _flags: u32) -> Option<u32> { .None }
+    fn ver_query_value_w(_data_va: u64, _query_va: u64, _out_va: u64, _len_va: u64) -> Option<u16> { .None }
+    fn raise_delay_load_failure(_module_va: u64, _proc_va: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Internal state structs (all owned inside `ShlwapiAState`, zero globals)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SharedKeyEntry {
+    pub raw: u64
+    pub refs: u32
+}
+
+pub struct HiveBranch {
+    pub base_id: u64
+    pub suffix: Vec<u16>
+    pub opened_id: u64 // 0 = not yet opened
+}
+
+pub struct UserKeyEntry {
+    pub user: HiveBranch
+    pub machine: HiveBranch
+    pub access: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RegBagEntry {
+    pub hkey: u64
+    pub mode: u32
+    pub refs: u32
+}
+
+@derive(Eq, Hash, Show)
+pub enum BagLocation {
+    All
+    File(Vec<u16>)
+    Namespace(Vec<u8>)
+}
+
+@derive(Eq, Hash, Show)
+pub struct ViewBagKey {
+    pub name: Vec<u16>
+    pub flags: u32
+    pub location: BagLocation
+}
+
+@derive(Eq, Show)
+pub enum StoredVar {
+    Empty
+    I4(u32)
+    Ui4(u32)
+    Bool(u16)
+    Bstr(Vec<u16>)
+    Bytes(Vec<u8>)
+}
+
+pub struct SavedBagEntry {
+    pub id: u64
+    pub host_bag_va: u64 // 0 = use local `values`
+    pub values: Map<str, StoredVar>
+    pub populated: bool
+    pub refs: u32
+}
+
+pub struct ViewBagEntry {
+    pub target: ViewBagKey
+    pub defaults: bool
+    pub items: Vec<u8>
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemBagEntry {
+    pub saved_id: u64
+    pub refs: u32
+}
+
+pub struct AssocData {
+    pub source_id: u64 // SharedKeyEntry id, 0 = none
+    pub class_id: u64  // SharedKeyEntry id, 0 = none
+    pub progid: Option<str>
+    pub flags: u32
+}
+
+pub struct QueryAssocEntry {
+    pub assoc: Option<AssocData>
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuerySourceEntry {
+    pub key_id: u64
+    pub old: bool
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnumStringEntry {
+    pub key_id: u64
+    pub values: bool
+    pub cursor: u32
+    pub refs: u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct AppCompatCache {
+    pub valid: bool = false
+    pub epoch: u64 = 0
+    pub has_image: bool = false
+    pub image_flags: u32 = 0
+    pub has_class: bool = false
+    pub class_flags: u32 = 0
+}
+
+@derive(Default, Eq, Show)
+pub struct ComVtables {
+    pub initialized: bool = false
+    pub reg_bag: u64 = 0
+    pub view_bag: u64 = 0
+    pub mem_bag: u64 = 0
+    pub assoc: u64 = 0
+    pub qsrc_vista: u64 = 0
+    pub qsrc_xp: u64 = 0
+    pub qreg_vista: u64 = 0
+    pub qreg_xp: u64 = 0
+    pub enum_str: u64 = 0
+}
+
+/// Owned, global-free `shlwapi.dll` part A runtime state for one guest process.
+/// Call `.destroy()` (idempotent) or `.destroy_with_host()` on teardown.
+pub struct ShlwapiAState {
+    priv destroyed: bool
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv local_bstrs: Set<u64>
+    priv vtables: ComVtables
+    priv next_id: u64
+    priv shared_keys: Map<u64, SharedKeyEntry>
+    priv huskeys: Map<u64, UserKeyEntry>
+    priv reg_bags: Map<u64, RegBagEntry>
+    priv saved_bags: Map<u64, SavedBagEntry>
+    priv view_profile: Map<ViewBagKey, u64>
+    priv view_bags: Map<u64, ViewBagEntry>
+    priv mem_bags: Map<u64, MemBagEntry>
+    priv query_assocs: Map<u64, QueryAssocEntry>
+    priv query_sources: Map<u64, QuerySourceEntry>
+    priv enum_strings: Map<u64, EnumStringEntry>
+    priv appcompat: AppCompatCache
+}
+
+/// Allocate a fresh `ShlwapiAState` using default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn ShlwapiAState.new() -> ShlwapiAState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    ShlwapiAState.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Allocate a fresh `ShlwapiAState` configured for synthetic dispatch band `(base, stride)`.
+pub fn ShlwapiAState.with_band(
+    base: u64,
+    stride: u64,
+) -> ShlwapiAState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    ShlwapiAState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        local_bstrs: Set.new()
+        vtables: ComVtables {}
+        next_id: 1u64
+        shared_keys: Map.new()
+        huskeys: Map.new()
+        reg_bags: Map.new()
+        saved_bags: Map.new()
+        view_profile: Map.new()
+        view_bags: Map.new()
+        mem_bags: Map.new()
+        query_assocs: Map.new()
+        query_sources: Map.new()
+        enum_strings: Map.new()
+        appcompat: AppCompatCache {}
+    }
+}
+
+pub fn ShlwapiAState.is_destroyed(st: ShlwapiAState) -> bool {
+    st.destroyed
+}
+
+pub fn ShlwapiAState.alloc_id(mut st: ShlwapiAState) -> u64 {
+    let id = st.next_id
+    st.next_id = wrapping_add_u64(st.next_id, 1u64)
+    if st.next_id == 0u64 { st.next_id = 1u64 }
+    id
+}
+
+/// Idempotently destroy `st`, closing owned registry handles via `ShlwapiAHost`
+/// and releasing the owned `GuestHeap`.
+pub fn ShlwapiAState.destroy_with_host(
+    mut st: ShlwapiAState,
+) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if st.destroyed { return }
+    let key_ids = st.shared_keys.keys_view()
+    let raw_keys: Vec<u64> = []
+    for kid in key_ids {
+        if st.shared_keys.get_view(kid) is .Some(entry) {
+            if !is_predefined_hkey(entry.raw) {
+                raw_keys.push(entry.raw)
+            }
+        }
+    }
+    for rb in st.reg_bags.values_view() {
+        if !is_predefined_hkey(rb.hkey) {
+            raw_keys.push(rb.hkey)
+        }
+    }
+    for hk in raw_keys {
+        let _ = ShlwapiAHost.reg_close_key(hk)
+    }
+    for sb in st.saved_bags.values_view() {
+        if sb.host_bag_va != 0u64 {
+            let _ = com_release(sb.host_bag_va)
+        }
+    }
+    st.shared_keys.clear()
+    st.huskeys.clear()
+    st.reg_bags.clear()
+    st.saved_bags.clear()
+    st.view_profile.clear()
+    st.view_bags.clear()
+    st.mem_bags.clear()
+    st.query_assocs.clear()
+    st.query_sources.clear()
+    st.enum_strings.clear()
+    st.local_bstrs.clear()
+    st.vtables = ComVtables {}
+    st.appcompat = AppCompatCache {}
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` using `ShlwapiAHost.Unavailable` (releases owned `GuestHeap`).
+pub fn ShlwapiAState.destroy(mut st: ShlwapiAState) needs { port_guest_mem.GuestMemSys } {
+    provide { ShlwapiAHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap & fallback Win32/COM/BSTR allocators
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: ShlwapiAState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let flags = if zero { 0x8u32 } else { 0u32 } // HEAP_ZERO_MEMORY
+    let .Ok(va) = (try st.heap.alloc(flags, bytes)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(mut st: ShlwapiAState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_local(
+    mut st: ShlwapiAState,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let p = ShlwapiAHost.local_alloc(bytes, zero)
+    if p != 0u64 { return p }
+    state_heap_alloc(mut st, bytes, zero)
+}
+
+pub fn free_local(
+    mut st: ShlwapiAState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ptr == 0u64 { return }
+    if ShlwapiAHost.local_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn alloc_co_task(
+    mut st: ShlwapiAState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let p = ShlwapiAHost.co_task_mem_alloc(bytes)
+    if p != 0u64 { return p }
+    state_heap_alloc(mut st, bytes, false)
+}
+
+pub fn free_co_task(
+    mut st: ShlwapiAState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ptr == 0u64 { return }
+    if ShlwapiAHost.co_task_mem_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn alloc_bstr_units(
+    mut st: ShlwapiAState,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let cch = units.len()
+    if cch > 0x3FFF_FFFFu64 { return 0u64 }
+    let byte_len = cch * 2u64
+    let tmp = state_heap_alloc(mut st, byte_len + 2u64, false)
+    if tmp != 0u64 {
+        write_wstr_units_z(tmp, units)
+        let host_b = ShlwapiAHost.sys_alloc_string_len(tmp, low_u32(cch))
+        state_heap_free(mut st, tmp)
+        if host_b != 0u64 { return host_b }
+    }
+    let raw = state_heap_alloc(mut st, 4u64 + byte_len + 2u64, false)
+    if raw == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u32(raw, low_u32(byte_len))
+    let bstr = raw + 4u64
+    write_wstr_units_z(bstr, units)
+    let _ = st.local_bstrs.insert(bstr)
+    bstr
+}
+
+pub fn free_bstr(
+    mut st: ShlwapiAState,
+    bstr: u64,
+) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bstr == 0u64 { return }
+    if st.local_bstrs.remove(bstr) {
+        if bstr >= 4u64 {
+            state_heap_free(mut st, bstr - 4u64)
+        }
+        return
+    }
+    let _ = ShlwapiAHost.sys_free_string(bstr)
+}
+
+pub fn bstr_byte_len(bstr: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if bstr == 0u64 { return 0u32 }
+    if ShlwapiAHost.sys_string_byte_len(bstr) is .Some(n) { return n }
+    if bstr < 4u64 { return 0u32 }
+    port_guest_mem.GuestMemSys.rd_u32(bstr - 4u64)
+}
+
+// ---------------------------------------------------------------------------
+// Refcounted registry-handle pool
+// ---------------------------------------------------------------------------
+
+pub fn skey_insert(mut st: ShlwapiAState, raw: u64) -> u64 {
+    let id = st.alloc_id()
+    st.shared_keys.insert(id, SharedKeyEntry { raw, refs: 1u32 })
+    id
+}
+
+pub fn skey_clone(mut st: ShlwapiAState, id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let .Some(entry) = st.shared_keys.remove(id) else { return 0u64 }
+    let next = SharedKeyEntry { raw: entry.raw, refs: entry.refs + 1u32 }
+    st.shared_keys.insert(id, next)
+    id
+}
+
+pub fn skey_raw(st: ShlwapiAState, id: u64) -> u64 {
+    if id == 0u64 { return 0u64 }
+    let .Some(entry) = st.shared_keys.get_view(id) else { return 0u64 }
+    entry.raw
+}
+
+pub fn skey_release(
+    mut st: ShlwapiAState,
+    id: u64,
+) needs { ShlwapiAHost } {
+    if id == 0u64 { return }
+    let .Some(entry) = st.shared_keys.remove(id) else { return }
+    if entry.refs > 1u32 {
+        st.shared_keys.insert(id, SharedKeyEntry { raw: entry.raw, refs: entry.refs - 1u32 })
+    } else if !is_predefined_hkey(entry.raw) {
+        let _ = ShlwapiAHost.reg_close_key(entry.raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable initialization & object allocation
+// ---------------------------------------------------------------------------
+
+priv fn write_vtable(
+    mut st: ShlwapiAState,
+    base_slot: u32,
+    count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    for i in 0u32..count {
+        let tok = st.dispatch_base + (COM_VTABLE_BASE_INDEX + base_slot.to_u64() + i.to_u64()) * st.dispatch_stride
+        port_guest_mem.GuestMemSys.wr_u64(va + i.to_u64() * 8u64, tok)
+    }
+    va
+}
+
+pub fn ensure_com_vtables(mut st: ShlwapiAState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.initialized { return true }
+    if st.destroyed { return false }
+    let rb = write_vtable(mut st, COM_REGBAG_BASE, COM_REGBAG_COUNT)
+    let vb = write_vtable(mut st, COM_VIEWBAG_BASE, COM_VIEWBAG_COUNT)
+    let mb = write_vtable(mut st, COM_MEMBAG_BASE, COM_MEMBAG_COUNT)
+    let aq = write_vtable(mut st, COM_ASSOC_BASE, COM_ASSOC_COUNT)
+    let qsv = write_vtable(mut st, COM_QSRC_VISTA_BASE, COM_QSRC_COUNT)
+    let qsx = write_vtable(mut st, COM_QSRC_XP_BASE, COM_QSRC_COUNT)
+    let qrv = write_vtable(mut st, COM_QREG_VISTA_BASE, COM_QREG_COUNT)
+    let qrx = write_vtable(mut st, COM_QREG_XP_BASE, COM_QREG_COUNT)
+    let es = write_vtable(mut st, COM_ENUM_BASE, COM_ENUM_COUNT)
+    if rb == 0u64 || vb == 0u64 || mb == 0u64 || aq == 0u64 || qsv == 0u64 || qsx == 0u64 || qrv == 0u64 || qrx == 0u64 || es == 0u64 {
+        return false
+    }
+    st.vtables = ComVtables {
+        initialized: true
+        reg_bag: rb
+        view_bag: vb
+        mem_bag: mb
+        assoc: aq
+        qsrc_vista: qsv
+        qsrc_xp: qsx
+        qreg_vista: qrv
+        qreg_xp: qrx
+        enum_str: es
+    }
+    true
+}
+
+pub fn alloc_com_obj(mut st: ShlwapiAState, vtable_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(va, vtable_va)
+    va
+}
+
+pub fn alloc_com_dual_obj(
+    mut st: ShlwapiAState,
+    vt0: u64,
+    vt1: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 24u64, true)
+    if va == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(va, vt0)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, vt1)
+    va
+}
+
+/// Expose internal `GuestHeap` size query for `SHRestrictionLookup` / `STRRET` safety checks.
+pub fn guest_alloc_size(
+    st: ShlwapiAState,
+    addr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if ShlwapiAHost.heap_alloc_size(addr) is .Some(n) { return .Some(n) }
+    if !st.destroyed {
+        if (try st.heap.size(addr)) is .Ok(n) { return .Some(n) }
+    }
+    .None
+}

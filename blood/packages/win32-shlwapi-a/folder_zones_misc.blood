@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/{folder,zones}.rs,
+// crates/win32-rt/src/misc/shlwapi.rs, crates/win32-rt/src/misc/shell32/{wine_com,wine_settings}.rs,
+// and crates/win32-rt/src/misc/shcore/files.rs.
+// Folder helpers & zone checks from ReactOS dll/win32/shlwapi/{utils.cpp,zonechk.c},
+// Copyright 2023-2026 Katayama Hirofumi MZ (LGPL-2.0-or-later), and Wine 12 include/urlmon.idl.
+// Delay-load/wrapper/restriction/mode helpers adapted from Wine 12.0-rc2 (Copyright 1993-2026
+// the Wine project authors).
+
+/// Extended shell-folder COM helpers (`#316`, `#317`, `#551`), security zone
+/// checks (`#226`–`#235`), SHLWAPI-only ordinals (`#195`, `#266`, `#271`, `#486`),
+/// narrowing wrappers (`#313` `SHGetFileInfoWrapW`, `#352` `VerQueryValueWrapW`),
+/// and `DelayLoadFailureHook` (20 exports).
+namespace win32_shlwapi_a
+
+priv const PUAF_ISFILE: u32 = 2u32
+priv const NO_POLICY: u32 = 0xFFFF_FFFFu32
+priv const POLICIES_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Policies"
+
+// ---------------------------------------------------------------------------
+// `IShellFolder_*` (#316, #317, #551)
+// ---------------------------------------------------------------------------
+
+pub fn ishellfolder_get_display_name_of(
+    folder: u64,
+    id: u64,
+    flags_in: u32,
+    name: u64,
+    retry: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(name, 272u64, true) { return E_POINTER }
+    let flags = flags_in
+    let drop_parsing = (flags & 0x8000u32) == 0u32 || (retry & 1u32) != 0u32
+    let hr = if !valid_vtable(folder, 11u64) {
+        E_POINTER
+    } else {
+        com_call_slot3(folder, 11u64, id, flags.to_u64(), name)
+    }
+    let removes: [u32; 5] = [0x1000u32, 0x4000u32, 0u32, if drop_parsing { 0x8000u32 } else { 0u32 }, 1u32]
+    let adds: [u32; 5] = [0u32, 0u32, 0x8000u32, 0u32, 0u32]
+    for i in 0u64..5u64 {
+        if hr != E_FAIL && hr != E_INVALIDARG && hr != E_NOTIMPL { break }
+        let changed = (flags & (std.u32.MAX ^ removes[i])) | adds[i]
+        if changed != flags {
+            flags = changed
+            hr = if !valid_vtable(folder, 11u64) {
+                E_POINTER
+            } else {
+                com_call_slot3(folder, 11u64, id, flags.to_u64(), name)
+            }
+        }
+    }
+    hr
+}
+
+pub fn ishellfolder_parse_display_name(
+    mut st: ShlwapiAState,
+    folder: u64,
+    owner: u64,
+    bind: u64,
+    name: u64,
+    eaten_in: u64,
+    id: u64,
+    attrs_in: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if id != 0u64 {
+        if !accessible_bytes(id, 8u64, true) { return E_POINTER }
+        port_guest_mem.GuestMemSys.wr_u64(id, 0u64)
+    }
+    if !valid_vtable(folder, 3u64)
+        || !accessible_units(name, 1u64, 2u64, false)
+        || (eaten_in != 0u64 && !accessible_bytes(eaten_in, 4u64, true))
+        || (attrs_in != 0u64 && !accessible_bytes(attrs_in, 4u64, true))
+    {
+        return E_POINTER
+    }
+    let scratch: u64 = 0u64
+    let eaten = eaten_in
+    let attrs = attrs_in
+    if eaten == 0u64 || attrs == 0u64 {
+        scratch = state_heap_alloc(mut st, 8u64, true)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        if eaten == 0u64 { eaten = scratch }
+        if attrs == 0u64 { attrs = scratch + 4u64 }
+    }
+    let res = com_call_slot_raw(folder, 3u64, [owner, bind, name, eaten, id, attrs])
+    if scratch != 0u64 { state_heap_free(mut st, scratch) }
+    match res {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+pub fn ishellfolder_compare_ids(
+    mut st: ShlwapiAState,
+    folder: u64,
+    param_in: u64,
+    left: u64,
+    right: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let param = param_in
+    if (param & (std.u64.MAX ^ 0xFFFFu64)) != 0u64 {
+        let has_f2 = false
+        if valid_vtable(folder, 0u64) {
+            let scratch = state_heap_alloc(mut st, 24u64, true)
+            if scratch != 0u64 {
+                write_guid(scratch, IID_ISHELLFOLDER2)
+                let qhr = com_call_slot3(folder, 0u64, scratch, scratch + 16u64, 0u64)
+                let obj = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+                state_heap_free(mut st, scratch)
+                if qhr >= 0i32 && obj != 0u64 {
+                    has_f2 = true
+                    let _ = com_release(obj)
+                }
+            }
+        }
+        if !has_f2 { param = param & 0xFFFFu64 }
+    }
+    if !valid_vtable(folder, 7u64) { return E_POINTER }
+    com_call_slot3(folder, 7u64, param, left, right)
+}
+
+// ---------------------------------------------------------------------------
+// `ZoneCheck*` (#226..#235)
+// ---------------------------------------------------------------------------
+
+priv fn get_security_manager(
+    mut st: ShlwapiAState,
+    cached: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let mgr: u64 = 0u64
+    if cached == 0u64 {
+        let r = try ShlwapiAHost.create_security_manager()
+        match r {
+            .Ok(m) => mgr = m
+            .Err(.Hr(hr)) => return .Err(hr)
+        }
+    } else if valid_vtable(cached, 0u64) {
+        let scratch = state_heap_alloc(mut st, 24u64, true)
+        if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+        write_guid(scratch, IID_IINTERNETSECURITYMANAGER)
+        let hr = com_call_slot3(cached, 0u64, scratch, scratch + 16u64, 0u64)
+        mgr = port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        state_heap_free(mut st, scratch)
+        if hr < 0i32 { return .Err(hr) }
+    } else {
+        return .Err(E_POINTER)
+    }
+    if mgr == 0u64 { return .Err(E_NOINTERFACE) }
+    if !valid_vtable(mgr, 2u64) { return .Err(E_POINTER) }
+    .Ok(mgr)
+}
+
+priv fn process_zone_action(
+    mut st: ShlwapiAState,
+    mgr: u64,
+    url_u: [u16],
+    policy_in: u64,
+    policy_bytes_in: u32,
+    ctx_in: u64,
+    ctx_bytes_in: u32,
+    action: u32,
+    flags: u32,
+    site: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if mgr == 0u64 { return E_INVALIDARG }
+    if !valid_vtable(mgr, 7u64) || (site != 0u64 && !valid_vtable(site, 2u64)) {
+        return E_POINTER
+    }
+    let policy = policy_in
+    let policy_bytes = policy_bytes_in
+    let ctx = ctx_in
+    let ctx_bytes = ctx_bytes_in
+    let scratch_len = 8u64 + (url_u.len() + 1u64) * 2u64
+    let scratch = state_heap_alloc(mut st, scratch_len, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    if policy == 0u64 {
+        policy = scratch
+        policy_bytes = 4u32
+    }
+    if ctx == 0u64 {
+        ctx = scratch + 4u64
+        ctx_bytes = 4u32
+    }
+    if !valid_buffer(policy, policy_bytes.to_u64(), true) || !valid_buffer(ctx, ctx_bytes.to_u64(), false) {
+        state_heap_free(mut st, scratch)
+        return E_POINTER
+    }
+    let url_va = scratch + 8u64
+    write_wstr_units_z(url_va, url_u)
+    let vt = port_guest_mem.GuestMemSys.rd_u64(mgr)
+    let method = port_guest_mem.GuestMemSys.rd_u64(vt + 56u64)
+    if method == 0u64 {
+        state_heap_free(mut st, scratch)
+        return E_NOTIMPL
+    }
+    if site != 0u64 {
+        let shr = com_call_slot3(mgr, 3u64, site, 0u64, 0u64)
+        if shr < 0i32 {
+            state_heap_free(mut st, scratch)
+            return shr
+        }
+    }
+    let r = ShlwapiAHost.call_guest(method, [
+        mgr,
+        url_va,
+        action.to_u64(),
+        policy,
+        policy_bytes.to_u64(),
+        ctx,
+        ctx_bytes.to_u64(),
+        flags.to_u64(),
+        0u64,
+    ])
+    if site != 0u64 {
+        let _ = com_call_slot3(mgr, 3u64, 0u64, 0u64, 0u64)
+    }
+    state_heap_free(mut st, scratch)
+    match r {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+pub fn zone_check_url_ex_cache_w(
+    mut st: ShlwapiAState,
+    url: u64,
+    policy: u64,
+    policy_bytes: u32,
+    ctx: u64,
+    ctx_bytes: u32,
+    action: u32,
+    flags: u32,
+    site: u64,
+    cached: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 { return E_INVALIDARG }
+    let mgr = match get_security_manager(mut st, cached) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let .Some(wu) = checked_wstr_units(url, DEFAULT_MAX_STR_LEN) else {
+        let _ = com_release(mgr)
+        return E_POINTER
+    }
+    if wu.len() == DEFAULT_MAX_STR_LEN {
+        let _ = com_release(mgr)
+        return E_INVALIDARG
+    }
+    let hr = process_zone_action(mut st, mgr, wu.view_of(), policy, policy_bytes, ctx, ctx_bytes, action, flags, site)
+    let _ = com_release(mgr)
+    hr
+}
+
+pub fn zone_check_url_ex_cache_a(
+    mut st: ShlwapiAState,
+    url: u64,
+    policy: u64,
+    policy_bytes: u32,
+    ctx: u64,
+    ctx_bytes: u32,
+    action: u32,
+    flags: u32,
+    site: u64,
+    cached: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 { return E_INVALIDARG }
+    let .Some(bytes) = checked_cstr_units_opt(url, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    if bytes.len() == DEFAULT_MAX_STR_LEN { return E_INVALIDARG }
+    let .Some(wu) = mb_to_wide_cp(CP_ACP, bytes.view_of()) else { return E_INVALIDARG }
+    let mgr = match get_security_manager(mut st, cached) {
+        .Ok(m) => m
+        .Err(hr) => return hr
+    }
+    let hr = process_zone_action(mut st, mgr, wu.view_of(), policy, policy_bytes, ctx, ctx_bytes, action, flags, site)
+    let _ = com_release(mgr)
+    hr
+}
+
+priv fn checked_cstr_units_opt(addr: u64, limit: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    checked_cstr_bytes(addr, limit)
+}
+
+pub fn zone_check_host_ex(
+    mut st: ShlwapiAState,
+    mgr: u64,
+    policy: u64,
+    policy_bytes: u32,
+    ctx: u64,
+    ctx_bytes: u32,
+    url: u64,
+    action: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 || mgr == 0u64 { return E_INVALIDARG }
+    let .Some(wu) = checked_wstr_units(url, DEFAULT_MAX_STR_LEN) else { return E_POINTER }
+    if wu.len() == DEFAULT_MAX_STR_LEN { return E_INVALIDARG }
+    process_zone_action(mut st, mgr, wu.view_of(), policy, policy_bytes, ctx, ctx_bytes, action, 0u32, 0u64)
+}
+
+pub fn zone_check_path_a(mut st: ShlwapiAState, url: u64, action: u32, flags: u32, site: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    zone_check_url_ex_cache_a(mut st, url, 0u64, 0u32, 0u64, 0u32, action, flags | PUAF_ISFILE, site, 0u64)
+}
+
+pub fn zone_check_path_w(mut st: ShlwapiAState, url: u64, action: u32, flags: u32, site: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    zone_check_url_ex_cache_w(mut st, url, 0u64, 0u32, 0u64, 0u32, action, flags | PUAF_ISFILE, site, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// SHLWAPI-only ordinals: #195, #266, #271, #486, #313, #352, DelayLoadFailureHook
+// ---------------------------------------------------------------------------
+
+pub fn sh_is_expandable_folder(
+    mut st: ShlwapiAState,
+    folder: u64,
+    child: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if folder == 0u64 || child == 0u64 { return E_INVALIDARG }
+    let scratch = state_heap_alloc(mut st, 40u64, true)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(scratch, child)
+    write_guid(scratch + 8u64, IID_IQUERYINFO)
+    let out_va = scratch + 24u64
+    let hr = match com_call_slot_raw(folder, 10u64, [0u64, 1u64, scratch, scratch + 8u64, 0u64, out_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let info = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    if hr < 0i32 || info == 0u64 || !valid_vtable(info, 3u64) {
+        state_heap_free(mut st, scratch)
+        return S_FALSE
+    }
+    let flags_va = scratch + 32u64
+    port_guest_mem.GuestMemSys.wr_u32(flags_va, 0u32)
+    let fhr = com_call_slot3(info, 4u64, flags_va, 0u64, 0u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let _ = com_release(info)
+    state_heap_free(mut st, scratch)
+    if fhr < 0i32 { fhr } else if (flags & 2u32) != 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn policy_name_opt(p: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if p == 0u64 { return .Some("") }
+    let .Some(u) = checked_wstr_z(p, 32768u64) else { return .None }
+    wunits_to_str_strict(u.view_of())
+}
+
+pub fn sh_get_restriction(key: u64, sub: u64, value: u64) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let main = if key == 0u64 {
+        POLICIES_KEY.clone()
+    } else {
+        let .Some(s) = policy_name_opt(key) else { return 0u32 }
+        move s
+    }
+    let .Some(sub_s) = policy_name_opt(sub) else { return 0u32 }
+    let .Some(val_s) = policy_name_opt(value) else { return 0u32 }
+    let roots: [u64; 2] = [HKLM, HKCU]
+    for r_i in 0u64..2u64 {
+        let opened = try ShlwapiAHost.reg_open_key_w(roots[r_i], main, KEY_QUERY_VALUE)
+        let .Ok(h) = opened else { continue }
+        let q = reg_get_value_w(h, .Some(sub_s.clone()), .Some(val_s.clone()), false)
+        if !is_predefined_hkey(h) { let _ = ShlwapiAHost.reg_close_key(h) }
+        match q {
+            .Ok(rv) => {
+                if (rv.ty == REG_DWORD || rv.ty == REG_BINARY) && rv.data.len() == 4u64 {
+                    return rv.data[0].to_u32()
+                        | (rv.data[1].to_u32() << 8u32)
+                        | (rv.data[2].to_u32() << 16u32)
+                        | (rv.data[3].to_u32() << 24u32)
+                }
+                return 0u32
+            }
+            .Err(_) => return 0u32
+        }
+    }
+    0u32
+}
+
+pub fn sh_restriction_lookup(
+    st: ShlwapiAState,
+    policy: u32,
+    initial: u64,
+    table: u64,
+    cache: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if policy == 0u32 || !accessible_bytes(table, 4u64, false) || !accessible_bytes(cache, 4u64, false) {
+        return 0u32
+    }
+    let table_bytes = guest_alloc_size(st, table) ?? std.u64.MAX
+    let slots = match guest_alloc_size(st, cache) {
+        .Some(b) => b / 4u64
+        .None => std.u64.MAX
+    }
+    for i in 0u64..65536u64 {
+        let entry = wrapping_add_u64(table, i * 24u64)
+        if i * 24u64 + 4u64 > table_bytes || !accessible_bytes(entry, 4u64, false) { return 0u32 }
+        let id = port_guest_mem.GuestMemSys.rd_u32(entry)
+        if id == 0u32 { break }
+        if id != policy { continue }
+        let slot = wrapping_add_u64(cache, i * 4u64)
+        if i >= slots || !accessible_bytes(slot, 4u64, false) { return 0u32 }
+        let prev = port_guest_mem.GuestMemSys.rd_u32(slot)
+        if prev != NO_POLICY { return prev }
+        if (i + 1u64) * 24u64 > table_bytes || !accessible_bytes(entry, 24u64, false) || !accessible_bytes(slot, 4u64, true) {
+            return 0u32
+        }
+        let app = port_guest_mem.GuestMemSys.rd_u64(entry + 8u64)
+        let name = port_guest_mem.GuestMemSys.rd_u64(entry + 16u64)
+        let res = sh_get_restriction(initial, app, name)
+        port_guest_mem.GuestMemSys.wr_u32(slot, res)
+        return res
+    }
+    0u32
+}
+
+pub fn mode_to_create_file_flags(
+    mode: u32,
+    create: i32,
+    desired_access: u64,
+    share_mode: u64,
+    disposition: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(desired_access, 4u64, true)
+        || !accessible_bytes(share_mode, 4u64, true)
+        || !accessible_bytes(disposition, 4u64, true)
+    {
+        return E_POINTER
+    }
+    if (mode & (std.u32.MAX ^ 0x0000_F0FFu32)) != 0u32 { return E_INVALIDARG }
+    let acc_bits = mode & 0xFu32
+    let access: u32 = if acc_bits == STGM_READ {
+        0x8000_0000u32 // GENERIC_READ
+    } else if acc_bits == STGM_WRITE || acc_bits == STGM_READWRITE {
+        0xC000_0000u32 // GENERIC_READ | GENERIC_WRITE
+    } else {
+        return E_INVALIDARG
+    }
+    let sh_bits = mode & 0xF0u32
+    let share: u32 = if sh_bits == 0u32 || sh_bits == STGM_SHARE_DENY_NONE {
+        3u32 // FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else if sh_bits == STGM_SHARE_DENY_READ {
+        2u32 // FILE_SHARE_WRITE
+    } else if sh_bits == STGM_SHARE_DENY_WRITE {
+        1u32 // FILE_SHARE_READ
+    } else if sh_bits == STGM_SHARE_EXCLUSIVE {
+        0u32
+    } else {
+        return E_INVALIDARG
+    }
+    let disp_bits = mode & 0xF000u32
+    let disp: u32 = if disp_bits == 0u32 && create != FALSE {
+        1u32 // CREATE_NEW
+    } else if disp_bits == 0u32 {
+        3u32 // OPEN_EXISTING
+    } else if disp_bits == STGM_CREATE {
+        2u32 // CREATE_ALWAYS
+    } else {
+        return E_INVALIDARG
+    }
+    port_guest_mem.GuestMemSys.wr_u32(desired_access, access)
+    port_guest_mem.GuestMemSys.wr_u32(share_mode, share)
+    port_guest_mem.GuestMemSys.wr_u32(disposition, disp)
+    S_OK
+}
+
+pub fn sh_get_file_info_wrap_w(path: u64, attrs: u32, info: u64, size: u32, flags: u32) -> u32 needs { ShlwapiAHost } {
+    ShlwapiAHost.sh_get_file_info_w(path, attrs, info, size, flags) ?? 0u32
+}
+
+pub fn ver_query_value_wrap_w(data: u64, query: u64, out: u64, len: u64) -> u16 needs { ShlwapiAHost } {
+    ShlwapiAHost.ver_query_value_w(data, query, out, len) ?? 0u16
+}
+
+pub fn delay_load_failure_hook(module_va: u64, proc_va: u64) -> DispatchOutcome needs { ShlwapiAHost } {
+    ShlwapiAHost.raise_delay_load_failure(module_va, proc_va)
+    .RaiseException {
+        code: EXCEPTION_WINE_STUB
+        flags: EXCEPTION_NONCONTINUABLE
+        arg0: module_va
+        arg1: proc_va
+    }
+}

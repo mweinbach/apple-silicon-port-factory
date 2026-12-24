@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi.rs and submodules
+// (Wine 12.0-rc2 dlls/shlwapi/ and dlls/kernelbase/, Copyright 1993-2026
+// the Wine project authors; ReactOS dll/win32/shlwapi/, Copyright 2023-2026
+// Katayama Hirofumi MZ).
+
+/// Win64 ABI dispatch for all `302` local `shlwapi.dll` part A exports and
+/// `62` synthetic COM vtable methods (`IPropertyBag`, `IQueryAssociations`,
+/// `IQuerySource` Vista/XP, `IObjectWithRegistryKey` Vista/XP, `IEnumString`).
+namespace win32_shlwapi_a
+
+/// Return the default synthetic dispatch VA for local export slot `id` (`0..302`).
+pub fn dispatch_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode an export VA relative to `(base, stride)` into local slot `id` (`0..302`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode a synthetic COM vtable method VA relative to `(base, stride)` (`0..62`).
+pub fn com_method_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= COM_VTABLE_BASE_INDEX && idx < (COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) {
+        return .Some((idx - COM_VTABLE_BASE_INDEX).to_u32())
+    }
+    .None
+}
+
+/// True iff `va` falls on an active default local export or COM vtable token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || com_method_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn dispatch_range_0(
+    mut st: ShlwapiAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let _ = st.destroyed
+    let _ = a.rcx
+    match id {
+        0u32 => .Some(.Return(ret_i32(assoc_create(mut st, a.rcx, a.rdx, a.r8)))) // AssocCreate
+        1u32 => .Some(.Return(ret_i32(assoc_get_perceived_type(mut st, a.rcx, a.rdx, a.r8, a.r9)))) // AssocGetPerceivedType
+        2u32 => .Some(.Return(ret_i32(assoc_is_dangerous(mut st, a.rcx)))) // AssocIsDangerous
+        3u32 => .Some(.Return(ret_i32(assoc_query_key_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), false)))) // AssocQueryKeyA
+        4u32 => .Some(.Return(ret_i32(assoc_query_key_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), true)))) // AssocQueryKeyW
+        5u32 => .Some(.Return(ret_i32(assoc_query_string_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), false)))) // AssocQueryStringA
+        6u32 => .Some(.Return(ret_i32(assoc_query_string_by_key_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), false)))) // AssocQueryStringByKeyA
+        7u32 => .Some(.Return(ret_i32(assoc_query_string_by_key_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), true)))) // AssocQueryStringByKeyW
+        8u32 => .Some(.Return(ret_i32(assoc_query_string_fn(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), true)))) // AssocQueryStringW
+        9u32 => .Some(.Return(ret_i32(clsid_from_progid_wrap(a.rcx, a.rdx)))) // CLSIDFromProgIDWrap
+        10u32 => .Some(.Return(ret_i32(clsid_from_string_wrap(a.rcx, a.rdx)))) // CLSIDFromStringWrap
+        11u32 => .Some(.Return(ret_i32(chr_cmp_ia(a.u16(0u64), a.u16(1u64))))) // ChrCmpIA
+        12u32 => .Some(.Return(ret_i32(chr_cmp_iw(a.u16(0u64), a.u16(1u64))))) // ChrCmpIW
+        13u32 => .Some(.Return(ret_u32(color_adjust_luma(a.u32(0u64), a.i32(1u64), a.i32(2u64))))) // ColorAdjustLuma
+        14u32 => .Some(delay_load_failure_hook(a.rcx, a.rdx)) // DelayLoadFailureHook
+        15u32 => .Some(.Return(ret_i32(guid_from_string_a(a.rcx, a.rdx)))) // GUIDFromStringA
+        16u32 => .Some(.Return(ret_i32(guid_from_string_w(a.rcx, a.rdx)))) // GUIDFromStringW
+        17u32 => .Some(.Return(ret_i32(get_accept_languages_a(a.rcx, a.rdx)))) // GetAcceptLanguagesA
+        18u32 => .Some(.Return(ret_i32(get_accept_languages_w(a.rcx, a.rdx)))) // GetAcceptLanguagesW
+        19u32 => .Some(.Return(ret_i32(hash_data(a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))) // HashData
+        20u32 => .Some(.Return(ret_i32(str_is_intl_equal_a(a.i32(0u64), a.rdx, a.r8, a.i32(3u64))))) // IntlStrEqWorkerA
+        21u32 => .Some(.Return(ret_i32(str_is_intl_equal_w(a.i32(0u64), a.rdx, a.r8, a.i32(3u64))))) // IntlStrEqWorkerW
+        22u32 => .Some(.Return(ret_i32(is_char_space_a(a.u8(0u64))))) // IsCharSpaceA
+        23u32 => .Some(.Return(ret_i32(is_char_space_w(a.u16(0u64))))) // IsCharSpaceW
+        24u32 => .Some(.Return(ret_i32(parse_url_a(a.rcx, a.rdx)))) // ParseURLA
+        25u32 => .Some(.Return(ret_i32(parse_url_w(a.rcx, a.rdx)))) // ParseURLW
+        26u32 => .Some(.Return(ret_i32(path_add_extension_a(a.rcx, a.rdx)))) // PathAddExtensionA
+        27u32 => .Some(.Return(path_build_root_a(a.rcx, a.i32(1u64)))) // PathBuildRootA
+        28u32 => .Some(.Return(ret_i32(path_common_prefix_a(a.rcx, a.rdx, a.r8)))) // PathCommonPrefixA
+        29u32 => .Some(.Return(ret_i32(path_common_prefix_w(a.rcx, a.rdx, a.r8)))) // PathCommonPrefixW
+        30u32 => .Some(.Return(ret_i32(path_compact_path_ex_a(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))))) // PathCompactPathExA
+        31u32 => .Some(.Return(ret_i32(path_compact_path_ex_w(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))))) // PathCompactPathExW
+        32u32 => .Some(.Return(ret_i32(path_create_from_url_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // PathCreateFromUrlA
+        33u32 => .Some(.Return(ret_i32(path_create_from_url_alloc(mut st, a.rcx, a.rdx, a.u32(2u64))))) // PathCreateFromUrlAlloc
+        34u32 => .Some(.Return(ret_i32(path_create_from_url_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // PathCreateFromUrlW
+        35u32 => .Some(.Return(ret_i32(path_file_exists_and_attrs_a(a.rcx, a.rdx)))) // PathFileExistsAndAttributesA
+        36u32 => .Some(.Return(ret_i32(path_file_exists_and_attrs_w(a.rcx, a.rdx)))) // PathFileExistsAndAttributesW
+        37u32 => .Some(.Return(ret_i32(path_file_exists_def_ext_a(a.rcx, a.u32(1u64))))) // PathFileExistsDefExtA
+        38u32 => .Some(.Return(ret_i32(path_file_exists_def_ext_w(a.rcx, a.u32(1u64))))) // PathFileExistsDefExtW
+        39u32 => .Some(.Return(path_find_next_component_a(a.rcx))) // PathFindNextComponentA
+        40u32 => .Some(.Return(path_find_next_component_w(a.rcx))) // PathFindNextComponentW
+        41u32 => .Some(.Return(ret_i32(path_find_on_path_ex_a(st, a.rcx, a.rdx, 0u32)))) // PathFindOnPathA
+        42u32 => .Some(.Return(ret_i32(path_find_on_path_ex_a(st, a.rcx, a.rdx, a.u32(2u64))))) // PathFindOnPathExA
+        43u32 => .Some(.Return(ret_i32(path_find_on_path_ex_w(st, a.rcx, a.rdx, a.u32(2u64))))) // PathFindOnPathExW
+        44u32 => .Some(.Return(ret_i32(path_find_on_path_ex_w(st, a.rcx, a.rdx, 0u32)))) // PathFindOnPathW
+        45u32 => .Some(.Return(path_find_suffix_array_a(a.rcx, a.rdx, a.i32(2u64)))) // PathFindSuffixArrayA
+        46u32 => .Some(.Return(path_find_suffix_array_w(a.rcx, a.rdx, a.i32(2u64)))) // PathFindSuffixArrayW
+        47u32 => .Some(.Return(path_get_args_a(a.rcx))) // PathGetArgsA
+        48u32 => .Some(.Return(path_get_args_w(a.rcx))) // PathGetArgsW
+        49u32 => .Some(.Return(ret_u32(path_get_char_type_a(a.u8(0u64))))) // PathGetCharTypeA
+        50u32 => .Some(.Return(ret_u32(path_get_char_type_w(a.u16(0u64))))) // PathGetCharTypeW
+        51u32 => .Some(.Return(ret_i32(path_get_drive_number_a(a.rcx)))) // PathGetDriveNumberA
+        52u32 => .Some(.Return(ret_i32(path_is_content_type_a(a.rcx, a.rdx)))) // PathIsContentTypeA
+        53u32 => .Some(.Return(ret_i32(path_is_content_type_w(a.rcx, a.rdx)))) // PathIsContentTypeW
+        54u32 => .Some(.Return(ret_i32(path_is_directory_empty_a(a.rcx)))) // PathIsDirectoryEmptyA
+        55u32 => .Some(.Return(ret_i32(path_is_directory_empty_w(a.rcx)))) // PathIsDirectoryEmptyW
+        56u32 => .Some(.Return(ret_i32(path_is_file_spec_a(a.rcx)))) // PathIsFileSpecA
+        57u32 => .Some(.Return(ret_i32(path_is_file_spec_w(a.rcx)))) // PathIsFileSpecW
+        58u32 => .Some(.Return(ret_i32(path_is_lfn_file_spec_a(a.rcx)))) // PathIsLFNFileSpecA
+        59u32 => .Some(.Return(ret_i32(path_is_lfn_file_spec_w(a.rcx)))) // PathIsLFNFileSpecW
+        60u32 => .Some(.Return(ret_i32(path_is_network_path_a(a.rcx)))) // PathIsNetworkPathA
+        61u32 => .Some(.Return(ret_i32(path_is_network_path_w(a.rcx)))) // PathIsNetworkPathW
+        62u32 => .Some(.Return(ret_i32(path_is_prefix_a(a.rcx, a.rdx)))) // PathIsPrefixA
+        63u32 => .Some(.Return(ret_i32(path_is_prefix_w(a.rcx, a.rdx)))) // PathIsPrefixW
+        64u32 => .Some(.Return(ret_i32(path_is_root_a(a.rcx)))) // PathIsRootA
+        65u32 => .Some(.Return(ret_i32(path_is_root_w(a.rcx)))) // PathIsRootW
+        66u32 => .Some(.Return(ret_i32(path_is_same_root_a(a.rcx, a.rdx)))) // PathIsSameRootA
+        67u32 => .Some(.Return(ret_i32(path_is_same_root_w(a.rcx, a.rdx)))) // PathIsSameRootW
+        68u32 => .Some(.Return(ret_i32(path_is_system_folder_a(a.rcx, a.u32(1u64))))) // PathIsSystemFolderA
+        69u32 => .Some(.Return(ret_i32(path_is_system_folder_w(a.rcx, a.u32(1u64))))) // PathIsSystemFolderW
+        70u32 => .Some(.Return(ret_i32(path_is_unc_a(a.rcx)))) // PathIsUNCA
+        71u32 => .Some(.Return(ret_i32(path_is_unc_server_a(a.rcx)))) // PathIsUNCServerA
+        72u32 => .Some(.Return(ret_i32(path_is_unc_server_share_a(a.rcx)))) // PathIsUNCServerShareA
+        73u32 => .Some(.Return(ret_i32(path_is_unc_server_share_w(a.rcx)))) // PathIsUNCServerShareW
+        74u32 => .Some(.Return(ret_i32(path_is_unc_server_w(a.rcx)))) // PathIsUNCServerW
+        75u32 => .Some(.Return(ret_i32(path_is_unc_w(a.rcx)))) // PathIsUNCW
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_1(
+    mut st: ShlwapiAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let _ = st.destroyed
+    let _ = a.rcx
+    match id {
+        76u32 => .Some(.Return(ret_i32(url_is_a(a.rcx, 0u32)))) // PathIsURLA
+        77u32 => .Some(.Return(ret_i32(url_is_w(a.rcx, 0u32)))) // PathIsURLW
+        78u32 => .Some(.Return(ret_i32(path_is_valid_char_a(a.u8(0u64), a.u32(1u64))))) // PathIsValidCharA
+        79u32 => .Some(.Return(ret_i32(path_is_valid_char_w(a.u16(0u64), a.u32(1u64))))) // PathIsValidCharW
+        80u32 => .Some(.Return(ret_i32(path_make_pretty_a(a.rcx)))) // PathMakePrettyA
+        81u32 => .Some(.Return(ret_i32(path_make_pretty_w(a.rcx)))) // PathMakePrettyW
+        82u32 => .Some(.Return(ret_i32(path_make_system_folder_a(a.rcx)))) // PathMakeSystemFolderA
+        83u32 => .Some(.Return(ret_i32(path_make_system_folder_w(a.rcx)))) // PathMakeSystemFolderW
+        84u32 => .Some(.Return(ret_i32(path_match_spec_a(a.rcx, a.rdx)))) // PathMatchSpecA
+        85u32 => .Some(.Return(ret_i32(path_match_spec_ex_a(a.rcx, a.rdx, a.u32(2u64))))) // PathMatchSpecExA
+        86u32 => .Some(.Return(ret_i32(path_match_spec_ex_w(a.rcx, a.rdx, a.u32(2u64))))) // PathMatchSpecExW
+        87u32 => .Some(.Return(ret_i32(path_match_spec_w(a.rcx, a.rdx)))) // PathMatchSpecW
+        88u32 => .Some(.Return(ret_i32(path_parse_icon_location_a(a.rcx)))) // PathParseIconLocationA
+        89u32 => .Some(.Return(ret_i32(path_parse_icon_location_w(a.rcx)))) // PathParseIconLocationW
+        90u32 => { // PathQuoteSpacesA
+            path_quote_spaces_a(a.rcx)
+            .Some(.Return(0u64))
+        }
+        91u32 => { // PathQuoteSpacesW
+            path_quote_spaces_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        92u32 => .Some(.Return(ret_i32(path_relative_path_to_a(a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64))))) // PathRelativePathToA
+        93u32 => .Some(.Return(ret_i32(path_relative_path_to_w(a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64))))) // PathRelativePathToW
+        94u32 => { // PathRemoveArgsA
+            path_remove_args_a(a.rcx)
+            .Some(.Return(0u64))
+        }
+        95u32 => { // PathRemoveArgsW
+            path_remove_args_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        96u32 => { // PathRemoveBlanksA
+            path_remove_blanks_a(a.rcx)
+            .Some(.Return(0u64))
+        }
+        97u32 => { // PathRemoveBlanksW
+            path_remove_blanks_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        98u32 => .Some(.Return(ret_i32(path_rename_extension_a(a.rcx, a.rdx)))) // PathRenameExtensionA
+        99u32 => .Some(.Return(ret_i32(path_search_and_qualify_a(a.rcx, a.rdx, a.u32(2u64))))) // PathSearchAndQualifyA
+        100u32 => .Some(.Return(ret_i32(path_search_and_qualify_w(a.rcx, a.rdx, a.u32(2u64))))) // PathSearchAndQualifyW
+        101u32 => .Some(.Return(path_skip_leading_slashes_a(a.rcx))) // PathSkipLeadingSlashesA
+        102u32 => .Some(.Return(path_skip_root_a(a.rcx))) // PathSkipRootA
+        103u32 => .Some(.Return(path_skip_root_w(a.rcx))) // PathSkipRootW
+        104u32 => .Some(.Return(ret_i32(path_strip_to_root_a(a.rcx)))) // PathStripToRootA
+        105u32 => .Some(.Return(ret_i32(path_strip_to_root_w(a.rcx)))) // PathStripToRootW
+        106u32 => .Some(.Return(ret_i32(path_unexpand_env_strings_a(a.rcx, a.rdx, a.u32(2u64))))) // PathUnExpandEnvStringsA
+        107u32 => .Some(.Return(ret_i32(path_unexpand_env_strings_w(a.rcx, a.rdx, a.u32(2u64))))) // PathUnExpandEnvStringsW
+        108u32 => { // PathUndecorateA
+            path_undecorate_a(a.rcx)
+            .Some(.Return(0u64))
+        }
+        109u32 => { // PathUndecorateW
+            path_undecorate_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        110u32 => .Some(.Return(ret_i32(path_unmake_system_folder_a(a.rcx)))) // PathUnmakeSystemFolderA
+        111u32 => .Some(.Return(ret_i32(path_unmake_system_folder_w(a.rcx)))) // PathUnmakeSystemFolderW
+        112u32 => { // PathUnquoteSpacesA
+            path_unquote_spaces_a(a.rcx)
+            .Some(.Return(0u64))
+        }
+        113u32 => { // PathUnquoteSpacesW
+            path_unquote_spaces_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        114u32 => .Some(.Return(ret_i32(sh_format_date_time_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // SHFormatDateTimeA
+        115u32 => .Some(.Return(ret_i32(sh_format_date_time_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // SHFormatDateTimeW
+        116u32 => .Some(.Return(ret_i32(sh_get_view_state_property_bag(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))) // SHGetViewStatePropertyBag
+        117u32 => .Some(.Return(ret_i32(sh_load_indirect_string(a.rcx, a.rdx, a.u32(2u64), a.r9)))) // SHLoadIndirectString
+        118u32 => .Some(.Return(ret_u32(sh_reg_close_us_key(mut st, a.rcx)))) // SHRegCloseUSKey
+        119u32 => .Some(.Return(ret_u32(sh_reg_create_us_key_a(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64))))) // SHRegCreateUSKeyA
+        120u32 => .Some(.Return(ret_u32(sh_reg_create_us_key_w(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64))))) // SHRegCreateUSKeyW
+        121u32 => .Some(.Return(ret_u32(sh_reg_delete_empty_us_key(mut st, a.rcx, a.rdx, false, a.u32(2u64))))) // SHRegDeleteEmptyUSKeyA
+        122u32 => .Some(.Return(ret_u32(sh_reg_delete_empty_us_key(mut st, a.rcx, a.rdx, true, a.u32(2u64))))) // SHRegDeleteEmptyUSKeyW
+        123u32 => .Some(.Return(ret_u32(sh_reg_delete_us_value(mut st, a.rcx, a.rdx, false, a.u32(2u64))))) // SHRegDeleteUSValueA
+        124u32 => .Some(.Return(ret_u32(sh_reg_delete_us_value(mut st, a.rcx, a.rdx, true, a.u32(2u64))))) // SHRegDeleteUSValueW
+        125u32 => .Some(.Return(ret_u32(sh_reg_enum_us_key(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), false)))) // SHRegEnumUSKeyA
+        126u32 => .Some(.Return(ret_u32(sh_reg_enum_us_key(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64), true)))) // SHRegEnumUSKeyW
+        127u32 => .Some(.Return(ret_u32(sh_reg_enum_us_value(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), false)))) // SHRegEnumUSValueA
+        128u32 => .Some(.Return(ret_u32(sh_reg_enum_us_value(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), true)))) // SHRegEnumUSValueW
+        129u32 => .Some(.Return(ret_i32(sh_reg_get_bool_us_value(mut st, a.rcx, a.rdx, false, a.i32(2u64), a.i32(3u64))))) // SHRegGetBoolUSValueA
+        130u32 => .Some(.Return(ret_i32(sh_reg_get_bool_us_value(mut st, a.rcx, a.rdx, true, a.i32(2u64), a.i32(3u64))))) // SHRegGetBoolUSValueW
+        131u32 => .Some(.Return(ret_i32(sh_reg_get_clsid_key(a.rcx, a.rdx, false, a.i32(2u64), a.i32(3u64), a.arg(4u64))))) // SHRegGetCLSIDKeyA
+        132u32 => .Some(.Return(ret_i32(sh_reg_get_clsid_key(a.rcx, a.rdx, true, a.i32(2u64), a.i32(3u64), a.arg(4u64))))) // SHRegGetCLSIDKeyW
+        133u32 => .Some(.Return(ret_u32(sh_reg_get_us_value_a(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64), a.u32(7u64))))) // SHRegGetUSValueA
+        134u32 => .Some(.Return(ret_u32(sh_reg_get_us_value_w(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64), a.u32(7u64))))) // SHRegGetUSValueW
+        135u32 => .Some(.Return(ret_u32(sh_reg_open_us_key_a(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.i32(4u64))))) // SHRegOpenUSKeyA
+        136u32 => .Some(.Return(ret_u32(sh_reg_open_us_key_w(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.i32(4u64))))) // SHRegOpenUSKeyW
+        137u32 => .Some(.Return(ret_u32(sh_reg_query_info_us_key(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64))))) // SHRegQueryInfoUSKeyA
+        138u32 => .Some(.Return(ret_u32(sh_reg_query_info_us_key(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64))))) // SHRegQueryInfoUSKeyW
+        139u32 => .Some(.Return(ret_u32(sh_reg_query_us_value(mut st, a.rcx, a.rdx, false, a.r8, a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64), a.u32(7u64))))) // SHRegQueryUSValueA
+        140u32 => .Some(.Return(ret_u32(sh_reg_query_us_value(mut st, a.rcx, a.rdx, true, a.r8, a.r9, a.arg(4u64), a.i32(5u64), a.arg(6u64), a.u32(7u64))))) // SHRegQueryUSValueW
+        141u32 => .Some(.Return(ret_u32(sh_reg_set_us_value(mut st, a.rcx, a.rdx, false, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64))))) // SHRegSetUSValueA
+        142u32 => .Some(.Return(ret_u32(sh_reg_set_us_value(mut st, a.rcx, a.rdx, true, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64))))) // SHRegSetUSValueW
+        143u32 => .Some(.Return(ret_u32(sh_reg_write_us_value(mut st, a.rcx, a.rdx, false, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64))))) // SHRegWriteUSValueA
+        144u32 => .Some(.Return(ret_u32(sh_reg_write_us_value(mut st, a.rcx, a.rdx, true, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64))))) // SHRegWriteUSValueW
+        145u32 => .Some(.Return(ret_i32(sh_string_from_guid_a(a.rcx, a.rdx, a.i32(2u64))))) // SHStringFromGUIDA
+        146u32 => .Some(.Return(ret_i32(sh_string_from_guid_w(a.rcx, a.rdx, a.i32(2u64))))) // SHStringFromGUIDW
+        147u32 => .Some(.Return(ret_u8(sh_strip_mneumonic_a(a.rcx)))) // SHStripMneumonicA
+        148u32 => .Some(.Return(ret_u16(sh_strip_mneumonic_w(a.rcx)))) // SHStripMneumonicW
+        149u32 => .Some(.Return(ret_u32(sh_truncate_string(a.rcx, a.u32(1u64))))) // SHTruncateString
+        150u32 => .Some(.Return(ret_i32(str_cspn_a(a.rcx, a.rdx)))) // StrCSpnA
+        151u32 => .Some(.Return(ret_i32(str_cspn_ia(a.rcx, a.rdx)))) // StrCSpnIA
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_2(
+    mut st: ShlwapiAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let _ = st.destroyed
+    let _ = a.rcx
+    match id {
+        152u32 => .Some(.Return(ret_i32(str_cspn_iw(a.rcx, a.rdx)))) // StrCSpnIW
+        153u32 => .Some(.Return(ret_i32(str_cspn_w(a.rcx, a.rdx)))) // StrCSpnW
+        154u32 => .Some(.Return(str_cat_buff_a(a.rcx, a.rdx, a.i32(2u64)))) // StrCatBuffA
+        155u32 => .Some(.Return(str_cat_buff_w(a.rcx, a.rdx, a.i32(2u64)))) // StrCatBuffW
+        156u32 => .Some(.Return(ret_u32(str_cat_chain_w(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))) // StrCatChainW
+        157u32 => .Some(.Return(str_cat_w(a.rcx, a.rdx))) // StrCatW
+        158u32 => .Some(.Return(str_chr_a(a.rcx, a.u16(1u64)))) // StrChrA
+        159u32 => .Some(.Return(str_chr_ia(a.rcx, a.u16(1u64)))) // StrChrIA
+        160u32 => .Some(.Return(str_chr_iw(a.rcx, a.u16(1u64)))) // StrChrIW
+        161u32 => .Some(.Return(str_chr_nw(a.rcx, a.u16(1u64), a.u32(2u64)))) // StrChrNW
+        162u32 => .Some(.Return(str_chr_w(a.rcx, a.u16(1u64)))) // StrChrW
+        163u32 => .Some(.Return(ret_i32(str_cmp_ca(a.rcx, a.rdx)))) // StrCmpCA
+        164u32 => .Some(.Return(ret_i32(str_cmp_w(a.rcx, a.rdx)))) // StrCmpCW
+        165u32 => .Some(.Return(ret_i32(str_cmp_ica(a.rcx, a.rdx)))) // StrCmpICA
+        166u32 => .Some(.Return(ret_i32(str_cmp_icw(a.rcx, a.rdx)))) // StrCmpICW
+        167u32 => .Some(.Return(ret_i32(str_cmp_logical_w(a.rcx, a.rdx)))) // StrCmpLogicalW
+        168u32 => .Some(.Return(ret_i32(str_cmp_na(a.rcx, a.rdx, a.i32(2u64))))) // StrCmpNA
+        169u32 => .Some(.Return(ret_i32(str_cmp_na(a.rcx, a.rdx, a.i32(2u64))))) // StrCmpNCA
+        170u32 => .Some(.Return(ret_i32(str_cmp_nw(a.rcx, a.rdx, a.i32(2u64))))) // StrCmpNCW
+        171u32 => .Some(.Return(ret_i32(str_cmp_nica(a.rcx, a.rdx, a.u32(2u64))))) // StrCmpNICA
+        172u32 => .Some(.Return(ret_i32(str_cmp_nicw(a.rcx, a.rdx, a.u32(2u64))))) // StrCmpNICW
+        173u32 => .Some(.Return(ret_i32(str_cmp_nw(a.rcx, a.rdx, a.i32(2u64))))) // StrCmpNW
+        174u32 => .Some(.Return(ret_i32(str_cmp_w(a.rcx, a.rdx)))) // StrCmpW
+        175u32 => .Some(.Return(str_cpy_nw(a.rcx, a.rdx, a.i32(2u64)))) // StrCpyNW
+        176u32 => .Some(.Return(str_cpy_nxa(a.rcx, a.rdx, a.i32(2u64)))) // StrCpyNXA
+        177u32 => .Some(.Return(str_cpy_nxw(a.rcx, a.rdx, a.i32(2u64)))) // StrCpyNXW
+        178u32 => .Some(.Return(str_cpy_w(a.rcx, a.rdx))) // StrCpyW
+        179u32 => .Some(.Return(str_dup_a(mut st, a.rcx))) // StrDupA
+        180u32 => .Some(.Return(str_dup_w(mut st, a.rcx))) // StrDupW
+        181u32 => .Some(.Return(ret_i32(str_is_intl_equal_a(a.i32(0u64), a.rdx, a.r8, a.i32(3u64))))) // StrIsIntlEqualA
+        182u32 => .Some(.Return(ret_i32(str_is_intl_equal_w(a.i32(0u64), a.rdx, a.r8, a.i32(3u64))))) // StrIsIntlEqualW
+        183u32 => .Some(.Return(str_ncat_a(a.rcx, a.rdx, a.i32(2u64)))) // StrNCatA
+        184u32 => .Some(.Return(str_ncat_w(a.rcx, a.rdx, a.i32(2u64)))) // StrNCatW
+        185u32 => .Some(.Return(str_pbrk_a(a.rcx, a.rdx))) // StrPBrkA
+        186u32 => .Some(.Return(str_pbrk_w(a.rcx, a.rdx))) // StrPBrkW
+        187u32 => .Some(.Return(str_rchr_a(a.rcx, a.rdx, a.u16(2u64)))) // StrRChrA
+        188u32 => .Some(.Return(str_rchr_ia(a.rcx, a.rdx, a.u16(2u64)))) // StrRChrIA
+        189u32 => .Some(.Return(str_rchr_iw(a.rcx, a.rdx, a.u16(2u64)))) // StrRChrIW
+        190u32 => .Some(.Return(str_rchr_w(a.rcx, a.rdx, a.u16(2u64)))) // StrRChrW
+        191u32 => .Some(.Return(str_rstr_ia(a.rcx, a.rdx, a.r8))) // StrRStrIA
+        192u32 => .Some(.Return(str_rstr_iw(a.rcx, a.rdx, a.r8))) // StrRStrIW
+        193u32 => .Some(.Return(ret_i32(str_ret_to_bstr(mut st, a.rcx, a.rdx, a.r8)))) // StrRetToBSTR
+        194u32 => .Some(.Return(ret_i32(str_ret_to_buf_a(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))) // StrRetToBufA
+        195u32 => .Some(.Return(ret_i32(str_ret_to_buf_w(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))) // StrRetToBufW
+        196u32 => .Some(.Return(ret_i32(str_ret_to_str_a(mut st, a.rcx, a.rdx, a.r8)))) // StrRetToStrA
+        197u32 => .Some(.Return(ret_i32(str_ret_to_str_w(mut st, a.rcx, a.rdx, a.r8)))) // StrRetToStrW
+        198u32 => .Some(.Return(ret_i32(str_spn_a(a.rcx, a.rdx)))) // StrSpnA
+        199u32 => .Some(.Return(ret_i32(str_spn_w(a.rcx, a.rdx)))) // StrSpnW
+        200u32 => .Some(.Return(str_str_niw(a.rcx, a.rdx, a.u32(2u64)))) // StrStrNIW
+        201u32 => .Some(.Return(str_str_nw(a.rcx, a.rdx, a.u32(2u64)))) // StrStrNW
+        202u32 => .Some(.Return(ret_i32(str_to_int64_ex_a(a.rcx, a.u32(1u64), a.r8)))) // StrToInt64ExA
+        203u32 => .Some(.Return(ret_i32(str_to_int64_ex_w(a.rcx, a.u32(1u64), a.r8)))) // StrToInt64ExW
+        204u32 => .Some(.Return(ret_i32(str_to_int_a(a.rcx)))) // StrToIntA
+        205u32 => .Some(.Return(ret_i32(str_to_int_ex_a(a.rcx, a.u32(1u64), a.r8)))) // StrToIntExA
+        206u32 => .Some(.Return(ret_i32(str_to_int_ex_w(a.rcx, a.u32(1u64), a.r8)))) // StrToIntExW
+        207u32 => .Some(.Return(ret_i32(str_to_int_w(a.rcx)))) // StrToIntW
+        208u32 => .Some(.Return(ret_i32(str_trim_a(a.rcx, a.rdx)))) // StrTrimA
+        209u32 => .Some(.Return(ret_i32(str_trim_w(a.rcx, a.rdx)))) // StrTrimW
+        210u32 => .Some(.Return(ret_i32(url_apply_scheme_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlApplySchemeA
+        211u32 => .Some(.Return(ret_i32(url_apply_scheme_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlApplySchemeW
+        212u32 => .Some(.Return(ret_i32(url_canonicalize_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlCanonicalizeA
+        213u32 => .Some(.Return(ret_i32(url_canonicalize_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlCanonicalizeW
+        214u32 => .Some(.Return(ret_i32(url_combine_a(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64))))) // UrlCombineA
+        215u32 => .Some(.Return(ret_i32(url_combine_w(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64))))) // UrlCombineW
+        216u32 => .Some(.Return(ret_i32(url_compare_a(a.rcx, a.rdx, a.i32(2u64))))) // UrlCompareA
+        217u32 => .Some(.Return(ret_i32(url_compare_w(a.rcx, a.rdx, a.i32(2u64))))) // UrlCompareW
+        218u32 => .Some(.Return(ret_i32(url_create_from_path_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlCreateFromPathA
+        219u32 => .Some(.Return(ret_i32(url_create_from_path_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlCreateFromPathW
+        220u32 => .Some(.Return(ret_i32(url_escape_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlEscapeA
+        221u32 => .Some(.Return(ret_i32(url_escape_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlEscapeW
+        222u32 => .Some(.Return(ret_i32(url_fixup_w(a.rcx, a.rdx, a.u32(2u64))))) // UrlFixupW
+        223u32 => .Some(.Return(url_get_location_a(a.rcx))) // UrlGetLocationA
+        224u32 => .Some(.Return(url_get_location_w(a.rcx))) // UrlGetLocationW
+        225u32 => .Some(.Return(ret_i32(url_get_part_a(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64))))) // UrlGetPartA
+        226u32 => .Some(.Return(ret_i32(url_get_part_w(a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64))))) // UrlGetPartW
+        227u32 => .Some(.Return(ret_i32(url_hash_a(a.rcx, a.rdx, a.u32(2u64))))) // UrlHashA
+        _ => .None
+    }
+}
+
+priv fn dispatch_range_3(
+    mut st: ShlwapiAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let _ = st.destroyed
+    let _ = a.rcx
+    match id {
+        228u32 => .Some(.Return(ret_i32(url_hash_w(a.rcx, a.rdx, a.u32(2u64))))) // UrlHashW
+        229u32 => .Some(.Return(ret_i32(url_is_a(a.rcx, a.u32(1u64))))) // UrlIsA
+        230u32 => .Some(.Return(ret_i32(url_is_a(a.rcx, 2u32)))) // UrlIsNoHistoryA
+        231u32 => .Some(.Return(ret_i32(url_is_w(a.rcx, 2u32)))) // UrlIsNoHistoryW
+        232u32 => .Some(.Return(ret_i32(url_is_a(a.rcx, 1u32)))) // UrlIsOpaqueA
+        233u32 => .Some(.Return(ret_i32(url_is_w(a.rcx, 1u32)))) // UrlIsOpaqueW
+        234u32 => .Some(.Return(ret_i32(url_is_w(a.rcx, a.u32(1u64))))) // UrlIsW
+        235u32 => .Some(.Return(ret_i32(url_unescape_a(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlUnescapeA
+        236u32 => .Some(.Return(ret_i32(url_unescape_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // UrlUnescapeW
+        237u32 => .Some(.Return(ret_i32(wnsprintf_a(mut st, a)))) // wnsprintfA
+        238u32 => .Some(.Return(ret_i32(wnsprintf_w(mut st, a)))) // wnsprintfW
+        239u32 => .Some(.Return(ret_i32(wvnsprintf_a(a.rcx, a.i32(1u64), a.r8, a.r9)))) // wvnsprintfA
+        240u32 => .Some(.Return(ret_i32(wvnsprintf_w(a.rcx, a.i32(1u64), a.r8, a.r9)))) // wvnsprintfW
+        241u32 => .Some(.Return(ret_i32(get_string_type_3_ex_w(a.rcx, a.i32(1u64), a.r8)))) // #35
+        242u32 => .Some(.Return(ret_i32(sh_about_info_a(a.rcx, a.u32(1u64))))) // #160
+        243u32 => .Some(.Return(ret_i32(sh_about_info_w(a.rcx, a.u32(1u64))))) // #161
+        244u32 => .Some(.Return(ret_i32(sh_is_expandable_folder(mut st, a.rcx, a.rdx)))) // #195
+        245u32 => .Some(.Return(ret_i32(sh_verb_exists_na(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))) // #196
+        246u32 => .Some(.Return(ret_u32(sh_ansi_to_unicode_cp(a.u32(0u64), a.rdx, a.r8, a.i32(3u64))))) // #216
+        247u32 => .Some(.Return(ret_u32(sh_unicode_to_ansi_cp(a.u32(0u64), a.rdx, a.r8, a.i32(3u64))))) // #218
+        248u32 => .Some(.Return(ret_i32(zone_check_path_a(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))) // #226
+        249u32 => .Some(.Return(ret_i32(zone_check_path_w(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))) // #227
+        250u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_a(mut st, a.rcx, 0u64, 0u32, 0u64, 0u32, a.u32(1u64), a.u32(2u64), a.r9, 0u64)))) // #228
+        251u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_w(mut st, a.rcx, 0u64, 0u32, 0u64, 0u32, a.u32(1u64), a.u32(2u64), a.r9, 0u64)))) // #229
+        252u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_a(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64), 0u64)))) // #230
+        253u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_w(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64), 0u64)))) // #231
+        254u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_a(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64))))) // #232
+        255u32 => .Some(.Return(ret_i32(zone_check_url_ex_cache_w(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.u32(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64))))) // #233
+        256u32 => .Some(.Return(ret_i32(zone_check_host_ex(mut st, a.rcx, 0u64, 0u32, 0u64, 0u32, a.rdx, a.u32(2u64))))) // #234
+        257u32 => .Some(.Return(ret_i32(zone_check_host_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.u32(6u64))))) // #235
+        258u32 => .Some(.Return(sh_pin_dll_of_clsid(a.rcx))) // #236
+        259u32 => .Some(.Return(ret_u32(sh_restriction_lookup(st, a.u32(0u64), a.rdx, a.r8, a.r9)))) // #266
+        260u32 => .Some(.Return(ret_u32(sh_get_restriction(a.rcx, a.rdx, a.r8)))) // #271
+        261u32 => .Some(.Return(ret_u32(sh_get_file_info_wrap_w(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.u32(4u64))))) // #313
+        262u32 => .Some(.Return(ret_i32(ishellfolder_get_display_name_of(a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64))))) // #316
+        263u32 => .Some(.Return(ret_i32(ishellfolder_parse_display_name(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))))) // #317
+        264u32 => .Some(.Return(ret_i32(reg_mime_for_ext_a(a.rcx, a.rdx)))) // #320
+        265u32 => .Some(.Return(ret_i32(reg_mime_for_ext_w(a.rcx, a.rdx)))) // #321
+        266u32 => .Some(.Return(ret_i32(unreg_mime_for_ext_a(a.rcx)))) // #322
+        267u32 => .Some(.Return(ret_i32(unreg_mime_for_ext_w(a.rcx)))) // #323
+        268u32 => .Some(.Return(ret_i32(reg_ext_for_mime_a(a.rcx, a.rdx)))) // #324
+        269u32 => .Some(.Return(ret_i32(reg_ext_for_mime_w(a.rcx, a.rdx)))) // #325
+        270u32 => .Some(.Return(ret_i32(unreg_ext_for_mime_a(a.rcx)))) // #326
+        271u32 => .Some(.Return(ret_i32(unreg_ext_for_mime_w(a.rcx)))) // #327
+        272u32 => .Some(.Return(ret_i32(get_mime_type_sub_key_a(a.rcx, a.rdx, a.u32(2u64))))) // #328
+        273u32 => .Some(.Return(ret_i32(get_mime_type_sub_key_w(a.rcx, a.rdx, a.u32(2u64))))) // #329
+        274u32 => .Some(.Return(ret_i32(mime_get_extension_a(a.rcx, a.rdx, a.i32(2u64))))) // #330
+        275u32 => .Some(.Return(ret_i32(mime_get_extension_w(a.rcx, a.rdx, a.i32(2u64))))) // #331
+        276u32 => .Some(.Return(ret_i32(sh_get_file_description_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))) // #348
+        277u32 => .Some(.Return(ret_i32(sh_get_file_description_a(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))) // #349
+        278u32 => .Some(.Return(ret_u16(ver_query_value_wrap_w(a.rcx, a.rdx, a.r8, a.r9)))) // #352
+        279u32 => .Some(.Return(ret_i32(does_string_round_trip_a(a.rcx, a.rdx, a.i32(2u64))))) // #364
+        280u32 => .Some(.Return(ret_i32(does_string_round_trip_w(a.rcx, a.rdx, a.i32(2u64))))) // #365
+        281u32 => .Some(.Return(ret_i32(assoc_copy_verbs(a.rcx, a.rdx)))) // #381
+        282u32 => .Some(.Return(ret_i32(ml_build_res_url_a(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64))))) // #405
+        283u32 => .Some(.Return(ret_i32(ml_build_res_url_w(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.u32(5u64))))) // #406
+        284u32 => .Some(.Return(ret_i32(assoc_make_shell(a.rcx, a.rdx, a.r8, a.r9)))) // #408
+        285u32 => .Some(.Return(ret_u32(sh_get_machine_info(a.u32(0u64))))) // #413
+        286u32 => .Some(.Return(ret_i32(sh_load_reg_ui_string_w(a.rcx, a.rdx, a.r8, a.u32(3u64))))) // #439
+        287u32 => .Some(.Return(ret_i32(sh_get_web_folder_file_path_a(a.rcx, a.rdx, a.u32(2u64))))) // #440
+        288u32 => .Some(.Return(ret_i32(sh_get_web_folder_file_path_w(a.rcx, a.rdx, a.u32(2u64))))) // #441
+        289u32 => { // #448
+            fix_slashes_and_colon_w(a.rcx)
+            .Some(.Return(0u64))
+        }
+        290u32 => .Some(.Return(ret_u32(sh_get_app_compat_flags(mut st, a.u32(0u64))))) // #461
+        291u32 => .Some(.Return(ret_i32(sh_create_property_bag_on_reg_key(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))) // #471
+        292u32 => .Some(.Return(ret_i32(mode_to_create_file_flags(a.u32(0u64), a.i32(1u64), a.r8, a.r9, a.arg(4u64))))) // #486
+        293u32 => .Some(.Return(sh_get_shell_key(a.u32(0u64), a.rdx, a.i32(2u64)))) // #491
+        294u32 => { // #492
+            prettify_file_description_w(a.rcx, a.rdx)
+            .Some(.Return(0u64))
+        }
+        295u32 => .Some(.Return(ret_i32(sk_get_value_w(a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))) // #516
+        296u32 => .Some(.Return(ret_i32(sk_set_value_w(a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64))))) // #517
+        297u32 => .Some(.Return(ret_i32(sk_delete_value_w(a.u32(0u64), a.rdx, a.r8)))) // #518
+        298u32 => .Some(.Return(ret_i32(sk_alloc_value_w(mut st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))) // #519
+        299u32 => .Some(.Return(ret_u32(get_ui_version()))) // #542
+        300u32 => .Some(.Return(ret_i32(query_source_create_from_key(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.arg(4u64))))) // #544
+        301u32 => .Some(.Return(ret_i32(ishellfolder_compare_ids(mut st, a.rcx, a.rdx, a.r8, a.r9)))) // #551
+        _ => .None
+    }
+}
+
+priv fn qreg_primary(this: u64) -> Option<u64> {
+    if this < 8u64 { .None } else { .Some(this - 8u64) }
+}
+
+priv fn dispatch_com_method(
+    mut st: ShlwapiAState,
+    m: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    match m {
+        // IPropertyBag (registry-backed, #471)
+        0u32 => .Some(.Return(ret_i32(regbag_qi(mut st, a.rcx, a.rdx, a.r8))))
+        1u32 => .Some(.Return(ret_u32(regbag_addref(mut st, a.rcx))))
+        2u32 => .Some(.Return(ret_u32(regbag_release(mut st, a.rcx))))
+        3u32 => .Some(.Return(ret_i32(regbag_read(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        4u32 => .Some(.Return(ret_i32(regbag_write(st, a.rcx, a.rdx, a.r8))))
+        // IPropertyBag (view state, #515)
+        5u32 => .Some(.Return(ret_i32(viewbag_qi(mut st, a.rcx, a.rdx, a.r8))))
+        6u32 => .Some(.Return(ret_u32(viewbag_addref(mut st, a.rcx))))
+        7u32 => .Some(.Return(ret_u32(viewbag_release(mut st, a.rcx))))
+        8u32 => .Some(.Return(ret_i32(viewbag_read(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        9u32 => .Some(.Return(ret_i32(viewbag_write(mut st, a.rcx, a.rdx, a.r8))))
+        // IPropertyBag (in-memory fallback for view state)
+        10u32 => .Some(.Return(ret_i32(membag_qi(mut st, a.rcx, a.rdx, a.r8))))
+        11u32 => .Some(.Return(ret_u32(membag_addref(mut st, a.rcx))))
+        12u32 => .Some(.Return(ret_u32(membag_release(mut st, a.rcx))))
+        13u32 => .Some(.Return(ret_i32(membag_read(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        14u32 => .Some(.Return(ret_i32(membag_write(mut st, a.rcx, a.rdx, a.r8))))
+        // IQueryAssociations (AssocCreate)
+        15u32 => .Some(.Return(ret_i32(qassoc_qi(mut st, a.rcx, a.rdx, a.r8))))
+        16u32 => .Some(.Return(ret_u32(qassoc_addref(mut st, a.rcx))))
+        17u32 => .Some(.Return(ret_u32(qassoc_release(mut st, a.rcx))))
+        18u32 => .Some(.Return(ret_i32(qassoc_init(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))))
+        19u32 => .Some(.Return(ret_i32(qassoc_get_string(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)))))
+        20u32 => .Some(.Return(ret_i32(qassoc_get_key(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))))
+        21u32 => .Some(.Return(ret_i32(qassoc_get_data(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)))))
+        22u32 => .Some(.Return(ret_i32(qassoc_get_enum(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)))))
+        // IQuerySource Vista (#544)
+        23u32 => .Some(.Return(ret_i32(qsrc_qi(mut st, a.rcx, a.rdx, a.r8))))
+        24u32 => .Some(.Return(ret_u32(qsrc_addref(mut st, a.rcx))))
+        25u32 => .Some(.Return(ret_u32(qsrc_release(mut st, a.rcx))))
+        26u32 => .Some(.Return(ret_i32(qsrc_enum(mut st, a.rcx, true, a.rdx))))
+        27u32 => .Some(.Return(ret_i32(qsrc_string(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        28u32 => .Some(.Return(ret_i32(qsrc_dword(st, a.rcx, a.rdx, a.r8, a.r9))))
+        29u32 => .Some(.Return(ret_i32(qsrc_guid(st, a.rcx, a.rdx, a.r8, a.r9))))
+        30u32 => .Some(.Return(ret_i32(qsrc_exists(st, a.rcx, a.rdx, a.r8))))
+        31u32 => .Some(.Return(ret_i32(qsrc_direct(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        32u32 => .Some(.Return(ret_i32(qsrc_enum(mut st, a.rcx, false, a.rdx))))
+        33u32 => .Some(.Return(ret_i32(qsrc_open(mut st, a.rcx, a.rdx, 1i32, a.r8, false))))
+        // IQuerySource XP (#544)
+        34u32 => .Some(.Return(ret_i32(qsrc_qi(mut st, a.rcx, a.rdx, a.r8))))
+        35u32 => .Some(.Return(ret_u32(qsrc_addref(mut st, a.rcx))))
+        36u32 => .Some(.Return(ret_u32(qsrc_release(mut st, a.rcx))))
+        37u32 => .Some(.Return(ret_i32(qsrc_enum(mut st, a.rcx, true, a.rdx))))
+        38u32 => .Some(.Return(ret_i32(qsrc_enum(mut st, a.rcx, false, a.rdx))))
+        39u32 => .Some(.Return(ret_i32(qsrc_string(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        40u32 => .Some(.Return(ret_i32(qsrc_dword(st, a.rcx, a.rdx, a.r8, a.r9))))
+        41u32 => .Some(.Return(ret_i32(qsrc_exists(st, a.rcx, a.rdx, a.r8))))
+        42u32 => .Some(.Return(ret_i32(qsrc_direct(mut st, a.rcx, a.rdx, a.r8, a.r9))))
+        43u32 => .Some(.Return(ret_i32(qsrc_open(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9, true))))
+        44u32 => .Some(.Return(ret_i32(qsrc_set_value(st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64)))))
+        // IObjectWithRegistryKey Vista (secondary interface at primary + 8)
+        45u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_i32(qsrc_qi(mut st, p, a.rdx, a.r8))))
+            .None => .Some(.Return(ret_i32(E_POINTER)))
+        }
+        46u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_u32(qsrc_addref(mut st, p))))
+            .None => .Some(.Return(0u64))
+        }
+        47u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_u32(qsrc_release(mut st, p))))
+            .None => .Some(.Return(0u64))
+        }
+        48u32 => .Some(.Return(ret_i32(E_UNEXPECTED)))
+        49u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_i32(qreg_get_key(st, p, a.u32(1u64), a.r8))))
+            .None => .Some(.Return(ret_i32(E_POINTER)))
+        }
+        // IObjectWithRegistryKey XP (secondary interface at primary + 8; GetKey takes (this, out))
+        50u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_i32(qsrc_qi(mut st, p, a.rdx, a.r8))))
+            .None => .Some(.Return(ret_i32(E_POINTER)))
+        }
+        51u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_u32(qsrc_addref(mut st, p))))
+            .None => .Some(.Return(0u64))
+        }
+        52u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_u32(qsrc_release(mut st, p))))
+            .None => .Some(.Return(0u64))
+        }
+        53u32 => .Some(.Return(ret_i32(E_UNEXPECTED)))
+        54u32 => match qreg_primary(a.rcx) {
+            .Some(p) => .Some(.Return(ret_i32(qreg_get_key(st, p, 0x0200_0000u32, a.rdx))))
+            .None => .Some(.Return(ret_i32(E_POINTER)))
+        }
+        // IEnumString (IQuerySource enumerator)
+        55u32 => .Some(.Return(ret_i32(enum_qi(mut st, a.rcx, a.rdx, a.r8))))
+        56u32 => .Some(.Return(ret_u32(enum_addref(mut st, a.rcx))))
+        57u32 => .Some(.Return(ret_u32(enum_release(mut st, a.rcx))))
+        58u32 => .Some(.Return(ret_i32(enum_next(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))))
+        59u32 => .Some(.Return(ret_i32(enum_skip(mut st, a.rcx, a.u32(1u64)))))
+        60u32 => .Some(.Return(ret_i32(enum_reset(mut st, a.rcx))))
+        61u32 => .Some(.Return(ret_i32(enum_clone(mut st, a.rcx, a.rdx))))
+        _ => .None
+    }
+}
+
+/// Dispatch local export slot `id` (`0..302`) using the active `ShlwapiAHost`.
+pub fn dispatch_by_id(
+    mut st: ShlwapiAState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if st.destroyed { return .None }
+    if id < 76u32 { return dispatch_range_0(mut st, id, a) }
+    if id < 152u32 { return dispatch_range_1(mut st, id, a) }
+    if id < 228u32 { return dispatch_range_2(mut st, id, a) }
+    if id < 302u32 { return dispatch_range_3(mut st, id, a) }
+    .None
+}
+
+/// Dispatch an export or COM vtable VA at `(base, stride)`, returning the full `DispatchOutcome`
+/// (preserving `.RaiseException` for `DelayLoadFailureHook`).
+pub fn dispatch_va_outcome(
+    mut st: ShlwapiAState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id(mut st, id, a)
+    }
+    if com_method_from_va(base, stride, va) is .Some(m) {
+        return dispatch_com_method(mut st, m, a)
+    }
+    .None
+}
+
+/// Dispatch an export or COM vtable VA at `(base, stride)` using the active `ShlwapiAHost`,
+/// collapsing `.RaiseException` to `0u64` after invoking `ShlwapiAHost.raise_delay_load_failure`.
+pub fn dispatch_va_with_host(
+    mut st: ShlwapiAState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    match dispatch_va_outcome(mut st, base, stride, va, a) {
+        .Some(.Return(v)) => .Some(v)
+        .Some(.RaiseException { .. }) => .Some(0u64)
+        .None => .None
+    }
+}
+
+/// Dispatch an export or COM vtable VA at `(base, stride)` under fail-closed `ShlwapiAHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: ShlwapiAState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { ShlwapiAHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}

@@ -1,0 +1,1042 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/wine_strings.rs.
+// Shell string helpers adapted from Wine 12.0-rc2:
+// dlls/kernelbase/main.c — Copyright 2016 Michael Müller, 2017 Andrey Gusev.
+// dlls/kernelbase/string.c — Copyright 2019 Nikolay Sivov for CodeWeavers.
+// dlls/kernelbase/locale.c — Copyright 1995 Martin von Loewis, 1998 David Lee
+// Lambert, 2000 Julio César Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov,
+// 2002, 2019 Alexandre Julliard.
+// dlls/shlwapi/{ordinal,shlwapi_main,string,path,url,reg}.c — Copyright 1997-1998
+// Marcus Meissner, 1998-2000 Jürgen Schmied, 2000 Huw D M Davies for CodeWeavers,
+// 2001 Guy Albertelli, 2001-2003 Jon Griffiths.
+
+/// Shell string, locale, date/time, resource URL, MIME, color, and printf
+/// helpers (40 exports from `wine_strings.rs`).
+namespace win32_shlwapi_a
+
+priv const FDTF_SHORTTIME: u32 = 0x01u32
+priv const FDTF_SHORTDATE: u32 = 0x02u32
+priv const FDTF_LONGDATE: u32 = 0x04u32
+priv const FDTF_LONGTIME: u32 = 0x08u32
+priv const FDTF_RELATIVE: u32 = 0x10u32
+
+priv const WIN_NT_KEY: str = r"Software\Microsoft\Windows NT\CurrentVersion"
+priv const WIN_9X_KEY: str = r"Software\Microsoft\Windows\CurrentVersion"
+priv const IE_KEY: str = r"Software\Microsoft\Internet Explorer"
+priv const IE_REG_KEY: str = r"Software\Microsoft\Internet Explorer\Registration"
+priv const MIME_PREFIX: str = r"MIME\Database\Content Type\"
+
+pub fn is_char_space_w(ch: u16) -> i32 {
+    if is_wspace(ch) { TRUE } else { FALSE }
+}
+
+pub fn is_char_space_a(ch: u8) -> i32 needs { ShlwapiAHost } {
+    if ch < 0x80u8 { return is_char_space_w(ch.to_u16()) }
+    if mb_to_wide_cp(CP_ACP, [ch]) is .Some(u) && u.len() == 1u64 {
+        return is_char_space_w(u[0])
+    }
+    FALSE
+}
+
+priv fn language_tag_for_lcid(lcid: u32) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    let .Some(lang) = ShlwapiAHost.get_locale_info_w(lcid, 0x59u32) else { return .None }
+    if lang.is_empty() { return .None }
+    let tag: str = ascii_lower_str(lang)
+    let sub = (lcid >> 10u32) & 0x3Fu32
+    let pri = lcid & 0x3FFu32
+    if sub > 1u32 || (sub == 1u32 && (pri == 1u32 || pri == 4u32 || pri == 9u32)) {
+        if ShlwapiAHost.get_locale_info_w(lcid, 0x5Au32) is .Some(reg) && !reg.is_empty() {
+            tag.push("-")
+            tag.push(ascii_lower_str(reg))
+        }
+    }
+    .Some(str_to_wunits(tag))
+}
+
+priv fn configured_accept_languages() -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    reg_get_string_w(HKCU, r"Software\Microsoft\Internet Explorer\International", .Some("AcceptLanguage"))
+}
+
+pub fn get_accept_languages_w(out: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(len_va, 4u64, true) { return E_FAIL }
+    let cap: u64 = if out == 0u64 { std.u64.MAX } else { port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64() }
+    if out != 0u64 && !valid_output_buf(out, cap, 2u64) { return E_FAIL }
+    let chosen: Option<Vec<u16>> = .None
+    if configured_accept_languages() is .Some(pref) && pref.len() < cap {
+        chosen = .Some(move pref)
+    }
+    if chosen.is_none() {
+        if ShlwapiAHost.get_user_default_lcid() is .Some(lcid) {
+            chosen = language_tag_for_lcid(lcid)
+        }
+    }
+    let .Some(text) = chosen else { return E_FAIL }
+    if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    if text.len() >= cap {
+        write_wstr_units(out, text.slice(0u64, cap).view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if out != 0u64 { write_wstr_units_z(out, text.view_of()) }
+    port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(text.len()))
+    S_OK
+}
+
+pub fn get_accept_languages_a(out: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(len_va, 4u64, true) { return E_FAIL }
+    let cap: u64 = if out == 0u64 { std.u64.MAX } else { port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64() }
+    if out != 0u64 && !valid_output_buf(out, cap, 1u64) { return E_FAIL }
+    let chosen: Option<Vec<u8>> = .None
+    if configured_accept_languages() is .Some(pref) {
+        if wide_to_mb_cp(CP_ACP, pref.view_of()) is .Some(b) && b.len() < cap {
+            chosen = .Some(move b)
+        }
+    }
+    if chosen.is_none() {
+        if ShlwapiAHost.get_user_default_lcid() is .Some(lcid) {
+            if language_tag_for_lcid(lcid) is .Some(tu) {
+                chosen = wide_to_mb_cp(CP_ACP, tu.view_of())
+            }
+        }
+    }
+    let .Some(text) = chosen else { return E_FAIL }
+    if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    if text.len() >= cap {
+        write_guest_bytes(out, text.slice(0u64, cap).view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 0u32)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if out != 0u64 { write_cstr_bytes_z(out, text.view_of()) }
+    port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(text.len()))
+    S_OK
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - (if month <= 2i64 { 1i64 } else { 0i64 })
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = month + (if month > 2i64 { -3i64 } else { 9i64 })
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv struct DateTimeOut {
+    units: Vec<u16>
+    used: u32
+}
+
+priv fn build_shell_date_time(ft_lo: u32, ft_hi: u32, flags: u32) -> Option<DateTimeOut> needs { ShlwapiAHost } {
+    let .Some(local) = ShlwapiAHost.filetime_to_local_systemtime(ft_lo, ft_hi) else { return .None }
+    let res: Vec<u16> = []
+    let used: u32 = 0u32
+    if (flags & (FDTF_SHORTDATE | FDTF_LONGDATE)) != 0u32 {
+        let is_long = (flags & FDTF_LONGDATE) != 0u32
+        let .Some(ds) = ShlwapiAHost.get_date_format_w(local, is_long) else { return .None }
+        let du = str_to_wunits(ds)
+        if du.is_empty() { return .None }
+        if is_long && (flags & FDTF_RELATIVE) != 0u32 {
+            if ShlwapiAHost.get_local_systemtime() is .Some(today) {
+                let diff = days_from_civil(today.year.to_i64(), today.month.to_i64(), today.day.to_i64())
+                    - days_from_civil(local.year.to_i64(), local.month.to_i64(), local.day.to_i64())
+                let label: Option<str> = if diff == 0i64 {
+                    .Some("Today")
+                } else if diff == 1i64 {
+                    .Some("Yesterday")
+                } else {
+                    .None
+                }
+                if label is .Some(lbl) {
+                    let comma: Option<u64> = .None
+                    for i in 0u64..du.len() {
+                        if du[i] == 0x2Cu16 {
+                            comma = .Some(i)
+                            break
+                        }
+                    }
+                    if comma is .Some(ci) {
+                        let lu = str_to_wunits(lbl)
+                        let rep: Vec<u16> = []
+                        for i in 0u64..lu.len() { rep.push(lu[i]) }
+                        for i in ci..du.len() { rep.push(du[i]) }
+                        du = move rep
+                        used = used | FDTF_RELATIVE
+                    }
+                }
+            }
+        }
+        for i in 0u64..du.len() { res.push(du[i]) }
+        used = used | (if is_long { FDTF_LONGDATE } else { FDTF_SHORTDATE })
+    }
+    if (flags & (FDTF_SHORTTIME | FDTF_LONGTIME)) != 0u32 {
+        let is_long = (flags & FDTF_LONGTIME) != 0u32
+        let .Some(ts) = ShlwapiAHost.get_time_format_w(local, is_long) else { return .None }
+        let tu = str_to_wunits(ts)
+        if tu.is_empty() { return .None }
+        if !res.is_empty() {
+            if (used & FDTF_LONGDATE) != 0u32 { res.push(0x2Cu16) }
+            res.push(0x20u16)
+        }
+        for i in 0u64..tu.len() { res.push(tu[i]) }
+        used = used | (if is_long { FDTF_LONGTIME } else { FDTF_SHORTTIME })
+    }
+    if used == 0u32 { return .None }
+    .Some(DateTimeOut { units: move res, used })
+}
+
+pub fn sh_format_date_time_w(ft: u64, flags_va: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(ft, 8u64, false) || !valid_output_buf(dst, cap.to_u64(), 2u64) { return 0i32 }
+    if flags_va != 0u64 && !accessible_bytes(flags_va, 4u64, true) { return 0i32 }
+    let req = if flags_va == 0u64 { FDTF_SHORTDATE | FDTF_SHORTTIME } else { port_guest_mem.GuestMemSys.rd_u32(flags_va) }
+    let lo = port_guest_mem.GuestMemSys.rd_u32(ft)
+    let hi = port_guest_mem.GuestMemSys.rd_u32(ft + 4u64)
+    let .Some(dt) = build_shell_date_time(lo, hi, req) else { return 0i32 }
+    if dt.units.len() >= cap.to_u64() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    write_wstr_units_z(dst, dt.units.view_of())
+    if flags_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(flags_va, dt.used) }
+    low_u32(dt.units.len() + 1u64).cast_signed()
+}
+
+pub fn sh_format_date_time_a(ft: u64, flags_va: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(ft, 8u64, false) || !valid_output_buf(dst, cap.to_u64(), 1u64) { return 0i32 }
+    if flags_va != 0u64 && !accessible_bytes(flags_va, 4u64, true) { return 0i32 }
+    let req = if flags_va == 0u64 { FDTF_SHORTDATE | FDTF_SHORTTIME } else { port_guest_mem.GuestMemSys.rd_u32(flags_va) }
+    let lo = port_guest_mem.GuestMemSys.rd_u32(ft)
+    let hi = port_guest_mem.GuestMemSys.rd_u32(ft + 4u64)
+    let .Some(dt) = build_shell_date_time(lo, hi, req) else { return 0i32 }
+    let .Some(bytes) = wide_to_mb_cp(CP_ACP, dt.units.view_of()) else { return 0i32 }
+    if bytes.len() >= cap.to_u64() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0i32
+    }
+    write_cstr_bytes_z(dst, bytes.view_of())
+    if flags_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(flags_va, dt.used) }
+    low_u32(bytes.len() + 1u64).cast_signed()
+}
+
+priv struct IndirectRef {
+    module: str
+    id: u32
+}
+
+priv fn parse_indirect_resource(text: [u16]) -> Option<IndirectRef> needs { ShlwapiAHost } {
+    let .Some(source) = wunits_to_str_strict(text) else { return .None }
+    if !source.starts_with("@") { return .None }
+    let rest = source[1u64..source.len()]
+    let comma: Option<u64> = .None
+    let k = rest.len()
+    while k > 0u64 {
+        k -= 1u64
+        if rest.byte(k) == ',' {
+            comma = .Some(k)
+            break
+        }
+    }
+    let .Some(ci) = comma else { return .None }
+    let module = rest[0u64..ci].clone()
+    let locator = rest[(ci + 1u64)..rest.len()]
+    if module.is_empty() || module.starts_with("{") { return .None }
+    let num_s: str = locator.clone()
+    let semi: Option<u64> = .None
+    for i in 0u64..locator.len() {
+        if locator.byte(i) == ';' {
+            semi = .Some(i)
+            break
+        }
+    }
+    if semi is .Some(si) {
+        let suf = locator[(si + 1u64)..locator.len()]
+        if !suf.starts_with("v") { return .None }
+        let ver = suf[1u64..suf.len()]
+        let parsed_v: Option<u64> = try std.num.parse_u64(ver)
+        if parsed_v.is_none() { return .None }
+        num_s = locator[0u64..si].clone()
+    }
+    let trimmed = num_s.trim()
+    let parsed_idx: Option<i64> = try std.num.parse_i64(trimmed)
+    let .Some(idx) = parsed_idx else { return .None }
+    if idx >= 0i64 || idx < -2147483648i64 { return .None }
+    let abs_id = (0i64 - idx).to_u64()
+    .Some(IndirectRef { module: expand_env_str(module), id: low_u32(abs_id) })
+}
+
+pub fn load_indirect_string_u16(text: [u16]) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    if text.is_empty() || text[0] != 0x40u16 {
+        let out: Vec<u16> = Vec.with_capacity(text.len())
+        for i in 0u64..text.len() { out.push(text[i]) }
+        return .Some(move out)
+    }
+    let .Some(iref) = parse_indirect_resource(text) else { return .None }
+    let hmod = ShlwapiAHost.load_library_ex_w(iref.module, 2u32) // LOAD_LIBRARY_AS_DATAFILE
+    if hmod == 0u64 { return .None }
+    let loaded = ShlwapiAHost.load_string_w(hmod, iref.id)
+    let _ = ShlwapiAHost.free_library(hmod)
+    loaded
+}
+
+pub fn sh_load_indirect_string(src: u64, dst: u64, cap: u32, _res: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return E_INVALIDARG }
+    let .Some(text) = checked_wstr_z(src, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    if text.is_empty() || text[0] != 0x40u16 {
+        if src != dst {
+            let n = if text.len() < cap.to_u64() - 1u64 { text.len() } else { cap.to_u64() - 1u64 }
+            write_wstr_units_z(dst, text.slice(0u64, n).view_of())
+        }
+        return S_OK
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+    let .Some(loaded) = load_indirect_string_u16(text.view_of()) else { return E_FAIL }
+    if loaded.is_empty() { return E_FAIL }
+    let max_c = cap.to_u64() - 1u64
+    let n = if loaded.len() < max_c { loaded.len() } else { max_c }
+    write_wstr_units_z(dst, loaded.slice(0u64, n).view_of())
+    S_OK
+}
+
+priv fn near_protocol(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() || a.byte(0u64) != b.byte(0u64) { return false }
+    let la = a.len()
+    let lb = b.len()
+    let diff = if la >= lb { la - lb } else { lb - la }
+    if diff > 1u64 { return false }
+    let long_s = if la >= lb { a } else { b }
+    let short_s = if la >= lb { b } else { a }
+    let common: u64 = 0u64
+    while common < short_s.len() && long_s.byte(common) == short_s.byte(common) { common += 1u64 }
+    if common == short_s.len() { return true }
+    let skip: u64 = if long_s.len() == short_s.len() { 1u64 } else { 0u64 }
+    let li = common + 1u64
+    let si = common + skip
+    if long_s.len() - li != short_s.len() - si { return false }
+    while li < long_s.len() {
+        if long_s.byte(li) != short_s.byte(si) { return false }
+        li += 1u64
+        si += 1u64
+    }
+    true
+}
+
+pub fn url_fixup_w(src: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if src == 0u64 { return E_FAIL }
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return E_INVALIDARG }
+    let .Some(input) = checked_wstr_z(src, 2048u64) else { return E_INVALIDARG }
+    let .Some(ps) = parse_shell_scheme_u16(input.view_of()) else { return S_FALSE }
+    let res: Vec<u16> = Vec.with_capacity(input.len() + 4u64)
+    let add_slashes = false
+    if ps.code != URL_SCHEME_UNKNOWN {
+        for i in 0u64..ps.colon_idx { res.push(input[i]) }
+        add_slashes = ps.code == URL_SCHEME_FTP || ps.code == URL_SCHEME_HTTP || ps.code == URL_SCHEME_HTTPS
+    } else {
+        let nb = std.bytes.Bytes.with_capacity(ps.colon_idx)
+        for i in 0u64..ps.colon_idx { nb.push_byte(ascii_lower_u8(u16_low_u8(input[i]))) }
+        let name = (try nb.to_str()).ok() ?? ""
+        let rep = if name == "mail" {
+            add_slashes = false
+            "mailto"
+        } else if name == "htps" || near_protocol(name, "http") {
+            add_slashes = true
+            "http"
+        } else if near_protocol(name, "https") {
+            add_slashes = true
+            "https"
+        } else {
+            return S_FALSE
+        }
+        let ru = str_to_wunits(rep)
+        for i in 0u64..ru.len() { res.push(ru[i]) }
+    }
+    res.push(0x3Au16)
+    let si = ps.colon_idx + 1u64
+    if add_slashes {
+        for _ in 0u64..2u64 {
+            if si < input.len() && (input[si] == 47u16 || input[si] == 92u16) { si += 1u64 }
+        }
+        res.push(47u16)
+        res.push(47u16)
+    }
+    for i in si..input.len() { res.push(input[i]) }
+    if res.len() >= cap.to_u64() { return E_NOT_SUFFICIENT_BUFFER }
+    write_wstr_units_z(dst, res.view_of())
+    S_OK
+}
+
+priv fn rem_euclid_i32(a: i32, m: i32) -> i32 {
+    let r = a % m
+    if r < 0i32 { r + m } else { r }
+}
+
+priv fn hls_channel(hue: i32, offset: i32, lo: i32, hi: i32) -> u8 {
+    let h = rem_euclid_i32(hue + offset, 240i32)
+    let t = if h < 160i32 - h { h } else { 160i32 - h }
+    let ramp = if t < 0i32 { 0i32 } else if t > 40i32 { 40i32 } else { t }
+    let level = lo + (ramp * (hi - lo) + 20i32) / 40i32
+    u32_low_u8(((level * 255i32 + 120i32) / 240i32).cast_unsigned())
+}
+
+pub fn color_adjust_luma(rgb: u32, n: i32, scale: i32) -> u32 {
+    if scale != FALSE && n == 0i32 { return rgb }
+    let r = (rgb & 0xFFu32).to_i32()
+    let g = ((rgb >> 8u32) & 0xFFu32).to_i32()
+    let b = ((rgb >> 16u32) & 0xFFu32).to_i32()
+    let hi0 = if r > g { r } else { g }
+    let hi = if hi0 > b { hi0 } else { b }
+    let lo0 = if r < g { r } else { g }
+    let lo = if lo0 < b { lo0 } else { b }
+    let sum = hi + lo
+    let delta = hi - lo
+    let lum = (sum * 240i32 + 255i32) / 510i32
+    let hue: i32 = 160i32
+    let sat: i32 = 0i32
+    if delta != 0i32 {
+        let range = if lum <= 120i32 { sum } else { 510i32 - sum }
+        let nr = (delta / 2i32 + (hi - r) * 40i32) / delta
+        let ng = (delta / 2i32 + (hi - g) * 40i32) / delta
+        let nb = (delta / 2i32 + (hi - b) * 40i32) / delta
+        let raw_h = if r == hi { nb - ng } else if g == hi { 80i32 + nr - nb } else { 160i32 + ng - nr }
+        hue = rem_euclid_i32(raw_h, 240i32)
+        sat = (range / 2i32 + delta * 240i32) / range
+    }
+    let base = if scale != FALSE { lum } else { 0i32 }
+    let nc = if n < -1000i32 { -1000i32 } else if n > 1000i32 { 1000i32 } else { n }
+    let sgn = if n < 0i32 { -1i32 } else if n > 0i32 { 1i32 } else { 0i32 }
+    let adj = (nc * 240i32 + sgn * 500i32) / 1000i32
+    let nl0 = base + adj
+    let nl = if nl0 < 0i32 { 0i32 } else if nl0 > 240i32 { 240i32 } else { nl0 }
+    if sat == 0i32 {
+        return (nl * 255i32 / 240i32).cast_unsigned() * 0x010101u32
+    }
+    let mhi = if nl > 120i32 { nl + sat - (sat * nl + 120i32) / 240i32 } else { ((sat + 240i32) * nl + 120i32) / 240i32 }
+    let mlo = 2i32 * nl - mhi
+    let cr = hls_channel(hue, 80i32, mlo, mhi).to_u32()
+    let cg = hls_channel(hue, 0i32, mlo, mhi).to_u32()
+    let cb = hls_channel(hue, -80i32, mlo, mhi).to_u32()
+    cr | (cg << 8u32) | (cb << 16u32)
+}
+
+priv fn count_fmt_specs_u8(fmt: [u8]) -> u64 {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        if fmt[i] == '%' {
+            if i + 1u64 < fmt.len() && fmt[i + 1u64] == '%' {
+                i += 2u64
+                continue
+            }
+            cnt += 1u64
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+priv fn count_fmt_specs_u16(fmt: [u16]) -> u64 {
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        if fmt[i] == 37u16 {
+            if i + 1u64 < fmt.len() && fmt[i + 1u64] == 37u16 {
+                i += 2u64
+                continue
+            }
+            cnt += 1u64
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+pub fn wvnsprintf_a(dst: u64, cap: i32, fmt: u64, args: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let check_cap: u64 = if cap < 1i32 { 1u64 } else { cap.to_u64() }
+    if cap == 0i32 || !valid_output_buf(dst, check_cap, 1u64) { return -1i32 }
+    if cap < 0i32 {
+        port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+        return -1i32
+    }
+    let .Some(fu) = checked_cstr_z(fmt, DEFAULT_MAX_STR_LEN) else {
+        port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+        return -1i32
+    }
+    if count_fmt_specs_u8(fu.view_of()) > 0u64 && !accessible_bytes(args, 8u64, false) {
+        port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+        return -1i32
+    }
+    let ret = ShlwapiAHost.vsnprintf_a(dst, cap.to_u64(), fmt, args) ?? -1i32
+    if ret == -1i32 {
+        port_guest_mem.GuestMemSys.wr_u8(dst + cap.to_u64() - 1u64, 0u8)
+    }
+    ret
+}
+
+pub fn wvnsprintf_w(dst: u64, cap: i32, fmt: u64, args: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let check_cap: u64 = if cap < 1i32 { 1u64 } else { cap.to_u64() }
+    if cap == 0i32 || !valid_output_buf(dst, check_cap, 2u64) { return -1i32 }
+    if cap < 0i32 {
+        port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+        return -1i32
+    }
+    let .Some(fu) = checked_wstr_z(fmt, DEFAULT_MAX_STR_LEN) else {
+        port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+        return -1i32
+    }
+    if count_fmt_specs_u16(fu.view_of()) > 0u64 && !accessible_bytes(args, 8u64, false) {
+        port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+        return -1i32
+    }
+    let ret = ShlwapiAHost.vsnprintf_w(dst, cap.to_u64(), fmt, args) ?? -1i32
+    if ret == -1i32 {
+        port_guest_mem.GuestMemSys.wr_u16(dst + (cap.to_u64() - 1u64) * 2u64, 0u16)
+    }
+    ret
+}
+
+priv fn pack_varargs(mut st: ShlwapiAState, a: Win64Args, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if slots == 0u64 { return 0u64 }
+    let n = if slots > 64u64 { 64u64 } else { slots }
+    let buf = state_heap_alloc(mut st, n * 8u64, true)
+    if buf == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.wr_u64(buf, a.r9)
+    let k: u64 = 1u64
+    while k < n {
+        let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { break }
+        let .Some(va) = checked_add64(base, (k - 1u64) * 8u64) else { break }
+        if a.rsp == 0u64 || !ShlwapiAHost.is_accessible(va, 8u64, false) { break }
+        port_guest_mem.GuestMemSys.wr_u64(buf + k * 8u64, port_guest_mem.GuestMemSys.rd_u64(va))
+        k += 1u64
+    }
+    buf
+}
+
+pub fn wnsprintf_a(mut st: ShlwapiAState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let fmt = a.r8
+    let specs: u64 = if checked_cstr_z(fmt, DEFAULT_MAX_STR_LEN) is .Some(fu) { count_fmt_specs_u8(fu.view_of()) } else { 0u64 }
+    let va = pack_varargs(mut st, a, specs * 3u64 + 1u64)
+    let r = wvnsprintf_a(a.rcx, low_u32(a.rdx).cast_signed(), fmt, va)
+    if va != 0u64 { state_heap_free(mut st, va) }
+    r
+}
+
+pub fn wnsprintf_w(mut st: ShlwapiAState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let fmt = a.r8
+    let specs: u64 = if checked_wstr_z(fmt, DEFAULT_MAX_STR_LEN) is .Some(fu) { count_fmt_specs_u16(fu.view_of()) } else { 0u64 }
+    let va = pack_varargs(mut st, a, specs * 3u64 + 1u64)
+    let r = wvnsprintf_w(a.rcx, low_u32(a.rdx).cast_signed(), fmt, va)
+    if va != 0u64 { state_heap_free(mut st, va) }
+    r
+}
+
+pub fn get_string_type_3_ex_w(src: u64, count: i32, types: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let units: Vec<u16> = []
+    if count == -1i32 {
+        let .Some(u) = checked_wstr_z(src, DEFAULT_MAX_STR_LEN) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return FALSE
+        }
+        units = move u
+        units.push(0u16)
+    } else if count >= 0i32 {
+        let n = count.to_u64()
+        if !accessible_units(src, n, 2u64, false) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return FALSE
+        }
+        for i in 0u64..n { units.push(port_guest_mem.GuestMemSys.rd_u16(src + i * 2u64)) }
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE
+    }
+    if !accessible_units(types, units.len(), 2u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return FALSE
+    }
+    let .Some(out) = ShlwapiAHost.get_string_type_3_w(units.view_of()) else { return FALSE }
+    if out.len() != units.len() { return FALSE }
+    write_wstr_units(types, out.view_of())
+    TRUE
+}
+
+priv fn about_field(root: u64, sub: str, name: str, max_bytes: u64) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    let name_opt: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+    let r = reg_get_value_w(root, .Some(sub.clone()), name_opt, false)
+    let .Ok(val) = r else { return .None }
+    if val.ty != REG_SZ || val.data.len() > max_bytes || (val.data.len() % 2u64) != 0u64 { return .None }
+    let u = le_bytes_to_wunits(val.data.view_of())
+    let out: Vec<u16> = []
+    for i in 0u64..u.len() {
+        if u[i] == 0u16 { break }
+        out.push(u[i])
+    }
+    .Some(move out)
+}
+
+priv fn append_u16_vec(mut dst: Vec<u16>, src: [u16]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+priv fn build_about_line() -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    let sys: u64 = 0u64
+    if (try ShlwapiAHost.reg_open_key_w(HKLM, WIN_NT_KEY, KEY_READ)) is .Ok(h) {
+        sys = h
+    } else if (try ShlwapiAHost.reg_open_key_w(HKLM, WIN_9X_KEY, KEY_READ)) is .Ok(h) {
+        sys = h
+    } else {
+        return .None
+    }
+    let line: Vec<u16> = []
+    if about_field(HKLM, IE_KEY, "Version", 30u64) is .Some(ver) {
+        line = move ver
+        let avail = saturating_sub64(30u64, line.len())
+        if about_field(HKLM, IE_KEY, "CustomizedVersion", avail) is .Some(cust) {
+            append_u16_vec(mut line, cust.view_of())
+        }
+    }
+    line.push(0x7Eu16)
+    if about_field(sys, "RegisteredOwner", "", 256u64) is .Some(v) { append_u16_vec(mut line, v.view_of()) }
+    line.push(0x7Eu16)
+    if about_field(sys, "RegisteredOrganization", "", 256u64) is .Some(v) { append_u16_vec(mut line, v.view_of()) }
+    line.push(0x7Eu16)
+    line.push(0x30u16)
+    line.push(0x7Eu16)
+    if about_field(HKLM, IE_REG_KEY, "ProductId", 256u64) is .Some(v) { append_u16_vec(mut line, v.view_of()) }
+    line.push(0x7Eu16)
+    if about_field(HKLM, WIN_9X_KEY, "IEAKUpdateUrl", 2048u64) is .Some(v) { append_u16_vec(mut line, v.view_of()) }
+    line.push(0x7Eu16)
+    if about_field(sys, "IEAKHelpString", "", 256u64) is .Some(v) { append_u16_vec(mut line, v.view_of()) }
+    if !is_predefined_hkey(sys) { let _ = ShlwapiAHost.reg_close_key(sys) }
+    .Some(move line)
+}
+
+pub fn sh_about_info_w(dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return FALSE }
+    port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+    let .Some(line) = build_about_line() else { return FALSE }
+    let count = if line.len() < cap.to_u64() - 1u64 { line.len() } else { cap.to_u64() - 1u64 }
+    write_wstr_units_z(dst, line.slice(0u64, count).view_of())
+    TRUE
+}
+
+pub fn sh_about_info_a(dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_output_buf(dst, cap.to_u64(), 1u64) { return FALSE }
+    let .Some(line) = build_about_line() else { return FALSE }
+    let wcap = if cap.to_u64() < 2084u64 { cap.to_u64() } else { 2084u64 }
+    let count = if line.len() < wcap - 1u64 { line.len() } else { wcap - 1u64 }
+    let .Some(bytes) = wide_to_mb_cp(CP_ACP, line.slice(0u64, count).view_of()) else { return FALSE }
+    if bytes.len() >= cap.to_u64() { return FALSE }
+    write_cstr_bytes_z(dst, bytes.view_of())
+    TRUE
+}
+
+pub fn sh_get_machine_info(_flags: u32) -> u32 needs { ShlwapiAHost } {
+    let .Some(info) = ShlwapiAHost.get_hw_profile_dock_info() else { return 0u32 }
+    let d = info & 3u32
+    if d == 1u32 || d == 2u32 { d } else { 0u32 }
+}
+
+pub fn fix_slashes_and_colon_w(text: u64) needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(units) = checked_wstr_z(text, DEFAULT_MAX_STR_LEN) else { return }
+    if !accessible_units(text, units.len(), 2u64, true) { return }
+    for i in 0u64..units.len() {
+        if units[i] == 0x2Fu16 {
+            port_guest_mem.GuestMemSys.wr_u16(text + i * 2u64, 0x5Cu16)
+        }
+    }
+}
+
+pub fn sh_ansi_to_unicode_cp(cp: u32, src: u64, dst: u64, cap: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap < 0i32 || (cap != 0i32 && !valid_output_buf(dst, cap.to_u64(), 2u64)) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(bytes) = checked_cstr_z(src, DEFAULT_MAX_STR_LEN) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(units) = mb_to_wide_cp(cp, bytes.view_of()) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let needed = units.len() + 1u64
+    if cap == 0i32 { return low_u32(needed) }
+    if needed > cap.to_u64() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    write_wstr_units_z(dst, units.view_of())
+    low_u32(needed)
+}
+
+pub fn sh_unicode_to_ansi_cp(cp_in: u32, src: u64, dst: u64, cap: i32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap <= 0i32 || !valid_output_buf(dst, cap.to_u64(), 1u64) { return 0u32 }
+    let cp = if cp_in == 1200u32 { CP_UTF8 } else { cp_in }
+    let units: Vec<u16> = []
+    if src != 0u64 {
+        let .Some(u) = checked_wstr_z(src, DEFAULT_MAX_STR_LEN) else {
+            port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u32
+        }
+        units = move u
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+    let .Some(bytes) = wide_to_mb_cp(cp, units.view_of()) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let c = cap.to_u64()
+    if bytes.len() < c {
+        write_cstr_bytes_z(dst, bytes.view_of())
+        return low_u32(bytes.len() + 1u64)
+    }
+    set_last_error(ERROR_INSUFFICIENT_BUFFER)
+    let limit = c - 1u64
+    if cp == CP_UTF7 || cp == CP_UTF8 || cp == 0xC350u32 {
+        write_guest_bytes(dst, bytes.slice(0u64, limit).view_of())
+        return 0u32
+    }
+    if ShlwapiAHost.resolve_cp(cp) == CP_UTF8 {
+        let n = limit
+        while n > 0u64 && (bytes[n] & 0xC0u8) == 0x80u8 { n -= 1u64 }
+        write_cstr_bytes_z(dst, bytes.slice(0u64, n).view_of())
+        return low_u32(n + 1u64)
+    }
+    let n: u64 = 0u64
+    while n < limit {
+        let sz: u64 = if ShlwapiAHost.is_dbcs_lead_byte(cp, bytes[n]) { 2u64 } else { 1u64 }
+        if n + sz > limit { break }
+        n += sz
+    }
+    write_cstr_bytes_z(dst, bytes.slice(0u64, n).view_of())
+    low_u32(n + 1u64)
+}
+
+pub fn does_string_round_trip_a(src: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap <= 0i32 || !valid_output_buf(dst, cap.to_u64(), 1u64) { return FALSE }
+    let .Some(bytes) = checked_cstr_bytes(src, cap.to_u64() - 1u64) else { return FALSE }
+    write_cstr_bytes_z(dst, bytes.view_of())
+    TRUE
+}
+
+pub fn does_string_round_trip_w(src: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap <= 0i32 || !valid_output_buf(dst, cap.to_u64(), 1u64) { return FALSE }
+    let .Some(input) = checked_wstr_z(src, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    if sh_unicode_to_ansi_cp(CP_ACP, src, dst, cap) == 0u32 { return FALSE }
+    let raw = read_cstr_raw(dst, cap.to_u64())
+    let .Some(back) = mb_to_wide_cp(CP_ACP, raw.view_of()) else { return FALSE }
+    if back.len() + 1u64 > MAX_PATH || back.len() != input.len() { return FALSE }
+    for i in 0u64..input.len() {
+        if back[i] != input[i] { return FALSE }
+    }
+    TRUE
+}
+
+priv fn ml_build_res_url_core(
+    lib_u: [u16],
+    caller: u64,
+    flags: u32,
+    res_u: [u16],
+    dst_w: u64,
+    cap: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let url = str_to_wunits("res://")
+    if cap.to_u64() <= url.len() { return .None }
+    if dst_w != 0u64 { write_wstr_units_z(dst_w, url.view_of()) }
+    let lib_s = wunits_to_str_lossy(lib_u)
+    let hmod = ShlwapiAHost.ml_load_library_w(lib_s, caller, flags)
+    if hmod == 0u64 { return .None }
+    let fname_opt = ShlwapiAHost.get_module_file_name_w(hmod)
+    let _ = ShlwapiAHost.free_library(hmod)
+    let .Some(fname) = fname_opt else { return .None }
+    let fu = str_to_wunits(fname)
+    if fu.is_empty() || fu.len() >= MAX_PATH || url.len() + fu.len() + 2u64 > cap.to_u64() {
+        return .None
+    }
+    append_u16_vec(mut url, fu.view_of())
+    if url.len() + res_u.len() + 4u64 > cap.to_u64() {
+        if dst_w != 0u64 { write_wstr_units_z(dst_w, url.view_of()) }
+        return .None
+    }
+    url.push(0x2Fu16)
+    append_u16_vec(mut url, res_u)
+    if dst_w != 0u64 { write_wstr_units_z(dst_w, url.view_of()) }
+    .Some(move url)
+}
+
+pub fn ml_build_res_url_w(lib: u64, caller: u64, flags: u32, res: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if lib == 0u64 || caller == 0u64 || caller == INVALID_HANDLE_VALUE || (flags != 0u32 && flags != 2u32) || res == 0u64 || dst == 0u64 {
+        return E_INVALIDARG
+    }
+    if cap.to_u64() <= 6u64 { return E_FAIL }
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return E_INVALIDARG }
+    let .Some(ru) = checked_wstr_z(res, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let .Some(lu) = checked_wstr_z(lib, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    if ml_build_res_url_core(lu.view_of(), caller, flags, ru.view_of(), dst, cap).is_some() { S_OK } else { E_FAIL }
+}
+
+pub fn ml_build_res_url_a(lib: u64, caller: u64, flags: u32, res: u64, dst: u64, cap_in: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if dst == 0u64 || (cap_in != 0u32 && !valid_output_buf(dst, cap_in.to_u64(), 1u64))
+        || caller == 0u64 || caller == INVALID_HANDLE_VALUE || (flags != 0u32 && flags != 2u32)
+    {
+        return E_INVALIDARG
+    }
+    let .Some(lb) = checked_cstr_z(lib, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let .Some(rb) = checked_cstr_z(res, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let .Some(lu) = mb_to_wide_cp(CP_ACP, lb.view_of()) else { return E_INVALIDARG }
+    let .Some(ru) = mb_to_wide_cp(CP_ACP, rb.view_of()) else { return E_INVALIDARG }
+    if lu.len() >= MAX_PATH || ru.len() >= MAX_PATH { return E_FAIL }
+    let cap = if cap_in.to_u64() < MAX_PATH { cap_in } else { low_u32(MAX_PATH) }
+    let .Some(out_u) = ml_build_res_url_core(lu.view_of(), caller, flags, ru.view_of(), 0u64, cap) else { return E_FAIL }
+    let .Some(bytes) = wide_to_mb_cp(CP_ACP, out_u.view_of()) else { return E_FAIL }
+    if bytes.len() >= cap.to_u64() { return E_FAIL }
+    write_cstr_bytes_z(dst, bytes.view_of())
+    S_OK
+}
+
+pub fn get_mime_type_sub_key_a(mime: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let plen = MIME_PREFIX.len()
+    if cap.to_u64() <= plen || !valid_output_buf(dst, cap.to_u64(), 1u64) { return FALSE }
+    let lim = if cap.to_u64() - plen < DEFAULT_MAX_STR_LEN { cap.to_u64() - plen } else { DEFAULT_MAX_STR_LEN }
+    let .Some(suf) = checked_cstr_z(mime, lim) else { return FALSE }
+    let out = std.bytes.of_str(MIME_PREFIX)
+    for i in 0u64..suf.len() { out.push(suf[i]) }
+    write_cstr_bytes_z(dst, out.view_of())
+    TRUE
+}
+
+pub fn get_mime_type_sub_key_w(mime: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let plen = MIME_PREFIX.len()
+    if cap.to_u64() <= plen || !valid_output_buf(dst, cap.to_u64(), 2u64) { return FALSE }
+    let lim = if cap.to_u64() - plen < DEFAULT_MAX_STR_LEN { cap.to_u64() - plen } else { DEFAULT_MAX_STR_LEN }
+    let .Some(suf) = checked_wstr_z(mime, lim) else { return FALSE }
+    let out = str_to_wunits(MIME_PREFIX)
+    append_u16_vec(mut out, suf.view_of())
+    write_wstr_units_z(dst, out.view_of())
+    TRUE
+}
+
+priv fn mime_subkey_str(mime_u: [u16]) -> Option<str> {
+    if mime_u.is_empty() || MIME_PREFIX.len() + mime_u.len() >= MAX_PATH { return .None }
+    let s: str = MIME_PREFIX.clone()
+    s.push(wunits_to_str_lossy(mime_u))
+    .Some(move s)
+}
+
+priv fn set_hkcr_str_val(sub: str, name: str, val_u: [u16]) -> i32 needs { ShlwapiAHost } {
+    if sub.is_empty() { return FALSE }
+    let r = try ShlwapiAHost.reg_create_key_w(HKCR, sub, KEY_SET_VALUE, false)
+    let .Ok(h) = r else { return FALSE }
+    let with_z: Vec<u16> = Vec.with_capacity(val_u.len() + 1u64)
+    for i in 0u64..val_u.len() { with_z.push(val_u[i]) }
+    with_z.push(0u16)
+    let bytes = wunits_to_le_bytes(with_z.view_of())
+    let rc = ShlwapiAHost.reg_set_value_w(h, .Some(name.clone()), REG_SZ, bytes.view_of())
+    if !is_predefined_hkey(h) { let _ = ShlwapiAHost.reg_close_key(h) }
+    if rc == ERROR_SUCCESS { TRUE } else { FALSE }
+}
+
+priv fn del_hkcr_val(sub: str, name: str) -> u32 needs { ShlwapiAHost } {
+    if sub.is_empty() { return ERROR_INVALID_PARAMETER }
+    let r = try ShlwapiAHost.reg_open_key_w(HKCR, sub, KEY_SET_VALUE)
+    let h = match r {
+        .Ok(hk) => hk
+        .Err(.Code(c)) => return c
+    }
+    let rc = ShlwapiAHost.reg_delete_value_w(h, .Some(name.clone()))
+    if !is_predefined_hkey(h) { let _ = ShlwapiAHost.reg_close_key(h) }
+    rc
+}
+
+pub fn reg_mime_for_ext_w(ext: u64, mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(eu) = checked_wstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(mu) = checked_wstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    set_hkcr_str_val(wunits_to_str_lossy(eu.view_of()), "Content Type", mu.view_of())
+}
+
+pub fn reg_mime_for_ext_a(ext: u64, mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(eb) = checked_cstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(mb) = checked_cstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(eu) = mb_to_wide_cp(CP_ACP, eb.view_of()) else { return FALSE }
+    let .Some(mu) = mb_to_wide_cp(CP_ACP, mb.view_of()) else { return FALSE }
+    set_hkcr_str_val(wunits_to_str_lossy(eu.view_of()), "Content Type", mu.view_of())
+}
+
+pub fn unreg_mime_for_ext_w(ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(eu) = checked_wstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    if del_hkcr_val(wunits_to_str_lossy(eu.view_of()), "Content Type") == ERROR_SUCCESS { TRUE } else { FALSE }
+}
+
+pub fn unreg_mime_for_ext_a(ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(eb) = checked_cstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(eu) = mb_to_wide_cp(CP_ACP, eb.view_of()) else { return FALSE }
+    if del_hkcr_val(wunits_to_str_lossy(eu.view_of()), "Content Type") == ERROR_SUCCESS { TRUE } else { FALSE }
+}
+
+pub fn reg_ext_for_mime_w(ext: u64, mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(mu) = checked_wstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(eu) = checked_wstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(key) = mime_subkey_str(mu.view_of()) else { return FALSE }
+    set_hkcr_str_val(key, "Extension", eu.view_of())
+}
+
+pub fn reg_ext_for_mime_a(ext: u64, mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(mb) = checked_cstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(eb) = checked_cstr_z(ext, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(mu) = mb_to_wide_cp(CP_ACP, mb.view_of()) else { return FALSE }
+    let .Some(eu) = mb_to_wide_cp(CP_ACP, eb.view_of()) else { return FALSE }
+    let .Some(key) = mime_subkey_str(mu.view_of()) else { return FALSE }
+    set_hkcr_str_val(key, "Extension", eu.view_of())
+}
+
+priv fn unreg_ext_for_mime_u16(mu: [u16]) -> i32 needs { ShlwapiAHost } {
+    let .Some(key) = mime_subkey_str(mu) else { return FALSE }
+    if del_hkcr_val(key, "Extension") != ERROR_SUCCESS { return FALSE }
+    if reg_delete_orphan_key_w(HKCR, key) == ERROR_SUCCESS { TRUE } else { FALSE }
+}
+
+pub fn unreg_ext_for_mime_w(mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(mu) = checked_wstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    unreg_ext_for_mime_u16(mu.view_of())
+}
+
+pub fn unreg_ext_for_mime_a(mime: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(mb) = checked_cstr_z(mime, DEFAULT_MAX_STR_LEN) else { return FALSE }
+    let .Some(mu) = mb_to_wide_cp(CP_ACP, mb.view_of()) else { return FALSE }
+    unreg_ext_for_mime_u16(mu.view_of())
+}
+
+priv fn lookup_mime_ext(mu: [u16]) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    let .Some(key) = mime_subkey_str(mu) else { return .None }
+    let .Some(ext) = reg_get_string_w(HKCR, key, .Some("Extension")) else { return .None }
+    if ext.is_empty() { return .None }
+    if ext[0] != 0x2Eu16 {
+        let out: Vec<u16> = Vec.with_capacity(ext.len() + 1u64)
+        out.push(0x2Eu16)
+        append_u16_vec(mut out, ext.view_of())
+        return .Some(move out)
+    }
+    .Some(move ext)
+}
+
+pub fn mime_get_extension_w(mime: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap <= 0i32 || !valid_output_buf(dst, cap.to_u64(), 2u64) { return FALSE }
+    if cap > 2i32 {
+        if checked_wstr_z(mime, DEFAULT_MAX_STR_LEN) is .Some(mu) {
+            if lookup_mime_ext(mu.view_of()) is .Some(ext) && ext.len() < cap.to_u64() {
+                write_wstr_units_z(dst, ext.view_of())
+                return TRUE
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+    FALSE
+}
+
+pub fn mime_get_extension_a(mime: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap <= 0i32 || !valid_output_buf(dst, cap.to_u64(), 1u64) { return FALSE }
+    if cap > 2i32 {
+        if checked_cstr_z(mime, DEFAULT_MAX_STR_LEN) is .Some(mb) {
+            if mb_to_wide_cp(CP_ACP, mb.view_of()) is .Some(mu) {
+                if lookup_mime_ext(mu.view_of()) is .Some(ext) {
+                    if wide_to_mb_cp(CP_ACP, ext.view_of()) is .Some(b) && b.len() < cap.to_u64() {
+                        write_cstr_bytes_z(dst, b.view_of())
+                        return TRUE
+                    }
+                }
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+    FALSE
+}
+
+pub fn sh_load_reg_ui_string_w(key: u64, name: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if dst == 0u64 { return E_INVALIDARG }
+    let .Some(max_bytes) = checked_mul64(cap.to_u64(), 2u64) else { return E_FAIL }
+    let name_opt: Option<str> = if name == 0u64 {
+        .None
+    } else {
+        let .Some(nu) = checked_wstr_z(name, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+        .Some(wunits_to_str_lossy(nu.view_of()))
+    }
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return E_FAIL }
+    let q = reg_get_value_w(key, .None, name_opt, false)
+    let .Ok(val) = q else { return E_FAIL }
+    if val.data.len() > max_bytes || (val.data.len() % 2u64) != 0u64 { return E_FAIL }
+    let units = le_bytes_to_wunits(val.data.view_of())
+    let has_nul = for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_nul && units.len() >= cap.to_u64() { return E_FAIL }
+    write_wstr_units(dst, units.view_of())
+    if !has_nul { port_guest_mem.GuestMemSys.wr_u16(dst + units.len() * 2u64, 0u16) }
+    sh_load_indirect_string(dst, dst, cap, 0u64)
+}
+
+priv fn web_candidates_u16(file: [u16]) -> Option<Vec<Vec<u16>>> needs { ShlwapiAHost } {
+    let .Some(win) = ShlwapiAHost.get_system_windows_directory_w() else { return .None }
+    let wu = str_to_wunits(win)
+    if wu.is_empty() || wu.len() >= MAX_PATH { return .None }
+    if wu[wu.len() - 1u64] != 0x5Cu16 { wu.push(0x5Cu16) }
+    let web = str_to_wunits(r"Web\")
+    append_u16_vec(mut wu, web.view_of())
+    let langs = ShlwapiAHost.get_ui_languages()
+    let list: Vec<Vec<u16>> = []
+    if langs.user != langs.system {
+        let local: Vec<u16> = []
+        append_u16_vec(mut local, wu.view_of())
+        let b = std.bytes.Bytes.with_capacity(9u64)
+        b.push_str(r"mui\")
+        b.push_byte(hex_digit_lower(u16_low_u8(langs.user >> 12u16)))
+        b.push_byte(hex_digit_lower(u16_low_u8(langs.user >> 8u16)))
+        b.push_byte(hex_digit_lower(u16_low_u8(langs.user >> 4u16)))
+        b.push_byte(hex_digit_lower(u16_low_u8(langs.user)))
+        b.push_byte('\\')
+        let ms = (try b.to_str()).ok() ?? ""
+        append_u16_vec(mut local, str_to_wunits(ms).view_of())
+        append_u16_vec(mut local, file)
+        list.push(move local)
+    }
+    append_u16_vec(mut wu, file)
+    list.push(move wu)
+    .Some(move list)
+}
+
+pub fn sh_get_web_folder_file_path_w(file: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_output_buf(dst, cap.to_u64(), 2u64) { return E_FAIL }
+    let .Some(fu) = checked_wstr_z(file, DEFAULT_MAX_STR_LEN) else { return E_FAIL }
+    let .Some(cands) = web_candidates_u16(fu.view_of()) else { return E_FAIL }
+    for i in 0u64..cands.len() {
+        if cands.get_view(i) is .Some(c) {
+            if c.len() >= cap.to_u64() { continue }
+            write_wstr_units_z(dst, c.view_of())
+            if path_exists_u16(c.view_of()) { return S_OK }
+        }
+    }
+    E_FAIL
+}
+
+pub fn sh_get_web_folder_file_path_a(file: u64, dst: u64, cap: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !valid_output_buf(dst, cap.to_u64(), 1u64) { return E_FAIL }
+    let .Some(fb) = checked_cstr_z(file, DEFAULT_MAX_STR_LEN) else { return E_FAIL }
+    let .Some(fu) = mb_to_wide_cp(CP_ACP, fb.view_of()) else { return E_FAIL }
+    let .Some(cands) = web_candidates_u16(fu.view_of()) else { return E_FAIL }
+    for i in 0u64..cands.len() {
+        if cands.get_view(i) is .Some(c) {
+            let .Some(enc) = wide_to_mb_cp(CP_ACP, c.view_of()) else { continue }
+            if enc.len() >= cap.to_u64() { continue }
+            write_cstr_bytes_z(dst, enc.view_of())
+            if path_exists_u16(c.view_of()) { return S_OK }
+        }
+    }
+    E_FAIL
+}
+
+pub fn get_ui_version() -> u32 needs { ShlwapiAHost } {
+    let v = ShlwapiAHost.shell32_major_version()
+    if v != 0u32 { v } else { 3u32 }
+}

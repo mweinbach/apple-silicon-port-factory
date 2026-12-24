@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/canonical.rs.
+// URL canonicalization and combination adapted from Wine 12.0-rc2
+// dlls/kernelbase/path.c. Copyright 2018 Nikolay Sivov and Zhiyi Zhang,
+// 2021-2023 Zebediah Figura.
+
+/// URL canonicalization and combination (`UrlCanonicalize{A,W}`, `UrlCombineW`).
+namespace win32_shlwapi_a
+
+priv const CF_WININET: u32 = 0x8000_0000u32
+priv const CF_PLUGGABLE: u32 = 0x4000_0000u32
+priv const CF_ESCAPE_UNSAFE: u32 = 0x2000_0000u32
+priv const CF_UNESCAPE: u32 = 0x1000_0000u32
+priv const CF_DONT_SIMPLIFY: u32 = 0x0800_0000u32
+priv const CF_SPACES_ONLY: u32 = 0x0400_0000u32
+priv const CF_DONT_ESCAPE_EXTRA: u32 = 0x0200_0000u32
+priv const CF_FILE_USE_PATHURL: u32 = 0x0001_0000u32
+priv const CF_ESCAPE_PERCENT: u32 = 0x0000_1000u32
+
+priv const CU_SL: u16 = 0x2Fu16
+priv const CU_BS: u16 = 0x5Cu16
+priv const CU_DOT: u16 = 0x2Eu16
+priv const CU_HASH: u16 = 0x23u16
+priv const CU_QUERY: u16 = 0x3Fu16
+priv const CU_COLON: u16 = 0x3Au16
+
+priv fn cu_slash(c: u16) -> bool { c == CU_SL || c == CU_BS }
+
+priv fn cu_drive_at(s: [u16], i: u64) -> bool {
+    i + 1u64 < s.len() && is_ascii_alpha_u16(s[i]) && (s[i + 1u64] == CU_COLON || s[i + 1u64] == 0x7Cu16)
+}
+
+priv fn cu_opaque(scheme: u32) -> bool {
+    scheme == URL_SCHEME_ABOUT || scheme == URL_SCHEME_JAVASCRIPT || scheme == URL_SCHEME_MAILTO
+        || scheme == URL_SCHEME_SHELL || scheme == URL_SCHEME_VBSCRIPT
+}
+
+priv fn cu_unknown(scheme: u32) -> bool {
+    scheme == URL_SCHEME_INVALID || scheme == URL_SCHEME_UNKNOWN
+}
+
+priv fn cu_preserves_slashes(scheme: u32) -> bool {
+    cu_unknown(scheme) || scheme == URL_SCHEME_FTP || scheme == URL_SCHEME_LOCAL
+        || scheme == URL_SCHEME_MK || scheme == URL_SCHEME_RES || scheme == URL_SCHEME_WAIS
+}
+
+priv fn cu_sep(scheme: u32, c: u16) -> bool {
+    c == CU_SL || (c == CU_BS && !cu_unknown(scheme))
+}
+
+priv fn cu_hostname_len(scheme: u32, path_mode: bool, s: [u16], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s[i]
+        if c == CU_SL { break }
+        if c == CU_BS && !cu_preserves_slashes(scheme) { break }
+        if c == CU_QUERY && (scheme != URL_SCHEME_FILE || path_mode) { break }
+        if c == CU_HASH && scheme != URL_SCHEME_FILE { break }
+        i += 1u64
+    }
+    i - start
+}
+
+priv fn cu_dots(scheme: u32, path_mode: bool, s: [u16], start: u64) -> u64 {
+    if start >= s.len() || s[start] != CU_DOT { return 0u64 }
+    let n: u64 = if start + 1u64 < s.len() && s[start + 1u64] == CU_DOT { 2u64 } else { 1u64 }
+    if start + n >= s.len() { return n }
+    let nx = s[start + n]
+    if nx == CU_SL || nx == CU_QUERY { return n }
+    if nx == CU_HASH && (scheme != URL_SCHEME_FILE || !path_mode) { return n }
+    if nx == CU_BS && !cu_unknown(scheme) && scheme != URL_SCHEME_MK { return n }
+    0u64
+}
+
+priv fn cu_append_slash(mut out: Vec<u16>, scheme: u32, path_mode: bool, orig: u16) {
+    let c = if orig != 0u16 && cu_preserves_slashes(scheme) {
+        orig
+    } else if path_mode && scheme == URL_SCHEME_FILE && !out.contains(CU_HASH) {
+        CU_BS
+    } else {
+        CU_SL
+    }
+    out.push(c)
+}
+
+priv fn cu_html_suffix(s: [u16], end: u64) -> bool {
+    if end >= 4u64 {
+        let t: Vec<u16> = [s[end - 4u64], s[end - 3u64], s[end - 2u64], s[end - 1u64]]
+        if units_eq_ascii_ci(t.view_of(), ".htm") { return true }
+    }
+    if end >= 5u64 {
+        let t: Vec<u16> = [s[end - 5u64], s[end - 4u64], s[end - 3u64], s[end - 2u64], s[end - 1u64]]
+        if units_eq_ascii_ci(t.view_of(), ".html") { return true }
+    }
+    false
+}
+
+priv struct RewriteOut {
+    text: Vec<u16>
+    flags: u32
+}
+
+priv fn cu_rewrite(url: [u16], flags_in: u32) -> RewriteOut {
+    let flags = flags_in
+    let path_mode = (flags & (CF_WININET | CF_FILE_USE_PATHURL)) != 0u32
+    let out: Vec<u16> = Vec.with_capacity(url.len() + 12u64)
+    let ti: u64 = 0u64
+    let n = url.len()
+    let scheme = URL_SCHEME_INVALID
+    let has_host = false
+    let hs: u64 = 0u64
+    let he: u64 = 0u64
+    let init_slash = false
+    let relative = false
+    let url_drive = cu_drive_at(url, 0u64)
+    if parse_shell_scheme_u16(url) is .Some(ps) {
+        scheme = ps.code
+        for i in 0u64..(ps.colon_idx + 1u64) { out.push(wlower(url[i])) }
+        ti = ps.colon_idx + 1u64
+    } else if url_drive || (n >= 2u64 && url[0] == CU_BS && url[1] == CU_BS) {
+        scheme = URL_SCHEME_FILE
+        let fu = str_to_wunits("file:")
+        for i in 0u64..fu.len() { out.push(fu[i]) }
+        if !path_mode && (flags & CF_UNESCAPE) == 0u32 {
+            flags = flags | CF_ESCAPE_UNSAFE | CF_ESCAPE_PERCENT
+        }
+    }
+    if url_drive {
+        out.push(CU_SL)
+        out.push(CU_SL)
+        has_host = true
+        hs = ti
+        he = ti
+    } else if scheme == URL_SCHEME_MK {
+        if ti < n && url[ti] == 0x40u16 {
+            let e = ti
+            while e < n && url[e] != CU_SL { e += 1u64 }
+            for i in ti..e { out.push(url[i]) }
+            out.push(CU_SL)
+            ti = if e + 1u64 < n { e + 1u64 } else { n }
+            relative = cu_dots(scheme, path_mode, url, ti) != 0u64
+        }
+    } else if !cu_opaque(scheme) && ti + 1u64 < n && cu_sep(scheme, url[ti]) && cu_sep(scheme, url[ti + 1u64]) {
+        if cu_preserves_slashes(scheme) {
+            out.push(url[ti])
+            out.push(url[ti + 1u64])
+        } else {
+            out.push(CU_SL)
+            out.push(CU_SL)
+        }
+        ti += 2u64
+        if scheme == URL_SCHEME_FILE && ti + 1u64 < n && cu_slash(url[ti]) && cu_slash(url[ti + 1u64]) {
+            while ti < n && cu_slash(url[ti]) { ti += 1u64 }
+        }
+        let hlen = cu_hostname_len(scheme, path_mode, url, ti)
+        has_host = true
+        hs = ti
+        he = ti + hlen
+        ti += hlen
+        init_slash = true
+    } else if ti < n && cu_sep(scheme, url[ti]) {
+        init_slash = true
+        if cu_unknown(scheme) {
+            out.push(url[ti])
+            ti += 1u64
+            if ti < n && url[ti] == CU_BS { ti += 1u64 }
+        } else if scheme == URL_SCHEME_FILE {
+            ti += 1u64
+            out.push(CU_SL)
+            out.push(CU_SL)
+            has_host = true
+            hs = ti
+            he = ti
+        }
+    } else if scheme == URL_SCHEME_FILE {
+        if cu_drive_at(url, ti) || (flags & CF_FILE_USE_PATHURL) != 0u32 {
+            out.push(CU_SL)
+            out.push(CU_SL)
+        }
+        if cu_drive_at(url, ti) {
+            has_host = true
+            hs = ti
+            he = ti
+        }
+    }
+    if scheme == URL_SCHEME_FILE && (flags & CF_FILE_USE_PATHURL) != 0u32 {
+        flags = flags | CF_UNESCAPE
+    }
+    let always_rel = cu_unknown(scheme) || (scheme == URL_SCHEME_FILE && path_mode)
+    if has_host {
+        if scheme == URL_SCHEME_FILE {
+            if he > hs + 1u64 && cu_drive_at(url, hs) {
+                ti = hs
+                he = hs
+            } else if ti < n && cu_slash(url[ti]) {
+                ti += 1u64
+            }
+            if path_mode && he == hs + 9u64 {
+                let lh: Vec<u16> = []
+                for k in hs..he { lh.push(url[k]) }
+                if units_eq_ascii_ci(lh.view_of(), "localhost") {
+                    he = hs
+                    if ti < n && cu_slash(url[ti]) { ti += 1u64 }
+                }
+            }
+            let hd = cu_drive_at(url, ti)
+            if !path_mode {
+                for k in hs..he { out.push(url[k]) }
+                out.push(CU_SL)
+            } else if !hd {
+                if he > hs {
+                    out.push(CU_BS)
+                    out.push(CU_BS)
+                    for k in hs..he { out.push(url[k]) }
+                }
+                if (ti < n && url[ti] != CU_QUERY) || (flags & CF_WININET) != 0u32 {
+                    cu_append_slash(mut out, scheme, path_mode, 0u16)
+                }
+            }
+            if hd {
+                let dlen = if path_mode { cu_hostname_len(scheme, path_mode, url, ti) } else { 2u64 }
+                for k in ti..(ti + dlen) { out.push(url[k]) }
+                ti += dlen
+                if ti < n && cu_slash(url[ti]) {
+                    ti += 1u64
+                    out.push(if path_mode { CU_BS } else { CU_SL })
+                }
+            }
+        } else {
+            if cu_unknown(scheme) {
+                for k in hs..he { out.push(url[k]) }
+            } else {
+                for k in hs..he { out.push(wlower(url[k])) }
+            }
+            let sl: u16 = if ti < n && cu_slash(url[ti]) { url[ti] } else { 0u16 }
+            cu_append_slash(mut out, scheme, path_mode, sl)
+            if sl != 0u16 { ti += 1u64 }
+        }
+        relative = !always_rel && cu_dots(scheme, path_mode, url, ti) != 0u64
+    }
+    if cu_opaque(scheme) {
+        for k in ti..n { out.push(url[k]) }
+        return RewriteOut { text: move out, flags }
+    }
+    let root = out.len()
+    let q_pos: Option<u64> = .None
+    let h_pos: Option<u64> = .None
+    if scheme != URL_SCHEME_FILE {
+        for k in ti..n {
+            if q_pos.is_none() && url[k] == CU_QUERY { q_pos = .Some(k) }
+            if h_pos.is_none() && url[k] == CU_HASH { h_pos = .Some(k) }
+        }
+    } else {
+        let st = ti + (if ti < n && cu_slash(url[ti]) { 1u64 } else { 0u64 })
+        if path_mode {
+            for k in ti..n {
+                if url[k] == CU_QUERY {
+                    q_pos = .Some(k)
+                    break
+                }
+            }
+        } else if st < n && url[st] == CU_QUERY {
+            q_pos = .Some(st)
+        }
+        if !path_mode && st < n && url[st] == CU_HASH {
+            h_pos = .Some(st)
+        }
+        if h_pos.is_none() {
+            let k = n
+            while k > ti {
+                k -= 1u64
+                if url[k] == CU_HASH && cu_html_suffix(url, k) {
+                    h_pos = .Some(k)
+                    break
+                }
+            }
+        }
+    }
+    let qe = q_pos ?? n
+    let he2 = h_pos ?? n
+    let end = if qe < he2 { qe } else { he2 }
+    let unk_rel = scheme == URL_SCHEME_UNKNOWN && !init_slash
+    let keep_dots = (flags & CF_DONT_SIMPLIFY) != 0u32 || unk_rel
+    let pos = if unk_rel && (flags & CF_DONT_SIMPLIFY) == 0u32 && end == ti + 1u64 && url[ti] == CU_DOT {
+        ti + 1u64
+    } else {
+        ti
+    }
+    while pos < end {
+        let dc = if relative { 0u64 } else { cu_dots(scheme, path_mode, url, pos) }
+        if dc != 0u64 && !keep_dots {
+            pos += dc
+            let orig: u16 = if pos < n && cu_slash(url[pos]) { url[pos] } else { 0u16 }
+            if orig != 0u16 { pos += 1u64 }
+            if dc == 2u64 {
+                if out.len() == root && always_rel {
+                    out.push(CU_DOT)
+                    out.push(CU_DOT)
+                    cu_append_slash(mut out, scheme, path_mode, orig)
+                    root = out.len()
+                } else if out.len() > root {
+                    let _ = (try out.pop()).is_ok()
+                    while out.len() > root && !cu_sep(scheme, out[out.len() - 1u64]) {
+                        let _ = (try out.pop()).is_ok()
+                    }
+                }
+            }
+            continue
+        }
+        let stop = pos
+        while stop < end && !cu_sep(scheme, url[stop]) { stop += 1u64 }
+        for k in pos..stop { out.push(url[k]) }
+        pos = stop
+        if pos < end {
+            cu_append_slash(mut out, scheme, path_mode, url[pos])
+            pos += 1u64
+        } else if dc != 0u64 && always_rel && !unk_rel {
+            cu_append_slash(mut out, scheme, path_mode, 0u16)
+        }
+    }
+    if out.is_empty() && end > ti { out.push(CU_SL) }
+    if cu_unknown(scheme) || (scheme == URL_SCHEME_FILE && (flags & CF_FILE_USE_PATHURL) == 0u32) {
+        if q_pos is .Some(at) {
+            let stop = if he2 > at { he2 } else { n }
+            for k in at..stop { out.push(url[k]) }
+        }
+        if h_pos is .Some(at) {
+            let stop = if qe > at { qe } else { n }
+            for k in at..stop { out.push(url[k]) }
+        }
+    } else if scheme != URL_SCHEME_FILE {
+        for k in end..n { out.push(url[k]) }
+    }
+    RewriteOut { text: move out, flags }
+}
+
+pub fn url_canonicalize_u16(input: [u16], flags_in: u32) -> Result<Vec<u16>, i32> {
+    let flags = flags_in
+    if (flags & CF_FILE_USE_PATHURL) != 0u32 { flags = flags & (std.u32.MAX ^ CF_WININET) }
+    let start: u64 = 0u64
+    while start < input.len() && input[start] <= 32u16 { start += 1u64 }
+    let end = input.len()
+    while end > start && input[end - 1u64] <= 32u16 { end -= 1u64 }
+    let text: Vec<u16> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let c = input[i]
+        if c != 9u16 && c != 10u16 && c != 13u16 { text.push(c) }
+    }
+    let rw = cu_rewrite(text.view_of(), flags)
+    let res = move rw.text
+    flags = rw.flags
+    if (flags & CF_UNESCAPE) != 0u32 {
+        res = url_unescape_u16(res.view_of(), 0u32)
+    }
+    let esc_flags = flags & (CF_ESCAPE_UNSAFE | CF_SPACES_ONLY | CF_ESCAPE_PERCENT | CF_DONT_ESCAPE_EXTRA)
+    if esc_flags != 0u32 {
+        res = url_escape_u16(res.view_of(), esc_flags & (std.u32.MAX ^ CF_ESCAPE_UNSAFE))
+    }
+    .Ok(move res)
+}
+
+pub fn url_canonicalize_w(src: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+        return E_INVALIDARG
+    }
+    if port_guest_mem.GuestMemSys.rd_u16(src) == 0u16 {
+        port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+        return S_OK
+    }
+    let input = read_wstr_raw(src, DEFAULT_MAX_STR_LEN)
+    match url_canonicalize_u16(input.view_of(), flags) {
+        .Ok(text) => write_result_w(text.view_of(), dst, len_va, S_OK)
+        .Err(hr) => hr
+    }
+}
+
+pub fn url_canonicalize_a(src: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if src == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+        return E_INVALIDARG
+    }
+    if port_guest_mem.GuestMemSys.rd_u8(src) == 0u8 {
+        port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+        return S_OK
+    }
+    let input = str_to_wunits(read_ansi_as_str_lossy(src, DEFAULT_MAX_STR_LEN))
+    match url_canonicalize_u16(input.view_of(), flags) {
+        .Ok(text) => {
+            let .Some(bytes) = wide_to_mb_cp(CP_ACP, text.view_of()) else { return E_FAIL }
+            write_result_a(bytes.view_of(), dst, len_va, S_OK)
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn clone_u16_range(s: [u16], a: u64, b: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(saturating_sub64(b, a))
+    for i in a..b { out.push(s[i]) }
+    out
+}
+
+priv fn cu_join(base: [u16], rel: [u16], flags: u32) -> Vec<u16> {
+    let .Some(ps) = parse_shell_scheme_u16(base) else {
+        return clone_u16_range(rel, 0u64, rel.len())
+    }
+    let scheme = ps.code
+    let start = ps.colon_idx + 1u64
+    let bn = base.len()
+    if scheme == URL_SCHEME_MK {
+        let k = start
+        while k + 1u64 < bn {
+            if base[k] == CU_COLON && base[k + 1u64] == CU_COLON {
+                start = k + 2u64
+                break
+            }
+            k += 1u64
+        }
+    }
+    let location = if start + 1u64 < bn && base[start] == CU_SL && base[start + 1u64] == CU_SL && scheme != URL_SCHEME_MK {
+        let k = start + 2u64
+        while k < bn && base[k] != CU_SL { k += 1u64 }
+        k
+    } else {
+        start
+    }
+    let end = bn
+    let k = location
+    while k < bn {
+        if base[k] == CU_HASH || base[k] == CU_QUERY {
+            if base[k] == CU_QUERY || scheme == URL_SCHEME_HTTP || scheme == URL_SCHEME_HTTPS || cu_html_suffix(base, k) {
+                end = k
+            }
+            break
+        }
+        k += 1u64
+    }
+    let directory = location
+    let d = end
+    while d > location {
+        d -= 1u64
+        if base[d] == CU_SL {
+            directory = d + 1u64
+            break
+        }
+    }
+    let ri: u64 = 0u64
+    let rn = rel.len()
+    let use_base_dir = (start < bn && base[start] == CU_SL) || scheme == URL_SCHEME_MK
+    if parse_shell_scheme_u16(rel) is .Some(rps) {
+        let same_sch = rps.colon_idx + 1u64 == start
+        if same_sch {
+            for i in 0u64..rps.colon_idx {
+                if wlower(base[i]) != wlower(rel[i]) { same_sch = false }
+            }
+        }
+        if !same_sch { return clone_u16_range(rel, 0u64, rn) }
+        ri = rps.colon_idx + 1u64
+        if !use_base_dir && (ri >= rn || rel[ri] != CU_SL) {
+            return clone_u16_range(rel, 0u64, rn)
+        }
+    } else if rn > 0u64 && rel[0] == CU_COLON {
+        if (flags & CF_PLUGGABLE) == 0u32 { return clone_u16_range(rel, 0u64, rn) }
+        use_base_dir = true
+    } else if cu_drive_at(rel, 0u64) && rel[1] == CU_COLON {
+        let out = str_to_wunits("file:///")
+        for i in 0u64..rn { out.push(rel[i]) }
+        return out
+    } else if rn > 0u64 && rel[0] == CU_HASH {
+        let cut = bn
+        for i in directory..bn {
+            if base[i] == CU_HASH {
+                cut = i
+                break
+            }
+        }
+        let out = clone_u16_range(base, 0u64, cut)
+        for i in 0u64..rn { out.push(rel[i]) }
+        return out
+    }
+    let out: Vec<u16> = if ri + 1u64 < rn && cu_slash(rel[ri]) && cu_slash(rel[ri + 1u64]) {
+        clone_u16_range(base, 0u64, start)
+    } else if ri < rn && cu_slash(rel[ri]) {
+        let v = clone_u16_range(base, 0u64, location)
+        if (flags & CF_PLUGGABLE) != 0u32 { v.push(CU_SL) }
+        move v
+    } else if use_base_dir {
+        let v = clone_u16_range(base, 0u64, directory)
+        if v.is_empty() || v[v.len() - 1u64] != CU_SL { v.push(CU_SL) }
+        move v
+    } else {
+        clone_u16_range(base, 0u64, start)
+    }
+    for i in ri..rn { out.push(rel[i]) }
+    out
+}
+
+pub fn url_combine_u16(base: [u16], rel: [u16], flags: u32) -> Result<Vec<u16>, i32> {
+    let cb = match url_canonicalize_u16(base, flags & (CF_DONT_SIMPLIFY | CF_UNESCAPE)) {
+        .Ok(v) => move v
+        .Err(hr) => return .Err(hr)
+    }
+    let prelim = cu_join(cb.view_of(), rel, flags)
+    url_canonicalize_u16(prelim.view_of(), flags & (std.u32.MAX ^ CF_FILE_USE_PATHURL))
+}
+
+pub fn url_combine_w(base: u64, rel: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || rel == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let bw = read_wstr_raw(base, DEFAULT_MAX_STR_LEN)
+    let rw = read_wstr_raw(rel, DEFAULT_MAX_STR_LEN)
+    match url_combine_u16(bw.view_of(), rw.view_of(), flags) {
+        .Ok(text) => write_result_w(text.view_of(), dst, len_va, S_OK)
+        .Err(hr) => hr
+    }
+}

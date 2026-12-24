@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/strings.rs and
+// crates/win32-rt/src/misc/shell32.rs (StrCmpLogicalW).
+// Shell string routines adapted from Wine 12.0-rc2 dlls/kernelbase/string.c
+// (Copyright 2019 Nikolay Sivov for CodeWeavers) and dlls/shlwapi/string.c
+// (Copyright 1998 Juergen Schmied, 2002 Jon Griffiths).
+// StrCmpLogicalW based on Wine 11.23 dlls/kernelbase/{string,locale}.c.
+
+/// Shell string routines (`StrChr*`, `StrRChr*`, `StrStr*`, `StrRStrI*`,
+/// `StrSpn*`, `StrCSpn*`, `StrPBrk*`, `StrTrim*`, `SHStripMneumonic*`,
+/// `StrToInt*`, `ChrCmpI*`, `StrCmp*`, `StrIsIntlEqual*`, `IntlStrEqWorker*`,
+/// `StrCpy*`, `StrCat*`, `StrNCat*`, `StrDup*`, `SHTruncateString`, and
+/// `StrCmpLogicalW`).
+namespace win32_shlwapi_a
+
+priv fn same_u8(a: u8, b: u8, insensitive: bool) -> bool {
+    a == b || (insensitive && ascii_upper_u8(a) == ascii_upper_u8(b))
+}
+
+priv fn same_u16(a: u16, b: u16, insensitive: bool) -> bool {
+    a == b || (insensitive && wupper(a) == wupper(b))
+}
+
+priv fn len_a(s: u64, limit: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let n: u64 = 0u64
+    while n < limit && port_guest_mem.GuestMemSys.rd_u8(s + n) != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn len_w(s: u64, limit: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let n: u64 = 0u64
+    while n < limit && port_guest_mem.GuestMemSys.rd_u16(s + n * 2u64) != 0u16 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn find_char_a(
+    s: u64,
+    ch: u8,
+    insensitive: bool,
+    limit: u64,
+    include_nul: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        let c = port_guest_mem.GuestMemSys.rd_u8(s + i)
+        if c == 0u8 && !include_nul { break }
+        if same_u8(c, ch, insensitive) { return s + i }
+        if c == 0u8 { break }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn find_char_w(
+    s: u64,
+    ch: u16,
+    insensitive: bool,
+    limit: u64,
+    include_nul: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        let c = port_guest_mem.GuestMemSys.rd_u16(s + i * 2u64)
+        if c == 0u16 && !include_nul { break }
+        if same_u16(c, ch, insensitive) { return s + i * 2u64 }
+        if c == 0u16 { break }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn str_chr_a(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_char_a(s, u16_low_u8(ch), false, std.u64.MAX, false)
+}
+
+pub fn str_chr_w(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_char_w(s, ch, false, std.u64.MAX, true)
+}
+
+pub fn str_chr_ia(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_char_a(s, u16_low_u8(ch), true, std.u64.MAX, false)
+}
+
+pub fn str_chr_iw(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_char_w(s, ch, true, std.u64.MAX, false)
+}
+
+pub fn str_chr_nw(s: u64, ch: u16, n: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    find_char_w(s, ch, false, n.to_u64(), false)
+}
+
+priv fn rchr_a(
+    s: u64,
+    end: u64,
+    ch: u8,
+    insensitive: bool,
+    inclusive: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let cur = s
+    let found: u64 = 0u64
+    while end == 0u64 || cur < end || (inclusive && cur == end) {
+        let v = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if v == 0u8 { break }
+        if same_u8(v, ch, insensitive) { found = cur }
+        cur += 1u64
+    }
+    found
+}
+
+priv fn rchr_w(
+    s: u64,
+    end: u64,
+    ch: u16,
+    insensitive: bool,
+    inclusive: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let cur = s
+    let found: u64 = 0u64
+    while end == 0u64 || cur < end || (inclusive && cur == end) {
+        let v = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if v == 0u16 { break }
+        if same_u16(v, ch, insensitive) { found = cur }
+        cur += 2u64
+    }
+    found
+}
+
+pub fn str_rchr_a(s: u64, end: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rchr_a(s, end, u16_low_u8(ch), false, true)
+}
+
+pub fn str_rchr_w(s: u64, end: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rchr_w(s, end, ch, false, false)
+}
+
+pub fn str_rchr_ia(s: u64, end: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rchr_a(s, end, u16_low_u8(ch), true, true)
+}
+
+pub fn str_rchr_iw(s: u64, end: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rchr_w(s, end, ch, true, false)
+}
+
+priv fn substr_a(
+    s: u64,
+    search: u64,
+    limit: u64,
+    insensitive: bool,
+    reverse: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || search == 0u64 || limit == 0u64 || port_guest_mem.GuestMemSys.rd_u8(search) == 0u8 {
+        return 0u64
+    }
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let cand = s + i
+        let n: u64 = 0u64
+        while true {
+            let needle = port_guest_mem.GuestMemSys.rd_u8(search + n)
+            if needle == 0u8 {
+                found = cand
+                if !reverse { return found }
+                break
+            }
+            let hay = port_guest_mem.GuestMemSys.rd_u8(cand + n)
+            if hay == 0u8 { return found }
+            if !same_u8(hay, needle, insensitive) { break }
+            n += 1u64
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn substr_w(
+    s: u64,
+    search: u64,
+    limit: u64,
+    insensitive: bool,
+    reverse: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || search == 0u64 || limit == 0u64 || port_guest_mem.GuestMemSys.rd_u16(search) == 0u16 {
+        return 0u64
+    }
+    let found: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let cand = s + i * 2u64
+        let n: u64 = 0u64
+        while true {
+            let needle = port_guest_mem.GuestMemSys.rd_u16(search + n * 2u64)
+            if needle == 0u16 {
+                found = cand
+                if !reverse { return found }
+                break
+            }
+            let hay = port_guest_mem.GuestMemSys.rd_u16(cand + n * 2u64)
+            if hay == 0u16 { return found }
+            if !same_u16(hay, needle, insensitive) { break }
+            n += 1u64
+        }
+        i += 1u64
+    }
+    found
+}
+
+pub fn str_str_nw(s: u64, search: u64, n: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    substr_w(s, search, n.to_u64(), false, false)
+}
+
+pub fn str_str_niw(s: u64, search: u64, n: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    substr_w(s, search, n.to_u64(), true, false)
+}
+
+pub fn str_rstr_ia(s: u64, end: u64, search: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let limit = if end == 0u64 { std.u64.MAX } else { saturating_sub64(end, s) }
+    substr_a(s, search, limit, true, true)
+}
+
+pub fn str_rstr_iw(s: u64, end: u64, search: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let limit = if end == 0u64 { std.u64.MAX } else { saturating_sub64(end, s) / 2u64 }
+    substr_w(s, search, limit, true, true)
+}
+
+priv fn span_a(s: u64, set: u64, accept: bool, insensitive: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while true {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(s + len)
+        if ch == 0u8 { return len }
+        let hit = find_char_a(set, ch, insensitive, std.u64.MAX, false) != 0u64
+        if hit != accept { return len }
+        len += 1u64
+    }
+    len
+}
+
+priv fn span_w(s: u64, set: u64, accept: bool, insensitive: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return 0u64 }
+    let len: u64 = 0u64
+    while true {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(s + len * 2u64)
+        if ch == 0u16 { return len }
+        let hit = find_char_w(set, ch, insensitive, std.u64.MAX, false) != 0u64
+        if hit != accept { return len }
+        len += 1u64
+    }
+    len
+}
+
+pub fn str_spn_a(s: u64, accept: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_a(s, accept, true, false)).cast_signed()
+}
+
+pub fn str_spn_w(s: u64, accept: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_w(s, accept, true, false)).cast_signed()
+}
+
+pub fn str_cspn_a(s: u64, reject: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_a(s, reject, false, false)).cast_signed()
+}
+
+pub fn str_cspn_w(s: u64, reject: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_w(s, reject, false, false)).cast_signed()
+}
+
+pub fn str_cspn_ia(s: u64, reject: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_a(s, reject, false, true)).cast_signed()
+}
+
+pub fn str_cspn_iw(s: u64, reject: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(span_w(s, reject, false, true)).cast_signed()
+}
+
+pub fn str_pbrk_a(s: u64, set: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return 0u64 }
+    let p = s + span_a(s, set, false, false)
+    if port_guest_mem.GuestMemSys.rd_u8(p) == 0u8 { 0u64 } else { p }
+}
+
+pub fn str_pbrk_w(s: u64, set: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return 0u64 }
+    let p = s + span_w(s, set, false, false) * 2u64
+    if port_guest_mem.GuestMemSys.rd_u16(p) == 0u16 { 0u64 } else { p }
+}
+
+pub fn str_trim_a(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return FALSE }
+    let start = span_a(s, set, true, false)
+    let end = start + len_a(s + start, std.u64.MAX)
+    let orig = end
+    while end > start && find_char_a(set, port_guest_mem.GuestMemSys.rd_u8(s + end - 1u64), false, std.u64.MAX, false) != 0u64 {
+        end -= 1u64
+    }
+    if start == 0u64 && end == orig { return FALSE }
+    let keep = end - start
+    if keep > 0u64 && start > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(s, s + start, keep)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(s + keep, 0u8)
+    TRUE
+}
+
+pub fn str_trim_w(s: u64, set: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || set == 0u64 { return FALSE }
+    let start = span_w(s, set, true, false)
+    let end = start + len_w(s + start * 2u64, std.u64.MAX)
+    let orig = end
+    while end > start && find_char_w(set, port_guest_mem.GuestMemSys.rd_u16(s + (end - 1u64) * 2u64), false, std.u64.MAX, false) != 0u64 {
+        end -= 1u64
+    }
+    if start == 0u64 && end == orig { return FALSE }
+    let keep = end - start
+    if keep > 0u64 && start > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(s, s + start * 2u64, keep * 2u64)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(s + keep * 2u64, 0u16)
+    TRUE
+}
+
+pub fn sh_strip_mneumonic_a(s: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u8 }
+    let result = port_guest_mem.GuestMemSys.rd_u8(s)
+    let amp = find_char_a(s, '&', false, std.u64.MAX, false)
+    if amp != 0u64 {
+        let next = amp + 1u64
+        let ch = port_guest_mem.GuestMemSys.rd_u8(next)
+        if ch != 0u8 {
+            if ch != '&' { result = ch }
+            port_guest_mem.GuestMemSys.move_bytes(amp, next, len_a(next, std.u64.MAX) + 1u64)
+        }
+    }
+    result
+}
+
+pub fn sh_strip_mneumonic_w(s: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u16 }
+    let result = port_guest_mem.GuestMemSys.rd_u16(s)
+    let amp = find_char_w(s, 0x26u16, false, std.u64.MAX, false)
+    if amp != 0u64 {
+        let next = amp + 2u64
+        let ch = port_guest_mem.GuestMemSys.rd_u16(next)
+        if ch != 0u16 {
+            if ch != 0x26u16 { result = ch }
+            port_guest_mem.GuestMemSys.move_bytes(amp, next, (len_w(next, std.u64.MAX) + 1u64) * 2u64)
+        }
+    }
+    result
+}
+
+priv fn read_unit_at(s: u64, idx: u64, wide: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        port_guest_mem.GuestMemSys.rd_u16(s + idx * 2u64)
+    } else {
+        port_guest_mem.GuestMemSys.rd_u8(s + idx).to_u16()
+    }
+}
+
+priv fn parse_int_guest(s: u64, flags: u32, extended: bool, wide: bool) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return .None }
+    let i: u64 = 0u64
+    if extended {
+        while true {
+            let c = read_unit_at(s, i, wide)
+            if c == 9u16 || c == 10u16 || c == 32u16 { i += 1u64 } else { break }
+        }
+    }
+    let c0 = read_unit_at(s, i, wide)
+    let negative = c0 == 45u16
+    if negative || (extended && c0 == 43u16) {
+        i += 1u64
+    }
+    let hex = (flags & 1u32) != 0u32 && read_unit_at(s, i, wide) == 48u16
+        && (read_unit_at(s, i + 1u64, wide) == 88u16 || read_unit_at(s, i + 1u64, wide) == 120u16)
+    if hex { i += 2u64 }
+    let start = i
+    let value: i64 = 0i64
+    let base: i64 = if hex { 16i64 } else { 10i64 }
+    while true {
+        let c = read_unit_at(s, i, wide)
+        let digit: i64 = if c >= 48u16 && c <= 57u16 {
+            (c - 48u16).to_i64()
+        } else if hex && c >= 65u16 && c <= 70u16 {
+            (c - 65u16 + 10u16).to_i64()
+        } else if hex && c >= 97u16 && c <= 102u16 {
+            (c - 97u16 + 10u16).to_i64()
+        } else {
+            break
+        }
+        value = wrapping_add_i64(wrapping_mul_i64(value, base), digit)
+        i += 1u64
+    }
+    if i == start { return .None }
+    if !hex && negative { .Some(wrapping_neg_i64(value)) } else { .Some(value) }
+}
+
+pub fn str_to_int_a(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let v = parse_int_guest(s, 0u32, false, false) ?? 0i64
+    low_u32(v.cast_unsigned()).cast_signed()
+}
+
+pub fn str_to_int_w(s: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let v = parse_int_guest(s, 0u32, false, true) ?? 0i64
+    low_u32(v.cast_unsigned()).cast_signed()
+}
+
+pub fn str_to_int_ex_a(s: u64, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return FALSE }
+    let .Some(v) = parse_int_guest(s, flags, true, false) else { return FALSE }
+    port_guest_mem.GuestMemSys.wr_u32(out, low_u32(v.cast_unsigned()))
+    TRUE
+}
+
+pub fn str_to_int_ex_w(s: u64, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return FALSE }
+    let .Some(v) = parse_int_guest(s, flags, true, true) else { return FALSE }
+    port_guest_mem.GuestMemSys.wr_u32(out, low_u32(v.cast_unsigned()))
+    TRUE
+}
+
+pub fn str_to_int64_ex_a(s: u64, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return FALSE }
+    let .Some(v) = parse_int_guest(s, flags, true, false) else { return FALSE }
+    port_guest_mem.GuestMemSys.wr_u64(out, v.cast_unsigned())
+    TRUE
+}
+
+pub fn str_to_int64_ex_w(s: u64, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return FALSE }
+    let .Some(v) = parse_int_guest(s, flags, true, true) else { return FALSE }
+    port_guest_mem.GuestMemSys.wr_u64(out, v.cast_unsigned())
+    TRUE
+}
+
+pub fn compare_w_slices(a: [u16], b: [u16], insensitive: bool) -> i32 needs { ShlwapiAHost } {
+    if ShlwapiAHost.compare_string_w(a, b, insensitive) is .Some(cstr) {
+        return cstr - 2i32
+    }
+    let na = a.len()
+    let nb = b.len()
+    let m = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        let ca = if insensitive { wupper(a[i]) } else { a[i] }
+        let cb = if insensitive { wupper(b[i]) } else { b[i] }
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_a(a: u64, b: u64, n: i32, insensitive: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if a == 0u64 || b == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -2i32
+    }
+    if n == 0i32 { return 0i32 }
+    let max_n: u64 = if n < 0i32 { 0x7FFF_FFFFu64 } else { n.to_u64() }
+    let ba = read_cstr_raw(a, max_n)
+    let bb = read_cstr_raw(b, max_n)
+    let wa = mb_to_wide_cp(CP_ACP, ba.view_of()) ?? bytes_to_u16_vec(ba.view_of())
+    let wb = mb_to_wide_cp(CP_ACP, bb.view_of()) ?? bytes_to_u16_vec(bb.view_of())
+    compare_w_slices(wa.view_of(), wb.view_of(), insensitive)
+}
+
+priv fn cmp_w(a: u64, b: u64, n: i32, insensitive: bool) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if a == 0u64 || b == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -2i32
+    }
+    if n == 0i32 { return 0i32 }
+    let max_n: u64 = if n < 0i32 { 0x7FFF_FFFFu64 } else { n.to_u64() }
+    let wa = read_wstr_raw(a, max_n)
+    let wb = read_wstr_raw(b, max_n)
+    compare_w_slices(wa.view_of(), wb.view_of(), insensitive)
+}
+
+pub fn chr_cmp_ia(a: u16, b: u16) -> i32 needs { ShlwapiAHost } {
+    let ba = [u16_low_u8(a)]
+    let bb = [u16_low_u8(b)]
+    let wa = mb_to_wide_cp(CP_ACP, ba) ?? [ba[0].to_u16()]
+    let wb = mb_to_wide_cp(CP_ACP, bb) ?? [bb[0].to_u16()]
+    compare_w_slices(wa.view_of(), wb.view_of(), true)
+}
+
+pub fn chr_cmp_iw(a: u16, b: u16) -> i32 needs { ShlwapiAHost } {
+    compare_w_slices([a], [b], true)
+}
+
+pub fn str_cmp_w(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_w(a, b, -1i32, false)
+}
+
+pub fn str_cmp_na(a: u64, b: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if a == 0u64 || b == 0u64 { return 0i32 }
+    cmp_a(a, b, n, false)
+}
+
+pub fn str_cmp_nw(a: u64, b: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_w(a, b, n, false)
+}
+
+pub fn str_cmp_ca(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_a(a, b, -1i32, false)
+}
+
+pub fn str_cmp_ica(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_a(a, b, -1i32, true)
+}
+
+pub fn str_cmp_icw(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_w(a, b, -1i32, true)
+}
+
+pub fn str_cmp_nica(a: u64, b: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_a(a, b, n.cast_signed(), true)
+}
+
+pub fn str_cmp_nicw(a: u64, b: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    cmp_w(a, b, n.cast_signed(), true)
+}
+
+pub fn str_is_intl_equal_a(sensitive: i32, a: u64, b: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cmp_a(a, b, n, sensitive == FALSE) == 0i32 { TRUE } else { FALSE }
+}
+
+pub fn str_is_intl_equal_w(sensitive: i32, a: u64, b: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cmp_w(a, b, n, sensitive == FALSE) == 0i32 { TRUE } else { FALSE }
+}
+
+priv fn copy_term_a(dst: u64, src: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return dst }
+    let count = len_a(src, cap - 1u64)
+    if count > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, count)
+    }
+    let end = dst + count
+    port_guest_mem.GuestMemSys.wr_u8(end, 0u8)
+    end
+}
+
+priv fn copy_term_w(dst: u64, src: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return dst }
+    let count = len_w(src, cap - 1u64)
+    if count > 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, count * 2u64)
+    }
+    let end = dst + count * 2u64
+    port_guest_mem.GuestMemSys.wr_u16(end, 0u16)
+    end
+}
+
+pub fn str_cpy_nxa(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || cap <= 0i32 { return dst }
+    copy_term_a(dst, src, cap.to_u64())
+}
+
+pub fn str_cpy_nxw(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || cap <= 0i32 { return dst }
+    copy_term_w(dst, src, cap.to_u64())
+}
+
+pub fn str_cpy_nw(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cap != 0i32 {
+        let eff: u64 = if cap < 1i32 { 1u64 } else { cap.to_u64() }
+        let _ = copy_term_w(dst, src, eff)
+    }
+    dst
+}
+
+pub fn str_cpy_w(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 && src != 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, (len_w(src, std.u64.MAX) + 1u64) * 2u64)
+    }
+    dst
+}
+
+pub fn str_cat_w(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst != 0u64 && src != 0u64 {
+        let _ = str_cpy_w(dst + len_w(dst, std.u64.MAX) * 2u64, src)
+    }
+    dst
+}
+
+priv fn concat_a(dst: u64, src: u64, cap: i32, whole: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap <= 0i32 { return dst }
+    let c = cap.to_u64()
+    let at = len_a(dst, if whole { c } else { std.u64.MAX })
+    let tail = if whole { c - at } else { c }
+    if tail > 0u64 { let _ = copy_term_a(dst + at, src, tail) }
+    dst
+}
+
+priv fn concat_w(dst: u64, src: u64, cap: i32, whole: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap <= 0i32 { return dst }
+    let c = cap.to_u64()
+    let at = len_w(dst, if whole { c } else { std.u64.MAX })
+    let tail = if whole { c - at } else { c }
+    if tail > 0u64 { let _ = copy_term_w(dst + at * 2u64, src, tail) }
+    dst
+}
+
+pub fn str_cat_buff_a(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    concat_a(dst, src, cap, true)
+}
+
+pub fn str_cat_buff_w(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    concat_w(dst, src, cap, true)
+}
+
+pub fn str_ncat_a(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    concat_a(dst, src, cap, false)
+}
+
+pub fn str_ncat_w(dst: u64, src: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    concat_w(dst, src, cap, false)
+}
+
+pub fn str_cat_chain_w(dst: u64, cap: u32, at_in: u32, src: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let at = at_in
+    if at == std.u32.MAX {
+        at = low_u32(len_w(dst, std.u32.MAX.to_u64()))
+    }
+    if cap == 0u32 { return at }
+    if at == cap { at -= 1u32 }
+    if dst != 0u64 && src != 0u64 && at < cap {
+        let end = copy_term_w(dst + at.to_u64() * 2u64, src, (cap - at).to_u64())
+        return low_u32((end - dst) / 2u64)
+    }
+    at
+}
+
+pub fn str_dup_a(mut st: ShlwapiAState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let n = len_a(src, DEFAULT_MAX_STR_LEN * 16u64)
+    let .Some(bytes) = checked_add64(n, 1u64) else { return 0u64 }
+    let dst = alloc_local(mut st, bytes, false)
+    if dst != 0u64 {
+        if n != 0u64 { port_guest_mem.GuestMemSys.move_bytes(dst, src, n) }
+        port_guest_mem.GuestMemSys.wr_u8(dst + n, 0u8)
+    }
+    dst
+}
+
+pub fn str_dup_w(mut st: ShlwapiAState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let n = len_w(src, DEFAULT_MAX_STR_LEN * 16u64)
+    let .Some(n1) = checked_add64(n, 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(n1, 2u64) else { return 0u64 }
+    let dst = alloc_local(mut st, bytes, false)
+    if dst != 0u64 {
+        if n != 0u64 { port_guest_mem.GuestMemSys.move_bytes(dst, src, n * 2u64) }
+        port_guest_mem.GuestMemSys.wr_u16(dst + n * 2u64, 0u16)
+    }
+    dst
+}
+
+pub fn str_dup_w_units(mut st: ShlwapiAState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(n1) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(n1, 2u64) else { return 0u64 }
+    let dst = alloc_local(mut st, bytes, false)
+    if dst != 0u64 { write_wstr_units_z(dst, units) }
+    dst
+}
+
+pub fn co_dup_w_units(mut st: ShlwapiAState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(n1) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(n1, 2u64) else { return 0u64 }
+    let dst = alloc_co_task(mut st, bytes)
+    if dst != 0u64 { write_wstr_units_z(dst, units) }
+    dst
+}
+
+pub fn sh_truncate_string(s: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if s == 0u64 || size == 0u32 { return 0u32 }
+    let last = size.to_u64() - 1u64
+    let i: u64 = 0u64
+    while i < last {
+        let b = port_guest_mem.GuestMemSys.rd_u8(s + i)
+        i += if ShlwapiAHost.is_dbcs_lead_byte(CP_ACP, b) { 2u64 } else { 1u64 }
+    }
+    if i == last && ShlwapiAHost.is_dbcs_lead_byte(CP_ACP, port_guest_mem.GuestMemSys.rd_u8(s + i)) {
+        port_guest_mem.GuestMemSys.wr_u8(s + i, 0u8)
+        size - 1u32
+    } else {
+        size
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `StrCmpLogicalW` (ported from `crates/win32-rt/src/misc/shell32.rs`)
+// ---------------------------------------------------------------------------
+
+priv const DIGIT_ZEROES: [u16; 28] = [
+    0x0030u16, 0x0660u16, 0x06F0u16, 0x0966u16, 0x09E6u16, 0x0A66u16, 0x0AE6u16,
+    0x0B66u16, 0x0BE6u16, 0x0C66u16, 0x0CE6u16, 0x0D66u16, 0x0E50u16, 0x0ED0u16,
+    0x0F20u16, 0x1040u16, 0x1090u16, 0x17E0u16, 0x1810u16, 0x1946u16, 0x1BB0u16,
+    0x1C40u16, 0x1C50u16, 0xA620u16, 0xA8D0u16, 0xA900u16, 0xAA50u16, 0xFF10u16,
+]
+
+priv fn get_digit_zero_char(ch: u16) -> u16 {
+    let lo: i64 = 0i64
+    let hi: i64 = 27i64
+    while lo <= hi {
+        let mid = (lo + hi) / 2i64
+        let z = DIGIT_ZEROES[mid.to_u64()]
+        if ch >= z && ch <= z + 9u16 { return z }
+        if z < ch { lo = mid + 1i64 } else { hi = mid - 1i64 }
+    }
+    0u16
+}
+
+priv fn is_bmp_alpha(u: u16) -> bool {
+    is_ascii_alpha_u16(u)
+        || (u >= 0xC0u16 && u <= 0xD6u16)
+        || (u >= 0xD8u16 && u <= 0xF6u16)
+        || (u >= 0xF8u16 && u <= 0x024Fu16)
+        || (u >= 0xFF21u16 && u <= 0xFF3Au16)
+        || (u >= 0xFF41u16 && u <= 0xFF5Au16)
+}
+
+priv struct LogicalKey {
+    primary: Vec<u32>
+    secondary: Vec<u16>
+}
+
+priv fn build_logical_key(units: [u16]) -> LogicalKey {
+    let primary: Vec<u32> = Vec.with_capacity(units.len() * 2u64)
+    let secondary: Vec<u16> = Vec.with_capacity(units.len())
+    let n = units.len()
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i]
+        let zero = get_digit_zero_char(u)
+        if zero != 0u16 {
+            let vals: [u8; 19] = [0u8; 19]
+            vals[0] = u16_low_u8(u - zero)
+            let run: u64 = 1u64
+            while run < 19u64 && i + run < n {
+                let c = units[i + run]
+                if c < zero || c > zero + 9u16 { break }
+                vals[run] = u16_low_u8(c - zero)
+                run += 1u64
+            }
+            let lzero: u64 = 0u64
+            while lzero < run && vals[lzero] == 0u8 { lzero += 1u64 }
+            primary.push(0x0002_0002u32)
+            primary.push(0x0002_0002u32 + low_u32(run - lzero))
+            let carry: u8 = 2u8
+            let k = lzero
+            while k < run {
+                if ((run - k) % 2u64) == 1u64 {
+                    primary.push(0x0002_0000u32 | ((carry.to_u32() << 4u32) + vals[k].to_u32() + 2u32))
+                } else {
+                    carry = vals[k] + 2u8
+                }
+                k += 1u64
+            }
+            primary.push(0x0002_00FEu32 - low_u32(lzero))
+            secondary.push(if zero == 0x0030u16 { 0u16 } else { zero })
+            i += run
+            continue
+        }
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < n
+            && units[i + 1u64] >= 0xDC00u16 && units[i + 1u64] <= 0xDFFFu16
+        {
+            let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (units[i + 1u64] - 0xDC00u16).to_u32())
+            primary.push(0x0004_0000u32 | (cp & 0x001F_FFFFu32))
+            secondary.push(0u16)
+            i += 2u64
+            continue
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            primary.push(0x0004_0000u32 | u.to_u32())
+            secondary.push(0u16)
+        } else if is_bmp_alpha(u) {
+            if u >= 0xFF21u16 && u <= 0xFF3Au16 {
+                primary.push(0x0003_0000u32 | (u - 0xFF21u16 + 0x61u16).to_u32())
+                secondary.push(1u16)
+            } else if u >= 0xFF41u16 && u <= 0xFF5Au16 {
+                primary.push(0x0003_0000u32 | (u - 0xFF41u16 + 0x61u16).to_u32())
+                secondary.push(1u16)
+            } else {
+                primary.push(0x0003_0000u32 | wlower(u).to_u32())
+                secondary.push(0u16)
+            }
+        } else {
+            primary.push(0x0001_0000u32 | u.to_u32())
+            secondary.push(0u16)
+        }
+        i += 1u64
+    }
+    LogicalKey { primary: move primary, secondary: move secondary }
+}
+
+pub fn str_cmp_logical_w(str1: u64, str2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if str1 == 0u64 || str2 == 0u64 { return -2i32 }
+    let a = read_wstr_raw(str1, DEFAULT_MAX_STR_LEN * 16u64)
+    let b = read_wstr_raw(str2, DEFAULT_MAX_STR_LEN * 16u64)
+    let ka = build_logical_key(a.view_of())
+    let kb = build_logical_key(b.view_of())
+    let mp = if ka.primary.len() < kb.primary.len() { ka.primary.len() } else { kb.primary.len() }
+    for i in 0u64..mp {
+        if ka.primary[i] < kb.primary[i] { return -1i32 }
+        if ka.primary[i] > kb.primary[i] { return 1i32 }
+    }
+    if ka.primary.len() < kb.primary.len() { return -1i32 }
+    if ka.primary.len() > kb.primary.len() { return 1i32 }
+    let ms = if ka.secondary.len() < kb.secondary.len() { ka.secondary.len() } else { kb.secondary.len() }
+    for i in 0u64..ms {
+        if ka.secondary[i] < kb.secondary[i] { return -1i32 }
+        if ka.secondary[i] > kb.secondary[i] { return 1i32 }
+    }
+    if ka.secondary.len() < kb.secondary.len() { -1i32 } else if ka.secondary.len() > kb.secondary.len() { 1i32 } else { 0i32 }
+}

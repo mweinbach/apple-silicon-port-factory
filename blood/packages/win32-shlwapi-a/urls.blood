@@ -1,0 +1,1044 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/urls.rs and
+// crates/win32-rt/src/misc/shell32.rs (ParseURL*, UrlEscape*, UrlUnescape*,
+// PathCreateFromUrl*).
+// Adapted from Wine 11.23 & 12.0-rc2 dlls/kernelbase/path.c
+// (Copyright 2018 Nikolay Sivov and Zhiyi Zhang, 2021-2023 Zebediah Figura).
+
+/// URL utilities and `HashData` (31 exports: `ParseURL{A,W}`, `UrlUnescape{A,W}`,
+/// `UrlEscape{A,W}`, `PathCreateFromUrl{A,W}`, `HashData`, `UrlHash{A,W}`,
+/// `UrlCompare{A,W}`, `UrlGetLocation{A,W}`, `UrlIs{A,W}`, `UrlIsNoHistory{A,W}`,
+/// `UrlIsOpaque{A,W}`, `PathIsURL{A,W}`, `UrlCombineA`, `PathCreateFromUrlAlloc`,
+/// `UrlCreateFromPath{A,W}`, `UrlGetPart{A,W}`, `UrlApplyScheme{A,W}`).
+namespace win32_shlwapi_a
+
+pub const URL_SCHEME_INVALID: u32 = 0xFFFF_FFFFu32
+pub const URL_SCHEME_UNKNOWN: u32 = 0u32
+pub const URL_SCHEME_FTP: u32 = 1u32
+pub const URL_SCHEME_HTTP: u32 = 2u32
+pub const URL_SCHEME_GOPHER: u32 = 3u32
+pub const URL_SCHEME_MAILTO: u32 = 4u32
+pub const URL_SCHEME_NEWS: u32 = 5u32
+pub const URL_SCHEME_NNTP: u32 = 6u32
+pub const URL_SCHEME_TELNET: u32 = 7u32
+pub const URL_SCHEME_WAIS: u32 = 8u32
+pub const URL_SCHEME_FILE: u32 = 9u32
+pub const URL_SCHEME_MK: u32 = 10u32
+pub const URL_SCHEME_HTTPS: u32 = 11u32
+pub const URL_SCHEME_SHELL: u32 = 12u32
+pub const URL_SCHEME_SNEWS: u32 = 13u32
+pub const URL_SCHEME_LOCAL: u32 = 14u32
+pub const URL_SCHEME_JAVASCRIPT: u32 = 15u32
+pub const URL_SCHEME_VBSCRIPT: u32 = 16u32
+pub const URL_SCHEME_ABOUT: u32 = 17u32
+pub const URL_SCHEME_RES: u32 = 18u32
+
+pub const URL_DONT_ESCAPE_EXTRA_INFO: u32 = 0x0200_0000u32
+pub const URL_ESCAPE_SPACES_ONLY: u32 = 0x0400_0000u32
+pub const URL_ESCAPE_PERCENT: u32 = 0x0000_1000u32
+pub const URL_ESCAPE_SEGMENT_ONLY: u32 = 0x0000_2000u32
+pub const URL_ESCAPE_AS_UTF8: u32 = 0x0004_0000u32
+pub const URL_UNESCAPE_INPLACE: u32 = 0x0010_0000u32
+
+@derive(Copy, Eq, Show)
+pub struct ParsedScheme {
+    pub colon_idx: u64
+    pub code: u32
+}
+
+priv fn url_scheme_code(scheme: str) -> u32 {
+    if ascii_eq_ignore_case_str(scheme, "ftp") { return URL_SCHEME_FTP }
+    if ascii_eq_ignore_case_str(scheme, "http") { return URL_SCHEME_HTTP }
+    if ascii_eq_ignore_case_str(scheme, "gopher") { return URL_SCHEME_GOPHER }
+    if ascii_eq_ignore_case_str(scheme, "mailto") { return URL_SCHEME_MAILTO }
+    if ascii_eq_ignore_case_str(scheme, "news") { return URL_SCHEME_NEWS }
+    if ascii_eq_ignore_case_str(scheme, "nntp") { return URL_SCHEME_NNTP }
+    if ascii_eq_ignore_case_str(scheme, "telnet") { return URL_SCHEME_TELNET }
+    if ascii_eq_ignore_case_str(scheme, "wais") { return URL_SCHEME_WAIS }
+    if ascii_eq_ignore_case_str(scheme, "file") { return URL_SCHEME_FILE }
+    if ascii_eq_ignore_case_str(scheme, "mk") { return URL_SCHEME_MK }
+    if ascii_eq_ignore_case_str(scheme, "https") { return URL_SCHEME_HTTPS }
+    if ascii_eq_ignore_case_str(scheme, "shell") { return URL_SCHEME_SHELL }
+    if ascii_eq_ignore_case_str(scheme, "snews") { return URL_SCHEME_SNEWS }
+    if ascii_eq_ignore_case_str(scheme, "local") { return URL_SCHEME_LOCAL }
+    if ascii_eq_ignore_case_str(scheme, "javascript") { return URL_SCHEME_JAVASCRIPT }
+    if ascii_eq_ignore_case_str(scheme, "vbscript") { return URL_SCHEME_VBSCRIPT }
+    if ascii_eq_ignore_case_str(scheme, "about") { return URL_SCHEME_ABOUT }
+    if ascii_eq_ignore_case_str(scheme, "res") { return URL_SCHEME_RES }
+    URL_SCHEME_UNKNOWN
+}
+
+pub fn parse_shell_scheme_u16(units: [u16]) -> Option<ParsedScheme> {
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i]
+        if u >= 0x80u16 { break }
+        let b = u16_low_u8(u)
+        if !(is_ascii_alnum_u8(b) || b == '-' || b == '+' || b == '.') { break }
+        i += 1u64
+    }
+    if i <= 1u64 || i >= n || units[i] != 0x3Au16 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(i)
+    for k in 0u64..i { buf.push_byte(u16_low_u8(units[k])) }
+    let s = (try buf.to_str()).ok() ?? ""
+    .Some(ParsedScheme { colon_idx: i, code: url_scheme_code(s) })
+}
+
+pub fn parse_shell_scheme_u8(bytes: [u8]) -> Option<ParsedScheme> {
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b >= 0x80u8 || !(is_ascii_alnum_u8(b) || b == '-' || b == '+' || b == '.') { break }
+        i += 1u64
+    }
+    if i <= 1u64 || i >= n || bytes[i] != ':' { return .None }
+    let buf = std.bytes.Bytes.with_capacity(i)
+    for k in 0u64..i { buf.push_byte(bytes[k]) }
+    let s = (try buf.to_str()).ok() ?? ""
+    .Some(ParsedScheme { colon_idx: i, code: url_scheme_code(s) })
+}
+
+// ---------------------------------------------------------------------------
+// `ParseURL{A,W}`, `UrlUnescape{A,W}`, `UrlEscape{A,W}`, `PathCreateFromUrl{A,W}`
+// ---------------------------------------------------------------------------
+
+pub fn parse_url_w(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || result == 0u64 { return E_INVALIDARG }
+    if port_guest_mem.GuestMemSys.rd_u32(result) != 40u32 { return E_INVALIDARG }
+    let units = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(ps) = parse_shell_scheme_u16(units.view_of()) else {
+        port_guest_mem.GuestMemSys.wr_u64(result + 8u64, 0u64)
+        return URL_E_INVALID_SYNTAX
+    }
+    port_guest_mem.GuestMemSys.wr_u32(result + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(result + 8u64, url)
+    port_guest_mem.GuestMemSys.wr_u32(result + 16u64, low_u32(ps.colon_idx))
+    port_guest_mem.GuestMemSys.wr_u32(result + 20u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(result + 24u64, url + (ps.colon_idx + 1u64) * 2u64)
+    port_guest_mem.GuestMemSys.wr_u32(result + 32u64, low_u32(units.len() - ps.colon_idx - 1u64))
+    port_guest_mem.GuestMemSys.wr_u32(result + 36u64, ps.code)
+    S_OK
+}
+
+pub fn parse_url_a(url: u64, result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || result == 0u64 { return E_INVALIDARG }
+    if port_guest_mem.GuestMemSys.rd_u32(result) != 40u32 { return E_INVALIDARG }
+    let bytes = read_cstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(ps) = parse_shell_scheme_u8(bytes.view_of()) else {
+        port_guest_mem.GuestMemSys.wr_u64(result + 8u64, 0u64)
+        return URL_E_INVALID_SYNTAX
+    }
+    port_guest_mem.GuestMemSys.wr_u32(result + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(result + 8u64, url)
+    port_guest_mem.GuestMemSys.wr_u32(result + 16u64, low_u32(ps.colon_idx))
+    port_guest_mem.GuestMemSys.wr_u32(result + 20u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(result + 24u64, url + ps.colon_idx + 1u64)
+    port_guest_mem.GuestMemSys.wr_u32(result + 32u64, low_u32(bytes.len() - ps.colon_idx - 1u64))
+    port_guest_mem.GuestMemSys.wr_u32(result + 36u64, ps.code)
+    S_OK
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { 1u64 }
+    else if (lead & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (lead & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (lead & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 0u64 }
+}
+
+pub fn url_unescape_u16(src: [u16], flags: u32) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    let stop = false
+    let i: u64 = 0u64
+    let n = src.len()
+    let dont_extra = (flags & URL_DONT_ESCAPE_EXTRA_INFO) != 0u32
+    let as_utf8 = (flags & URL_ESCAPE_AS_UTF8) != 0u32
+    while i < n {
+        let ch = src[i]
+        if dont_extra && (ch == 0x23u16 || ch == 0x3Fu16) {
+            stop = true
+            out.push(ch)
+            i += 1u64
+        } else if !stop && ch == 0x25u16 && i + 2u64 < n
+            && hex_nibble_u16(src[i + 1u64]).is_some()
+            && hex_nibble_u16(src[i + 2u64]).is_some()
+        {
+            let h0 = hex_nibble_u16(src[i + 1u64]) ?? 0u8
+            let l0 = hex_nibble_u16(src[i + 2u64]) ?? 0u8
+            let b0 = (h0 << 4u8) | l0
+            i += 3u64
+            if as_utf8 {
+                let seq: [u8; 4] = [b0, 0u8, 0u8, 0u8]
+                let expect = utf8_seq_len(b0)
+                let cnt: u64 = 1u64
+                while cnt < expect && i + 2u64 < n && src[i] == 0x25u16 {
+                    if hex_nibble_u16(src[i + 1u64]) is .Some(hx)
+                        && hex_nibble_u16(src[i + 2u64]) is .Some(lx)
+                    {
+                        let bx = (hx << 4u8) | lx
+                        if (bx & 0xC0u8) == 0x80u8 {
+                            seq[cnt] = bx
+                            cnt += 1u64
+                            i += 3u64
+                            continue
+                        }
+                    }
+                    break
+                }
+                let ok_utf8 = false
+                if expect > 0u64 && cnt == expect {
+                    let slice: Vec<u8> = Vec.with_capacity(cnt)
+                    for k in 0u64..cnt { slice.push(seq[k]) }
+                    if utf8_bytes_to_str_strict(slice.view_of()) is .Some(s) {
+                        let wu = str_to_wunits(s)
+                        for k in 0u64..wu.len() { out.push(wu[k]) }
+                        ok_utf8 = true
+                    }
+                }
+                if !ok_utf8 { out.push(0xFFFDu16) }
+            } else {
+                out.push(b0.to_u16())
+            }
+        } else {
+            out.push(ch)
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn url_unescape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return E_INVALIDARG }
+    let inplace = (flags & URL_UNESCAPE_INPLACE) != 0u32
+    if !inplace && (dst == 0u64 || len_va == 0u64) { return E_INVALIDARG }
+    let src = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let out = url_unescape_u16(src.view_of(), flags)
+    if inplace {
+        write_wstr_units_z(url, out.view_of())
+        return S_OK
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if out.len() < cap {
+        write_wstr_units_z(dst, out.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        E_POINTER
+    }
+}
+
+pub fn url_unescape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return E_INVALIDARG }
+    let inplace = (flags & URL_UNESCAPE_INPLACE) != 0u32
+    if !inplace && (dst == 0u64 || len_va == 0u64) { return E_INVALIDARG }
+    let src = read_cstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let stop = false
+    let dont_extra = (flags & URL_DONT_ESCAPE_EXTRA_INFO) != 0u32
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let ch = src[i]
+        if dont_extra && (ch == '#' || ch == '?') {
+            stop = true
+            out.push(ch)
+            i += 1u64
+        } else if !stop && ch == '%' && i + 2u64 < n
+            && hex_nibble_u16(src[i + 1u64].to_u16()).is_some()
+            && hex_nibble_u16(src[i + 2u64].to_u16()).is_some()
+        {
+            let h = hex_nibble_u16(src[i + 1u64].to_u16()) ?? 0u8
+            let l = hex_nibble_u16(src[i + 2u64].to_u16()) ?? 0u8
+            out.push((h << 4u8) | l)
+            i += 3u64
+        } else {
+            out.push(ch)
+            i += 1u64
+        }
+    }
+    if inplace {
+        write_cstr_bytes_z(url, out.view_of())
+        return S_OK
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if out.len() < cap {
+        write_cstr_bytes_z(dst, out.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        E_POINTER
+    }
+}
+
+priv fn url_needs_escape(ch: u16, flags: u32, int_flags: u32) -> bool {
+    if (flags & URL_ESCAPE_SPACES_ONLY) != 0u32 { return ch == 0x20u16 }
+    if (flags & URL_ESCAPE_PERCENT) != 0u32 && ch == 0x25u16 { return true }
+    if (flags & URL_ESCAPE_AS_UTF8) != 0u32 && ch >= 0x80u16 { return true }
+    if ch <= 31u16 || (ch >= 127u16 && ch <= 255u16) { return true }
+    if ch < 0x80u16 && is_ascii_alnum_u8(u16_low_u8(ch)) { return false }
+    if ch >= 0x80u16 && (ch <= 0xD7FFu16 || ch >= 0xE000u16) { return false }
+    if ch == 0x20u16 || ch == 0x3Cu16 || ch == 0x3Eu16 || ch == 0x22u16
+        || ch == 0x7Bu16 || ch == 0x7Du16 || ch == 0x7Cu16 || ch == 0x5Cu16
+        || ch == 0x5Eu16 || ch == 0x5Du16 || ch == 0x5Bu16 || ch == 0x60u16 || ch == 0x26u16
+    {
+        return true
+    }
+    if ch == 0x2Fu16 { return (int_flags & 0x04u32) != 0u32 }
+    if ch == 0x3Fu16 { return (int_flags & 0x10u32) != 0u32 }
+    if ch == 0x23u16 { return (int_flags & 0x08u32) != 0u32 }
+    false
+}
+
+priv fn push_pct_u8(mut out: Vec<u16>, b: u8) {
+    out.push(0x25u16)
+    out.push(hex_digit_upper(b >> 4u8).to_u16())
+    out.push(hex_digit_upper(b & 0xFu8).to_u16())
+}
+
+pub fn url_escape_u16(src: [u16], flags_in: u32) -> Vec<u16> {
+    let flags = flags_in
+    if (flags & URL_ESCAPE_SPACES_ONLY) != 0u32 {
+        flags = flags & (std.u32.MAX ^ (URL_DONT_ESCAPE_EXTRA_INFO | URL_ESCAPE_PERCENT | URL_ESCAPE_SEGMENT_ONLY))
+    } else {
+        flags = flags | URL_DONT_ESCAPE_EXTRA_INFO
+    }
+    let proto_len: u64 = 0u64
+    let int_flags: u32 = 0u32
+    if (flags & URL_ESCAPE_SEGMENT_ONLY) != 0u32 {
+        int_flags = 0x04u32 | 0x08u32 | 0x10u32
+    } else {
+        let scheme = URL_SCHEME_INVALID
+        if parse_shell_scheme_u16(src) is .Some(ps) {
+            proto_len = ps.colon_idx
+            scheme = ps.code
+        }
+        let sfirst: u16 = if proto_len + 1u64 < src.len() { src[proto_len + 1u64] } else { 0u16 }
+        if (flags & URL_DONT_ESCAPE_EXTRA_INFO) != 0u32 {
+            int_flags = 0x20u32 | 0x40u32
+        }
+        if scheme == URL_SCHEME_FILE {
+            int_flags = (int_flags | 0x01u32 | 0x02u32 | 0x08u32) & (std.u32.MAX ^ 0x20u32)
+        } else if scheme == URL_SCHEME_HTTP || scheme == URL_SCHEME_HTTPS {
+            int_flags = int_flags | 0x01u32
+            if sfirst != 0x2Fu16 && sfirst != 0x5Cu16 { int_flags = int_flags | 0x04u32 }
+        } else if scheme == URL_SCHEME_MAILTO {
+            int_flags = (int_flags | 0x04u32 | 0x08u32 | 0x10u32) & (std.u32.MAX ^ (0x20u32 | 0x40u32))
+        } else if scheme != URL_SCHEME_INVALID {
+            if sfirst != 0x2Fu16 { int_flags = int_flags | 0x04u32 }
+        }
+    }
+    let out: Vec<u16> = Vec.with_capacity(src.len() + 16u64)
+    let stop = false
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        if (int_flags & 0x02u32) != 0u32 && i == proto_len + 1u64 {
+            int_flags = int_flags & (std.u32.MAX ^ 0x02u32)
+            let slashes: u64 = 0u64
+            while i < n && (src[i] == 0x2Fu16 || src[i] == 0x5Cu16) {
+                slashes += 1u64
+                i += 1u64
+            }
+            if slashes == 2u64 && i + 9u64 <= n {
+                let lh: Vec<u16> = Vec.with_capacity(9u64)
+                for k in 0u64..9u64 { lh.push(src[i + k]) }
+                if units_eq_ascii_ci(lh.view_of(), "localhost") {
+                    if i + 9u64 < n && (src[i + 9u64] == 0x2Fu16 || src[i + 9u64] == 0x5Cu16) {
+                        i += 10u64
+                    }
+                    slashes = 3u64
+                }
+            }
+            if slashes == 1u64 || slashes == 3u64 {
+                out.push(0x2Fu16)
+                out.push(0x2Fu16)
+                out.push(0x2Fu16)
+            } else if slashes >= 2u64 {
+                out.push(0x2Fu16)
+                out.push(0x2Fu16)
+            }
+            continue
+        }
+        let cur = src[i]
+        if cur == 0x23u16 && (int_flags & 0x20u32) != 0u32 { stop = true }
+        if cur == 0x3Fu16 && (int_flags & 0x40u32) != 0u32 { stop = true }
+        if cur == 0x5Cu16 && (int_flags & 0x01u32) != 0u32 && !stop { cur = 0x2Fu16 }
+        if !stop && url_needs_escape(cur, flags, int_flags) {
+            if (flags & URL_ESCAPE_AS_UTF8) != 0u32 {
+                let cp: u32 = if cur >= 0xD800u16 && cur <= 0xDBFFu16 && i + 1u64 < n
+                    && src[i + 1u64] >= 0xDC00u16 && src[i + 1u64] <= 0xDFFFu16
+                {
+                    let hi = (cur - 0xD800u16).to_u32()
+                    let lo = (src[i + 1u64] - 0xDC00u16).to_u32()
+                    i += 1u64
+                    0x10000u32 + ((hi << 10u32) | lo)
+                } else if cur >= 0xD800u16 && cur <= 0xDFFFu16 {
+                    0xFFFDu32
+                } else {
+                    cur.to_u32()
+                }
+                if cp < 0x80u32 {
+                    push_pct_u8(mut out, u32_low_u8(cp))
+                } else if cp < 0x800u32 {
+                    push_pct_u8(mut out, 0xC0u8 | u32_low_u8(cp >> 6u32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8(cp & 0x3Fu32))
+                } else if cp < 0x10000u32 {
+                    push_pct_u8(mut out, 0xE0u8 | u32_low_u8(cp >> 12u32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8((cp >> 6u32) & 0x3Fu32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8(cp & 0x3Fu32))
+                } else {
+                    push_pct_u8(mut out, 0xF0u8 | u32_low_u8(cp >> 18u32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8((cp >> 12u32) & 0x3Fu32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8((cp >> 6u32) & 0x3Fu32))
+                    push_pct_u8(mut out, 0x80u8 | u32_low_u8(cp & 0x3Fu32))
+                }
+            } else {
+                push_pct_u8(mut out, u16_low_u8(cur))
+            }
+        } else {
+            out.push(cur)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn url_escape_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if cap == 0u64 { return E_INVALIDARG }
+    let src = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let out = url_escape_u16(src.view_of(), flags)
+    if out.len() < cap {
+        write_wstr_units_z(dst, out.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(out.len() + 1u64))
+        E_POINTER
+    }
+}
+
+pub fn url_escape_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if cap == 0u64 { return E_INVALIDARG }
+    if (flags & URL_ESCAPE_AS_UTF8) != 0u32 { return E_NOTIMPL }
+    let w = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
+    let out = url_escape_u16(w.view_of(), flags)
+    let bytes = std.bytes.of_str(wunits_to_str_lossy(out.view_of()))
+    if bytes.len() < cap {
+        write_cstr_bytes_z(dst, bytes.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len() + 1u64))
+        E_POINTER
+    }
+}
+
+priv fn is_escaped_drive_at(s: [u16], idx: u64) -> bool {
+    idx + 1u64 < s.len() && is_ascii_alpha_u16(s[idx]) && (s[idx + 1u64] == 0x3Au16 || s[idx + 1u64] == 0x7Cu16)
+}
+
+pub fn path_create_from_url_u16(raw: [u16]) -> Option<Vec<u16>> {
+    if raw.len() < 5u64 { return .None }
+    let head: Vec<u16> = Vec.with_capacity(5u64)
+    for k in 0u64..5u64 { head.push(raw[k]) }
+    if !units_eq_ascii_ci(head.view_of(), "file:") { return .None }
+    let after = raw.len() - 5u64
+    let a: Vec<u16> = Vec.with_capacity(after)
+    for k in 5u64..raw.len() { a.push(raw[k]) }
+    let av = a.view_of()
+    let nsl: u64 = 0u64
+    while nsl < av.len() && (av[nsl] == 0x2Fu16 || av[nsl] == 0x5Cu16) { nsl += 1u64 }
+    let si = nsl
+    let unesc = true
+    let built: Vec<u16> = Vec.with_capacity(after + 2u64)
+    if nsl == 1u64 || nsl == 3u64 {
+        if !is_escaped_drive_at(av, si) { si -= 1u64 }
+    } else if nsl == 2u64 {
+        if si + 10u64 <= av.len()
+            && units_eq_ascii_ci(a.slice(si, si + 9u64).view_of(), "localhost")
+            && (av[si + 9u64] == 0x2Fu16 || av[si + 9u64] == 0x5Cu16)
+        {
+            si += 10u64
+        } else if is_escaped_drive_at(av, si) {
+            unesc = false
+        } else {
+            while si < av.len() && av[si] != 0x2Fu16 && av[si] != 0x5Cu16 { si += 1u64 }
+            for k in 0u64..si { built.push(av[k]) }
+            if si < av.len() && is_escaped_drive_at(av, si + 1u64) { si += 1u64 }
+        }
+    } else if nsl == 4u64 {
+        unesc = false
+        if !is_escaped_drive_at(av, si) { si -= 2u64 }
+    } else if nsl >= 5u64 {
+        si -= 2u64
+    }
+    for k in si..av.len() { built.push(av[k]) }
+    for k in 0u64..built.len() {
+        if built[k] == 0x2Fu16 { built[k] = 0x5Cu16 }
+    }
+    if is_escaped_drive_at(built.view_of(), 0u64) {
+        built[1] = 0x3Au16
+    }
+    if unesc {
+        built = url_unescape_u16(built.view_of(), 0u32)
+    }
+    .Some(move built)
+}
+
+pub fn path_create_from_url_w(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if cap == 0u64 { return E_INVALIDARG }
+    let raw = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(built) = path_create_from_url_u16(raw.view_of()) else { return E_INVALIDARG }
+    if built.len() < cap {
+        write_wstr_units_z(dst, built.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(built.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(built.len() + 1u64))
+        E_POINTER
+    }
+}
+
+pub fn path_create_from_url_a(url: u64, dst: u64, len_va: u64, _res: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64()
+    if cap == 0u64 { return E_INVALIDARG }
+    let w = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
+    let .Some(built) = path_create_from_url_u16(w.view_of()) else { return E_INVALIDARG }
+    let bytes = std.bytes.of_str(wunits_to_str_lossy(built.view_of()))
+    if bytes.len() < cap {
+        write_cstr_bytes_z(dst, bytes.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len()))
+        S_OK
+    } else {
+        port_guest_mem.GuestMemSys.wr_u32(len_va, low_u32(bytes.len() + 1u64))
+        E_POINTER
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `HashData` & `UrlHash{A,W}`
+// ---------------------------------------------------------------------------
+
+priv const HASH_LOOKUP: [u8; 256] = [
+    0x01u8, 0x0eu8, 0x6eu8, 0x19u8, 0x61u8, 0xaeu8, 0x84u8, 0x77u8, 0x8au8, 0xaau8, 0x7du8, 0x76u8, 0x1bu8, 0xe9u8, 0x8cu8, 0x33u8,
+    0x57u8, 0xc5u8, 0xb1u8, 0x6bu8, 0xeau8, 0xa9u8, 0x38u8, 0x44u8, 0x1eu8, 0x07u8, 0xadu8, 0x49u8, 0xbcu8, 0x28u8, 0x24u8, 0x41u8,
+    0x31u8, 0xd5u8, 0x68u8, 0xbeu8, 0x39u8, 0xd3u8, 0x94u8, 0xdfu8, 0x30u8, 0x73u8, 0x0fu8, 0x02u8, 0x43u8, 0xbau8, 0xd2u8, 0x1cu8,
+    0x0cu8, 0xb5u8, 0x67u8, 0x46u8, 0x16u8, 0x3au8, 0x4bu8, 0x4eu8, 0xb7u8, 0xa7u8, 0xeeu8, 0x9du8, 0x7cu8, 0x93u8, 0xacu8, 0x90u8,
+    0xb0u8, 0xa1u8, 0x8du8, 0x56u8, 0x3cu8, 0x42u8, 0x80u8, 0x53u8, 0x9cu8, 0xf1u8, 0x4fu8, 0x2eu8, 0xa8u8, 0xc6u8, 0x29u8, 0xfeu8,
+    0xb2u8, 0x55u8, 0xfdu8, 0xedu8, 0xfau8, 0x9au8, 0x85u8, 0x58u8, 0x23u8, 0xceu8, 0x5fu8, 0x74u8, 0xfcu8, 0xc0u8, 0x36u8, 0xddu8,
+    0x66u8, 0xdau8, 0xffu8, 0xf0u8, 0x52u8, 0x6au8, 0x9eu8, 0xc9u8, 0x3du8, 0x03u8, 0x59u8, 0x09u8, 0x2au8, 0x9bu8, 0x9fu8, 0x5du8,
+    0xa6u8, 0x50u8, 0x32u8, 0x22u8, 0xafu8, 0xc3u8, 0x64u8, 0x63u8, 0x1au8, 0x96u8, 0x10u8, 0x91u8, 0x04u8, 0x21u8, 0x08u8, 0xbdu8,
+    0x79u8, 0x40u8, 0x4du8, 0x48u8, 0xd0u8, 0xf5u8, 0x82u8, 0x7au8, 0x8fu8, 0x37u8, 0x69u8, 0x86u8, 0x1du8, 0xa4u8, 0xb9u8, 0xc2u8,
+    0xc1u8, 0xefu8, 0x65u8, 0xf2u8, 0x05u8, 0xabu8, 0x7eu8, 0x0bu8, 0x4au8, 0x3bu8, 0x89u8, 0xe4u8, 0x6cu8, 0xbfu8, 0xe8u8, 0x8bu8,
+    0x06u8, 0x18u8, 0x51u8, 0x14u8, 0x7fu8, 0x11u8, 0x5bu8, 0x5cu8, 0xfbu8, 0x97u8, 0xe1u8, 0xcfu8, 0x15u8, 0x62u8, 0x71u8, 0x70u8,
+    0x54u8, 0xe2u8, 0x12u8, 0xd6u8, 0xc7u8, 0xbbu8, 0x0du8, 0x20u8, 0x5eu8, 0xdcu8, 0xe0u8, 0xd4u8, 0xf7u8, 0xccu8, 0xc4u8, 0x2bu8,
+    0xf9u8, 0xecu8, 0x2du8, 0xf4u8, 0x6fu8, 0xb6u8, 0x99u8, 0x88u8, 0x81u8, 0x5au8, 0xd9u8, 0xcau8, 0x13u8, 0xa5u8, 0xe7u8, 0x47u8,
+    0xe6u8, 0x8eu8, 0x60u8, 0xe3u8, 0x3eu8, 0xb3u8, 0xf6u8, 0x72u8, 0xa2u8, 0x35u8, 0xa0u8, 0xd7u8, 0xcdu8, 0xb4u8, 0x2fu8, 0x6du8,
+    0x2cu8, 0x26u8, 0x1fu8, 0x95u8, 0x87u8, 0x00u8, 0xd8u8, 0x34u8, 0x3fu8, 0x17u8, 0x25u8, 0x45u8, 0x27u8, 0x75u8, 0x92u8, 0xb8u8,
+    0xa3u8, 0xc8u8, 0xdeu8, 0xebu8, 0xf8u8, 0xf3u8, 0xdbu8, 0x0au8, 0x98u8, 0x83u8, 0x7bu8, 0xe5u8, 0xcbu8, 0x4cu8, 0x78u8, 0xd1u8,
+]
+
+pub fn hash_data(src: u64, n: u32, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || dst == 0u64 { return E_INVALIDARG }
+    if size == 0u32 { return S_OK }
+    let sz = size.to_u64()
+    let j = sz
+    while j > 0u64 {
+        j -= 1u64
+        port_guest_mem.GuestMemSys.wr_u8(dst + j, low_u8(j))
+    }
+    let i = n.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let k = sz
+        while k > 0u64 {
+            k -= 1u64
+            let sb = port_guest_mem.GuestMemSys.rd_u8(src + i)
+            let db = port_guest_mem.GuestMemSys.rd_u8(dst + k)
+            port_guest_mem.GuestMemSys.wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
+        }
+    }
+    S_OK
+}
+
+pub fn url_hash_a(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 { return E_INVALIDARG }
+    let n: u64 = 0u64
+    while port_guest_mem.GuestMemSys.rd_u8(url + n) != 0u8 {
+        n += 1u64
+        if n > std.u32.MAX.to_u64() { return E_INVALIDARG }
+    }
+    hash_data(url, low_u32(n), dst, size)
+}
+
+pub fn url_hash_w(url: u64, dst: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 || dst == 0u64 { return E_INVALIDARG }
+    let text = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(bytes) = wide_to_mb_cp(CP_ACP, text.view_of()) else { return E_INVALIDARG }
+    if size == 0u32 { return S_OK }
+    let sz = size.to_u64()
+    let j = sz
+    while j > 0u64 {
+        j -= 1u64
+        port_guest_mem.GuestMemSys.wr_u8(dst + j, low_u8(j))
+    }
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sb = bytes[i]
+        let k = sz
+        while k > 0u64 {
+            k -= 1u64
+            let db = port_guest_mem.GuestMemSys.rd_u8(dst + k)
+            port_guest_mem.GuestMemSys.wr_u8(dst + k, HASH_LOOKUP[(sb ^ db).to_u64()])
+        }
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `UrlCompare`, `UrlGetLocation`, `UrlIs*`, `PathIsURL*`, `UrlGetPart`, `UrlApplyScheme`
+// ---------------------------------------------------------------------------
+
+pub fn url_compare_a(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ba = read_cstr_raw(a, DEFAULT_MAX_STR_LEN)
+    let bb = read_cstr_raw(b, DEFAULT_MAX_STR_LEN)
+    let la = ba.len()
+    let lb = bb.len()
+    if ignore_slash != FALSE && la > 0u64 && ba[la - 1u64] == '/' { la -= 1u64 }
+    if ignore_slash != FALSE && lb > 0u64 && bb[lb - 1u64] == '/' { lb -= 1u64 }
+    let m = if la < lb { la } else { lb }
+    for i in 0u64..m {
+        if ba[i] < bb[i] { return -1i32 }
+        if ba[i] > bb[i] { return 1i32 }
+    }
+    if la < lb { -1i32 } else if la > lb { 1i32 } else { 0i32 }
+}
+
+pub fn url_compare_w(a: u64, b: u64, ignore_slash: i32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let wa = read_wstr_raw(a, DEFAULT_MAX_STR_LEN)
+    let wb = read_wstr_raw(b, DEFAULT_MAX_STR_LEN)
+    if ignore_slash == FALSE {
+        return compare_w_slices(wa.view_of(), wb.view_of(), false)
+    }
+    let la = wa.len()
+    let lb = wb.len()
+    if la > 0u64 && wa[la - 1u64] == 0x2Fu16 { la -= 1u64 }
+    if lb > 0u64 && wb[lb - 1u64] == 0x2Fu16 { lb -= 1u64 }
+    let m = if la < lb { la } else { lb }
+    for i in 0u64..m {
+        if wa[i] < wb[i] { return -1i32 }
+        if wa[i] > wb[i] { return 1i32 }
+    }
+    if la < lb { -1i32 } else if la > lb { 1i32 } else { 0i32 }
+}
+
+priv fn location_idx_u16(text: [u16]) -> Option<u64> {
+    let .Some(ps) = parse_shell_scheme_u16(text) else { return .None }
+    let f = "file"
+    let m = if ps.colon_idx < 4u64 { ps.colon_idx } else { 4u64 }
+    let is_file = true
+    for i in 0u64..m {
+        if text[i] != f.byte(i).to_u16() { is_file = false }
+    }
+    if is_file { return .None }
+    for i in (ps.colon_idx + 1u64)..text.len() {
+        if text[i] == 0x23u16 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn url_get_location_a(url: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return 0u64 }
+    let u = bytes_to_u16_vec(read_cstr_raw(url, DEFAULT_MAX_STR_LEN).view_of())
+    let .Some(idx) = location_idx_u16(u.view_of()) else { return 0u64 }
+    url + idx
+}
+
+pub fn url_get_location_w(url: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return 0u64 }
+    let u = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(idx) = location_idx_u16(u.view_of()) else { return 0u64 }
+    url + idx * 2u64
+}
+
+priv fn url_is_u16(text: [u16], selector: u32) -> i32 {
+    if selector == 0u32 {
+        return if parse_shell_scheme_u16(text).is_some() { TRUE } else { FALSE }
+    }
+    if selector == 1u32 {
+        let .Some(ps) = parse_shell_scheme_u16(text) else { return FALSE }
+        let c = ps.code
+        return if c == URL_SCHEME_MAILTO || c == URL_SCHEME_SHELL || c == URL_SCHEME_JAVASCRIPT || c == URL_SCHEME_VBSCRIPT || c == URL_SCHEME_ABOUT { TRUE } else { FALSE }
+    }
+    if selector == 2u32 {
+        let .Some(ps) = parse_shell_scheme_u16(text) else { return FALSE }
+        let c = ps.code
+        return if c == URL_SCHEME_JAVASCRIPT || c == URL_SCHEME_VBSCRIPT || c == URL_SCHEME_MAILTO { TRUE } else { FALSE }
+    }
+    if selector == 3u32 {
+        let .Some(ps) = parse_shell_scheme_u16(text) else { return FALSE }
+        return if ps.code == URL_SCHEME_FILE { TRUE } else { FALSE }
+    }
+    if selector == 5u32 {
+        if text.is_empty() { return FALSE }
+        let last = text[text.len() - 1u64]
+        return if last == 0x2Fu16 || last == 0x5Cu16 { TRUE } else { FALSE }
+    }
+    if selector == 6u32 {
+        for i in 0u64..text.len() {
+            if text[i] == 0x23u16 { return FALSE }
+            if text[i] == 0x3Fu16 { return TRUE }
+        }
+        return FALSE
+    }
+    FALSE
+}
+
+pub fn url_is_a(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return FALSE }
+    let u = bytes_to_u16_vec(read_cstr_raw(url, DEFAULT_MAX_STR_LEN).view_of())
+    url_is_u16(u.view_of(), selector)
+}
+
+pub fn url_is_w(url: u64, selector: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 { return FALSE }
+    url_is_u16(read_wstr_raw(url, DEFAULT_MAX_STR_LEN).view_of(), selector)
+}
+
+pub fn write_result_w(text: [u16], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let n = low_u32(text.len())
+    if dst == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) <= n {
+        if n == std.u32.MAX { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.wr_u32(len_va, n + 1u32)
+        return E_POINTER
+    }
+    write_wstr_units_z(dst, text)
+    port_guest_mem.GuestMemSys.wr_u32(len_va, n)
+    success
+}
+
+pub fn write_result_a(text: [u8], dst: u64, len_va: u64, success: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if text.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let n = low_u32(text.len())
+    if dst == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) <= n {
+        if n == std.u32.MAX { return E_OUTOFMEMORY }
+        port_guest_mem.GuestMemSys.wr_u32(len_va, n + 1u32)
+        return E_POINTER
+    }
+    write_cstr_bytes_z(dst, text)
+    port_guest_mem.GuestMemSys.wr_u32(len_va, n)
+    success
+}
+
+pub fn url_combine_a(base: u64, rel: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if base == 0u64 || rel == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let bw = str_to_wunits(read_ansi_as_str_lossy(base, DEFAULT_MAX_STR_LEN))
+    let rw = str_to_wunits(read_ansi_as_str_lossy(rel, DEFAULT_MAX_STR_LEN))
+    let res = url_combine_u16(bw.view_of(), rw.view_of(), flags)
+    match res {
+        .Ok(text) => {
+            let .Some(bytes) = wide_to_mb_cp(CP_ACP, text.view_of()) else { return E_FAIL }
+            write_result_a(bytes.view_of(), dst, len_va, S_OK)
+        }
+        .Err(hr) => hr
+    }
+}
+
+pub fn path_create_from_url_alloc(
+    mut st: ShlwapiAState,
+    url: u64,
+    dst: u64,
+    _res: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if dst == 0u64 { return E_INVALIDARG }
+    if url == 0u64 { return E_INVALIDARG }
+    let raw = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(built) = path_create_from_url_u16(raw.view_of()) else { return E_INVALIDARG }
+    if built.len() >= MAX_PATH { return E_POINTER }
+    let allocated = str_dup_w_units(mut st, built.view_of())
+    if allocated == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(dst, allocated)
+    S_OK
+}
+
+priv struct UrlFromPathRes {
+    text: Vec<u16>
+    hr: i32
+}
+
+priv fn url_create_from_path_u16(path: [u16]) -> UrlFromPathRes {
+    if parse_shell_scheme_u16(path).is_some() {
+        let out: Vec<u16> = Vec.with_capacity(path.len())
+        for i in 0u64..path.len() { out.push(path[i]) }
+        return UrlFromPathRes { text: move out, hr: S_FALSE }
+    }
+    let has_drive = path.len() >= 2u64 && is_ascii_alpha_u16(path[0]) && path[1] == 0x3Au16
+    let pref = if has_drive { "file:///" } else { "file:" }
+    let url = str_to_wunits(pref)
+    for i in 0u64..path.len() { url.push(path[i]) }
+    let esc = url_escape_u16(url.view_of(), URL_ESCAPE_PERCENT)
+    UrlFromPathRes { text: move esc, hr: S_OK }
+}
+
+pub fn url_create_from_path_w(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if path == 0u64 || dst == 0u64 || len_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
+    let p = read_wstr_raw(path, DEFAULT_MAX_STR_LEN)
+    let r = url_create_from_path_u16(p.view_of())
+    if r.hr == S_OK && port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 { return E_INVALIDARG }
+    write_result_w(r.text.view_of(), dst, len_va, r.hr)
+}
+
+pub fn url_create_from_path_a(path: u64, dst: u64, len_va: u64, reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if path == 0u64 || dst == 0u64 || len_va == 0u64 || reserved != 0u32 { return E_INVALIDARG }
+    let p = str_to_wunits(read_ansi_as_str_lossy(path, DEFAULT_MAX_STR_LEN))
+    let r = url_create_from_path_u16(p.view_of())
+    let .Some(bytes) = wide_to_mb_cp(CP_ACP, r.text.view_of()) else { return E_FAIL }
+    write_result_a(bytes.view_of(), dst, len_va, r.hr)
+}
+
+priv fn slice_u16(s: [u16], a: u64, b: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(saturating_sub64(b, a))
+    let i = a
+    while i < b && i < s.len() {
+        out.push(s[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_u16(s: [u16], a: u64, b: u64, ch: u16) -> Option<u64> {
+    let i = a
+    while i < b && i < s.len() {
+        if s[i] == ch { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn url_part_u16(input: [u16], part: u32, flags: u32) -> Result<Vec<u16>, i32> {
+    let n: u64 = 0u64
+    let scheme = URL_SCHEME_UNKNOWN
+    if parse_shell_scheme_u16(input) is .Some(ps) {
+        n = ps.colon_idx
+        scheme = ps.code
+    }
+    if part == 1u32 {
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(wlower(input[i])) }
+        return .Ok(move out)
+    }
+    let rest_start = if n + 1u64 <= input.len() { n + 1u64 } else { input.len() }
+    let has_auth = n != 0u64 && rest_start + 1u64 < input.len()
+        && (input[rest_start] == 0x2Fu16 || input[rest_start] == 0x5Cu16)
+        && (input[rest_start + 1u64] == 0x2Fu16 || input[rest_start + 1u64] == 0x5Cu16)
+    let as_start = if has_auth { rest_start + 2u64 } else { input.len() }
+    if !has_auth && scheme != URL_SCHEME_FILE { scheme = URL_SCHEME_UNKNOWN }
+    if part == 6u32 {
+        if find_u16(input, as_start, input.len(), 0x3Fu16) is .Some(q) {
+            return .Ok(slice_u16(input, q + 1u64, input.len()))
+        }
+        return .Ok([])
+    }
+    let end = as_start
+    while end < input.len() {
+        let c = input[end]
+        if c == 0x2Fu16 || c == 0x5Cu16 || c == 0x3Fu16 || c == 0x23u16 { break }
+        end += 1u64
+    }
+    if scheme == URL_SCHEME_FILE {
+        if part != 2u32 { return .Err(E_FAIL) }
+        if as_start + 1u64 < end && input[as_start + 1u64] == 0x3Au16 { return .Ok([]) }
+        return .Ok(slice_u16(input, as_start, end))
+    }
+    if !(scheme == URL_SCHEME_FTP || scheme == URL_SCHEME_GOPHER || scheme == URL_SCHEME_HTTP
+        || scheme == URL_SCHEME_HTTPS || scheme == URL_SCHEME_TELNET || scheme == URL_SCHEME_NEWS
+        || scheme == URL_SCHEME_NNTP || scheme == URL_SCHEME_SNEWS)
+    {
+        return .Err(E_FAIL)
+    }
+    let has_user = false
+    let u_s = as_start
+    let u_e = as_start
+    let has_pass = false
+    let p_s = as_start
+    let p_e = as_start
+    let hp_s = as_start
+    if find_u16(input, as_start, end, 0x40u16) is .Some(at) {
+        has_user = true
+        hp_s = at + 1u64
+        if find_u16(input, as_start, at, 0x3Au16) is .Some(col) {
+            u_e = col
+            has_pass = true
+            p_s = col + 1u64
+            p_e = at
+        } else {
+            u_e = at
+        }
+    }
+    let h_e = end
+    let has_port = false
+    let pt_s = end
+    if find_u16(input, hp_s, end, 0x3Au16) is .Some(col) {
+        h_e = col
+        has_port = true
+        pt_s = col + 1u64
+    }
+    let vs: u64 = 0u64
+    let ve: u64 = 0u64
+    if part == 2u32 {
+        vs = hp_s
+        ve = h_e
+    } else if part == 3u32 {
+        if !has_user { return .Err(E_INVALIDARG) }
+        vs = u_s
+        ve = u_e
+    } else if part == 4u32 {
+        if !has_pass { return .Err(E_INVALIDARG) }
+        vs = p_s
+        ve = p_e
+    } else if part == 5u32 {
+        if !has_port { return .Err(E_INVALIDARG) }
+        vs = pt_s
+        ve = end
+    } else {
+        return .Err(E_INVALIDARG)
+    }
+    let out: Vec<u16> = []
+    if flags == 1u32 {
+        for i in 0u64..n { out.push(input[i]) }
+        out.push(0x3Au16)
+    }
+    for i in vs..ve { out.push(input[i]) }
+    .Ok(move out)
+}
+
+pub fn url_get_part_w(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+        return E_INVALIDARG
+    }
+    let input = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    match url_part_u16(input.view_of(), part, flags) {
+        .Ok(text) => write_result_w(text.view_of(), dst, len_va, S_OK)
+        .Err(hr) => hr
+    }
+}
+
+pub fn url_get_part_a(url: u64, dst: u64, len_va: u64, part: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 {
+        return E_INVALIDARG
+    }
+    let input = str_to_wunits(read_ansi_as_str_lossy(url, DEFAULT_MAX_STR_LEN))
+    let hr = match url_part_u16(input.view_of(), part, flags) {
+        .Ok(text) => {
+            let .Some(bytes) = wide_to_mb_cp(CP_ACP, text.view_of()) else { return E_FAIL }
+            write_result_a(bytes.view_of(), dst, len_va, S_OK)
+        }
+        .Err(e) => e
+    }
+    if hr == S_OK && port_guest_mem.GuestMemSys.rd_u32(len_va) == 0u32 { S_FALSE } else { hr }
+}
+
+priv fn scheme_prefix_lookup(input: [u16], guess: bool) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    let sub = if guess {
+        r"Software\Microsoft\Windows\CurrentVersion\URL\Prefixes"
+    } else {
+        r"Software\Microsoft\Windows\CurrentVersion\URL\DefaultPrefix"
+    }
+    let opened = try ShlwapiAHost.reg_open_key_w(HKLM, sub, KEY_QUERY_VALUE)
+    let .Ok(hkey) = opened else {
+        if !guess { return .Some(str_to_wunits("http://")) }
+        let names: [str; 5] = ["ftp", "gopher", "home", "mosaic", "www"]
+        let prefs: [str; 5] = ["ftp://", "gopher://", "http://", "http://", "http://"]
+        for i in 0u64..5u64 {
+            let nm = str_to_wunits(names[i])
+            if units_starts_with_ci(input, nm.view_of()) {
+                return .Some(str_to_wunits(prefs[i]))
+            }
+        }
+        return .None
+    }
+    let found: Option<Vec<u16>> = .None
+    if !guess {
+        if reg_get_string_w(hkey, "", .None) is .Some(v) {
+            if v.len() <= 260u64 { found = .Some(move v) }
+        }
+    } else {
+        let idx: u32 = 0u32
+        while true {
+            let er = try ShlwapiAHost.reg_enum_value_w(hkey, idx)
+            let .Ok(ev) = er else { break }
+            if ev.ty == REG_SZ && (ev.data.len() % 2u64) == 0u64 && ev.data.len() <= 520u64
+                && ev.name.len() <= 260u64 && units_starts_with_ci(input, ev.name.view_of())
+            {
+                let wu = le_bytes_to_wunits(ev.data.view_of())
+                let end: u64 = 0u64
+                while end < wu.len() && wu[end] != 0u16 { end += 1u64 }
+                found = .Some(wu.slice(0u64, end))
+                break
+            }
+            if idx == std.u32.MAX { break }
+            idx += 1u32
+        }
+    }
+    if !is_predefined_hkey(hkey) { let _ = ShlwapiAHost.reg_close_key(hkey) }
+    found
+}
+
+priv fn apply_scheme_u16(input: [u16], flags: u32, try_drive: bool) -> Result<Vec<u16>, i32> needs { ShlwapiAHost } {
+    if (flags & 4u32) != 0u32
+        && ((try_drive && input.len() >= 2u64 && input[1] == 0x3Au16)
+            || (input.len() >= 2u64 && input[0] == 0x5Cu16 && input[1] == 0x5Cu16))
+    {
+        let r = url_create_from_path_u16(input)
+        if r.hr != S_OK { return .Err(r.hr) }
+        return .Ok(move r.text)
+    }
+    let has_scheme = parse_shell_scheme_u16(input).is_some()
+    let prefix: Option<Vec<u16>> = if !has_scheme && (flags & 2u32) != 0u32 {
+        scheme_prefix_lookup(input, true)
+    } else {
+        .None
+    }
+    if prefix.is_none() && (flags & 1u32) != 0u32 && (!has_scheme || (flags & 8u32) != 0u32) {
+        prefix = scheme_prefix_lookup(input, false)
+    }
+    let .Some(full) = prefix else { return .Err(S_FALSE) }
+    for i in 0u64..input.len() { full.push(input[i]) }
+    .Ok(move full)
+}
+
+pub fn url_apply_scheme_w(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let input = read_wstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let try_drive = port_guest_mem.GuestMemSys.rd_u32(len_va) > 1u32
+    match apply_scheme_u16(input.view_of(), flags, try_drive) {
+        .Ok(out) => write_result_w(out.view_of(), dst, len_va, S_OK)
+        .Err(hr) => hr
+    }
+}
+
+pub fn url_apply_scheme_a(url: u64, dst: u64, len_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if url == 0u64 || dst == 0u64 || len_va == 0u64 { return E_INVALIDARG }
+    let raw = read_cstr_raw(url, DEFAULT_MAX_STR_LEN)
+    let .Some(input) = mb_to_wide_cp(CP_ACP, raw.view_of()) else { return E_FAIL }
+    match apply_scheme_u16(input.view_of(), flags, true) {
+        .Ok(out) => {
+            let .Some(bytes) = wide_to_mb_cp(CP_ACP, out.view_of()) else { return E_FAIL }
+            write_result_a(bytes.view_of(), dst, len_va, S_OK)
+        }
+        .Err(hr) => hr
+    }
+}

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/strret.rs.
+// STRRET and GUID conversions adapted from Wine 12.0-rc2
+// dlls/shlwapi/string.c (Copyright 1998 Juergen Schmied, 2002 Jon Griffiths)
+// and dlls/shlwapi/ordinal.c (Copyright 1997 Marcus Meissner,
+// 1998 Jürgen Schmied, 2001-2003 Jon Griffiths).
+
+/// `STRRET` and `GUID` / `CLSID` conversions (`StrRetToBuf{A,W}`,
+/// `StrRetToStr{A,W}`, `StrRetToBSTR`, `SHStringFromGUID{A,W}`,
+/// `GUIDFromString{A,W}`, `CLSIDFromStringWrap`, `CLSIDFromProgIDWrap`).
+namespace win32_shlwapi_a
+
+priv enum ShellText {
+    Ansi(Vec<u8>)
+    Wide(Vec<u16>)
+}
+
+priv fn take_shell_text(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+) -> Option<ShellText> needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if !accessible_bytes(src, 4u64, false) { return .None }
+    let data = wrapping_add_u64(src, 8u64)
+    let kind = port_guest_mem.GuestMemSys.rd_u32(src)
+    if kind == 0u32 {
+        if !accessible_bytes(src, 16u64, false) || !accessible_bytes(data, 8u64, true) {
+            return .None
+        }
+        let p = port_guest_mem.GuestMemSys.rd_u64(data)
+        let .Some(text) = checked_wstr_z(p, DEFAULT_MAX_STR_LEN) else { return .None }
+        port_guest_mem.GuestMemSys.wr_u64(data, 0u64)
+        free_co_task(mut st, p)
+        return .Some(.Wide(move text))
+    }
+    if kind == 1u32 {
+        if !accessible_bytes(src, 12u64, false) || !accessible_bytes(pidl, 2u64, false) {
+            return .None
+        }
+        let offset = port_guest_mem.GuestMemSys.rd_u32(data).to_u64()
+        let advertised = port_guest_mem.GuestMemSys.rd_u16(pidl).to_u64()
+        let size = match guest_alloc_size(st, pidl) {
+            .Some(ext) => if advertised < ext { advertised } else { ext }
+            .None => advertised
+        }
+        if offset >= size || !accessible_bytes(pidl, offset + 1u64, false) { return .None }
+        let .Some(text) = checked_cstr_z(pidl + offset, size - offset) else { return .None }
+        return .Some(.Ansi(move text))
+    }
+    if kind == 2u32 {
+        if !accessible_bytes(src, 8u64 + 260u64, false) { return .None }
+        let .Some(text) = checked_cstr_z(data, 260u64) else { return .None }
+        return .Some(.Ansi(move text))
+    }
+    .None
+}
+
+priv fn shell_text_ansi(move t: ShellText) -> Option<Vec<u8>> needs { ShlwapiAHost } {
+    match move t {
+        .Ansi(b) => .Some(move b)
+        .Wide(w) => wide_to_mb_cp(CP_ACP, w.view_of())
+    }
+}
+
+priv fn shell_text_wide(move t: ShellText) -> Option<Vec<u16>> needs { ShlwapiAHost } {
+    match move t {
+        .Wide(w) => .Some(move w)
+        .Ansi(b) => mb_to_wide_cp(CP_ACP, b.view_of())
+    }
+}
+
+pub fn str_ret_to_buf_a(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+    dst: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap == 0u32 || !accessible_bytes(dst, 1u64, true) { return E_FAIL }
+    port_guest_mem.GuestMemSys.wr_u8(dst, 0u8)
+    let .Some(text) = take_shell_text(mut st, src, pidl) else { return E_FAIL }
+    let .Some(bytes) = shell_text_ansi(move text) else { return E_FAIL }
+    let c = cap.to_u64()
+    let need = if bytes.len() + 1u64 < c { bytes.len() + 1u64 } else { c }
+    if !accessible_bytes(dst, need, true) { return E_FAIL }
+    let n = if bytes.len() < c - 1u64 { bytes.len() } else { c - 1u64 }
+    write_guest_bytes(dst, bytes.slice(0u64, n).view_of())
+    port_guest_mem.GuestMemSys.wr_u8(dst + n, 0u8)
+    S_OK
+}
+
+pub fn str_ret_to_buf_w(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+    dst: u64,
+    cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if cap == 0u32 || !accessible_units(dst, 1u64, 2u64, true) { return E_FAIL }
+    port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+    let .Some(text) = take_shell_text(mut st, src, pidl) else { return E_FAIL }
+    let owned = match text {
+        .Wide(_) => true
+        .Ansi(_) => false
+    }
+    let .Some(wide) = shell_text_wide(move text) else { return E_FAIL }
+    let c = cap.to_u64()
+    let need = if wide.len() + 1u64 < c { wide.len() + 1u64 } else { c }
+    if !accessible_units(dst, need, 2u64, true) { return E_FAIL }
+    let n = if wide.len() < c - 1u64 { wide.len() } else { c - 1u64 }
+    write_wstr_units(dst, wide.slice(0u64, n).view_of())
+    port_guest_mem.GuestMemSys.wr_u16(dst + n * 2u64, 0u16)
+    if owned && wide.len() >= c {
+        port_guest_mem.GuestMemSys.wr_u16(dst, 0u16)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    S_OK
+}
+
+pub fn str_ret_to_str_a(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 { return E_FAIL }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let .Some(text) = take_shell_text(mut st, src, pidl) else { return E_FAIL }
+    let .Some(bytes) = shell_text_ansi(move text) else { return E_FAIL }
+    let .Some(total) = checked_add64(bytes.len(), 1u64) else { return E_OUTOFMEMORY }
+    let dst = alloc_co_task(mut st, total)
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    write_cstr_bytes_z(dst, bytes.view_of())
+    port_guest_mem.GuestMemSys.wr_u64(out, dst)
+    S_OK
+}
+
+pub fn str_ret_to_str_w(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 { return E_FAIL }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let .Some(text) = take_shell_text(mut st, src, pidl) else { return E_FAIL }
+    let .Some(wide) = shell_text_wide(move text) else { return E_FAIL }
+    let dst = co_dup_w_units(mut st, wide.view_of())
+    if dst == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(out, dst)
+    S_OK
+}
+
+pub fn str_ret_to_bstr(
+    mut st: ShlwapiAState,
+    src: u64,
+    pidl: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 { return E_FAIL }
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let .Some(text) = take_shell_text(mut st, src, pidl) else { return E_FAIL }
+    let .Some(wide) = shell_text_wide(move text) else { return E_FAIL }
+    if wide.len() > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let b = alloc_bstr_units(mut st, wide.view_of())
+    if b == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(out, b)
+    S_OK
+}
+
+pub fn sh_string_from_guid_w(guid_va: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guid_va == 0u64 || dst == 0u64 || cap < 39i32 { return 0i32 }
+    let g = read_guid(guid_va)
+    let asc = guid_to_ascii38(g)
+    for i in 0u64..38u64 {
+        port_guest_mem.GuestMemSys.wr_u16(dst + i * 2u64, asc[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst + 76u64, 0u16)
+    39i32
+}
+
+pub fn sh_string_from_guid_a(guid_va: u64, dst: u64, cap: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guid_va == 0u64 || dst == 0u64 || cap < 39i32 { return 0i32 }
+    let g = read_guid(guid_va)
+    let asc = guid_to_ascii38(g)
+    write_cstr_bytes_z(dst, asc.view_of())
+    39i32
+}
+
+pub fn clsid_from_string_wrap(src: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return E_INVALIDARG }
+    if src == 0u64 {
+        write_guid(out, Guid { lo: 0u64, hi: 0u64 })
+        return S_OK
+    }
+    let units = read_wstr_raw(src, 40u64)
+    let .Some(g) = parse_guid_units(units.view_of()) else { return CO_E_CLASSSTRING }
+    write_guid(out, g)
+    S_OK
+}
+
+pub fn guid_from_string_w(src: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if clsid_from_string_wrap(src, out) >= 0i32 { TRUE } else { FALSE }
+}
+
+pub fn guid_from_string_a(src: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if src == 0u64 || out == 0u64 { return FALSE }
+    let raw = read_cstr_raw(src, 128u64)
+    let .Some(wide) = mb_to_wide_cp(CP_ACP, raw.view_of()) else { return FALSE }
+    if wide.len() >= 40u64 { return FALSE }
+    let .Some(g) = parse_guid_units(wide.view_of()) else { return FALSE }
+    write_guid(out, g)
+    TRUE
+}
+
+pub fn clsid_from_progid_wrap(src: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    if out == 0u64 || src == 0u64 { return E_INVALIDARG }
+    let .Some(units) = checked_wstr_z(src, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
+    let s = wunits_to_str_lossy(units.view_of())
+    ShlwapiAHost.clsid_from_progid(s, out)
+}

@@ -1,0 +1,1239 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/shlwapi.rs and submodules tests
+// (Wine 12.0-rc2 dlls/shlwapi/tests/, Copyright 1993-2026 the Wine project authors).
+
+/// Comprehensive unit tests for `win32_shlwapi_a` (`shlwapi.dll` part A).
+namespace win32_shlwapi_a
+
+priv const SCRATCH_LEN: u64 = 128u64 * 1024u64
+priv const SCRATCH_CURSOR: u64 = 0u64
+priv const SCRATCH_REG_CLOSE: u64 = 8u64
+priv const SCRATCH_DELAY_CALLS: u64 = 16u64
+priv const SCRATCH_DELAY_MOD: u64 = 24u64
+priv const SCRATCH_DELAY_PROC: u64 = 32u64
+priv const SCRATCH_SET_ATTRS: u64 = 48u64
+priv const SCRATCH_REG_SET: u64 = 56u64
+priv const SCRATCH_REG_DEL: u64 = 64u64
+priv const SCRATCH_REG_COPY: u64 = 72u64
+priv const SCRATCH_CALL_GUEST: u64 = 80u64
+priv const SCRATCH_REG_WRITTEN: u64 = 88u64
+priv const SCRATCH_REG_DWORD: u64 = 96u64
+priv const SCRATCH_QINFO_OBJ: u64 = 104u64
+priv const SCRATCH_EPOCH: u64 = 112u64
+priv const SCRATCH_LEGACY_WIN: u64 = 120u64
+priv const SCRATCH_FREE_LIB: u64 = 128u64
+priv const SCRATCH_QRES_OBJ: u64 = 136u64
+priv const SCRATCH_OS_MAJOR: u64 = 144u64
+
+priv const FN_SF_GET_DISP: u64 = 0x2000_0010u64
+priv const FN_SF_PARSE_DISP: u64 = 0x2000_0020u64
+priv const FN_SF_COMPARE: u64 = 0x2000_0030u64
+priv const FN_SF_GET_UIOBJ: u64 = 0x2000_0040u64
+priv const FN_QI_GET_FLAGS: u64 = 0x2000_0050u64
+priv const FN_RELEASE_OK: u64 = 0x2000_0060u64
+priv const FN_SECMGR_PROC: u64 = 0x2000_0070u64
+priv const FN_SECMGR_MAP: u64 = 0x2000_0080u64
+priv const FN_QI_NOOP: u64 = 0x2000_0090u64
+
+priv fn t_bump(scratch: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_CURSOR)
+    let next = (cur + bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_CURSOR, next)
+    cur
+}
+
+priv fn t_inc(scratch: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let v = port_guest_mem.GuestMemSys.rd_u64(scratch + off)
+    port_guest_mem.GuestMemSys.wr_u64(scratch + off, v + 1u64)
+}
+
+priv fn t_alloc_a(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bytes = std.bytes.of_str(s)
+    let va = t_bump(scratch, bytes.len() + 1u64)
+    write_cstr_bytes_z(va, bytes.view_of())
+    va
+}
+
+priv fn t_alloc_w(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_wunits(s)
+    let va = t_bump(scratch, (units.len() + 1u64) * 2u64)
+    write_wstr_units_z(va, units.view_of())
+    va
+}
+
+priv fn t_alloc_w_odd(scratch: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_wunits(s)
+    let va = t_bump(scratch, (units.len() + 1u64) * 2u64 + 1u64) + 1u64
+    write_wstr_units_z(va, units.view_of())
+    va
+}
+
+priv fn t_sz_val(s: str) -> RegValue {
+    let u = str_to_wunits(s)
+    u.push(0u16)
+    RegValue { ty: REG_SZ, data: wunits_to_le_bytes(u.view_of()) }
+}
+
+priv fn t_esz_val(s: str) -> RegValue {
+    let u = str_to_wunits(s)
+    u.push(0u16)
+    RegValue { ty: REG_EXPAND_SZ, data: wunits_to_le_bytes(u.view_of()) }
+}
+
+priv fn t_dw_val(v: u32) -> RegValue {
+    let b: Vec<u8> = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    RegValue { ty: REG_DWORD, data: move b }
+}
+
+priv fn t_norm_sub(sub: str) -> str {
+    let lo = ascii_lower_str(sub)
+    while lo.ends_with(r"\") {
+        lo = lo[0u64..lo.len() - 1u64].clone()
+    }
+    lo
+}
+
+priv layer TestShlwapiHost(scratch: u64): ShlwapiAHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr == 0xDEAD_0000u64 { return false }
+        is_valid_guest_span(addr, len)
+    }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string_len(_src_w: u64, _cch: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) -> bool { false }
+    fn sys_string_byte_len(_bstr: u64) -> Option<u32> { .None }
+
+    fn reg_open_key_w(hkey: u64, subkey: str, _access: u32) -> u64 fails { RegError } {
+        let s = t_norm_sub(subkey)
+        if s.is_empty() && hkey >= 0x1000u64 && hkey < 0x1100u64 {
+            return hkey + 0x100u64
+        }
+        if hkey == HKCR {
+            if s == ".txt" { return 0x1001u64 }
+            if s == "txtfile" { return 0x1002u64 }
+            if s == r"txtfile\shell" { return 0x1003u64 }
+            if s == r"txtfile\shell\open" { return 0x1004u64 }
+            if s == r"txtfile\shell\open\command" { return 0x1005u64 }
+            if s == ".bad" { return 0x1006u64 }
+            if s == r"clsid\{55272a00-42cb-11ce-8135-00aa004bb851}" { return 0x1015u64 }
+            if s == r"clsid\{55272a00-42cb-11ce-8135-00aa004bb851}\inprocserver32" { return 0x1016u64 }
+            if s == r"mime\database\content type\text/plain" { return 0x101Au64 }
+        } else if hkey == 0x1002u64 {
+            if s == "shell" { return 0x1003u64 }
+            if s == r"shell\open" { return 0x1004u64 }
+            if s == r"shell\open\command" { return 0x1005u64 }
+        } else if hkey == 0x1003u64 {
+            if s == "open" { return 0x1004u64 }
+            if s == r"open\command" { return 0x1005u64 }
+        } else if hkey == 0x1004u64 {
+            if s == "command" { return 0x1005u64 }
+        } else if hkey == HKCU {
+            if s == r"software\test\app" { return 0x1010u64 }
+            if s == r"software\test\app\suba" { return 0x1020u64 }
+            if s == r"software\microsoft\windows\currentversion\policies" { return 0x1012u64 }
+            if s == r"software\microsoft\windows\currentversion\explorer" { return 0x1014u64 }
+            if s == r"software\microsoft\windows\currentversion\explorer\test" { return 0x1014u64 }
+            if s == r"software\test\bag" { return 0x1017u64 }
+            if s == r"software\microsoft\internet explorer\international" { return 0x101Eu64 }
+        } else if hkey == HKLM {
+            if s == r"software\test\app" { return 0x1011u64 }
+            if s == r"software\test\src" { return 0x1018u64 }
+            if s == r"software\test\src\child" { return 0x1019u64 }
+            if s == r"software\microsoft\windows\currentversion\shellcompatibility\objects\{00000000-0000-0000-0000-000000000000}" { return 0x101Fu64 }
+            if s == r"software\microsoft\windows\currentversion\shellcompatibility\applications\testapp.exe" { return 0x101Fu64 }
+        } else if hkey == 0x1010u64 && s == "suba" {
+            return 0x1020u64
+        } else if hkey == 0x1012u64 && s == "explorer" {
+            return 0x1021u64
+        } else if hkey == 0x1018u64 && s == "child" {
+            return 0x1019u64
+        } else if hkey == 0x101Cu64 {
+            if s == "shell" { return 0x1022u64 }
+            if s == r"shell\edit" { return 0x1023u64 }
+            if s == "edit" { return 0x1023u64 }
+            if s == r"shell\edit\command" { return 0x101Du64 }
+        } else if hkey == 0x101Bu64 && (s == "shell" || s == r"shell\edit" || s == "edit" || s == "open" || s == r"open\command") {
+            return 0x1024u64
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+
+    fn reg_create_key_w(hkey: u64, subkey: str, _access: u32, _inherit_volatile: bool) -> u64 fails { RegError } {
+        let s = t_norm_sub(subkey)
+        if hkey == HKCU && s == r"software\test\app" { return 0x1010u64 }
+        if hkey == HKCU && s == r"software\test\bag" { return 0x1017u64 }
+        if hkey == HKCU && s == r"software\classes\clsid\{55272a00-42cb-11ce-8135-00aa004bb851}" { return 0x1015u64 }
+        if hkey == HKCU && s == r"software\microsoft\windows\currentversion\explorer\test" { return 0x1014u64 }
+        if hkey == 0x1018u64 && s == "child" { return 0x1019u64 }
+        if hkey == 0x101Bu64 || hkey == 0x1024u64 { return 0x1024u64 }
+        if hkey == HKCR && s == ".custom" { return 0x1025u64 }
+        fail .Code(ERROR_ACCESS_DENIED)
+    }
+
+    fn reg_close_key(hkey: u64) -> u32 {
+        if !is_predefined_hkey(hkey) && hkey != 0u64 {
+            t_inc(scratch, SCRATCH_REG_CLOSE)
+        }
+        ERROR_SUCCESS
+    }
+
+    fn reg_query_value_w(hkey: u64, name: Option<str>) -> RegValue fails { RegError } {
+        let base = if hkey >= 0x1100u64 && hkey < 0x1200u64 { hkey - 0x100u64 } else { hkey }
+        let nm = match name {
+            .Some(n) => ascii_lower_str(n)
+            .None => ""
+        }
+        if base == 0x1001u64 {
+            if nm.is_empty() { return t_sz_val("txtfile") }
+            if nm == "content type" { return t_sz_val("text/plain") }
+            if nm == "perceivedtype" { return t_sz_val("text") }
+        } else if base == 0x1002u64 {
+            if nm.is_empty() { return t_sz_val("Text Document") }
+        } else if base == 0x1005u64 {
+            if nm.is_empty() { return t_sz_val("\"C:\\Windows\\notepad.exe\" \"%1\"") }
+        } else if base == 0x1006u64 {
+            if nm == "editflags" { return t_dw_val(0x0002_0000u32) }
+        } else if base == 0x1010u64 {
+            if nm == "count" { return t_dw_val(42u32) }
+            if nm == "greeting" { return t_sz_val("Hello") }
+            if nm == "exp" { return t_esz_val(r"%FOO%\bar") }
+            if nm == "flag" { return t_sz_val("YES") }
+            if nm == "ui" { return t_sz_val("DirectLabel") }
+            if nm == "written" && port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_WRITTEN) != 0u64 {
+                return t_dw_val(low_u32(port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_DWORD)))
+            }
+        } else if base == 0x1011u64 {
+            if nm == "fallback" { return t_sz_val("FromHKLM") }
+            if nm == "count" { return t_dw_val(99u32) }
+        } else if base == 0x1014u64 {
+            if nm == "skval" { return t_sz_val("shell_ok") }
+        } else if base == 0x1016u64 {
+            if nm.is_empty() { return t_sz_val(r"C:\Windows\System32\shlwapi.dll") }
+        } else if base == 0x1017u64 {
+            if nm == "num" { return t_dw_val(77u32) }
+            if nm == "str" { return t_sz_val("bagval") }
+            if nm == "dyn" && port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_WRITTEN) != 0u64 {
+                return t_dw_val(low_u32(port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_DWORD)))
+            }
+        } else if base == 0x1018u64 {
+            if nm == "sval" { return t_sz_val("src_hello") }
+            if nm == "dval" { return t_dw_val(0x1234u32) }
+            if nm == "gval" { return t_sz_val("{55272A00-42CB-11CE-8135-00AA004BB851}") }
+            if nm == "eval" { return t_esz_val(r"%FOO%\z") }
+        } else if base == 0x1019u64 {
+            if nm == "k" { return t_dw_val(5u32) }
+        } else if base == 0x101Au64 {
+            if nm == "extension" { return t_sz_val(".txt") }
+        } else if base == 0x101Eu64 {
+            if nm == "acceptlanguage" { return t_sz_val("en-US,en;q=0.9") }
+        } else if base == 0x101Fu64 {
+            if nm == "contextmenu" { return t_sz_val("") }
+        } else if base == 0x1021u64 {
+            if nm == "norun" { return t_dw_val(1u32) }
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+
+    fn reg_set_value_w(_hkey: u64, _name: Option<str>, ty: u32, data: [u8]) -> u32 {
+        t_inc(scratch, SCRATCH_REG_SET)
+        if ty == REG_DWORD && data.len() == 4u64 {
+            let v = data[0].to_u64()
+                | (data[1].to_u64() << 8u64)
+                | (data[2].to_u64() << 16u64)
+                | (data[3].to_u64() << 24u64)
+            port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_REG_WRITTEN, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_REG_DWORD, v)
+        }
+        ERROR_SUCCESS
+    }
+
+    fn reg_delete_value_w(_hkey: u64, _name: Option<str>) -> u32 {
+        t_inc(scratch, SCRATCH_REG_DEL)
+        ERROR_SUCCESS
+    }
+    fn reg_delete_key_w(_hkey: u64, _subkey: str) -> u32 {
+        t_inc(scratch, SCRATCH_REG_DEL)
+        ERROR_SUCCESS
+    }
+    fn reg_delete_tree_w(_hkey: u64, _subkey: str) -> u32 {
+        t_inc(scratch, SCRATCH_REG_DEL)
+        ERROR_SUCCESS
+    }
+    fn reg_copy_tree_w(_src: u64, _dst: u64) -> u32 {
+        t_inc(scratch, SCRATCH_REG_COPY)
+        ERROR_SUCCESS
+    }
+
+    fn reg_enum_key_w(hkey: u64, index: u32) -> Vec<u16> fails { RegError } {
+        if hkey == 0x1010u64 && index == 0u32 { return str_to_wunits("SubA") }
+        if hkey == 0x1018u64 && index == 0u32 { return str_to_wunits("Child") }
+        if hkey == 0x1022u64 && index == 0u32 { return str_to_wunits("edit") }
+        if hkey == 0x101Cu64 && index == 0u32 { return str_to_wunits("edit") }
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+
+    fn reg_enum_value_w(hkey: u64, index: u32) -> RegEnumValue fails { RegError } {
+        if hkey == 0x1010u64 && index == 0u32 {
+            let rv = t_dw_val(42u32)
+            return RegEnumValue { name: str_to_wunits("Count"), ty: rv.ty, data: move rv.data }
+        }
+        if hkey == 0x1018u64 {
+            if index == 0u32 {
+                let rv = t_sz_val("src_hello")
+                return RegEnumValue { name: str_to_wunits("SVal"), ty: rv.ty, data: move rv.data }
+            }
+            if index == 1u32 {
+                let rv = t_dw_val(0x1234u32)
+                return RegEnumValue { name: str_to_wunits("DVal"), ty: rv.ty, data: move rv.data }
+            }
+        }
+        fail .Code(ERROR_NO_MORE_ITEMS)
+    }
+
+    fn reg_query_info_key(hkey: u64) -> RegKeyInfo fails { RegError } {
+        if hkey == 0x1010u64 {
+            return RegKeyInfo { subkeys: 1u32, max_subkey_len: 4u32, values: 1u32, max_value_name_len: 5u32 }
+        }
+        if hkey == 0x1020u64 {
+            return RegKeyInfo { subkeys: 0u32, max_subkey_len: 0u32, values: 0u32, max_value_name_len: 0u32 }
+        }
+        fail .Code(ERROR_FILE_NOT_FOUND)
+    }
+
+    fn get_file_attributes_w(p: str) -> u32 {
+        let lo = ascii_lower_str(p)
+        if lo == r"c:\dir\folder" { return FILE_ATTRIBUTE_DIRECTORY }
+        if lo == r"c:\windows\notepad.exe" || lo == r"c:\dir\a.exe" { return 0x20u32 }
+        INVALID_FILE_ATTRIBUTES
+    }
+    fn set_file_attributes_w(_p: str, attrs: u32) -> bool {
+        port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_SET_ATTRS, attrs.to_u64())
+        true
+    }
+    fn get_drive_type_w(root: str) -> u32 {
+        if ascii_lower_str(root) == r"z:\" { 4u32 } else { 3u32 }
+    }
+    fn is_directory_empty_w(p: str) -> bool {
+        ascii_lower_str(p) == r"c:\dir\folder"
+    }
+    fn check_host_path(_p: str, _write: bool) -> u32 { ERROR_SUCCESS }
+    fn is_regular_host_file(p: str) -> bool {
+        let lo = ascii_lower_str(p)
+        lo == r"c:\windows\notepad.exe" || lo == r"c:\dir\a.exe"
+    }
+    fn absolute_path(p: str) -> Option<str> { .Some(p.clone()) }
+    fn search_path_w(file: str) -> Option<str> {
+        if ascii_lower_str(file) == "notepad.exe" { return .Some(r"C:\Windows\notepad.exe") }
+        .None
+    }
+    fn get_full_path_name_w(p: str) -> Option<str> {
+        if ascii_lower_str(p) == "rel.txt" { return .Some(r"C:\Work\rel.txt") }
+        .Some(p.clone())
+    }
+    fn get_env(name: str) -> Option<str> {
+        let lo = ascii_lower_str(name)
+        if lo == "foo" { return .Some(r"C:\Expanded") }
+        if lo == "systemroot" || lo == "windir" { return .Some(r"C:\Windows") }
+        .None
+    }
+    fn get_system_directory_w() -> Option<str> { .Some(r"C:\Windows\System32") }
+    fn get_windows_directory_w() -> Option<str> { .Some(r"C:\Windows") }
+    fn get_system_windows_directory_w() -> Option<str> { .Some(r"C:\Windows") }
+    fn get_module_file_name_w(hm: u64) -> Option<str> {
+        if hm == 0u64 { return .Some(r"C:\Apps\testapp.exe") }
+        .None
+    }
+    fn load_library_ex_w(name: str, _flags: u32) -> u64 {
+        if ascii_lower_str(name).contains("shlwapi") || ascii_lower_str(name).contains("res") {
+            return 0x5555_0000u64
+        }
+        0u64
+    }
+    fn ml_load_library_w(_name: str, _caller: u64, _flags: u32) -> u64 { 0x5555_0000u64 }
+    fn free_library(_hm: u64) -> bool {
+        t_inc(scratch, SCRATCH_FREE_LIB)
+        true
+    }
+    fn is_loaded_or_builtin_module(name: str) -> bool {
+        ascii_lower_str(name).contains("shlwapi")
+    }
+    fn load_string_w(_hm: u64, id: u32) -> Option<Vec<u16>> {
+        if id == 101u32 { return .Some(str_to_wunits("LoadedResource")) }
+        .None
+    }
+    fn load_version_string(_p: str, _explicit_key: Option<str>, field: str) -> Option<Vec<u16>> {
+        if field == "FileDescription" { return .Some(str_to_wunits("My Tool Application")) }
+        .None
+    }
+    fn get_process_version() -> Option<u32> { .Some(0x000A_0000u32) }
+    fn get_os_major_version() -> u32 {
+        let v = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_OS_MAJOR)
+        if v == 0u64 { 10u32 } else { low_u32(v) }
+    }
+    fn appcompat_epoch() -> u64 { port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_EPOCH) }
+    fn has_legacy_shell_window() -> bool { port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_LEGACY_WIN) != 0u64 }
+    fn get_hw_profile_dock_info() -> Option<u32> { .Some(1u32) }
+    fn shell32_major_version() -> u32 { 6u32 }
+
+    fn compare_string_w(_a: [u16], _b: [u16], _ignore_case: bool) -> Option<i32> { .None }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Option<Vec<u16>> { .None }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Option<Vec<u8>> { .None }
+    fn resolve_cp(cp: u32) -> u32 { if cp == 0u32 || cp == 1u32 { 65001u32 } else { cp } }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn get_user_default_lcid() -> Option<u32> { .Some(0x0409u32) }
+    fn get_locale_info_w(_lcid: u32, lctype: u32) -> Option<str> {
+        if lctype == 0x59u32 { return .Some("en") }
+        if lctype == 0x5Au32 { return .Some("US") }
+        .None
+    }
+    fn get_ui_languages() -> UiLanguages { UiLanguages { system: 0x0409u16, user: 0x0409u16 } }
+    fn get_string_type_3_w(units: [u16]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(units.len())
+        for _ in 0u64..units.len() { out.push(0x0100u16) }
+        .Some(move out)
+    }
+    fn filetime_to_local_systemtime(_lo: u32, _hi: u32) -> Option<SysTime> {
+        .Some(SysTime { year: 2026u16, month: 12u16, day_of_week: 4u16, day: 24u16, hour: 10u16, minute: 30u16, second: 0u16, millisecond: 0u16 })
+    }
+    fn get_local_systemtime() -> Option<SysTime> {
+        .Some(SysTime { year: 2026u16, month: 12u16, day_of_week: 4u16, day: 24u16, hour: 10u16, minute: 30u16, second: 0u16, millisecond: 0u16 })
+    }
+    fn get_date_format_w(_st: SysTime, _long_date: bool) -> Option<str> { .Some("12/24/2026") }
+    fn get_time_format_w(_st: SysTime, _long_time: bool) -> Option<str> { .Some("10:30 AM") }
+    fn vsnprintf_a(dst_va: u64, cap: u64, _fmt_va: u64, va_list_va: u64) -> Option<i32> {
+        if cap < 3u64 { return .Some(-1i32) }
+        let v = if va_list_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(va_list_va) } else { 0u32 }
+        port_guest_mem.GuestMemSys.wr_u8(dst_va, 'A')
+        port_guest_mem.GuestMemSys.wr_u8(dst_va + 1u64, (48u32 + (v % 10u32)).to_u8())
+        port_guest_mem.GuestMemSys.wr_u8(dst_va + 2u64, 0u8)
+        .Some(2i32)
+    }
+    fn vsnprintf_w(dst_va: u64, cap: u64, _fmt_va: u64, va_list_va: u64) -> Option<i32> {
+        if cap < 3u64 { return .Some(-1i32) }
+        let v = if va_list_va != 0u64 { port_guest_mem.GuestMemSys.rd_u32(va_list_va) } else { 0u32 }
+        port_guest_mem.GuestMemSys.wr_u16(dst_va, 87u16)
+        port_guest_mem.GuestMemSys.wr_u16(dst_va + 2u64, (48u32 + (v % 10u32)).to_u16())
+        port_guest_mem.GuestMemSys.wr_u16(dst_va + 4u64, 0u16)
+        .Some(2i32)
+    }
+
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        t_inc(scratch, SCRATCH_CALL_GUEST)
+        if fn_va == FN_SF_GET_UIOBJ && args.len() >= 7u64 {
+            let qobj = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_QINFO_OBJ)
+            port_guest_mem.GuestMemSys.wr_u64(args[6], qobj)
+            return .Some(0u64)
+        }
+        if fn_va == FN_QI_GET_FLAGS && args.len() >= 2u64 {
+            port_guest_mem.GuestMemSys.wr_u32(args[1], 2u32)
+            return .Some(0u64)
+        }
+        if fn_va == FN_SECMGR_PROC && args.len() >= 5u64 {
+            if args[3] != 0u64 && args[4] >= 4u64 {
+                port_guest_mem.GuestMemSys.wr_u32(args[3], 0u32)
+            }
+            return .Some(0u64)
+        }
+        if fn_va == FN_SECMGR_MAP && args.len() >= 3u64 {
+            if args[2] != 0u64 { port_guest_mem.GuestMemSys.wr_u32(args[2], 3u32) }
+            return .Some(0u64)
+        }
+        if fn_va == FN_SF_GET_DISP || fn_va == FN_SF_PARSE_DISP || fn_va == FN_RELEASE_OK {
+            return .Some(0u64)
+        }
+        if fn_va == FN_SF_COMPARE { return .Some(1u64) }
+        if fn_va == FN_QI_NOOP && args.len() >= 3u64 {
+            port_guest_mem.GuestMemSys.wr_u64(args[2], 0u64)
+            return .Some(ret_i32(E_NOINTERFACE))
+        }
+        .None
+    }
+
+    fn create_security_manager() -> u64 fails { HrError } {
+        let obj = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_QRES_OBJ)
+        if obj == 0u64 { fail .Hr(E_NOTIMPL) }
+        obj
+    }
+    fn clsid_from_progid(progid: str, out_guid_va: u64) -> i32 {
+        if progid == "Test.Bag" {
+            write_guid(out_guid_va, IID_IPROPERTYBAG)
+            return S_OK
+        }
+        CO_E_CLASSSTRING
+    }
+    fn sh_get_name_from_idlist(pidl_va: u64, _sigdn: u32) -> str fails { HrError } {
+        let tag = port_guest_mem.GuestMemSys.rd_u16(pidl_va + 2u64)
+        if tag == 1u16 { return r"C:\Users\alice\Docs\" }
+        if tag == 2u16 { return r"C:\Users\alice\Docs\Sub" }
+        fail .Hr(E_INVALIDARG)
+    }
+    fn variant_copy(_dst_va: u64, _src_va: u64) -> Option<i32> { .None }
+    fn variant_change_type(_dst_va: u64, _src_va: u64, _flags: u16, _vt: u16) -> Option<i32> { .None }
+    fn variant_clear(_var_va: u64) -> Option<i32> { .None }
+    fn init_variant_from_buffer(_data: [u8], _var_va: u64) -> i32 { E_NOTIMPL }
+    fn variant_get_bytes(_var_va: u64) -> Vec<u8> fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn create_memory_property_bag() -> Option<u64> { .None }
+    fn sh_get_file_info_w(_path_va: u64, _attrs: u32, _info_va: u64, _size: u32, _flags: u32) -> Option<u32> {
+        .Some(0x1234_5678u32)
+    }
+    fn ver_query_value_w(_data_va: u64, _query_va: u64, _out_va: u64, _len_va: u64) -> Option<u16> {
+        .Some(1u16)
+    }
+    fn raise_delay_load_failure(module_va: u64, proc_va: u64) {
+        t_inc(scratch, SCRATCH_DELAY_CALLS)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_DELAY_MOD, module_va)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_DELAY_PROC, proc_va)
+    }
+}
+
+priv fn make_test_scratch() -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let va = port_guest_mem.vm_alloc(0u64, SCRATCH_LEN, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, SCRATCH_LEN)
+    port_guest_mem.GuestMemSys.wr_u64(va + SCRATCH_CURSOR, va + 256u64)
+    va
+}
+
+priv fn t_call_name(
+    mut st: ShlwapiAState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false // missing export name
+        return 0u64
+    }
+    let .Some(tok) = dispatch_token(id) else {
+        assert false // missing token
+        return 0u64
+    }
+    let .Some(v) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, tok, a) else {
+        assert false // dispatch returned None
+        return 0u64
+    }
+    v
+}
+
+priv fn t_call_ord(
+    mut st: ShlwapiAState,
+    ord: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false // missing ordinal
+        return 0u64
+    }
+    let .Some(tok) = dispatch_token(id) else {
+        assert false // missing token
+        return 0u64
+    }
+    let .Some(v) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, tok, a) else {
+        assert false // dispatch returned None
+        return 0u64
+    }
+    v
+}
+
+priv fn t_call_vt(
+    mut st: ShlwapiAState,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiAHost } {
+    let vt = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let tok = port_guest_mem.GuestMemSys.rd_u64(vt + slot * 8u64)
+    let a = Win64Args.from_host_call(obj, rdx, r8, r9, rsp)
+    let .Some(v) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, tok, a) else {
+        assert false // com dispatch returned None
+        return 0u64
+    }
+    v
+}
+
+priv fn t_make_stack(scratch: u64, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rsp = t_bump(scratch, WIN64_HOST_CALL_STACK_OFFSET + extra.len() * 8u64)
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, extra[i])
+    }
+    rsp
+}
+
+priv fn t_i32(v: u64) -> i32 {
+    low_u32(v).cast_signed()
+}
+
+test "registration counts ordinals forwards and zero overlap" {
+    assert EXPORT_COUNT == 302u64
+    assert FORWARD_COUNT == 255u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert LOCAL_ORDINAL_COUNT == 101u64
+    assert FORWARD_ORDINAL_COUNT == 213u64
+    assert ORDINAL_COUNT == 314u64
+    assert DISPATCH_END == COM_DISPATCH_BASE + 62u64 * 16u64
+    assert DISPATCH_END < BAND_END
+    assert data_exports().is_empty()
+    assert ordinal_exports().len() == 314u64
+    assert forward_exports().len() == 255u64
+
+    // Reject invalid (base, stride) before modifying registry.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)).is_err()
+    assert bad_reg.builtin_count() == 0u64
+
+    // Full registration: 452 names + 314 ordinals = 766 direct entries.
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 766u64
+
+    // Ordinal-only keys never leak by name.
+    assert !reg.contains_direct(SHLWAPI_DLL, .Name("#195"))
+    assert !reg.contains_direct(SHLWAPI_DLL, .Name("#30"))
+    assert !reg.contains_direct(SHLWAPI_DLL, .Name("#544"))
+    assert !reg.contains_direct(SHLWAPI_DLL, .Name("#549"))
+    assert reg.contains_direct(SHLWAPI_DLL, .Ordinal(195u16))
+    assert reg.contains_direct(SHLWAPI_DLL, .Ordinal(544u16))
+    assert export_id_by_name("#195").is_none()
+    assert is_ordinal_only(export_id_by_ordinal(195u16) ?? 0u32)
+
+    // Key dual named+ordinal local exports (#1 ParseURLA, #2 ParseURLW).
+    let .Some(id_pu_a) = export_id_by_name("ParseURLA") else {
+        assert false
+        return
+    }
+    assert ordinal_for_id(id_pu_a) == .Some(1u16)
+    assert export_id_by_ordinal(2u16) == export_id_by_name("ParseURLW")
+    assert export_name_by_id(id_pu_a) == .Some("ParseURLA")
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(COM_DISPATCH_BASE + 61u64 * 16u64)
+    assert !is_dispatch_va(COM_DISPATCH_BASE + 62u64 * 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+
+    // Key forward targets resolve cleanly when targets are registered.
+    reg.register_export("urlmon.dll", .Ordinal(108u16), .FnPtr(0xAAAA_0108u64))
+    reg.register_export("kernelbase.dll", .Name("IsCharBlankW"), .FnPtr(0xAAAA_0030u64))
+    reg.register_export("ole32.dll", .Name("CoCreateInstance"), .FnPtr(0xAAAA_0549u64))
+    reg.register_export("wininet.dll", .Name("InternetCrackUrlW"), .FnPtr(0xAAAA_0480u64))
+    reg.register_export("winmm.dll", .Name("PlaySoundW"), .FnPtr(0xAAAA_0289u64))
+    assert (try reg.resolve_name(SHLWAPI_DLL, "IsInternetESCEnabled")) == .Ok(.FnPtr(0xAAAA_0108u64))
+    assert (try reg.resolve_ordinal(SHLWAPI_DLL, 30u16)) == .Ok(.FnPtr(0xAAAA_0030u64))
+    assert (try reg.resolve_ordinal(SHLWAPI_DLL, 549u16)) == .Ok(.FnPtr(0xAAAA_0549u64))
+    assert (try reg.resolve_name(SHLWAPI_DLL, "UrlCrackW")) == .Ok(.FnPtr(0xAAAA_0480u64))
+    assert (try reg.resolve_ordinal(SHLWAPI_DLL, 480u16)) == .Ok(.FnPtr(0xAAAA_0480u64))
+    assert (try reg.resolve_ordinal(SHLWAPI_DLL, 289u16)) == .Ok(.FnPtr(0xAAAA_0289u64))
+
+    // Zero overlap with win32-com-shell (37) and port-runner shcore mirrors (8).
+    let skip_names: [str; 12] = [
+        "PathFileExistsA", "PathFileExistsW", "PathCombineW", "PathCanonicalizeW",
+        "PathBuildRootW", "StrCmpIW", "StrCmpNIW", "StrCmpNIA",
+        "StrStrA", "StrStrIW", "SHCreateMemStream", "IStream_Read",
+    ]
+    for i in 0u64..skip_names.len() {
+        assert !reg.contains_direct(SHLWAPI_DLL, .Name(skip_names[i].clone()))
+    }
+    let skip_ords: [u16; 8] = [12u16, 169u16, 176u16, 184u16, 199u16, 212u16, 213u16, 214u16]
+    for i in 0u64..skip_ords.len() {
+        assert !reg.contains_direct(SHLWAPI_DLL, .Ordinal(skip_ords[i]))
+    }
+
+    // Zero overlap with sibling w2-shlwapi-b sample exports and ordinals.
+    let sib_names: [str; 6] = [
+        "QISearch", "DllGetVersion", "ColorHLSToRGB", "StrFormatByteSizeW",
+        "GetMenuPosFromID", "SHRegisterValidateTemplate",
+    ]
+    for i in 0u64..sib_names.len() {
+        assert !reg.contains_direct(SHLWAPI_DLL, .Name(sib_names[i].clone()))
+    }
+    assert !reg.contains_direct(SHLWAPI_DLL, .Ordinal(179u16))
+    assert !reg.contains_direct(SHLWAPI_DLL, .Ordinal(219u16))
+    assert !reg.contains_direct(SHLWAPI_DLL, .Ordinal(272u16))
+
+    // Forward registration never clobbers an already-registered concrete FnPtr.
+    let guard_reg = win32_abi_core.DllRegistry.new()
+    guard_reg.register_export(SHLWAPI_DLL, .Name("UrlCrackW"), .FnPtr(0xBEEF_0001u64))
+    register_exports(mut guard_reg)
+    assert (try guard_reg.resolve_name(SHLWAPI_DLL, "UrlCrackW")) == .Ok(.FnPtr(0xBEEF_0001u64))
+}
+
+test "strings logical comparison strret and guid conversion" {
+    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        // StrCmpLogicalW numeric ordering + odd-byte alignment.
+        let s2 = t_alloc_w_odd(scratch, "file2.txt")
+        let s10 = t_alloc_w(scratch, "file10.txt")
+        assert t_i32(t_call_name(mut st, "StrCmpLogicalW", Win64Args { rcx: s2, rdx: s10 })) < 0i32
+        assert t_i32(t_call_name(mut st, "StrCmpLogicalW", Win64Args { rcx: s10, rdx: s2 })) > 0i32
+
+        // StrChrIA / StrRChrW / StrStrNIW / StrSpnA / StrCSpnA / StrPBrkA
+        let hay = t_alloc_a(scratch, "Hello World")
+        let hit = t_call_name(mut st, "StrChrIA", Win64Args { rcx: hay, rdx: 119u64 })
+        assert hit == hay + 6u64
+        let whay = t_alloc_w(scratch, "ababa")
+        let rhit = t_call_name(mut st, "StrRChrW", Win64Args { rcx: whay, rdx: 0u64, r8: 98u64 })
+        assert rhit == whay + 6u64
+        let wneedle = t_alloc_w(scratch, "BAB")
+        assert t_call_name(mut st, "StrStrNIW", Win64Args { rcx: whay, rdx: wneedle, r8: 5u64 }) == whay + 2u64
+        let acc = t_alloc_a(scratch, "Helo")
+        assert t_i32(t_call_name(mut st, "StrSpnA", Win64Args { rcx: hay, rdx: acc })) == 5i32
+
+        // StrToIntExW hex + StrToInt64ExA + StrTrimW
+        let hexw = t_alloc_w(scratch, "  0x1A")
+        let out_i = t_bump(scratch, 8u64)
+        assert t_i32(t_call_name(mut st, "StrToIntExW", Win64Args { rcx: hexw, rdx: 1u64, r8: out_i })) == 1i32
+        assert port_guest_mem.GuestMemSys.rd_u32(out_i) == 26u32
+        let tr = t_alloc_w(scratch, "  abc  ")
+        let ws = t_alloc_w(scratch, " ")
+        assert t_i32(t_call_name(mut st, "StrTrimW", Win64Args { rcx: tr, rdx: ws })) == 1i32
+        assert read_wide_as_str_lossy(tr, 32u64) == "abc"
+
+        // StrDupW / StrCpyNXA / IntlStrEqWorkerW
+        let dup = t_call_name(mut st, "StrDupW", Win64Args { rcx: tr })
+        assert dup != 0u64
+        assert read_wide_as_str_lossy(dup, 32u64) == "abc"
+        let dst_a = t_bump(scratch, 16u64)
+        let src_a = t_alloc_a(scratch, "abcdef")
+        let end_a = t_call_name(mut st, "StrCpyNXA", Win64Args { rcx: dst_a, rdx: src_a, r8: 4u64 })
+        assert end_a == dst_a + 3u64
+        assert read_ansi_as_str_lossy(dst_a, 16u64) == "abc"
+
+        // GUIDFromStringW / SHStringFromGUIDW round-trip + STRRET
+        let g_va = t_bump(scratch, 17u64) + 1u64
+        let gs = t_alloc_w(scratch, "{55272A00-42CB-11CE-8135-00AA004BB851}")
+        assert t_i32(t_call_name(mut st, "GUIDFromStringW", Win64Args { rcx: gs, rdx: g_va })) == 1i32
+        assert read_guid(g_va) == IID_IPROPERTYBAG
+        let gbuf = t_bump(scratch, 80u64)
+        assert t_i32(t_call_name(mut st, "SHStringFromGUIDW", Win64Args { rcx: g_va, rdx: gbuf, r8: 40u64 })) == 39i32
+        assert read_wide_as_str_lossy(gbuf, 40u64) == "{55272A00-42CB-11CE-8135-00AA004BB851}"
+
+        // STRRET_CSTR (type=2) -> StrRetToBufW & StrRetToStrW & StrRetToBSTR
+        let sr = t_bump(scratch, 300u64)
+        port_guest_mem.GuestMemSys.wr_u32(sr, 2u32)
+        write_cstr_bytes_z(sr + 8u64, std.bytes.of_str("hello").view_of())
+        let sb = t_bump(scratch, 64u64)
+        assert t_i32(t_call_name(mut st, "StrRetToBufW", Win64Args { rcx: sr, rdx: 0u64, r8: sb, r9: 16u64 })) == S_OK
+        assert read_wide_as_str_lossy(sb, 16u64) == "hello"
+        let bstr_out = t_bump(scratch, 8u64)
+        assert t_i32(t_call_name(mut st, "StrRetToBSTR", Win64Args { rcx: sr, rdx: 0u64, r8: bstr_out })) == S_OK
+        let bstr = port_guest_mem.GuestMemSys.rd_u64(bstr_out)
+        assert read_wide_as_str_lossy(bstr, 16u64) == "hello"
+        assert bstr_byte_len(bstr) == 10u32
+    }
+}
+
+test "paths and shell path helpers with unaligned buffers" {
+    provide { port_guest_mem.GuestMemSys, ShlwapiAHost.Unavailable } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        let unc = t_alloc_w_odd(scratch, r"\\srv\share\file.txt")
+        assert t_i32(t_call_name(mut st, "PathIsUNCW", Win64Args { rcx: unc })) == 1i32
+        let srv = t_alloc_w(scratch, r"\\srv")
+        assert t_i32(t_call_name(mut st, "PathIsUNCServerW", Win64Args { rcx: srv })) == 1i32
+        let sh = t_alloc_w(scratch, r"\\srv\share")
+        assert t_i32(t_call_name(mut st, "PathIsUNCServerShareW", Win64Args { rcx: sh })) == 1i32
+        assert t_i32(t_call_name(mut st, "PathIsRootW", Win64Args { rcx: sh })) == 1i32
+
+        let strip = t_alloc_w(scratch, r"C:\a\b\c.txt")
+        assert t_i32(t_call_name(mut st, "PathStripToRootW", Win64Args { rcx: strip })) == 1i32
+        assert read_wide_as_str_lossy(strip, 32u64) == r"C:\"
+
+        let p1 = t_alloc_w(scratch, r"C:\win\sys\a.dll")
+        let p2 = t_alloc_w(scratch, r"C:\win\sys\b.dll")
+        let cp = t_bump(scratch, 128u64)
+        assert t_i32(t_call_name(mut st, "PathCommonPrefixW", Win64Args { rcx: p1, rdx: p2, r8: cp })) == 10i32
+        assert read_wide_as_str_lossy(cp, 32u64) == r"C:\win\sys"
+
+        let rel = t_bump(scratch, 128u64)
+        let from = t_alloc_w(scratch, r"C:\a\b")
+        let to = t_alloc_w(scratch, r"C:\a\c\d.txt")
+        let rsp = t_make_stack(scratch, [0u64])
+        assert t_i32(t_call_name(mut st, "PathRelativePathToW", Win64Args { rcx: rel, rdx: from, r8: FILE_ATTRIBUTE_DIRECTORY.to_u64(), r9: to, rsp })) == 1i32
+        assert read_wide_as_str_lossy(rel, 32u64) == r"..\c\d.txt"
+
+        let spec = t_alloc_w(scratch, "*.txt;*.md")
+        let fname = t_alloc_w(scratch, "README.MD")
+        assert t_i32(t_call_name(mut st, "PathMatchSpecW", Win64Args { rcx: fname, rdx: spec })) == 1i32
+        assert t_i32(t_call_name(mut st, "PathMatchSpecExW", Win64Args { rcx: fname, rdx: spec, r8: 1u64 })) == S_OK
+
+        let q = t_bump(scratch, 128u64)
+        write_wstr_units_z(q, str_to_wunits("my file.txt").view_of())
+        let _ = t_call_name(mut st, "PathQuoteSpacesW", Win64Args { rcx: q })
+        assert read_wide_as_str_lossy(q, 32u64) == "\"my file.txt\""
+        let _ = t_call_name(mut st, "PathUnquoteSpacesW", Win64Args { rcx: q })
+        assert read_wide_as_str_lossy(q, 32u64) == "my file.txt"
+
+        let ico = t_alloc_w(scratch, "shell32.dll,-4")
+        assert t_i32(t_call_name(mut st, "PathParseIconLocationW", Win64Args { rcx: ico })) == -4i32
+        assert read_wide_as_str_lossy(ico, 32u64) == "shell32.dll"
+
+        let ud = t_alloc_w(scratch, "foo[12].txt")
+        let _ = t_call_name(mut st, "PathUndecorateW", Win64Args { rcx: ud })
+        assert read_wide_as_str_lossy(ud, 32u64) == "foo.txt"
+
+        let root_a = t_bump(scratch, 16u64)
+        let _ = t_call_name(mut st, "PathBuildRootA", Win64Args { rcx: root_a, rdx: 3u64 })
+        assert read_ansi_as_str_lossy(root_a, 16u64) == r"D:\"
+        assert t_i32(t_call_name(mut st, "PathGetDriveNumberA", Win64Args { rcx: root_a })) == 3i32
+
+        let cmp = t_bump(scratch, 64u64)
+        let longp = t_alloc_w(scratch, r"C:\directory\subdir\file.txt")
+        assert t_i32(t_call_name(mut st, "PathCompactPathExW", Win64Args { rcx: cmp, rdx: longp, r8: 15u64 })) == 1i32
+        assert read_wide_as_str_lossy(cmp, 32u64).len() <= 14u64
+    }
+}
+
+test "urls hashdata canonicalize combine and wine strings" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        provide { TestShlwapiHost(scratch) } {
+            // HashData + UrlHashW
+            let inp = t_bump(scratch, 16u64)
+            write_guest_bytes(inp, [0u8, 1u8, 2u8, 3u8])
+            let hout = t_bump(scratch, 8u64)
+            assert t_i32(t_call_name(mut st, "HashData", Win64Args { rcx: inp, rdx: 4u64, r8: hout, r9: 4u64 })) == S_OK
+            let h1 = port_guest_mem.GuestMemSys.rd_u32(hout)
+            assert h1 == 0x2462_6E6Cu32
+            // Overlapping HashData preserves exact reverse byte-by-byte Windows/Wine order.
+            assert t_i32(t_call_name(mut st, "HashData", Win64Args { rcx: inp, rdx: 4u64, r8: inp, r9: 4u64 })) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(inp) == 0x949E_9E01u32
+
+            // ParseURLW (#2)
+            let url = t_alloc_w(scratch, "https://example.com/a/b?x=1#frag")
+            let pu = t_bump(scratch, 40u64)
+            port_guest_mem.GuestMemSys.wr_u32(pu, 40u32)
+            assert t_i32(t_call_ord(mut st, 2u16, Win64Args { rcx: url, rdx: pu })) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(pu + 36u64) == URL_SCHEME_HTTPS
+            assert port_guest_mem.GuestMemSys.rd_u32(pu + 16u64) == 5u32
+
+            // UrlGetLocationW / PathIsURLW / UrlIsOpaqueW / UrlIsNoHistoryW
+            let loc = t_call_name(mut st, "UrlGetLocationW", Win64Args { rcx: url })
+            assert loc != 0u64
+            assert read_wide_as_str_lossy(loc, 16u64) == "#frag"
+            assert t_i32(t_call_name(mut st, "PathIsURLW", Win64Args { rcx: url })) == 1i32
+            let mail = t_alloc_w(scratch, "mailto:a@b.com")
+            assert t_i32(t_call_name(mut st, "UrlIsOpaqueW", Win64Args { rcx: mail })) == 1i32
+            let js = t_alloc_w(scratch, "javascript:void(0)")
+            assert t_i32(t_call_name(mut st, "UrlIsNoHistoryW", Win64Args { rcx: js })) == 1i32
+
+            // UrlEscapeW / UrlUnescapeW
+            let rawu = t_alloc_w(scratch, "a b%c")
+            let ubuf = t_bump(scratch, 128u64)
+            let ulen = t_bump(scratch, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 64u32)
+            assert t_i32(t_call_name(mut st, "UrlEscapeW", Win64Args { rcx: rawu, rdx: ubuf, r8: ulen, r9: 0x0000_1000u64 })) == S_OK
+            assert read_wide_as_str_lossy(ubuf, 32u64) == "a%20b%25c"
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 64u32)
+            let ubuf2 = t_bump(scratch, 128u64)
+            assert t_i32(t_call_name(mut st, "UrlUnescapeW", Win64Args { rcx: ubuf, rdx: ubuf2, r8: ulen, r9: 0u64 })) == S_OK
+            assert read_wide_as_str_lossy(ubuf2, 32u64) == "a b%c"
+
+            // PathCreateFromUrlW / UrlCreateFromPathW / UrlCanonicalizeW / UrlCombineW
+            let furl = t_alloc_w(scratch, "file:///C:/dir/hello%20world.txt")
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 64u32)
+            assert t_i32(t_call_name(mut st, "PathCreateFromUrlW", Win64Args { rcx: furl, rdx: ubuf, r8: ulen, r9: 0u64 })) == S_OK
+            assert read_wide_as_str_lossy(ubuf, 64u64) == r"C:\dir\hello world.txt"
+
+            let dirty = t_alloc_w(scratch, "http://example.com/a/b/../c/./d")
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 64u32)
+            assert t_i32(t_call_name(mut st, "UrlCanonicalizeW", Win64Args { rcx: dirty, rdx: ubuf, r8: ulen, r9: 0u64 })) == S_OK
+            assert read_wide_as_str_lossy(ubuf, 64u64) == "http://example.com/a/c/d"
+
+            let baseu = t_alloc_w(scratch, "http://example.com/a/b")
+            let relu = t_alloc_w(scratch, "../c.html")
+            port_guest_mem.GuestMemSys.wr_u32(ulen, 64u32)
+            let rsp = t_make_stack(scratch, [0u64])
+            assert t_i32(t_call_name(mut st, "UrlCombineW", Win64Args { rcx: baseu, rdx: relu, r8: ubuf, r9: ulen, rsp })) == S_OK
+            assert read_wide_as_str_lossy(ubuf, 64u64) == "http://example.com/c.html"
+
+            // wine_strings: IsCharSpaceW, ColorAdjustLuma, GetUIVersion, FixSlashesAndColonW, SHLoadIndirectString, wnsprintfW
+            assert t_i32(t_call_name(mut st, "IsCharSpaceW", Win64Args { rcx: 32u64 })) == 1i32
+            assert t_i32(t_call_name(mut st, "IsCharSpaceW", Win64Args { rcx: 120u64 })) == 0i32
+            assert low_u32(t_call_name(mut st, "ColorAdjustLuma", Win64Args { rcx: 0x0080_4020u64, rdx: 0u64, r8: 1u64 })) == 0x0080_4020u32
+            assert low_u32(t_call_ord(mut st, 542u16, Win64Args {})) == 6u32
+            let fix = t_alloc_w(scratch, "C:/a/b")
+            let _ = t_call_ord(mut st, 448u16, Win64Args { rcx: fix })
+            assert read_wide_as_str_lossy(fix, 16u64) == r"C:\a\b"
+
+            let ind = t_alloc_w(scratch, "@res.dll,-101")
+            let ibuf = t_bump(scratch, 128u64)
+            assert t_i32(t_call_name(mut st, "SHLoadIndirectString", Win64Args { rcx: ind, rdx: ibuf, r8: 64u64, r9: 0u64 })) == S_OK
+            assert read_wide_as_str_lossy(ibuf, 32u64) == "LoadedResource"
+
+            let fmt = t_alloc_w(scratch, "%u")
+            let fbuf = t_bump(scratch, 64u64)
+            assert t_i32(t_call_name(mut st, "wnsprintfW", Win64Args { rcx: fbuf, rdx: 16u64, r8: fmt, r9: 7u64 })) == 2i32
+            assert read_wide_as_str_lossy(fbuf, 16u64) == "W7"
+
+            // ModeToCreateFileFlags (#486) & DelayLoadFailureHook (.RaiseException)
+            let acc_out = t_bump(scratch, 4u64)
+            let sh_out = t_bump(scratch, 4u64)
+            let disp_out = t_bump(scratch, 4u64)
+            let rsp_mc = t_make_stack(scratch, [disp_out])
+            assert t_i32(t_call_ord(mut st, 486u16, Win64Args { rcx: (STGM_READWRITE | STGM_CREATE).to_u64(), rdx: 0u64, r8: acc_out, r9: sh_out, rsp: rsp_mc })) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(acc_out) == 0xC000_0000u32
+
+            let .Some(dl_id) = export_id_by_name("DelayLoadFailureHook") else {
+        assert false
+        return
+    }
+            let .Some(dl_tok) = dispatch_token(dl_id) else {
+        assert false
+        return
+    }
+            let outc = dispatch_va_outcome(mut st, DISPATCH_BASE, DISPATCH_STRIDE, dl_tok, Win64Args { rcx: 0x1111u64, rdx: 0x2222u64 })
+            assert outc == .Some(.RaiseException { code: EXCEPTION_WINE_STUB, flags: EXCEPTION_NONCONTINUABLE, arg0: 0x1111u64, arg1: 0x2222u64 })
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_DELAY_CALLS) == 1u64
+            assert t_call_name(mut st, "DelayLoadFailureHook", Win64Args { rcx: 1u64, rdx: 2u64 }) == 0u64
+
+            // #313 SHGetFileInfoWrapW & #352 VerQueryValueWrapW
+            let r5 = t_make_stack(scratch, [0u64])
+            assert t_call_ord(mut st, 313u16, Win64Args { rcx: 0u64, rdx: 0u64, r8: 0u64, r9: 0u64, rsp: r5 }) == 0x1234_5678u64
+            assert t_call_ord(mut st, 352u16, Win64Args {}) == 1u64
+        }
+    }
+}
+
+test "usregistry shell key and property bags with mock host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        provide { TestShlwapiHost(scratch) } {
+            let sub = t_alloc_w(scratch, r"Software\Test\App")
+            let hus_out = t_bump(scratch, 8u64)
+            let rsp_open = t_make_stack(scratch, [0u64])
+            assert low_u32(t_call_name(mut st, "SHRegOpenUSKeyW", Win64Args { rcx: sub, rdx: KEY_ALL_ACCESS.to_u64(), r8: 0u64, r9: hus_out, rsp: rsp_open })) == ERROR_SUCCESS
+            let hus = port_guest_mem.GuestMemSys.rd_u64(hus_out)
+            assert (hus & 0xFFFF_FFFF_0000_0000u64) == HUSKEY_HANDLE_PREFIX
+
+            // Query DWORD + fallback from HKLM + write & read back.
+            let vname = t_alloc_w(scratch, "Count")
+            let ty_va = t_bump(scratch, 4u64)
+            let data_va = t_bump(scratch, 64u64)
+            let cb_va = t_bump(scratch, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(cb_va, 4u32)
+            let rsp_q = t_make_stack(scratch, [cb_va, 0u64, 0u64, 0u64])
+            assert low_u32(t_call_name(mut st, "SHRegQueryUSValueW", Win64Args { rcx: hus, rdx: vname, r8: ty_va, r9: data_va, rsp: rsp_q })) == ERROR_SUCCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(data_va) == 42u32
+
+            let fb_name = t_alloc_w(scratch, "Fallback")
+            port_guest_mem.GuestMemSys.wr_u32(cb_va, 64u32)
+            assert low_u32(t_call_name(mut st, "SHRegQueryUSValueW", Win64Args { rcx: hus, rdx: fb_name, r8: ty_va, r9: data_va, rsp: rsp_q })) == ERROR_SUCCESS
+            assert read_wide_as_str_lossy(data_va, 32u64) == "FromHKLM"
+
+            // Bool US value
+            let flag_name = t_alloc_w(scratch, "Flag")
+            assert t_i32(t_call_name(mut st, "SHRegGetBoolUSValueW", Win64Args { rcx: sub, rdx: flag_name, r8: 0u64, r9: 0u64 })) == 1i32
+
+            // Enum US key
+            let ename = t_bump(scratch, 64u64)
+            let ecch = t_bump(scratch, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(ecch, 32u32)
+            let rsp_ek = t_make_stack(scratch, [0u64])
+            assert low_u32(t_call_name(mut st, "SHRegEnumUSKeyW", Win64Args { rcx: hus, rdx: 0u64, r8: ename, r9: ecch, rsp: rsp_ek })) == ERROR_SUCCESS
+            assert read_wide_as_str_lossy(ename, 32u64) == "SubA"
+
+            // Write US value + close
+            let wname = t_alloc_w(scratch, "Written")
+            let wval = t_bump(scratch, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(wval, 321u32)
+            let rsp_wr = t_make_stack(scratch, [4u64, 1u64])
+            assert low_u32(t_call_name(mut st, "SHRegWriteUSValueW", Win64Args { rcx: hus, rdx: wname, r8: REG_DWORD.to_u64(), r9: wval, rsp: rsp_wr })) == ERROR_SUCCESS
+            assert low_u32(t_call_name(mut st, "SHRegCloseUSKey", Win64Args { rcx: hus })) == ERROR_SUCCESS
+
+            // #491 SHGetShellKey + #516 SKGetValueW
+            let tsub = t_alloc_w(scratch, "Test")
+            let sk = t_call_ord(mut st, 491u16, Win64Args { rcx: 1u64, rdx: tsub, r8: 0u64 })
+            assert sk == 0x1014u64
+            let skv = t_alloc_w(scratch, "skval")
+            port_guest_mem.GuestMemSys.wr_u32(cb_va, 64u32)
+            let rsp_sk = t_make_stack(scratch, [data_va, cb_va])
+            assert low_u32(t_call_ord(mut st, 516u16, Win64Args { rcx: 1u64, rdx: tsub, r8: skv, r9: ty_va, rsp: rsp_sk })) == ERROR_SUCCESS
+            assert read_wide_as_str_lossy(data_va, 32u64) == "shell_ok"
+
+            // #471 SHCreatePropertyBagOnRegKey + COM vtable Read/Write/Release
+            let bag_sub = t_alloc_w(scratch, r"Software\Test\Bag")
+            let iid_va = t_bump(scratch, 16u64)
+            write_guid(iid_va, IID_IPROPERTYBAG)
+            let bag_out = t_bump(scratch, 8u64)
+            let rsp_rb = t_make_stack(scratch, [bag_out])
+            assert t_i32(t_call_ord(mut st, 471u16, Win64Args { rcx: HKCU, rdx: bag_sub, r8: STGM_READWRITE.to_u64(), r9: iid_va, rsp: rsp_rb })) == S_OK
+            let bag = port_guest_mem.GuestMemSys.rd_u64(bag_out)
+            let var_va = t_bump(scratch, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(var_va, VT_UI4)
+            let p_num = t_alloc_w(scratch, "Num")
+            assert t_i32(t_call_vt(mut st, bag, 3u64, p_num, var_va, 0u64, 0u64)) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(var_va + 8u64) == 77u32
+            assert low_u32(t_call_vt(mut st, bag, 1u64, 0u64, 0u64, 0u64, 0u64)) == 2u32
+            assert low_u32(t_call_vt(mut st, bag, 2u64, 0u64, 0u64, 0u64, 0u64)) == 1u32
+            assert low_u32(t_call_vt(mut st, bag, 2u64, 0u64, 0u64, 0u64, 0u64)) == 0u32
+
+            // #515 SHGetViewStatePropertyBag (in-memory fallback persistence)
+            let pidl = t_bump(scratch, 8u64)
+            port_guest_mem.GuestMemSys.wr_u16(pidl, 4u16)
+            port_guest_mem.GuestMemSys.wr_u16(pidl + 2u64, 1u16)
+            port_guest_mem.GuestMemSys.wr_u16(pidl + 4u64, 0u16)
+            let bname = t_alloc_w(scratch, "Shell")
+            let vb_out = t_bump(scratch, 8u64)
+            let rsp_vb = t_make_stack(scratch, [vb_out])
+            assert t_i32(t_call_name(mut st, "SHGetViewStatePropertyBag", Win64Args { rcx: pidl, rdx: bname, r8: 5u64, r9: iid_va, rsp: rsp_vb })) == S_OK
+            let vb = port_guest_mem.GuestMemSys.rd_u64(vb_out)
+            let wv = t_bump(scratch, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(wv, VT_I4)
+            port_guest_mem.GuestMemSys.wr_u32(wv + 8u64, 9001u32)
+            let p_mode = t_alloc_w(scratch, "Mode")
+            assert t_i32(t_call_vt(mut st, vb, 4u64, p_mode, wv, 0u64, 0u64)) == S_OK
+            let rv = t_bump(scratch, 24u64)
+            port_guest_mem.GuestMemSys.wr_u16(rv, VT_I4)
+            assert t_i32(t_call_vt(mut st, vb, 3u64, p_mode, rv, 0u64, 0u64)) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(rv + 8u64) == 9001u32
+            assert low_u32(t_call_vt(mut st, vb, 2u64, 0u64, 0u64, 0u64, 0u64)) == 0u32
+        }
+    }
+}
+
+test "assoc query source com vtables search zones and restrictions" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        // Synthetic guest COM objects for IShellFolder / IQueryInfo / IInternetSecurityManager.
+        let qi_vt = t_bump(scratch, 40u64)
+        port_guest_mem.GuestMemSys.wr_u64(qi_vt + 16u64, FN_RELEASE_OK)
+        port_guest_mem.GuestMemSys.wr_u64(qi_vt + 32u64, FN_QI_GET_FLAGS)
+        let qi_obj = t_bump(scratch, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(qi_obj, qi_vt)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_QINFO_OBJ, qi_obj)
+
+        let sf_vt = t_bump(scratch, 96u64)
+        port_guest_mem.GuestMemSys.wr_u64(sf_vt, FN_QI_NOOP)
+        port_guest_mem.GuestMemSys.wr_u64(sf_vt + 24u64, FN_SF_PARSE_DISP)
+        port_guest_mem.GuestMemSys.wr_u64(sf_vt + 56u64, FN_SF_COMPARE)
+        port_guest_mem.GuestMemSys.wr_u64(sf_vt + 80u64, FN_SF_GET_UIOBJ)
+        port_guest_mem.GuestMemSys.wr_u64(sf_vt + 88u64, FN_SF_GET_DISP)
+        let sf_obj = t_bump(scratch, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(sf_obj, sf_vt)
+
+        let sm_vt = t_bump(scratch, 80u64)
+        port_guest_mem.GuestMemSys.wr_u64(sm_vt + 16u64, FN_RELEASE_OK)
+        port_guest_mem.GuestMemSys.wr_u64(sm_vt + 40u64, FN_SECMGR_MAP)
+        port_guest_mem.GuestMemSys.wr_u64(sm_vt + 56u64, FN_SECMGR_PROC)
+        let sm_obj = t_bump(scratch, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(sm_obj, sm_vt)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_QRES_OBJ, sm_obj)
+
+        provide { TestShlwapiHost(scratch) } {
+            // AssocIsDangerous & AssocGetPerceivedType & AssocQueryStringW
+            let ext_exe = t_alloc_w(scratch, ".exe")
+            let ext_bad = t_alloc_w(scratch, ".bad")
+            let ext_txt = t_alloc_w(scratch, ".txt")
+            assert t_i32(t_call_name(mut st, "AssocIsDangerous", Win64Args { rcx: ext_exe })) == 1i32
+            assert t_i32(t_call_name(mut st, "AssocIsDangerous", Win64Args { rcx: ext_bad })) == 1i32
+            assert t_i32(t_call_name(mut st, "AssocIsDangerous", Win64Args { rcx: ext_txt })) == 0i32
+
+            let ptype = t_bump(scratch, 4u64)
+            let pflag = t_bump(scratch, 4u64)
+            assert t_i32(t_call_name(mut st, "AssocGetPerceivedType", Win64Args { rcx: ext_txt, rdx: ptype, r8: pflag, r9: 0u64 })) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(ptype) == 1u32
+
+            let out_s = t_bump(scratch, 256u64)
+            let cch = t_bump(scratch, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(cch, 128u32)
+            let rsp_aq = t_make_stack(scratch, [out_s, cch])
+            assert t_i32(t_call_name(mut st, "AssocQueryStringW", Win64Args { rcx: 0u64, rdx: 1u64, r8: ext_txt, r9: 0u64, rsp: rsp_aq })) == S_OK
+            assert read_wide_as_str_lossy(out_s, 128u64) == "\"C:\\Windows\\notepad.exe\" \"%1\""
+
+            // AssocCreate + IQueryAssociations COM vtable
+            let clsid_va = t_bump(scratch, 16u64)
+            write_guid(clsid_va, CLSID_QUERYASSOCIATIONS)
+            let iid_qa = t_bump(scratch, 16u64)
+            write_guid(iid_qa, IID_IQUERYASSOCIATIONS)
+            let qa_out = t_bump(scratch, 8u64)
+            assert t_i32(t_call_name(mut st, "AssocCreate", Win64Args { rcx: clsid_va, rdx: iid_qa, r8: qa_out })) == S_OK
+            let qa = port_guest_mem.GuestMemSys.rd_u64(qa_out)
+            let rsp_init = t_make_stack(scratch, [0u64])
+            assert t_i32(t_call_vt(mut st, qa, 3u64, 0u64, ext_txt, 0u64, rsp_init)) == S_OK
+            port_guest_mem.GuestMemSys.wr_u32(cch, 128u32)
+            let rsp_gs = t_make_stack(scratch, [out_s, cch])
+            assert t_i32(t_call_vt(mut st, qa, 4u64, 0u64, 3u64, 0u64, rsp_gs)) == S_OK
+            assert read_wide_as_str_lossy(out_s, 64u64) == "Text Document"
+            assert low_u32(t_call_vt(mut st, qa, 2u64, 0u64, 0u64, 0u64, 0u64)) == 0u32
+
+            // #544 QuerySourceCreateFromKey (Vista + IObjectWithRegistryKey secondary + IEnumString)
+            let src_sub = t_alloc_w(scratch, r"Software\Test\Src")
+            let iid_qsv = t_bump(scratch, 16u64)
+            write_guid(iid_qsv, IID_IQUERYSOURCE_VISTA)
+            let qs_out = t_bump(scratch, 8u64)
+            let rsp_qs = t_make_stack(scratch, [qs_out])
+            assert t_i32(t_call_ord(mut st, 544u16, Win64Args { rcx: HKLM, rdx: src_sub, r8: 0u64, r9: iid_qsv, rsp: rsp_qs })) == S_OK
+            let qs = port_guest_mem.GuestMemSys.rd_u64(qs_out)
+            let dv_name = t_alloc_w(scratch, "DVal")
+            let dv_out = t_bump(scratch, 4u64)
+            assert t_i32(t_call_vt(mut st, qs, 5u64, 0u64, dv_name, dv_out, 0u64)) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u32(dv_out) == 0x1234u32
+
+            // Secondary interface IObjectWithRegistryKey at qs + 8
+            let iid_qrv = t_bump(scratch, 16u64)
+            write_guid(iid_qrv, IID_IOBJWITHREGKEY_VISTA)
+            let qr_out = t_bump(scratch, 8u64)
+            assert t_i32(t_call_vt(mut st, qs, 0u64, iid_qrv, qr_out, 0u64, 0u64)) == S_OK
+            let qr = port_guest_mem.GuestMemSys.rd_u64(qr_out)
+            assert qr == qs + 8u64
+            assert t_i32(t_call_vt(mut st, qr, 3u64, 0u64, 0u64, 0u64, 0u64)) == E_UNEXPECTED
+            let hk_out = t_bump(scratch, 8u64)
+            assert t_i32(t_call_vt(mut st, qr, 4u64, KEY_READ.to_u64(), hk_out, 0u64, 0u64)) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(hk_out) == 0x1118u64
+            assert low_u32(t_call_vt(mut st, qr, 2u64, 0u64, 0u64, 0u64, 0u64)) == 1u32
+            assert low_u32(t_call_vt(mut st, qs, 2u64, 0u64, 0u64, 0u64, 0u64)) == 0u32
+
+            // XP QuerySourceCreateFromKey: Vista OS rejects XP IID; OS major 5 yields XP IQuerySource + 2-arg GetKey(this, out).
+            let iid_qsx = t_bump(scratch, 16u64)
+            write_guid(iid_qsx, IID_IQUERYSOURCE_XP)
+            assert t_i32(t_call_ord(mut st, 544u16, Win64Args { rcx: HKLM, rdx: src_sub, r8: 0u64, r9: iid_qsx, rsp: rsp_qs })) == E_NOINTERFACE
+            port_guest_mem.GuestMemSys.wr_u64(scratch + SCRATCH_OS_MAJOR, 5u64)
+            assert t_i32(t_call_ord(mut st, 544u16, Win64Args { rcx: HKLM, rdx: src_sub, r8: 0u64, r9: iid_qsx, rsp: rsp_qs })) == S_OK
+            let qsx = port_guest_mem.GuestMemSys.rd_u64(qs_out)
+            let iid_qrx = t_bump(scratch, 16u64)
+            write_guid(iid_qrx, IID_IOBJWITHREGKEY_XP)
+            assert t_i32(t_call_vt(mut st, qsx, 0u64, iid_qrx, qr_out, 0u64, 0u64)) == S_OK
+            let qrx = port_guest_mem.GuestMemSys.rd_u64(qr_out)
+            port_guest_mem.GuestMemSys.wr_u64(hk_out, 0u64)
+            assert t_i32(t_call_vt(mut st, qrx, 4u64, hk_out, 0u64, 0u64, 0u64)) == S_OK
+            assert port_guest_mem.GuestMemSys.rd_u64(hk_out) == 0x1118u64
+            assert low_u32(t_call_vt(mut st, qrx, 2u64, 0u64, 0u64, 0u64, 0u64)) == 1u32
+            assert low_u32(t_call_vt(mut st, qsx, 2u64, 0u64, 0u64, 0u64, 0u64)) == 0u32
+
+            // PathIsContentTypeW, PrettifyFileDescriptionW (#492), SHGetRestriction (#271), SHIsExpandableFolder (#195), ZoneCheckUrlW (#229)
+            let ftxt = t_alloc_w(scratch, "notes.txt")
+            let ct = t_alloc_w(scratch, "text/plain")
+            assert t_i32(t_call_name(mut st, "PathIsContentTypeW", Win64Args { rcx: ftxt, rdx: ct })) == 1i32
+
+            let desc = t_alloc_w(scratch, "My Tool Application")
+            let cuts = t_bump(scratch, 64u64)
+            let cu = str_to_wunits("Application")
+            write_wstr_units(cuts, cu.view_of())
+            let _ = t_call_ord(mut st, 492u16, Win64Args { rcx: desc, rdx: cuts })
+            assert read_wide_as_str_lossy(desc, 32u64) == "My Tool"
+
+            let exp_sub = t_alloc_w(scratch, "Explorer")
+            let norun = t_alloc_w(scratch, "NoRun")
+            assert low_u32(t_call_ord(mut st, 271u16, Win64Args { rcx: 0u64, rdx: exp_sub, r8: norun })) == 1u32
+
+            let dummy_pidl = t_bump(scratch, 8u64)
+            assert t_i32(t_call_ord(mut st, 195u16, Win64Args { rcx: sf_obj, rdx: dummy_pidl })) == S_OK
+            assert t_i32(t_call_ord(mut st, 551u16, Win64Args { rcx: sf_obj, rdx: 0u64, r8: dummy_pidl, r9: dummy_pidl })) == 1i32
+
+            let zurl = t_alloc_w(scratch, "https://example.com")
+            assert t_i32(t_call_ord(mut st, 229u16, Win64Args { rcx: zurl, rdx: 0x1001u64, r8: 0u64, r9: 0u64 })) == S_OK
+            assert t_i32(t_call_ord(mut st, 234u16, Win64Args { rcx: sm_obj, rdx: zurl, r8: 0x1001u64 })) == S_OK
+        }
+    }
+}
+
+test "fail closed unavailable host and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(scratch) = try make_test_scratch() else {
+        assert false
+        return
+    }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, SCRATCH_LEN)).is_ok() }
+        let .Ok(st) = try ShlwapiAState.new() else {
+        assert false
+        return
+    }
+
+        // Default dispatch_va uses ShlwapiAHost.Unavailable (fails closed on registry/COM).
+        let .Some(open_id) = export_id_by_name("SHRegOpenUSKeyW") else {
+        assert false
+        return
+    }
+        let .Some(open_tok) = dispatch_token(open_id) else {
+        assert false
+        return
+    }
+        let sub = t_alloc_w(scratch, r"Software\Test\App")
+        let hus_out = t_bump(scratch, 8u64)
+        let rsp = t_make_stack(scratch, [0u64])
+        let .Some(rc) = dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, open_tok, Win64Args { rcx: sub, rdx: KEY_READ.to_u64(), r8: 0u64, r9: hus_out, rsp }) else {
+            assert false // dispatch returned None
+            return
+        }
+        assert low_u32(rc) != ERROR_SUCCESS
+
+        // Open a registry-backed HUSKEY under mock host, then destroy_with_host twice.
+        provide { TestShlwapiHost(scratch) } {
+            let .Some(rc2) = dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, open_tok, Win64Args { rcx: sub, rdx: KEY_READ.to_u64(), r8: 0u64, r9: hus_out, rsp }) else {
+                assert false // open under mock
+                return
+            }
+            assert low_u32(rc2) == ERROR_SUCCESS
+            let before_close = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_CLOSE)
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            let after_close = port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_CLOSE)
+            assert after_close > before_close
+            // Second destroy is a strict no-op (no double-close).
+            st.destroy_with_host()
+            st.destroy()
+            assert port_guest_mem.GuestMemSys.rd_u64(scratch + SCRATCH_REG_CLOSE) == after_close
+            // Dispatch after destroy returns None.
+            assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, open_tok, Win64Args {}).is_none()
+        }
+    }
+}
