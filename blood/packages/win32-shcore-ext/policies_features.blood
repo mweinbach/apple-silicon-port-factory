@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/{policies,features}.rs:
+// - Policy types, constraints, and priority from ReactOS dll/win32/shlwapi/policy.cpp
+//   (Copyright 2026 Katayama Hirofumi MZ) and sdk/include/reactos/shlguid_undoc.h.
+// - Feature-staging API signatures and state enums follow Wine 12.0-rc2
+//   include/featurestagingapi.h (Copyright 2021 Alex Henrie, and the Wine project authors).
+
+/// Shell Windows policies (`#190` `SHWindowsPolicy`, `#191`
+/// `SHWindowsPolicyGetValue`) and guest-local feature staging
+/// (`GetFeatureEnabledState`, `RecordFeatureUsage`,
+/// `SubscribeFeatureStateChangeNotification`).
+namespace win32_shcore_ext
+
+// ---------------------------------------------------------------------------
+// `#190` `SHWindowsPolicy` & `#191` `SHWindowsPolicyGetValue`
+// ---------------------------------------------------------------------------
+
+priv const POL_EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+priv const POL_SHELL: str = "Software\\Policies\\Microsoft\\Windows\\Explorer"
+priv const POL_ATTACHMENTS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+priv const POL_ASSOCIATIONS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Associations"
+
+priv const POL_BOOL: u8 = 0u8
+priv const POL_SEL: u8 = 1u8
+priv const POL_RISK: u8 = 2u8
+priv const POL_TEXT: u8 = 3u8
+
+@derive(Eq, Show)
+priv struct PolicyRule {
+    pub id: Guid
+    pub path: str
+    pub name: str
+    pub kind: u8
+}
+
+priv const POLICY_RULES: [PolicyRule; 22] = [
+    PolicyRule { id: Guid { lo: 0x46643AFAB306BAA3u64, hi: 0x4927D7460490FA8Cu64 }, path: POL_SHELL, name: "DefaultLibrariesLocation", kind: POL_TEXT }
+    PolicyRule { id: Guid { lo: 0x4F52056A1FF8F603u64, hi: 0x9AC1A11CAD82CC89u64 }, path: POL_EXPLORER, name: "UsePathEnvVarForCommandTemplates", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4BEE47AF4FC60822u64, hi: 0x8D5D8E6E9AC9DAA7u64 }, path: POL_EXPLORER, name: "PreXPSP2ShellProtocolBehavior", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x401E698FB3AB7D3Bu64, hi: 0x67A23533023089BFu64 }, path: POL_EXPLORER, name: "CompareJunctionness", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF90404u64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ATTACHMENTS, name: "ScanWithAntiVirus", kind: POL_SEL }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF90405u64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ATTACHMENTS, name: "SaveZoneInformation", kind: POL_SEL }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF90406u64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ATTACHMENTS, name: "UseTrustedHandlers", kind: POL_SEL }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF90408u64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ATTACHMENTS, name: "HideZoneInfoOnProperties", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF90409u64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ASSOCIATIONS, name: "DefaultFileTypeRisk", kind: POL_RISK }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF9040Au64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ASSOCIATIONS, name: "HighRiskFileTypes", kind: POL_TEXT }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF9040Bu64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ASSOCIATIONS, name: "ModRiskFileTypes", kind: POL_TEXT }
+    PolicyRule { id: Guid { lo: 0x44FEF38CECF9040Cu64, hi: 0x3C60AF2BA7021B9Fu64 }, path: POL_ASSOCIATIONS, name: "LowRiskFileTypes", kind: POL_TEXT }
+    PolicyRule { id: Guid { lo: 0x490318C2050EFC52u64, hi: 0x651C5AF427B09F9Au64 }, path: POL_SHELL, name: "NoSystraySystemPromotion", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x43EC270A05278948u64, hi: 0xA1CC464198FADBA3u64 }, path: POL_EXPLORER, name: "NoInplaceSharing", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4B86B3FA056522BBu64, hi: 0x07FBDD3BDFF21D9Cu64 }, path: POL_SHELL, name: "NoPinningToDestinations", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4B380218095E1984u64, hi: 0x94C493B9CF5BAC8Du64 }, path: POL_EXPLORER, name: "HideSCAVolume", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x48F82A9A4BF2C693u64, hi: 0x7D1D7B8F770AA689u64 }, path: POL_SHELL, name: "NoWindowMinimizingShortcuts", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4EE979F17730F1F5u64, hi: 0x4D21C21B603A42BFu64 }, path: POL_EXPLORER, name: "HideSCAPower", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x44BA91D57F439A57u64, hi: 0xF34F9C7A3EC54D8Bu64 }, path: POL_SHELL, name: "NoRemoteDestinations", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4970386999431419u64, hi: 0x79DD06A35E1CA59Au64 }, path: POL_SHELL, name: "NoPinningToTaskbar", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x47764EA4A9EA41A7u64, hi: 0xF96051A206AA1E8Cu64 }, path: POL_EXPLORER, name: "NoRun", kind: POL_BOOL }
+    PolicyRule { id: Guid { lo: 0x4BF180C3E8318A5Bu64, hi: 0xF7C8C3E6045E0E94u64 }, path: POL_EXPLORER, name: "NoSearchInternetInStartMenu", kind: POL_BOOL }
+]
+
+priv fn valid_policy_value(kind: u8, bytes: [u8]) -> bool {
+    if kind == POL_TEXT {
+        return bytes.len() >= 2u64 && (bytes.len() & 1u64) == 0u64
+    }
+    if bytes.len() != 4u64 { return false }
+    let n = le_u32(bytes, 0u64)
+    match kind {
+        0u8 => n <= 1u32
+        1u8 => n >= 1u32 && n <= 3u32
+        2u8 => n >= 0x1806u32 && n <= 0x1808u32
+        _ => false
+    }
+}
+
+priv fn find_policy_rule(id: Guid) -> Option<u64> {
+    for i in 0u64..22u64 {
+        if POLICY_RULES[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_policy(
+    rule: PolicyRule,
+    data_va: u64,
+    bytes_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if bytes_va != 0u64 && !accessible_bytes(bytes_va, 4u64, true) { return E_POINTER }
+    let cap: u32 = if bytes_va == 0u64 || data_va == 0u64 { 0u32 } else { rd_u32(bytes_va) }
+    let rrf: u32 = if rule.kind == POL_TEXT { 0x02u32 } else { 0x18u32 }
+    let rv = match reg_fetch_value_w(HKLM, .Some(rule.path.clone()), .Some(rule.name.clone()), rrf) {
+        .Ok(v) => move v
+        .Err(c) => {
+            if c == ERROR_FILE_NOT_FOUND || c == ERROR_PATH_NOT_FOUND {
+                match reg_fetch_value_w(HKCU, .Some(rule.path.clone()), .Some(rule.name.clone()), rrf) {
+                    .Ok(v2) => move v2
+                    .Err(c2) => return win32_to_hr(c2)
+                }
+            } else {
+                return win32_to_hr(c)
+            }
+        }
+    }
+    let need = low_u32(rv.data.len())
+    if bytes_va != 0u64 { wr_u32(bytes_va, need) }
+    if data_va == 0u64 { return S_OK }
+    if cap < need { return win32_to_hr(ERROR_MORE_DATA) }
+    if !accessible_bytes(data_va, need.to_u64(), true) { return E_POINTER }
+    if !valid_policy_value(rule.kind, rv.data.view_of()) { return HR_DATATYPE_MISMATCH }
+    wr_bytes(data_va, rv.data.view_of())
+    S_OK
+}
+
+pub fn sh_windows_policy_get_value(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let id_va = a.arg(0u64)
+    let data_va = a.arg(1u64)
+    let bytes_va = a.arg(2u64)
+    let .Some(id) = read_checked_guid(id_va) else { return ret_i32(E_POINTER) }
+    let .Some(idx) = find_policy_rule(id) else { return ret_i32(E_UNEXPECTED) }
+    ret_i32(read_policy(POLICY_RULES[idx], data_va, bytes_va))
+}
+
+pub fn sh_windows_policy(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let id_va = a.arg(0u64)
+    let .Some(id) = read_checked_guid(id_va) else { return 0u64 }
+    let .Some(idx) = find_policy_rule(id) else { return 0u64 }
+    let scratch = state_heap_alloc(mut st, 8u64, true)
+    if scratch == 0u64 { return 0u64 }
+    let len_va = scratch + 4u64
+    wr_u32(len_va, 4u32)
+    let hr = read_policy(POLICY_RULES[idx], scratch, len_va)
+    let val = rd_u32(scratch)
+    let got_len = rd_u32(len_va)
+    state_heap_free(mut st, scratch)
+    bool_u64(hr == S_OK && got_len == 4u32 && val != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Feature staging (`GetFeatureEnabledState`, `RecordFeatureUsage`, `Subscribe*`)
+// ---------------------------------------------------------------------------
+
+priv const FEAT_DEFAULT: u32 = 0u32
+priv const FEAT_READ: u32 = 0u32
+priv const FEAT_REBOOT: u32 = 3u32
+
+pub fn feature_registry_id(feature: u32) -> u32 {
+    let b0 = (feature & 0xFFu32) << 24u32
+    let b1 = (feature & 0xFF00u32) << 8u32
+    let b2 = (feature >> 8u32) & 0xFF00u32
+    let b3 = (feature >> 24u32) & 0xFFu32
+    let swapped = b0 | b1 | b2 | b3
+    let rotated = (swapped << 1u32) | (swapped >> 31u32)
+    rotated ^ 0x006E_FE88u32
+}
+
+priv fn read_hklm_dword(sub: str, name: str) -> Option<u32> needs { ShcoreExtHost } {
+    match reg_fetch_value_w(HKLM, .Some(sub.clone()), .Some(name.clone()), 0x10u32) {
+        .Ok(rv) => {
+            if rv.data.len() == 4u64 { .Some(le_u32(rv.data.view_of(), 0u64)) } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn configured_feature_state(feature: u32) -> u32 needs { ShcoreExtHost } {
+    let rid = feature_registry_id(feature).to_u64()
+    let rid_str = "$rid"
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let p = 15u32 - i
+        let val = if p == 10u32 {
+            read_hklm_dword("SYSTEM\\CurrentControlSet\\Policies\\Microsoft\\FeatureManagement\\Overrides", rid_str)
+        } else {
+            let pv = p.to_u64()
+            read_hklm_dword("SYSTEM\\CurrentControlSet\\Control\\FeatureManagement\\Overrides\\$pv\\$rid_str", "EnabledState")
+        }
+        if val is .Some(v) {
+            if v == 1u32 || v == 2u32 { return v }
+        }
+        i += 1u32
+    }
+    FEAT_DEFAULT
+}
+
+priv fn sub_is_alive(st: ShcoreExtState, e: FeatureSubEntry) -> bool needs { ShcoreExtHost } {
+    if e.is_host_handle {
+        ShcoreExtHost.is_subscription_handle_alive(e.handle)
+    } else {
+        st.feat_local_handles.contains(e.handle)
+    }
+}
+
+priv fn prune_feature_subs(mut st: ShcoreExtState) needs { ShcoreExtHost } {
+    let kept: Vec<FeatureSubEntry> = []
+    for e in st.feat_subs.view_of() {
+        if sub_is_alive(st, e) { kept.push(e) }
+    }
+    st.feat_subs = move kept
+}
+
+pub fn get_feature_enabled_state(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let feature = a.u32(0u64)
+    let change_time = a.u32(1u64)
+    if change_time > FEAT_REBOOT { return ret_u32(FEAT_DEFAULT) }
+    let key = FeatureKey { feature, change_time }
+    if change_time != FEAT_READ {
+        if st.feat_sampled.get_view(key) is .Some(v) { return ret_u32(v) }
+    }
+    let saved = get_last_error()
+    let sampled = configured_feature_state(feature)
+    let notify: Vec<FeatureSubEntry> = []
+    if change_time == FEAT_READ {
+        let changed = match st.feat_sampled.get_view(key) {
+            .Some(old) => old != sampled
+            .None => false
+        }
+        st.feat_sampled.insert(key, sampled)
+        if changed {
+            prune_feature_subs(mut st)
+            for e in st.feat_subs.view_of() { notify.push(e) }
+        }
+    } else if !st.feat_sampled.contains(key) {
+        st.feat_sampled.insert(key, sampled)
+    }
+    let effective = match st.feat_sampled.lookup(key) {
+        .Some(v) => v
+        .None => sampled
+    }
+    if !notify.is_empty() && ShcoreExtHost.can_invoke_guest_hooks() {
+        for e in notify.view_of() {
+            if sub_is_alive(st, e) && ShcoreExtHost.is_valid_com_method(e.callback) {
+                let _ = invoke_fn(mut st, e.callback, [e.context])
+            }
+        }
+    }
+    set_last_error(saved)
+    ret_u32(effective)
+}
+
+pub fn subscribe_feature_state_change_notification(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out_va = a.arg(0u64)
+    let callback = a.arg(1u64)
+    let context = a.arg(2u64)
+    if !accessible_bytes(out_va, 8u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    wr_u64(out_va, 0u64)
+    if !ShcoreExtHost.can_invoke_guest_hooks() || !ShcoreExtHost.is_valid_com_method(callback) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let sub_id = st.next_sub_id
+    st.next_sub_id = wrapping_add_u32(st.next_sub_id, 1u32)
+    let host_h = ShcoreExtHost.alloc_subscription_handle(sub_id)
+    let handle: u64 = host_h
+    let is_host = host_h != 0u64
+    if !is_host {
+        handle = wrapping_add_u32(SUB_HANDLE_BASE, sub_id).to_u64()
+        let _ = st.feat_local_handles.insert(handle)
+    }
+    prune_feature_subs(mut st)
+    st.feat_subs.push(FeatureSubEntry { sub_id, handle, is_host_handle: is_host, callback, context })
+    wr_u64(out_va, handle)
+    0u64
+}
+
+pub fn record_feature_usage(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let feature = a.u32(0u64)
+    let kind = a.u32(1u64)
+    let addend = a.u32(2u64)
+    let origin_va = a.arg(3u64)
+    let origin: Vec<u8> = if origin_va == 0u64 {
+        []
+    } else {
+        let .Some(b) = read_checked_ansi_z(origin_va, 32768u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        move b
+    }
+    let key = UsageKey { feature, kind, origin: move origin }
+    let prev: u64 = match st.feat_usage.lookup(key.clone()) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let next = if prev > std.u64.MAX - addend.to_u64() { std.u64.MAX } else { prev + addend.to_u64() }
+    st.feat_usage.insert(move key, next)
+    0u64
+}

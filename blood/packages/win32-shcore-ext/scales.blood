@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/{private,scales,scale157}.rs and
+// crates/win32-rt/src/misc/uxtheme.rs (subclass fallback):
+// Shell scaling APIs, geometry transforms, scale-change notifications, scaling
+// override SPIs, SHNotify suspension, and SH*WindowSubclass (`shcore.dll`).
+
+/// Shell scaling geometry, scale-change events/notifications, `GetDpiForShellUIComponent`,
+/// scaling override queries (`#225`/`#226`, `spi_scaling_override`),
+/// `SuspendSHNotify`/`ResumeSHNotify`/`IsNotifySuspended` (`#282..#284`), and
+/// `SH*WindowSubclass` + `SHDefSubclassProc` (`#230..#233`).
+namespace win32_shcore_ext
+
+pub const SPI_GETLOGICALDPIOVERRIDE: u32 = 0x009Eu32
+pub const SPI_SETLOGICALDPIOVERRIDE: u32 = 0x009Fu32
+pub const SPI_GETDESKTOPDPISCALING: u32 = 0x00A5u32
+pub const SPI_SETDESKTOPDPISCALING: u32 = 0x00A6u32
+pub const SPI_GETLOGICALDPIOVERRIDESTATUS: u32 = 0x00A7u32
+
+priv const SPIF_UPDATEINIFILE: u32 = 0x0001u32
+priv const MIN_DPI_OVERRIDE_STEP: i32 = -11i32
+priv const MAX_DPI_OVERRIDE_STEP: i32 = 11i32
+priv const MAX_NOTIFY_DEPTH: u32 = 4u32
+priv const WM_NCDESTROY: u32 = 0x0082u32
+priv const DEVICE_SINK_COOKIE_BIT: u32 = 0x8000_0000u32
+
+// ---------------------------------------------------------------------------
+// `#282..#284` `SuspendSHNotify` / `ResumeSHNotify` / `IsNotifySuspended`
+// ---------------------------------------------------------------------------
+
+pub fn suspend_sh_notify(mut st: ShcoreExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.notify_suspended_tid != 0u32 { return 0u64 }
+    st.notify_suspended_tid = current_tid()
+    1u64
+}
+
+pub fn resume_sh_notify(mut st: ShcoreExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    if st.notify_suspended_tid != tid { return 0u64 }
+    st.notify_suspended_tid = 0u32
+    1u64
+}
+
+pub fn is_notify_suspended(st: ShcoreExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    bool_u64(st.notify_suspended_tid != 0u32 && st.notify_suspended_tid == tid)
+}
+
+// ---------------------------------------------------------------------------
+// `#230..#233` `SH*WindowSubclass` & `SHDefSubclassProc`
+// ---------------------------------------------------------------------------
+
+priv fn window_owned_by_current_thread(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if hwnd == 0u64 { return false }
+    let info = ShcoreExtHost.window_info(hwnd)
+    info.exists && info.tid == current_tid()
+}
+
+priv fn try_detach_subclass(mut st: ShcoreExtState, hwnd: u64) needs { ShcoreExtHost } {
+    let should_detach = match st.subclasses.get_view(hwnd) {
+        .Some(hdr) => hdr.nodes.is_empty() && hdr.active_calls == 0u32
+        .None => false
+    }
+    if !should_detach { return }
+    let .Some(hdr) = st.subclasses.remove(hwnd) else { return }
+    let master = internal_com_token(st, COM_CB_SUBCLASS_MASTER)
+    if ShcoreExtHost.get_window_wndproc(hwnd) == master {
+        let _ = ShcoreExtHost.set_window_wndproc(hwnd, hdr.orig_wndproc)
+    }
+}
+
+pub fn sh_set_window_subclass(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let proc_va = a.arg(1u64)
+    let id = a.arg(2u64)
+    let ref_data = a.arg(3u64)
+    if !window_owned_by_current_thread(hwnd) { return 0u64 }
+    if ShcoreExtHost.subclass_set(hwnd, proc_va, id, ref_data) is .Handled(ok) {
+        return bool_u64(ok)
+    }
+    if proc_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let hdr = match st.subclasses.remove(hwnd) {
+        .Some(h) => move h
+        .None => {
+            let master = internal_com_token(st, COM_CB_SUBCLASS_MASTER)
+            let orig = ShcoreExtHost.set_window_wndproc(hwnd, master)
+            SubclassHeader { orig_wndproc: orig, next_seq: 1u64, nodes: [], active_calls: 0u32 }
+        }
+    }
+    let updated = for i in 0u64..hdr.nodes.len() {
+        if hdr.nodes[i].proc_va == proc_va && hdr.nodes[i].id == id {
+            let n = hdr.nodes[i]
+            hdr.nodes[i] = SubclassNode { seq: n.seq, proc_va: n.proc_va, id: n.id, ref_data }
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        let seq = hdr.next_seq
+        if hdr.next_seq < std.u64.MAX { hdr.next_seq += 1u64 }
+        hdr.nodes.push(SubclassNode { seq, proc_va, id, ref_data })
+    }
+    st.subclasses.insert(hwnd, move hdr)
+    1u64
+}
+
+pub fn sh_get_window_subclass_data(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let proc_va = a.arg(1u64)
+    let id = a.arg(2u64)
+    let out_va = a.arg(3u64)
+    if out_va != 0u64 && !accessible_bytes(out_va, 8u64, true) { return 0u64 }
+    if !window_owned_by_current_thread(hwnd) {
+        if out_va != 0u64 { wr_u64(out_va, 0u64) }
+        return 0u64
+    }
+    if ShcoreExtHost.subclass_get(hwnd, proc_va, id, out_va) is .Handled(ok) {
+        return bool_u64(ok)
+    }
+    if proc_va == 0u64 {
+        if out_va != 0u64 { wr_u64(out_va, 0u64) }
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if st.subclasses.get_view(hwnd) is .Some(hdr) {
+        for n in hdr.nodes.view_of() {
+            if n.proc_va == proc_va && n.id == id {
+                if out_va != 0u64 { wr_u64(out_va, n.ref_data) }
+                return 1u64
+            }
+        }
+    }
+    if out_va != 0u64 { wr_u64(out_va, 0u64) }
+    0u64
+}
+
+pub fn sh_remove_window_subclass(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let proc_va = a.arg(1u64)
+    let id = a.arg(2u64)
+    if !window_owned_by_current_thread(hwnd) { return 0u64 }
+    if ShcoreExtHost.subclass_remove(hwnd, proc_va, id) is .Handled(ok) {
+        return bool_u64(ok)
+    }
+    if proc_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(hdr) = st.subclasses.remove(hwnd) else { return 0u64 }
+    let kept: Vec<SubclassNode> = []
+    let removed = false
+    for n in hdr.nodes.view_of() {
+        if !removed && n.proc_va == proc_va && n.id == id {
+            removed = true
+        } else {
+            kept.push(n)
+        }
+    }
+    hdr.nodes = move kept
+    st.subclasses.insert(hwnd, move hdr)
+    if removed { try_detach_subclass(mut st, hwnd) }
+    bool_u64(removed)
+}
+
+priv fn def_subclass_raw(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if ShcoreExtHost.subclass_def(hwnd, msg, wparam, lparam) is .Some(res) { return res }
+    let frame_idx: u64 = 0u64
+    let found = false
+    let n_frames = st.subclass_frames.len()
+    let k: u64 = 0u64
+    while k < n_frames {
+        let i = n_frames - 1u64 - k
+        if st.subclass_frames[i].hwnd == hwnd {
+            frame_idx = i
+            found = true
+            break
+        }
+        k += 1u64
+    }
+    if !found { return ShcoreExtHost.def_window_proc_w(hwnd, msg, wparam, lparam) }
+    let saved_seq = st.subclass_frames[frame_idx].last_seq
+    let orig = st.subclass_frames[frame_idx].orig_wndproc
+    let has_next = false
+    let next_node = SubclassNode { seq: 0u64, proc_va: 0u64, id: 0u64, ref_data: 0u64 }
+    if st.subclasses.get_view(hwnd) is .Some(hdr) {
+        for n in hdr.nodes.view_of() {
+            if n.seq < saved_seq && (!has_next || n.seq > next_node.seq) {
+                next_node = n
+                has_next = true
+            }
+        }
+    }
+    if has_next {
+        st.subclass_frames[frame_idx] = SubclassFrame { hwnd, last_seq: next_node.seq, orig_wndproc: orig }
+        let res = match invoke_fn(mut st, next_node.proc_va, [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned(), next_node.id, next_node.ref_data]) {
+            .Some(v) => v.cast_signed()
+            .None => 0i64
+        }
+        st.subclass_frames[frame_idx] = SubclassFrame { hwnd, last_seq: saved_seq, orig_wndproc: orig }
+        res
+    } else if orig != 0u64 && orig != internal_com_token(st, COM_CB_SUBCLASS_MASTER) {
+        match invoke_fn(mut st, orig, [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]) {
+            .Some(v) => v.cast_signed()
+            .None => ShcoreExtHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+        }
+    } else {
+        ShcoreExtHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn sh_def_subclass_proc(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i64(def_subclass_raw(mut st, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64).cast_signed()))
+}
+
+pub fn subclass_master_wndproc(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let msg = a.u32(1u64)
+    let wparam = a.arg(2u64)
+    let lparam = a.arg(3u64).cast_signed()
+    let .Some(hdr) = st.subclasses.remove(hwnd) else {
+        return ret_i64(ShcoreExtHost.def_window_proc_w(hwnd, msg, wparam, lparam))
+    }
+    let orig = hdr.orig_wndproc
+    hdr.active_calls = wrapping_add_u32(hdr.active_calls, 1u32)
+    st.subclasses.insert(hwnd, move hdr)
+    st.subclass_frames.push(SubclassFrame { hwnd, last_seq: std.u64.MAX, orig_wndproc: orig })
+    let res = def_subclass_raw(mut st, hwnd, msg, wparam, lparam)
+    let _ = (try st.subclass_frames.pop()).is_ok()
+    if st.subclasses.remove(hwnd) is .Some(h2) {
+        if h2.active_calls > 0u32 { h2.active_calls -= 1u32 }
+        if msg == WM_NCDESTROY { h2.nodes.clear() }
+        st.subclasses.insert(hwnd, move h2)
+        try_detach_subclass(mut st, hwnd)
+    }
+    ret_i64(res)
+}
+
+// ---------------------------------------------------------------------------
+// Scaling queries & rectangle geometry
+// ---------------------------------------------------------------------------
+
+pub fn get_scale_factor_for_device_val() -> u32 needs { ShcoreExtHost } {
+    scale_for_dpi(ShcoreExtHost.primary_dpi())
+}
+
+priv fn win_prop_u32(hwnd: u64, name: str) -> u32 needs { ShcoreExtHost } {
+    if hwnd == 0u64 { return 0u32 }
+    low_u32(ShcoreExtHost.get_window_prop_w(hwnd, name))
+}
+
+priv fn override_scale_for(hwnd: u64) -> u32 needs { ShcoreExtHost } {
+    let v = win_prop_u32(hwnd, "WindowOverrideScaleFactor")
+    if v == 0u32 { 100u32 } else { v }
+}
+
+priv fn legacy_scale_for(hwnd: u64, percent: u32) -> u32 needs { ShcoreExtHost } {
+    if (win_prop_u32(hwnd, "WindowLegacyScaleFactor") & 0xFFu32) == 0u32 { return percent }
+    if percent <= 128u32 { return 100u32 }
+    if percent <= 177u32 { return 140u32 }
+    180u32
+}
+
+pub fn compute_window_scale_and_dpi(hwnd: u64) -> (u32, u32) needs { ShcoreExtHost } {
+    let dpi = if hwnd == 0u64 { ShcoreExtHost.primary_dpi() } else { ShcoreExtHost.dpi_for_window(hwnd) }
+    let system = scale_for_dpi(dpi)
+    if hwnd == 0u64 { return (system, dpi) }
+    let anc = hwnd
+    for _ in 0u32..256u32 {
+        if anc == 0u64 { break }
+        if win_prop_u32(anc, "ViewPresentationModeForScaling") != 0u32 { return (150u32, dpi) }
+        anc = ShcoreExtHost.get_ancestor(anc, 1u32)
+    }
+    let scaled = wrapping_mul_u32(legacy_scale_for(hwnd, system), override_scale_for(hwnd)) / 100u32
+    (scaled, dpi)
+}
+
+priv fn window_exists(hwnd: u64) -> bool needs { ShcoreExtHost } {
+    hwnd != 0u64 && ShcoreExtHost.window_info(hwnd).exists
+}
+
+pub fn get_physical_dpi_for_device() -> u64 needs { ShcoreExtHost } {
+    ret_u32(ShcoreExtHost.primary_dpi())
+}
+
+pub fn get_override_scale_factor_for_window(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let out_va = a.arg(1u64)
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    if hwnd != 0u64 && !window_exists(hwnd) {
+        wr_u32(out_va, 100u32)
+        return ret_i32(E_INVALIDARG)
+    }
+    wr_u32(out_va, override_scale_for(hwnd))
+    ret_i32(S_OK)
+}
+
+pub fn get_system_scale_factor_for_window(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let out_va = a.arg(1u64)
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    if hwnd != 0u64 && !window_exists(hwnd) {
+        wr_u32(out_va, 100u32)
+        return ret_i32(E_INVALIDARG)
+    }
+    let sys = scale_for_dpi(ShcoreExtHost.dpi_for_window(hwnd))
+    wr_u32(out_va, legacy_scale_for(hwnd, sys))
+    ret_i32(S_OK)
+}
+
+pub fn get_proposed_scale_factor_for_window(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let percent = a.u32(1u64)
+    let out_va = a.arg(2u64)
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    if hwnd != 0u64 && !window_exists(hwnd) {
+        wr_u32(out_va, 100u32)
+        return ret_i32(E_INVALIDARG)
+    }
+    let val = wrapping_mul_u32(legacy_scale_for(hwnd, percent), override_scale_for(hwnd)) / 100u32
+    wr_u32(out_va, val)
+    ret_i32(S_OK)
+}
+
+priv fn get_scale_factor_for_window_raw(
+    hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 4u64, true) { return E_POINTER }
+    if hwnd != 0u64 && !window_exists(hwnd) {
+        wr_u32(out_va, 100u32)
+        return E_INVALIDARG
+    }
+    let anc = hwnd
+    for _ in 0u32..256u32 {
+        if anc == 0u64 { break }
+        if win_prop_u32(anc, "ViewPresentationModeForScaling") != 0u32 {
+            wr_u32(out_va, 150u32)
+            return S_OK
+        }
+        anc = ShcoreExtHost.get_ancestor(anc, 1u32)
+    }
+    let sys = scale_for_dpi(ShcoreExtHost.dpi_for_window(hwnd))
+    let val = wrapping_mul_u32(legacy_scale_for(hwnd, sys), override_scale_for(hwnd)) / 100u32
+    wr_u32(out_va, val)
+    S_OK
+}
+
+pub fn get_scale_factor_for_window(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(get_scale_factor_for_window_raw(a.arg(0u64), a.arg(1u64)))
+}
+
+priv fn scale_pixels_f32(percent: u32, relative: f32) -> i32 {
+    let v = (percent.to_f32() * relative) / 100.0f32
+    if v >= -2147483648.0f32 && v < 2147483648.0f32 {
+        v.to_i32()
+    } else {
+        std.i32.MIN
+    }
+}
+
+pub fn scale_relative_pixels_for_device(a: Win64Args) -> u64 needs { ShcoreExtHost } {
+    ret_i32(scale_pixels_f32(get_scale_factor_for_device_val(), a.f32_1()))
+}
+
+priv fn rel_rect_from_phys_raw(
+    percent: u32,
+    src_va: u64,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(src_va, 16u64, false) || !accessible_bytes(dst_va, 16u64, true) { return }
+    let l = rd_i32(src_va)
+    let t = rd_i32(src_va + 4u64)
+    let r = rd_i32(src_va + 8u64)
+    let b = rd_i32(src_va + 12u64)
+    let scale = percent.to_f32() / 100.0f32
+    let x = l.to_f32() / scale
+    let y = t.to_f32() / scale
+    let w = wrapping_sub_i32(r, l).to_f32() / scale
+    let h = wrapping_sub_i32(b, t).to_f32() / scale
+    wr_u32(dst_va, std.f32.to_bits(x))
+    wr_u32(dst_va + 4u64, std.f32.to_bits(y))
+    wr_u32(dst_va + 8u64, std.f32.to_bits(w))
+    wr_u32(dst_va + 12u64, std.f32.to_bits(h))
+}
+
+pub fn relative_rect_from_physical_rect_with_scale(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    rel_rect_from_phys_raw(a.u32(0u64), a.arg(1u64), a.arg(2u64))
+    0u64
+}
+
+pub fn physical_rect_from_scaled_rect(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    rel_rect_from_phys_raw(get_scale_factor_for_device_val(), a.arg(1u64), a.arg(2u64))
+    0u64
+}
+
+priv fn scale_and_map_raw(
+    percent: u32,
+    hwnd: u64,
+    src_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(src_va, 16u64, false) || !accessible_bytes(dst_va, 16u64, true) {
+        return E_POINTER
+    }
+    let fx = std.f32.from_bits(rd_u32(src_va))
+    let fy = std.f32.from_bits(rd_u32(src_va + 4u64))
+    let fw = std.f32.from_bits(rd_u32(src_va + 8u64))
+    let fh = std.f32.from_bits(rd_u32(src_va + 12u64))
+    let x = scale_pixels_f32(percent, fx)
+    let y = scale_pixels_f32(percent, fy)
+    let w = scale_pixels_f32(percent, fw)
+    let h = scale_pixels_f32(percent, fh)
+    let l: i32 = x
+    let t: i32 = y
+    let r: i32 = wrapping_add_i32(x, w)
+    let b: i32 = wrapping_add_i32(y, h)
+    if hwnd != 0u64 {
+        let .Some(mapped) = ShcoreExtHost.map_rect_to_screen(hwnd, l, t, r, b) else {
+            return E_INVALIDARG
+        }
+        l = mapped.0
+        t = mapped.1
+        r = mapped.2
+        b = mapped.3
+    }
+    wr_i32(dst_va, l)
+    wr_i32(dst_va + 4u64, t)
+    wr_i32(dst_va + 8u64, r)
+    wr_i32(dst_va + 12u64, b)
+    S_OK
+}
+
+pub fn scale_and_map_relative_rect_for_device(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let _ = scale_and_map_raw(get_scale_factor_for_device_val(), a.arg(1u64), a.arg(2u64), a.arg(3u64))
+    0u64
+}
+
+pub fn scale_and_map_relative_rect(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let slot = state_heap_alloc(mut st, 4u64, true)
+    if slot == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let hr = get_scale_factor_for_window_raw(hwnd, slot)
+    let pct = rd_u32(slot)
+    state_heap_free(mut st, slot)
+    if hr < 0i32 { return ret_i32(hr) }
+    ret_i32(scale_and_map_raw(pct, hwnd, a.arg(1u64), a.arg(2u64)))
+}
+
+priv fn scale_edges_raw(
+    origin: i32,
+    extent: i32,
+    src_va: u64,
+    dst_va: u64,
+    inverse: bool,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(src_va, 16u64, false) || !accessible_bytes(dst_va, 16u64, true) { return }
+    let l = rd_i32(src_va)
+    let t = rd_i32(src_va + 4u64)
+    let r = rd_i32(src_va + 8u64)
+    let b = rd_i32(src_va + 12u64)
+    let x = if inverse { mul_div(l, 100i32, origin) } else { mul_div(l, origin, 100i32) }
+    let y = if inverse { mul_div(t, 100i32, origin) } else { mul_div(t, origin, 100i32) }
+    let dw = wrapping_sub_i32(r, l)
+    let dh = wrapping_sub_i32(b, t)
+    let sw = if inverse { mul_div(dw, 100i32, extent) } else { mul_div(dw, extent, 100i32) }
+    let sh = if inverse { mul_div(dh, 100i32, extent) } else { mul_div(dh, extent, 100i32) }
+    wr_i32(dst_va, x)
+    wr_i32(dst_va + 4u64, y)
+    wr_i32(dst_va + 8u64, wrapping_add_i32(x, sw))
+    wr_i32(dst_va + 12u64, wrapping_add_i32(y, sh))
+}
+
+pub fn physical_rect_from_relative_rect_with_scales(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    scale_edges_raw(a.i32(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64), false)
+    0u64
+}
+
+pub fn relative_rect_from_physical_rect_with_scales(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    scale_edges_raw(a.i32(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64), true)
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Scale-change event & window notifications + `GetDpiForShellUIComponent`
+// ---------------------------------------------------------------------------
+
+priv fn snapshot_monitors() -> Vec<MonitorInfo> needs { ShcoreExtHost } {
+    let items = ShcoreExtHost.guest_monitors()
+    items.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    move items
+}
+
+priv fn find_primary(list: [MonitorInfo]) -> Option<MonitorInfo> {
+    for m in list {
+        if m.primary { return .Some(m) }
+    }
+    .None
+}
+
+priv fn primary_change_mask(old: [MonitorInfo], new_list: [MonitorInfo]) -> u64 {
+    let .Some(before) = find_primary(old) else { return SCF_SCALE | SCF_PHYSICAL }
+    let .Some(after) = find_primary(new_list) else { return SCF_SCALE | SCF_PHYSICAL }
+    let mask: u64 = 0u64
+    if scale_for_dpi(before.dpi) != scale_for_dpi(after.dpi) { mask |= SCF_SCALE }
+    if before.width != after.width || before.height != after.height
+        || before.id != after.id || before.dpi != after.dpi
+    {
+        mask |= SCF_PHYSICAL
+    }
+    mask
+}
+
+priv fn monitors_equal(a: [MonitorInfo], b: [MonitorInfo]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn alloc_scale_cookie(mut st: ShcoreExtState) -> u32 needs { ShcoreExtHost } {
+    if st.scale_events.is_empty() && st.scale_windows.is_empty() {
+        st.scale_monitors = snapshot_monitors()
+    }
+    while true {
+        let next = wrapping_add_u32(st.scale_next_cookie, 1u32) & 0x7FFF_FFFFu32
+        let cand = if next == 0u32 { 1u32 } else { next }
+        st.scale_next_cookie = cand
+        let used_ev = for e in st.scale_events.view_of() {
+            if e.cookie == cand { break true }
+        } else {
+            false
+        }
+        let used = if used_ev {
+            true
+        } else {
+            for w in st.scale_windows.view_of() {
+                if w.cookie == cand { break true }
+            } else {
+                false
+            }
+        }
+        if !used { return cand }
+    }
+    1u32
+}
+
+pub fn register_scale_change_event(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let ev = a.arg(0u64)
+    let cookie_va = a.arg(1u64)
+    if !accessible_bytes(cookie_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let dup = match try ShcoreExtHost.duplicate_handle(ev, true) {
+        .Ok(h) => h
+        .Err(_) => return ret_i32(E_HANDLE)
+    }
+    if !ShcoreExtHost.is_event_handle(dup) {
+        let _ = ShcoreExtHost.close_handle(dup)
+        return ret_i32(E_HANDLE)
+    }
+    let tok = alloc_scale_cookie(mut st)
+    st.scale_events.push(ScaleEventEntry { cookie: tok, dup_event: dup })
+    wr_u64(cookie_va, tok.to_u64())
+    ret_i32(S_OK)
+}
+
+pub fn unregister_scale_change_event(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let cookie = a.arg(0u64)
+    let kept: Vec<ScaleEventEntry> = []
+    let found_h: u64 = 0u64
+    let found = false
+    for e in st.scale_events.view_of() {
+        if !found && e.cookie.to_u64() == cookie {
+            found = true
+            found_h = e.dup_event
+        } else {
+            kept.push(e)
+        }
+    }
+    st.scale_events = move kept
+    if !found { return ret_i32(E_INVALIDARG) }
+    let _ = ShcoreExtHost.close_handle(found_h)
+    ret_i32(S_OK)
+}
+
+pub fn register_scale_change_notifications(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let device = a.i32(0u64)
+    let hwnd = a.arg(1u64)
+    let msg = a.u32(2u64)
+    let cookie_va = a.arg(3u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(cookie_va, 0u32)
+    if (device != 0i32 && device != 1i32) || msg > 0xFFFFu32 { return ret_i32(E_INVALIDARG) }
+    if !window_exists(hwnd) || !ShcoreExtHost.window_has_queue(hwnd) {
+        return ret_i32(HRESULT_INVALID_WINDOW)
+    }
+    let tok = alloc_scale_cookie(mut st)
+    st.scale_windows.push(ScaleWindowEntry { cookie: tok, device, hwnd, msg })
+    wr_u32(cookie_va, tok)
+    ret_i32(S_OK)
+}
+
+pub fn revoke_scale_change_notifications(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let device = a.i32(0u64)
+    let cookie = a.u32(1u64)
+    if (cookie & DEVICE_SINK_COOKIE_BIT) != 0u32 {
+        return ret_i32(revoke_device_sink(mut st, device, cookie))
+    }
+    let kept: Vec<ScaleWindowEntry> = []
+    let found = false
+    for w in st.scale_windows.view_of() {
+        if !found && w.cookie == cookie && w.device == device {
+            found = true
+        } else {
+            kept.push(w)
+        }
+    }
+    st.scale_windows = move kept
+    ret_i32(if found { S_OK } else { E_INVALIDARG })
+}
+
+pub fn get_dpi_for_shell_ui_component(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let comp = a.i32(0u64)
+    if comp < 0i32 || comp > 2i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    ret_u32(ShcoreExtHost.system_dpi())
+}
+
+/// Host hook called after updating the guest monitor snapshot.
+pub fn display_scales_changed(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    refresh_device_sinks(mut st)
+    if st.scale_events.is_empty() && st.scale_windows.is_empty() { return }
+    let mons = snapshot_monitors()
+    if monitors_equal(st.scale_monitors.view_of(), mons.view_of()) { return }
+    let flags = primary_change_mask(st.scale_monitors.view_of(), mons.view_of())
+    st.scale_monitors = move mons
+    let evs = st.scale_events.clone()
+    let wins = st.scale_windows.clone()
+    for e in evs.view_of() {
+        let _ = ShcoreExtHost.set_event(e.dup_event)
+    }
+    if flags != 0u64 {
+        for w in wins.view_of() {
+            if window_exists(w.hwnd) {
+                let _ = ShcoreExtHost.post_message_w(w.hwnd, w.msg, flags, 0u64)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `#225` `CanOverrideScaleFactor`, `#226` `GetScalingOverride`, & SPI hook
+// ---------------------------------------------------------------------------
+
+pub fn notify_scaling_override_changed(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if st.notify_depth >= MAX_NOTIFY_DEPTH { return }
+    st.notify_depth += 1u32
+    let saved = get_last_error()
+    display_scales_changed(mut st)
+    refresh_all_windows(mut st)
+    ShcoreExtHost.broadcast_setting_change(SPI_SETLOGICALDPIOVERRIDE.to_u64())
+    set_last_error(saved)
+    if st.notify_depth > 0u32 { st.notify_depth -= 1u32 }
+}
+
+pub fn spi_scaling_override(
+    mut st: ShcoreExtState,
+    action: u32,
+    uparam: u32,
+    pv_va: u64,
+    winini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if action == SPI_GETLOGICALDPIOVERRIDE {
+        if pv_va == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if !accessible_bytes(pv_va, 4u64, true) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let rel = match try ShcoreExtHost.query_primary_dpi_scale_rel() {
+            .Ok(v) => v
+            .Err(.Code(c)) => {
+                set_last_error(c)
+                return WIN32_FALSE
+            }
+        }
+        wr_i32(pv_va, rel.cur_rel)
+        return WIN32_TRUE
+    }
+    if action == SPI_GETDESKTOPDPISCALING || action == SPI_GETLOGICALDPIOVERRIDESTATUS {
+        if uparam != 12u32 || pv_va == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if !accessible_bytes(pv_va, 12u64, true) {
+            set_last_error(ERROR_NOACCESS)
+            return WIN32_FALSE
+        }
+        let rel = match try ShcoreExtHost.query_primary_dpi_scale_rel() {
+            .Ok(v) => v
+            .Err(.Code(c)) => {
+                set_last_error(c)
+                return WIN32_FALSE
+            }
+        }
+        wr_i32(pv_va, rel.min_rel)
+        wr_i32(pv_va + 4u64, rel.cur_rel)
+        wr_i32(pv_va + 8u64, rel.max_rel)
+        return WIN32_TRUE
+    }
+    if action == SPI_SETLOGICALDPIOVERRIDE || action == SPI_SETDESKTOPDPISCALING {
+        let step = uparam.cast_signed()
+        if step < MIN_DPI_OVERRIDE_STEP || step > MAX_DPI_OVERRIDE_STEP {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if (winini & SPIF_UPDATEINIFILE) == 0u32 { return WIN32_TRUE }
+        if !ShcoreExtHost.on_interactive_station() {
+            set_last_error(ERROR_ACCESS_DENIED)
+            return WIN32_FALSE
+        }
+        let rc = ShcoreExtHost.apply_dpi_override(step, action == SPI_SETDESKTOPDPISCALING)
+        if rc != ERROR_SUCCESS {
+            set_last_error(rc)
+            return WIN32_FALSE
+        }
+        notify_scaling_override_changed(mut st)
+        return WIN32_TRUE
+    }
+    set_last_error(ERROR_INVALID_PARAMETER)
+    WIN32_FALSE
+}
+
+pub fn can_override_scale_factor(
+    mut st: ShcoreExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let buf = state_heap_alloc(mut st, 12u64, true)
+    if buf == 0u64 { return 0u64 }
+    let _ = spi_scaling_override(mut st, SPI_GETLOGICALDPIOVERRIDESTATUS, 12u32, buf, 0u32)
+    let max_rel = rd_i32(buf + 8u64)
+    state_heap_free(mut st, buf)
+    bool_u64(max_rel > 0i32)
+}
+
+pub fn get_scaling_override(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out_va = a.arg(0u64)
+    if !accessible_bytes(out_va, 1u64, true) { return ret_i32(E_POINTER) }
+    wr_u8(out_va, 0u8)
+    let buf = state_heap_alloc(mut st, 4u64, true)
+    if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let ok = spi_scaling_override(mut st, SPI_GETLOGICALDPIOVERRIDE, 0u32, buf, 0u32)
+    let rel = rd_i32(buf)
+    state_heap_free(mut st, buf)
+    if ok == WIN32_FALSE { return ret_i32(result_from_known_last_error()) }
+    wr_u8(out_va, if rel > 0i32 { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}

@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore.rs and crates/win32-rt/src/misc/shcore/*.rs:
+// Adapted from Wine 12.0-rc2 dlls/shcore/main.c and dlls/shcore/shcore.spec
+// (Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner, and the Wine project authors).
+
+/// Core slot `0x63` dispatch band constants, `Win64Args`, uniform export
+/// descriptor structs, caller-owned `ShcoreExtState` (zero globals, zero new
+/// TLS slots, idempotent `.destroy()`), owned `GuestHeap` helpers, and
+/// synthetic COM vtable allocation for `win32_shcore_ext`.
+namespace win32_shcore_ext
+
+/// Package ABI contract version for `win32_shcore_ext`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL module name registered in `DllRegistry`.
+pub const SHCORE_DLL: str = "shcore.dll"
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W4 slot `0x63`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x63` band.
+pub const BAND_END: u64 = 0xFFFF_4000_6400_0000u64
+
+/// Starting token index for internal COM vtable methods and callback thunks.
+pub const COM_VTABLE_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal COM vtable method tokens.
+pub const COM_DISPATCH_BASE: u64 = DISPATCH_BASE + (COM_VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+
+// Internal COM vtable method offsets relative to `COM_VTABLE_BASE_INDEX` (`0..261`).
+pub const COM_FSTM_BASE: u32 = 0u32
+pub const COM_FSTM_COUNT: u32 = 14u32
+pub const COM_RSTM_BASE: u32 = 14u32
+pub const COM_RSTM_COUNT: u32 = 14u32
+pub const COM_SMS_INSP_BASE: u32 = 28u32
+pub const COM_SMS_INSP_COUNT: u32 = 6u32
+pub const COM_SMS_STM_BASE: u32 = 34u32
+pub const COM_SMS_STM_COUNT: u32 = 14u32
+pub const COM_SBS_BASE: u32 = 48u32
+pub const COM_SBS_COUNT: u32 = 14u32
+pub const COM_MFH_INSP_BASE: u32 = 62u32
+pub const COM_MFH_INSP_COUNT: u32 = 6u32
+pub const COM_MFH_FH_BASE: u32 = 68u32
+pub const COM_MFH_FH_COUNT: u32 = 6u32
+pub const COM_MFH_CL_BASE: u32 = 74u32
+pub const COM_MFH_CL_COUNT: u32 = 7u32
+pub const COM_PSTM_BASE: u32 = 81u32
+pub const COM_PSTM_COUNT: u32 = 14u32
+pub const COM_RAS_BASE: u32 = 95u32
+pub const COM_RAS_COUNT: u32 = 15u32
+pub const COM_RAS_IN_BASE: u32 = 110u32
+pub const COM_RAS_IN_COUNT: u32 = 7u32
+pub const COM_RAS_OUT_BASE: u32 = 117u32
+pub const COM_RAS_OUT_COUNT: u32 = 8u32
+pub const COM_RAS_CL_BASE: u32 = 125u32
+pub const COM_RAS_CL_COUNT: u32 = 7u32
+pub const COM_CSTM_BASE: u32 = 132u32
+pub const COM_CSTM_COUNT: u32 = 14u32
+pub const COM_RSTAT_FAC_BASE: u32 = 146u32
+pub const COM_RSTAT_FAC_COUNT: u32 = 7u32
+pub const COM_RSTAT_ST_BASE: u32 = 153u32
+pub const COM_RSTAT_ST_COUNT: u32 = 9u32
+pub const COM_BUF_BASE: u32 = 162u32
+pub const COM_BUF_COUNT: u32 = 9u32
+pub const COM_BBA_BASE: u32 = 171u32
+pub const COM_BBA_COUNT: u32 = 4u32
+pub const COM_AO_BASE: u32 = 175u32
+pub const COM_AO_COUNT: u32 = 9u32
+pub const COM_AOP_BASE: u32 = 184u32
+pub const COM_AOP_COUNT: u32 = 11u32
+pub const COM_AI_BASE: u32 = 195u32
+pub const COM_AI_COUNT: u32 = 11u32
+pub const COM_CF_BASE: u32 = 206u32
+pub const COM_CF_COUNT: u32 = 5u32
+pub const COM_OPL_BASE: u32 = 211u32
+pub const COM_OPL_COUNT: u32 = 9u32
+pub const COM_QSRC_VISTA_BASE: u32 = 220u32
+pub const COM_QSRC_XP_BASE: u32 = 231u32
+pub const COM_QSRC_COUNT: u32 = 11u32
+pub const COM_QREG_VISTA_BASE: u32 = 242u32
+pub const COM_QREG_XP_BASE: u32 = 247u32
+pub const COM_QREG_COUNT: u32 = 5u32
+pub const COM_ENUM_BASE: u32 = 252u32
+pub const COM_ENUM_COUNT: u32 = 7u32
+pub const COM_CB_CALLWNDPROC: u32 = 259u32
+pub const COM_CB_SUBCLASS_MASTER: u32 = 260u32
+/// Total internal COM vtable and callback thunk slots (`0..261`).
+pub const COM_METHOD_COUNT: u64 = 261u64
+/// Exclusive upper bound of default-band internal COM/callback tokens.
+pub const COM_DISPATCH_END: u64 = COM_DISPATCH_BASE + (COM_METHOD_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `x86_interp.HostCall` `rsp` to the 5th Win64 argument (`0x20`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Dense `u32` fallback base for feature subscription handles (`0x00` top byte).
+pub const SUB_HANDLE_BASE: u32 = 0x6301_0000u32
+/// Number of `SHGLOBALCOUNTER` slots (`0..59`).
+pub const GLOBAL_COUNTER_COUNT: u64 = 59u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub name: str
+    pub ordinal: u16
+    pub ordinal_only: bool
+    pub target_dll: str
+    pub target_name: str
+    pub target_ordinal: u16
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + `HostCall` stack + XMM0..XMM3 low 64b)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` at `x86_interp.HostCall` (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct from raw callee-entry registers where `[rsp]` holds the return address (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+priv fn read_flt_save_u64(flt: [u8; 512], off: u64) -> u64 {
+    flt[off].to_u64()
+        | (flt[off + 1u64].to_u64() << 8u64)
+        | (flt[off + 2u64].to_u64() << 16u64)
+        | (flt[off + 3u64].to_u64() << 24u64)
+        | (flt[off + 4u64].to_u64() << 32u64)
+        | (flt[off + 5u64].to_u64() << 40u64)
+        | (flt[off + 6u64].to_u64() << 48u64)
+        | (flt[off + 7u64].to_u64() << 56u64)
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+        xmm0: read_flt_save_u64(ctx.flt_save, 0xA0u64)
+        xmm1: read_flt_save_u64(ctx.flt_save, 0xB0u64)
+        xmm2: read_flt_save_u64(ctx.flt_save, 0xC0u64)
+        xmm3: read_flt_save_u64(ctx.flt_save, 0xD0u64)
+    }
+}
+
+pub fn Win64Args.try_arg(a: Win64Args, index: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !is_valid_guest_span(va, 8u64) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.f32_1(a: Win64Args) -> f32 {
+    std.f32.from_bits(low_u32(a.xmm1))
+}
+
+// ---------------------------------------------------------------------------
+// Internal owned state records (zero globals)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct ComVtables {
+    pub initialized: bool = false
+    pub fstm: u64 = 0u64
+    pub rstm: u64 = 0u64
+    pub sms_insp: u64 = 0u64
+    pub sms_stm: u64 = 0u64
+    pub sbs: u64 = 0u64
+    pub mfh_insp: u64 = 0u64
+    pub mfh_fh: u64 = 0u64
+    pub mfh_cl: u64 = 0u64
+    pub pstm: u64 = 0u64
+    pub ras: u64 = 0u64
+    pub ras_in: u64 = 0u64
+    pub ras_out: u64 = 0u64
+    pub ras_cl: u64 = 0u64
+    pub cstm: u64 = 0u64
+    pub rstat_fac: u64 = 0u64
+    pub rstat_st: u64 = 0u64
+    pub buf: u64 = 0u64
+    pub bba: u64 = 0u64
+    pub ao: u64 = 0u64
+    pub aop: u64 = 0u64
+    pub ai: u64 = 0u64
+    pub cf: u64 = 0u64
+    pub opl: u64 = 0u64
+    pub qsrc_vista: u64 = 0u64
+    pub qsrc_xp: u64 = 0u64
+    pub qreg_vista: u64 = 0u64
+    pub qreg_xp: u64 = 0u64
+    pub enum_str: u64 = 0u64
+}
+
+pub struct FileStreamEntry {
+    pub handle: u64
+    pub mode: u32
+    pub name_z: Vec<u16>
+    pub refs: u32
+}
+
+pub struct RegStreamEntry {
+    pub has_key: bool
+    pub hkey: u64
+    pub value_name: Option<str>
+    pub mode: u32
+    pub bytes: Vec<u8>
+    pub pos: u32
+    pub dirty: bool
+    pub refs: u32
+}
+
+pub struct SharedMemBacking {
+    pub writable: bool
+    pub growable: bool
+    pub capacity: u64
+    pub buf: Vec<u8>
+    pub len: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedMemStreamEntry {
+    pub backing_id: u64
+    pub pos: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedBufStreamEntry {
+    pub owner_va: u64
+    pub data_va: u64
+    pub size: u64
+    pub pos: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ManagedFileEntry {
+    pub gen_id: u64
+    pub handle: u64
+    pub mutex: u64
+    pub closed: bool
+    pub refs: u32
+}
+
+pub struct PinnedStreamEntry {
+    pub token: u64
+    pub identity: FileIdentity
+    pub win_path_z: Vec<u16>
+    pub pos: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RasSource {
+    pub stream_va: u64
+    pub is_winrt: bool
+    pub classic_mode: u32
+    pub has_read_version: bool
+    pub stamp_size: u64
+    pub stamp_mtime: u64
+    pub busy: bool
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RasObjEntry {
+    pub source_id: u64 // 0 = closed
+    pub has_cursor: bool
+    pub cursor: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClassicStreamEntry {
+    pub source_id: u64
+    pub has_cursor: bool
+    pub cursor: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinRtBufferEntry {
+    pub data_va: u64
+    pub capacity: u32
+    pub length: u32
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum AsyncResultVal {
+    Bool(u8)
+    U32(u32)
+    U64(u64)
+    ComPtr(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AsyncOpEntry {
+    pub id: u32
+    pub op_iid: Guid
+    pub has_progress: bool
+    pub hr: i32
+    pub result: AsyncResultVal
+    pub completed_handler: u64
+    pub progress_handler: u64
+    pub closed: bool
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct OplockProviderEntry {
+    /// `0=Idle, 1=Requesting, 2=Active, 3=Broken, 4=Relinquished`.
+    pub phase: u8
+    pub retired: bool
+    pub lease_id: u64
+    pub hold_token: u64
+    pub event_handle: u64
+    pub weak_cb: u64
+    pub ftm_va: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActiveOplockLease {
+    pub lease_id: u64
+    pub dev: u64
+    pub ino: u64
+    pub has_watch_dir: bool
+    pub watch_dev: u64
+    pub watch_ino: u64
+    pub provider_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeviceSinkEntry {
+    pub reg_id: u64
+    pub device: i32
+    pub cookie: u32
+    pub sink_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScaleEventEntry {
+    pub cookie: u32
+    pub dup_event: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScaleWindowEntry {
+    pub cookie: u32
+    pub device: i32
+    pub hwnd: u64
+    pub msg: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowHookEntry {
+    pub tid: u32
+    pub visible: bool
+    pub cloaked: bool
+    pub flags: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinScaleNotif {
+    pub hwnd: u64
+    pub msg: u32
+    pub cookie: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinScaleSink {
+    pub sink_va: u64
+    pub cookie: u32
+}
+
+pub struct ScalingCacheEntry {
+    pub scale: u32
+    pub dpi: u32
+    pub has_design: bool
+    pub design_scale: u32
+    pub next_cookie: u32
+    pub windows: Vec<WinScaleNotif>
+    pub sinks: Vec<WinScaleSink>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FeatureKey {
+    pub feature: u32
+    pub change_time: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct UsageKey {
+    pub feature: u32
+    pub kind: u32
+    pub origin: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct FeatureSubEntry {
+    pub sub_id: u32
+    pub handle: u64
+    pub is_host_handle: bool
+    pub callback: u64
+    pub context: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedKeyEntry {
+    pub raw: u64
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuerySourceEntry {
+    pub key_id: u64
+    pub old: bool
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct EnumStringEntry {
+    pub key_id: u64
+    pub values: bool
+    pub cursor: u32
+    pub refs: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SubclassNode {
+    pub seq: u64
+    pub proc_va: u64
+    pub id: u64
+    pub ref_data: u64
+}
+
+pub struct SubclassHeader {
+    pub orig_wndproc: u64
+    pub next_seq: u64
+    pub nodes: Vec<SubclassNode>
+    pub active_calls: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SubclassFrame {
+    pub hwnd: u64
+    pub last_seq: u64
+    pub orig_wndproc: u64
+}
+
+/// Owned, global-free `shcore.dll` extension runtime state for one guest process.
+/// Call `.destroy()` (idempotent) or `.destroy_with_host()` on teardown.
+pub struct ShcoreExtState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    pub vtables: ComVtables
+    pub next_id: u64
+    pub next_async_id: u32
+    pub com_depth: u32
+    pub notify_depth: u32
+    pub placeholder_depth: u32
+    pub active_staged_frames: u32
+
+    // Counters & shell notify suspension
+    pub counters: Vec<i32>
+    pub notify_suspended_tid: u32
+
+    // Features
+    pub feat_sampled: Map<FeatureKey, u32>
+    pub feat_usage: Map<UsageKey, u64>
+    pub feat_subs: Vec<FeatureSubEntry>
+    pub feat_local_handles: Set<u64>
+    pub next_sub_id: u32
+
+    // Streams & WinRT COM objects
+    pub file_streams: Map<u64, FileStreamEntry>
+    pub reg_streams: Map<u64, RegStreamEntry>
+    pub legacy_fail_reg_stream: u64
+    pub sms_backings: Map<u64, SharedMemBacking>
+    pub sms_streams: Map<u64, SharedMemStreamEntry>
+    pub sbs_streams: Map<u64, SharedBufStreamEntry>
+    pub managed_files: Map<u64, ManagedFileEntry>
+    pub pinned_streams: Map<u64, PinnedStreamEntry>
+    pub ras_sources: Map<u64, RasSource>
+    pub ras_objs: Map<u64, RasObjEntry>
+    pub classic_streams: Map<u64, ClassicStreamEntry>
+    pub ras_statics_refs: Map<u64, u32>
+    pub winrt_buffers: Map<u64, WinRtBufferEntry>
+    pub async_ops: Map<u64, AsyncOpEntry>
+
+    // Oplock factory/provider & leases
+    pub factories: Map<u64, u32>
+    pub server_locks: u32
+    pub oplock_providers: Map<u64, OplockProviderEntry>
+    pub oplock_leases: Vec<ActiveOplockLease>
+
+    // Device scale sinks (`#227`) & scale-change notifications (`scales.rs`)
+    pub dev_sink_seq: u32
+    pub dev_sink_reg_id: u64
+    pub dev_has_design: bool
+    pub dev_design_scale: u32
+    pub dev_last_scale_0: u32
+    pub dev_last_scale_1: u32
+    pub dev_gen_0: u64
+    pub dev_gen_1: u64
+    pub dev_sinks: Vec<DeviceSinkEntry>
+    pub scale_next_cookie: u32
+    pub scale_monitors: Vec<MonitorInfo>
+    pub scale_events: Vec<ScaleEventEntry>
+    pub scale_windows: Vec<ScaleWindowEntry>
+
+    // `scale54` window hooks, scaling cache, current window, monitor trackers
+    pub wm_pos_changed: u32
+    pub thread_hooks: Map<u32, u64>
+    pub window_hooks: Map<u64, WindowHookEntry>
+    pub cache_has_design: bool
+    pub cache_design_scale: u32
+    pub scaling_cache: Map<u64, ScalingCacheEntry>
+    pub cur_win_candidates: Map<u64, i32>
+    pub cur_win_listeners: Map<u64, u64>
+    pub cur_win: u64
+    pub fg_win: u64
+    pub win_trackers: Map<u64, Vec<u64>>
+
+    // `QuerySourceCreateFromKeyEx` (`#127`)
+    pub shared_keys: Map<u64, SharedKeyEntry>
+    pub query_sources: Map<u64, QuerySourceEntry>
+    pub enum_strings: Map<u64, EnumStringEntry>
+
+    // Local fallback `SH*WindowSubclass` (`#230..#233`)
+    pub subclasses: Map<u64, SubclassHeader>
+    pub subclass_frames: Vec<SubclassFrame>
+}
+
+pub fn ShcoreExtState.new() -> ShcoreExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    ShcoreExtState.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+pub fn ShcoreExtState.with_band(
+    base: u64,
+    stride: u64,
+) -> ShcoreExtState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let counters: Vec<i32> = Vec.with_capacity(GLOBAL_COUNTER_COUNT)
+    for _ in 0u64..GLOBAL_COUNTER_COUNT {
+        counters.push(0i32)
+    }
+    ShcoreExtState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        vtables: ComVtables {}
+        next_id: 1u64
+        next_async_id: 0u32
+        com_depth: 0u32
+        notify_depth: 0u32
+        placeholder_depth: 0u32
+        active_staged_frames: 0u32
+        counters: move counters
+        notify_suspended_tid: 0u32
+        feat_sampled: Map.new()
+        feat_usage: Map.new()
+        feat_subs: []
+        feat_local_handles: Set.new()
+        next_sub_id: 0u32
+        file_streams: Map.new()
+        reg_streams: Map.new()
+        legacy_fail_reg_stream: 0u64
+        sms_backings: Map.new()
+        sms_streams: Map.new()
+        sbs_streams: Map.new()
+        managed_files: Map.new()
+        pinned_streams: Map.new()
+        ras_sources: Map.new()
+        ras_objs: Map.new()
+        classic_streams: Map.new()
+        ras_statics_refs: Map.new()
+        winrt_buffers: Map.new()
+        async_ops: Map.new()
+        factories: Map.new()
+        server_locks: 0u32
+        oplock_providers: Map.new()
+        oplock_leases: []
+        dev_sink_seq: 0u32
+        dev_sink_reg_id: 0u64
+        dev_has_design: false
+        dev_design_scale: 0u32
+        dev_last_scale_0: 0u32
+        dev_last_scale_1: 0u32
+        dev_gen_0: 0u64
+        dev_gen_1: 0u64
+        dev_sinks: []
+        scale_next_cookie: 0u32
+        scale_monitors: []
+        scale_events: []
+        scale_windows: []
+        wm_pos_changed: 0u32
+        thread_hooks: Map.new()
+        window_hooks: Map.new()
+        cache_has_design: false
+        cache_design_scale: 0u32
+        scaling_cache: Map.new()
+        cur_win_candidates: Map.new()
+        cur_win_listeners: Map.new()
+        cur_win: 0u64
+        fg_win: 0u64
+        win_trackers: Map.new()
+        shared_keys: Map.new()
+        query_sources: Map.new()
+        enum_strings: Map.new()
+        subclasses: Map.new()
+        subclass_frames: []
+    }
+}
+
+pub fn ShcoreExtState.is_destroyed(st: ShcoreExtState) -> bool {
+    st.destroyed
+}
+
+pub fn ShcoreExtState.alloc_id(mut st: ShcoreExtState) -> u64 {
+    let id = st.next_id
+    st.next_id = wrapping_add_u64(st.next_id, 1u64)
+    if st.next_id == 0u64 { st.next_id = 1u64 }
+    id
+}
+
+/// Idempotently destroy `st`, closing owned host handles and releasing `GuestHeap`.
+pub fn ShcoreExtState.destroy_with_host(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if st.destroyed { return }
+    let file_handles: Vec<u64> = []
+    for k in st.file_streams.keys_view() {
+        if st.file_streams.get_view(k) is .Some(e) && e.handle != 0u64 && e.handle != INVALID_HANDLE_VALUE {
+            file_handles.push(e.handle)
+        }
+    }
+    for h in file_handles.view_of() { let _ = ShcoreExtHost.close_handle(h) }
+
+    let reg_keys: Vec<u64> = []
+    for k in st.reg_streams.keys_view() {
+        if st.reg_streams.get_view(k) is .Some(e) && e.has_key && !is_predefined_hkey(e.hkey) {
+            reg_keys.push(e.hkey)
+        }
+    }
+    for k in st.shared_keys.keys_view() {
+        if st.shared_keys.get_view(k) is .Some(e) && !is_predefined_hkey(e.raw) {
+            reg_keys.push(e.raw)
+        }
+    }
+    for hk in reg_keys.view_of() { let _ = ShcoreExtHost.reg_close_key(hk) }
+
+    for k in st.managed_files.keys_view() {
+        if st.managed_files.get_cloned(k) is .Some(e) {
+            if e.handle != 0u64 && e.handle != INVALID_HANDLE_VALUE {
+                let _ = ShcoreExtHost.close_handle(e.handle)
+            }
+            if e.mutex != 0u64 { let _ = ShcoreExtHost.close_handle(e.mutex) }
+        }
+    }
+    let pin_tokens: Vec<u64> = []
+    for k in st.pinned_streams.keys_view() {
+        if st.pinned_streams.get_view(k) is .Some(e) { pin_tokens.push(e.token) }
+    }
+    for tok in pin_tokens.view_of() { ShcoreExtHost.close_pinned_file(tok) }
+
+    for k in st.oplock_providers.keys_view() {
+        if st.oplock_providers.get_cloned(k) is .Some(e) {
+            if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
+            if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
+        }
+    }
+    for se in st.scale_events.view_of() {
+        if se.dup_event != 0u64 { let _ = ShcoreExtHost.close_handle(se.dup_event) }
+    }
+    let hooks: Vec<u64> = []
+    for h in st.thread_hooks.values_view() { hooks.push(h) }
+    for h in hooks.view_of() { let _ = ShcoreExtHost.unhook_windows_hook_ex(h) }
+
+    st.file_streams.clear()
+    st.reg_streams.clear()
+    st.legacy_fail_reg_stream = 0u64
+    st.sms_backings.clear()
+    st.sms_streams.clear()
+    st.sbs_streams.clear()
+    st.managed_files.clear()
+    st.pinned_streams.clear()
+    st.ras_sources.clear()
+    st.ras_objs.clear()
+    st.classic_streams.clear()
+    st.ras_statics_refs.clear()
+    st.winrt_buffers.clear()
+    st.async_ops.clear()
+    st.factories.clear()
+    st.oplock_providers.clear()
+    st.oplock_leases.clear()
+    st.dev_sinks.clear()
+    st.scale_events.clear()
+    st.scale_windows.clear()
+    st.scale_monitors.clear()
+    st.thread_hooks.clear()
+    st.window_hooks.clear()
+    st.scaling_cache.clear()
+    st.cur_win_candidates.clear()
+    st.cur_win_listeners.clear()
+    st.win_trackers.clear()
+    st.shared_keys.clear()
+    st.query_sources.clear()
+    st.enum_strings.clear()
+    st.feat_sampled.clear()
+    st.feat_usage.clear()
+    st.feat_subs.clear()
+    st.feat_local_handles.clear()
+    st.subclasses.clear()
+    st.subclass_frames.clear()
+    st.vtables = ComVtables {}
+    st.cur_win = 0u64
+    st.fg_win = 0u64
+    st.server_locks = 0u32
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `ShcoreExtHost.Unavailable`.
+pub fn ShcoreExtState.destroy(mut st: ShcoreExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { ShcoreExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// True iff `h` is a local fallback feature subscription handle owned by `st`.
+pub fn ShcoreExtState.is_owned_handle(st: ShcoreExtState, h: u64) -> bool {
+    !st.destroyed && h != 0u64 && st.feat_local_handles.contains(h)
+}
+
+/// `CloseHandle` hook for local fallback feature subscription handles.
+pub fn ShcoreExtState.try_close_handle(mut st: ShcoreExtState, h: u64) -> Option<bool> {
+    if st.destroyed || h == 0u64 { return .None }
+    if !st.feat_local_handles.remove(h) { return .None }
+    let kept: Vec<FeatureSubEntry> = []
+    for e in st.feat_subs.view_of() {
+        if e.handle != h { kept.push(e) }
+    }
+    st.feat_subs = move kept
+    .Some(true)
+}
+
+// ---------------------------------------------------------------------------
+// Owned GuestHeap & fallback CoTaskMemAlloc
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(mut st: ShcoreExtState, bytes: u64, zero: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(mut st: ShcoreExtState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_co_task(mut st: ShcoreExtState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = ShcoreExtHost.co_task_mem_alloc(bytes)
+    if p != 0u64 { return p }
+    state_heap_alloc(mut st, bytes, false)
+}
+
+pub fn free_co_task(mut st: ShcoreExtState, ptr: u64) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if ptr == 0u64 { return }
+    if ShcoreExtHost.co_task_mem_free(ptr) { return }
+    state_heap_free(mut st, ptr)
+}
+
+pub fn co_dup_w_units(mut st: ShcoreExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(plus) = checked_add64(units.len(), 1u64) else { return 0u64 }
+    let .Some(bytes) = checked_mul64(plus, 2u64) else { return 0u64 }
+    let dst = alloc_co_task(mut st, bytes)
+    if dst == 0u64 { return 0u64 }
+    write_wstr_units_z(dst, units)
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic COM vtable & object stub allocation
+// ---------------------------------------------------------------------------
+
+pub fn internal_com_token(st: ShcoreExtState, slot: u32) -> u64 {
+    st.dispatch_base + (COM_VTABLE_BASE_INDEX + slot.to_u64()) * st.dispatch_stride
+}
+
+priv fn write_vtable(mut st: ShcoreExtState, base_slot: u32, count: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, count.to_u64() * 8u64, false)
+    if va == 0u64 { return 0u64 }
+    for i in 0u32..count {
+        wr_u64(va + i.to_u64() * 8u64, internal_com_token(st, base_slot + i))
+    }
+    va
+}
+
+pub fn ensure_com_vtables(mut st: ShcoreExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtables.initialized { return true }
+    if st.destroyed { return false }
+    let v = ComVtables {
+        initialized: true
+        fstm: write_vtable(mut st, COM_FSTM_BASE, COM_FSTM_COUNT)
+        rstm: write_vtable(mut st, COM_RSTM_BASE, COM_RSTM_COUNT)
+        sms_insp: write_vtable(mut st, COM_SMS_INSP_BASE, COM_SMS_INSP_COUNT)
+        sms_stm: write_vtable(mut st, COM_SMS_STM_BASE, COM_SMS_STM_COUNT)
+        sbs: write_vtable(mut st, COM_SBS_BASE, COM_SBS_COUNT)
+        mfh_insp: write_vtable(mut st, COM_MFH_INSP_BASE, COM_MFH_INSP_COUNT)
+        mfh_fh: write_vtable(mut st, COM_MFH_FH_BASE, COM_MFH_FH_COUNT)
+        mfh_cl: write_vtable(mut st, COM_MFH_CL_BASE, COM_MFH_CL_COUNT)
+        pstm: write_vtable(mut st, COM_PSTM_BASE, COM_PSTM_COUNT)
+        ras: write_vtable(mut st, COM_RAS_BASE, COM_RAS_COUNT)
+        ras_in: write_vtable(mut st, COM_RAS_IN_BASE, COM_RAS_IN_COUNT)
+        ras_out: write_vtable(mut st, COM_RAS_OUT_BASE, COM_RAS_OUT_COUNT)
+        ras_cl: write_vtable(mut st, COM_RAS_CL_BASE, COM_RAS_CL_COUNT)
+        cstm: write_vtable(mut st, COM_CSTM_BASE, COM_CSTM_COUNT)
+        rstat_fac: write_vtable(mut st, COM_RSTAT_FAC_BASE, COM_RSTAT_FAC_COUNT)
+        rstat_st: write_vtable(mut st, COM_RSTAT_ST_BASE, COM_RSTAT_ST_COUNT)
+        buf: write_vtable(mut st, COM_BUF_BASE, COM_BUF_COUNT)
+        bba: write_vtable(mut st, COM_BBA_BASE, COM_BBA_COUNT)
+        ao: write_vtable(mut st, COM_AO_BASE, COM_AO_COUNT)
+        aop: write_vtable(mut st, COM_AOP_BASE, COM_AOP_COUNT)
+        ai: write_vtable(mut st, COM_AI_BASE, COM_AI_COUNT)
+        cf: write_vtable(mut st, COM_CF_BASE, COM_CF_COUNT)
+        opl: write_vtable(mut st, COM_OPL_BASE, COM_OPL_COUNT)
+        qsrc_vista: write_vtable(mut st, COM_QSRC_VISTA_BASE, COM_QSRC_COUNT)
+        qsrc_xp: write_vtable(mut st, COM_QSRC_XP_BASE, COM_QSRC_COUNT)
+        qreg_vista: write_vtable(mut st, COM_QREG_VISTA_BASE, COM_QREG_COUNT)
+        qreg_xp: write_vtable(mut st, COM_QREG_XP_BASE, COM_QREG_COUNT)
+        enum_str: write_vtable(mut st, COM_ENUM_BASE, COM_ENUM_COUNT)
+    }
+    if v.fstm == 0u64 || v.rstm == 0u64 || v.sms_insp == 0u64 || v.sms_stm == 0u64
+        || v.sbs == 0u64 || v.mfh_insp == 0u64 || v.mfh_fh == 0u64 || v.mfh_cl == 0u64
+        || v.pstm == 0u64 || v.ras == 0u64 || v.ras_in == 0u64 || v.ras_out == 0u64
+        || v.ras_cl == 0u64 || v.cstm == 0u64 || v.rstat_fac == 0u64 || v.rstat_st == 0u64
+        || v.buf == 0u64 || v.bba == 0u64 || v.ao == 0u64 || v.aop == 0u64
+        || v.ai == 0u64 || v.cf == 0u64 || v.opl == 0u64 || v.qsrc_vista == 0u64
+        || v.qsrc_xp == 0u64 || v.qreg_vista == 0u64 || v.qreg_xp == 0u64 || v.enum_str == 0u64
+    {
+        return false
+    }
+    st.vtables = move v
+    true
+}
+
+pub fn alloc_com_obj(mut st: ShcoreExtState, vt0: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 8u64, true)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, vt0)
+    va
+}
+
+pub fn alloc_com_obj2(mut st: ShcoreExtState, vt0: u64, vt1: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 16u64, true)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, vt0)
+    wr_u64(va + 8u64, vt1)
+    va
+}
+
+pub fn alloc_com_obj3(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 24u64, true)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, vt0)
+    wr_u64(va + 8u64, vt1)
+    wr_u64(va + 16u64, vt2)
+    va
+}
+
+pub fn alloc_com_obj4(mut st: ShcoreExtState, vt0: u64, vt1: u64, vt2: u64, vt3: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = state_heap_alloc(mut st, 32u64, true)
+    if va == 0u64 { return 0u64 }
+    wr_u64(va, vt0)
+    wr_u64(va + 8u64, vt1)
+    wr_u64(va + 16u64, vt2)
+    wr_u64(va + 24u64, vt3)
+    va
+}

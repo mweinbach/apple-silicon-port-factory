@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/scale54.rs:
+// SHCore scaling notification, design-mode scale, current-window tracker, and
+// window-monitor listener ordinals (`#228`, `#240`, `#245..#246`, `#249..#255`).
+
+/// Window-scoped scaling info cache, design-mode scale factor, `WH_CALLWNDPROC`
+/// window tracker hook, current-window tracker, and monitor/DPI listeners
+/// (`#228`, `#240`, `#245`, `#246`, `#249..#255`).
+namespace win32_shcore_ext
+
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const SWP_SHOWWINDOW: u32 = 0x0040u32
+priv const SWP_HIDEWINDOW: u32 = 0x0080u32
+
+priv const WM_MOVE: u32 = 0x0003u32
+priv const WM_ACTIVATE: u32 = 0x0006u32
+priv const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+priv const WM_NCDESTROY_S54: u32 = 0x0082u32
+priv const WM_CLOAKED_CHANGE: u32 = 0x0270u32
+priv const WM_DPICHANGED: u32 = 0x02E0u32
+priv const WM_DPICHANGED_AFTERPARENT: u32 = 0x02E2u32
+
+priv const HOOK_CURRENT_WINDOW: u8 = 1u8
+priv const HOOK_MONITOR_TRACKER: u8 = 2u8
+priv const HOOK_SCALING_INFO: u8 = 4u8
+
+priv fn s54_win_exists(hwnd: u64) -> bool needs { ShcoreExtHost } {
+    hwnd != 0u64 && ShcoreExtHost.window_info(hwnd).exists
+}
+
+priv fn s54_pos_changed_msg(mut st: ShcoreExtState) -> u32 needs { ShcoreExtHost } {
+    if st.wm_pos_changed == 0u32 {
+        st.wm_pos_changed = ShcoreExtHost.register_window_message_w("{24CF051B-7E9E-4730-9B52-78E64066EE6A}")
+    }
+    st.wm_pos_changed
+}
+
+priv fn ensure_window_hook(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+    flag: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let tid = current_tid()
+    let info = ShcoreExtHost.window_info(hwnd)
+    if !info.exists || info.tid != tid { return E_INVALIDARG }
+    if st.window_hooks.remove(hwnd) is .Some(e) {
+        st.window_hooks.insert(hwnd, WindowHookEntry {
+            tid: e.tid
+            visible: e.visible
+            cloaked: e.cloaked
+            flags: e.flags | flag
+        })
+        return S_OK
+    }
+    if !st.thread_hooks.contains(tid) {
+        let proc_va = internal_com_token(st, COM_CB_CALLWNDPROC)
+        let hhk = ShcoreExtHost.set_windows_hook_ex_callwndproc(proc_va, tid)
+        if hhk == 0u64 { return E_OUTOFMEMORY }
+        st.thread_hooks.insert(tid, hhk)
+    }
+    st.window_hooks.insert(hwnd, WindowHookEntry {
+        tid
+        visible: (info.style & WS_VISIBLE) != 0u32
+        cloaked: false
+        flags: flag
+    })
+    S_OK
+}
+
+priv fn next_cache_cookie(mut e: ScalingCacheEntry) -> u32 {
+    while true {
+        let next = wrapping_add_u32(e.next_cookie, 1u32)
+        let cand = if next == 0u32 { 1u32 } else { next }
+        e.next_cookie = cand
+        let used_w = for w in e.windows.view_of() {
+            if w.cookie == cand { break true }
+        } else {
+            false
+        }
+        let used = if used_w {
+            true
+        } else {
+            for s in e.sinks.view_of() {
+                if s.cookie == cand { break true }
+            } else {
+                false
+            }
+        }
+        if !used { return cand }
+    }
+    1u32
+}
+
+priv fn ensure_scaling_entry(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if st.scaling_cache.contains(hwnd) { return S_OK }
+    if hwnd != 0u64 {
+        let hr = ensure_window_hook(mut st, hwnd, HOOK_SCALING_INFO)
+        if hr < 0i32 { return hr }
+    }
+    if st.scaling_cache.contains(hwnd) { return S_OK }
+    let pair = compute_window_scale_and_dpi(hwnd)
+    let init_scale = if st.cache_has_design { st.cache_design_scale } else { pair.0 }
+    st.scaling_cache.insert(hwnd, ScalingCacheEntry {
+        scale: init_scale
+        dpi: pair.1
+        has_design: st.cache_has_design
+        design_scale: st.cache_design_scale
+        next_cookie: 0u32
+        windows: []
+        sinks: []
+    })
+    S_OK
+}
+
+priv fn scaling_window_destroyed(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.scaling_cache.remove(hwnd) else { return }
+    for s in e.sinks.view_of() {
+        if readable_com(s.sink_va, 3u64) { let _ = com_release(mut st, s.sink_va) }
+    }
+}
+
+priv fn refresh_scaling_entry(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+    set_design: bool,
+    new_design: u32,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if hwnd != 0u64 && !s54_win_exists(hwnd) {
+        scaling_window_destroyed(mut st, hwnd)
+        return
+    }
+    let pair = compute_window_scale_and_dpi(hwnd)
+    let .Some(e) = st.scaling_cache.remove(hwnd) else { return }
+    if set_design {
+        e.has_design = true
+        e.design_scale = new_design
+    }
+    let target = if e.has_design { e.design_scale } else { pair.0 }
+    let flags: u64 = 0u64
+    if target != e.scale {
+        e.scale = target
+        flags |= SCF_SCALE
+    }
+    if pair.1 != e.dpi {
+        e.dpi = pair.1
+        flags |= SCF_PHYSICAL
+    }
+    let wins: Vec<WinScaleNotif> = []
+    let sink_vas: Vec<u64> = []
+    if flags != 0u64 {
+        for w in e.windows.view_of() { wins.push(w) }
+        if (flags & SCF_SCALE) != 0u64 {
+            for s in e.sinks.view_of() { sink_vas.push(s.sink_va) }
+        }
+    }
+    st.scaling_cache.insert(hwnd, move e)
+    if flags == 0u64 { return }
+    for w in wins.view_of() {
+        if s54_win_exists(w.hwnd) {
+            let _ = ShcoreExtHost.post_message_w(w.hwnd, w.msg, flags, 0u64)
+        }
+    }
+    for sv in sink_vas.view_of() {
+        if readable_com(sv, 4u64) {
+            let _ = com_add_ref(mut st, sv)
+            let _ = com_call_hr(mut st, sv, 3u64, [target.to_u64()])
+            let _ = com_release(mut st, sv)
+        }
+    }
+}
+
+/// Host hook called to refresh all cached window scaling entries.
+pub fn refresh_all_windows(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let keys: Vec<u64> = []
+    for k in st.scaling_cache.keys_view() { keys.push(k) }
+    for k in keys.view_of() {
+        refresh_scaling_entry(mut st, k, false, 0u32)
+    }
+}
+
+pub fn set_design_mode_scale_factor(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let scale = a.u32(1u64)
+    st.cache_has_design = true
+    st.cache_design_scale = scale
+    let keys: Vec<u64> = []
+    for k in st.scaling_cache.keys_view() { keys.push(k) }
+    notify_device_sinks(mut st, scale)
+    for k in keys.view_of() {
+        refresh_scaling_entry(mut st, k, true, scale)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn register_scale_change_sink_for_window(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let sink = a.arg(1u64)
+    let cookie_va = a.arg(2u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(cookie_va, 0u32)
+    if !readable_com(sink, 4u64) { return ret_i32(E_POINTER) }
+    let _ = com_add_ref(mut st, sink)
+    let hr = ensure_scaling_entry(mut st, hwnd)
+    if hr < 0i32 {
+        let _ = com_release(mut st, sink)
+        return ret_i32(hr)
+    }
+    let .Some(e) = st.scaling_cache.remove(hwnd) else {
+        let _ = com_release(mut st, sink)
+        return ret_i32(E_INVALIDARG)
+    }
+    let tok = next_cache_cookie(mut e)
+    e.sinks.push(WinScaleSink { sink_va: sink, cookie: tok })
+    st.scaling_cache.insert(hwnd, move e)
+    wr_u32(cookie_va, tok)
+    ret_i32(S_OK)
+}
+
+pub fn register_scale_change_notifications_for_window(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd_target = a.arg(0u64)
+    let hwnd_notify = a.arg(1u64)
+    let msg = a.u32(2u64)
+    let cookie_va = a.arg(3u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(cookie_va, 0u32)
+    if !s54_win_exists(hwnd_notify) { return ret_i32(E_INVALIDARG) }
+    let hr = ensure_scaling_entry(mut st, hwnd_target)
+    if hr < 0i32 { return ret_i32(hr) }
+    let .Some(e) = st.scaling_cache.remove(hwnd_target) else { return ret_i32(E_INVALIDARG) }
+    let tok = next_cache_cookie(mut e)
+    e.windows.push(WinScaleNotif { hwnd: hwnd_notify, msg, cookie: tok })
+    st.scaling_cache.insert(hwnd_target, move e)
+    wr_u32(cookie_va, tok)
+    ret_i32(S_OK)
+}
+
+pub fn revoke_scale_change_notifications_for_window(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let cookie = a.u32(1u64)
+    let .Some(e) = st.scaling_cache.remove(hwnd) else {
+        return ret_i32(if hwnd == 0u64 { E_INVALIDARG } else { S_OK })
+    }
+    let kept_w: Vec<WinScaleNotif> = []
+    let found_w = false
+    for w in e.windows.view_of() {
+        if !found_w && w.cookie == cookie {
+            found_w = true
+        } else {
+            kept_w.push(w)
+        }
+    }
+    e.windows = move kept_w
+    let removed_sink: u64 = 0u64
+    let found_s = false
+    if !found_w {
+        let kept_s: Vec<WinScaleSink> = []
+        for s in e.sinks.view_of() {
+            if !found_s && s.cookie == cookie {
+                found_s = true
+                removed_sink = s.sink_va
+            } else {
+                kept_s.push(s)
+            }
+        }
+        e.sinks = move kept_s
+    }
+    st.scaling_cache.insert(hwnd, move e)
+    if found_s && removed_sink != 0u64 && readable_com(removed_sink, 3u64) {
+        let _ = com_release(mut st, removed_sink)
+    }
+    ret_i32(if found_w || found_s { S_OK } else { E_INVALIDARG })
+}
+
+pub fn update_scaling_info_cache(
+    mut st: ShcoreExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    refresh_device_sinks(mut st)
+    refresh_all_windows(mut st)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Current window tracker (`#250`, `#252`, `#254`, `#255`)
+// ---------------------------------------------------------------------------
+
+priv fn top_level_candidate_owner(
+    st: ShcoreExtState,
+    start: u64,
+) -> u64 needs { ShcoreExtHost } {
+    let best = start
+    let cur = start
+    for _ in 0u32..256u32 {
+        if cur == 0u64 { break }
+        let info = ShcoreExtHost.window_info(cur)
+        cur = if (info.style & WS_CHILD) != 0u32 {
+            ShcoreExtHost.get_parent(cur)
+        } else {
+            ShcoreExtHost.get_window_owner(cur)
+        }
+        if cur != 0u64 && st.cur_win_candidates.contains(cur) { best = cur }
+    }
+    best
+}
+
+priv fn notify_cur_win_listeners(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let snap: Vec<u64> = []
+    for k in st.cur_win_listeners.keys_view() {
+        if st.cur_win_listeners.lookup(k) is .Some(v) { snap.push(v) }
+    }
+    for obj in snap.view_of() {
+        if readable_com(obj, 4u64) {
+            let _ = com_add_ref(mut st, obj)
+            let _ = com_call_hr(mut st, obj, 3u64, [])
+            let _ = com_release(mut st, obj)
+        }
+    }
+}
+
+priv fn update_current_window(
+    mut st: ShcoreExtState,
+    force_notify: bool,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let dead: Vec<u64> = []
+    for h in st.cur_win_candidates.keys_view() {
+        if !s54_win_exists(h) { dead.push(h) }
+    }
+    for h in dead.view_of() { let _ = st.cur_win_candidates.remove(h) }
+    if st.fg_win != 0u64 && !s54_win_exists(st.fg_win) { st.fg_win = 0u64 }
+    if st.cur_win != 0u64 && !s54_win_exists(st.cur_win) { st.cur_win = 0u64 }
+    let should_notify = force_notify
+    if st.fg_win != 0u64 && st.cur_win_candidates.contains(st.fg_win) {
+        let next = top_level_candidate_owner(st, st.fg_win)
+        st.fg_win = next
+        if st.cur_win != next { should_notify = true }
+        st.cur_win = next
+    } else {
+        let best_score: i32 = 0i32
+        let best_hwnd: u64 = 0u64
+        for h in st.cur_win_candidates.keys_view() {
+            if st.cur_win_candidates.lookup(h) is .Some(sc) {
+                if sc > best_score || (sc == best_score && (best_hwnd == 0u64 || h < best_hwnd)) {
+                    best_score = sc
+                    best_hwnd = h
+                }
+            }
+        }
+        let cur_score: i32 = match st.cur_win_candidates.lookup(st.cur_win) {
+            .Some(v) => v
+            .None => 0i32
+        }
+        if cur_score < best_score || (st.cur_win == 0u64 && best_hwnd != 0u64) {
+            let next = top_level_candidate_owner(st, best_hwnd)
+            if st.cur_win != next { should_notify = true }
+            st.cur_win = next
+        }
+    }
+    if should_notify { notify_cur_win_listeners(mut st) }
+}
+
+pub fn register_current_window_change_listener(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let listener = a.arg(0u64)
+    let cookie_va = a.arg(1u64)
+    if !accessible_bytes(cookie_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(cookie_va, 0u64)
+    if !readable_com(listener, 4u64) { return ret_i32(E_POINTER) }
+    if st.cur_win_listeners.contains(listener) { return ret_i32(E_INVALIDARG) }
+    let _ = com_add_ref(mut st, listener)
+    st.cur_win_listeners.insert(listener, listener)
+    wr_u64(cookie_va, listener)
+    ret_i32(S_OK)
+}
+
+pub fn unregister_current_window_change_listener(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let cookie = a.arg(0u64)
+    let .Some(obj) = st.cur_win_listeners.remove(cookie) else {
+        return ret_i32(TYPE_E_ELEMENTNOTFOUND)
+    }
+    if readable_com(obj, 3u64) { let _ = com_release(mut st, obj) }
+    ret_i32(S_OK)
+}
+
+priv fn add_current_window_candidate_raw(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if hwnd == 0u64 { return E_INVALIDARG }
+    if st.cur_win_candidates.contains(hwnd) { return S_OK }
+    let hr = ensure_window_hook(mut st, hwnd, HOOK_CURRENT_WINDOW)
+    if hr < 0i32 { return hr }
+    if !st.cur_win_candidates.contains(hwnd) {
+        st.cur_win_candidates.insert(hwnd, 1i32)
+        update_current_window(mut st, false)
+    }
+    S_OK
+}
+
+pub fn add_current_window_candidate(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(add_current_window_candidate_raw(mut st, a.arg(0u64)))
+}
+
+pub fn get_current_window(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out_va = a.arg(0u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let cur = if st.cur_win != 0u64 && s54_win_exists(st.cur_win) { st.cur_win } else { 0u64 }
+    wr_u64(out_va, cur)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Per-window monitor/DPI/lifecycle listener tracker (`#251`, `#253`)
+// ---------------------------------------------------------------------------
+
+priv fn monitor_tracker_notify(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+    slot: u64,
+    remove_all: bool,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let snap: Vec<u64> = []
+    if remove_all {
+        if st.win_trackers.remove(hwnd) is .Some(v) {
+            for obj in v.view_of() { snap.push(obj) }
+        }
+    } else if st.win_trackers.get_view(hwnd) is .Some(v) {
+        for obj in v.view_of() { snap.push(obj) }
+    }
+    for obj in snap.view_of() {
+        if readable_com(obj, slot + 1u64) {
+            let _ = com_add_ref(mut st, obj)
+            let _ = com_call_hr(mut st, obj, slot, [])
+            let _ = com_release(mut st, obj)
+        }
+        if remove_all && readable_com(obj, 3u64) {
+            let _ = com_release(mut st, obj)
+        }
+    }
+}
+
+pub fn register_window_monitor_change_listener(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let listener = a.arg(1u64)
+    let cookie_va = a.arg(2u64)
+    if !accessible_bytes(cookie_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(cookie_va, 0u64)
+    if !readable_com(listener, 6u64) { return ret_i32(E_POINTER) }
+    if !st.win_trackers.contains(hwnd) {
+        let hr1 = ensure_window_hook(mut st, hwnd, HOOK_MONITOR_TRACKER)
+        if hr1 < 0i32 { return ret_i32(hr1) }
+        let hr2 = add_current_window_candidate_raw(mut st, hwnd)
+        if hr2 < 0i32 { return ret_i32(hr2) }
+    }
+    let list: Vec<u64> = match st.win_trackers.remove(hwnd) {
+        .Some(v) => move v
+        .None => []
+    }
+    for existing in list.view_of() {
+        if existing == listener {
+            st.win_trackers.insert(hwnd, move list)
+            return ret_i32(E_INVALIDARG)
+        }
+    }
+    let _ = com_add_ref(mut st, listener)
+    list.push(listener)
+    st.win_trackers.insert(hwnd, move list)
+    wr_u64(cookie_va, listener)
+    ret_i32(S_OK)
+}
+
+pub fn unregister_window_monitor_change_listener(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let hwnd = a.arg(0u64)
+    let cookie = a.arg(1u64)
+    if st.win_trackers.remove(hwnd) is .Some(list) {
+        let kept: Vec<u64> = []
+        let removed = false
+        for obj in list.view_of() {
+            if !removed && obj == cookie {
+                removed = true
+            } else {
+                kept.push(obj)
+            }
+        }
+        st.win_trackers.insert(hwnd, move kept)
+        if removed {
+            if readable_com(cookie, 3u64) { let _ = com_release(mut st, cookie) }
+            return ret_i32(S_OK)
+        }
+        return ret_i32(TYPE_E_ELEMENTNOTFOUND)
+    }
+    let info = ShcoreExtHost.window_info(hwnd)
+    if info.exists && info.tid == current_tid() {
+        ret_i32(TYPE_E_ELEMENTNOTFOUND)
+    } else {
+        ret_i32(E_INVALIDARG)
+    }
+}
+
+/// Host hook invoked when `hwnd` is destroyed outside the `WH_CALLWNDPROC` path.
+pub fn on_window_destroyed(
+    mut st: ShcoreExtState,
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if st.window_hooks.remove(hwnd) is .Some(e) {
+        let any_left = for k in st.window_hooks.keys_view() {
+            if st.window_hooks.get_view(k) is .Some(w) && w.tid == e.tid { break true }
+        } else {
+            false
+        }
+        if !any_left {
+            if st.thread_hooks.remove(e.tid) is .Some(hhk) {
+                let _ = ShcoreExtHost.unhook_windows_hook_ex(hhk)
+            }
+        }
+    }
+    monitor_tracker_notify(mut st, hwnd, 4u64, true)
+    scaling_window_destroyed(mut st, hwnd)
+    let removed = st.cur_win_candidates.remove(hwnd).is_some()
+    if st.fg_win == hwnd { st.fg_win = 0u64 }
+    if removed && st.cur_win == hwnd {
+        st.cur_win = 0u64
+        update_current_window(mut st, true)
+    }
+    let _ = st.subclasses.remove(hwnd)
+}
+
+/// Internal `WH_CALLWNDPROC` thunk (`COM_CB_CALLWNDPROC`).
+/// Win64 `CWPSTRUCT` (32 bytes): `lparam` @0, `wparam` @8, `message` @16, `hwnd` @24.
+pub fn call_wnd_proc_thunk(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let code = a.i32(0u64)
+    let wparam = a.arg(1u64)
+    let lparam = a.arg(2u64).cast_signed()
+    let hhk_unhook: u64 = 0u64
+    if code >= 0i32 && accessible_bytes(lparam.cast_unsigned(), 32u64, false) {
+        let cwp_va = lparam.cast_unsigned()
+        let cwp_lp = rd_u64(cwp_va)
+        let cwp_msg = rd_u32(cwp_va + 16u64)
+        let cwp_hwnd = rd_u64(cwp_va + 24u64)
+        let pos_msg = s54_pos_changed_msg(mut st)
+        if st.window_hooks.remove(cwp_hwnd) is .Some(e) {
+            let was_shown = e.visible && !e.cloaked
+            let vis = e.visible
+            let cloaked = e.cloaked
+            let moved = false
+            let activated = false
+            let destroyed = false
+            let dpi_changed = false
+            if cwp_msg == WM_MOVE || (pos_msg != 0u32 && cwp_msg == pos_msg) {
+                moved = true
+            } else if cwp_msg == WM_ACTIVATE {
+                activated = true
+            } else if cwp_msg == WM_WINDOWPOSCHANGED {
+                if accessible_bytes(cwp_lp, 40u64, false) {
+                    let wf = rd_u32(cwp_lp + 32u64)
+                    if (wf & SWP_SHOWWINDOW) != 0u32 {
+                        vis = true
+                    } else if (wf & SWP_HIDEWINDOW) != 0u32 {
+                        vis = false
+                    }
+                }
+                moved = true
+            } else if cwp_msg == WM_NCDESTROY_S54 {
+                destroyed = true
+            } else if cwp_msg == WM_CLOAKED_CHANGE {
+                cloaked = cwp_lp == 0u64
+            } else if cwp_msg == WM_DPICHANGED || cwp_msg == WM_DPICHANGED_AFTERPARENT {
+                dpi_changed = true
+            }
+            let now_shown = vis && !cloaked
+            let flags = e.flags
+            if destroyed {
+                let any_left = for k in st.window_hooks.keys_view() {
+                    if st.window_hooks.get_view(k) is .Some(w) && w.tid == e.tid { break true }
+                } else {
+                    false
+                }
+                if !any_left {
+                    if st.thread_hooks.remove(e.tid) is .Some(hhk) { hhk_unhook = hhk }
+                }
+            } else {
+                st.window_hooks.insert(cwp_hwnd, WindowHookEntry { tid: e.tid, visible: vis, cloaked, flags })
+            }
+            if moved {
+                if (flags & HOOK_MONITOR_TRACKER) != 0u8 { monitor_tracker_notify(mut st, cwp_hwnd, 3u64, false) }
+                if (flags & HOOK_SCALING_INFO) != 0u8 { refresh_scaling_entry(mut st, cwp_hwnd, false, 0u32) }
+                if (flags & HOOK_CURRENT_WINDOW) != 0u8 && st.cur_win == cwp_hwnd {
+                    notify_cur_win_listeners(mut st)
+                }
+            }
+            if dpi_changed {
+                if (flags & HOOK_MONITOR_TRACKER) != 0u8 { monitor_tracker_notify(mut st, cwp_hwnd, 5u64, false) }
+                if (flags & HOOK_SCALING_INFO) != 0u8 { refresh_scaling_entry(mut st, cwp_hwnd, false, 0u32) }
+            }
+            if activated && (flags & HOOK_CURRENT_WINDOW) != 0u8 {
+                let raw_fg = ShcoreExtHost.get_foreground_window()
+                let fg = if s54_win_exists(raw_fg) { raw_fg } else { 0u64 }
+                if fg != st.fg_win {
+                    st.fg_win = fg
+                    if fg != st.cur_win { update_current_window(mut st, false) }
+                }
+            }
+            if destroyed {
+                if (flags & HOOK_MONITOR_TRACKER) != 0u8 { monitor_tracker_notify(mut st, cwp_hwnd, 4u64, true) }
+                if (flags & HOOK_SCALING_INFO) != 0u8 { scaling_window_destroyed(mut st, cwp_hwnd) }
+                if (flags & HOOK_CURRENT_WINDOW) != 0u8 {
+                    let rem = st.cur_win_candidates.remove(cwp_hwnd).is_some()
+                    if st.fg_win == cwp_hwnd { st.fg_win = 0u64 }
+                    if rem && st.cur_win == cwp_hwnd {
+                        st.cur_win = 0u64
+                        update_current_window(mut st, true)
+                    }
+                }
+            }
+            if now_shown != was_shown && (flags & HOOK_CURRENT_WINDOW) != 0u8 {
+                if st.cur_win_candidates.contains(cwp_hwnd) {
+                    st.cur_win_candidates.insert(cwp_hwnd, if now_shown { 2i32 } else { 0i32 })
+                    if (st.cur_win == cwp_hwnd && !now_shown) || (st.cur_win != cwp_hwnd && now_shown) {
+                        update_current_window(mut st, false)
+                    }
+                }
+            }
+        }
+    }
+    let res = ShcoreExtHost.call_next_hook_ex(0u64, code, wparam, lparam)
+    if hhk_unhook != 0u64 { let _ = ShcoreExtHost.unhook_windows_hook_ex(hhk_unhook) }
+    ret_i64(res)
+}

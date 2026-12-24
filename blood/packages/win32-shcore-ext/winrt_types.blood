@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/winrt.rs and
+// crates/win32-rt/src/misc/windows_storage.rs (IBuffer & CompletedAsyncOp,
+// ported from Wine 11.23 dlls/windows.storage/, Copyright the Wine project authors):
+// ABI references: Wine 12.0-rc2 include/shcore.h, include/objidl.idl,
+// include/windows.storage.streams.idl, and dlls/shcore/shcore.spec.
+
+/// WinRT `IBuffer` + `IBufferByteAccess`, `CompletedAsyncOp` (`IAsyncOperation*`
+/// + `IAsyncInfo`), generic COM out-parameter helpers, and `IAsyncInfo` wait
+/// helpers shared with `winrt.blood`.
+namespace win32_shcore_ext
+
+priv const RC_BUFFER: str = "Windows.Storage.Streams.Buffer"
+
+// ---------------------------------------------------------------------------
+// Generic COM out-parameter helpers & `IAsyncInfo` completion wait
+// ---------------------------------------------------------------------------
+
+pub fn com_get_u64(mut st: ShcoreExtState, obj: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = state_heap_alloc(mut st, 8u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, obj, slot, [p])
+    let v = rd_u64(p)
+    state_heap_free(mut st, p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+pub fn com_get_u32(mut st: ShcoreExtState, obj: u64, slot: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = state_heap_alloc(mut st, 4u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, obj, slot, [p])
+    let v = rd_u32(p)
+    state_heap_free(mut st, p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+pub fn com_get_i32(mut st: ShcoreExtState, obj: u64, slot: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    match com_get_u32(mut st, obj, slot) {
+        .Ok(v) => .Ok(v.cast_signed())
+        .Err(h) => .Err(h)
+    }
+}
+
+pub fn com_get_u8(mut st: ShcoreExtState, obj: u64, slot: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = state_heap_alloc(mut st, 4u64, true)
+    if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, obj, slot, [p])
+    let v = rd_u8(p)
+    state_heap_free(mut st, p)
+    if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+}
+
+pub fn stream_stat_fields(
+    mut st: ShcoreExtState,
+    obj: u64,
+) -> Result<(u64, u64, u32), i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let buf = state_heap_alloc(mut st, STATSTG_SIZE, true)
+    if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, obj, 12u64, [buf, 1u64])
+    let name_va = rd_u64(buf)
+    let cb_size = rd_u64(buf + 16u64)
+    let mtime = rd_u64(buf + 24u64)
+    let mode = rd_u32(buf + 48u64)
+    state_heap_free(mut st, buf)
+    if name_va != 0u64 { free_co_task(mut st, name_va) }
+    if hr < 0i32 { .Err(hr) } else { .Ok((cb_size, mtime, mode)) }
+}
+
+priv fn await_check_info(mut st: ShcoreExtState, op: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let info = match try com_qi_guid(mut st, op, IID_IASYNCINFO) {
+        .Ok(p) => p
+        .Err(.Hr(h)) => return h
+    }
+    let status = match com_get_i32(mut st, info, 7u64) {
+        .Ok(s) => s
+        .Err(h) => { let _ = com_release(mut st, info); return h }
+    }
+    if status == 0i32 {
+        let _ = com_call_hr(mut st, info, 9u64, [])
+        let _ = com_release(mut st, info)
+        return E_PENDING
+    }
+    if status == 2i32 {
+        let _ = com_release(mut st, info)
+        return HRESULT_CANCELLED
+    }
+    if status == 3i32 {
+        let err_hr = match com_get_i32(mut st, info, 8u64) {
+            .Ok(h) => if h < 0i32 { h } else { E_FAIL }
+            .Err(_) => E_FAIL
+        }
+        let _ = com_release(mut st, info)
+        return err_hr
+    }
+    let _ = com_release(mut st, info)
+    if status == 1i32 { S_OK } else { E_UNEXPECTED }
+}
+
+pub fn await_completed_u64(mut st: ShcoreExtState, op: u64, with_prog: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = await_check_info(mut st, op)
+    if chk < 0i32 { let _ = com_release(mut st, op); return .Err(chk) }
+    let r = com_get_u64(mut st, op, if with_prog { 10u64 } else { 8u64 })
+    let _ = com_release(mut st, op)
+    r
+}
+
+pub fn await_completed_u32(mut st: ShcoreExtState, op: u64, with_prog: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = await_check_info(mut st, op)
+    if chk < 0i32 { let _ = com_release(mut st, op); return .Err(chk) }
+    let r = com_get_u32(mut st, op, if with_prog { 10u64 } else { 8u64 })
+    let _ = com_release(mut st, op)
+    r
+}
+
+pub fn await_completed_u8(mut st: ShcoreExtState, op: u64, with_prog: bool) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if op == 0u64 { return .Err(E_UNEXPECTED) }
+    let chk = await_check_info(mut st, op)
+    if chk < 0i32 { let _ = com_release(mut st, op); return .Err(chk) }
+    let r = com_get_u8(mut st, op, if with_prog { 10u64 } else { 8u64 })
+    let _ = com_release(mut st, op)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// `WinRtBuffer` (`IBuffer` 9 slots @0 + `IBufferByteAccess` 4 slots @8)
+// ---------------------------------------------------------------------------
+
+pub fn create_winrt_buffer(
+    mut st: ShcoreExtState,
+    capacity: u32,
+    initial: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if capacity > 0x7FFF_FFFFu32 { return .Err(E_INVALIDARG) }
+    let cap = if initial.len() > capacity.to_u64() { initial.len() } else { capacity.to_u64() }
+    if !ensure_com_vtables(mut st) { return .Err(E_OUTOFMEMORY) }
+    let data_va = state_heap_alloc(mut st, cap, true)
+    if data_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if !initial.is_empty() { wr_bytes(data_va, initial) }
+    let obj = alloc_com_obj2(mut st, st.vtables.buf, st.vtables.bba)
+    if obj == 0u64 {
+        state_heap_free(mut st, data_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.winrt_buffers.insert(obj, WinRtBufferEntry {
+        data_va, capacity: low_u32(cap), length: low_u32(initial.len()), refs: 1u32,
+    })
+    .Ok(obj)
+}
+
+pub fn buf_qi(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < off { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(a.arg(1u64)) else { return ret_i32(E_POINTER) }
+    let base = p - off
+    let .Some(e) = st.winrt_buffers.remove(base) else { return ret_i32(E_NOINTERFACE) }
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT || iid == IID_IBUFFER {
+        base
+    } else if iid == IID_IBUFFER_BYTE_ACCESS {
+        base + 8u64
+    } else {
+        st.winrt_buffers.insert(base, e)
+        return ret_i32(E_NOINTERFACE)
+    }
+    st.winrt_buffers.insert(base, WinRtBufferEntry {
+        data_va: e.data_va, capacity: e.capacity, length: e.length, refs: wrapping_add_u32(e.refs, 1u32),
+    })
+    wr_u64(out, target)
+    ret_i32(S_OK)
+}
+
+pub fn buf_add_ref(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.winrt_buffers.remove(base) else { return 0u64 }
+    let r = wrapping_add_u32(e.refs, 1u32)
+    st.winrt_buffers.insert(base, WinRtBufferEntry { data_va: e.data_va, capacity: e.capacity, length: e.length, refs: r })
+    ret_u32(r)
+}
+
+pub fn buf_release(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.winrt_buffers.remove(base) else { return 0u64 }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.winrt_buffers.insert(base, WinRtBufferEntry { data_va: e.data_va, capacity: e.capacity, length: e.length, refs: r })
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, e.data_va)
+    state_heap_free(mut st, base)
+    0u64
+}
+
+pub fn buf_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(write_inspectable_iids(mut st, [IID_IBUFFER, IID_IBUFFER_BYTE_ACCESS], a.arg(1u64), a.arg(2u64)))
+}
+pub fn buf_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    match try ShcoreExtHost.create_hstring(RC_BUFFER) {
+        .Ok(h) => { wr_u64(out, h); ret_i32(S_OK) }
+        .Err(.Hr(hr)) => ret_i32(hr)
+    }
+}
+pub fn buf_get_cap(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.winrt_buffers.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    wr_u32(out, e.capacity)
+    ret_i32(S_OK)
+}
+pub fn buf_get_len(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.winrt_buffers.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    wr_u32(out, e.length)
+    ret_i32(S_OK)
+}
+pub fn buf_put_len(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let base = a.arg(0u64)
+    let val = a.u32(1u64)
+    let .Some(e) = st.winrt_buffers.remove(base) else { return ret_i32(E_HANDLE) }
+    if val > e.capacity {
+        st.winrt_buffers.insert(base, e)
+        return ret_i32(E_INVALIDARG)
+    }
+    st.winrt_buffers.insert(base, WinRtBufferEntry { data_va: e.data_va, capacity: e.capacity, length: val, refs: e.refs })
+    ret_i32(S_OK)
+}
+pub fn bba_buffer(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    let out = a.arg(1u64)
+    if out == 0u64 || p < 8u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.winrt_buffers.get_view(p - 8u64) else { return ret_i32(E_HANDLE) }
+    wr_u64(out, e.data_va)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `CompletedAsyncOp` (op @0: 9 or 11 slots, `IAsyncInfo` @8: 11 slots)
+// ---------------------------------------------------------------------------
+
+pub fn create_completed_async_op(
+    mut st: ShcoreExtState,
+    op_iid: Guid,
+    has_progress: bool,
+    hr: i32,
+    result: AsyncResultVal,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_com_vtables(mut st) { return 0u64 }
+    let vt0 = if has_progress { st.vtables.aop } else { st.vtables.ao }
+    let obj = alloc_com_obj2(mut st, vt0, st.vtables.ai)
+    if obj == 0u64 { return 0u64 }
+    st.next_async_id = wrapping_add_u32(st.next_async_id, 1u32)
+    let id = if st.next_async_id == 0u32 { 1u32 } else { st.next_async_id }
+    st.async_ops.insert(obj, AsyncOpEntry {
+        id, op_iid, has_progress, hr, result, completed_handler: 0u64, progress_handler: 0u64, closed: false, refs: 1u32,
+    })
+    obj
+}
+
+pub fn ao_qi(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < off { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(a.arg(1u64)) else { return ret_i32(E_POINTER) }
+    let base = p - off
+    let .Some(e) = st.async_ops.remove(base) else { return ret_i32(E_NOINTERFACE) }
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT || iid == e.op_iid {
+        base
+    } else if iid == IID_IASYNCINFO {
+        base + 8u64
+    } else {
+        st.async_ops.insert(base, e)
+        return ret_i32(E_NOINTERFACE)
+    }
+    st.async_ops.insert(base, AsyncOpEntry {
+        id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+        completed_handler: e.completed_handler, progress_handler: e.progress_handler,
+        closed: e.closed, refs: wrapping_add_u32(e.refs, 1u32),
+    })
+    wr_u64(out, target)
+    ret_i32(S_OK)
+}
+
+pub fn ao_add_ref(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.async_ops.remove(base) else { return 0u64 }
+    let r = wrapping_add_u32(e.refs, 1u32)
+    st.async_ops.insert(base, AsyncOpEntry {
+        id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+        completed_handler: e.completed_handler, progress_handler: e.progress_handler, closed: e.closed, refs: r,
+    })
+    ret_u32(r)
+}
+
+pub fn ao_release(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.async_ops.remove(base) else { return 0u64 }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.async_ops.insert(base, AsyncOpEntry {
+            id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+            completed_handler: e.completed_handler, progress_handler: e.progress_handler, closed: e.closed, refs: r,
+        })
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, base)
+    if e.result is .ComPtr(cp) && cp != 0u64 { let _ = com_release(mut st, cp) }
+    if e.completed_handler != 0u64 { let _ = com_release(mut st, e.completed_handler) }
+    if e.progress_handler != 0u64 { let _ = com_release(mut st, e.progress_handler) }
+    0u64
+}
+
+pub fn ao_get_iids(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    if p < off { return ret_i32(E_POINTER) }
+    let .Some(e) = st.async_ops.get_view(p - off) else { return ret_i32(E_HANDLE) }
+    let op_iid = e.op_iid
+    ret_i32(write_inspectable_iids(mut st, [op_iid, IID_IASYNCINFO], a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn ao_put_progress(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let base = a.arg(0u64)
+    let h = a.arg(1u64)
+    let .Some(e) = st.async_ops.remove(base) else { return ret_i32(E_HANDLE) }
+    let prev = e.progress_handler
+    if h != 0u64 { let _ = com_add_ref(mut st, h) }
+    st.async_ops.insert(base, AsyncOpEntry {
+        id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+        completed_handler: e.completed_handler, progress_handler: h, closed: e.closed, refs: e.refs,
+    })
+    if prev != 0u64 { let _ = com_release(mut st, prev) }
+    ret_i32(S_OK)
+}
+
+pub fn ao_get_progress(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let .Some(e) = st.async_ops.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let h = e.progress_handler
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        wr_u64(out, h)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ao_put_completed(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let base = a.arg(0u64)
+    let h = a.arg(1u64)
+    let .Some(e) = st.async_ops.remove(base) else { return ret_i32(E_HANDLE) }
+    let prev = e.completed_handler
+    let status: u64 = if e.hr >= 0i32 { 1u64 } else { 3u64 }
+    if h != 0u64 { let _ = com_add_ref(mut st, h) }
+    st.async_ops.insert(base, AsyncOpEntry {
+        id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+        completed_handler: h, progress_handler: e.progress_handler, closed: e.closed, refs: e.refs,
+    })
+    if prev != 0u64 { let _ = com_release(mut st, prev) }
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        let _ = com_call_hr(mut st, h, 3u64, [base, status])
+        let _ = com_release(mut st, h)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ao_get_completed(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let .Some(e) = st.async_ops.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let h = e.completed_handler
+    if h != 0u64 {
+        let _ = com_add_ref(mut st, h)
+        wr_u64(out, h)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ao_get_results(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.async_ops.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    if e.closed { return ret_i32(RO_E_CLOSED) }
+    if e.hr < 0i32 { return ret_i32(e.hr) }
+    let res = e.result
+    match res {
+        .Bool(b) => wr_u8(out, b)
+        .U32(v) => wr_u32(out, v)
+        .U64(v) => wr_u64(out, v)
+        .ComPtr(cp) => {
+            if cp != 0u64 { let _ = com_add_ref(mut st, cp) }
+            wr_u64(out, cp)
+        }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn ai_get_id(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64); let out = a.arg(1u64)
+    if out == 0u64 || p < 8u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.async_ops.get_view(p - 8u64) else { return ret_i32(E_HANDLE) }
+    wr_u32(out, e.id); ret_i32(S_OK)
+}
+pub fn ai_get_status(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64); let out = a.arg(1u64)
+    if out == 0u64 || p < 8u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.async_ops.get_view(p - 8u64) else { return ret_i32(E_HANDLE) }
+    wr_i32(out, if e.hr >= 0i32 { 1i32 } else { 3i32 }); ret_i32(S_OK)
+}
+pub fn ai_get_error(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64); let out = a.arg(1u64)
+    if out == 0u64 || p < 8u64 { return ret_i32(E_POINTER) }
+    let .Some(e) = st.async_ops.get_view(p - 8u64) else { return ret_i32(E_HANDLE) }
+    wr_i32(out, if e.hr >= 0i32 { S_OK } else { e.hr }); ret_i32(S_OK)
+}
+pub fn ai_close(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < 8u64 { return ret_i32(E_POINTER) }
+    let base = p - 8u64
+    let .Some(e) = st.async_ops.remove(base) else { return ret_i32(E_HANDLE) }
+    st.async_ops.insert(base, AsyncOpEntry {
+        id: e.id, op_iid: e.op_iid, has_progress: e.has_progress, hr: e.hr, result: e.result,
+        completed_handler: e.completed_handler, progress_handler: e.progress_handler, closed: true, refs: e.refs,
+    })
+    ret_i32(S_OK)
+}

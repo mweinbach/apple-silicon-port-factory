@@ -1,0 +1,1215 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/winrt.rs:
+// ABI references: Wine 12.0-rc2 include/shcore.h, include/objidl.idl,
+// include/windows.storage.streams.idl, and dlls/shcore/shcore.spec.
+
+/// Live `RandomStream` (`IRandomAccessStream` over `IStream`), `ClassicStream`
+/// (`IStream` over `IRandomAccessStream`), `RasStaticsObj`
+/// (`IRandomAccessStreamStatics`), `CreateRandomAccessStreamOverStream`,
+/// `CreateRandomAccessStreamOnFile`, `CreateStreamOverRandomAccessStream`, and
+/// `DllGetActivationFactory`.
+namespace win32_shcore_ext
+
+priv const RC_RAS: str = "Windows.Storage.Streams.RandomAccessStream"
+priv const RC_RAS_OVER_STREAM: str = "Windows.Storage.Streams.RandomAccessStreamOverStream"
+priv const TRANSFER_LIMIT: u32 = 64u32 * 1024u32
+
+// ---------------------------------------------------------------------------
+// Shared `RasSource` + `IBuffer` transfer helpers
+// ---------------------------------------------------------------------------
+
+priv fn rsrc_add_ref(mut st: ShcoreExtState, sid: u64) {
+    let .Some(s) = st.ras_sources.remove(sid) else { return }
+    st.ras_sources.insert(sid, RasSource {
+        stream_va: s.stream_va, is_winrt: s.is_winrt, classic_mode: s.classic_mode,
+        has_read_version: s.has_read_version, stamp_size: s.stamp_size, stamp_mtime: s.stamp_mtime,
+        busy: s.busy, refs: wrapping_add_u32(s.refs, 1u32),
+    })
+}
+
+priv fn rsrc_release(mut st: ShcoreExtState, sid: u64) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if sid == 0u64 { return }
+    let .Some(s) = st.ras_sources.remove(sid) else { return }
+    if s.refs > 1u32 {
+        st.ras_sources.insert(sid, RasSource {
+            stream_va: s.stream_va, is_winrt: s.is_winrt, classic_mode: s.classic_mode,
+            has_read_version: s.has_read_version, stamp_size: s.stamp_size, stamp_mtime: s.stamp_mtime,
+            busy: s.busy, refs: s.refs - 1u32,
+        })
+        return
+    }
+    let _ = com_release(mut st, s.stream_va)
+}
+
+priv fn rsrc_set_busy(mut st: ShcoreExtState, sid: u64, busy: bool) -> bool {
+    let .Some(s) = st.ras_sources.remove(sid) else { return false }
+    if busy && s.busy {
+        st.ras_sources.insert(sid, s)
+        return false
+    }
+    st.ras_sources.insert(sid, RasSource {
+        stream_va: s.stream_va, is_winrt: s.is_winrt, classic_mode: s.classic_mode,
+        has_read_version: s.has_read_version, stamp_size: s.stamp_size, stamp_mtime: s.stamp_mtime,
+        busy, refs: s.refs,
+    })
+    true
+}
+
+priv fn rsrc_position(mut st: ShcoreExtState, s: RasSource) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if s.is_winrt {
+        com_get_u64(mut st, s.stream_va, 10u64)
+    } else {
+        let p = state_heap_alloc(mut st, 8u64, true)
+        if p == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let hr = com_call_hr(mut st, s.stream_va, 5u64, [0u64, 1u64, p])
+        let v = rd_u64(p)
+        state_heap_free(mut st, p)
+        if hr < 0i32 { .Err(hr) } else { .Ok(v) }
+    }
+}
+
+priv fn rsrc_seek(mut st: ShcoreExtState, s: RasSource, pos: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if s.is_winrt {
+        com_call_hr(mut st, s.stream_va, 11u64, [pos])
+    } else {
+        if pos > 0x7FFF_FFFF_FFFF_FFFFu64 { return E_INVALIDARG }
+        com_call_hr(mut st, s.stream_va, 5u64, [pos, 0u64, 0u64])
+    }
+}
+
+priv fn rsrc_size(mut st: ShcoreExtState, s: RasSource) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if s.is_winrt {
+        com_get_u64(mut st, s.stream_va, 6u64)
+    } else {
+        match stream_stat_fields(mut st, s.stream_va) {
+            .Ok(t) => .Ok(t.0)
+            .Err(h) => .Err(h)
+        }
+    }
+}
+
+priv fn rsrc_access(mut st: ShcoreExtState, s: RasSource) -> Result<(bool, bool), i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if s.is_winrt {
+        let cr = match com_get_u8(mut st, s.stream_va, 13u64) {
+            .Ok(v) => v
+            .Err(h) => return .Err(h)
+        }
+        let cw = match com_get_u8(mut st, s.stream_va, 14u64) {
+            .Ok(v) => v
+            .Err(h) => return .Err(h)
+        }
+        .Ok((cr != 0u8, cw != 0u8))
+    } else {
+        .Ok((s.classic_mode != STGM_WRITE, s.classic_mode != STGM_READ))
+    }
+}
+
+priv fn ibuf_byte_access(mut st: ShcoreExtState, buffer: u64, needed: u32) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let bba = match try com_qi_guid(mut st, buffer, IID_IBUFFER_BYTE_ACCESS) {
+        .Ok(p) => p
+        .Err(.Hr(h)) => return .Err(h)
+    }
+    let ptr = match com_get_u64(mut st, bba, 3u64) {
+        .Ok(v) => v
+        .Err(h) => { let _ = com_release(mut st, bba); return .Err(h) }
+    }
+    if needed != 0u32 && ptr == 0u64 {
+        let _ = com_release(mut st, bba)
+        return .Err(E_POINTER)
+    }
+    .Ok((bba, ptr))
+}
+
+priv fn ibuf_length(mut st: ShcoreExtState, buffer: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let len = match com_get_u32(mut st, buffer, 7u64) { .Ok(v) => v, .Err(h) => return .Err(h) }
+    let cap = match com_get_u32(mut st, buffer, 6u64) { .Ok(v) => v, .Err(h) => return .Err(h) }
+    if len > cap { .Err(E_INVALIDARG) } else { .Ok(len) }
+}
+
+priv fn read_classic_into(
+    mut st: ShcoreExtState,
+    stream: u64,
+    dst_va: u64,
+    count: u32,
+    partial: bool,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let cap = if count < TRANSFER_LIMIT { count } else { TRANSFER_LIMIT }
+    let scratch = state_heap_alloc(mut st, cap.to_u64() + 4u64, false)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let got_va = scratch + cap.to_u64()
+    let total: u32 = 0u32
+    while total < count {
+        let rem = count - total
+        let req = if rem < TRANSFER_LIMIT { rem } else { TRANSFER_LIMIT }
+        wr_u32(got_va, 0u32)
+        let hr = com_call_hr(mut st, stream, 3u64, [scratch, req.to_u64(), got_va])
+        if hr < 0i32 { state_heap_free(mut st, scratch); return .Err(hr) }
+        let got = rd_u32(got_va)
+        if got > req { state_heap_free(mut st, scratch); return .Err(STG_E_READFAULT) }
+        if got != 0u32 {
+            let target = dst_va + total.to_u64()
+            if !accessible_bytes(target, got.to_u64(), true) {
+                state_heap_free(mut st, scratch)
+                return .Err(STG_E_INVALIDPOINTER)
+            }
+            let tmp = rd_bytes(scratch, got.to_u64())
+            wr_bytes(target, tmp.view_of())
+        }
+        total += got
+        if partial || hr == S_FALSE || got == 0u32 { break }
+    }
+    state_heap_free(mut st, scratch)
+    .Ok(total)
+}
+
+priv fn write_classic_from(
+    mut st: ShcoreExtState,
+    stream: u64,
+    src_va: u64,
+    count: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let cap = if count < TRANSFER_LIMIT { count } else { TRANSFER_LIMIT }
+    let scratch = state_heap_alloc(mut st, cap.to_u64() + 4u64, false)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let sent_va = scratch + cap.to_u64()
+    let total: u32 = 0u32
+    while true {
+        let rem = count - total
+        let req = if rem < TRANSFER_LIMIT { rem } else { TRANSFER_LIMIT }
+        if req != 0u32 {
+            let s = src_va + total.to_u64()
+            if !accessible_bytes(s, req.to_u64(), false) {
+                state_heap_free(mut st, scratch)
+                return .Err(STG_E_INVALIDPOINTER)
+            }
+            let tmp = rd_bytes(s, req.to_u64())
+            wr_bytes(scratch, tmp.view_of())
+        }
+        wr_u32(sent_va, 0u32)
+        let hr = com_call_hr(mut st, stream, 4u64, [scratch, req.to_u64(), sent_va])
+        if hr < 0i32 { state_heap_free(mut st, scratch); return .Err(hr) }
+        let sent = rd_u32(sent_va)
+        if sent > req { state_heap_free(mut st, scratch); return .Err(STG_E_WRITEFAULT) }
+        total += sent
+        if total == count || sent != req || hr == S_FALSE { break }
+    }
+    state_heap_free(mut st, scratch)
+    .Ok(total)
+}
+
+priv fn winrt_read_chunk(
+    mut st: ShcoreExtState,
+    input: u64,
+    dst_va: u64,
+    want: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let rbuf = match create_winrt_buffer(mut st, want, []) { .Ok(b) => b, .Err(h) => return .Err(h) }
+    let op_slot = state_heap_alloc(mut st, 8u64, true)
+    if op_slot == 0u64 { let _ = com_release(mut st, rbuf); return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, input, 6u64, [rbuf, want.to_u64(), 0u64, op_slot])
+    let op = rd_u64(op_slot)
+    state_heap_free(mut st, op_slot)
+    let _ = com_release(mut st, rbuf)
+    if hr < 0i32 { return .Err(hr) }
+    let filled = match await_completed_u64(mut st, op, true) { .Ok(p) => p, .Err(h) => return .Err(h) }
+    if filled == 0u64 { return .Err(E_UNEXPECTED) }
+    let got = match ibuf_length(mut st, filled) {
+        .Ok(v) => v
+        .Err(h) => { let _ = com_release(mut st, filled); return .Err(h) }
+    }
+    if got > want { let _ = com_release(mut st, filled); return .Err(STG_E_READFAULT) }
+    if got != 0u32 {
+        let pair = match ibuf_byte_access(mut st, filled, got) {
+            .Ok(p) => p
+            .Err(h) => { let _ = com_release(mut st, filled); return .Err(h) }
+        }
+        if !accessible_bytes(pair.1, got.to_u64(), false) || !accessible_bytes(dst_va, got.to_u64(), true) {
+            let _ = com_release(mut st, pair.0)
+            let _ = com_release(mut st, filled)
+            return .Err(STG_E_INVALIDPOINTER)
+        }
+        let tmp = rd_bytes(pair.1, got.to_u64())
+        wr_bytes(dst_va, tmp.view_of())
+        let _ = com_release(mut st, pair.0)
+    }
+    let _ = com_release(mut st, filled)
+    .Ok(got)
+}
+
+priv fn winrt_write_chunk(
+    mut st: ShcoreExtState,
+    output: u64,
+    src_va: u64,
+    len: u32,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if len != 0u32 && !accessible_bytes(src_va, len.to_u64(), false) { return .Err(STG_E_INVALIDPOINTER) }
+    let data: Vec<u8> = if len == 0u32 { [] } else { rd_bytes(src_va, len.to_u64()) }
+    let wbuf = match create_winrt_buffer(mut st, len, data.view_of()) { .Ok(b) => b, .Err(h) => return .Err(h) }
+    let op_slot = state_heap_alloc(mut st, 8u64, true)
+    if op_slot == 0u64 { let _ = com_release(mut st, wbuf); return .Err(E_OUTOFMEMORY) }
+    let hr = com_call_hr(mut st, output, 6u64, [wbuf, op_slot])
+    let op = rd_u64(op_slot)
+    state_heap_free(mut st, op_slot)
+    let _ = com_release(mut st, wbuf)
+    if hr < 0i32 { return .Err(hr) }
+    let sent = match await_completed_u32(mut st, op, true) { .Ok(v) => v, .Err(h) => return .Err(h) }
+    if sent > len { .Err(STG_E_WRITEFAULT) } else { .Ok(sent) }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct WinRtCopySpec {
+    pub has_limit: bool = false
+    pub limit: u64 = 0u64
+    pub flush_dest: bool = false
+    pub close_dest: bool = false
+}
+
+pub fn copy_winrt_streams_impl(
+    mut st: ShcoreExtState,
+    input: u64,
+    output: u64,
+    spec: WinRtCopySpec,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let has_limit = spec.has_limit
+    let limit = spec.limit
+    let flush_dest = spec.flush_dest
+    let close_dest = spec.close_dest
+    let scratch = state_heap_alloc(mut st, TRANSFER_LIMIT.to_u64(), false)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let total: u64 = 0u64
+    let err_hr: i32 = S_OK
+    while true {
+        let want: u32 = if has_limit {
+            let rem = saturating_sub64(limit, total)
+            if rem == 0u64 { break }
+            low_u32(min_u64(rem, TRANSFER_LIMIT.to_u64()))
+        } else {
+            TRANSFER_LIMIT
+        }
+        let got = match winrt_read_chunk(mut st, input, scratch, want) {
+            .Ok(g) => g
+            .Err(h) => { err_hr = h; break }
+        }
+        if got == 0u32 { break }
+        let sent: u32 = 0u32
+        while sent < got {
+            match winrt_write_chunk(mut st, output, scratch + sent.to_u64(), got - sent) {
+                .Ok(n) => {
+                    if n == 0u32 { err_hr = STG_E_WRITEFAULT; break }
+                    sent += n
+                }
+                .Err(h) => { err_hr = h; break }
+            }
+        }
+        if err_hr < 0i32 { break }
+        let .Some(next) = checked_add64(total, got.to_u64()) else { err_hr = STG_E_MEDIUMFULL; break }
+        total = next
+        if has_limit && got < want { break }
+    }
+    state_heap_free(mut st, scratch)
+    if err_hr < 0i32 { return .Err(err_hr) }
+    if flush_dest || close_dest {
+        let op = match com_get_u64(mut st, output, 7u64) { .Ok(p) => p, .Err(h) => return .Err(h) }
+        let ok = match await_completed_u8(mut st, op, false) { .Ok(b) => b, .Err(h) => return .Err(h) }
+        if ok == 0u8 { return .Err(STG_E_WRITEFAULT) }
+    }
+    if close_dest {
+        if (try com_qi_guid(mut st, output, IID_ICLOSABLE)) is .Ok(cl) {
+            let hr = com_call_hr(mut st, cl, 6u64, [])
+            let _ = com_release(mut st, cl)
+            if hr < 0i32 { return .Err(hr) }
+        }
+    }
+    .Ok(total)
+}
+
+// ---------------------------------------------------------------------------
+// `RandomStream` (4 faces: `@0` RAS, `@8` Input, `@16` Output, `@24` Closable)
+// ---------------------------------------------------------------------------
+
+pub fn is_supported_ras_iid(iid: Guid) -> bool {
+    iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT
+        || iid == IID_IRANDOM_ACCESS_STREAM || iid == IID_IINPUT_STREAM
+        || iid == IID_IOUTPUT_STREAM || iid == IID_ICLOSABLE
+}
+
+priv fn ras_face_offset(iid: Guid) -> Option<u64> {
+    if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT || iid == IID_IRANDOM_ACCESS_STREAM {
+        return .Some(0u64)
+    }
+    if iid == IID_IINPUT_STREAM { return .Some(8u64) }
+    if iid == IID_IOUTPUT_STREAM { return .Some(16u64) }
+    if iid == IID_ICLOSABLE { return .Some(24u64) }
+    .None
+}
+
+priv fn alloc_random_stream(
+    mut st: ShcoreExtState,
+    sid: u64,
+    has_cursor: bool,
+    cursor: u64,
+    face_off: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_com_vtables(mut st) { return .Err(E_OUTOFMEMORY) }
+    let base = alloc_com_obj4(mut st, st.vtables.ras, st.vtables.ras_in, st.vtables.ras_out, st.vtables.ras_cl)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    st.ras_objs.insert(base, RasObjEntry { source_id: sid, has_cursor, cursor, refs: 1u32 })
+    .Ok(base + face_off)
+}
+
+pub fn ras_qi(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64); let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < off { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(a.arg(1u64)) else { return ret_i32(E_POINTER) }
+    let .Some(foff) = ras_face_offset(iid) else { return ret_i32(E_NOINTERFACE) }
+    let base = p - off
+    let .Some(e) = st.ras_objs.remove(base) else { return ret_i32(E_NOINTERFACE) }
+    st.ras_objs.insert(base, RasObjEntry {
+        source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: wrapping_add_u32(e.refs, 1u32),
+    })
+    wr_u64(out, base + foff)
+    ret_i32(S_OK)
+}
+
+pub fn ras_add_ref(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.ras_objs.remove(base) else { return 0u64 }
+    let r = wrapping_add_u32(e.refs, 1u32)
+    st.ras_objs.insert(base, RasObjEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: r })
+    ret_u32(r)
+}
+
+pub fn ras_release(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(e) = st.ras_objs.remove(base) else { return 0u64 }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.ras_objs.insert(base, RasObjEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: r })
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, base)
+    rsrc_release(mut st, e.source_id)
+    0u64
+}
+
+pub fn ras_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let list = [IID_IRANDOM_ACCESS_STREAM, IID_IINPUT_STREAM, IID_IOUTPUT_STREAM, IID_ICLOSABLE]
+    ret_i32(write_inspectable_iids(mut st, list, a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn ras_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    match try ShcoreExtHost.create_hstring(RC_RAS_OVER_STREAM) {
+        .Ok(h) => { wr_u64(out, h); ret_i32(S_OK) }
+        .Err(.Hr(hr)) => ret_i32(hr)
+    }
+}
+
+pub fn ras_close(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64)
+    if p < 24u64 { return ret_i32(E_POINTER) }
+    let base = p - 24u64
+    let .Some(e) = st.ras_objs.remove(base) else { return ret_i32(S_OK) }
+    let old = e.source_id
+    st.ras_objs.insert(base, RasObjEntry { source_id: 0u64, has_cursor: e.has_cursor, cursor: e.cursor, refs: e.refs })
+    rsrc_release(mut st, old)
+    ret_i32(S_OK)
+}
+
+priv fn ras_live(st: ShcoreExtState, base: u64) -> Result<(u64, RasSource, RasObjEntry), i32> {
+    let .Some(e) = st.ras_objs.lookup(base) else { return .Err(RO_E_CLOSED) }
+    if e.source_id == 0u64 { return .Err(RO_E_CLOSED) }
+    let .Some(s) = st.ras_sources.lookup(e.source_id) else { return .Err(RO_E_CLOSED) }
+    .Ok((e.source_id, s, e))
+}
+
+pub fn ras_size(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let tup = match ras_live(st, a.arg(0u64)) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    if !rsrc_set_busy(mut st, tup.0, true) { return ret_i32(HRESULT_BUSY) }
+    let r = rsrc_size(mut st, tup.1)
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    match r { .Ok(sz) => { wr_u64(out, sz); ret_i32(S_OK) }, .Err(h) => ret_i32(h) }
+}
+
+pub fn ras_resize(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let tup = match ras_live(st, a.arg(0u64)) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(p) => p, .Err(h) => return ret_i32(h) }
+    if !acc.1 { return ret_i32(E_ACCESSDENIED) }
+    if !rsrc_set_busy(mut st, tup.0, true) { return ret_i32(HRESULT_BUSY) }
+    let hr = com_call_hr(mut st, tup.1.stream_va, 6u64, [a.arg(1u64)])
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    ret_i32(hr)
+}
+
+priv fn ras_offset_view(
+    mut st: ShcoreExtState,
+    base: u64,
+    face_off: u64,
+    at: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if out == 0u64 { return E_POINTER }
+    wr_u64(out, 0u64)
+    let tup = match ras_live(st, base) { .Ok(t) => t, .Err(h) => return h }
+    if at > 0x7FFF_FFFF_FFFF_FFFFu64 { return E_INVALIDARG }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(p) => p, .Err(h) => return h }
+    if (face_off == 8u64 && !acc.0) || (face_off == 16u64 && !acc.1) { return E_ACCESSDENIED }
+    match alloc_random_stream(mut st, tup.0, true, at, face_off) {
+        .Ok(ptr) => { rsrc_add_ref(mut st, tup.0); wr_u64(out, ptr); S_OK }
+        .Err(h) => h
+    }
+}
+
+pub fn ras_input_at(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(ras_offset_view(mut st, a.arg(0u64), 8u64, a.arg(1u64), a.arg(2u64)))
+}
+pub fn ras_output_at(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(ras_offset_view(mut st, a.arg(0u64), 16u64, a.arg(1u64), a.arg(2u64)))
+}
+pub fn ras_clone(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(ras_offset_view(mut st, a.arg(0u64), 0u64, 0u64, a.arg(1u64)))
+}
+
+pub fn ras_position(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let tup = match ras_live(st, a.arg(0u64)) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    if tup.2.has_cursor { wr_u64(out, tup.2.cursor); return ret_i32(S_OK) }
+    if !rsrc_set_busy(mut st, tup.0, true) { return ret_i32(HRESULT_BUSY) }
+    let r = rsrc_position(mut st, tup.1)
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    match r { .Ok(pos) => { wr_u64(out, pos); ret_i32(S_OK) }, .Err(h) => ret_i32(h) }
+}
+
+priv fn ras_update_cursor(mut st: ShcoreExtState, base: u64, new_pos: u64) {
+    if st.ras_objs.remove(base) is .Some(e) {
+        st.ras_objs.insert(base, RasObjEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: new_pos, refs: e.refs })
+    }
+}
+
+pub fn ras_seek(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let base = a.arg(0u64)
+    let at = a.arg(1u64)
+    let tup = match ras_live(st, base) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    if !rsrc_set_busy(mut st, tup.0, true) { return ret_i32(HRESULT_BUSY) }
+    let hr: i32 = if !tup.2.has_cursor {
+        rsrc_seek(mut st, tup.1, at)
+    } else {
+        match rsrc_position(mut st, tup.1) {
+            .Err(h) => h
+            .Ok(saved) => {
+                let s1 = rsrc_seek(mut st, tup.1, at)
+                if s1 >= 0i32 {
+                    if rsrc_position(mut st, tup.1) is .Ok(adv) { ras_update_cursor(mut st, base, adv) }
+                }
+                let s2 = rsrc_seek(mut st, tup.1, saved)
+                if s1 < 0i32 { s1 } else { s2 }
+            }
+        }
+    }
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    ret_i32(hr)
+}
+
+pub fn ras_can_rw(mut st: ShcoreExtState, a: Win64Args, want_write: bool) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u8(out, 0u8)
+    let tup = match ras_live(st, a.arg(0u64)) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(p) => p, .Err(h) => return ret_i32(h) }
+    let flag = if want_write { acc.1 } else { acc.0 }
+    wr_u8(out, if flag { 1u8 } else { 0u8 })
+    ret_i32(S_OK)
+}
+
+pub fn ras_read(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64); let buffer = a.arg(1u64); let count = a.u32(2u64); let opts = a.u32(3u64); let out = a.arg(4u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < 8u64 { return ret_i32(E_POINTER) }
+    let base = p - 8u64
+    let tup = match ras_live(st, base) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if !acc.0 { return ret_i32(E_ACCESSDENIED) }
+    if buffer == 0u64 { return ret_i32(E_POINTER) }
+    let bcap = match com_get_u32(mut st, buffer, 6u64) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if (opts & 0xFFFF_FFFCu32) != 0u32 || count > bcap { return ret_i32(E_INVALIDARG) }
+    let ba = match ibuf_byte_access(mut st, buffer, count) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if !rsrc_set_busy(mut st, tup.0, true) { let _ = com_release(mut st, ba.0); return ret_i32(HRESULT_BUSY) }
+    let saved: u64 = 0u64
+    let res: Result<u32, i32> = .Ok(0u32)
+    let ok_enter = true
+    if tup.2.has_cursor {
+        match rsrc_position(mut st, tup.1) {
+            .Ok(sv) => {
+                saved = sv
+                let sh = rsrc_seek(mut st, tup.1, tup.2.cursor)
+                if sh < 0i32 { res = .Err(sh); ok_enter = false }
+            }
+            .Err(h) => { res = .Err(h); ok_enter = false }
+        }
+    }
+    if ok_enter {
+        if !tup.1.is_winrt && tup.1.has_read_version {
+            match stream_stat_fields(mut st, tup.1.stream_va) {
+                .Ok(sf) => {
+                    if sf.0 != tup.1.stamp_size || sf.1 != tup.1.stamp_mtime {
+                        res = .Err(HRESULT_FILE_INVALID)
+                    } else {
+                        res = read_classic_into(mut st, tup.1.stream_va, ba.1, count, (opts & 1u32) != 0u32)
+                    }
+                }
+                .Err(h) => { res = .Err(h) }
+            }
+        } else {
+            res = read_classic_into(mut st, tup.1.stream_va, ba.1, count, (opts & 1u32) != 0u32)
+        }
+        if tup.2.has_cursor {
+            if rsrc_position(mut st, tup.1) is .Ok(adv) { ras_update_cursor(mut st, base, adv) }
+            let _ = rsrc_seek(mut st, tup.1, saved)
+        }
+    }
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    let _ = com_release(mut st, ba.0)
+    let final_hr: i32 = match res {
+        .Ok(got) => com_call_hr(mut st, buffer, 8u64, [got.to_u64()])
+        .Err(h) => h
+    }
+    let op = if final_hr >= 0i32 {
+        let _ = com_add_ref(mut st, buffer)
+        create_completed_async_op(mut st, IID_IASYNC_OP_PROG_IBUFFER_U32, true, S_OK, .ComPtr(buffer))
+    } else {
+        create_completed_async_op(mut st, IID_IASYNC_OP_PROG_IBUFFER_U32, true, final_hr, .ComPtr(0u64))
+    }
+    wr_u64(out, op)
+    ret_i32(S_OK)
+}
+
+pub fn ras_write(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64); let buffer = a.arg(1u64); let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < 16u64 { return ret_i32(E_POINTER) }
+    let base = p - 16u64
+    let tup = match ras_live(st, base) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if !acc.1 { return ret_i32(E_ACCESSDENIED) }
+    if buffer == 0u64 { return ret_i32(E_POINTER) }
+    let len = match ibuf_length(mut st, buffer) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    let ba = match ibuf_byte_access(mut st, buffer, len) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if !rsrc_set_busy(mut st, tup.0, true) { let _ = com_release(mut st, ba.0); return ret_i32(HRESULT_BUSY) }
+    let saved: u64 = 0u64
+    let res: Result<u32, i32> = .Ok(0u32)
+    let ok_enter = true
+    if tup.2.has_cursor {
+        match rsrc_position(mut st, tup.1) {
+            .Ok(sv) => {
+                saved = sv
+                let sh = rsrc_seek(mut st, tup.1, tup.2.cursor)
+                if sh < 0i32 { res = .Err(sh); ok_enter = false }
+            }
+            .Err(h) => { res = .Err(h); ok_enter = false }
+        }
+    }
+    if ok_enter {
+        res = write_classic_from(mut st, tup.1.stream_va, ba.1, len)
+        if tup.2.has_cursor {
+            if rsrc_position(mut st, tup.1) is .Ok(adv) { ras_update_cursor(mut st, base, adv) }
+            let _ = rsrc_seek(mut st, tup.1, saved)
+        }
+    }
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    let _ = com_release(mut st, ba.0)
+    let op = match res {
+        .Ok(sent) => create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U32_U32, true, S_OK, .U32(sent))
+        .Err(h) => create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U32_U32, true, h, .U32(0u32))
+    }
+    wr_u64(out, op)
+    ret_i32(S_OK)
+}
+
+pub fn ras_flush(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64); let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < 16u64 { return ret_i32(E_POINTER) }
+    let tup = match ras_live(st, p - 16u64) { .Ok(t) => t, .Err(h) => return ret_i32(h) }
+    let acc = match rsrc_access(mut st, tup.1) { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    if !acc.1 { return ret_i32(E_ACCESSDENIED) }
+    if !rsrc_set_busy(mut st, tup.0, true) { return ret_i32(HRESULT_BUSY) }
+    let hr = com_call_hr(mut st, tup.1.stream_va, 8u64, [0u64])
+    let _ = rsrc_set_busy(mut st, tup.0, false)
+    let op = create_completed_async_op(mut st, IID_IASYNC_OP_BOOL, false, hr, .Bool(if hr >= 0i32 { 1u8 } else { 0u8 }))
+    wr_u64(out, op)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `ClassicStream` (`IStream` over `IRandomAccessStream`, 14 slots)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_classic_stream(mut st: ShcoreExtState, sid: u64, has_cursor: bool, cursor: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if !ensure_com_vtables(mut st) { return .Err(E_OUTOFMEMORY) }
+    let obj = alloc_com_obj(mut st, st.vtables.cstm)
+    if obj == 0u64 { return .Err(E_OUTOFMEMORY) }
+    st.classic_streams.insert(obj, ClassicStreamEntry { source_id: sid, has_cursor, cursor, refs: 1u32 })
+    .Ok(obj)
+}
+
+pub fn cstm_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64); let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let .Some(iid) = read_checked_guid(a.arg(1u64)) else { return ret_i32(E_POINTER) }
+    if iid != IID_IUNKNOWN && iid != IID_ISTREAM && iid != IID_ISEQUENTIALSTREAM { return ret_i32(E_NOINTERFACE) }
+    let .Some(e) = st.classic_streams.remove(this) else { return ret_i32(E_NOINTERFACE) }
+    st.classic_streams.insert(this, ClassicStreamEntry {
+        source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: wrapping_add_u32(e.refs, 1u32),
+    })
+    wr_u64(out, this)
+    ret_i32(S_OK)
+}
+
+pub fn cstm_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.classic_streams.remove(this) else { return 0u64 }
+    let r = wrapping_add_u32(e.refs, 1u32)
+    st.classic_streams.insert(this, ClassicStreamEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: r })
+    ret_u32(r)
+}
+
+pub fn cstm_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.classic_streams.remove(this) else { return 0u64 }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.classic_streams.insert(this, ClassicStreamEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: e.cursor, refs: r })
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, this)
+    rsrc_release(mut st, e.source_id)
+    0u64
+}
+
+priv fn cstm_update_cursor(mut st: ShcoreExtState, this: u64, pos: u64) {
+    if st.classic_streams.remove(this) is .Some(e) {
+        st.classic_streams.insert(this, ClassicStreamEntry { source_id: e.source_id, has_cursor: e.has_cursor, cursor: pos, refs: e.refs })
+    }
+}
+
+priv fn cstm_transfer(
+    mut st: ShcoreExtState,
+    this: u64,
+    data_va: u64,
+    size: u32,
+    count_va: u64,
+    write: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if count_va != 0u64 { wr_u32(count_va, 0u32) }
+    if data_va == 0u64 && size != 0u32 { return STG_E_INVALIDPOINTER }
+    let .Some(e) = st.classic_streams.lookup(this) else { return E_HANDLE }
+    let view = e
+    let .Some(sv) = st.ras_sources.lookup(view.source_id) else { return E_HANDLE }
+    let src = sv
+    if !rsrc_set_busy(mut st, view.source_id, true) { return HRESULT_BUSY }
+    let done: u32 = 0u32
+    let err_hr: i32 = S_OK
+    let saved: u64 = 0u64
+    let ok_enter = true
+    if view.has_cursor {
+        match rsrc_position(mut st, src) {
+            .Ok(sv2) => {
+                saved = sv2
+                let sh = rsrc_seek(mut st, src, view.cursor)
+                if sh < 0i32 { err_hr = sh; ok_enter = false }
+            }
+            .Err(h) => { err_hr = h; ok_enter = false }
+        }
+    }
+    if ok_enter {
+        match rsrc_access(mut st, src) {
+            .Err(h) => { err_hr = h }
+            .Ok(acc) => {
+                if (write && !acc.1) || (!write && !acc.0) {
+                    err_hr = STG_E_ACCESSDENIED
+                } else {
+                    let iid = if write { IID_IOUTPUT_STREAM } else { IID_IINPUT_STREAM }
+                    match try com_qi_guid(mut st, src.stream_va, iid) {
+                        .Err(.Hr(h)) => { err_hr = h }
+                        .Ok(xfer) => {
+                            while done < size {
+                                let rem = size - done
+                                let chunk = if rem < TRANSFER_LIMIT { rem } else { TRANSFER_LIMIT }
+                                let at = data_va + done.to_u64()
+                                let step = if write {
+                                    winrt_write_chunk(mut st, xfer, at, chunk)
+                                } else {
+                                    winrt_read_chunk(mut st, xfer, at, chunk)
+                                }
+                                match step {
+                                    .Ok(n) => {
+                                        done += n
+                                        if n != chunk { break }
+                                    }
+                                    .Err(h) => { err_hr = h; break }
+                                }
+                            }
+                            let _ = com_release(mut st, xfer)
+                        }
+                    }
+                }
+            }
+        }
+        if view.has_cursor {
+            if rsrc_position(mut st, src) is .Ok(adv) { cstm_update_cursor(mut st, this, adv) }
+            let _ = rsrc_seek(mut st, src, saved)
+        }
+    }
+    let _ = rsrc_set_busy(mut st, view.source_id, false)
+    if count_va != 0u64 { wr_u32(count_va, done) }
+    if err_hr < 0i32 { return err_hr }
+    if done == size { return S_OK }
+    if write { STG_E_MEDIUMFULL } else { S_FALSE }
+}
+
+pub fn cstm_read(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(cstm_transfer(mut st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), false))
+}
+pub fn cstm_write(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(cstm_transfer(mut st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), true))
+}
+
+pub fn cstm_seek(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64); let offset = a.arg(1u64).cast_signed(); let origin = a.u32(2u64); let out = a.arg(3u64)
+    let .Some(e) = st.classic_streams.lookup(this) else { return ret_i32(E_HANDLE) }
+    let view = e
+    let .Some(sv) = st.ras_sources.lookup(view.source_id) else { return ret_i32(E_HANDLE) }
+    let src = sv
+    if !rsrc_set_busy(mut st, view.source_id, true) { return ret_i32(HRESULT_BUSY) }
+    let anchor_res: Result<u64, i32> = match origin {
+        0u32 => .Ok(0u64)
+        1u32 => if view.has_cursor { .Ok(view.cursor) } else { rsrc_position(mut st, src) }
+        2u32 => rsrc_size(mut st, src)
+        _ => .Err(STG_E_INVALIDFUNCTION)
+    }
+    let hr: i32 = S_OK
+    let final_pos: u64 = 0u64
+    match anchor_res {
+        .Err(h) => { hr = h }
+        .Ok(base) => {
+            match checked_add_signed64(base, offset) {
+                .None => { hr = STG_E_INVALIDFUNCTION }
+                .Some(at) => {
+                    final_pos = at
+                    if view.has_cursor {
+                        match rsrc_position(mut st, src) {
+                            .Ok(saved) => {
+                                hr = rsrc_seek(mut st, src, at)
+                                if hr >= 0i32 { cstm_update_cursor(mut st, this, at) }
+                                let _ = rsrc_seek(mut st, src, saved)
+                            }
+                            .Err(h) => { hr = h }
+                        }
+                    } else {
+                        hr = rsrc_seek(mut st, src, at)
+                    }
+                }
+            }
+        }
+    }
+    let _ = rsrc_set_busy(mut st, view.source_id, false)
+    if hr >= 0i32 && out != 0u64 { wr_u64(out, final_pos) }
+    ret_i32(hr)
+}
+
+pub fn cstm_set_size(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.classic_streams.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let sid = e.source_id
+    let .Some(sv) = st.ras_sources.lookup(sid) else { return ret_i32(E_HANDLE) }
+    let src = sv
+    if !rsrc_set_busy(mut st, sid, true) { return ret_i32(HRESULT_BUSY) }
+    let hr = match rsrc_access(mut st, src) {
+        .Err(h) => h
+        .Ok(acc) => if !acc.1 { STG_E_ACCESSDENIED } else { com_call_hr(mut st, src.stream_va, 7u64, [a.arg(1u64)]) }
+    }
+    let _ = rsrc_set_busy(mut st, sid, false)
+    ret_i32(hr)
+}
+
+pub fn cstm_copy_to(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64); let dest = a.arg(1u64); let count = a.arg(2u64); let read_va = a.arg(3u64); let write_va = a.arg(4u64)
+    if read_va != 0u64 { wr_u64(read_va, 0u64) }
+    if write_va != 0u64 { wr_u64(write_va, 0u64) }
+    if dest == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let buf = state_heap_alloc(mut st, 8192u64 + 8u64, false)
+    if buf == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let cva = buf + 8192u64
+    let consumed: u64 = 0u64
+    let produced: u64 = 0u64
+    let out_hr: i32 = S_OK
+    while consumed < count {
+        let n = low_u32(min_u64(count - consumed, 8192u64))
+        let rhr = cstm_transfer(mut st, this, buf, n, cva, false)
+        let got = rd_u32(cva)
+        consumed += got.to_u64()
+        if read_va != 0u64 { wr_u64(read_va, consumed) }
+        if rhr < 0i32 || got == 0u32 { out_hr = rhr; break }
+        wr_u32(cva, 0u32)
+        let whr = com_call_hr(mut st, dest, 4u64, [buf, got.to_u64(), cva])
+        let sent = rd_u32(cva)
+        if sent > got { out_hr = STG_E_WRITEFAULT; break }
+        produced += sent.to_u64()
+        if write_va != 0u64 { wr_u64(write_va, produced) }
+        if whr < 0i32 { out_hr = whr; break }
+        if sent != got { out_hr = STG_E_MEDIUMFULL; break }
+        if rhr == S_FALSE { out_hr = S_FALSE; break }
+    }
+    state_heap_free(mut st, buf)
+    ret_i32(out_hr)
+}
+
+pub fn cstm_commit(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if a.u32(1u64) != 0u32 { return ret_i32(STG_E_INVALIDFLAG) }
+    let .Some(e) = st.classic_streams.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let sid = e.source_id
+    let .Some(sv) = st.ras_sources.lookup(sid) else { return ret_i32(E_HANDLE) }
+    let src = sv
+    if !rsrc_set_busy(mut st, sid, true) { return ret_i32(HRESULT_BUSY) }
+    let hr: i32 = match rsrc_access(mut st, src) {
+        .Err(h) => h
+        .Ok(acc) => {
+            if !acc.1 {
+                STG_E_ACCESSDENIED
+            } else {
+                match try com_qi_guid(mut st, src.stream_va, IID_IOUTPUT_STREAM) {
+                    .Err(.Hr(h)) => h
+                    .Ok(outp) => {
+                        let opr = com_get_u64(mut st, outp, 7u64)
+                        let _ = com_release(mut st, outp)
+                        match opr {
+                            .Err(h) => h
+                            .Ok(op) => match await_completed_u8(mut st, op, false) {
+                                .Err(h) => h
+                                .Ok(b) => if b == 0u8 { E_FAIL } else { S_OK }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = rsrc_set_busy(mut st, sid, false)
+    ret_i32(hr)
+}
+
+pub fn cstm_stat(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64); let flags = a.u32(2u64)
+    if out == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    if (flags & 0xFFFF_FFFCu32) != 0u32 { return ret_i32(STG_E_INVALIDFLAG) }
+    wr_zero(out, STATSTG_SIZE)
+    let .Some(e) = st.classic_streams.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let sid = e.source_id
+    let .Some(sv) = st.ras_sources.lookup(sid) else { return ret_i32(E_HANDLE) }
+    let src = sv
+    if !rsrc_set_busy(mut st, sid, true) { return ret_i32(HRESULT_BUSY) }
+    let acc_r = rsrc_access(mut st, src)
+    let sz_r = rsrc_size(mut st, src)
+    let _ = rsrc_set_busy(mut st, sid, false)
+    let acc = match acc_r { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    let sz = match sz_r { .Ok(v) => v, .Err(h) => return ret_i32(h) }
+    let mode: u32 = if acc.0 && !acc.1 {
+        STGM_READ
+    } else if !acc.0 && acc.1 {
+        STGM_WRITE
+    } else if acc.0 && acc.1 {
+        STGM_READWRITE
+    } else {
+        return ret_i32(STG_E_ACCESSDENIED)
+    }
+    wr_statstg(out, 0u64, STGTY_STREAM, sz, 0u64, 0u64, 0u64, mode, GUID_ZERO)
+    ret_i32(S_OK)
+}
+
+pub fn cstm_clone(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    let .Some(e) = st.classic_streams.lookup(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let view = e
+    let .Some(sv) = st.ras_sources.lookup(view.source_id) else { return ret_i32(E_HANDLE) }
+    let src = sv
+    let at: u64 = if view.has_cursor {
+        view.cursor
+    } else {
+        match rsrc_position(mut st, src) { .Ok(p) => p, .Err(h) => return ret_i32(h) }
+    }
+    match alloc_classic_stream(mut st, view.source_id, true, at) {
+        .Ok(ptr) => { rsrc_add_ref(mut st, view.source_id); wr_u64(out, ptr); ret_i32(S_OK) }
+        .Err(h) => ret_i32(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `RasStaticsObj` (`IActivationFactory` @0 + `IRandomAccessStreamStatics` @8)
+// ---------------------------------------------------------------------------
+
+pub fn rstat_qi(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let p = a.arg(0u64); let out = a.arg(2u64)
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if p < off { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(a.arg(1u64)) else { return ret_i32(E_POINTER) }
+    let base = p - off
+    let .Some(refs) = st.ras_statics_refs.remove(base) else { return ret_i32(E_NOINTERFACE) }
+    let target: u64 = if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE || iid == IID_IAGILEOBJECT || iid == IID_IACTIVATIONFACTORY {
+        base
+    } else if iid == IID_IRANDOM_ACCESS_STREAM_STATICS {
+        base + 8u64
+    } else {
+        st.ras_statics_refs.insert(base, refs)
+        return ret_i32(E_NOINTERFACE)
+    }
+    st.ras_statics_refs.insert(base, wrapping_add_u32(refs, 1u32))
+    wr_u64(out, target)
+    ret_i32(S_OK)
+}
+
+pub fn rstat_add_ref(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(refs) = st.ras_statics_refs.remove(base) else { return 0u64 }
+    let r = wrapping_add_u32(refs, 1u32)
+    st.ras_statics_refs.insert(base, r)
+    ret_u32(r)
+}
+
+pub fn rstat_release(mut st: ShcoreExtState, a: Win64Args, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = a.arg(0u64)
+    if p < off { return 0u64 }
+    let base = p - off
+    let .Some(refs) = st.ras_statics_refs.remove(base) else { return 0u64 }
+    if refs > 1u32 {
+        let r = refs - 1u32
+        st.ras_statics_refs.insert(base, r)
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, base)
+    0u64
+}
+
+pub fn rstat_get_iids(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(write_inspectable_iids(mut st, [IID_IACTIVATIONFACTORY, IID_IRANDOM_ACCESS_STREAM_STATICS], a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn rstat_get_rcn(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out = a.arg(1u64)
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    match try ShcoreExtHost.create_hstring(RC_RAS) {
+        .Ok(h) => { wr_u64(out, h); ret_i32(S_OK) }
+        .Err(.Hr(hr)) => ret_i32(hr)
+    }
+}
+
+pub fn rstat_copy_common(
+    mut st: ShcoreExtState,
+    source: u64,
+    dest: u64,
+    spec: WinRtCopySpec,
+    out: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if !readable_com(source, 7u64) || !readable_com(dest, 8u64) { return ret_i32(E_INVALIDARG) }
+    let r = copy_winrt_streams_impl(mut st, source, dest, spec)
+    let op = match r {
+        .Ok(total) => create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U64_U64, true, S_OK, .U64(total))
+        .Err(h) => create_completed_async_op(mut st, IID_IASYNC_OP_PROG_U64_U64, true, h, .U64(0u64))
+    }
+    wr_u64(out, op)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Exported WinRT bridge entrypoints
+// ---------------------------------------------------------------------------
+
+priv fn wrap_classic_stream(
+    mut st: ShcoreExtState,
+    stream: u64,
+    face_off: u64,
+    read_only_file: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let sf = match stream_stat_fields(mut st, stream) {
+        .Ok(t) => t
+        .Err(h) => { let _ = com_release(mut st, stream); return .Err(h) }
+    }
+    let mode = sf.2 & 3u32
+    if mode > STGM_READWRITE { let _ = com_release(mut st, stream); return .Err(E_INVALIDARG) }
+    let src = RasSource {
+        stream_va: stream
+        is_winrt: false
+        classic_mode: mode
+        has_read_version: read_only_file
+        stamp_size: sf.0
+        stamp_mtime: sf.1
+        busy: false
+        refs: 1u32
+    }
+    if rsrc_position(mut st, src) is .Err(h) {
+        let _ = com_release(mut st, stream)
+        return .Err(h)
+    }
+    let sid = st.alloc_id()
+    st.ras_sources.insert(sid, src)
+    match alloc_random_stream(mut st, sid, false, 0u64, face_off) {
+        .Ok(ptr) => .Ok(ptr)
+        .Err(h) => { rsrc_release(mut st, sid); .Err(h) }
+    }
+}
+
+pub fn create_ras_over_stream_raw(
+    mut st: ShcoreExtState,
+    stream: u64,
+    options: i32,
+    riid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if out == 0u64 { return E_POINTER }
+    wr_u64(out, 0u64)
+    if stream == 0u64 { return E_POINTER }
+    let .Some(iid) = read_checked_guid(riid) else { return E_POINTER }
+    let .Some(foff) = ras_face_offset(iid) else { return E_NOINTERFACE }
+    let target: u64 = if options == 0i32 {
+        match try com_qi_guid(mut st, stream, IID_ISTREAM) { .Ok(p) => p, .Err(.Hr(h)) => return h }
+    } else if options == 1i32 {
+        let fac = match try com_qi_guid(mut st, stream, IID_DESTINATION_STREAM_FACTORY) { .Ok(p) => p, .Err(.Hr(h)) => return h }
+        let d = com_get_u64(mut st, fac, 3u64)
+        let _ = com_release(mut st, fac)
+        match d { .Ok(p) => if p == 0u64 { return E_UNEXPECTED } else { p }, .Err(h) => return h }
+    } else {
+        return E_INVALIDARG
+    }
+    match wrap_classic_stream(mut st, target, foff, false) {
+        .Ok(ptr) => { wr_u64(out, ptr); S_OK }
+        .Err(h) => h
+    }
+}
+
+pub fn create_ras_on_file_units(
+    mut st: ShcoreExtState,
+    units: [u16],
+    mode: u32,
+    riid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if out == 0u64 { return E_POINTER }
+    wr_u64(out, 0u64)
+    let .Some(iid) = read_checked_guid(riid) else { return E_POINTER }
+    let .Some(foff) = ras_face_offset(iid) else { return E_NOINTERFACE }
+    let access: u32 = if mode == 0u32 { STGM_READ } else if mode == 1u32 { STGM_READWRITE } else { return E_INVALIDARG }
+    if !is_qualified_path_units(units) { return E_INVALIDARG }
+    let slot = state_heap_alloc(mut st, 8u64, true)
+    if slot == 0u64 { return E_OUTOFMEMORY }
+    let hr = sh_create_stream_on_file_ex_units(mut st, units, access | STGM_SHARE_DENY_WRITE, 0u32, 0i32, 0u64, slot)
+    let fstm = rd_u64(slot)
+    state_heap_free(mut st, slot)
+    if hr < 0i32 { return hr }
+    if fstm == 0u64 { return E_UNEXPECTED }
+    match wrap_classic_stream(mut st, fstm, foff, mode == 0u32) {
+        .Ok(ptr) => { wr_u64(out, ptr); S_OK }
+        .Err(h) => h
+    }
+}
+
+pub fn create_random_access_stream_over_stream(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(create_ras_over_stream_raw(mut st, a.arg(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64)))
+}
+
+pub fn create_random_access_stream_on_file(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let path_va = a.arg(0u64); let out = a.arg(3u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if path_va == 0u64 { return ret_i32(E_POINTER) }
+    let units = read_wstr_raw(path_va, MAX_PATH_UNITS)
+    ret_i32(create_ras_on_file_units(mut st, units.view_of(), a.u32(1u64), a.arg(2u64), out))
+}
+
+pub fn create_stream_over_random_access_stream(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let stream = a.arg(0u64); let riid = a.arg(1u64); let out = a.arg(2u64)
+    if out == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if stream == 0u64 { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(riid) else { return ret_i32(E_POINTER) }
+    if iid != IID_IUNKNOWN && iid != IID_ISTREAM && iid != IID_ISEQUENTIALSTREAM {
+        return ret_i32(E_NOINTERFACE)
+    }
+    let ras = match try com_qi_guid(mut st, stream, IID_IRANDOM_ACCESS_STREAM) {
+        .Ok(p) => p
+        .Err(.Hr(h)) => return ret_i32(h)
+    }
+    let src = RasSource {
+        stream_va: ras, is_winrt: true, classic_mode: 0u32,
+        has_read_version: false, stamp_size: 0u64, stamp_mtime: 0u64, busy: false, refs: 1u32,
+    }
+    if rsrc_position(mut st, src) is .Err(h) {
+        let _ = com_release(mut st, ras)
+        return ret_i32(h)
+    }
+    let acc = match rsrc_access(mut st, src) {
+        .Ok(p) => p
+        .Err(h) => { let _ = com_release(mut st, ras); return ret_i32(h) }
+    }
+    if !acc.0 && !acc.1 {
+        let _ = com_release(mut st, ras)
+        return ret_i32(STG_E_ACCESSDENIED)
+    }
+    let sid = st.alloc_id()
+    st.ras_sources.insert(sid, src)
+    match alloc_classic_stream(mut st, sid, false, 0u64) {
+        .Ok(ptr) => { wr_u64(out, ptr); ret_i32(S_OK) }
+        .Err(h) => { rsrc_release(mut st, sid); ret_i32(h) }
+    }
+}
+
+pub fn dll_get_activation_factory(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let class_id = a.arg(0u64)
+    let out = a.arg(1u64)
+    if !accessible_bytes(out, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out, 0u64)
+    if class_id == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(name) = ShcoreExtHost.hstring_to_str(class_id) else { return ret_i32(E_INVALIDARG) }
+    if name.is_empty() { return ret_i32(E_INVALIDARG) }
+    if name != RC_RAS { return ret_i32(CLASS_E_CLASSNOTAVAILABLE) }
+    if !ensure_com_vtables(mut st) { return ret_i32(E_OUTOFMEMORY) }
+    let obj = alloc_com_obj2(mut st, st.vtables.rstat_fac, st.vtables.rstat_st)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.ras_statics_refs.insert(obj, 1u32)
+    wr_u64(out, obj)
+    ret_i32(S_OK)
+}

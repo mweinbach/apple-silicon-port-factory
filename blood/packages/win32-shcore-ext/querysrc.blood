@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shlwapi/assoc/source.rs and names.rs:
+// Adapted from ReactOS dll/win32/shlwapi/querysrc.cpp
+// (Copyright 2026 Katayama Hirofumi MZ). Interface versions, method order,
+// and access rights also follow QuerySourceCreateFromKeyEx (`shcore.dll` #127).
+
+/// `#127` `QuerySourceCreateFromKeyEx`, dual-interface `IQuerySource` +
+/// `IObjectWithRegistryKey` (Vista and XP layouts), and live `IEnumString`.
+namespace win32_shcore_ext
+
+priv const QS_STRING_LIMIT: u64 = 32768u64
+
+// ---------------------------------------------------------------------------
+// Ref-counted shared registry `HKEY` wrapper
+// ---------------------------------------------------------------------------
+
+priv fn skey_insert(mut st: ShcoreExtState, raw: u64) -> u64 {
+    let id = st.alloc_id()
+    st.shared_keys.insert(id, SharedKeyEntry { raw, refs: 1u32 })
+    id
+}
+
+priv fn skey_clone(mut st: ShcoreExtState, id: u64) {
+    let .Some(e) = st.shared_keys.remove(id) else { return }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    st.shared_keys.insert(id, e)
+}
+
+priv fn skey_raw(st: ShcoreExtState, id: u64) -> u64 {
+    match st.shared_keys.get_view(id) {
+        .Some(e) => e.raw
+        .None => 0u64
+    }
+}
+
+priv fn skey_release(mut st: ShcoreExtState, id: u64) needs { ShcoreExtHost } {
+    let .Some(e) = st.shared_keys.remove(id) else { return }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        st.shared_keys.insert(id, e)
+        return
+    }
+    if e.raw != 0u64 && !is_predefined_hkey(e.raw) {
+        let _ = ShcoreExtHost.reg_close_key(e.raw)
+    }
+}
+
+priv fn qs_valid_name(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    addr == 0u64 || read_checked_wide_z(addr, QS_STRING_LIMIT).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `IEnumString` over live registry key values or subkeys (7 slots)
+// ---------------------------------------------------------------------------
+
+priv fn enum_make(
+    mut st: ShcoreExtState,
+    key_id: u64,
+    values: bool,
+    cursor: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if !ensure_com_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj = alloc_com_obj(mut st, st.vtables.enum_str)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    skey_clone(mut st, key_id)
+    st.enum_strings.insert(obj, EnumStringEntry { key_id, values, cursor, refs: 1u32 })
+    wr_u64(out_va, obj)
+    S_OK
+}
+
+pub fn enum_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let iid_va = a.arg(1u64)
+    let out_va = a.arg(2u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    if iid != IID_IUNKNOWN && iid != IID_IENUMSTRING { return ret_i32(E_NOINTERFACE) }
+    let .Some(e) = st.enum_strings.remove(this) else { return ret_i32(E_NOINTERFACE) }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    st.enum_strings.insert(this, e)
+    wr_u64(out_va, this)
+    ret_i32(S_OK)
+}
+
+pub fn enum_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.enum_strings.remove(this) else { return 0u64 }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    let r = e.refs
+    st.enum_strings.insert(this, e)
+    ret_u32(r)
+}
+
+pub fn enum_release(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.enum_strings.remove(this) else { return 0u64 }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let r = e.refs
+        st.enum_strings.insert(this, e)
+        return ret_u32(r)
+    }
+    state_heap_free(mut st, this)
+    skey_release(mut st, e.key_id)
+    0u64
+}
+
+priv fn enum_take(
+    mut st: ShcoreExtState,
+    this: u64,
+) -> Result<Option<Vec<u16>>, i32> needs { ShcoreExtHost } {
+    let .Some(e) = st.enum_strings.remove(this) else { return .Err(E_HANDLE) }
+    let raw = skey_raw(st, e.key_id)
+    let res: Result<Option<Vec<u16>>, u32> = if e.values {
+        try {
+            let ev = ShcoreExtHost.reg_enum_value_w(raw, e.cursor)?
+            .Ok(.Some(move ev.name))
+        } catch {
+            Win32Error.Code(c) => .Err(c)
+        }
+    } else {
+        try {
+            let nm = ShcoreExtHost.reg_enum_key_w(raw, e.cursor)?
+            .Ok(.Some(move nm))
+        } catch {
+            Win32Error.Code(c) => .Err(c)
+        }
+    }
+    match res {
+        .Ok(opt) => {
+            if e.cursor < std.u32.MAX { e.cursor += 1u32 }
+            st.enum_strings.insert(this, e)
+            .Ok(move opt)
+        }
+        .Err(c) => {
+            st.enum_strings.insert(this, e)
+            if c == ERROR_NO_MORE_ITEMS { .Ok(.None) } else { .Err(win32_to_hr_fail_if_zero(c)) }
+        }
+    }
+}
+
+pub fn enum_next(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let count = a.u32(1u64)
+    let names_va = a.arg(2u64)
+    let fetched_va = a.arg(3u64)
+    if fetched_va != 0u64 {
+        if !accessible_bytes(fetched_va, 4u64, true) { return ret_i32(E_POINTER) }
+        wr_u32(fetched_va, 0u32)
+    }
+    if (fetched_va == 0u64 && count > 1u32) || names_va == 0u64 { return ret_i32(E_INVALIDARG) }
+    if count > 0u32 && !accessible_units(names_va, count.to_u64(), 8u64, true) {
+        return ret_i32(E_POINTER)
+    }
+    let n: u32 = 0u32
+    let hr: i32 = S_OK
+    while n < count {
+        match enum_take(mut st, this) {
+            .Ok(.Some(units)) => {
+                let dup = co_dup_w_units(mut st, units.view_of())
+                if dup == 0u64 {
+                    hr = E_OUTOFMEMORY
+                    break
+                }
+                wr_u64(names_va + n.to_u64() * 8u64, dup)
+                n += 1u32
+            }
+            .Ok(.None) => {
+                hr = S_FALSE
+                break
+            }
+            .Err(err_hr) => {
+                hr = err_hr
+                break
+            }
+        }
+    }
+    if hr < 0i32 {
+        for i in 0u32..n {
+            let slot = names_va + i.to_u64() * 8u64
+            free_co_task(mut st, rd_u64(slot))
+            wr_u64(slot, 0u64)
+        }
+    } else if fetched_va != 0u64 {
+        wr_u32(fetched_va, n)
+    }
+    ret_i32(hr)
+}
+
+pub fn enum_skip(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let count = a.u32(1u64)
+    for _ in 0u32..count {
+        match enum_take(mut st, this) {
+            .Ok(.Some(_)) => {}
+            .Ok(.None) => return ret_i32(S_FALSE)
+            .Err(hr) => return ret_i32(hr)
+        }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn enum_reset(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.enum_strings.remove(this) else { return ret_i32(E_HANDLE) }
+    e.cursor = 0u32
+    st.enum_strings.insert(this, e)
+    ret_i32(S_OK)
+}
+
+pub fn enum_clone(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let out_va = a.arg(1u64)
+    let .Some(e) = st.enum_strings.get_view(this) else { return ret_i32(E_HANDLE) }
+    let kid = e.key_id
+    let vals = e.values
+    let cur = e.cursor
+    ret_i32(enum_make(mut st, kid, vals, cur, out_va))
+}
+
+// ---------------------------------------------------------------------------
+// `IQuerySource` & `IObjectWithRegistryKey` (Vista & XP)
+// ---------------------------------------------------------------------------
+
+priv fn qsrc_qi_raw(
+    mut st: ShcoreExtState,
+    this: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if this == 0u64 { return E_POINTER }
+    let .Some(req) = read_checked_guid(iid_va) else { return E_POINTER }
+    let .Some(e) = st.query_sources.remove(this) else { return E_NOINTERFACE }
+    let q_iid = if e.old { IID_IQUERYSOURCE_XP } else { IID_IQUERYSOURCE_VISTA }
+    let r_iid = if e.old { IID_IOBJWITHREGKEY_XP } else { IID_IOBJWITHREGKEY_VISTA }
+    let ptr: u64 = if req == q_iid || req == IID_IUNKNOWN {
+        this
+    } else if req == r_iid {
+        this + 8u64
+    } else {
+        st.query_sources.insert(this, e)
+        return E_NOINTERFACE
+    }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    st.query_sources.insert(this, e)
+    wr_u64(out_va, ptr)
+    S_OK
+}
+
+priv fn qsrc_add_ref_raw(mut st: ShcoreExtState, this: u64) -> u32 {
+    let .Some(e) = st.query_sources.remove(this) else { return 0u32 }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    let r = e.refs
+    st.query_sources.insert(this, e)
+    r
+}
+
+priv fn qsrc_release_raw(
+    mut st: ShcoreExtState,
+    this: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.query_sources.remove(this) else { return 0u32 }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let r = e.refs
+        st.query_sources.insert(this, e)
+        return r
+    }
+    state_heap_free(mut st, this)
+    skey_release(mut st, e.key_id)
+    0u32
+}
+
+pub fn qsrc_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(qsrc_qi_raw(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn qsrc_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    ret_u32(qsrc_add_ref_raw(mut st, a.arg(0u64)))
+}
+
+pub fn qsrc_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_u32(qsrc_release_raw(mut st, a.arg(0u64)))
+}
+
+priv fn qsrc_read_value(
+    st: ShcoreExtState,
+    this: u64,
+    sub_va: u64,
+    name_va: u64,
+    direct: bool,
+) -> Result<RegValue, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !qs_valid_name(sub_va) || !qs_valid_name(name_va) { return .Err(E_INVALIDARG) }
+    let .Some(e) = st.query_sources.get_view(this) else { return .Err(E_HANDLE) }
+    let root = skey_raw(st, e.key_id)
+    let sub = read_opt_wstr(sub_va, QS_STRING_LIMIT)
+    let name = read_opt_wstr(name_va, QS_STRING_LIMIT)
+    if direct {
+        let opened: u64 = 0u64
+        let target = root
+        let has_sub = match sub {
+            .Some(s) => !s.is_empty()
+            .None => false
+        }
+        if has_sub {
+            match try ShcoreExtHost.reg_open_key_w(root, sub, KEY_READ) {
+                .Ok(k) => {
+                    opened = k
+                    target = k
+                }
+                .Err(_) => return .Err(E_FAIL)
+            }
+        }
+        try {
+            let rv = ShcoreExtHost.reg_query_value_w(target, name)?
+            if opened != 0u64 { let _ = ShcoreExtHost.reg_close_key(opened) }
+            .Ok(move rv)
+        } catch {
+            Win32Error.Code(c) => {
+                if opened != 0u64 { let _ = ShcoreExtHost.reg_close_key(opened) }
+                .Err(win32_to_hr_fail_if_zero(c))
+            }
+        }
+    } else {
+        match reg_fetch_value_w(root, sub, name, 0u32) {
+            .Ok(rv) => .Ok(move rv)
+            .Err(c) => .Err(win32_to_hr_fail_if_zero(c))
+        }
+    }
+}
+
+pub fn qsrc_enum_values(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.query_sources.get_view(this) else { return ret_i32(E_HANDLE) }
+    ret_i32(enum_make(mut st, e.key_id, true, 0u32, a.arg(1u64)))
+}
+
+pub fn qsrc_enum_sources(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.query_sources.get_view(this) else { return ret_i32(E_HANDLE) }
+    ret_i32(enum_make(mut st, e.key_id, false, 0u32, a.arg(1u64)))
+}
+
+priv fn qsrc_query_string_raw(
+    mut st: ShcoreExtState,
+    this: u64,
+    sub_va: u64,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    let rv = match qsrc_read_value(st, this, sub_va, name_va, false) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    if rv.ty != REG_SZ || (rv.data.len() & 1u64) != 0u64 { return HR_DATATYPE_MISMATCH }
+    let units = le_bytes_to_wunits(rv.data.view_of())
+    let count: u64 = 0u64
+    while count < units.len() && units[count] != 0u16 {
+        count += 1u64
+    }
+    let name_empty = name_va == 0u64 || rd_u16(name_va) == 0u16
+    if count == 0u64 && name_empty { return HR_FILE_NOT_FOUND }
+    let dup = co_dup_w_units(mut st, units.view_of()[0u64..count])
+    if dup == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(out_va, dup)
+    S_OK
+}
+
+pub fn qsrc_query_string(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(qsrc_query_string_raw(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))
+}
+
+pub fn qsrc_query_dword(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let out_va = a.arg(3u64)
+    if !accessible_bytes(out_va, 4u64, true) { return ret_i32(E_POINTER) }
+    match qsrc_read_value(st, a.arg(0u64), a.arg(1u64), a.arg(2u64), false) {
+        .Ok(rv) => {
+            if rv.ty == REG_DWORD && rv.data.len() == 4u64 {
+                wr_u32(out_va, le_u32(rv.data.view_of(), 0u64))
+                ret_i32(S_OK)
+            } else {
+                ret_i32(HR_DATATYPE_MISMATCH)
+            }
+        }
+        .Err(hr) => ret_i32(hr)
+    }
+}
+
+pub fn qsrc_query_guid(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let sub_va = a.arg(1u64)
+    let name_va = a.arg(2u64)
+    let out_va = a.arg(3u64)
+    if !accessible_bytes(out_va, 16u64, true) { return ret_i32(E_INVALIDARG) }
+    let slot = state_heap_alloc(mut st, 8u64, true)
+    if slot == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let hr = qsrc_query_string_raw(mut st, this, sub_va, name_va, slot)
+    let str_va = rd_u64(slot)
+    state_heap_free(mut st, slot)
+    if hr < 0i32 { return ret_i32(hr) }
+    let units = read_wstr_raw(str_va, 64u64)
+    free_co_task(mut st, str_va)
+    let .Some(g) = parse_guid_units(units.view_of()) else { return ret_i32(HR_DATATYPE_MISMATCH) }
+    wr_guid(out_va, g)
+    ret_i32(S_OK)
+}
+
+pub fn qsrc_exists(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let sub_va = a.arg(1u64)
+    let name_va = a.arg(2u64)
+    if !qs_valid_name(sub_va) || !qs_valid_name(name_va) { return ret_i32(E_INVALIDARG) }
+    let .Some(e) = st.query_sources.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let root = skey_raw(st, e.key_id)
+    match reg_fetch_value_w(root, read_opt_wstr(sub_va, QS_STRING_LIMIT), read_opt_wstr(name_va, QS_STRING_LIMIT), 0u32) {
+        .Ok(_) => ret_i32(S_OK)
+        .Err(c) => ret_i32(win32_to_hr_fail_if_zero(c))
+    }
+}
+
+pub fn qsrc_direct(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let sub_va = a.arg(1u64)
+    let name_va = a.arg(2u64)
+    let out_va = a.arg(3u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let rv = match qsrc_read_value(st, this, sub_va, name_va, true) {
+        .Ok(v) => move v
+        .Err(hr) => return ret_i32(hr)
+    }
+    let total = rv.data.len() + 8u64
+    let alloc_sz = if total < 12u64 { 12u64 } else { total }
+    let blob = alloc_co_task(mut st, alloc_sz)
+    if blob == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    wr_u32(blob, rv.ty)
+    wr_u32(blob + 4u64, low_u32(rv.data.len()))
+    wr_bytes(blob + 8u64, rv.data.view_of())
+    wr_u64(out_va, blob)
+    ret_i32(S_OK)
+}
+
+pub fn qsrc_set_value(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let sub_va = a.arg(1u64)
+    let name_va = a.arg(2u64)
+    let kind = a.u32(3u64)
+    let count = a.u32(4u64)
+    let data_va = a.arg(5u64)
+    if !qs_valid_name(sub_va) || !qs_valid_name(name_va) { return ret_i32(E_INVALIDARG) }
+    if count != 0u32 && !accessible_bytes(data_va, count.to_u64(), false) { return ret_i32(E_POINTER) }
+    let .Some(e) = st.query_sources.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let root = skey_raw(st, e.key_id)
+    let data: Vec<u8> = if count == 0u32 { [] } else { rd_bytes(data_va, count.to_u64()) }
+    let rc = ShcoreExtHost.reg_set_key_value_w(
+        root,
+        read_opt_wstr(sub_va, QS_STRING_LIMIT),
+        read_opt_wstr(name_va, QS_STRING_LIMIT),
+        kind,
+        data.view_of(),
+    )
+    ret_i32(if rc == ERROR_SUCCESS { S_OK } else { win32_to_hr_fail_if_zero(rc) })
+}
+
+priv fn qsrc_create_with_access(
+    mut st: ShcoreExtState,
+    root: u64,
+    sub_va: u64,
+    create_sub: i32,
+    desired_access: u32,
+    iid: Guid,
+    out_va: u64,
+    old: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if !qs_valid_name(sub_va) || (create_sub != 0i32 && sub_va == 0u64) { return E_INVALIDARG }
+    let access = if desired_access != 0u32 {
+        desired_access
+    } else if old {
+        MAXIMUM_ALLOWED
+    } else {
+        KEY_READ
+    }
+    let sub = read_opt_wstr(sub_va, QS_STRING_LIMIT)
+    let key = if create_sub != 0i32 {
+        match try ShcoreExtHost.reg_create_key_w(root, sub, access, true) {
+            .Ok(k) => k
+            .Err(.Code(c)) => return win32_to_hr_fail_if_zero(c)
+        }
+    } else {
+        match try ShcoreExtHost.reg_open_key_w(root, sub, access) {
+            .Ok(k) => k
+            .Err(.Code(c)) => return win32_to_hr_fail_if_zero(c)
+        }
+    }
+    if !ensure_com_vtables(mut st) {
+        let _ = ShcoreExtHost.reg_close_key(key)
+        return E_OUTOFMEMORY
+    }
+    let vt0 = if old { st.vtables.qsrc_xp } else { st.vtables.qsrc_vista }
+    let vt1 = if old { st.vtables.qreg_xp } else { st.vtables.qreg_vista }
+    let obj = alloc_com_obj2(mut st, vt0, vt1)
+    if obj == 0u64 {
+        let _ = ShcoreExtHost.reg_close_key(key)
+        return E_OUTOFMEMORY
+    }
+    let kid = skey_insert(mut st, key)
+    st.query_sources.insert(obj, QuerySourceEntry { key_id: kid, old, refs: 1u32 })
+    let scratch = state_heap_alloc(mut st, 16u64, false)
+    if scratch == 0u64 {
+        let _ = qsrc_release_raw(mut st, obj)
+        return E_OUTOFMEMORY
+    }
+    wr_guid(scratch, iid)
+    let hr = qsrc_qi_raw(mut st, obj, scratch, out_va)
+    state_heap_free(mut st, scratch)
+    let _ = qsrc_release_raw(mut st, obj)
+    hr
+}
+
+pub fn qsrc_open_vista(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.query_sources.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let root = skey_raw(st, e.key_id)
+    ret_i32(qsrc_create_with_access(mut st, root, a.arg(1u64), 1i32, 0u32, IID_IQUERYSOURCE_VISTA, a.arg(2u64), false))
+}
+
+pub fn qsrc_open_xp(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.query_sources.get_view(a.arg(0u64)) else { return ret_i32(E_HANDLE) }
+    let root = skey_raw(st, e.key_id)
+    ret_i32(qsrc_create_with_access(mut st, root, a.arg(1u64), a.i32(2u64), 0u32, IID_IQUERYSOURCE_XP, a.arg(3u64), true))
+}
+
+// `IObjectWithRegistryKey` (`this` = primary + 8)
+pub fn qreg_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let face = a.arg(0u64)
+    if face < 8u64 { return ret_i32(E_POINTER) }
+    ret_i32(qsrc_qi_raw(mut st, face - 8u64, a.arg(1u64), a.arg(2u64)))
+}
+
+pub fn qreg_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let face = a.arg(0u64)
+    if face < 8u64 { return 0u64 }
+    ret_u32(qsrc_add_ref_raw(mut st, face - 8u64))
+}
+
+pub fn qreg_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let face = a.arg(0u64)
+    if face < 8u64 { return 0u64 }
+    ret_u32(qsrc_release_raw(mut st, face - 8u64))
+}
+
+pub fn qreg_set_key() -> u64 { ret_i32(E_UNEXPECTED) }
+
+priv fn qreg_get_key_raw(
+    st: ShcoreExtState,
+    face: u64,
+    access: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if face < 8u64 { return E_POINTER }
+    let .Some(e) = st.query_sources.get_view(face - 8u64) else { return E_HANDLE }
+    let raw = skey_raw(st, e.key_id)
+    match try ShcoreExtHost.reg_open_key_w(raw, .None, access) {
+        .Ok(h) => {
+            wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(.Code(c)) => win32_to_hr_fail_if_zero(c)
+    }
+}
+
+pub fn qreg_get_key_vista(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(qreg_get_key_raw(st, a.arg(0u64), a.u32(1u64), a.arg(2u64)))
+}
+
+pub fn qreg_get_key_xp(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(qreg_get_key_raw(st, a.arg(0u64), MAXIMUM_ALLOWED, a.arg(1u64)))
+}
+
+/// `#127` `QuerySourceCreateFromKeyEx`.
+pub fn query_source_create_from_key_ex(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let root = a.arg(0u64)
+    let sub_va = a.arg(1u64)
+    let create_sub = a.i32(2u64)
+    let access = a.u32(3u64)
+    let iid_va = a.arg(4u64)
+    let out_va = a.arg(5u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    let os = ShcoreExtHost.get_os_version()
+    let old = os.major < 6u32
+    ret_i32(qsrc_create_with_access(mut st, root, sub_va, create_sub, access, iid, out_va, old))
+}

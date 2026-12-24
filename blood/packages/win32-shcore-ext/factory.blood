@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/factory137.rs:
+// SHCore COM class factory (`DllGetClassObject`), `#189 SHCreateOplockProvider`,
+// and `#227 RegisterScaleChangeSink`.
+
+/// `DllGetClassObject`, `IClassFactory` for `CLSID_OplockProvider`,
+/// `#189` `SHCreateOplockProvider` (`IOplockProvider` + RH oplock lease
+/// conflict hooks), and `#227` `RegisterScaleChangeSink` (device-scoped sinks).
+namespace win32_shcore_ext
+
+priv const MAX_LIVE_FACTORIES: u64 = 4096u64
+priv const MAX_LIVE_PROVIDERS: u64 = 4096u64
+priv const MAX_ACTIVE_OPLOCKS: u64 = 4096u64
+priv const MAX_DEVICE_SINKS: u64 = 1024u64
+priv const REQUEST_OPLOCK_OPEN_REPARSE_POINT: u32 = 1u32
+
+priv const PHASE_IDLE: u8 = 0u8
+priv const PHASE_REQUESTING: u8 = 1u8
+priv const PHASE_ACTIVE: u8 = 2u8
+priv const PHASE_BROKEN: u8 = 3u8
+priv const PHASE_RELINQUISHED: u8 = 4u8
+
+priv const SINK_COOKIE_HIGH_BIT: u32 = 0x8000_0000u32
+
+// ---------------------------------------------------------------------------
+// Oplock conflict detection & host break hook
+// ---------------------------------------------------------------------------
+
+priv fn is_mutating_access(access: u32) -> bool {
+    let mask = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA
+        | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE_ACCESS | WRITE_DAC | WRITE_OWNER
+    (access & mask) != 0u32
+}
+
+priv fn is_data_read_access(access: u32) -> bool {
+    let mask = GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL | FILE_READ_DATA | FILE_EXECUTE
+    (access & mask) != 0u32
+}
+
+priv fn conflicts_with_rh_oplock(access: u32, share: u32) -> bool {
+    is_mutating_access(access) || (is_data_read_access(access) && (share & FILE_SHARE_READ) == 0u32)
+}
+
+pub fn has_conflicting_oplock(
+    st: ShcoreExtState,
+    dev: u64,
+    ino: u64,
+    has_parent: bool,
+    parent_dev: u64,
+    parent_ino: u64,
+    access: u32,
+    share: u32,
+) -> bool {
+    if st.oplock_leases.is_empty() { return false }
+    let file_c = conflicts_with_rh_oplock(access, share)
+    let dir_c = has_parent && is_mutating_access(access)
+    if !file_c && !dir_c { return false }
+    for l in st.oplock_leases.view_of() {
+        if file_c && l.dev == dev && l.ino == ino { return true }
+        if dir_c && l.has_watch_dir && l.watch_dev == parent_dev && l.watch_ino == parent_ino {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unregister_lease(mut st: ShcoreExtState, lease_id: u64) {
+    if lease_id == 0u64 { return }
+    let kept: Vec<ActiveOplockLease> = []
+    for l in st.oplock_leases.view_of() {
+        if l.lease_id != lease_id { kept.push(l) }
+    }
+    st.oplock_leases = move kept
+}
+
+priv fn release_validated_weak(
+    mut st: ShcoreExtState,
+    obj: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if obj == 0u64 { return }
+    if validated_com_method_or_self(st, obj, 2u64) is .Some(rel_fn) {
+        let _ = invoke_fn(mut st, rel_fn, [obj])
+    }
+}
+
+pub fn notify_guest_file_conflict(
+    mut st: ShcoreExtState,
+    dev: u64,
+    ino: u64,
+    has_parent: bool,
+    parent_dev: u64,
+    parent_ino: u64,
+    access: u32,
+    share: u32,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if st.oplock_leases.is_empty() { return }
+    let file_c = conflicts_with_rh_oplock(access, share)
+    let dir_c = has_parent && is_mutating_access(access)
+    if !file_c && !dir_c { return }
+    let kept: Vec<ActiveOplockLease> = []
+    let matched: Vec<ActiveOplockLease> = []
+    for l in st.oplock_leases.view_of() {
+        let hit = (file_c && l.dev == dev && l.ino == ino)
+            || (dir_c && l.has_watch_dir && l.watch_dev == parent_dev && l.watch_ino == parent_ino)
+        if hit { matched.push(l) } else { kept.push(l) }
+    }
+    st.oplock_leases = move kept
+    let holds: Vec<u64> = []
+    let events: Vec<u64> = []
+    let cbs: Vec<u64> = []
+    for l in matched.view_of() {
+        if st.oplock_providers.remove(l.provider_va) is .Some(e) {
+            if e.phase == PHASE_ACTIVE && e.lease_id == l.lease_id {
+                if e.hold_token != 0u64 { holds.push(e.hold_token) }
+                if e.event_handle != 0u64 { events.push(e.event_handle) }
+                if e.weak_cb != 0u64 { cbs.push(e.weak_cb) }
+                st.oplock_providers.insert(l.provider_va, OplockProviderEntry {
+                    phase: PHASE_BROKEN
+                    retired: e.retired
+                    lease_id: 0u64
+                    hold_token: 0u64
+                    event_handle: e.event_handle
+                    weak_cb: 0u64
+                    ftm_va: e.ftm_va
+                    refs: e.refs
+                })
+            } else {
+                st.oplock_providers.insert(l.provider_va, e)
+            }
+        }
+    }
+    for h in holds.view_of() { ShcoreExtHost.oplock_release_hold(h) }
+    for ev in events.view_of() { let _ = ShcoreExtHost.set_event(ev) }
+    for cb in cbs.view_of() { release_validated_weak(mut st, cb) }
+}
+
+// ---------------------------------------------------------------------------
+// `COplockProvider` (`IOplockProvider`, 9 slots)
+// ---------------------------------------------------------------------------
+
+priv fn opl_qi_raw(
+    mut st: ShcoreExtState,
+    this: u64,
+    iid: Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    let .Some(e) = st.oplock_providers.get_view(this) else { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IOPLOCK_PROVIDER {
+        let .Some(em) = st.oplock_providers.remove(this) else { return E_INVALIDARG }
+        let next_refs = if em.refs < std.u32.MAX { em.refs + 1u32 } else { em.refs }
+        st.oplock_providers.insert(this, OplockProviderEntry {
+            phase: em.phase, retired: em.retired, lease_id: em.lease_id,
+            hold_token: em.hold_token, event_handle: em.event_handle,
+            weak_cb: em.weak_cb, ftm_va: em.ftm_va, refs: next_refs,
+        })
+        wr_u64(out_va, this)
+        return S_OK
+    }
+    if iid == IID_IMARSHAL || iid == IID_IAGILEOBJECT {
+        let ftm = e.ftm_va
+        if ftm == 0u64 {
+            match try ShcoreExtHost.co_create_ftm(this) {
+                .Ok(created) => {
+                    if created == 0u64 { return E_OUTOFMEMORY }
+                    ftm = created
+                    if st.oplock_providers.remove(this) is .Some(em) {
+                        if em.ftm_va != 0u64 {
+                            let existing = em.ftm_va
+                            st.oplock_providers.insert(this, em)
+                            let _ = com_release(mut st, created)
+                            ftm = existing
+                        } else if em.retired {
+                            st.oplock_providers.insert(this, em)
+                            let _ = com_release(mut st, created)
+                            return E_INVALIDARG
+                        } else {
+                            st.oplock_providers.insert(this, OplockProviderEntry {
+                                phase: em.phase, retired: em.retired, lease_id: em.lease_id,
+                                hold_token: em.hold_token, event_handle: em.event_handle,
+                                weak_cb: em.weak_cb, ftm_va: created, refs: em.refs,
+                            })
+                        }
+                    } else {
+                        let _ = com_release(mut st, created)
+                        return E_INVALIDARG
+                    }
+                }
+                .Err(.Hr(h)) => return h
+            }
+        }
+        match try com_qi_guid(mut st, ftm, iid) {
+            .Ok(iface) => {
+                wr_u64(out_va, iface)
+                return S_OK
+            }
+            .Err(.Hr(h)) => return h
+        }
+    }
+    E_NOINTERFACE
+}
+
+pub fn opl_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let iid_va = a.arg(1u64)
+    let out_va = a.arg(2u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if !st.oplock_providers.contains(this) { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    ret_i32(opl_qi_raw(mut st, this, iid, out_va))
+}
+
+pub fn opl_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.oplock_providers.remove(this) else { return 0u64 }
+    let r = if e.refs < std.u32.MAX { e.refs + 1u32 } else { e.refs }
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: e.phase, retired: e.retired, lease_id: e.lease_id,
+        hold_token: e.hold_token, event_handle: e.event_handle,
+        weak_cb: e.weak_cb, ftm_va: e.ftm_va, refs: r,
+    })
+    ret_u32(r)
+}
+
+priv fn opl_release_raw(
+    mut st: ShcoreExtState,
+    this: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.oplock_providers.remove(this) else { return 0u32 }
+    if e.refs > 1u32 {
+        let r = e.refs - 1u32
+        st.oplock_providers.insert(this, OplockProviderEntry {
+            phase: e.phase, retired: e.retired, lease_id: e.lease_id,
+            hold_token: e.hold_token, event_handle: e.event_handle,
+            weak_cb: e.weak_cb, ftm_va: e.ftm_va, refs: r,
+        })
+        return r
+    }
+    unregister_lease(mut st, e.lease_id)
+    if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
+    if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
+    if e.weak_cb != 0u64 { release_validated_weak(mut st, e.weak_cb) }
+    if e.ftm_va != 0u64 { let _ = com_release(mut st, e.ftm_va) }
+    state_heap_free(mut st, this)
+    0u32
+}
+
+pub fn opl_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_u32(opl_release_raw(mut st, a.arg(0u64)))
+}
+
+pub fn opl_can_produce(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !st.oplock_providers.contains(a.arg(0u64)) { return ret_i32(E_INVALIDARG) }
+    let path_va = a.arg(1u64)
+    if path_va == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(units) = read_checked_wide_z(path_va, 32768u64) else { return ret_i32(E_POINTER) }
+    if path_is_network_units(units.view_of()) || path_get_drive_number_units(units.view_of()) < 0i32 {
+        return ret_i32(E_INVALIDARG)
+    }
+    ret_i32(S_OK)
+}
+
+priv fn opl_begin(mut st: ShcoreExtState, this: u64) -> bool {
+    let .Some(e) = st.oplock_providers.remove(this) else { return false }
+    if e.phase != PHASE_IDLE {
+        st.oplock_providers.insert(this, e)
+        return false
+    }
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: PHASE_REQUESTING, retired: e.retired, lease_id: e.lease_id,
+        hold_token: e.hold_token, event_handle: e.event_handle,
+        weak_cb: e.weak_cb, ftm_va: e.ftm_va, refs: e.refs,
+    })
+    true
+}
+
+priv fn opl_abort(mut st: ShcoreExtState, this: u64) {
+    let .Some(e) = st.oplock_providers.remove(this) else { return }
+    let next_phase = if e.phase == PHASE_REQUESTING { PHASE_IDLE } else { e.phase }
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: next_phase, retired: e.retired, lease_id: e.lease_id,
+        hold_token: e.hold_token, event_handle: e.event_handle,
+        weak_cb: e.weak_cb, ftm_va: e.ftm_va, refs: e.refs,
+    })
+}
+
+priv fn acquire_weak_cb(
+    mut st: ShcoreExtState,
+    callback: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if callback == 0u64 { return .Ok(0u64) }
+    if !valid_com_vtable_or_self(st, callback, 3u64) { return .Err(E_POINTER) }
+    let .Some(qi_fn) = validated_com_method_or_self(st, callback, 0u64) else { return .Err(E_POINTER) }
+    let scratch = state_heap_alloc(mut st, 32u64, true)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(scratch, IID_IWEAKREFERENCESOURCE)
+    let ws_out = scratch + 16u64
+    let wr_out = scratch + 24u64
+    let hr_qi = match invoke_fn(mut st, qi_fn, [callback, scratch, ws_out]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let weak_src = rd_u64(ws_out)
+    if hr_qi < 0i32 || weak_src == 0u64 {
+        state_heap_free(mut st, scratch)
+        return .Err(if hr_qi < 0i32 { hr_qi } else { E_NOINTERFACE })
+    }
+    if !valid_com_vtable_or_self(st, weak_src, 4u64) {
+        release_validated_weak(mut st, weak_src)
+        state_heap_free(mut st, scratch)
+        return .Err(E_POINTER)
+    }
+    let .Some(gw_fn) = validated_com_method_or_self(st, weak_src, 3u64) else {
+        release_validated_weak(mut st, weak_src)
+        state_heap_free(mut st, scratch)
+        return .Err(E_POINTER)
+    }
+    let hr_w = match invoke_fn(mut st, gw_fn, [weak_src, wr_out]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let weak_ref = rd_u64(wr_out)
+    state_heap_free(mut st, scratch)
+    release_validated_weak(mut st, weak_src)
+    if hr_w < 0i32 || weak_ref == 0u64 {
+        return .Err(if hr_w < 0i32 { hr_w } else { E_FAIL })
+    }
+    if !valid_com_vtable_or_self(st, weak_ref, 3u64) {
+        release_validated_weak(mut st, weak_ref)
+        return .Err(E_POINTER)
+    }
+    .Ok(weak_ref)
+}
+
+priv fn opl_commit(
+    mut st: ShcoreExtState,
+    this: u64,
+    hold: OplockHoldInfo,
+    callback: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let weak_cb = match acquire_weak_cb(mut st, callback) {
+        .Ok(w) => w
+        .Err(hr) => {
+            ShcoreExtHost.oplock_release_hold(hold.hold_token)
+            opl_abort(mut st, this)
+            return hr
+        }
+    }
+    let ev = ShcoreExtHost.create_event(true, false)
+    if ev == 0u64 {
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        release_validated_weak(mut st, weak_cb)
+        opl_abort(mut st, this)
+        return E_OUTOFMEMORY
+    }
+    let .Some(e) = st.oplock_providers.remove(this) else {
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        release_validated_weak(mut st, weak_cb)
+        return HRESULT_ERROR_INVALID_STATE
+    }
+    if e.phase != PHASE_REQUESTING {
+        st.oplock_providers.insert(this, e)
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        release_validated_weak(mut st, weak_cb)
+        return HRESULT_ERROR_INVALID_STATE
+    }
+    let probe = ShcoreExtHost.oplock_probe_no_conflict(hold.hold_token)
+    if probe < 0i32 || st.oplock_leases.len() >= MAX_ACTIVE_OPLOCKS {
+        st.oplock_providers.insert(this, OplockProviderEntry {
+            phase: PHASE_IDLE, retired: e.retired, lease_id: 0u64,
+            hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,
+        })
+        let _ = ShcoreExtHost.close_handle(ev)
+        ShcoreExtHost.oplock_release_hold(hold.hold_token)
+        release_validated_weak(mut st, weak_cb)
+        return if probe < 0i32 { probe } else { E_OUTOFMEMORY }
+    }
+    let lid = st.alloc_id()
+    st.oplock_leases.push(ActiveOplockLease {
+        lease_id: lid
+        dev: hold.dev
+        ino: hold.ino
+        has_watch_dir: hold.has_watch_dir
+        watch_dev: hold.watch_dev
+        watch_ino: hold.watch_ino
+        provider_va: this
+    })
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: PHASE_ACTIVE, retired: e.retired, lease_id: lid,
+        hold_token: hold.hold_token, event_handle: ev, weak_cb, ftm_va: e.ftm_va, refs: e.refs,
+    })
+    S_OK
+}
+
+pub fn opl_request(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let path_va = a.arg(1u64)
+    let option = a.u32(2u64)
+    let cb = a.arg(3u64)
+    if !st.oplock_providers.contains(this) { return ret_i32(E_INVALIDARG) }
+    if !opl_begin(mut st, this) { return ret_i32(HRESULT_ERROR_INVALID_STATE) }
+    if path_va == 0u64 {
+        opl_abort(mut st, this)
+        return ret_i32(S_FALSE)
+    }
+    let .Some(units) = read_checked_wide_z(path_va, 32768u64) else {
+        opl_abort(mut st, this)
+        return ret_i32(E_POINTER)
+    }
+    if path_is_network_units(units.view_of()) {
+        opl_abort(mut st, this)
+        return ret_i32(S_FALSE)
+    }
+    let drv = path_get_drive_number_units(units.view_of())
+    if drv < 0i32 {
+        opl_abort(mut st, this)
+        return ret_i32(S_FALSE)
+    }
+    let dtype = ShcoreExtHost.get_drive_type(drv)
+    if dtype != DRIVE_REMOVABLE && dtype != DRIVE_FIXED {
+        opl_abort(mut st, this)
+        return ret_i32(S_FALSE)
+    }
+    let path_str = wunits_to_str_lossy(units.view_of())
+    let hold = match try ShcoreExtHost.oplock_open_path(path_str, option == REQUEST_OPLOCK_OPEN_REPARSE_POINT) {
+        .Ok(h) => h
+        .Err(.Hr(hr)) => {
+            opl_abort(mut st, this)
+            return ret_i32(hr)
+        }
+    }
+    ret_i32(opl_commit(mut st, this, hold, cb))
+}
+
+priv fn opl_request_handle_common(
+    mut st: ShcoreExtState,
+    this: u64,
+    h_file: u64,
+    cb: u64,
+    with_folder: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !st.oplock_providers.contains(this) { return E_INVALIDARG }
+    if !opl_begin(mut st, this) { return HRESULT_ERROR_INVALID_STATE }
+    if h_file == 0u64 || h_file == INVALID_HANDLE_VALUE {
+        opl_abort(mut st, this)
+        return HRESULT_ERROR_INVALID_HANDLE
+    }
+    let hold = match try ShcoreExtHost.oplock_open_handle(h_file, with_folder) {
+        .Ok(h) => h
+        .Err(.Hr(hr)) => {
+            opl_abort(mut st, this)
+            return hr
+        }
+    }
+    opl_commit(mut st, this, hold, cb)
+}
+
+pub fn opl_request_on_handle(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(opl_request_handle_common(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), false))
+}
+
+pub fn opl_request_without_activity(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(opl_request_handle_common(mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), true))
+}
+
+pub fn opl_get_duplicate_handle(
+    st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let out_va = a.arg(1u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    let .Some(e) = st.oplock_providers.get_view(this) else { return ret_i32(E_INVALIDARG) }
+    if e.phase != PHASE_ACTIVE && e.phase != PHASE_BROKEN { return ret_i32(HRESULT_ERROR_INVALID_STATE) }
+    if e.event_handle == 0u64 { return ret_i32(HRESULT_ERROR_INVALID_HANDLE_STATE) }
+    wr_u64(out_va, 0u64)
+    match try ShcoreExtHost.duplicate_handle(e.event_handle, true) {
+        .Ok(dup) => {
+            wr_u64(out_va, dup)
+            ret_i32(S_OK)
+        }
+        .Err(.Code(c)) => ret_i32(win32_to_hr_fail_if_zero(c))
+    }
+}
+
+pub fn opl_relinquish(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.oplock_providers.remove(this) else { return ret_i32(E_INVALIDARG) }
+    if e.phase == PHASE_REQUESTING {
+        st.oplock_providers.insert(this, e)
+        return ret_i32(HRESULT_ERROR_INVALID_STATE)
+    }
+    if e.phase == PHASE_IDLE || e.phase == PHASE_RELINQUISHED {
+        st.oplock_providers.insert(this, e)
+        return ret_i32(S_OK)
+    }
+    unregister_lease(mut st, e.lease_id)
+    st.oplock_providers.insert(this, OplockProviderEntry {
+        phase: PHASE_RELINQUISHED, retired: e.retired, lease_id: 0u64,
+        hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,
+    })
+    if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
+    if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
+    if e.weak_cb != 0u64 { release_validated_weak(mut st, e.weak_cb) }
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `IClassFactory`, `DllGetClassObject`, `#189` `SHCreateOplockProvider`
+// ---------------------------------------------------------------------------
+
+pub fn cf_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let iid_va = a.arg(1u64)
+    let out_va = a.arg(2u64)
+    if !accessible_bytes(out_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    if this == 0u64 { return ret_i32(E_INVALIDARG) }
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    let .Some(refs) = st.factories.remove(this) else { return ret_i32(E_INVALIDARG) }
+    if iid == IID_IUNKNOWN || iid == IID_ICLASSFACTORY {
+        let nr = if refs < std.u32.MAX { refs + 1u32 } else { refs }
+        st.factories.insert(this, nr)
+        wr_u64(out_va, this)
+        ret_i32(S_OK)
+    } else {
+        st.factories.insert(this, refs)
+        ret_i32(E_NOINTERFACE)
+    }
+}
+
+pub fn cf_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(refs) = st.factories.remove(this) else { return 0u64 }
+    let nr = if refs < std.u32.MAX { refs + 1u32 } else { refs }
+    st.factories.insert(this, nr)
+    ret_u32(nr)
+}
+
+pub fn cf_release(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(refs) = st.factories.remove(this) else { return 0u64 }
+    if refs > 1u32 {
+        let nr = refs - 1u32
+        st.factories.insert(this, nr)
+        return ret_u32(nr)
+    }
+    state_heap_free(mut st, this)
+    0u64
+}
+
+pub fn sh_create_oplock_provider_raw(
+    mut st: ShcoreExtState,
+    iid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if !accessible_bytes(ppv_va, 8u64, true) { return E_POINTER }
+    wr_u64(ppv_va, 0u64)
+    let .Some(iid) = read_checked_guid(iid_va) else { return E_POINTER }
+    if st.oplock_providers.len() >= MAX_LIVE_PROVIDERS || !ensure_com_vtables(mut st) {
+        return E_OUTOFMEMORY
+    }
+    let obj = alloc_com_obj(mut st, st.vtables.opl)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    st.oplock_providers.insert(obj, OplockProviderEntry {
+        phase: PHASE_IDLE, retired: false, lease_id: 0u64,
+        hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: 0u64, refs: 1u32,
+    })
+    let hr = opl_qi_raw(mut st, obj, iid, ppv_va)
+    let _ = opl_release_raw(mut st, obj)
+    hr
+}
+
+pub fn cf_create_instance(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let outer = a.arg(1u64)
+    let iid_va = a.arg(2u64)
+    let ppv_va = a.arg(3u64)
+    if !accessible_bytes(ppv_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv_va, 0u64)
+    if !st.factories.contains(this) { return ret_i32(E_INVALIDARG) }
+    if outer != 0u64 { return ret_i32(CLASS_E_NOAGGREGATION) }
+    ret_i32(sh_create_oplock_provider_raw(mut st, iid_va, ppv_va))
+}
+
+pub fn cf_lock_server(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !st.factories.contains(a.arg(0u64)) { return ret_i32(E_INVALIDARG) }
+    if a.i32(1u64) != 0i32 {
+        if st.server_locks < std.u32.MAX { st.server_locks += 1u32 }
+    } else if st.server_locks > 0u32 {
+        st.server_locks -= 1u32
+    }
+    ret_i32(S_OK)
+}
+
+pub fn dll_get_class_object(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let clsid_va = a.arg(0u64)
+    let iid_va = a.arg(1u64)
+    let ppv_va = a.arg(2u64)
+    if !accessible_bytes(ppv_va, 8u64, true) { return ret_i32(E_POINTER) }
+    wr_u64(ppv_va, 0u64)
+    let .Some(clsid) = read_checked_guid(clsid_va) else { return ret_i32(E_POINTER) }
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    if clsid != CLSID_OPLOCK_PROVIDER { return ret_i32(CLASS_E_CLASSNOTAVAILABLE) }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY { return ret_i32(E_NOINTERFACE) }
+    if st.factories.len() >= MAX_LIVE_FACTORIES || !ensure_com_vtables(mut st) {
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    let obj = alloc_com_obj(mut st, st.vtables.cf)
+    if obj == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    st.factories.insert(obj, 1u32)
+    wr_u64(ppv_va, obj)
+    ret_i32(S_OK)
+}
+
+pub fn sh_create_oplock_provider(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(sh_create_oplock_provider_raw(mut st, a.arg(0u64), a.arg(1u64)))
+}
+
+// ---------------------------------------------------------------------------
+// `#227` `RegisterScaleChangeSink` (device-scoped sinks)
+// ---------------------------------------------------------------------------
+
+pub fn register_scale_change_sink(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let device = a.i32(0u64)
+    let sink = a.arg(1u64)
+    let cookie_va = a.arg(2u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return ret_i32(E_POINTER) }
+    wr_u32(cookie_va, 0u32)
+    if device != 0i32 && device != 1i32 { return ret_i32(E_INVALIDARG) }
+    if !valid_com_vtable_or_self(st, sink, 4u64) { return ret_i32(E_POINTER) }
+    let .Some(add_fn) = validated_com_method_or_self(st, sink, 1u64) else { return ret_i32(E_POINTER) }
+    let _ = invoke_fn(mut st, add_fn, [sink])
+    let cur_scale = get_scale_factor_for_device_val()
+    if st.dev_sinks.len() >= MAX_DEVICE_SINKS {
+        release_validated_weak(mut st, sink)
+        return ret_i32(E_OUTOFMEMORY)
+    }
+    let init_s = if st.dev_has_design { st.dev_design_scale } else { cur_scale }
+    if device == 0i32 && st.dev_last_scale_0 == 0u32 { st.dev_last_scale_0 = init_s }
+    if device == 1i32 && st.dev_last_scale_1 == 0u32 { st.dev_last_scale_1 = init_s }
+    let token: u32 = 0u32
+    while true {
+        let next = wrapping_add_u32(st.dev_sink_seq, 1u32) & (SINK_COOKIE_HIGH_BIT ^ 0xFFFF_FFFFu32)
+        st.dev_sink_seq = if next == 0u32 { 1u32 } else { next }
+        let cand = SINK_COOKIE_HIGH_BIT | st.dev_sink_seq
+        let used = for e in st.dev_sinks.view_of() {
+            if e.cookie == cand { break true }
+        } else {
+            false
+        }
+        if !used {
+            token = cand
+            break
+        }
+    }
+    let reg_id = st.alloc_id()
+    st.dev_sinks.push(DeviceSinkEntry { reg_id, device, cookie: token, sink_va: sink })
+    if !accessible_bytes(cookie_va, 4u64, true) {
+        let _ = revoke_device_sink(mut st, device, token)
+        return ret_i32(E_POINTER)
+    }
+    wr_u32(cookie_va, token)
+    ret_i32(S_OK)
+}
+
+pub fn revoke_device_sink(
+    mut st: ShcoreExtState,
+    device: i32,
+    cookie: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if (device != 0i32 && device != 1i32) || (cookie & SINK_COOKIE_HIGH_BIT) == 0u32 {
+        return E_INVALIDARG
+    }
+    let kept: Vec<DeviceSinkEntry> = []
+    let removed_va: u64 = 0u64
+    let found = false
+    for e in st.dev_sinks.view_of() {
+        if !found && e.device == device && e.cookie == cookie {
+            found = true
+            removed_va = e.sink_va
+        } else {
+            kept.push(e)
+        }
+    }
+    st.dev_sinks = move kept
+    if !found { return E_INVALIDARG }
+    release_validated_weak(mut st, removed_va)
+    S_OK
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingDevScale {
+    pub device: i32
+    pub cookie: u32
+    pub reg_id: u64
+    pub generation: u64
+    pub scale: u32
+}
+
+priv fn dispatch_dev_scales(
+    mut st: ShcoreExtState,
+    items: [PendingDevScale],
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    for it in items {
+        let cur_gen = if it.device == 0i32 { st.dev_gen_0 } else { st.dev_gen_1 }
+        if cur_gen != it.generation { continue }
+        let sink_va: u64 = 0u64
+        for e in st.dev_sinks.view_of() {
+            if e.device == it.device && e.cookie == it.cookie && e.reg_id == it.reg_id {
+                sink_va = e.sink_va
+                break
+            }
+        }
+        if sink_va == 0u64 { continue }
+        if validated_com_method_or_self(st, sink_va, 3u64) is .Some(sc_fn) {
+            let _ = invoke_fn(mut st, sc_fn, [sink_va, it.scale.to_u64()])
+        }
+    }
+}
+
+priv fn collect_dev_deliveries(
+    mut st: ShcoreExtState,
+    device: i32,
+    new_scale: u32,
+    mut out: Vec<PendingDevScale>,
+) {
+    let prev = if device == 0i32 { st.dev_last_scale_0 } else { st.dev_last_scale_1 }
+    if prev == new_scale { return }
+    let gen: u64 = if device == 0i32 {
+        st.dev_last_scale_0 = new_scale
+        st.dev_gen_0 = wrapping_add_u64(st.dev_gen_0, 1u64)
+        st.dev_gen_0
+    } else {
+        st.dev_last_scale_1 = new_scale
+        st.dev_gen_1 = wrapping_add_u64(st.dev_gen_1, 1u64)
+        st.dev_gen_1
+    }
+    for e in st.dev_sinks.view_of() {
+        if e.device == device {
+            out.push(PendingDevScale { device, cookie: e.cookie, reg_id: e.reg_id, generation: gen, scale: new_scale })
+        }
+    }
+}
+
+pub fn notify_device_sinks(
+    mut st: ShcoreExtState,
+    scale: u32,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    st.dev_has_design = true
+    st.dev_design_scale = scale
+    let items: Vec<PendingDevScale> = []
+    collect_dev_deliveries(mut st, 0i32, scale, mut items)
+    collect_dev_deliveries(mut st, 1i32, scale, mut items)
+    dispatch_dev_scales(mut st, items.view_of())
+}
+
+pub fn refresh_device_sinks(
+    mut st: ShcoreExtState,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let s = if st.dev_has_design { st.dev_design_scale } else { get_scale_factor_for_device_val() }
+    let items: Vec<PendingDevScale> = []
+    collect_dev_deliveries(mut st, 0i32, s, mut items)
+    collect_dev_deliveries(mut st, 1i32, s, mut items)
+    dispatch_dev_scales(mut st, items.view_of())
+}

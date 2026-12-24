@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore/files.rs:
+// File-backed Shell IStream adapted from Wine 12.0-rc2 dlls/shcore/main.c
+// (SHCreateStreamOnFile*, filestream_*, shstream_*) and dlls/shcore/shcore.spec
+// (Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner, and the Wine project authors).
+
+/// File-backed `IStream` COM object, `SHCreateStreamOnFile{W,A,Ex}`, and
+/// `#104` `ModeToCreateFileFlags`.
+///
+/// Note: `SHCreateStreamOnFileEx` is NOT registered in `tables.blood` because
+/// `win32_shell_misc` currently owns that slot on `shcore.dll`. The public
+/// entrypoint `sh_create_stream_on_file_ex` is exported for internal callers
+/// (`SHCreateStreamOnFileW/A`, `#100`, `#115`, `CreateRandomAccessStreamOnFile`)
+/// and optional `port-runner` slot upgrade.
+namespace win32_shcore_ext
+
+// ---------------------------------------------------------------------------
+// `FileStream` COM object (`IStream`, 14 vtable slots)
+// ---------------------------------------------------------------------------
+
+pub fn fstm_qi(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let iid_va = a.arg(1u64)
+    let out_va = a.arg(2u64)
+    if out_va == 0u64 { return ret_i32(E_POINTER) }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = read_checked_guid(iid_va) else { return ret_i32(E_POINTER) }
+    if iid != IID_IUNKNOWN && iid != IID_ISTREAM && iid != IID_ISEQUENTIALSTREAM {
+        return ret_i32(E_NOINTERFACE)
+    }
+    let .Some(e) = st.file_streams.remove(this) else { return ret_i32(E_NOINTERFACE) }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    st.file_streams.insert(this, move e)
+    wr_u64(out_va, this)
+    ret_i32(S_OK)
+}
+
+pub fn fstm_add_ref(mut st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.file_streams.remove(this) else { return 0u64 }
+    e.refs = wrapping_add_u32(e.refs, 1u32)
+    let r = e.refs
+    st.file_streams.insert(this, move e)
+    ret_u32(r)
+}
+
+pub fn fstm_release(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.file_streams.remove(this) else { return 0u64 }
+    if e.refs > 1u32 {
+        e.refs -= 1u32
+        let r = e.refs
+        st.file_streams.insert(this, move e)
+        return ret_u32(r)
+    }
+    let h = e.handle
+    state_heap_free(mut st, this)
+    if h != 0u64 && h != INVALID_HANDLE_VALUE {
+        let _ = ShcoreExtHost.close_handle(h)
+    }
+    0u64
+}
+
+pub fn fstm_read_raw(
+    st: ShcoreExtState,
+    this: u64,
+    buf_va: u64,
+    size: u32,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let .Some(e) = st.file_streams.get_view(this) else { return S_FALSE }
+    let h = e.handle
+    match try ShcoreExtHost.read_file(h, size) {
+        .Err(_) => S_FALSE
+        .Ok(data) => {
+            let got = low_u32(min_u64(data.len(), size.to_u64()))
+            if got != 0u32 {
+                if buf_va == 0u64 { return S_FALSE }
+                wr_bytes(buf_va, data.view_of()[0u64..got.to_u64()])
+            }
+            if count_va != 0u64 { wr_u32(count_va, got) }
+            if got == size { S_OK } else { S_FALSE }
+        }
+    }
+}
+
+pub fn fstm_read(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(fstm_read_raw(st, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64)))
+}
+
+pub fn fstm_write(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let buf_va = a.arg(1u64)
+    let size = a.u32(2u64)
+    let count_va = a.arg(3u64)
+    let .Some(e) = st.file_streams.get_view(this) else { return ret_i32(E_HANDLE) }
+    if (e.mode & 0xFu32) == STGM_READ { return ret_i32(STG_E_ACCESSDENIED) }
+    let h = e.handle
+    let data: Vec<u8> = if size == 0u32 { [] } else { rd_bytes(buf_va, size.to_u64()) }
+    match try ShcoreExtHost.write_file(h, data.view_of()) {
+        .Err(.Code(c)) => ret_i32(win32_to_hr_fail_if_zero(c))
+        .Ok(written) => {
+            if count_va != 0u64 { wr_u32(count_va, written) }
+            ret_i32(S_OK)
+        }
+    }
+}
+
+pub fn fstm_seek(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let dist = a.arg(1u64).cast_signed()
+    let origin = a.u32(2u64)
+    let out_va = a.arg(3u64)
+    let .Some(e) = st.file_streams.get_view(this) else { return ret_i32(E_HANDLE) }
+    match try ShcoreExtHost.set_file_pointer(e.handle, dist, origin) {
+        .Err(.Code(c)) => ret_i32(win32_to_hr_fail_if_zero(c))
+        .Ok(pos) => {
+            if out_va != 0u64 { wr_u64(out_va, pos) }
+            ret_i32(S_OK)
+        }
+    }
+}
+
+pub fn fstm_set_size(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let size = a.arg(1u64)
+    let .Some(e) = st.file_streams.get_view(this) else { return ret_i32(E_HANDLE) }
+    let h = e.handle
+    let mode = e.mode
+    let .Ok(orig) = (try ShcoreExtHost.set_file_pointer(h, 0i64, FILE_CURRENT)) else {
+        return ret_i32(E_FAIL)
+    }
+    if (try ShcoreExtHost.set_file_pointer(h, size.cast_signed(), FILE_BEGIN)).is_err() {
+        return ret_i32(E_FAIL)
+    }
+    // Plain STGM_READ changes only the cursor (Wine semantics).
+    if mode == STGM_READ { return ret_i32(S_OK) }
+    if (mode & 0xFu32) == STGM_READ { return ret_i32(E_FAIL) }
+    if ShcoreExtHost.set_end_of_file(h) != ERROR_SUCCESS { return ret_i32(E_FAIL) }
+    if (try ShcoreExtHost.set_file_pointer(h, orig.cast_signed(), FILE_BEGIN)).is_err() {
+        return ret_i32(E_FAIL)
+    }
+    ret_i32(S_OK)
+}
+
+pub fn fstm_copy_to(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let dest = a.arg(1u64)
+    let rem: u64 = a.arg(2u64)
+    let read_va = a.arg(3u64)
+    let write_va = a.arg(4u64)
+    if read_va != 0u64 { wr_u64(read_va, 0u64) }
+    if write_va != 0u64 { wr_u64(write_va, 0u64) }
+    if dest == 0u64 { return ret_i32(S_OK) }
+    let buf_va = state_heap_alloc(mut st, 1024u64 + 8u64, true)
+    if buf_va == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    let count_va = buf_va + 1024u64
+    let hr: i32 = S_OK
+    while rem != 0u64 {
+        let wanted = low_u32(min_u64(rem, 1024u64))
+        wr_u32(count_va, 0u32)
+        hr = fstm_read_raw(st, this, buf_va, wanted, count_va)
+        let got = rd_u32(count_va)
+        if hr < 0i32 || got == 0u32 { break }
+        if read_va != 0u64 { wr_u64(read_va, wrapping_add_u64(rd_u64(read_va), got.to_u64())) }
+        wr_u32(count_va, 0u32)
+        hr = com_call_hr(mut st, dest, 4u64, [buf_va, got.to_u64(), count_va])
+        let sent = rd_u32(count_va)
+        if write_va != 0u64 { wr_u64(write_va, wrapping_add_u64(rd_u64(write_va), sent.to_u64())) }
+        if hr < 0i32 || sent != wanted { break }
+        rem -= wanted.to_u64()
+    }
+    state_heap_free(mut st, buf_va)
+    ret_i32(hr)
+}
+
+pub fn fstm_commit(st: ShcoreExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let .Some(e) = st.file_streams.get_view(this) else { return ret_i32(E_HANDLE) }
+    if (e.mode & 0xFu32) != STGM_READ {
+        let rc = ShcoreExtHost.flush_file_buffers(e.handle)
+        if rc != ERROR_SUCCESS { return ret_i32(win32_to_hr_fail_if_zero(rc)) }
+    }
+    ret_i32(S_OK)
+}
+
+pub fn fstm_clone(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let out_va = a.arg(1u64)
+    if out_va != 0u64 { wr_u64(out_va, 0u64) }
+    ret_i32(E_NOTIMPL)
+}
+
+pub fn fstm_stat(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let this = a.arg(0u64)
+    let out_va = a.arg(1u64)
+    let flags = a.u32(2u64)
+    if out_va == 0u64 { return ret_i32(STG_E_INVALIDPOINTER) }
+    let .Some(e) = st.file_streams.get_view(this) else { return ret_i32(E_HANDLE) }
+    let h = e.handle
+    let mode = e.mode
+    let name_copy = e.name_z.clone()
+    let info = match try ShcoreExtHost.get_file_info(h) {
+        .Ok(fi) => fi
+        .Err(.Code(c)) => return ret_i32(win32_to_hr_fail_if_zero(c))
+    }
+    let name_va: u64 = 0u64
+    if (flags & STATFLAG_NONAME) == 0u32 {
+        name_va = co_dup_w_units(mut st, name_copy.view_of())
+        if name_va == 0u64 { return ret_i32(E_OUTOFMEMORY) }
+    }
+    // File variant reports `ty = 0` and `clsid = IID_IStream`.
+    wr_statstg(out_va, name_va, 0u32, info.size, info.write_time, info.creation_time, info.access_time, mode, IID_ISTREAM)
+    ret_i32(S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// `SHCreateStreamOnFileEx`, `SHCreateStreamOnFileW`, `SHCreateStreamOnFileA`, `#104`
+// ---------------------------------------------------------------------------
+
+priv fn prepare_file_stream(handle: u64, truncate: bool) -> u32 needs { ShcoreExtHost } {
+    let kind = ShcoreExtHost.get_file_kind(handle)
+    if kind == FILE_KIND_NULL { return ERROR_SUCCESS }
+    if kind == FILE_KIND_DIR { return ERROR_ACCESS_DENIED }
+    if kind == FILE_KIND_UNKNOWN { return ERROR_INVALID_HANDLE }
+    if kind != FILE_KIND_DISK { return ERROR_INVALID_FUNCTION }
+    let info = match try ShcoreExtHost.get_file_info(handle) {
+        .Ok(fi) => fi
+        .Err(.Code(c)) => return c
+    }
+    if truncate && info.is_regular {
+        let rc = ShcoreExtHost.set_end_of_file(handle)
+        if rc != ERROR_SUCCESS { return rc }
+    }
+    ERROR_SUCCESS
+}
+
+pub fn sh_create_stream_on_file_ex_units(
+    mut st: ShcoreExtState,
+    name_units: [u16],
+    mode: u32,
+    attributes: u32,
+    create: i32,
+    template: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if out_va == 0u64 || template != 0u64 { return E_INVALIDARG }
+    wr_u64(out_va, 0u64)
+    let base_access = match mode & 0xFu32 {
+        0u32 => GENERIC_READ
+        1u32 => GENERIC_READ | GENERIC_WRITE
+        2u32 => GENERIC_READ | GENERIC_WRITE
+        _ => return E_INVALIDARG
+    }
+    let share = match mode & 0xF0u32 {
+        0u32 => FILE_SHARE_READ | FILE_SHARE_WRITE
+        0x40u32 => FILE_SHARE_READ | FILE_SHARE_WRITE
+        0x30u32 => FILE_SHARE_WRITE
+        0x20u32 => FILE_SHARE_READ
+        0x10u32 => 0u32
+        _ => return E_INVALIDARG
+    }
+    let access: u32 = base_access
+    let disp: u32 = OPEN_EXISTING
+    match mode & 0xF000u32 {
+        0u32 => {
+            disp = if create != 0i32 { CREATE_NEW } else { OPEN_EXISTING }
+        }
+        0x1000u32 => {
+            access = base_access | GENERIC_WRITE
+            disp = OPEN_ALWAYS
+        }
+        _ => return E_INVALIDARG
+    }
+    if name_units.is_empty() || name_units.len() >= MAX_PATH_UNITS {
+        set_last_error(ERROR_PATH_NOT_FOUND)
+        return win32_to_hr(ERROR_PATH_NOT_FOUND)
+    }
+    let path_str = wunits_to_str_lossy(name_units)
+    let handle = match try ShcoreExtHost.create_file_w(path_str, access, share, disp, attributes) {
+        .Ok(h) => h
+        .Err(.Code(c)) => return win32_to_hr_fail_if_zero(c)
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE {
+        return win32_to_hr_fail_if_zero(get_last_error())
+    }
+    let prep = prepare_file_stream(handle, disp == OPEN_ALWAYS)
+    if prep != ERROR_SUCCESS {
+        if (attributes & FILE_FLAG_DELETE_ON_CLOSE) != 0u32 {
+            ShcoreExtHost.clear_delete_on_close(handle)
+        }
+        let _ = ShcoreExtHost.close_handle(handle)
+        set_last_error(prep)
+        return win32_to_hr_fail_if_zero(prep)
+    }
+    if !ensure_com_vtables(mut st) {
+        let _ = ShcoreExtHost.close_handle(handle)
+        return E_OUTOFMEMORY
+    }
+    let obj = alloc_com_obj(mut st, st.vtables.fstm)
+    if obj == 0u64 {
+        let _ = ShcoreExtHost.close_handle(handle)
+        return E_OUTOFMEMORY
+    }
+    let stored_name: Vec<u16> = Vec.with_capacity(name_units.len())
+    for i in 0u64..name_units.len() {
+        stored_name.push(name_units[i])
+    }
+    st.file_streams.insert(obj, FileStreamEntry { handle, mode, name_z: move stored_name, refs: 1u32 })
+    wr_u64(out_va, obj)
+    S_OK
+}
+
+pub fn sh_create_stream_on_file_ex_raw(
+    mut st: ShcoreExtState,
+    path_va: u64,
+    mode: u32,
+    attributes: u32,
+    create: i32,
+    template: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    if path_va == 0u64 || out_va == 0u64 || template != 0u64 { return E_INVALIDARG }
+    wr_u64(out_va, 0u64)
+    let units = read_wstr_raw(path_va, MAX_PATH_UNITS)
+    sh_create_stream_on_file_ex_units(mut st, units.view_of(), mode, attributes, create, template, out_va)
+}
+
+/// Public helper for `SHCreateStreamOnFileEx` (not registered in `tables.blood`
+/// because `win32_shell_misc` currently owns that slot on `shcore.dll`).
+pub fn sh_create_stream_on_file_ex(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    ret_i32(sh_create_stream_on_file_ex_raw(
+        mut st,
+        a.arg(0u64),
+        a.u32(1u64),
+        a.u32(2u64),
+        a.i32(3u64),
+        a.arg(4u64),
+        a.arg(5u64),
+    ))
+}
+
+pub fn sh_create_stream_on_file_w(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let path_va = a.arg(0u64)
+    let mode = a.u32(1u64)
+    let out_va = a.arg(2u64)
+    if path_va == 0u64 || out_va == 0u64
+        || (mode & (STGM_CONVERT | STGM_DELETEONRELEASE | STGM_TRANSACTED)) != 0u32
+    {
+        return ret_i32(E_INVALIDARG)
+    }
+    ret_i32(sh_create_stream_on_file_ex_raw(mut st, path_va, mode, 0u32, 0i32, 0u64, out_va))
+}
+
+pub fn sh_create_stream_on_file_a(
+    mut st: ShcoreExtState,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let path_va = a.arg(0u64)
+    let mode = a.u32(1u64)
+    let out_va = a.arg(2u64)
+    if path_va == 0u64 { return ret_i32(win32_to_hr(ERROR_PATH_NOT_FOUND)) }
+    let raw = read_cstr_raw(path_va, MAX_PATH_UNITS * 4u64)
+    let wide = try {
+        ShcoreExtHost.mb_to_wide(CP_ACP, raw.view_of())?
+    } catch {
+        Win32Error.Code(c) => return ret_i32(win32_to_hr_fail_if_zero(c))
+    }
+    if out_va == 0u64 || (mode & (STGM_CONVERT | STGM_DELETEONRELEASE | STGM_TRANSACTED)) != 0u32 {
+        return ret_i32(E_INVALIDARG)
+    }
+    ret_i32(sh_create_stream_on_file_ex_units(mut st, wide.view_of(), mode, 0u32, 0i32, 0u64, out_va))
+}
+
+pub fn mode_to_create_file_flags(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let mode = a.u32(0u64)
+    let create = a.i32(1u64)
+    let access_va = a.arg(2u64)
+    let share_va = a.arg(3u64)
+    let disp_va = a.arg(4u64)
+    if !accessible_bytes(access_va, 4u64, true)
+        || !accessible_bytes(share_va, 4u64, true)
+        || !accessible_bytes(disp_va, 4u64, true)
+    {
+        return ret_i32(E_POINTER)
+    }
+    if (mode & 0xFFFF_0F00u32) != 0u32 { return ret_i32(E_INVALIDARG) }
+    let access = match mode & 0xFu32 {
+        0u32 => GENERIC_READ
+        1u32 => GENERIC_READ | GENERIC_WRITE
+        2u32 => GENERIC_READ | GENERIC_WRITE
+        _ => return ret_i32(E_INVALIDARG)
+    }
+    let share = match mode & 0xF0u32 {
+        0u32 => FILE_SHARE_READ | FILE_SHARE_WRITE
+        0x40u32 => FILE_SHARE_READ | FILE_SHARE_WRITE
+        0x30u32 => FILE_SHARE_WRITE
+        0x20u32 => FILE_SHARE_READ
+        0x10u32 => 0u32
+        _ => return ret_i32(E_INVALIDARG)
+    }
+    let disp = match mode & 0xF000u32 {
+        0u32 => if create != 0i32 { CREATE_NEW } else { OPEN_EXISTING }
+        0x1000u32 => CREATE_ALWAYS
+        _ => return ret_i32(E_INVALIDARG)
+    }
+    wr_u32(access_va, access)
+    wr_u32(share_va, share)
+    wr_u32(disp_va, disp)
+    ret_i32(S_OK)
+}

@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/shcore.rs and crates/win32-rt/src/misc/shcore/*.rs:
+// Adapted from Wine 12.0-rc2 dlls/shcore/main.c and dlls/shcore/shcore.spec
+// (Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner, and the Wine project authors).
+
+/// Fail-closed host hook service `ShcoreExtHost` and supporting DTO types
+/// decoupling `win32_shcore_ext` from registry, filesystem, windowing, monitor,
+/// kernel32, NLS, COM/WinRT, and guest-callback implementations.
+///
+/// The default `ShcoreExtHost.Unavailable` layer fails closed on every
+/// cross-package operation without faking success.
+namespace win32_shcore_ext
+
+/// Error carrying a raw Win32 `ERROR_*` status code.
+@derive(Copy, Eq, Show)
+pub enum Win32Error {
+    Code(u32)
+}
+
+/// Error carrying a raw Win32 `HRESULT` (negative on failure).
+@derive(Copy, Eq, Show)
+pub enum HrError {
+    Hr(i32)
+}
+
+/// Registry value returned by `ShcoreExtHost.reg_query_value_w`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Enumerated registry value returned by `ShcoreExtHost.reg_enum_value_w`.
+@derive(Eq, Show)
+pub struct RegEnumValue {
+    pub name: Vec<u16>
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+/// Registry key metadata returned by `ShcoreExtHost.reg_query_info_key`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegKeyInfo {
+    pub subkeys: u32 = 0u32
+    pub max_subkey_len: u32 = 0u32
+    pub values: u32 = 0u32
+    pub max_value_name_len: u32 = 0u32
+}
+
+/// Win32 file handle kind reported by `ShcoreExtHost.file_kind`.
+pub const FILE_KIND_UNKNOWN: u32 = 0u32
+pub const FILE_KIND_DISK: u32 = 1u32
+pub const FILE_KIND_NULL: u32 = 2u32
+pub const FILE_KIND_DIR: u32 = 3u32
+pub const FILE_KIND_OTHER: u32 = 4u32
+
+/// `BY_HANDLE_FILE_INFORMATION` subset returned by `ShcoreExtHost.get_file_info`.
+@derive(Copy, Default, Eq, Show)
+pub struct FileInfo {
+    pub is_regular: bool = false
+    pub size: u64 = 0u64
+    pub creation_time: u64 = 0u64
+    pub access_time: u64 = 0u64
+    pub write_time: u64 = 0u64
+}
+
+/// Stable file identity snapshot for pinned placeholder verification and oplocks.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FileIdentity {
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+    pub len: u64 = 0u64
+    pub mtime_sec: i64 = 0i64
+    pub mtime_nsec: i64 = 0i64
+}
+
+/// Opened pinned local regular file returned by `ShcoreExtHost.open_pinned_local_file`.
+@derive(Eq, Show)
+pub struct PinnedFileOpen {
+    /// Host-owned private file/lease token (closed via `close_pinned_file`).
+    pub token: u64
+    /// Duplicated read-only Win32 `HANDLE` wrapped for `IFileHandle` callback.
+    pub guest_handle: u64
+    /// Initial file identity snapshot.
+    pub identity: FileIdentity
+    /// Resolved canonical Windows path (`C:\...`).
+    pub win_path: str
+}
+
+/// Opened private or handle-backed oplock file hold returned by `ShcoreExtHost`.
+@derive(Copy, Default, Eq, Show)
+pub struct OplockHoldInfo {
+    /// Host-owned private hold/lease token (released via `oplock_release_hold`).
+    pub hold_token: u64 = 0u64
+    /// Device ID of the locked file.
+    pub dev: u64 = 0u64
+    /// Inode ID of the locked file.
+    pub ino: u64 = 0u64
+    /// True iff `watch_dev`/`watch_ino` describe the parent directory.
+    pub has_watch_dir: bool = false
+    pub watch_dev: u64 = 0u64
+    pub watch_ino: u64 = 0u64
+}
+
+/// Advertised Windows `OSVERSIONINFOEXW` snapshot for `IsOS` and `SHGlobalCounter*`.
+@derive(Copy, Eq, Show)
+pub struct OsVersionInfo {
+    pub platform_id: u32
+    pub major: u32
+    pub minor: u32
+    pub build: u32
+    pub suite_mask: u16
+    pub product_type: u8
+}
+
+/// Monitor snapshot returned by `ShcoreExtHost.guest_monitors`.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct MonitorInfo {
+    pub id: u32 = 0u32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub dpi: u32 = 96u32
+    pub primary: bool = false
+}
+
+/// Window metadata returned by `ShcoreExtHost.window_info`.
+@derive(Copy, Default, Eq, Show)
+pub struct WindowInfo {
+    pub exists: bool = false
+    pub tid: u32 = 0u32
+    pub style: u32 = 0u32
+}
+
+/// `DISPLAYCONFIG_GET_DPI_SCALE_INFO` relative scale tuple `[min, cur, max]`.
+@derive(Copy, Default, Eq, Show)
+pub struct DpiScaleRel {
+    pub min_rel: i32 = 0i32
+    pub cur_rel: i32 = 0i32
+    pub max_rel: i32 = 0i32
+}
+
+/// `ISubclass` host response for `#230..#232`.
+@derive(Copy, Eq, Show)
+pub enum SubclassHostResult {
+    Handled(bool)
+    Unhandled
+}
+
+/// Host hook service for `win32_shcore_ext`.
+pub service ShcoreExtHost default ShcoreExtHost.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory validation, allocators, and guest COM/callback invocation
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    /// Capture an allocation-generation token for `OutputSpan` verification (optional).
+    fn output_span_still_valid(addr: u64, len: u64, token: u64) -> bool
+    fn output_span_token(addr: u64, len: u64) -> u64
+    /// True iff `addr` is a validated executable guest code address (not host text).
+    fn is_valid_com_method(addr: u64) -> bool
+    /// Optional owning guest module base for `addr` (0 = unknown/JIT).
+    fn module_from_address(addr: u64) -> u64
+    /// True iff guest module `base` is still loaded.
+    fn is_module_live(base: u64) -> bool
+    fn can_invoke_guest_hooks() -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> u64
+    fn co_task_mem_free(ptr: u64) -> bool
+    /// Optional host `CoCreateFreeThreadedMarshaler(outer, ppv)`.
+    fn co_create_ftm(outer_va: u64) -> u64 fails { HrError }
+    /// Optional host `SHCreateMemStream` (`win32-shell-misc`).
+    fn sh_create_mem_stream(data: [u8]) -> u64
+    /// Optional host `SHGetSizeShared` override (`#185`).
+    fn sh_get_size_shared(data_va: u64) -> Option<u32>
+
+    // -----------------------------------------------------------------------
+    // HSTRING & NLS / codepages
+    // -----------------------------------------------------------------------
+    fn create_hstring(text: str) -> u64 fails { HrError }
+    fn hstring_to_str(hs: u64) -> Option<str>
+    fn mb_to_wide(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error }
+    fn resolve_cp(cp: u32) -> u32
+
+    // -----------------------------------------------------------------------
+    // Registry (advapi32)
+    // -----------------------------------------------------------------------
+    fn reg_open_key_w(hkey: u64, subkey: Option<str>, access: u32) -> u64 fails { Win32Error }
+    fn reg_create_key_w(hkey: u64, subkey: Option<str>, access: u32, inherit_volatile: bool) -> u64 fails { Win32Error }
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value_w(hkey: u64, name: Option<str>) -> RegValue fails { Win32Error }
+    fn reg_set_value_w(hkey: u64, name: Option<str>, ty: u32, data: [u8]) -> u32
+    fn reg_set_key_value_w(hkey: u64, subkey: Option<str>, name: Option<str>, ty: u32, data: [u8]) -> u32
+    fn reg_delete_value_w(hkey: u64, name: Option<str>) -> u32
+    fn reg_delete_key_value_w(hkey: u64, subkey: Option<str>, name: Option<str>) -> u32
+    fn reg_delete_key_w(hkey: u64, subkey: Option<str>) -> u32
+    fn reg_delete_tree_w(hkey: u64, subkey: Option<str>) -> u32
+    fn reg_copy_tree_w(src: u64, subkey: Option<str>, dst: u64) -> u32
+    fn reg_enum_key_w(hkey: u64, index: u32) -> Vec<u16> fails { Win32Error }
+    fn reg_enum_value_w(hkey: u64, index: u32) -> RegEnumValue fails { Win32Error }
+    fn reg_query_info_key(hkey: u64) -> RegKeyInfo fails { Win32Error }
+    fn expand_env_strings_w(input: [u16]) -> Option<Vec<u16>>
+    fn path_unexpand_env_strings_w(path: [u16]) -> Option<Vec<u16>>
+    /// Optional host override for `SHRegGetBoolUSValueW(sub, name, FALSE, default)`.
+    fn sh_reg_get_bool_us_w(subkey: str, name: Option<str>, default_val: i32) -> Option<i32>
+
+    // -----------------------------------------------------------------------
+    // Filesystem, modules, resources, directories, paths
+    // -----------------------------------------------------------------------
+    fn create_file_w(path: str, access: u32, share: u32, disposition: u32, flags_and_attrs: u32) -> u64 fails { Win32Error }
+    fn close_handle(handle: u64) -> bool
+    fn duplicate_handle(handle: u64, same_access: bool) -> u64 fails { Win32Error }
+    fn get_file_kind(handle: u64) -> u32
+    fn get_file_info(handle: u64) -> FileInfo fails { Win32Error }
+    fn read_file(handle: u64, count: u32) -> Vec<u8> fails { Win32Error }
+    fn write_file(handle: u64, data: [u8]) -> u32 fails { Win32Error }
+    fn set_file_pointer(handle: u64, distance: i64, origin: u32) -> u64 fails { Win32Error }
+    fn set_end_of_file(handle: u64) -> u32
+    fn flush_file_buffers(handle: u64) -> u32
+    fn clear_delete_on_close(handle: u64)
+    fn get_file_attributes_w(path: str) -> u32
+    fn sh_create_directory_ex_w(hwnd: u64, path: str) -> u32
+    fn get_drive_type(drive_num: i32) -> i32
+    fn get_module_file_name_w(hmodule: u64) -> Option<str>
+    fn load_resource_bytes(hmodule: u64, name_va: u64, type_va: u64) -> Vec<u8> fails { Win32Error }
+    fn load_dll_resource_bytes(module_path: str, name_va: u64, type_va: u64) -> Vec<u8> fails { Win32Error }
+
+    // -----------------------------------------------------------------------
+    // Oplock & pinned placeholder file hooks (`factory137`, `placeholder415`)
+    // -----------------------------------------------------------------------
+    /// Open private host disk file + shared-read lease + no-conflict probe.
+    /// Returns `HrError` (`S_FALSE` for non-regular, `0x80070020`, `0x8007012C`, etc.).
+    fn oplock_open_path(path: str, open_reparse_point: bool) -> OplockHoldInfo fails { HrError }
+    /// Retain private reference to guest `HANDLE` + no-conflict probe.
+    fn oplock_open_handle(h_file: u64, with_folder_watch: bool) -> OplockHoldInfo fails { HrError }
+    /// Re-verify no conflicting active access on an open `hold_token`.
+    fn oplock_probe_no_conflict(hold_token: u64) -> i32
+    /// Release a private oplock hold/lease token.
+    fn oplock_release_hold(hold_token: u64)
+    /// Open & pin a strictly local regular file under a fixed mount (no symlinks).
+    fn open_pinned_local_file(path: str) -> PinnedFileOpen fails { HrError }
+    /// Re-verify both fd and fixed-mount path still match `identity`.
+    fn verify_pinned_identity(token: u64, identity: FileIdentity, win_path: str) -> bool
+    /// Fast fd-only identity check; returns updated `FileInfo` if unchanged.
+    fn verify_pinned_fd(token: u64, identity: FileIdentity) -> Option<FileInfo>
+    /// `pread` up to `count` bytes at `offset` from pinned `token`.
+    fn pread_pinned(token: u64, offset: u64, count: u32) -> Vec<u8> fails { HrError }
+    /// Close a pinned local file/lease token.
+    fn close_pinned_file(token: u64)
+
+    // -----------------------------------------------------------------------
+    // Synchronization, events, threads, OS info
+    // -----------------------------------------------------------------------
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64
+    fn is_event_handle(handle: u64) -> bool
+    fn set_event(handle: u64) -> bool
+    fn create_mutex() -> u64 fails { Win32Error }
+    fn wait_single(handle: u64, timeout_ms: u32) -> u32
+    fn release_mutex(handle: u64) -> bool
+    fn msg_wait_single(handle: u64, timeout_ms: u32, wake_mask: u32) -> u32
+    fn peek_message_noop()
+    /// Register an opaque guest kernel handle wrapping a feature subscription ID.
+    /// Returns `0` when unavailable (falls back to dense `u32` handle in `ShcoreExtState`).
+    fn alloc_subscription_handle(sub_id: u32) -> u64
+    /// True iff `handle` returned by `alloc_subscription_handle` is still live.
+    fn is_subscription_handle_alive(handle: u64) -> bool
+    /// Delegate `SHCreateThreadWithHandle` (used by `SHCreateThread`).
+    fn sh_create_thread_with_handle(proc_va: u64, data_va: u64, flags: u32, cb_va: u64, out_handle_va: u64) -> Option<i32>
+    fn get_os_version() -> OsVersionInfo
+    fn get_product_info(major: u32, minor: u32) -> Option<u32>
+    fn is_wow64_process() -> bool
+    fn get_system_metrics(index: i32) -> i32
+
+    // -----------------------------------------------------------------------
+    // Monitors, DPI, SPI scaling override, windows, hooks, subclasses
+    // -----------------------------------------------------------------------
+    fn primary_dpi() -> u32
+    fn system_dpi() -> u32
+    fn dpi_for_window(hwnd: u64) -> u32
+    fn guest_monitors() -> Vec<MonitorInfo>
+    fn query_primary_dpi_scale_rel() -> DpiScaleRel fails { Win32Error }
+    fn apply_dpi_override(step: i32, all_monitors: bool) -> u32
+    fn on_interactive_station() -> bool
+    fn broadcast_setting_change(wparam: u64)
+    fn window_info(hwnd: u64) -> WindowInfo
+    fn window_has_queue(hwnd: u64) -> bool
+    fn get_window_prop_w(hwnd: u64, name: str) -> u64
+    fn get_ancestor(hwnd: u64, flags: u32) -> u64
+    fn get_parent(hwnd: u64) -> u64
+    fn get_window_owner(hwnd: u64) -> u64
+    fn get_foreground_window() -> u64
+    fn map_rect_to_screen(hwnd: u64, left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32, i32, i32)>
+    fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool
+    fn register_window_message_w(name: str) -> u32
+    fn set_windows_hook_ex_callwndproc(proc_va: u64, tid: u32) -> u64
+    fn unhook_windows_hook_ex(hhk: u64) -> bool
+    fn call_next_hook_ex(hhk: u64, code: i32, wparam: u64, lparam: i64) -> i64
+    fn def_window_proc_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64
+    fn get_window_wndproc(hwnd: u64) -> u64
+    fn set_window_wndproc(hwnd: u64, proc_va: u64) -> u64
+    fn subclass_set(hwnd: u64, proc_va: u64, id: u64, ref_data: u64) -> SubclassHostResult
+    fn subclass_get(hwnd: u64, proc_va: u64, id: u64, out_va: u64) -> SubclassHostResult
+    fn subclass_remove(hwnd: u64, proc_va: u64, id: u64) -> SubclassHostResult
+    fn subclass_def(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> Option<i64>
+}
+
+/// Fail-closed default `ShcoreExtHost` layer when no host is wired.
+pub layer ShcoreExtHost.Unavailable: ShcoreExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn is_valid_com_method(_addr: u64) -> bool { false }
+    fn module_from_address(_addr: u64) -> u64 { 0u64 }
+    fn is_module_live(_base: u64) -> bool { true }
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_create_ftm(_outer_va: u64) -> u64 fails { HrError } { fail .Hr(E_NOINTERFACE) }
+    fn sh_create_mem_stream(_data: [u8]) -> u64 { 0u64 }
+    fn sh_get_size_shared(_data_va: u64) -> Option<u32> { .None }
+
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+    fn mb_to_wide(cp: u32, bytes: [u8]) -> Vec<u16> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return str_to_wunits(utf8_bytes_to_str_lossy(bytes))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            return bytes_to_u16_vec(bytes)
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { Win32Error } {
+        let eff = if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+        if eff == CP_UTF8 {
+            return std.bytes.of_str(wunits_to_str_lossy(units))
+        }
+        if eff == 1252u32 || eff == 28591u32 || eff == 437u32 {
+            let out: Vec<u8> = Vec.with_capacity(units.len())
+            for i in 0u64..units.len() {
+                let u = units[i]
+                out.push(if u <= 0xFFu16 { u16_low_u8(u) } else { '?' })
+            }
+            return move out
+        }
+        fail .Code(ERROR_INVALID_PARAMETER)
+    }
+    fn resolve_cp(cp: u32) -> u32 {
+        if cp == CP_ACP || cp == CP_THREAD_ACP { CP_UTF8 } else { cp }
+    }
+
+    fn reg_open_key_w(_hkey: u64, _subkey: Option<str>, _access: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_create_key_w(_hkey: u64, _subkey: Option<str>, _access: u32, _inherit_volatile: bool) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_value_w(_hkey: u64, _name: Option<str>) -> RegValue fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_set_value_w(_hkey: u64, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_set_key_value_w(_hkey: u64, _subkey: Option<str>, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value_w(_hkey: u64, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key_value_w(_hkey: u64, _subkey: Option<str>, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key_w(_hkey: u64, _subkey: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree_w(_hkey: u64, _subkey: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_copy_tree_w(_src: u64, _subkey: Option<str>, _dst: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> Vec<u16> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_enum_value_w(_hkey: u64, _index: u32) -> RegEnumValue fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_query_info_key(_hkey: u64) -> RegKeyInfo fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn expand_env_strings_w(_input: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_unexpand_env_strings_w(_path: [u16]) -> Option<Vec<u16>> { .None }
+    fn sh_reg_get_bool_us_w(_subkey: str, _name: Option<str>, _default_val: i32) -> Option<i32> { .None }
+
+    fn create_file_w(_path: str, _access: u32, _share: u32, _disposition: u32, _flags_and_attrs: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn duplicate_handle(_handle: u64, _same_access: bool) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_INVALID_HANDLE)
+    }
+    fn get_file_kind(_handle: u64) -> u32 { FILE_KIND_UNKNOWN }
+    fn get_file_info(_handle: u64) -> FileInfo fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn read_file(_handle: u64, _count: u32) -> Vec<u8> fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn write_file(_handle: u64, _data: [u8]) -> u32 fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn set_file_pointer(_handle: u64, _distance: i64, _origin: u32) -> u64 fails { Win32Error } {
+        fail .Code(ERROR_INVALID_HANDLE)
+    }
+    fn set_end_of_file(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn flush_file_buffers(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn clear_delete_on_close(_handle: u64) {}
+    fn get_file_attributes_w(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn sh_create_directory_ex_w(_hwnd: u64, _path: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn get_drive_type(_drive_num: i32) -> i32 { 0i32 }
+    fn get_module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+    fn load_resource_bytes(_hmodule: u64, _name_va: u64, _type_va: u64) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn load_dll_resource_bytes(_module_path: str, _name_va: u64, _type_va: u64) -> Vec<u8> fails { Win32Error } {
+        fail .Code(ERROR_MOD_NOT_FOUND)
+    }
+
+    fn oplock_open_path(_path: str, _open_reparse_point: bool) -> OplockHoldInfo fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn oplock_open_handle(_h_file: u64, _with_folder_watch: bool) -> OplockHoldInfo fails { HrError } {
+        fail .Hr(HRESULT_ERROR_INVALID_HANDLE)
+    }
+    fn oplock_probe_no_conflict(_hold_token: u64) -> i32 { HRESULT_ERROR_OPLOCK_NOT_GRANTED }
+    fn oplock_release_hold(_hold_token: u64) {}
+    fn open_pinned_local_file(_path: str) -> PinnedFileOpen fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn verify_pinned_identity(_token: u64, _identity: FileIdentity, _win_path: str) -> bool { false }
+    fn verify_pinned_fd(_token: u64, _identity: FileIdentity) -> Option<FileInfo> { .None }
+    fn pread_pinned(_token: u64, _offset: u64, _count: u32) -> Vec<u8> fails { HrError } {
+        fail .Hr(E_NOTIMPL)
+    }
+    fn close_pinned_file(_token: u64) {}
+
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn is_event_handle(_handle: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn create_mutex() -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn wait_single(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn release_mutex(_handle: u64) -> bool { false }
+    fn msg_wait_single(_handle: u64, _timeout_ms: u32, _wake_mask: u32) -> u32 { WAIT_FAILED }
+    fn peek_message_noop() {}
+    fn alloc_subscription_handle(_sub_id: u32) -> u64 { 0u64 }
+    fn is_subscription_handle_alive(_handle: u64) -> bool { false }
+    fn sh_create_thread_with_handle(_proc_va: u64, _data_va: u64, _flags: u32, _cb_va: u64, _out_handle_va: u64) -> Option<i32> {
+        .None
+    }
+    fn get_os_version() -> OsVersionInfo {
+        OsVersionInfo {
+            platform_id: 2u32
+            major: 10u32
+            minor: 0u32
+            build: 19045u32
+            suite_mask: 0x0100u16
+            product_type: 1u8
+        }
+    }
+    fn get_product_info(_major: u32, _minor: u32) -> Option<u32> { .None }
+    fn is_wow64_process() -> bool { false }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+
+    fn primary_dpi() -> u32 { 96u32 }
+    fn system_dpi() -> u32 { 96u32 }
+    fn dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn guest_monitors() -> Vec<MonitorInfo> { [] }
+    fn query_primary_dpi_scale_rel() -> DpiScaleRel fails { Win32Error } {
+        fail .Code(ERROR_NOT_SUPPORTED)
+    }
+    fn apply_dpi_override(_step: i32, _all_monitors: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn on_interactive_station() -> bool { false }
+    fn broadcast_setting_change(_wparam: u64) {}
+    fn window_info(_hwnd: u64) -> WindowInfo { WindowInfo {} }
+    fn window_has_queue(_hwnd: u64) -> bool { false }
+    fn get_window_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn get_ancestor(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_owner(_hwnd: u64) -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn map_rect_to_screen(_hwnd: u64, _left: i32, _top: i32, _right: i32, _bottom: i32) -> Option<(i32, i32, i32, i32)> {
+        .None
+    }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn set_windows_hook_ex_callwndproc(_proc_va: u64, _tid: u32) -> u64 { 0u64 }
+    fn unhook_windows_hook_ex(_hhk: u64) -> bool { false }
+    fn call_next_hook_ex(_hhk: u64, _code: i32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn get_window_wndproc(_hwnd: u64) -> u64 { 0u64 }
+    fn set_window_wndproc(_hwnd: u64, _proc_va: u64) -> u64 { 0u64 }
+    fn subclass_set(_hwnd: u64, _proc_va: u64, _id: u64, _ref_data: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_get(_hwnd: u64, _proc_va: u64, _id: u64, _out_va: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_remove(_hwnd: u64, _proc_va: u64, _id: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_def(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> { .None }
+}

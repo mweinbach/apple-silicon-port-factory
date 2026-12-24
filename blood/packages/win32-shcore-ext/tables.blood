@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from Wine 12.0-rc2 dlls/shcore/shcore.spec (cross-checked against
+// db/win32_apis.tsv and crates/win32-rt/src/misc/shcore.rs).
+// Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner, and the Wine project authors.
+
+/// Authoritative slot `0x63` (`shcore.dll`) export table, verified forwarder
+/// table, fixed ordinal table, VA decoders, and `DllRegistry` registration for
+/// `win32_shcore_ext`.
+///
+/// Covers all `164` remaining missing `db/win32_apis.tsv` `impl` rows (`185`
+/// total minus the `21` concrete `shcore.dll` exports in `win32_shell_misc`):
+/// - `124` local `.FnPtr` exports (`59` sorted named [including dual `#122`
+///   `SHRegGetValueFromHKCUHKLM`] + `65` strictly ordinal-only `-noname`).
+/// - `40` verified `.Forward` exports (`5` named + `35` ordinal-only `-noname`).
+/// - `101` fixed PE32+ ordinals (`66` local `.FnPtr` + `35` `.Forward`).
+/// - `0` `.DataPtr` exports.
+namespace win32_shcore_ext
+
+pub const LOCAL_NAMED_COUNT: u64 = 59u64
+pub const LOCAL_ORDINAL_ONLY_COUNT: u64 = 65u64
+pub const EXPORT_COUNT: u64 = LOCAL_NAMED_COUNT + LOCAL_ORDINAL_ONLY_COUNT
+pub const FWD_NAMED_COUNT: u64 = 5u64
+pub const FWD_ORDINAL_ONLY_COUNT: u64 = 35u64
+pub const FORWARD_COUNT: u64 = FWD_NAMED_COUNT + FWD_ORDINAL_ONLY_COUNT
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+pub const ORDINAL_COUNT: u64 = 101u64
+
+/// Exclusive upper bound of default-band public `.FnPtr` dispatch tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the active default dispatch band (exports + COM/callback slots).
+pub const DISPATCH_END: u64 = COM_DISPATCH_END
+
+/// Sorted case-sensitive exported names for local `.FnPtr` slots `0..59`.
+pub const LOCAL_NAMED_NAMES: [str; 59] = [
+    "CreateRandomAccessStreamOnFile"          // 0
+    "CreateRandomAccessStreamOverStream"      // 1
+    "CreateStreamOverRandomAccessStream"      // 2
+    "DllGetActivationFactory"                 // 3
+    "DllGetClassObject"                       // 4
+    "GetDpiForShellUIComponent"               // 5
+    "GetFeatureEnabledState"                  // 6
+    "IStream_Copy"                            // 7
+    "IStream_ReadStr"                         // 8
+    "IStream_WriteStr"                        // 9
+    "IUnknown_GetSite"                        // 10
+    "IUnknown_SetSite"                        // 11
+    "IsOS"                                    // 12
+    "RecordFeatureUsage"                      // 13
+    "RegisterScaleChangeEvent"                // 14
+    "RegisterScaleChangeNotifications"        // 15
+    "RevokeScaleChangeNotifications"          // 16
+    "SHAnsiToAnsi"                            // 17
+    "SHAnsiToUnicode"                         // 18
+    "SHCopyKeyA"                              // 19
+    "SHCopyKeyW"                              // 20
+    "SHCreateStreamOnFileA"                   // 21
+    "SHCreateStreamOnFileW"                   // 22
+    "SHCreateThread"                          // 23
+    "SHDeleteEmptyKeyA"                       // 24
+    "SHDeleteEmptyKeyW"                       // 25
+    "SHDeleteKeyA"                            // 26
+    "SHDeleteKeyW"                            // 27
+    "SHDeleteValueA"                          // 28
+    "SHDeleteValueW"                          // 29
+    "SHEnumKeyExA"                            // 30
+    "SHEnumKeyExW"                            // 31
+    "SHEnumValueA"                            // 32
+    "SHEnumValueW"                            // 33
+    "SHGetValueA"                             // 34
+    "SHGetValueW"                             // 35
+    "SHOpenRegStream2A"                       // 36
+    "SHOpenRegStream2W"                       // 37
+    "SHOpenRegStreamA"                        // 38
+    "SHOpenRegStreamW"                        // 39
+    "SHQueryInfoKeyA"                         // 40
+    "SHQueryInfoKeyW"                         // 41
+    "SHQueryValueExA"                         // 42
+    "SHQueryValueExW"                         // 43
+    "SHRegDuplicateHKey"                      // 44
+    "SHRegGetIntW"                            // 45
+    "SHRegGetPathA"                           // 46
+    "SHRegGetPathW"                           // 47
+    "SHRegGetValueFromHKCUHKLM"               // 48 (dual ordinal #122)
+    "SHRegSetPathA"                           // 49
+    "SHRegSetPathW"                           // 50
+    "SHSetValueA"                             // 51
+    "SHSetValueW"                             // 52
+    "SHStrDupA"                               // 53
+    "SHStrDupW"                               // 54
+    "SHUnicodeToAnsi"                         // 55
+    "SHUnicodeToUnicode"                      // 56
+    "SubscribeFeatureStateChangeNotification" // 57
+    "UnregisterScaleChangeEvent"              // 58
+]
+
+/// Fixed PE32+ ordinals for local `.FnPtr` slots `0..124` (`0` = name-only).
+pub const LOCAL_ORDINALS: [u16; 124] = [
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 0..9
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 10..19
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 20..29
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, // 30..39
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 122u16, 0u16, // 40..49 (48 = #122)
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,       // 50..58
+    // 59..123: strictly ordinal-only (`-noname` in `shcore.spec`)
+    1u16   // 59: SHCreateReadOnlySharedMemoryStream
+    100u16 // 60: SHManagedCreateStreamOnFile
+    101u16 // 61: SHManagedCreateFile
+    104u16 // 62: ModeToCreateFileFlags
+    105u16 // 63: CreateTempStreamName
+    106u16 // 64: StreamCopyTo
+    107u16 // 65: IStream_ReadStrLong
+    108u16 // 66: IStream_WriteStrLong
+    109u16 // 67: SHCreateStreamOnModuleResourceW
+    110u16 // 68: SHCreateStreamOnDllResourceW
+    111u16 // 69: CreateWritableSharedMemoryStream
+    115u16 // 70: CreateRandomAccessStreamOnFileWithOptions
+    116u16 // 71: RandomAccessStreamCopyAsync
+    117u16 // 72: CreateRandomAccessStreamOnPlaceholderFile
+    121u16 // 73: SHRegSetValue
+    123u16 // 74: SHRegGetBoolValueFromHKCUHKLM
+    127u16 // 75: QuerySourceCreateFromKeyEx
+    130u16 // 76: SHGlobalCounterGetValue
+    131u16 // 77: SHGlobalCounterIncrement
+    132u16 // 78: SHGlobalCounterDecrement
+    133u16 // 79: SHGlobalCounterSetValue
+    141u16 // 80: IUnknown_RemoveBackReferences
+    152u16 // 81: SHUnicodeToAnsiCPAlloc
+    153u16 // 82: SHAnsiToUnicodeCPAlloc
+    161u16 // 83: SHWaitForThreadWithWakeMask
+    185u16 // 84: SHGetSizeShared
+    189u16 // 85: SHCreateOplockProvider
+    190u16 // 86: SHWindowsPolicy
+    191u16 // 87: SHWindowsPolicyGetValue
+    192u16 // 88: IsAppCompatModeEnabled
+    220u16 // 89: GetPhysicalDpiForDevice
+    222u16 // 90: ScaleRelativePixelsForDevice
+    223u16 // 91: PhysicalRectFromScaledRect
+    224u16 // 92: ScaleAndMapRelativeRectForDevice
+    225u16 // 93: CanOverrideScaleFactor
+    226u16 // 94: GetScalingOverride
+    227u16 // 95: RegisterScaleChangeSink
+    228u16 // 96: SetDesignModeScaleFactor
+    229u16 // 97: GetProposedScaleFactorForWindow
+    230u16 // 98: SHSetWindowSubclass
+    231u16 // 99: SHGetWindowSubclassData
+    232u16 // 100: SHRemoveWindowSubclass
+    233u16 // 101: SHDefSubclassProc
+    240u16 // 102: RegisterScaleChangeSinkForWindow
+    241u16 // 103: ScaleAndMapRelativeRect
+    242u16 // 104: RelativeRectFromPhysicalRectWithScale
+    244u16 // 105: GetScaleFactorForWindow
+    245u16 // 106: RegisterScaleChangeNotificationsForWindow
+    246u16 // 107: RevokeScaleChangeNotificationsForWindow
+    247u16 // 108: GetOverrideScaleFactorForWindow
+    248u16 // 109: GetSystemScaleFactorForWindow
+    249u16 // 110: UpdateScalingInfoCache
+    250u16 // 111: RegisterCurrentWindowChangeListener
+    251u16 // 112: RegisterWindowMonitorChangeListener
+    252u16 // 113: UnregisterCurrentWindowChangeListener
+    253u16 // 114: UnregisterWindowMonitorChangeListener
+    254u16 // 115: AddCurrentWindowCandidate
+    255u16 // 116: GetCurrentWindow
+    260u16 // 117: PhysicalRectFromRelativeRectWithScales
+    261u16 // 118: RelativeRectFromPhysicalRectWithScales
+    270u16 // 119: SHCreateMemoryStreamOnSharedBuffer
+    280u16 // 120: _CreateDirectoryHelper
+    282u16 // 121: SuspendSHNotify
+    283u16 // 122: ResumeSHNotify
+    284u16 // 123: IsNotifySuspended
+]
+
+/// Verified forwarder export names (`0..5` named; `5..40` are `""` ordinal-only).
+pub const FWD_NAMES: [str; 40] = [
+    "CommandLineToArgvW"
+    "GetCurrentProcessExplicitAppUserModelID"
+    "SHRegGetValueA"
+    "SHRegGetValueW"
+    "SetCurrentProcessExplicitAppUserModelID"
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "",
+]
+
+/// Fixed ordinals for forwarder exports (`0..5` are `0` name-only; `5..40` are ordinal-only).
+pub const FWD_ORDINALS: [u16; 40] = [
+    0u16, 0u16, 0u16, 0u16, 0u16,
+    102u16, 103u16, 120u16, 124u16, 125u16, 126u16, 140u16, 142u16, 143u16, 144u16,
+    145u16, 150u16, 151u16, 160u16, 162u16, 170u16, 171u16, 172u16, 173u16, 174u16,
+    175u16, 181u16, 182u16, 183u16, 184u16, 186u16, 187u16, 188u16, 193u16, 200u16,
+    234u16, 281u16, 290u16, 291u16, 292u16,
+]
+
+/// Target DLLs for all `40` verified acyclic forwarders.
+pub const FWD_TARGET_DLLS: [str; 40] = [
+    "shell32.dll"  // CommandLineToArgvW
+    "shell32.dll"  // GetCurrentProcessExplicitAppUserModelID
+    "advapi32.dll" // SHRegGetValueA
+    "advapi32.dll" // SHRegGetValueW
+    "shell32.dll"  // SetCurrentProcessExplicitAppUserModelID
+    "shlwapi.dll"  // #102 -> #166 (SHIsEmptyStream)
+    "shlwapi.dll"  // #103 -> #485 (MapWin32ErrorToSTG)
+    "shlwapi.dll"  // #120 -> SHRegGetCLSIDKeyW
+    "shlwapi.dll"  // #124 -> #205 (SHGetValueGoodBootA)
+    "shlwapi.dll"  // #125 -> #206 (SHGetValueGoodBootW)
+    "shlwapi.dll"  // #126 -> #439 (SHLoadRegUIStringW)
+    "shlwapi.dll"  // #140 -> #514 (IUnknown_ProfferService)
+    "shlwapi.dll"  // #142 -> #175 (IUnknown_GetClassID)
+    "shlwapi.dll"  // #143 -> StrRetToStrW
+    "shlwapi.dll"  // #144 -> StrRetToBSTR
+    "shlwapi.dll"  // #145 -> StrRetToBufW
+    "shlwapi.dll"  // #150 -> #216 (SHAnsiToUnicodeCP)
+    "shlwapi.dll"  // #151 -> #218 (SHUnicodeToAnsiCP)
+    "shlwapi.dll"  // #160 -> #194 (SHWaitForSendMessageThread)
+    "shlwapi.dll"  // #162 -> #260 (SHQueueUserWorkItem)
+    "shlwapi.dll"  // #170 -> PathIsNetworkPathW
+    "shlwapi.dll"  // #171 -> PathIsNetworkPathA
+    "shlwapi.dll"  // #172 -> PathBuildRootW
+    "shlwapi.dll"  // #173 -> PathBuildRootA
+    "shell32.dll"  // #174 -> DriveType
+    "shell32.dll"  // #175 -> IsNetDrive
+    "shlwapi.dll"  // #181 -> #11 (SHMapHandle)
+    "shlwapi.dll"  // #182 -> SHAllocShared
+    "shlwapi.dll"  // #183 -> #510 (SHLockSharedEx)
+    "shlwapi.dll"  // #184 -> SHLockShared
+    "shlwapi.dll"  // #186 -> SHUnlockShared
+    "shlwapi.dll"  // #187 -> SHFreeShared
+    "shlwapi.dll"  // #188 -> #278 (SHCreateWorkerWindowW)
+    "shlwapi.dll"  // #193 -> #476 (SHGetObjectCompatFlags)
+    "shlwapi.dll"  // #200 -> GUIDFromStringW
+    "shlwapi.dll"  // #234 -> #237 (SHRegisterClassW)
+    "shell32.dll"  // #281 -> #93 (Win32CreateDirectory)
+    "shell32.dll"  // #290 -> SHCreateDirectoryExW
+    "shell32.dll"  // #291 -> SHCreateDirectoryExA
+    "shell32.dll"  // #292 -> SHCreateDirectory
+]
+
+/// Target symbol names (`""` when forwarding by `FWD_TARGET_ORDINALS`).
+pub const FWD_TARGET_NAMES: [str; 40] = [
+    "CommandLineToArgvW"
+    "GetCurrentProcessExplicitAppUserModelID"
+    "RegGetValueA"
+    "RegGetValueW"
+    "SetCurrentProcessExplicitAppUserModelID"
+    ""
+    ""
+    "SHRegGetCLSIDKeyW"
+    ""
+    ""
+    ""
+    ""
+    ""
+    "StrRetToStrW"
+    "StrRetToBSTR"
+    "StrRetToBufW"
+    ""
+    ""
+    ""
+    ""
+    "PathIsNetworkPathW"
+    "PathIsNetworkPathA"
+    "PathBuildRootW"
+    "PathBuildRootA"
+    "DriveType"
+    "IsNetDrive"
+    ""
+    "SHAllocShared"
+    ""
+    "SHLockShared"
+    "SHUnlockShared"
+    "SHFreeShared"
+    ""
+    ""
+    "GUIDFromStringW"
+    ""
+    ""
+    "SHCreateDirectoryExW"
+    "SHCreateDirectoryExA"
+    "SHCreateDirectory"
+]
+
+/// Target ordinals (`0` when forwarding by `FWD_TARGET_NAMES`).
+pub const FWD_TARGET_ORDINALS: [u16; 40] = [
+    0u16, 0u16, 0u16, 0u16, 0u16,
+    166u16, 485u16, 0u16, 205u16, 206u16, 439u16, 514u16, 175u16, 0u16, 0u16,
+    0u16, 216u16, 218u16, 194u16, 260u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 11u16, 0u16, 510u16, 0u16, 0u16, 0u16, 278u16, 476u16, 0u16,
+    237u16, 93u16, 0u16, 0u16, 0u16,
+]
+
+pub fn is_ordinal_only(id: u32) -> bool {
+    let idx = id.to_u64()
+    idx >= LOCAL_NAMED_COUNT && idx < EXPORT_COUNT
+}
+
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < LOCAL_NAMED_COUNT {
+        .Some(LOCAL_NAMED_NAMES[idx].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn export_label_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < LOCAL_NAMED_COUNT {
+        return .Some(LOCAL_NAMED_NAMES[idx].clone())
+    }
+    let ord = LOCAL_ORDINALS[idx].to_u64()
+    .Some("#$ord")
+}
+
+pub fn ordinal_for_id(id: u32) -> Option<u16> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    let ord = LOCAL_ORDINALS[idx]
+    if ord == 0u16 { .None } else { .Some(ord) }
+}
+
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = LOCAL_NAMED_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = LOCAL_NAMED_NAMES[mid]
+        if cur == name { return .Some(low_u32(mid)) }
+        if cur < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn export_id_by_ordinal(ord: u16) -> Option<u32> {
+    if ord == 0u16 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if LOCAL_ORDINALS[i] == ord { return .Some(low_u32(i)) }
+    }
+    .None
+}
+
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < EXPORT_COUNT { .Some(low_u32(idx)) } else { .None }
+}
+
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+pub fn com_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= COM_VTABLE_BASE_INDEX && idx < (COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) {
+        .Some(low_u32(idx - COM_VTABLE_BASE_INDEX))
+    } else {
+        .None
+    }
+}
+
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+        || com_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+pub fn all_internal_dispatch_vas_at(base: u64, stride: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(COM_METHOD_COUNT)
+    for i in 0u64..COM_METHOD_COUNT {
+        out.push(base + (COM_VTABLE_BASE_INDEX + i) * stride)
+    }
+    move out
+}
+
+pub fn all_internal_dispatch_vas() -> Vec<u64> {
+    all_internal_dispatch_vas_at(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn data_exports() -> Vec<DataExport> {
+    []
+}
+
+pub fn ordinal_exports() -> Vec<OrdinalExport> {
+    let out: Vec<OrdinalExport> = Vec.with_capacity(ORDINAL_COUNT)
+    for i in 0u64..EXPORT_COUNT {
+        let ord = LOCAL_ORDINALS[i]
+        if ord != 0u16 {
+            let nm = if i < LOCAL_NAMED_COUNT {
+                LOCAL_NAMED_NAMES[i].clone()
+            } else {
+                let o = ord.to_u64()
+                "#$o"
+            }
+            out.push(OrdinalExport {
+                ordinal: ord
+                name: move nm
+                ordinal_only: i >= LOCAL_NAMED_COUNT
+                is_forward: false
+                index: low_u32(i)
+            })
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let ord = FWD_ORDINALS[i]
+        if ord != 0u16 {
+            let o = ord.to_u64()
+            out.push(OrdinalExport {
+                ordinal: ord
+                name: "#$o"
+                ordinal_only: i >= FWD_NAMED_COUNT
+                is_forward: true
+                index: low_u32(i)
+            })
+        }
+    }
+    move out
+}
+
+pub fn forward_exports() -> Vec<ForwardExport> {
+    let out: Vec<ForwardExport> = Vec.with_capacity(FORWARD_COUNT)
+    for i in 0u64..FORWARD_COUNT {
+        out.push(ForwardExport {
+            name: FWD_NAMES[i].clone()
+            ordinal: FWD_ORDINALS[i]
+            ordinal_only: i >= FWD_NAMED_COUNT
+            target_dll: FWD_TARGET_DLLS[i].clone()
+            target_name: FWD_TARGET_NAMES[i].clone()
+            target_ordinal: FWD_TARGET_ORDINALS[i]
+        })
+    }
+    move out
+}
+
+priv fn make_forward_key(i: u64) -> win32_abi_core.ExportKey {
+    let tord = FWD_TARGET_ORDINALS[i]
+    if tord != 0u16 { .Ordinal(tord) } else { .Name(FWD_TARGET_NAMES[i].clone()) }
+}
+
+priv fn register_forward_if_absent(
+    mut reg: win32_abi_core.DllRegistry,
+    key: win32_abi_core.ExportKey,
+    target_dll: str,
+    move target_key: win32_abi_core.ExportKey,
+) {
+    if !reg.contains_direct(SHCORE_DLL, key) {
+        reg.register_forward(SHCORE_DLL, key.clone(), target_dll, move target_key)
+    }
+}
+
+/// Validate `(base, stride)` and register all `124` local `.FnPtr` exports and
+/// `40` verified `.Forward` exports (`101` fixed ordinals total) on `shcore.dll`.
+/// Strictly ordinal-only exports are registered under `.Ordinal(ord)` only.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64((COM_VTABLE_BASE_INDEX + COM_METHOD_COUNT) - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        if i < LOCAL_NAMED_COUNT {
+            reg.register_export(SHCORE_DLL, .Name(LOCAL_NAMED_NAMES[i].clone()), .FnPtr(va))
+        }
+        let ord = LOCAL_ORDINALS[i]
+        if ord != 0u16 {
+            reg.register_export(SHCORE_DLL, .Ordinal(ord), .FnPtr(va))
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let tdll = FWD_TARGET_DLLS[i]
+        if i < FWD_NAMED_COUNT {
+            let nkey: win32_abi_core.ExportKey = .Name(FWD_NAMES[i].clone())
+            register_forward_if_absent(mut reg, nkey, tdll, make_forward_key(i))
+        }
+        let ord = FWD_ORDINALS[i]
+        if ord != 0u16 {
+            let okey: win32_abi_core.ExportKey = .Ordinal(ord)
+            register_forward_if_absent(mut reg, okey, tdll, make_forward_key(i))
+        }
+    }
+}
+
+/// Register all `win32_shcore_ext` exports at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> bool {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
