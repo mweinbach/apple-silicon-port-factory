@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/bluetoothapis/bt53.rs
+// (Corroborated by Windows SDK / Wine Bluetooth headers; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `bluetoothapis.dll` local record, formatting, SDP cursor (`BrowseGroup`,
+/// `ClassId`, `ProfileDescriptor`, `ProtocolDescriptorStack`, `ProtocolEntry`),
+/// registry/CoD policy (`BthpCheckForUnsupportedGuid`, `ShouldForceAuthentication`),
+/// and `BthpRegisterForAuthentication` helpers (25 exports).
+namespace win32_t3_dev_stor_1
+
+priv const STRSAFE_MAX_CCH: u32 = 0x7FFF_FFFFu32
+priv const BTH_ADDR_STR_CCH: u32 = 18u32
+priv const BT_SERVICE_INFO_SIZE: u32 = 0x5C8u32
+priv const BT_PROFILE_DESC_SIZE: u32 = 0x1Cu32
+priv const BT_PROTOCOL_ENTRY_SIZE: u32 = 0x20u32
+
+priv const BTH_SVC_VALID_CLASS_ID_LIST: u32 = 0x0000_0002u32
+priv const BTH_SVC_VALID_PROTOCOL_LIST: u32 = 0x0000_0010u32
+priv const BTH_SVC_VALID_BROWSE_GROUP_LIST: u32 = 0x0000_0020u32
+priv const BTH_SVC_VALID_PROFILE_DESC_LIST: u32 = 0x0000_0200u32
+
+// ---------------------------------------------------------------------------
+// Bounded SDP element helpers (shared with `bt_sdp.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn sdp_parse_bounds(record: u64, end: u64) -> Option<(u64, u64, bool)> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if record == 0u64 || end <= record { return .None }
+    let avail = end - record
+    if !readable(record, 1u64) { return .None }
+    let hdr = port_guest_mem.GuestMemSys.rd_u8(record)
+    let size_desc = hdr & 0x07u8
+    if size_desc == 0u8 && (hdr & SDP_HEADER_TYPE_MASK) == 0u8 {
+        return .Some((1u64, 0u64, true))
+    }
+    let header_len: u64 = 1u64
+    let payload_len: u64 = 0u64
+    match size_desc {
+        0u8 => { payload_len = 1u64 }
+        1u8 => { payload_len = 2u64 }
+        2u8 => { payload_len = 4u64 }
+        3u8 => { payload_len = 8u64 }
+        4u8 => { payload_len = 16u64 }
+        5u8 => {
+            if avail < 2u64 || !readable(record, 2u64) { return .None }
+            header_len = 2u64
+            payload_len = port_guest_mem.GuestMemSys.rd_u8(record + 1u64).to_u64()
+        }
+        6u8 => {
+            if avail < 3u64 || !readable(record, 3u64) { return .None }
+            header_len = 3u64
+            payload_len = bswap16(port_guest_mem.GuestMemSys.rd_u16(record + 1u64)).to_u64()
+        }
+        7u8 => {
+            if avail < 5u64 || !readable(record, 5u64) { return .None }
+            header_len = 5u64
+            payload_len = bswap32(port_guest_mem.GuestMemSys.rd_u32(record + 1u64)).to_u64()
+        }
+        _ => return .None
+    }
+    let .Some(total) = checked_add64(header_len, payload_len) else { return .None }
+    if total > avail || !readable(record, total) { return .None }
+    .Some((header_len, payload_len, false))
+}
+
+priv fn sdp_inner_checked(record: u64, end: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some((hdr_len, payload_len, is_nil)) = sdp_parse_bounds(record, end) else { return .None }
+    if is_nil || payload_len > std.u32.MAX.to_u64() { return .None }
+    let .Some(inner) = checked_add64(record, hdr_len) else { return .None }
+    let .Some(inner_end) = checked_add64(inner, payload_len) else { return .None }
+    if inner_end > end { return .None }
+    .Some((inner, payload_len))
+}
+
+priv fn sdp_next_checked(record: u64, end: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some((hdr_len, payload_len, _)) = sdp_parse_bounds(record, end) else { return .None }
+    let .Some(total) = checked_add64(hdr_len, payload_len) else { return .None }
+    let .Some(next) = checked_add64(record, total) else { return .None }
+    if next > end { return .None }
+    .Some(next)
+}
+
+priv fn sdp_transpose_and_extend(record: u64, end: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if record == 0u64 || end <= record || !readable(record, 1u64) { return .None }
+    let avail = end - record
+    match port_guest_mem.GuestMemSys.rd_u8(record) & 0x07u8 {
+        0u8 => {
+            if avail < 2u64 || !readable(record, 2u64) { return .None }
+            .Some(port_guest_mem.GuestMemSys.rd_u8(record + 1u64).to_u32())
+        }
+        1u8 => {
+            if avail < 3u64 || !readable(record, 3u64) { return .None }
+            .Some(bswap16(port_guest_mem.GuestMemSys.rd_u16(record + 1u64)).to_u32())
+        }
+        2u8 => {
+            if avail < 5u64 || !readable(record, 5u64) { return .None }
+            .Some(bswap32(port_guest_mem.GuestMemSys.rd_u32(record + 1u64)))
+        }
+        _ => .None
+    }
+}
+
+priv fn sdp_decode_uuid_checked(record: u64, end: u64) -> Option<[u8; 16]> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if record == 0u64 || end <= record || !readable(record, 1u64) { return .None }
+    let len: u64 = match port_guest_mem.GuestMemSys.rd_u8(record) & 0x07u8 {
+        0u8 => 1u64
+        1u8 => 2u64
+        2u8 => 4u64
+        3u8 => 8u64
+        4u8 => 16u64
+        _ => return .None
+    }
+    let need = 1u64 + len
+    if need > end - record || !readable(record, need) { return .None }
+    let payload = record + 1u64
+    let g: [u8; 16] = [0u8; 16]
+    if len == 2u64 {
+        let short = bswap16(port_guest_mem.GuestMemSys.rd_u16(payload)).to_u32()
+        let base_u = BLUETOOTH_BASE_UUID
+        g = sdp_store_u32_le(mut base_u, 0u64, short)
+    } else if len == 4u64 {
+        let val = bswap32(port_guest_mem.GuestMemSys.rd_u32(payload))
+        let base_u = BLUETOOTH_BASE_UUID
+        g = sdp_store_u32_le(mut base_u, 0u64, val)
+    } else if len == 16u64 {
+        let d1 = bswap32(port_guest_mem.GuestMemSys.rd_u32(payload))
+        let d2 = bswap16(port_guest_mem.GuestMemSys.rd_u16(payload + 4u64))
+        let d3 = bswap16(port_guest_mem.GuestMemSys.rd_u16(payload + 6u64))
+        g = sdp_store_u32_le(mut g, 0u64, d1)
+        g = sdp_store_u16_le(mut g, 4u64, d2)
+        g = sdp_store_u16_le(mut g, 6u64, d3)
+        for i in 8u64..16u64 {
+            g[i] = port_guest_mem.GuestMemSys.rd_u8(payload + i)
+        }
+    }
+    .Some(g)
+}
+
+priv fn bt_service_info_field(
+    svc_va: u64,
+    valid_mask: u32,
+    field_off: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let raw_rec = port_guest_mem.GuestMemSys.rd_u64(svc_va + 0x08u64)
+    let cb_raw = port_guest_mem.GuestMemSys.rd_u32(svc_va + 0x10u64).to_u64()
+    let valid_fields = port_guest_mem.GuestMemSys.rd_u32(svc_va + 0x14u64)
+    if (valid_fields & valid_mask) == 0u32 || raw_rec == 0u64 || cb_raw == 0u64 { return .None }
+    let .Some(raw_end) = checked_add64(raw_rec, cb_raw) else { return .None }
+    let field_ptr = port_guest_mem.GuestMemSys.rd_u64(svc_va + field_off)
+    if field_ptr == 0u64 || field_ptr < raw_rec || field_ptr >= raw_end { return .None }
+    if !readable(field_ptr, 1u64) { return .None }
+    .Some((field_ptr, raw_end))
+}
+
+priv fn bt_close_sdp_cursor(mut bt: BtState, handle: u64, expected: SdpCursorKind) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if handle == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let matches = match bt.sdp_cursors.lookup(handle) {
+        .Some(c) => c.kind == expected
+        .None => false
+    }
+    if !matches {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if bt.sdp_cursors.remove(handle) is .Some(removed) {
+        if removed.stack_handle is .Some(sk) {
+            let _ = bt.sdp_stacks.remove(sk)
+        }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Address formatting, byte-order, HCI status & record primitives
+// ---------------------------------------------------------------------------
+
+priv fn bt_address_to_string(addr_va: u64, out_va: u64, cch_buf: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if cch_buf == 0u32 { return ERROR_INSUFFICIENT_BUFFER }
+    if cch_buf < BTH_ADDR_STR_CCH {
+        if !writable(out_va, cch_buf.to_u64()) { return ERROR_INVALID_PARAMETER }
+        let _ = guest_zero(out_va, cch_buf.to_u64())
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if cch_buf > STRSAFE_MAX_CCH { return E_INVALIDARG.cast_unsigned() }
+    if !readable(addr_va, 6u64) || !writable(out_va, 36u64) { return ERROR_INVALID_PARAMETER }
+    let s: str = ""
+    let i: u64 = 6u64
+    while i > 0u64 {
+        i -= 1u64
+        if i < 5u64 { s.push(":") }
+        push_hex_lower(mut s, port_guest_mem.GuestMemSys.rd_u8(addr_va + i).to_u64(), 2u64)
+    }
+    for k in 0u64..17u64 {
+        let _ = guest_wr_u16(out_va + k * 2u64, s.byte(k).to_u16())
+    }
+    let _ = guest_wr_u16(out_va + 34u64, 0u16)
+    ERROR_SUCCESS
+}
+
+priv fn bthp_transpose_and_extend_bytes(rec: u64, end: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(out_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match sdp_transpose_and_extend(rec, end) {
+        .Some(v) => {
+            let _ = guest_wr_u32(out_va, v)
+            WIN32_TRUE
+        }
+        .None => {
+            let _ = guest_wr_u32(out_va, 0u32)
+            set_last_error(ERROR_INVALID_DATA)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn bthp_inner_record(rec: u64, end: u64, size_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(size_va, 4u64) { return 0u64 }
+    let _ = guest_wr_u32(size_va, 0u32)
+    match sdp_inner_checked(rec, end) {
+        .Some((inner, len)) => {
+            let _ = guest_wr_u32(size_va, low_u32(len))
+            inner
+        }
+        .None => 0u64
+    }
+}
+
+priv fn bthp_map_status_to_err(hci_status: u8) -> u32 {
+    match hci_status {
+        0x00u8 => ERROR_SUCCESS
+        0x02u8 => ERROR_DEVICE_NOT_CONNECTED
+        0x03u8 => ERROR_GEN_FAILURE
+        0x04u8 | 0x08u8 | 0x0Du8 | 0x10u8 | 0x14u8 | 0x17u8 | 0x22u8 => WAIT_TIMEOUT_ERR
+        0x05u8 | 0x06u8 | 0x0Cu8 | 0x0Eu8 | 0x0Fu8 | 0x13u8 => ERROR_NOT_AUTHENTICATED
+        0x07u8 => ERROR_NOT_ENOUGH_MEMORY
+        0x09u8 => ERROR_REQ_NOT_ACCEP
+        0x15u8 => ERROR_REMOTE_NOT_LISTENING
+        0x16u8 => ERROR_VC_DISCONNECTED
+        0x18u8 => ERROR_ACCESS_DENIED
+        0x1Fu8 => ERROR_NOT_READY
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SDP Service Record Cursors
+// ---------------------------------------------------------------------------
+
+priv fn step_browse_group(mut c: SdpCursor, out_guid_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some(cur) = c.cur else { return .Err(ERROR_NO_MORE_ITEMS) }
+    if cur >= c.end || !readable(cur, 1u64) { return .Err(ERROR_INVALID_DATA) }
+    if (port_guest_mem.GuestMemSys.rd_u8(cur) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_UUID {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(g) = sdp_decode_uuid_checked(cur, c.end) else { return .Err(ERROR_INVALID_DATA) }
+    let _ = guest_write_guid_bytes(out_guid_va, g)
+    c.cur = sdp_next_checked(cur, c.end)
+    .Ok(())
+}
+
+priv fn bt_find_first_browse_group(mut bt: BtState, svc_va: u64, out_guid_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(svc_va, BT_SERVICE_INFO_SIZE.to_u64()) || !writable(out_guid_va, 16u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(svc_va) != BT_SERVICE_INFO_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    let .Some((bp, raw_end)) = bt_service_info_field(svc_va, BTH_SVC_VALID_BROWSE_GROUP_LIST, 0x50u64) else {
+        return 0u64
+    }
+    if (port_guest_mem.GuestMemSys.rd_u8(bp) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+        return 0u64
+    }
+    let .Some((inner, len)) = sdp_inner_checked(bp, raw_end) else {
+        set_last_error(ERROR_NOT_FOUND)
+        return 0u64
+    }
+    let c = SdpCursor { kind: .BrowseGroup, cur: .Some(inner), end: inner + len, stack_handle: .None }
+    if step_browse_group(mut c, out_guid_va) is .Err(err) {
+        set_last_error(err)
+        return 0u64
+    }
+    let .Some(h) = bt_alloc_sdp_handle(mut bt) else {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    bt.sdp_cursors.insert(h, c)
+    set_last_error(ERROR_SUCCESS)
+    h
+}
+
+priv fn bt_find_next_browse_group(mut bt: BtState, h: u64, out_guid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if !writable(out_guid_va, 16u64) { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+    let .Some(c) = bt.sdp_cursors.lookup(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if c.kind != .BrowseGroup {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match step_browse_group(mut c, out_guid_va) {
+        .Ok(()) => {
+            bt.sdp_cursors.insert(h, c)
+            WIN32_TRUE
+        }
+        .Err(err) => {
+            set_last_error(err)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn step_class_id_guid(mut c: SdpCursor) -> Result<[u8; 16], Option<u32>> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some(cur) = c.cur else { return .Err(.Some(ERROR_NO_MORE_ITEMS)) }
+    if cur >= c.end { return .Err(.Some(ERROR_NO_MORE_ITEMS)) }
+    let .Some(g) = sdp_decode_uuid_checked(cur, c.end) else { return .Err(.None) }
+    c.cur = sdp_next_checked(cur, c.end)
+    .Ok(g)
+}
+
+/// Pure helper returning all SDP ClassId GUIDs from a `ServiceInfoData` (used by `bt_sdp`/`bt_services`/`bt_pnp_radio`).
+priv fn bt_collect_class_ids(svc: ServiceInfoData) -> Vec<[u8; 16]> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let out: Vec<[u8; 16]> = []
+    if (svc.dw_valid_fields & BTH_SVC_VALID_CLASS_ID_LIST) == 0u32
+        || svc.p_raw_record == 0u64 || svc.cb_raw_record == 0u32
+    {
+        return move out
+    }
+    let .Some(raw_end) = checked_add64(svc.p_raw_record, svc.cb_raw_record.to_u64()) else { return move out }
+    let cp = svc.p_class_id_list
+    if cp == 0u64 || cp < svc.p_raw_record || cp >= raw_end || !readable(cp, 1u64) { return move out }
+    if (port_guest_mem.GuestMemSys.rd_u8(cp) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+        return move out
+    }
+    let .Some((inner, len)) = sdp_inner_checked(cp, raw_end) else { return move out }
+    let c = SdpCursor { kind: .ClassId, cur: .Some(inner), end: inner + len, stack_handle: .None }
+    loop {
+        match step_class_id_guid(mut c) {
+            .Ok(g) => out.push(g)
+            .Err(_) => break
+        }
+    }
+    move out
+}
+
+priv fn bt_find_first_class_id(mut bt: BtState, svc_va: u64, out_guid_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(svc_va, BT_SERVICE_INFO_SIZE.to_u64()) || !writable(out_guid_va, 16u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(svc_va) != BT_SERVICE_INFO_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    let .Some((cp, raw_end)) = bt_service_info_field(svc_va, BTH_SVC_VALID_CLASS_ID_LIST, 0x20u64) else {
+        return 0u64
+    }
+    if (port_guest_mem.GuestMemSys.rd_u8(cp) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+        return 0u64
+    }
+    let .Some((inner, len)) = sdp_inner_checked(cp, raw_end) else {
+        set_last_error(ERROR_NOT_FOUND)
+        return 0u64
+    }
+    let c = SdpCursor { kind: .ClassId, cur: .Some(inner), end: inner + len, stack_handle: .None }
+    match step_class_id_guid(mut c) {
+        .Ok(g) => { let _ = guest_write_guid_bytes(out_guid_va, g) }
+        .Err(me) => {
+            if me is .Some(err) { set_last_error(err) }
+            return 0u64
+        }
+    }
+    let .Some(h) = bt_alloc_sdp_handle(mut bt) else {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    bt.sdp_cursors.insert(h, c)
+    set_last_error(ERROR_SUCCESS)
+    h
+}
+
+priv fn bt_find_next_class_id(mut bt: BtState, h: u64, out_guid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !writable(out_guid_va, 16u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(c) = bt.sdp_cursors.lookup(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if c.kind != .ClassId {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match step_class_id_guid(mut c) {
+        .Ok(g) => {
+            let _ = guest_write_guid_bytes(out_guid_va, g)
+            bt.sdp_cursors.insert(h, c)
+            WIN32_TRUE
+        }
+        .Err(me) => {
+            if me is .Some(err) { set_last_error(err) }
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn step_profile_descriptor(mut c: SdpCursor, out_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some(cur) = c.cur else { return .Err(ERROR_NO_MORE_ITEMS) }
+    set_last_error(ERROR_INVALID_DATA)
+    if cur >= c.end { return .Err(ERROR_INVALID_DATA) }
+    let .Some((e_in, e_len)) = sdp_inner_checked(cur, c.end) else { return .Err(ERROR_INVALID_DATA) }
+    let e_end = e_in + e_len
+    let .Some(ver_ptr) = sdp_next_checked(e_in, e_end) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(g) = sdp_decode_uuid_checked(e_in, e_end) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(version) = sdp_transpose_and_extend(ver_ptr, e_end) else { return .Err(ERROR_INVALID_DATA) }
+    let _ = guest_write_guid_bytes(out_va + 0x04u64, g)
+    let _ = guest_wr_u32(out_va + 0x14u64, (version >> 8) & 0xFFu32)
+    let _ = guest_wr_u32(out_va + 0x18u64, version & 0xFFu32)
+    c.cur = sdp_next_checked(cur, c.end)
+    .Ok(())
+}
+
+priv fn bt_find_first_profile_descriptor(mut bt: BtState, svc_va: u64, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if svc_va == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if !writable(out_va, BT_PROFILE_DESC_SIZE.to_u64()) || !readable(svc_va, BT_SERVICE_INFO_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(out_va) != BT_PROFILE_DESC_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    let .Some((pp, raw_end)) = bt_service_info_field(svc_va, BTH_SVC_VALID_PROFILE_DESC_LIST, 0x78u64) else {
+        return 0u64
+    }
+    if (port_guest_mem.GuestMemSys.rd_u8(pp) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+        return 0u64
+    }
+    let .Some((inner, len)) = sdp_inner_checked(pp, raw_end) else { return 0u64 }
+    let inner_end = inner + len
+    let scan = inner
+    while scan < inner_end {
+        if !readable(scan, 1u64) || (port_guest_mem.GuestMemSys.rd_u8(scan) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+            return 0u64
+        }
+        let .Some(next) = sdp_next_checked(scan, inner_end) else { return 0u64 }
+        if next <= scan { return 0u64 }
+        scan = next
+    }
+    let c = SdpCursor { kind: .ProfileDescriptor, cur: .Some(inner), end: inner_end, stack_handle: .None }
+    if step_profile_descriptor(mut c, out_va) is .Err(err) {
+        set_last_error(err)
+        return 0u64
+    }
+    let .Some(h) = bt_alloc_sdp_handle(mut bt) else {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    bt.sdp_cursors.insert(h, c)
+    h
+}
+
+priv fn bt_find_next_profile_descriptor(mut bt: BtState, h: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !writable(out_va, BT_PROFILE_DESC_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(out_va) != BT_PROFILE_DESC_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return WIN32_FALSE
+    }
+    let .Some(c) = bt.sdp_cursors.lookup(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if c.kind != .ProfileDescriptor {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match step_profile_descriptor(mut c, out_va) {
+        .Ok(()) => {
+            bt.sdp_cursors.insert(h, c)
+            WIN32_TRUE
+        }
+        .Err(err) => {
+            set_last_error(err)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn step_protocol_stack(mut bt: BtState, find_key: u64, out_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some(c) = bt.sdp_cursors.lookup(find_key) else { return .Err(ERROR_INVALID_HANDLE) }
+    if c.kind != .ProtocolStack { return .Err(ERROR_INVALID_HANDLE) }
+    let .Some(cur) = c.cur else { return .Err(ERROR_NO_MORE_ITEMS) }
+    if cur >= c.end { return .Err(ERROR_NO_MORE_ITEMS) }
+    let stack_key = match c.stack_handle {
+        .Some(sk) => sk
+        .None => {
+            let .Some(nk) = bt_alloc_sdp_handle(mut bt) else { return .Err(ERROR_OUTOFMEMORY) }
+            c.stack_handle = .Some(nk)
+            nk
+        }
+    }
+    c.cur = sdp_next_checked(cur, c.end)
+    bt.sdp_cursors.insert(find_key, c)
+    bt.sdp_stacks.insert(stack_key, ProtocolStackRef { ptr: cur, end: c.end })
+    let _ = guest_wr_u64(out_va, stack_key)
+    .Ok(())
+}
+
+priv fn bt_find_first_protocol_stack(mut bt: BtState, svc_va: u64, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(svc_va, BT_SERVICE_INFO_SIZE.to_u64()) || !writable(out_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(svc_va) != BT_SERVICE_INFO_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    let .Some((pp, raw_end)) = bt_service_info_field(svc_va, BTH_SVC_VALID_PROTOCOL_LIST, 0x40u64) else {
+        return 0u64
+    }
+    let ht = port_guest_mem.GuestMemSys.rd_u8(pp) & SDP_HEADER_TYPE_MASK
+    if ht != SDP_HEADER_SEQUENCE && ht != SDP_HEADER_ALTERNATIVE { return 0u64 }
+    let .Some((inner, len)) = sdp_inner_checked(pp, raw_end) else { return 0u64 }
+    let first_cur = if ht == SDP_HEADER_SEQUENCE { pp } else { inner }
+    let .Some(fk) = bt_alloc_sdp_handle(mut bt) else {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    bt.sdp_cursors.insert(fk, SdpCursor { kind: .ProtocolStack, cur: .Some(first_cur), end: inner + len, stack_handle: .None })
+    if step_protocol_stack(mut bt, fk, out_va) is .Err(err) {
+        if bt.sdp_cursors.remove(fk) is .Some(rem) {
+            if rem.stack_handle is .Some(sk) { let _ = bt.sdp_stacks.remove(sk) }
+        }
+        set_last_error(err)
+        return 0u64
+    }
+    fk
+}
+
+priv fn bt_find_next_protocol_stack(mut bt: BtState, h: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !writable(out_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match step_protocol_stack(mut bt, h, out_va) {
+        .Ok(()) => WIN32_TRUE
+        .Err(err) => {
+            set_last_error(err)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn step_protocol_entry(mut c: SdpCursor, out_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some(cur) = c.cur else { return .Err(ERROR_NO_MORE_ITEMS) }
+    set_last_error(ERROR_INVALID_DATA)
+    if cur >= c.end || !readable(cur, 1u64)
+        || (port_guest_mem.GuestMemSys.rd_u8(cur) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some((e_in, e_len)) = sdp_inner_checked(cur, c.end) else { return .Err(ERROR_INVALID_DATA) }
+    let e_end = e_in + e_len
+    if !readable(e_in, 1u64)
+        || (port_guest_mem.GuestMemSys.rd_u8(e_in) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_UUID
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let .Some(g) = sdp_decode_uuid_checked(e_in, e_end) else { return .Err(ERROR_INVALID_DATA) }
+    let cb_params: u32 = 0u32
+    let p_params: u64 = 0u64
+    if sdp_next_checked(e_in, e_end) is .Some(pa) {
+        let uuid_len = pa - e_in
+        if uuid_len > e_len { return .Err(ERROR_INVALID_DATA) }
+        cb_params = low_u32(e_len - uuid_len)
+        p_params = pa
+    }
+    let _ = guest_write_guid_bytes(out_va + 0x04u64, g)
+    let _ = guest_wr_u32(out_va + 0x14u64, cb_params)
+    let _ = guest_wr_u64(out_va + 0x18u64, p_params)
+    c.cur = sdp_next_checked(cur, c.end)
+    .Ok(())
+}
+
+priv fn bt_find_first_protocol_entry(mut bt: BtState, stack_h: u64, out_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if stack_h == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if !writable(out_va, BT_PROTOCOL_ENTRY_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(out_va) != BT_PROTOCOL_ENTRY_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    let .Some(stack) = bt.sdp_stacks.lookup(stack_h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    set_last_error(ERROR_INVALID_DATA)
+    if !readable(stack.ptr, 1u64)
+        || (port_guest_mem.GuestMemSys.rd_u8(stack.ptr) & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE
+    {
+        return 0u64
+    }
+    let .Some((inner, len)) = sdp_inner_checked(stack.ptr, stack.end) else {
+        set_last_error(ERROR_NOT_FOUND)
+        return 0u64
+    }
+    let c = SdpCursor { kind: .ProtocolEntry, cur: .Some(inner), end: inner + len, stack_handle: .None }
+    if step_protocol_entry(mut c, out_va) is .Err(err) {
+        set_last_error(err)
+        return 0u64
+    }
+    let .Some(h) = bt_alloc_sdp_handle(mut bt) else {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    bt.sdp_cursors.insert(h, c)
+    set_last_error(ERROR_SUCCESS)
+    h
+}
+
+priv fn bt_find_next_protocol_entry(mut bt: BtState, h: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !writable(out_va, BT_PROTOCOL_ENTRY_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(c) = bt.sdp_cursors.lookup(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if c.kind != .ProtocolEntry {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    match step_protocol_entry(mut c, out_va) {
+        .Ok(()) => {
+            bt.sdp_cursors.insert(h, c)
+            WIN32_TRUE
+        }
+        .Err(err) => {
+            set_last_error(err)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy & extended authentication listener registration
+// ---------------------------------------------------------------------------
+
+priv fn bthp_check_unsupported_guid_bytes(raw: [u8; 16]) -> bool needs { DevStor1Host } {
+    let .Some(hkey) = reg_open_hklm("System\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Unsupported", KEY_READ) else {
+        return false
+    }
+    let val_name = format_guid_braced(raw)
+    let res = reg_query_dword(hkey, val_name)
+    let _ = DevStor1Host.reg_close_key(hkey)
+    res.is_some()
+}
+
+priv fn bthp_check_for_unsupported_guid(guid_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(guid_va, 16u64) { return WIN32_FALSE }
+    let .Some(raw) = guest_read_guid_bytes(guid_va) else { return WIN32_FALSE }
+    if bthp_check_unsupported_guid_bytes(raw) { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn bt_should_force_authentication(dev_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(dev_va, 0x14u64) { return WIN32_FALSE }
+    let cod = port_guest_mem.GuestMemSys.rd_u32(dev_va + 0x10u64)
+    let major = (cod >> 8) & 0x1Fu32
+    let minor = (cod >> 2) & 0x3Fu32
+    let disable: u32 = 0u32
+    if reg_open_hklm("SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters", KEY_READ) is .Some(hkey) {
+        if DevStor1Host.reg_query_value(hkey, "DisableForceAuthentication", 4u32) is .Ok(rv) {
+            if rv.data.len() == 4u64 {
+                disable = le_u32(rv.data[0u64], rv.data[1u64], rv.data[2u64], rv.data[3u64])
+            }
+        }
+        let _ = DevStor1Host.reg_close_key(hkey)
+    }
+    if disable == 0u32 && major == 5u32 && (minor & 0x10u32) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn bthp_register_for_authentication(
+    mut bt: BtState,
+    addr_va: u64,
+    ph_reg_va: u64,
+    cb: u64,
+    cb_ex: u64,
+    cb_v2: u64,
+    param: u64,
+    reg_params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !writable(ph_reg_va, 8u64) || !readable(reg_params_va, 24u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if cb == 0u64 && cb_ex == 0u64 && cb_v2 == 0u64 { return ERROR_INVALID_PARAMETER }
+    let is_legacy = port_guest_mem.GuestMemSys.rd_u32(reg_params_va + 4u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(reg_params_va + 12u64)
+    if (flags & 0xC000u32) == 0u32 { return ERROR_INVALID_PARAMETER }
+    if cb != 0u64 && !DevStor1Host.is_valid_callback(cb) { return ERROR_INVALID_PARAMETER }
+    if cb_ex != 0u64 && !DevStor1Host.is_valid_callback(cb_ex) { return ERROR_INVALID_PARAMETER }
+    if cb_v2 != 0u64 && !DevStor1Host.is_valid_callback(cb_v2) { return ERROR_INVALID_PARAMETER }
+    let selected_cb = if is_legacy != 0u32 {
+        cb
+    } else if cb_v2 != 0u64 {
+        cb_v2
+    } else {
+        cb_ex
+    }
+    let is_ex = is_legacy == 0u32
+    if selected_cb == 0u64 { return ERROR_INVALID_PARAMETER }
+    let all_devices = true
+    let addr: u64 = 0u64
+    if addr_va != 0u64 {
+        if !readable(addr_va, 8u64) { return ERROR_INVALID_PARAMETER }
+        all_devices = false
+        addr = port_guest_mem.GuestMemSys.rd_u64(addr_va)
+    }
+    let _ = guest_wr_u64(ph_reg_va, 0u64)
+    let .Some(handle) = bt_alloc_auth_handle(mut bt) else { return ERROR_OUTOFMEMORY }
+    bt.auth_listeners.insert(handle, AuthListener {
+        all_devices
+        addr
+        callback: selected_cb
+        user_data: param
+        is_ex
+    })
+    let _ = guest_wr_u64(ph_reg_va, handle)
+    ERROR_SUCCESS
+}

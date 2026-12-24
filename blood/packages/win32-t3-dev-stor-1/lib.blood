@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Caller-owned package state (`DevStor1State`) with infallible `new()`,
+/// idempotent `destroy()` / `destroy_with_host()`, zero global/TLS slots,
+/// lazy private `GuestHeap` fallback tracking, and the RW `.DataPtr` backing
+/// page for `hal.dll!KdComPortInUse`.
+namespace win32_t3_dev_stor_1
+
+/// Caller-owned state for `win32_t3_dev_stor_1` (slot `0xB3`).
+pub struct DevStor1State {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv data_page_va: u64
+    priv data_page_len: u64
+    priv data_page_from_vm: bool
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Per-DLL substates (all lazily initialized; zero global/TLS slots)
+    priv bt: BtState
+    priv cld: CloudState
+    priv difx: DifxState
+    priv hal: HalState
+    priv sr: SrState
+    priv vss: VssState
+    priv wim: WimState
+}
+
+/// Construct a fresh, infallible `DevStor1State` (all guest allocations are lazy).
+pub fn DevStor1State.new() -> DevStor1State {
+    DevStor1State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `DevStor1State` bound to custom `(base, stride)`.
+pub fn DevStor1State.with_dispatch_base(base: u64, stride: u64) -> DevStor1State {
+    DevStor1State {
+        heaps: []
+        task_ptrs: Map.new()
+        data_page_va: 0u64
+        data_page_len: 0u64
+        data_page_from_vm: false
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        bt: bt_state_empty()
+        cld: cloud_state_empty()
+        difx: difx_state_empty()
+        hal: hal_state_empty()
+        sr: sr_state_empty()
+        vss: vss_state_empty()
+        wim: wim_state_empty()
+    }
+}
+
+/// Package-level constructor alias for `DevStor1State.new()`.
+pub fn new() -> DevStor1State {
+    DevStor1State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn DevStor1State.is_destroyed(state: DevStor1State) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `DevStor1Host.Unavailable` layer.
+pub fn DevStor1State.destroy(mut state: DevStor1State) needs { port_guest_mem.GuestMemSys } {
+    provide { DevStor1Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently release host-owned watches and ETW classic provider handles,
+/// free staged SDP guest buffers, unmap the RW `.DataPtr` page, clear all
+/// substate tables, and destroy the private `GuestHeap`.
+pub fn DevStor1State.destroy_with_host(mut state: DevStor1State) needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    vss_release_all_host_resources(mut state.vss)
+    state.bt = bt_state_empty()
+    state.cld = cloud_state_empty()
+    state.difx = difx_state_empty()
+    state.hal = hal_state_empty()
+    state.sr = sr_state_empty()
+    state.vss = vss_state_empty()
+    state.wim = wim_state_empty()
+    state.task_ptrs.clear()
+
+    if state.data_page_va != 0u64 && state.data_page_from_vm {
+        let p = state.data_page_va
+        let len = state.data_page_len
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    state.data_page_va = 0u64
+    state.data_page_len = 0u64
+    state.data_page_from_vm = false
+
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Return the guest VA of `hal.dll!KdComPortInUse` (`0` until initialized or after destroy).
+pub fn kd_com_port_in_use_va(state: DevStor1State) -> u64 {
+    if state.destroyed { return 0u64 }
+    state.data_page_va
+}
+
+/// Return the `.DataPtr` export list (`hal.dll!KdComPortInUse`, 8 bytes RW) once
+/// initialized, or empty before `ensure_data_exports` / after `destroy()`.
+pub fn data_exports(state: DevStor1State) -> Vec<DevStor1DataExport> {
+    if state.destroyed || state.data_page_va == 0u64 { return [] }
+    let out: Vec<DevStor1DataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    out.push(DevStor1DataExport {
+        dll: DLL_HAL
+        name: DATA_EXPORT_KD_COM_PORT_IN_USE
+        ordinal: .None
+        va: state.data_page_va
+        size: 8u64
+    })
+    move out
+}
+
+/// Lazily allocate the 8-byte RW `hal.dll!KdComPortInUse` global and return its descriptor.
+pub fn ensure_data_exports(mut state: DevStor1State) -> Vec<DevStor1DataExport> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_data_page(mut state) { return [] }
+    data_exports(state)
+}
+
+/// Free a pointer returned by the private `GuestHeap` fallback (used when host
+/// `heap_alloc` returned `.Unavailable`).
+pub fn try_free_alloc(mut state: DevStor1State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the allocated byte size if `ptr` is a live private fallback allocation.
+pub fn owns_task_alloc(state: DevStor1State, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}

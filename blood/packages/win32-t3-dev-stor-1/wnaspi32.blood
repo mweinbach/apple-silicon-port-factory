@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wnaspi32.rs
+// (Ported from Wine 11.23 dlls/wnaspi32/ and include/wnaspi32.h; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wnaspi32.dll`: Adaptec ASPI for Win32 (7 exports, fixed ordinals `@1`, `@2`,
+/// `@4`, `@6`, `@7`, `@8`, `@14`). Queries `HKLM\HARDWARE\DEVICEMAP\Scsi` via
+/// `DevStor1Host`, manages packed 20-byte `ASPI32BUFF` buffers via host heap or
+/// private `GuestHeap` fallback, and dispatches `SRB` commands unaligned-safely.
+namespace win32_t3_dev_stor_1
+
+pub const SC_HA_INQUIRY: u8 = 0x00u8
+pub const SC_GET_DEV_TYPE: u8 = 0x01u8
+pub const SC_RESCAN_SCSI_BUS: u8 = 0x07u8
+pub const SC_GETSET_TIMEOUTS: u8 = 0x08u8
+
+pub const SS_COMP: u8 = 0x01u8
+pub const SS_INVALID_CMD: u8 = 0x80u8
+pub const SS_INVALID_HA: u8 = 0x81u8
+pub const SS_NO_DEVICE: u8 = 0x82u8
+pub const SS_INVALID_SRB: u8 = 0xE0u8
+pub const SS_NO_ADAPTERS: u8 = 0xE8u8
+
+priv const ASPI_SCSI_REG_PATH: str = "HARDWARE\\DEVICEMAP\\Scsi"
+
+priv fn aspi_get_num_controllers() -> u32 needs { DevStor1Host } {
+    let .Some(h_scsi) = reg_open_hklm(ASPI_SCSI_REG_PATH, KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS) else {
+        return 0u32
+    }
+    let .Ok(ports) = DevStor1Host.reg_enum_subkeys(h_scsi, 256u32) else {
+        let _ = DevStor1Host.reg_close_key(h_scsi)
+        return 0u32
+    }
+    let num_ha: u32 = 0u32
+    for i in 0u64..ports.len() {
+        if DevStor1Host.reg_open_key(h_scsi, ports[i], KEY_QUERY_VALUE) is .Ok(h_port) {
+            if DevStor1Host.reg_subkey_count(h_port) is .Some(subkeys) {
+                num_ha = sat_add32(num_ha, subkeys)
+            }
+            let _ = DevStor1Host.reg_close_key(h_port)
+        }
+    }
+    let _ = DevStor1Host.reg_close_key(h_scsi)
+    if num_ha > 0xFFu32 { 0xFFu32 } else { num_ha }
+}
+
+priv fn aspi_get_support_info() -> u32 needs { DevStor1Host } {
+    let controllers = aspi_get_num_controllers()
+    if controllers == 0u32 {
+        SS_NO_ADAPTERS.to_u32() << 8
+    } else {
+        (SS_COMP.to_u32() << 8) | (controllers & 0xFFu32)
+    }
+}
+
+priv fn aspi_send_command(srb_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if srb_va == 0u64 || !is_valid_guest_span(srb_va, 8u64) { return SS_INVALID_SRB.to_u32() }
+    let cmd = guest_rd_u8(srb_va) ?? return SS_INVALID_SRB.to_u32()
+    let ha_id = guest_rd_u8(srb_va + 2u64) ?? return SS_INVALID_SRB.to_u32()
+    if cmd > SC_GETSET_TIMEOUTS {
+        let _ = guest_wr_u8(srb_va + 1u64, SS_INVALID_CMD)
+        return SS_INVALID_CMD.to_u32()
+    }
+    let controllers = aspi_get_num_controllers()
+    if controllers == 0u32 {
+        let _ = guest_wr_u8(srb_va + 1u64, SS_NO_ADAPTERS)
+        return SS_NO_ADAPTERS.to_u32()
+    }
+    if ha_id.to_u32() >= controllers {
+        let _ = guest_wr_u8(srb_va + 1u64, SS_INVALID_HA)
+        return SS_INVALID_HA.to_u32()
+    }
+    if cmd == SC_HA_INQUIRY {
+        if !is_valid_guest_span(srb_va, 60u64) { return SS_INVALID_SRB.to_u32() }
+        // SRB_HaInquiry (packed, 60 B): Status +1, HA_Count +8, HA_SCSI_ID +9,
+        // HA_ManagerId +10 (16 B), HA_Identifier +26 (16 B), HA_Unique +42 (16 B), HA_Rsvd1 +58 (2 B).
+        let _ = guest_wr_u8(srb_va + 1u64, SS_COMP)
+        let _ = guest_wr_u8(srb_va + 8u64, (controllers & 0xFFu32).to_u8())
+        let _ = guest_wr_u8(srb_va + 9u64, 7u8)
+        let mgr = std.bytes.of_str("ASPI for WIN32  ")
+        let ident = std.bytes.of_str("SCSI Host Adapt ")
+        let _ = guest_write_bytes(srb_va + 10u64, mgr.view_of())
+        let _ = guest_write_bytes(srb_va + 26u64, ident.view_of())
+        let _ = guest_zero(srb_va + 42u64, 18u64)
+        return SS_COMP.to_u32()
+    }
+    if cmd == SC_RESCAN_SCSI_BUS {
+        let _ = guest_wr_u8(srb_va + 1u64, SS_COMP)
+        return SS_COMP.to_u32()
+    }
+    if cmd == SC_GET_DEV_TYPE {
+        let _ = guest_wr_u8(srb_va + 1u64, SS_NO_DEVICE)
+        return SS_NO_DEVICE.to_u32()
+    }
+    let _ = guest_wr_u8(srb_va + 1u64, SS_INVALID_SRB)
+    SS_INVALID_SRB.to_u32()
+}
+
+priv fn aspi_translate_address(pdw_path: u64, pdw_devnode: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdw_path == 0u64 || pdw_devnode == 0u64 { return WIN32_FALSE }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}
+
+priv fn aspi_get_buffer(mut state: DevStor1State, pab_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    // ASPI32BUFF (packed, 20 B): AB_BufPointer +0 (u64), AB_BufLen +8 (u32), AB_ZeroFill +12 (u32), AB_Reserved +16 (u32).
+    if pab_va == 0u64 || !is_valid_guest_span(pab_va, 20u64) { return WIN32_FALSE }
+    let buf_len = guest_rd_u32(pab_va + 8u64) ?? return WIN32_FALSE
+    let zero_fill = guest_rd_u32(pab_va + 12u64) ?? return WIN32_FALSE
+    if buf_len == 0u32 {
+        let _ = guest_wr_u64(pab_va, 0u64)
+        return WIN32_FALSE
+    }
+    let buf = heap_alloc_mem(mut state, buf_len.to_u64(), zero_fill != 0u32)
+    let _ = guest_wr_u64(pab_va, buf)
+    if buf == 0u64 { WIN32_FALSE } else { WIN32_TRUE }
+}
+
+priv fn aspi_free_buffer(mut state: DevStor1State, pab_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if pab_va == 0u64 || !is_valid_guest_span(pab_va, 20u64) { return WIN32_FALSE }
+    let buf = guest_rd_u64(pab_va) ?? return WIN32_FALSE
+    if buf != 0u64 {
+        heap_free_mem(mut state, buf)
+        let _ = guest_wr_u64(pab_va, 0u64)
+    }
+    WIN32_TRUE
+}

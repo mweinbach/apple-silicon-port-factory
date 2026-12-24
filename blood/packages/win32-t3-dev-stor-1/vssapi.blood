@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/vssapi.rs
+// (Ported from Wine 11.23 dlls/vssapi/ and Wine 12.0-rc2 dlls/vssapi/main.c
+// and include/vss.idl; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+// Copyright 2014 Hans Leidekker for CodeWeavers.
+
+/// `vssapi.dll`: Volume Shadow Copy Service (VSS) C and MSVC-mangled C++
+/// (`CVssWriter` / `CVssJetWriter`) APIs (82 exports). Stores writer tracking
+/// outside guest storage (only zeroing the leading 8-byte vptr on construct)
+/// inside caller-owned `VssState`.
+namespace win32_t3_dev_stor_1
+
+priv const VSS_APP_AUTO: u32 = 0xFFFF_FFFFu32
+priv const VSS_MAX_WRITERS: u64 = 256u64
+priv const VSS_SNAPSHOT_PROP_SIZE: u64 = 128u64
+
+priv struct WriterState {
+    watch_id: u64 // 0 when DevStor1Host.watch_guest_range returned .Unavailable
+    tracing: bool
+    jet: bool
+    writer_id: [u8; 16]
+    name: str
+    usage_type: u32
+    source_type: u32
+    app_level: u32
+    subscribed: bool
+    last_failure: i32
+}
+
+priv struct VssState {
+    writers: Map<u64, WriterState>
+    etw_provider_id: u64
+    etw_refcount: u32
+}
+
+priv fn vss_state_empty() -> VssState {
+    VssState {
+        writers: Map.new()
+        etw_provider_id: 0u64
+        etw_refcount: 0u32
+    }
+}
+
+priv fn vss_watch_live(addr: u64, watch_id: u64) -> bool needs { DevStor1Host } {
+    if watch_id != 0u64 {
+        DevStor1Host.watch_is_live(watch_id)
+    } else {
+        readable(addr, 8u64)
+    }
+}
+
+priv fn vss_drop_writer_resources(mut vss: VssState, watch_id: u64, tracing: bool) needs {
+    DevStor1Host
+} {
+    if watch_id != 0u64 { DevStor1Host.watch_release(watch_id) }
+    if tracing { vss_etw_release(mut vss) }
+}
+
+priv fn vss_release_all_host_resources(mut vss: VssState) needs { DevStor1Host } {
+    let keys = vss.writers.keys_view()
+    let copy_keys: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        copy_keys.push(keys[i])
+    }
+    for i in 0u64..copy_keys.len() {
+        if vss.writers.remove(copy_keys[i]) is .Some(ws) {
+            if ws.watch_id != 0u64 { DevStor1Host.watch_release(ws.watch_id) }
+        }
+    }
+    if vss.etw_provider_id != 0u64 {
+        let pid = vss.etw_provider_id
+        vss.etw_provider_id = 0u64
+        DevStor1Host.etw_unregister_classic(pid)
+    }
+    vss.etw_refcount = 0u32
+}
+
+priv fn vss_retire_dead_writers(mut vss: VssState) needs { DevStor1Host } {
+    let keys = vss.writers.keys_view()
+    let dead: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if vss.writers.get_view(k) is .Some(ws) {
+            if !vss_watch_live(k, ws.watch_id) {
+                dead.push(k)
+            }
+        }
+    }
+    for i in 0u64..dead.len() {
+        if vss.writers.remove(dead[i]) is .Some(ws) {
+            vss_drop_writer_resources(mut vss, ws.watch_id, ws.tracing)
+        }
+    }
+}
+
+priv fn vss_construct(mut vss: VssState, writer: u64, jet: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(writer, 8u64) { return 0u64 }
+    let watch_id: u64 = match DevStor1Host.watch_guest_range(writer, 8u64) {
+        .Captured(id) => id
+        .Rejected => return 0u64
+        .Unavailable => 0u64
+    }
+    vss_retire_dead_writers(mut vss)
+    if vss.writers.len() >= VSS_MAX_WRITERS && !vss.writers.contains(writer) {
+        if watch_id != 0u64 { DevStor1Host.watch_release(watch_id) }
+        return 0u64
+    }
+    if !guest_wr_u64(writer, 0u64) {
+        if watch_id != 0u64 { DevStor1Host.watch_release(watch_id) }
+        return 0u64
+    }
+    if vss.writers.remove(writer) is .Some(old) {
+        vss_drop_writer_resources(mut vss, old.watch_id, old.tracing)
+    }
+    vss.writers.insert(writer, WriterState {
+        watch_id
+        tracing: false
+        jet
+        writer_id: guid_zero()
+        name: ""
+        usage_type: 0u32
+        source_type: 0u32
+        app_level: 0u32
+        subscribed: false
+        last_failure: S_OK
+    })
+    writer
+}
+
+priv fn vss_dtor(mut vss: VssState, writer: u64) needs { DevStor1Host } {
+    if writer == 0u64 { return }
+    if vss.writers.remove(writer) is .Some(old) {
+        vss_drop_writer_resources(mut vss, old.watch_id, old.tracing)
+    }
+}
+
+priv fn vss_read_identity(id_va: u64, name_va: u64) -> Option<([u8; 16], str)> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(id_va, 16u64) { return .None }
+    let .Some(gid) = guest_read_guid_bytes(id_va) else { return .None }
+    if guid_is_zero(gid) { return .None }
+    let .Some(units) = read_wide_z_checked(name_va, 1024u64) else { return .None }
+    if units.len() == 0u64 { return .None }
+    .Some((gid, units_to_str_lossy(units.view_of())))
+}
+
+priv fn vss_writer_initialize(
+    mut vss: VssState,
+    writer: u64,
+    id_va: u64,
+    name_va: u64,
+    usage_type: u32,
+    source_type: u32,
+    app_level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if writer == 0u64 { return E_INVALIDARG }
+    let .Some((gid, wname)) = vss_read_identity(id_va, name_va) else { return E_INVALIDARG }
+    vss_retire_dead_writers(mut vss)
+    let .Some(ws) = vss.writers.remove(writer) else { return E_FAIL }
+    let is_init = ws.tracing && vss_watch_live(writer, ws.watch_id)
+    if ws.jet || is_init {
+        vss.writers.insert(writer, move ws)
+        return E_FAIL
+    }
+    let _ = vss_etw_retain(mut vss)
+    vss.writers.insert(writer, WriterState {
+        watch_id: ws.watch_id
+        tracing: true
+        jet: false
+        writer_id: gid
+        name: move wname
+        usage_type
+        source_type
+        app_level
+        subscribed: ws.subscribed
+        last_failure: ws.last_failure
+    })
+    S_OK
+}
+
+priv fn vss_writer_set_subscribed(mut vss: VssState, writer: u64, sub: bool) -> i32 needs {
+    DevStor1Host
+} {
+    if writer == 0u64 { return E_INVALIDARG }
+    let .Some(ws) = vss.writers.remove(writer) else { return E_FAIL }
+    let ok = ws.tracing && vss_watch_live(writer, ws.watch_id)
+    let next_sub = if ok { sub } else { ws.subscribed }
+    vss.writers.insert(writer, WriterState {
+        watch_id: ws.watch_id
+        tracing: ws.tracing
+        jet: ws.jet
+        writer_id: ws.writer_id
+        name: move ws.name
+        usage_type: ws.usage_type
+        source_type: ws.source_type
+        app_level: ws.app_level
+        subscribed: next_sub
+        last_failure: ws.last_failure
+    })
+    if ok { S_OK } else { E_FAIL }
+}
+
+priv fn vss_writer_get_current_level(vss: VssState, writer: u64) -> u32 needs { DevStor1Host } {
+    let .Some(ws) = vss.writers.get_view(writer) else { return VSS_APP_AUTO }
+    if ws.tracing && vss_watch_live(writer, ws.watch_id) { ws.app_level } else { VSS_APP_AUTO }
+}
+
+/// Hidden Win64 sret: 16-byte `GUID` written to `sret` (`rdx`) and returned in `rax`.
+priv fn vss_writer_get_snapshot_set_id(sret: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(sret, 16u64) { return 0u64 }
+    let _ = guest_zero(sret, 16u64)
+    sret
+}
+
+priv fn vss_writer_get_snapshot_device_name(vss: VssState, writer: u64, out_dev: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let init = match vss.writers.get_view(writer) {
+        .Some(ws) => ws.tracing && vss_watch_live(writer, ws.watch_id)
+        .None => false
+    }
+    if !init { return E_FAIL }
+    if !writable(out_dev, 8u64) { return E_INVALIDARG }
+    let _ = guest_wr_u64(out_dev, 0u64)
+    E_NOTIMPL
+}
+
+priv fn vss_writer_set_failure(mut vss: VssState, writer: u64, hr: i32) -> i32 needs {
+    DevStor1Host
+} {
+    if writer == 0u64 { return E_INVALIDARG }
+    let .Some(ws) = vss.writers.remove(writer) else { return E_FAIL }
+    let ok = ws.tracing && vss_watch_live(writer, ws.watch_id)
+    let next_hr = if ok { hr } else { ws.last_failure }
+    vss.writers.insert(writer, WriterState {
+        watch_id: ws.watch_id
+        tracing: ws.tracing
+        jet: ws.jet
+        writer_id: ws.writer_id
+        name: move ws.name
+        usage_type: ws.usage_type
+        source_type: ws.source_type
+        app_level: ws.app_level
+        subscribed: ws.subscribed
+        last_failure: next_hr
+    })
+    if ok { S_OK } else { E_FAIL }
+}
+
+priv fn vss_default_notification(writer: u64) -> u64 needs { DevStor1Host } {
+    if readable(writer, 8u64) { 1u64 } else { 0u64 }
+}
+
+priv fn vss_jet_uninitialize(mut vss: VssState, writer: u64) needs { DevStor1Host } {
+    let .Some(ws) = vss.writers.remove(writer) else { return }
+    if ws.jet && ws.tracing { vss_etw_release(mut vss) }
+    let next_tracing = if ws.jet { false } else { ws.tracing }
+    let next_sub = if ws.jet { false } else { ws.subscribed }
+    let next_hr = if ws.jet { S_OK } else { ws.last_failure }
+    vss.writers.insert(writer, WriterState {
+        watch_id: ws.watch_id
+        tracing: next_tracing
+        jet: ws.jet
+        writer_id: ws.writer_id
+        name: move ws.name
+        usage_type: ws.usage_type
+        source_type: ws.source_type
+        app_level: ws.app_level
+        subscribed: next_sub
+        last_failure: next_hr
+    })
+}
+
+priv fn vss_jet_initialize(vss: VssState, writer: u64, id_va: u64, name_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if writer == 0u64 || vss_read_identity(id_va, name_va).is_none() { return E_INVALIDARG }
+    let ok = match vss.writers.get_view(writer) {
+        .Some(ws) => ws.jet && vss_watch_live(writer, ws.watch_id)
+        .None => false
+    }
+    if !ok { return E_FAIL }
+    E_NOTIMPL
+}
+
+priv fn vss_null_out_notimpl(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(out_va)
+    E_NOTIMPL
+}
+
+priv fn vss_is_volume_snapshotted(vol_va: u64, present_va: u64, cap_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if vol_va == 0u64 || present_va == 0u64 || cap_va == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u32(present_va, 0u32)
+    let _ = guest_wr_u32(cap_va, 0u32)
+    S_OK
+}
+
+priv fn vss_should_block_revert(vol_va: u64, block_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if vol_va == 0u64 || block_va == 0u64 { return E_INVALIDARG }
+    let _ = guest_wr_u8(block_va, 0u8)
+    S_OK
+}
+
+priv fn vss_free_snapshot_properties(prop_va: u64) needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if prop_va == 0u64 || !is_valid_guest_span(prop_va, VSS_SNAPSHOT_PROP_SIZE) { return }
+    // 6 LPWSTR pointers at offsets +40, +48, +56, +64, +72, +80 inside 128-byte VSS_SNAPSHOT_PROP.
+    for i in 0u64..6u64 {
+        let p = guest_rd_u64(prop_va + 40u64 + i * 8u64) ?? 0u64
+        if p != 0u64 {
+            let _ = DevStor1Host.co_task_mem_free(p)
+        }
+    }
+    let _ = guest_zero(prop_va, VSS_SNAPSHOT_PROP_SIZE)
+}
+
+priv fn vss_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}

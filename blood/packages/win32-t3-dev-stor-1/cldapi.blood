@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/cldapi.rs
+// (Ported from Wine 11.23 dlls/cldapi/ and include/cfapi.h; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `cldapi.dll`: Windows Cloud Files API (51 exports). Implements placeholder
+/// state classification, platform info, caller-owned sync-root registration &
+/// connection tracking, provider status query/update, protected-handle helpers,
+/// and honest `E_NOTIMPL` on the remaining 33 operations.
+namespace win32_t3_dev_stor_1
+
+pub const CF_PLACEHOLDER_STATE_NO_STATES: u32 = 0x0000_0000u32
+pub const CF_PLACEHOLDER_STATE_PLACEHOLDER: u32 = 0x0000_0001u32
+pub const CF_PLACEHOLDER_STATE_SYNC_ROOT: u32 = 0x0000_0002u32
+pub const CF_PLACEHOLDER_STATE_IN_SYNC: u32 = 0x0000_0008u32
+pub const CF_PLACEHOLDER_STATE_PARTIAL: u32 = 0x0000_0010u32
+pub const CF_PLACEHOLDER_STATE_INVALID: u32 = 0xFFFF_FFFFu32
+
+pub const CF_PLACEHOLDER_INFO_STANDARD: u32 = 1u32
+pub const CF_SYNC_ROOT_INFO_BASIC: u32 = 0u32
+pub const CF_SYNC_ROOT_INFO_STANDARD: u32 = 1u32
+pub const CF_SYNC_ROOT_INFO_PROVIDER: u32 = 2u32
+
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
+priv const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000u32
+priv const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000u32
+priv const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32
+
+priv const CLOUD_REPARSE_BASE: u32 = 0x9000_001Au32
+priv const CLOUD_REPARSE_MASK: u32 = 0x0000_F000u32
+
+priv const ERROR_NOT_A_CLOUD_FILE: u32 = 376u32
+priv const ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT: u32 = 380u32
+
+priv const FILE_FULL_DIRECTORY_INFORMATION: u32 = 2u32
+priv const FILE_BOTH_DIRECTORY_INFORMATION: u32 = 3u32
+priv const FILE_BASIC_INFORMATION: u32 = 4u32
+priv const FILE_STANDARD_INFORMATION: u32 = 5u32
+priv const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35u32
+priv const FILE_ID_BOTH_DIRECTORY_INFORMATION: u32 = 37u32
+priv const FILE_ID_FULL_DIRECTORY_INFORMATION: u32 = 38u32
+
+priv const CF_SYNC_ROOT_BASIC_SIZE: u64 = 8u64
+priv const CF_SYNC_ROOT_PROVIDER_SIZE: u64 = 1028u64
+priv const CF_SYNC_ROOT_STANDARD_MIN_SIZE: u64 = 1064u64
+priv const CF_SYNC_ROOT_STANDARD_ID_OFF: u64 = 1056u64
+
+priv struct SyncRootEntry {
+    norm_path: str
+    file_id: i64
+    provider_status: u32
+    provider_name: str
+    provider_version: str
+    sync_root_identity: Vec<u8>
+    hydration_policy: u32
+    population_policy: u32
+    in_sync_policy: u32
+    hard_link_policy: u32
+}
+
+priv struct SyncConnection {
+    sync_root_path: str
+    callback_context: u64
+    connect_flags: u32
+}
+
+priv struct CloudState {
+    roots: Vec<SyncRootEntry>
+    connections: Map<i64, SyncConnection>
+    next_conn_key: i64
+    next_root_id: i64
+}
+
+priv fn cloud_state_empty() -> CloudState {
+    CloudState {
+        roots: []
+        connections: Map.new()
+        next_conn_key: 0xCF00_0001i64
+        next_root_id: 0x1000_0001i64
+    }
+}
+
+priv fn cld_normalize_path(p: str) -> str {
+    let t = p.trim().replace("/", "\\")
+    to_ascii_upper(trim_end_backslash(t))
+}
+
+priv fn cld_is_under_root(path_norm: str, root_norm: str) -> bool {
+    if path_norm == root_norm { return true }
+    path_norm.len() > root_norm.len()
+        && path_norm.starts_with(root_norm)
+        && path_norm.byte(root_norm.len()) == '\\'
+}
+
+priv fn cld_find_root_index(st: CloudState, norm: str, exact: bool) -> Option<u64> {
+    for i in 0u64..st.roots.len() {
+        let matched = if exact {
+            st.roots[i].norm_path == norm
+        } else {
+            cld_is_under_root(norm, st.roots[i].norm_path)
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cf_get_platform_info(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(out_va, 19041u32)
+    let _ = guest_wr_u32(out_va + 4u64, 1u32)
+    let _ = guest_wr_u32(out_va + 8u64, 1u32)
+    S_OK
+}
+
+priv fn cf_get_placeholder_state_from_attr_tag(attrs: u32, reparse_val: u32) -> u32 {
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0u32 {
+        return CF_PLACEHOLDER_STATE_NO_STATES
+    }
+    if (reparse_val & (0xFFFF_FFFFu32 ^ CLOUD_REPARSE_MASK)) != CLOUD_REPARSE_BASE {
+        return CF_PLACEHOLDER_STATE_NO_STATES
+    }
+    let st = CF_PLACEHOLDER_STATE_PLACEHOLDER
+    let variant = (reparse_val & CLOUD_REPARSE_MASK) >> 12
+    if (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0u32 {
+        st = st | CF_PLACEHOLDER_STATE_PARTIAL
+    }
+    match variant {
+        0u32 => { st = st | CF_PLACEHOLDER_STATE_SYNC_ROOT }
+        2u32 | 3u32 | 6u32 | 7u32 => { st = st | CF_PLACEHOLDER_STATE_PARTIAL }
+        4u32 | 5u32 => { st = st | CF_PLACEHOLDER_STATE_IN_SYNC }
+        _ => {}
+    }
+    st
+}
+
+priv fn cf_get_placeholder_state_from_file_info(buf_va: u64, info_class: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if buf_va == 0u64 { return CF_PLACEHOLDER_STATE_INVALID }
+    match info_class {
+        FILE_BASIC_INFORMATION => {
+            let .Some(attrs) = guest_rd_u32(buf_va + 32u64) else { return CF_PLACEHOLDER_STATE_INVALID }
+            cf_get_placeholder_state_from_attr_tag(attrs, 0u32)
+        }
+        FILE_STANDARD_INFORMATION => CF_PLACEHOLDER_STATE_NO_STATES
+        FILE_ATTRIBUTE_TAG_INFORMATION => {
+            let .Some(attrs) = guest_rd_u32(buf_va) else { return CF_PLACEHOLDER_STATE_INVALID }
+            let .Some(rv) = guest_rd_u32(buf_va + 4u64) else { return CF_PLACEHOLDER_STATE_INVALID }
+            cf_get_placeholder_state_from_attr_tag(attrs, rv)
+        }
+        FILE_FULL_DIRECTORY_INFORMATION
+        | FILE_BOTH_DIRECTORY_INFORMATION
+        | FILE_ID_BOTH_DIRECTORY_INFORMATION
+        | FILE_ID_FULL_DIRECTORY_INFORMATION => {
+            let .Some(attrs) = guest_rd_u32(buf_va + 56u64) else { return CF_PLACEHOLDER_STATE_INVALID }
+            let .Some(rv) = guest_rd_u32(buf_va + 64u64) else { return CF_PLACEHOLDER_STATE_INVALID }
+            cf_get_placeholder_state_from_attr_tag(attrs, rv)
+        }
+        _ => CF_PLACEHOLDER_STATE_INVALID
+    }
+}
+
+priv fn cf_get_placeholder_state_from_find_data(find_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if find_va == 0u64 { return CF_PLACEHOLDER_STATE_INVALID }
+    let .Some(attrs) = guest_rd_u32(find_va) else { return CF_PLACEHOLDER_STATE_INVALID }
+    let .Some(rv) = guest_rd_u32(find_va + 36u64) else { return CF_PLACEHOLDER_STATE_INVALID }
+    cf_get_placeholder_state_from_attr_tag(attrs, rv)
+}
+
+priv fn cf_get_placeholder_info(
+    h_file: u64,
+    info_class: u32,
+    buf_va: u64,
+    buf_len: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
+    if !is_valid_handle(h_file) { return E_HANDLE }
+    if info_class > CF_PLACEHOLDER_INFO_STANDARD || (buf_len > 0u32 && buf_va == 0u64) {
+        return E_INVALIDARG
+    }
+    hr_from_win32(ERROR_NOT_A_CLOUD_FILE)
+}
+
+priv fn cf_register_sync_root(
+    mut st: CloudState,
+    path_va: u64,
+    reg_va: u64,
+    pol_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
+    let path = cld_normalize_path(raw_path)
+    if path.is_empty() { return E_INVALIDARG }
+
+    let provider_name: str = ""
+    let provider_version: str = ""
+    let identity: Vec<u8> = []
+    if reg_va != 0u64 {
+        let ssz = guest_rd_u32(reg_va) ?? 0u32
+        if ssz >= 24u32 {
+            let pname = guest_rd_u64(reg_va + 8u64) ?? 0u64
+            if pname != 0u64 { provider_name = read_wide_z_opt(pname, 4096u64) ?? "" }
+            let pver = guest_rd_u64(reg_va + 16u64) ?? 0u64
+            if pver != 0u64 { provider_version = read_wide_z_opt(pver, 4096u64) ?? "" }
+        }
+        if ssz >= 36u32 {
+            let id_ptr = guest_rd_u64(reg_va + 24u64) ?? 0u64
+            let id_len = guest_rd_u32(reg_va + 32u64) ?? 0u32
+            if id_ptr != 0u64 && id_len > 0u32 && id_len <= 65536u32 {
+                identity = guest_read_bytes(id_ptr, id_len.to_u64())
+            }
+        }
+    }
+
+    let hydration: u32 = 0u32
+    let population: u32 = 0u32
+    let in_sync: u32 = 0u32
+    let hard_link: u32 = 0u32
+    if pol_va != 0u64 {
+        let psz = guest_rd_u32(pol_va) ?? 0u32
+        if psz >= 20u32 {
+            hydration = guest_rd_u32(pol_va + 4u64) ?? 0u32
+            population = guest_rd_u32(pol_va + 8u64) ?? 0u32
+            in_sync = guest_rd_u32(pol_va + 12u64) ?? 0u32
+            hard_link = guest_rd_u32(pol_va + 16u64) ?? 0u32
+        }
+    }
+
+    if cld_find_root_index(st, path, true) is .Some(idx) {
+        st.roots[idx].provider_name = move provider_name
+        st.roots[idx].provider_version = move provider_version
+        st.roots[idx].sync_root_identity = move identity
+        st.roots[idx].hydration_policy = hydration
+        st.roots[idx].population_policy = population
+        st.roots[idx].in_sync_policy = in_sync
+        st.roots[idx].hard_link_policy = hard_link
+    } else {
+        let fid = st.next_root_id
+        st.next_root_id = sat_add_i64(st.next_root_id, 1i64)
+        st.roots.push(SyncRootEntry {
+            norm_path: move path
+            file_id: fid
+            provider_status: 0u32
+            provider_name: move provider_name
+            provider_version: move provider_version
+            sync_root_identity: move identity
+            hydration_policy: hydration
+            population_policy: population
+            in_sync_policy: in_sync
+            hard_link_policy: hard_link
+        })
+    }
+    S_OK
+}
+
+priv fn cf_unregister_sync_root(mut st: CloudState, path_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
+    let path = cld_normalize_path(raw_path)
+    if path.is_empty() { return E_INVALIDARG }
+    let .Some(idx) = cld_find_root_index(st, path, true) else {
+        return hr_from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)
+    }
+    let rev: Vec<SyncRootEntry> = Vec.with_capacity(st.roots.len() - 1u64)
+    let old = std.mem.replace(mut st.roots, [])
+    while old.len() > 0u64 {
+        let cur_idx = old.len() - 1u64
+        if (try old.pop()) is .Ok(entry) {
+            if cur_idx != idx { rev.push(move entry) }
+        }
+    }
+    let next_roots: Vec<SyncRootEntry> = Vec.with_capacity(rev.len())
+    while rev.len() > 0u64 {
+        if (try rev.pop()) is .Ok(entry) { next_roots.push(move entry) }
+    }
+    st.roots = move next_roots
+    S_OK
+}
+
+priv fn cf_connect_sync_root(
+    mut st: CloudState,
+    path_va: u64,
+    cb_ctx: u64,
+    flags: u32,
+    key_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if key_out_va == 0u64 { return E_INVALIDARG }
+    let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
+    let path = cld_normalize_path(raw_path)
+    if path.is_empty() { return E_INVALIDARG }
+    let key = st.next_conn_key
+    st.next_conn_key = sat_add_i64(st.next_conn_key, 1i64)
+    st.connections.insert(key, SyncConnection {
+        sync_root_path: move path
+        callback_context: cb_ctx
+        connect_flags: flags
+    })
+    let _ = guest_wr_u64(key_out_va, key.cast_unsigned())
+    S_OK
+}
+
+priv fn cf_disconnect_sync_root(mut st: CloudState, conn_key: i64) -> i32 {
+    if conn_key == 0i64 { return E_INVALIDARG }
+    if st.connections.remove(conn_key).is_some() { S_OK } else { E_INVALIDARG }
+}
+
+priv fn cf_get_sync_root_info_by_path(
+    st: CloudState,
+    path_va: u64,
+    info_class: u32,
+    buf_va: u64,
+    buf_len: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
+    if path_va == 0u64 || info_class > CF_SYNC_ROOT_INFO_PROVIDER { return E_INVALIDARG }
+    if buf_len > 0u32 && buf_va == 0u64 { return E_INVALIDARG }
+    let raw_path = read_wide_z_opt(path_va, 4096u64) ?? ""
+    let norm = cld_normalize_path(raw_path)
+    if norm.is_empty() { return E_INVALIDARG }
+    let .Some(idx) = cld_find_root_index(st, norm, false) else {
+        return hr_from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)
+    }
+    let hr_more = hr_from_win32(ERROR_MORE_DATA)
+
+    if info_class == CF_SYNC_ROOT_INFO_BASIC {
+        if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, CF_SYNC_ROOT_BASIC_SIZE.to_u32()) }
+        if buf_va == 0u64 || buf_len.to_u64() < CF_SYNC_ROOT_BASIC_SIZE { return hr_more }
+        let _ = guest_wr_u64(buf_va, st.roots[idx].file_id.cast_unsigned())
+        return S_OK
+    }
+    if info_class == CF_SYNC_ROOT_INFO_PROVIDER {
+        if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, CF_SYNC_ROOT_PROVIDER_SIZE.to_u32()) }
+        if buf_va == 0u64 || buf_len.to_u64() < CF_SYNC_ROOT_PROVIDER_SIZE { return hr_more }
+        let _ = guest_zero(buf_va, CF_SYNC_ROOT_PROVIDER_SIZE)
+        let _ = guest_wr_u32(buf_va, st.roots[idx].provider_status)
+        write_wide_fixed_str(buf_va + 4u64, 256u64, st.roots[idx].provider_name)
+        write_wide_fixed_str(buf_va + 516u64, 256u64, st.roots[idx].provider_version)
+        return S_OK
+    }
+    let id_len = st.roots[idx].sync_root_identity.len()
+    let raw_need = CF_SYNC_ROOT_STANDARD_ID_OFF + id_len
+    let needed = if raw_need > CF_SYNC_ROOT_STANDARD_MIN_SIZE { raw_need } else { CF_SYNC_ROOT_STANDARD_MIN_SIZE }
+    if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, low_u32(needed)) }
+    if buf_va == 0u64 || buf_len.to_u64() < needed { return hr_more }
+    let _ = guest_zero(buf_va, needed)
+    let _ = guest_wr_u64(buf_va, st.roots[idx].file_id.cast_unsigned())
+    let _ = guest_wr_u32(buf_va + 8u64, st.roots[idx].hydration_policy)
+    let _ = guest_wr_u32(buf_va + 12u64, st.roots[idx].population_policy)
+    let _ = guest_wr_u32(buf_va + 16u64, st.roots[idx].in_sync_policy)
+    let _ = guest_wr_u32(buf_va + 20u64, st.roots[idx].hard_link_policy)
+    let _ = guest_wr_u32(buf_va + 24u64, st.roots[idx].provider_status)
+    write_wide_fixed_str(buf_va + 28u64, 256u64, st.roots[idx].provider_name)
+    write_wide_fixed_str(buf_va + 540u64, 256u64, st.roots[idx].provider_version)
+    let _ = guest_wr_u32(buf_va + 1052u64, low_u32(id_len))
+    if id_len > 0u64 {
+        let _ = guest_write_bytes(buf_va + CF_SYNC_ROOT_STANDARD_ID_OFF, st.roots[idx].sync_root_identity.view_of())
+    }
+    S_OK
+}
+
+priv fn cf_get_sync_root_info_by_handle(
+    h_file: u64,
+    info_class: u32,
+    buf_va: u64,
+    buf_len: u32,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
+    if !is_valid_handle(h_file) { return E_HANDLE }
+    if info_class > CF_SYNC_ROOT_INFO_PROVIDER || (buf_len > 0u32 && buf_va == 0u64) {
+        return E_INVALIDARG
+    }
+    hr_from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)
+}
+
+priv fn cf_close_handle(h_file: u64) needs { DevStor1Host } {
+    if is_valid_handle(h_file) {
+        DevStor1Host.close_handle(h_file)
+    }
+}
+
+priv fn cf_query_sync_provider_status(st: CloudState, conn_key: i64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if conn_key == 0i64 || out_va == 0u64 { return E_INVALIDARG }
+    let .Some(conn) = st.connections.get_view(conn_key) else { return E_INVALIDARG }
+    let status: u32 = 0u32
+    if cld_find_root_index(st, conn.sync_root_path, true) is .Some(idx) {
+        status = st.roots[idx].provider_status
+    }
+    let _ = guest_wr_u32(out_va, status)
+    S_OK
+}
+
+priv fn cf_update_sync_provider_status(mut st: CloudState, conn_key: i64, status: u32) -> i32 {
+    if conn_key == 0i64 { return E_INVALIDARG }
+    let path: str = ""
+    if st.connections.get_view(conn_key) is .Some(conn) {
+        path = conn.sync_root_path.clone()
+    } else {
+        return E_INVALIDARG
+    }
+    if cld_find_root_index(st, path, true) is .Some(idx) {
+        st.roots[idx].provider_status = status
+    }
+    S_OK
+}
+
+priv fn cf_reference_protected_handle(h: u64) -> u64 {
+    if is_valid_handle(h) { 1u64 } else { 0u64 }
+}

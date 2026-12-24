@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/bluetoothapis/sdp63.rs
+// (Corroborated by Wine 12 `bluetoothapis.h` / `bthdef.h`; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `bluetoothapis.dll` SDP service enumeration (`BluetoothFindFirstService{,Ex}`,
+/// `BluetoothFindNextService`, `BluetoothFindServiceClose`), `BthpFindPnpInfo`,
+/// and `BthpIsTopOfServiceGroup` (6 exports). Stages `CachedServices` /
+/// `DynamicCachedServices` SDP blobs inside `DevStor1State`'s private `GuestHeap`
+/// so returned attribute pointers in `BLUETOOTH_SERVICE_INFO` remain valid guest
+/// VAs until `BluetoothFindServiceClose` or `destroy()`.
+namespace win32_t3_dev_stor_1
+
+priv const BT_SERVICE_SEARCH_PARAMS_SIZE: u32 = 0x20u32
+priv const BT_PNP_INFO_SIZE: u32 = 0x1Cu32
+priv const BT_MAX_SDP_BLOB_BYTES: u32 = 16u32 * 1024u32 * 1024u32
+
+priv const BTH_DEVICES_KEY_PREFIX: str = "SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices"
+priv const BTH_SERVICE_GROUPS_KEY: str = "System\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\ServiceGroups"
+
+priv struct ServiceInfoData {
+    p_raw_record: u64
+    cb_raw_record: u32
+    dw_valid_fields: u32
+    ul_record_handle: u32
+    p_class_id_list: u64
+    ul_record_state: u32
+    guid_service_id: [u8; 16]
+    p_protocol_list: u64
+    cb_protocol_list: u32
+    p_browse_group_list: u64
+    cb_browse_group_list: u32
+    p_lang_base_list: u64
+    cb_lang_base_list: u32
+    ul_time_to_live: u32
+    ul_availability: u32
+    p_profile_desc_list: u64
+    cb_profile_desc_list: u32
+    p_doc_url: u64
+    cb_doc_url: u32
+    p_client_exec_url: u64
+    cb_client_exec_url: u32
+    p_icon_url: u64
+    cb_icon_url: u32
+    name_units: Vec<u16>
+    desc_units: Vec<u16>
+    prov_units: Vec<u16>
+}
+
+priv fn service_info_empty(rec_ptr: u64, rec_len: u32) -> ServiceInfoData {
+    ServiceInfoData {
+        p_raw_record: rec_ptr
+        cb_raw_record: rec_len
+        dw_valid_fields: 0u32
+        ul_record_handle: 0u32
+        p_class_id_list: 0u64
+        ul_record_state: 0u32
+        guid_service_id: guid_zero()
+        p_protocol_list: 0u64
+        cb_protocol_list: 0u32
+        p_browse_group_list: 0u64
+        cb_browse_group_list: 0u32
+        p_lang_base_list: 0u64
+        cb_lang_base_list: 0u32
+        ul_time_to_live: 0u32
+        ul_availability: 0u32
+        p_profile_desc_list: 0u64
+        cb_profile_desc_list: 0u32
+        p_doc_url: 0u64
+        cb_doc_url: 0u32
+        p_client_exec_url: 0u64
+        cb_client_exec_url: 0u32
+        p_icon_url: 0u64
+        cb_icon_url: 0u32
+        name_units: []
+        desc_units: []
+        prov_units: []
+    }
+}
+
+priv fn bt_write_service_info(out_va: u64, info: ServiceInfoData) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_zero(out_va, BT_SERVICE_INFO_SIZE.to_u64())
+    let _ = guest_wr_u32(out_va + 0x00u64, BT_SERVICE_INFO_SIZE)
+    let _ = guest_wr_u64(out_va + 0x08u64, info.p_raw_record)
+    let _ = guest_wr_u32(out_va + 0x10u64, info.cb_raw_record)
+    let _ = guest_wr_u32(out_va + 0x14u64, info.dw_valid_fields)
+    let _ = guest_wr_u32(out_va + 0x18u64, info.ul_record_handle)
+    let _ = guest_wr_u64(out_va + 0x20u64, info.p_class_id_list)
+    let _ = guest_wr_u32(out_va + 0x28u64, info.ul_record_state)
+    let _ = guest_write_guid_bytes(out_va + 0x2Cu64, info.guid_service_id)
+    let _ = guest_wr_u64(out_va + 0x40u64, info.p_protocol_list)
+    let _ = guest_wr_u32(out_va + 0x48u64, info.cb_protocol_list)
+    let _ = guest_wr_u64(out_va + 0x50u64, info.p_browse_group_list)
+    let _ = guest_wr_u32(out_va + 0x58u64, info.cb_browse_group_list)
+    let _ = guest_wr_u64(out_va + 0x60u64, info.p_lang_base_list)
+    let _ = guest_wr_u32(out_va + 0x68u64, info.cb_lang_base_list)
+    let _ = guest_wr_u32(out_va + 0x6Cu64, info.ul_time_to_live)
+    let _ = guest_wr_u32(out_va + 0x70u64, info.ul_availability)
+    let _ = guest_wr_u64(out_va + 0x78u64, info.p_profile_desc_list)
+    let _ = guest_wr_u32(out_va + 0x80u64, info.cb_profile_desc_list)
+    let _ = guest_wr_u64(out_va + 0x88u64, info.p_doc_url)
+    let _ = guest_wr_u32(out_va + 0x90u64, info.cb_doc_url)
+    let _ = guest_wr_u64(out_va + 0x98u64, info.p_client_exec_url)
+    let _ = guest_wr_u32(out_va + 0xA0u64, info.cb_client_exec_url)
+    let _ = guest_wr_u64(out_va + 0xA8u64, info.p_icon_url)
+    let _ = guest_wr_u32(out_va + 0xB0u64, info.cb_icon_url)
+    write_wide_fixed_units(out_va + 0xB4u64, 248u64, info.name_units.view_of())
+    write_wide_fixed_units(out_va + 0x2A4u64, 200u64, info.desc_units.view_of())
+    write_wide_fixed_units(out_va + 0x434u64, 200u64, info.prov_units.view_of())
+}
+
+priv fn format_bth_addr_key(addr: u64) -> str {
+    let s: str = ""
+    push_hex_lower(mut s, addr & 0x0000_FFFF_FFFF_FFFFu64, 12u64)
+    move s
+}
+
+priv fn bt_sdp_record_span(cur: u64, end: u64) -> Option<(u32, Option<u64>)> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if cur == 0u64 || cur >= end || !readable(cur, 1u64) { return .None }
+    let hdr = port_guest_mem.GuestMemSys.rd_u8(cur)
+    let ty = (hdr >> 3).to_u32()
+    if ty != SDP_TYPE_SEQUENCE && ty != SDP_TYPE_ALTERNATIVE { return .None }
+    let sd = hdr & 0x07u8
+    if sd < 5u8 || sd > 7u8 { return .None }
+    let .Some((hdr_len, payload_len, _)) = sdp_parse_bounds(cur, end) else { return .None }
+    let .Some(total) = checked_add64(hdr_len, payload_len) else { return .None }
+    let .Some(next) = checked_add64(cur, total) else { return .None }
+    if next > end || total > std.u32.MAX.to_u64() { return .None }
+    let next_opt: Option<u64> = if next == end { .None } else { .Some(next) }
+    .Some((low_u32(total), next_opt))
+}
+
+priv fn validate_lang_base_triples(val_ptr: u64, val_end: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let .Some((inner_start, inner_len)) = sdp_inner_checked(val_ptr, val_end) else { return false }
+    if inner_len == 0u64 { return false }
+    let inner_end = inner_start + inner_len
+    let cur = inner_start
+    let triples: u64 = 0u64
+    while cur < inner_end {
+        let p = cur
+        for _ in 0u64..3u64 {
+            let .Some(next) = sdp_next_checked(p, inner_end) else { return false }
+            if next <= p { return false }
+            p = next
+        }
+        cur = p
+        triples += 1u64
+    }
+    triples > 0u64 && cur == inner_end
+}
+
+priv fn strip_trailing_nul(move u: Vec<u16>) -> Vec<u16> {
+    let out = move u
+    if out.len() > 0u64 && out[out.len() - 1u64] == 0u16 {
+        let _ = (try out.pop()).is_ok()
+    }
+    move out
+}
+
+priv fn parse_service_record_data(rec_ptr: u64, rec_len: u32) -> Option<ServiceInfoData> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let info = service_info_empty(rec_ptr, rec_len)
+    let root = SdpElementData.default()
+    if bt_sdp_get_elem_data_inner(rec_ptr, rec_len, mut root) != ERROR_SUCCESS
+        || (root.elem_type != SDP_TYPE_SEQUENCE && root.elem_type != SDP_TYPE_ALTERNATIVE)
+    {
+        return .None
+    }
+    let seq_va = std.bytes.load_u64_le(root.data, 0u64)
+    let seq_len = std.bytes.load_u32_le(root.data, 8u64)
+    let lang_base: u32 = match bt_str_language_base(rec_ptr, rec_len) {
+        .Ok((b, _)) => b.to_u32()
+        .Err(_) => 0x0100u32
+    }
+    let cursor: u64 = 0u64
+    loop {
+        let id_elem = SdpElementData.default()
+        let res = bt_sdp_get_container_elem_inner(seq_va, seq_len, mut cursor, mut id_elem)
+        if res == ERROR_NO_MORE_ITEMS { break }
+        if res != ERROR_SUCCESS || id_elem.elem_type != SDP_TYPE_UINT || id_elem.specific_type != SDP_ST_UINT16 {
+            set_last_error(ERROR_INVALID_DATA)
+            return .None
+        }
+        let attr_id = le_u16(id_elem.data[0u64], id_elem.data[1u64]).to_u32()
+        let val_start = cursor
+        let val_elem = SdpElementData.default()
+        let res2 = bt_sdp_get_container_elem_inner(seq_va, seq_len, mut cursor, mut val_elem)
+        let val_end = cursor
+        if res2 != ERROR_SUCCESS || val_end <= val_start {
+            set_last_error(ERROR_INVALID_DATA)
+            return .None
+        }
+        let val_len = low_u32(val_end - val_start)
+        let ht = port_guest_mem.GuestMemSys.rd_u8(val_start) & SDP_HEADER_TYPE_MASK
+
+        if attr_id == 0x0000u32 {
+            if ht == SDP_HEADER_UINT {
+                if sdp_transpose_and_extend(val_start, val_end) is .Some(v) {
+                    info.ul_record_handle = v
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 0)
+                }
+            }
+        } else if attr_id == 0x0001u32 {
+            if ht == SDP_HEADER_SEQUENCE {
+                info.p_class_id_list = val_start
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 1)
+            }
+        } else if attr_id == 0x0002u32 {
+            if ht == SDP_HEADER_UINT {
+                if sdp_transpose_and_extend(val_start, val_end) is .Some(v) {
+                    info.ul_record_state = v
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 2)
+                }
+            }
+        } else if attr_id == 0x0003u32 {
+            if ht == SDP_HEADER_UUID {
+                if sdp_decode_uuid_checked(val_start, val_end) is .Some(g) {
+                    info.guid_service_id = g
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 3)
+                }
+            }
+        } else if attr_id == 0x0004u32 {
+            if ht == SDP_HEADER_SEQUENCE || ht == SDP_HEADER_ALTERNATIVE {
+                info.p_protocol_list = val_start
+                info.cb_protocol_list = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 4)
+            }
+        } else if attr_id == 0x0005u32 {
+            if ht == SDP_HEADER_SEQUENCE {
+                info.p_browse_group_list = val_start
+                info.cb_browse_group_list = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 5)
+            }
+        } else if attr_id == 0x0006u32 {
+            if ht == SDP_HEADER_SEQUENCE {
+                if !validate_lang_base_triples(val_start, val_end) {
+                    set_last_error(ERROR_INVALID_DATA)
+                    return .None
+                }
+                info.p_lang_base_list = val_start
+                info.cb_lang_base_list = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 6)
+            }
+        } else if attr_id == 0x0007u32 {
+            if ht == SDP_HEADER_UINT {
+                if sdp_transpose_and_extend(val_start, val_end) is .Some(v) {
+                    info.ul_time_to_live = v
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 7)
+                }
+            }
+        } else if attr_id == 0x0008u32 {
+            if ht == SDP_HEADER_UINT {
+                if sdp_transpose_and_extend(val_start, val_end) is .Some(v) {
+                    info.ul_availability = v
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 8)
+                }
+            }
+        } else if attr_id == 0x0009u32 {
+            if ht == SDP_HEADER_SEQUENCE {
+                info.p_profile_desc_list = val_start
+                info.cb_profile_desc_list = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 9)
+            }
+        } else if attr_id == 0x000Au32 {
+            if ht == SDP_HEADER_URL {
+                info.p_doc_url = val_start
+                info.cb_doc_url = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 10)
+            }
+        } else if attr_id == 0x000Bu32 {
+            if ht == SDP_HEADER_URL {
+                info.p_client_exec_url = val_start
+                info.cb_client_exec_url = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 11)
+            }
+        } else if attr_id == 0x000Cu32 {
+            if ht == SDP_HEADER_URL {
+                info.p_icon_url = val_start
+                info.cb_icon_url = val_len
+                info.dw_valid_fields = info.dw_valid_fields | (1u32 << 12)
+            }
+        } else if attr_id == 0x000Du32 {
+            // AdditionalProtocolDescriptorLists (ignored per reference)
+        } else if attr_id == lang_base {
+            if bt_sdp_get_string_units(rec_ptr, rec_len, 0u64, 0u16) is .Ok(u) {
+                if u.len() <= 248u64 {
+                    info.name_units = strip_trailing_nul(move u)
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 30)
+                }
+            }
+        } else if attr_id == wrap_add32(lang_base, 1u32) {
+            if bt_sdp_get_string_units(rec_ptr, rec_len, 0u64, 1u16) is .Ok(u) {
+                if u.len() <= 200u64 {
+                    info.desc_units = strip_trailing_nul(move u)
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 29)
+                }
+            }
+        } else if attr_id == wrap_add32(lang_base, 2u32) {
+            if bt_sdp_get_string_units(rec_ptr, rec_len, 0u64, 2u16) is .Ok(u) {
+                if u.len() <= 200u64 {
+                    info.prov_units = strip_trailing_nul(move u)
+                    info.dw_valid_fields = info.dw_valid_fields | (1u32 << 28)
+                }
+            }
+        } else {
+            info.dw_valid_fields = info.dw_valid_fields | (1u32 << 31)
+        }
+    }
+    .Some(move info)
+}
+
+priv fn reg_query_binary_bounded(hkey: u64, name: str, max_bytes: u32) -> Option<Vec<u8>> needs {
+    DevStor1Host
+} {
+    let .Ok(rv) = DevStor1Host.reg_query_value(hkey, name, max_bytes) else { return .None }
+    if rv.value_type != REG_BINARY || rv.data.len() == 0u64 || rv.data.len() > max_bytes.to_u64() {
+        return .None
+    }
+    .Some(move rv.data)
+}
+
+priv fn bt_load_device_sdp_blob(addr: u64) -> Result<Vec<u8>, u32> needs { DevStor1Host } {
+    let key_path = BTH_DEVICES_KEY_PREFIX.clone()
+    key_path.push("\\")
+    key_path.push(format_bth_addr_key(addr))
+    let .Some(hkey) = reg_open_hklm(key_path, KEY_READ) else { return .Err(ERROR_NOT_FOUND) }
+    let blob: Option<Vec<u8>> = match reg_query_binary_bounded(hkey, "CachedServices", BT_MAX_SDP_BLOB_BYTES) {
+        .Some(b) => .Some(move b)
+        .None => reg_query_binary_bounded(hkey, "DynamicCachedServices", BT_MAX_SDP_BLOB_BYTES)
+    }
+    let _ = DevStor1Host.reg_close_key(hkey)
+    match blob {
+        .Some(b) => .Ok(move b)
+        .None => .Err(ERROR_NO_MORE_ITEMS)
+    }
+}
+
+priv fn bt_find_first_service_inner(
+    mut state: DevStor1State,
+    addr: u64,
+    h_radio: u64,
+    dw_flags: u32,
+) -> Option<(u64, ServiceInfoData)> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if h_radio != 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if dw_flags == 1u32 {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return .None
+    }
+    let blob = match bt_load_device_sdp_blob(addr) {
+        .Ok(b) => move b
+        .Err(err) => {
+            set_last_error(err)
+            return .None
+        }
+    }
+    if blob.len() == 0u64 {
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    let blob_va = priv_alloc(mut state, blob.len())
+    if blob_va == 0u64 {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return .None
+    }
+    let _ = guest_write_bytes(blob_va, blob.view_of())
+    let buf_end = blob_va + blob.len()
+    let hdr = port_guest_mem.GuestMemSys.rd_u8(blob_va)
+    if (hdr & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
+        priv_free(mut state, blob_va)
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    let .Some((inner_start, inner_len)) = sdp_inner_checked(blob_va, buf_end) else {
+        priv_free(mut state, blob_va)
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    if inner_len == 0u64 {
+        priv_free(mut state, blob_va)
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return .None
+    }
+    let inner_end = inner_start + inner_len
+    let .Some((first_len, next_opt)) = bt_sdp_record_span(inner_start, inner_end) else {
+        priv_free(mut state, blob_va)
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    let .Some(info) = parse_service_record_data(inner_start, first_len) else {
+        priv_free(mut state, blob_va)
+        return .None
+    }
+    let .Some(handle) = bt_alloc_service_handle(mut state.bt) else {
+        priv_free(mut state, blob_va)
+        set_last_error(ERROR_OUTOFMEMORY)
+        return .None
+    }
+    state.bt.service_cursors.insert(handle, ServiceFindCursor { blob_va, cur: next_opt, end: inner_end })
+    set_last_error(ERROR_SUCCESS)
+    .Some((handle, move info))
+}
+
+priv fn bt_find_next_service_inner(
+    mut state: DevStor1State,
+    h_find: u64,
+) -> Option<ServiceInfoData> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let .Some(cursor) = state.bt.service_cursors.lookup(h_find) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let .Some(cur) = cursor.cur else {
+        set_last_error(ERROR_NO_MORE_ITEMS)
+        return .None
+    }
+    let .Some((rec_len, next_opt)) = bt_sdp_record_span(cur, cursor.end) else {
+        set_last_error(ERROR_INVALID_DATA)
+        return .None
+    }
+    let .Some(info) = parse_service_record_data(cur, rec_len) else { return .None }
+    cursor.cur = next_opt
+    state.bt.service_cursors.insert(h_find, cursor)
+    .Some(move info)
+}
+
+priv fn bt_find_service_close(mut state: DevStor1State, h_find: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_find == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(removed) = state.bt.service_cursors.remove(h_find) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if removed.blob_va != 0u64 { priv_free(mut state, removed.blob_va) }
+    WIN32_TRUE
+}
+
+priv fn bt_find_first_service_ex(
+    mut state: DevStor1State,
+    sp_va: u64,
+    info_va: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if dw_flags > 3u32
+        || !readable(sp_va, BT_SERVICE_SEARCH_PARAMS_SIZE.to_u64())
+        || !writable(info_va, BT_SERVICE_INFO_SIZE.to_u64())
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(sp_va) != BT_SERVICE_SEARCH_PARAMS_SIZE
+        || port_guest_mem.GuestMemSys.rd_u32(info_va) != BT_SERVICE_INFO_SIZE
+    {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return 0u64
+    }
+    let pbdi = port_guest_mem.GuestMemSys.rd_u64(sp_va + 8u64)
+    let h_radio = port_guest_mem.GuestMemSys.rd_u64(sp_va + 16u64)
+    if pbdi == 0u64 || !readable(pbdi, 0x10u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi + 8u64)
+    let .Some((handle, info)) = bt_find_first_service_inner(mut state, addr, h_radio, dw_flags) else {
+        return 0u64
+    }
+    bt_write_service_info(info_va, info)
+    handle
+}
+
+priv fn bt_find_next_service(mut state: DevStor1State, h_find: u64, info_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h_find == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !writable(info_va, BT_SERVICE_INFO_SIZE.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if port_guest_mem.GuestMemSys.rd_u32(info_va) != BT_SERVICE_INFO_SIZE {
+        set_last_error(ERROR_REVISION_MISMATCH)
+        return WIN32_FALSE
+    }
+    let .Some(info) = bt_find_next_service_inner(mut state, h_find) else { return WIN32_FALSE }
+    bt_write_service_info(info_va, info)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// BthpFindPnpInfo & BthpIsTopOfServiceGroup
+// ---------------------------------------------------------------------------
+
+priv fn bthp_find_pnp_info(
+    mut state: DevStor1State,
+    h_radio: u64,
+    pbdi_va: u64,
+    pnp_va: u64,
+    f_use_cache: i32,
+) needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(pbdi_va, 0x10u64) || !writable(pnp_va, BT_PNP_INFO_SIZE.to_u64()) { return }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let flags = if f_use_cache != 0i32 { 0u32 } else { 2u32 }
+    let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, h_radio, flags) else {
+        return
+    }
+    let vid = port_guest_mem.GuestMemSys.rd_u16(pnp_va)
+    let pid = port_guest_mem.GuestMemSys.rd_u16(pnp_va + 2u64)
+    let vsrc = port_guest_mem.GuestMemSys.rd_u16(pnp_va + 4u64)
+    let vflags = port_guest_mem.GuestMemSys.rd_u32(pnp_va + 0x18u64)
+    let found = false
+    let cur_svc = move first_svc
+    loop {
+        let cids = bt_collect_class_ids(cur_svc)
+        for i in 0u64..cids.len() {
+            if guid_eq(cids[i], PNP_INFO_SERVICE_UUID) {
+                let root = SdpElementData.default()
+                if bt_sdp_get_elem_data_inner(cur_svc.p_raw_record, cur_svc.cb_raw_record, mut root) == ERROR_SUCCESS
+                    && (root.elem_type == SDP_TYPE_SEQUENCE || root.elem_type == SDP_TYPE_ALTERNATIVE)
+                {
+                    let sq = std.bytes.load_u64_le(root.data, 0u64)
+                    let sl = std.bytes.load_u32_le(root.data, 8u64)
+                    let cur: u64 = 0u64
+                    loop {
+                        let ie = SdpElementData.default()
+                        if bt_sdp_get_container_elem_inner(sq, sl, mut cur, mut ie) != ERROR_SUCCESS
+                            || ie.elem_type != SDP_TYPE_UINT || ie.specific_type != SDP_ST_UINT16
+                        {
+                            break
+                        }
+                        let aid = le_u16(ie.data[0u64], ie.data[1u64])
+                        let vs = cur
+                        let ve = SdpElementData.default()
+                        if bt_sdp_get_container_elem_inner(sq, sl, mut cur, mut ve) != ERROR_SUCCESS || cur <= vs {
+                            break
+                        }
+                        if sdp_transpose_and_extend(vs, cur) is .Some(v) {
+                            if aid == 0x0201u16 {
+                                vid = (v & 0xFFFFu32).to_u16()
+                                vflags = vflags | 0x01u32
+                            } else if aid == 0x0202u16 {
+                                pid = (v & 0xFFFFu32).to_u16()
+                                vflags = vflags | 0x02u32
+                            } else if aid == 0x0204u16 {
+                                if (v & 0xFFu32) != 0u32 { vflags = vflags | 0x08u32 }
+                            } else if aid == 0x0205u16 {
+                                vsrc = (v & 0xFFFFu32).to_u16()
+                                vflags = vflags | 0x04u32
+                            }
+                        }
+                    }
+                }
+                if (vflags & 0x0Fu32) == 0x0Fu32 {
+                    found = true
+                    break
+                }
+                vflags = 0u32
+            }
+        }
+        if found { break }
+        let .Some(next_svc) = bt_find_next_service_inner(mut state, h_svc) else { break }
+        cur_svc = move next_svc
+    }
+    let _ = bt_find_service_close(mut state, h_svc)
+    let _ = guest_wr_u16(pnp_va, vid)
+    let _ = guest_wr_u16(pnp_va + 2u64, pid)
+    let _ = guest_wr_u16(pnp_va + 4u64, vsrc)
+    let _ = guest_wr_u32(pnp_va + 0x18u64, vflags)
+}
+
+priv fn parse_multi_sz_bytes(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let u = le_u16(raw[i], raw[i + 1u64])
+        if u == 0u16 {
+            if cur.len() == 0u64 { break }
+            let s = (try win32_rt_base.utf16le_to_utf8_lossy(cur.view_of())).ok() ?? ""
+            out.push(move s)
+            cur.clear()
+        } else {
+            cur.push_u16_le(u)
+        }
+        i += 2u64
+    }
+    move out
+}
+
+priv fn bthp_is_top_of_service_group_inner(
+    mut state: DevStor1State,
+    h_radio: u64,
+    has_addr: bool,
+    addr: u64,
+    target_guid: [u8; 16],
+) -> u8 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let target_str = format_guid_braced(target_guid)
+    let .Some(hkey) = reg_open_hklm(BTH_SERVICE_GROUPS_KEY, KEY_READ) else { return 1u8 }
+    let .Ok(vals) = DevStor1Host.reg_enum_values(hkey, 4096u32, 1024u32 * 1024u32) else {
+        let _ = DevStor1Host.reg_close_key(hkey)
+        return 1u8
+    }
+    let _ = DevStor1Host.reg_close_key(hkey)
+
+    for vi in 0u64..vals.len() {
+        if vals[vi].value_type != REG_MULTI_SZ { continue }
+        let members = parse_multi_sz_bytes(vals[vi].data.view_of())
+        let my_rank: Option<u64> = .None
+        for mi in 0u64..members.len() {
+            if eq_ci(members[mi], target_str) {
+                my_rank = .Some(mi)
+                break
+            }
+        }
+        let .Some(rank) = my_rank else { continue }
+        if !has_addr { continue }
+        let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, h_radio, 2u32) else {
+            continue
+        }
+        let is_top = true
+        let cur_svc = move first_svc
+        loop {
+            let cids = bt_collect_class_ids(cur_svc)
+            if cids.len() > 0u64 && !guid_eq(cids[0u64], target_guid) {
+                let other_str = format_guid_braced(cids[0u64])
+                for mi in 0u64..rank {
+                    if eq_ci(members[mi], other_str) {
+                        is_top = false
+                        break
+                    }
+                }
+            }
+            if !is_top { break }
+            let .Some(next_svc) = bt_find_next_service_inner(mut state, h_svc) else { break }
+            cur_svc = move next_svc
+        }
+        let _ = bt_find_service_close(mut state, h_svc)
+        if !is_top { return 0u8 }
+    }
+    1u8
+}
+
+priv fn bthp_is_top_of_service_group(
+    mut state: DevStor1State,
+    h_radio: u64,
+    pbdi_va: u64,
+    guid_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(guid_va, 16u64) { return 0u64 }
+    let .Some(target_guid) = guest_read_guid_bytes(guid_va) else { return 0u64 }
+    let has_addr = pbdi_va != 0u64 && readable(pbdi_va, 0x10u64)
+    let addr = if has_addr { port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64) } else { 0u64 }
+    bthp_is_top_of_service_group_inner(mut state, h_radio, has_addr, addr, target_guid).to_u64()
+}

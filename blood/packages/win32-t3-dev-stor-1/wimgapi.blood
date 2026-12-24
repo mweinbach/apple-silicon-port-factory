@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wimgapi.rs
+// (Ported from Wine 11.23 dlls/wimgapi/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wimgapi.dll`: Windows Imaging Format (WIM) API (42 exports). Implements
+/// `MSWIM\0\0\0` v1 header & embedded UTF-16LE XML parsing/creation via
+/// `DevStor1Host` VFS hooks, handle/image/callback tables in caller-owned
+/// `WimState`, `WIM_INFO` (560 B), and honest `ERROR_NOT_SUPPORTED` /
+/// `ERROR_NOT_FOUND` on imaging/mounting operations.
+namespace win32_t3_dev_stor_1
+
+pub const WIM_CREATE_NEW: u32 = 1u32
+pub const WIM_CREATE_ALWAYS: u32 = 2u32
+pub const WIM_OPEN_EXISTING: u32 = 3u32
+pub const WIM_OPEN_ALWAYS: u32 = 4u32
+
+pub const WIM_CREATED_NEW: u32 = 0u32
+pub const WIM_OPENED_EXISTING: u32 = 1u32
+
+pub const WIM_COMPRESS_NONE: u32 = 0u32
+pub const WIM_COMPRESS_XPRESS: u32 = 1u32
+pub const WIM_COMPRESS_LZX: u32 = 2u32
+pub const WIM_COMPRESS_LZMS: u32 = 3u32
+
+pub const INVALID_CALLBACK_VALUE: u32 = 0xFFFF_FFFFu32
+priv const WIM_HEADER_SIZE: u64 = 208u64
+priv const WIM_HEADER_VERSION: u32 = 0x0001_0D00u32
+priv const WIM_INFO_SIZE: u32 = 560u32
+priv const WIM_MAX_XML_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv struct WimCallback {
+    cb: u64
+    user_data: u64
+}
+
+priv struct WimEntry {
+    is_image: bool
+    win_path: str
+    temp_path: str
+    has_temp_path: bool
+    guid: [u8; 16]
+    image_count: u32
+    compression_type: u32
+    part_number: u16
+    total_parts: u16
+    boot_index: u32
+    attributes: u32
+    flags: u32
+    xml_utf16: Vec<u16>
+    callbacks: Vec<WimCallback>
+}
+
+priv struct WimState {
+    handles: Map<u64, WimEntry>
+    global_callbacks: Vec<WimCallback>
+    next_handle: u64
+}
+
+priv fn wim_state_empty() -> WimState {
+    WimState {
+        handles: Map.new()
+        global_callbacks: []
+        next_handle: 0x0000_0000_5749_4D00u64 // 0x00 top byte
+    }
+}
+
+priv fn wim_encode_utf16_bom(xml: str) -> Vec<u16> {
+    let units = win32_rt_base.utf8_to_utf16_units(xml)
+    let out: Vec<u16> = Vec.with_capacity(units.len() + 2u64)
+    out.push(0xFEFFu16)
+    for i in 0u64..units.len() {
+        out.push(units[i])
+    }
+    out.push(0u16)
+    move out
+}
+
+priv fn wim_decode_utf16_bytes(bytes: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(bytes.len() / 2u64 + 1u64)
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len() {
+        out.push(le_u16(bytes[i], bytes[i + 1u64]))
+        i += 2u64
+    }
+    if out.len() == 0u64 || out[out.len() - 1u64] != 0u16 {
+        out.push(0u16)
+    }
+    move out
+}
+
+priv fn wim_build_empty_bytes(guid: [u8; 16], compression: u32, xml_utf16: [u16]) -> Vec<u8> {
+    let xml_b = std.bytes.Bytes.with_capacity(xml_utf16.len() * 2u64)
+    for i in 0u64..xml_utf16.len() {
+        let u = xml_utf16[i]
+        if u == 0u16 { break }
+        xml_b.push_u16_le(u)
+    }
+    let xml_len = xml_b.len()
+    let out = std.bytes.Bytes.with_capacity(WIM_HEADER_SIZE + xml_len)
+    for _ in 0u64..WIM_HEADER_SIZE {
+        out.push_byte(0u8)
+    }
+    let hdr = out.slice_mut(0u64, WIM_HEADER_SIZE)
+    hdr[0u64] = 'M'
+    hdr[1u64] = 'S'
+    hdr[2u64] = 'W'
+    hdr[3u64] = 'I'
+    hdr[4u64] = 'M'
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, WIM_HEADER_SIZE.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 12u64, WIM_HEADER_VERSION)
+    let flags: u32 = match compression {
+        WIM_COMPRESS_XPRESS => 0x0002_0002u32
+        WIM_COMPRESS_LZX => 0x0004_0002u32
+        WIM_COMPRESS_LZMS => 0x0008_0002u32
+        _ => 0u32
+    }
+    std.bytes.store_u32_le_slice(mut hdr, 16u64, flags)
+    std.bytes.store_u32_le_slice(mut hdr, 20u64, 32768u32)
+    for i in 0u64..16u64 {
+        hdr[24u64 + i] = guid[i]
+    }
+    std.bytes.store_u16_le_slice(mut hdr, 40u64, 1u16)
+    std.bytes.store_u16_le_slice(mut hdr, 42u64, 1u16)
+    // rhXmlData @ 72..96: 7-byte LE size + 1-byte flags (0x02) + 8-byte offset + 8-byte orig size.
+    for i in 0u64..7u64 {
+        hdr[72u64 + i] = ((xml_len >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    hdr[79u64] = 0x02u8
+    std.bytes.store_u64_le_slice(mut hdr, 80u64, WIM_HEADER_SIZE)
+    std.bytes.store_u64_le_slice(mut hdr, 88u64, xml_len)
+    out.push_bytes(xml_b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wim_parse_file(win_path: str, req_flags: u32) -> Result<WimEntry, u32> needs { DevStor1Host } {
+    let .Some(hdr) = DevStor1Host.vfs_read_file_range(win_path, 0u64, WIM_HEADER_SIZE) else {
+        return .Err(ERROR_FILE_NOT_FOUND)
+    }
+    if hdr.len() < WIM_HEADER_SIZE { return .Err(ERROR_INVALID_DATA) }
+    if hdr[0u64] != 'M' || hdr[1u64] != 'S' || hdr[2u64] != 'W' || hdr[3u64] != 'I'
+        || hdr[4u64] != 'M' || hdr[5u64] != 0u8 || hdr[6u64] != 0u8 || hdr[7u64] != 0u8
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let flags = std.bytes.load_u32_le(hdr.view_of(), 16u64)
+    let g: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { g[i] = hdr[24u64 + i] }
+    let part_number = std.bytes.load_u16_le(hdr.view_of(), 40u64)
+    let total_parts = std.bytes.load_u16_le(hdr.view_of(), 42u64)
+    let image_count = std.bytes.load_u32_le(hdr.view_of(), 44u64)
+    let boot_index = std.bytes.load_u32_le(hdr.view_of(), 120u64)
+    let comp = if (flags & 0x0008_0000u32) != 0u32 {
+        WIM_COMPRESS_LZMS
+    } else if (flags & 0x0004_0000u32) != 0u32 {
+        WIM_COMPRESS_LZX
+    } else if (flags & 0x0002_0000u32) != 0u32 {
+        WIM_COMPRESS_XPRESS
+    } else {
+        WIM_COMPRESS_NONE
+    }
+    let xml_sz: u64 = 0u64
+    for i in 0u64..7u64 {
+        xml_sz = xml_sz | (hdr[72u64 + i].to_u64() << (i * 8u64))
+    }
+    let xml_off = std.bytes.load_u64_le(hdr.view_of(), 80u64)
+    let xml_utf16 = if xml_sz > 0u64 && xml_sz <= WIM_MAX_XML_BYTES {
+        match DevStor1Host.vfs_read_file_range(win_path, xml_off, xml_sz) {
+            .Some(buf) => if buf.len() == xml_sz {
+                wim_decode_utf16_bytes(buf.view_of())
+            } else {
+                wim_encode_utf16_bom("<WIM></WIM>")
+            }
+            .None => wim_encode_utf16_bom("<WIM></WIM>")
+        }
+    } else {
+        wim_encode_utf16_bom("<WIM></WIM>")
+    }
+    .Ok(WimEntry {
+        is_image: false
+        win_path: win_path.clone()
+        temp_path: ""
+        has_temp_path: false
+        guid: g
+        image_count
+        compression_type: comp
+        part_number
+        total_parts
+        boot_index
+        attributes: flags
+        flags: req_flags
+        xml_utf16: move xml_utf16
+        callbacks: []
+    })
+}
+
+priv fn wim_extract_image_xml(full_xml: [u16], index: u32) -> Vec<u16> {
+    let start_i: u64 = if full_xml.len() > 0u64 && full_xml[0u64] == 0xFEFFu16 { 1u64 } else { 0u64 }
+    let end_i = full_xml.len()
+    for i in start_i..full_xml.len() {
+        if full_xml[i] == 0u16 { end_i = i; break }
+    }
+    let b = std.bytes.Bytes.with_capacity((end_i - start_i) * 2u64)
+    for i in start_i..end_i { b.push_u16_le(full_xml[i]) }
+    let text = (try win32_rt_base.utf16le_to_utf8_lossy(b.view_of())).ok() ?? ""
+
+    let marker: str = "INDEX=\""
+    std.text.push_u64(mut marker, index.to_u64())
+    marker.push("\"")
+    if (try text.find(marker)) is .Ok(mpos) {
+        let open_pos: Option<u64> = .None
+        let scan: u64 = 0u64
+        while scan < mpos {
+            let .Ok(hit) = (try text.find_from("<IMAGE", scan)) else { break }
+            if hit > mpos { break }
+            open_pos = .Some(hit)
+            scan = hit + 1u64
+        }
+        if open_pos is .Some(st_pos) {
+            if (try text.find_from("</IMAGE>", st_pos)) is .Ok(cl_pos) {
+                return wim_encode_utf16_bom(text[st_pos..cl_pos + 8u64])
+            }
+        }
+    }
+    let fb: str = "<IMAGE "
+    fb.push(marker)
+    fb.push("></IMAGE>")
+    wim_encode_utf16_bom(fb)
+}
+
+priv fn wim_make_new_entry(win_path: str, guid: [u8; 16], comp: u32, flags: u32, move xml: Vec<u16>) -> WimEntry {
+    WimEntry {
+        is_image: false
+        win_path: win_path.clone()
+        temp_path: ""
+        has_temp_path: false
+        guid
+        image_count: 0u32
+        compression_type: comp
+        part_number: 1u16
+        total_parts: 1u16
+        boot_index: 0u32
+        attributes: 0u32
+        flags
+        xml_utf16: move xml
+        callbacks: []
+    }
+}
+
+priv fn wim_create_file(
+    mut st: WimState,
+    path_va: u64,
+    disp: u32,
+    flags_and_attr: u32,
+    comp: u32,
+    result_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let .Some(win_path) = read_wide_z_opt(path_va, 4096u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if win_path.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let exists = DevStor1Host.vfs_file_exists(win_path)
+    let entry: WimEntry = wim_make_new_entry("", guid_zero(), 0u32, 0u32, move [])
+    let result_code: u32 = WIM_CREATED_NEW
+
+    if disp == WIM_OPEN_EXISTING {
+        if !exists { set_last_error(ERROR_FILE_NOT_FOUND); return 0u64 }
+        match wim_parse_file(win_path, flags_and_attr) {
+            .Ok(e) => { entry = move e; result_code = WIM_OPENED_EXISTING }
+            .Err(err) => { set_last_error(err); return 0u64 }
+        }
+    } else if disp == WIM_CREATE_NEW {
+        if exists { set_last_error(ERROR_FILE_EXISTS); return 0u64 }
+        let g = new_random_guid()
+        let xml = wim_encode_utf16_bom("<WIM></WIM>")
+        let bytes = wim_build_empty_bytes(g, comp, xml.view_of())
+        if DevStor1Host.vfs_write_file(win_path, bytes.view_of(), true, false) is .Err(err) {
+            set_last_error(err)
+            return 0u64
+        }
+        entry = wim_make_new_entry(win_path, g, comp, flags_and_attr, move xml)
+        result_code = WIM_CREATED_NEW
+    } else if disp == WIM_CREATE_ALWAYS {
+        let g = new_random_guid()
+        let xml = wim_encode_utf16_bom("<WIM></WIM>")
+        let bytes = wim_build_empty_bytes(g, comp, xml.view_of())
+        if DevStor1Host.vfs_write_file(win_path, bytes.view_of(), false, true) is .Err(err) {
+            set_last_error(err)
+            return 0u64
+        }
+        entry = wim_make_new_entry(win_path, g, comp, flags_and_attr, move xml)
+        result_code = if exists { WIM_OPENED_EXISTING } else { WIM_CREATED_NEW }
+    } else if disp == WIM_OPEN_ALWAYS {
+        if exists {
+            match wim_parse_file(win_path, flags_and_attr) {
+                .Ok(e) => { entry = move e; result_code = WIM_OPENED_EXISTING }
+                .Err(err) => { set_last_error(err); return 0u64 }
+            }
+        } else {
+            let g = new_random_guid()
+            let xml = wim_encode_utf16_bom("<WIM></WIM>")
+            let bytes = wim_build_empty_bytes(g, comp, xml.view_of())
+            if DevStor1Host.vfs_write_file(win_path, bytes.view_of(), false, false) is .Err(err) {
+                set_last_error(err)
+                return 0u64
+            }
+            entry = wim_make_new_entry(win_path, g, comp, flags_and_attr, move xml)
+            result_code = WIM_CREATED_NEW
+        }
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+
+    if result_va != 0u64 { let _ = guest_wr_u32(result_va, result_code) }
+    let h = st.next_handle
+    st.next_handle = (st.next_handle + 4u64) & 0x00FF_FFFF_FFFF_FFFFu64
+    if st.next_handle == 0u64 { st.next_handle = 0x5749_4D00u64 }
+    st.handles.insert(h, move entry)
+    set_last_error(ERROR_SUCCESS)
+    h
+}
+
+priv fn wim_close_handle(mut st: WimState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_handle(h) { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if st.handles.remove(h).is_some() {
+        set_last_error(ERROR_SUCCESS)
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        WIN32_FALSE
+    }
+}
+
+priv fn wim_get_image_count(st: WimState, h: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_handle(h) { set_last_error(ERROR_INVALID_HANDLE); return 0u32 }
+    let .Some(e) = st.handles.get_view(h) else { set_last_error(ERROR_INVALID_HANDLE); return 0u32 }
+    if e.is_image { set_last_error(ERROR_INVALID_HANDLE); return 0u32 }
+    set_last_error(ERROR_SUCCESS)
+    e.image_count
+}
+
+priv fn wim_get_image_information(
+    mut state: DevStor1State,
+    h: u64,
+    ppv_va: u64,
+    pcb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if ppv_va == 0u64 || pcb_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let _ = guest_wr_u32(pcb_va, 0u32)
+    if !is_valid_handle(h) { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    let xml_bytes: Vec<u8> = []
+    if state.wim.handles.get_view(h) is .Some(e) {
+        let b = std.bytes.Bytes.with_capacity(e.xml_utf16.len() * 2u64)
+        for i in 0u64..e.xml_utf16.len() { b.push_u16_le(e.xml_utf16[i]) }
+        xml_bytes = std.bytes.Bytes.into_vec(move b)
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let byte_len = xml_bytes.len()
+    let mem = heap_alloc_mem(mut state, byte_len, false)
+    if mem == 0u64 { set_last_error(ERROR_NOT_ENOUGH_MEMORY); return WIN32_FALSE }
+    let _ = guest_write_bytes(mem, xml_bytes.view_of())
+    let _ = guest_wr_u64(ppv_va, mem)
+    let _ = guest_wr_u32(pcb_va, low_u32(byte_len))
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wim_set_image_information(mut st: WimState, h: u64, pv_va: u64, cb: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h == 0u64 || pv_va == 0u64 || cb < 2u32 || !readable(pv_va, cb.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if cb.to_u64() > WIM_MAX_XML_BYTES * 4u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let .Some(e) = st.handles.remove(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let bytes = guest_read_bytes(pv_va, cb.to_u64())
+    let units = wim_decode_utf16_bytes(bytes.view_of())
+    st.handles.insert(h, WimEntry {
+        is_image: e.is_image
+        win_path: move e.win_path
+        temp_path: move e.temp_path
+        has_temp_path: e.has_temp_path
+        guid: e.guid
+        image_count: e.image_count
+        compression_type: e.compression_type
+        part_number: e.part_number
+        total_parts: e.total_parts
+        boot_index: e.boot_index
+        attributes: e.attributes
+        flags: e.flags
+        xml_utf16: move units
+        callbacks: move e.callbacks
+    })
+    WIN32_TRUE
+}
+
+priv fn wim_load_image(mut st: WimState, h: u64, idx: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_handle(h) || idx == 0u32 { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+    let img_xml: Vec<u16> = []
+    if st.handles.get_view(h) is .Some(e) {
+        if e.is_image { set_last_error(ERROR_INVALID_HANDLE); return 0u64 }
+        if idx > e.image_count { set_last_error(ERROR_INVALID_PARAMETER); return 0u64 }
+        img_xml = wim_extract_image_xml(e.xml_utf16.view_of(), idx)
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let nh = st.next_handle
+    st.next_handle = (st.next_handle + 4u64) & 0x00FF_FFFF_FFFF_FFFFu64
+    if st.next_handle == 0u64 { st.next_handle = 0x5749_4D00u64 }
+    st.handles.insert(nh, WimEntry {
+        is_image: true
+        win_path: ""
+        temp_path: ""
+        has_temp_path: false
+        guid: guid_zero()
+        image_count: 0u32
+        compression_type: 0u32
+        part_number: 0u16
+        total_parts: 0u16
+        boot_index: 0u32
+        attributes: 0u32
+        flags: 0u32
+        xml_utf16: move img_xml
+        callbacks: []
+    })
+    set_last_error(ERROR_SUCCESS)
+    nh
+}
+
+priv fn wim_set_temp_path(mut st: WimState, h: u64, path_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !is_valid_handle(h) { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    let .Some(path) = read_wide_z_opt(path_va, 4096u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(e) = st.handles.remove(h) else { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if e.is_image {
+        st.handles.insert(h, move e)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    st.handles.insert(h, WimEntry {
+        is_image: false
+        win_path: move e.win_path
+        temp_path: move path
+        has_temp_path: true
+        guid: e.guid
+        image_count: e.image_count
+        compression_type: e.compression_type
+        part_number: e.part_number
+        total_parts: e.total_parts
+        boot_index: e.boot_index
+        attributes: e.attributes
+        flags: e.flags
+        xml_utf16: move e.xml_utf16
+        callbacks: move e.callbacks
+    })
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wim_get_attributes(st: WimState, h: u64, info_va: u64, cb: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h == 0u64 || info_va == 0u64 || cb < WIM_INFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(e) = st.handles.get_view(h) else { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if e.is_image { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    let _ = guest_zero(info_va, WIM_INFO_SIZE.to_u64())
+    write_wide_fixed_str(info_va, 260u64, e.win_path)
+    let _ = guest_write_guid_bytes(info_va + 520u64, e.guid)
+    let _ = guest_wr_u32(info_va + 536u64, e.image_count)
+    let _ = guest_wr_u32(info_va + 540u64, e.compression_type)
+    let _ = guest_wr_u16(info_va + 544u64, e.part_number)
+    let _ = guest_wr_u16(info_va + 546u64, e.total_parts)
+    let _ = guest_wr_u32(info_va + 548u64, e.boot_index)
+    let _ = guest_wr_u32(info_va + 552u64, e.attributes)
+    let _ = guest_wr_u32(info_va + 556u64, e.flags)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wim_register_cb(mut st: WimState, h: u64, cb: u64, user_data: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if cb == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return INVALID_CALLBACK_VALUE }
+    let pair = WimCallback { cb, user_data }
+    if h == 0u64 {
+        st.global_callbacks.push(pair)
+        return low_u32(st.global_callbacks.len() - 1u64)
+    }
+    let .Some(e) = st.handles.remove(h) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_CALLBACK_VALUE
+    }
+    if e.is_image {
+        st.handles.insert(h, move e)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return INVALID_CALLBACK_VALUE
+    }
+    e.callbacks.push(pair)
+    let idx = low_u32(e.callbacks.len() - 1u64)
+    st.handles.insert(h, move e)
+    idx
+}
+
+priv fn wim_filter_cbs(list: Vec<WimCallback>, cb: u64) -> (Vec<WimCallback>, bool) {
+    let out: Vec<WimCallback> = []
+    let removed = false
+    for i in 0u64..list.len() {
+        if list[i].cb == cb { removed = true } else { out.push(list[i]) }
+    }
+    (move out, removed)
+}
+
+priv fn wim_unregister_cb(mut st: WimState, h: u64, cb: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h == 0u64 {
+        if cb == 0u64 { st.global_callbacks = []; return WIN32_TRUE }
+        let old = std.mem.replace(mut st.global_callbacks, [])
+        let (next, removed) = wim_filter_cbs(old, cb)
+        st.global_callbacks = move next
+        if removed { return WIN32_TRUE }
+        set_last_error(ERROR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let .Some(e) = st.handles.remove(h) else { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if e.is_image {
+        st.handles.insert(h, move e)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let removed = false
+    if cb == 0u64 {
+        e.callbacks = []
+        removed = true
+    } else {
+        let old = std.mem.replace(mut e.callbacks, [])
+        let (next, r) = wim_filter_cbs(old, cb)
+        e.callbacks = move next
+        removed = r
+    }
+    st.handles.insert(h, move e)
+    if removed { WIN32_TRUE } else { set_last_error(ERROR_NOT_FOUND); WIN32_FALSE }
+}
+
+priv fn wim_get_cb_count(st: WimState, h: u64) -> u32 {
+    if h == 0u64 { return low_u32(st.global_callbacks.len()) }
+    let .Some(e) = st.handles.get_view(h) else { return 0u32 }
+    if e.is_image { 0u32 } else { low_u32(e.callbacks.len()) }
+}
+
+priv fn wim_set_boot_image(mut st: WimState, h: u64, idx: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = st.handles.remove(h) else { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
+    if e.is_image {
+        st.handles.insert(h, move e)
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if idx > e.image_count {
+        st.handles.insert(h, move e)
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    e.boot_index = idx
+    st.handles.insert(h, move e)
+    WIN32_TRUE
+}
+
+priv fn wim_fail(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+priv fn wim_get_mounted_images(len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if len_va == 0u64 { return wim_fail(ERROR_INVALID_PARAMETER) }
+    let _ = guest_wr_u32(len_va, 0u32)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wim_get_mounted_image_info(cnt_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cnt_va != 0u64 { let _ = guest_wr_u32(cnt_va, 0u32) }
+    if ret_va != 0u64 { let _ = guest_wr_u32(ret_va, 0u32) }
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wim_get_mounted_image_info_from_file(ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret_va != 0u64 { let _ = guest_wr_u32(ret_va, 0u32) }
+    wim_fail(ERROR_NOT_FOUND)
+}
+
+priv fn wim_get_mounted_image_handle(ph_wim: u64, ph_img: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ph_wim)
+    guest_wr_null_out(ph_img)
+    wim_fail(ERROR_NOT_FOUND)
+}

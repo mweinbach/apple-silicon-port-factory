@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Decoupled fail-closed host service contract (`DevStor1Host`, default
+/// `DevStor1Host.Unavailable`) bridging `win32_t3_dev_stor_1` (slot `0xB3`)
+/// to `port-runner`, guest memory probing, Win64 callback dispatch, process
+/// heap / `CoTaskMem`, registry, SCM, locale/codepage conversion, module
+/// loading, VFS file I/O, kernel handles, timers, optional `hal.dll`
+/// cross-thread lock hooks, guest range liveness watches, and classic ETW.
+namespace win32_t3_dev_stor_1
+
+/// Host hook service for `win32_t3_dev_stor_1`. Defaults to `DevStor1Host.Unavailable`.
+pub service DevStor1Host default DevStor1Host.Unavailable {
+    // 1. Guest memory probing & Win64 callback dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_callback(fn_va: u64) -> bool
+    /// Verify `fn_va` is live, non-builtin executable guest PE code inside `hmod`.
+    fn is_valid_module_callback(hmod: u64, fn_va: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // 2. Allocators (`.Unavailable` enables private `GuestHeap` fallback)
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn co_task_mem_free(ptr: u64) -> bool
+
+    // 3. Kernel handle close & thread identity
+    fn close_handle(handle: u64)
+    fn current_thread_id() -> Option<u64>
+
+    // 4. Time, stall, yield (`hal.dll`, `vssapi.dll`)
+    /// Returns `(counter, frequency)` from `NtQueryPerformanceCounter`.
+    fn query_performance_counter() -> Option<(i64, i64)>
+    fn stall_us(micros: u32) -> bool
+    fn yield_now()
+    /// UTC `SYSTEMTIME` fields: `[year, month, day_of_week, day, hour, min, sec, ms]`.
+    fn get_system_time() -> Option<[u16; 8]>
+    fn get_tick_count() -> u32
+
+    // 5. Optional cross-thread lock hooks for `hal.dll` (`kind`: `HAL_LOCK_*`)
+    /// Return `true` if handled externally; `false` uses `HalState`'s local set.
+    fn hal_lock_acquire(kind: u8, key: u64) -> bool
+    /// Return `.Some(acquired)` if handled externally; `.None` uses local set.
+    fn hal_lock_try_acquire(kind: u8, key: u64) -> Option<bool>
+    fn hal_lock_release(kind: u8, key: u64)
+
+    // 6. Registry (`serialui`, `wnaspi32`, `bluetoothapis`)
+    fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_create_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32>
+    fn reg_close_key(hkey: u64) -> u32
+    /// Query `value_name`. If `max_bytes > 0` and stored length exceeds it, fail with `ERROR_MORE_DATA`.
+    fn reg_query_value(hkey: u64, value_name: str, max_bytes: u32) -> Result<RegValue, u32>
+    fn reg_set_value(hkey: u64, value_name: str, value_type: u32, data: [u8]) -> u32
+    fn reg_enum_subkeys(hkey: u64, max_count: u32) -> Result<Vec<str>, u32>
+    fn reg_enum_values(hkey: u64, max_count: u32, max_data_bytes: u32) -> Result<Vec<RegEnumValueEntry>, u32>
+    fn reg_subkey_count(hkey: u64) -> Option<u32>
+    fn reg_delete_key(hkey: u64, subkey: str) -> u32
+    /// Atomically delete `root\subkey` iff `h_child` (`child_name`) still holds `value_name == expected`.
+    fn reg_delete_tree_if_child_string(
+        root: u64,
+        subkey: str,
+        h_child: u64,
+        child_name: str,
+        value_name: str,
+        expected: str,
+    ) -> bool
+
+    // 7. SCM (`bluetoothapis!BthpIsBluetoothServiceRunning`)
+    /// Returns `SERVICE_STATUS.dwCurrentState` for `service_name` if queryable.
+    fn scm_query_service_state(service_name: str) -> Option<u32>
+
+    // 8. Locale & strict multibyte decoding (`bluetoothapis!BluetoothSdpGetString`)
+    /// Returns big-endian 2-ASCII-letter ISO 639-1 code for the thread locale.
+    fn get_thread_iso639_lang() -> Option<u16>
+    /// Strict `MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, data)` decoding.
+    fn mb_to_wide_strict(codepage: u32, data: [u8]) -> Option<Vec<u16>>
+
+    // 9. Environment, VFS path & module loading (`bluetoothapis` radio support)
+    /// Expand guest environment variables; return `.None` on failure or if expanded length `>= max_cch`.
+    fn expand_environment_strings(raw: str, max_cch: u32) -> Option<str>
+    fn path_file_exists(win_path: str) -> bool
+    /// Load `win_path` via `LoadLibraryExW(..., 0)` and verify `module_path(hmod)` matches `win_path`.
+    fn load_library_exact(win_path: str) -> Result<u64, u32>
+    fn get_proc_address(hmod: u64, proc_name: str) -> Result<u64, u32>
+    fn free_library(hmod: u64)
+
+    // 10. VFS file I/O (`wimgapi!WIMCreateFile`)
+    fn vfs_file_exists(win_path: str) -> bool
+    fn vfs_read_file_range(win_path: str, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn vfs_write_file(win_path: str, data: [u8], create_new: bool, truncate: bool) -> Result<(), u32>
+
+    // 11. Guest range liveness watch & classic ETW (`vssapi`)
+    fn watch_guest_range(addr: u64, len: u64) -> HostWatchResult
+    fn watch_is_live(watch_id: u64) -> bool
+    fn watch_release(watch_id: u64)
+    fn etw_register_classic(control_guid: [u8; 16], event_guid: [u8; 16]) -> Option<u64>
+    fn etw_unregister_classic(provider_id: u64)
+    fn etw_current_logger(provider_id: u64) -> Option<EtwLoggerState>
+    fn etw_trace_event(logger: u64, header_va: u64)
+}
+
+/// Fail-closed default layer when no external host is wired.
+pub layer DevStor1Host.Unavailable: DevStor1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn is_valid_callback(_fn_va: u64) -> bool { false }
+    fn is_valid_module_callback(_hmod: u64, _fn_va: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+
+    fn close_handle(_handle: u64) {}
+    fn current_thread_id() -> Option<u64> { .None }
+
+    fn query_performance_counter() -> Option<(i64, i64)> { .None }
+    fn stall_us(_micros: u32) -> bool { false }
+    fn yield_now() {}
+    fn get_system_time() -> Option<[u16; 8]> { .None }
+    fn get_tick_count() -> u32 { 0u32 }
+
+    fn hal_lock_acquire(_kind: u8, _key: u64) -> bool { false }
+    fn hal_lock_try_acquire(_kind: u8, _key: u64) -> Option<bool> { .None }
+    fn hal_lock_release(_kind: u8, _key: u64) {}
+
+    fn reg_open_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_create_key(_root: u64, _subkey: str, _sam: u32) -> Result<u64, u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn reg_query_value(_hkey: u64, _value_name: str, _max_bytes: u32) -> Result<RegValue, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn reg_set_value(_hkey: u64, _value_name: str, _value_type: u32, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_subkeys(_hkey: u64, _max_count: u32) -> Result<Vec<str>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn reg_enum_values(_hkey: u64, _max_count: u32, _max_data_bytes: u32) -> Result<Vec<RegEnumValueEntry>, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn reg_subkey_count(_hkey: u64) -> Option<u32> { .None }
+    fn reg_delete_key(_hkey: u64, _subkey: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_tree_if_child_string(
+        _root: u64,
+        _subkey: str,
+        _h_child: u64,
+        _child_name: str,
+        _value_name: str,
+        _expected: str,
+    ) -> bool { false }
+
+    fn scm_query_service_state(_service_name: str) -> Option<u32> { .None }
+
+    fn get_thread_iso639_lang() -> Option<u16> { .None }
+    fn mb_to_wide_strict(_codepage: u32, _data: [u8]) -> Option<Vec<u16>> { .None }
+
+    fn expand_environment_strings(_raw: str, _max_cch: u32) -> Option<str> { .None }
+    fn path_file_exists(_win_path: str) -> bool { false }
+    fn load_library_exact(_win_path: str) -> Result<u64, u32> { .Err(ERROR_MOD_NOT_FOUND) }
+    fn get_proc_address(_hmod: u64, _proc_name: str) -> Result<u64, u32> { .Err(ERROR_PROC_NOT_FOUND) }
+    fn free_library(_hmod: u64) {}
+
+    fn vfs_file_exists(_win_path: str) -> bool { false }
+    fn vfs_read_file_range(_win_path: str, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn vfs_write_file(_win_path: str, _data: [u8], _create_new: bool, _truncate: bool) -> Result<(), u32> {
+        .Err(ERROR_ACCESS_DENIED)
+    }
+
+    fn watch_guest_range(_addr: u64, _len: u64) -> HostWatchResult { .Unavailable }
+    fn watch_is_live(_watch_id: u64) -> bool { false }
+    fn watch_release(_watch_id: u64) {}
+    fn etw_register_classic(_control_guid: [u8; 16], _event_guid: [u8; 16]) -> Option<u64> { .None }
+    fn etw_unregister_classic(_provider_id: u64) {}
+    fn etw_current_logger(_provider_id: u64) -> Option<EtwLoggerState> { .None }
+    fn etw_trace_event(_logger: u64, _header_va: u64) {}
+}

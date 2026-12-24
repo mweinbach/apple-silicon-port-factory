@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/bluetoothapis/bt207.rs and
+// crates/win32-rt/src/misc/bluetoothapis/radio196.rs (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `bluetoothapis.dll` PnP service instance lookup, BR/LE devnode cleanup,
+/// bulk SDP service enablement (`bt207`, 4 exports), and radio software-switch
+/// query/update (`radio196`, 2 exports).
+namespace win32_t3_dev_stor_1
+
+priv const BT_ENUM_KEY_PREFIX: str = "SYSTEM\\CurrentControlSet\\Enum"
+priv const BT_RESTRICTIONS_PREFIX: str = "System\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Restrictions"
+priv const BT_UNIQUE_ID_VALUE: str = "Bluetooth_UniqueID"
+priv const BT_MAX_UNIQUE_ID_BYTES: u32 = 0x7Cu32
+priv const BT_MAX_SUBKEYS_PER_LEVEL: u32 = 4096u32
+priv const BT_RADIO_SUPPORT_KEY: str = "System\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Radio Support"
+priv const BT_MAX_PATH_CCH: u32 = 260u32
+
+priv fn bt_enum_clean_subkeys(hkey: u64) -> Vec<str> needs { DevStor1Host } {
+    let raw = reg_enum_subkeys_sorted(hkey, BT_MAX_SUBKEYS_PER_LEVEL)
+    let out: Vec<str> = []
+    for i in 0u64..raw.len() {
+        let s = raw[i]
+        if !s.is_empty() && !str_contains_bad_key_char(s) {
+            out.push(s.clone())
+        }
+    }
+    move out
+}
+
+priv fn bt_query_unique_id(hkey: u64) -> Option<str> needs { DevStor1Host } {
+    let .Ok(rv) = DevStor1Host.reg_query_value(hkey, BT_UNIQUE_ID_VALUE, BT_MAX_UNIQUE_ID_BYTES) else {
+        return .None
+    }
+    if rv.value_type != REG_SZ || rv.data.len() > BT_MAX_UNIQUE_ID_BYTES.to_u64() || (rv.data.len() % 2u64) != 0u64 {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i + 1u64 < rv.data.len() {
+        let u = le_u16(rv.data[i], rv.data[i + 1u64])
+        if u == 0u16 { break }
+        b.push_u16_le(u)
+        i += 2u64
+    }
+    (try win32_rt_base.utf16le_to_utf8(b.view_of())).ok()
+}
+
+priv fn bt_is_phantom_devnode(inst_path: str) -> bool needs { DevStor1Host } {
+    let .Some(h) = reg_open_hklm(inst_path, KEY_READ) else { return false }
+    let v = reg_query_dword(h, "Phantom") ?? 0u32
+    let _ = DevStor1Host.reg_close_key(h)
+    v != 0u32
+}
+
+priv fn bt_format_service_unique_id(addr: u64, guid: [u8; 16], instance: u32) -> str {
+    let s = format_guid_braced(guid)
+    s.push("#")
+    push_hex_upper(mut s, (addr >> 32) & 0xFFFFu64, 4u64)
+    push_hex_upper(mut s, addr & 0xFFFF_FFFFu64, 8u64)
+    s.push("_")
+    push_hex_upper(mut s, instance.to_u64(), 8u64)
+    move s
+}
+
+priv fn bt_format_br_unique_id(addr: u64) -> str {
+    let s: str = "{00000000-0000-0000-0000-000000000000}#"
+    push_hex_lower(mut s, (addr >> 32) & 0xFFFFu64, 4u64)
+    push_hex_lower(mut s, addr & 0xFFFF_FFFFu64, 8u64)
+    s.push("_00000000")
+    move s
+}
+
+priv fn bt_format_le_unique_id(local_addr: u64, remote_addr: u64) -> str {
+    let s: str = "Dev_"
+    push_hex_lower(mut s, (local_addr >> 32) & 0xFFFFu64, 4u64)
+    push_hex_lower(mut s, local_addr & 0xFFFF_FFFFu64, 8u64)
+    s.push("_")
+    push_hex_lower(mut s, (remote_addr >> 32) & 0xFFFFu64, 4u64)
+    push_hex_lower(mut s, remote_addr & 0xFFFF_FFFFu64, 8u64)
+    move s
+}
+
+priv fn bt_cleanup_enumerator_devnodes(enumerator: str, target_id: str) needs { DevStor1Host } {
+    let enum_path = BT_ENUM_KEY_PREFIX.clone()
+    enum_path.push("\\")
+    enum_path.push(enumerator)
+    let .Some(h_enum) = reg_open_hklm(enum_path, KEY_READ) else { return }
+    let dev_ids = bt_enum_clean_subkeys(h_enum)
+    let _ = DevStor1Host.reg_close_key(h_enum)
+
+    let remaining = BT_MAX_SUBKEYS_PER_LEVEL.to_u64()
+    for di in 0u64..dev_ids.len() {
+        let dev_path = enum_path.clone()
+        dev_path.push("\\")
+        dev_path.push(dev_ids[di])
+        let .Some(h_dev) = reg_open_hklm(dev_path, KEY_READ) else { continue }
+        let inst_ids = bt_enum_clean_subkeys(h_dev)
+        let _ = DevStor1Host.reg_close_key(h_dev)
+        for ii in 0u64..inst_ids.len() {
+            if remaining == 0u64 { return }
+            remaining -= 1u64
+            let inst_path = dev_path.clone()
+            inst_path.push("\\")
+            inst_path.push(inst_ids[ii])
+            let params_path = inst_path.clone()
+            params_path.push("\\Device Parameters")
+            let .Some(h_params) = reg_open_hklm(params_path, KEY_READ) else { continue }
+            if bt_query_unique_id(h_params) is .Some(val) {
+                if eq_ci(val, target_id) {
+                    let _ = DevStor1Host.reg_delete_tree_if_child_string(
+                        HKEY_LOCAL_MACHINE, inst_path, h_params, "Device Parameters", BT_UNIQUE_ID_VALUE, val,
+                    )
+                }
+            }
+            let _ = DevStor1Host.reg_close_key(h_params)
+        }
+    }
+}
+
+priv fn bt_get_service_pnp_instance(
+    pbt_addr_va: u64,
+    p_guid_va: u64,
+    ul_instance: u32,
+    out_id_va: u64,
+    cch_out: u32,
+    ph_dev_key_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(pbt_addr_va, 8u64) || !readable(p_guid_va, 16u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if ph_dev_key_va != 0u64 && !writable(ph_dev_key_va, 8u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if cch_out > 0u32 {
+        let cap_bytes = cch_out.to_u64() * 2u64
+        if !writable(out_id_va, cap_bytes) { return ERROR_INVALID_PARAMETER }
+        if ph_dev_key_va != 0u64 && ph_dev_key_va < out_id_va + cap_bytes && out_id_va < ph_dev_key_va + 8u64 {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbt_addr_va)
+    let .Some(guid) = guest_read_guid_bytes(p_guid_va) else { return ERROR_INVALID_PARAMETER }
+    let target_id = bt_format_service_unique_id(addr, guid, ul_instance)
+
+    let enum_path = BT_ENUM_KEY_PREFIX.clone()
+    enum_path.push("\\BTHENUM")
+    let .Some(h_enum) = reg_open_hklm(enum_path, KEY_READ) else { return ERROR_SERVICE_NOT_FOUND }
+    let dev_ids = bt_enum_clean_subkeys(h_enum)
+    let _ = DevStor1Host.reg_close_key(h_enum)
+
+    let remaining = BT_MAX_SUBKEYS_PER_LEVEL.to_u64()
+    for di in 0u64..dev_ids.len() {
+        let dev_path = enum_path.clone()
+        dev_path.push("\\")
+        dev_path.push(dev_ids[di])
+        let .Some(h_dev) = reg_open_hklm(dev_path, KEY_READ) else { continue }
+        let inst_ids = bt_enum_clean_subkeys(h_dev)
+        let _ = DevStor1Host.reg_close_key(h_dev)
+        for ii in 0u64..inst_ids.len() {
+            if remaining == 0u64 { return ERROR_SERVICE_NOT_FOUND }
+            remaining -= 1u64
+            let inst_path = dev_path.clone()
+            inst_path.push("\\")
+            inst_path.push(inst_ids[ii])
+            if bt_is_phantom_devnode(inst_path) { continue }
+            let params_path = inst_path.clone()
+            params_path.push("\\Device Parameters")
+            let .Some(h_params) = reg_open_hklm(params_path, KEY_READ) else { continue }
+            let matched = match bt_query_unique_id(h_params) {
+                .Some(val) => eq_ci(val, target_id)
+                .None => false
+            }
+            if !matched {
+                let _ = DevStor1Host.reg_close_key(h_params)
+                continue
+            }
+            let full_id: str = "BTHENUM\\"
+            full_id.push(dev_ids[di])
+            full_id.push("\\")
+            full_id.push(inst_ids[ii])
+            let units = win32_rt_base.utf8_to_utf16_units(full_id)
+            if cch_out.to_u64() < units.len() + 1u64 {
+                let _ = DevStor1Host.reg_close_key(h_params)
+                return ERROR_INSUFFICIENT_BUFFER
+            }
+            for k in 0u64..units.len() {
+                let _ = guest_wr_u16(out_id_va + k * 2u64, units[k])
+            }
+            let _ = guest_wr_u16(out_id_va + units.len() * 2u64, 0u16)
+            if ph_dev_key_va != 0u64 {
+                let _ = guest_wr_u64(ph_dev_key_va, h_params)
+            } else {
+                let _ = DevStor1Host.reg_close_key(h_params)
+            }
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_SERVICE_NOT_FOUND
+}
+
+priv fn bthp_cleanup_br_device_node(bt_addr: u64) needs { DevStor1Host } {
+    bt_cleanup_enumerator_devnodes("BTHENUM", bt_format_br_unique_id(bt_addr))
+}
+
+priv fn bthp_cleanup_le_device_nodes(local_addr: u64, remote_addr: u64) needs { DevStor1Host } {
+    let target = bt_format_le_unique_id(local_addr, remote_addr)
+    bt_cleanup_enumerator_devnodes("BTHLEDevice", target)
+    bt_cleanup_enumerator_devnodes("BTHLE", target)
+}
+
+priv fn bt_is_incoming_spp_allowed(cod: u32) -> bool needs { DevStor1Host } {
+    let major = (cod >> 8) & 0x1Fu32
+    let minor = (cod >> 2) & 0x3Fu32
+    let path = BT_RESTRICTIONS_PREFIX.clone()
+    path.push("\\COD Major ")
+    push_hex_lower(mut path, major.to_u64(), 2u64)
+    path.push(" Minor ")
+    push_hex_lower(mut path, minor.to_u64(), 2u64)
+    let .Some(h) = reg_open_hklm(path, KEY_READ) else { return true }
+    let v = reg_query_dword(h, "DontAddIncomingSPPInWizard")
+    let _ = DevStor1Host.reg_close_key(h)
+    match v {
+        .Some(x) => x == 0u32
+        .None => true
+    }
+}
+
+priv fn bthp_enable_all_services(mut state: DevStor1State, h_radio: u64, pbdi_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    if !readable(pbdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let cod = port_guest_mem.GuestMemSys.rd_u32(pbdi_va + 0x10u64)
+    let name_units: Vec<u16> = []
+    for i in 0u64..(BLUETOOTH_MAX_NAME_SIZE - 1u64) {
+        let ch = port_guest_mem.GuestMemSys.rd_u16(pbdi_va + 0x40u64 + i * 2u64)
+        if ch == 0u16 { break }
+        name_units.push(ch)
+    }
+    let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, 0u64, 2u32) else {
+        return ERROR_NOT_FOUND
+    }
+    let cur_svc = move first_svc
+    loop {
+        let cids = bt_collect_class_ids(cur_svc)
+        if cids.len() > 0u64 {
+            let cg = cids[0u64]
+            if guid_eq(cg, SERIAL_PORT_SERVICE_UUID) {
+                let rc = bthp_set_service_state_inner(
+                    mut state, 0u64, addr, cur_svc.ul_record_handle, .None, BT_SERVICE_ENABLE, 1u8, 0u8,
+                )
+                if rc == ERROR_SUCCESS && bt_is_incoming_spp_allowed(cod) {
+                    if bt_find_next_open_vcom_inner() is .Some(next_vcom) {
+                        let _ = bt_install_incoming_com_port_inner(addr, name_units.view_of(), next_vcom)
+                    }
+                }
+            } else {
+                let _ = bthp_set_service_state_inner(
+                    mut state, 0u64, addr, 0u32, .Some(cg), BT_SERVICE_ENABLE, 1u8, 0u8,
+                )
+            }
+        }
+        let .Some(next_svc) = bt_find_next_service_inner(mut state, h_svc) else { break }
+        cur_svc = move next_svc
+    }
+    let _ = bt_find_service_close(mut state, h_svc)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Radio software-switch query/update (`radio196`)
+// ---------------------------------------------------------------------------
+
+priv fn bt_get_radio_support_path() -> Option<str> needs { DevStor1Host } {
+    let .Some(hkey) = reg_open_hklm(BT_RADIO_SUPPORT_KEY, KEY_READ) else { return .None }
+    let qr = DevStor1Host.reg_query_value(hkey, "SupportDLL", BT_MAX_PATH_CCH * 2u32)
+    let _ = DevStor1Host.reg_close_key(hkey)
+    let .Ok(rv) = qr else { return .None }
+    if (rv.data.len() % 2u64) != 0u64 || (rv.value_type != REG_SZ && rv.value_type != REG_EXPAND_SZ) {
+        return .None
+    }
+    // Truncate to 259 WCHARs (forced NUL at index 259) and decode UTF-16LE.
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let max_units: u64 = 259u64
+    while i + 1u64 < rv.data.len() && (i / 2u64) < max_units {
+        let u = le_u16(rv.data[i], rv.data[i + 1u64])
+        if u == 0u16 { break }
+        b.push_u16_le(u)
+        i += 2u64
+    }
+    let raw_s = (try win32_rt_base.utf16le_to_utf8_lossy(b.view_of())).ok() ?? ""
+    let .Some(expanded) = DevStor1Host.expand_environment_strings(raw_s, BT_MAX_PATH_CCH) else {
+        return .None
+    }
+    // Require `1 <= cch_with_nul <= 259` and absolute drive-letter prefix `X:\` or `X:/`.
+    let cch_with_nul = win32_rt_base.utf16_code_unit_len(expanded) + 1u64
+    if cch_with_nul == 0u64 || cch_with_nul >= BT_MAX_PATH_CCH.to_u64() { return .None }
+    if expanded.len() < 3u64 { return .None }
+    let c0 = expanded.byte(0u64)
+    let c1 = expanded.byte(1u64)
+    let c2 = expanded.byte(2u64)
+    let is_alpha = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')
+    if !is_alpha || c1 != ':' || (c2 != '\\' && c2 != '/') { return .None }
+    if !DevStor1Host.path_file_exists(expanded) { return .None }
+    .Some(move expanded)
+}
+
+priv fn bthp_enable_radio_software(enabled: u32) -> u32 needs { DevStor1Host } {
+    let .Some(path) = bt_get_radio_support_path() else { return ERROR_PATH_NOT_FOUND }
+    let .Ok(hmod) = DevStor1Host.load_library_exact(path) else { return ERROR_PATH_NOT_FOUND }
+    if hmod == 0u64 { return ERROR_PATH_NOT_FOUND }
+    let .Ok(proc_va) = DevStor1Host.get_proc_address(hmod, "BluetoothEnableRadio") else {
+        DevStor1Host.free_library(hmod)
+        return ERROR_PATH_NOT_FOUND
+    }
+    if !DevStor1Host.is_valid_module_callback(hmod, proc_va) {
+        DevStor1Host.free_library(hmod)
+        return ERROR_PATH_NOT_FOUND
+    }
+    let call_args: [u64; 1] = [enabled.to_u64()]
+    let rc = match DevStor1Host.call_guest(proc_va, call_args) {
+        .Some(v) => low_u32(v)
+        .None => ERROR_PATH_NOT_FOUND
+    }
+    DevStor1Host.free_library(hmod)
+    rc
+}
+
+priv fn bthp_is_radio_software_enabled(pf_enabled_va: u64) -> u32 needs { DevStor1Host } {
+    let .Some(path) = bt_get_radio_support_path() else { return ERROR_PATH_NOT_FOUND }
+    let hmod = match DevStor1Host.load_library_exact(path) {
+        .Ok(h) => h
+        .Err(err) => return if err != 0u32 { err } else { ERROR_MOD_NOT_FOUND }
+    }
+    if hmod == 0u64 { return ERROR_MOD_NOT_FOUND }
+    let proc_va = match DevStor1Host.get_proc_address(hmod, "IsBluetoothRadioEnabled") {
+        .Ok(p) => p
+        .Err(err) => {
+            DevStor1Host.free_library(hmod)
+            return if err != 0u32 { err } else { ERROR_PROC_NOT_FOUND }
+        }
+    }
+    if pf_enabled_va != 0u64 && !writable(pf_enabled_va, 4u64) {
+        DevStor1Host.free_library(hmod)
+        return ERROR_NOACCESS
+    }
+    if !DevStor1Host.is_valid_module_callback(hmod, proc_va) {
+        DevStor1Host.free_library(hmod)
+        return ERROR_PROC_NOT_FOUND
+    }
+    let call_args: [u64; 1] = [pf_enabled_va]
+    let rc = match DevStor1Host.call_guest(proc_va, call_args) {
+        .Some(v) => low_u32(v)
+        .None => ERROR_PROC_NOT_FOUND
+    }
+    DevStor1Host.free_library(hmod)
+    rc
+}

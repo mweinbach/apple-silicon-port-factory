@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/srclient.rs
+// (Ported from Wine 11.23 dlls/srclient/ and include/srrestoreptapi.h; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `srclient.dll`: Windows System Restore Client API (13 exports, fixed ordinals
+/// `SysprepCleanup @1`, `SysprepGeneralize @2`). Uses caller-owned `SrState` and
+/// unaligned `#pragma pack(1)` layouts (`RESTOREPOINTINFOA` 80 B,
+/// `RESTOREPOINTINFOW` 528 B, `STATEMGRSTATUS` 12 B).
+namespace win32_t3_dev_stor_1
+
+pub const BEGIN_SYSTEM_CHANGE: u32 = 100u32
+pub const END_SYSTEM_CHANGE: u32 = 101u32
+pub const BEGIN_NESTED_SYSTEM_CHANGE: u32 = 102u32
+pub const END_NESTED_SYSTEM_CHANGE: u32 = 103u32
+pub const BEGIN_NESTED_SYSTEM_CHANGE_NORP: u32 = 104u32
+pub const CANCELLED_OPERATION: u32 = 13u32
+
+priv struct RestorePoint {
+    seq: i64
+    event_type: u32
+    rp_type: u32
+    description: str
+    active_depth: u32
+}
+
+priv struct SrState {
+    disabled_all: bool
+    disabled_drives: Set<str>
+    next_seq: i64
+    active_seq: Option<i64>
+    points: Map<i64, RestorePoint>
+    system_id: [u8; 16]
+}
+
+priv fn sr_state_empty() -> SrState {
+    SrState {
+        disabled_all: false
+        disabled_drives: Set.new()
+        next_seq: 1i64
+        active_seq: .None
+        points: Map.new()
+        system_id: guid_zero()
+    }
+}
+
+priv fn sr_normalize_drive_key(drive_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = read_wide_z_opt(drive_va, 260u64) else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let first = trimmed.byte(0u64)
+    if (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') {
+        let up = if first >= 'a' { first - 32u8 } else { first }
+        let b = std.bytes.Bytes.with_capacity(3u64)
+        b.push_byte(up)
+        b.push_str(":\\")
+        return (try b.to_str()).ok()
+    }
+    .Some(to_ascii_upper(trimmed))
+}
+
+priv fn sr_write_status(status_va: u64, code: u32, seq: i64) needs { port_guest_mem.GuestMemSys } {
+    if status_va != 0u64 {
+        // STATEMGRSTATUS is #pragma pack(1): nStatus @ +0 (u32), llSequenceNumber @ +4 (i64).
+        let _ = guest_wr_u32(status_va, code)
+        let _ = guest_wr_u64(status_va + 4u64, seq.cast_unsigned())
+    }
+}
+
+priv fn sr_is_valid_event_type(ev: u32) -> bool {
+    ev == BEGIN_SYSTEM_CHANGE
+        || ev == END_SYSTEM_CHANGE
+        || ev == BEGIN_NESTED_SYSTEM_CHANGE
+        || ev == END_NESTED_SYSTEM_CHANGE
+        || ev == BEGIN_NESTED_SYSTEM_CHANGE_NORP
+}
+
+priv fn sr_fail_status(status_va: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    sr_write_status(status_va, code, 0i64)
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+priv fn sr_set_restore_point_common(
+    mut st: SrState,
+    event_type: u32,
+    rp_type: u32,
+    in_seq: i64,
+    move description: str,
+    status_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if status_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if st.disabled_all { return sr_fail_status(status_va, ERROR_SERVICE_DISABLED) }
+    if !sr_is_valid_event_type(event_type) { return sr_fail_status(status_va, ERROR_INVALID_DATA) }
+
+    if event_type == BEGIN_SYSTEM_CHANGE
+        || event_type == BEGIN_NESTED_SYSTEM_CHANGE
+        || event_type == BEGIN_NESTED_SYSTEM_CHANGE_NORP
+    {
+        if rp_type == CANCELLED_OPERATION {
+            if in_seq > 0i64 {
+                let _ = st.points.remove(in_seq)
+                if st.active_seq == .Some(in_seq) { st.active_seq = .None }
+            }
+            sr_write_status(status_va, ERROR_SUCCESS, in_seq)
+            set_last_error(ERROR_SUCCESS)
+            return WIN32_TRUE
+        }
+        if event_type == BEGIN_NESTED_SYSTEM_CHANGE || event_type == BEGIN_NESTED_SYSTEM_CHANGE_NORP {
+            if st.active_seq is .Some(active) {
+                if st.points.remove(active) is .Some(rp) {
+                    let seq = rp.seq
+                    let next_depth = sat_add32(rp.active_depth, 1u32)
+                    st.points.insert(active, RestorePoint {
+                        seq: rp.seq
+                        event_type: rp.event_type
+                        rp_type: rp.rp_type
+                        description: move rp.description
+                        active_depth: next_depth
+                    })
+                    sr_write_status(status_va, ERROR_SUCCESS, seq)
+                    set_last_error(ERROR_SUCCESS)
+                    return WIN32_TRUE
+                }
+            }
+        }
+        let seq = st.next_seq
+        st.next_seq = sat_add_i64(st.next_seq, 1i64)
+        st.points.insert(seq, RestorePoint {
+            seq
+            event_type
+            rp_type
+            description: move description
+            active_depth: 1u32
+        })
+        st.active_seq = .Some(seq)
+        sr_write_status(status_va, ERROR_SUCCESS, seq)
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+
+    let target_seq = if in_seq > 0i64 {
+        in_seq
+    } else if st.active_seq is .Some(active) {
+        active
+    } else {
+        return sr_fail_status(status_va, ERROR_INVALID_DATA)
+    }
+
+    if rp_type == CANCELLED_OPERATION {
+        if st.points.remove(target_seq).is_none() {
+            return sr_fail_status(status_va, ERROR_INVALID_DATA)
+        }
+        if st.active_seq == .Some(target_seq) { st.active_seq = .None }
+        sr_write_status(status_va, ERROR_SUCCESS, target_seq)
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+
+    let .Some(rp) = st.points.remove(target_seq) else {
+        return sr_fail_status(status_va, ERROR_INVALID_DATA)
+    }
+    let next_depth = if rp.active_depth > 0u32 { rp.active_depth - 1u32 } else { 0u32 }
+    if next_depth == 0u32 && st.active_seq == .Some(target_seq) {
+        st.active_seq = .None
+    }
+    st.points.insert(target_seq, RestorePoint {
+        seq: rp.seq
+        event_type
+        rp_type: rp.rp_type
+        description: move rp.description
+        active_depth: next_depth
+    })
+    sr_write_status(status_va, ERROR_SUCCESS, target_seq)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn sr_set_restore_point(mut st: SrState, spec_va: u64, status_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if spec_va == 0u64 { return sr_fail_status(status_va, ERROR_INVALID_PARAMETER) }
+    let need = if wide { 528u64 } else { 80u64 }
+    if !is_valid_guest_span(spec_va, need) { return sr_fail_status(status_va, ERROR_INVALID_PARAMETER) }
+    let ev = guest_rd_u32(spec_va) ?? return sr_fail_status(status_va, ERROR_INVALID_PARAMETER)
+    let ty = guest_rd_u32(spec_va + 4u64) ?? return sr_fail_status(status_va, ERROR_INVALID_PARAMETER)
+    let seq = guest_rd_i64(spec_va + 8u64) ?? return sr_fail_status(status_va, ERROR_INVALID_PARAMETER)
+    let desc = if wide {
+        read_wide_z_opt(spec_va + 16u64, 256u64) ?? ""
+    } else {
+        read_ansi_z_opt(spec_va + 16u64, 64u64) ?? ""
+    }
+    sr_set_restore_point_common(mut st, ev, ty, seq, move desc, status_va)
+}
+
+priv fn sr_remove_restore_point(mut st: SrState, rp_num: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if rp_num == 0u32 {
+        set_last_error(ERROR_INVALID_DATA)
+        return ERROR_INVALID_DATA
+    }
+    let key = rp_num.to_u64().cast_signed()
+    if st.points.remove(key).is_some() {
+        if st.active_seq == .Some(key) { st.active_seq = .None }
+        set_last_error(ERROR_SUCCESS)
+        ERROR_SUCCESS
+    } else {
+        set_last_error(ERROR_INVALID_DATA)
+        ERROR_INVALID_DATA
+    }
+}
+
+priv fn sr_disable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if sr_normalize_drive_key(drive_va) is .Some(drive) {
+        let _ = st.disabled_drives.insert(move drive)
+    } else {
+        st.disabled_all = true
+        st.disabled_drives = Set.new()
+    }
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn sr_enable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    st.disabled_all = false
+    if sr_normalize_drive_key(drive_va) is .Some(drive) {
+        let _ = st.disabled_drives.remove(drive)
+    } else {
+        st.disabled_drives = Set.new()
+    }
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn sr_new_system_id(mut st: SrState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    st.system_id = new_random_guid()
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn sr_set_state_after_setup(mut st: SrState, drive_va: u64, dw_state: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if dw_state == 0u32 { sr_disable(mut st, drive_va) } else { sr_enable(mut st, drive_va) }
+}
+
+priv fn sr_sysprep_cleanup(mut st: SrState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    st.points.clear()
+    st.active_seq = .None
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn sr_sysprep_generalize(mut st: SrState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    st.points.clear()
+    st.active_seq = .None
+    st.system_id = new_random_guid()
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}

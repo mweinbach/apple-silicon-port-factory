@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/difxapi.rs
+// (Ported from Wine 11.23 dlls/difxapi/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `difxapi.dll`: Driver Install Frameworks API (12 exports) with caller-owned
+/// in-memory DriverStore tracking preinstalled/installed INF packages and
+/// deterministic synthesized DriverStore paths.
+namespace win32_t3_dev_stor_1
+
+pub const ERROR_DEPENDENT_APPLICATIONS_EXIST: u32 = 0xE000_0300u32
+pub const ERROR_NO_DEVICE_ID: u32 = 0xE000_0301u32
+pub const ERROR_DRIVER_PACKAGE_NOT_IN_STORE: u32 = 0xE000_0302u32
+pub const ERROR_MISSING_FILE: u32 = 0xE000_0303u32
+pub const ERROR_INVALID_CATALOG_DATA: u32 = 0xE000_0304u32
+
+pub const DRIVER_PACKAGE_REPAIR: u32 = 0x0000_0001u32
+pub const DRIVER_PACKAGE_SILENT: u32 = 0x0000_0002u32
+pub const DRIVER_PACKAGE_FORCE: u32 = 0x0000_0004u32
+pub const DRIVER_PACKAGE_ONLY_IF_DEVICE_PRESENT: u32 = 0x0000_0008u32
+pub const DRIVER_PACKAGE_LEGACY_MODE: u32 = 0x0000_0010u32
+pub const DRIVER_PACKAGE_DELETE_FILES: u32 = 0x0000_0020u32
+
+priv struct DriverStoreEntry {
+    store_path: str
+    installed: bool
+}
+
+priv struct DifxState {
+    packages: Map<str, DriverStoreEntry>
+    log_callback_va: u64
+    log_callback_ctx: u64
+    log_callback_wide: bool
+}
+
+priv fn difx_state_empty() -> DifxState {
+    DifxState {
+        packages: Map.new()
+        log_callback_va: 0u64
+        log_callback_ctx: 0u64
+        log_callback_wide: false
+    }
+}
+
+priv fn difx_normalize_inf_key(inf: str) -> str {
+    to_ascii_lower(inf.trim().replace("/", "\\"))
+}
+
+priv fn difx_synthesize_store_path(inf: str) -> str {
+    let norm = inf.trim().replace("/", "\\")
+    let last_sep: u64 = 0u64
+    let has_sep = false
+    for i in 0u64..norm.len() {
+        if norm.byte(i) == '\\' {
+            last_sep = i
+            has_sep = true
+        }
+    }
+    let filename: str = if has_sep {
+        let tail = norm[last_sep + 1u64..norm.len()]
+        if tail.is_empty() { "driver.inf" } else { tail.clone() }
+    } else if norm.is_empty() {
+        "driver.inf"
+    } else {
+        norm.clone()
+    }
+    let lower_norm = to_ascii_lower(norm)
+    let h: u32 = 0x811C_9DC5u32
+    for i in 0u64..lower_norm.len() {
+        h = h ^ lower_norm.byte(i).to_u32()
+        h = wrap_mul32(h, 0x0100_0193u32)
+    }
+    let out: str = "C:\\Windows\\System32\\DriverStore\\FileRepository\\"
+    out.push(to_ascii_lower(filename))
+    out.push("_arm64_")
+    push_hex_lower(mut out, h.to_u64(), 8u64)
+    out.push("\\")
+    out.push(filename)
+    move out
+}
+
+priv fn difx_preinstall(mut st: DifxState, inf: str) -> u32 {
+    if inf.trim().is_empty() { return ERROR_INVALID_PARAMETER }
+    let key = difx_normalize_inf_key(inf)
+    if !st.packages.contains(key) {
+        let sp = difx_synthesize_store_path(inf)
+        st.packages.insert(move key, DriverStoreEntry { store_path: move sp, installed: false })
+    }
+    ERROR_SUCCESS
+}
+
+priv fn difx_install(mut st: DifxState, inf: str) -> u32 {
+    if inf.trim().is_empty() { return ERROR_INVALID_PARAMETER }
+    let key = difx_normalize_inf_key(inf)
+    if st.packages.remove(key) is .Some(prev) {
+        st.packages.insert(move key, DriverStoreEntry { store_path: move prev.store_path, installed: true })
+    } else {
+        let sp = difx_synthesize_store_path(inf)
+        st.packages.insert(move key, DriverStoreEntry { store_path: move sp, installed: true })
+    }
+    ERROR_SUCCESS
+}
+
+priv fn difx_uninstall(mut st: DifxState, inf: str, flags: u32) -> u32 {
+    if inf.trim().is_empty() { return ERROR_INVALID_PARAMETER }
+    let key = difx_normalize_inf_key(inf)
+    if (flags & DRIVER_PACKAGE_DELETE_FILES) != 0u32 {
+        let _ = st.packages.remove(key)
+    } else if st.packages.remove(key) is .Some(prev) {
+        st.packages.insert(move key, DriverStoreEntry { store_path: move prev.store_path, installed: false })
+    }
+    ERROR_SUCCESS
+}
+
+priv fn difx_lookup_store_path(st: DifxState, inf: str) -> Option<str> {
+    let key = difx_normalize_inf_key(inf)
+    let .Some(v) = st.packages.get_view(key) else { return .None }
+    .Some(v.store_path.clone())
+}
+
+priv fn difx_driver_package_preinstall(mut st: DifxState, inf_va: u64, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(s) = (if wide { read_wide_z_opt(inf_va, 4096u64) } else { read_ansi_z_opt(inf_va, 4096u64) }) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    difx_preinstall(mut st, s)
+}
+
+priv fn difx_driver_package_install(mut st: DifxState, inf_va: u64, reboot_va: u64, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if reboot_va != 0u64 { let _ = guest_wr_u32(reboot_va, 0u32) }
+    let .Some(s) = (if wide { read_wide_z_opt(inf_va, 4096u64) } else { read_ansi_z_opt(inf_va, 4096u64) }) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    difx_install(mut st, s)
+}
+
+priv fn difx_driver_package_uninstall(
+    mut st: DifxState,
+    inf_va: u64,
+    flags: u32,
+    reboot_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reboot_va != 0u64 { let _ = guest_wr_u32(reboot_va, 0u32) }
+    let .Some(s) = (if wide { read_wide_z_opt(inf_va, 4096u64) } else { read_ansi_z_opt(inf_va, 4096u64) }) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    difx_uninstall(mut st, s, flags)
+}
+
+priv fn difx_driver_package_get_path(
+    st: DifxState,
+    inf_va: u64,
+    dest_va: u64,
+    count_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if count_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(s) = (if wide { read_wide_z_opt(inf_va, 4096u64) } else { read_ansi_z_opt(inf_va, 4096u64) }) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if s.trim().is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Some(store_path) = difx_lookup_store_path(st, s) else {
+        return ERROR_DRIVER_PACKAGE_NOT_IN_STORE
+    }
+    let cap = guest_rd_u32(count_va) ?? return ERROR_INVALID_PARAMETER
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(store_path)
+        let needed = low_u32(units.len() + 1u64)
+        let _ = guest_wr_u32(count_va, needed)
+        if dest_va == 0u64 || cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+        for i in 0u64..units.len() {
+            let _ = guest_wr_u16(dest_va + i * 2u64, units[i])
+        }
+        let _ = guest_wr_u16(dest_va + units.len() * 2u64, 0u16)
+    } else {
+        let needed = low_u32(store_path.len() + 1u64)
+        let _ = guest_wr_u32(count_va, needed)
+        if dest_va == 0u64 || cap < needed { return ERROR_INSUFFICIENT_BUFFER }
+        for i in 0u64..store_path.len() {
+            let _ = guest_wr_u8(dest_va + i, store_path.byte(i))
+        }
+        let _ = guest_wr_u8(dest_va + store_path.len(), 0u8)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn difx_set_log_callback(mut st: DifxState, cb: u64, ctx: u64, wide: bool) {
+    st.log_callback_va = cb
+    st.log_callback_ctx = ctx
+    st.log_callback_wide = wide
+}

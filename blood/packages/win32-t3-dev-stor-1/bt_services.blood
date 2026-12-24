@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/bluetoothapis/sdp63.rs
+// (Corroborated by Wine 12 `bluetoothapis.h` / `bthdef.h`; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `bluetoothapis.dll` installed remote services, service state management,
+/// local services, VCOM port allocation, device record updates, and SCM
+/// `BTHSERV` service status (15 exports).
+namespace win32_t3_dev_stor_1
+
+priv const BT_LOCAL_SERVICE_INFO_SIZE: u32 = 0x410u32
+priv const BT_LOCAL_SERVICE_ENTRY_SIZE: u64 = 0x14u64
+priv const BT_INSTALLED_SERVICE_INFO_SIZE: u64 = 0x214u64
+priv const BT_SERVICE_DISABLE: u32 = 0x00u32
+priv const BT_SERVICE_ENABLE: u32 = 0x01u32
+priv const BT_MAX_LOCAL_INSTANCES: u32 = 0xFFu32
+priv const SERVICE_STOPPED: u32 = 1u32
+priv const SERVICE_STOP_PENDING: u32 = 3u32
+
+priv const BTH_LOCAL_SERVICES_KEY: str = "SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\LocalServices"
+
+priv struct InstalledServiceRecord {
+    guid: [u8; 16]
+    record_handle: u32
+    name: Vec<u16>
+}
+
+@derive(Copy, Eq)
+priv struct LocalServiceEntry {
+    guid: [u8; 16]
+    instance_count: u32
+}
+
+priv struct LocalServiceInfoData {
+    enabled: bool
+    bt_addr: u64
+    name: Vec<u16>
+    device_string: Vec<u16>
+}
+
+priv fn reg_enum_subkeys_sorted(hkey: u64, max_count: u32) -> Vec<str> needs { DevStor1Host } {
+    let .Ok(xs) = DevStor1Host.reg_enum_subkeys(hkey, max_count) else { return [] }
+    if xs.len() > 1u64 { xs.sort() }
+    move xs
+}
+
+priv fn bt_find_sdp_meta_for_guid(
+    mut state: DevStor1State,
+    addr: u64,
+    target_guid: [u8; 16],
+) -> (u32, Vec<u16>) needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, 0u64, 0u32) else {
+        return (0u32, [])
+    }
+    let found_h: u32 = 0u32
+    let found_name: Vec<u16> = []
+    let cur_svc = move first_svc
+    loop {
+        let cids = bt_collect_class_ids(cur_svc)
+        if cids.len() > 0u64 && guid_eq(cids[0u64], target_guid) {
+            if (cur_svc.dw_valid_fields & 1u32) != 0u32 {
+                found_h = cur_svc.ul_record_handle
+            }
+            if (cur_svc.dw_valid_fields & (1u32 << 30)) != 0u32 {
+                found_name = move cur_svc.name_units
+            }
+            break
+        }
+        let .Some(next_svc) = bt_find_next_service_inner(mut state, h_svc) else { break }
+        cur_svc = move next_svc
+    }
+    let _ = bt_find_service_close(mut state, h_svc)
+    (found_h, move found_name)
+}
+
+priv fn bt_collect_installed_services(
+    mut state: DevStor1State,
+    addr: u64,
+    with_meta: bool,
+) -> Result<Vec<InstalledServiceRecord>, u32> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    let dev_path = BTH_DEVICES_KEY_PREFIX.clone()
+    dev_path.push("\\")
+    dev_path.push(format_bth_addr_key(addr))
+    let .Some(h_dev) = reg_open_hklm(dev_path, KEY_READ) else { return .Err(ERROR_NOT_FOUND) }
+    let _ = DevStor1Host.reg_close_key(h_dev)
+
+    let svcs_path = dev_path.clone()
+    svcs_path.push("\\Services")
+    let .Some(h_svcs) = reg_open_hklm(svcs_path, KEY_READ) else { return .Ok([]) }
+    let subkeys = reg_enum_subkeys_sorted(h_svcs, 4096u32)
+    let _ = DevStor1Host.reg_close_key(h_svcs)
+
+    let records: Vec<InstalledServiceRecord> = []
+    for i in 0u64..subkeys.len() {
+        let sk = subkeys[i]
+        let .Some(guid) = parse_guid_braced(sk) else { continue }
+        let rec_h: u32 = 0u32
+        let name: Vec<u16> = []
+        if with_meta {
+            let item_path = svcs_path.clone()
+            item_path.push("\\")
+            item_path.push(sk)
+            if reg_open_hklm(item_path, KEY_READ) is .Some(h_item) {
+                rec_h = reg_query_dword(h_item, "RecordHandle") ?? 0u32
+                name = reg_query_sz_units(h_item, "Name", 65536u32) ?? []
+                let _ = DevStor1Host.reg_close_key(h_item)
+            }
+            if rec_h == 0u32 || name.len() == 0u64 {
+                let (sh, sn) = bt_find_sdp_meta_for_guid(mut state, addr, guid)
+                if rec_h == 0u32 { rec_h = sh }
+                if name.len() == 0u64 { name = move sn }
+            }
+        }
+        records.push(InstalledServiceRecord { guid, record_handle: rec_h, name: move name })
+    }
+    .Ok(move records)
+}
+
+priv fn bt_enum_installed_services(
+    mut state: DevStor1State,
+    h_radio: u64,
+    pbtdi_va: u64,
+    pc_inout_va: u64,
+    out_va: u64,
+    is_ex: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(pbtdi_va, 0x10u64) || !writable(pc_inout_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    let records = match bt_collect_installed_services(mut state, addr, is_ex) {
+        .Ok(r) => move r
+        .Err(err) => return err
+    }
+    let total = low_u32(records.len())
+    if out_va == 0u64 {
+        let _ = guest_wr_u32(pc_inout_va, total)
+        return if total == 0u32 { ERROR_SUCCESS } else { ERROR_MORE_DATA }
+    }
+    if total == 0u32 {
+        let _ = guest_wr_u32(pc_inout_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(pc_inout_va)
+    let copy_count = if cap < total { cap.to_u64() } else { total.to_u64() }
+    let stride = if is_ex { BT_INSTALLED_SERVICE_INFO_SIZE } else { 16u64 }
+    if copy_count > 0u64 {
+        let .Some(byte_len) = checked_mul64(copy_count, stride) else { return ERROR_INVALID_PARAMETER }
+        if !writable(out_va, byte_len) { return ERROR_INVALID_PARAMETER }
+        for i in 0u64..copy_count {
+            let slot = out_va + i * stride
+            let _ = guest_write_guid_bytes(slot, records[i].guid)
+            if is_ex {
+                let _ = guest_wr_u32(slot + 16u64, records[i].record_handle)
+                write_wide_fixed_units(slot + 20u64, 256u64, records[i].name.view_of())
+            }
+        }
+    }
+    let _ = guest_wr_u32(pc_inout_va, total)
+    if cap < total { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+priv fn bthp_set_service_state_inner(
+    mut state: DevStor1State,
+    h_radio: u64,
+    addr: u64,
+    ul_record_handle: u32,
+    want_guid: Option<[u8; 16]>,
+    dw_flags: u32,
+    check_group: u8,
+    check_restrict: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if (dw_flags & (0xFFFF_FFFFu32 ^ BT_SERVICE_ENABLE)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    if want_guid.is_none() && ul_record_handle == 0u32 { return ERROR_INVALID_PARAMETER }
+
+    let svcs_path = BTH_DEVICES_KEY_PREFIX.clone()
+    svcs_path.push("\\")
+    svcs_path.push(format_bth_addr_key(addr))
+    svcs_path.push("\\Services")
+
+    if dw_flags == BT_SERVICE_DISABLE {
+        let .Some(h_svcs) = reg_open_hklm(svcs_path, KEY_ALL_ACCESS) else {
+            return ERROR_SERVICE_DOES_NOT_EXIST
+        }
+        let target_key: Option<str> = match want_guid {
+            .Some(g) => .Some(format_guid_braced(g))
+            .None => {
+                let found: Option<str> = .None
+                let subs = reg_enum_subkeys_sorted(h_svcs, 4096u32)
+                for i in 0u64..subs.len() {
+                    let sk = subs[i]
+                    let item_path = svcs_path.clone()
+                    item_path.push("\\")
+                    item_path.push(sk)
+                    let rec_h: u32 = 0u32
+                    if reg_open_hklm(item_path, KEY_READ) is .Some(h_item) {
+                        rec_h = reg_query_dword(h_item, "RecordHandle") ?? 0u32
+                        let _ = DevStor1Host.reg_close_key(h_item)
+                    }
+                    if rec_h == 0u32 {
+                        if parse_guid_braced(sk) is .Some(g) {
+                            let (sh, _) = bt_find_sdp_meta_for_guid(mut state, addr, g)
+                            rec_h = sh
+                        }
+                    }
+                    if rec_h == ul_record_handle {
+                        found = .Some(sk.clone())
+                        break
+                    }
+                }
+                move found
+            }
+        }
+        let rc = match target_key {
+            .Some(sk) => {
+                if DevStor1Host.reg_delete_key(h_svcs, sk) == ERROR_SUCCESS {
+                    ERROR_SUCCESS
+                } else {
+                    ERROR_SERVICE_DOES_NOT_EXIST
+                }
+            }
+            .None => ERROR_SERVICE_DOES_NOT_EXIST
+        }
+        let _ = DevStor1Host.reg_close_key(h_svcs)
+        return rc
+    }
+
+    let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, 0u64, 2u32) else {
+        return ERROR_SERVICE_DOES_NOT_EXIST
+    }
+    let matched = false
+    let m_guid = guid_zero()
+    let m_rec_h: u32 = 0u32
+    let m_name: Vec<u16> = []
+    let cur_svc = move first_svc
+    loop {
+        let cids = bt_collect_class_ids(cur_svc)
+        if cids.len() > 0u64 {
+            let is_match = match want_guid {
+                .Some(g) => guid_eq(cids[0u64], g)
+                .None => (cur_svc.dw_valid_fields & 1u32) != 0u32 && cur_svc.ul_record_handle == ul_record_handle
+            }
+            if is_match {
+                matched = true
+                m_guid = cids[0u64]
+                m_rec_h = if (cur_svc.dw_valid_fields & 1u32) != 0u32 { cur_svc.ul_record_handle } else { ul_record_handle }
+                if (cur_svc.dw_valid_fields & (1u32 << 30)) != 0u32 {
+                    m_name = move cur_svc.name_units
+                }
+                break
+            }
+        }
+        let .Some(next_svc) = bt_find_next_service_inner(mut state, h_svc) else { break }
+        cur_svc = move next_svc
+    }
+    let _ = bt_find_service_close(mut state, h_svc)
+    if !matched { return ERROR_SERVICE_DOES_NOT_EXIST }
+
+    if check_group != 0u8 && bthp_is_top_of_service_group_inner(mut state, 0u64, true, addr, m_guid) == 0u8 {
+        return ERROR_SERVICE_DISABLED
+    }
+    if check_restrict != 0u8 && bthp_check_unsupported_guid_bytes(m_guid) {
+        return ERROR_SERVICE_DISABLED
+    }
+    let item_path = svcs_path.clone()
+    item_path.push("\\")
+    item_path.push(format_guid_braced(m_guid))
+    let h_item = match DevStor1Host.reg_create_key(HKEY_LOCAL_MACHINE, item_path, KEY_ALL_ACCESS) {
+        .Ok(h) => h
+        .Err(rc) => return rc
+    }
+    let r1 = reg_set_dword(h_item, "RecordHandle", m_rec_h)
+    let r2 = reg_set_sz_units(h_item, "Name", m_name.view_of())
+    let _ = DevStor1Host.reg_close_key(h_item)
+    if r1 != ERROR_SUCCESS { r1 } else { r2 }
+}
+
+priv fn bthp_set_service_state_ex(
+    mut state: DevStor1State,
+    h_radio: u64,
+    pbtdi_va: u64,
+    ul_record_handle: u32,
+    guid_va: u64,
+    dw_flags: u32,
+    check_group: u8,
+    check_restrict: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(pbtdi_va, 0x10u64) { return ERROR_INVALID_PARAMETER }
+    let want_guid: Option<[u8; 16]> = if guid_va == 0u64 {
+        .None
+    } else {
+        if !readable(guid_va, 16u64) { return ERROR_INVALID_PARAMETER }
+        let .Some(g) = guest_read_guid_bytes(guid_va) else { return ERROR_INVALID_PARAMETER }
+        .Some(g)
+    }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    bthp_set_service_state_inner(mut state, h_radio, addr, ul_record_handle, want_guid, dw_flags, check_group, check_restrict)
+}
+
+priv fn bt_set_service_state(
+    mut state: DevStor1State,
+    h_radio: u64,
+    pbtdi_va: u64,
+    guid_va: u64,
+    dw_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    bthp_set_service_state_ex(mut state, h_radio, pbtdi_va, 0u32, guid_va, dw_flags, 0u8, 0u8)
+}
+
+priv fn bthp_cleanup_device_remote_services(mut state: DevStor1State, pbdi_va: u64) needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(pbdi_va, 0x10u64) { return }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let .Ok(list) = bt_collect_installed_services(mut state, addr, true) else { return }
+    for i in 0u64..list.len() {
+        let _ = bthp_set_service_state_inner(
+            mut state, 0u64, addr, list[i].record_handle, .Some(list[i].guid), BT_SERVICE_DISABLE, 0u8, 0u8,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Services & VCOM Management
+// ---------------------------------------------------------------------------
+
+priv fn bt_collect_local_services() -> Vec<LocalServiceEntry> needs { DevStor1Host } {
+    let .Some(h_root) = reg_open_hklm(BTH_LOCAL_SERVICES_KEY, KEY_READ) else { return [] }
+    let guid_keys = reg_enum_subkeys_sorted(h_root, 4096u32)
+    let _ = DevStor1Host.reg_close_key(h_root)
+
+    let entries: Vec<LocalServiceEntry> = []
+    for gi in 0u64..guid_keys.len() {
+        let g_str = guid_keys[gi]
+        let .Some(guid) = parse_guid_braced(g_str) else { continue }
+        let g_path = BTH_LOCAL_SERVICES_KEY.clone()
+        g_path.push("\\")
+        g_path.push(g_str)
+        let .Some(h_g) = reg_open_hklm(g_path, KEY_READ) else { continue }
+        let inst_keys = reg_enum_subkeys_sorted(h_g, 4096u32)
+        let _ = DevStor1Host.reg_close_key(h_g)
+        let enabled_count: u32 = 0u32
+        for ii in 0u64..inst_keys.len() {
+            let inst = inst_keys[ii]
+            if !is_ascii_u32(inst) { continue }
+            let ip = g_path.clone()
+            ip.push("\\")
+            ip.push(inst)
+            if reg_open_hklm(ip, KEY_READ) is .Some(h_inst) {
+                if (reg_query_dword(h_inst, "Enabled") ?? 0u32) != 0u32 {
+                    enabled_count = sat_add32(enabled_count, 1u32)
+                }
+                let _ = DevStor1Host.reg_close_key(h_inst)
+            }
+        }
+        if enabled_count > 0u32 {
+            entries.push(LocalServiceEntry { guid, instance_count: enabled_count })
+        }
+    }
+    // Insertion sort by raw 16-byte GUID (matches Rust `entries.sort_by_key(|e| e.guid_service)`).
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let key = entries[i]
+        let j = i
+        while j > 0u64 && guid_cmp(entries[j - 1u64].guid, key.guid) > 0i32 {
+            entries[j] = entries[j - 1u64]
+            j -= 1u64
+        }
+        entries[j] = key
+        i += 1u64
+    }
+    move entries
+}
+
+priv fn bt_enum_local_services(h_radio: u64, pc_inout_va: u64, out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(pc_inout_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    let entries = bt_collect_local_services()
+    let total = low_u32(entries.len())
+    if out_va == 0u64 {
+        let _ = guest_wr_u32(pc_inout_va, total)
+        return if total == 0u32 { ERROR_SUCCESS } else { ERROR_MORE_DATA }
+    }
+    if total == 0u32 {
+        let _ = guest_wr_u32(pc_inout_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(pc_inout_va)
+    let copy_count = if cap < total { cap.to_u64() } else { total.to_u64() }
+    if copy_count > 0u64 {
+        let .Some(byte_len) = checked_mul64(copy_count, BT_LOCAL_SERVICE_ENTRY_SIZE) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !writable(out_va, byte_len) { return ERROR_INVALID_PARAMETER }
+        for i in 0u64..copy_count {
+            let slot = out_va + i * BT_LOCAL_SERVICE_ENTRY_SIZE
+            let _ = guest_write_guid_bytes(slot, entries[i].guid)
+            let _ = guest_wr_u32(slot + 16u64, entries[i].instance_count)
+        }
+    }
+    if cap >= total {
+        let _ = guest_wr_u32(pc_inout_va, total)
+        ERROR_SUCCESS
+    } else {
+        ERROR_MORE_DATA
+    }
+}
+
+priv fn bt_get_local_service_inner(
+    guid: [u8; 16],
+    ul_instance: u32,
+) -> Option<LocalServiceInfoData> needs { DevStor1Host } {
+    let guid_path = BTH_LOCAL_SERVICES_KEY.clone()
+    guid_path.push("\\")
+    guid_path.push(format_guid_braced(guid))
+    let inst_path = guid_path.clone()
+    inst_path.push("\\")
+    std.text.push_u64(mut inst_path, ul_instance.to_u64())
+
+    if reg_open_hklm(inst_path, KEY_READ) is .Some(h_inst) {
+        let enabled = (reg_query_dword(h_inst, "Enabled") ?? 0u32) != 0u32
+        let bt_addr: u64 = 0u64
+        let name: Vec<u16> = []
+        let dev_str: Vec<u16> = []
+        if enabled {
+            bt_addr = reg_query_u64(h_inst, "BtAddr") ?? 0u64
+            name = reg_query_sz_units(h_inst, "Name", 65536u32) ?? []
+            dev_str = match reg_query_sz_units(h_inst, "DeviceString", 65536u32) {
+                .Some(v) => move v
+                .None => reg_query_sz_units(h_inst, "Comment", 65536u32) ?? []
+            }
+        }
+        let _ = DevStor1Host.reg_close_key(h_inst)
+        return .Some(LocalServiceInfoData { enabled, bt_addr, name: move name, device_string: move dev_str })
+    }
+    if ul_instance < BT_MAX_LOCAL_INSTANCES {
+        if reg_open_hklm(guid_path, KEY_READ) is .Some(h_g) {
+            let _ = DevStor1Host.reg_close_key(h_g)
+            return .Some(LocalServiceInfoData { enabled: false, bt_addr: 0u64, name: [], device_string: [] })
+        }
+    }
+    .None
+}
+
+priv fn bt_get_local_service_info(
+    h_radio: u64,
+    guid_va: u64,
+    ul_instance: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(guid_va, 16u64) || !writable(out_va, BT_LOCAL_SERVICE_INFO_SIZE.to_u64()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(guid) = guest_read_guid_bytes(guid_va) else { return ERROR_INVALID_PARAMETER }
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    let .Some(info) = bt_get_local_service_inner(guid, ul_instance) else { return ERROR_NOT_FOUND }
+    let _ = guest_zero(out_va, BT_LOCAL_SERVICE_INFO_SIZE.to_u64())
+    let _ = guest_wr_u32(out_va, if info.enabled { 1u32 } else { 0u32 })
+    let _ = guest_wr_u64(out_va + 8u64, info.bt_addr)
+    write_wide_fixed_units(out_va + 0x10u64, 256u64, info.name.view_of())
+    write_wide_fixed_units(out_va + 0x210u64, 256u64, info.device_string.view_of())
+    ERROR_SUCCESS
+}
+
+priv fn bt_set_local_service_inner(
+    guid: [u8; 16],
+    ul_instance: u32,
+    enabled: bool,
+    bt_addr: u64,
+    name: [u16],
+    dev_str: [u16],
+) -> u32 needs { DevStor1Host } {
+    if ul_instance >= BT_MAX_LOCAL_INSTANCES { return ERROR_INVALID_PARAMETER }
+    let inst_path = BTH_LOCAL_SERVICES_KEY.clone()
+    inst_path.push("\\")
+    inst_path.push(format_guid_braced(guid))
+    inst_path.push("\\")
+    std.text.push_u64(mut inst_path, ul_instance.to_u64())
+    let h_inst = match DevStor1Host.reg_create_key(HKEY_LOCAL_MACHINE, inst_path, KEY_ALL_ACCESS) {
+        .Ok(h) => h
+        .Err(rc) => return rc
+    }
+    let empty: [u16; 0] = []
+    let r1 = reg_set_dword(h_inst, "Enabled", if enabled { 1u32 } else { 0u32 })
+    let r2 = reg_set_qword(h_inst, "BtAddr", if enabled { bt_addr } else { 0u64 })
+    let r3 = if enabled { reg_set_sz_units(h_inst, "Name", name) } else { reg_set_sz_units(h_inst, "Name", empty) }
+    let r4 = if enabled { reg_set_sz_units(h_inst, "DeviceString", dev_str) } else { reg_set_sz_units(h_inst, "DeviceString", empty) }
+    let _ = DevStor1Host.reg_close_key(h_inst)
+    if r1 != ERROR_SUCCESS { r1 } else if r2 != ERROR_SUCCESS { r2 } else if r3 != ERROR_SUCCESS { r3 } else { r4 }
+}
+
+priv fn bt_set_local_service_info(
+    h_radio: u64,
+    guid_va: u64,
+    ul_instance: u32,
+    in_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+    if !readable(guid_va, 16u64) || !readable(in_va, BT_LOCAL_SERVICE_INFO_SIZE.to_u64()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(guid) = guest_read_guid_bytes(guid_va) else { return ERROR_INVALID_PARAMETER }
+    if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
+    if ul_instance >= BT_MAX_LOCAL_INSTANCES { return ERROR_INVALID_PARAMETER }
+    let enabled = port_guest_mem.GuestMemSys.rd_u32(in_va) != 0u32
+    let bt_addr = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+    let .Some(name_units) = read_wide_z_checked(in_va + 0x10u64, 256u64) else {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    let .Some(dev_units) = read_wide_z_checked(in_va + 0x210u64, 256u64) else {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    bt_set_local_service_inner(guid, ul_instance, enabled, bt_addr, name_units.view_of(), dev_units.view_of())
+}
+
+priv fn bt_find_next_open_vcom_inner() -> Option<u32> needs { DevStor1Host } {
+    let entries = bt_collect_local_services()
+    let found: Option<u32> = .None
+    for i in 0u64..entries.len() {
+        if !guid_eq(entries[i].guid, SERIAL_PORT_SERVICE_UUID) { continue }
+        for idx in 0u32..BT_MAX_LOCAL_INSTANCES {
+            if bt_get_local_service_inner(entries[i].guid, idx) is .Some(info) {
+                if !info.enabled {
+                    found = .Some(idx)
+                    break
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn bt_find_next_open_vcom_port(out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !writable(out_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    match bt_find_next_open_vcom_inner() {
+        .Some(idx) => {
+            let _ = guest_wr_u32(out_va, idx)
+            ERROR_SUCCESS
+        }
+        .None => {
+            let _ = guest_wr_u32(out_va, std.u32.MAX)
+            ERROR_VCOM_NONE_OPEN
+        }
+    }
+}
+
+priv fn bt_install_incoming_com_port_inner(bt_addr: u64, name: [u16], ul_instance: u32) -> u32 needs {
+    DevStor1Host
+} {
+    let empty: [u16; 0] = []
+    bt_set_local_service_inner(SERIAL_PORT_SERVICE_UUID, ul_instance, true, bt_addr, name, empty)
+}
+
+priv fn bt_install_incoming_com_port(pbdi_va: u64, ul_instance: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if pbdi_va == 0u64 {
+        let empty: [u16; 0] = []
+        return bt_install_incoming_com_port_inner(0u64, empty, ul_instance)
+    }
+    if !readable(pbdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
+    let bt_addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let .Some(name_units) = read_wide_z_checked(pbdi_va + 0x40u64, BLUETOOTH_MAX_NAME_SIZE) else {
+        return STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    bt_install_incoming_com_port_inner(bt_addr, name_units.view_of(), ul_instance)
+}
+
+priv fn bthp_cleanup_device_local_services(pbdi_va: u64) needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(pbdi_va, 0x10u64) { return }
+    let target_addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let entries = bt_collect_local_services()
+    let empty: [u16; 0] = []
+    for i in 0u64..entries.len() {
+        let seen: u32 = 0u32
+        let idx: u32 = 0u32
+        while seen < entries[i].instance_count && idx < BT_MAX_LOCAL_INSTANCES {
+            if bt_get_local_service_inner(entries[i].guid, idx) is .Some(info) {
+                if info.enabled {
+                    seen += 1u32
+                    if info.bt_addr == target_addr {
+                        let _ = bt_set_local_service_inner(entries[i].guid, idx, false, 0u64, empty, empty)
+                    }
+                }
+            }
+            idx += 1u32
+        }
+    }
+}
+
+priv fn bt_update_device_record(pbtdi_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if !readable(pbtdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
+    if port_guest_mem.GuestMemSys.rd_u32(pbtdi_va) != BT_DEVICE_INFO_SIZE {
+        return ERROR_REVISION_MISMATCH
+    }
+    let .Some(name_units) = read_wide_z_checked(pbtdi_va + 0x40u64, BLUETOOTH_MAX_NAME_SIZE) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    let dev_path = BTH_DEVICES_KEY_PREFIX.clone()
+    dev_path.push("\\")
+    dev_path.push(format_bth_addr_key(addr))
+    let .Some(h_dev) = reg_open_hklm(dev_path, KEY_ALL_ACCESS) else { return ERROR_NOT_FOUND }
+    let utf8 = units_to_str_lossy(name_units.view_of())
+    let raw = std.bytes.Bytes.with_capacity(utf8.len() + 1u64)
+    raw.push_str(utf8)
+    raw.push_byte(0u8)
+    let rc = DevStor1Host.reg_set_value(h_dev, "Name", REG_BINARY, raw.view_of())
+    let _ = DevStor1Host.reg_close_key(h_dev)
+    rc
+}
+
+priv fn bthp_is_bluetooth_service_running() -> i32 needs { DevStor1Host } {
+    let .Some(st) = DevStor1Host.scm_query_service_state("BTHSERV") else { return WIN32_FALSE }
+    if st != SERVICE_STOPPED && st != SERVICE_STOP_PENDING { WIN32_TRUE } else { WIN32_FALSE }
+}

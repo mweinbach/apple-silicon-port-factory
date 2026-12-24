@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Dispatch band constants, canonical DLL keys, standard Win32/HRESULT/NTSTATUS
+/// codes, registration/data-export descriptors, host hook envelopes, and Win64
+/// argument ABI structures for `win32_t3_dev_stor_1` (slot `0xB3`).
+namespace win32_t3_dev_stor_1
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0xB3, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B300_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B400_0000u64
+
+pub const EXPORT_COUNT: u64 = 385u64
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT
+pub const FIXED_ORDINAL_COUNT: u64 = 16u64
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const XMM_EXPORT_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `port_manifest.dll_map.canonical_dll` & TSV)
+// ---------------------------------------------------------------------------
+
+pub const DLL_BLUETOOTHAPIS: str = "bluetoothapis.dll"
+pub const DLL_CLDAPI: str = "cldapi.dll"
+pub const DLL_DIFXAPI: str = "difxapi.dll"
+pub const DLL_HAL: str = "hal.dll"
+pub const DLL_SERIALUI: str = "serialui.dll"
+pub const DLL_SRCLIENT: str = "srclient.dll"
+pub const DLL_VSSAPI: str = "vssapi.dll"
+pub const DLL_WIMGAPI: str = "wimgapi.dll"
+pub const DLL_WNASPI32: str = "wnaspi32.dll"
+
+/// PE-facing alias folded to `bluetoothapis.dll` by `port_manifest.dll_map`.
+pub const PE_ALIAS_BTHPROPS: str = "bthprops.cpl"
+
+/// All 9 canonical DLL names owned by this slice are absent from
+/// `port-runner/bands.blood`'s `BUILTIN_DLL_NAMES` (162 entries).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 9] = [
+    "bluetoothapis.dll"
+    "cldapi.dll"
+    "difxapi.dll"
+    "hal.dll"
+    "serialui.dll"
+    "srclient.dll"
+    "vssapi.dll"
+    "wimgapi.dll"
+    "wnaspi32.dll"
+]
+
+/// PE-facing alias not yet listed in `BUILTIN_DLL_NAMES` (`bthprops.cpl` maps
+/// to `bluetoothapis.dll` via `port_manifest.dll_map.canonical_dll`).
+pub const NEW_BUILTIN_DLL_ALIASES: [str; 1] = ["bthprops.cpl"]
+
+// Per-DLL dense `.FnPtr` export start offsets inside `0..385`
+pub const BT_BASE_ID: u64 = 0u64 // 80 (0..80)
+pub const CLD_BASE_ID: u64 = 80u64 // 51 (80..131)
+pub const DIFX_BASE_ID: u64 = 131u64 // 12 (131..143)
+pub const HAL_BASE_ID: u64 = 143u64 // 91 (143..234) + 1 DataPtr `KdComPortInUse`
+pub const SERIALUI_BASE_ID: u64 = 234u64 // 7 (234..241)
+pub const SRCLIENT_BASE_ID: u64 = 241u64 // 13 (241..254)
+pub const VSS_BASE_ID: u64 = 254u64 // 82 (254..336)
+pub const WIM_BASE_ID: u64 = 336u64 // 42 (336..378)
+pub const WNASPI_BASE_ID: u64 = 378u64 // 7 (378..385)
+
+/// Exported `.DataPtr` symbol on `hal.dll` (8-byte RW `PUCHAR`, init `NULL`).
+pub const DATA_EXPORT_KD_COM_PORT_IN_USE: str = "KdComPortInUse"
+pub const DATA_EXPORT_NAMES: [str; 1] = ["KdComPortInUse"]
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / HRESULT / NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x8004_0111
+
+pub const STATUS_NOT_IMPLEMENTED: i32 = win32_abi_core.STATUS_NOT_IMPLEMENTED
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_NOT_READY: u32 = 21u32
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_REQ_NOT_ACCEP: u32 = 71u32
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_PROC_NOT_FOUND: u32 = win32_abi_core.ERROR_PROC_NOT_FOUND
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_VC_DISCONNECTED: u32 = 240u32
+pub const WAIT_TIMEOUT_ERR: u32 = 258u32
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_BADKEY: u32 = 1010u32
+pub const ERROR_SERVICE_DISABLED: u32 = 1058u32
+pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERROR_VCOM_NONE_OPEN: u32 = 1118u32
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167u32
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_SERVICE_NOT_FOUND: u32 = 1243u32
+pub const ERROR_NOT_AUTHENTICATED: u32 = 1244u32
+pub const ERROR_REMOTE_NOT_LISTENING: u32 = 1256u32
+pub const ERROR_REVISION_MISMATCH: u32 = 1306u32
+pub const STRSAFE_E_INSUFFICIENT_BUFFER: u32 = 0x8007_007Au32
+
+// Registry predefined handle & value types
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+pub const REG_QWORD: u32 = 11u32
+
+// HAL lock table kind discriminants for optional `DevStor1Host` locking hooks
+pub const HAL_LOCK_SPIN: u8 = 0u8
+pub const HAL_LOCK_QUEUED_SPIN: u8 = 1u8
+pub const HAL_LOCK_FAST_MUTEX: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Contract structs & host hook result envelopes
+// ---------------------------------------------------------------------------
+
+/// Descriptor for a global `.DataPtr` export backed by `DevStor1State`.
+@derive(Eq, Show)
+pub struct DevStor1DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a forwarder export (always empty for slot `0xB3`).
+@derive(Eq, Show)
+pub struct DevStor1ForwardExport {
+    pub dll: str
+    pub ordinal: Option<u16>
+    pub name: Option<str>
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Per-call counts returned by `register_exports` / `register_data_exports` / `register_all`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Result of an optional host allocator call. `.Unavailable` activates the
+/// private `GuestHeap` fallback inside `DevStor1State`.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result of pinning/watching a guest memory range (`vssapi` `CVssWriter` lifetime).
+/// `.Unavailable` falls back to `DevStor1Host.is_accessible` checks.
+@derive(Copy, Eq, Show)
+pub enum HostWatchResult {
+    Captured(u64)
+    Rejected
+    Unavailable
+}
+
+/// Registry value payload returned by `DevStor1Host.reg_query_value`.
+@derive(Eq, Show)
+pub struct RegValue {
+    pub value_type: u32
+    pub data: Vec<u8>
+}
+
+/// Enumerated registry value entry returned by `DevStor1Host.reg_enum_values`.
+@derive(Eq, Show)
+pub struct RegEnumValueEntry {
+    pub name: str
+    pub value_type: u32
+    pub data: Vec<u8>
+}
+
+/// Active classic ETW logger snapshot for `vssapi` `CVssJetWriter` tracing.
+@derive(Copy, Eq, Show)
+pub struct EtwLoggerState {
+    pub handle: u64
+    pub level: u8
+    pub flags: u32
+}
+
+/// Win64 integer/pointer arguments (`rcx`, `rdx`, `r8`, `r9`, and stack arg base).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}

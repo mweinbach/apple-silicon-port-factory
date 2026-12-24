@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/serialui.rs
+// (Ported from Wine 11.23 dlls/serialui/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `serialui.dll`: Serial port configuration UI & default `COMMCONFIG` driver
+/// library (7 exports, fixed ordinals `@1..@7`). Persists per-port 28-byte
+/// `DCB` structures in `HKLM\System\CurrentControlSet\Services\Class\Ports\<port>`
+/// via `DevStor1Host`, falling back to 9600-8-N-1 `PST_RS232`.
+namespace win32_t3_dev_stor_1
+
+pub const PST_RS232: u32 = 1u32
+priv const COMMCONFIG_SIZE: u32 = 52u32
+priv const DCB_SIZE: u64 = 28u64
+priv const COMM_REG_BASE: str = "System\\CurrentControlSet\\Services\\Class\\Ports"
+
+priv fn serial_default_dcb() -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    // DCBlength = 28 (0x1C)
+    out[0u64] = 28u8
+    // BaudRate = 9600 (0x00002580)
+    out[4u64] = 0x80u8
+    out[5u64] = 0x25u8
+    // fFlags = 1 (fBinary = 1)
+    out[8u64] = 1u8
+    // ByteSize = 8 (Parity = 0 NOPARITY, StopBits = 0 ONESTOPBIT)
+    out[18u64] = 8u8
+    out
+}
+
+/// Validate `"com1"`..`"com256"` (case-insensitive, no leading zero, no colon).
+priv fn serial_canonical_com_port(name: str) -> Option<str> {
+    let lower = to_ascii_lower(name)
+    if !lower.starts_with("com") { return .None }
+    let rest = lower[3u64..lower.len()]
+    if rest.is_empty() || rest.byte(0u64) == '0' { return .None }
+    for i in 0u64..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(rest)
+    let .Some(num) = parsed else { return .None }
+    if num >= 1u64 && num <= 256u64 { .Some(move lower) } else { .None }
+}
+
+priv fn serial_enum_prop_pages() -> i32 {
+    WIN32_FALSE
+}
+
+priv fn serial_comm_config_dialog(name_va: u64, cfg_va: u64, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if cfg_va == 0u64 || name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(dw_size) = guest_rd_u32(cfg_va) else { return ERROR_INVALID_PARAMETER }
+    if dw_size < COMMCONFIG_SIZE { return ERROR_INSUFFICIENT_BUFFER }
+    let is_empty = if wide {
+        (guest_rd_u16(name_va) ?? 0u16) == 0u16
+    } else {
+        (guest_rd_u8(name_va) ?? 0u8) == 0u8
+    }
+    if is_empty { return ERROR_BADKEY }
+    // Non-interactive dialog returns ERROR_CANCELLED without mutating COMMCONFIG.
+    ERROR_CANCELLED
+}
+
+priv fn serial_set_default_comm_config(dev_va: u64, cfg_va: u64, dw_size: u32, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if dev_va == 0u64 || cfg_va == 0u64 || dw_size < COMMCONFIG_SIZE { return WIN32_FALSE }
+    let dev_name = (if wide { read_wide_z_opt(dev_va, 260u64) } else { read_ansi_z_opt(dev_va, 260u64) }) ?? ""
+    let .Some(port) = serial_canonical_com_port(dev_name) else { return WIN32_FALSE }
+    // COMMCONFIG.dcb begins at offset +8 (after dwSize u32, wVersion u16, wReserved u16).
+    if !is_valid_guest_span(cfg_va, COMMCONFIG_SIZE.to_u64()) { return WIN32_FALSE }
+    let dcb = guest_read_bytes(cfg_va + 8u64, DCB_SIZE)
+    if dcb.len() != DCB_SIZE { return WIN32_FALSE }
+    let subkey = COMM_REG_BASE.clone()
+    subkey.push("\\")
+    subkey.push(port)
+    let .Ok(hkey) = DevStor1Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey, KEY_WRITE) else {
+        return WIN32_FALSE
+    }
+    let wr = DevStor1Host.reg_set_value(hkey, "DCB", REG_BINARY, dcb.view_of())
+    let _ = DevStor1Host.reg_close_key(hkey)
+    if wr == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn serial_get_default_comm_config(dev_va: u64, cfg_va: u64, size_va: u64, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    if dev_va == 0u64 || cfg_va == 0u64 || size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(avail) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    if avail < COMMCONFIG_SIZE {
+        let _ = guest_wr_u32(size_va, COMMCONFIG_SIZE)
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let dev_name = (if wide { read_wide_z_opt(dev_va, 260u64) } else { read_ansi_z_opt(dev_va, 260u64) }) ?? ""
+    let .Some(port) = serial_canonical_com_port(dev_name) else { return ERROR_BADKEY }
+    let _ = guest_wr_u32(size_va, COMMCONFIG_SIZE)
+
+    let dcb = serial_default_dcb()
+    let subkey = COMM_REG_BASE.clone()
+    subkey.push("\\")
+    subkey.push(port)
+    if reg_open_hklm(subkey, KEY_READ) is .Some(hkey) {
+        let qr = DevStor1Host.reg_query_value(hkey, "DCB", 28u32)
+        let _ = DevStor1Host.reg_close_key(hkey)
+        match qr {
+            .Ok(rv) => {
+                if rv.value_type != REG_BINARY || rv.data.len() != DCB_SIZE {
+                    return ERROR_INVALID_PARAMETER
+                }
+                for i in 0u64..DCB_SIZE {
+                    dcb[i] = rv.data[i]
+                }
+            }
+            .Err(_) => return ERROR_INVALID_PARAMETER
+        }
+    }
+
+    if !guest_zero(cfg_va, COMMCONFIG_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(cfg_va, COMMCONFIG_SIZE)
+    let _ = guest_wr_u16(cfg_va + 4u64, 1u16)
+    let _ = guest_write_bytes(cfg_va + 8u64, dcb)
+    let _ = guest_wr_u32(cfg_va + 36u64, PST_RS232)
+    ERROR_SUCCESS
+}

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/bluetoothapis/strings.rs (clean-room).
+
+/// SDP `LanguageBaseAttributeIDList` (attribute `0x0006`) selection and IANA
+/// MIBenum text decoding for `bluetoothapis.dll!BluetoothSdpGetString`.
+namespace win32_t3_dev_stor_1
+
+priv const LANGUAGE_BASE_ATTRIBUTE_ID_LIST: u16 = 6u16
+
+priv fn bt_str_language_base(record_va: u64, length: u32) -> Result<(u16, u16), u32> needs {
+    port_guest_mem.GuestMemSys, DevStor1Host
+} {
+    let list = SdpElementData.default()
+    let status = bt_sdp_get_attr_value_inner(record_va, length, LANGUAGE_BASE_ATTRIBUTE_ID_LIST, mut list)
+    if status == ERROR_FILE_NOT_FOUND {
+        // No language list -> primary UTF-8 string range (base 0x0100, MIBenum 106).
+        return .Ok((0x0100u16, 106u16))
+    }
+    if status != ERROR_SUCCESS || list.elem_type != SDP_TYPE_SEQUENCE {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let seq_va = std.bytes.load_u64_le(list.data, 0u64)
+    let seq_size = std.bytes.load_u32_le(list.data, 8u64)
+    let cursor: u64 = 0u64
+    let selected: Option<(u16, u16)> = .None
+    let wanted = DevStor1Host.get_thread_iso639_lang()
+
+    loop {
+        let triple: [u16; 3] = [0u16; 3]
+        for idx in 0u64..3u64 {
+            let elem = SdpElementData.default()
+            let st = bt_sdp_get_container_elem_inner(seq_va, seq_size, mut cursor, mut elem)
+            if st == ERROR_NO_MORE_ITEMS && idx == 0u64 {
+                if selected is .Some(pair) {
+                    return .Ok(pair)
+                }
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            if st != ERROR_SUCCESS || elem.elem_type != SDP_TYPE_UINT || elem.specific_type != SDP_ST_UINT16 {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            triple[idx] = le_u16(elem.data[0u64], elem.data[1u64])
+        }
+        let lang = triple[0u64]
+        let mib = triple[1u64]
+        let base_attr = triple[2u64]
+        let match_wanted = match wanted {
+            .Some(w) => w == lang
+            .None => false
+        }
+        if selected.is_none() || match_wanted {
+            selected = .Some((base_attr, mib))
+        }
+    }
+}
+
+priv fn bt_str_decode(bytes: [u8], mib: u16) -> Result<Vec<u16>, u32> needs { DevStor1Host } {
+    let wide: Vec<u16> = []
+    if mib == 3u16 {
+        // US-ASCII
+        for i in 0u64..bytes.len() {
+            if bytes[i] >= 0x80u8 { return .Err(ERROR_INVALID_DATA) }
+            wide.push(bytes[i].to_u16())
+        }
+    } else if mib == 4u16 {
+        // ISO-8859-1
+        for i in 0u64..bytes.len() {
+            wide.push(bytes[i].to_u16())
+        }
+    } else if mib == 106u16 {
+        // UTF-8
+        let s = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => return .Err(ERROR_INVALID_DATA)
+        }
+        wide = win32_rt_base.utf8_to_utf16_units(s)
+    } else if mib >= 1013u16 && mib <= 1015u16 {
+        // RFC 2781: UTF-16 without BOM defaults to big-endian.
+        let little_endian = mib == 1014u16
+        let start: u64 = 0u64
+        if mib == 1015u16 && bytes.len() >= 2u64 {
+            if bytes[0u64] == 0xFEu8 && bytes[1u64] == 0xFFu8 {
+                little_endian = false
+                start = 2u64
+            } else if bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 {
+                little_endian = true
+                start = 2u64
+            }
+        }
+        let rem = bytes.len() - start
+        if (rem % 2u64) != 0u64 { return .Err(ERROR_INVALID_DATA) }
+        let i = start
+        while i + 1u64 < bytes.len() {
+            let u = if little_endian {
+                le_u16(bytes[i], bytes[i + 1u64])
+            } else {
+                be_u16(bytes[i], bytes[i + 1u64])
+            }
+            wide.push(u)
+            i += 2u64
+        }
+        if !utf16_units_strict_valid(wide.view_of()) {
+            return .Err(ERROR_INVALID_DATA)
+        }
+    } else {
+        let cp: u32 = if mib >= 5u16 && mib <= 12u16 {
+            28591u32 + (mib - 4u16).to_u32()
+        } else if mib == 17u16 {
+            932u32
+        } else if mib == 2026u16 {
+            950u32
+        } else if mib >= 2250u16 && mib <= 2258u16 {
+            mib.to_u32() - 1000u32
+        } else {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        let .Some(decoded) = DevStor1Host.mb_to_wide_strict(cp, bytes) else {
+            return .Err(ERROR_INVALID_DATA)
+        }
+        wide = move decoded
+    }
+    if wide.len() == 0u64 || wide[wide.len() - 1u64] != 0u16 {
+        wide.push(0u16)
+    }
+    .Ok(move wide)
+}
