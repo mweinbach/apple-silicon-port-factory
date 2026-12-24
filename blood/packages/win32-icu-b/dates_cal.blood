@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/dates.rs (part 1/2).
+// Export surface and ABI checked against Wine 12.0-rc2 dlls/icu/icu.spec
+// (Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Time scales (`utmscale_*`), calendar/time-zone APIs (`ucal_*`), date
+/// formatters (`udat_*`, including `udat_formatForFields`), and shared
+/// guest-local default time zone helpers (`42` of `87` `dates.rs` exports).
+namespace win32_icu_b
+
+priv const DATE_KIND_PATTERN: u8 = 1u8
+priv const DATE_KIND_INTERVAL: u8 = 2u8
+priv const DATE_KIND_INTERVAL_RESULT: u8 = 3u8
+priv const DATE_KIND_RELATIVE: u8 = 4u8
+priv const DATE_KIND_RELATIVE_RESULT: u8 = 5u8
+
+priv fn date_kind_close_sym(kind: u8) -> str {
+    match kind {
+        1u8 => "udatpg_close"
+        2u8 => "udtitvfmt_close"
+        3u8 => "udtitvfmt_closeResult"
+        4u8 => "ureldatefmt_close"
+        5u8 => "ureldatefmt_closeResult"
+        _ => ""
+    }
+}
+
+priv fn date_check(state: IcuBState, ptr: u64, kind: u8) -> bool {
+    match state.date_objects.get_cloned(ptr) {
+        .Some(k) => k == kind
+        .None => false
+    }
+}
+
+priv fn date_own(mut state: IcuBState, ptr: u64, kind: u8, err: i32, close_sym: str) -> Result<u64, i32> needs { IcuBHost } {
+    let raw = match finish_opened_raw(ptr, err, close_sym) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    state.date_objects.insert(raw, kind)
+    .Ok(raw)
+}
+
+priv fn date_release(mut state: IcuBState, ptr: u64, kind: u8) needs { IcuBHost } {
+    if !date_check(state, ptr, kind) { return }
+    let _ = state.date_objects.remove(ptr)
+    if kind == DATE_KIND_INTERVAL_RESULT || kind == DATE_KIND_RELATIVE_RESULT {
+        forget_formatted_value(mut state, ptr)
+    }
+    icu_close_raw(date_kind_close_sym(kind), ptr)
+}
+
+/// Return a copy of the guest-overridden default time zone UTF-16 units, if set
+/// (consumed by sibling `win32_icu_core` calendar/date openers).
+pub fn default_zone(state: IcuBState) -> Option<Vec<u16>> {
+    if !state.has_default_zone { return .None }
+    let out: Vec<u16> = Vec.with_capacity(state.default_zone_units.len())
+    for i in 0u64..state.default_zone_units.len() { out.push(state.default_zone_units[i]) }
+    .Some(move out)
+}
+
+priv fn clone_default_zone(state: IcuBState) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(state.default_zone_units.len())
+    for i in 0u64..state.default_zone_units.len() { out.push(state.default_zone_units[i]) }
+    move out
+}
+
+priv fn date_input(mut state: IcuBState, src: u64, len: i32) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    stage_u16_nul(mut state, src, len)
+}
+
+priv fn date_time_option(opt: i32) -> bool {
+    opt == 0x04i32 || opt == 0x05i32 || opt == 0x07i32 || opt == 0x0Ci32 || opt == 0x0Di32 || opt == 0x0Fi32
+}
+
+// ---------------------------------------------------------------------------
+// utmscale_* (3)
+// ---------------------------------------------------------------------------
+
+priv fn utmscale_from_int64(mut state: IcuBState, time: i64, scale: i32, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = i64_u64(time)
+    a[1] = i32_u64(scale)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "utmscale_fromInt64", "i64,i32,p->i64", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i64(ret) } else { 0i64 }
+}
+
+priv fn utmscale_to_int64(mut state: IcuBState, time: i64, scale: i32, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = i64_u64(time)
+    a[1] = i32_u64(scale)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "utmscale_toInt64", "i64,i32,p->i64", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i64(ret) } else { 0i64 }
+}
+
+priv fn utmscale_get_time_scale_value(mut state: IcuBState, scale: i32, value: i32, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = i32_u64(scale)
+    a[1] = i32_u64(value)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "utmscale_getTimeScaleValue", "i32,i32,p->i64", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i64(ret) } else { 0i64 }
+}
+
+// ---------------------------------------------------------------------------
+// ucal_* (22)
+// ---------------------------------------------------------------------------
+
+priv fn ucal_count_available() -> i32 needs { IcuBHost } {
+    let r = icu0("ucal_countAvailable", "->i32")
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn ucal_get_available(index: i32) -> u64 needs { IcuBHost } {
+    if index < 0i32 || index >= ucal_count_available() { return 0u64 }
+    let r = icu1("ucal_getAvailable", "i32->p", i32_u64(index))
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn ucal_equivalent_to(state: IcuBState, a_h: u64, b_h: u64) -> i8 needs { IcuBHost } {
+    if !valid_calendar(state, a_h) || !valid_calendar(state, b_h) { return 0i8 }
+    let r = icu2("ucal_equivalentTo", "p,p->i8", a_h, b_h)
+    if r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn ucal_get_type(mut state: IcuBState, cal: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !valid_calendar(state, cal) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getType", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn ucal_get_locale_by_type(mut state: IcuBState, cal: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !valid_calendar(state, cal) || (kind != 0i32 && kind != 1i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getLocaleByType", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn ucal_get_limit(mut state: IcuBState, cal: u64, field: i32, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_calendar(state, cal) || field < 0i32 || field >= UCAL_FIELD_COUNT || kind < 0i32 || kind > 5i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(field)
+    a[2] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getLimit", "p,i32,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { -1i32 }
+}
+
+priv fn ucal_get_day_of_week_type(mut state: IcuBState, cal: u64, day: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !valid_calendar(state, cal) || day < 1i32 || day > 7i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(day)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getDayOfWeekType", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucal_get_weekend_transition(mut state: IcuBState, cal: u64, day: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !valid_calendar(state, cal) || day < 1i32 || day > 7i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(day)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getWeekendTransition", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucal_open_time_zones(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_openTimeZones", "p->p", a, 0.0, 0.0, 0u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn ucal_open_country_time_zones(mut state: IcuBState, country: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !check_optional_name(country) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = country
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_openCountryTimeZones", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn ucal_open_time_zone_id_enumeration(mut state: IcuBState, zone_type: i32, tz_region: u64, raw_offset: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if zone_type < 0i32 || zone_type > 2i32 { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    if !IcuBHost.icu_has("ucal_openTimeZoneIDEnumeration") { write_err(status, U_UNSUPPORTED_ERROR); return 0u64 }
+    if (raw_offset != 0u64 && !text_span(raw_offset, 1u64, 4u64, false)) || !check_optional_name(tz_region) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let off_va = if raw_offset != 0u64 { stage_i32_slot(mut state, rd_i32(raw_offset)) } else { 0u64 }
+    if raw_offset != 0u64 && off_va == 0u64 { write_err(status, U_MEMORY_ALLOCATION_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = i32_u64(zone_type)
+    a[1] = tz_region
+    a[2] = off_va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_openTimeZoneIDEnumeration", "i32,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, off_va)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn ucal_get_keyword_values_for_locale(mut state: IcuBState, keyword: u64, locale: u64, commonly_used: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !check_required_name(keyword) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let .Ok(loc) = resolve_optional_locale(locale) else { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = keyword
+    a[1] = loc
+    a[2] = i8_u64(commonly_used)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getKeywordValuesForLocale", "p,p,i8,p->p", a, 0.0, 0.0, 3u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn ucal_get_dst_savings(mut state: IcuBState, id: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuBHost.icu_has("ucal_getDSTSavings") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let s = match date_input(mut state, id, -1i32) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = s.va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getDSTSavings", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucal_get_host_time_zone(mut state: IcuBState, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let a: [u64; 13] = [0u64; 13]
+    let (n, nerr) = date_wide_call(mut state, "ucal_getHostTimeZone", "p,i32,p->i32", a, 0.0, 0.0, 0u64, 1u64, 2u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_time_zone_id(mut state: IcuBState, cal: u64, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !valid_calendar(state, cal) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    let (n, nerr) = date_wide_call(mut state, "ucal_getTimeZoneID", "p,p,i32,p->i32", a, 0.0, 0.0, 1u64, 2u64, 3u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_time_zone_display_name(mut state: IcuBState, cal: u64, kind: i32, locale: u64, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_calendar(state, cal) || kind < 0i32 || kind > 3i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let .Ok(loc) = resolve_optional_locale(locale) else { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(kind)
+    a[2] = loc
+    let (n, nerr) = date_wide_call(mut state, "ucal_getTimeZoneDisplayName", "p,i32,p,p,i32,p->i32", a, 0.0, 0.0, 3u64, 4u64, 5u64, false, 0u64, 0u64, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_canonical_time_zone_id(mut state: IcuBState, id: u64, len: i32, result: u64, cap: i32, is_system: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuBHost.icu_has("ucal_getCanonicalTimeZoneID") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    if !check_opt_out(is_system, 1u64) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if id == 0u64 || len == 0i32 || result == 0u64 || cap <= 0i32 {
+        if is_system != 0u64 { wr_i8(is_system, 0i8) }
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let s = match date_input(mut state, id, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let sys_va = heap_alloc_zero(mut state, 8u64)
+    if sys_va == 0u64 { heap_free_ptr(mut state, s.va); write_err(status, U_MEMORY_ALLOCATION_ERROR); return 0i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = s.va
+    a[1] = i32_u64(len)
+    a[4] = sys_va
+    let (n, nerr) = date_wide_call(mut state, "ucal_getCanonicalTimeZoneID", "p,i32,p,i32,p,p->i32", a, 0.0, 0.0, 2u64, 3u64, 5u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    if is_system != 0u64 && nerr != U_MEMORY_ALLOCATION_ERROR {
+        wr_i8(is_system, rd_i8(sys_va))
+    }
+    heap_free_ptr(mut state, sys_va)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_windows_time_zone_id(mut state: IcuBState, id: u64, len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuBHost.icu_has("ucal_getWindowsTimeZoneID") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let s = match date_input(mut state, id, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = s.va
+    a[1] = i32_u64(len)
+    let (n, nerr) = date_wide_call(mut state, "ucal_getWindowsTimeZoneID", "p,i32,p,i32,p->i32", a, 0.0, 0.0, 2u64, 3u64, 4u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_time_zone_id_for_windows_id(mut state: IcuBState, windows_id: u64, len: i32, tz_region: u64, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuBHost.icu_has("ucal_getTimeZoneIDForWindowsID") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    if !check_optional_name(tz_region) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    let s = match date_input(mut state, windows_id, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = s.va
+    a[1] = i32_u64(len)
+    a[2] = tz_region
+    let (n, nerr) = date_wide_call(mut state, "ucal_getTimeZoneIDForWindowsID", "p,i32,p,p,i32,p->i32", a, 0.0, 0.0, 3u64, 4u64, 5u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucal_get_time_zone_transition_date(mut state: IcuBState, cal: u64, kind: i32, transition: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i8 }
+    if !valid_calendar(state, cal) || kind < 0i32 || kind > 3i32 || !text_span(transition, 1u64, 8u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i8
+    }
+    let ms_va = heap_alloc_zero(mut state, 8u64)
+    if ms_va == 0u64 { write_err(status, U_MEMORY_ALLOCATION_ERROR); return 0i8 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(kind)
+    a[2] = ms_va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucal_getTimeZoneTransitionDate", "p,i32,p,p->i8", a, 0.0, 0.0, 3u64, err)
+    let found = if ok { low_i8(ret) } else { 0i8 }
+    if ok && found != 0i8 && !u_failure(nerr) {
+        wr_u64(transition, rd_u64(ms_va))
+    }
+    heap_free_ptr(mut state, ms_va)
+    write_err(status, nerr)
+    found
+}
+
+priv fn ucal_get_time_zone_offset_from_local(mut state: IcuBState, cal: u64, non_existing: i32, duplicated: i32, raw_offset: u64, dst_offset: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !valid_calendar(state, cal)
+        || !date_time_option(non_existing)
+        || !date_time_option(duplicated)
+        || !text_span(raw_offset, 1u64, 4u64, true)
+        || !text_span(dst_offset, 1u64, 4u64, true)
+    {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let scratch = heap_alloc_zero(mut state, 16u64)
+    if scratch == 0u64 { write_err(status, U_MEMORY_ALLOCATION_ERROR); return }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = i32_u64(non_existing)
+    a[2] = i32_u64(duplicated)
+    a[3] = scratch
+    a[4] = scratch + 4u64
+    let (ok, _, _, nerr) = icu_call_err(mut state, "ucal_getTimeZoneOffsetFromLocal", "p,i32,i32,p,p,p->v", a, 0.0, 0.0, 5u64, err)
+    if ok && !u_failure(nerr) {
+        wr_i32(raw_offset, rd_i32(scratch))
+        wr_i32(dst_offset, rd_i32(scratch + 4u64))
+    }
+    heap_free_ptr(mut state, scratch)
+    write_err(status, nerr)
+}
+
+priv fn ucal_set_default_time_zone(mut state: IcuBState, id: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let zone = match date_input(mut state, id, -1i32) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return }
+    }
+    if !IcuBHost.icu_has("ucal_open") || !IcuBHost.icu_has("ucal_close") || !IcuBHost.icu_has("ucal_getTimeZoneID") {
+        heap_free_ptr(mut state, zone.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let ao: [u64; 13] = [0u64; 13]
+    ao[0] = zone.va
+    ao[1] = i32_u64(-1i32)
+    ao[2] = 0u64
+    ao[3] = 1u64
+    let (ok, cal, _, oerr) = icu_call_err(mut state, "ucal_open", "p,i32,p,i32,p->p", ao, 0.0, 0.0, 4u64, err)
+    heap_free_ptr(mut state, zone.va)
+    if !ok || cal == 0u64 {
+        write_err(status, if u_failure(oerr) { oerr } else { U_MEMORY_ALLOCATION_ERROR })
+        return
+    }
+    let ap: [u64; 13] = [0u64; 13]
+    ap[0] = cal
+    let (_, pn_raw, _, probe) = icu_call_err(mut state, "ucal_getTimeZoneID", "p,p,i32,p->i32", ap, 0.0, 0.0, 3u64, oerr)
+    let n = low_i32(pn_raw)
+    if (u_failure(probe) && probe != U_BUFFER_OVERFLOW_ERROR) || n < 0i32 || n >= MAX_UNITS {
+        icu_close_raw("ucal_close", cal)
+        write_err(status, if u_failure(probe) && probe != U_BUFFER_OVERFLOW_ERROR { probe } else { U_ILLEGAL_ARGUMENT_ERROR })
+        return
+    }
+    let n_u = n.to_u64()
+    let buf = heap_alloc_zero(mut state, (n_u + 1u64) * 2u64)
+    if buf == 0u64 {
+        icu_close_raw("ucal_close", cal)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return
+    }
+    ap[1] = buf
+    ap[2] = i32_u64(n + 1i32)
+    let (_, wn_raw, _, werr) = icu_call_err(mut state, "ucal_getTimeZoneID", "p,p,i32,p->i32", ap, 0.0, 0.0, 3u64, oerr)
+    icu_close_raw("ucal_close", cal)
+    let written = low_i32(wn_raw)
+    if u_failure(werr) {
+        heap_free_ptr(mut state, buf)
+        write_err(status, werr)
+        return
+    }
+    if written != n {
+        heap_free_ptr(mut state, buf)
+        write_err(status, U_INTERNAL_PROGRAM_ERROR)
+        return
+    }
+    state.default_zone_units = read_u16_vec(buf, n_u)
+    state.has_default_zone = true
+    heap_free_ptr(mut state, buf)
+    write_err(status, werr)
+}
+
+priv fn ucal_set_time_zone(mut state: IcuBState, cal: u64, id: u64, len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !owned_calendar(state, cal) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
+    if !IcuBHost.icu_has("ucal_setTimeZone") { write_err(status, U_UNSUPPORTED_ERROR); return }
+    let z_va = 0u64
+    let z_len = 0i32
+    if id == 0u64 {
+        if state.has_default_zone {
+            let units = clone_default_zone(state)
+            z_va = alloc_u16_vec_nul(mut state, units.view_of())
+            if z_va == 0u64 { write_err(status, U_MEMORY_ALLOCATION_ERROR); return }
+            z_len = units.len().to_i32()
+        }
+    } else {
+        let s = match date_input(mut state, id, len) {
+            .Ok(v) => v
+            .Err(e) => { write_err(status, e); return }
+        }
+        z_va = s.va
+        z_len = len
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = cal
+    a[1] = z_va
+    a[2] = i32_u64(z_len)
+    let (_, _, _, nerr) = icu_call_err(mut state, "ucal_setTimeZone", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, z_va)
+    write_err(status, nerr)
+}
+
+// ---------------------------------------------------------------------------
+// udat_* (17)
+// ---------------------------------------------------------------------------
+
+priv fn udat_count_available() -> i32 needs { IcuBHost } {
+    let r = icu0("udat_countAvailable", "->i32")
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn udat_get_available(index: i32) -> u64 needs { IcuBHost } {
+    if index < 0i32 || index >= udat_count_available() { return 0u64 }
+    let r = icu1("udat_getAvailable", "i32->p", i32_u64(index))
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn udat_get_locale_by_type(mut state: IcuBState, fmt: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !valid_date(state, fmt) || (kind != 0i32 && kind != 1i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udat_getLocaleByType", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn udat_to_calendar_date_field(field: i32) -> i32 needs { IcuBHost } {
+    let r = icu1("udat_toCalendarDateField", "i32->i32", i32_u64(field))
+    if !r.ok { return UCAL_FIELD_COUNT }
+    let mapped = low_i32(r.ret)
+    if mapped >= 0i32 && mapped < UCAL_FIELD_COUNT { mapped } else { UCAL_FIELD_COUNT }
+}
+
+priv fn udat_is_lenient(state: IcuBState, fmt: u64) -> i8 needs { IcuBHost } {
+    if !valid_date(state, fmt) { return 0i8 }
+    let r = icu1("udat_isLenient", "p->i8", fmt)
+    if r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn udat_set_lenient(state: IcuBState, fmt: u64, lenient: i8) needs { IcuBHost } {
+    if !valid_date(state, fmt) { return }
+    let _ = icu2("udat_setLenient", "p,i8->v", fmt, i8_u64(lenient))
+}
+
+priv fn udat_get_boolean_attribute(mut state: IcuBState, fmt: u64, attr: i32, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i8 }
+    if !valid_date(state, fmt) || attr < 0i32 || attr >= 4i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i8
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(attr)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udat_getBooleanAttribute", "p,i32,p->i8", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i8(ret) } else { 0i8 }
+}
+
+priv fn udat_set_boolean_attribute(mut state: IcuBState, fmt: u64, attr: i32, value: i8, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !valid_date(state, fmt) || attr < 0i32 || attr >= 4i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(attr)
+    a[2] = i8_u64(value)
+    let (_, _, _, nerr) = icu_call_err(mut state, "udat_setBooleanAttribute", "p,i32,i8,p->v", a, 0.0, 0.0, 3u64, err)
+    write_err(status, nerr)
+}
+
+priv fn udat_get_context(mut state: IcuBState, fmt: u64, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !valid_date(state, fmt) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udat_getContext", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn udat_set_context(mut state: IcuBState, fmt: u64, context: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !valid_date(state, fmt) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(context)
+    let (_, _, _, nerr) = icu_call_err(mut state, "udat_setContext", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+}
+
+priv fn require_simple_date(mut state: IcuBState, fmt: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !valid_date(state, fmt) { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    let (ok, _, _, st) = icu_call_err(mut state, "udat_get2DigitYearStart", "p,p->f64", a, 0.0, 0.0, 1u64, 0i32)
+    if !ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if u_failure(st) { return .Err(st) }
+    .Ok(())
+}
+
+priv fn udat_set_symbols(mut state: IcuBState, fmt: u64, kind: i32, index: i32, value: u64, len: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if require_simple_date(mut state, fmt) is .Err(e) { write_err(status, e); return }
+    if value == 0u64 { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
+    if kind < 0i32 || kind > 27i32 || kind == 22i32 || kind == 24i32 || kind == 25i32 || kind == 27i32 {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let idx = if kind == 6i32 { 0i32 } else { index }
+    if !IcuBHost.icu_has("udat_setSymbols") { write_err(status, U_UNSUPPORTED_ERROR); return }
+    let rc = icu2("udat_countSymbols", "p,i32->i32", fmt, i32_u64(kind))
+    if !rc.ok { write_err(status, U_UNSUPPORTED_ERROR); return }
+    if idx < 0i32 || idx >= low_i32(rc.ret) { write_err(status, U_INDEX_OUTOFBOUNDS_ERROR); return }
+    let s = match date_input(mut state, value, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    a[2] = i32_u64(idx)
+    a[3] = s.va
+    a[4] = i32_u64(len)
+    let (_, _, _, nerr) = icu_call_err(mut state, "udat_setSymbols", "p,i32,i32,p,i32,p->v", a, 0.0, 0.0, 5u64, err)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+}
+
+priv fn udat_get_number_format_for_field(mut state: IcuBState, fmt: u64, field: u16) -> u64 needs { IcuBHost } {
+    if !valid_date(state, fmt) { return 0u64 }
+    let r = icu2("udat_getNumberFormatForField", "p,u16->p", fmt, field.to_u64())
+    if !r.ok { return 0u64 }
+    borrow_number(mut state, fmt, r.ret)
+}
+
+priv fn udat_adopt_number_format(mut state: IcuBState, fmt: u64, number: u64) needs { IcuBHost } {
+    if !valid_date(state, fmt) || !owned_number(state, number) { return }
+    if !IcuBHost.icu_has("udat_adoptNumberFormat") { return }
+    if take_number(mut state, number) {
+        forget_borrowed_numbers(mut state, fmt)
+        let _ = icu2("udat_adoptNumberFormat", "p,p->v", fmt, number)
+    }
+}
+
+priv fn udat_adopt_number_format_for_fields(mut state: IcuBState, fmt: u64, fields: u64, number: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if require_simple_date(mut state, fmt) is .Err(e) { write_err(status, e); return }
+    if !IcuBHost.icu_has("udat_adoptNumberFormatForFields") { write_err(status, U_UNSUPPORTED_ERROR); return }
+    let fs = match date_input(mut state, fields, -1i32) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return }
+    }
+    if !take_number(mut state, number) {
+        heap_free_ptr(mut state, fs.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    forget_borrowed_numbers(mut state, fmt)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = fs.va
+    a[2] = number
+    let (_, _, _, nerr) = icu_call_err(mut state, "udat_adoptNumberFormatForFields", "p,p,p,p->v", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, fs.va)
+    write_err(status, nerr)
+}
+
+priv fn udat_format_calendar(mut state: IcuBState, fmt: u64, cal: u64, result: u64, cap: i32, position: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_date(state, fmt) || !owned_calendar(state, cal) || !check_opt_out(position, UFIELD_POS_SIZE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = cal
+    let (n, nerr) = date_wide_call(mut state, "udat_formatCalendar", "p,p,p,i32,p,p->i32", a, 0.0, 0.0, 2u64, 3u64, 5u64, true, 4u64, position, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udat_format_calendar_for_fields(mut state: IcuBState, fmt: u64, cal: u64, result: u64, cap: i32, iter: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_date(state, fmt) || !owned_calendar(state, cal) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if !IcuBHost.icu_has("udat_formatCalendarForFields") { write_err(status, U_UNSUPPORTED_ERROR); return -1i32 }
+    if !is_valid_field_iterator(state, iter) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = cal
+    a[4] = iter
+    let (n, nerr) = date_wide_call(mut state, "udat_formatCalendarForFields", "p,p,p,i32,p,p->i32", a, 0.0, 0.0, 2u64, 3u64, 5u64, false, 0u64, 0u64, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udat_format_for_fields(mut state: IcuBState, fmt: u64, date_bits: u64, result: u64, cap: i32, iter: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_date(state, fmt) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    if !IcuBHost.icu_has("udat_formatForFields") { write_err(status, U_UNSUPPORTED_ERROR); return -1i32 }
+    if !is_valid_field_iterator(state, iter) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = date_bits
+    a[4] = iter
+    let (n, nerr) = date_wide_call(mut state, "udat_formatForFields", "p,f64,p,i32,p,p->i32", a, std.f64.from_bits(date_bits), 0.0, 2u64, 3u64, 5u64, false, 0u64, 0u64, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udat_parse_calendar(mut state: IcuBState, fmt: u64, cal: u64, text: u64, len: i32, position: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !valid_date(state, fmt) || !owned_calendar(state, cal) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("udat_parseCalendar") { write_err(status, U_UNSUPPORTED_ERROR); return }
+    if !check_opt_out(position, 4u64) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
+    let t = match date_input(mut state, text, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return }
+    }
+    let pos_va = 0u64
+    if position != 0u64 {
+        let pos = rd_i32(position)
+        if pos < 0i32 || pos.to_u64() > t.len {
+            heap_free_ptr(mut state, t.va)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return
+        }
+        pos_va = stage_i32_slot(mut state, pos)
+        if pos_va == 0u64 {
+            heap_free_ptr(mut state, t.va)
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = cal
+    a[2] = t.va
+    a[3] = i32_u64(len)
+    a[4] = pos_va
+    let (ok, _, _, nerr) = icu_call_err(mut state, "udat_parseCalendar", "p,p,p,i32,p,p->v", a, 0.0, 0.0, 5u64, err)
+    if ok && pos_va != 0u64 { wr_i32(position, rd_i32(pos_va)) }
+    heap_free_ptr(mut state, pos_va)
+    heap_free_ptr(mut state, t.va)
+    write_err(status, nerr)
+}

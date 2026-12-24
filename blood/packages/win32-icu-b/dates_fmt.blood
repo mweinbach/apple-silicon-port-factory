@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/dates.rs (part 2/2).
+// Export surface and ABI checked against Wine 12.0-rc2 dlls/icu/icu.spec
+// (Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Date/time pattern generators (`udatpg_*`, 26), date interval formatters
+/// (`udtitvfmt_*`, 8), and relative date formatters (`ureldatefmt_*`, 11)
+/// (`45` of `87` `dates.rs` exports).
+namespace win32_icu_b
+
+// ---------------------------------------------------------------------------
+// udatpg_* (26)
+// ---------------------------------------------------------------------------
+
+priv fn udatpg_open(mut state: IcuBState, locale: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("udatpg_open") || !IcuBHost.icu_has("udatpg_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Ok(loc) = resolve_optional_locale(locale) else { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    let (_, raw, _, nerr) = icu_call_err(mut state, "udatpg_open", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    match date_own(mut state, raw, DATE_KIND_PATTERN, nerr, "udatpg_close") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn udatpg_open_empty(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("udatpg_openEmpty") || !IcuBHost.icu_has("udatpg_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, nerr) = icu_call_err(mut state, "udatpg_openEmpty", "p->p", a, 0.0, 0.0, 0u64, err)
+    match date_own(mut state, raw, DATE_KIND_PATTERN, nerr, "udatpg_close") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn udatpg_clone(mut state: IcuBState, generator: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("udatpg_clone") || !IcuBHost.icu_has("udatpg_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    let (_, raw, _, nerr) = icu_call_err(mut state, "udatpg_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    match date_own(mut state, raw, DATE_KIND_PATTERN, nerr, "udatpg_close") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn udatpg_close(mut state: IcuBState, generator: u64) needs { IcuBHost } {
+    date_release(mut state, generator, DATE_KIND_PATTERN)
+}
+
+priv fn udatpg_get_default_hour_cycle(mut state: IcuBState, generator: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 2i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 2i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udatpg_getDefaultHourCycle", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 2i32 }
+}
+
+priv fn udatpg_get_field_display_name(mut state: IcuBState, generator: u64, field: i32, width: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN)
+        || field < 0i32 || field >= UDATPG_FIELD_COUNT
+        || width < 0i32 || width > 2i32
+    {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = i32_u64(field)
+    a[2] = i32_u64(width)
+    let (n, nerr) = date_wide_call(mut state, "udatpg_getFieldDisplayName", "p,i32,i32,p,i32,p->i32", a, 0.0, 0.0, 3u64, 4u64, 5u64, false, 0u64, 0u64, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn datpg_pattern_transform(mut state: IcuBState, sym: str, allow_null: bool, generator: u64, input_va: u64, len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if (!allow_null || generator != 0u64) && !date_check(state, generator, DATE_KIND_PATTERN) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has(sym) { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let s = match date_input(mut state, input_va, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = s.va
+    a[2] = i32_u64(len)
+    let (n, nerr) = date_wide_call(mut state, sym, "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 3u64, 4u64, 5u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udatpg_get_skeleton(mut state: IcuBState, generator: u64, pattern: u64, len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_pattern_transform(mut state, "udatpg_getSkeleton", true, generator, pattern, len, result, cap, status)
+}
+
+priv fn udatpg_get_base_skeleton(mut state: IcuBState, generator: u64, pattern: u64, len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_pattern_transform(mut state, "udatpg_getBaseSkeleton", true, generator, pattern, len, result, cap, status)
+}
+
+priv fn udatpg_get_best_pattern(mut state: IcuBState, generator: u64, skeleton: u64, len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_pattern_transform(mut state, "udatpg_getBestPattern", false, generator, skeleton, len, result, cap, status)
+}
+
+priv fn udatpg_get_best_pattern_with_options(mut state: IcuBState, generator: u64, skeleton: u64, len: i32, options: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if !IcuBHost.icu_has("udatpg_getBestPatternWithOptions") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let s = match date_input(mut state, skeleton, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = s.va
+    a[2] = i32_u64(len)
+    a[3] = i32_u64(options)
+    let (n, nerr) = date_wide_call(mut state, "udatpg_getBestPatternWithOptions", "p,p,i32,i32,p,i32,p->i32", a, 0.0, 0.0, 4u64, 5u64, 6u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udatpg_replace_field_types(mut state: IcuBState, generator: u64, pattern: u64, pattern_len: i32, skeleton: u64, skeleton_len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if !IcuBHost.icu_has("udatpg_replaceFieldTypes") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let p = match date_input(mut state, pattern, pattern_len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let sk = match date_input(mut state, skeleton, skeleton_len) {
+        .Ok(v) => v
+        .Err(e) => { heap_free_ptr(mut state, p.va); write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = p.va
+    a[2] = i32_u64(pattern_len)
+    a[3] = sk.va
+    a[4] = i32_u64(skeleton_len)
+    let (n, nerr) = date_wide_call(mut state, "udatpg_replaceFieldTypes", "p,p,i32,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, 6u64, 7u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, sk.va)
+    heap_free_ptr(mut state, p.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udatpg_replace_field_types_with_options(mut state: IcuBState, generator: u64, pattern: u64, pattern_len: i32, skeleton: u64, skeleton_len: i32, options: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if !IcuBHost.icu_has("udatpg_replaceFieldTypesWithOptions") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let p = match date_input(mut state, pattern, pattern_len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let sk = match date_input(mut state, skeleton, skeleton_len) {
+        .Ok(v) => v
+        .Err(e) => { heap_free_ptr(mut state, p.va); write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = p.va
+    a[2] = i32_u64(pattern_len)
+    a[3] = sk.va
+    a[4] = i32_u64(skeleton_len)
+    a[5] = i32_u64(options)
+    let (n, nerr) = date_wide_call(mut state, "udatpg_replaceFieldTypesWithOptions", "p,p,i32,p,i32,i32,p,i32,p->i32", a, 0.0, 0.0, 6u64, 7u64, 8u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, sk.va)
+    heap_free_ptr(mut state, p.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udatpg_add_pattern(mut state: IcuBState, generator: u64, pattern: u64, len: i32, replace: i8, conflict: u64, cap: i32, conflict_len: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if !IcuBHost.icu_has("udatpg_addPattern") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    if !check_opt_out(conflict_len, 4u64) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    let p = match date_input(mut state, pattern, len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let staged = match date_stage_out(mut state, conflict, cap) {
+        .Ok(v) => v
+        .Err(e) => { heap_free_ptr(mut state, p.va); write_err(status, e); return 0i32 }
+    }
+    let clen_va = stage_i32_slot(mut state, 0i32)
+    if clen_va == 0u64 {
+        heap_free_ptr(mut state, staged)
+        heap_free_ptr(mut state, p.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = p.va
+    a[2] = i32_u64(len)
+    a[3] = i8_u64(replace)
+    a[4] = staged
+    a[5] = i32_u64(cap)
+    a[6] = clen_va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udatpg_addPattern", "p,p,i32,i8,p,i32,p,p->i32", a, 0.0, 0.0, 7u64, err)
+    let n = rd_i32(clen_va)
+    if ok {
+        date_finish_out(mut state, conflict, cap, staged, n)
+        if conflict_len != 0u64 && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+            wr_i32(conflict_len, n)
+        }
+    } else {
+        heap_free_ptr(mut state, staged)
+    }
+    heap_free_ptr(mut state, clen_va)
+    heap_free_ptr(mut state, p.va)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn udatpg_open_skeletons(mut state: IcuBState, generator: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udatpg_openSkeletons", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn udatpg_open_base_skeletons(mut state: IcuBState, generator: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !date_check(state, generator, DATE_KIND_PATTERN) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udatpg_openBaseSkeletons", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, ret, nerr) } else { 0u64 }
+}
+
+priv fn udatpg_get_pattern_for_skeleton(mut state: IcuBState, generator: u64, skeleton: u64, len: i32, pattern_len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) || !check_opt_out(pattern_len, 4u64) { return 0u64 }
+    let .Ok(sk) = date_input(mut state, skeleton, len) else { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = sk.va
+    a[2] = i32_u64(len)
+    let out = icu_borrowed_str_nostatus(mut state, "udatpg_getPatternForSkeleton", "p,p,i32,p->p", a, 3u64, pattern_len)
+    heap_free_ptr(mut state, sk.va)
+    out
+}
+
+priv fn datpg_get_append(mut state: IcuBState, sym: str, generator: u64, field: i32, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN)
+        || field < 0i32 || field >= UDATPG_FIELD_COUNT
+        || !check_opt_out(len, 4u64)
+    {
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    a[1] = i32_u64(field)
+    icu_borrowed_str_nostatus(mut state, sym, "p,i32,p->p", a, 2u64, len)
+}
+
+priv fn udatpg_get_append_item_format(mut state: IcuBState, generator: u64, field: i32, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_get_append(mut state, "udatpg_getAppendItemFormat", generator, field, len)
+}
+
+priv fn udatpg_get_append_item_name(mut state: IcuBState, generator: u64, field: i32, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_get_append(mut state, "udatpg_getAppendItemName", generator, field, len)
+}
+
+priv fn datpg_set_append(mut state: IcuBState, sym: str, generator: u64, field: i32, value: u64, len: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) || field < 0i32 || field >= UDATPG_FIELD_COUNT { return }
+    let .Ok(v) = date_input(mut state, value, len) else { return }
+    let _ = icu4(sym, "p,i32,p,i32->v", generator, i32_u64(field), v.va, i32_u64(len))
+    heap_free_ptr(mut state, v.va)
+}
+
+priv fn udatpg_set_append_item_format(mut state: IcuBState, generator: u64, field: i32, value: u64, len: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_set_append(mut state, "udatpg_setAppendItemFormat", generator, field, value, len)
+}
+
+priv fn udatpg_set_append_item_name(mut state: IcuBState, generator: u64, field: i32, value: u64, len: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    datpg_set_append(mut state, "udatpg_setAppendItemName", generator, field, value, len)
+}
+
+priv fn udatpg_get_date_time_format(mut state: IcuBState, generator: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) || !check_opt_out(len, 4u64) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    icu_borrowed_str_nostatus(mut state, "udatpg_getDateTimeFormat", "p,p->p", a, 1u64, len)
+}
+
+priv fn udatpg_set_date_time_format(mut state: IcuBState, generator: u64, value: u64, len: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) { return }
+    let .Ok(v) = date_input(mut state, value, len) else { return }
+    let _ = icu3("udatpg_setDateTimeFormat", "p,p,i32->v", generator, v.va, i32_u64(len))
+    heap_free_ptr(mut state, v.va)
+}
+
+priv fn udatpg_get_decimal(mut state: IcuBState, generator: u64, len: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) || !check_opt_out(len, 4u64) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = generator
+    icu_borrowed_str_nostatus(mut state, "udatpg_getDecimal", "p,p->p", a, 1u64, len)
+}
+
+priv fn udatpg_set_decimal(mut state: IcuBState, generator: u64, value: u64, len: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !date_check(state, generator, DATE_KIND_PATTERN) { return }
+    let .Ok(v) = date_input(mut state, value, len) else { return }
+    let _ = icu3("udatpg_setDecimal", "p,p,i32->v", generator, v.va, i32_u64(len))
+    heap_free_ptr(mut state, v.va)
+}
+
+// ---------------------------------------------------------------------------
+// udtitvfmt_* (8) & ureldatefmt_* (11)
+// ---------------------------------------------------------------------------
+
+priv fn date_result_view(mut state: IcuBState, result: u64, kind: u8, sym: str, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has(sym) { write_err(status, U_UNSUPPORTED_ERROR); return 0u64 }
+    if !date_check(state, result, kind) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = result
+    let (ok, view, _, nerr) = icu_call_err(mut state, sym, "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if !ok || u_failure(nerr) { return 0u64 }
+    register_formatted_value(mut state, result, view)
+    view
+}
+
+priv fn udtitvfmt_open(mut state: IcuBState, locale: u64, skeleton: u64, skeleton_len: i32, zone: u64, zone_len: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("udtitvfmt_open") || !IcuBHost.icu_has("udtitvfmt_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Ok(loc) = resolve_optional_locale(locale) else { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    let sk = match date_input(mut state, skeleton, skeleton_len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0u64 }
+    }
+    if zone == 0u64 && zone_len != 0i32 {
+        heap_free_ptr(mut state, sk.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let z_va = 0u64
+    let z_len = 0i32
+    if zone == 0u64 {
+        if state.has_default_zone {
+            let units = clone_default_zone(state)
+            z_va = alloc_u16_vec_nul(mut state, units.view_of())
+            if z_va == 0u64 { heap_free_ptr(mut state, sk.va); write_err(status, U_MEMORY_ALLOCATION_ERROR); return 0u64 }
+            z_len = units.len().to_i32()
+        }
+    } else {
+        let zs = match date_input(mut state, zone, zone_len) {
+            .Ok(v) => v
+            .Err(e) => { heap_free_ptr(mut state, sk.va); write_err(status, e); return 0u64 }
+        }
+        z_va = zs.va
+        z_len = zs.len.to_i32()
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    a[1] = sk.va
+    a[2] = i32_u64(skeleton_len)
+    a[3] = z_va
+    a[4] = i32_u64(z_len)
+    let (_, raw, _, nerr) = icu_call_err(mut state, "udtitvfmt_open", "p,p,i32,p,i32,p->p", a, 0.0, 0.0, 5u64, err)
+    heap_free_ptr(mut state, z_va)
+    heap_free_ptr(mut state, sk.va)
+    match date_own(mut state, raw, DATE_KIND_INTERVAL, nerr, "udtitvfmt_close") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn udtitvfmt_close(mut state: IcuBState, fmt: u64) needs { IcuBHost } {
+    date_release(mut state, fmt, DATE_KIND_INTERVAL)
+}
+
+priv fn udtitvfmt_set_context(mut state: IcuBState, fmt: u64, context: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !date_check(state, fmt, DATE_KIND_INTERVAL) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(context)
+    let (_, _, _, nerr) = icu_call_err(mut state, "udtitvfmt_setContext", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+}
+
+priv fn udtitvfmt_get_context(mut state: IcuBState, fmt: u64, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, fmt, DATE_KIND_INTERVAL) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "udtitvfmt_getContext", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn udtitvfmt_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("udtitvfmt_openResult") || !IcuBHost.icu_has("udtitvfmt_closeResult") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, nerr) = icu_call_err(mut state, "udtitvfmt_openResult", "p->p", a, 0.0, 0.0, 0u64, err)
+    match date_own(mut state, raw, DATE_KIND_INTERVAL_RESULT, nerr, "udtitvfmt_closeResult") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn udtitvfmt_close_result(mut state: IcuBState, result: u64) needs { IcuBHost } {
+    date_release(mut state, result, DATE_KIND_INTERVAL_RESULT)
+}
+
+priv fn udtitvfmt_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    date_result_view(mut state, result, DATE_KIND_INTERVAL_RESULT, "udtitvfmt_resultAsValue", status)
+}
+
+priv fn udtitvfmt_format(mut state: IcuBState, fmt: u64, from_bits: u64, to_bits: u64, result: u64, cap: i32, position: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !date_check(state, fmt, DATE_KIND_INTERVAL) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    if cap < 0i32 || (result == 0u64 && cap != 0i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !check_opt_out(position, UFIELD_POS_SIZE) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return -1i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = from_bits
+    a[2] = to_bits
+    let (n, nerr) = date_wide_call(mut state, "udtitvfmt_format", "p,f64,f64,p,i32,p,p->i32", a, std.f64.from_bits(from_bits), std.f64.from_bits(to_bits), 3u64, 4u64, 6u64, true, 5u64, position, result, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn udtitvfmt_format_to_result(mut state: IcuBState, fmt: u64, from_bits: u64, to_bits: u64, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !date_check(state, fmt, DATE_KIND_INTERVAL) || !date_check(state, result, DATE_KIND_INTERVAL_RESULT) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("udtitvfmt_formatToResult") { write_err(status, U_UNSUPPORTED_ERROR); return }
+    forget_formatted_value(mut state, result)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = from_bits
+    a[2] = to_bits
+    a[3] = result
+    let (_, _, _, nerr) = icu_call_err(mut state, "udtitvfmt_formatToResult", "p,f64,f64,p,p->v", a, std.f64.from_bits(from_bits), std.f64.from_bits(to_bits), 4u64, err)
+    write_err(status, nerr)
+}
+
+priv fn ureldatefmt_open(mut state: IcuBState, locale: u64, number: u64, width: i32, context: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if width < 0i32 || width > 2i32 { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    if !IcuBHost.icu_has("ureldatefmt_open") || !IcuBHost.icu_has("ureldatefmt_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Ok(loc) = resolve_optional_locale(locale) else { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0u64 }
+    if number != 0u64 && !take_number(mut state, number) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    a[1] = number
+    a[2] = i32_u64(width)
+    a[3] = i32_u64(context)
+    let (_, raw, _, nerr) = icu_call_err(mut state, "ureldatefmt_open", "p,p,i32,i32,p->p", a, 0.0, 0.0, 4u64, err)
+    match date_own(mut state, raw, DATE_KIND_RELATIVE, nerr, "ureldatefmt_close") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn ureldatefmt_close(mut state: IcuBState, fmt: u64) needs { IcuBHost } {
+    date_release(mut state, fmt, DATE_KIND_RELATIVE)
+}
+
+priv fn ureldatefmt_open_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ureldatefmt_openResult") || !IcuBHost.icu_has("ureldatefmt_closeResult") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, nerr) = icu_call_err(mut state, "ureldatefmt_openResult", "p->p", a, 0.0, 0.0, 0u64, err)
+    match date_own(mut state, raw, DATE_KIND_RELATIVE_RESULT, nerr, "ureldatefmt_closeResult") {
+        .Ok(h) => { write_err(status, nerr); h }
+        .Err(e) => { write_err(status, e); 0u64 }
+    }
+}
+
+priv fn ureldatefmt_close_result(mut state: IcuBState, result: u64) needs { IcuBHost } {
+    date_release(mut state, result, DATE_KIND_RELATIVE_RESULT)
+}
+
+priv fn ureldatefmt_result_as_value(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    date_result_view(mut state, result, DATE_KIND_RELATIVE_RESULT, "ureldatefmt_resultAsValue", status)
+}
+
+priv fn ureldatefmt_combine_date_and_time(mut state: IcuBState, fmt: u64, date: u64, date_len: i32, time: u64, time_len: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, fmt, DATE_KIND_RELATIVE) { write_err(status, U_ILLEGAL_ARGUMENT_ERROR); return 0i32 }
+    if !IcuBHost.icu_has("ureldatefmt_combineDateAndTime") { write_err(status, U_UNSUPPORTED_ERROR); return 0i32 }
+    let d = match date_input(mut state, date, date_len) {
+        .Ok(v) => v
+        .Err(e) => { write_err(status, e); return 0i32 }
+    }
+    let t = match date_input(mut state, time, time_len) {
+        .Ok(v) => v
+        .Err(e) => { heap_free_ptr(mut state, d.va); write_err(status, e); return 0i32 }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = d.va
+    a[2] = i32_u64(date_len)
+    a[3] = t.va
+    a[4] = i32_u64(time_len)
+    let (n, nerr) = date_wide_call(mut state, "ureldatefmt_combineDateAndTime", "p,p,i32,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, 6u64, 7u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    heap_free_ptr(mut state, t.va)
+    heap_free_ptr(mut state, d.va)
+    write_err(status, nerr)
+    n
+}
+
+priv fn reldate_format_str(mut state: IcuBState, sym: str, fmt: u64, offset_bits: u64, unit: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !date_check(state, fmt, DATE_KIND_RELATIVE) || unit < 0i32 || unit > 14i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = offset_bits
+    a[2] = i32_u64(unit)
+    let (n, nerr) = date_wide_call(mut state, sym, "p,f64,i32,p,i32,p->i32", a, std.f64.from_bits(offset_bits), 0.0, 3u64, 4u64, 5u64, false, 0u64, 0u64, result, cap, err, 0i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ureldatefmt_format(mut state: IcuBState, fmt: u64, offset_bits: u64, unit: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    reldate_format_str(mut state, "ureldatefmt_format", fmt, offset_bits, unit, result, cap, status)
+}
+
+priv fn ureldatefmt_format_numeric(mut state: IcuBState, fmt: u64, offset_bits: u64, unit: i32, result: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    reldate_format_str(mut state, "ureldatefmt_formatNumeric", fmt, offset_bits, unit, result, cap, status)
+}
+
+priv fn reldate_format_res(mut state: IcuBState, sym: str, fmt: u64, offset_bits: u64, unit: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !date_check(state, fmt, DATE_KIND_RELATIVE)
+        || !date_check(state, result, DATE_KIND_RELATIVE_RESULT)
+        || unit < 0i32 || unit > 14i32
+    {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has(sym) { write_err(status, U_UNSUPPORTED_ERROR); return }
+    forget_formatted_value(mut state, result)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = offset_bits
+    a[2] = i32_u64(unit)
+    a[3] = result
+    let (_, _, _, nerr) = icu_call_err(mut state, sym, "p,f64,i32,p,p->v", a, std.f64.from_bits(offset_bits), 0.0, 4u64, err)
+    write_err(status, nerr)
+}
+
+priv fn ureldatefmt_format_to_result(mut state: IcuBState, fmt: u64, offset_bits: u64, unit: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    reldate_format_res(mut state, "ureldatefmt_formatToResult", fmt, offset_bits, unit, result, status)
+}
+
+priv fn ureldatefmt_format_numeric_to_result(mut state: IcuBState, fmt: u64, offset_bits: u64, unit: i32, result: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    reldate_format_res(mut state, "ureldatefmt_formatNumericToResult", fmt, offset_bits, unit, result, status)
+}

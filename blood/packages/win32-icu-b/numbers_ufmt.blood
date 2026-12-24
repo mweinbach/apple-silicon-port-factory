@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/numbers.rs (part 3/3).
+// Windows declarations checked against Wine 12.0-rc2 dlls/icu/icu.spec
+// (Wine project authors, LGPL-2.1-or-later) and include/icu.h (Copyright
+// © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// `UFormattable` (`ufmt_*`, 13) and legacy `unum_*` (14) (`27` of `111`
+/// `numbers.rs` exports).
+namespace win32_icu_b
+
+// ---------------------------------------------------------------------------
+// ufmt_* (13)
+// ---------------------------------------------------------------------------
+
+priv fn ufmt_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    num_open_simple(mut state, NUM_KIND_FORMATTABLE, "ufmt_open", status)
+}
+
+priv fn ufmt_close(mut state: IcuBState, value: u64) needs { IcuBHost } {
+    num_close(mut state, value, NUM_KIND_FORMATTABLE)
+}
+
+priv fn ufmt_is_numeric(state: IcuBState, value: u64) -> i8 needs { IcuBHost } {
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) { return 0i8 }
+    let r = icu1("ufmt_isNumeric", "p->i8", value)
+    if r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn ufmt_get_type(mut state: IcuBState, value: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 7i32 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 7i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ufmt_getType", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 7i32 }
+}
+
+priv fn ufmt_get_long(mut state: IcuBState, value: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ufmt_getLong", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ufmt_get_int64(mut state: IcuBState, value: u64, status: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ufmt_getInt64", "p,p->i64", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { low_i64(ret) } else { 0i64 }
+}
+
+priv fn ufmt_get_double(mut state: IcuBState, value: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, _, fbits, nerr) = icu_call_err(mut state, "ufmt_getDouble", "p,p->f64", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { fbits } else { 0u64 }
+}
+
+priv fn ufmt_get_date(mut state: IcuBState, value: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, _, fbits, nerr) = icu_call_err(mut state, "ufmt_getDate", "p,p->f64", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { fbits } else { 0u64 }
+}
+
+priv fn ufmt_get_dec_num_chars(mut state: IcuBState, value: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return empty_cstr(mut state) }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) || !check_opt_out(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return empty_cstr(mut state)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, nerr) = icu_borrowed_str_err(mut state, "ufmt_getDecNumChars", "p,p,p->p", a, 1u64, 2u64, length, err, false)
+    write_err(status, nerr)
+    if ok { ret } else { empty_cstr(mut state) }
+}
+
+priv fn ufmt_get_uchars(mut state: IcuBState, value: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) || !check_opt_out(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, nerr) = icu_borrowed_str_err(mut state, "ufmt_getUChars", "p,p,p->p", a, 1u64, 2u64, length, err, false)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn ufmt_get_object(mut state: IcuBState, value: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ufmt_getObject", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn ufmt_get_array_length(mut state: IcuBState, value: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ufmt_getArrayLength", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ufmt_get_array_item_by_index(mut state: IcuBState, value: u64, index: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let al: [u64; 13] = [0u64; 13]
+    al[0] = value
+    let (okl, lraw, _, lerr) = icu_call_err(mut state, "ufmt_getArrayLength", "p,p->i32", al, 0.0, 0.0, 1u64, err)
+    if !okl || u_failure(lerr) {
+        write_err(status, lerr)
+        return 0u64
+    }
+    let len = low_i32(lraw)
+    if index < 0i32 || index >= len {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = value
+    a[1] = i32_u64(index)
+    let (ok, item, _, nerr) = icu_call_err(mut state, "ufmt_getArrayItemByIndex", "p,i32,p->p", a, 0.0, 0.0, 2u64, lerr)
+    if ok && item != 0u64 && !u_failure(nerr) {
+        let root = state.num_items.get_cloned(value) ?? value
+        state.num_items.insert(item, root)
+    }
+    write_err(status, nerr)
+    if ok { item } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// unum_* (14)
+// ---------------------------------------------------------------------------
+
+priv fn unum_count_available() -> i32 needs { IcuBHost } {
+    let r = icu0("unum_countAvailable", "->i32")
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn unum_get_available(index: i32) -> u64 needs { IcuBHost } {
+    if index < 0i32 || index >= unum_count_available() { return 0u64 }
+    let r = icu1("unum_getAvailable", "i32->p", i32_u64(index))
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn unum_get_locale_by_type(mut state: IcuBState, fmt: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !valid_number(state, fmt) || (kind != 0i32 && kind != 1i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "unum_getLocaleByType", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn unum_get_context(mut state: IcuBState, fmt: u64, kind: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !valid_number(state, fmt) || kind < 0i32 || kind > 3i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "unum_getContext", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn unum_set_context(mut state: IcuBState, fmt: u64, context: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !owned_number(state, fmt) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(context)
+    let (_, _, _, nerr) = icu_call_err(mut state, "unum_setContext", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+}
+
+priv fn unum_get_text_attribute(mut state: IcuBState, fmt: u64, tag: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_number(state, fmt) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(tag)
+    let (n, nerr) = date_wide_call(mut state, "unum_getTextAttribute", "p,i32,p,i32,p->i32", a, 0.0, 0.0, 2u64, 3u64, 4u64, false, 0u64, 0u64, out, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn unum_set_text_attribute(mut state: IcuBState, fmt: u64, tag: i32, value: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !owned_number(state, fmt) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let s = match stage_u16_nul_wide(mut state, value, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i32_u64(tag)
+    a[2] = s.va
+    a[3] = i32_u64(s.len.to_i32())
+    let (_, _, _, nerr) = icu_call_err(mut state, "unum_setTextAttribute", "p,i32,p,i32,p->v", a, 0.0, 0.0, 4u64, err)
+    heap_free_ptr(mut state, s.va)
+    write_err(status, nerr)
+}
+
+priv fn unum_apply_pattern(mut state: IcuBState, fmt: u64, localized: i8, text: u64, length: i32, parse: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let has_status = status != 0u64
+    let err = if has_status { read_err(status) } else { 0i32 }
+    if has_status && u_failure(err) { return }
+    if !owned_number(state, fmt) || !check_opt_out(parse, UPARSE_ERROR_SIZE) {
+        if has_status { write_err(status, U_ILLEGAL_ARGUMENT_ERROR) }
+        return
+    }
+    if !IcuBHost.icu_has("unum_applyPattern") {
+        if has_status { write_err(status, U_UNSUPPORTED_ERROR) }
+        return
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            if has_status { write_err(status, e) }
+            return
+        }
+    }
+    let pe_va = stage_parse_error_preserve(mut state, parse)
+    if parse != 0u64 && pe_va == 0u64 {
+        num_free_staged(mut state, t_va, t_own)
+        if has_status { write_err(status, U_MEMORY_ALLOCATION_ERROR) }
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = i8_u64(localized)
+    a[2] = t_va
+    a[3] = i32_u64(t_len)
+    a[4] = pe_va
+    let (_, _, _, nerr) = icu_call_err(mut state, "unum_applyPattern", "p,i8,p,i32,p,p->v", a, 0.0, 0.0, 5u64, err)
+    finish_parse_error_preserve(mut state, parse, pe_va)
+    num_free_staged(mut state, t_va, t_own)
+    if has_status { write_err(status, nerr) }
+}
+
+priv fn unum_format_decimal(mut state: IcuBState, fmt: u64, number: u64, length: i32, out: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_number(state, fmt) || !check_opt_out(pos, UFIELD_POS_SIZE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let clamped = if length < -1i32 { -1i32 } else { length }
+    let n = match num_decimal_len(number, clamped) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = number
+    a[2] = i32_u64(n)
+    let (res, nerr) = date_wide_call(mut state, "unum_formatDecimal", "p,p,i32,p,i32,p,p->i32", a, 0.0, 0.0, 3u64, 4u64, 6u64, true, 5u64, pos, out, cap, err, -1i32)
+    write_err(status, nerr)
+    res
+}
+
+priv fn unum_format_uformattable(mut state: IcuBState, fmt: u64, value: u64, out: u64, cap: i32, pos: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !num_check(state, value, NUM_KIND_FORMATTABLE) || !valid_number(state, fmt) || !check_opt_out(pos, UFIELD_POS_SIZE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = value
+    let (res, nerr) = date_wide_call(mut state, "unum_formatUFormattable", "p,p,p,i32,p,p->i32", a, 0.0, 0.0, 2u64, 3u64, 5u64, true, 4u64, pos, out, cap, err, 0i32)
+    write_err(status, nerr)
+    res
+}
+
+priv fn unum_format_double_for_fields(mut state: IcuBState, fmt: u64, num_bits: u64, out: u64, cap: i32, iter: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_number(state, fmt) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if !IcuBHost.icu_has("unum_formatDoubleForFields") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    if !is_valid_field_iterator(state, iter) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = num_bits
+    a[4] = iter
+    let (res, nerr) = date_wide_call(mut state, "unum_formatDoubleForFields", "p,f64,p,i32,p,p->i32", a, std.f64.from_bits(num_bits), 0.0, 2u64, 3u64, 5u64, false, 0u64, 0u64, out, cap, err, -1i32)
+    write_err(status, nerr)
+    res
+}
+
+priv fn unum_parse_decimal(mut state: IcuBState, fmt: u64, text: u64, length: i32, pos: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !valid_number(state, fmt) || !check_output(out, cap, 1u64) || !check_opt_out(pos, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    if !IcuBHost.icu_has("unum_parseDecimal") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    let pos_va = 0u64
+    if pos != 0u64 {
+        let off = rd_i32(pos)
+        if off < 0i32 || off > t_len {
+            num_free_staged(mut state, t_va, t_own)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return -1i32
+        }
+        pos_va = stage_i32_slot(mut state, off)
+        if pos_va == 0u64 {
+            num_free_staged(mut state, t_va, t_own)
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return -1i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = t_va
+    a[2] = i32_u64(t_len)
+    a[3] = pos_va
+    a[4] = out
+    a[5] = i32_u64(cap)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "unum_parseDecimal", "p,p,i32,p,p,i32,p->i32", a, 0.0, 0.0, 6u64, err)
+    if ok && pos_va != 0u64 { wr_i32(pos, rd_i32(pos_va)) }
+    heap_free_ptr(mut state, pos_va)
+    num_free_staged(mut state, t_va, t_own)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { -1i32 }
+}
+
+priv fn unum_parse_to_uformattable(mut state: IcuBState, fmt: u64, result: u64, text: u64, length: i32, pos: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return result }
+    if !valid_number(state, fmt) || !check_opt_out(pos, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return result
+    }
+    if !IcuBHost.icu_has("unum_parseToUFormattable") || !IcuBHost.icu_has("ufmt_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return result
+    }
+    if result != 0u64 && !num_check(state, result, NUM_KIND_FORMATTABLE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return result
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return result
+        }
+    }
+    let pos_va = 0u64
+    if pos != 0u64 {
+        let off = rd_i32(pos)
+        if off < 0i32 || off > t_len {
+            num_free_staged(mut state, t_va, t_own)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return result
+        }
+        pos_va = stage_i32_slot(mut state, off)
+        if pos_va == 0u64 {
+            num_free_staged(mut state, t_va, t_own)
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return result
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = result
+    a[2] = t_va
+    a[3] = i32_u64(t_len)
+    a[4] = pos_va
+    let (ok, val, _, nerr) = icu_call_err(mut state, "unum_parseToUFormattable", "p,p,p,i32,p,p->p", a, 0.0, 0.0, 5u64, err)
+    if ok && pos_va != 0u64 { wr_i32(pos, rd_i32(pos_va)) }
+    heap_free_ptr(mut state, pos_va)
+    num_free_staged(mut state, t_va, t_own)
+    let out = result
+    if ok {
+        if result == 0u64 && val != 0u64 {
+            if u_failure(nerr) {
+                icu_close_raw("ufmt_close", val)
+                out = 0u64
+            } else {
+                state.num_owned.insert(val, NUM_KIND_FORMATTABLE)
+                out = val
+            }
+        } else {
+            if result != 0u64 && !u_failure(nerr) {
+                forget_formatted_value(mut state, result)
+            }
+            out = val
+        }
+    }
+    write_err(status, nerr)
+    out
+}

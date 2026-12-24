@@ -1,0 +1,1384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/conversion.rs.
+// ABI declarations follow Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). Direct ID, compound ID,
+// and rule-reference parsing follow libs/icui18n/{tridpars,transreg,rbt_pars}.cpp
+// (aliu, Copyright 1999-2016 IBM and others, © 2016+ Unicode, Inc., Unicode-3.0).
+// See NOTICE.txt.
+
+/// Transliteration (`utrans_*`, 16 exports) with guest-local override registry,
+/// nested-reference validator, exclusive leasing, and `UReplaceable` callback
+/// bridge delegation.
+namespace win32_icu_b
+
+// ---------------------------------------------------------------------------
+// Slice-range ID parsing & case-insensitive comparison
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct U16Span {
+    start: u64 = 0u64
+    end: u64 = 0u64
+}
+
+priv fn span_len(s: U16Span) -> u64 { s.end - s.start }
+
+priv fn is_pattern_ws(c: u16) -> bool {
+    (c >= 9u16 && c <= 13u16)
+        || c == 32u16
+        || c == 0x85u16
+        || c == 0x200Eu16
+        || c == 0x200Fu16
+        || c == 0x2028u16
+        || c == 0x2029u16
+}
+
+priv fn trim_id_span(units: [u16], s_in: U16Span) -> U16Span {
+    let a = s_in.start
+    let b = s_in.end
+    while a < b && is_pattern_ws(units[a]) { a += 1u64 }
+    while b > a && is_pattern_ws(units[b - 1u64]) { b -= 1u64 }
+    U16Span { start: a, end: b }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct DirectId {
+    source: U16Span = U16Span { start: 0u64, end: 0u64 }
+    target: U16Span = U16Span { start: 0u64, end: 0u64 }
+    variant: U16Span = U16Span { start: 0u64, end: 0u64 }
+    source_is_any: bool = false
+    target_is_any: bool = false
+}
+
+priv fn parse_direct_id(units: [u16], s: U16Span) -> DirectId {
+    let has_dash = false
+    let dash = s.end
+    let slash = s.end
+    for i in s.start..s.end {
+        let u = units[i]
+        if !has_dash && u == 45u16 {
+            has_dash = true
+            dash = i
+        }
+        if slash == s.end && u == 47u16 {
+            slash = i
+        }
+    }
+    let var_span = if slash < s.end { U16Span { start: slash + 1u64, end: s.end } } else { U16Span { start: s.end, end: s.end } }
+    if !has_dash {
+        return DirectId {
+            source: U16Span { start: s.start, end: s.start }
+            target: U16Span { start: s.start, end: slash }
+            variant: var_span
+            source_is_any: false
+            target_is_any: false
+        }
+    }
+    if dash < slash {
+        DirectId {
+            source: U16Span { start: s.start, end: dash }
+            target: U16Span { start: dash + 1u64, end: slash }
+            variant: var_span
+            source_is_any: false
+            target_is_any: false
+        }
+    } else {
+        DirectId {
+            source: U16Span { start: s.start, end: slash }
+            target: U16Span { start: dash + 1u64, end: s.end }
+            variant: U16Span { start: slash + 1u64, end: dash }
+            source_is_any: false
+            target_is_any: false
+        }
+    }
+}
+
+priv fn push_any(mut out: Vec<u16>) {
+    out.push(65u16)
+    out.push(110u16)
+    out.push(121u16)
+}
+
+priv fn push_span(mut out: Vec<u16>, units: [u16], s: U16Span) {
+    for i in s.start..s.end { out.push(units[i]) }
+}
+
+priv fn direct_id_name(units: [u16], d: DirectId, catalog: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let has_src = d.source_is_any || span_len(d.source) > 0u64
+    if has_src || catalog {
+        if d.source_is_any || span_len(d.source) == 0u64 {
+            push_any(mut out)
+        } else {
+            push_span(mut out, units, d.source)
+        }
+        out.push(45u16)
+    }
+    if d.target_is_any {
+        push_any(mut out)
+    } else {
+        push_span(mut out, units, d.target)
+    }
+    if span_len(d.variant) > 0u64 {
+        out.push(47u16)
+        push_span(mut out, units, d.variant)
+    }
+    move out
+}
+
+priv fn ascii_lower_u16(u: u16) -> u16 {
+    if u >= 65u16 && u <= 90u16 { u + 32u16 } else { u }
+}
+
+priv fn same_trans_id(mut state: IcuBState, a: [u16], b: [u16]) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if a.len() == b.len() {
+        let all_eq = for i in 0u64..a.len() {
+            let x = a[i]
+            let y = b[i]
+            if x != y && !(x <= 127u16 && y <= 127u16 && ascii_lower_u16(x) == ascii_lower_u16(y)) {
+                break false
+            }
+        } else { true }
+        if all_eq { return true }
+    }
+    let a_ascii = for i in 0u64..a.len() {
+        if a[i] > 127u16 { break false }
+    } else { true }
+    let all_ascii = if a_ascii {
+        for i in 0u64..b.len() {
+            if b[i] > 127u16 { break false }
+        } else { true }
+    } else { false }
+    if all_ascii { return false }
+    let a_va = alloc_u16_vec_nul(mut state, a)
+    let b_va = alloc_u16_vec_nul(mut state, b)
+    if a_va == 0u64 || b_va == 0u64 {
+        heap_free_ptr(mut state, b_va)
+        heap_free_ptr(mut state, a_va)
+        return false
+    }
+    let cmp = IcuBHost.u_str_case_compare(a_va, a.len().to_i32(), b_va, b.len().to_i32())
+    heap_free_ptr(mut state, b_va)
+    heap_free_ptr(mut state, a_va)
+    cmp == .Some(0i32)
+}
+
+priv fn span_is_any_ci(mut state: IcuBState, units: [u16], s: U16Span) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let any_vec: Vec<u16> = []
+    push_any(mut any_vec)
+    let sub: Vec<u16> = []
+    push_span(mut sub, units, s)
+    same_trans_id(mut state, sub, any_vec)
+}
+
+@derive(Default, Eq, Show)
+priv struct FilterId {
+    filter: U16Span = U16Span { start: 0u64, end: 0u64 }
+    id: DirectId = DirectId {
+        source: U16Span { start: 0u64, end: 0u64 }
+        target: U16Span { start: 0u64, end: 0u64 }
+        variant: U16Span { start: 0u64, end: 0u64 }
+        source_is_any: false
+        target_is_any: false
+    }
+    omitted: bool = false
+    present: bool = false
+}
+
+priv fn make_filter_id(units: [u16], filter: U16Span, text: U16Span) -> FilterId {
+    let d = parse_direct_id(units, text)
+    d.source = trim_id_span(units, d.source)
+    d.target = trim_id_span(units, d.target)
+    d.variant = trim_id_span(units, d.variant)
+    if span_len(d.target) == 0u64 {
+        d.target = d.source
+        d.source = U16Span { start: text.start, end: text.start }
+    }
+    let omitted = span_len(filter) == 0u64 && span_len(trim_id_span(units, text)) == 0u64
+    FilterId { filter, id: d, omitted, present: true }
+}
+
+priv fn valid_id_field(units: [u16], s: U16Span, is_any: bool) -> bool needs { IcuBHost } {
+    if is_any { return true }
+    let i = s.start
+    let idx: u64 = 0u64
+    while i < s.end {
+        let u = units[i]
+        i += 1u64
+        let cp: i32 = if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i >= s.end { return false }
+            let lo = units[i]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return false }
+            i += 1u64
+            0x1_0000i32 + ((u.to_i32() - 0xD800i32) << 10i32) + (lo.to_i32() - 0xDC00i32)
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return false
+        } else {
+            u.to_i32()
+        }
+        let ok = if idx == 0u64 { IcuBHost.u_is_id_start(cp) } else { IcuBHost.u_is_id_part(cp) }
+        if !ok { return false }
+        idx += 1u64
+    }
+    true
+}
+
+priv fn filter_id_valid(units: [u16], f: FilterId) -> bool needs { IcuBHost } {
+    if !f.id.target_is_any && span_len(f.id.target) == 0u64 {
+        return f.omitted
+    }
+    valid_id_field(units, f.id.source, f.id.source_is_any)
+        && valid_id_field(units, f.id.target, f.id.target_is_any)
+        && valid_id_field(units, f.id.variant, false)
+}
+
+priv fn split_trans_filter(
+    mut state: IcuBState,
+    units: [u16],
+    s: U16Span,
+) -> Result<(U16Span, U16Span), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let empty = U16Span { start: s.start, end: s.start }
+    if span_len(s) == 0u64 { return .Ok((empty, s)) }
+    let first = units[s.start]
+    if first != 0x5Bu16 && first != 0x5Cu16 { return .Ok((empty, s)) }
+    if !IcuBHost.icu_has("uset_applyPattern") { return .Err(U_UNSUPPORTED_ERROR) }
+    let set = match open_empty_native_uset() {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let sub: Vec<u16> = []
+    push_span(mut sub, units, s)
+    let sub_va = alloc_u16_vec_nul(mut state, sub)
+    if sub_va == 0u64 {
+        icu_close_raw("uset_close", set)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = set
+    a[1] = sub_va
+    a[2] = i32_u64(sub.len().to_i32())
+    a[3] = 1u64
+    let (ok, ret, _, e) = icu_call_err(mut state, "uset_applyPattern", "p,p,i32,u32,p->i32", a, 0.0, 0.0, 4u64, 0i32)
+    heap_free_ptr(mut state, sub_va)
+    icu_close_raw("uset_close", set)
+    let n = if ok { low_i32(ret) } else { 0i32 }
+    if !ok || u_failure(e) || n < 1i32 || n >= sub.len().to_i32() {
+        return .Ok((empty, s))
+    }
+    let split = s.start + n.to_u64()
+    .Ok((U16Span { start: s.start, end: split }, U16Span { start: split, end: s.end }))
+}
+
+priv fn direct_trans_id(
+    mut state: IcuBState,
+    units: [u16],
+    raw: U16Span,
+    reverse: bool,
+) -> Result<(FilterId, FilterId), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let none_pair = (FilterId.default(), FilterId.default())
+    let s0 = trim_id_span(units, raw)
+    let s1 = if span_len(s0) > 0u64 && units[s0.end - 1u64] == 59u16 {
+        trim_id_span(units, U16Span { start: s0.start, end: s0.end - 1u64 })
+    } else { s0 }
+    let (filter, body) = match split_trans_filter(mut state, units, s1) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let has_lp = false
+    let lp = body.end
+    for i in body.start..body.end {
+        if units[i] == 40u16 {
+            has_lp = true
+            lp = i
+            break
+        }
+    }
+    let (active, other) = if has_lp {
+        if span_len(body) == 0u64 || units[body.end - 1u64] != 41u16 {
+            return .Ok(none_pair)
+        }
+        let before = make_filter_id(units, filter, U16Span { start: body.start, end: lp })
+        let inner = trim_id_span(units, U16Span { start: lp + 1u64, end: body.end - 1u64 })
+        let (prefix, after_s) = match split_trans_filter(mut state, units, inner) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let after = make_filter_id(units, prefix, after_s)
+        if reverse { (after, before) } else { (before, after) }
+    } else {
+        (make_filter_id(units, filter, body), FilterId.default())
+    }
+    if span_len(active.id.target) == 0u64 { return .Ok(none_pair) }
+    if reverse && !other.present {
+        if span_len(active.id.source) == 0u64 {
+            active.id.source_is_any = true
+        }
+        let tmp_s = active.id.source
+        let tmp_a = active.id.source_is_any
+        active.id.source = active.id.target
+        active.id.source_is_any = active.id.target_is_any
+        active.id.target = tmp_s
+        active.id.target_is_any = tmp_a
+    }
+    .Ok((active, other))
+}
+
+priv fn find_override_idx(mut state: IcuBState, key: [u16]) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let n = state.trans_overrides.len()
+    for i in 0u64..n {
+        let cur: Vec<u16> = state.trans_overrides[i].id.clone()
+        if same_trans_id(mut state, cur, key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn native_trans_id_vec(mut state: IcuBState, raw: u64) -> Result<(u64, Vec<u16>), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has("utrans_getUnicodeID") { return .Err(U_UNSUPPORTED_ERROR) }
+    let len_va = stage_i32_slot(mut state, 0i32)
+    if len_va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let r = icu2("utrans_getUnicodeID", "p,p->p", raw, len_va)
+    let n = rd_i32(len_va)
+    heap_free_ptr(mut state, len_va)
+    if !r.ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if r.ret == 0u64 || n < 0i32 { return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    .Ok((r.ret, read_u16_vec(r.ret, n.to_u64())))
+}
+
+priv fn check_trans_reference(
+    mut state: IcuBState,
+    units: [u16],
+    raw: U16Span,
+    reverse: bool,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let id = trim_id_span(units, raw)
+    let (active, other) = match direct_trans_id(mut state, units, id, reverse) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !active.present { return .Ok(()) }
+    if !filter_id_valid(units, active) || (other.present && !filter_id_valid(units, other)) {
+        return .Ok(())
+    }
+    let key = direct_id_name(units, active.id, true)
+    let target_is_any = active.id.target_is_any || span_is_any_ci(mut state, units, active.id.target)
+    if reverse && !other.present && target_is_any {
+        if !IcuBHost.icu_has("utrans_openU") || !IcuBHost.icu_has("utrans_close") {
+            return .Err(U_UNSUPPORTED_ERROR)
+        }
+        let sub: Vec<u16> = []
+        push_span(mut sub, units, id)
+        let sub_va = alloc_u16_vec_nul(mut state, sub)
+        if sub_va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = sub_va
+        a[1] = i32_u64(sub.len().to_i32())
+        a[2] = 1u64
+        let (_, opened_raw, _, oe) = icu_call_err(mut state, "utrans_openU", "p,i32,i32,p,i32,p,p->p", a, 0.0, 0.0, 6u64, 0i32)
+        heap_free_ptr(mut state, sub_va)
+        if opened_raw != 0u64 || oe != U_INVALID_ID {
+            let h = match finish_opened_raw(opened_raw, oe, "utrans_close") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let r_vec = match native_trans_id_vec(mut state, h) {
+                .Ok((_, v)) => v
+                .Err(e) => {
+                    icu_close_raw("utrans_close", h)
+                    return .Err(e)
+                }
+            }
+            icu_close_raw("utrans_close", h)
+            let (ra, _) = match direct_trans_id(mut state, r_vec, U16Span { start: 0u64, end: r_vec.len() }, false) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            if ra.present { key = direct_id_name(r_vec, ra.id, true) }
+        }
+    }
+    if find_override_idx(mut state, key) is .Some(idx) {
+        if state.trans_overrides[idx].has_proto {
+            return .Err(U_UNSUPPORTED_ERROR)
+        }
+        return .Err(U_INVALID_ID)
+    }
+    .Ok(())
+}
+
+priv fn check_nested_transforms(
+    mut state: IcuBState,
+    text: [u16],
+    rules: bool,
+    reverse: bool,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let span = if rules {
+        U16Span { start: 0u64, end: text.len() }
+    } else {
+        let t0 = trim_id_span(text, U16Span { start: 0u64, end: text.len() })
+        let t1 = if span_len(t0) > 0u64 && text[t0.end - 1u64] == 59u16 {
+            U16Span { start: t0.start, end: t0.end - 1u64 }
+        } else { t0 }
+        let has_semi = for i in t1.start..t1.end {
+            if text[i] == 59u16 { break true }
+        } else { false }
+        if !has_semi { return .Ok(()) }
+        t1
+    }
+    if state.trans_overrides.is_empty() { return .Ok(()) }
+    let at = span.start
+    let depth: u64 = 0u64
+    let quoted = false
+    let start = span.start
+    let has_dir = false
+    let dir_begin: u64 = 0u64
+    let has_fn = false
+    let fn_begin: u64 = 0u64
+    while at < span.end {
+        let i = at
+        let c = text[i]
+        at += 1u64
+        if c == 0x5Cu16 && !quoted {
+            at += 1u64
+        } else if c == 0x27u16 && depth == 0u64 && rules {
+            quoted = !quoted
+        } else if quoted {
+            let _ = 0u64
+        } else if c == 0x5Bu16 {
+            depth += 1u64
+        } else if c == 0x5Du16 && depth != 0u64 {
+            depth -= 1u64
+        } else if depth != 0u64 {
+            let _ = 0u64
+        } else if c == 0x23u16 && rules {
+            while at < span.end && text[at] != 0x0Au16 { at += 1u64 }
+        } else if c == 0x3Au16 && rules && at < span.end && text[at] == 0x3Au16 {
+            at += 1u64
+            has_dir = true
+            dir_begin = at
+        } else if (c == 0x26u16 || c == 0x2206u16) && rules {
+            has_fn = true
+            fn_begin = at
+        } else if c == 0x28u16 && rules {
+            if has_fn {
+                has_fn = false
+                if check_trans_reference(mut state, text, U16Span { start: fn_begin, end: i }, false) is .Err(e) {
+                    return .Err(if e == U_INVALID_ID { U_INVALID_FUNCTION } else { e })
+                }
+            }
+        } else if c == 0x3Bu16 && rules {
+            if has_dir {
+                has_dir = false
+                if check_trans_reference(mut state, text, U16Span { start: dir_begin, end: i }, reverse) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            has_fn = false
+        } else if c == 0x3Bu16 {
+            if check_trans_reference(mut state, text, U16Span { start, end: i }, reverse) is .Err(e) {
+                return .Err(e)
+            }
+            start = at
+        }
+    }
+    if !rules && start != span.start {
+        if check_trans_reference(mut state, text, U16Span { start, end: span.end }, reverse) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Leasing, tracking, overrides, and native ID enumeration
+// ---------------------------------------------------------------------------
+
+priv fn acquire_trans_lease(mut state: IcuBState, trans: u64) -> Result<(), i32> {
+    let .Some(rec) = state.trans_live.get_cloned(trans) else { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    if rec.busy { return .Err(U_INVALID_STATE_ERROR) }
+    rec.busy = true
+    state.trans_live.insert(trans, rec)
+    .Ok(())
+}
+
+priv fn release_trans_lease(mut state: IcuBState, trans: u64) {
+    if state.trans_live.get_cloned(trans) is .Some(rec0) {
+        let rec = rec0
+        rec.busy = false
+        state.trans_live.insert(trans, rec)
+    }
+}
+
+priv fn trans_override(
+    mut state: IcuBState,
+    id: [u16],
+    reverse: bool,
+    in_err: i32,
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.trans_overrides.is_empty() { return (.Ok(0u64), in_err) }
+    let (active, other) = match direct_trans_id(mut state, id, U16Span { start: 0u64, end: id.len() }, reverse) {
+        .Ok(p) => p
+        .Err(e) => return (.Err(e), in_err)
+    }
+    if !active.present { return (.Ok(0u64), in_err) }
+    let key = direct_id_name(id, active.id, true)
+    let .Some(idx) = find_override_idx(mut state, key) else { return (.Ok(0u64), in_err) }
+    if !filter_id_valid(id, active) || (other.present && !filter_id_valid(id, other)) {
+        return (.Ok(0u64), in_err)
+    }
+    if !state.trans_overrides[idx].has_proto { return (.Err(U_INVALID_ID), in_err) }
+    let proto_va = state.trans_overrides[idx].proto_va
+    if !IcuBHost.icu_has("utrans_clone") { return (.Err(U_UNSUPPORTED_ERROR), in_err) }
+    let has_filter = span_len(active.filter) > 0u64
+    if has_filter && !IcuBHost.icu_has("utrans_setFilter") { return (.Err(U_UNSUPPORTED_ERROR), in_err) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = proto_va
+    let (_, raw, _, e1) = icu_call_err(mut state, "utrans_clone", "p,p->p", a, 0.0, 0.0, 1u64, in_err)
+    let err = e1
+    if has_filter && raw != 0u64 && !u_failure(err) {
+        let fvec: Vec<u16> = []
+        push_span(mut fvec, id, active.filter)
+        let fva = alloc_u16_vec_nul(mut state, fvec)
+        if fva == 0u64 {
+            icu_close_raw("utrans_close", raw)
+            return (.Err(U_MEMORY_ALLOCATION_ERROR), err)
+        }
+        let fa: [u64; 13] = [0u64; 13]
+        fa[0] = raw
+        fa[1] = fva
+        fa[2] = i32_u64(fvec.len().to_i32())
+        let (_, _, _, e2) = icu_call_err(mut state, "utrans_setFilter", "p,p,i32,p->v", fa, 0.0, 0.0, 3u64, err)
+        heap_free_ptr(mut state, fva)
+        err = e2
+    }
+    let alias: Vec<u16> = []
+    push_span(mut alias, id, active.filter)
+    let an = direct_id_name(id, active.id, false)
+    for i in 0u64..an.len() { alias.push(an[i]) }
+    if other.present {
+        alias.push(40u16)
+        push_span(mut alias, id, other.filter)
+        let on = direct_id_name(id, other.id, false)
+        for i in 0u64..on.len() { alias.push(on[i]) }
+        alias.push(41u16)
+    }
+    let alias_va = alloc_u16_vec_nul(mut state, alias)
+    if alias_va == 0u64 {
+        icu_close_raw("utrans_close", raw)
+        return (.Err(U_MEMORY_ALLOCATION_ERROR), err)
+    }
+    track_trans(mut state, raw, err, alias_va, alias.len(), false)
+}
+
+priv fn track_trans(
+    mut state: IcuBState,
+    raw: u64,
+    in_err: i32,
+    alias_va: u64,
+    alias_len: u64,
+    inverse: bool,
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let h = match finish_opened_raw(raw, in_err, "utrans_close") {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, alias_va)
+            return (.Err(e), in_err)
+        }
+    }
+    if inverse && !state.trans_overrides.is_empty() {
+        let id_vec = if alias_va != 0u64 {
+            read_u16_vec(alias_va, alias_len)
+        } else {
+            match native_trans_id_vec(mut state, h) {
+                .Ok((_, v)) => v
+                .Err(e) => {
+                    icu_close_raw("utrans_close", h)
+                    return (.Err(e), in_err)
+                }
+            }
+        }
+        let (cres, cerr) = trans_override(mut state, id_vec, false, in_err)
+        match cres {
+            .Ok(custom) => {
+                if custom != 0u64 {
+                    icu_close_raw("utrans_close", h)
+                    heap_free_ptr(mut state, alias_va)
+                    return (.Ok(custom), cerr)
+                }
+            }
+            .Err(e) => {
+                icu_close_raw("utrans_close", h)
+                heap_free_ptr(mut state, alias_va)
+                return (.Err(e), cerr)
+            }
+        }
+    }
+    let pid = pin_new_native(mut state, h, "utrans_close", 0u64, 0u64)
+    state.trans_live.insert(h, TransRec { busy: false, pin_id: pid, alias_va, alias_len })
+    (.Ok(h), in_err)
+}
+
+priv fn finish_inverse(
+    mut state: IcuBState,
+    raw: u64,
+    id: [u16],
+    prior_status: i32,
+    in_err: i32,
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if raw == 0u64 && in_err == U_INVALID_ID {
+        let (cres, cerr) = trans_override(mut state, id, true, prior_status)
+        match cres {
+            .Ok(custom) => {
+                if custom != 0u64 { return (.Ok(custom), cerr) }
+            }
+            .Err(e) => return (.Err(e), cerr)
+        }
+    }
+    track_trans(mut state, raw, in_err, 0u64, 0u64, true)
+}
+
+priv fn collect_native_trans_ids(mut state: IcuBState, in_err: i32) -> (Result<Vec<Vec<u16>>, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has("utrans_openIDs") || !IcuBHost.icu_has("uenum_unext") || !IcuBHost.icu_has("uenum_close") {
+        return (.Err(U_UNSUPPORTED_ERROR), in_err)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, en, _, e1) = icu_call_err(mut state, "utrans_openIDs", "p->p", a, 0.0, 0.0, 0u64, in_err)
+    if en == 0u64 {
+        return (.Err(if u_failure(e1) { e1 } else { U_MEMORY_ALLOCATION_ERROR }), e1)
+    }
+    let slot = heap_alloc_zero(mut state, 16u64)
+    if slot == 0u64 {
+        icu_close_raw("uenum_close", en)
+        return (.Err(U_MEMORY_ALLOCATION_ERROR), e1)
+    }
+    let len_va = slot
+    let err_va = slot + 8u64
+    let err = e1
+    let out: Vec<Vec<u16>> = []
+    loop {
+        wr_i32(len_va, 0i32)
+        wr_i32(err_va, err)
+        let r = icu3("uenum_unext", "p,p,p->p", en, len_va, err_va)
+        err = rd_i32(err_va)
+        if !r.ok || r.ret == 0u64 || u_failure(err) { break }
+        let n = rd_i32(len_va)
+        if n < 0i32 {
+            err = U_INTERNAL_PROGRAM_ERROR
+            break
+        }
+        out.push(read_u16_vec(r.ret, n.to_u64()))
+    }
+    heap_free_ptr(mut state, slot)
+    icu_close_raw("uenum_close", en)
+    if u_failure(err) { return (.Err(err), err) }
+    (.Ok(move out), err)
+}
+
+priv fn collect_merged_trans_ids(mut state: IcuBState, in_err: i32) -> (Result<Vec<Vec<u16>>, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let (nres, err) = collect_native_trans_ids(mut state, in_err)
+    let native_ids = match nres {
+        .Ok(v) => move v
+        .Err(e) => return (.Err(e), err)
+    }
+    let ov_n = state.trans_overrides.len()
+    let installed: Vec<bool> = Vec.with_capacity(ov_n)
+    for _ in 0u64..ov_n { installed.push(false) }
+    let out: Vec<Vec<u16>> = []
+    for i in 0u64..native_ids.len() {
+        let cur: Vec<u16> = native_ids[i].clone()
+        let keep = true
+        if find_override_idx(mut state, cur) is .Some(oi) {
+            installed[oi] = true
+            if !state.trans_overrides[oi].has_proto { keep = false }
+        }
+        if keep { out.push(move cur) }
+    }
+    for i in 0u64..ov_n {
+        if !installed[i] && state.trans_overrides[i].has_proto {
+            out.push(state.trans_overrides[i].id.clone())
+        }
+    }
+    (.Ok(move out), err)
+}
+
+// ---------------------------------------------------------------------------
+// Exported `utrans_*` entry points (16 exports)
+// ---------------------------------------------------------------------------
+
+priv fn utrans_open_u(
+    mut state: IcuBState,
+    id: u64,
+    id_length: i32,
+    direction: i32,
+    rules: u64,
+    rules_length: i32,
+    parse_error: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("utrans_openU") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if id == 0u64 || (direction != 0i32 && direction != 1i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let id_s = match stage_u16_nul_wide(mut state, id, id_length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let id_vec = read_u16_vec(id_s.va, id_s.len)
+    let rules_va: u64 = 0u64
+    let rules_n: u64 = 0u64
+    if rules == 0u64 {
+        if direction == 0i32 {
+            let (cres, cerr) = trans_override(mut state, id_vec, false, err)
+            match cres {
+                .Ok(custom) => {
+                    if custom != 0u64 {
+                        heap_free_ptr(mut state, id_s.va)
+                        write_err(status, cerr)
+                        return custom
+                    }
+                }
+                .Err(e) => {
+                    heap_free_ptr(mut state, id_s.va)
+                    write_err(status, e)
+                    return 0u64
+                }
+            }
+        }
+        if check_nested_transforms(mut state, id_vec, false, direction == 1i32) is .Err(e) {
+            heap_free_ptr(mut state, id_s.va)
+            write_err(status, e)
+            return 0u64
+        }
+    } else {
+        let rs = match stage_u16_nul_wide(mut state, rules, rules_length) {
+            .Ok(v) => v
+            .Err(e) => {
+                heap_free_ptr(mut state, id_s.va)
+                write_err(status, e)
+                return 0u64
+            }
+        }
+        let rvec = read_u16_vec(rs.va, rs.len)
+        if check_nested_transforms(mut state, rvec, true, direction == 1i32) is .Err(e) {
+            heap_free_ptr(mut state, rs.va)
+            heap_free_ptr(mut state, id_s.va)
+            write_err(status, e)
+            return 0u64
+        }
+        rules_va = rs.va
+        rules_n = rs.len
+    }
+    if !IcuBHost.icu_has("utrans_close") {
+        heap_free_ptr(mut state, rules_va)
+        heap_free_ptr(mut state, id_s.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if parse_error != 0u64 && !text_span(parse_error, UPARSE_ERROR_SIZE, 1u64, true) {
+        heap_free_ptr(mut state, rules_va)
+        heap_free_ptr(mut state, id_s.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let parse_va = if parse_error != 0u64 { stage_parse_error_preserve(mut state, parse_error) } else { 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = id_s.va
+    a[1] = i32_u64(id_s.len.to_i32())
+    a[2] = i32_u64(direction)
+    a[3] = rules_va
+    a[4] = i32_u64(rules_n.to_i32())
+    a[5] = parse_va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "utrans_openU", "p,i32,i32,p,i32,p,p->p", a, 0.0, 0.0, 6u64, err)
+    finish_parse_error_preserve(mut state, parse_error, parse_va)
+    heap_free_ptr(mut state, rules_va)
+    heap_free_ptr(mut state, id_s.va)
+    let (res, ferr) = if direction == 1i32 && rules == 0u64 {
+        finish_inverse(mut state, raw, id_vec, err, out_err)
+    } else {
+        track_trans(mut state, raw, out_err, 0u64, 0u64, false)
+    }
+    match res {
+        .Ok(h) => {
+            write_err(status, ferr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn utrans_clone(mut state: IcuBState, trans: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("utrans_clone") {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let rec = state.trans_live.get_cloned(trans) ?? TransRec.default()
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    let (_, raw, _, out_err) = icu_call_err(mut state, "utrans_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let alias_va = if rec.alias_va != 0u64 && !u_failure(out_err) && raw != 0u64 {
+        let av = read_u16_vec(rec.alias_va, rec.alias_len)
+        alloc_u16_vec_nul(mut state, av)
+    } else { 0u64 }
+    let (res, ferr) = track_trans(mut state, raw, out_err, alias_va, rec.alias_len, false)
+    release_trans_lease(mut state, trans)
+    match res {
+        .Ok(h) => {
+            write_err(status, ferr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn utrans_open_inverse(mut state: IcuBState, trans: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return 0u64
+    }
+    let rec = state.trans_live.get_cloned(trans) ?? TransRec.default()
+    if rec.alias_va != 0u64 {
+        let h = utrans_open_u(mut state, rec.alias_va, rec.alias_len.to_i32(), 1i32, 0u64, 0i32, 0u64, status)
+        release_trans_lease(mut state, trans)
+        return h
+    }
+    let id_vec = match native_trans_id_vec(mut state, trans) {
+        .Ok((_, v)) => v
+        .Err(e) => {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if check_nested_transforms(mut state, id_vec, false, true) is .Err(e) {
+        release_trans_lease(mut state, trans)
+        write_err(status, e)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("utrans_openInverse") {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    let (_, raw, _, out_err) = icu_call_err(mut state, "utrans_openInverse", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let (res, ferr) = finish_inverse(mut state, raw, id_vec, err, out_err)
+    release_trans_lease(mut state, trans)
+    match res {
+        .Ok(h) => {
+            write_err(status, ferr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn utrans_close(mut state: IcuBState, trans: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.trans_live.remove(trans) is .Some(rec) {
+        heap_free_ptr(mut state, rec.alias_va)
+        pin_release(mut state, rec.pin_id)
+    }
+}
+
+priv fn utrans_get_unicode_id(mut state: IcuBState, trans: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if acquire_trans_lease(mut state, trans) is .Err(_) { return 0u64 }
+    let rec = state.trans_live.get_cloned(trans) ?? TransRec.default()
+    let (ptr, n) = if rec.alias_va != 0u64 {
+        (rec.alias_va, rec.alias_len.to_i32())
+    } else {
+        match native_trans_id_vec(mut state, trans) {
+            .Ok((p, v)) => (p, v.len().to_i32())
+            .Err(_) => (0u64, 0i32)
+        }
+    }
+    release_trans_lease(mut state, trans)
+    if ptr == 0u64 || !check_opt_out(length, 4u64) { return 0u64 }
+    if length != 0u64 { wr_i32(length, n) }
+    ptr
+}
+
+priv fn utrans_register(mut state: IcuBState, trans: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    let rec = state.trans_live.get_cloned(trans) ?? TransRec.default()
+    let id_vec = if rec.alias_va != 0u64 {
+        read_u16_vec(rec.alias_va, rec.alias_len)
+    } else {
+        match native_trans_id_vec(mut state, trans) {
+            .Ok((_, v)) => v
+            .Err(e) => {
+                release_trans_lease(mut state, trans)
+                write_err(status, e)
+                return
+            }
+        }
+    }
+    let d = parse_direct_id(id_vec, U16Span { start: 0u64, end: id_vec.len() })
+    let key = direct_id_name(id_vec, d, true)
+    let .Some(removed) = state.trans_live.remove(trans) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    heap_free_ptr(mut state, removed.alias_va)
+    if find_override_idx(mut state, key) is .Some(idx) {
+        let old_pin = state.trans_overrides[idx].proto_pin
+        state.trans_overrides[idx].has_proto = true
+        state.trans_overrides[idx].proto_pin = removed.pin_id
+        state.trans_overrides[idx].proto_va = trans
+        pin_release(mut state, old_pin)
+    } else {
+        state.trans_overrides.push(TransOverrideRec {
+            id: move key
+            has_proto: true
+            proto_pin: removed.pin_id
+            proto_va: trans
+        })
+    }
+}
+
+priv fn utrans_unregister_id(mut state: IcuBState, id: u64, length: i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = stage_u16_nul_wide(mut state, id, length) else { return }
+    let id_vec = read_u16_vec(s.va, s.len)
+    heap_free_ptr(mut state, s.va)
+    if id_vec.is_empty() { return }
+    let d = parse_direct_id(id_vec, U16Span { start: 0u64, end: id_vec.len() })
+    let key = direct_id_name(id_vec, d, true)
+    let (nres, _) = collect_native_trans_ids(mut state, 0i32)
+    let .Ok(native_ids) = nres else { return }
+    let installed = for i in 0u64..native_ids.len() {
+        let cur: Vec<u16> = native_ids[i].clone()
+        if same_trans_id(mut state, cur, key) { break true }
+    } else { false }
+    let kept: Vec<TransOverrideRec> = []
+    while state.trans_overrides.try_pop() is .Some(entry) {
+        let eid: Vec<u16> = entry.id.clone()
+        if same_trans_id(mut state, eid, key) {
+            pin_release(mut state, entry.proto_pin)
+        } else {
+            kept.push(move entry)
+        }
+    }
+    while kept.try_pop() is .Some(entry) {
+        state.trans_overrides.push(move entry)
+    }
+    if installed {
+        state.trans_overrides.push(TransOverrideRec {
+            id: move key
+            has_proto: false
+            proto_pin: 0u64
+            proto_va: 0u64
+        })
+    }
+}
+
+priv fn utrans_count_available_ids(mut state: IcuBState) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.trans_overrides.is_empty() {
+        let r = icu0("utrans_countAvailableIDs", "->i32")
+        return if r.ok { low_i32(r.ret) } else { 0i32 }
+    }
+    let (res, _) = collect_merged_trans_ids(mut state, 0i32)
+    match res {
+        .Ok(ids) => ids.len().to_i32()
+        .Err(_) => 0i32
+    }
+}
+
+priv fn utrans_open_ids(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !state.trans_overrides.is_empty() {
+        let (res, merr) = collect_merged_trans_ids(mut state, err)
+        let ids = match res {
+            .Ok(v) => v
+            .Err(e) => {
+                write_err(status, e)
+                return 0u64
+            }
+        }
+        let n = ids.len()
+        let ptrs_va = if n == 0u64 { 0u64 } else { heap_alloc_zero(mut state, n * 8u64) }
+        if n != 0u64 && ptrs_va == 0u64 {
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        let built: u64 = 0u64
+        while built < n {
+            let sv = alloc_u16_vec_nul(mut state, ids[built])
+            if sv == 0u64 { break }
+            wr_u64(ptrs_va + built * 8u64, sv)
+            built += 1u64
+        }
+        let hr = if built < n {
+            HostU64 { available: true, err: U_MEMORY_ALLOCATION_ERROR, val: 0u64 }
+        } else {
+            IcuBHost.uenum_open_uchar_strings(ptrs_va, n.to_i32(), merr)
+        }
+        for i in 0u64..built { heap_free_ptr(mut state, rd_u64(ptrs_va + i * 8u64)) }
+        heap_free_ptr(mut state, ptrs_va)
+        if !hr.available {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        write_err(status, hr.err)
+        return hr.val
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, en, _, out_err) = icu_call_err(mut state, "utrans_openIDs", "p->p", a, 0.0, 0.0, 0u64, err)
+    let reg = register_enum(mut state, en, out_err)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn utrans_set_filter(mut state: IcuBState, trans: u64, pattern: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    if !IcuBHost.icu_has("utrans_setFilter") {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    if pattern == 0u64 {
+        let (_, _, _, out_err) = icu_call_err(mut state, "utrans_setFilter", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+        release_trans_lease(mut state, trans)
+        write_err(status, out_err)
+        return
+    }
+    let f = match stage_u16_nul_wide(mut state, pattern, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return
+        }
+    }
+    a[1] = nz_ptr(f)
+    a[2] = i32_u64(f.len.to_i32())
+    let (_, _, _, out_err) = icu_call_err(mut state, "utrans_setFilter", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, f.va)
+    release_trans_lease(mut state, trans)
+    write_err(status, out_err)
+}
+
+priv fn utrans_get_source_set(
+    mut state: IcuBState,
+    trans: u64,
+    ignore_filter: i8,
+    fill_in: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return fill_in }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return fill_in
+    }
+    if !IcuBHost.icu_has("utrans_getSourceSet") {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return fill_in
+    }
+    if fill_in != 0u64 {
+        if check_mutable_uset(fill_in) is .Err(e) {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return fill_in
+        }
+    }
+    let native = match open_empty_native_uset() {
+        .Ok(v) => v
+        .Err(e) => {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return fill_in
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    a[1] = i8_u64(ignore_filter)
+    a[2] = native
+    let (_, ret, _, out_err) = icu_call_err(mut state, "utrans_getSourceSet", "p,i8,p,p->p", a, 0.0, 0.0, 3u64, err)
+    release_trans_lease(mut state, trans)
+    if u_failure(out_err) {
+        icu_close_raw("uset_close", native)
+        write_err(status, out_err)
+        return fill_in
+    }
+    if ret != native {
+        icu_close_raw("uset_close", native)
+        write_err(status, U_INTERNAL_PROGRAM_ERROR)
+        return fill_in
+    }
+    let res = fill_uset_from_native(fill_in, true, native)
+    icu_close_raw("uset_close", native)
+    match res {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            fill_in
+        }
+    }
+}
+
+priv fn utrans_to_rules(mut state: IcuBState, trans: u64, escape: i8, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("utrans_toRules") {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if cap < 0i32 {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let dst_s = match stage_buf(mut state, dest, cap.to_u64(), 2u64, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    a[1] = i8_u64(escape)
+    a[2] = dst_s.host
+    a[3] = i32_u64(cap)
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "utrans_toRules", "p,i8,p,i32,p->i32", a, 0.0, 0.0, 4u64, err)
+    release_trans_lease(mut state, trans)
+    if stage_finish(mut state, dst_s) is .Err(e) {
+        write_err(status, e)
+        return 0i32
+    }
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn utrans_transform_uchars_common(
+    mut state: IcuBState,
+    trans: u64,
+    text: u64,
+    length: u64,
+    cap: i32,
+    start: i32,
+    limit_or_pos: u64,
+    status: u64,
+    incremental: bool,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    let extra_sz = if incremental { UTRANS_POS_SIZE } else { 4u64 }
+    if text == 0u64 || cap < 0i32 || !text_span(limit_or_pos, extra_sz, 1u64, true) {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let n = if length == 0u64 {
+        -1i32
+    } else {
+        if !text_span(length, 4u64, 1u64, true) {
+            release_trans_lease(mut state, trans)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return
+        }
+        rd_i32(length)
+    }
+    if n < 0i32 {
+        match checked_terminated_len(text, cap.to_u64(), 2u64) {
+            .Ok(t) => {
+                if t >= cap.to_u64() {
+                    release_trans_lease(mut state, trans)
+                    write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+                    return
+                }
+                n = t.to_i32()
+            }
+            .Err(e) => {
+                release_trans_lease(mut state, trans)
+                write_err(status, e)
+                return
+            }
+        }
+    }
+    if n > cap {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let sym = if incremental { "utrans_transIncrementalUChars" } else { "utrans_transUChars" }
+    if !IcuBHost.icu_has(sym) {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let buf_s = match stage_buf(mut state, text, cap.to_u64(), 2u64, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            release_trans_lease(mut state, trans)
+            write_err(status, e)
+            return
+        }
+    }
+    let scratch = heap_alloc_zero(mut state, 24u64)
+    if scratch == 0u64 {
+        let _ = stage_finish(mut state, buf_s)
+        release_trans_lease(mut state, trans)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return
+    }
+    let len_va = scratch
+    let extra_va = scratch + 8u64
+    wr_i32(len_va, n)
+    mem_copy(extra_va, limit_or_pos, extra_sz)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = trans
+    a[1] = buf_s.host
+    a[2] = len_va
+    a[3] = i32_u64(cap)
+    let out_err = if incremental {
+        a[4] = extra_va
+        let (_, _, _, e) = icu_call_err(mut state, sym, "p,p,p,i32,p,p->v", a, 0.0, 0.0, 5u64, err)
+        e
+    } else {
+        a[4] = i32_u64(start)
+        a[5] = extra_va
+        let (_, _, _, e) = icu_call_err(mut state, sym, "p,p,p,i32,i32,p,p->v", a, 0.0, 0.0, 6u64, err)
+        e
+    }
+    mem_copy(limit_or_pos, extra_va, extra_sz)
+    let out_n = rd_i32(len_va)
+    heap_free_ptr(mut state, scratch)
+    release_trans_lease(mut state, trans)
+    if stage_finish(mut state, buf_s) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    if length != 0u64 { wr_i32(length, out_n) }
+    write_err(status, out_err)
+}
+
+priv fn utrans_trans_uchars(mut state: IcuBState, trans: u64, text: u64, length: u64, cap: i32, start: i32, limit: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utrans_transform_uchars_common(mut state, trans, text, length, cap, start, limit, status, false)
+}
+
+priv fn utrans_trans_incremental_uchars(mut state: IcuBState, trans: u64, text: u64, length: u64, cap: i32, pos: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utrans_transform_uchars_common(mut state, trans, text, length, cap, 0i32, pos, status, true)
+}
+
+priv fn utrans_replaceable_common(
+    mut state: IcuBState,
+    trans: u64,
+    rep: u64,
+    callbacks: u64,
+    start: i32,
+    limit_or_pos: u64,
+    status: u64,
+    incremental: bool,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if acquire_trans_lease(mut state, trans) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    let extra_sz = if incremental { UTRANS_POS_SIZE } else { 4u64 }
+    if rep == 0u64 || !text_span(callbacks, UREP_CBS_SIZE, 1u64, false) || !text_span(limit_or_pos, extra_sz, 1u64, true) {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let cbs: [u64; 6] = [0u64; 6]
+    for i in 0u64..6u64 {
+        let addr = rd_u64(callbacks + i * 8u64)
+        if !IcuBHost.is_valid_callback(addr) {
+            release_trans_lease(mut state, trans)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return
+        }
+        cbs[i] = addr
+    }
+    let sym = if incremental { "utrans_transIncremental" } else { "utrans_trans" }
+    if !IcuBHost.icu_has(sym) {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let extra_va = heap_alloc_zero(mut state, extra_sz)
+    if extra_va == 0u64 {
+        release_trans_lease(mut state, trans)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return
+    }
+    mem_copy(extra_va, limit_or_pos, extra_sz)
+    let hr = IcuBHost.utrans_trans_replaceable(incremental, trans, rep, cbs, start, extra_va, err)
+    release_trans_lease(mut state, trans)
+    if !hr.available {
+        heap_free_ptr(mut state, extra_va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if !text_span(limit_or_pos, extra_sz, 1u64, true) {
+        heap_free_ptr(mut state, extra_va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    mem_copy(limit_or_pos, extra_va, extra_sz)
+    heap_free_ptr(mut state, extra_va)
+    write_err(status, hr.err)
+}
+
+priv fn utrans_trans(mut state: IcuBState, trans: u64, rep: u64, callbacks: u64, start: i32, limit: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utrans_replaceable_common(mut state, trans, rep, callbacks, start, limit, status, false)
+}
+
+priv fn utrans_trans_incremental(mut state: IcuBState, trans: u64, rep: u64, callbacks: u64, pos: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utrans_replaceable_common(mut state, trans, rep, callbacks, 0i32, pos, status, true)
+}

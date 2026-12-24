@@ -1,0 +1,1402 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/regex.rs (part 2/2).
+// Windows signatures and exports checked against Wine 12.0-rc2
+// dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). URegularExpression ABI
+// checked against libs/icui18n/uregex.cpp. © 1996–2016 IBM and others,
+// © 2016 and later Unicode, Inc. and others. See NOTICE.txt.
+
+/// Regular expression matchers (`uregex_*`, all `61` exports).
+namespace win32_icu_b
+
+priv fn matcher_add(mut state: IcuBState, p: u64, err: i32) -> Result<u64, i32> needs { IcuBHost } {
+    if p == 0u64 {
+        return .Err(if u_failure(err) { err } else { U_MEMORY_ALLOCATION_ERROR })
+    }
+    if u_failure(err) {
+        icu_close_raw("uregex_close", p)
+        return .Err(err)
+    }
+    let key = alloc_local_handle(mut state)
+    state.regex_matchers.insert(key, MatcherRec { host_va: p })
+    .Ok(key)
+}
+
+priv fn matcher_take(mut state: IcuBState, re: u64) -> Result<MatcherRec, i32> {
+    let .Some(m) = state.regex_matchers.get_cloned(re) else { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    if m.busy { return .Err(U_INVALID_STATE_ERROR) }
+    let busy = m.clone()
+    busy.busy = true
+    state.regex_matchers.insert(re, move busy)
+    .Ok(move m)
+}
+
+priv fn matcher_drop(mut state: IcuBState, m: MatcherRec) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if m.pattern_view != 0u64 {
+        if state.utext_slots.remove(m.pattern_view) is .Some(ps) {
+            pin_release(mut state, ps.host_pin)
+            pin_release(mut state, ps.backing_pin)
+            heap_free_ptr(mut state, ps.extra_va)
+            if ps.owned_alloc { heap_free_ptr(mut state, m.pattern_view) }
+        }
+    }
+    icu_close_raw("uregex_close", m.host_va)
+    pin_release(mut state, m.subject_pin)
+    pin_release(mut state, m.cached_text_pin)
+}
+
+priv fn matcher_put_back(mut state: IcuBState, re: u64, m_in: MatcherRec) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let m = m_in.clone()
+    m.busy = false
+    if state.regex_matchers.contains(re) {
+        state.regex_matchers.insert(re, move m)
+    } else {
+        matcher_drop(mut state, m)
+    }
+}
+
+priv fn uregex_open(mut state: IcuBState, pattern: u64, length: i32, flags: u32, detail: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uregex_open") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let data = match stage_terminated_u16(mut state, pattern, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(detail, UPARSE_ERROR_SIZE) {
+        heap_free_ptr(mut state, data.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let pe_va = stage_parse_error_sentinel(mut state, detail)
+    if detail != 0u64 && pe_va == 0u64 {
+        heap_free_ptr(mut state, data.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = data.va
+    a[1] = i32_u64(length)
+    a[2] = flags.to_u64()
+    a[3] = pe_va
+    let (_, ptr, _, nerr) = icu_call_err(mut state, "uregex_open", "p,i32,u32,p,p->p", a, 0.0, 0.0, 4u64, err)
+    finish_parse_error_sentinel(mut state, detail, pe_va)
+    heap_free_ptr(mut state, data.va)
+    match matcher_add(mut state, ptr, nerr) {
+        .Ok(h) => {
+            write_err(status, nerr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uregex_open_c(mut state: IcuBState, pattern: u64, flags: u32, detail: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uregex_openC") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let data = match stage_terminated_u8(mut state, pattern, -1i32) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(detail, UPARSE_ERROR_SIZE) {
+        heap_free_ptr(mut state, data.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let pe_va = stage_parse_error_sentinel(mut state, detail)
+    if detail != 0u64 && pe_va == 0u64 {
+        heap_free_ptr(mut state, data.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = data.va
+    a[1] = flags.to_u64()
+    a[2] = pe_va
+    let (_, ptr, _, nerr) = icu_call_err(mut state, "uregex_openC", "p,u32,p,p->p", a, 0.0, 0.0, 3u64, err)
+    finish_parse_error_sentinel(mut state, detail, pe_va)
+    heap_free_ptr(mut state, data.va)
+    match matcher_add(mut state, ptr, nerr) {
+        .Ok(h) => {
+            write_err(status, nerr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uregex_open_utext(mut state: IcuBState, pattern: u64, flags: u32, detail: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uregex_openUText") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let t = match utext_take_native(mut state, pattern) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(detail, UPARSE_ERROR_SIZE) {
+        let _ = utext_put_back(mut state, pattern, t).is_ok()
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let pe_va = stage_parse_error_sentinel(mut state, detail)
+    if detail != 0u64 && pe_va == 0u64 {
+        let _ = utext_put_back(mut state, pattern, t).is_ok()
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = t.host_va
+    a[1] = flags.to_u64()
+    a[2] = pe_va
+    let (_, ptr, _, nerr) = icu_call_err(mut state, "uregex_openUText", "p,u32,p,p->p", a, 0.0, 0.0, 3u64, err)
+    finish_parse_error_sentinel(mut state, detail, pe_va)
+    if utext_put_back(mut state, pattern, t) is .Err(re) {
+        if ptr != 0u64 { icu_close_raw("uregex_close", ptr) }
+        write_err(status, re)
+        return 0u64
+    }
+    match matcher_add(mut state, ptr, nerr) {
+        .Ok(h) => {
+            write_err(status, nerr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uregex_close(mut state: IcuBState, re: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Some(m) = state.regex_matchers.remove(re) else { return }
+    if !m.busy { matcher_drop(mut state, m) }
+}
+
+priv fn uregex_clone(mut state: IcuBState, re: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (_, ptr, _, nerr) = icu_call_err(mut state, "uregex_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    matcher_put_back(mut state, re, m)
+    match matcher_add(mut state, ptr, nerr) {
+        .Ok(h) => {
+            write_err(status, nerr)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uregex_pattern(mut state: IcuBState, re: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(length, 4u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (ok, ptr, nerr) = icu_borrowed_str_err(mut state, "uregex_pattern", "p,p,p->p", a, 1u64, 2u64, length, err, false)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    if ok { ptr } else { 0u64 }
+}
+
+priv fn uregex_pattern_utext(mut state: IcuBState, re: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if m.pattern_view != 0u64 {
+        let pv = m.pattern_view
+        matcher_put_back(mut state, re, m)
+        write_err(status, err)
+        return pv
+    }
+    if !IcuBHost.icu_has("uregex_patternUText") || !IcuBHost.icu_has("utext_clone") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (_, pat, _, nerr) = icu_call_err(mut state, "uregex_patternUText", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    if u_failure(nerr) || pat == 0u64 {
+        matcher_put_back(mut state, re, m)
+        write_err(status, nerr)
+        return 0u64
+    }
+    let ac: [u64; 13] = [0u64; 13]
+    ac[1] = pat
+    ac[2] = 1u64
+    ac[3] = 1u64
+    let (_, own, _, cerr) = icu_call_err(mut state, "utext_clone", "p,p,i8,i8,p->p", ac, 0.0, 0.0, 4u64, nerr)
+    match utext_make_provider(mut state, own, 0u64, cerr) {
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            0u64
+        }
+        .Ok((hp, hva, bp)) => {
+            let slot = TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp, borrowed: true }
+            match utext_install_slot(mut state, 0u64, slot) {
+                .Ok(view) => {
+                    m.pattern_view = view
+                    matcher_put_back(mut state, re, m)
+                    write_err(status, cerr)
+                    view
+                }
+                .Err(e) => {
+                    matcher_put_back(mut state, re, m)
+                    write_err(status, e)
+                    0u64
+                }
+            }
+        }
+    }
+}
+
+priv fn uregex_set_text(mut state: IcuBState, re: u64, text: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !IcuBHost.icu_has("uregex_setText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let data = match stage_terminated_u16(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = data.va
+    a[2] = i32_u64(length)
+    let (_, _, _, nerr) = icu_call_err(mut state, "uregex_setText", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+    if !u_failure(nerr) {
+        let dp = pin_new_heap(mut state, data.va, (data.len + 1u64) * 2u64)
+        let bp = pin_new(mut state, 0u64, "", true, text, true, dp, 0u64, 0u64)
+        let old_sub = m.subject_pin
+        let old_cac = m.cached_text_pin
+        m.subject_pin = bp
+        m.has_original_text = true
+        m.original_text = text
+        m.cached_text_pin = pin_retain(mut state, bp)
+        pin_release(mut state, old_sub)
+        pin_release(mut state, old_cac)
+    } else {
+        heap_free_ptr(mut state, data.va)
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+}
+
+priv fn uregex_get_text(mut state: IcuBState, re: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(length, 4u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (ok, text, nerr) = icu_borrowed_str_err(mut state, "uregex_getText", "p,p,p->p", a, 1u64, 2u64, length, err, false)
+    let out = 0u64
+    if ok && !u_failure(nerr) {
+        if m.cached_text_pin == 0u64 && m.subject_pin != 0u64 {
+            m.cached_text_pin = pin_retain(mut state, m.subject_pin)
+        }
+        out = if m.has_original_text { m.original_text } else { text }
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    out
+}
+
+priv fn regex_set_subject(mut state: IcuBState, re: u64, ut: u64, status: u64, sym: str, refresh: bool) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !IcuBHost.icu_has(sym) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let t = match utext_take_native(mut state, ut) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = t.host_va
+    let (_, _, _, nerr0) = icu_call_err(mut state, sym, "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+    if !u_failure(nerr0) {
+        let old_sub = m.subject_pin
+        m.subject_pin = pin_retain(mut state, t.backing_pin)
+        m.has_original_text = false
+        m.original_text = 0u64
+        pin_release(mut state, old_sub)
+        if !refresh {
+            let old_cac = m.cached_text_pin
+            m.cached_text_pin = 0u64
+            pin_release(mut state, old_cac)
+        }
+    }
+    let nerr = match utext_put_back(mut state, ut, t) {
+        .Ok(()) => nerr0
+        .Err(re_err) => re_err
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+}
+
+priv fn uregex_set_utext(mut state: IcuBState, re: u64, ut: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_set_subject(mut state, re, ut, status, "uregex_setUText", false)
+}
+
+priv fn uregex_refresh_utext(mut state: IcuBState, re: u64, ut: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_set_subject(mut state, re, ut, status, "uregex_refreshUText", true)
+}
+
+// Generic simple matcher op helpers (covering 29 simple `uregex_*` exports).
+priv fn re_op0(mut state: IcuBState, re: u64, status: u64, sym: str, sig: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, sym, sig, a, 0.0, 0.0, 1u64, err)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn re_op1(mut state: IcuBState, re: u64, a1: u64, status: u64, sym: str, sig: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = a1
+    let (ok, ret, _, nerr) = icu_call_err(mut state, sym, sig, a, 0.0, 0.0, 2u64, err)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn re_op2(mut state: IcuBState, re: u64, a1: u64, a2: u64, status: u64, sym: str, sig: str) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = a1
+    a[2] = a2
+    let (_, _, _, nerr) = icu_call_err(mut state, sym, sig, a, 0.0, 0.0, 3u64, err)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+}
+
+priv fn uregex_set_region_and_start(mut state: IcuBState, re: u64, start: i64, limit: i64, index: i64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = i64_u64(start)
+    a[2] = i64_u64(limit)
+    a[3] = i64_u64(index)
+    let (_, _, _, nerr) = icu_call_err(mut state, "uregex_setRegionAndStart", "p,i64,i64,i64,p->v", a, 0.0, 0.0, 4u64, err)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+}
+
+priv fn uregex_flags(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_flags", "p,p->i32")) }
+priv fn uregex_matches(mut state: IcuBState, re: u64, st: i32, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i32_u64(st), s, "uregex_matches", "p,i32,p->i8")) }
+priv fn uregex_matches64(mut state: IcuBState, re: u64, st: i64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i64_u64(st), s, "uregex_matches64", "p,i64,p->i8")) }
+priv fn uregex_looking_at(mut state: IcuBState, re: u64, st: i32, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i32_u64(st), s, "uregex_lookingAt", "p,i32,p->i8")) }
+priv fn uregex_looking_at64(mut state: IcuBState, re: u64, st: i64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i64_u64(st), s, "uregex_lookingAt64", "p,i64,p->i8")) }
+priv fn uregex_find(mut state: IcuBState, re: u64, st: i32, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i32_u64(st), s, "uregex_find", "p,i32,p->i8")) }
+priv fn uregex_find64(mut state: IcuBState, re: u64, st: i64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op1(mut state, re, i64_u64(st), s, "uregex_find64", "p,i64,p->i8")) }
+priv fn uregex_find_next(mut state: IcuBState, re: u64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op0(mut state, re, s, "uregex_findNext", "p,p->i8")) }
+priv fn uregex_group_count(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_groupCount", "p,p->i32")) }
+priv fn uregex_start(mut state: IcuBState, re: u64, g: i32, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op1(mut state, re, i32_u64(g), s, "uregex_start", "p,i32,p->i32")) }
+priv fn uregex_start64(mut state: IcuBState, re: u64, g: i32, s: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i64(re_op1(mut state, re, i32_u64(g), s, "uregex_start64", "p,i32,p->i64")) }
+priv fn uregex_end(mut state: IcuBState, re: u64, g: i32, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op1(mut state, re, i32_u64(g), s, "uregex_end", "p,i32,p->i32")) }
+priv fn uregex_end64(mut state: IcuBState, re: u64, g: i32, s: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i64(re_op1(mut state, re, i32_u64(g), s, "uregex_end64", "p,i32,p->i64")) }
+priv fn uregex_reset(mut state: IcuBState, re: u64, idx: i32, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i32_u64(idx), s, "uregex_reset", "p,i32,p->v") }
+priv fn uregex_reset64(mut state: IcuBState, re: u64, idx: i64, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i64_u64(idx), s, "uregex_reset64", "p,i64,p->v") }
+priv fn uregex_set_region(mut state: IcuBState, re: u64, st: i32, lm: i32, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { re_op2(mut state, re, i32_u64(st), i32_u64(lm), s, "uregex_setRegion", "p,i32,i32,p->v") }
+priv fn uregex_set_region64(mut state: IcuBState, re: u64, st: i64, lm: i64, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { re_op2(mut state, re, i64_u64(st), i64_u64(lm), s, "uregex_setRegion64", "p,i64,i64,p->v") }
+priv fn uregex_region_start(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_regionStart", "p,p->i32")) }
+priv fn uregex_region_end(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_regionEnd", "p,p->i32")) }
+priv fn uregex_region_start64(mut state: IcuBState, re: u64, s: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i64(re_op0(mut state, re, s, "uregex_regionStart64", "p,p->i64")) }
+priv fn uregex_region_end64(mut state: IcuBState, re: u64, s: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i64(re_op0(mut state, re, s, "uregex_regionEnd64", "p,p->i64")) }
+priv fn uregex_has_transparent_bounds(mut state: IcuBState, re: u64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op0(mut state, re, s, "uregex_hasTransparentBounds", "p,p->i8")) }
+priv fn uregex_has_anchoring_bounds(mut state: IcuBState, re: u64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op0(mut state, re, s, "uregex_hasAnchoringBounds", "p,p->i8")) }
+priv fn uregex_use_transparent_bounds(mut state: IcuBState, re: u64, v: i8, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i8_u64(v), s, "uregex_useTransparentBounds", "p,i8,p->v") }
+priv fn uregex_use_anchoring_bounds(mut state: IcuBState, re: u64, v: i8, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i8_u64(v), s, "uregex_useAnchoringBounds", "p,i8,p->v") }
+priv fn uregex_hit_end(mut state: IcuBState, re: u64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op0(mut state, re, s, "uregex_hitEnd", "p,p->i8")) }
+priv fn uregex_require_end(mut state: IcuBState, re: u64, s: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i8(re_op0(mut state, re, s, "uregex_requireEnd", "p,p->i8")) }
+priv fn uregex_set_time_limit(mut state: IcuBState, re: u64, lm: i32, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i32_u64(lm), s, "uregex_setTimeLimit", "p,i32,p->v") }
+priv fn uregex_get_time_limit(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_getTimeLimit", "p,p->i32")) }
+priv fn uregex_set_stack_limit(mut state: IcuBState, re: u64, lm: i32, s: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } { let _ = re_op1(mut state, re, i32_u64(lm), s, "uregex_setStackLimit", "p,i32,p->v") }
+priv fn uregex_get_stack_limit(mut state: IcuBState, re: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } { low_i32(re_op0(mut state, re, s, "uregex_getStackLimit", "p,p->i32")) }
+
+priv fn uregex_group_number_from_cname(mut state: IcuBState, re: u64, name: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has("uregex_groupNumberFromCName") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let data = match stage_terminated_u8(mut state, name, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = data.va
+    a[2] = i32_u64(length)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "uregex_groupNumberFromCName", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, data.va)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uregex_group_number_from_name(mut state: IcuBState, re: u64, name: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has("uregex_groupNumberFromName") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let data = match stage_terminated_u16(mut state, name, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = data.va
+    a[2] = i32_u64(length)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "uregex_groupNumberFromName", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, data.va)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uregex_group(mut state: IcuBState, re: u64, group: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = i32_u64(group)
+    let (n, nerr) = regex_wide_once(mut state, "uregex_group", "p,i32,p,i32,p->i32", a, 2u64, 3u64, 4u64, dest, capacity, err)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    n
+}
+
+priv fn regex_replace_u16(mut state: IcuBState, re: u64, replacement: u64, length: i32, dest: u64, capacity: i32, status: u64, sym: str) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has(sym) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let data = match stage_terminated_u16(mut state, replacement, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = data.va
+    a[2] = i32_u64(length)
+    let (n, nerr) = regex_wide_once(mut state, sym, "p,p,i32,p,i32,p->i32", a, 3u64, 4u64, 5u64, dest, capacity, err)
+    heap_free_ptr(mut state, data.va)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    n
+}
+
+priv fn uregex_replace_all(mut state: IcuBState, re: u64, replacement: u64, length: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_replace_u16(mut state, re, replacement, length, dest, capacity, status, "uregex_replaceAll")
+}
+
+priv fn uregex_replace_first(mut state: IcuBState, re: u64, replacement: u64, length: i32, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_replace_u16(mut state, re, replacement, length, dest, capacity, status, "uregex_replaceFirst")
+}
+
+priv fn regex_append_u16(mut state: IcuBState, re: u64, has_rep: bool, replacement: u64, length: i32, dest: u64, capacity: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !text_span(status, 1u64, 4u64, true) { return 0i32 }
+    let err = read_err(status)
+    if u_failure(err) && err != U_BUFFER_OVERFLOW_ERROR { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, 1i32, 8u64) || !check_output(capacity, 1i32, 4u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let start = rd_u64(dest)
+    let cap = rd_i32(capacity)
+    if !check_output(start, cap, 2u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let sym = if has_rep { "uregex_appendReplacement" } else { "uregex_appendTail" }
+    if !IcuBHost.icu_has(sym) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let rep_va = 0u64
+    if has_rep {
+        match stage_terminated_u16(mut state, replacement, length) {
+            .Ok(v) => rep_va = v.va
+            .Err(e) => {
+                matcher_put_back(mut state, re, m)
+                write_err(status, e)
+                return 0i32
+            }
+        }
+    }
+    let cap_u = cap.to_u64()
+    let out_va = if cap_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cap_u * 2u64) }
+    let sc = heap_alloc_zero(mut state, 16u64)
+    if (cap_u != 0u64 && out_va == 0u64) || sc == 0u64 {
+        heap_free_ptr(mut state, sc)
+        heap_free_ptr(mut state, out_va)
+        heap_free_ptr(mut state, rep_va)
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    wr_u64(sc, out_va)
+    wr_i32(sc + 8u64, cap)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    let (ok, ret, _, nerr0) = if has_rep {
+        a[1] = rep_va
+        a[2] = i32_u64(length)
+        a[3] = sc
+        a[4] = sc + 8u64
+        icu_call_err(mut state, sym, "p,p,i32,p,p,p->i32", a, 0.0, 0.0, 5u64, err)
+    } else {
+        a[1] = sc
+        a[2] = sc + 8u64
+        icu_call_err(mut state, sym, "p,p,p,p->i32", a, 0.0, 0.0, 3u64, err)
+    }
+    let n = if ok { low_i32(ret) } else { 0i32 }
+    let available = rd_i32(sc + 8u64)
+    let nerr = nerr0
+    if ok && n >= 0i32 && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+        if !check_output(start, cap, 2u64) {
+            nerr = U_ILLEGAL_ARGUMENT_ERROR
+            n = 0i32
+        } else {
+            copy_host_u16_to_guest(start, cap, out_va, cap_u, n)
+        }
+    }
+    if ok && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+        if available < 0i32 || available > cap {
+            nerr = U_INTERNAL_PROGRAM_ERROR
+            n = 0i32
+        } else if !check_output(dest, 1i32, 8u64) || !check_output(capacity, 1i32, 4u64) {
+            nerr = U_ILLEGAL_ARGUMENT_ERROR
+            n = 0i32
+        } else {
+            wr_u64(dest, wrap_add_u64(start, (cap - available).to_u64() * 2u64))
+            wr_i32(capacity, available)
+        }
+    }
+    heap_free_ptr(mut state, sc)
+    heap_free_ptr(mut state, out_va)
+    heap_free_ptr(mut state, rep_va)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    n
+}
+
+priv fn uregex_append_replacement(mut state: IcuBState, re: u64, replacement: u64, length: i32, dest: u64, capacity: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_append_u16(mut state, re, true, replacement, length, dest, capacity, status)
+}
+
+priv fn uregex_append_tail(mut state: IcuBState, re: u64, dest: u64, capacity: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_append_u16(mut state, re, false, 0u64, 0i32, dest, capacity, status)
+}
+
+priv fn uregex_split(mut state: IcuBState, re: u64, dest: u64, capacity: i32, required: u64, fields: u64, field_count: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if field_count <= 0i32
+        || !check_output(dest, capacity, 2u64)
+        || !check_output(fields, field_count, 8u64)
+        || !check_opt_out(required, 4u64)
+    {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("uregex_split") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let cap_u = capacity.to_u64()
+    let fc_u = field_count.to_u64()
+    let base = if cap_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cap_u * 2u64) }
+    let ptrs = heap_alloc_zero(mut state, fc_u * 8u64)
+    let need_va = stage_i32_slot(mut state, 0i32)
+    if (cap_u != 0u64 && base == 0u64) || ptrs == 0u64 || need_va == 0u64 {
+        heap_free_ptr(mut state, need_va)
+        heap_free_ptr(mut state, ptrs)
+        heap_free_ptr(mut state, base)
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = base
+    a[2] = i32_u64(capacity)
+    a[3] = need_va
+    a[4] = ptrs
+    a[5] = i32_u64(field_count)
+    let (ok, ret, _, nerr0) = icu_call_err(mut state, "uregex_split", "p,p,i32,p,p,i32,p->i32", a, 0.0, 0.0, 6u64, err)
+    let n = if ok { low_i32(ret) } else { 0i32 }
+    let nerr = nerr0
+    let needed = rd_i32(need_va)
+    if ok && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+        if !check_output(dest, capacity, 2u64) || !check_output(fields, field_count, 8u64) || !check_opt_out(required, 4u64) {
+            nerr = U_ILLEGAL_ARGUMENT_ERROR
+            n = 0i32
+        } else {
+            if required != 0u64 { wr_i32(required, needed) }
+            let nw = if needed < 0i32 { 0u64 } else if needed.to_u64() < cap_u { needed.to_u64() } else { cap_u }
+            mem_copy(dest, base, nw * 2u64)
+            let buf_bytes = cap_u * 2u64
+            for i in 0u64..fc_u {
+                let p = rd_u64(ptrs + i * 8u64)
+                let off = wrap_sub_u64(p, base)
+                let tr = if p != 0u64 && off < buf_bytes && (off % 2u64) == 0u64 {
+                    wrap_add_u64(dest, off)
+                } else {
+                    0u64
+                }
+                wr_u64(fields + i * 8u64, tr)
+            }
+        }
+    }
+    heap_free_ptr(mut state, need_va)
+    heap_free_ptr(mut state, ptrs)
+    heap_free_ptr(mut state, base)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    n
+}
+
+priv fn uregex_get_utext(mut state: IcuBState, re: u64, dest: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let prior = utext_prior_dest(dest, status)
+    let err = read_err(status)
+    if u_failure(err) { return prior }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("uregex_getUText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let out = 0u64
+    let nerr = err
+    if dest == 0u64 {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = m.host_va
+        let (_, ptr, _, cerr) = icu_call_err(mut state, "uregex_getUText", "p,p,p->p", a, 0.0, 0.0, 2u64, err)
+        let bp_arg = pin_retain(mut state, m.subject_pin)
+        match utext_make_provider(mut state, ptr, bp_arg, cerr) {
+            .Ok((hp, hva, bp)) => {
+                match utext_install_slot(mut state, 0u64, TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }) {
+                    .Ok(v) => {
+                        out = v
+                        nerr = cerr
+                    }
+                    .Err(e) => nerr = e
+                }
+            }
+            .Err(e) => nerr = e
+        }
+    } else {
+        match utext_take_native(mut state, dest) {
+            .Err(e) => nerr = e
+            .Ok(t) => {
+                match utext_ensure_writable(state, t.host_va, t.backing_pin) {
+                    .Err(we) => {
+                        nerr = we
+                        out = dest
+                    }
+                    .Ok(()) => {
+                        let a: [u64; 13] = [0u64; 13]
+                        a[0] = m.host_va
+                        a[1] = t.host_va
+                        let (_, ptr, _, cerr) = icu_call_err(mut state, "uregex_getUText", "p,p,p->p", a, 0.0, 0.0, 2u64, err)
+                        nerr = cerr
+                        if ptr == t.host_va {
+                            out = dest
+                        } else if ptr == 0u64 {
+                            out = 0u64
+                        } else {
+                            nerr = U_INTERNAL_PROGRAM_ERROR
+                        }
+                    }
+                }
+                if utext_put_back(mut state, dest, t) is .Err(pe) {
+                    nerr = pe
+                    out = 0u64
+                }
+            }
+        }
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    out
+}
+
+priv fn uregex_group_utext(mut state: IcuBState, re: u64, group: i32, dest: u64, group_length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let prior = utext_prior_dest(dest, status)
+    let err = read_err(status)
+    if u_failure(err) { return prior }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(group_length, 8u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("uregex_groupUText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let glen_va = heap_alloc_zero(mut state, 8u64)
+    if glen_va == 0u64 {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    wr_u64(glen_va, I64_MIN_BITS)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = m.host_va
+    a[1] = i32_u64(group)
+    a[3] = glen_va
+    let (_, ptr, _, nerr) = icu_call_err(mut state, "uregex_groupUText", "p,i32,p,p,p->p", a, 0.0, 0.0, 4u64, err)
+    let n_bits = rd_u64(glen_va)
+    heap_free_ptr(mut state, glen_va)
+    if n_bits != I64_MIN_BITS && group_length != 0u64 {
+        wr_u64(group_length, n_bits)
+    }
+    let out = 0u64
+    let ferr = nerr
+    if u_failure(nerr) {
+        if ptr == 0u64 {
+            out = dest
+        } else if dest != 0u64 {
+            icu_close_raw("utext_close", ptr)
+            out = dest
+        } else {
+            match utext_make_provider(mut state, ptr, 0u64, U_ZERO_ERROR) {
+                .Ok((hp, hva, bp)) => {
+                    match utext_install_slot(mut state, 0u64, TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }) {
+                        .Ok(v) => out = v
+                        .Err(e) => ferr = e
+                    }
+                }
+                .Err(e) => ferr = e
+            }
+        }
+    } else {
+        let bp_arg = pin_retain(mut state, m.subject_pin)
+        match utext_make_provider(mut state, ptr, bp_arg, nerr) {
+            .Ok((hp, hva, bp)) => {
+                let (rv, serr, ok) = utext_setup_result(dest, utext_install_slot(mut state, dest, TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }))
+                out = rv
+                if !ok { ferr = serr }
+            }
+            .Err(e) => ferr = e
+        }
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, ferr)
+    out
+}
+
+priv fn regex_replace_utext(mut state: IcuBState, re: u64, replacement: u64, dest: u64, status: u64, sym: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has(sym) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let rep = match utext_take_native(mut state, replacement) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let out = 0u64
+    let nerr = err
+    if dest == 0u64 {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = m.host_va
+        a[1] = rep.host_va
+        let (_, ptr, _, cerr) = icu_call_err(mut state, sym, "p,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+        match utext_make_provider(mut state, ptr, 0u64, cerr) {
+            .Ok((hp, hva, bp)) => {
+                match utext_install_slot(mut state, 0u64, TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }) {
+                    .Ok(v) => {
+                        out = v
+                        nerr = cerr
+                    }
+                    .Err(e) => nerr = e
+                }
+            }
+            .Err(e) => nerr = e
+        }
+    } else {
+        match utext_take_native(mut state, dest) {
+            .Err(e) => nerr = e
+            .Ok(t) => {
+                match utext_ensure_writable(state, t.host_va, t.backing_pin) {
+                    .Err(we) => {
+                        nerr = we
+                        out = dest
+                    }
+                    .Ok(()) => {
+                        let a: [u64; 13] = [0u64; 13]
+                        a[0] = m.host_va
+                        a[1] = rep.host_va
+                        a[2] = t.host_va
+                        let (_, ptr, _, cerr) = icu_call_err(mut state, sym, "p,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+                        nerr = cerr
+                        if ptr == t.host_va {
+                            out = dest
+                        } else if ptr != 0u64 {
+                            nerr = U_INTERNAL_PROGRAM_ERROR
+                        }
+                    }
+                }
+                if utext_put_back(mut state, dest, t) is .Err(pe) {
+                    nerr = pe
+                    out = 0u64
+                }
+            }
+        }
+    }
+    if utext_put_back(mut state, replacement, rep) is .Err(pe) {
+        nerr = pe
+        out = 0u64
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    out
+}
+
+priv fn uregex_replace_all_utext(mut state: IcuBState, re: u64, replacement: u64, dest: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_replace_utext(mut state, re, replacement, dest, status, "uregex_replaceAllUText")
+}
+
+priv fn uregex_replace_first_utext(mut state: IcuBState, re: u64, replacement: u64, dest: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    regex_replace_utext(mut state, re, replacement, dest, status, "uregex_replaceFirstUText")
+}
+
+priv fn uregex_append_replacement_utext(mut state: IcuBState, re: u64, replacement: u64, dest: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !IcuBHost.icu_has("uregex_appendReplacementUText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let rep = match utext_take_native(mut state, replacement) {
+        .Ok(v) => v
+        .Err(e) => {
+            matcher_put_back(mut state, re, m)
+            write_err(status, e)
+            return
+        }
+    }
+    let nerr = err
+    match utext_take_native(mut state, dest) {
+        .Err(e) => nerr = e
+        .Ok(out) => {
+            match utext_ensure_writable(state, out.host_va, out.backing_pin) {
+                .Err(we) => nerr = we
+                .Ok(()) => {
+                    let a: [u64; 13] = [0u64; 13]
+                    a[0] = m.host_va
+                    a[1] = rep.host_va
+                    a[2] = out.host_va
+                    let (_, _, _, cerr) = icu_call_err(mut state, "uregex_appendReplacementUText", "p,p,p,p->v", a, 0.0, 0.0, 3u64, err)
+                    nerr = cerr
+                }
+            }
+            if utext_put_back(mut state, dest, out) is .Err(pe) { nerr = pe }
+        }
+    }
+    if utext_put_back(mut state, replacement, rep) is .Err(pe) { nerr = pe }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+}
+
+priv fn uregex_append_tail_utext(mut state: IcuBState, re: u64, dest: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if dest == 0u64 {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("uregex_appendTailUText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let out = 0u64
+    let nerr = err
+    match utext_take_native(mut state, dest) {
+        .Err(e) => nerr = e
+        .Ok(t) => {
+            match utext_ensure_writable(state, t.host_va, t.backing_pin) {
+                .Err(we) => {
+                    nerr = we
+                    out = dest
+                }
+                .Ok(()) => {
+                    let a: [u64; 13] = [0u64; 13]
+                    a[0] = m.host_va
+                    a[1] = t.host_va
+                    let (_, ptr, _, cerr) = icu_call_err(mut state, "uregex_appendTailUText", "p,p,p->p", a, 0.0, 0.0, 2u64, err)
+                    nerr = cerr
+                    if ptr == t.host_va {
+                        out = dest
+                    } else if ptr != 0u64 {
+                        nerr = U_INTERNAL_PROGRAM_ERROR
+                    }
+                }
+            }
+            if utext_put_back(mut state, dest, t) is .Err(pe) {
+                nerr = pe
+                out = 0u64
+            }
+        }
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    out
+}
+
+priv fn uregex_split_utext(mut state: IcuBState, re: u64, fields: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if capacity <= 0i32 || !check_output(fields, capacity, 8u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("uregex_splitUText") {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let cap_u = capacity.to_u64()
+    if !text_span(fields, cap_u, 8u64, false) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let guest_keys: Vec<u64> = Vec.with_capacity(cap_u)
+    for i in 0u64..cap_u { guest_keys.push(rd_u64(fields + i * 8u64)) }
+    let native_va = heap_alloc_zero(mut state, cap_u * 8u64)
+    if native_va == 0u64 {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let res_keys: Vec<u64> = []
+    let res_slots: Vec<TextSlotRec> = []
+    let prep_err = 0i32
+    for i in 0u64..cap_u {
+        let key = guest_keys[i]
+        if key != 0u64 {
+            match utext_take_native(mut state, key) {
+                .Err(e) => {
+                    prep_err = e
+                    break
+                }
+                .Ok(s) => {
+                    match utext_ensure_writable(state, s.host_va, s.backing_pin) {
+                        .Err(we) => {
+                            let _ = utext_put_back(mut state, key, s).is_ok()
+                            prep_err = we
+                            break
+                        }
+                        .Ok(()) => {
+                            wr_u64(native_va + i * 8u64, s.host_va)
+                            res_keys.push(key)
+                            res_slots.push(s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = 0i32
+    let nerr = err
+    if prep_err != 0i32 {
+        nerr = prep_err
+    } else {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = m.host_va
+        a[1] = native_va
+        a[2] = i32_u64(capacity)
+        let (ok, ret, _, cerr) = icu_call_err(mut state, "uregex_splitUText", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+        out = if ok { low_i32(ret) } else { 0i32 }
+        nerr = cerr
+        if !check_output(fields, capacity, 8u64) { nerr = U_ILLEGAL_ARGUMENT_ERROR }
+        let n_pos = if out < 0i32 { 0u64 } else { out.to_u64() }
+        for i in 0u64..cap_u {
+            let p = rd_u64(native_va + i * 8u64)
+            if guest_keys[i] == 0u64 && p != 0u64 {
+                if u_failure(nerr) || i >= n_pos {
+                    icu_close_raw("utext_close", p)
+                    continue
+                }
+                match utext_make_provider(mut state, p, 0u64, U_ZERO_ERROR) {
+                    .Ok((hp, hva, bp)) => {
+                        match utext_install_slot(mut state, 0u64, TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }) {
+                            .Ok(view) => wr_u64(fields + i * 8u64, view)
+                            .Err(e) => nerr = e
+                        }
+                    }
+                    .Err(e) => nerr = e
+                }
+            }
+        }
+    }
+    for i in 0u64..res_keys.len() {
+        let rk = res_keys[i]
+        let rs = res_slots[i]
+        if utext_put_back(mut state, rk, rs).is_err() {
+            let _ = state.utext_slots.remove(rk)
+            pin_release(mut state, rs.host_pin)
+            pin_release(mut state, rs.backing_pin)
+            heap_free_ptr(mut state, rs.extra_va)
+            if rs.owned_alloc { heap_free_ptr(mut state, rk) }
+        }
+    }
+    heap_free_ptr(mut state, native_va)
+    matcher_put_back(mut state, re, m)
+    write_err(status, nerr)
+    out
+}
+
+priv fn uregex_set_match_callback(mut state: IcuBState, re: u64, callback: u64, context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if callback != 0u64 && !IcuBHost.is_valid_callback(callback) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let hs = IcuBHost.regex_set_match_callback(m.host_va, callback, context, err)
+    if !hs.available {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if !u_failure(hs.err) {
+        m.match_fn = callback
+        m.match_ctx = context
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, hs.err)
+}
+
+priv fn uregex_set_find_progress_callback(mut state: IcuBState, re: u64, callback: u64, context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if callback != 0u64 && !IcuBHost.is_valid_callback(callback) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let hs = IcuBHost.regex_set_progress_callback(m.host_va, callback, context, err)
+    if !hs.available {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if !u_failure(hs.err) {
+        m.progress_fn = callback
+        m.progress_ctx = context
+    }
+    matcher_put_back(mut state, re, m)
+    write_err(status, hs.err)
+}
+
+priv fn uregex_get_match_callback(mut state: IcuBState, re: u64, callback: u64, context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !check_output(callback, 1i32, 8u64) || !check_output(context, 1i32, 8u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    wr_u64(callback, m.match_fn)
+    wr_u64(context, m.match_ctx)
+    matcher_put_back(mut state, re, m)
+    write_err(status, err)
+}
+
+priv fn uregex_get_find_progress_callback(mut state: IcuBState, re: u64, callback: u64, context: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let m = match matcher_take(mut state, re) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !check_output(callback, 1i32, 8u64) || !check_output(context, 1i32, 8u64) {
+        matcher_put_back(mut state, re, m)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    wr_u64(callback, m.progress_fn)
+    wr_u64(context, m.progress_ctx)
+    matcher_put_back(mut state, re, m)
+    write_err(status, err)
+}

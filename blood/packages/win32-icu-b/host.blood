@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/{bidi,collation,conversion,dates,
+// handles,numbers,regex,tracing}.rs.
+// Windows ABI checked against Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Host bridge service `IcuBHost` (default fail-closed `.Unavailable`) and
+/// plain value result wrappers decoupling `win32_icu_b` from host
+/// `libicucore.A.dylib`, guest memory probing, guest callback execution, and
+/// sibling `win32_icu_core` (`0x56`) registries (`ubrk`, `uset`, `uenum`,
+/// default locale, `u_isIDStart`/`u_isIDPart`, `u_strCaseCompare`).
+///
+/// Canonical `sig` syntax for `icu_call`:
+///   `"<p0>,<p1>,...-><ret>"` (empty param list: `"-><ret>"`), where tokens are:
+///   `p` (pointer / opaque handle), `i8`, `u8`, `u16`, `i32`, `u32`, `i64`,
+///   `f64` (passed sequentially in `f0`, `f1`, and mirrored as IEEE-754 bits
+///   in `args[i]`), and `v` (`void` return).
+namespace win32_icu_b
+
+/// Return value from a native `libicucore` symbol invocation.
+/// `ok == false` indicates the host does not expose the requested symbol
+/// (equivalent to `icu_sym! == None` -> `U_UNSUPPORTED_ERROR`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostCallResult {
+    pub ok: bool = false
+    pub ret: u64 = 0u64
+    pub ret_f64_bits: u64 = 0u64
+}
+
+pub fn HostCallResult.unavailable() -> HostCallResult {
+    HostCallResult { ok: false, ret: 0u64, ret_f64_bits: 0u64 }
+}
+
+pub fn HostCallResult.ok_u64(ret: u64) -> HostCallResult {
+    HostCallResult { ok: true, ret, ret_f64_bits: 0u64 }
+}
+
+pub fn HostCallResult.ok_f64(v: f64) -> HostCallResult {
+    HostCallResult { ok: true, ret: 0u64, ret_f64_bits: std.f64.to_bits(v) }
+}
+
+/// Status-only result returned by trampoline-backed `IcuBHost` operations.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStatus {
+    pub available: bool = false
+    pub err: i32 = 16i32
+}
+
+pub fn HostStatus.unavailable() -> HostStatus {
+    HostStatus { available: false, err: U_UNSUPPORTED_ERROR }
+}
+
+pub fn HostStatus.done(err: i32) -> HostStatus {
+    HostStatus { available: true, err }
+}
+
+/// Handle/address result returned by `IcuBHost` operations.
+@derive(Copy, Default, Eq, Show)
+pub struct HostU64 {
+    pub available: bool = false
+    pub err: i32 = 16i32
+    pub val: u64 = 0u64
+}
+
+pub fn HostU64.unavailable() -> HostU64 {
+    HostU64 { available: false, err: U_UNSUPPORTED_ERROR, val: 0u64 }
+}
+
+pub fn HostU64.ok(val: u64, err: i32) -> HostU64 {
+    HostU64 { available: true, err, val }
+}
+
+/// Signed 32-bit result returned by `IcuBHost` operations.
+@derive(Copy, Default, Eq, Show)
+pub struct HostI32 {
+    pub available: bool = false
+    pub err: i32 = 16i32
+    pub val: i32 = 0i32
+}
+
+pub fn HostI32.unavailable() -> HostI32 {
+    HostI32 { available: false, err: U_UNSUPPORTED_ERROR, val: 0i32 }
+}
+
+pub fn HostI32.ok(val: i32, err: i32) -> HostI32 {
+    HostI32 { available: true, err, val }
+}
+
+/// Inclusive-start, exclusive-end guest stack range returned by `incoming_stack_bounds`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRange {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+/// Installed converter callback `(is_bridge, address, context)` queried from host.
+@derive(Copy, Default, Eq, Show)
+pub struct HostCallback {
+    pub available: bool = false
+    pub is_bridge: bool = false
+    pub is_default: bool = false
+    pub address: u64 = 0u64
+    pub context: u64 = 0u64
+}
+
+/// Active converter callback context on the current thread (`cnv == 0` when none).
+@derive(Copy, Default, Eq, Show)
+pub struct HostActiveCallback {
+    pub cnv: u64 = 0u64
+    pub reason: i32 = -1i32
+}
+
+/// Cross-slice `UBreakIterator` metadata returned by `win32_icu_core`.
+/// `kind`: `0` = unknown, `1` = native, `2` = fallback.
+@derive(Copy, Default, Eq, Show)
+pub struct HostBreakInfo {
+    pub kind: u8 = 0u8
+    pub native_ptr: u64 = 0u64
+    pub adopted: bool = false
+}
+
+/// Cross-slice `USet` status codes returned by `IcuBHost.uset_status`.
+pub const USET_STATUS_UNKNOWN: u8 = 0u8
+pub const USET_STATUS_MUTABLE: u8 = 1u8
+pub const USET_STATUS_FROZEN: u8 = 2u8
+pub const USET_STATUS_MUTABLE_STRINGS: u8 = 3u8
+pub const USET_STATUS_FROZEN_STRINGS: u8 = 4u8
+
+/// Optional host service decoupling `win32_icu_b` from host `libicucore`,
+/// memory probing, guest callbacks, and sibling `win32_icu_core`.
+/// Defaults to `IcuBHost.Unavailable` (strictly fail-closed).
+pub service IcuBHost default IcuBHost.Unavailable {
+    // Guest memory probing, stack bounds, and callback dispatch.
+    fn is_readable(addr: u64, len: u64) -> bool
+    fn is_writable(addr: u64, len: u64) -> bool
+    fn heap_alloc_size(addr: u64) -> Option<u64>
+    fn is_valid_callback(va: u64) -> bool
+    fn incoming_stack_bounds() -> HostRange
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    // Native `libicucore` lookup & typed invocation (all pointer args are
+    // already validated and aligned inside `GuestHeap` or guest memory).
+    fn icu_has(name: str) -> bool
+    fn icu_call(
+        name: str,
+        sig: str,
+        args: [u64; 13],
+        f0: f64,
+        f1: f64,
+    ) -> HostCallResult
+
+    // Native C-trampoline bridges for ICU APIs accepting guest callbacks.
+    fn bidi_set_class_callback(native_bidi: u64, owner_id: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus
+    fn regex_set_match_callback(native_re: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus
+    fn regex_set_progress_callback(native_re: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus
+    fn ucol_strcoll_iter(native_coll: u64, src_va: u64, src_cbs: [u64; 7], dst_va: u64, dst_cbs: [u64; 7], in_err: i32) -> HostI32
+    fn ucol_next_sort_key_part(native_coll: u64, src_va: u64, src_cbs: [u64; 7], state_va: u64, dst_va: u64, count: i32, in_err: i32) -> HostI32
+    fn utrans_trans_replaceable(incremental: bool, native_trans: u64, rep_va: u64, cbs: [u64; 6], start: i32, limit_or_pos_va: u64, in_err: i32) -> HostStatus
+    fn ucnv_get_callback(is_from: bool, native_cnv: u64) -> HostCallback
+    fn ucnv_set_callback(is_from: bool, native_cnv: u64, guest_fn: u64, guest_ctx: u64, in_err: i32) -> HostStatus
+    fn ucnv_clone_scoped(is_safe: bool, native_cnv: u64, size_va: u64, in_err: i32) -> HostU64
+    fn ucnv_set_subst_string_scoped(native_cnv: u64, src_va: u64, len: i32, in_err: i32) -> HostStatus
+    fn ucnv_active_callback() -> HostActiveCallback
+
+    // Sibling `win32_icu_core` (`0x56`) bridges.
+    fn default_locale_va() -> Option<u64>
+    fn ubrk_lookup(handle: u64) -> HostBreakInfo
+    fn ubrk_register_native(native_ptr: u64, adopted: bool) -> bool
+    fn ubrk_clone_fallback(handle: u64) -> u64
+    fn ubrk_close(handle: u64)
+    fn ubrk_set_adopted(handle: u64, adopted: bool)
+    fn ubrk_remove(handle: u64)
+    fn uset_status(handle: u64) -> u8
+    fn uset_to_temp_native(handle: u64) -> HostU64
+    fn uset_from_native_replace(handle: u64, native_set: u64) -> HostStatus
+    fn uset_from_native_register(native_set: u64, frozen: bool, borrowed: bool) -> HostU64
+    fn uset_remove_borrowed(handle: u64)
+    fn uenum_open_char_strings(ptrs_va: u64, count: i32, in_err: i32) -> HostU64
+    fn uenum_open_uchar_strings(ptrs_va: u64, count: i32, in_err: i32) -> HostU64
+    fn u_is_id_start(cp: i32) -> bool
+    fn u_is_id_part(cp: i32) -> bool
+    fn u_str_case_compare(a_va: u64, a_len: i32, b_va: u64, b_len: i32) -> Option<i32>
+}
+
+/// Default fail-closed `IcuBHost` layer. Never fabricates ICU data, native
+/// handles, or callback execution.
+pub layer IcuBHost.Unavailable: IcuBHost {
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(_va: u64) -> bool { false }
+    fn incoming_stack_bounds() -> HostRange { HostRange { lo: 0u64, hi: 0u64 } }
+    fn call_guest8(
+        _fn_va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn icu_has(_name: str) -> bool { false }
+    fn icu_call(_name: str, _sig: str, _args: [u64; 13], _f0: f64, _f1: f64) -> HostCallResult {
+        HostCallResult.unavailable()
+    }
+
+    fn bidi_set_class_callback(_native_bidi: u64, _owner_id: u64, _guest_fn: u64, _guest_ctx: u64, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn regex_set_match_callback(_native_re: u64, _guest_fn: u64, _guest_ctx: u64, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn regex_set_progress_callback(_native_re: u64, _guest_fn: u64, _guest_ctx: u64, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn ucol_strcoll_iter(_native_coll: u64, _src_va: u64, _src_cbs: [u64; 7], _dst_va: u64, _dst_cbs: [u64; 7], _in_err: i32) -> HostI32 {
+        HostI32.unavailable()
+    }
+    fn ucol_next_sort_key_part(_native_coll: u64, _src_va: u64, _src_cbs: [u64; 7], _state_va: u64, _dst_va: u64, _count: i32, _in_err: i32) -> HostI32 {
+        HostI32.unavailable()
+    }
+    fn utrans_trans_replaceable(_incremental: bool, _native_trans: u64, _rep_va: u64, _cbs: [u64; 6], _start: i32, _limit_or_pos_va: u64, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn ucnv_get_callback(_is_from: bool, _native_cnv: u64) -> HostCallback {
+        HostCallback.default()
+    }
+    fn ucnv_set_callback(_is_from: bool, _native_cnv: u64, _guest_fn: u64, _guest_ctx: u64, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn ucnv_clone_scoped(_is_safe: bool, _native_cnv: u64, _size_va: u64, _in_err: i32) -> HostU64 {
+        HostU64.unavailable()
+    }
+    fn ucnv_set_subst_string_scoped(_native_cnv: u64, _src_va: u64, _len: i32, _in_err: i32) -> HostStatus {
+        HostStatus.unavailable()
+    }
+    fn ucnv_active_callback() -> HostActiveCallback {
+        HostActiveCallback { cnv: 0u64, reason: -1i32 }
+    }
+
+    fn default_locale_va() -> Option<u64> { .None }
+    fn ubrk_lookup(_handle: u64) -> HostBreakInfo { HostBreakInfo.default() }
+    fn ubrk_register_native(_native_ptr: u64, _adopted: bool) -> bool { false }
+    fn ubrk_clone_fallback(_handle: u64) -> u64 { 0u64 }
+    fn ubrk_close(_handle: u64) {}
+    fn ubrk_set_adopted(_handle: u64, _adopted: bool) {}
+    fn ubrk_remove(_handle: u64) {}
+    fn uset_status(_handle: u64) -> u8 { USET_STATUS_UNKNOWN }
+    fn uset_to_temp_native(_handle: u64) -> HostU64 { HostU64.unavailable() }
+    fn uset_from_native_replace(_handle: u64, _native_set: u64) -> HostStatus { HostStatus.unavailable() }
+    fn uset_from_native_register(_native_set: u64, _frozen: bool, _borrowed: bool) -> HostU64 { HostU64.unavailable() }
+    fn uset_remove_borrowed(_handle: u64) {}
+    fn uenum_open_char_strings(_ptrs_va: u64, _count: i32, _in_err: i32) -> HostU64 { HostU64.unavailable() }
+    fn uenum_open_uchar_strings(_ptrs_va: u64, _count: i32, _in_err: i32) -> HostU64 { HostU64.unavailable() }
+    fn u_is_id_start(cp: i32) -> bool {
+        (cp >= 65i32 && cp <= 90i32) || (cp >= 97i32 && cp <= 122i32)
+    }
+    fn u_is_id_part(cp: i32) -> bool {
+        (cp >= 65i32 && cp <= 90i32)
+            || (cp >= 97i32 && cp <= 122i32)
+            || (cp >= 48i32 && cp <= 57i32)
+            || cp == 95i32
+    }
+    fn u_str_case_compare(_a_va: u64, _a_len: i32, _b_va: u64, _b_len: i32) -> Option<i32> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Compact `icu_call` arity helpers
+// ---------------------------------------------------------------------------
+
+priv fn icu0(name: str, sig: str) -> HostCallResult needs { IcuBHost } {
+    IcuBHost.icu_call(name, sig, [0u64; 13], 0.0, 0.0)
+}
+
+priv fn icu1(name: str, sig: str, a0: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu2(name: str, sig: str, a0: u64, a1: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu3(name: str, sig: str, a0: u64, a1: u64, a2: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu4(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu5(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    a[4] = a4
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu6(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    a[4] = a4
+    a[5] = a5
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu7(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    a[4] = a4
+    a[5] = a5
+    a[6] = a6
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu8(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    a[4] = a4
+    a[5] = a5
+    a[6] = a6
+    a[7] = a7
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu9(name: str, sig: str, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> HostCallResult needs { IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = a0
+    a[1] = a1
+    a[2] = a2
+    a[3] = a3
+    a[4] = a4
+    a[5] = a5
+    a[6] = a6
+    a[7] = a7
+    a[8] = a8
+    IcuBHost.icu_call(name, sig, a, 0.0, 0.0)
+}
+
+priv fn icu_close_raw(name: str, ptr: u64) needs { IcuBHost } {
+    if ptr != 0u64 && !name.is_empty() {
+        let _ = icu1(name, "p->v", ptr)
+    }
+}

@@ -1,0 +1,1112 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/conversion.rs.
+// ABI declarations follow Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). Serialized CSel v1 and
+// UTrie2 validation follows libs/icucommon/{ucnvsel.cpp,utrie2.h,utrie2_impl.h}
+// (Mohamed Eldawy, Markus W. Scherer, Copyright 2001-2014 IBM, Google and
+// others, © 2016+ Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Case mapping (`ucasemap_*`, 13 exports), charset detection (`ucsdet_*`,
+/// 13 exports), and converter selection (`ucnvsel_*`, 6 exports).
+namespace win32_icu_b
+
+priv const MAX_SEL_ENCODINGS: u64 = 32736u64
+
+// ---------------------------------------------------------------------------
+// Case maps (`ucasemap_*`, 13 exports)
+// ---------------------------------------------------------------------------
+
+priv fn ucasemap_open(mut state: IcuBState, locale: u64, options: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucasemap_open") || !IcuBHost.icu_has("ucasemap_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let loc = match resolve_optional_locale(locale) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    a[1] = options.to_u64()
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucasemap_open", "p,u32,p->p", a, 0.0, 0.0, 2u64, err)
+    match finish_opened_raw(raw, out_err, "ucasemap_close") {
+        .Ok(h) => {
+            state.case_maps.insert(h, 0u64)
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn ucasemap_close(mut state: IcuBState, map: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.case_maps.remove(map) is .Some(iter) {
+        icu_close_raw("ucasemap_close", map)
+        if iter != 0u64 {
+            forget_ubrk_pins(mut state, iter)
+            IcuBHost.ubrk_remove(iter)
+        }
+    }
+}
+
+priv fn ucasemap_get_locale(state: IcuBState, map: u64) -> u64 needs { IcuBHost } {
+    if !state.case_maps.contains(map) { return 0u64 }
+    let r = icu1("ucasemap_getLocale", "p->p", map)
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn ucasemap_get_options(state: IcuBState, map: u64) -> u32 needs { IcuBHost } {
+    if !state.case_maps.contains(map) { return 0u32 }
+    let r = icu1("ucasemap_getOptions", "p->u32", map)
+    if r.ok { low_u32(r.ret) } else { 0u32 }
+}
+
+priv fn ucasemap_set_locale(mut state: IcuBState, map: u64, locale: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !state.case_maps.contains(map) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("ucasemap_setLocale") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let loc = match resolve_optional_locale(locale) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = map
+    a[1] = loc
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucasemap_setLocale", "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+}
+
+priv fn ucasemap_set_options(mut state: IcuBState, map: u64, options: u32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !state.case_maps.contains(map) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = map
+    a[1] = options.to_u64()
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucasemap_setOptions", "p,u32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+}
+
+priv fn ucasemap_get_break_iterator(state: IcuBState, map: u64) -> u64 {
+    state.case_maps.get_cloned(map) ?? 0u64
+}
+
+priv fn ucasemap_set_break_iterator(mut state: IcuBState, map: u64, iter: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(prev) = state.case_maps.get_cloned(map) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("ucasemap_setBreakIterator") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if iter != 0u64 {
+        let info = IcuBHost.ubrk_lookup(iter)
+        if info.kind == 2u8 {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return
+        }
+        if info.kind != 1u8 || info.native_ptr != iter || info.adopted {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = map
+    a[1] = iter
+    let (ok, _, _, out_err) = icu_call_err(mut state, "ucasemap_setBreakIterator", "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+    if ok && !u_failure(out_err) {
+        if prev != 0u64 {
+            forget_ubrk_pins(mut state, prev)
+            IcuBHost.ubrk_remove(prev)
+        }
+        if iter != 0u64 { IcuBHost.ubrk_set_adopted(iter, true) }
+        state.case_maps.insert(map, iter)
+    }
+    write_err(status, out_err)
+}
+
+priv fn ucasemap_utf8_case(
+    mut state: IcuBState,
+    map: u64,
+    dest: u64,
+    cap: i32,
+    src: u64,
+    length: i32,
+    status: u64,
+    sym: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.case_maps.contains(map) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has(sym) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let n = match checked_text_len(src, length, 1u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(dest, cap, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = map
+    a[1] = dest
+    a[2] = i32_u64(cap)
+    a[3] = src
+    a[4] = i32_u64(n.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucasemap_utf8_to_lower(mut state: IcuBState, map: u64, dest: u64, cap: i32, src: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucasemap_utf8_case(mut state, map, dest, cap, src, length, status, "ucasemap_utf8ToLower")
+}
+
+priv fn ucasemap_utf8_to_upper(mut state: IcuBState, map: u64, dest: u64, cap: i32, src: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucasemap_utf8_case(mut state, map, dest, cap, src, length, status, "ucasemap_utf8ToUpper")
+}
+
+priv fn ucasemap_utf8_fold_case(mut state: IcuBState, map: u64, dest: u64, cap: i32, src: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucasemap_utf8_case(mut state, map, dest, cap, src, length, status, "ucasemap_utf8FoldCase")
+}
+
+priv fn ucasemap_title_common(
+    mut state: IcuBState,
+    map: u64,
+    dest: u64,
+    cap: i32,
+    src: u64,
+    length: i32,
+    status: u64,
+    wide: bool,
+    sym: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.case_maps.contains(map) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has(sym) || !IcuBHost.icu_has("ucasemap_getBreakIterator") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if src == 0u64 && wide {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let width = if wide { 2u64 } else { 1u64 }
+    let text = match stage_copy_nul(mut state, src, length, width, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if cap < 0i32 {
+        heap_free_ptr(mut state, text.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if dest != 0u64 {
+        let dest_end = wrap_add_u64(dest, cap.to_u64() * width)
+        let src_end = wrap_add_u64(src, text.len * width)
+        if (src >= dest && src < dest_end) || (dest >= src && dest < src_end) {
+            heap_free_ptr(mut state, text.va)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0i32
+        }
+    }
+    if wide && (!IcuBHost.icu_has("ubrk_setText") || !IcuBHost.icu_has("ubrk_last")) {
+        heap_free_ptr(mut state, text.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let dst_s = match stage_buf(mut state, dest, cap.to_u64(), width, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, text.va)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = map
+    a[1] = dst_s.host
+    a[2] = i32_u64(cap)
+    a[3] = text.va
+    a[4] = i32_u64(text.len.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+    let gr = icu1("ucasemap_getBreakIterator", "p->p", map)
+    let iter = if gr.ok { gr.ret } else { 0u64 }
+    let rebind_err: i32 = U_ZERO_ERROR
+    let pinned_text = false
+    if iter != 0u64 {
+        if wide {
+            let ba: [u64; 13] = [0u64; 13]
+            ba[0] = iter
+            ba[1] = text.va
+            ba[2] = i32_u64(text.len.to_i32())
+            let (_, _, _, be) = icu_call_err(mut state, "ubrk_setText", "p,p,i32,p->v", ba, 0.0, 0.0, 3u64, U_ZERO_ERROR)
+            if u_failure(be) {
+                rebind_err = be
+            } else {
+                let _ = icu1("ubrk_last", "p->i32", iter)
+            }
+        }
+        if !u_failure(rebind_err) {
+            state.case_maps.insert(map, iter)
+            let info = IcuBHost.ubrk_lookup(iter)
+            if info.kind == 0u8 {
+                let _ = IcuBHost.ubrk_register_native(iter, true)
+            }
+            let pid = pin_new_heap(mut state, text.va, (text.len + 1u64) * width)
+            let up = state.ubrk_pins.get_cloned(iter) ?? UbrkPinRec.default()
+            pin_release(mut state, up.text_pin)
+            pin_release(mut state, up.utext_pin)
+            up.text_pin = 0u64
+            up.utext_pin = pid
+            state.ubrk_pins.insert(iter, up)
+            pinned_text = true
+        }
+    }
+    if !pinned_text { heap_free_ptr(mut state, text.va) }
+    let fe = stage_finish(mut state, dst_s)
+    if u_failure(rebind_err) {
+        write_err(status, rebind_err)
+        return 0i32
+    }
+    if fe is .Err(e) {
+        write_err(status, e)
+        return 0i32
+    }
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucasemap_utf8_to_title(mut state: IcuBState, map: u64, dest: u64, cap: i32, src: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucasemap_title_common(mut state, map, dest, cap, src, length, status, false, "ucasemap_utf8ToTitle")
+}
+
+priv fn ucasemap_to_title(mut state: IcuBState, map: u64, dest: u64, cap: i32, src: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucasemap_title_common(mut state, map, dest, cap, src, length, status, true, "ucasemap_toTitle")
+}
+
+// ---------------------------------------------------------------------------
+// Charset detection (`ucsdet_*`, 13 exports)
+// ---------------------------------------------------------------------------
+
+priv fn ucsdet_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucsdet_open") || !IcuBHost.icu_has("ucsdet_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucsdet_open", "p->p", a, 0.0, 0.0, 0u64, err)
+    match finish_opened_raw(raw, out_err, "ucsdet_close") {
+        .Ok(h) => {
+            state.detectors.insert(h, DetectorRec {
+                text_va: 0u64
+                matches: Map.new()
+                ordered_va: 0u64
+                ordered_cap: 0u64
+            })
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn ucsdet_close(mut state: IcuBState, detector: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.detectors.remove(detector) is .Some(rec) {
+        icu_close_raw("ucsdet_close", detector)
+        heap_free_ptr(mut state, rec.text_va)
+        heap_free_ptr(mut state, rec.ordered_va)
+    }
+}
+
+priv fn set_detector_input(
+    mut state: IcuBState,
+    sym: str,
+    detector: u64,
+    p: u64,
+    length: i32,
+    in_err: i32,
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if p == 0u64 {
+        if length != 0i32 { return (.Err(U_ILLEGAL_ARGUMENT_ERROR), in_err) }
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = detector
+        a[1] = 0u64
+        a[2] = 0u64
+        let (_, _, _, e) = icu_call_err(mut state, sym, "p,p,i32,p->v", a, 0.0, 0.0, 3u64, in_err)
+        return (.Ok(0u64), e)
+    }
+    if length >= I32_MAX_VAL { return (.Err(U_ILLEGAL_ARGUMENT_ERROR), in_err) }
+    let bytes = match stage_u8_nul(mut state, p, length) {
+        .Ok(v) => v
+        .Err(e) => return (.Err(e), in_err)
+    }
+    if bytes.len >= I32_MAX_VAL.to_u64() {
+        heap_free_ptr(mut state, bytes.va)
+        return (.Err(U_ILLEGAL_ARGUMENT_ERROR), in_err)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = detector
+    a[1] = bytes.va
+    a[2] = i32_u64(bytes.len.to_i32())
+    let (_, _, _, e) = icu_call_err(mut state, sym, "p,p,i32,p->v", a, 0.0, 0.0, 3u64, in_err)
+    (.Ok(bytes.va), e)
+}
+
+priv fn ucsdet_set_text(mut state: IcuBState, detector: u64, text: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !state.detectors.contains(detector) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("ucsdet_setText") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let (res, out_err) = set_detector_input(mut state, "ucsdet_setText", detector, text, length, err)
+    match res {
+        .Ok(pin_va) => {
+            if !u_failure(out_err) {
+                if state.detectors.remove(detector) is .Some(rec) {
+                    heap_free_ptr(mut state, rec.text_va)
+                    rec.text_va = pin_va
+                    rec.matches.clear()
+                    state.detectors.insert(detector, move rec)
+                } else {
+                    heap_free_ptr(mut state, pin_va)
+                }
+            } else {
+                heap_free_ptr(mut state, pin_va)
+            }
+            write_err(status, out_err)
+        }
+        .Err(e) => write_err(status, e)
+    }
+}
+
+priv fn ucsdet_set_declared_encoding(mut state: IcuBState, detector: u64, encoding: u64, length: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !state.detectors.contains(detector) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("ucsdet_setDeclaredEncoding") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let (res, out_err) = set_detector_input(mut state, "ucsdet_setDeclaredEncoding", detector, encoding, length, err)
+    match res {
+        .Ok(pin_va) => {
+            heap_free_ptr(mut state, pin_va)
+            if encoding != 0u64 && !u_failure(out_err) {
+                if state.detectors.remove(detector) is .Some(rec) {
+                    rec.matches.clear()
+                    state.detectors.insert(detector, move rec)
+                }
+            }
+            write_err(status, out_err)
+        }
+        .Err(e) => write_err(status, e)
+    }
+}
+
+priv fn ucsdet_enable_input_filter(mut state: IcuBState, detector: u64, filter: i8) -> i8 needs { IcuBHost } {
+    let .Some(rec) = state.detectors.remove(detector) else { return 0i8 }
+    if !IcuBHost.icu_has("ucsdet_enableInputFilter") {
+        state.detectors.insert(detector, move rec)
+        return 0i8
+    }
+    rec.matches.clear()
+    state.detectors.insert(detector, move rec)
+    let r = icu2("ucsdet_enableInputFilter", "p,i8->i8", detector, i8_u64(filter))
+    if r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn ucsdet_is_input_filter_enabled(state: IcuBState, detector: u64) -> i8 needs { IcuBHost } {
+    if !state.detectors.contains(detector) { return 0i8 }
+    let r = icu1("ucsdet_isInputFilterEnabled", "p->i8", detector)
+    if r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn ucsdet_get_all_detectable_charsets(mut state: IcuBState, detector: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !state.detectors.contains(detector) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = detector
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucsdet_getAllDetectableCharsets", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let reg = register_enum(mut state, en, out_err)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn detector_identify(mut state: IcuBState, detector: u64, raw: u64) -> u64 {
+    let .Some(rec) = state.detectors.remove(detector) else { return 0u64 }
+    let ks = copy_u64_keys(rec.matches.keys_view())
+    let found: u64 = 0u64
+    for i in 0u64..ks.len() {
+        let id = ks[i]
+        if rec.matches.get_cloned(id) == .Some(raw) {
+            found = id
+            break
+        }
+    }
+    let out = if found != 0u64 {
+        found
+    } else {
+        let id = alloc_local_handle(mut state)
+        rec.matches.insert(id, raw)
+        id
+    }
+    state.detectors.insert(detector, move rec)
+    out
+}
+
+priv fn ucsdet_detect(mut state: IcuBState, detector: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !state.detectors.contains(detector) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = detector
+    let (ok, raw, _, out_err) = icu_call_err(mut state, "ucsdet_detect", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if !ok || raw == 0u64 || u_failure(out_err) { 0u64 } else { detector_identify(mut state, detector, raw) }
+}
+
+priv fn ucsdet_detect_all(mut state: IcuBState, detector: u64, count: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !state.detectors.contains(detector) || !text_span(count, 4u64, 1u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ucsdet_detectAll") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let cnt_va = stage_i32_slot(mut state, -1i32)
+    if cnt_va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = detector
+    a[1] = cnt_va
+    let (ok, matches_va, _, out_err) = icu_call_err(mut state, "ucsdet_detectAll", "p,p,p->p", a, 0.0, 0.0, 2u64, err)
+    let found = rd_i32(cnt_va)
+    heap_free_ptr(mut state, cnt_va)
+    if ok && found >= 0i32 { wr_i32(count, found) }
+    if !ok || matches_va == 0u64 || u_failure(out_err) || found <= 0i32 {
+        write_err(status, out_err)
+        return 0u64
+    }
+    let n = found.to_u64()
+    let (cur_va, cur_cap) = match state.detectors.get_view(detector) {
+        .Some(r) => (r.ordered_va, r.ordered_cap)
+        .None => (0u64, 0u64)
+    }
+    let arr_va = if n <= cur_cap && cur_va != 0u64 {
+        cur_va
+    } else {
+        let nv = heap_alloc_zero(mut state, n * 8u64)
+        if nv == 0u64 {
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        if state.detectors.remove(detector) is .Some(rec) {
+            heap_free_ptr(mut state, rec.ordered_va)
+            rec.ordered_va = nv
+            rec.ordered_cap = n
+            state.detectors.insert(detector, move rec)
+        }
+        nv
+    }
+    for i in 0u64..n {
+        let raw = rd_u64(matches_va + i * 8u64)
+        let id = detector_identify(mut state, detector, raw)
+        wr_u64(arr_va + i * 8u64, id)
+    }
+    write_err(status, out_err)
+    arr_va
+}
+
+priv fn find_detector_match(state: IcuBState, handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let dks = copy_u64_keys(state.detectors.keys_view())
+    for i in 0u64..dks.len() {
+        if state.detectors.get_view(dks[i]) is .Some(rec) {
+            if rec.matches.get_cloned(handle) is .Some(raw) { return raw }
+        }
+    }
+    0u64
+}
+
+priv fn ucsdet_match_str(mut state: IcuBState, handle: u64, status: u64, sym: str) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let raw = find_detector_match(state, handle)
+    if raw == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = raw
+    let (_, ret, _, out_err) = icu_call_err(mut state, sym, "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    ret
+}
+
+priv fn ucsdet_get_name(mut state: IcuBState, handle: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucsdet_match_str(mut state, handle, status, "ucsdet_getName")
+}
+
+priv fn ucsdet_get_language(mut state: IcuBState, handle: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    ucsdet_match_str(mut state, handle, status, "ucsdet_getLanguage")
+}
+
+priv fn ucsdet_get_confidence(mut state: IcuBState, handle: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let raw = find_detector_match(state, handle)
+    if raw == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = raw
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucsdet_getConfidence", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucsdet_get_uchars(mut state: IcuBState, handle: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let raw = find_detector_match(state, handle)
+    if raw == 0u64 || cap < 0i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("ucsdet_getUChars") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let dst_s = match stage_buf(mut state, dest, cap.to_u64(), 2u64, true) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = raw
+    a[1] = dst_s.host
+    a[2] = i32_u64(cap)
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucsdet_getUChars", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    if stage_finish(mut state, dst_s) is .Err(e) {
+        write_err(status, e)
+        return 0i32
+    }
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Converter selectors (`ucnvsel_*`, 6 exports)
+// ---------------------------------------------------------------------------
+
+priv fn register_selector(
+    mut state: IcuBState,
+    raw: u64,
+    ser_va: u64,
+    ser_len: u64,
+    err: i32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    match finish_opened_raw(raw, err, "ucnvsel_close") {
+        .Ok(h) => {
+            let ser_pin = if ser_va != 0u64 { pin_new_heap(mut state, ser_va, ser_len) } else { 0u64 }
+            let pid = pin_new_native(mut state, h, "ucnvsel_close", ser_pin, 0u64)
+            state.selectors.insert(h, pid)
+            .Ok(h)
+        }
+        .Err(e) => {
+            heap_free_ptr(mut state, ser_va)
+            .Err(e)
+        }
+    }
+}
+
+priv fn ucnvsel_open(
+    mut state: IcuBState,
+    list: u64,
+    count: i32,
+    excluded: u64,
+    which: i32,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucnvsel_open") || !IcuBHost.icu_has("ucnvsel_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if count < 0i32 || count.to_u64() > MAX_SEL_ENCODINGS || (which != 0i32 && which != 1i32) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let cnt_u = count.to_u64()
+    if !text_span(list, cnt_u, 8u64, false) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let ptrs_va = if cnt_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cnt_u * 8u64) }
+    if cnt_u != 0u64 && ptrs_va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let total: u64 = 0u64
+    let built: u64 = 0u64
+    let snap_err: i32 = U_ZERO_ERROR
+    while built < cnt_u {
+        let alias = rd_u64(wrap_add_u64(list, built * 8u64))
+        match stage_cstr_snapshot(mut state, alias) {
+            .Ok(s) => {
+                total += s.len + 1u64
+                if total > I32_MAX_VAL.to_u64() - 3u64 {
+                    heap_free_ptr(mut state, s.va)
+                    snap_err = U_ILLEGAL_ARGUMENT_ERROR
+                    break
+                }
+                wr_u64(ptrs_va + built * 8u64, s.va)
+                built += 1u64
+            }
+            .Err(e) => {
+                snap_err = e
+                break
+            }
+        }
+    }
+    let excl_native: u64 = 0u64
+    if !u_failure(snap_err) && excluded != 0u64 {
+        let st = IcuBHost.uset_status(excluded)
+        if st == USET_STATUS_UNKNOWN {
+            snap_err = U_ILLEGAL_ARGUMENT_ERROR
+        } else if st == USET_STATUS_MUTABLE_STRINGS || st == USET_STATUS_FROZEN_STRINGS {
+            snap_err = U_UNSUPPORTED_ERROR
+        } else {
+            let tmp = IcuBHost.uset_to_temp_native(excluded)
+            if !tmp.available {
+                snap_err = U_UNSUPPORTED_ERROR
+            } else if u_failure(tmp.err) || tmp.val == 0u64 {
+                snap_err = if u_failure(tmp.err) { tmp.err } else { U_ILLEGAL_ARGUMENT_ERROR }
+            } else {
+                excl_native = tmp.val
+            }
+        }
+    }
+    let res: Result<(u64, i32), i32> = if u_failure(snap_err) {
+        .Err(snap_err)
+    } else {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = ptrs_va
+        a[1] = i32_u64(count)
+        a[2] = excl_native
+        a[3] = i32_u64(which)
+        let (_, raw, _, out_err) = icu_call_err(mut state, "ucnvsel_open", "p,i32,p,i32,p->p", a, 0.0, 0.0, 4u64, err)
+        match register_selector(mut state, raw, 0u64, 0u64, out_err) {
+            .Ok(h) => .Ok((h, out_err))
+            .Err(e) => .Err(e)
+        }
+    }
+    icu_close_raw("uset_close", excl_native)
+    for i in 0u64..built {
+        heap_free_ptr(mut state, rd_u64(ptrs_va + i * 8u64))
+    }
+    heap_free_ptr(mut state, ptrs_va)
+    match res {
+        .Ok((h, out_err)) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn ucnvsel_close(mut state: IcuBState, sel: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.selectors.remove(sel) is .Some(pid) {
+        pin_release(mut state, pid)
+    }
+}
+
+priv fn ucnvsel_select_for_string(mut state: IcuBState, sel: u64, text: u64, length: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(pid0) = state.selectors.get_cloned(sel) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ucnvsel_selectForString") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let n = match checked_text_len(text, length, 2u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let src_s = match stage_buf(mut state, text, n, 2u64, false) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sel
+    a[1] = src_s.host
+    a[2] = i32_u64(n.to_i32())
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucnvsel_selectForString", "p,p,i32,p->p", a, 0.0, 0.0, 3u64, err)
+    let _ = stage_finish(mut state, src_s)
+    let pid = pin_retain(mut state, pid0)
+    let reg = register_pinned_enum(mut state, en, out_err, pid)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn ucnvsel_select_for_utf8(mut state: IcuBState, sel: u64, text: u64, length: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(pid0) = state.selectors.get_cloned(sel) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ucnvsel_selectForUTF8") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let n = match checked_text_len(text, length, 1u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sel
+    a[1] = text
+    a[2] = i32_u64(n.to_i32())
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucnvsel_selectForUTF8", "p,p,i32,p->p", a, 0.0, 0.0, 3u64, err)
+    let pid = pin_retain(mut state, pid0)
+    let reg = register_pinned_enum(mut state, en, out_err, pid)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn ucnvsel_serialize(mut state: IcuBState, sel: u64, dest: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.selectors.contains(sel) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("ucnvsel_serialize") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if cap < 0i32 || (cap != 0i32 && dest == 0u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sel
+    let (_, pr, _, probe) = icu_call_err(mut state, "ucnvsel_serialize", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, 0i32)
+    let n = low_i32(pr)
+    if n <= 0i32 || probe != U_BUFFER_OVERFLOW_ERROR {
+        write_err(status, if u_failure(probe) { probe } else { U_INTERNAL_PROGRAM_ERROR })
+        return 0i32
+    }
+    if n > cap {
+        write_err(status, U_BUFFER_OVERFLOW_ERROR)
+        return n
+    }
+    let n_u = n.to_u64()
+    if !text_span(dest, n_u, 1u64, true) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let buf_va = heap_alloc_zero(mut state, n_u)
+    if buf_va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    a[1] = buf_va
+    a[2] = i32_u64(n)
+    let (_, wr, _, out_err) = icu_call_err(mut state, "ucnvsel_serialize", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    let written = low_i32(wr)
+    if !u_failure(out_err) {
+        if written != n {
+            heap_free_ptr(mut state, buf_va)
+            write_err(status, U_INTERNAL_PROGRAM_ERROR)
+            return 0i32
+        }
+        mem_copy(dest, buf_va, n_u)
+    }
+    heap_free_ptr(mut state, buf_va)
+    write_err(status, out_err)
+    written
+}
+
+priv fn rd_u16_end(va: u64, off: u64, big: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if big { rd_u16_be_at(va, off) } else { rd_u16_le_at(va, off) }
+}
+
+priv fn rd_u32_end(va: u64, off: u64, big: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if big { rd_u32_be_at(va, off) } else { rd_u32_le_at(va, off) }
+}
+
+priv fn selector_snapshot(
+    mut state: IcuBState,
+    data: u64,
+    length: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if length < 32u64 { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+    if !text_span(data, 24u64, 1u64, false) { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    let hdr_va = heap_alloc_zero(mut state, 88u64)
+    if hdr_va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let idx_va = hdr_va + 24u64
+    mem_copy(hdr_va, data, 24u64)
+    if rd_u8(hdr_va + 2u64) != 0xDAu8
+        || rd_u8(hdr_va + 3u64) != 0x27u8
+        || rd_u8(hdr_va + 12u64) != 67u8
+        || rd_u8(hdr_va + 13u64) != 83u8
+        || rd_u8(hdr_va + 14u64) != 101u8
+        || rd_u8(hdr_va + 15u64) != 108u8
+        || rd_u8(hdr_va + 8u64) > 1u8
+        || rd_u8(hdr_va + 9u64) > 1u8
+        || rd_u8(hdr_va + 10u64) != 2u8
+    {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    if rd_u8(hdr_va + 16u64) != 1u8 {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let big = rd_u8(hdr_va + 8u64) != 0u8
+    let header = rd_u16_end(hdr_va, 0u64, big)
+    if header < 24u64 || (header % 4u64) != 0u64 || rd_u16_end(hdr_va, 4u64, big) != 20u64 {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    if length < header + 64u64 {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_INDEX_OUTOFBOUNDS_ERROR)
+    }
+    if !text_span(data, header + 64u64, 1u64, false) {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    mem_copy(idx_va, wrap_add_u64(data, header), 64u64)
+    let trie_bytes = rd_u32_end(idx_va, 0u64, big)
+    let vector_count = rd_u32_end(idx_va, 4u64, big)
+    let names = rd_u32_end(idx_va, 8u64, big)
+    let string_bytes = rd_u32_end(idx_va, 12u64, big)
+    let total = rd_u32_end(idx_va, 60u64, big)
+    if total > length - header {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_INDEX_OUTOFBOUNDS_ERROR)
+    }
+    let columns = (names + 31u64) / 32u64
+    if trie_bytes < 16u64
+        || trie_bytes > 16u64 + 10u64 * 65535u64
+        || (trie_bytes % 4u64) != 0u64
+        || string_bytes < names
+        || vector_count < columns
+        || names == 0u64
+        || names > MAX_SEL_ENCODINGS
+        || total != 64u64 + trie_bytes + vector_count * 4u64 + string_bytes
+    {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let size = header + total
+    if !text_span(data, size, 1u64, false) {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let snap = heap_alloc_zero(mut state, size)
+    if snap == 0u64 {
+        heap_free_ptr(mut state, hdr_va)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    mem_copy(snap, data, size)
+    mem_copy(snap, hdr_va, 24u64)
+    mem_copy(snap + header, idx_va, 64u64)
+    heap_free_ptr(mut state, hdr_va)
+    let body = snap + header
+    let str_va = body + (total - string_bytes)
+    let nuls: u64 = 0u64
+    for i in 0u64..string_bytes {
+        if rd_u8(str_va + i) == 0u8 { nuls += 1u64 }
+    }
+    if nuls < names {
+        heap_free_ptr(mut state, snap)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let trie = body + 64u64
+    let index = rd_u16_end(trie, 6u64, big)
+    let tdata = rd_u16_end(trie, 8u64, big) * 4u64
+    let null_off = rd_u16_end(trie, 12u64, big)
+    let high = rd_u16_end(trie, 14u64, big)
+    let high_tail = if high > 32u64 { high - 32u64 } else { 0u64 }
+    let first_end = 2112u64 + high_tail
+    let tend = index + tdata
+    if rd_u32_end(trie, 0u64, big) != 0x5472_6932u64
+        || rd_u16_end(trie, 4u64, big) != 0u64
+        || 16u64 + tend * 2u64 != trie_bytes
+        || high > (0x11_0000u64 >> 11u64)
+        || index < first_end
+        || tdata < 192u64
+        || null_off < index
+        || null_off >= tend
+    {
+        heap_free_ptr(mut state, snap)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let max_blk = tend - 32u64
+    let max_u8 = tend - 64u64
+    for i in 0u64..2080u64 {
+        let b = rd_u16_end(trie, 16u64 + i * 2u64, big) * 4u64
+        if b < index || b > max_blk {
+            heap_free_ptr(mut state, snap)
+            return .Err(U_INVALID_FORMAT_ERROR)
+        }
+    }
+    for i in 2080u64..2112u64 {
+        let b = rd_u16_end(trie, 16u64 + i * 2u64, big)
+        if b < index || b > max_u8 {
+            heap_free_ptr(mut state, snap)
+            return .Err(U_INVALID_FORMAT_ERROR)
+        }
+    }
+    for i in 2112u64..first_end {
+        let start = rd_u16_end(trie, 16u64 + i * 2u64, big)
+        if start + 64u64 > index {
+            heap_free_ptr(mut state, snap)
+            return .Err(U_INVALID_FORMAT_ERROR)
+        }
+        for j in start..(start + 64u64) {
+            let b = rd_u16_end(trie, 16u64 + j * 2u64, big) * 4u64
+            if b < index || b > max_blk {
+                heap_free_ptr(mut state, snap)
+                return .Err(U_INVALID_FORMAT_ERROR)
+            }
+        }
+    }
+    for i in index..tend {
+        let v = rd_u16_end(trie, 16u64 + i * 2u64, big)
+        if v + columns > vector_count {
+            heap_free_ptr(mut state, snap)
+            return .Err(U_INVALID_FORMAT_ERROR)
+        }
+    }
+    .Ok((snap, size))
+}
+
+priv fn ucnvsel_open_from_serialized(mut state: IcuBState, data: u64, length: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucnvsel_openFromSerialized") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length <= 0i32 || data == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (snap, size) = match selector_snapshot(mut state, data, length.to_u64()) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("ucnvsel_close") {
+        heap_free_ptr(mut state, snap)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = snap
+    a[1] = i32_u64(size.to_i32())
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucnvsel_openFromSerialized", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    match register_selector(mut state, raw, snap, size, out_err) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}

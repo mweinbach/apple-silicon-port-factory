@@ -1,0 +1,941 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_icu_b (Wave W4 slot 0x57, 545 icu.dll exports;
+// Windows ABI checked against Wine 12.0-rc2 dlls/icu/icu.spec, Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later, and include/icu.h,
+// Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Unit tests covering `win32_icu_b` registration, ASCII sort order, XMM ABI
+/// predicates, fail-closed `.Unavailable` dispatch across all 545 exports,
+/// idempotent `.destroy()` / `.destroy_with_host()`, `utrace_*` pure tracing,
+/// collation sort-key math & binary validators, `CSel` v1 / `UTrie2` (LE & BE),
+/// transliterator ID & nested-reference checks, shared handle ownership,
+/// `utext_setup`, `UCNV_*_CALLBACK_*` status preservation, and end-to-end
+/// stateful `MockIcuHost` round-trips including unaligned guest buffers.
+namespace win32_icu_b
+
+priv fn alloc_test_pages(count: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let unit = if ps == 0u64 { 4096u64 } else { ps }
+    let len = unit * count
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { wr_u8(va + i, s.byte(i)) }
+    wr_u8(va + s.len(), 0u8)
+}
+
+priv fn wr_ascii_u16(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { wr_u16(va + i * 2u64, s.byte(i).to_u16()) }
+    wr_u16(va + s.len() * 2u64, 0u16)
+}
+
+priv fn ascii_to_u16_vec(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() { out.push(s.byte(i).to_u16()) }
+    move out
+}
+
+priv fn wr_u16_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys } {
+    if big {
+        wr_u8(va + off, ((v >> 8u64) & 0xFFu64).to_u8())
+        wr_u8(va + off + 1u64, (v & 0xFFu64).to_u8())
+    } else {
+        wr_u16(va + off, (v & 0xFFFFu64).to_u16())
+    }
+}
+
+priv fn wr_u32_end(va: u64, off: u64, v: u64, big: bool) needs { port_guest_mem.GuestMemSys } {
+    if big {
+        wr_u8(va + off, ((v >> 24u64) & 0xFFu64).to_u8())
+        wr_u8(va + off + 1u64, ((v >> 16u64) & 0xFFu64).to_u8())
+        wr_u8(va + off + 2u64, ((v >> 8u64) & 0xFFu64).to_u8())
+        wr_u8(va + off + 3u64, (v & 0xFFu64).to_u8())
+    } else {
+        wr_u32(va + off, (v & 0xFFFF_FFFFu64).to_u32())
+    }
+}
+
+priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    read_cstr_lossy_at(va)
+}
+
+priv fn slice_cmp_bytes(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn call_name_xmm(
+    mut st: IcuBState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm: Win64XmmArgs,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Some(r) = dispatch_by_name(mut st, name, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp), xmm) else {
+        return DispatchResult.default()
+    }
+    r
+}
+
+priv fn call_name(
+    mut st: IcuBState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    call_name_xmm(mut st, name, rcx, rdx, r8, r9, rsp, Win64XmmArgs.default()).rax
+}
+
+// ---------------------------------------------------------------------------
+// Minimal stateful mock `IcuBHost`
+// ---------------------------------------------------------------------------
+
+priv const MOCK_CB_CLOSE_UTEXT: u64 = 0x7000_0100u64
+priv const MOCK_CB_TRACE_ENTRY: u64 = 0x7000_0200u64
+priv const MOCK_CB_TRACE_EXIT: u64 = 0x7000_0210u64
+priv const MOCK_CB_TRACE_DATA: u64 = 0x7000_0220u64
+
+priv struct MockIcuState {
+    next_ptr: u64
+    close_count: u64
+    last_close: str
+    last_f0_bits: u64
+    last_f1_bits: u64
+    last_call: str
+    last_convert_ex_reset: u64
+    last_convert_ex_flush: u64
+    last_convert_ex_piv_first: u16
+    bidi_text_ptr: u64
+    regex_text_ptr: u64
+    regex_text_len: i32
+    utext_close_calls: u64
+    default_loc_va: u64
+    last_cb_in_err: i32
+}
+
+priv fn mock_icu_new() -> MockIcuState {
+    MockIcuState {
+        next_ptr: 0x0040_1000u64
+        close_count: 0u64
+        last_close: ""
+        last_f0_bits: 0u64
+        last_f1_bits: 0u64
+        last_call: ""
+        last_convert_ex_reset: 99u64
+        last_convert_ex_flush: 99u64
+        last_convert_ex_piv_first: 0u16
+        bidi_text_ptr: 0u64
+        regex_text_ptr: 0u64
+        regex_text_len: 0i32
+        utext_close_calls: 0u64
+        default_loc_va: 0u64
+        last_cb_in_err: 0i32
+    }
+}
+
+priv fn mock_icu_release(move sh: std.sync.Shared<std.sync.Mutex<MockIcuState>>) {
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv layer MockIcuHost(
+    move sh: std.sync.Shared<std.sync.Mutex<MockIcuState>>,
+): IcuBHost needs { port_guest_mem.GuestMemSys } {
+    defer mock_icu_release(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn is_writable(addr: u64, len: u64) -> bool { default_va_accessible(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(va: u64) -> bool {
+        va == MOCK_CB_CLOSE_UTEXT
+            || va == MOCK_CB_TRACE_ENTRY
+            || va == MOCK_CB_TRACE_EXIT
+            || va == MOCK_CB_TRACE_DATA
+    }
+    fn incoming_stack_bounds() -> HostRange { HostRange { lo: 0u64, hi: 0u64 } }
+    fn call_guest8(fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        if fn_va == MOCK_CB_CLOSE_UTEXT {
+            std.sync.Shared.with_mutex(sh) { mut m => m.utext_close_calls += 1u64 }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn icu_has(name: str) -> bool {
+        name == "ubidi_open"
+            || name == "ubidi_close"
+            || name == "ubidi_setPara"
+            || name == "ubidi_getText"
+            || name == "udat_formatForFields"
+            || name == "udtitvfmt_open"
+            || name == "udtitvfmt_close"
+            || name == "udtitvfmt_format"
+            || name == "ucurr_getRoundingIncrement"
+            || name == "ufmt_open"
+            || name == "ufmt_close"
+            || name == "ufmt_getDouble"
+            || name == "uregex_open"
+            || name == "uregex_close"
+            || name == "uregex_setText"
+            || name == "uregex_getText"
+            || name == "ucnv_open"
+            || name == "ucnv_close"
+            || name == "ucnv_openPackage"
+            || name == "ucnv_setSubstChars"
+            || name == "ucnv_convertEx"
+            || name == "UCNV_TO_U_CALLBACK_STOP"
+            || name == "UCNV_TO_U_CALLBACK_SKIP"
+            || name == "UCNV_TO_U_CALLBACK_ESCAPE"
+            || name == "ucol_openRules"
+            || name == "ucol_close"
+            || name == "ubrk_openBinaryRules"
+            || name == "ubrk_close"
+            || name == "uspoof_openFromSerialized"
+            || name == "uspoof_close"
+            || name == "ucnvsel_openFromSerialized"
+            || name == "ucnvsel_close"
+            || name == "uenum_close"
+    }
+
+    fn icu_call(name: str, _sig: str, args: [u64; 13], f0: f64, f1: f64) -> HostCallResult {
+        let f0b = std.f64.to_bits(f0)
+            let f1b = std.f64.to_bits(f1)
+            std.sync.Shared.with_mutex(sh) { mut m =>
+                m.last_call = name.clone()
+                m.last_f0_bits = f0b
+                m.last_f1_bits = f1b
+            }
+            if name == "ubidi_open" || name == "udtitvfmt_open" || name == "ufmt_open"
+                || name == "uregex_open" || name == "ucnv_open" || name == "ucol_openRules"
+            {
+                let h = std.sync.Shared.with_mutex(sh) { mut m =>
+                    let v = m.next_ptr
+                    m.next_ptr += 16u64
+                    v
+                }
+                return HostCallResult.ok_u64(h)
+            }
+            if name == "ubidi_close" || name == "udtitvfmt_close" || name == "ufmt_close"
+                || name == "uregex_close" || name == "ucnv_close" || name == "ucol_close"
+                || name == "uenum_close"
+            {
+                std.sync.Shared.with_mutex(sh) { mut m =>
+                    m.close_count += 1u64
+                    m.last_close = name.clone()
+                }
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "ubidi_setPara" {
+                std.sync.Shared.with_mutex(sh) { mut m => m.bidi_text_ptr = args[1] }
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "ubidi_getText" {
+                let p = std.sync.Shared.with_mutex(sh) { m => m.bidi_text_ptr }
+                return HostCallResult.ok_u64(p)
+            }
+            if name == "udat_formatForFields" || name == "udtitvfmt_format" {
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "ucurr_getRoundingIncrement" {
+                return HostCallResult.ok_f64(0.05)
+            }
+            if name == "ufmt_getDouble" {
+                return HostCallResult.ok_f64(42.5)
+            }
+            if name == "uregex_setText" {
+                std.sync.Shared.with_mutex(sh) { mut m =>
+                    m.regex_text_ptr = args[1]
+                    m.regex_text_len = low_i32(args[2])
+                }
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "uregex_getText" {
+                let (p, n) = std.sync.Shared.with_mutex(sh) { m => (m.regex_text_ptr, m.regex_text_len) }
+                if args[1] != 0u64 { wr_i32(args[1], n) }
+                return HostCallResult.ok_u64(p)
+            }
+            if name == "ucnv_convertEx" {
+                let piv = args[6]
+                let first = if piv != 0u64 { rd_u16(piv) } else { 0u16 }
+                std.sync.Shared.with_mutex(sh) { mut m =>
+                    m.last_convert_ex_reset = args[10]
+                    m.last_convert_ex_flush = args[11]
+                    m.last_convert_ex_piv_first = first
+                }
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "UCNV_TO_U_CALLBACK_STOP" {
+                let ev = args[5]
+                let in_e = rd_i32(ev)
+                std.sync.Shared.with_mutex(sh) { mut m => m.last_cb_in_err = in_e }
+                return HostCallResult.ok_u64(0u64)
+            }
+            if name == "UCNV_TO_U_CALLBACK_SKIP" {
+                let ev = args[5]
+                let in_e = rd_i32(ev)
+                std.sync.Shared.with_mutex(sh) { mut m => m.last_cb_in_err = in_e }
+                wr_i32(ev, U_ZERO_ERROR)
+                return HostCallResult.ok_u64(0u64)
+            }
+        HostCallResult.unavailable()
+    }
+
+    fn bidi_set_class_callback(_n: u64, _o: u64, _f: u64, _c: u64, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn regex_set_match_callback(_n: u64, _f: u64, _c: u64, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn regex_set_progress_callback(_n: u64, _f: u64, _c: u64, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn ucol_strcoll_iter(_n: u64, _s: u64, _sc: [u64; 7], _d: u64, _dc: [u64; 7], _e: i32) -> HostI32 { HostI32.unavailable() }
+    fn ucol_next_sort_key_part(_n: u64, _s: u64, _sc: [u64; 7], _st: u64, _d: u64, _c: i32, _e: i32) -> HostI32 { HostI32.unavailable() }
+    fn utrans_trans_replaceable(_i: bool, _n: u64, _r: u64, _c: [u64; 6], _s: i32, _l: u64, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn ucnv_get_callback(_is_from: bool, _native_cnv: u64) -> HostCallback {
+        HostCallback { available: true, is_bridge: false, is_default: true, address: 0u64, context: 0u64 }
+    }
+    fn ucnv_set_callback(_i: bool, _n: u64, _f: u64, _c: u64, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn ucnv_clone_scoped(_i: bool, _n: u64, _s: u64, _e: i32) -> HostU64 { HostU64.unavailable() }
+    fn ucnv_set_subst_string_scoped(_n: u64, _s: u64, _l: i32, _e: i32) -> HostStatus { HostStatus.unavailable() }
+    fn ucnv_active_callback() -> HostActiveCallback { HostActiveCallback { cnv: 0u64, reason: -1i32 } }
+
+    fn default_locale_va() -> Option<u64> {
+        let v = std.sync.Shared.with_mutex(sh) { m => m.default_loc_va }
+        if v == 0u64 { .None } else { .Some(v) }
+    }
+    fn ubrk_lookup(_h: u64) -> HostBreakInfo { HostBreakInfo.default() }
+    fn ubrk_register_native(_p: u64, _a: bool) -> bool { false }
+    fn ubrk_clone_fallback(_h: u64) -> u64 { 0u64 }
+    fn ubrk_close(_h: u64) {}
+    fn ubrk_set_adopted(_h: u64, _a: bool) {}
+    fn ubrk_remove(_h: u64) {}
+    fn uset_status(_h: u64) -> u8 { USET_STATUS_UNKNOWN }
+    fn uset_to_temp_native(_h: u64) -> HostU64 { HostU64.unavailable() }
+    fn uset_from_native_replace(_h: u64, _n: u64) -> HostStatus { HostStatus.unavailable() }
+    fn uset_from_native_register(_n: u64, _f: bool, _b: bool) -> HostU64 { HostU64.unavailable() }
+    fn uset_remove_borrowed(_h: u64) {}
+    fn uenum_open_char_strings(_p: u64, _c: i32, _e: i32) -> HostU64 { HostU64.unavailable() }
+    fn uenum_open_uchar_strings(_p: u64, _c: i32, _e: i32) -> HostU64 { HostU64.unavailable() }
+    fn u_is_id_start(cp: i32) -> bool { (cp >= 65i32 && cp <= 90i32) || (cp >= 97i32 && cp <= 122i32) }
+    fn u_is_id_part(cp: i32) -> bool {
+        (cp >= 65i32 && cp <= 90i32) || (cp >= 97i32 && cp <= 122i32) || (cp >= 48i32 && cp <= 57i32) || cp == 95i32
+    }
+    fn u_str_case_compare(_a: u64, _al: i32, _b: u64, _bl: i32) -> Option<i32> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "registration bounds, ASCII sort, XMM predicates, and idempotent destroy" {
+    assert ABI_VERSION == 1u32
+    assert DLL_ICU == "icu.dll"
+    assert DISPATCH_BASE == 0xFFFF_4000_5700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 545u64
+    assert DISPATCH_END == DISPATCH_BASE + 545u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FIXED_ORDINAL_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert EXPORT_NAMES[3] == "UCNV_FROM_U_CALLBACK_SUBSTITUTE"
+    assert EXPORT_NAMES[7] == "UCNV_TO_U_CALLBACK_SUBSTITUTE"
+
+    let xmm_cnt: u64 = 0u64
+    let xmm0_cnt: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(nm) = export_name_by_id(id) else {
+            assert false
+            return
+        }
+        assert export_id_by_name(nm) == .Some(id)
+        assert ordinal_for_id(id) == .None
+        let .Some(tok) = export_token(id) else {
+            assert false
+            return
+        }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+        if i > 0u64 {
+            assert slice_cmp_bytes(EXPORT_NAMES[i - 1u64], nm) < 0i32
+        }
+        if export_uses_xmm(id) { xmm_cnt += 1u64 }
+        if export_returns_xmm0(id) { xmm0_cnt += 1u64 }
+    }
+    assert xmm_cnt == 18u64
+    assert xmm0_cnt == 4u64
+    assert export_returns_xmm0(224u32)
+    assert export_returns_xmm0(225u32)
+    assert export_returns_xmm0(287u32)
+    assert export_returns_xmm0(289u32)
+    assert export_name_by_id(545u32) == .None
+    assert export_token(545u32) == .None
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_from_va(0u64, 16u64, 0u64) == .None
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE) == .None
+
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).err() == .Some(.AddressOverflow)
+    assert bad.builtin_count() == 0u64
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let core_syms: [str; 5] = ["u_init", "ucol_open", "ucnv_open", "ubrk_open", "u_strToTitle"]
+    let sentinel = 0xFFFF_4000_5600_0000u64
+    for i in 0u64..5u64 {
+        reg.register_export(DLL_ICU, .Name(core_syms[i].clone()), .FnPtr(sentinel + i * 16u64))
+    }
+    register_exports(mut reg)?
+    assert reg.builtin_count() == 5u64 + 545u64
+    for i in 0u64..5u64 {
+        assert reg.resolve_name(DLL_ICU, core_syms[i])? == .FnPtr(sentinel + i * 16u64)
+        assert export_id_by_name(core_syms[i]) == .None
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        let .Some(tok) = export_token(8u32) else {
+            assert false
+            return
+        }
+        assert dispatch_token(mut st, tok, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(0u64)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_token(mut st, tok, 0u64, 0u64, 0u64, 0u64, 0u64) == .None
+        assert dispatch_va_xmm(mut st, tok, Win64Args.default(), Win64XmmArgs.default()) == .None
+    }
+}
+
+test "all 545 exports dispatch cleanly under unavailable fail-closed host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let st = IcuBState.new()
+        defer st.destroy()
+        let rsp = page + 0x2000u64
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(tok) = export_token(i.to_u32()) else {
+                assert false
+                return
+            }
+            let a = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, rsp)
+            let .Some(r) = dispatch_va_xmm(mut st, tok, a, Win64XmmArgs.default()) else {
+                assert false
+                return
+            }
+            assert r.returns_xmm0 == export_returns_xmm0(i.to_u32())
+        }
+        let status = page + 0x101u64
+        provide { IcuBHost.Unavailable } {
+            // Sticky pre-failed status preservation.
+            wr_i32(status, U_PARSE_ERROR)
+            let _ = call_name(mut st, "uspoof_open", status, 0u64, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_PARSE_ERROR
+            let _ = call_name(mut st, "ucsdet_open", status, 0u64, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_PARSE_ERROR
+            let _ = call_name(mut st, "udatpg_open", 0u64, status, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_PARSE_ERROR
+            let _ = call_name(mut st, "ucnv_openCCSID", 1252u64, 0u64, status, 0u64, rsp)
+            assert rd_i32(status) == U_PARSE_ERROR
+            let _ = call_name(mut st, "ubidi_countRuns", 0u64, status, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_PARSE_ERROR
+
+            // Fail-closed U_UNSUPPORTED_ERROR when host unavailable.
+            wr_i32(status, U_ZERO_ERROR)
+            assert call_name(mut st, "uspoof_open", status, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_UNSUPPORTED_ERROR
+            wr_i32(status, U_ZERO_ERROR)
+            assert call_name(mut st, "ucsdet_open", status, 0u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_UNSUPPORTED_ERROR
+            wr_i32(status, U_ZERO_ERROR)
+            assert call_name(mut st, "ucnv_openCCSID", 1252u64, 0u64, status, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_UNSUPPORTED_ERROR
+
+            // Default converter name fallback matches Rust conversion.rs.
+            assert rd_cstr(ucnv_get_default_name_helper(mut st)) == "UTF-8"
+        }
+    }
+}
+
+test "utrace level clamp, callbacks, function names, vformat, and format varargs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_icu_new())
+        let sh_h = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockIcuHost(move sh_h) } {
+            let st = IcuBState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x2000u64
+
+            let _ = call_name(mut st, "utrace_setLevel", i32_u64(-99i32), 0u64, 0u64, 0u64, rsp)
+            assert low_i32(call_name(mut st, "utrace_getLevel", 0u64, 0u64, 0u64, 0u64, rsp)) == -1i32
+            let _ = call_name(mut st, "utrace_setLevel", 5u64, 0u64, 0u64, 0u64, rsp)
+            assert low_i32(call_name(mut st, "utrace_getLevel", 0u64, 0u64, 0u64, 0u64, rsp)) == 5i32
+            let _ = call_name(mut st, "utrace_setLevel", 99u64, 0u64, 0u64, 0u64, rsp)
+            assert low_i32(call_name(mut st, "utrace_getLevel", 0u64, 0u64, 0u64, 0u64, rsp)) == 9i32
+
+            assert rd_cstr(call_name(mut st, "utrace_functionName", 0u64, 0u64, 0u64, 0u64, rsp)) == "u_init"
+            assert rd_cstr(call_name(mut st, "utrace_functionName", 0x3003u64, 0u64, 0u64, 0u64, rsp)) == "res-open"
+            assert rd_cstr(call_name(mut st, "utrace_functionName", i32_u64(-1i32), 0u64, 0u64, 0u64, rsp)) == "[BOGUS Trace Function Number]"
+            assert rd_cstr(call_name(mut st, "utrace_functionName", 99999u64, 0u64, 0u64, 0u64, rsp)) == "[BOGUS Trace Function Number]"
+
+            let _ = call_name(mut st, "utrace_setFunctions", 0x1234u64, MOCK_CB_TRACE_ENTRY, MOCK_CB_TRACE_EXIT, MOCK_CB_TRACE_DATA, rsp)
+            let out_ctx = page + 0x101u64
+            let out_en = page + 0x109u64
+            let out_ex = page + 0x111u64
+            let out_da = page + 0x119u64
+            let _ = call_name(mut st, "utrace_getFunctions", out_ctx, out_en, out_ex, out_da, rsp)
+            assert rd_u64(out_ctx) == 0x1234u64
+            assert rd_u64(out_en) == MOCK_CB_TRACE_ENTRY
+            assert rd_u64(out_ex) == MOCK_CB_TRACE_EXIT
+            assert rd_u64(out_da) == MOCK_CB_TRACE_DATA
+
+            let fmt_va = page + 0x201u64
+            let out_va = page + 0x301u64
+            let str_va = page + 0x401u64
+            wr_cstr(str_va, "hi")
+            wr_cstr(fmt_va, "b=%b h=%h d=%d s=%s")
+            wr_u64(rsp + 0x20u64, 0xABu64)
+            wr_u64(rsp + 0x28u64, 0x1234u64)
+            wr_u64(rsp + 0x30u64, 42u64)
+            wr_u64(rsp + 0x38u64, str_va)
+            let n = low_i32(call_name(mut st, "utrace_format", out_va, 128u64, 0u64, fmt_va, rsp))
+            assert n > 0i32
+            assert rd_cstr(out_va) == "b=ab h=1234 d=0000002a s=hi"
+
+            let va_list = page + 0x501u64
+            wr_u64(va_list, 0u64)
+            wr_cstr(fmt_va, "s=%s")
+            wr_u64(rsp + 0x20u64, va_list)
+            let n2 = low_i32(call_name(mut st, "utrace_vformat", out_va, 128u64, 0u64, fmt_va, rsp))
+            assert n2 > 0i32
+            assert rd_cstr(out_va) == "s=*NULL*"
+        }
+    }
+}
+
+priv fn build_csel_image(va: u64, big: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let header: u64 = 24u64
+    let index: u64 = 2112u64
+    let tdata: u64 = 192u64
+    let tend = index + tdata
+    let trie_bytes = 16u64 + tend * 2u64
+    let vec_cnt: u64 = 1u64
+    let names: u64 = 1u64
+    let str_bytes: u64 = 4u64
+    let total = 64u64 + trie_bytes + vec_cnt * 4u64 + str_bytes
+    mem_zero(va, header + total)
+    wr_u16_end(va, 0u64, header, big)
+    wr_u8(va + 2u64, 0xDAu8)
+    wr_u8(va + 3u64, 0x27u8)
+    wr_u16_end(va, 4u64, 20u64, big)
+    wr_u8(va + 8u64, if big { 1u8 } else { 0u8 })
+    wr_u8(va + 9u64, 0u8)
+    wr_u8(va + 10u64, 2u8)
+    wr_u8(va + 12u64, 67u8)
+    wr_u8(va + 13u64, 83u8)
+    wr_u8(va + 14u64, 101u8)
+    wr_u8(va + 15u64, 108u8)
+    wr_u8(va + 16u64, 1u8)
+    let body = va + header
+    wr_u32_end(body, 0u64, trie_bytes, big)
+    wr_u32_end(body, 4u64, vec_cnt, big)
+    wr_u32_end(body, 8u64, names, big)
+    wr_u32_end(body, 12u64, str_bytes, big)
+    wr_u32_end(body, 60u64, total, big)
+    let trie = body + 64u64
+    wr_u32_end(trie, 0u64, 0x5472_6932u64, big)
+    wr_u16_end(trie, 4u64, 0u64, big)
+    wr_u16_end(trie, 6u64, index, big)
+    wr_u16_end(trie, 8u64, tdata / 4u64, big)
+    wr_u16_end(trie, 12u64, index, big)
+    wr_u16_end(trie, 14u64, 32u64, big)
+    let blk = index / 4u64
+    for i in 0u64..2080u64 { wr_u16_end(trie, 16u64 + i * 2u64, blk, big) }
+    for i in 2080u64..2112u64 { wr_u16_end(trie, 16u64 + i * 2u64, index, big) }
+    header + total
+}
+
+test "pure collation sort keys, order fields, spoof image, and CSel validators" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        provide { IcuBHost.Unavailable } {
+            let st = IcuBState.new()
+            defer st.destroy()
+            let rsp = page + 0x3800u64
+
+            let order = 0xFEDC_BA98u32.cast_signed()
+            assert ucol_primary_order(order) == 0xFEDCi32
+            assert ucol_secondary_order(order) == 0xBAi32
+            assert ucol_tertiary_order(order) == 0x98i32
+
+            let buf = page + 0x101u64
+            for i in 0u64..129u64 {
+                wr_u8(buf + i, ((i * 7u64) % 255u64).to_u8())
+            }
+            assert ucol_key_hash_code(0u64, 0i32) == 1i32
+            assert ucol_key_hash_code(buf, -1i32) == 0i32
+            wr_u8(page + 0x201u64, 2u8)
+            assert ucol_key_hash_code(page + 0x201u64, 1i32) == 1i32
+            assert ucol_key_hash_code(buf, 3i32) == 273i32
+            assert ucol_key_hash_code(buf, 63i32) == -1496613527i32
+            assert ucol_key_hash_code(buf, 64i32) == -387165499i32
+            assert ucol_key_hash_code(buf, 95i32) == 419221660i32
+            assert ucol_key_hash_code(buf, 96i32) == -1250930102i32
+            assert ucol_key_hash_code(buf, 129i32) == 750255362i32
+
+            let src = page + 0x301u64
+            wr_u8(src, 3u8)
+            wr_u8(src + 1u64, 4u8)
+            wr_u8(src + 2u64, 1u8)
+            wr_u8(src + 3u64, 5u8)
+            wr_u8(src + 4u64, 1u8)
+            wr_u8(src + 5u64, 7u8)
+            wr_u8(src + 6u64, 0u8)
+            let out = page + 0x321u64
+            let status = page + 0x361u64
+            mem_fill(out, 0xAAu8, 16u64)
+            wr_i32(status, 0i32)
+            assert ucol_get_bound(src, -1i32, 1i32, 1u32, out, 3i32, status) == 4i32
+            assert rd_u8(out) == 0xAAu8
+            assert ucol_get_bound(src, -1i32, 1i32, 1u32, out, 4i32, status) == 4i32
+            assert rd_u8(out) == 3u8 && rd_u8(out + 1u64) == 4u8 && rd_u8(out + 2u64) == 2u8 && rd_u8(out + 3u64) == 0u8
+            wr_i32(status, 0i32)
+            assert ucol_get_bound(src, -1i32, 2i32, 9u32, out, 16i32, status) == 9i32
+            assert rd_i32(status) == U_SORT_KEY_TOO_SHORT_WARNING
+            wr_i32(status, 0i32)
+            assert ucol_get_bound(src, -1i32, 3i32, 1u32, out, 16i32, status) == 0i32
+            assert rd_i32(status) == U_ILLEGAL_ARGUMENT_ERROR
+
+            // Merge sort keys: [3, 1, 5, 0] + [7, 1, 9, 0] -> [3, 2, 7, 1, 5, 2, 9, 0].
+            let k1 = page + 0x401u64
+            let k2 = page + 0x411u64
+            wr_u8(k1, 3u8)
+            wr_u8(k1 + 1u64, 1u8)
+            wr_u8(k1 + 2u64, 5u8)
+            wr_u8(k1 + 3u64, 0u8)
+            wr_u8(k2, 7u8)
+            wr_u8(k2 + 1u64, 1u8)
+            wr_u8(k2 + 2u64, 9u8)
+            wr_u8(k2 + 3u64, 0u8)
+            assert ucol_merge_sortkeys(k1, -1i32, k2, -1i32, out, 7i32) == 8i32
+            assert ucol_merge_sortkeys(k1, -1i32, k2, -1i32, out, 16i32) == 8i32
+            assert rd_u8(out) == 3u8 && rd_u8(out + 1u64) == 2u8 && rd_u8(out + 2u64) == 7u8
+            assert rd_u8(out + 3u64) == 1u8 && rd_u8(out + 4u64) == 5u8 && rd_u8(out + 5u64) == 2u8
+            assert rd_u8(out + 6u64) == 9u8 && rd_u8(out + 7u64) == 0u8
+
+            assert valid_coll_settings(0x0000u16)
+            assert valid_coll_settings(0xF000u16)
+            assert !valid_coll_settings(0x4000u16)
+            assert !valid_coll_settings(0x0080u16)
+            assert !valid_coll_settings(0x0100u16)
+
+            // Spoof v2 header validation.
+            let sp = page + 0x501u64
+            let sp_len: u64 = 96u64 + 8u64 + 4u64 + 4u64
+            mem_zero(sp, sp_len)
+            wr_u32(sp, SPOOF_MAGIC.to_u32())
+            wr_u32(sp + 4u64, 2u32)
+            wr_u32(sp + 8u64, sp_len.to_u32())
+            wr_u32(sp + 12u64, 96u32)
+            wr_u32(sp + 16u64, 2u32)
+            wr_u32(sp + 20u64, 104u32)
+            wr_u32(sp + 24u64, 2u32)
+            wr_u32(sp + 28u64, 108u32)
+            wr_u32(sp + 32u64, 2u32)
+            wr_u32(sp + 96u64, 0x0000_0041u32)
+            wr_u32(sp + 100u64, 0x0100_0042u32)
+            wr_u16(sp + 106u64, 0u16)
+            assert valid_spoof_image(sp, sp_len)
+            // Unsorted keys fail.
+            wr_u32(sp + 100u64, 0x0000_0041u32)
+            assert !valid_spoof_image(sp, sp_len)
+            // Invalid header rejected via dispatch.
+            wr_i32(status, 0i32)
+            assert call_name(mut st, "uspoof_openFromSerialized", sp, sp_len, 0u64, status, rsp) == 0u64
+            assert rd_i32(status) == U_INVALID_FORMAT_ERROR
+
+            // CSel v1 + UTrie2 validation (LE and BE).
+            let csel = page + 0x1001u64
+            let csel_len = build_csel_image(csel, false)
+            assert selector_snapshot(mut st, csel, 16u64).err() == .Some(U_INDEX_OUTOFBOUNDS_ERROR)
+            let .Ok((snap_le, sz_le)) = selector_snapshot(mut st, csel, csel_len) else {
+                assert false
+                return
+            }
+            assert sz_le == csel_len
+            heap_free_ptr(mut st, snap_le)
+            let csel_be_len = build_csel_image(csel, true)
+            let .Ok((snap_be, sz_be)) = selector_snapshot(mut st, csel, csel_be_len) else {
+                assert false
+                return
+            }
+            assert sz_be == csel_be_len
+            heap_free_ptr(mut st, snap_be)
+            wr_u8(csel + 16u64, 2u8)
+            assert selector_snapshot(mut st, csel, csel_be_len).err() == .Some(U_UNSUPPORTED_ERROR)
+            wr_u8(csel + 16u64, 1u8)
+            wr_u8(csel + 12u64, 88u8)
+            assert selector_snapshot(mut st, csel, csel_be_len).err() == .Some(U_INVALID_FORMAT_ERROR)
+        }
+    }
+}
+
+test "conversion guards, transliterator IDs, handle ownership, and utext setup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_icu_new())
+        let sh_h = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockIcuHost(move sh_h) } {
+            let st = IcuBState.new()
+            defer st.destroy_with_host()
+            let rsp = page + 0x2000u64
+            let status = page + 0x101u64
+
+            // ucnv_openPackage rejects '/', '\\', ':'.
+            let bad_pkg = page + 0x201u64
+            let ok_name = page + 0x221u64
+            wr_cstr(ok_name, "utf8")
+            wr_cstr(bad_pkg, "../etc/passwd")
+            wr_i32(status, 0i32)
+            assert call_name(mut st, "ucnv_openPackage", bad_pkg, ok_name, status, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_FILE_ACCESS_ERROR
+            wr_cstr(bad_pkg, "C:foo")
+            wr_i32(status, 0i32)
+            assert call_name(mut st, "ucnv_openPackage", bad_pkg, ok_name, status, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_FILE_ACCESS_ERROR
+
+            // ucnv_setSubstChars rejects len > 4.
+            wr_i32(status, 0i32)
+            let cnv = ucnv_open_helper(mut st, ok_name, status)
+            assert cnv != 0u64
+            wr_i32(status, 0i32)
+            let _ = call_name(mut st, "ucnv_setSubstChars", cnv, ok_name, 5u64, status, rsp)
+            assert rd_i32(status) == U_INDEX_OUTOFBOUNDS_ERROR
+
+            // UCNV_TO_U_CALLBACK_STOP preserves incoming error; SKIP clears it.
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, status)
+            wr_i32(status, U_INVALID_CHAR_FOUND)
+            let _ = call_name(mut st, "UCNV_TO_U_CALLBACK_STOP", 0u64, 0u64, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_INVALID_CHAR_FOUND
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_cb_in_err } == U_INVALID_CHAR_FOUND
+            wr_i32(status, U_INVALID_CHAR_FOUND)
+            let _ = call_name(mut st, "UCNV_TO_U_CALLBACK_SKIP", 0u64, 0u64, 0u64, 0u64, rsp)
+            assert rd_i32(status) == U_ZERO_ERROR
+
+            // DirectId parsing & nested reference checks.
+            let u1 = ascii_to_u16_vec("Latin/BGN-Greek")
+            let d1 = parse_direct_id(u1, U16Span { start: 0u64, end: u1.len() })
+            let n1 = direct_id_name(u1, d1, true)
+            assert n1 == ascii_to_u16_vec("Latin-Greek/BGN")
+            let u2 = ascii_to_u16_vec("Lower")
+            let d2 = parse_direct_id(u2, U16Span { start: 0u64, end: u2.len() })
+            assert direct_id_name(u2, d2, true) == ascii_to_u16_vec("Any-Lower")
+            st.trans_overrides.push(TransOverrideRec {
+                id: ascii_to_u16_vec("Any-Custom")
+                has_proto: true
+                proto_pin: 0u64
+                proto_va: 0u64
+            })
+            st.trans_overrides.push(TransOverrideRec {
+                id: ascii_to_u16_vec("Any-Removed")
+                has_proto: false
+                proto_pin: 0u64
+                proto_va: 0u64
+            })
+            assert check_nested_transforms(mut st, ascii_to_u16_vec("'::Custom;' # ::Custom;\n"), true, false).is_ok()
+            assert check_nested_transforms(mut st, ascii_to_u16_vec("::Custom;"), true, false).err() == .Some(U_UNSUPPORTED_ERROR)
+            assert check_nested_transforms(mut st, ascii_to_u16_vec("&Removed(x);"), true, false).err() == .Some(U_INVALID_FUNCTION)
+            assert check_nested_transforms(mut st, ascii_to_u16_vec("Lower; Custom"), false, false).err() == .Some(U_UNSUPPORTED_ERROR)
+            st.trans_overrides.clear()
+
+            // Shared handle ownership cascade.
+            assert register_date(mut st, 0x100u64, 0i32) == 0x100u64
+            assert borrow_calendar(mut st, 0x100u64, 0x200u64) == 0x200u64
+            assert borrow_number(mut st, 0x100u64, 0x300u64) == 0x300u64
+            assert valid_calendar(st, 0x200u64) && !owned_calendar(st, 0x200u64)
+            assert !take_calendar(mut st, 0x200u64)
+            assert take_date(mut st, 0x100u64)
+            assert !valid_calendar(st, 0x200u64) && !valid_number(st, 0x300u64)
+            assert register_enum(mut st, 0x400u64, 0i32) == 0x400u64
+            assert has_enum(st, 0x400u64)
+            close_enum(mut st, 0x400u64)
+            assert !has_enum(st, 0x400u64)
+
+            // utext_setup + utext_close lifecycle.
+            wr_i32(status, 0i32)
+            let ut = call_name(mut st, "utext_setup", 0u64, 16u64, status, 0u64, rsp)
+            assert ut != 0u64 && rd_i32(status) == U_ZERO_ERROR
+            assert rd_u32(ut) == UTEXT_MAGIC
+            let _ = call_name(mut st, "utext_close", ut, 0u64, 0u64, 0u64, rsp)
+
+            // ubrk_openBinaryRules rejects short buffer and bad magic.
+            let rbbi = page + 0x801u64
+            mem_zero(rbbi, 128u64)
+            wr_u64(rsp + 0x20u64, status)
+            wr_i32(status, 0i32)
+            assert call_name(mut st, "ubrk_openBinaryRules", rbbi, 64u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_ILLEGAL_ARGUMENT_ERROR
+            wr_u32(rbbi + 8u64, 128u32)
+            wr_i32(status, 0i32)
+            assert call_name(mut st, "ubrk_openBinaryRules", rbbi, 128u64, 0u64, 0u64, rsp) == 0u64
+            assert rd_i32(status) == U_INVALID_FORMAT_ERROR
+        }
+    }
+}
+
+test "mock host end-to-end bidi, XMM f64 dates/numbers, regex, ucnv, and destroy cleanup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_test_pages(4u64)?
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        let sh = std.sync.Shared.new_mutex(mock_icu_new())
+        let sh_h = sh.share()
+        defer std.sync.Shared.release_mutex(move sh)
+        provide { MockIcuHost(move sh_h) } {
+            let st = IcuBState.new()
+            let rsp = page + 0x2000u64
+            let status = page + 0x101u64
+
+            // Bidi unaligned setPara preserves guest pointer on getText.
+            let bd = call_name(mut st, "ubidi_open", 0u64, 0u64, 0u64, 0u64, rsp)
+            assert bd != 0u64
+            let text_va = page + 0x201u64
+            wr_ascii_u16(text_va, "abc")
+            wr_i32(status, 0i32)
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, status)
+            let _ = call_name(mut st, "ubidi_setPara", bd, text_va, 3u64, 0u64, rsp)
+            assert rd_i32(status) == U_ZERO_ERROR
+            assert call_name(mut st, "ubidi_getText", bd, 0u64, 0u64, 0u64, rsp) == text_va
+            let _ = call_name(mut st, "ubidi_close", bd, 0u64, 0u64, 0u64, rsp)
+
+            // XMM1 input on udat_formatForFields.
+            assert register_date(mut st, 0x900u64, 0i32) == 0x900u64
+            let d_bits = std.f64.to_bits(12345.5)
+            wr_i32(status, 0i32)
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, status)
+            let _ = call_name_xmm(mut st, "udat_formatForFields", 0x900u64, 0u64, 0u64, 0u64, rsp, Win64XmmArgs.new(0u64, d_bits, 0u64, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_f0_bits } == d_bits
+
+            // (XMM1, XMM2) inputs on udtitvfmt_format.
+            let skel = page + 0x241u64
+            wr_ascii_u16(skel, "yM")
+            let loc = page + 0x261u64
+            wr_cstr(loc, "en")
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, status)
+            wr_i32(status, 0i32)
+            let itv2 = call_name(mut st, "udtitvfmt_open", loc, skel, 2u64, 0u64, rsp)
+            assert itv2 != 0u64
+            let f1b = std.f64.to_bits(10.0)
+            let f2b = std.f64.to_bits(20.0)
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, 0u64)
+            wr_u64(rsp + 0x30u64, status)
+            wr_i32(status, 0i32)
+            let _ = call_name_xmm(mut st, "udtitvfmt_format", itv2, 0u64, 0u64, 0u64, rsp, Win64XmmArgs.new(0u64, f1b, f2b, 0u64))
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_f0_bits } == f1b
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_f1_bits } == f2b
+
+            // XMM0 returns on ucurr_getRoundingIncrement and ufmt_getDouble.
+            let usd = page + 0x281u64
+            wr_ascii_u16(usd, "USD")
+            wr_i32(status, 0i32)
+            let rr = call_name_xmm(mut st, "ucurr_getRoundingIncrement", usd, status, 0u64, 0u64, rsp, Win64XmmArgs.default())
+            assert rr.returns_xmm0 && rr.xmm0 == std.f64.to_bits(0.05)
+
+            wr_i32(status, 0i32)
+            let uf = call_name(mut st, "ufmt_open", status, 0u64, 0u64, 0u64, rsp)
+            assert uf != 0u64
+            let ur = call_name_xmm(mut st, "ufmt_getDouble", uf, status, 0u64, 0u64, rsp, Win64XmmArgs.default())
+            assert ur.returns_xmm0 && ur.xmm0 == std.f64.to_bits(42.5)
+
+            // Regex unaligned setText -> getText returns original guest pointer.
+            wr_u64(rsp + 0x20u64, status)
+            wr_i32(status, 0i32)
+            let re = call_name(mut st, "uregex_open", text_va, 3u64, 0u64, 0u64, rsp)
+            assert re != 0u64
+            let _ = call_name(mut st, "uregex_setText", re, text_va, 3u64, status, rsp)
+            assert rd_i32(status) == U_ZERO_ERROR
+            let len_out = page + 0x2A1u64
+            assert call_name(mut st, "uregex_getText", re, len_out, status, 0u64, rsp) == text_va
+            assert rd_i32(len_out) == 3i32
+
+            // ucnv_convertEx 13-arg with unaligned pivot + default callback token.
+            wr_i32(status, 0i32)
+            let c1 = ucnv_open_helper(mut st, loc, status)
+            let c2 = ucnv_open_helper(mut st, loc, status)
+            assert c1 != 0u64 && c2 != 0u64
+            let src_b = page + 0x301u64
+            let dst_b = page + 0x321u64
+            let piv_b = page + 0x341u64
+            wr_cstr(src_b, "ab")
+            wr_u16(piv_b, 0x0041u16)
+            let tgt_slot = page + 0x400u64
+            let src_slot = page + 0x408u64
+            let pr_slot = page + 0x410u64
+            let pw_slot = page + 0x418u64
+            wr_u64(tgt_slot, dst_b)
+            wr_u64(src_slot, src_b)
+            wr_u64(pr_slot, piv_b)
+            wr_u64(pw_slot, piv_b + 2u64)
+            wr_u64(rsp + 0x20u64, src_slot)
+            wr_u64(rsp + 0x28u64, src_b + 2u64)
+            wr_u64(rsp + 0x30u64, piv_b)
+            wr_u64(rsp + 0x38u64, pr_slot)
+            wr_u64(rsp + 0x40u64, pw_slot)
+            wr_u64(rsp + 0x48u64, piv_b + 8u64)
+            wr_u64(rsp + 0x50u64, 0xFF00u64)
+            wr_u64(rsp + 0x58u64, 0xFF01u64)
+            wr_u64(rsp + 0x60u64, status)
+            wr_i32(status, 0i32)
+            let _ = call_name(mut st, "ucnv_convertEx", c1, c2, tgt_slot, dst_b + 8u64, rsp)
+            assert rd_i32(status) == U_ZERO_ERROR
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_convert_ex_reset } == 0u64
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_convert_ex_flush } == 1u64
+            assert std.sync.Shared.with_mutex(sh) { m => m.last_convert_ex_piv_first } == 0x0041u16
+
+            let cb_out = page + 0x421u64
+            let _ = call_name(mut st, "ucnv_getToUCallBack", c1, cb_out, 0u64, 0u64, rsp)
+            assert rd_u64(cb_out) == DISPATCH_BASE + 7u64 * DISPATCH_STRIDE
+
+            // ucol_openRules left open and cleaned up by destroy_with_host().
+            wr_u64(rsp + 0x20u64, 0u64)
+            wr_u64(rsp + 0x28u64, status)
+            wr_i32(status, 0i32)
+            let co = call_name(mut st, "ucol_openRules", text_va, 3u64, 0u64, 0u64, rsp)
+            assert co != 0u64
+            let before = std.sync.Shared.with_mutex(sh) { m => m.close_count }
+            st.destroy_with_host()
+            let after = std.sync.Shared.with_mutex(sh) { m => m.close_count }
+            assert after >= before + 6u64
+            st.destroy_with_host()
+            assert std.sync.Shared.with_mutex(sh) { m => m.close_count } == after
+        }
+    }
+}

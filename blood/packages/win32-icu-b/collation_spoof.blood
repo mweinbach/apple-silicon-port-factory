@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/collation.rs.
+// Wine 12.0-rc2 dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later)
+// and include/icu.h (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0).
+// ABI, file formats and behavior cross-checked with Wine's ICU sources,
+// libs/icui18n/{uspoof,uspoof_build,uspoof_impl}.cpp, uspoof_impl.h,
+// collationdata{reader,writer}.cpp, collationsettings.h, and
+// libs/icucommon/usprep.cpp, copyright 1996-2016 IBM and others, © 2016 and
+// later Unicode, Inc. and others (Unicode license). See NOTICE.txt.
+
+/// StringPrep (`usprep_*`, 4), spoof detection (`uspoof_*`, 29), binary
+/// collation serialization (`ucol_cloneBinary`, `ucol_openBinary`, 2), and
+/// `UCharIterator` collation bridges (`ucol_strcollIter`, `ucol_nextSortKeyPart`, 2).
+namespace win32_icu_b
+
+priv const SPOOF_HEADER: u64 = 96u64
+priv const SPOOF_MAGIC: u64 = 0x3845_FDEFu64
+priv const SPOOF_MAX_UNITS: u64 = 65535u64 + 256u64
+priv const SPOOF_MAX_IMAGE: u64 = SPOOF_HEADER + (0x11_0000u64 * 6u64) + ((SPOOF_MAX_UNITS + 1u64) * 2u64)
+priv const COLL_IMAGE_CACHE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const COLL_IMAGE_CACHE_ENTRIES: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// StringPrep (`usprep_*`, 4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn register_profile(mut state: IcuBState, raw: u64, err: i32) -> Result<u64, i32> needs { IcuBHost } {
+    let h = match finish_opened_raw(raw, err, "usprep_close") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let prev = state.coll_profiles.get_cloned(h) ?? 0u64
+    state.coll_profiles.insert(h, prev + 1u64)
+    .Ok(h)
+}
+
+priv fn is_profile_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn usprep_open(
+    mut state: IcuBState,
+    package: u64,
+    name: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if package != 0u64 {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let label = match stage_cstr_snapshot(mut state, name) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if label.len == 0u64 {
+        heap_free_ptr(mut state, label.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    for i in 0u64..label.len {
+        if !is_profile_char(rd_u8(label.va + i)) {
+            heap_free_ptr(mut state, label.va)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("usprep_close") || !IcuBHost.icu_has("usprep_open") {
+        heap_free_ptr(mut state, label.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = 0u64
+    a[1] = label.va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "usprep_open", "p,p,p->p", a, 0.0, 0.0, 2u64, err)
+    heap_free_ptr(mut state, label.va)
+    match register_profile(mut state, raw, out_err) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn usprep_open_by_type(mut state: IcuBState, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if kind < 0i32 || kind > 13i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("usprep_close") || !IcuBHost.icu_has("usprep_openByType") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = i32_u64(kind)
+    let (_, raw, _, out_err) = icu_call_err(mut state, "usprep_openByType", "i32,p->p", a, 0.0, 0.0, 1u64, err)
+    match register_profile(mut state, raw, out_err) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn usprep_close(mut state: IcuBState, profile: u64) needs { IcuBHost } {
+    if state.coll_profiles.remove(profile) is .Some(cnt) {
+        if cnt > 1u64 {
+            state.coll_profiles.insert(profile, cnt - 1u64)
+        }
+        icu_close_raw("usprep_close", profile)
+    }
+}
+
+priv fn usprep_prepare(
+    mut state: IcuBState,
+    profile: u64,
+    source: u64,
+    length: i32,
+    dest: u64,
+    capacity: i32,
+    options: i32,
+    parse_error: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !check_opt_out(parse_error, UPARSE_ERROR_SIZE) || !state.coll_profiles.contains(profile) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match stage_u16_nul_wide(mut state, source, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let parse_va = heap_alloc_zero(mut state, UPARSE_ERROR_SIZE)
+    if parse_va == 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = profile
+    a[1] = nz_ptr(input)
+    a[2] = i32_u64(input.len.to_i32())
+    a[5] = i32_u64(options)
+    a[6] = parse_va
+    let (n, out_err) = checked_wide_call(mut state, "usprep_prepare", "p,p,i32,p,i32,i32,p,p->i32", a, 0.0, 0.0, 3u64, 4u64, 7u64, dest, capacity, err, 0i32)
+    if parse_error != 0u64 && out_err >= 0x10400i32 && out_err <= 0x10402i32 {
+        mem_copy(parse_error, parse_va, UPARSE_ERROR_SIZE)
+    }
+    heap_free_ptr(mut state, parse_va)
+    heap_free_ptr(mut state, input.va)
+    write_err(status, out_err)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Borrowed `USet` view & `BinaryImage` helpers
+// ---------------------------------------------------------------------------
+
+priv fn borrowed_set_update(cur: u64, raw: u64, err: i32) -> Result<u64, i32> needs { IcuBHost } {
+    if u_failure(err) { return .Err(err) }
+    if raw == 0u64 { return .Err(U_MISSING_RESOURCE_ERROR) }
+    if cur == 0u64 {
+        let hr = IcuBHost.uset_from_native_register(raw, true, true)
+        if !hr.available { return .Err(U_UNSUPPORTED_ERROR) }
+        if u_failure(hr.err) { return .Err(hr.err) }
+        return .Ok(hr.val)
+    }
+    let hr = IcuBHost.uset_from_native_replace(cur, raw)
+    if !hr.available { return .Err(U_UNSUPPORTED_ERROR) }
+    if u_failure(hr.err) { return .Err(hr.err) }
+    .Ok(cur)
+}
+
+priv fn register_checker(
+    mut state: IcuBState,
+    raw: u64,
+    err: i32,
+    image_pin: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    match finish_opened_raw(raw, err, "uspoof_close") {
+        .Ok(h) => {
+            state.spoof_checkers.insert(h, SpoofCheckerRec { image_pin, allowed_set: 0u64 })
+            .Ok(h)
+        }
+        .Err(e) => {
+            pin_release(mut state, image_pin)
+            .Err(e)
+        }
+    }
+}
+
+priv fn alloc_binary_image(mut state: IcuBState, length: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    // GuestHeap allocations are 16-byte aligned and zero-initialized.
+    let va = heap_alloc_zero(mut state, length)
+    if va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    .Ok(va)
+}
+
+priv fn read_binary_image(
+    mut state: IcuBState,
+    src: u64,
+    length: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !text_span(src, length, 1u64, false) { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    let va = match alloc_binary_image(mut state, length) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if length > 0u64 { mem_copy(va, src, length) }
+    .Ok(va)
+}
+
+priv fn write_binary_image(
+    mut state: IcuBState,
+    sym: str,
+    handle: u64,
+    dest: u64,
+    capacity: i32,
+    in_err: i32,
+) -> (Result<(i32, u64, u64), i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has(sym) { return (.Err(U_UNSUPPORTED_ERROR), in_err) }
+    if !check_output(dest, capacity, 1u64) { return (.Err(U_ILLEGAL_ARGUMENT_ERROR), in_err) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = handle
+    let (ok, pr, _, probe_err) = icu_call_err(mut state, sym, "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, in_err)
+    if !ok { return (.Err(probe_err), probe_err) }
+    let n = low_i32(pr)
+    if n <= 0i32 || n > capacity || (u_failure(probe_err) && probe_err != U_BUFFER_OVERFLOW_ERROR) {
+        return (.Ok((n, 0u64, 0u64)), probe_err)
+    }
+    let n_u = n.to_u64()
+    let va = match alloc_binary_image(mut state, n_u) {
+        .Ok(v) => v
+        .Err(e) => return (.Err(e), in_err)
+    }
+    a[1] = va
+    a[2] = i32_u64(n)
+    let (ok2, wr, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, in_err)
+    let written = if ok2 { low_i32(wr) } else { 0i32 }
+    if !ok2 || u_failure(out_err) {
+        heap_free_ptr(mut state, va)
+        return (.Ok((written, 0u64, 0u64)), out_err)
+    }
+    if written != n {
+        heap_free_ptr(mut state, va)
+        return (.Err(U_INTERNAL_PROGRAM_ERROR), out_err)
+    }
+    mem_copy(dest, va, n_u)
+    (.Ok((written, va, n_u)), out_err)
+}
+
+priv fn valid_spoof_image(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len < SPOOF_HEADER || len > SPOOF_MAX_IMAGE { return false }
+    if rd_u32_le_at(va, 0u64) != SPOOF_MAGIC
+        || rd_u32_le_at(va, 4u64) != 2u64
+        || rd_u32_le_at(va, 8u64) != len
+    {
+        return false
+    }
+    let keys = rd_u32_le_at(va, 12u64)
+    let count = rd_u32_le_at(va, 16u64)
+    let values = rd_u32_le_at(va, 20u64)
+    let strings = rd_u32_le_at(va, 28u64)
+    let units = rd_u32_le_at(va, 32u64)
+    if count == 0u64
+        || count > 0x11_0000u64
+        || rd_u32_le_at(va, 24u64) != count
+        || units > SPOOF_MAX_UNITS
+        || keys < SPOOF_HEADER
+        || (keys % 4u64) != 0u64
+        || (values % 2u64) != 0u64
+        || (strings % 2u64) != 0u64
+        || keys + count * 4u64 > values
+        || values + count * 2u64 > strings
+        || strings + units * 2u64 > len
+    {
+        return false
+    }
+    let has_prev = false
+    let prev: u64 = 0u64
+    for i in 0u64..count {
+        let key = rd_u32_le_at(va, keys + 4u64 * i)
+        let point = key & 0x00FF_FFFFu64
+        if point > 0x10_FFFFu64 || (has_prev && prev >= point) { return false }
+        has_prev = true
+        prev = point
+        let mlen = (key >> 24u64) + 1u64
+        if mlen > 1u64 {
+            let start = rd_u16_le_at(va, values + 2u64 * i)
+            if start + mlen > units { return false }
+        }
+    }
+    true
+}
+
+priv fn validate_compiled_checker(mut state: IcuBState, raw: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has("uspoof_serialize") { return .Err(U_UNSUPPORTED_ERROR) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = raw
+    let (ok, pr, _, err1) = icu_call_err(mut state, "uspoof_serialize", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, U_ZERO_ERROR)
+    if !ok { return .Err(err1) }
+    if u_failure(err1) && err1 != U_BUFFER_OVERFLOW_ERROR { return .Err(err1) }
+    let size = low_i32(pr)
+    if size < SPOOF_HEADER.to_i32() || size.to_u64() > SPOOF_MAX_IMAGE {
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let size_u = size.to_u64()
+    let va = match alloc_binary_image(mut state, size_u) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    a[1] = va
+    a[2] = i32_u64(size)
+    let (ok2, wr, _, err2) = icu_call_err(mut state, "uspoof_serialize", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, U_ZERO_ERROR)
+    let ok_img = ok2 && !u_failure(err2) && low_i32(wr) == size && valid_spoof_image(va, size_u)
+    heap_free_ptr(mut state, va)
+    if !ok2 || u_failure(err2) { return .Err(err2) }
+    if !ok_img { return .Err(U_INVALID_FORMAT_ERROR) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Spoof detection (`uspoof_*`, 29 exports)
+// ---------------------------------------------------------------------------
+
+priv fn uspoof_open(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uspoof_close") || !IcuBHost.icu_has("uspoof_open") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_open", "p->p", a, 0.0, 0.0, 0u64, err)
+    match register_checker(mut state, raw, out_err, 0u64) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uspoof_open_from_source(
+    mut state: IcuBState,
+    confusables: u64,
+    length: i32,
+    _whole_script: u64,
+    _whole_script_length: i32,
+    error_type: u64,
+    parse_error: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if confusables == 0u64 || !check_opt_out(error_type, 4u64) || !check_opt_out(parse_error, UPARSE_ERROR_SIZE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let input = match stage_u8_nul(mut state, confusables, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if input.len == 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_INVALID_FORMAT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("uspoof_close") || !IcuBHost.icu_has("uspoof_openFromSource") {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let scratch = heap_alloc_zero(mut state, UPARSE_ERROR_SIZE + 8u64)
+    if scratch == 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let parse_va = scratch
+    let file_va = scratch + UPARSE_ERROR_SIZE
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = input.va
+    a[1] = i32_u64(input.len.to_i32())
+    a[2] = 0u64
+    a[3] = 0u64
+    a[4] = file_va
+    a[5] = parse_va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_openFromSource", "p,i32,p,i32,p,p,p->p", a, 0.0, 0.0, 6u64, err)
+    if error_type != 0u64 { wr_i32(error_type, rd_i32(file_va)) }
+    if parse_error != 0u64 { mem_copy(parse_error, parse_va, UPARSE_ERROR_SIZE) }
+    heap_free_ptr(mut state, scratch)
+    heap_free_ptr(mut state, input.va)
+    let h = match finish_opened_raw(raw, out_err, "uspoof_close") {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if validate_compiled_checker(mut state, h) is .Err(code) {
+        icu_close_raw("uspoof_close", h)
+        write_err(status, code)
+        return 0u64
+    }
+    state.spoof_checkers.insert(h, SpoofCheckerRec { image_pin: 0u64, allowed_set: 0u64 })
+    write_err(status, out_err)
+    h
+}
+
+priv fn uspoof_clone(mut state: IcuBState, sc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uspoof_close") || !IcuBHost.icu_has("uspoof_clone") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Some(rec) = state.spoof_checkers.get_cloned(sc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let img_pin = pin_retain(mut state, rec.image_pin)
+    match register_checker(mut state, raw, out_err, img_pin) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uspoof_close(mut state: IcuBState, sc: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.spoof_checkers.remove(sc) is .Some(rec) {
+        icu_close_raw("uspoof_close", sc)
+        if rec.allowed_set != 0u64 { IcuBHost.uset_remove_borrowed(rec.allowed_set) }
+        pin_release(mut state, rec.image_pin)
+    }
+}
+
+priv fn uspoof_open_check_result(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("uspoof_closeCheckResult") || !IcuBHost.icu_has("uspoof_openCheckResult") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_openCheckResult", "p->p", a, 0.0, 0.0, 0u64, err)
+    match finish_opened_raw(raw, out_err, "uspoof_closeCheckResult") {
+        .Ok(h) => {
+            state.spoof_results.insert(h, SpoofResultRec { numerics_set: 0u64 })
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uspoof_close_check_result(mut state: IcuBState, result: u64) needs { IcuBHost } {
+    if state.spoof_results.remove(result) is .Some(rec) {
+        icu_close_raw("uspoof_closeCheckResult", result)
+        if rec.numerics_set != 0u64 { IcuBHost.uset_remove_borrowed(rec.numerics_set) }
+    }
+}
+
+priv fn uspoof_get_checks(mut state: IcuBState, sc: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "uspoof_getChecks", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uspoof_set_checks(mut state: IcuBState, sc: u64, checks: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = i32_u64(checks)
+    let (_, _, _, out_err) = icu_call_err(mut state, "uspoof_setChecks", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+}
+
+priv fn uspoof_get_restriction_level(state: IcuBState, sc: u64) -> i32 needs { IcuBHost } {
+    if !state.spoof_checkers.contains(sc) { return USPOOF_UNRESTRICTIVE }
+    let r = icu1("uspoof_getRestrictionLevel", "p->i32", sc)
+    if r.ok { low_i32(r.ret) } else { USPOOF_UNRESTRICTIVE }
+}
+
+priv fn uspoof_set_restriction_level(state: IcuBState, sc: u64, level: i32) needs { IcuBHost } {
+    if !state.spoof_checkers.contains(sc) { return }
+    let _ = icu2("uspoof_setRestrictionLevel", "p,i32->v", sc, i32_u64(level))
+}
+
+priv fn uspoof_get_allowed_locales(mut state: IcuBState, sc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    let (_, ret, _, out_err) = icu_call_err(mut state, "uspoof_getAllowedLocales", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    ret
+}
+
+priv fn uspoof_set_allowed_locales(
+    mut state: IcuBState,
+    sc: u64,
+    locales: u64,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(rec) = state.spoof_checkers.get_cloned(sc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("uspoof_setAllowedLocales") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if !check_required_name(locales) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = locales
+    let (ok, _, _, out_err) = icu_call_err(mut state, "uspoof_setAllowedLocales", "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+    if ok && !u_failure(out_err) && rec.allowed_set != 0u64 {
+        IcuBHost.uset_remove_borrowed(rec.allowed_set)
+        rec.allowed_set = 0u64
+        state.spoof_checkers.insert(sc, rec)
+    }
+    write_err(status, out_err)
+}
+
+priv fn uspoof_get_allowed_chars(mut state: IcuBState, sc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(rec) = state.spoof_checkers.get_cloned(sc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if rec.allowed_set != 0u64 { return rec.allowed_set }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_getAllowedChars", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    match borrowed_set_update(0u64, raw, out_err) {
+        .Ok(h) => {
+            rec.allowed_set = h
+            state.spoof_checkers.insert(sc, rec)
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uspoof_set_allowed_chars(
+    mut state: IcuBState,
+    sc: u64,
+    set: u64,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(rec) = state.spoof_checkers.get_cloned(sc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("uspoof_setAllowedChars") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if IcuBHost.uset_status(set) == USET_STATUS_UNKNOWN {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let tmp = IcuBHost.uset_to_temp_native(set)
+    if !tmp.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if u_failure(tmp.err) || tmp.val == 0u64 {
+        write_err(status, if u_failure(tmp.err) { tmp.err } else { U_ILLEGAL_ARGUMENT_ERROR })
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = tmp.val
+    let (ok, _, _, out_err) = icu_call_err(mut state, "uspoof_setAllowedChars", "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+    icu_close_raw("uset_close", tmp.val)
+    if ok && !u_failure(out_err) && rec.allowed_set != 0u64 {
+        IcuBHost.uset_remove_borrowed(rec.allowed_set)
+        rec.allowed_set = 0u64
+        state.spoof_checkers.insert(sc, rec)
+    }
+    write_err(status, out_err)
+}
+
+priv fn uspoof_get_global_set(mut state: IcuBState, sym: str, cur: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if cur != 0u64 { return cur }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, raw, _, out_err) = icu_call_err(mut state, sym, "p->p", a, 0.0, 0.0, 0u64, err)
+    match borrowed_set_update(0u64, raw, out_err) {
+        .Ok(h) => {
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn uspoof_get_inclusion_set(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let h = uspoof_get_global_set(mut state, "uspoof_getInclusionSet", state.spoof_inclusion_set, status)
+    if h != 0u64 { state.spoof_inclusion_set = h }
+    h
+}
+
+priv fn uspoof_get_recommended_set(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let h = uspoof_get_global_set(mut state, "uspoof_getRecommendedSet", state.spoof_recommended_set, status)
+    if h != 0u64 { state.spoof_recommended_set = h }
+    h
+}
+
+priv fn uspoof_get_check_result_checks(mut state: IcuBState, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_results.contains(result) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = result
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "uspoof_getCheckResultChecks", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uspoof_get_check_result_restriction_level(mut state: IcuBState, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return USPOOF_UNRESTRICTIVE }
+    if !state.spoof_results.contains(result) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return USPOOF_UNRESTRICTIVE
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = result
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "uspoof_getCheckResultRestrictionLevel", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { USPOOF_UNRESTRICTIVE }
+}
+
+priv fn refresh_result_numerics(
+    mut state: IcuBState,
+    result: u64,
+    cur: u64,
+    in_err: i32,
+) -> (Result<u64, i32>, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = result
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_getCheckResultNumerics", "p,p->p", a, 0.0, 0.0, 1u64, in_err)
+    match borrowed_set_update(cur, raw, out_err) {
+        .Ok(h) => (.Ok(h), out_err)
+        .Err(e) => (.Err(e), out_err)
+    }
+}
+
+priv fn uspoof_get_check_result_numerics(mut state: IcuBState, result: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let .Some(rec) = state.spoof_results.get_cloned(result) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if rec.numerics_set != 0u64 { return rec.numerics_set }
+    let (res, out_err) = refresh_result_numerics(mut state, result, 0u64, err)
+    match res {
+        .Ok(h) => {
+            rec.numerics_set = h
+            state.spoof_results.insert(result, rec)
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn spoof_check_common(
+    mut state: IcuBState,
+    sc: u64,
+    id: u64,
+    length: i32,
+    width: u64,
+    position: u64,
+    status: u64,
+    sym: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) || !check_opt_out(position, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match stage_copy_nul(mut state, id, length, width, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has(sym) {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let pos_va = stage_i32_slot(mut state, 0i32)
+    if pos_va == 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = nz_ptr(input)
+    a[2] = i32_u64(input.len.to_i32())
+    a[3] = pos_va
+    let (ok, ret, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p,p->i32", a, 0.0, 0.0, 4u64, err)
+    if ok && position != 0u64 { wr_i32(position, rd_i32(pos_va)) }
+    heap_free_ptr(mut state, pos_va)
+    heap_free_ptr(mut state, input.va)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uspoof_check(mut state: IcuBState, sc: u64, id: u64, length: i32, position: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_check_common(mut state, sc, id, length, 2u64, position, status, "uspoof_check")
+}
+
+priv fn uspoof_check_utf8(mut state: IcuBState, sc: u64, id: u64, length: i32, position: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_check_common(mut state, sc, id, length, 1u64, position, status, "uspoof_checkUTF8")
+}
+
+priv fn spoof_check2_common(
+    mut state: IcuBState,
+    sc: u64,
+    id: u64,
+    length: i32,
+    width: u64,
+    result: u64,
+    status: u64,
+    sym: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match stage_copy_nul(mut state, id, length, width, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has(sym) {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let cur_num: u64 = if result != 0u64 {
+        let .Some(rec) = state.spoof_results.get_cloned(result) else {
+            heap_free_ptr(mut state, input.va)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0i32
+        }
+        rec.numerics_set
+    } else { 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = nz_ptr(input)
+    a[2] = i32_u64(input.len.to_i32())
+    a[3] = result
+    let (ok, ret, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p,p->i32", a, 0.0, 0.0, 4u64, err)
+    heap_free_ptr(mut state, input.va)
+    let flags = if ok { low_i32(ret) } else { 0i32 }
+    if ok && !u_failure(out_err) && result != 0u64 && cur_num != 0u64 {
+        let (rres, rerr) = refresh_result_numerics(mut state, result, cur_num, out_err)
+        if rres is .Err(e) {
+            write_err(status, e)
+            return 0i32
+        }
+        write_err(status, rerr)
+        return flags
+    }
+    write_err(status, out_err)
+    flags
+}
+
+priv fn uspoof_check2(mut state: IcuBState, sc: u64, id: u64, length: i32, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_check2_common(mut state, sc, id, length, 2u64, result, status, "uspoof_check2")
+}
+
+priv fn uspoof_check2_utf8(mut state: IcuBState, sc: u64, id: u64, length: i32, result: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_check2_common(mut state, sc, id, length, 1u64, result, status, "uspoof_check2UTF8")
+}
+
+priv fn spoof_confusable_common(
+    mut state: IcuBState,
+    sc: u64,
+    id1: u64,
+    len1: i32,
+    id2: u64,
+    len2: i32,
+    width: u64,
+    status: u64,
+    sym: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let s1 = match stage_copy_nul(mut state, id1, len1, width, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let s2 = match stage_copy_nul(mut state, id2, len2, width, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, s1.va)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = nz_ptr(s1)
+    a[2] = i32_u64(s1.len.to_i32())
+    a[3] = nz_ptr(s2)
+    a[4] = i32_u64(s2.len.to_i32())
+    let (ok, ret, _, out_err) = icu_call_err(mut state, sym, "p,p,i32,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+    heap_free_ptr(mut state, s2.va)
+    heap_free_ptr(mut state, s1.va)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uspoof_are_confusable(
+    mut state: IcuBState,
+    sc: u64,
+    id1: u64,
+    len1: i32,
+    id2: u64,
+    len2: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_confusable_common(mut state, sc, id1, len1, id2, len2, 2u64, status, "uspoof_areConfusable")
+}
+
+priv fn uspoof_are_confusable_utf8(
+    mut state: IcuBState,
+    sc: u64,
+    id1: u64,
+    len1: i32,
+    id2: u64,
+    len2: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    spoof_confusable_common(mut state, sc, id1, len1, id2, len2, 1u64, status, "uspoof_areConfusableUTF8")
+}
+
+priv fn uspoof_get_skeleton(
+    mut state: IcuBState,
+    sc: u64,
+    kind: u32,
+    id: u64,
+    length: i32,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match stage_u16_nul_wide(mut state, id, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if capacity == 0i32 && dest != 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = kind.to_u64()
+    a[2] = nz_ptr(input)
+    a[3] = i32_u64(input.len.to_i32())
+    let (n, out_err) = checked_wide_call(mut state, "uspoof_getSkeleton", "p,u32,p,i32,p,i32,p->i32", a, 0.0, 0.0, 4u64, 5u64, 6u64, dest, capacity, err, 0i32)
+    heap_free_ptr(mut state, input.va)
+    write_err(status, out_err)
+    n
+}
+
+priv fn uspoof_get_skeleton_utf8(
+    mut state: IcuBState,
+    sc: u64,
+    kind: u32,
+    id: u64,
+    length: i32,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) || !check_output(dest, capacity, 1u64) || (capacity == 0i32 && dest != 0u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let input = match stage_u8_nul(mut state, id, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = sc
+    a[1] = kind.to_u64()
+    a[2] = nz_ptr(input)
+    a[3] = i32_u64(input.len.to_i32())
+    a[4] = dest
+    a[5] = i32_u64(capacity)
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "uspoof_getSkeletonUTF8", "p,u32,p,i32,p,i32,p->i32", a, 0.0, 0.0, 6u64, err)
+    heap_free_ptr(mut state, input.va)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn uspoof_serialize(
+    mut state: IcuBState,
+    sc: u64,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !state.spoof_checkers.contains(sc) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let (res, out_err) = write_binary_image(mut state, "uspoof_serialize", sc, dest, capacity, err)
+    match res {
+        .Ok((n, va, _)) => {
+            heap_free_ptr(mut state, va)
+            write_err(status, out_err)
+            n
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0i32
+        }
+    }
+}
+
+priv fn uspoof_open_from_serialized(
+    mut state: IcuBState,
+    data: u64,
+    length: i32,
+    actual_length: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !check_opt_out(actual_length, 4u64) || data == 0u64 || length < 0i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if length < SPOOF_HEADER.to_i32() {
+        write_err(status, U_INVALID_FORMAT_ERROR)
+        return 0u64
+    }
+    if !text_span(data, SPOOF_HEADER, 1u64, false) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let used = rd_u32_le_at(data, 8u64)
+    if rd_u32_le_at(data, 0u64) != SPOOF_MAGIC
+        || rd_u32_le_at(data, 4u64) != 2u64
+        || used < SPOOF_HEADER
+        || used > SPOOF_MAX_IMAGE
+        || used > length.to_u64()
+    {
+        write_err(status, U_INVALID_FORMAT_ERROR)
+        return 0u64
+    }
+    let va = match read_binary_image(mut state, data, used) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !valid_spoof_image(va, used) {
+        heap_free_ptr(mut state, va)
+        write_err(status, U_INVALID_FORMAT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("uspoof_close") || !IcuBHost.icu_has("uspoof_openFromSerialized") {
+        heap_free_ptr(mut state, va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let act_va = stage_i32_slot(mut state, 0i32)
+    if act_va == 0u64 {
+        heap_free_ptr(mut state, va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let img_pin = pin_new_heap(mut state, va, used)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = i32_u64(used.to_i32())
+    a[2] = act_va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "uspoof_openFromSerialized", "p,i32,p,p->p", a, 0.0, 0.0, 3u64, err)
+    let actual = rd_i32(act_va)
+    heap_free_ptr(mut state, act_va)
+    match register_checker(mut state, raw, out_err, img_pin) {
+        .Ok(h) => {
+            if actual_length != 0u64 { wr_i32(actual_length, actual) }
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}

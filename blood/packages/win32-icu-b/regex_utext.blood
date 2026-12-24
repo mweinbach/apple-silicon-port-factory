@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/regex.rs (part 1/2).
+// Windows signatures and exports checked against Wine 12.0-rc2
+// dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). UText ABI and behavior
+// checked against libs/icucommon/{unicode/utext.h,utext.cpp,ubrk.cpp,rbbi.cpp,
+// rbbidata.h}. UText by Markus W. Scherer. © 1996–2016 IBM and others,
+// © 2016 and later Unicode, Inc. and others. See NOTICE.txt.
+
+/// Extended `ubrk_*` (9) and full `utext_*` shadow-view / refcounted-backing
+/// adapters (25) (`34` of `95` `regex.rs` exports).
+namespace win32_icu_b
+
+priv const RBBI_HEADER_BYTES: u64 = 80u64
+priv const UTEXT_OWNS_TEXT: i32 = 32i32
+// Offsets inside the 144-byte `UText` / `TextView` struct (Win64 & Darwin arm64).
+priv const UTEXT_OFF_MAGIC: u64 = 0u64
+priv const UTEXT_OFF_FLAGS: u64 = 4u64
+priv const UTEXT_OFF_PROPS: u64 = 8u64
+priv const UTEXT_OFF_SIZE: u64 = 12u64
+priv const UTEXT_OFF_NATIVE_LIMIT: u64 = 16u64
+priv const UTEXT_OFF_EXTRA_SIZE: u64 = 24u64
+priv const UTEXT_OFF_INDEXING_LIMIT: u64 = 28u64
+priv const UTEXT_OFF_NATIVE_START: u64 = 32u64
+priv const UTEXT_OFF_CHUNK_OFFSET: u64 = 40u64
+priv const UTEXT_OFF_CHUNK_LENGTH: u64 = 44u64
+priv const UTEXT_OFF_CONTENTS: u64 = 48u64
+priv const UTEXT_OFF_FUNCTIONS: u64 = 56u64
+priv const UTEXT_OFF_EXTRA: u64 = 64u64
+priv const UTEXT_OFF_CONTEXT: u64 = 72u64
+
+priv fn stage_terminated_u16(mut state: IcuBState, p: u64, n: i32) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if p == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    stage_u16_nul_wide(mut state, p, n)
+}
+
+priv fn stage_terminated_u8(mut state: IcuBState, p: u64, n: i32) -> Result<StagedBuf, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if p == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    stage_u8_nul(mut state, p, n)
+}
+
+/// Release pinned text/binary/utext backing when `win32_icu_core` closes a break iterator.
+pub fn forget_ubrk_pins(mut state: IcuBState, bi: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.ubrk_pins.remove(bi) is .Some(up) {
+        pin_release(mut state, up.text_pin)
+        pin_release(mut state, up.binary_pin)
+        pin_release(mut state, up.utext_pin)
+    }
+}
+
+priv fn set_ubrk_pins(mut state: IcuBState, bi: u64, text_pin: u64, binary_pin: u64, utext_pin: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let old = state.ubrk_pins.remove(bi)
+    state.ubrk_pins.insert(bi, UbrkPinRec { text_pin, binary_pin, utext_pin })
+    if old is .Some(up) {
+        pin_release(mut state, up.text_pin)
+        pin_release(mut state, up.binary_pin)
+        pin_release(mut state, up.utext_pin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ubrk_* (9)
+// ---------------------------------------------------------------------------
+
+priv fn clone_break(mut state: IcuBState, bi: u64, size: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !check_opt_out(size, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let info = IcuBHost.ubrk_lookup(bi)
+    if info.kind == 0u8 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if size != 0u64 {
+        let requested = rd_i32(size)
+        wr_i32(size, 1i32)
+        if requested == 0i32 {
+            write_err(status, err)
+            return 0u64
+        }
+    }
+    let key = 0u64
+    let nerr = err
+    if info.kind == 1u8 {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = info.native_ptr
+        let (ok, copy, _, cerr) = if IcuBHost.icu_has("ubrk_clone") {
+            icu_call_err(mut state, "ubrk_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+        } else {
+            icu_call_err(mut state, "ubrk_safeClone", "p,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+        }
+        if !ok {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        nerr = cerr
+        if copy == 0u64 || u_failure(nerr) {
+            write_err(status, nerr)
+            return 0u64
+        }
+        if !IcuBHost.ubrk_register_native(copy, false) {
+            icu_close_raw("ubrk_close", copy)
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        if state.ubrk_pins.get_cloned(bi) is .Some(up) {
+            let tp = pin_retain(mut state, up.text_pin)
+            let bp = pin_retain(mut state, up.binary_pin)
+            let utp = pin_retain(mut state, up.utext_pin)
+            set_ubrk_pins(mut state, copy, tp, bp, utp)
+        }
+        key = copy
+    } else {
+        let copy = IcuBHost.ubrk_clone_fallback(bi)
+        if copy == 0u64 {
+            write_err(status, U_UNSUPPORTED_ERROR)
+            return 0u64
+        }
+        key = copy
+    }
+    if size != 0u64 { nerr = U_SAFECLONE_ALLOCATED_WARNING }
+    write_err(status, nerr)
+    key
+}
+
+priv fn ubrk_clone(mut state: IcuBState, bi: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    clone_break(mut state, bi, 0u64, status)
+}
+
+priv fn ubrk_safe_clone(mut state: IcuBState, bi: u64, _stack: u64, size: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    clone_break(mut state, bi, size, status)
+}
+
+priv fn ubrk_open_rules(mut state: IcuBState, rules: u64, rules_len: i32, text: u64, text_len: i32, detail: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ubrk_openRules") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let rs = match stage_terminated_u16(mut state, rules, rules_len) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let text_va = 0u64
+    let text_n = 0i32
+    let text_pin = 0u64
+    if text == 0u64 {
+        if text_len != 0i32 && text_len != -1i32 {
+            heap_free_ptr(mut state, rs.va)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0u64
+        }
+    } else {
+        let ts = match stage_terminated_u16(mut state, text, text_len) {
+            .Ok(v) => v
+            .Err(e) => {
+                heap_free_ptr(mut state, rs.va)
+                write_err(status, e)
+                return 0u64
+            }
+        }
+        text_va = ts.va
+        text_n = ts.len.to_i32()
+        text_pin = pin_new_heap(mut state, ts.va, (ts.len + 1u64) * 2u64)
+    }
+    if !check_opt_out(detail, UPARSE_ERROR_SIZE) {
+        pin_release(mut state, text_pin)
+        heap_free_ptr(mut state, rs.va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let pe_va = stage_parse_error_sentinel(mut state, detail)
+    if detail != 0u64 && pe_va == 0u64 {
+        pin_release(mut state, text_pin)
+        heap_free_ptr(mut state, rs.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = rs.va
+    a[1] = i32_u64(rules_len)
+    a[2] = text_va
+    a[3] = i32_u64(text_n)
+    a[4] = pe_va
+    let (_, bi, _, nerr) = icu_call_err(mut state, "ubrk_openRules", "p,i32,p,i32,p,p->p", a, 0.0, 0.0, 5u64, err)
+    finish_parse_error_sentinel(mut state, detail, pe_va)
+    heap_free_ptr(mut state, rs.va)
+    if bi == 0u64 || u_failure(nerr) {
+        pin_release(mut state, text_pin)
+        write_err(status, nerr)
+        return 0u64
+    }
+    if !IcuBHost.ubrk_register_native(bi, false) {
+        icu_close_raw("ubrk_close", bi)
+        pin_release(mut state, text_pin)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    set_ubrk_pins(mut state, bi, text_pin, 0u64, 0u64)
+    write_err(status, nerr)
+    bi
+}
+
+priv fn native_break_ptr(bi: u64) -> Result<u64, i32> needs { IcuBHost } {
+    let info = IcuBHost.ubrk_lookup(bi)
+    if info.kind == 1u8 { return .Ok(info.native_ptr) }
+    if info.kind == 2u8 { return .Err(U_UNSUPPORTED_ERROR) }
+    .Err(U_ILLEGAL_ARGUMENT_ERROR)
+}
+
+priv fn ubrk_get_locale_by_type(mut state: IcuBState, bi: u64, kind: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let p = match native_break_ptr(bi) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = p
+    a[1] = i32_u64(kind)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ubrk_getLocaleByType", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    write_err(status, nerr)
+    if ok { ret } else { 0u64 }
+}
+
+priv fn ubrk_get_rule_status_vec(mut state: IcuBState, bi: u64, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !check_output(dest, capacity, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let p = match native_break_ptr(bi) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has("ubrk_getRuleStatusVec") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let cap_u = capacity.to_u64()
+    let vals = heap_alloc_zero(mut state, if cap_u == 0u64 { 4u64 } else { cap_u * 4u64 })
+    if vals == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = p
+    a[1] = vals
+    a[2] = i32_u64(capacity)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ubrk_getRuleStatusVec", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    let n = if ok { low_i32(ret) } else { 0i32 }
+    if ok && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+        let cnt = if n < 0i32 { 0u64 } else if n.to_u64() < cap_u { n.to_u64() } else { cap_u }
+        mem_copy(dest, vals, cnt * 4u64)
+    }
+    heap_free_ptr(mut state, vals)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ubrk_get_binary_rules(mut state: IcuBState, bi: u64, rules: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !check_output(rules, capacity, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let p = match native_break_ptr(bi) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = p
+    let (ok, nraw, _, nerr) = icu_call_err(mut state, "ubrk_getBinaryRules", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    let needed = if ok { low_i32(nraw) } else { 0i32 }
+    if !ok || u_failure(nerr) || rules == 0u64 || needed <= 0i32 {
+        write_err(status, nerr)
+        return needed
+    }
+    if needed > capacity {
+        write_err(status, U_BUFFER_OVERFLOW_ERROR)
+        return needed
+    }
+    a[1] = rules
+    a[2] = i32_u64(capacity)
+    let (_, wraw, _, werr) = icu_call_err(mut state, "ubrk_getBinaryRules", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, nerr)
+    write_err(status, werr)
+    low_i32(wraw)
+}
+
+priv fn verify_rbbi_rules(mut state: IcuBState, bytes_va: u64, len: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if len < RBBI_HEADER_BYTES { return .Err(U_INVALID_FORMAT_ERROR) }
+    let start = rd_u32_le_at(bytes_va, 40u64)
+    let slen = rd_u32_le_at(bytes_va, 44u64)
+    if rd_u32_le_at(bytes_va, 0u64) != 0xB1A0u64
+        || rd_u8(bytes_va + 4u64) != 6u8
+        || rd_u32_le_at(bytes_va, 8u64) != len
+        || start < RBBI_HEADER_BYTES
+        || sat_add64(start, slen) > len
+    {
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let raw_src = Vec.zeroed_u8(slen)
+    if slen > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(bytes_va + start, mut raw_src.view_of_mut(), slen)
+    }
+    let src_str = try {
+        std.text.from_utf8(raw_src)?
+    } catch {
+        std.Malformed { .. } => return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let rules_u16: Vec<u16> = Vec.with_capacity(src_str.len())
+    for cp in src_str.chars() {
+        if cp <= 0xFFFFu32 {
+            rules_u16.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            rules_u16.push((0xD800u32 + (v >> 10u32)).to_u16())
+            rules_u16.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    if rules_u16.is_empty() { return .Err(U_INVALID_FORMAT_ERROR) }
+    if !IcuBHost.icu_has("ubrk_openRules") || !IcuBHost.icu_has("ubrk_getBinaryRules") || !IcuBHost.icu_has("ubrk_close") {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let rules_va = alloc_u16_vec_nul(mut state, rules_u16.view_of())
+    let pe_va = heap_alloc_zero(mut state, UPARSE_ERROR_SIZE)
+    let aligned_va = heap_alloc_zero(mut state, ((len + 7u64) / 8u64) * 8u64)
+    if rules_va == 0u64 || pe_va == 0u64 || aligned_va == 0u64 {
+        heap_free_ptr(mut state, aligned_va)
+        heap_free_ptr(mut state, pe_va)
+        heap_free_ptr(mut state, rules_va)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    let ao: [u64; 13] = [0u64; 13]
+    ao[0] = rules_va
+    ao[1] = i32_u64(rules_u16.len().to_i32())
+    ao[4] = pe_va
+    let (_, bi, _, oerr) = icu_call_err(mut state, "ubrk_openRules", "p,i32,p,i32,p,p->p", ao, 0.0, 0.0, 5u64, 0i32)
+    heap_free_ptr(mut state, pe_va)
+    heap_free_ptr(mut state, rules_va)
+    if bi == 0u64 {
+        heap_free_ptr(mut state, aligned_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let ag: [u64; 13] = [0u64; 13]
+    ag[0] = bi
+    ag[1] = aligned_va
+    ag[2] = i32_u64(len.to_i32())
+    let (_, nraw, _, gerr) = icu_call_err(mut state, "ubrk_getBinaryRules", "p,p,i32,p->i32", ag, 0.0, 0.0, 3u64, oerr)
+    icu_close_raw("ubrk_close", bi)
+    if u_failure(gerr) || low_i32(nraw) != len.to_i32() || !u64_bytes_eq(aligned_va, bytes_va, len) {
+        heap_free_ptr(mut state, aligned_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    .Ok(pin_new_heap(mut state, aligned_va, len))
+}
+
+priv fn ubrk_open_binary_rules(mut state: IcuBState, rules: u64, rules_len: i32, text: u64, text_len: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if rules_len < RBBI_HEADER_BYTES.to_i32() || !text_span(rules, RBBI_HEADER_BYTES, 1u64, false) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let length = rd_u32(rules + 8u64)
+    if length > rules_len.cast_unsigned() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ubrk_openBinaryRules") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let snap = match stage_u8_nul(mut state, rules, length.cast_signed()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let bin_pin = match verify_rbbi_rules(mut state, snap.va, snap.len) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, snap.va)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    heap_free_ptr(mut state, snap.va)
+    let data_va = match state.pins.get_view(bin_pin) {
+        .Some(rec) => rec.va
+        .None => 0u64
+    }
+    let text_va = 0u64
+    let text_n = 0i32
+    let text_pin = 0u64
+    if text == 0u64 {
+        if text_len != 0i32 && text_len != -1i32 {
+            pin_release(mut state, bin_pin)
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0u64
+        }
+    } else {
+        let ts = match stage_terminated_u16(mut state, text, text_len) {
+            .Ok(v) => v
+            .Err(e) => {
+                pin_release(mut state, bin_pin)
+                write_err(status, e)
+                return 0u64
+            }
+        }
+        text_va = ts.va
+        text_n = ts.len.to_i32()
+        text_pin = pin_new_heap(mut state, ts.va, (ts.len + 1u64) * 2u64)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = data_va
+    a[1] = i32_u64(length.cast_signed())
+    a[2] = text_va
+    a[3] = i32_u64(text_n)
+    let (_, bi, _, nerr) = icu_call_err(mut state, "ubrk_openBinaryRules", "p,i32,p,i32,p->p", a, 0.0, 0.0, 4u64, err)
+    if bi == 0u64 || u_failure(nerr) {
+        pin_release(mut state, text_pin)
+        pin_release(mut state, bin_pin)
+        write_err(status, nerr)
+        return 0u64
+    }
+    if !IcuBHost.ubrk_register_native(bi, false) {
+        icu_close_raw("ubrk_close", bi)
+        pin_release(mut state, text_pin)
+        pin_release(mut state, bin_pin)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    set_ubrk_pins(mut state, bi, text_pin, bin_pin, 0u64)
+    write_err(status, nerr)
+    bi
+}
+
+priv fn set_break_utext(mut state: IcuBState, bi: u64, ut: u64, status: u64, sym: str) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let slot = match utext_take_native(mut state, ut) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let nerr = err
+    if !IcuBHost.icu_has(sym) {
+        nerr = U_UNSUPPORTED_ERROR
+    } else {
+        match native_break_ptr(bi) {
+            .Ok(bptr) => {
+                let a: [u64; 13] = [0u64; 13]
+                a[0] = bptr
+                a[1] = slot.host_va
+                let (_, _, _, cerr) = icu_call_err(mut state, sym, "p,p,p->v", a, 0.0, 0.0, 2u64, err)
+                nerr = cerr
+                if !u_failure(nerr) {
+                    let old_bin = match state.ubrk_pins.get_cloned(bi) {
+                        .Some(up) => pin_retain(mut state, up.binary_pin)
+                        .None => 0u64
+                    }
+                    let utp = pin_retain(mut state, slot.backing_pin)
+                    set_ubrk_pins(mut state, bi, 0u64, old_bin, utp)
+                }
+            }
+            .Err(e) => nerr = e
+        }
+    }
+    if utext_put_back(mut state, ut, slot) is .Err(re) {
+        nerr = re
+    }
+    write_err(status, nerr)
+}
+
+priv fn ubrk_set_utext(mut state: IcuBState, bi: u64, ut: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    set_break_utext(mut state, bi, ut, status, "ubrk_setUText")
+}
+
+priv fn ubrk_refresh_utext(mut state: IcuBState, bi: u64, ut: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    set_break_utext(mut state, bi, ut, status, "ubrk_refreshUText")
+}
+
+// ---------------------------------------------------------------------------
+// UText helpers & 25 exports
+// ---------------------------------------------------------------------------
+
+priv fn utext_write_empty(va: u64) needs { port_guest_mem.GuestMemSys } {
+    mem_zero(va, UTEXT_SIZE)
+    wr_u32(va + UTEXT_OFF_MAGIC, UTEXT_MAGIC)
+    wr_i32(va + UTEXT_OFF_SIZE, UTEXT_SIZE.to_i32())
+}
+
+priv fn utext_native_pos(host_va: u64) -> i64 needs { IcuBHost } {
+    let r = icu1("utext_getNativeIndex", "p->i64", host_va)
+    if r.ok { low_i64(r.ret) } else { 0i64 }
+}
+
+priv fn utext_owned_uchar_view(mut state: IcuBState, owner: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if (rd_i32(owner + UTEXT_OFF_PROPS) & UTEXT_OWNS_TEXT) == 0i32 { return .Ok(0u64) }
+    if !IcuBHost.icu_has("utext_openUChars") { return .Err(U_UNSUPPORTED_ERROR) }
+    if !state.utext_uchar_provider_probed {
+        state.utext_uchar_provider_probed = true
+        let sample = heap_alloc_zero(mut state, 8u64)
+        if sample != 0u64 {
+            wr_u16(sample, 0x41u16)
+            let ap: [u64; 13] = [0u64; 13]
+            ap[1] = sample
+            ap[2] = 1u64
+            let (ok, probe, _, perr) = icu_call_err(mut state, "utext_openUChars", "p,p,i64,p->p", ap, 0.0, 0.0, 3u64, 0i32)
+            if ok && probe != 0u64 {
+                if !u_failure(perr)
+                    && rd_i32(probe + UTEXT_OFF_SIZE) == UTEXT_SIZE.to_i32()
+                    && rd_u64(probe + UTEXT_OFF_CONTEXT) == sample
+                {
+                    state.utext_uchar_provider = rd_u64(probe + UTEXT_OFF_FUNCTIONS)
+                }
+                icu_close_raw("utext_close", probe)
+            }
+            heap_free_ptr(mut state, sample)
+        }
+    }
+    if state.utext_uchar_provider == 0u64 { return .Err(U_UNSUPPORTED_ERROR) }
+    if rd_u64(owner + UTEXT_OFF_FUNCTIONS) != state.utext_uchar_provider { return .Ok(0u64) }
+    let owned = rd_u64(owner + UTEXT_OFF_CONTEXT)
+    if rd_u64(owner + UTEXT_OFF_CONTENTS) == owned { return .Ok(0u64) }
+    let len = rd_i32(owner + UTEXT_OFF_CHUNK_LENGTH)
+    let offset = rd_i32(owner + UTEXT_OFF_CHUNK_OFFSET)
+    if owned == 0u64
+        || offset < 0i32 || offset > len
+        || rd_i64(owner + UTEXT_OFF_NATIVE_START) != 0i64
+        || rd_i64(owner + UTEXT_OFF_NATIVE_LIMIT) != len.to_i64()
+        || rd_i32(owner + UTEXT_OFF_INDEXING_LIMIT) != len
+    {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    if !IcuBHost.icu_has("utext_setNativeIndex") { return .Err(U_UNSUPPORTED_ERROR) }
+    let a: [u64; 13] = [0u64; 13]
+    a[1] = owned
+    a[2] = i64_u64(len.to_i64())
+    let (ok, ptr, _, err) = icu_call_err(mut state, "utext_openUChars", "p,p,i64,p->p", a, 0.0, 0.0, 3u64, 0i32)
+    if !ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if ptr == 0u64 { return .Err(if u_failure(err) { err } else { U_MEMORY_ALLOCATION_ERROR }) }
+    if u_failure(err) {
+        icu_close_raw("utext_close", ptr)
+        return .Err(err)
+    }
+    let _ = icu2("utext_setNativeIndex", "p,i64->v", ptr, i64_u64(offset.to_i64()))
+    .Ok(ptr)
+}
+
+/// Build `(host_pin, host_va, backing_pin)` for a freshly opened/cloned native `UText`.
+priv fn utext_make_provider(mut state: IcuBState, ptr: u64, backing_pin: u64, err: i32) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if ptr == 0u64 {
+        pin_release(mut state, backing_pin)
+        return .Err(if u_failure(err) { err } else { U_MEMORY_ALLOCATION_ERROR })
+    }
+    if u_failure(err) {
+        icu_close_raw("utext_close", ptr)
+        pin_release(mut state, backing_pin)
+        return .Err(err)
+    }
+    if backing_pin != 0u64 {
+        let hp = pin_new_native(mut state, ptr, "utext_close", 0u64, 0u64)
+        return .Ok((hp, ptr, backing_pin))
+    }
+    let view = match utext_owned_uchar_view(mut state, ptr) {
+        .Ok(v) => v
+        .Err(e) => {
+            icu_close_raw("utext_close", ptr)
+            return .Err(e)
+        }
+    }
+    let owner_pin = pin_new_native(mut state, ptr, "utext_close", 0u64, 0u64)
+    let bp = pin_new(mut state, 0u64, "", false, 0u64, false, pin_retain(mut state, owner_pin), 0u64, 0u64)
+    if view != 0u64 {
+        pin_release(mut state, owner_pin)
+        let vp = pin_new_native(mut state, view, "utext_close", 0u64, 0u64)
+        return .Ok((vp, view, bp))
+    }
+    .Ok((owner_pin, ptr, bp))
+}
+
+priv fn utext_ensure_writable(state: IcuBState, host_va: u64, backing_pin: u64) -> Result<(), i32> needs { IcuBHost } {
+    let r = icu1("utext_isWritable", "p->i8", host_va)
+    if !r.ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if low_i8(r.ret) == 0i8 { return .Err(U_NO_WRITE_PERMISSION) }
+    if pin_refs(state, backing_pin) > 1u64 { return .Err(U_INVALID_STATE_ERROR) }
+    .Ok(())
+}
+
+priv fn utext_duplicate(mut state: IcuBState, host_va: u64, backing_pin: u64, deep: i8, read_only: i8, in_err: i32) -> Result<(u64, u64, u64, i32), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has("utext_clone") { return .Err(U_UNSUPPORTED_ERROR) }
+    let perms = if deep != 0i8 { 0i8 } else { read_only }
+    let a: [u64; 13] = [0u64; 13]
+    a[1] = host_va
+    a[2] = i8_u64(deep)
+    a[3] = i8_u64(perms)
+    let (_, ptr, _, err0) = icu_call_err(mut state, "utext_clone", "p,p,i8,i8,p->p", a, 0.0, 0.0, 4u64, in_err)
+    let bp_arg = if deep == 0i8 { pin_retain(mut state, backing_pin) } else { 0u64 }
+    let (hp, hva, bp) = match utext_make_provider(mut state, ptr, bp_arg, err0) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let err = err0
+    if deep != 0i8 {
+        let rw = icu1("utext_isWritable", "p->i8", hva)
+        if !rw.ok {
+            pin_release(mut state, hp)
+            pin_release(mut state, bp)
+            return .Err(U_UNSUPPORTED_ERROR)
+        }
+        if low_i8(rw.ret) != 0i8 {
+            if !IcuBHost.icu_has("utext_replace") || !IcuBHost.icu_has("utext_setNativeIndex") {
+                pin_release(mut state, hp)
+                pin_release(mut state, bp)
+                return .Err(U_UNSUPPORTED_ERROR)
+            }
+            let z = nonnull_empty_u16(mut state)
+            let ar: [u64; 13] = [0u64; 13]
+            ar[0] = hva
+            ar[3] = z
+            let (_, _, _, rerr) = icu_call_err(mut state, "utext_replace", "p,i64,i64,p,i32,p->i32", ar, 0.0, 0.0, 5u64, err)
+            err = rerr
+            if u_failure(err) {
+                pin_release(mut state, hp)
+                pin_release(mut state, bp)
+                return .Err(err)
+            }
+            let _ = icu2("utext_setNativeIndex", "p,i64->v", hva, i64_u64(utext_native_pos(host_va)))
+            if read_only != 0i8 {
+                if !IcuBHost.icu_has("utext_freeze") {
+                    pin_release(mut state, hp)
+                    pin_release(mut state, bp)
+                    return .Err(U_UNSUPPORTED_ERROR)
+                }
+                let _ = icu1("utext_freeze", "p->v", hva)
+            }
+        }
+    }
+    .Ok((hp, hva, bp, err))
+}
+
+priv fn utext_refresh(key: u64, slot: TextSlotRec) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !slot.owned_alloc && !check_output(key, 1i32, UTEXT_SIZE) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    utext_write_empty(key)
+    let flags: i32 = 4i32 | (if slot.owned_alloc { 1i32 } else { 0i32 })
+    if !slot.is_setup {
+        let pos = utext_native_pos(slot.host_va)
+        wr_i32(key + UTEXT_OFF_PROPS, rd_i32(slot.host_va + UTEXT_OFF_PROPS))
+        wr_i64(key + UTEXT_OFF_NATIVE_START, pos)
+        wr_i64(key + UTEXT_OFF_NATIVE_LIMIT, pos)
+    } else if slot.extra_size != 0i32 {
+        flags = flags | 2i32
+        wr_u64(key + UTEXT_OFF_EXTRA, slot.extra_va)
+        wr_i32(key + UTEXT_OFF_EXTRA_SIZE, slot.extra_size)
+    }
+    wr_i32(key + UTEXT_OFF_FLAGS, flags)
+    .Ok(())
+}
+
+priv fn utext_close_provider(key: u64, is_setup: bool) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !is_setup || !text_span(key, 1u64, UTEXT_SIZE, false) { return }
+    let table = rd_u64(key + UTEXT_OFF_FUNCTIONS)
+    let close_off: u64 = 16u64 + 8u64 * 8u64
+    let required: u64 = close_off + 8u64
+    if !text_span(table, required, 1u64, false) || rd_i32(table) < required.to_i32() { return }
+    let cb = rd_u64(table + close_off)
+    if IcuBHost.is_valid_callback(cb) {
+        let _ = IcuBHost.call_guest8(cb, key, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn utext_install_slot(mut state: IcuBState, dest: u64, slot_in: TextSlotRec) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let slot = slot_in
+    let key = 0u64
+    if dest == 0u64 {
+        let va = heap_alloc_zero(mut state, UTEXT_SIZE)
+        if va == 0u64 {
+            pin_release(mut state, slot.host_pin)
+            pin_release(mut state, slot.backing_pin)
+            heap_free_ptr(mut state, slot.extra_va)
+            return .Err(U_MEMORY_ALLOCATION_ERROR)
+        }
+        utext_write_empty(va)
+        slot.owned_alloc = true
+        key = va
+    } else {
+        key = dest
+        let had_old = false
+        let old = TextSlotRec.default()
+        if state.utext_slots.get_cloned(key) is .Some(ex) {
+            if ex.busy {
+                pin_release(mut state, slot.host_pin)
+                pin_release(mut state, slot.backing_pin)
+                heap_free_ptr(mut state, slot.extra_va)
+                return .Err(U_INVALID_STATE_ERROR)
+            }
+            if ex.borrowed {
+                pin_release(mut state, slot.host_pin)
+                pin_release(mut state, slot.backing_pin)
+                heap_free_ptr(mut state, slot.extra_va)
+                return .Err(U_NO_WRITE_PERMISSION)
+            }
+            old = ex
+            had_old = true
+            let ex1 = ex
+            ex1.busy = true
+            state.utext_slots.insert(key, ex1)
+        } else {
+            if !check_output(key, 1i32, UTEXT_SIZE)
+                || rd_u32(key + UTEXT_OFF_MAGIC) != UTEXT_MAGIC
+                || rd_i32(key + UTEXT_OFF_SIZE) < UTEXT_SIZE.to_i32()
+                || rd_i32(key + UTEXT_OFF_FLAGS) != 0i32
+            {
+                pin_release(mut state, slot.host_pin)
+                pin_release(mut state, slot.backing_pin)
+                heap_free_ptr(mut state, slot.extra_va)
+                return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+            }
+            let ph = TextSlotRec { busy: true }
+            state.utext_slots.insert(key, ph)
+        }
+        if had_old {
+            utext_close_provider(key, old.is_setup)
+            if old.is_setup && slot.is_setup && old.extra_size >= slot.extra_size {
+                if old.extra_va != 0u64 && old.extra_size > 0i32 {
+                    mem_zero(old.extra_va, old.extra_size.to_u64())
+                }
+                heap_free_ptr(mut state, slot.extra_va)
+                slot.extra_va = old.extra_va
+                slot.extra_size = old.extra_size
+            } else {
+                heap_free_ptr(mut state, old.extra_va)
+            }
+            pin_release(mut state, old.host_pin)
+            pin_release(mut state, old.backing_pin)
+            slot.owned_alloc = old.owned_alloc
+        }
+    }
+    slot.busy = false
+    if utext_refresh(key, slot) is .Err(e) {
+        let _ = state.utext_slots.remove(key)
+        pin_release(mut state, slot.host_pin)
+        pin_release(mut state, slot.backing_pin)
+        heap_free_ptr(mut state, slot.extra_va)
+        if slot.owned_alloc { heap_free_ptr(mut state, key) }
+        return .Err(e)
+    }
+    state.utext_slots.insert(key, slot)
+    .Ok(key)
+}
+
+priv fn utext_setup_result(dest: u64, res: Result<u64, i32>) -> (u64, i32, bool) needs { IcuBHost } {
+    match res {
+        .Ok(v) => (v, 0i32, true)
+        .Err(e) => {
+            if e == U_ILLEGAL_ARGUMENT_ERROR && text_span(dest, 1u64, UTEXT_SIZE, true) {
+                (dest, U_ILLEGAL_ARGUMENT_ERROR, false)
+            } else {
+                (0u64, e, false)
+            }
+        }
+    }
+}
+
+priv fn utext_prior_dest(dest: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if dest != 0u64 && text_span(status, 1u64, 4u64, true) && u_failure(read_err(status)) { dest } else { 0u64 }
+}
+
+priv fn utext_take_native(mut state: IcuBState, key: u64) -> Result<TextSlotRec, i32> {
+    let .Some(slot) = state.utext_slots.get_cloned(key) else { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    if slot.busy { return .Err(U_INVALID_STATE_ERROR) }
+    if slot.is_setup { return .Err(U_UNSUPPORTED_ERROR) }
+    let busy = slot
+    busy.busy = true
+    state.utext_slots.insert(key, busy)
+    .Ok(slot)
+}
+
+priv fn utext_put_back(mut state: IcuBState, key: u64, slot_in: TextSlotRec) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let slot = slot_in
+    slot.busy = false
+    let res = utext_refresh(key, slot)
+    if state.utext_slots.contains(key) {
+        state.utext_slots.insert(key, slot)
+    } else {
+        pin_release(mut state, slot.host_pin)
+        pin_release(mut state, slot.backing_pin)
+        heap_free_ptr(mut state, slot.extra_va)
+        if slot.owned_alloc { heap_free_ptr(mut state, key) }
+    }
+    res
+}
+
+priv fn utext_setup(mut state: IcuBState, ut: u64, extra_space: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let prior = utext_prior_dest(ut, status)
+    let err = read_err(status)
+    if u_failure(err) { return prior }
+    let size = if extra_space < 0i32 { 0i32 } else { extra_space }
+    if ut != 0u64 {
+        if !check_output(ut, 1i32, UTEXT_SIZE) {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0u64
+        }
+        if rd_u32(ut + UTEXT_OFF_MAGIC) != UTEXT_MAGIC {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return ut
+        }
+    }
+    if ut == 0u64 && size.to_i64() + UTEXT_SIZE.to_i64() > I32_MAX_VAL.to_i64() {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let extra_va = if size > 0i32 {
+        let bytes = ((size.to_u64() + 15u64) / 16u64) * 16u64
+        let v = heap_alloc_zero(mut state, bytes)
+        if v == 0u64 {
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        v
+    } else {
+        0u64
+    }
+    let slot = TextSlotRec { is_setup: true, extra_va, extra_size: size }
+    let (ret, serr, ok) = utext_setup_result(ut, utext_install_slot(mut state, ut, slot))
+    write_err(status, if ok { err } else { serr })
+    ret
+}
+
+priv fn utext_open_encoded(mut state: IcuBState, ut: u64, s: u64, length: i64, status: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let sym = if wide { "utext_openUChars" } else { "utext_openUTF8" }
+    if !IcuBHost.icu_has(sym) {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if length < I32_MIN_VAL.to_i64() || length > I32_MAX_VAL.to_i64() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let n = length.to_i32()
+    let data_va = 0u64
+    let data_bytes = 0u64
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    if n == 0i32 && s == 0u64 {
+        data_va = heap_alloc_zero(mut state, width)
+        if data_va == 0u64 {
+            write_err(status, U_MEMORY_ALLOCATION_ERROR)
+            return 0u64
+        }
+        data_bytes = width
+    } else {
+        let st = if wide { stage_terminated_u16(mut state, s, n) } else { stage_terminated_u8(mut state, s, n) }
+        match st {
+            .Ok(v) => {
+                data_va = v.va
+                data_bytes = (v.len + 1u64) * width
+            }
+            .Err(e) => {
+                write_err(status, e)
+                return 0u64
+            }
+        }
+    }
+    let data_pin = pin_new_heap(mut state, data_va, data_bytes)
+    let backing_pin = pin_new(mut state, 0u64, "", true, s, wide, data_pin, 0u64, 0u64)
+    let a: [u64; 13] = [0u64; 13]
+    a[1] = data_va
+    a[2] = i64_u64(length)
+    let (_, ptr, _, nerr) = icu_call_err(mut state, sym, "p,p,i64,p->p", a, 0.0, 0.0, 3u64, err)
+    let (hp, hva, bp) = match utext_make_provider(mut state, ptr, backing_pin, nerr) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let slot = TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }
+    let (ret, serr, ok) = utext_setup_result(ut, utext_install_slot(mut state, ut, slot))
+    write_err(status, if ok { nerr } else { serr })
+    ret
+}
+
+priv fn utext_open_utf8(mut state: IcuBState, ut: u64, s: u64, length: i64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_open_encoded(mut state, ut, s, length, status, false)
+}
+
+priv fn utext_open_uchars(mut state: IcuBState, ut: u64, s: u64, length: i64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_open_encoded(mut state, ut, s, length, status, true)
+}
+
+priv fn utext_close(mut state: IcuBState, ut: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Some(slot) = state.utext_slots.get_cloned(ut) else { return ut }
+    if slot.busy || slot.borrowed { return ut }
+    let busy = slot
+    busy.busy = true
+    state.utext_slots.insert(ut, busy)
+    utext_close_provider(ut, slot.is_setup)
+    let ret = if !slot.owned_alloc {
+        if text_span(ut, 1u64, UTEXT_SIZE, true) { utext_write_empty(ut) }
+        ut
+    } else {
+        0u64
+    }
+    let _ = state.utext_slots.remove(ut)
+    pin_release(mut state, slot.host_pin)
+    pin_release(mut state, slot.backing_pin)
+    heap_free_ptr(mut state, slot.extra_va)
+    if slot.owned_alloc { heap_free_ptr(mut state, ut) }
+    ret
+}
+
+priv fn utext_clone(mut state: IcuBState, dest: u64, src: u64, deep: i8, read_only: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let prior = utext_prior_dest(dest, status)
+    let err = read_err(status)
+    if u_failure(err) { return prior }
+    if dest == src {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let slot = match utext_take_native(mut state, src) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let dup = utext_duplicate(mut state, slot.host_va, slot.backing_pin, deep, read_only, err)
+    if utext_put_back(mut state, src, slot) is .Err(re) {
+        if dup is .Ok((hp, _, bp, _)) {
+            pin_release(mut state, hp)
+            pin_release(mut state, bp)
+        }
+        write_err(status, re)
+        return 0u64
+    }
+    let (hp, hva, bp, nerr) = match dup {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let nslot = TextSlotRec { host_pin: hp, host_va: hva, backing_pin: bp }
+    let (ret, serr, ok) = utext_setup_result(dest, utext_install_slot(mut state, dest, nslot))
+    write_err(status, if ok { nerr } else { serr })
+    ret
+}
+
+priv fn utext_equals(mut state: IcuBState, a_h: u64, b_h: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(lhs) = utext_take_native(mut state, a_h) else { return 0i8 }
+    if a_h == b_h {
+        let ok = utext_put_back(mut state, a_h, lhs).is_ok()
+        return if ok { 1i8 } else { 0i8 }
+    }
+    let .Ok(rhs) = utext_take_native(mut state, b_h) else {
+        let _ = utext_put_back(mut state, a_h, lhs).is_ok()
+        return 0i8
+    }
+    let same_src = match (state.pins.get_view(lhs.backing_pin), state.pins.get_view(rhs.backing_pin)) {
+        (.Some(lp), .Some(rp)) => lp.has_source && rp.has_source && lp.source_va == rp.source_va && lp.source_wide == rp.source_wide
+        _ => false
+    }
+    let res: Result<i8, i32> = if same_src {
+        .Ok(if utext_native_pos(lhs.host_va) == utext_native_pos(rhs.host_va) { 1i8 } else { 0i8 })
+    } else {
+        let r = icu2("utext_equals", "p,p->i8", lhs.host_va, rhs.host_va)
+        if r.ok { .Ok(low_i8(r.ret)) } else { .Err(U_UNSUPPORTED_ERROR) }
+    }
+    let r_ok = utext_put_back(mut state, b_h, rhs).is_ok()
+    let l_ok = utext_put_back(mut state, a_h, lhs).is_ok()
+    if !r_ok || !l_ok { return 0i8 }
+    match res {
+        .Ok(v) => v
+        .Err(_) => 0i8
+    }
+}
+
+priv fn utext_get_native_index(mut state: IcuBState, ut: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return 0i64 }
+    let pos = utext_native_pos(s.host_va)
+    if utext_put_back(mut state, ut, s).is_ok() { pos } else { 0i64 }
+}
+
+priv fn utext_set_native_index(mut state: IcuBState, ut: u64, index: i64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return }
+    let _ = icu2("utext_setNativeIndex", "p,i64->v", s.host_va, i64_u64(index))
+    let _ = utext_put_back(mut state, ut, s).is_ok()
+}
+
+priv fn utext_call_i64(mut state: IcuBState, ut: u64, sym: str) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return 0i64 }
+    let r = icu1(sym, "p->i64", s.host_va)
+    let ok = utext_put_back(mut state, ut, s).is_ok()
+    if ok && r.ok { low_i64(r.ret) } else { 0i64 }
+}
+
+priv fn utext_call_i8(mut state: IcuBState, ut: u64, sym: str) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return 0i8 }
+    let r = icu1(sym, "p->i8", s.host_va)
+    let ok = utext_put_back(mut state, ut, s).is_ok()
+    if ok && r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn utext_call_i32(mut state: IcuBState, ut: u64, sym: str) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return -1i32 }
+    let r = icu1(sym, "p->i32", s.host_va)
+    let ok = utext_put_back(mut state, ut, s).is_ok()
+    if ok && r.ok { low_i32(r.ret) } else { -1i32 }
+}
+
+priv fn utext_call_i64_to_i32(mut state: IcuBState, ut: u64, idx: i64, sym: str) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return -1i32 }
+    let r = icu2(sym, "p,i64->i32", s.host_va, i64_u64(idx))
+    let ok = utext_put_back(mut state, ut, s).is_ok()
+    if ok && r.ok { low_i32(r.ret) } else { -1i32 }
+}
+
+priv fn utext_get_previous_native_index(mut state: IcuBState, ut: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i64(mut state, ut, "utext_getPreviousNativeIndex")
+}
+
+priv fn utext_native_length(mut state: IcuBState, ut: u64) -> i64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i64(mut state, ut, "utext_nativeLength")
+}
+
+priv fn utext_is_length_expensive(mut state: IcuBState, ut: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i8(mut state, ut, "utext_isLengthExpensive")
+}
+
+priv fn utext_is_writable(mut state: IcuBState, ut: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i8(mut state, ut, "utext_isWritable")
+}
+
+priv fn utext_has_meta_data(mut state: IcuBState, ut: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i8(mut state, ut, "utext_hasMetaData")
+}
+
+priv fn utext_move_index32(mut state: IcuBState, ut: u64, delta: i32) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return 0i8 }
+    let r = icu2("utext_moveIndex32", "p,i32->i8", s.host_va, i32_u64(delta))
+    let ok = utext_put_back(mut state, ut, s).is_ok()
+    if ok && r.ok { low_i8(r.ret) } else { 0i8 }
+}
+
+priv fn utext_current32(mut state: IcuBState, ut: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i32(mut state, ut, "utext_current32")
+}
+
+priv fn utext_next32(mut state: IcuBState, ut: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i32(mut state, ut, "utext_next32")
+}
+
+priv fn utext_previous32(mut state: IcuBState, ut: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i32(mut state, ut, "utext_previous32")
+}
+
+priv fn utext_char32_at(mut state: IcuBState, ut: u64, index: i64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i64_to_i32(mut state, ut, index, "utext_char32At")
+}
+
+priv fn utext_next32_from(mut state: IcuBState, ut: u64, index: i64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i64_to_i32(mut state, ut, index, "utext_next32From")
+}
+
+priv fn utext_previous32_from(mut state: IcuBState, ut: u64, index: i64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    utext_call_i64_to_i32(mut state, ut, index, "utext_previous32From")
+}
+
+priv fn utext_extract(mut state: IcuBState, ut: u64, start: i64, limit: i64, dest: u64, capacity: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let s = match utext_take_native(mut state, ut) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let (n, nerr) = if !IcuBHost.icu_has("utext_extract") || !IcuBHost.icu_has("utext_nativeLength") {
+        (0i32, U_UNSUPPORTED_ERROR)
+    } else {
+        let _ = icu1("utext_nativeLength", "p->i64", s.host_va)
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = s.host_va
+        a[1] = i64_u64(start)
+        a[2] = i64_u64(limit)
+        regex_wide_once(mut state, "utext_extract", "p,i64,i64,p,i32,p->i32", a, 3u64, 4u64, 5u64, dest, capacity, err)
+    }
+    let ferr = match utext_put_back(mut state, ut, s) {
+        .Ok(()) => nerr
+        .Err(re) => re
+    }
+    write_err(status, ferr)
+    n
+}
+
+priv fn utext_freeze(mut state: IcuBState, ut: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(s) = utext_take_native(mut state, ut) else { return }
+    let _ = icu1("utext_freeze", "p->v", s.host_va)
+    let _ = utext_put_back(mut state, ut, s).is_ok()
+}
+
+priv fn utext_replace(mut state: IcuBState, ut: u64, start: i64, limit: i64, replacement: u64, length: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    let s = match utext_take_native(mut state, ut) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let out = 0i32
+    let nerr = err
+    match utext_ensure_writable(state, s.host_va, s.backing_pin) {
+        .Err(e) => nerr = e
+        .Ok(()) => {
+            if !IcuBHost.icu_has("utext_replace") {
+                nerr = U_UNSUPPORTED_ERROR
+            } else {
+                let rep_va = 0u64
+                let rep_own = false
+                let ok_rep = true
+                if length == 0i32 {
+                    rep_va = nonnull_empty_u16(mut state)
+                    if rep_va == 0u64 {
+                        nerr = U_MEMORY_ALLOCATION_ERROR
+                        ok_rep = false
+                    }
+                } else {
+                    match stage_terminated_u16(mut state, replacement, length) {
+                        .Ok(v) => {
+                            rep_va = v.va
+                            rep_own = true
+                        }
+                        .Err(e) => {
+                            nerr = e
+                            ok_rep = false
+                        }
+                    }
+                }
+                if ok_rep {
+                    let a: [u64; 13] = [0u64; 13]
+                    a[0] = s.host_va
+                    a[1] = i64_u64(start)
+                    a[2] = i64_u64(limit)
+                    a[3] = rep_va
+                    a[4] = i32_u64(length)
+                    let (ok, ret, _, cerr) = icu_call_err(mut state, "utext_replace", "p,i64,i64,p,i32,p->i32", a, 0.0, 0.0, 5u64, err)
+                    nerr = cerr
+                    if ok { out = low_i32(ret) }
+                    if rep_own { heap_free_ptr(mut state, rep_va) }
+                }
+            }
+        }
+    }
+    if utext_put_back(mut state, ut, s) is .Err(re) {
+        nerr = re
+        out = 0i32
+    }
+    write_err(status, nerr)
+    out
+}
+
+priv fn utext_copy(mut state: IcuBState, ut: u64, start: i64, limit: i64, destination: i64, move_text: i8, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    let s = match utext_take_native(mut state, ut) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let nerr = err
+    match utext_ensure_writable(state, s.host_va, s.backing_pin) {
+        .Err(e) => nerr = e
+        .Ok(()) => {
+            let a: [u64; 13] = [0u64; 13]
+            a[0] = s.host_va
+            a[1] = i64_u64(start)
+            a[2] = i64_u64(limit)
+            a[3] = i64_u64(destination)
+            a[4] = i8_u64(move_text)
+            let (_, _, _, cerr) = icu_call_err(mut state, "utext_copy", "p,i64,i64,i64,i8,p->v", a, 0.0, 0.0, 5u64, err)
+            nerr = cerr
+        }
+    }
+    if utext_put_back(mut state, ut, s) is .Err(re) { nerr = re }
+    write_err(status, nerr)
+}

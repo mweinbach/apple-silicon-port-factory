@@ -1,0 +1,1196 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/numbers.rs (part 2/3).
+// Windows declarations checked against Wine 12.0-rc2 dlls/icu/icu.spec
+// (Wine project authors, LGPL-2.1-or-later) and include/icu.h (Copyright
+// © 2016-2025 Unicode, Inc., Unicode-3.0). Currency service behavior follows
+// Wine 12.0-rc2 libs/icucommon/{ucurr.cpp,loclikely.cpp,ureslocs.h},
+// © 2016 and later Unicode, Inc. and others, © 1997–2016 IBM and others,
+// Unicode-DFS-2016. See NOTICE.txt.
+
+/// Fixed-signature `umsg_*` (8), currency registry & `ucurr_*` (16),
+/// `ufmt_*` (13), and legacy `unum_*` (14) (`51` of `111` `numbers.rs` exports).
+namespace win32_icu_b
+
+priv const F64_MIN_BITS: u64 = 0xFFEF_FFFF_FFFF_FFFFu64
+
+/// Return the zone/field-locale snapshot retained by `umsg_*` for `fmt`
+/// (consumed by sibling `win32_icu_core` `messages.rs`).
+pub fn message_snapshot(state: IcuBState, fmt: u64) -> Option<MessageSnapshot> {
+    let .Some(ms) = state.num_messages.get_view(fmt) else { return .None }
+    let z: Vec<u16> = Vec.with_capacity(ms.zone.len())
+    for i in 0u64..ms.zone.len() { z.push(ms.zone[i]) }
+    .Some(MessageSnapshot {
+        has_zone: ms.has_zone
+        zone: move z
+        field_locale_va: ms.field_locale_va
+    })
+}
+
+priv fn clone_cstr_host(mut state: IcuBState, src: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 { return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    let n = cstr_len_host(src)
+    let va = alloc_u8_copy_nul(mut state, src, n)
+    if va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    .Ok(va)
+}
+
+// ---------------------------------------------------------------------------
+// Currency ISO 4217 validation, guest registry & CLDR CurrencyMap traversal
+// ---------------------------------------------------------------------------
+
+priv fn read_iso_code(src: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let n = match checked_terminated_len(src, 4u64, 2u64) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if n != 3u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    .Ok((rd_u16(src), rd_u16(src + 2u64), rd_u16(src + 4u64)))
+}
+
+priv fn stage_iso_code(mut state: IcuBState, c0: u16, c1: u16, c2: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut state, 8u64)
+    if va != 0u64 {
+        wr_u16(va, c0)
+        wr_u16(va + 2u64, c1)
+        wr_u16(va + 4u64, c2)
+        wr_u16(va + 6u64, 0u16)
+    }
+    va
+}
+
+priv fn is_ascii_alpha_u16(u: u16) -> bool {
+    (u >= 65u16 && u <= 90u16) || (u >= 97u16 && u <= 122u16)
+}
+
+priv fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn curr_locale_keyword(mut state: IcuBState, loc: u64, key: str) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let key_va = intern_cstr(mut state, key)
+    let buf = heap_alloc_zero(mut state, 8u64)
+    if key_va == 0u64 || buf == 0u64 {
+        heap_free_ptr(mut state, buf)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    a[1] = key_va
+    a[2] = buf
+    a[3] = 8u64
+    let (ok, ret, _, err) = icu_call_err(mut state, "uloc_getKeywordValue", "p,p,p,i32,p->i32", a, 0.0, 0.0, 4u64, 0i32)
+    if !ok {
+        heap_free_ptr(mut state, buf)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let n = if u_failure(err) { 0i32 } else { low_i32(ret) }
+    .Ok((buf, n))
+}
+
+priv fn currency_region(mut state: IcuBState, loc: u64) -> Result<(u8, u8, u8, u8), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let (rg, n) = match curr_locale_keyword(mut state, loc, "rg") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if n == 6i32
+        && ascii_upper_u8(rd_u8(rg + 2u64)) == 90u8
+        && ascii_upper_u8(rd_u8(rg + 3u64)) == 90u8
+        && ascii_upper_u8(rd_u8(rg + 4u64)) == 90u8
+        && ascii_upper_u8(rd_u8(rg + 5u64)) == 90u8
+    {
+        let b0 = ascii_upper_u8(rd_u8(rg))
+        let b1 = ascii_upper_u8(rd_u8(rg + 1u64))
+        heap_free_ptr(mut state, rg)
+        return .Ok((b0, b1, 0u8, 0u8))
+    }
+    heap_free_ptr(mut state, rg)
+    let buf = heap_alloc_zero(mut state, 8u64)
+    if buf == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = loc
+    a[1] = buf
+    a[2] = 4u64
+    let (ok, ret, _, err) = icu_call_err(mut state, "uloc_getCountry", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, 0i32)
+    if !ok {
+        heap_free_ptr(mut state, buf)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    if u_failure(err) {
+        heap_free_ptr(mut state, buf)
+        return .Err(err)
+    }
+    let len = low_i32(ret)
+    if len < 0i32 || len >= 4i32 {
+        heap_free_ptr(mut state, buf)
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let out = (rd_u8(buf), rd_u8(buf + 1u64), rd_u8(buf + 2u64), rd_u8(buf + 3u64))
+    heap_free_ptr(mut state, buf)
+    .Ok(out)
+}
+
+priv fn registered_currency(mut state: IcuBState, loc: u64) -> Result<(bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.curr_regs.is_empty() { return .Ok((false, 0u16, 0u16, 0u16)) }
+    let (kv, kn) = match curr_locale_keyword(mut state, loc, "currency") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    heap_free_ptr(mut state, kv)
+    if kn == 3i32 { return .Ok((false, 0u16, 0u16, 0u16)) }
+    let (r0, r1, r2, r3) = match currency_region(mut state, loc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let i = state.curr_regs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rec = state.curr_regs[i]
+        if rec.r0 == r0 && rec.r1 == r1 && rec.r2 == r2 && rec.r3 == r3 {
+            return .Ok((true, rec.c0, rec.c1, rec.c2))
+        }
+    }
+    .Ok((false, 0u16, 0u16, 0u16))
+}
+
+/// Returns `(original_va, effective_va, has_override)`. Caller frees non-zero VAs.
+priv fn build_currency_locale(mut state: IcuBState, loc: u64) -> Result<(u64, u64, bool), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let (found, c0, c1, c2) = match registered_currency(mut state, loc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if !found { return .Ok((0u64, 0u64, false)) }
+    if !IcuBHost.icu_has("uloc_getName") || !IcuBHost.icu_has("uloc_setKeywordValue") {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let ap: [u64; 13] = [0u64; 13]
+    ap[0] = loc
+    let (okp, pn_raw, _, perr) = icu_call_err(mut state, "uloc_getName", "p,p,i32,p->i32", ap, 0.0, 0.0, 3u64, 0i32)
+    if !okp { return .Err(U_UNSUPPORTED_ERROR) }
+    if u_failure(perr) && perr != U_BUFFER_OVERFLOW_ERROR { return .Err(perr) }
+    let n = low_i32(pn_raw)
+    if n < 0i32 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    let cap64 = n.to_i64() + 14i64
+    if cap64 > I32_MAX_VAL.to_i64() { return .Err(U_INDEX_OUTOFBOUNDS_ERROR) }
+    let cap = cap64.to_i32()
+    let cap_u = cap.to_u64()
+    let buf = heap_alloc_zero(mut state, cap_u)
+    if buf == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    ap[1] = buf
+    ap[2] = i32_u64(cap)
+    let (_, ln_raw, _, lerr) = icu_call_err(mut state, "uloc_getName", "p,p,i32,p->i32", ap, 0.0, 0.0, 3u64, 0i32)
+    let len = low_i32(ln_raw)
+    if u_failure(lerr) {
+        heap_free_ptr(mut state, buf)
+        return .Err(lerr)
+    }
+    if len < 0i32 || len >= cap {
+        heap_free_ptr(mut state, buf)
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let orig = alloc_u8_copy_nul(mut state, buf, len.to_u64())
+    let val = heap_alloc_zero(mut state, 8u64)
+    let key = intern_cstr(mut state, "currency")
+    if orig == 0u64 || val == 0u64 || key == 0u64 {
+        heap_free_ptr(mut state, val)
+        heap_free_ptr(mut state, orig)
+        heap_free_ptr(mut state, buf)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    wr_u8(val, low_u8(c0.to_u64()))
+    wr_u8(val + 1u64, low_u8(c1.to_u64()))
+    wr_u8(val + 2u64, low_u8(c2.to_u64()))
+    let as_: [u64; 13] = [0u64; 13]
+    as_[0] = key
+    as_[1] = val
+    as_[2] = buf
+    as_[3] = i32_u64(cap)
+    let (_, sn_raw, _, serr) = icu_call_err(mut state, "uloc_setKeywordValue", "p,p,p,i32,p->i32", as_, 0.0, 0.0, 4u64, 0i32)
+    heap_free_ptr(mut state, val)
+    let slen = low_i32(sn_raw)
+    if u_failure(serr) || slen < 0i32 || slen >= cap {
+        heap_free_ptr(mut state, orig)
+        heap_free_ptr(mut state, buf)
+        return .Err(if u_failure(serr) { serr } else { U_ILLEGAL_ARGUMENT_ERROR })
+    }
+    wr_u8(buf + slen.to_u64(), 0u8)
+    .Ok((orig, buf, true))
+}
+
+priv fn ures_owned_check(raw: u64, err: i32) -> Result<u64, i32> needs { IcuBHost } {
+    if raw == 0u64 {
+        return .Err(if u_failure(err) { err } else { U_MISSING_RESOURCE_ERROR })
+    }
+    if u_failure(err) {
+        icu_close_raw("ures_close", raw)
+        return .Err(err)
+    }
+    .Ok(raw)
+}
+
+priv fn ures_child_key(mut state: IcuBState, parent: u64, key_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = parent
+    a[1] = key_va
+    let (ok, raw, _, err) = icu_call_err(mut state, "ures_getByKey", "p,p,p,p->p", a, 0.0, 0.0, 3u64, 0i32)
+    if !ok { return .Err(U_UNSUPPORTED_ERROR) }
+    ures_owned_check(raw, err)
+}
+
+priv fn ures_child_idx(mut state: IcuBState, parent: u64, idx: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = parent
+    a[1] = i32_u64(idx)
+    let (ok, raw, _, err) = icu_call_err(mut state, "ures_getByIndex", "p,i32,p,p->p", a, 0.0, 0.0, 3u64, 0i32)
+    if !ok { return .Err(U_UNSUPPORTED_ERROR) }
+    ures_owned_check(raw, err)
+}
+
+priv fn ures_read_date(mut state: IcuBState, item: u64, key: str) -> Result<(bool, f64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let kva = intern_cstr(mut state, key)
+    if kva == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let data = match ures_child_key(mut state, item, kva) {
+        .Ok(v) => v
+        .Err(e) => {
+            if e == U_MISSING_RESOURCE_ERROR { return .Ok((false, 0.0)) }
+            return .Err(e)
+        }
+    }
+    let sc = heap_alloc_zero(mut state, 8u64)
+    if sc == 0u64 {
+        icu_close_raw("ures_close", data)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = data
+    let (ok, words, err) = icu_borrowed_str_err(mut state, "ures_getIntVector", "p,p,p->p", a, 1u64, 2u64, sc, 0i32, false)
+    let len = rd_i32(sc)
+    heap_free_ptr(mut state, sc)
+    if !ok {
+        icu_close_raw("ures_close", data)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    if u_failure(err) {
+        icu_close_raw("ures_close", data)
+        return .Err(err)
+    }
+    if words == 0u64 || len != 2i32 {
+        icu_close_raw("ures_close", data)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let hi = rd_i32(words).to_i64()
+    let lo = rd_u32(words + 4u64).to_i64()
+    icu_close_raw("ures_close", data)
+    .Ok((true, ((hi << 32i64) | lo).to_f64()))
+}
+
+priv fn ures_read_curr_code(mut state: IcuBState, item: u64) -> Result<(u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let kva = intern_cstr(mut state, "id")
+    let sc = heap_alloc_zero(mut state, 8u64)
+    if kva == 0u64 || sc == 0u64 {
+        heap_free_ptr(mut state, sc)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = item
+    a[1] = kva
+    let (ok, p, err) = icu_borrowed_str_err(mut state, "ures_getStringByKey", "p,p,p,p->p", a, 2u64, 3u64, sc, 0i32, false)
+    let len = rd_i32(sc)
+    heap_free_ptr(mut state, sc)
+    if !ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if u_failure(err) { return .Err(err) }
+    if p == 0u64 || len != 3i32 { return .Err(U_INVALID_FORMAT_ERROR) }
+    .Ok((rd_u16(p), rd_u16(p + 2u64), rd_u16(p + 4u64)))
+}
+
+priv fn currency_at_date(mut state: IcuBState, loc: u64, date: f64, requested: i32) -> Result<(i32, bool, u16, u16, u16), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let l = match resolve_optional_locale(loc) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let (r0, r1, r2, r3) = match currency_region(mut state, l) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if r0 == 0u8 { return .Err(U_MISSING_RESOURCE_ERROR) }
+    if !IcuBHost.icu_has("u_getVersion") || !IcuBHost.icu_has("ures_close") || !IcuBHost.icu_has("ures_openDirect") {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let ver_va = heap_alloc_zero(mut state, 8u64)
+    if ver_va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let _ = icu1("u_getVersion", "p->v", ver_va)
+    let major = rd_u8(ver_va)
+    heap_free_ptr(mut state, ver_va)
+    let b = std.bytes.Bytes.new()
+    b.push_str("icudt")
+    b.push_u64(major.to_u64())
+    b.push_str("l-curr")
+    let pkg_name = try { b.to_str()? } catch { std.Malformed { .. } => return .Err(U_INTERNAL_PROGRAM_ERROR) }
+    let pkg_va = intern_cstr(mut state, pkg_name)
+    let supp_va = intern_cstr(mut state, "supplementalData")
+    let cmap_va = intern_cstr(mut state, "CurrencyMap")
+    let reg_va = heap_alloc_zero(mut state, 8u64)
+    if pkg_va == 0u64 || supp_va == 0u64 || cmap_va == 0u64 || reg_va == 0u64 {
+        heap_free_ptr(mut state, reg_va)
+        return .Err(U_MEMORY_ALLOCATION_ERROR)
+    }
+    wr_u8(reg_va, r0)
+    wr_u8(reg_va + 1u64, r1)
+    wr_u8(reg_va + 2u64, r2)
+    wr_u8(reg_va + 3u64, r3)
+    let ao: [u64; 13] = [0u64; 13]
+    ao[0] = pkg_va
+    ao[1] = supp_va
+    let (_, root_raw, _, oerr) = icu_call_err(mut state, "ures_openDirect", "p,p,p->p", ao, 0.0, 0.0, 2u64, 0i32)
+    let root = match ures_owned_check(root_raw, oerr) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, reg_va)
+            return .Err(e)
+        }
+    }
+    let countries = match ures_child_key(mut state, root, cmap_va) {
+        .Ok(v) => v
+        .Err(e) => {
+            icu_close_raw("ures_close", root)
+            heap_free_ptr(mut state, reg_va)
+            return .Err(e)
+        }
+    }
+    let records = match ures_child_key(mut state, countries, reg_va) {
+        .Ok(v) => v
+        .Err(e) => {
+            icu_close_raw("ures_close", countries)
+            icu_close_raw("ures_close", root)
+            heap_free_ptr(mut state, reg_va)
+            return .Err(e)
+        }
+    }
+    heap_free_ptr(mut state, reg_va)
+    let rsz = icu1("ures_getSize", "p->i32", records)
+    if !rsz.ok || !IcuBHost.icu_has("ures_getType") {
+        icu_close_raw("ures_close", records)
+        icu_close_raw("ures_close", countries)
+        icu_close_raw("ures_close", root)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let len = low_i32(rsz.ret)
+    let count = 0i32
+    let i = 0i32
+    let min_f64 = std.f64.from_bits(F64_MIN_BITS)
+    while i < len {
+        let item = match ures_child_idx(mut state, records, i) {
+            .Ok(v) => v
+            .Err(e) => {
+                icu_close_raw("ures_close", records)
+                icu_close_raw("ures_close", countries)
+                icu_close_raw("ures_close", root)
+                return .Err(e)
+            }
+        }
+        i += 1i32
+        let rty = icu1("ures_getType", "p->i32", item)
+        if !rty.ok || low_i32(rty.ret) != 2i32 {
+            icu_close_raw("ures_close", item)
+            continue
+        }
+        let (has_from, from_v) = match ures_read_date(mut state, item, "from") {
+            .Ok(v) => v
+            .Err(e) => {
+                icu_close_raw("ures_close", item)
+                icu_close_raw("ures_close", records)
+                icu_close_raw("ures_close", countries)
+                icu_close_raw("ures_close", root)
+                return .Err(e)
+            }
+        }
+        let (has_to, to_v) = match ures_read_date(mut state, item, "to") {
+            .Ok(v) => v
+            .Err(e) => {
+                icu_close_raw("ures_close", item)
+                icu_close_raw("ures_close", records)
+                icu_close_raw("ures_close", countries)
+                icu_close_raw("ures_close", root)
+                return .Err(e)
+            }
+        }
+        let from_d = if has_from { from_v } else { min_f64 }
+        if from_d <= date && (!has_to || date < to_v) {
+            count += 1i32
+            if count == requested {
+                let code_res = ures_read_curr_code(mut state, item)
+                icu_close_raw("ures_close", item)
+                icu_close_raw("ures_close", records)
+                icu_close_raw("ures_close", countries)
+                icu_close_raw("ures_close", root)
+                match code_res {
+                    .Ok((c0, c1, c2)) => return .Ok((count, true, c0, c1, c2))
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        icu_close_raw("ures_close", item)
+    }
+    icu_close_raw("ures_close", records)
+    icu_close_raw("ures_close", countries)
+    icu_close_raw("ures_close", root)
+    .Ok((count, false, 0u16, 0u16, 0u16))
+}
+
+// ---------------------------------------------------------------------------
+// umsg_* (8)
+// ---------------------------------------------------------------------------
+
+priv fn umsg_open(mut state: IcuBState, text: u64, length: i32, loc: u64, parse: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("umsg_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if text == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("umsg_open") || !IcuBHost.icu_has("umsg_getLocale") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (orig_va, eff_va, has_ov) = match build_currency_locale(mut state, l) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(parse, UPARSE_ERROR_SIZE) {
+        heap_free_ptr(mut state, orig_va)
+        heap_free_ptr(mut state, eff_va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, orig_va)
+            heap_free_ptr(mut state, eff_va)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let pe_va = stage_parse_error_preserve(mut state, parse)
+    if parse != 0u64 && pe_va == 0u64 {
+        num_free_staged(mut state, t_va, t_own)
+        heap_free_ptr(mut state, orig_va)
+        heap_free_ptr(mut state, eff_va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let use_loc = if has_ov { eff_va } else { l }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = t_va
+    a[1] = i32_u64(t_len)
+    a[2] = use_loc
+    a[3] = pe_va
+    let (_, raw, _, nerr0) = icu_call_err(mut state, "umsg_open", "p,i32,p,p,p->p", a, 0.0, 0.0, 4u64, err)
+    finish_parse_error_preserve(mut state, parse, pe_va)
+    num_free_staged(mut state, t_va, t_own)
+    heap_free_ptr(mut state, eff_va)
+    let nerr = nerr0
+    let field_loc_va = 0u64
+    if raw != 0u64 && !u_failure(nerr) {
+        let rg = icu1("umsg_getLocale", "p->p", raw)
+        if !rg.ok || rg.ret == 0u64 {
+            nerr = U_INTERNAL_PROGRAM_ERROR
+        } else {
+            match clone_cstr_host(mut state, rg.ret) {
+                .Ok(v) => field_loc_va = v
+                .Err(e) => nerr = e
+            }
+        }
+    }
+    let (h, ferr) = num_finish_open(mut state, NUM_KIND_MESSAGE, raw, nerr)
+    if h != 0u64 {
+        state.num_messages.insert(h, MessageStateRec {
+            has_zone: state.has_default_zone
+            zone: clone_default_zone(state)
+            field_locale_va: field_loc_va
+            has_original: has_ov
+            original_va: orig_va
+        })
+    } else {
+        heap_free_ptr(mut state, field_loc_va)
+        heap_free_ptr(mut state, orig_va)
+    }
+    write_err(status, ferr)
+    h
+}
+
+priv fn umsg_close(mut state: IcuBState, fmt: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.num_messages.get_cloned(fmt) is .Some(ms) {
+        let fl = ms.field_locale_va
+        let ov = ms.original_va
+        num_close(mut state, fmt, NUM_KIND_MESSAGE)
+        heap_free_ptr(mut state, fl)
+        heap_free_ptr(mut state, ov)
+    } else {
+        num_close(mut state, fmt, NUM_KIND_MESSAGE)
+    }
+}
+
+priv fn umsg_clone(mut state: IcuBState, fmt: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("umsg_close") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let .Some(orig) = state.num_messages.get_cloned(fmt) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    let (_, raw, _, nerr0) = icu_call_err(mut state, "umsg_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let nerr = nerr0
+    let fl_copy = 0u64
+    let ov_copy = 0u64
+    if raw != 0u64 && !u_failure(nerr) {
+        match clone_cstr_host(mut state, orig.field_locale_va) {
+            .Ok(v) => fl_copy = v
+            .Err(e) => nerr = e
+        }
+        if !u_failure(nerr) && orig.has_original {
+            match clone_cstr_host(mut state, orig.original_va) {
+                .Ok(v) => ov_copy = v
+                .Err(e) => nerr = e
+            }
+        }
+    }
+    let (h, ferr) = num_finish_open(mut state, NUM_KIND_MESSAGE, raw, nerr)
+    if h != 0u64 {
+        state.num_messages.insert(h, MessageStateRec {
+            has_zone: orig.has_zone
+            zone: move orig.zone
+            field_locale_va: fl_copy
+            has_original: orig.has_original
+            original_va: ov_copy
+        })
+    } else {
+        heap_free_ptr(mut state, fl_copy)
+        heap_free_ptr(mut state, ov_copy)
+    }
+    write_err(status, ferr)
+    h
+}
+
+priv fn umsg_get_locale(mut state: IcuBState, fmt: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if fmt == 0u64 { return empty_cstr(mut state) }
+    let .Some(ms) = state.num_messages.get_view(fmt) else { return 0u64 }
+    if ms.has_original { return ms.original_va }
+    let r = icu1("umsg_getLocale", "p->p", fmt)
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn umsg_set_locale(mut state: IcuBState, fmt: u64, loc: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !state.num_messages.contains(fmt) { return }
+    let .Ok(l) = resolve_optional_locale(loc) else { return }
+    let .Ok((orig_va, eff_va, has_ov)) = build_currency_locale(mut state, l) else { return }
+    let use_loc = if has_ov { eff_va } else { l }
+    let r = icu2("umsg_setLocale", "p,p->v", fmt, use_loc)
+    heap_free_ptr(mut state, eff_va)
+    if r.ok {
+        if state.num_messages.remove(fmt) is .Some(ms) {
+            heap_free_ptr(mut state, ms.original_va)
+            ms.has_original = has_ov
+            ms.original_va = orig_va
+            state.num_messages.insert(fmt, move ms)
+        } else {
+            heap_free_ptr(mut state, orig_va)
+        }
+    } else {
+        heap_free_ptr(mut state, orig_va)
+    }
+}
+
+priv fn umsg_apply_pattern(mut state: IcuBState, fmt: u64, text: u64, length: i32, parse: u64, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return }
+    if !num_check(state, fmt, NUM_KIND_MESSAGE) || !state.num_messages.contains(fmt) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("umsg_applyPattern") || !IcuBHost.icu_has("umsg_getLocale") || !IcuBHost.icu_has("umsg_setLocale") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    let rg = icu1("umsg_getLocale", "p->p", fmt)
+    if !rg.ok || rg.ret == 0u64 {
+        write_err(status, U_INTERNAL_PROGRAM_ERROR)
+        return
+    }
+    let old_has_orig = false
+    let old_orig_va = 0u64
+    if state.num_messages.get_view(fmt) is .Some(ms0) {
+        old_has_orig = ms0.has_original
+        old_orig_va = ms0.original_va
+    }
+    let visible = if old_has_orig { old_orig_va } else { rg.ret }
+    let (new_orig, eff_va, has_ov) = match build_currency_locale(mut state, visible) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    if !check_opt_out(parse, UPARSE_ERROR_SIZE) {
+        heap_free_ptr(mut state, new_orig)
+        heap_free_ptr(mut state, eff_va)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, new_orig)
+            heap_free_ptr(mut state, eff_va)
+            write_err(status, e)
+            return
+        }
+    }
+    let pe_va = stage_parse_error_preserve(mut state, parse)
+    if parse != 0u64 && pe_va == 0u64 {
+        num_free_staged(mut state, t_va, t_own)
+        heap_free_ptr(mut state, new_orig)
+        heap_free_ptr(mut state, eff_va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return
+    }
+    if has_ov {
+        let _ = icu2("umsg_setLocale", "p,p->v", fmt, eff_va)
+    } else if old_has_orig {
+        let _ = icu2("umsg_setLocale", "p,p->v", fmt, old_orig_va)
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    a[1] = t_va
+    a[2] = i32_u64(t_len)
+    a[3] = pe_va
+    let (_, _, _, nerr0) = icu_call_err(mut state, "umsg_applyPattern", "p,p,i32,p,p->v", a, 0.0, 0.0, 4u64, err)
+    finish_parse_error_preserve(mut state, parse, pe_va)
+    num_free_staged(mut state, t_va, t_own)
+    heap_free_ptr(mut state, eff_va)
+    let nerr = nerr0
+    if state.num_messages.remove(fmt) is .Some(ms) {
+        heap_free_ptr(mut state, ms.original_va)
+        ms.has_original = has_ov
+        ms.original_va = new_orig
+        if !u_failure(nerr) {
+            let rg2 = icu1("umsg_getLocale", "p->p", fmt)
+            if !rg2.ok || rg2.ret == 0u64 {
+                nerr = U_INTERNAL_PROGRAM_ERROR
+            } else {
+                match clone_cstr_host(mut state, rg2.ret) {
+                    .Ok(fl) => {
+                        heap_free_ptr(mut state, ms.field_locale_va)
+                        ms.field_locale_va = fl
+                        ms.has_zone = state.has_default_zone
+                        ms.zone = clone_default_zone(state)
+                    }
+                    .Err(e) => nerr = e
+                }
+            }
+        }
+        state.num_messages.insert(fmt, move ms)
+    } else {
+        heap_free_ptr(mut state, new_orig)
+    }
+    write_err(status, nerr)
+}
+
+priv fn umsg_to_pattern(mut state: IcuBState, fmt: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if !num_check(state, fmt, NUM_KIND_MESSAGE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = fmt
+    let (n, nerr) = checked_wide_call(mut state, "umsg_toPattern", "p,p,i32,p->i32", a, 0.0, 0.0, 1u64, 2u64, 3u64, out, cap, err, -1i32)
+    write_err(status, nerr)
+    n
+}
+
+priv fn umsg_auto_quote_apostrophe(mut state: IcuBState, text: u64, length: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return -1i32 }
+    if text == 0u64 || !check_output(out, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let (t_va, t_len, t_own) = match num_stage_wide_nonnull(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return -1i32
+        }
+    }
+    if !IcuBHost.icu_has("umsg_autoQuoteApostrophe") {
+        num_free_staged(mut state, t_va, t_own)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return -1i32
+    }
+    let bound = t_len.to_u64() * 2u64 + 1u64
+    let cap_u = cap.to_u64()
+    let sz = if cap_u < bound { cap_u } else { bound }
+    let buf = if sz == 0u64 { 0u64 } else { heap_alloc_zero(mut state, sz * 2u64) }
+    if sz != 0u64 && buf == 0u64 {
+        num_free_staged(mut state, t_va, t_own)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = t_va
+    a[1] = i32_u64(t_len)
+    a[2] = buf
+    a[3] = i32_u64(sz.to_i32())
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "umsg_autoQuoteApostrophe", "p,i32,p,i32,p->i32", a, 0.0, 0.0, 4u64, err)
+    let n = if ok { low_i32(ret) } else { -1i32 }
+    if ok && n >= 0i32 && (!u_failure(nerr) || nerr == U_BUFFER_OVERFLOW_ERROR) {
+        copy_host_u16_to_guest(out, cap, buf, sz, n)
+    }
+    heap_free_ptr(mut state, buf)
+    num_free_staged(mut state, t_va, t_own)
+    write_err(status, nerr)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// ucurr_* (16)
+// ---------------------------------------------------------------------------
+
+priv fn ucurr_register(mut state: IcuBState, currency: u64, loc: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !is_ascii_alpha_u16(c0) || !is_ascii_alpha_u16(c1) || !is_ascii_alpha_u16(c2) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (r0, r1, r2, r3) = match currency_region(mut state, l) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let key = alloc_local_handle(mut state)
+    state.curr_regs.push(CurrencyRegRec { key, r0, r1, r2, r3, c0, c1, c2 })
+    write_err(status, err)
+    key
+}
+
+priv fn ucurr_unregister(mut state: IcuBState, key: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i8 }
+    let found = 0i8
+    for i in 0u64..state.curr_regs.len() {
+        if state.curr_regs[i].key == key {
+            let _ = (try state.curr_regs.remove(i)).is_ok()
+            found = 1i8
+            break
+        }
+    }
+    write_err(status, err)
+    found
+}
+
+priv fn ucurr_count_currencies(mut state: IcuBState, loc: u64, date_bits: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    match currency_at_date(mut state, loc, std.f64.from_bits(date_bits), 0i32) {
+        .Ok((cnt, _, _, _, _)) => {
+            write_err(status, err)
+            cnt
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0i32
+        }
+    }
+}
+
+priv fn ucurr_for_locale_and_date(mut state: IcuBState, loc: u64, date_bits: u64, index: i32, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !check_output(out, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if index <= 0i32 {
+        write_err(status, err)
+        return 0i32
+    }
+    let (_, found, c0, c1, c2) = match currency_at_date(mut state, loc, std.f64.from_bits(date_bits), index) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !found || cap <= 3i32 {
+        write_err(status, err)
+        return 0i32
+    }
+    wr_u16(out, c0)
+    wr_u16(out + 2u64, c1)
+    wr_u16(out + 4u64, c2)
+    wr_u16(out + 6u64, 0u16)
+    write_err(status, if err == U_STRING_NOT_TERMINATED_WARNING { U_ZERO_ERROR } else { err })
+    3i32
+}
+
+priv fn ucurr_for_locale(mut state: IcuBState, loc: u64, out: u64, cap: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !check_output(out, cap, 2u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let (found, c0, c1, c2) = match registered_currency(mut state, l) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if found {
+        let ferr = if cap < 3i32 {
+            U_BUFFER_OVERFLOW_ERROR
+        } else if cap == 3i32 {
+            U_STRING_NOT_TERMINATED_WARNING
+        } else {
+            wr_u16(out, c0)
+            wr_u16(out + 2u64, c1)
+            wr_u16(out + 4u64, c2)
+            wr_u16(out + 6u64, 0u16)
+            if err == U_STRING_NOT_TERMINATED_WARNING { U_ZERO_ERROR } else { err }
+        }
+        write_err(status, ferr)
+        return 3i32
+    }
+    let buf = heap_alloc_zero(mut state, 8u64)
+    if buf == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let lim = if cap < 4i32 { cap } else { 4i32 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = l
+    a[1] = buf
+    a[2] = i32_u64(lim)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucurr_forLocale", "p,p,i32,p->i32", a, 0.0, 0.0, 3u64, err)
+    let n = if ok { low_i32(ret) } else { 0i32 }
+    if ok && !u_failure(nerr) && n > 0i32 && n < cap {
+        copy_host_u16_to_guest(out, cap, buf, 4u64, n)
+    }
+    heap_free_ptr(mut state, buf)
+    write_err(status, nerr)
+    n
+}
+
+priv fn ucurr_get_numeric_code(mut state: IcuBState, currency: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok((c0, c1, c2)) = read_iso_code(currency) else { return 0i32 }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 { return 0i32 }
+    let r = icu1("ucurr_getNumericCode", "p->i32", va)
+    heap_free_ptr(mut state, va)
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn ucurr_get_default_fraction_digits(mut state: IcuBState, currency: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if !IcuBHost.icu_has("ucurr_getDefaultFractionDigits") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucurr_getDefaultFractionDigits", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucurr_get_default_fraction_digits_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i32 }
+    if (usage != 0i32 && usage != 1i32) || !IcuBHost.icu_has("ucurr_getDefaultFractionDigitsForUsage") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = i32_u64(usage)
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucurr_getDefaultFractionDigitsForUsage", "p,i32,p->i32", a, 0.0, 0.0, 2u64, err)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucurr_get_rounding_increment(mut state: IcuBState, currency: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucurr_getRoundingIncrement") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    let (ok, _, fbits, nerr) = icu_call_err(mut state, "ucurr_getRoundingIncrement", "p,p->f64", a, 0.0, 0.0, 1u64, err)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    if ok { fbits } else { 0u64 }
+}
+
+priv fn ucurr_get_rounding_increment_for_usage(mut state: IcuBState, currency: u64, usage: i32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if (usage != 0i32 && usage != 1i32) || !IcuBHost.icu_has("ucurr_getRoundingIncrementForUsage") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = i32_u64(usage)
+    let (ok, _, fbits, nerr) = icu_call_err(mut state, "ucurr_getRoundingIncrementForUsage", "p,i32,p->f64", a, 0.0, 0.0, 2u64, err)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    if ok { fbits } else { 0u64 }
+}
+
+priv fn ucurr_is_available(mut state: IcuBState, currency: u64, from_bits: u64, to_bits: u64, status: u64) -> i8 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0i8 }
+    if !IcuBHost.icu_has("ucurr_isAvailable") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i8
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i8
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    if va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i8
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = from_bits
+    a[2] = to_bits
+    let (ok, ret, _, nerr) = icu_call_err(mut state, "ucurr_isAvailable", "p,f64,f64,p->i8", a, std.f64.from_bits(from_bits), std.f64.from_bits(to_bits), 3u64, err)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    if ok { low_i8(ret) } else { 0i8 }
+}
+
+priv fn ucurr_get_name(mut state: IcuBState, currency: u64, loc: u64, style: i32, choice: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ucurr_getName") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_opt_out(choice, 1u64) || !check_opt_out(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    let sc = heap_alloc_zero(mut state, 16u64)
+    if va == 0u64 || sc == 0u64 {
+        heap_free_ptr(mut state, sc)
+        heap_free_ptr(mut state, va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = l
+    a[2] = i32_u64(style)
+    a[3] = sc
+    let (ok, ptr, nerr) = icu_borrowed_str_err(mut state, "ucurr_getName", "p,p,i32,p,p,p->p", a, 4u64, 5u64, length, err, false)
+    if ok && choice != 0u64 && !u_failure(nerr) {
+        wr_i8(choice, rd_i8(sc))
+    }
+    let out = if ok { if ptr == va { currency } else { ptr } } else { 0u64 }
+    heap_free_ptr(mut state, sc)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    out
+}
+
+priv fn ucurr_get_plural_name(mut state: IcuBState, currency: u64, loc: u64, choice: u64, plural_count: u64, length: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !check_required_name(plural_count) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("ucurr_getPluralName") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_opt_out(choice, 1u64) || !check_opt_out(length, 4u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let (c0, c1, c2) = match read_iso_code(currency) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let va = stage_iso_code(mut state, c0, c1, c2)
+    let sc = heap_alloc_zero(mut state, 16u64)
+    if va == 0u64 || sc == 0u64 {
+        heap_free_ptr(mut state, sc)
+        heap_free_ptr(mut state, va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = va
+    a[1] = l
+    a[2] = sc
+    a[3] = plural_count
+    let (ok, ptr, nerr) = icu_borrowed_str_err(mut state, "ucurr_getPluralName", "p,p,p,p,p,p->p", a, 4u64, 5u64, length, err, false)
+    if ok && choice != 0u64 && !u_failure(nerr) {
+        wr_i8(choice, rd_i8(sc))
+    }
+    let out = if ok { if ptr == va { currency } else { ptr } } else { 0u64 }
+    heap_free_ptr(mut state, sc)
+    heap_free_ptr(mut state, va)
+    write_err(status, nerr)
+    out
+}
+
+priv fn ucurr_open_iso_currencies(mut state: IcuBState, types: u32, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = types.to_u64()
+    let (ok, raw, _, nerr) = icu_call_err(mut state, "ucurr_openISOCurrencies", "u32,p->p", a, 0.0, 0.0, 1u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, raw, nerr) } else { 0u64 }
+}
+
+priv fn ucurr_get_keyword_values_for_locale(mut state: IcuBState, key: u64, loc: u64, common: i8, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucurr_getKeywordValuesForLocale") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_required_name(key) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let .Ok(l) = resolve_optional_locale(loc) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = key
+    a[1] = l
+    a[2] = i8_u64(common)
+    let (ok, raw, _, nerr) = icu_call_err(mut state, "ucurr_getKeywordValuesForLocale", "p,p,i8,p->p", a, 0.0, 0.0, 3u64, err)
+    write_err(status, nerr)
+    if ok { register_enum(mut state, raw, nerr) } else { 0u64 }
+}

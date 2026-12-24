@@ -1,0 +1,1117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/collation.rs.
+// Wine 12.0-rc2 dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later)
+// and include/icu.h (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0).
+// ABI, file formats and behavior cross-checked with Wine's ICU sources,
+// libs/icui18n/{ucol,ucoleitr,usearch,sortkey}.cpp and libs/icucommon/ustring.cpp,
+// copyright 1996-2016 IBM and others, © 2016 and later Unicode, Inc. and others
+// (Unicode license, https://www.unicode.org/copyright.html). See NOTICE.txt.
+
+/// Collation (`ucol_*`, excluding binary/iterator helpers in `collation_spoof.blood`)
+/// and string search (`usearch_*`) adapters (`64` exports) plus shared `pub fn`
+/// collator registry hooks for sibling `win32_icu_core`.
+namespace win32_icu_b
+
+// ---------------------------------------------------------------------------
+// Refcounted collator ownership (shared with `usearch_*` & `ucol_*Elements`)
+// ---------------------------------------------------------------------------
+
+priv fn own_collator(
+    mut state: IcuBState,
+    raw: u64,
+    img_pin: u64,
+    base_pin: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if raw == 0u64 {
+        pin_release(mut state, img_pin)
+        pin_release(mut state, base_pin)
+        return 0u64
+    }
+    let pid = pin_new_native(mut state, raw, "ucol_close", img_pin, base_pin)
+    if state.collators.remove(raw) is .Some(old) {
+        pin_release(mut state, old)
+    }
+    state.collators.insert(raw, pid)
+    raw
+}
+
+/// Register a freshly opened native `UCollator*` owned by `win32_icu_core`.
+pub fn register_collator(mut state: IcuBState, coll: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has("ucol_close") { return 0u64 }
+    own_collator(mut state, coll, 0u64, 0u64)
+}
+
+/// Close and release the caller's ownership reference to a `UCollator*`.
+pub fn close_collator(mut state: IcuBState, coll: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.collators.remove(coll) is .Some(pid) {
+        pin_release(mut state, pid)
+    }
+}
+
+priv fn find_collator_pin(state: IcuBState, coll: u64) -> u64 {
+    if coll == 0u64 { return 0u64 }
+    if state.collators.get_cloned(coll) is .Some(pid) { return pid }
+    let vals = state.coll_searches.values_view()
+    for i in 0u64..vals.len() {
+        if vals[i].coll_va == coll { return vals[i].coll_pin }
+    }
+    0u64
+}
+
+/// Return `true` iff `coll` is a live owned or search-borrowed `UCollator*`.
+pub fn is_valid_collator(state: IcuBState, coll: u64) -> bool {
+    find_collator_pin(state, coll) != 0u64
+}
+
+priv fn pin_collator(mut state: IcuBState, coll: u64) -> Result<u64, i32> {
+    let pid = find_collator_pin(state, coll)
+    if pid == 0u64 { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    .Ok(pin_retain(mut state, pid))
+}
+
+priv fn nz_ptr(buf: StagedBuf) -> u64 {
+    if buf.len == 0u64 { 0u64 } else { buf.va }
+}
+
+// ---------------------------------------------------------------------------
+// `ucol_*` core collation operations (39 exports)
+// ---------------------------------------------------------------------------
+
+priv fn ucol_open_rules(
+    mut state: IcuBState,
+    rules: u64,
+    length: i32,
+    normalization: i32,
+    strength: i32,
+    parse_error: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !check_opt_out(parse_error, UPARSE_ERROR_SIZE) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let input = match stage_u16_nul_wide(mut state, rules, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("ucol_openRules") || !IcuBHost.icu_has("ucol_close") {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let parse_va = heap_alloc_zero(mut state, UPARSE_ERROR_SIZE)
+    if parse_va == 0u64 {
+        heap_free_ptr(mut state, input.va)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = nz_ptr(input)
+    a[1] = i32_u64(input.len.to_i32())
+    a[2] = i32_u64(normalization)
+    a[3] = i32_u64(strength)
+    a[4] = parse_va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucol_openRules", "p,i32,i32,i32,p,p->p", a, 0.0, 0.0, 5u64, err)
+    if parse_error != 0u64 && u_failure(out_err) {
+        mem_copy(parse_error, parse_va, UPARSE_ERROR_SIZE)
+    }
+    heap_free_ptr(mut state, parse_va)
+    heap_free_ptr(mut state, input.va)
+    match finish_opened_raw(raw, out_err, "ucol_close") {
+        .Ok(h) => {
+            let reg = own_collator(mut state, h, 0u64, 0u64)
+            write_err(status, out_err)
+            reg
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn ucol_clone_backing(mut state: IcuBState, owner_pin: u64) -> (u64, u64) {
+    let (img, base) = match state.pins.get_view(owner_pin) {
+        .Some(rec) => (rec.extra_pin, rec.aux_pin)
+        .None => (0u64, 0u64)
+    }
+    (pin_retain(mut state, img), pin_retain(mut state, base))
+}
+
+priv fn ucol_clone(mut state: IcuBState, coll: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let owner = match pin_collator(mut state, coll) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("ucol_close") {
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let (raw, out_err) = if IcuBHost.icu_has("ucol_clone") {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = coll
+        let (_, r, _, e) = icu_call_err(mut state, "ucol_clone", "p,p->p", a, 0.0, 0.0, 1u64, err)
+        (r, e)
+    } else if IcuBHost.icu_has("ucol_safeClone") {
+        let a: [u64; 13] = [0u64; 13]
+        a[0] = coll
+        let (_, r, _, e) = icu_call_err(mut state, "ucol_safeClone", "p,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+        (r, e)
+    } else {
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let res = match finish_opened_raw(raw, out_err, "ucol_close") {
+        .Ok(h) => {
+            let (img, base) = ucol_clone_backing(mut state, owner)
+            let out = own_collator(mut state, h, img, base)
+            write_err(status, out_err)
+            out
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+    pin_release(mut state, owner)
+    res
+}
+
+priv fn ucol_safe_clone(
+    mut state: IcuBState,
+    coll: u64,
+    _stack: u64,
+    buffer_size: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let owner = match pin_collator(mut state, coll) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !check_opt_out(buffer_size, 4u64) {
+        pin_release(mut state, owner)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let init_size = if buffer_size == 0u64 { 0i32 } else { rd_i32(buffer_size) }
+    let preflight = buffer_size != 0u64 && init_size == 0i32
+    if !IcuBHost.icu_has("ucol_close") || !IcuBHost.icu_has("ucol_safeClone") {
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let size_va = if buffer_size == 0u64 { 0u64 } else { stage_i32_slot(mut state, init_size) }
+    if buffer_size != 0u64 && size_va == 0u64 {
+        pin_release(mut state, owner)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = 0u64
+    a[2] = size_va
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucol_safeClone", "p,p,p,p->p", a, 0.0, 0.0, 3u64, err)
+    if buffer_size != 0u64 {
+        wr_i32(buffer_size, rd_i32(size_va))
+        heap_free_ptr(mut state, size_va)
+    }
+    if preflight && raw == 0u64 {
+        pin_release(mut state, owner)
+        write_err(status, out_err)
+        return 0u64
+    }
+    let res = match finish_opened_raw(raw, out_err, "ucol_close") {
+        .Ok(h) => {
+            let (img, base) = ucol_clone_backing(mut state, owner)
+            let out = own_collator(mut state, h, img, base)
+            write_err(status, out_err)
+            out
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0u64
+        }
+    }
+    pin_release(mut state, owner)
+    res
+}
+
+priv fn ucol_get_rules(mut state: IcuBState, coll: u64, length: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !is_valid_collator(state, coll) || !check_opt_out(length, 4u64) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    icu_borrowed_str_nostatus(mut state, "ucol_getRules", "p,p->p", a, 1u64, length)
+}
+
+priv fn ucol_get_rules_ex(
+    mut state: IcuBState,
+    coll: u64,
+    option: i32,
+    dest: u64,
+    capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !is_valid_collator(state, coll) || !check_output(dest, capacity, 2u64) { return 0i32 }
+    if !IcuBHost.icu_has("ucol_getRulesEx") { return 0i32 }
+    let pr = icu4("ucol_getRulesEx", "p,i32,p,i32->i32", coll, i32_u64(option), 0u64, 0u64)
+    if !pr.ok { return 0i32 }
+    let n = low_i32(pr.ret)
+    if n < 0i32 || n > capacity || capacity == 0i32 { return n }
+    let grown = sat_add_i32(n, 1i32)
+    let cap = if capacity < grown { capacity } else { grown }
+    let cap_u = cap.to_u64()
+    let buf_va = heap_alloc_zero(mut state, cap_u * 2u64)
+    if buf_va == 0u64 { return 0i32 }
+    let wr = icu4("ucol_getRulesEx", "p,i32,p,i32->i32", coll, i32_u64(option), buf_va, i32_u64(cap))
+    let written = if wr.ok { low_i32(wr.ret) } else { 0i32 }
+    if wr.ok && written >= 0i32 && written <= cap {
+        copy_host_u16_to_guest(dest, cap, buf_va, cap_u, written)
+    }
+    heap_free_ptr(mut state, buf_va)
+    written
+}
+
+priv fn ucol_count_available() -> i32 needs { IcuBHost } {
+    let r = icu0("ucol_countAvailable", "->i32")
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn ucol_get_available(index: i32) -> u64 needs { IcuBHost } {
+    if index < 0i32 || index >= ucol_count_available() { return 0u64 }
+    let r = icu1("ucol_getAvailable", "i32->p", i32_u64(index))
+    if r.ok { r.ret } else { 0u64 }
+}
+
+priv fn ucol_open_available_locales(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if IcuBHost.icu_has("ucol_openAvailableLocales") {
+        let a: [u64; 13] = [0u64; 13]
+        let (_, en, _, out_err) = icu_call_err(mut state, "ucol_openAvailableLocales", "p->p", a, 0.0, 0.0, 0u64, err)
+        let reg = register_enum(mut state, en, out_err)
+        write_err(status, out_err)
+        return reg
+    }
+    if !IcuBHost.icu_has("ucol_countAvailable") || !IcuBHost.icu_has("ucol_getAvailable") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let count = ucol_count_available()
+    if count < 0i32 {
+        write_err(status, U_INTERNAL_PROGRAM_ERROR)
+        return 0u64
+    }
+    let cnt_u = count.to_u64()
+    let ptrs_va = if cnt_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cnt_u * 8u64) }
+    if cnt_u != 0u64 && ptrs_va == 0u64 {
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0u64
+    }
+    for i in 0u64..cnt_u {
+        let gr = icu1("ucol_getAvailable", "i32->p", i)
+        wr_u64(ptrs_va + i * 8u64, if gr.ok { gr.ret } else { 0u64 })
+    }
+    let hr = IcuBHost.uenum_open_char_strings(ptrs_va, count, err)
+    heap_free_ptr(mut state, ptrs_va)
+    if !hr.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    write_err(status, hr.err)
+    hr.val
+}
+
+priv fn ucol_get_keywords(mut state: IcuBState, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let a: [u64; 13] = [0u64; 13]
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucol_getKeywords", "p->p", a, 0.0, 0.0, 0u64, err)
+    let reg = register_enum(mut state, en, out_err)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn ucol_get_keyword_values(mut state: IcuBState, keyword: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucol_getKeywordValues") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_required_name(keyword) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = keyword
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucol_getKeywordValues", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let reg = register_enum(mut state, en, out_err)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn ucol_get_keyword_values_for_locale(
+    mut state: IcuBState,
+    keyword: u64,
+    locale: u64,
+    commonly_used: i8,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !IcuBHost.icu_has("ucol_getKeywordValuesForLocale") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if !check_required_name(keyword) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let loc = match resolve_optional_locale(locale) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = keyword
+    a[1] = loc
+    a[2] = i8_u64(commonly_used)
+    let (_, en, _, out_err) = icu_call_err(mut state, "ucol_getKeywordValuesForLocale", "p,p,i8,p->p", a, 0.0, 0.0, 3u64, err)
+    let reg = register_enum(mut state, en, out_err)
+    write_err(status, out_err)
+    reg
+}
+
+priv fn ucol_get_locale_by_type(
+    mut state: IcuBState,
+    coll: u64,
+    kind: i32,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = i32_u64(kind)
+    let (_, ret, _, out_err) = icu_call_err(mut state, "ucol_getLocaleByType", "p,i32,p->p", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+    ret
+}
+
+priv fn ucol_get_display_name(
+    mut state: IcuBState,
+    object: u64,
+    display: u64,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let obj = match resolve_optional_locale(object) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let disp = match resolve_optional_locale(display) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = obj
+    a[1] = disp
+    let (n, out_err) = checked_wide_call(mut state, "ucol_getDisplayName", "p,p,p,i32,p->i32", a, 0.0, 0.0, 2u64, 3u64, 4u64, dest, capacity, err, 0i32)
+    write_err(status, out_err)
+    n
+}
+
+priv fn ucol_get_functional_equivalent(
+    mut state: IcuBState,
+    dest: u64,
+    capacity: i32,
+    keyword: u64,
+    locale: u64,
+    is_available: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !check_output(dest, capacity, 1u64) || !check_opt_out(is_available, 1u64) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("ucol_getFunctionalEquivalent") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !check_required_name(keyword) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let loc = match resolve_optional_locale(locale) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = dest
+    a[1] = i32_u64(capacity)
+    a[2] = keyword
+    a[3] = loc
+    a[4] = is_available
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucol_getFunctionalEquivalent", "p,i32,p,p,p,p->i32", a, 0.0, 0.0, 5u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { 0i32 }
+}
+
+priv fn ucol_get_version(state: IcuBState, coll: u64, info: u64) needs { IcuBHost } {
+    if !is_valid_collator(state, coll) { return }
+    if IcuBHost.icu_has("ucol_getVersion") && text_span(info, 4u64, 1u64, true) {
+        let _ = icu2("ucol_getVersion", "p,p->v", coll, info)
+    }
+}
+
+priv fn ucol_get_uca_version(state: IcuBState, coll: u64, info: u64) needs { IcuBHost } {
+    if !is_valid_collator(state, coll) { return }
+    if IcuBHost.icu_has("ucol_getUCAVersion") && text_span(info, 4u64, 1u64, true) {
+        let _ = icu2("ucol_getUCAVersion", "p,p->v", coll, info)
+    }
+}
+
+priv fn ucol_get_variable_top(mut state: IcuBState, coll: u64, status: u64) -> u32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u32 }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucol_getVariableTop", "p,p->u32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_u32(ret) } else { 0u32 }
+}
+
+priv fn ucol_get_max_variable(state: IcuBState, coll: u64) -> i32 needs { IcuBHost } {
+    if !is_valid_collator(state, coll) { return -1i32 }
+    let r = icu1("ucol_getMaxVariable", "p->i32", coll)
+    if r.ok { low_i32(r.ret) } else { -1i32 }
+}
+
+priv fn ucol_set_max_variable(mut state: IcuBState, coll: u64, group: i32, status: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = i32_u64(group)
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucol_setMaxVariable", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+}
+
+priv fn reorder_codes_call(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    first_arg: u64,
+    dest: u64,
+    capacity: i32,
+    in_err: i32,
+) -> (i32, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !IcuBHost.icu_has(name) { return (0i32, U_UNSUPPORTED_ERROR) }
+    if !check_output(dest, capacity, 4u64) { return (0i32, U_ILLEGAL_ARGUMENT_ERROR) }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = first_arg
+    let (ok, pr, _, probe_err) = icu_call_err(mut state, name, sig, a, 0.0, 0.0, 3u64, in_err)
+    if !ok { return (0i32, probe_err) }
+    let n = low_i32(pr)
+    if n > capacity || n <= 0i32 || (u_failure(probe_err) && probe_err != U_BUFFER_OVERFLOW_ERROR) {
+        return (n, probe_err)
+    }
+    let n_u = n.to_u64()
+    let buf_va = heap_alloc_zero(mut state, n_u * 4u64)
+    if buf_va == 0u64 { return (0i32, U_MEMORY_ALLOCATION_ERROR) }
+    a[1] = buf_va
+    a[2] = i32_u64(n)
+    let (ok2, wr, _, out_err) = icu_call_err(mut state, name, sig, a, 0.0, 0.0, 3u64, in_err)
+    let written = if ok2 { low_i32(wr) } else { 0i32 }
+    if ok2 && !u_failure(out_err) && written > 0i32 {
+        let take = if written < n { written.to_u64() } else { n_u }
+        mem_copy(dest, buf_va, take * 4u64)
+    }
+    heap_free_ptr(mut state, buf_va)
+    (written, out_err)
+}
+
+priv fn ucol_get_reorder_codes(
+    mut state: IcuBState,
+    coll: u64,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let (n, out_err) = reorder_codes_call(mut state, "ucol_getReorderCodes", "p,p,i32,p->i32", coll, dest, capacity, err)
+    write_err(status, out_err)
+    n
+}
+
+priv fn ucol_get_equivalent_reorder_codes(
+    mut state: IcuBState,
+    code: i32,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let (n, out_err) = reorder_codes_call(mut state, "ucol_getEquivalentReorderCodes", "i32,p,i32,p->i32", i32_u64(code), dest, capacity, err)
+    write_err(status, out_err)
+    n
+}
+
+priv fn ucol_set_reorder_codes(
+    mut state: IcuBState,
+    coll: u64,
+    codes: u64,
+    length: i32,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !is_valid_collator(state, coll) || length < 0i32 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let staged = match stage_copy_nul(mut state, codes, length, 4u64, I32_MAX_VAL.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = nz_ptr(staged)
+    a[2] = i32_u64(length)
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucol_setReorderCodes", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+    heap_free_ptr(mut state, staged.va)
+    write_err(status, out_err)
+}
+
+priv fn ucol_get_tailored_set(mut state: IcuBState, coll: u64, status: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0u64
+    }
+    if !IcuBHost.icu_has("uset_close") || !IcuBHost.icu_has("ucol_getTailoredSet") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucol_getTailoredSet", "p,p->p", a, 0.0, 0.0, 1u64, err)
+    let opened = match finish_opened_raw(raw, out_err, "uset_close") {
+        .Ok(h) => h
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let hr = IcuBHost.uset_from_native_register(opened, false, false)
+    icu_close_raw("uset_close", opened)
+    if !hr.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    if u_failure(hr.err) {
+        write_err(status, hr.err)
+        return 0u64
+    }
+    write_err(status, out_err)
+    hr.val
+}
+
+priv fn check_mutable_uset(handle: u64) -> Result<(), i32> needs { IcuBHost } {
+    if handle == 0u64 { return .Ok(()) }
+    match IcuBHost.uset_status(handle) {
+        USET_STATUS_MUTABLE | USET_STATUS_MUTABLE_STRINGS => .Ok(())
+        USET_STATUS_FROZEN | USET_STATUS_FROZEN_STRINGS => .Err(U_NO_WRITE_PERMISSION)
+        _ => .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+}
+
+priv fn open_empty_native_uset() -> Result<u64, i32> needs { IcuBHost } {
+    if !IcuBHost.icu_has("uset_openEmpty") || !IcuBHost.icu_has("uset_close") {
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let r = icu0("uset_openEmpty", "->p")
+    if !r.ok { return .Err(U_UNSUPPORTED_ERROR) }
+    if r.ret == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    .Ok(r.ret)
+}
+
+priv fn ucol_get_contractions_and_expansions(
+    mut state: IcuBState,
+    coll: u64,
+    contractions: u64,
+    expansions: u64,
+    add_prefixes: i8,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if !IcuBHost.icu_has("ucol_getContractionsAndExpansions") {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return
+    }
+    if check_mutable_uset(contractions) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    if check_mutable_uset(expansions) is .Err(e) {
+        write_err(status, e)
+        return
+    }
+    let cont = if contractions != 0u64 {
+        match open_empty_native_uset() {
+            .Ok(v) => v
+            .Err(e) => {
+                write_err(status, e)
+                return
+            }
+        }
+    } else { 0u64 }
+    let exp = if expansions != 0u64 && expansions != contractions {
+        match open_empty_native_uset() {
+            .Ok(v) => v
+            .Err(e) => {
+                icu_close_raw("uset_close", cont)
+                write_err(status, e)
+                return
+            }
+        }
+    } else { 0u64 }
+    let second = if expansions == contractions { cont } else { exp }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = cont
+    a[2] = second
+    a[3] = i8_u64(add_prefixes)
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucol_getContractionsAndExpansions", "p,p,p,i8,p->v", a, 0.0, 0.0, 4u64, err)
+    let final_err = out_err
+    if !u_failure(final_err) && cont != 0u64 {
+        let r1 = IcuBHost.uset_from_native_replace(contractions, cont)
+        if !r1.available {
+            final_err = U_UNSUPPORTED_ERROR
+        } else if u_failure(r1.err) {
+            final_err = r1.err
+        }
+    }
+    if !u_failure(final_err) && exp != 0u64 {
+        let r2 = IcuBHost.uset_from_native_replace(expansions, exp)
+        if !r2.available {
+            final_err = U_UNSUPPORTED_ERROR
+        } else if u_failure(r2.err) {
+            final_err = r2.err
+        }
+    }
+    icu_close_raw("uset_close", exp)
+    icu_close_raw("uset_close", cont)
+    write_err(status, final_err)
+}
+
+priv fn ucol_key_hash_code(key: u64, length: i32) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if length < 0i32 { return 0i32 }
+    if key == 0u64 || length == 0i32 { return 1i32 }
+    let n = length.to_u64()
+    if !text_span(key, n, 1u64, false) { return 0i32 }
+    let step0 = n / 32u64
+    let step = if step0 == 0u64 { 1u64 } else { step0 }
+    let hash: u32 = 0u32
+    let off: u64 = 0u64
+    while off < n {
+        hash = wrap_add_u32(wrap_mul_u32(hash, 37u32), rd_u8(key + off).to_u32())
+        off += step
+    }
+    if hash == 0u32 || hash == 2u32 { 1i32 } else { hash.cast_signed() }
+}
+
+priv fn ucol_get_bound(
+    source: u64,
+    length: i32,
+    mode: i32,
+    levels: u32,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !check_output(dest, capacity, 1u64) || source == 0u64 {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let suf_len: u64 = match mode {
+        0i32 => 1u64
+        1i32 => 2u64
+        2i32 => 3u64
+        _ => {
+            write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+            return 0i32
+        }
+    }
+    let n = match checked_text_len(source, length, 1u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let end: u64 = 1u64
+    let remaining: u32 = levels
+    while end < n {
+        if rd_u8(source + end) == 1u8 {
+            remaining = wrap_sub_u32(remaining, 1u32)
+        }
+        if remaining == 0u32 { break }
+        end += 1u64
+    }
+    let out_err = if remaining != 0u32 { U_SORT_KEY_TOO_SHORT_WARNING } else { err }
+    let req_u = end + suf_len
+    if req_u > I32_MAX_VAL.to_u64() {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return 0i32
+    }
+    let required = req_u.to_i32()
+    if capacity >= required {
+        if n == 0u64 {
+            wr_u8(dest, 0u8)
+        } else {
+            mem_move(dest, source, end)
+        }
+        match mode {
+            0i32 => wr_u8(dest + end, 0u8)
+            1i32 => {
+                wr_u8(dest + end, 2u8)
+                wr_u8(dest + end + 1u64, 0u8)
+            }
+            _ => {
+                wr_u8(dest + end, 0xFFu8)
+                wr_u8(dest + end + 1u64, 0xFFu8)
+                wr_u8(dest + end + 2u64, 0u8)
+            }
+        }
+    }
+    write_err(status, out_err)
+    required
+}
+
+priv fn sort_key_size(key: u64, length: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(n) = checked_text_len(key, length, 1u64) else { return .None }
+    if length == -1i32 {
+        if n >= I32_MAX_VAL.to_u64() { return .None }
+        return .Some(n.to_i32() + 1i32)
+    }
+    if n != 0u64 && rd_u8(key + n - 1u64) == 0u8 { .Some(length) } else { .None }
+}
+
+priv fn read_key_contents(key: u64, length: i32) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Ok(n) = checked_text_len(key, length, 1u64) else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let b = rd_u8(key + i)
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn ucol_merge_sortkeys(
+    first: u64,
+    first_length: i32,
+    second: u64,
+    second_length: i32,
+    dest: u64,
+    capacity: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !check_output(dest, capacity, 1u64) { return 0i32 }
+    let .Some(a_len) = sort_key_size(first, first_length) else {
+        if capacity > 0i32 { wr_u8(dest, 0u8) }
+        return 0i32
+    }
+    let .Some(b_len) = sort_key_size(second, second_length) else {
+        if capacity > 0i32 { wr_u8(dest, 0u8) }
+        return 0i32
+    }
+    let req64 = a_len.to_i64() + b_len.to_i64()
+    if req64 > I32_MAX_VAL.to_i64() { return 0i32 }
+    let required = req64.to_i32()
+    if required > capacity { return required }
+    let .Some(a) = read_key_contents(first, a_len) else { return 0i32 }
+    let .Some(b) = read_key_contents(second, b_len) else { return 0i32 }
+    // `split(|b| b == 1)` always yields at least 1 segment, even for empty slices.
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let l_done: bool = false
+    let r_done: bool = false
+    let written: u64 = 0u64
+    let initial: bool = true
+    while !l_done || !r_done {
+        let has_l = !l_done
+        let has_r = !r_done
+        if !initial {
+            wr_u8(dest + written, 1u8)
+            written += 1u64
+        }
+        initial = false
+        if has_l {
+            while li < a.len() && a[li] != 1u8 {
+                wr_u8(dest + written, a[li])
+                written += 1u64
+                li += 1u64
+            }
+            if li < a.len() { li += 1u64 } else { l_done = true }
+        }
+        if has_l && has_r {
+            wr_u8(dest + written, 2u8)
+            written += 1u64
+        }
+        if has_r {
+            while ri < b.len() && b[ri] != 1u8 {
+                wr_u8(dest + written, b[ri])
+                written += 1u64
+                ri += 1u64
+            }
+            if ri < b.len() { ri += 1u64 } else { r_done = true }
+        }
+    }
+    wr_u8(dest + written, 0u8)
+    written += 1u64
+    written.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Collation element iterators (`ucol_*Elements`, `setText`, `next`, etc.)
+// ---------------------------------------------------------------------------
+
+priv fn ucol_open_elements(
+    mut state: IcuBState,
+    coll: u64,
+    text: u64,
+    length: i32,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let owner = match pin_collator(mut state, coll) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let input = match stage_u16_nul_wide(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            pin_release(mut state, owner)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("ucol_openElements") || !IcuBHost.icu_has("ucol_closeElements") {
+        heap_free_ptr(mut state, input.va)
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = coll
+    a[1] = nz_ptr(input)
+    a[2] = i32_u64(input.len.to_i32())
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucol_openElements", "p,p,i32,p->p", a, 0.0, 0.0, 3u64, err)
+    match finish_opened_raw(raw, out_err, "ucol_closeElements") {
+        .Ok(h) => {
+            state.coll_elements.insert(h, CollElementsRec {
+                coll_pin: owner
+                text_va: input.va
+                text_len: input.len
+            })
+            write_err(status, out_err)
+            h
+        }
+        .Err(e) => {
+            heap_free_ptr(mut state, input.va)
+            pin_release(mut state, owner)
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+priv fn ucol_close_elements(mut state: IcuBState, elems: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.coll_elements.remove(elems) is .Some(rec) {
+        icu_close_raw("ucol_closeElements", elems)
+        heap_free_ptr(mut state, rec.text_va)
+        pin_release(mut state, rec.coll_pin)
+    }
+}
+
+priv fn ucol_set_text(
+    mut state: IcuBState,
+    elems: u64,
+    text: u64,
+    length: i32,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(rec) = state.coll_elements.get_cloned(elems) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    let input = match stage_u16_nul_wide(mut state, text, length) {
+        .Ok(v) => v
+        .Err(e) => {
+            write_err(status, e)
+            return
+        }
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = elems
+    a[1] = nz_ptr(input)
+    a[2] = i32_u64(input.len.to_i32())
+    let (ok, _, _, out_err) = icu_call_err(mut state, "ucol_setText", "p,p,i32,p->v", a, 0.0, 0.0, 3u64, err)
+    if ok && !u_failure(out_err) {
+        heap_free_ptr(mut state, rec.text_va)
+        rec.text_va = input.va
+        rec.text_len = input.len
+        state.coll_elements.insert(elems, rec)
+    } else {
+        heap_free_ptr(mut state, input.va)
+    }
+    write_err(status, out_err)
+}
+
+priv fn ucol_get_offset(state: IcuBState, elems: u64) -> i32 needs { IcuBHost } {
+    if !state.coll_elements.contains(elems) { return -1i32 }
+    let r = icu1("ucol_getOffset", "p->i32", elems)
+    if r.ok { low_i32(r.ret) } else { -1i32 }
+}
+
+priv fn ucol_set_offset(
+    mut state: IcuBState,
+    elems: u64,
+    offset: i32,
+    status: u64,
+) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return }
+    let .Some(rec) = state.coll_elements.get_cloned(elems) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return
+    }
+    if offset < 0i32 || offset.to_u64() > rec.text_len {
+        write_err(status, U_INDEX_OUTOFBOUNDS_ERROR)
+        return
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = elems
+    a[1] = i32_u64(offset)
+    let (_, _, _, out_err) = icu_call_err(mut state, "ucol_setOffset", "p,i32,p->v", a, 0.0, 0.0, 2u64, err)
+    write_err(status, out_err)
+}
+
+priv fn ucol_reset(state: IcuBState, elems: u64) needs { IcuBHost } {
+    if !state.coll_elements.contains(elems) { return }
+    let _ = icu1("ucol_reset", "p->v", elems)
+}
+
+priv fn ucol_next(mut state: IcuBState, elems: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    if !state.coll_elements.contains(elems) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = elems
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucol_next", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { -1i32 }
+}
+
+priv fn ucol_previous(mut state: IcuBState, elems: u64, status: u64) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return -1i32 }
+    if !state.coll_elements.contains(elems) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return -1i32
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = elems
+    let (ok, ret, _, out_err) = icu_call_err(mut state, "ucol_previous", "p,p->i32", a, 0.0, 0.0, 1u64, err)
+    write_err(status, out_err)
+    if ok { low_i32(ret) } else { -1i32 }
+}
+
+priv fn ucol_get_max_expansion(state: IcuBState, elems: u64, order: i32) -> i32 needs { IcuBHost } {
+    if !state.coll_elements.contains(elems) { return 0i32 }
+    let r = icu2("ucol_getMaxExpansion", "p,i32->i32", elems, i32_u64(order))
+    if r.ok { low_i32(r.ret) } else { 0i32 }
+}
+
+priv fn ucol_primary_order(order: i32) -> i32 {
+    (order >> 16i32) & 0xFFFFi32
+}
+
+priv fn ucol_secondary_order(order: i32) -> i32 {
+    (order >> 8i32) & 0xFFi32
+}
+
+priv fn ucol_tertiary_order(order: i32) -> i32 {
+    order & 0xFFi32
+}

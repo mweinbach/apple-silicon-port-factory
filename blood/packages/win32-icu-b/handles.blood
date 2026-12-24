@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/handles.rs.
+// Wine 12.0-rc2, dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later)
+// and include/icu.h (© 2016–2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Shared ownership checks for native ICU handles crossing API families
+/// (enumerations, calendars, date formatters, and number formatters).
+///
+/// Closing a borrowed object never deletes its owner; closing a date formatter
+/// invalidates all calendars and number formatters borrowed from it. Exposed as
+/// `pub fn` helpers so `port-runner` can share this registry with `win32_icu_core`.
+namespace win32_icu_b
+
+priv const HANDLE_KIND_CALENDAR: u8 = 1u8
+priv const HANDLE_KIND_DATE: u8 = 2u8
+priv const HANDLE_KIND_NUMBER: u8 = 3u8
+
+/// Register a native `UEnumeration*` with an optional refcounted pin `pin_id`
+/// (`0` for none). Returns `0` when `en == 0` or `u_failure(err)`.
+priv fn register_pinned_enum(mut state: IcuBState, en: u64, err: i32, pin_id: u64) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if en == 0u64 || u_failure(err) {
+        pin_release(mut state, pin_id)
+        return 0u64
+    }
+    state.enums.insert(en, pin_id)
+    en
+}
+
+/// Register a native `UEnumeration*` with no auxiliary pin.
+pub fn register_enum(mut state: IcuBState, en: u64, err: i32) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    register_pinned_enum(mut state, en, err, 0u64)
+}
+
+/// Return `true` iff `en` is a live registered `UEnumeration*`.
+pub fn has_enum(state: IcuBState, en: u64) -> bool {
+    en != 0u64 && state.enums.contains(en)
+}
+
+/// Remove and close a registered `UEnumeration*`, then release any pinned owner.
+pub fn close_enum(mut state: IcuBState, en: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if state.enums.remove(en) is .Some(pin_id) {
+        icu_close_raw("uenum_close", en)
+        pin_release(mut state, pin_id)
+    }
+}
+
+priv fn fmt_register(mut state: IcuBState, h: u64, kind: u8, err: i32) -> u64 {
+    if h == 0u64 || u_failure(err) { return 0u64 }
+    state.formats.insert(h, FormatHandleRec { kind, owner: 0u64 })
+    h
+}
+
+priv fn fmt_valid(state: IcuBState, h: u64, kind: u8) -> bool {
+    match state.formats.get_cloned(h) {
+        .Some(rec) => rec.kind == kind
+        .None => false
+    }
+}
+
+priv fn fmt_owned(state: IcuBState, h: u64, kind: u8) -> bool {
+    match state.formats.get_cloned(h) {
+        .Some(rec) => rec.kind == kind && rec.owner == 0u64
+        .None => false
+    }
+}
+
+priv fn fmt_take(mut state: IcuBState, h: u64, kind: u8) -> bool {
+    if !fmt_owned(state, h, kind) { return false }
+    let _ = state.formats.remove(h)
+    if kind == HANDLE_KIND_DATE {
+        let keys = copy_u64_keys(state.formats.keys_view())
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if state.formats.get_cloned(k) is .Some(item) {
+                if item.owner == h {
+                    let _ = state.formats.remove(k)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn fmt_borrow(mut state: IcuBState, owner: u64, value: u64, kind: u8) -> u64 {
+    if value == 0u64 || !fmt_valid(state, owner, HANDLE_KIND_DATE) { return 0u64 }
+    state.formats.insert(value, FormatHandleRec { kind, owner })
+    value
+}
+
+priv fn fmt_forget(mut state: IcuBState, owner: u64, kind: u8) {
+    let keys = copy_u64_keys(state.formats.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.formats.get_cloned(k) is .Some(item) {
+            if item.owner == owner && item.kind == kind {
+                let _ = state.formats.remove(k)
+            }
+        }
+    }
+}
+
+pub fn register_calendar(mut state: IcuBState, cal: u64, err: i32) -> u64 {
+    fmt_register(mut state, cal, HANDLE_KIND_CALENDAR, err)
+}
+
+pub fn register_date(mut state: IcuBState, fmt: u64, err: i32) -> u64 {
+    fmt_register(mut state, fmt, HANDLE_KIND_DATE, err)
+}
+
+pub fn register_number(mut state: IcuBState, fmt: u64, err: i32) -> u64 {
+    fmt_register(mut state, fmt, HANDLE_KIND_NUMBER, err)
+}
+
+pub fn valid_calendar(state: IcuBState, cal: u64) -> bool {
+    fmt_valid(state, cal, HANDLE_KIND_CALENDAR)
+}
+
+pub fn valid_date(state: IcuBState, fmt: u64) -> bool {
+    fmt_valid(state, fmt, HANDLE_KIND_DATE)
+}
+
+pub fn valid_number(state: IcuBState, fmt: u64) -> bool {
+    fmt_valid(state, fmt, HANDLE_KIND_NUMBER)
+}
+
+pub fn owned_calendar(state: IcuBState, cal: u64) -> bool {
+    fmt_owned(state, cal, HANDLE_KIND_CALENDAR)
+}
+
+pub fn owned_number(state: IcuBState, fmt: u64) -> bool {
+    fmt_owned(state, fmt, HANDLE_KIND_NUMBER)
+}
+
+pub fn take_calendar(mut state: IcuBState, cal: u64) -> bool {
+    fmt_take(mut state, cal, HANDLE_KIND_CALENDAR)
+}
+
+pub fn take_date(mut state: IcuBState, fmt: u64) -> bool {
+    fmt_take(mut state, fmt, HANDLE_KIND_DATE)
+}
+
+pub fn take_number(mut state: IcuBState, fmt: u64) -> bool {
+    fmt_take(mut state, fmt, HANDLE_KIND_NUMBER)
+}
+
+pub fn borrow_calendar(mut state: IcuBState, owner: u64, value: u64) -> u64 {
+    fmt_borrow(mut state, owner, value, HANDLE_KIND_CALENDAR)
+}
+
+pub fn borrow_number(mut state: IcuBState, owner: u64, value: u64) -> u64 {
+    fmt_borrow(mut state, owner, value, HANDLE_KIND_NUMBER)
+}
+
+pub fn forget_borrowed_calendars(mut state: IcuBState, owner: u64) {
+    fmt_forget(mut state, owner, HANDLE_KIND_CALENDAR)
+}
+
+pub fn forget_borrowed_numbers(mut state: IcuBState, owner: u64) {
+    fmt_forget(mut state, owner, HANDLE_KIND_NUMBER)
+}

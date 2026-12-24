@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/collation.rs.
+// Wine 12.0-rc2 dlls/icu/icu.spec (Wine project authors, LGPL-2.1-or-later)
+// and include/icu.h (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0).
+// Binary format checks follow libs/icui18n/collationdata{reader,writer}.cpp and
+// collationsettings.h, copyright 1996-2016 IBM and others, © 2016 and later
+// Unicode, Inc. and others (Unicode license). See NOTICE.txt.
+
+/// Binary collation serialization (`ucol_cloneBinary`, `ucol_openBinary`, 2) and
+/// `UCharIterator` collation bridges (`ucol_strcollIter`, `ucol_nextSortKeyPart`, 2).
+namespace win32_icu_b
+
+// ---------------------------------------------------------------------------
+// Binary collation images (`ucol_cloneBinary`, `ucol_openBinary`, 2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn remember_coll_image(mut state: IcuBState, va: u64, len: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if va == 0u64 { return }
+    if len <= 36u64 || len > COLL_IMAGE_CACHE_BYTES {
+        heap_free_ptr(mut state, va)
+        return
+    }
+    let header = rd_u16_le_at(va, 0u64)
+    if header + 4u64 <= len && rd_u32_le_at(va, header) == 8u64 {
+        heap_free_ptr(mut state, va)
+        return
+    }
+    let found_idx: u64 = state.coll_img_cache.len()
+    for i in 0u64..state.coll_img_cache.len() {
+        let pid = state.coll_img_cache[i]
+        let (c_va, c_len) = match state.pins.get_view(pid) {
+            .Some(r) => (r.va, r.byte_len)
+            .None => (0u64, 0u64)
+        }
+        if c_len == len && c_va != 0u64 && u64_bytes_eq(c_va, va, len) {
+            found_idx = i
+            break
+        }
+    }
+    if found_idx < state.coll_img_cache.len() {
+        heap_free_ptr(mut state, va)
+        if (try state.coll_img_cache.remove(found_idx)) is .Ok(pid) {
+            state.coll_img_cache.push(pid)
+        }
+        return
+    }
+    let drop_n: u64 = 0u64
+    let cur_len = state.coll_img_cache.len()
+    let cur_bytes = state.coll_img_cache_bytes
+    while drop_n < cur_len
+        && ((cur_len - drop_n) >= COLL_IMAGE_CACHE_ENTRIES || cur_bytes + len > COLL_IMAGE_CACHE_BYTES)
+    {
+        let oldest = state.coll_img_cache[drop_n]
+        let olen = match state.pins.get_view(oldest) {
+            .Some(r) => r.byte_len
+            .None => 0u64
+        }
+        cur_bytes = if cur_bytes >= olen { cur_bytes - olen } else { 0u64 }
+        pin_release(mut state, oldest)
+        drop_n += 1u64
+    }
+    if drop_n > 0u64 {
+        let kept: Vec<u64> = Vec.with_capacity(cur_len - drop_n + 1u64)
+        for i in drop_n..cur_len { kept.push(state.coll_img_cache[i]) }
+        state.coll_img_cache = move kept
+        state.coll_img_cache_bytes = cur_bytes
+    }
+    let pid = pin_new_heap(mut state, va, len)
+    state.coll_img_cache_bytes += len
+    state.coll_img_cache.push(pid)
+}
+
+priv fn ucol_clone_binary(
+    mut state: IcuBState,
+    coll: u64,
+    dest: u64,
+    capacity: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    if !is_valid_collator(state, coll) {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let (res, out_err) = write_binary_image(mut state, "ucol_cloneBinary", coll, dest, capacity, err)
+    match res {
+        .Ok((n, va, len)) => {
+            remember_coll_image(mut state, va, len)
+            write_err(status, out_err)
+            n
+        }
+        .Err(e) => {
+            write_err(status, e)
+            0i32
+        }
+    }
+}
+
+priv fn valid_coll_settings(options: u16) -> bool {
+    let s = options >> 12u16
+    (s <= 3u16 || s == 15u16)
+        && (options & 0x70u16) <= 0x30u16
+        && (options & 0x88u16) == 0u16
+        && (options & 0x300u16) != 0x100u16
+}
+
+priv fn rebuild_reordered_image(
+    mut state: IcuBState,
+    img_va: u64,
+    img_len: u64,
+    header: u64,
+    base: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let body_va = img_va + header
+    let body_len = img_len - header
+    let codes = rd_u32_le_at(body_va, 20u64)
+    let table = rd_u32_le_at(body_va, 24u64)
+    if codes != 32u64 || table <= codes || (table % 4u64) != 0u64 || table + 256u64 != body_len {
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    let max_codes = (table - codes) / 4u64
+    let order_va = heap_alloc_zero(mut state, max_codes * 4u64)
+    if order_va == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    let order_len: u64 = 0u64
+    let at = codes
+    while at < table {
+        let code = rd_u32_le_at(body_va, at)
+        if code > 65535u64 { break }
+        wr_i32(order_va + order_len * 4u64, code.to_i32())
+        order_len += 1u64
+        at += 4u64
+    }
+    if order_len == 0u64 {
+        heap_free_ptr(mut state, order_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    if !IcuBHost.icu_has("ucol_openBinary")
+        || !IcuBHost.icu_has("ucol_close")
+        || !IcuBHost.icu_has("ucol_setReorderCodes")
+        || !IcuBHost.icu_has("ucol_cloneBinary")
+    {
+        heap_free_ptr(mut state, order_va)
+        return .Err(U_UNSUPPORTED_ERROR)
+    }
+    let plain_len = header + 8u64
+    let plain_va = match alloc_binary_image(mut state, plain_len) {
+        .Ok(v) => v
+        .Err(e) => {
+            heap_free_ptr(mut state, order_va)
+            return .Err(e)
+        }
+    }
+    mem_copy(plain_va, img_va, plain_len)
+    wr_u32(plain_va + header, 2u32)
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = plain_va
+    a[1] = i32_u64(plain_len.to_i32())
+    a[2] = base
+    let (_, raw_tmp, _, err1) = icu_call_err(mut state, "ucol_openBinary", "p,i32,p,p->p", a, 0.0, 0.0, 3u64, U_ZERO_ERROR)
+    let tmp = match finish_opened_raw(raw_tmp, err1, "ucol_close") {
+        .Ok(h) => h
+        .Err(e) => {
+            heap_free_ptr(mut state, plain_va)
+            heap_free_ptr(mut state, order_va)
+            return .Err(e)
+        }
+    }
+    let sa: [u64; 13] = [0u64; 13]
+    sa[0] = tmp
+    sa[1] = order_va
+    sa[2] = i32_u64(order_len.to_i32())
+    let (_, _, _, err2) = icu_call_err(mut state, "ucol_setReorderCodes", "p,p,i32,p->v", sa, 0.0, 0.0, 3u64, err1)
+    heap_free_ptr(mut state, order_va)
+    if u_failure(err2) {
+        icu_close_raw("ucol_close", tmp)
+        heap_free_ptr(mut state, plain_va)
+        return .Err(if err2 == U_ILLEGAL_ARGUMENT_ERROR { U_INVALID_FORMAT_ERROR } else { err2 })
+    }
+    let fresh_va = match alloc_binary_image(mut state, img_len) {
+        .Ok(v) => v
+        .Err(e) => {
+            icu_close_raw("ucol_close", tmp)
+            heap_free_ptr(mut state, plain_va)
+            return .Err(e)
+        }
+    }
+    let ca: [u64; 13] = [0u64; 13]
+    ca[0] = tmp
+    ca[1] = fresh_va
+    ca[2] = i32_u64(img_len.to_i32())
+    let (ok3, wr, _, err3) = icu_call_err(mut state, "ucol_cloneBinary", "p,p,i32,p->i32", ca, 0.0, 0.0, 3u64, err2)
+    icu_close_raw("ucol_close", tmp)
+    heap_free_ptr(mut state, plain_va)
+    if (!ok3 || u_failure(err3)) && err3 != U_BUFFER_OVERFLOW_ERROR {
+        heap_free_ptr(mut state, fresh_va)
+        return .Err(err3)
+    }
+    if u_failure(err3) || low_i32(wr) != img_len.to_i32() || !u64_bytes_eq(fresh_va, img_va, img_len) {
+        heap_free_ptr(mut state, fresh_va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    .Ok(fresh_va)
+}
+
+priv fn validate_collation_image(
+    mut state: IcuBState,
+    src: u64,
+    length: i32,
+    base: u64,
+) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let available = if length < 0i32 { I32_MAX_VAL.to_u64() } else { length.to_u64() }
+    if available < 24u64 || !text_span(src, 24u64, 1u64, false) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let header = rd_u16_le_at(src, 0u64)
+    if header != 24u64 && header != 28u64 { return .Err(U_INVALID_FORMAT_ERROR) }
+    if available < header + 8u64 || !text_span(src, header + 8u64, 1u64, false) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let count = rd_u32_le_at(src, header)
+    let count_ok = count == 2u64 || count == 7u64 || count == 8u64 || (count >= 13u64 && count <= 20u64)
+    if !count_ok || header + count * 4u64 > available { return .Err(U_INVALID_FORMAT_ERROR) }
+    if !text_span(src, header + count * 4u64, 1u64, false) { return .Err(U_ILLEGAL_ARGUMENT_ERROR) }
+    let size = if count == 2u64 { 8u64 } else { rd_u32_le_at(src, header + (count - 1u64) * 4u64) }
+    if size < count * 4u64 || size > available - header { return .Err(U_INVALID_FORMAT_ERROR) }
+    let total = header + size
+    if total > COLL_IMAGE_CACHE_BYTES { return .Err(U_UNSUPPORTED_ERROR) }
+    let va = match read_binary_image(mut state, src, total) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let magic_ok = rd_u16_le_at(va, 0u64) == header
+        && rd_u8(va + 2u64) == 0xDAu8
+        && rd_u8(va + 3u64) == 0x27u8
+        && rd_u8(va + 4u64) == 20u8
+        && rd_u8(va + 5u64) == 0u8
+        && rd_u8(va + 6u64) == 0u8
+        && rd_u8(va + 7u64) == 0u8
+        && rd_u8(va + 8u64) == 0u8
+        && rd_u8(va + 9u64) == 0u8
+        && rd_u8(va + 10u64) == 2u8
+        && rd_u8(va + 11u64) == 0u8
+        && rd_u8(va + 12u64) == 85u8
+        && rd_u8(va + 13u64) == 67u8
+        && rd_u8(va + 14u64) == 111u8
+        && rd_u8(va + 15u64) == 108u8
+        && rd_u8(va + 16u64) == 5u8
+        && rd_u8(va + 17u64) == 0u8
+        && rd_u8(va + 18u64) == 0u8
+        && rd_u8(va + 19u64) == 0u8
+        && rd_u32_le_at(va, header) == count
+        && valid_coll_settings(rd_u16(va + header + 4u64))
+    if !magic_ok {
+        heap_free_ptr(mut state, va)
+        return .Err(U_INVALID_FORMAT_ERROR)
+    }
+    if count == 2u64 {
+        let pid = pin_new_heap(mut state, va, total)
+        return .Ok((pid, va, total))
+    }
+    if count == 8u64 {
+        let rebuilt = rebuild_reordered_image(mut state, va, total, header, base)
+        heap_free_ptr(mut state, va)
+        return match rebuilt {
+            .Ok(fva) => .Ok((pin_new_heap(mut state, fva, total), fva, total))
+            .Err(e) => .Err(e)
+        }
+    }
+    let matched_pid: u64 = 0u64
+    let matched_va: u64 = 0u64
+    for i in 0u64..state.coll_img_cache.len() {
+        let pid = state.coll_img_cache[i]
+        let (c_va, c_len) = match state.pins.get_view(pid) {
+            .Some(r) => (r.va, r.byte_len)
+            .None => (0u64, 0u64)
+        }
+        if c_len == total && c_va != 0u64 && u64_bytes_eq(c_va, va, total) {
+            matched_pid = pid
+            matched_va = c_va
+            break
+        }
+    }
+    heap_free_ptr(mut state, va)
+    if matched_pid == 0u64 { return .Err(U_UNSUPPORTED_ERROR) }
+    .Ok((pin_retain(mut state, matched_pid), matched_va, total))
+}
+
+priv fn ucol_open_binary(
+    mut state: IcuBState,
+    data: u64,
+    length: i32,
+    base: u64,
+    status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0u64 }
+    let owner = match pin_collator(mut state, base) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    let (img_pin, img_va, img_len) = match validate_collation_image(mut state, data, length, base) {
+        .Ok(t) => t
+        .Err(e) => {
+            pin_release(mut state, owner)
+            write_err(status, e)
+            return 0u64
+        }
+    }
+    if !IcuBHost.icu_has("ucol_close") || !IcuBHost.icu_has("ucol_openBinary") {
+        pin_release(mut state, img_pin)
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0u64
+    }
+    let a: [u64; 13] = [0u64; 13]
+    a[0] = img_va
+    a[1] = i32_u64(img_len.to_i32())
+    a[2] = base
+    let (_, raw, _, out_err) = icu_call_err(mut state, "ucol_openBinary", "p,i32,p,p->p", a, 0.0, 0.0, 3u64, err)
+    match finish_opened_raw(raw, out_err, "ucol_close") {
+        .Ok(h) => {
+            let out = own_collator(mut state, h, img_pin, owner)
+            write_err(status, out_err)
+            out
+        }
+        .Err(e) => {
+            pin_release(mut state, img_pin)
+            pin_release(mut state, owner)
+            write_err(status, e)
+            0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `UCharIterator` collation bridges (`ucol_strcollIter`, `ucol_nextSortKeyPart`)
+// ---------------------------------------------------------------------------
+
+priv fn read_iter_callbacks(guest: u64) -> Result<[u64; 7], i32> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !text_span(guest, UCHAR_ITER_SIZE, 1u64, true) {
+        return .Err(U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let cbs: [u64; 7] = [0u64; 7]
+    for i in 0u64..7u64 {
+        let addr = rd_u64(guest + UCHAR_ITER_CBS_OFFSET + i * 8u64)
+        if !IcuBHost.is_valid_callback(addr) { return .Err(U_UNSUPPORTED_ERROR) }
+        cbs[i] = addr
+    }
+    .Ok(cbs)
+}
+
+priv fn ucol_strcoll_iter(
+    mut state: IcuBState,
+    coll: u64,
+    source: u64,
+    target: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let owner = match pin_collator(mut state, coll) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !IcuBHost.icu_has("ucol_strcollIter") {
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let src_cbs = match read_iter_callbacks(source) {
+        .Ok(v) => v
+        .Err(e) => {
+            pin_release(mut state, owner)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if source == target {
+        pin_release(mut state, owner)
+        return 0i32
+    }
+    let dst_cbs = match read_iter_callbacks(target) {
+        .Ok(v) => v
+        .Err(e) => {
+            pin_release(mut state, owner)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    let hr = IcuBHost.ucol_strcoll_iter(coll, source, src_cbs, target, dst_cbs, err)
+    pin_release(mut state, owner)
+    if !hr.available {
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    write_err(status, hr.err)
+    hr.val
+}
+
+priv fn ucol_next_sort_key_part(
+    mut state: IcuBState,
+    coll: u64,
+    source: u64,
+    iter_state: u64,
+    dest: u64,
+    count: i32,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let err = read_err(status)
+    if status == 0u64 || u_failure(err) { return 0i32 }
+    let owner = match pin_collator(mut state, coll) {
+        .Ok(p) => p
+        .Err(e) => {
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if !check_output(iter_state, 2i32, 4u64) || !check_output(dest, count, 1u64) {
+        pin_release(mut state, owner)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let src_cbs = match read_iter_callbacks(source) {
+        .Ok(v) => v
+        .Err(e) => {
+            pin_release(mut state, owner)
+            write_err(status, e)
+            return 0i32
+        }
+    }
+    if count == 0i32 {
+        pin_release(mut state, owner)
+        return 0i32
+    }
+    if !IcuBHost.icu_has("ucol_nextSortKeyPart") {
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    let p0 = rd_u32(iter_state)
+    let p1 = rd_u32(iter_state + 4u64)
+    let max_p1 = (I32_MAX_VAL - count).cast_unsigned()
+    if p0 > 7u32 || p1 > max_p1 {
+        pin_release(mut state, owner)
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR)
+        return 0i32
+    }
+    let cnt_u = count.to_u64()
+    let st_va = heap_alloc_zero(mut state, 8u64)
+    let out_va = heap_alloc_zero(mut state, cnt_u)
+    if st_va == 0u64 || out_va == 0u64 {
+        heap_free_ptr(mut state, out_va)
+        heap_free_ptr(mut state, st_va)
+        pin_release(mut state, owner)
+        write_err(status, U_MEMORY_ALLOCATION_ERROR)
+        return 0i32
+    }
+    wr_u32(st_va, p0)
+    wr_u32(st_va + 4u64, p1)
+    let hr = IcuBHost.ucol_next_sort_key_part(coll, source, src_cbs, st_va, out_va, count, err)
+    if !hr.available {
+        heap_free_ptr(mut state, out_va)
+        heap_free_ptr(mut state, st_va)
+        pin_release(mut state, owner)
+        write_err(status, U_UNSUPPORTED_ERROR)
+        return 0i32
+    }
+    if !u_failure(hr.err) {
+        mem_copy(dest, out_va, cnt_u)
+        wr_u32(iter_state, rd_u32(st_va))
+        wr_u32(iter_state + 4u64, rd_u32(st_va + 4u64))
+    }
+    heap_free_ptr(mut state, out_va)
+    heap_free_ptr(mut state, st_va)
+    pin_release(mut state, owner)
+    write_err(status, hr.err)
+    hr.val
+}

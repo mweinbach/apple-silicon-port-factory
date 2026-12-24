@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu.rs and icu/{dates,numbers,regex,
+// collation,conversion}.rs.
+// Windows ABI checked against Wine 12.0-rc2 dlls/icu/icu.spec (Copyright
+// 1993-2026 the Wine project authors, LGPL-2.1-or-later) and include/icu.h
+// (Copyright © 2016-2025 Unicode, Inc., Unicode-3.0). See NOTICE.txt.
+
+/// Reusable non-closure staging wrappers for native ICU calls that populate
+/// UTF-16 output buffers, optional `UFieldPosition` / `UParseError` structs,
+/// borrowed string pointers, or opened object handles.
+namespace win32_icu_b
+
+/// Run a native ICU call returning `i32` length into a guest UTF-16 buffer with
+/// progressive growth (matching `icu.rs::checked_wide_output`, preserving the
+/// guest buffer on overflow).
+priv fn checked_wide_call(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    f0: f64,
+    f1: f64,
+    out_idx: u64,
+    cap_idx: u64,
+    err_idx: u64,
+    dest: u64,
+    cap: i32,
+    incoming: i32,
+    failure: i32,
+) -> (i32, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    if !IcuBHost.icu_has(name) {
+        return (failure, U_UNSUPPORTED_ERROR)
+    }
+    if cap < 0i32 || !text_span(dest, cap.to_u64(), 2u64, true) {
+        return (failure, U_ILLEGAL_ARGUMENT_ERROR)
+    }
+    let err_va = stage_i32_slot(mut state, incoming)
+    if err_va == 0u64 {
+        return (failure, U_MEMORY_ALLOCATION_ERROR)
+    }
+    let capacity = if cap < 64i32 { cap } else { 64i32 }
+    loop {
+        let cap_u = capacity.to_u64()
+        let buf_va = if cap_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cap_u * 2u64) }
+        if cap_u != 0u64 && buf_va == 0u64 {
+            heap_free_ptr(mut state, err_va)
+            return (failure, U_MEMORY_ALLOCATION_ERROR)
+        }
+        wr_i32(err_va, incoming)
+        args[out_idx] = buf_va
+        args[cap_idx] = i32_u64(capacity)
+        args[err_idx] = err_va
+        let r = IcuBHost.icu_call(name, sig, args, f0, f1)
+        if !r.ok {
+            heap_free_ptr(mut state, buf_va)
+            heap_free_ptr(mut state, err_va)
+            return (failure, U_UNSUPPORTED_ERROR)
+        }
+        let err = rd_i32(err_va)
+        let n = low_i32(r.ret)
+        if capacity < cap
+            && n >= capacity
+            && n <= cap
+            && (err == U_BUFFER_OVERFLOW_ERROR || err == U_STRING_NOT_TERMINATED_WARNING)
+        {
+            heap_free_ptr(mut state, buf_va)
+            let grown = sat_add_i32(n, 1i32)
+            capacity = if cap < grown { cap } else { grown }
+            continue
+        }
+        if n >= 0i32 && n <= capacity && !u_failure(err) {
+            copy_host_u16_to_guest(dest, cap, buf_va, cap_u, n)
+        }
+        heap_free_ptr(mut state, buf_va)
+        heap_free_ptr(mut state, err_va)
+        return (n, err)
+    }
+}
+
+/// Run a native ICU call into a guest UTF-16 buffer preserving untouched bytes
+/// on overflow/partial write (matching `dates.rs::output`), with optional
+/// `UFieldPosition` (`pos_guest == 0` when omitted).
+priv fn date_wide_call(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    f0: f64,
+    f1: f64,
+    out_idx: u64,
+    cap_idx: u64,
+    err_idx: u64,
+    has_pos: bool,
+    pos_idx: u64,
+    pos_guest: u64,
+    dest: u64,
+    cap: i32,
+    in_err: i32,
+    failure: i32,
+) -> (i32, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    let err = in_err
+    if !IcuBHost.icu_has(name) { return (failure, U_UNSUPPORTED_ERROR) }
+    let staged = match date_stage_out(mut state, dest, cap) {
+        .Ok(v) => v
+        .Err(e) => return (failure, e)
+    }
+    let pos_va = if has_pos && pos_guest != 0u64 { stage_field_pos(mut state, pos_guest) } else { 0u64 }
+    if has_pos && pos_guest != 0u64 && pos_va == 0u64 {
+        heap_free_ptr(mut state, staged)
+        return (failure, U_MEMORY_ALLOCATION_ERROR)
+    }
+    let err_va = stage_i32_slot(mut state, err)
+    if err_va == 0u64 {
+        heap_free_ptr(mut state, pos_va)
+        heap_free_ptr(mut state, staged)
+        return (failure, U_MEMORY_ALLOCATION_ERROR)
+    }
+    args[out_idx] = staged
+    args[cap_idx] = i32_u64(cap)
+    args[err_idx] = err_va
+    if has_pos { args[pos_idx] = pos_va }
+    let r = IcuBHost.icu_call(name, sig, args, f0, f1)
+    if !r.ok {
+        heap_free_ptr(mut state, err_va)
+        heap_free_ptr(mut state, pos_va)
+        heap_free_ptr(mut state, staged)
+        return (failure, U_UNSUPPORTED_ERROR)
+    }
+    let n = low_i32(r.ret)
+    err = rd_i32(err_va)
+    if has_pos { finish_field_pos(mut state, pos_guest, pos_va, n) }
+    date_finish_out(mut state, dest, cap, staged, n)
+    heap_free_ptr(mut state, err_va)
+    (n, err)
+}
+
+/// Run a single-shot native ICU call returning `i32` length into a UTF-16 buffer,
+/// revalidating `dest` after callback-capable execution (matching `regex.rs::wide_result`).
+priv fn regex_wide_once(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    out_idx: u64,
+    cap_idx: u64,
+    err_idx: u64,
+    dest: u64,
+    cap: i32,
+    incoming: i32,
+) -> (i32, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    if !check_output(dest, cap, 2u64) { return (0i32, U_ILLEGAL_ARGUMENT_ERROR) }
+    if !IcuBHost.icu_has(name) { return (0i32, U_UNSUPPORTED_ERROR) }
+    let cap_u = cap.to_u64()
+    let out_va = if cap_u == 0u64 { 0u64 } else { heap_alloc_zero(mut state, cap_u * 2u64) }
+    if cap_u != 0u64 && out_va == 0u64 { return (0i32, U_MEMORY_ALLOCATION_ERROR) }
+    let err_va = stage_i32_slot(mut state, incoming)
+    if err_va == 0u64 {
+        heap_free_ptr(mut state, out_va)
+        return (0i32, U_MEMORY_ALLOCATION_ERROR)
+    }
+    args[out_idx] = out_va
+    args[cap_idx] = i32_u64(cap)
+    args[err_idx] = err_va
+    let r = IcuBHost.icu_call(name, sig, args, 0.0, 0.0)
+    let err = if r.ok { rd_i32(err_va) } else { U_UNSUPPORTED_ERROR }
+    let n = if r.ok { low_i32(r.ret) } else { 0i32 }
+    if r.ok && n >= 0i32 && (!u_failure(err) || err == U_BUFFER_OVERFLOW_ERROR) {
+        if !check_output(dest, cap, 2u64) {
+            heap_free_ptr(mut state, err_va)
+            heap_free_ptr(mut state, out_va)
+            return (0i32, U_ILLEGAL_ARGUMENT_ERROR)
+        }
+        copy_host_u16_to_guest(dest, cap, out_va, cap_u, n)
+    }
+    heap_free_ptr(mut state, err_va)
+    heap_free_ptr(mut state, out_va)
+    (n, err)
+}
+
+/// Validate a freshly opened native handle, closing it if `u_failure(err)`.
+priv fn finish_opened_raw(raw: u64, err: i32, close_sym: str) -> Result<u64, i32> needs { IcuBHost } {
+    if u_failure(err) {
+        if raw != 0u64 { icu_close_raw(close_sym, raw) }
+        return .Err(err)
+    }
+    if raw == 0u64 { return .Err(U_MEMORY_ALLOCATION_ERROR) }
+    .Ok(raw)
+}
+
+/// Run a status-bearing native call with up to 13 `u64` args + 2 `f64` args,
+/// placing a staged `i32` error slot at `args[err_idx]`. Returns `(ok, ret, ret_f64_bits, new_err)`.
+priv fn icu_call_err(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    f0: f64,
+    f1: f64,
+    err_idx: u64,
+    in_err: i32,
+) -> (bool, u64, u64, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    if !IcuBHost.icu_has(name) { return (false, 0u64, 0u64, U_UNSUPPORTED_ERROR) }
+    let err_va = stage_i32_slot(mut state, in_err)
+    if err_va == 0u64 { return (false, 0u64, 0u64, U_MEMORY_ALLOCATION_ERROR) }
+    args[err_idx] = err_va
+    let r = IcuBHost.icu_call(name, sig, args, f0, f1)
+    let out_err = if r.ok { rd_i32(err_va) } else { U_UNSUPPORTED_ERROR }
+    heap_free_ptr(mut state, err_va)
+    (r.ok, r.ret, r.ret_f64_bits, out_err)
+}
+
+/// Invoke `icu_call_err` when only a single pointer + optional `*mut i32` length + status are needed.
+priv fn icu_borrowed_str_err(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    len_idx: u64,
+    err_idx: u64,
+    len_guest: u64,
+    in_err: i32,
+    write_on_err: bool,
+) -> (bool, u64, i32) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    if !IcuBHost.icu_has(name) { return (false, 0u64, U_UNSUPPORTED_ERROR) }
+    let slot = heap_alloc_zero(mut state, 16u64)
+    if slot == 0u64 { return (false, 0u64, U_MEMORY_ALLOCATION_ERROR) }
+    let len_va = slot
+    let err_va = slot + 8u64
+    wr_i32(len_va, 0i32)
+    wr_i32(err_va, in_err)
+    args[len_idx] = len_va
+    args[err_idx] = err_va
+    let r = IcuBHost.icu_call(name, sig, args, 0.0, 0.0)
+    if !r.ok {
+        heap_free_ptr(mut state, slot)
+        return (false, 0u64, U_UNSUPPORTED_ERROR)
+    }
+    let out_err = rd_i32(err_va)
+    let n = rd_i32(len_va)
+    if len_guest != 0u64 && (write_on_err || !u_failure(out_err)) {
+        wr_i32(len_guest, n)
+    }
+    heap_free_ptr(mut state, slot)
+    (true, r.ret, out_err)
+}
+
+/// Invoke a native getter that takes an optional `*mut i32` length (no status).
+priv fn icu_borrowed_str_nostatus(
+    mut state: IcuBState,
+    name: str,
+    sig: str,
+    args_in: [u64; 13],
+    len_idx: u64,
+    len_guest: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let args = args_in
+    if !IcuBHost.icu_has(name) { return 0u64 }
+    let len_va = stage_i32_slot(mut state, 0i32)
+    if len_va == 0u64 { return 0u64 }
+    args[len_idx] = len_va
+    let r = IcuBHost.icu_call(name, sig, args, 0.0, 0.0)
+    if r.ok && len_guest != 0u64 {
+        wr_i32(len_guest, rd_i32(len_va))
+    }
+    heap_free_ptr(mut state, len_va)
+    if r.ok { r.ret } else { 0u64 }
+}
+
+/// Empty-string helper returning a non-null 2-byte NUL in `GuestHeap` (`wide_ptr` in `numbers.rs`).
+priv fn nonnull_empty_u16(mut state: IcuBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // 2 zero bytes at interned empty string slot (GuestHeap zero-initializes >= 32 bytes).
+    empty_cstr(mut state)
+}

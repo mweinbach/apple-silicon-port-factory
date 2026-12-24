@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/icu/tracing.rs.
+// The Win64 declarations follow Wine 12.0-rc2 dlls/icu/icu.spec (Wine
+// project authors, LGPL-2.1-or-later) and include/icu.h (Copyright ©
+// 2016-2025 Unicode, Inc., Unicode-3.0). Formatting and names are adapted
+// from that revision's libs/icucommon/{utrace.cpp,unicode/utrace.h}.
+// Copyright (C) 2003-2014 International Business Machines Corporation and
+// others. © 2016 and later Unicode, Inc. and others. Unicode-DFS-2016.
+// See NOTICE.txt for the included ICU licenses.
+
+/// Pure Blood implementation of all 7 `utrace_*` exports (zero `libicucore`
+/// calls): settings are stored in caller-owned `IcuBState` without installing
+/// guest callbacks into host ICU, and `utrace_format`/`utrace_vformat` read
+/// Win64 8-byte argument slots directly via unaligned-safe `port_guest_mem`.
+namespace win32_icu_b
+
+priv const TRACE_HEX: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+priv fn utrace_set_level(mut state: IcuBState, level: i32) {
+    let clamped = if level < -1i32 { -1i32 } else if level > 9i32 { 9i32 } else { level }
+    state.trace_level = clamped
+}
+
+priv fn utrace_get_level(state: IcuBState) -> i32 {
+    state.trace_level
+}
+
+priv fn utrace_set_functions(mut state: IcuBState, context: u64, entry: u64, exit: u64, data: u64) {
+    state.trace_context = context
+    state.trace_entry = entry
+    state.trace_exit = exit
+    state.trace_data = data
+}
+
+priv fn utrace_get_functions(state: IcuBState, context: u64, entry: u64, exit: u64, data: u64) needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if !text_span(context, 1u64, 8u64, true)
+        || !text_span(entry, 1u64, 8u64, true)
+        || !text_span(exit, 1u64, 8u64, true)
+        || !text_span(data, 1u64, 8u64, true)
+    {
+        return
+    }
+    wr_u64(entry, state.trace_entry)
+    wr_u64(exit, state.trace_exit)
+    wr_u64(data, state.trace_data)
+    wr_u64(context, state.trace_context)
+}
+
+priv fn utrace_function_name(mut state: IcuBState, number: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let label: str = match number {
+        0i32 => "u_init"
+        1i32 => "u_cleanup"
+        0x1000i32 => "ucnv_open"
+        0x1001i32 => "ucnv_openPackage"
+        0x1002i32 => "ucnv_openAlgorithmic"
+        0x1003i32 => "ucnv_clone"
+        0x1004i32 => "ucnv_close"
+        0x1005i32 => "ucnv_flushCache"
+        0x1006i32 => "ucnv_load"
+        0x1007i32 => "ucnv_unload"
+        0x2000i32 => "ucol_open"
+        0x2001i32 => "ucol_close"
+        0x2002i32 => "ucol_strcoll"
+        0x2003i32 => "ucol_getSortKey"
+        0x2004i32 => "ucol_getLocale"
+        0x2005i32 => "ucol_nextSortKeyPart"
+        0x2006i32 => "ucol_strcollIter"
+        0x2007i32 => "ucol_openFromShortString"
+        0x2008i32 => "ucol_strcollUTF8"
+        0x3000i32 => "resc"
+        0x3001i32 => "bundle-open"
+        0x3002i32 => "file-open"
+        0x3003i32 => "res-open"
+        _ => "[BOGUS Trace Function Number]"
+    }
+    intern_cstr(mut state, label)
+}
+
+@derive(Copy)
+priv struct TraceSlots {
+    start: u64
+    cur: u64
+    limit: u64
+}
+
+priv fn trace_slot_next(mut s: TraceSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if s.cur == 0u64 { return .None }
+    let .Some(end) = checked_add64(s.cur, 8u64) else { return .None }
+    let .Some(size) = checked_sub64(end, s.start) else { return .None }
+    if end > s.limit || !text_span(s.start, size, 1u64, false) { return .None }
+    let val = rd_u64(s.cur)
+    s.cur = end
+    .Some(val)
+}
+
+@derive(Copy)
+priv struct TraceText {
+    dest: u64
+    capacity: u64
+    indent: u64
+    len: u64
+    newline: bool
+}
+
+priv fn trace_advance(mut t: TraceText, count: u64) -> Option<u64> {
+    let old = t.len
+    let .Some(end) = checked_add64(old, count) else { return .None }
+    if end >= I32_MAX_VAL.to_u64() { return .None }
+    t.len = end
+    .Some(old)
+}
+
+priv fn trace_put(mut t: TraceText, byte: u8, indent: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if t.len == 0u64
+        || (t.len < t.capacity && t.newline && byte != 0u8 && byte != 10u8)
+        || (t.len >= t.capacity && byte == 10u8)
+    {
+        let .Some(start) = trace_advance(mut t, indent) else { return false }
+        let rem = if t.capacity > start { t.capacity - start } else { 0u64 }
+        let spaces = if rem < indent { rem } else { indent }
+        if spaces != 0u64 {
+            mem_fill(t.dest + start, 32u8, spaces)
+        }
+        if indent != 0u64 { t.newline = false }
+    }
+    if t.len < t.capacity {
+        wr_u8(t.dest + t.len, byte)
+    }
+    if byte != 0u8 {
+        if trace_advance(mut t, 1u64).is_none() { return false }
+        t.newline = byte == 10u8
+    }
+    true
+}
+
+priv fn trace_char(mut t: TraceText, c: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    trace_put(mut t, c, t.indent)
+}
+
+priv fn trace_hex(mut t: TraceText, value: u64, digits: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let digit = (value >> (i * 4u64)) & 15u64
+        if !trace_put(mut t, TRACE_HEX[digit], 0u64) { return false }
+    }
+    true
+}
+
+priv fn trace_null_lit(mut t: TraceText) -> bool needs { port_guest_mem.GuestMemSys } {
+    let s: str = "*NULL*"
+    for i in 0u64..s.len() {
+        if !trace_char(mut t, s.byte(i)) { return false }
+    }
+    trace_char(mut t, 0u8)
+}
+
+priv fn trace_string(mut t: TraceText, text_va: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if text_va == 0u64 { return trace_null_lit(mut t) }
+    let .Ok(n) = checked_text_len(text_va, -1i32, 1u64) else { return false }
+    for i in 0u64..n {
+        if !trace_char(mut t, rd_u8(text_va + i)) { return false }
+    }
+    trace_char(mut t, 0u8)
+}
+
+priv fn trace_vector_len(data: u64, length: i32, width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if length < -1i32 { return .Some(0u64) }
+    let .Ok(n) = checked_text_len(data, length, width) else { return .None }
+    let extra: u64 = if length == -1i32 { 1u64 } else { 0u64 }
+    checked_add64(n, extra)
+}
+
+priv fn trace_integers(mut t: TraceText, data: u64, length: i32, width: u64) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let .Some(n) = trace_vector_len(data, length, width) else { return false }
+    let digits = width * 2u64
+    let .Some(prod) = checked_mul64(n, digits + 1u64) else { return false }
+    if prod >= I32_MAX_VAL.to_u64() - t.len { return false }
+    for i in 0u64..n {
+        let p = data + i * width
+        let val = match width {
+            1u64 => rd_u8(p).to_u64()
+            2u64 => rd_u16(p).to_u64()
+            4u64 => rd_u32(p).to_u64()
+            _ => rd_u64(p)
+        }
+        if !trace_hex(mut t, val, digits) { return false }
+        if !trace_char(mut t, 32u8) { return false }
+    }
+    true
+}
+
+priv fn trace_wide(mut t: TraceText, text_va: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if text_va == 0u64 { return trace_null_lit(mut t) }
+    trace_integers(mut t, text_va, length, 2u64)
+}
+
+priv fn trace_vector(mut t: TraceText, kind: u8, data: u64, length: i32) -> bool needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    if data == 0u64 {
+        if !trace_null_lit(mut t) { return false }
+        if !trace_char(mut t, 32u8) { return false }
+    } else if kind == 98u8 {
+        // 'b'
+        if !trace_integers(mut t, data, length, 1u64) { return false }
+    } else if kind == 104u8 {
+        // 'h'
+        if !trace_integers(mut t, data, length, 2u64) { return false }
+    } else if kind == 100u8 {
+        // 'd'
+        if !trace_integers(mut t, data, length, 4u64) { return false }
+    } else if kind == 108u8 {
+        // 'l'
+        if !trace_integers(mut t, data, length, 8u64) { return false }
+    } else if kind == 99u8 {
+        // 'c'
+        let .Some(n) = trace_vector_len(data, length, 1u64) else { return false }
+        for i in 0u64..n {
+            if !trace_char(mut t, rd_u8(data + i)) { return false }
+        }
+    } else if kind == 112u8 || kind == 115u8 || kind == 83u8 {
+        // 'p', 's', 'S'
+        let .Some(n) = trace_vector_len(data, length, 8u64) else { return false }
+        for i in 0u64..n {
+            let val = rd_u64(data + i * 8u64)
+            if kind == 112u8 {
+                if !trace_hex(mut t, val, 16u64) { return false }
+            } else if kind == 115u8 {
+                if !trace_string(mut t, val) { return false }
+                if !trace_char(mut t, 10u8) { return false }
+            } else {
+                if !trace_wide(mut t, val, -1i32) { return false }
+                if !trace_char(mut t, 10u8) { return false }
+            }
+        }
+    }
+    if !trace_char(mut t, 91u8) { return false }
+    if !trace_hex(mut t, length.cast_unsigned().to_u64(), 8u64) { return false }
+    trace_char(mut t, 93u8)
+}
+
+priv fn trace_render(
+    out: u64,
+    capacity: i32,
+    indent: i32,
+    fmt: u64,
+    mut slots: TraceSlots,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let cap = if capacity < 0i32 { 0i32 } else { capacity }
+    if !check_output(out, cap, 1u64) { return 0i32 }
+    let .Ok(spec_len) = checked_text_len(fmt, -1i32, 1u64) else { return 0i32 }
+    let spec: Vec<u8> = Vec.with_capacity(spec_len)
+    for i in 0u64..spec_len { spec.push(rd_u8(fmt + i)) }
+    let ind = if indent < 0i32 { 0u64 } else { indent.to_u64() }
+    let t = TraceText { dest: out, capacity: cap.to_u64(), indent: ind, len: 0u64, newline: false }
+    let i: u64 = 0u64
+    while i < spec.len() {
+        let c = spec[i]
+        i += 1u64
+        if c != 37u8 {
+            if !trace_char(mut t, c) { return 0i32 }
+            continue
+        }
+        let code = if i < spec.len() {
+            let v = spec[i]
+            i += 1u64
+            v
+        } else {
+            37u8
+        }
+        let ok = match code {
+            98u8 => {
+                // 'b'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_hex(mut t, v, 2u64)
+                    .None => false
+                }
+            }
+            104u8 => {
+                // 'h'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_hex(mut t, v, 4u64)
+                    .None => false
+                }
+            }
+            100u8 => {
+                // 'd'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_hex(mut t, v, 8u64)
+                    .None => false
+                }
+            }
+            108u8 | 112u8 => {
+                // 'l', 'p'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_hex(mut t, v, 16u64)
+                    .None => false
+                }
+            }
+            99u8 => {
+                // 'c'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_char(mut t, low_u8(v))
+                    .None => false
+                }
+            }
+            115u8 => {
+                // 's'
+                match trace_slot_next(mut slots) {
+                    .Some(v) => trace_string(mut t, v)
+                    .None => false
+                }
+            }
+            83u8 => {
+                // 'S'
+                match trace_slot_next(mut slots) {
+                    .Some(p) => match trace_slot_next(mut slots) {
+                        .Some(n) => trace_wide(mut t, p, low_i32(n))
+                        .None => false
+                    }
+                    .None => false
+                }
+            }
+            118u8 => {
+                // 'v'
+                let kind = if i < spec.len() {
+                    let v = spec[i]
+                    i += 1u64
+                    v
+                } else {
+                    0u8
+                }
+                match trace_slot_next(mut slots) {
+                    .Some(p) => match trace_slot_next(mut slots) {
+                        .Some(n) => trace_vector(mut t, kind, p, low_i32(n))
+                        .None => false
+                    }
+                    .None => false
+                }
+            }
+            lit => trace_char(mut t, lit)
+        }
+        if !ok { return 0i32 }
+    }
+    if !trace_char(mut t, 0u8) { return 0i32 }
+    (t.len + 1u64).to_i32()
+}
+
+priv fn utrace_vformat(
+    out: u64,
+    capacity: i32,
+    indent: i32,
+    fmt: u64,
+    args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let slots = TraceSlots { start: args_va, cur: args_va, limit: std.u64.MAX }
+    trace_render(out, capacity, indent, fmt, mut slots)
+}
+
+priv fn utrace_format(
+    out: u64,
+    capacity: i32,
+    indent: i32,
+    fmt: u64,
+    rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IcuBHost } {
+    let start = match checked_add64(rsp, WIN64_STACK_ARG_OFFSET) {
+        .Some(v) => v
+        .None => return 0i32
+    }
+    let bounds = IcuBHost.incoming_stack_bounds()
+    let limit = if bounds.lo != 0u64 && bounds.lo == rsp { bounds.hi } else { std.u64.MAX }
+    let slots = TraceSlots { start, cur: start, limit }
+    trace_render(out, capacity, indent, fmt, mut slots)
+}
