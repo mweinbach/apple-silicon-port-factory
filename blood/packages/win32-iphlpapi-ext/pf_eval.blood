@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Offline IPv4 packet evaluation, fragment cache, log-frame emission, and
+// interface statistics (`_PfTestPacket@20`, `_PfGetInterfaceStatistics@16`).
+// Ported from `crates/win32-rt/src/misc/iphlpapi/pf207.rs`.
+// Win64 LLP64 layouts from SDK `fltdefs.h` and Wine 12.0-rc2 `iphlpapi.spec`.
+// Copyright (C) 2003, 2006 Juan Lang and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+priv const PFFT_FILTER: u32 = 1u32
+priv const PFFT_FRAG: u32 = 2u32
+priv const PFFT_SPOOF: u32 = 3u32
+
+priv const PF_FILTER_STATS_SIZE: u64 = 0x48u64
+priv const PF_INTERFACE_STATS_HEADER_SIZE: u64 = 0x50u64
+priv const PF_FILTER_ADDR_BLOCK_SIZE: u64 = 0x10u64
+priv const PF_PER_FILTER_STATS_BYTES: u64 = PF_FILTER_STATS_SIZE + PF_FILTER_ADDR_BLOCK_SIZE
+
+priv const PF_STATS_FLAG_BOUND: u32 = 0x01u32
+priv const PF_STATS_FLAG_FRAGMENTS: u32 = 0x02u32
+priv const PF_STATS_FLAG_STRONGHOST: u32 = 0x04u32
+priv const PF_STATS_FLAG_FRAGCACHE: u32 = 0x08u32
+priv const PF_STATS_FLAG_LOG_ENABLED: u32 = 0x10u32
+
+priv const MAX_FRAG_CACHE_ENTRIES: u64 = 64u64
+priv const MAX_PACKET_BYTES: u32 = 0xFFFFu32
+priv const MAX_LOG_PAYLOAD_CAPTURE: u64 = 64u64
+
+@derive(Copy, Default, Eq)
+priv struct ParsedIpv4 {
+    ihl: u64 = 0u64
+    total_len: u64 = 0u64
+    ip_id: u16 = 0u16
+    mf: bool = false
+    frag_offset: u16 = 0u16
+    proto: u8 = 0u8
+    src_ip: [u8; 4] = [0u8; 4]
+    dst_ip: [u8; 4] = [0u8; 4]
+}
+
+priv fn masked_eq_4(addr: [u8; 4], filter: [u8; 4], mask: [u8; 4]) -> bool {
+    for i in 0u64..4u64 {
+        if (addr[i] & mask[i]) != (filter[i] & mask[i]) { return false }
+    }
+    true
+}
+
+priv fn port_matches(low: u16, high: u16, pkt_wire: u16) -> bool {
+    if low == 0u16 { return true }
+    if high != 0u16 {
+        let pkt_host = bswap16(pkt_wire)
+        pkt_host >= low && pkt_host <= high
+    } else {
+        pkt_wire == low
+    }
+}
+
+priv fn extract_transport(proto: u8, payload: [u8]) -> CachedTransport {
+    let p = proto.to_u32()
+    if p == FILTER_PROTO_TCP {
+        let has_ports = payload.len() >= 4u64
+        let sp: u16 = if has_ports { sl_u16_le(payload, 0u64) } else { 0u16 }
+        let dp: u16 = if has_ports { sl_u16_le(payload, 2u64) } else { 0u16 }
+        let est = false
+        let syn = false
+        if payload.len() >= 20u64 {
+            let fl = payload[13]
+            est = (fl & 0x14u8) != 0u8
+            syn = (fl & 0x02u8) != 0u8 && (fl & 0x10u8) == 0u8
+        }
+        CachedTransport {
+            src_port_wire: sp, dst_port_wire: dp
+            tcp_established: est, tcp_pure_syn: syn
+            icmp_type: 0u8, icmp_code: 0u8
+            has_ports, has_icmp: false
+        }
+    } else if p == FILTER_PROTO_UDP {
+        let has_ports = payload.len() >= 4u64
+        let sp: u16 = if has_ports { sl_u16_le(payload, 0u64) } else { 0u16 }
+        let dp: u16 = if has_ports { sl_u16_le(payload, 2u64) } else { 0u16 }
+        CachedTransport {
+            src_port_wire: sp, dst_port_wire: dp
+            tcp_established: false, tcp_pure_syn: false
+            icmp_type: 0u8, icmp_code: 0u8
+            has_ports, has_icmp: false
+        }
+    } else if p == FILTER_PROTO_ICMP {
+        let has_icmp = payload.len() >= 2u64
+        let ty: u8 = if has_icmp { payload[0] } else { 0u8 }
+        let cd: u8 = if has_icmp { payload[1] } else { 0u8 }
+        CachedTransport {
+            src_port_wire: 0u16, dst_port_wire: 0u16
+            tcp_established: false, tcp_pure_syn: false
+            icmp_type: ty, icmp_code: cd
+            has_ports: false, has_icmp
+        }
+    } else {
+        CachedTransport.default()
+    }
+}
+
+priv fn filter_matches_pkt(
+    f: PfFilter,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    proto: u8,
+    tr: CachedTransport,
+) -> bool {
+    if !masked_eq_4(src_ip, f.src_addr, f.src_mask) || !masked_eq_4(dst_ip, f.dst_addr, f.dst_mask) {
+        return false
+    }
+    if f.protocol == FILTER_PROTO_ANY { return true }
+    if f.protocol != proto.to_u32() { return false }
+    if f.protocol == FILTER_PROTO_TCP {
+        if (f.flags & FD_FLAGS_NOSYN) != 0u32 && !tr.tcp_established { return false }
+        if (f.src_port != 0u16 || f.dst_port != 0u16) && !tr.has_ports { return false }
+        return port_matches(f.src_port, f.src_port_high, tr.src_port_wire)
+            && port_matches(f.dst_port, f.dst_port_high, tr.dst_port_wire)
+    }
+    if f.protocol == FILTER_PROTO_UDP {
+        if (f.src_port != 0u16 || f.dst_port != 0u16) && !tr.has_ports { return false }
+        return port_matches(f.src_port, f.src_port_high, tr.src_port_wire)
+            && port_matches(f.dst_port, f.dst_port_high, tr.dst_port_wire)
+    }
+    if f.protocol == FILTER_PROTO_ICMP {
+        let wt = (f.src_port & 0xFFu16).to_u8()
+        let wc = (f.dst_port & 0xFFu16).to_u8()
+        if (wt != FILTER_ICMP_TYPE_ANY || wc != FILTER_ICMP_CODE_ANY) && !tr.has_icmp {
+            return false
+        }
+        return (wt == FILTER_ICMP_TYPE_ANY || wt == tr.icmp_type)
+            && (wc == FILTER_ICMP_CODE_ANY || wc == tr.icmp_code)
+    }
+    true
+}
+
+priv fn parse_ipv4_hdr(pkt: [u8]) -> Result<ParsedIpv4, u32> {
+    if pkt.len() < 20u64 { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    let version = pkt[0] >> 4u8
+    let ihl = (pkt[0] & 0x0Fu8).to_u64() * 4u64
+    if version != 4u8 || ihl < 20u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if pkt.len() < ihl { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    let total_len = sl_u16_be(pkt, 2u64).to_u64()
+    if total_len < ihl { return .Err(ERROR_INVALID_PARAMETER) }
+    if pkt.len() < total_len { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    let ip_id = sl_u16_be(pkt, 4u64)
+    let fw = sl_u16_be(pkt, 6u64)
+    .Ok(ParsedIpv4 {
+        ihl, total_len, ip_id
+        mf: (fw & 0x2000u16) != 0u16
+        frag_offset: fw & 0x1FFFu16
+        proto: pkt[9]
+        src_ip: [pkt[12], pkt[13], pkt[14], pkt[15]]
+        dst_ip: [pkt[16], pkt[17], pkt[18], pkt[19]]
+    })
+}
+
+priv fn cache_frag_transport(mut ifc: PfInterface, key: FragCacheKey, tr: CachedTransport) {
+    for i in 0u64..ifc.frag_cache.len() {
+        if ifc.frag_cache[i].key == key {
+            ifc.frag_cache[i].transport = tr
+            return
+        }
+    }
+    if ifc.frag_cache.len() >= MAX_FRAG_CACHE_ENTRIES {
+        let next: Vec<FragCacheEntry> = []
+        for i in 1u64..ifc.frag_cache.len() { next.push(ifc.frag_cache[i]) }
+        ifc.frag_cache = move next
+    }
+    ifc.frag_cache.push(FragCacheEntry { key, transport: tr })
+}
+
+priv fn emit_pf_log_frame(
+    mut ifc: PfInterface,
+    mut pf: PfState,
+    frame_type: u32,
+    rule: u32,
+    pkt: [u8],
+    ihl: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !ifc.use_log || !pf.has_log || !ifc.has_log_id || ifc.log_id != pf.log.id || !pf.log.has_buffer {
+        return 0u64
+    }
+    let additional = u64_min(sat_sub_u64(pkt.len(), ihl), MAX_LOG_PAYLOAD_CAPTURE)
+    let captured = ihl + additional
+    let raw_sz = PFLOGFRAME_HEADER_SIZE + captured
+    let base_sz = if raw_sz < PFLOGFRAME_MIN_SIZE { PFLOGFRAME_MIN_SIZE } else { raw_sz }
+    let record_size = align_up64(base_sz, 8u64) ?? 0u64
+    let buf = pf.log.buffer
+    let end_opt = checked_add64(buf.size_used.to_u64(), record_size)
+    let fits_bytes = match end_opt {
+        .Some(end) => end <= buf.size.to_u64()
+        .None => false
+    }
+    let fits_entries = buf.max_entries == 0u32 || buf.logged_entries < buf.max_entries
+    let offset = buf.size_used.to_u64()
+    if !fits_bytes || !fits_entries || !IphlpapiExtHost.log_buffer_is_writable(buf.pin_token, offset, record_size) {
+        pf.log.buffer.lost_entries = sat_add_u32(buf.lost_entries, 1u32)
+        ifc.lost_log_entries = sat_add_u32(ifc.lost_log_entries, 1u32)
+        return pf.log.event_h
+    }
+    let rec = Vec.zeroed_u8(record_size)
+    let ts = IphlpapiExtHost.now_filetime().cast_unsigned()
+    put_u64_le(mut rec.view_of_mut(), 0x00u64, ts)
+    put_u32_le(mut rec.view_of_mut(), 0x08u64, frame_type)
+    put_u32_le(mut rec.view_of_mut(), 0x0Cu64, low_u32(record_size))
+    put_u32_le(mut rec.view_of_mut(), 0x10u64, rule)
+    put_u16_le(mut rec.view_of_mut(), 0x14u64, low_u16(additional))
+    put_u16_le(mut rec.view_of_mut(), 0x16u64, low_u16(ihl))
+    put_u32_le(mut rec.view_of_mut(), 0x18u64, ifc.name)
+    let bind_idx = if ifc.has_binding { ifc.binding.if_index } else { 0u32 }
+    put_u32_le(mut rec.view_of_mut(), 0x1Cu64, bind_idx)
+    for i in 0u64..captured { rec[PFLOGFRAME_HEADER_SIZE + i] = pkt[i] }
+    let _ = guest_wr_bytes(buf.ptr + offset, rec.view_of())
+    let new_used = buf.size_used + low_u32(record_size)
+    let new_logged = buf.logged_entries + 1u32
+    pf.log.buffer.size_used = new_used
+    pf.log.buffer.logged_entries = new_logged
+    ifc.total_logged = sat_add_i64(ifc.total_logged, 1i64)
+    if new_used >= buf.threshold || (buf.max_entries != 0u32 && new_logged >= buf.max_entries) {
+        pf.log.event_h
+    } else {
+        0u64
+    }
+}
+
+priv fn evaluate_direction(
+    mut ifc: PfInterface,
+    mut pf: PfState,
+    inbound: bool,
+    pkt: [u8],
+    ip: ParsedIpv4,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let is_frag = ip.mf || ip.frag_offset != 0u16
+    if ifc.gf_fragments > 0u32 && is_frag {
+        ifc.frag_drops = sat_add_u32(ifc.frag_drops, 1u32)
+        if inbound { ifc.in_drops = sat_add_u32(ifc.in_drops, 1u32) } else { ifc.out_drops = sat_add_u32(ifc.out_drops, 1u32) }
+        let ev = emit_pf_log_frame(mut ifc, mut pf, PFFT_FRAG, 0u32, pkt[0..ip.total_len], ip.ihl)
+        return (PF_ACTION_DROP, ev)
+    }
+    if inbound && ifc.gf_stronghost > 0u32 && ifc.has_binding {
+        if !bytes_zero_4(ifc.binding.ip) && !bytes_eq_4(ip.dst_ip, ifc.binding.ip) {
+            ifc.spoof_drops = sat_add_u32(ifc.spoof_drops, 1u32)
+            ifc.in_drops = sat_add_u32(ifc.in_drops, 1u32)
+            let ev = emit_pf_log_frame(mut ifc, mut pf, PFFT_SPOOF, 0u32, pkt[0..ip.total_len], ip.ihl)
+            return (PF_ACTION_DROP, ev)
+        }
+    }
+    let fkey = FragCacheKey { src_ip: ip.src_ip, dst_ip: ip.dst_ip, ip_id: ip.ip_id, protocol: ip.proto }
+    let tr = if ip.frag_offset == 0u16 {
+        let parsed = extract_transport(ip.proto, pkt[ip.ihl..ip.total_len])
+        if ip.mf && ifc.gf_fragcache > 0u32 { cache_frag_transport(mut ifc, fkey, parsed) }
+        parsed
+    } else if ifc.gf_fragcache > 0u32 {
+        let found = CachedTransport.default()
+        for i in 0u64..ifc.frag_cache.len() {
+            if ifc.frag_cache[i].key == fkey {
+                found = ifc.frag_cache[i].transport
+                break
+            }
+        }
+        found
+    } else {
+        CachedTransport.default()
+    }
+    let default_action = if inbound { ifc.in_action } else { ifc.out_action }
+    let matched = false
+    let matched_rule: u32 = 0u32
+    if inbound {
+        for i in 0u64..ifc.in_filters.len() {
+            if filter_matches_pkt(ifc.in_filters[i], ip.src_ip, ip.dst_ip, ip.proto, tr) {
+                ifc.in_filters[i].packets_filtered = sat_add_u32(ifc.in_filters[i].packets_filtered, 1u32)
+                matched = true
+                matched_rule = ifc.in_filters[i].rule
+                break
+            }
+        }
+    } else {
+        for i in 0u64..ifc.out_filters.len() {
+            if filter_matches_pkt(ifc.out_filters[i], ip.src_ip, ip.dst_ip, ip.proto, tr) {
+                ifc.out_filters[i].packets_filtered = sat_add_u32(ifc.out_filters[i].packets_filtered, 1u32)
+                matched = true
+                matched_rule = ifc.out_filters[i].rule
+                break
+            }
+        }
+    }
+    let action = if matched {
+        if default_action == PF_ACTION_FORWARD { PF_ACTION_DROP } else { PF_ACTION_FORWARD }
+    } else {
+        default_action
+    }
+    if action == PF_ACTION_DROP {
+        if inbound { ifc.in_drops = sat_add_u32(ifc.in_drops, 1u32) } else { ifc.out_drops = sat_add_u32(ifc.out_drops, 1u32) }
+        if tr.tcp_pure_syn { ifc.syn_drops = sat_add_i64(ifc.syn_drops, 1i64) }
+        let ev = emit_pf_log_frame(mut ifc, mut pf, PFFT_FILTER, matched_rule, pkt[0..ip.total_len], ip.ihl)
+        return (PF_ACTION_DROP, ev)
+    }
+    (PF_ACTION_FORWARD, 0u64)
+}
+
+pub fn pf_get_interface_statistics(
+    mut st: IphlpapiExtState,
+    ih: u64,
+    stats_va: u64,
+    size_va: u64,
+    reset_counters: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
+    if !guest_writable(size_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(caller_sz_u32) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    let caller_sz = caller_sz_u32.to_u64()
+    let .Some(ifc) = st.pf.interfaces.remove(ih) else { return PFERROR_NO_PF_INTERFACE }
+    let total_filters = ifc.in_filters.len() + ifc.out_filters.len()
+    let .Some(needed) = table_bytes_u32(total_filters, PF_PER_FILTER_STATS_BYTES, PF_INTERFACE_STATS_HEADER_SIZE) else {
+        st.pf.interfaces.insert(ih, move ifc)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if caller_sz < PF_INTERFACE_STATS_HEADER_SIZE {
+        st.pf.interfaces.insert(ih, move ifc)
+        let _ = guest_wr_u32(size_va, low_u32(needed))
+        return PFERROR_BUFFER_TOO_SMALL
+    }
+    let write_len = if caller_sz < needed { PF_INTERFACE_STATS_HEADER_SIZE } else { needed }
+    if !guest_writable(stats_va, write_len) {
+        st.pf.interfaces.insert(ih, move ifc)
+        return ERROR_INVALID_PARAMETER
+    }
+    let dw_flags: u32 = 0u32
+    if ifc.has_binding { dw_flags = dw_flags | PF_STATS_FLAG_BOUND }
+    if ifc.gf_fragments > 0u32 { dw_flags = dw_flags | PF_STATS_FLAG_FRAGMENTS }
+    if ifc.gf_stronghost > 0u32 { dw_flags = dw_flags | PF_STATS_FLAG_STRONGHOST }
+    if ifc.gf_fragcache > 0u32 { dw_flags = dw_flags | PF_STATS_FLAG_FRAGCACHE }
+    if ifc.use_log { dw_flags = dw_flags | PF_STATS_FLAG_LOG_ENABLED }
+    let buf = Vec.zeroed_u8(write_len)
+    put_u64_le(mut buf.view_of_mut(), 0x00u64, ifc.handle)
+    put_u32_le(mut buf.view_of_mut(), 0x08u64, dw_flags)
+    put_u32_le(mut buf.view_of_mut(), 0x0Cu64, ifc.in_drops)
+    put_u32_le(mut buf.view_of_mut(), 0x10u64, ifc.out_drops)
+    put_u32_le(mut buf.view_of_mut(), 0x14u64, ifc.in_action)
+    put_u32_le(mut buf.view_of_mut(), 0x18u64, ifc.out_action)
+    put_u32_le(mut buf.view_of_mut(), 0x1Cu64, low_u32(ifc.in_filters.len()))
+    put_u32_le(mut buf.view_of_mut(), 0x20u64, low_u32(ifc.out_filters.len()))
+    put_u32_le(mut buf.view_of_mut(), 0x24u64, ifc.frag_drops)
+    put_u32_le(mut buf.view_of_mut(), 0x28u64, ifc.spoof_drops)
+    put_u64_le(mut buf.view_of_mut(), 0x38u64, ifc.syn_drops.cast_unsigned())
+    put_u64_le(mut buf.view_of_mut(), 0x40u64, ifc.total_logged.cast_unsigned())
+    put_u32_le(mut buf.view_of_mut(), 0x48u64, ifc.lost_log_entries)
+    if caller_sz < needed {
+        let _ = guest_wr_bytes(stats_va, buf.view_of())
+        let _ = guest_wr_u32(size_va, low_u32(needed))
+        st.pf.interfaces.insert(ih, move ifc)
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let addr_region_off = PF_INTERFACE_STATS_HEADER_SIZE + total_filters * PF_FILTER_STATS_SIZE
+    let all_filters: Vec<PfFilter> = []
+    for i in 0u64..ifc.in_filters.len() { all_filters.push(ifc.in_filters[i]) }
+    for i in 0u64..ifc.out_filters.len() { all_filters.push(ifc.out_filters[i]) }
+    for i in 0u64..all_filters.len() {
+        let f = all_filters[i]
+        let eoff = PF_INTERFACE_STATS_HEADER_SIZE + i * PF_FILTER_STATS_SIZE
+        let aoff = addr_region_off + i * PF_FILTER_ADDR_BLOCK_SIZE
+        put_slice(mut buf.view_of_mut(), aoff + 0u64, f.src_addr)
+        put_slice(mut buf.view_of_mut(), aoff + 4u64, f.src_mask)
+        put_slice(mut buf.view_of_mut(), aoff + 8u64, f.dst_addr)
+        put_slice(mut buf.view_of_mut(), aoff + 12u64, f.dst_mask)
+        let ava = stats_va + aoff
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x00u64, f.packets_filtered)
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x08u64, f.flags)
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x0Cu64, f.rule)
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x10u64, PF_IPV4)
+        put_u64_le(mut buf.view_of_mut(), eoff + 0x18u64, ava)
+        put_u64_le(mut buf.view_of_mut(), eoff + 0x20u64, ava + 4u64)
+        put_u64_le(mut buf.view_of_mut(), eoff + 0x28u64, ava + 8u64)
+        put_u64_le(mut buf.view_of_mut(), eoff + 0x30u64, ava + 12u64)
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x38u64, f.protocol)
+        put_u32_le(mut buf.view_of_mut(), eoff + 0x3Cu64, f.late_bound)
+        put_u16_le(mut buf.view_of_mut(), eoff + 0x40u64, f.src_port)
+        put_u16_le(mut buf.view_of_mut(), eoff + 0x42u64, f.dst_port)
+        put_u16_le(mut buf.view_of_mut(), eoff + 0x44u64, f.src_port_high)
+        put_u16_le(mut buf.view_of_mut(), eoff + 0x46u64, f.dst_port_high)
+    }
+    let _ = guest_wr_bytes(stats_va, buf.view_of())
+    let _ = guest_wr_u32(size_va, low_u32(needed))
+    if reset_counters != 0i32 {
+        ifc.in_drops = 0u32
+        ifc.out_drops = 0u32
+        ifc.frag_drops = 0u32
+        ifc.spoof_drops = 0u32
+        ifc.syn_drops = 0i64
+        ifc.total_logged = 0i64
+        ifc.lost_log_entries = 0u32
+        for f in mut ifc.in_filters { f.packets_filtered = 0u32 }
+        for f in mut ifc.out_filters { f.packets_filtered = 0u32 }
+    }
+    st.pf.interfaces.insert(ih, move ifc)
+    ERROR_SUCCESS
+}
+
+pub fn pf_test_packet(
+    mut st: IphlpapiExtState,
+    in_ih: u64,
+    out_ih: u64,
+    c_bytes: u32,
+    pkt_va: u64,
+    action_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(action_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if in_ih == 0u64 && out_ih == 0u64 {
+        let _ = guest_wr_u32(action_va, PF_ACTION_FORWARD)
+        return ERROR_SUCCESS
+    }
+    if in_ih == INVALID_HANDLE_VALUE || out_ih == INVALID_HANDLE_VALUE {
+        return PFERROR_NO_PF_INTERFACE
+    }
+    if in_ih != 0u64 && in_ih == out_ih {
+        return if st.pf.interfaces.contains(in_ih) { ERROR_INVALID_PARAMETER } else { PFERROR_NO_PF_INTERFACE }
+    }
+    if c_bytes > MAX_PACKET_BYTES { return ERROR_INVALID_PARAMETER }
+    if c_bytes < 20u32 {
+        if (in_ih != 0u64 && !st.pf.interfaces.contains(in_ih))
+            || (out_ih != 0u64 && !st.pf.interfaces.contains(out_ih))
+        {
+            return PFERROR_NO_PF_INTERFACE
+        }
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !guest_readable(pkt_va, c_bytes.to_u64()) { return ERROR_INVALID_PARAMETER }
+    let pkt = Vec.zeroed_u8(c_bytes.to_u64())
+    if !guest_rd_bytes_into(pkt_va, mut pkt.view_of_mut()) { return ERROR_INVALID_PARAMETER }
+    let ip = match parse_ipv4_hdr(pkt.view_of()) {
+        .Ok(parsed) => parsed
+        .Err(code) => {
+            if (in_ih != 0u64 && !st.pf.interfaces.contains(in_ih))
+                || (out_ih != 0u64 && !st.pf.interfaces.contains(out_ih))
+            {
+                return PFERROR_NO_PF_INTERFACE
+            }
+            return code
+        }
+    }
+    if (in_ih != 0u64 && !st.pf.interfaces.contains(in_ih))
+        || (out_ih != 0u64 && !st.pf.interfaces.contains(out_ih))
+    {
+        return PFERROR_NO_PF_INTERFACE
+    }
+    if in_ih != 0u64 {
+        let .Some(ifc) = st.pf.interfaces.remove(in_ih) else { return PFERROR_NO_PF_INTERFACE }
+        let (act, ev) = evaluate_direction(mut ifc, mut st.pf, true, pkt.view_of(), ip)
+        st.pf.interfaces.insert(in_ih, move ifc)
+        if act == PF_ACTION_DROP {
+            let _ = guest_wr_u32(action_va, PF_ACTION_DROP)
+            if ev != 0u64 { let _ = IphlpapiExtHost.event_set(ev) }
+            return ERROR_SUCCESS
+        }
+    }
+    if out_ih != 0u64 {
+        let .Some(ifc) = st.pf.interfaces.remove(out_ih) else { return PFERROR_NO_PF_INTERFACE }
+        let (act, ev) = evaluate_direction(mut ifc, mut st.pf, false, pkt.view_of(), ip)
+        st.pf.interfaces.insert(out_ih, move ifc)
+        if act == PF_ACTION_DROP {
+            let _ = guest_wr_u32(action_va, PF_ACTION_DROP)
+            if ev != 0u64 { let _ = IphlpapiExtHost.event_set(ev) }
+            return ERROR_SUCCESS
+        }
+    }
+    let _ = guest_wr_u32(action_va, PF_ACTION_FORWARD)
+    ERROR_SUCCESS
+}

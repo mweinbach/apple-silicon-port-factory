@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Core interface identity/conversion, MIB_IFROW/MIB_IF_ROW2, legacy route,
+// adapter order/info, `GetPerAdapterInfo`, and `AllocateAndGet*TableFromStack`
+// exports for `win32_iphlpapi_ext` (slot 0x64).
+// Ported from `crates/win32-rt/src/misc/iphlpapi.rs`, `adapters.rs`, and `params.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/iphlpapi/iphlpapi_main.c` and
+// `include/{iphlpapi,iptypes,ipmib,netioapi}.h`.
+// Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies and 1999 Francois Gouget.
+namespace win32_iphlpapi_ext
+
+priv const PER_ADAPTER_DNS_LIST_OFF: u64 = 16u64
+
+// Legacy table selector used by `allocate_legacy_table` (and `retail.rs`).
+pub const LEGACY_TBL_IF: u32 = 1u32
+pub const LEGACY_TBL_IPADDR: u32 = 2u32
+pub const LEGACY_TBL_IPFORWARD: u32 = 3u32
+pub const LEGACY_TBL_IPNET: u32 = 4u32
+pub const LEGACY_TBL_TCP: u32 = 5u32
+pub const LEGACY_TBL_UDP: u32 = 6u32
+pub const LEGACY_TBL_TCP_OWNER_PID: u32 = 7u32
+
+@derive(Copy, Default, Eq)
+pub struct ForwardRow {
+    pub dest: [u8; 4] = [0u8; 4]
+    pub mask: [u8; 4] = [0u8; 4]
+    pub next_hop: [u8; 4] = [0u8; 4]
+    pub if_index: u32 = 0u32
+    pub route_type: u32 = 0u32
+    pub proto: u32 = 0u32
+    pub metric1: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Effective snapshot helpers (host snapshot + owned guest overlays)
+// ---------------------------------------------------------------------------
+
+pub fn effective_interfaces(
+    st: IphlpapiExtState,
+    with_stats: bool,
+) -> Result<Vec<HostInterface>, u32> needs { IphlpapiExtHost } {
+    let ifaces = match IphlpapiExtHost.enumerate_interfaces(with_stats) {
+        .Ok(list) => move list
+        .Err(e) => return .Err(e)
+    }
+    apply_admin_interfaces(st, mut ifaces)
+    .Ok(move ifaces)
+}
+
+pub fn find_iface_by_index(
+    st: IphlpapiExtState,
+    index: u32,
+    missing: u32,
+) -> Result<HostInterface, u32> needs { IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index {
+            return .Ok(clone_host_interface(ifaces[i]))
+        }
+    }
+    .Err(missing)
+}
+
+pub fn find_iface_by_luid(
+    st: IphlpapiExtState,
+    luid: u64,
+    missing: u32,
+) -> Result<HostInterface, u32> needs { IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].luid() == luid {
+            return .Ok(clone_host_interface(ifaces[i]))
+        }
+    }
+    .Err(missing)
+}
+
+pub fn find_iface_by_guid(
+    st: IphlpapiExtState,
+    guid: port_bytes.Guid,
+    missing: u32,
+) -> Result<HostInterface, u32> needs { IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].guid() == guid {
+            return .Ok(clone_host_interface(ifaces[i]))
+        }
+    }
+    .Err(missing)
+}
+
+pub fn clone_host_interface(iface: HostInterface) -> HostInterface {
+    let v4: Vec<HostIpv4> = []
+    for i in 0u64..iface.ipv4.len() { v4.push(iface.ipv4[i]) }
+    let v6: Vec<HostIpv6> = []
+    for i in 0u64..iface.ipv6.len() { v6.push(iface.ipv6[i]) }
+    HostInterface {
+        name: iface.name.clone()
+        index: iface.index
+        flags: iface.flags
+        mac: iface.mac
+        mac_len: iface.mac_len
+        if_type: iface.if_type
+        mtu: iface.mtu
+        speed: iface.speed
+        counters: iface.counters
+        ipv4: move v4
+        ipv6: move v6
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, mask, GUID, and interface conversion exports
+// ---------------------------------------------------------------------------
+
+pub fn get_friendly_if_index(index: u32) -> u32 {
+    index & 0x00FF_FFFFu32
+}
+
+pub fn get_current_thread_compartment_id() -> u32 {
+    1u32 // NET_IF_COMPARTMENT_ID_PRIMARY
+}
+
+pub fn convert_length_to_ipv4_mask(
+    length: u32,
+    mask_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if mask_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if length > 32u32 {
+        let _ = guest_wr_u32(mask_va, 0xFFFF_FFFFu32)
+        return ERROR_INVALID_PARAMETER
+    }
+    let bits = prefix_mask_v4_be(length)
+    let _ = guest_wr_u32(mask_va, bswap32(bits))
+    ERROR_SUCCESS
+}
+
+pub fn convert_ipv4_mask_to_length(
+    mask: u32,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let bits = bswap32(mask)
+    let ones = u32_leading_ones(bits)
+    if length_va == 0u64 || ones + u32_trailing_zeros(bits) != 32u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u8(length_va, ones.to_u8())
+    ERROR_SUCCESS
+}
+
+pub fn convert_guid_to_string_a(
+    guid_va: u64,
+    out_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if len < 39u32 { return ERROR_INSUFFICIENT_BUFFER }
+    if guid_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(g) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
+    guest_write_ansi_z(out_va, len.to_u64(), format_guid_upper_braced(g))
+    ERROR_SUCCESS
+}
+
+pub fn convert_guid_to_string_w(
+    guid_va: u64,
+    out_va: u64,
+    len: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if len < 39u32 { return ERROR_INSUFFICIENT_BUFFER }
+    if guid_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(g) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
+    guest_write_wide_z(out_va, len.to_u64(), format_guid_upper_braced(g))
+    ERROR_SUCCESS
+}
+
+pub fn convert_string_to_guid_w(
+    text_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if text_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(text) = guest_read_wstr_strict(text_va, 39u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(g) = parse_guid_braced(text) else { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_guid(out_va, g)
+    ERROR_SUCCESS
+}
+
+pub fn interface_name_from_luid(luid: u64) -> str {
+    let ty = low_u32(luid >> 48u64)
+    let index = (luid >> 24u64) & 0x00FF_FFFFu64
+    let prefix: str = match ty {
+        IF_TYPE_OTHER => "other"
+        IF_TYPE_ETHERNET_CSMACD => "ethernet"
+        9u32 => "tokenring"
+        IF_TYPE_PPP => "ppp"
+        IF_TYPE_SOFTWARE_LOOPBACK => "loopback"
+        37u32 => "atm"
+        IF_TYPE_IEEE80211 => "wireless"
+        131u32 => "tunnel"
+        144u32 => "ieee1394"
+        _ => {
+            let p: str = "iftype"
+            std.text.push_u64(mut p, ty.to_u64())
+            p
+        }
+    }
+    let out = prefix.clone()
+    out.push("_")
+    std.text.push_u64(mut out, index)
+    out
+}
+
+pub fn interface_luid_from_name(name: str) -> Option<u64> {
+    let sep: Option<u64> = .None
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0x5Fu8 {
+            sep = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = sep else { return .None }
+    let prefix = name[0u64..at]
+    let idx_str = name[(at + 1u64)..name.len()]
+    let ty: u32 = if prefix.starts_with("iftype") {
+        let num = prefix[6u64..prefix.len()]
+        let v = parse_u32_dec_strict(num)?
+        if v > 0xFFFFu32 { return .None }
+        v
+    } else {
+        match prefix {
+            "other" => IF_TYPE_OTHER
+            "ethernet" => IF_TYPE_ETHERNET_CSMACD
+            "tokenring" => 9u32
+            "ppp" => IF_TYPE_PPP
+            "loopback" => IF_TYPE_SOFTWARE_LOOPBACK
+            "atm" => 37u32
+            "wireless" => IF_TYPE_IEEE80211
+            "tunnel" => 131u32
+            "ieee1394" => 144u32
+            _ => return .None
+        }
+    }
+    let index = parse_u32_dec_strict(idx_str)?
+    if index > 0x00FF_FFFFu32 { return .None }
+    .Some(make_luid(ty, index))
+}
+
+pub fn convert_interface_index_to_luid(
+    st: IphlpapiExtState,
+    index: u32,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND) {
+        .Ok(iface) => {
+            let _ = guest_wr_u64(luid_va, iface.luid())
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(luid_va, 0u64)
+            e
+        }
+    }
+}
+
+pub fn convert_interface_alias_to_luid(
+    st: IphlpapiExtState,
+    alias_va: u64,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if alias_va == 0u64 || luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(text) = guest_read_wstr_strict(alias_va, IF_MAX_STRING_SIZE + 1u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if text.is_empty() { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => {
+            let _ = guest_wr_u64(luid_va, 0u64)
+            return e
+        }
+    }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].name == text {
+            let _ = guest_wr_u64(luid_va, ifaces[i].luid())
+            return ERROR_SUCCESS
+        }
+    }
+    let _ = guest_wr_u64(luid_va, 0u64)
+    ERROR_INVALID_PARAMETER
+}
+
+pub fn convert_interface_guid_to_luid(
+    st: IphlpapiExtState,
+    guid_va: u64,
+    luid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if guid_va == 0u64 || luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(id) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
+    match find_iface_by_guid(st, id, ERROR_INVALID_PARAMETER) {
+        .Ok(iface) => {
+            let _ = guest_wr_u64(luid_va, iface.luid())
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(luid_va, 0u64)
+            e
+        }
+    }
+}
+
+pub fn convert_interface_luid_to_index(
+    st: IphlpapiExtState,
+    luid_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if luid_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
+    match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
+        .Ok(iface) => {
+            let _ = guest_wr_u32(index_va, iface.index)
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_wr_u32(index_va, 0u32)
+            e
+        }
+    }
+}
+
+pub fn convert_interface_luid_to_alias(
+    st: IphlpapiExtState,
+    luid_va: u64,
+    alias_va: u64,
+    len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if luid_va == 0u64 || alias_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let units = win32_rt_base.utf16_code_unit_len(iface.name)
+    if len <= units { return ERROR_NOT_ENOUGH_MEMORY }
+    guest_write_wide_z(alias_va, len, iface.name)
+    ERROR_SUCCESS
+}
+
+pub fn convert_interface_luid_to_guid(
+    st: IphlpapiExtState,
+    luid_va: u64,
+    guid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if luid_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
+    match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
+        .Ok(iface) => {
+            let _ = guest_wr_guid(guid_va, iface.guid())
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_wr_guid(guid_va, port_bytes.Guid.nil())
+            e
+        }
+    }
+}
+
+pub fn nh_get_interface_name_from_guid(
+    st: IphlpapiExtState,
+    guid_va: u64,
+    name_va: u64,
+    out_buf_len_va: u64,
+    _cache: u32,
+    _refresh: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(guid_va, 16u64) || !guest_writable(out_buf_len_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(id) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_guid(st, id, ERROR_NOT_FOUND) {
+        .Ok(i) => move i
+        .Err(e) => {
+            if e == ERROR_NOT_FOUND { set_last_error(ERROR_PATH_NOT_FOUND) }
+            return e
+        }
+    }
+    let units = win32_rt_base.utf16_code_unit_len(iface.name)
+    let needed_bytes = (units + 1u64) * 2u64
+    let .Some(cap_u32) = guest_rd_u32(out_buf_len_va) else { return ERROR_INVALID_PARAMETER }
+    if name_va == 0u64 || cap_u32.to_u64() < needed_bytes {
+        let _ = guest_wr_u32(out_buf_len_va, low_u32(needed_bytes))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if spans_overlap(name_va, needed_bytes, out_buf_len_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_writable(name_va, needed_bytes) {
+        return ERROR_INVALID_PARAMETER
+    }
+    guest_write_wide_z(name_va, units + 1u64, iface.name)
+    let _ = guest_wr_u32(out_buf_len_va, low_u32(needed_bytes))
+    ERROR_SUCCESS
+}
+
+pub fn nh_get_guid_from_interface_name(
+    st: IphlpapiExtState,
+    name_va: u64,
+    guid_va: u64,
+    _cache: u32,
+    _refresh: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if name_va == 0u64 || !guest_writable(guid_va, 16u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(text) = guest_read_wstr_strict(name_va, IF_MAX_STRING_SIZE + 1u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if text.is_empty() { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    for i in 0u64..ifaces.len() {
+        if ascii_eq_ignore_case(ifaces[i].name, text) {
+            let _ = guest_wr_guid(guid_va, ifaces[i].guid())
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_FILE_NOT_FOUND
+}
+
+pub fn if_nametoindex_api(
+    st: IphlpapiExtState,
+    name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if name_va == 0u64 { return 0u32 }
+    let .Ok(bytes) = guest_read_cstr_bounded(name_va, IF_MAX_STRING_SIZE) else { return 0u32 }
+    if bytes.is_empty() { return 0u32 }
+    let .Ok(text) = (try std.text.from_utf8(bytes)) else { return 0u32 }
+    if interface_luid_from_name(text) is .Some(luid) {
+        return match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
+            .Ok(i) => i.index
+            .Err(_) => 0u32
+        }
+    }
+    let guid_opt = parse_guid_braced(text)
+    let .Ok(ifaces) = effective_interfaces(st, false) else { return 0u32 }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].name == text { return ifaces[i].index }
+        if guid_opt is .Some(g) {
+            if ifaces[i].guid() == g { return ifaces[i].index }
+        }
+    }
+    0u32
+}
+
+pub fn if_indextoname_api(
+    st: IphlpapiExtState,
+    idx: u32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if name_va == 0u64 { return 0u64 }
+    let .Ok(iface) = find_iface_by_index(st, idx, ERROR_FILE_NOT_FOUND) else { return 0u64 }
+    let text = interface_name_from_luid(iface.luid())
+    if IF_MAX_STRING_SIZE <= text.len() { return 0u64 }
+    guest_write_ansi_z(name_va, IF_MAX_STRING_SIZE, text)
+    name_va
+}
+
+// ---------------------------------------------------------------------------
+// `MIB_IF_ROW2`, `MIB_IFROW`, `GetAdapterIndex`, `GetInterfaceInfo`, `GetAdapterOrderMap`
+// ---------------------------------------------------------------------------
+
+pub fn encode_if_row2(mut dst: [u8], off: u64, iface: HostInterface, statistics: bool) {
+    put_u64_le(mut dst, off + 0u64, iface.luid())
+    put_u32_le(mut dst, off + 8u64, iface.index)
+    put_slice(mut dst, off + 12u64, iface.guid().to_le_bytes())
+    write_fixed_wstr_buf(mut dst, off + 28u64, 257u64, iface.name)
+    write_fixed_wstr_buf(mut dst, off + 542u64, 257u64, iface.name)
+    let mac_len = u64_min(iface.mac_len, 32u64)
+    put_u32_le(mut dst, off + 1056u64, low_u32(mac_len))
+    for i in 0u64..mac_len {
+        dst[off + 1060u64 + i] = iface.mac[i]
+        dst[off + 1092u64 + i] = iface.mac[i]
+    }
+    put_u32_le(mut dst, off + 1124u64, iface.mtu)
+    put_u32_le(mut dst, off + 1128u64, iface.if_type)
+    let connected = iface.connected()
+    let (medium, physical, access) = iface.media()
+    put_u32_le(mut dst, off + 1136u64, medium)
+    put_u32_le(mut dst, off + 1140u64, physical)
+    put_u32_le(mut dst, off + 1144u64, access)
+    let flags: u8 = if iface.is_loopback() { 0u8 } else { 0x05u8 }
+    let conn_flag: u8 = if connected { 0u8 } else { 0x10u8 }
+    dst[off + 1152u64] = flags | conn_flag
+    put_u32_le(mut dst, off + 1156u64, if connected { IF_OPER_STATUS_UP } else { IF_OPER_STATUS_DOWN })
+    put_u32_le(mut dst, off + 1160u64, if iface.is_up() { 1u32 } else { 2u32 })
+    put_u32_le(mut dst, off + 1164u64, if connected { 1u32 } else { 2u32 })
+    put_slice(mut dst, off + 1168u64, network_guid(iface.name, iface.index).to_le_bytes())
+    put_u32_le(mut dst, off + 1184u64, 1u32) // NET_IF_CONNECTION_DEDICATED
+    put_u64_le(mut dst, off + 1192u64, iface.speed)
+    put_u64_le(mut dst, off + 1200u64, iface.speed)
+    if statistics {
+        for i in 0u64..18u64 {
+            put_u64_le(mut dst, off + 1208u64 + i * 8u64, iface.counters[i])
+        }
+    }
+}
+
+pub fn get_if_table2_ex(
+    mut st: IphlpapiExtState,
+    level: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 || level > 2u32 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let ifaces = match effective_interfaces(st, true) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    if ifaces.is_empty() { return ERROR_NO_DATA }
+    let .Some(needed) = table_bytes_u32(ifaces.len(), MIB_IF_ROW2_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let (table_va, from_host) = alloc_mib_block(mut st, needed)
+    if table_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(ifaces.len()))
+    let want_stats = level != 2u32
+    for i in 0u64..ifaces.len() {
+        encode_if_row2(mut buf.view_of_mut(), 8u64 + i * MIB_IF_ROW2_SIZE, ifaces[i], want_stats)
+    }
+    if !guest_wr_bytes(table_va, buf.view_of()) {
+        rollback_mib_block(mut st, table_va, from_host)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, table_va)
+    ERROR_SUCCESS
+}
+
+pub fn get_if_entry2(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    get_if_entry2_ex(st, 0u32, row_va)
+}
+
+pub fn get_if_entry2_ex(
+    st: IphlpapiExtState,
+    level: u32,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if row_va == 0u64 || (level != 0u32 && level != 2u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(luid) = guest_rd_u64(row_va) else { return ERROR_INVALID_PARAMETER }
+    let index: u32 = if luid == 0u64 {
+        let .Some(idx) = guest_rd_u32(row_va + 8u64) else { return ERROR_INVALID_PARAMETER }
+        idx
+    } else {
+        0u32
+    }
+    if luid == 0u64 && index == 0u32 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, true) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    for i in 0u64..ifaces.len() {
+        let matched = if luid != 0u64 { ifaces[i].luid() == luid } else { ifaces[i].index == index }
+        if matched {
+            let buf = Vec.zeroed_u8(MIB_IF_ROW2_SIZE)
+            encode_if_row2(mut buf.view_of_mut(), 0u64, ifaces[i], level != 2u32)
+            let _ = guest_wr_bytes(row_va, buf.view_of())
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_FILE_NOT_FOUND
+}
+
+pub fn encode_if_row(mut dst: [u8], off: u64, iface: HostInterface) {
+    write_fixed_wstr_buf(mut dst, off + 0u64, 256u64, iface.device_name())
+    put_u32_le(mut dst, off + 0x200u64, iface.index)
+    put_u32_le(mut dst, off + 0x204u64, iface.if_type)
+    put_u32_le(mut dst, off + 0x208u64, iface.mtu)
+    let spd32 = if iface.speed > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { iface.speed.to_u32() }
+    put_u32_le(mut dst, off + 0x20Cu64, spd32)
+    let mac_len = u64_min(iface.mac_len, 8u64)
+    put_u32_le(mut dst, off + 0x210u64, low_u32(mac_len))
+    for i in 0u64..mac_len { dst[off + 0x214u64 + i] = iface.mac[i] }
+    put_u32_le(mut dst, off + 0x21Cu64, if iface.is_up() { 1u32 } else { 2u32 })
+    let oper = if iface.connected() { MIB_IF_OPER_STATUS_OPERATIONAL } else { MIB_IF_OPER_STATUS_NON_OPERATIONAL }
+    put_u32_le(mut dst, off + 0x220u64, oper)
+    let map_idx: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 9u64, 10u64, 11u64, 12u64, 13u64, 17u64]
+    for i in 0u64..12u64 {
+        put_u32_le(mut dst, off + 0x228u64 + i * 4u64, low_u32(iface.counters[map_idx[i]]))
+    }
+    let dlen = u64_min(iface.name.len(), 255u64)
+    put_u32_le(mut dst, off + 0x258u64, low_u32(dlen))
+    for i in 0u64..dlen { dst[off + 0x25Cu64 + i] = iface.name.byte(i) }
+}
+
+pub fn get_if_entry(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let buf = Vec.zeroed_u8(MIB_IFROW_SIZE)
+    encode_if_row(mut buf.view_of_mut(), 0u64, iface)
+    let _ = guest_wr_bytes(row_va, buf.view_of())
+    ERROR_SUCCESS
+}
+
+pub fn parse_tcpip_device_guid(text: str) -> Option<port_bytes.Guid> {
+    let sep: Option<u64> = .None
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x5Fu8 {
+            sep = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = sep else { return .None }
+    if !ascii_eq_ignore_case(text[0u64..at], "\\DEVICE\\TCPIP") { return .None }
+    parse_guid_braced(text[(at + 1u64)..text.len()])
+}
+
+pub fn get_adapter_index(
+    st: IphlpapiExtState,
+    name_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if name_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(text) = guest_read_wstr_strict(name_va, 128u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(id) = parse_tcpip_device_guid(text) else { return ERROR_INVALID_PARAMETER }
+    match find_iface_by_guid(st, id, ERROR_INVALID_PARAMETER) {
+        .Ok(iface) => {
+            let _ = guest_wr_u32(index_va, iface.index)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn get_interface_info(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    if ifaces.is_empty() { return ERROR_NO_DATA }
+    let selected: Vec<u64> = []
+    for i in 0u64..ifaces.len() {
+        if !ifaces[i].is_loopback() { selected.push(i) }
+    }
+    let count = selected.len()
+    let .Some(needed) = table_bytes_u32(count, IP_ADAPTER_INDEX_MAP_SIZE, 4u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    if table_va == 0u64 || cap.to_u64() < needed {
+        let _ = guest_wr_u32(size_va, low_u32(needed))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(count))
+    for s in 0u64..count {
+        let iface = ifaces[selected[s]]
+        let off = 4u64 + s * IP_ADAPTER_INDEX_MAP_SIZE
+        put_u32_le(mut buf.view_of_mut(), off, iface.index)
+        write_fixed_wstr_buf(mut buf.view_of_mut(), off + 4u64, 128u64, iface.device_name())
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    ERROR_SUCCESS
+}
+
+/// Returns `IP_ADAPTER_ORDER_MAP` allocated via `IphlpapiExtHost.local_alloc(LPTR, bytes)`.
+pub fn get_adapter_order_map(
+    st: IphlpapiExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let all = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let order: Vec<u32> = []
+    for i in 0u64..all.len() {
+        if !all[i].ipv4.is_empty() && !all[i].is_loopback() {
+            order.push(all[i].index)
+        }
+    }
+    if order.is_empty() {
+        for i in 0u64..all.len() {
+            if !all[i].ipv4.is_empty() { order.push(all[i].index) }
+        }
+    }
+    if order.len() > 0xFFFF_FFFFu64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let count = order.len().to_u32()
+    let slots: u64 = if count == 0u32 { 2u64 } else { count.to_u64() + 1u64 }
+    let bytes = slots * 4u64
+    let map_va = IphlpapiExtHost.local_alloc(0x40u32, bytes)
+    if map_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+    } else {
+        let _ = guest_wr_u32(map_va, count)
+        for i in 0u64..order.len() {
+            let _ = guest_wr_u32(map_va + (i + 1u64) * 4u64, order[i])
+        }
+    }
+    map_va
+}
+
+// ---------------------------------------------------------------------------
+// `GetPerAdapterInfo` (DNS server attribution via best unique active route)
+// ---------------------------------------------------------------------------
+
+priv fn is_special_v4(ip: [u8; 4]) -> bool {
+    bytes_zero_4(ip) || ip[0] == 127u8 || (ip[0] >= 224u8 && ip[0] <= 239u8)
+}
+
+priv fn best_dns_v4_iface_luid(
+    ifaces: [HostInterface],
+    routes: [HostRouteV4],
+    ip: [u8; 4],
+) -> Option<u64> {
+    if is_special_v4(ip) { return .None }
+    let has_best = false
+    let best_width: u8 = 0u8
+    let best_metric: u32 = 0u32
+    let winner: Option<u64> = .None
+    for i in 0u64..routes.len() {
+        let r = routes[i]
+        let mask_be = prefix_mask_v4_be(r.prefix_len.to_u32())
+        if (ipv4_to_be_u32(ip) & mask_be) != ipv4_to_be_u32(r.prefix) { continue }
+        let eligible = for k in 0u64..ifaces.len() {
+            let ifc = ifaces[k]
+            if ifc.luid() == r.luid && ifc.connected() && !ifc.is_loopback() && !ifc.ipv4.is_empty() {
+                break true
+            }
+        } else { false }
+        if !eligible { continue }
+        if !has_best || r.prefix_len > best_width || (r.prefix_len == best_width && r.metric < best_metric) {
+            has_best = true
+            best_width = r.prefix_len
+            best_metric = r.metric
+            winner = .Some(r.luid)
+        } else if r.prefix_len == best_width && r.metric == best_metric {
+            if winner is .Some(w) {
+                if w != r.luid { winner = .None }
+            }
+        }
+    }
+    winner
+}
+
+pub fn get_per_adapter_info(
+    st: IphlpapiExtState,
+    index: u32,
+    info_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return ERROR_NO_DATA }
+    let target = ifaces[fi]
+    let servers: Vec<[u8; 4]> = []
+    if !target.is_loopback() && target.connected() && !target.ipv4.is_empty() {
+        let all_dns = match IphlpapiExtHost.read_dns_servers_v4() {
+            .Ok(list) => move list
+            .Err(e) => return e
+        }
+        if !all_dns.is_empty() {
+            let routes: Vec<HostRouteV4> = Vec.new()
+            let r_res = effective_ipv4_routes(st, ifaces.view_of())
+            match r_res {
+                .Ok(r) => {
+                    for i in 0u64..r.len() { routes.push(r[i]) }
+                }
+                .Err(e) => {
+                    if e != ERROR_ACCESS_DENIED && e != ERROR_NOT_SUPPORTED { return e }
+                    for i in 0u64..ifaces.len() {
+                        let ifc = ifaces[i]
+                        for k in 0u64..ifc.ipv4.len() {
+                            let ip4 = ifc.ipv4[k]
+                            let mb = ipv4_to_be_u32(ip4.mask)
+                            let ones = u32_leading_ones(mb)
+                            if mb != 0u32 && ones == ip4.prefix_len.to_u32() && u32_count_ones(mb) == ones {
+                                routes.push(HostRouteV4 {
+                                    prefix: be_u32_to_ipv4(ipv4_to_be_u32(ip4.addr) & mb)
+                                    prefix_len: ip4.prefix_len
+                                    next_hop: [0u8; 4]
+                                    if_index: ifc.index
+                                    luid: ifc.luid()
+                                    is_gateway: false
+                                    is_loopback: ifc.is_loopback()
+                                    metric: 0u32
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            let target_luid = target.luid()
+            for i in 0u64..all_dns.len() {
+                if best_dns_v4_iface_luid(ifaces.view_of(), routes.view_of(), all_dns[i]) is .Some(w) {
+                    if w == target_luid { servers.push(all_dns[i]) }
+                }
+            }
+        }
+    }
+    let extra = if servers.len() > 0u64 { servers.len() - 1u64 } else { 0u64 }
+    let .Some(needed) = table_bytes_u32(extra, IP_ADDR_STRING_SIZE, PER_ADAPTER_INFO_SIZE) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    if info_va == 0u64 || cap.to_u64() < needed {
+        let _ = guest_wr_u32(size_va, low_u32(needed))
+        return ERROR_BUFFER_OVERFLOW
+    }
+    let buf = Vec.zeroed_u8(needed)
+    let node_off = PER_ADAPTER_DNS_LIST_OFF
+    put_u64_le(mut buf.view_of_mut(), PER_ADAPTER_DNS_LIST_OFF - 8u64, info_va + node_off)
+    for i in 0u64..servers.len() {
+        write_fixed_cstr_buf(mut buf.view_of_mut(), node_off + 8u64, 16u64, format_ipv4(servers[i]))
+        if i + 1u64 < servers.len() {
+            let next_off = PER_ADAPTER_INFO_SIZE + i * IP_ADDR_STRING_SIZE
+            put_u64_le(mut buf.view_of_mut(), node_off, info_va + next_off)
+            node_off = next_off
+        }
+    }
+    let _ = guest_wr_bytes(info_va, buf.view_of())
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Legacy IPv4 routes, `GetIpForwardTable`, `GetBestRoute`
+// ---------------------------------------------------------------------------
+
+pub fn route_match_prefix(dest: [u8; 4], route_dest: [u8; 4], route_mask: [u8; 4]) -> Option<u8> {
+    let d = ipv4_to_be_u32(dest)
+    let rd = ipv4_to_be_u32(route_dest)
+    let m = ipv4_to_be_u32(route_mask)
+    let ones = u32_leading_ones(m)
+    if ones == u32_count_ones(m) && (d & m) == (rd & m) {
+        .Some(ones.to_u8())
+    } else {
+        .None
+    }
+}
+
+pub fn effective_ipv4_routes(
+    st: IphlpapiExtState,
+    ifaces: [HostInterface],
+) -> Result<Vec<HostRouteV4>, u32> needs { IphlpapiExtHost } {
+    let rows = match IphlpapiExtHost.read_ipv4_routes() {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    apply_guest_routes(st, mut rows, ifaces)
+    .Ok(move rows)
+}
+
+pub fn query_legacy_ipv4_routes(
+    st: IphlpapiExtState,
+    ifaces: [HostInterface],
+) -> Result<Vec<ForwardRow>, u32> needs { IphlpapiExtHost } {
+    let routes = match effective_ipv4_routes(st, ifaces) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<ForwardRow> = []
+    for i in 0u64..routes.len() {
+        let route = routes[i]
+        let mask = be_u32_to_ipv4(prefix_mask_v4_be(route.prefix_len.to_u32()))
+        let next_hop: [u8; 4] = [0u8; 4]
+        let route_type: u32 = MIB_IPROUTE_TYPE_DIRECT
+        let proto: u32 = MIB_IPROUTE_PROTO_LOCAL
+        if route.is_gateway {
+            next_hop = route.next_hop
+            route_type = MIB_IPROUTE_TYPE_INDIRECT
+            proto = MIB_IPROUTE_PROTO_NETMGMT
+        } else {
+            let local: [u8; 4] = [0u8; 4]
+            for k in 0u64..ifaces.len() {
+                if ifaces[k].index == route.if_index {
+                    let matched = for j in 0u64..ifaces[k].ipv4.len() {
+                        if route_match_prefix(ifaces[k].ipv4[j].addr, route.prefix, mask).is_some() {
+                            local = ifaces[k].ipv4[j].addr
+                            break true
+                        }
+                    } else { false }
+                    if !matched && !ifaces[k].ipv4.is_empty() {
+                        local = ifaces[k].ipv4[0].addr
+                    }
+                    break
+                }
+            }
+            next_hop = local
+        }
+        let mm = manual_route_metric(st, route, ifaces)
+        let eff_proto = if mm.is_some() { MIB_IPROUTE_PROTO_NETMGMT } else { proto }
+        let eff_metric = mm ?? route.metric
+        out.push(ForwardRow {
+            dest: route.prefix, mask, next_hop
+            if_index: route.if_index, route_type, proto: eff_proto, metric1: eff_metric
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn sort_forward_rows(mut rows: [ForwardRow]) {
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = rows[j - 1u64]
+            let b = rows[j]
+            let da = ipv4_to_be_u32(a.dest)
+            let db = ipv4_to_be_u32(b.dest)
+            let greater = if da != db {
+                da > db
+            } else if a.proto != b.proto {
+                a.proto > b.proto
+            } else {
+                ipv4_to_be_u32(a.next_hop) > ipv4_to_be_u32(b.next_hop)
+            }
+            if !greater { break }
+            rows[j - 1u64] = b
+            rows[j] = a
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn encode_ipv4_route(mut dst: [u8], off: u64, r: ForwardRow) {
+    put_u32_le(mut dst, off + 0x00u64, ipv4_to_ne_u32(r.dest))
+    put_u32_le(mut dst, off + 0x04u64, ipv4_to_ne_u32(r.mask))
+    put_u32_le(mut dst, off + 0x08u64, 0u32)
+    put_u32_le(mut dst, off + 0x0Cu64, ipv4_to_ne_u32(r.next_hop))
+    put_u32_le(mut dst, off + 0x10u64, r.if_index)
+    put_u32_le(mut dst, off + 0x14u64, r.route_type)
+    put_u32_le(mut dst, off + 0x18u64, r.proto)
+    put_u32_le(mut dst, off + 0x1Cu64, 0u32)
+    put_u32_le(mut dst, off + 0x20u64, 0u32)
+    put_u32_le(mut dst, off + 0x24u64, r.metric1)
+    put_u32_le(mut dst, off + 0x28u64, 0xFFFF_FFFFu32)
+    put_u32_le(mut dst, off + 0x2Cu64, 0xFFFF_FFFFu32)
+    put_u32_le(mut dst, off + 0x30u64, 0xFFFF_FFFFu32)
+    put_u32_le(mut dst, off + 0x34u64, 0xFFFF_FFFFu32)
+}
+
+pub fn get_ip_forward_table(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size_va: u64,
+    order: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let rows = match query_legacy_ipv4_routes(st, ifaces.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    if order != 0i32 { sort_forward_rows(mut rows.view_of_mut()) }
+    let .Some(needed) = table_bytes_u32(rows.len(), MIB_IPFORWARDROW_SIZE, 4u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    if table_va == 0u64 || cap.to_u64() < needed {
+        let _ = guest_wr_u32(size_va, low_u32(needed))
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_ipv4_route(mut buf.view_of_mut(), 4u64 + i * MIB_IPFORWARDROW_SIZE, rows[i])
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    ERROR_SUCCESS
+}
+
+pub fn get_best_route(
+    st: IphlpapiExtState,
+    dest: u32,
+    source: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let rows = match query_legacy_ipv4_routes(st, ifaces.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let dest_b = ne_u32_to_ipv4(dest)
+    let has_src = source != 0u32
+    let src_b = ne_u32_to_ipv4(source)
+    let found = false
+    let best_prefix: u8 = 0u8
+    let best_metric: u32 = 0u32
+    let best = ForwardRow.default()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.route_type == MIB_IPROUTE_TYPE_INVALID { continue }
+        let iface_ok = false
+        for k in 0u64..ifaces.len() {
+            let ifc = ifaces[k]
+            if ifc.index == r.if_index && ifc.is_up() {
+                if !has_src {
+                    iface_ok = true
+                } else {
+                    for j in 0u64..ifc.ipv4.len() {
+                        if bytes_eq_4(ifc.ipv4[j].addr, src_b) {
+                            iface_ok = true
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+        if !iface_ok { continue }
+        let .Some(pref) = route_match_prefix(dest_b, r.dest, r.mask) else { continue }
+        if !found || pref > best_prefix || (pref == best_prefix && r.metric1 < best_metric) {
+            found = true
+            best_prefix = pref
+            best_metric = r.metric1
+            best = r
+        }
+    }
+    if !found { return ERROR_HOST_UNREACHABLE }
+    let buf: [u8; 56] = [0u8; 56]
+    encode_ipv4_route(mut buf, 0u64, best)
+    let _ = guest_wr_bytes(out_va, buf)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Internal legacy table builders (used by `AllocateAndGet*`, `InternalGet*`, `*FromStack`)
+// ---------------------------------------------------------------------------
+
+pub fn query_if_table_buf(
+    st: IphlpapiExtState,
+    table_va: u64,
+    cap: u32,
+    order: i32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return (e, cap)
+    }
+    let idx_order: Vec<u64> = []
+    for i in 0u64..ifaces.len() { idx_order.push(i) }
+    if order != 0i32 && idx_order.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < idx_order.len() {
+            let j = i
+            while j > 0u64 && ifaces[idx_order[j - 1u64]].index > ifaces[idx_order[j]].index {
+                let tmp = idx_order[j - 1u64]
+                idx_order[j - 1u64] = idx_order[j]
+                idx_order[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let .Some(needed) = table_bytes_u32(idx_order.len(), MIB_IFROW_SIZE, 4u64) else {
+        return (ERROR_NOT_ENOUGH_MEMORY, cap)
+    }
+    if table_va == 0u64 || cap.to_u64() < needed {
+        return (ERROR_INSUFFICIENT_BUFFER, low_u32(needed))
+    }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(idx_order.len()))
+    for s in 0u64..idx_order.len() {
+        encode_if_row(mut buf.view_of_mut(), 4u64 + s * MIB_IFROW_SIZE, ifaces[idx_order[s]])
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    (ERROR_SUCCESS, cap)
+}
+
+@derive(Copy, Default, Eq)
+priv struct IpAddrItem {
+    if_index: u32 = 0u32
+    addr: [u8; 4] = [0u8; 4]
+    mask: [u8; 4] = [0u8; 4]
+}
+
+pub fn query_ip_addr_table_buf(
+    st: IphlpapiExtState,
+    table_va: u64,
+    cap: u32,
+    order: i32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return (e, cap)
+    }
+    let rows: Vec<IpAddrItem> = []
+    for i in 0u64..ifaces.len() {
+        let ifc = ifaces[i]
+        for k in 0u64..ifc.ipv4.len() {
+            rows.push(IpAddrItem { if_index: ifc.index, addr: ifc.ipv4[k].addr, mask: ifc.ipv4[k].mask })
+        }
+    }
+    if rows.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < rows.len() {
+            let j = i
+            while j > 0u64 {
+                let a = rows[j - 1u64]
+                let b = rows[j]
+                let swap = if order != 0i32 {
+                    ipv4_to_be_u32(a.addr) > ipv4_to_be_u32(b.addr)
+                } else {
+                    (a.addr[0] == 127u8) && (b.addr[0] != 127u8)
+                }
+                if !swap { break }
+                rows[j - 1u64] = b
+                rows[j] = a
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let .Some(needed) = table_bytes_u32(rows.len(), MIB_IPADDRROW_SIZE, 4u64) else {
+        return (ERROR_NOT_ENOUGH_MEMORY, cap)
+    }
+    if table_va == 0u64 || cap.to_u64() < needed {
+        return (ERROR_INSUFFICIENT_BUFFER, low_u32(needed))
+    }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for s in 0u64..rows.len() {
+        let r = rows[s]
+        let off = 4u64 + s * MIB_IPADDRROW_SIZE
+        put_u32_le(mut buf.view_of_mut(), off + 0x00u64, ipv4_to_ne_u32(r.addr))
+        put_u32_le(mut buf.view_of_mut(), off + 0x04u64, r.if_index)
+        put_u32_le(mut buf.view_of_mut(), off + 0x08u64, ipv4_to_ne_u32(r.mask))
+        put_u32_le(mut buf.view_of_mut(), off + 0x0Cu64, 1u32)
+        put_u32_le(mut buf.view_of_mut(), off + 0x10u64, 65535u32)
+        put_u16_le(mut buf.view_of_mut(), off + 0x14u64, 0u16)
+        put_u16_le(mut buf.view_of_mut(), off + 0x16u64, admin_address_type(st, r.if_index, r.addr))
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    (ERROR_SUCCESS, cap)
+}
+
+pub fn query_ip_forward_table_buf(
+    st: IphlpapiExtState,
+    table_va: u64,
+    cap: u32,
+    order: i32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return (e, cap)
+    }
+    let rows = match query_legacy_ipv4_routes(st, ifaces.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return (e, cap)
+    }
+    if order != 0i32 { sort_forward_rows(mut rows.view_of_mut()) }
+    let .Some(needed) = table_bytes_u32(rows.len(), MIB_IPFORWARDROW_SIZE, 4u64) else {
+        return (ERROR_NOT_ENOUGH_MEMORY, cap)
+    }
+    if table_va == 0u64 || cap.to_u64() < needed {
+        return (ERROR_INSUFFICIENT_BUFFER, low_u32(needed))
+    }
+    let buf = Vec.zeroed_u8(needed)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_ipv4_route(mut buf.view_of_mut(), 4u64 + i * MIB_IPFORWARDROW_SIZE, rows[i])
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    (ERROR_SUCCESS, cap)
+}
+
+pub fn query_legacy_table_kind(
+    st: IphlpapiExtState,
+    kind: u32,
+    table_va: u64,
+    cap: u32,
+    order: i32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    match kind {
+        LEGACY_TBL_IF => query_if_table_buf(st, table_va, cap, order)
+        LEGACY_TBL_IPADDR => query_ip_addr_table_buf(st, table_va, cap, order)
+        LEGACY_TBL_IPFORWARD => query_ip_forward_table_buf(st, table_va, cap, order)
+        LEGACY_TBL_IPNET => query_ip_net_table_buf(st, table_va, cap, order)
+        LEGACY_TBL_TCP => query_tcp_table_buf(table_va, cap, order, WIN_AF_INET.to_u32(), .Some(2u32))
+        LEGACY_TBL_UDP => query_udp_table_buf(table_va, cap, order, WIN_AF_INET.to_u32(), 0u32)
+        LEGACY_TBL_TCP_OWNER_PID => query_tcp_table_buf(table_va, cap, order, WIN_AF_INET.to_u32(), .Some(5u32))
+        _ => (ERROR_INVALID_PARAMETER, cap)
+    }
+}
+
+/// Wine 12.0-rc2 `allocate_legacy_table`: up to 5 retry attempts via `HeapAlloc`/`HeapFree`.
+pub fn allocate_legacy_table(
+    st: IphlpapiExtState,
+    table_out_va: u64,
+    order: i32,
+    heap: u64,
+    flags: u32,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if table_out_va == 0u64 || heap == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(table_out_va, 0u64)
+    let (status, size) = query_legacy_table_kind(st, kind, 0u64, 0u32, order)
+    for _ in 0u64..5u64 {
+        if status != ERROR_INSUFFICIENT_BUFFER { return status }
+        let buf = IphlpapiExtHost.heap_alloc(heap, flags, size.to_u64())
+        if buf == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+        let (rc, next_size) = query_legacy_table_kind(st, kind, buf, size, order)
+        if rc == ERROR_SUCCESS {
+            let _ = guest_wr_u64(table_out_va, buf)
+            return ERROR_SUCCESS
+        }
+        let _ = IphlpapiExtHost.heap_free(heap, flags & 1u32, buf)
+        status = rc
+        size = next_size
+    }
+    status
+}
+
+pub fn allocate_and_get_if_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IF)
+}
+
+pub fn allocate_and_get_ip_addr_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPADDR)
+}
+
+pub fn allocate_and_get_ip_forward_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPFORWARD)
+}
+
+pub fn allocate_and_get_ip_net_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPNET)
+}
+
+pub fn allocate_and_get_tcp_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_TCP)
+}
+
+pub fn allocate_and_get_udp_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_UDP)
+}
+
+pub fn allocate_and_get_tcp_ex_table_from_stack(
+    st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32, family: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if table_out_va == 0u64 || (family != WIN_AF_INET.to_u32() && family != WIN_AF_INET6.to_u32()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if family == WIN_AF_INET6.to_u32() {
+        return ERROR_NOT_SUPPORTED
+    }
+    allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_TCP_OWNER_PID)
+}
+
+pub fn nhp_allocate_and_get_interface_info_from_stack(
+    st: IphlpapiExtState,
+    table_out_va: u64,
+    count_out_va: u64,
+    order: i32,
+    heap: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if table_out_va == 0u64 || count_out_va == 0u64 || heap == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(table_out_va, 0u64)
+    let _ = guest_wr_u32(count_out_va, 0u32)
+    let all = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let selected: Vec<u64> = []
+    for i in 0u64..all.len() {
+        if !all[i].ipv4.is_empty() { selected.push(i) }
+    }
+    if selected.is_empty() { return ERROR_NO_DATA }
+    if order != 0i32 && selected.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < selected.len() {
+            let j = i
+            while j > 0u64 && all[selected[j - 1u64]].index > all[selected[j]].index {
+                let tmp = selected[j - 1u64]
+                selected[j - 1u64] = selected[j]
+                selected[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let .Some(bytes) = table_bytes_u32(selected.len(), INTERFACE_NAME_INFO_SIZE, 0u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let rows_va = IphlpapiExtHost.heap_alloc(heap, flags, bytes)
+    if rows_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let buf = Vec.zeroed_u8(bytes)
+    for s in 0u64..selected.len() {
+        let ifc = all[selected[s]]
+        let off = s * INTERFACE_NAME_INFO_SIZE
+        let (_, _, access) = ifc.media()
+        put_u32_le(mut buf.view_of_mut(), off + 0u64, ifc.index)
+        put_u32_le(mut buf.view_of_mut(), off + 4u64, ifc.if_type)
+        buf[off + 8u64] = 1u8 // NET_IF_CONNECTION_DEDICATED
+        buf[off + 9u64] = (access & 0xFFu32).to_u8()
+        // device_guid at +12 remains zero; interface_guid at +28
+        put_slice(mut buf.view_of_mut(), off + 28u64, ifc.guid().to_le_bytes())
+    }
+    let _ = guest_wr_bytes(rows_va, buf.view_of())
+    let _ = guest_wr_u64(table_out_va, rows_va)
+    let _ = guest_wr_u32(count_out_va, low_u32(selected.len()))
+    ERROR_SUCCESS
+}

@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Decoupled `IphlpapiExtHost` service contract, host exchange types, and
+// fail-closed `.Unavailable` default layer for `win32_iphlpapi_ext` (slot 0x64).
+// Ported from `crates/win32-rt/src/misc/iphlpapi.rs` and `iphlpapi/*.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/iphlpapi/iphlpapi_main.c` and
+// `include/{iphlpapi,netioapi,ipmib,tcpmib,udpmib,icmpapi,ipexport}.h`.
+// Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies and 1999 Francois Gouget.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// Host exchange types
+// ---------------------------------------------------------------------------
+
+/// IPv4 address assigned to a `HostInterface` (`addr`/`mask` in network byte order).
+@derive(Copy, Default, Eq, Show)
+pub struct HostIpv4 {
+    pub addr: [u8; 4] = [0u8; 4]
+    pub mask: [u8; 4] = [0u8; 4]
+    pub prefix_len: u8 = 0u8
+}
+
+/// IPv6 address assigned to a `HostInterface` (`addr` in network byte order).
+@derive(Copy, Default, Eq, Show)
+pub struct HostIpv6 {
+    pub addr: [u8; 16] = [0u8; 16]
+    pub scope_id: u32 = 0u32
+    pub prefix_len: u8 = 0u8
+    pub contiguous_mask: bool = true
+}
+
+/// Read-only interface snapshot supplied by `IphlpapiExtHost.enumerate_interfaces`.
+/// `counters` matches the 18 `u64` statistics in `MIB_IF_ROW2` field order.
+pub struct HostInterface {
+    pub name: str
+    pub index: u32
+    pub flags: u32
+    pub mac: [u8; 32]
+    pub mac_len: u64
+    pub if_type: u32
+    pub mtu: u32
+    pub speed: u64
+    pub counters: [u64; 18]
+    pub ipv4: Vec<HostIpv4>
+    pub ipv6: Vec<HostIpv6>
+}
+
+pub fn HostInterface.luid(iface: HostInterface) -> u64 {
+    make_luid(iface.if_type, iface.index)
+}
+
+pub fn HostInterface.guid(iface: HostInterface) -> port_bytes.Guid {
+    if_guid(iface.name, iface.index)
+}
+
+pub fn HostInterface.device_name(iface: HostInterface) -> str {
+    let s: str = "\\DEVICE\\TCPIP_"
+    s.push(format_guid_upper_braced(iface.guid()))
+    s
+}
+
+pub fn HostInterface.is_up(iface: HostInterface) -> bool {
+    (iface.flags & IFF_UP) != 0u32
+}
+
+pub fn HostInterface.connected(iface: HostInterface) -> bool {
+    iface.is_up() && (iface.flags & IFF_RUNNING) != 0u32
+}
+
+pub fn HostInterface.is_loopback(iface: HostInterface) -> bool {
+    (iface.flags & IFF_LOOPBACK) != 0u32 || iface.if_type == IF_TYPE_SOFTWARE_LOOPBACK
+}
+
+/// Return `(ndis_medium, ndis_physical_medium, net_if_access_type)`.
+pub fn HostInterface.media(iface: HostInterface) -> (u32, u32, u32) {
+    match iface.if_type {
+        IF_TYPE_SOFTWARE_LOOPBACK => (17u32, 0u32, NET_IF_ACCESS_LOOPBACK)
+        IF_TYPE_PPP => (3u32, 0u32, NET_IF_ACCESS_POINT_TO_POINT)
+        IF_TYPE_IEEE80211 => (16u32, 9u32, NET_IF_ACCESS_BROADCAST)
+        _ => (0u32, 0u32, NET_IF_ACCESS_BROADCAST)
+    }
+}
+
+/// Windows interface-cost convention shared by NSI and NetIO.
+pub fn HostInterface.metric(iface: HostInterface) -> u32 {
+    if iface.is_loopback() { 75u32 } else { 25u32 }
+}
+
+/// Host or guest IPv4 routing entry.
+@derive(Copy, Default, Eq, Show)
+pub struct HostRouteV4 {
+    pub prefix: [u8; 4] = [0u8; 4]
+    pub prefix_len: u8 = 0u8
+    pub next_hop: [u8; 4] = [0u8; 4]
+    pub if_index: u32 = 0u32
+    pub luid: u64 = 0u64
+    pub is_gateway: bool = false
+    pub is_loopback: bool = false
+    pub metric: u32 = 0u32
+}
+
+/// IPv6 anycast address entry returned by `IphlpapiExtHost.read_anycast_v6`.
+@derive(Copy, Default, Eq, Show)
+pub struct AnycastEntry {
+    pub addr: [u8; 16] = [0u8; 16]
+    pub scope_id: u32 = 0u32
+    pub luid: u64 = 0u64
+    pub index: u32 = 0u32
+}
+
+/// Win64 `SOCKADDR_INET` 28-byte union.
+@derive(Copy, Default, Eq, Show)
+pub struct SockAddrInet {
+    pub family: u16 = 0u16
+    pub port: u16 = 0u16
+    pub body: [u8; 24] = [0u8; 24]
+}
+
+/// Win64 `MIB_UNICASTIPADDRESS_ROW` (80 bytes serialized).
+@derive(Default, Eq, Show)
+pub struct NetioUnicast {
+    pub address: SockAddrInet = SockAddrInet {}
+    pub luid: u64 = 0u64
+    pub index: u32 = 0u32
+    pub prefix_origin: u32 = 0u32
+    pub suffix_origin: u32 = 0u32
+    pub valid: u32 = 0u32
+    pub preferred: u32 = 0u32
+    pub prefix_length: u8 = 0u8
+    pub skip_source: u8 = 0u8
+    pub dad_state: u32 = 0u32
+    pub scope_id: u32 = 0u32
+    pub created: u64 = 0u64
+}
+
+pub fn NetioUnicast.clone_row(r: NetioUnicast) -> NetioUnicast {
+    NetioUnicast {
+        address: r.address, luid: r.luid, index: r.index
+        prefix_origin: r.prefix_origin, suffix_origin: r.suffix_origin
+        valid: r.valid, preferred: r.preferred
+        prefix_length: r.prefix_length, skip_source: r.skip_source
+        dad_state: r.dad_state, scope_id: r.scope_id, created: r.created
+    }
+}
+
+/// Win64 `MIB_IPNET_ROW2` (88 bytes serialized).
+@derive(Default, Eq, Show)
+pub struct NetioNeighbour {
+    pub address: SockAddrInet = SockAddrInet {}
+    pub index: u32 = 0u32
+    pub luid: u64 = 0u64
+    pub physical: [u8; 32] = [0u8; 32]
+    pub physical_len: u32 = 0u32
+    pub state: u32 = 0u32
+    pub flags: u8 = 0u8
+    pub time: u32 = 0u32
+}
+
+pub fn NetioNeighbour.clone_row(r: NetioNeighbour) -> NetioNeighbour {
+    NetioNeighbour {
+        address: r.address, index: r.index, luid: r.luid
+        physical: r.physical, physical_len: r.physical_len
+        state: r.state, flags: r.flags, time: r.time
+    }
+}
+
+/// Win64 `MIB_IPFORWARD_ROW2` (104 bytes serialized).
+@derive(Default, Eq, Show)
+pub struct NetioRoute {
+    pub luid: u64 = 0u64
+    pub index: u32 = 0u32
+    pub prefix: SockAddrInet = SockAddrInet {}
+    pub prefix_length: u8 = 0u8
+    pub next_hop: SockAddrInet = SockAddrInet {}
+    pub site_prefix_length: u8 = 0u8
+    pub valid: u32 = 0u32
+    pub preferred: u32 = 0u32
+    pub metric: u32 = 0u32
+    pub protocol: u32 = 0u32
+    pub loopback: u8 = 0u8
+    pub autoconfigure: u8 = 0u8
+    pub publish: u8 = 0u8
+    pub immortal: u8 = 0u8
+    pub age: u32 = 0u32
+    pub origin: u32 = 0u32
+}
+
+pub fn NetioRoute.clone_row(r: NetioRoute) -> NetioRoute {
+    NetioRoute {
+        luid: r.luid, index: r.index
+        prefix: r.prefix, prefix_length: r.prefix_length
+        next_hop: r.next_hop, site_prefix_length: r.site_prefix_length
+        valid: r.valid, preferred: r.preferred
+        metric: r.metric, protocol: r.protocol
+        loopback: r.loopback, autoconfigure: r.autoconfigure
+        publish: r.publish, immortal: r.immortal
+        age: r.age, origin: r.origin
+    }
+}
+
+/// Win64 `MIB_IPINTERFACE_ROW` (168 bytes serialized).
+@derive(Default, Eq, Show)
+pub struct NetioInterface {
+    pub family: u16 = 0u16
+    pub luid: u64 = 0u64
+    pub index: u32 = 0u32
+    pub max_reassembly: u32 = 0u32
+    pub identifier: u64 = 0u64
+    pub min_advertisement: u32 = 0u32
+    pub max_advertisement: u32 = 0u32
+    pub advertising: u8 = 0u8
+    pub forwarding: u8 = 0u8
+    pub weak_host_send: u8 = 0u8
+    pub weak_host_receive: u8 = 0u8
+    pub auto_metric: u8 = 0u8
+    pub neighbor_detection: u8 = 0u8
+    pub managed: u8 = 0u8
+    pub stateful: u8 = 0u8
+    pub advertise_default: u8 = 0u8
+    pub discovery: u32 = 0u32
+    pub dad_transmits: u32 = 0u32
+    pub base_reachable: u32 = 0u32
+    pub retransmit: u32 = 0u32
+    pub path_mtu_timeout: u32 = 0u32
+    pub link_local: u32 = 0u32
+    pub link_timeout: u32 = 0u32
+    pub zones: [u32; 16] = [0u32; 16]
+    pub site_prefix_length: u32 = 0u32
+    pub metric: u32 = 0u32
+    pub mtu: u32 = 0u32
+    pub connected: u8 = 0u8
+    pub wake_patterns: u8 = 0u8
+    pub neighbor_discovery: u8 = 0u8
+    pub router_discovery: u8 = 0u8
+    pub reachable: u32 = 0u32
+    pub transmit_offload: u8 = 0u8
+    pub receive_offload: u8 = 0u8
+    pub disable_default: u8 = 0u8
+}
+
+pub fn NetioInterface.clone_row(r: NetioInterface) -> NetioInterface {
+    NetioInterface {
+        family: r.family, luid: r.luid, index: r.index
+        max_reassembly: r.max_reassembly, identifier: r.identifier
+        min_advertisement: r.min_advertisement, max_advertisement: r.max_advertisement
+        advertising: r.advertising, forwarding: r.forwarding
+        weak_host_send: r.weak_host_send, weak_host_receive: r.weak_host_receive
+        auto_metric: r.auto_metric, neighbor_detection: r.neighbor_detection
+        managed: r.managed, stateful: r.stateful, advertise_default: r.advertise_default
+        discovery: r.discovery, dad_transmits: r.dad_transmits
+        base_reachable: r.base_reachable, retransmit: r.retransmit
+        path_mtu_timeout: r.path_mtu_timeout, link_local: r.link_local
+        link_timeout: r.link_timeout, zones: r.zones
+        site_prefix_length: r.site_prefix_length, metric: r.metric, mtu: r.mtu
+        connected: r.connected, wake_patterns: r.wake_patterns
+        neighbor_discovery: r.neighbor_discovery, router_discovery: r.router_discovery
+        reachable: r.reachable, transmit_offload: r.transmit_offload
+        receive_offload: r.receive_offload, disable_default: r.disable_default
+    }
+}
+
+/// Raw `MIB_ICMP_EX` counts (`in_type_counts` / `out_type_counts` up to 256 entries).
+pub struct IcmpStatsRaw {
+    pub in_msgs: u32
+    pub in_errors: u32
+    pub in_type_counts: Vec<u32>
+    pub out_msgs: u32
+    pub out_errors: u32
+    pub out_type_counts: Vec<u32>
+}
+
+/// Raw `MIB_IPSTATS` 23 DWORDs in wire order.
+@derive(Default, Eq, Show)
+pub struct IpStatsRaw {
+    pub fields: [u32; 23] = [0u32; 23]
+}
+
+/// Raw `MIB_TCPSTATS` 15 DWORDs in wire order.
+@derive(Copy, Default, Eq, Show)
+pub struct TcpStatsRaw {
+    pub fields: [u32; 15] = [0u32; 15]
+}
+
+/// Raw `MIB_UDPSTATS` 5 DWORDs in wire order.
+@derive(Copy, Default, Eq, Show)
+pub struct UdpStatsRaw {
+    pub fields: [u32; 5] = [0u32; 5]
+}
+
+/// Guest TCP or UDP endpoint from NSI (`local`/`remote` are 28-byte `SOCKADDR_INET`).
+@derive(Default, Eq, Show)
+pub struct TransportEndpoint {
+    pub local: [u8; 28] = [0u8; 28]
+    pub remote: [u8; 28] = [0u8; 28]
+    pub state: u32 = 0u32
+    pub pid: u32 = 0u32
+    pub created: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub module: u64 = 0u64
+}
+
+/// TCP connection identity matching `NsiTcpConnKey`.
+@derive(Copy, Default, Eq, Show)
+pub struct TcpConnKey {
+    pub local: [u8; 28] = [0u8; 28]
+    pub remote: [u8; 28] = [0u8; 28]
+}
+
+/// Parsed `IP_OPTION_INFORMATION` for loopback ICMP requests.
+@derive(Copy, Default, Eq, Show)
+pub struct EchoOptions {
+    pub ttl: u8 = 0u8
+    pub tos: u8 = 0u8
+    pub df: bool = false
+    pub zero_hops: bool = false
+}
+
+/// Completed ICMP echo reply payload and metadata.
+pub struct EchoReply {
+    pub data: Vec<u8>
+    pub ttl: u8
+    pub tos: u8
+    pub elapsed: u32
+}
+
+/// Guest-local IPv4 neighbour overlay entry (exposed for NSI interoperability).
+pub struct GuestNeighbour {
+    pub luid: u64
+    pub ip: [u8; 4]
+    pub physical: Vec<u8>
+    pub permanent: bool
+}
+
+/// Guest-local Proxy ARP `(address, mask)` entry in network-byte-order `u32`.
+@derive(Copy, Default, Eq, Show)
+pub struct ProxyArpEntry {
+    pub address: u32 = 0u32
+    pub mask: u32 = 0u32
+}
+
+// `NsiChangeEvent.kind` discriminants.
+pub const NSI_CHG_COMPARTMENT_TTL: u32 = 1u32
+pub const NSI_CHG_NDIS_INTERFACE: u32 = 2u32
+pub const NSI_CHG_UNICAST: u32 = 3u32
+pub const NSI_CHG_ROUTE: u32 = 4u32
+pub const NSI_CHG_NEIGHBOUR: u32 = 5u32
+pub const NSI_CHG_IP_INTERFACE: u32 = 6u32
+
+// NSI / MIB notification action constants.
+pub const NSI_PARAM_NOTIFICATION: u32 = 0u32
+pub const NSI_ADD_INSTANCE: u32 = 1u32
+pub const NSI_DELETE_INSTANCE: u32 = 2u32
+pub const NSI_INITIAL_NOTIFICATION: u32 = 3u32
+
+// `mib_watch_open` table discriminants.
+pub const MIB_CHANGE_TABLE_INTERFACES: u32 = 1u32
+pub const MIB_CHANGE_TABLE_UNICAST: u32 = 2u32
+pub const MIB_CHANGE_TABLE_ROUTES: u32 = 3u32
+
+// `read_tcp_endpoints` table discriminants.
+pub const TCP_TABLE_LISTEN: u32 = 0u32
+pub const TCP_TABLE_ESTAB: u32 = 1u32
+pub const TCP_TABLE_ALL: u32 = 2u32
+
+// `nsi_request_change` table discriminants.
+pub const NSI_REQ_TABLE_UNICAST_V4: u32 = 10u32
+pub const NSI_REQ_TABLE_FORWARD_V4: u32 = 16u32
+
+/// Change notification emitted after guest-local overlay mutations.
+@derive(Copy, Default, Eq, Show)
+pub struct NsiChangeEvent {
+    pub kind: u32 = 0u32
+    pub ipv6: bool = false
+    pub luid: u64 = 0u64
+    pub addr: [u8; 16] = [0u8; 16]
+    pub prefix_len: u8 = 0u8
+    pub next_hop: [u8; 16] = [0u8; 16]
+    pub value: u32 = 0u32
+    pub notification: u32 = 0u32
+    pub restricted: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// `IphlpapiExtHost` service (default fail-closed `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+pub service IphlpapiExtHost default IphlpapiExtHost.Unavailable {
+    // --- Guest memory, privileges, clock, process identity ---
+    fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn can_write() -> bool
+    fn now_filetime() -> i64
+    fn current_pid() -> u32
+    fn guest_main_module_path() -> Option<str>
+
+    // --- Host interface, route, NetIO, DNS, IGMP, DHCP snapshots ---
+    fn enumerate_interfaces(with_stats: bool) -> Result<Vec<HostInterface>, u32>
+    fn read_ipv4_routes() -> Result<Vec<HostRouteV4>, u32>
+    fn read_netio_unicast(family: u16) -> Result<Vec<NetioUnicast>, u32>
+    fn read_netio_neighbours(family: u16) -> Result<Vec<NetioNeighbour>, u32>
+    fn read_netio_routes(family: u16) -> Result<Vec<NetioRoute>, u32>
+    fn read_netio_interfaces(family: u16) -> Result<Vec<NetioInterface>, u32>
+    fn read_anycast_v6() -> Result<Vec<AnycastEntry>, u32>
+    fn read_dns_servers_v4() -> Result<Vec<[u8; 4]>, u32>
+    fn guest_igmp_groups(addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32>
+    fn dhcp_lease(if_index: u32, renew: bool) -> u32
+
+    // --- MIB statistics & TCP/UDP transport ---
+    fn read_icmp_stats(family: u16) -> Result<IcmpStatsRaw, u32>
+    fn read_ip_stats(family: u16) -> Result<IpStatsRaw, u32>
+    fn read_tcp_stats(family: u16) -> Result<TcpStatsRaw, u32>
+    fn read_udp_stats(family: u16) -> Result<UdpStatsRaw, u32>
+    fn read_tcp_endpoints(table_kind: u32) -> Result<Vec<TransportEndpoint>, u32>
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32>
+    fn tcp_observed_window(key: TcpConnKey, enable: Option<bool>) -> Result<Option<[u8; 16]>, u32>
+    fn tcp_abort_loopback(key: TcpConnKey) -> u32
+
+    // --- ICMP datagram transport (loopback-only contract) ---
+    fn icmp_open(ipv6: bool) -> Result<u64, u32>
+    fn icmp_close(handle: u64) -> u32
+    fn icmp_echo(
+        handle: u64,
+        ipv6: bool,
+        data: [u8],
+        opts: EchoOptions,
+        timeout_ms: u32,
+    ) -> Result<EchoReply, u32>
+    fn icmp_submit_event(
+        handle: u64,
+        ipv6: bool,
+        event_h: u64,
+        data: [u8],
+        opts: EchoOptions,
+        reply_va: u64,
+        timeout_ms: u32,
+    ) -> u32
+    fn icmp_submit_apc(
+        handle: u64,
+        ipv6: bool,
+        apc_va: u64,
+        ctx_va: u64,
+        data: [u8],
+        opts: EchoOptions,
+        reply_va: u64,
+        timeout_ms: u32,
+    ) -> u32
+
+    // --- Events, callbacks & change notifications ---
+    fn event_validate_modify(event_h: u64) -> u32
+    fn event_set(event_h: u64) -> bool
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest_mib_callback(callback_va: u64, context_va: u64, row_va: u64, notification: u32) -> bool
+    fn nsi_request_change(table_id: u32, handle_out_va: u64, overlapped_va: u64) -> u32
+    fn nsi_legacy_route_change(handle_out_va: u64, overlapped_va: u64, subset: bool) -> u32
+    fn nsi_cancel_change(overlapped_va: u64) -> u32
+    fn nsi_notify_change(event: NsiChangeEvent)
+    fn mib_watch_open(table: u32, family: u16, callback_va: u64, context_va: u64) -> Result<u64, u32>
+    fn mib_watch_cancel(handle: u64) -> u32
+
+    // --- Guest allocators & packet-filter log buffer pinning ---
+    fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64
+    fn heap_realloc(heap: u64, flags: u32, ptr: u64, size: u64) -> u64
+    fn heap_free(heap: u64, flags: u32, ptr: u64) -> bool
+    fn local_alloc(flags: u32, size: u64) -> u64
+    fn mib_alloc(size: u64) -> u64
+    fn mib_free(ptr: u64)
+    fn pin_log_buffer(addr: u64, size: u64) -> Option<u64>
+    fn log_buffer_is_writable(token: u64, offset: u64, len: u64) -> bool
+    fn unpin_log_buffer(token: u64)
+}
+
+/// Fail-closed default layer used when no host implementation is provided.
+pub layer IphlpapiExtHost.Unavailable: IphlpapiExtHost {
+    fn probe_guest(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn can_write() -> bool { false }
+    fn now_filetime() -> i64 { 0i64 }
+    fn current_pid() -> u32 { 0u32 }
+    fn guest_main_module_path() -> Option<str> { .None }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<HostInterface>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn read_ipv4_routes() -> Result<Vec<HostRouteV4>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_netio_unicast(_family: u16) -> Result<Vec<NetioUnicast>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_netio_neighbours(_family: u16) -> Result<Vec<NetioNeighbour>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_netio_routes(_family: u16) -> Result<Vec<NetioRoute>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_netio_interfaces(_family: u16) -> Result<Vec<NetioInterface>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_anycast_v6() -> Result<Vec<AnycastEntry>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_dns_servers_v4() -> Result<Vec<[u8; 4]>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn guest_igmp_groups(_addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn dhcp_lease(_if_index: u32, _renew: bool) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn read_icmp_stats(_family: u16) -> Result<IcmpStatsRaw, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_ip_stats(_family: u16) -> Result<IpStatsRaw, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_tcp_stats(_family: u16) -> Result<TcpStatsRaw, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_udp_stats(_family: u16) -> Result<UdpStatsRaw, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn read_tcp_endpoints(_table_kind: u32) -> Result<Vec<TransportEndpoint>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn tcp_observed_window(_key: TcpConnKey, _enable: Option<bool>) -> Result<Option<[u8; 16]>, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn tcp_abort_loopback(_key: TcpConnKey) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn icmp_open(_ipv6: bool) -> Result<u64, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn icmp_close(_handle: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn icmp_echo(
+        _handle: u64, _ipv6: bool, _data: [u8], _opts: EchoOptions, _timeout_ms: u32,
+    ) -> Result<EchoReply, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn icmp_submit_event(
+        _handle: u64, _ipv6: bool, _event_h: u64, _data: [u8],
+        _opts: EchoOptions, _reply_va: u64, _timeout_ms: u32,
+    ) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn icmp_submit_apc(
+        _handle: u64, _ipv6: bool, _apc_va: u64, _ctx_va: u64,
+        _data: [u8], _opts: EchoOptions, _reply_va: u64, _timeout_ms: u32,
+    ) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+
+    fn event_validate_modify(_event_h: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn event_set(_event_h: u64) -> bool { false }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest_mib_callback(
+        _callback_va: u64, _context_va: u64, _row_va: u64, _notification: u32,
+    ) -> bool {
+        false
+    }
+    fn nsi_request_change(_table_id: u32, _handle_out_va: u64, _overlapped_va: u64) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn nsi_legacy_route_change(_handle_out_va: u64, _overlapped_va: u64, _subset: bool) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn nsi_cancel_change(_overlapped_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn nsi_notify_change(_event: NsiChangeEvent) {}
+    fn mib_watch_open(
+        _table: u32, _family: u16, _callback_va: u64, _context_va: u64,
+    ) -> Result<u64, u32> {
+        .Err(ERROR_NOT_SUPPORTED)
+    }
+    fn mib_watch_cancel(_handle: u64) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn heap_alloc(_heap: u64, _flags: u32, _size: u64) -> u64 { 0u64 }
+    fn heap_realloc(_heap: u64, _flags: u32, _ptr: u64, _size: u64) -> u64 { 0u64 }
+    fn heap_free(_heap: u64, _flags: u32, _ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _size: u64) -> u64 { 0u64 }
+    fn mib_alloc(_size: u64) -> u64 { 0u64 }
+    fn mib_free(_ptr: u64) {}
+    fn pin_log_buffer(_addr: u64, _size: u64) -> Option<u64> { .None }
+    fn log_buffer_is_writable(_token: u64, _offset: u64, _len: u64) -> bool { false }
+    fn unpin_log_buffer(_token: u64) {}
+}

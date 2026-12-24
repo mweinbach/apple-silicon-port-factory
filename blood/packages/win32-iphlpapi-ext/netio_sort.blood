@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// RFC 6724 policy, `GetBestRoute2`, `CreateSortedAddressPairs`, and best-interface helper.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/netio.rs`.
+// Layouts and field mapping adapted from Wine 12.0-rc2 `include/netioapi.h`,
+// `include/ws2ipdef.h` and `dlls/iphlpapi/iphlpapi_main.c`.
+// Copyright (C) 2003, 2006 Juan Lang, 2009 Robert Shearman and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// RFC 6724 policy, `GetBestRoute2`, `CreateSortedAddressPairs`, `GetBestInterface`
+// ---------------------------------------------------------------------------
+
+priv fn sockaddr_route_address(a: SockAddrInet) -> SockAddrInet {
+    if a.family == WIN_AF_INET6 {
+        let is_mapped = true
+        for i in 0u64..10u64 {
+            if a.body[4u64 + i] != 0u8 { is_mapped = false }
+        }
+        if is_mapped && a.body[14] == 0xFFu8 && a.body[15] == 0xFFu8 {
+            return sockaddr_v4([a.body[16], a.body[17], a.body[18], a.body[19]])
+        }
+    }
+    a
+}
+
+priv fn sockaddr_mapped_v4(ip: [u8; 4]) -> SockAddrInet {
+    let v6: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFFu8, 0xFFu8, ip[0], ip[1], ip[2], ip[3],
+    ]
+    sockaddr_v6(v6, 0u32)
+}
+
+/// RFC 6724 section 2.1 `(precedence, label)`.
+priv fn sockaddr_policy(a: SockAddrInet) -> (u8, u8) {
+    if a.family == WIN_AF_INET { return (35u8, 4u8) }
+    let ip = sockaddr_v6_bytes(a)
+    if bytes_eq_16(ip, LOCALHOST_V6_BYTES) { return (50u8, 0u8) }
+    if ip[0] == 0x20u8 && ip[1] == 0x02u8 { return (30u8, 2u8) }
+    if ip[0] == 0x20u8 && ip[1] == 0x01u8 && ip[2] == 0u8 && ip[3] == 0u8 { return (5u8, 5u8) }
+    if (ip[0] & 0xFEu8) == 0xFCu8 { return (3u8, 13u8) }
+    let zero12 = true
+    for i in 0u64..12u64 {
+        if ip[i] != 0u8 { zero12 = false }
+    }
+    if zero12 { return (1u8, 3u8) }
+    if ip[0] == 0xFEu8 && (ip[1] & 0xC0u8) == 0xC0u8 { return (1u8, 11u8) }
+    if ip[0] == 0x3Fu8 && ip[1] == 0xFEu8 { return (1u8, 12u8) }
+    (40u8, 1u8)
+}
+
+priv fn sockaddr_scope_class(a: SockAddrInet) -> u8 {
+    if a.family == WIN_AF_INET {
+        let ip = sockaddr_v4_bytes(a)
+        if ip[0] == 127u8 || (ip[0] == 169u8 && ip[1] == 254u8) { 2u8 } else { 14u8 }
+    } else {
+        let ip = sockaddr_v6_bytes(a)
+        if ip[0] == 0xFFu8 {
+            ip[1] & 0x0Fu8
+        } else if sockaddr_link_local(a) || bytes_eq_16(ip, LOCALHOST_V6_BYTES) {
+            2u8
+        } else if ip[0] == 0xFEu8 && (ip[1] & 0xC0u8) == 0xC0u8 {
+            5u8
+        } else {
+            14u8
+        }
+    }
+}
+
+priv fn unicast_matching_bits(row: NetioUnicast, dst: SockAddrInet) -> u8 {
+    let c = sockaddr_common_bits(row.address, dst)
+    if c < row.prefix_length { c } else { row.prefix_length }
+}
+
+priv fn bool_u8(b: bool) -> u8 { if b { 1u8 } else { 0u8 } }
+
+/// Select `(route_index, unicast_index)` from snapshots (RFC 6724 section 5).
+priv fn select_source_idx(
+    rows: [NetioRoute],
+    addresses: [NetioUnicast],
+    luid: u64,
+    in_index: u32,
+    has_src: bool,
+    src: SockAddrInet,
+    dst: SockAddrInet,
+) -> Result<(u64, u64), u32> {
+    let index = in_index
+    if luid != 0u64 {
+        let found = for i in 0u64..addresses.len() {
+            if addresses[i].luid == luid {
+                index = addresses[i].index
+                break true
+            }
+        } else { false }
+        if !found { return .Err(ERROR_NOT_FOUND) }
+    } else if index != 0u32 {
+        let found = for i in 0u64..addresses.len() {
+            if addresses[i].index == index { break true }
+        } else { false }
+        if !found { return .Err(ERROR_FILE_NOT_FOUND) }
+    }
+    let d_scope = sockaddr_scope(dst)
+    if d_scope != 0u32 {
+        if index != 0u32 && index != d_scope { return .Err(ERROR_INVALID_PARAMETER) }
+        index = d_scope
+    }
+    if has_src {
+        let s_scope = sockaddr_scope(src)
+        let found = for i in 0u64..addresses.len() {
+            let a = addresses[i]
+            if (index == 0u32 || index == a.index)
+                && (s_scope == 0u32 || s_scope == a.index)
+                && sockaddr_ip_eq(a.address, src)
+            {
+                index = a.index
+                break true
+            }
+        } else { false }
+        if !found { return .Err(ERROR_NOT_FOUND) }
+    }
+    let best_r_ok = false
+    let best_r_idx: u64 = 0u64
+    let best_r_plen: u8 = 0u8
+    let best_r_metric: u32 = 0u32
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if (index != 0u32 && index != r.index) || dst.family != r.prefix.family { continue }
+        if sockaddr_common_bits(dst, r.prefix) < r.prefix_length { continue }
+        if !best_r_ok || r.prefix_length > best_r_plen || (r.prefix_length == best_r_plen && r.metric < best_r_metric) {
+            best_r_ok = true
+            best_r_idx = i
+            best_r_plen = r.prefix_length
+            best_r_metric = r.metric
+        }
+    }
+    if !best_r_ok { return .Err(ERROR_NETWORK_UNREACHABLE) }
+    let route = rows[best_r_idx]
+    if dst.family == WIN_AF_INET6 && index == 0u32
+        && (sockaddr_link_local(dst) || (dst.body[4] == 0xFEu8 && sockaddr_scope_class(dst) == 5u8))
+    {
+        if route.prefix_length < 10u8 { return .Err(ERROR_NETWORK_UNREACHABLE) }
+        for i in 0u64..rows.len() {
+            let o = rows[i]
+            if o.index != route.index
+                && o.metric == route.metric
+                && o.prefix_length == route.prefix_length
+                && o.prefix.family == dst.family
+                && sockaddr_common_bits(dst, o.prefix) >= o.prefix_length
+            {
+                return .Err(ERROR_NETWORK_UNREACHABLE)
+            }
+        }
+    }
+    let is_lo = if dst.family == WIN_AF_INET {
+        sockaddr_v4_bytes(dst)[0] == 127u8
+    } else {
+        bytes_eq_16(sockaddr_v6_bytes(dst), LOCALHOST_V6_BYTES)
+    }
+    if is_lo && route.loopback == 0u8 { return .Err(ERROR_INVALID_PARAMETER) }
+    let dst_ll = sockaddr_link_local(dst)
+    let dst_sc = sockaddr_scope_class(dst)
+    let (_, dst_lbl) = sockaddr_policy(dst)
+    let best_s_ok = false
+    let best_s_idx: u64 = 0u64
+    let best_k0: u8 = 0u8
+    let best_k1: u8 = 0u8
+    let best_k2: u8 = 0u8
+    let best_k3: u8 = 0u8
+    let best_k4: u8 = 0u8
+    for i in 0u64..addresses.len() {
+        let a = addresses[i]
+        if a.index != route.index
+            || a.address.family != dst.family
+            || a.skip_source != 0u8
+            || sockaddr_unspecified(a.address)
+            || a.dad_state == 1u32
+            || a.dad_state == 2u32
+        {
+            continue
+        }
+        if has_src {
+            if !sockaddr_ip_eq(a.address, src) { continue }
+        } else if dst_ll != sockaddr_link_local(a.address) {
+            continue
+        }
+        let (_, a_lbl) = sockaddr_policy(a.address)
+        let k0 = bool_u8(!sockaddr_ip_eq(a.address, dst))
+        let k1 = bool_u8(sockaddr_scope_class(a.address) != dst_sc)
+        let k2 = bool_u8(a.dad_state == 3u32)
+        let k3 = bool_u8(a_lbl != dst_lbl)
+        let k4 = 255u8 - unicast_matching_bits(a, dst)
+        let better = if !best_s_ok {
+            true
+        } else if k0 != best_k0 {
+            k0 < best_k0
+        } else if k1 != best_k1 {
+            k1 < best_k1
+        } else if k2 != best_k2 {
+            k2 < best_k2
+        } else if k3 != best_k3 {
+            k3 < best_k3
+        } else {
+            k4 < best_k4
+        }
+        if better {
+            best_s_ok = true
+            best_s_idx = i
+            best_k0 = k0
+            best_k1 = k1
+            best_k2 = k2
+            best_k3 = k3
+            best_k4 = k4
+        }
+    }
+    if !best_s_ok { return .Err(ERROR_NOT_FOUND) }
+    .Ok((best_r_idx, best_s_idx))
+}
+
+priv fn matching_netio_route(
+    st: IphlpapiExtState,
+    luid: u64,
+    index: u32,
+    has_src: bool,
+    src: SockAddrInet,
+    dst: SockAddrInet,
+) -> Result<(NetioRoute, SockAddrInet), u32> needs { IphlpapiExtHost } {
+    if (sockaddr_scope(dst) != 0u32 && !sockaddr_link_local(dst))
+        || (has_src && sockaddr_scope(src) != 0u32 && !sockaddr_link_local(src))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let addresses = match netio_unicast(st, dst.family) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(e)
+    }
+    let rows = match netio_routes(st, dst.family) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let (ri, si) = match select_source_idx(rows.view_of(), addresses.view_of(), luid, index, has_src, src, dst) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    .Ok((rows[ri].clone_row(), addresses[si].address))
+}
+
+/// Shared best-interface selection for `GetBestInterfaceFromStack`.
+pub fn netio_best_interface_v4(
+    st: IphlpapiExtState,
+    dest_ne: u32,
+) -> Result<u32, u32> needs { IphlpapiExtHost } {
+    match matching_netio_route(st, 0u64, 0u32, false, SockAddrInet.default(), sockaddr_v4(ne_u32_to_ipv4(dest_ne))) {
+        .Ok((route, _)) => .Ok(route.index)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn get_best_route2(
+    st: IphlpapiExtState,
+    luid_va: u64,
+    index: u32,
+    source_va: u64,
+    dest_va: u64,
+    options: u32,
+    out_route_va: u64,
+    out_address_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if dest_va == 0u64 || out_route_va == 0u64 || out_address_va == 0u64 || options != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let dst_res = guest_rd_sockaddr_checked(dest_va)
+    let has_src_res = false
+    let src_res: Result<SockAddrInet, u32> = .Ok(SockAddrInet.default())
+    if source_va != 0u64 {
+        let sf = guest_rd_u16(source_va) ?? 0u16
+        let df = guest_rd_u16(dest_va) ?? 0u16
+        if sf == df {
+            has_src_res = true
+            src_res = guest_rd_sockaddr_checked(source_va)
+        }
+    }
+    let luid: u64 = if luid_va == 0u64 { 0u64 } else { guest_rd_u64(luid_va) ?? 0u64 }
+    let _ = guest_zero(out_route_va, NETIO_ROUTE_SIZE)
+    let _ = guest_zero(out_address_va, NETIO_ADDR_SIZE)
+    let dst = match dst_res {
+        .Ok(d) => d
+        .Err(e) => return e
+    }
+    let has_src = false
+    let src = SockAddrInet.default()
+    if has_src_res {
+        match src_res {
+            .Ok(s) => {
+                if !sockaddr_unspecified(s) {
+                    has_src = true
+                    src = s
+                }
+            }
+            .Err(e) => return e
+        }
+    }
+    let (route, chosen) = match matching_netio_route(st, luid, index, has_src, src, dst) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    let rbuf: [u8; 104] = [0u8; 104]
+    encode_route_row(mut rbuf, 0u64, route)
+    let abuf: [u8; 28] = [0u8; 28]
+    encode_sockaddr(mut abuf, 0u64, chosen)
+    let _ = guest_wr_bytes(out_route_va, rbuf)
+    let _ = guest_wr_bytes(out_address_va, abuf)
+    ERROR_SUCCESS
+}
+
+@derive(Default, Eq)
+priv struct DestCandidate {
+    orig_index: u64 = 0u64
+    dest: SockAddrInet = SockAddrInet {}
+    source: SockAddrInet = SockAddrInet {}
+    ranked: bool = false
+    rank_key: u64 = 0u64
+}
+
+priv fn pack_dest_rank(
+    matching_scope: bool,
+    preferred: bool,
+    matching_label: bool,
+    precedence: u8,
+    scope_class: u8,
+    matching_bits: u8,
+) -> u64 {
+    (bool_u8(matching_scope).to_u64() << 32u64)
+        | (bool_u8(preferred).to_u64() << 31u64)
+        | (bool_u8(matching_label).to_u64() << 30u64)
+        | (precedence.to_u64() << 16u64)
+        | ((255u8 - scope_class).to_u64() << 8u64)
+        | matching_bits.to_u64()
+}
+
+pub fn create_sorted_address_pairs(
+    mut st: IphlpapiExtState,
+    sources_va: u64,
+    source_count: u32,
+    dests_va: u64,
+    dest_count: u32,
+    options: u32,
+    pairs_out_va: u64,
+    pair_count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if sources_va != 0u64
+        || source_count != 0u32
+        || dests_va == 0u64
+        || dest_count > 500u32
+        || options != 0u32
+        || pairs_out_va == 0u64
+        || pair_count_va == 0u64
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let count = dest_count.to_u64()
+    let cands: Vec<DestCandidate> = []
+    for i in 0u64..count {
+        let raw: [u8; 28] = [0u8; 28]
+        if !guest_rd_bytes_into(dests_va + i * NETIO_ADDR_SIZE, mut raw) {
+            return ERROR_INVALID_PARAMETER
+        }
+        let d = decode_sockaddr_raw(raw, 0u64)
+        if d.family != WIN_AF_INET6 { return ERROR_INVALID_PARAMETER }
+        cands.push(DestCandidate {
+            orig_index: i
+            dest: d
+            source: sockaddr_v6([0u8; 16], 0u32)
+            ranked: false
+            rank_key: 0u64
+        })
+    }
+    if count > 0u64 {
+        let first_fam = sockaddr_route_address(cands[0].dest).family
+        let fam = first_fam
+        for i in 1u64..count {
+            if sockaddr_route_address(cands[i].dest).family != first_fam {
+                fam = WIN_AF_UNSPEC
+                break
+            }
+        }
+        let routes = match netio_routes(st, fam) {
+            .Ok(r) => move r
+            .Err(e) => return e
+        }
+        let addrs = match netio_unicast(st, fam) {
+            .Ok(a) => move a
+            .Err(e) => return e
+        }
+        for i in 0u64..count {
+            let dst = sockaddr_route_address(cands[i].dest)
+            if sockaddr_unspecified(dst) { continue }
+            if select_source_idx(routes.view_of(), addrs.view_of(), 0u64, 0u32, false, SockAddrInet.default(), dst) is .Ok((_, si)) {
+                let row = addrs[si]
+                let (prec, lbl) = sockaddr_policy(dst)
+                let (_, s_lbl) = sockaddr_policy(row.address)
+                cands[i].ranked = true
+                cands[i].rank_key = pack_dest_rank(
+                    sockaddr_scope_class(row.address) == sockaddr_scope_class(dst),
+                    row.dad_state != 3u32,
+                    s_lbl == lbl,
+                    prec,
+                    sockaddr_scope_class(dst),
+                    unicast_matching_bits(row, dst),
+                )
+                cands[i].source = if row.address.family == WIN_AF_INET {
+                    sockaddr_mapped_v4(sockaddr_v4_bytes(row.address))
+                } else {
+                    row.address
+                }
+            }
+        }
+        // Sort by `(ranked desc, rank_key desc, orig_index asc)`.
+        let i: u64 = 1u64
+        while i < count {
+            let j = i
+            while j > 0u64 {
+                let a = cands[j - 1u64]
+                let b = cands[j]
+                let swap = if a.ranked != b.ranked {
+                    !a.ranked && b.ranked
+                } else if a.rank_key != b.rank_key {
+                    a.rank_key < b.rank_key
+                } else {
+                    a.orig_index > b.orig_index
+                }
+                if !swap { break }
+                let tmp = std.mem.replace(mut cands[j], DestCandidate.default())
+                let prev = std.mem.replace(mut cands[j - 1u64], move tmp)
+                cands[j] = move prev
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let bytes = count * (16u64 + 2u64 * NETIO_ADDR_SIZE)
+    let alloc_sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let (list_va, from_host) = alloc_mib_block(mut st, alloc_sz)
+    if list_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let buf = Vec.zeroed_u8(alloc_sz)
+    let records_off = count * 16u64
+    for i in 0u64..count {
+        let c = cands[i]
+        let src_off = records_off + i * (2u64 * NETIO_ADDR_SIZE)
+        let dst_off = src_off + NETIO_ADDR_SIZE
+        encode_sockaddr(mut buf.view_of_mut(), src_off, c.source)
+        encode_sockaddr(mut buf.view_of_mut(), dst_off, c.dest)
+        put_u64_le(mut buf.view_of_mut(), i * 16u64, list_va + src_off)
+        put_u64_le(mut buf.view_of_mut(), i * 16u64 + 8u64, list_va + dst_off)
+    }
+    if !guest_wr_bytes(list_va, buf.view_of()) {
+        rollback_mib_block(mut st, list_va, from_host)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_wr_u64(pairs_out_va, list_va)
+    let _ = guest_wr_u32(pair_count_va, dest_count)
+    ERROR_SUCCESS
+}

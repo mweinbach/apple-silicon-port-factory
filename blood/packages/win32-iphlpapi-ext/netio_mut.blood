@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NetIO guest-local mutation exports (`Create/Set/DeleteIpForwardEntry2`,
+// `Create/Set/DeleteIpNetEntry2`, `FlushIpNetTable2`, `SetIpInterfaceEntry`,
+// `Create/Set/DeleteUnicastIpAddressEntry`).
+// Ported from `crates/win32-rt/src/misc/iphlpapi/netio.rs`.
+// Layouts adapted from Wine 12.0-rc2 `include/netioapi.h` and `include/ws2ipdef.h`.
+// Copyright (C) 2003, 2006 Juan Lang, 2009 Robert Shearman and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+pub fn resolve_netio_interface(
+    st: IphlpapiExtState,
+    luid: u64,
+    index: u32,
+) -> Result<HostInterface, u32> needs { IphlpapiExtHost } {
+    if luid == 0u64 && index == 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return .Err(e)
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        let matched = if luid != 0u64 { ifaces[i].luid() == luid } else { ifaces[i].index == index }
+        if matched {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found else { return .Err(ERROR_NOT_FOUND) }
+    if luid != 0u64 && index != 0u32 && ifaces[fi].index != index {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(clone_host_interface(ifaces[fi]))
+}
+
+priv fn valid_unicast_addr(a: SockAddrInet) -> bool {
+    if a.family == WIN_AF_INET {
+        let ip = sockaddr_v4_bytes(a)
+        ip[0] != 0u8 && ip[0] < 224u8
+    } else if a.family == WIN_AF_INET6 {
+        let ip = sockaddr_v6_bytes(a)
+        !bytes_zero_16(ip) && ip[0] != 0xFFu8
+    } else {
+        false
+    }
+}
+
+priv fn validate_route_prefix_and_hop(r: NetioRoute) -> u32 {
+    if (r.prefix.family != WIN_AF_INET && r.prefix.family != WIN_AF_INET6)
+        || r.prefix.family != r.next_hop.family
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if r.prefix.family == WIN_AF_INET {
+        if r.prefix_length > 32u8 { return ERROR_INVALID_PARAMETER }
+        let pref = sockaddr_v4_bytes(r.prefix)
+        let hop = sockaddr_v4_bytes(r.next_hop)
+        let mask = prefix_mask_v4_be(r.prefix_length.to_u32())
+        if (ipv4_to_be_u32(pref) & (mask ^ 0xFFFF_FFFFu32)) != 0u32 || pref[0] >= 224u8 || hop[0] >= 224u8 {
+            return ERROR_INVALID_PARAMETER
+        }
+    } else {
+        if r.prefix_length > 128u8 { return ERROR_INVALID_PARAMETER }
+        let pref = sockaddr_v6_bytes(r.prefix)
+        let hop = sockaddr_v6_bytes(r.next_hop)
+        if ipv6_has_host_bits(pref, r.prefix_length) || pref[0] == 0xFFu8 || hop[0] == 0xFFu8 {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn mutate_route2(
+    mut st: IphlpapiExtState,
+    ptr_va: u64,
+    op: TableOp,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(ptr_va, NETIO_ROUTE_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 104] = [0u8; 104]
+    if !guest_rd_bytes_into(ptr_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let input = decode_route_row(raw, 0u64)
+    let vr = validate_route_prefix_and_hop(input)
+    if vr != ERROR_SUCCESS { return vr }
+    let delete = op == .Delete
+    let site_plen: u8 = if delete || input.site_prefix_length == 0xFFu8 {
+        0u8
+    } else if (input.prefix.family == WIN_AF_INET && input.site_prefix_length != 0u8)
+        || input.site_prefix_length > 128u8
+    {
+        return ERROR_INVALID_PARAMETER
+    } else {
+        input.site_prefix_length
+    }
+    let iface = match resolve_netio_interface(st, input.luid, input.index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let metric = if input.metric == 0xFFFF_FFFFu32 { 0u32 } else { input.metric }
+    let proto = if input.protocol == 0u32 || input.protocol == 0xFFFF_FFFFu32 {
+        MIB_IPROUTE_PROTO_NETMGMT
+    } else {
+        input.protocol
+    }
+    let meta = RouteMeta {
+        site_prefix_length: site_plen
+        valid: input.valid
+        preferred: input.preferred
+        metric
+        protocol: proto
+        loopback: if input.loopback != 0u8 { 1u8 } else { 0u8 }
+        autoconfigure: if input.autoconfigure != 0u8 { 1u8 } else { 0u8 }
+        publish: if input.publish != 0u8 { 1u8 } else { 0u8 }
+        immortal: if input.immortal != 0u8 { 1u8 } else { 0u8 }
+        origin: if input.origin == 0u32 { 1u32 } else { input.origin }
+    }
+    if input.prefix.family == WIN_AF_INET {
+        let pref = sockaddr_v4_bytes(input.prefix)
+        let hop = sockaddr_v4_bytes(input.next_hop)
+        let key = RouteKeyV4 { luid: iface.luid(), prefix: pref, prefix_len: input.prefix_length, next_hop: hop }
+        let eff_metric = if op == .Update && input.metric == 0xFFFF_FFFFu32 {
+            match st.netio.route_meta_v4.get_cloned(key) {
+                .Some(m) => m.metric
+                .None => 0u32
+            }
+        } else {
+            metric
+        }
+        let hr = HostRouteV4 {
+            prefix: pref, prefix_len: input.prefix_length, next_hop: hop
+            if_index: iface.index, luid: iface.luid()
+            is_gateway: !bytes_zero_4(hop), is_loopback: iface.is_loopback()
+            metric: eff_metric
+        }
+        st.admin.nested_depth += 1u32
+        let outcome = apply_guest_route_raw(mut st, hr, op)
+        let notif = match outcome {
+            .Ok(n) => {
+                if delete {
+                    let _ = st.netio.route_meta_v4.remove(key)
+                } else {
+                    meta.metric = eff_metric
+                    st.netio.route_meta_v4.insert(key, meta)
+                }
+                n
+            }
+            .Err(code) => {
+                st.admin.nested_depth -= 1u32
+                return code
+            }
+        }
+        st.admin.nested_depth -= 1u32
+        let ev: [(RouteKeyV4, u32); 1] = [(key, notif)]
+        emit_ipv4_route_events(st, ev, false)
+        return ERROR_SUCCESS
+    }
+    let pref = sockaddr_v6_bytes(input.prefix)
+    let hop = sockaddr_v6_bytes(input.next_hop)
+    let key6 = RouteKeyV6 { luid: iface.luid(), prefix: pref, prefix_len: input.prefix_length, next_hop: hop }
+    let stored = NetioRoute {
+        luid: iface.luid(), index: iface.index
+        prefix: sockaddr_v6(pref, 0u32), prefix_length: input.prefix_length
+        next_hop: sockaddr_v6(hop, 0u32), site_prefix_length: meta.site_prefix_length
+        valid: meta.valid, preferred: meta.preferred
+        metric, protocol: meta.protocol
+        loopback: meta.loopback, autoconfigure: meta.autoconfigure
+        publish: meta.publish, immortal: meta.immortal
+        age: 0u32, origin: meta.origin
+    }
+    let notif: u32 = match op {
+        .Create => {
+            if st.netio.routes_v6.contains(key6) { return ERROR_OBJECT_ALREADY_EXISTS }
+            st.netio.routes_v6.insert(key6, move stored)
+            NSI_ADD_INSTANCE
+        }
+        .Update => {
+            match st.netio.routes_v6.remove(key6) {
+                .Some(prev) => {
+                    if input.metric == 0xFFFF_FFFFu32 { stored.metric = prev.metric }
+                    st.netio.routes_v6.insert(key6, move stored)
+                    NSI_PARAM_NOTIFICATION
+                }
+                .None => return ERROR_NOT_FOUND
+            }
+        }
+        .Delete => {
+            if st.netio.routes_v6.remove(key6).is_none() { return ERROR_NOT_FOUND }
+            NSI_DELETE_INSTANCE
+        }
+        .CreateOrSet => return ERROR_INVALID_PARAMETER
+    }
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_ROUTE, ipv6: true, luid: iface.luid()
+        addr: pref, prefix_len: input.prefix_length, next_hop: hop
+        value: 0u32, notification: notif, restricted: false
+    })
+    ERROR_SUCCESS
+}
+
+pub fn create_ip_forward_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_route2(mut st, row_va, .Create)
+}
+pub fn set_ip_forward_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_route2(mut st, row_va, .Update)
+}
+pub fn delete_ip_forward_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_route2(mut st, row_va, .Delete)
+}
+
+priv fn mutate_neighbour2(
+    mut st: IphlpapiExtState,
+    ptr_va: u64,
+    op: TableOp,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(ptr_va, NETIO_NEIGHBOUR_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 88] = [0u8; 88]
+    if !guest_rd_bytes_into(ptr_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let input = decode_neighbour_row(raw, 0u64)
+    if !valid_unicast_addr(input.address) { return ERROR_INVALID_PARAMETER }
+    let delete = op == .Delete
+    if !delete && (input.physical_len.to_u64() > IF_MAX_PHYS_ADDRESS_LENGTH || (op == .Update && input.state > NLNS_PERMANENT)) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let iface = match resolve_netio_interface(st, input.luid, input.index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let plen = input.physical_len.to_u64()
+    let state_val = if op == .Create || input.state == 0u32 { NLNS_PERMANENT } else { input.state }
+    let flags = input.flags & 0x03u8
+    if input.address.family == WIN_AF_INET {
+        let ip = sockaddr_v4_bytes(input.address)
+        let phys: Vec<u8> = []
+        if !delete {
+            for i in 0u64..plen { phys.push(input.physical[i]) }
+        }
+        let item = GuestNeighbour {
+            luid: iface.luid(), ip, physical: move phys, permanent: state_val == NLNS_PERMANENT
+        }
+        st.admin.nested_depth += 1u32
+        let notif = match apply_guest_neighbour_raw(mut st, move item, op) {
+            .Ok(n) => {
+                let mk = LuidV4Key { luid: iface.luid(), addr: ip }
+                if delete {
+                    let _ = st.netio.neighbour_meta_v4.remove(mk)
+                } else {
+                    st.netio.neighbour_meta_v4.insert(mk, NeighbourMeta { flags, state: state_val })
+                }
+                n
+            }
+            .Err(code) => {
+                st.admin.nested_depth -= 1u32
+                return code
+            }
+        }
+        st.admin.nested_depth -= 1u32
+        emit_ipv4_neighbour_event(st, iface.luid(), ip, notif)
+        return ERROR_SUCCESS
+    }
+    let ip6 = sockaddr_v6_bytes(input.address)
+    let phys6: [u8; 32] = [0u8; 32]
+    if !delete {
+        for i in 0u64..plen { phys6[i] = input.physical[i] }
+    }
+    let stored = NetioNeighbour {
+        address: sockaddr_v6(ip6, 0u32), index: iface.index, luid: iface.luid()
+        physical: phys6, physical_len: input.physical_len
+        state: state_val, flags, time: input.time
+    }
+    let key6 = LuidV6Key { luid: iface.luid(), addr: ip6 }
+    let notif: u32 = match op {
+        .Create => {
+            if st.netio.neighbours_v6.contains(key6) { return ERROR_OBJECT_ALREADY_EXISTS }
+            st.netio.neighbours_v6.insert(key6, move stored)
+            NSI_ADD_INSTANCE
+        }
+        .Update => {
+            if !st.netio.neighbours_v6.contains(key6) { return ERROR_NOT_FOUND }
+            st.netio.neighbours_v6.insert(key6, move stored)
+            NSI_PARAM_NOTIFICATION
+        }
+        .Delete => {
+            if st.netio.neighbours_v6.remove(key6).is_none() { return ERROR_NOT_FOUND }
+            NSI_DELETE_INSTANCE
+        }
+        .CreateOrSet => return ERROR_INVALID_PARAMETER
+    }
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_NEIGHBOUR, ipv6: true, luid: iface.luid()
+        addr: ip6, prefix_len: 0u8, next_hop: [0u8; 16]
+        value: 0u32, notification: notif, restricted: false
+    })
+    ERROR_SUCCESS
+}
+
+pub fn create_ip_net_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_neighbour2(mut st, row_va, .Create)
+}
+pub fn set_ip_net_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_neighbour2(mut st, row_va, .Update)
+}
+pub fn delete_ip_net_entry2(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_neighbour2(mut st, row_va, .Delete)
+}
+
+pub fn flush_ip_net_table2(
+    mut st: IphlpapiExtState,
+    family: u16,
+    index: u32,
+) -> u32 needs { IphlpapiExtHost } {
+    if check_netio_family(family) != ERROR_SUCCESS { return ERROR_INVALID_PARAMETER }
+    let target_luid: Option<u64> = if index == 0u32 {
+        .None
+    } else {
+        match resolve_netio_interface(st, 0u64, index) {
+            .Ok(i) => .Some(i.luid())
+            .Err(e) => return e
+        }
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    st.admin.nested_depth += 1u32
+    let removed_v4: Vec<LuidV4Key> = []
+    if family != WIN_AF_INET6 {
+        removed_v4 = flush_guest_neighbours_raw(mut st, target_luid)
+        let mkeys: Vec<LuidV4Key> = []
+        let mv = st.netio.neighbour_meta_v4.keys_view()
+        for i in 0u64..mv.len() { mkeys.push(mv[i]) }
+        for i in 0u64..mkeys.len() {
+            let k = mkeys[i]
+            if st.netio.neighbour_meta_v4.get_cloned(k) is .Some(meta) {
+                let other = match target_luid {
+                    .Some(t) => k.luid != t
+                    .None => false
+                }
+                if meta.state != NLNS_PERMANENT && !other {
+                    let _ = st.netio.neighbour_meta_v4.remove(k)
+                }
+            }
+        }
+    }
+    let removed_v6: Vec<LuidV6Key> = []
+    if family != WIN_AF_INET {
+        let keys6: Vec<LuidV6Key> = []
+        let kv = st.netio.neighbours_v6.keys_view()
+        for i in 0u64..kv.len() { keys6.push(kv[i]) }
+        for i in 0u64..keys6.len() {
+            let k = keys6[i]
+            if st.netio.neighbours_v6.get_view(k) is .Some(n) {
+                let other = match target_luid {
+                    .Some(t) => n.luid != t
+                    .None => false
+                }
+                if n.state != NLNS_PERMANENT && !other {
+                    let _ = st.netio.neighbours_v6.remove(k)
+                    removed_v6.push(k)
+                }
+            }
+        }
+    }
+    st.admin.nested_depth -= 1u32
+    for i in 0u64..removed_v4.len() {
+        emit_ipv4_neighbour_event(st, removed_v4[i].luid, removed_v4[i].addr, NSI_DELETE_INSTANCE)
+    }
+    for i in 0u64..removed_v6.len() {
+        emit_nsi_change(st, NsiChangeEvent {
+            kind: NSI_CHG_NEIGHBOUR, ipv6: true, luid: removed_v6[i].luid
+            addr: removed_v6[i].addr, prefix_len: 0u8, next_hop: [0u8; 16]
+            value: 0u32, notification: NSI_DELETE_INSTANCE, restricted: false
+        })
+    }
+    ERROR_SUCCESS
+}
+
+pub fn set_ip_interface_entry(
+    mut st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(row_va, NETIO_INTERFACE_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw = Vec.zeroed_u8(NETIO_INTERFACE_SIZE)
+    if !guest_rd_bytes_into(row_va, mut raw.view_of_mut()) { return ERROR_INVALID_PARAMETER }
+    let input = decode_interface_row(raw.view_of(), 0u64)
+    if input.family != WIN_AF_INET && input.family != WIN_AF_INET6 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if input.family == WIN_AF_INET && input.site_prefix_length != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if input.family == WIN_AF_INET6 && input.site_prefix_length != 0xFFFF_FFFFu32 && input.site_prefix_length > 128u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if input.mtu != 0u32 && input.mtu != 0xFFFF_FFFFu32 {
+        let min_mtu: u32 = if input.family == WIN_AF_INET { 68u32 } else { 1280u32 }
+        if input.mtu < min_mtu || input.mtu > 65536u32 { return ERROR_INVALID_PARAMETER }
+    }
+    let iface = match resolve_netio_interface(st, input.luid, input.index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    if input.forwarding == 1u8 { return ERROR_NOT_SUPPORTED }
+    let rows = match netio_interfaces(st, input.family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..rows.len() {
+        if rows[i].luid == iface.luid() {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return ERROR_NOT_FOUND }
+    let u = rows[fi].clone_row()
+    if input.mtu != 0u32 && input.mtu != 0xFFFF_FFFFu32 { u.mtu = input.mtu }
+    if input.auto_metric <= 1u8 { u.auto_metric = input.auto_metric }
+    if input.metric != 0xFFFF_FFFFu32 && (u.auto_metric == 0u8 || input.metric != 0u32) { u.metric = input.metric }
+    if input.family == WIN_AF_INET6 && input.site_prefix_length != 0xFFFF_FFFFu32 { u.site_prefix_length = input.site_prefix_length }
+    if input.min_advertisement != 0xFFFF_FFFFu32 { u.min_advertisement = input.min_advertisement }
+    if input.max_advertisement != 0xFFFF_FFFFu32 { u.max_advertisement = input.max_advertisement }
+    if input.discovery != 0xFFFF_FFFFu32 { u.discovery = input.discovery }
+    if input.dad_transmits != 0xFFFF_FFFFu32 { u.dad_transmits = input.dad_transmits }
+    if input.base_reachable != 0xFFFF_FFFFu32 { u.base_reachable = input.base_reachable }
+    if input.retransmit != 0xFFFF_FFFFu32 { u.retransmit = input.retransmit }
+    if input.path_mtu_timeout != 0xFFFF_FFFFu32 { u.path_mtu_timeout = input.path_mtu_timeout }
+    if input.link_local != 0xFFFF_FFFFu32 { u.link_local = input.link_local }
+    if input.link_timeout != 0xFFFF_FFFFu32 { u.link_timeout = input.link_timeout }
+    if input.advertising <= 1u8 { u.advertising = input.advertising }
+    if input.forwarding <= 1u8 { u.forwarding = input.forwarding }
+    if input.weak_host_send <= 1u8 { u.weak_host_send = input.weak_host_send }
+    if input.weak_host_receive <= 1u8 { u.weak_host_receive = input.weak_host_receive }
+    if input.neighbor_detection <= 1u8 { u.neighbor_detection = input.neighbor_detection }
+    if input.managed <= 1u8 { u.managed = input.managed }
+    if input.stateful <= 1u8 { u.stateful = input.stateful }
+    if input.advertise_default <= 1u8 { u.advertise_default = input.advertise_default }
+    if input.disable_default <= 1u8 { u.disable_default = input.disable_default }
+    st.netio.interfaces.insert(FamLuidKey { family: input.family, luid: iface.luid() }, move u)
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_IP_INTERFACE, ipv6: input.family == WIN_AF_INET6, luid: iface.luid()
+        addr: [0u8; 16], prefix_len: 0u8, next_hop: [0u8; 16]
+        value: 0u32, notification: NSI_PARAM_NOTIFICATION, restricted: false
+    })
+    ERROR_SUCCESS
+}
+
+priv fn mutate_unicast_entry(
+    mut st: IphlpapiExtState,
+    ptr_va: u64,
+    op: TableOp,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(ptr_va, NETIO_UNICAST_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 80] = [0u8; 80]
+    if !guest_rd_bytes_into(ptr_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let input = decode_unicast_row(raw, 0u64)
+    if !valid_unicast_addr(input.address) { return ERROR_INVALID_PARAMETER }
+    let delete = op == .Delete
+    let max_pref: u8 = if input.address.family == WIN_AF_INET { 32u8 } else { 128u8 }
+    if !delete && input.prefix_length != 0xFFu8 && (input.prefix_length < 1u8 || input.prefix_length > max_pref) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let iface = match resolve_netio_interface(st, input.luid, input.index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if input.address.family == WIN_AF_INET {
+        let ip = sockaddr_v4_bytes(input.address)
+        if iface.is_loopback() != (ip[0] == 127u8) { return ERROR_INVALID_PARAMETER }
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let key16 = sockaddr_key_16(input.address)
+    let meta_key = FamLuidAddr16Key { family: input.address.family, luid: iface.luid(), addr: key16 }
+    let is_v6 = input.address.family == WIN_AF_INET6
+    match op {
+        .Create => {
+            let plen = if input.prefix_length == 0xFFu8 { max_pref } else { input.prefix_length }
+            st.admin.nested_depth += 1u32
+            let status: u32 = if !is_v6 {
+                let ip = sockaddr_v4_bytes(input.address)
+                let dup = for i in 0u64..iface.ipv4.len() {
+                    if bytes_eq_4(iface.ipv4[i].addr, ip) { break true }
+                } else { false }
+                if dup {
+                    ERROR_OBJECT_ALREADY_EXISTS
+                } else {
+                    let mask = be_u32_to_ipv4(prefix_mask_v4_be(plen.to_u32()))
+                    create_guest_unicast_v4(mut st, iface.luid(), HostIpv4 { addr: ip, mask, prefix_len: plen })
+                }
+            } else {
+                let ip = sockaddr_v6_bytes(input.address)
+                let dup = for i in 0u64..iface.ipv6.len() {
+                    if bytes_eq_16(iface.ipv6[i].addr, ip) { break true }
+                } else { false }
+                if dup {
+                    ERROR_OBJECT_ALREADY_EXISTS
+                } else {
+                    let scope: u32 = if ip[0] == 0xFEu8 && (ip[1] & 0xC0u8) == 0x80u8 { iface.index } else { 0u32 }
+                    create_guest_unicast_v6(mut st, iface.luid(), HostIpv6 {
+                        addr: ip, scope_id: scope, prefix_len: plen, contiguous_mask: true
+                    })
+                }
+            }
+            if status == ERROR_SUCCESS {
+                st.netio.unicast_meta.insert(meta_key, UnicastMeta {
+                    prefix_origin: if input.prefix_origin == 16u32 { 1u32 } else { input.prefix_origin }
+                    suffix_origin: if input.suffix_origin == 16u32 { 1u32 } else { input.suffix_origin }
+                    valid: input.valid
+                    preferred: input.preferred
+                    prefix_length: plen
+                    skip_source: if input.skip_source != 0u8 { 1u8 } else { 0u8 }
+                })
+            }
+            st.admin.nested_depth -= 1u32
+            if status == ERROR_SUCCESS {
+                emit_nsi_change(st, NsiChangeEvent {
+                    kind: NSI_CHG_UNICAST, ipv6: is_v6, luid: iface.luid()
+                    addr: key16, prefix_len: 0u8, next_hop: [0u8; 16]
+                    value: 0u32, notification: NSI_ADD_INSTANCE, restricted: false
+                })
+            }
+            status
+        }
+        .Update => {
+            st.admin.nested_depth += 1u32
+            let eff_plen: u8 = 0u8
+            let found = false
+            if !is_v6 {
+                let ip = sockaddr_v4_bytes(input.address)
+                for i in 0u64..iface.ipv4.len() {
+                    if bytes_eq_4(iface.ipv4[i].addr, ip) {
+                        eff_plen = if input.prefix_length == 0xFFu8 { iface.ipv4[i].prefix_len } else { input.prefix_length }
+                        let mask = be_u32_to_ipv4(prefix_mask_v4_be(eff_plen.to_u32()))
+                        update_guest_unicast_v4(mut st, iface.luid(), HostIpv4 { addr: ip, mask, prefix_len: eff_plen })
+                        found = true
+                        break
+                    }
+                }
+            } else {
+                let ip = sockaddr_v6_bytes(input.address)
+                for i in 0u64..iface.ipv6.len() {
+                    if bytes_eq_16(iface.ipv6[i].addr, ip) {
+                        eff_plen = if input.prefix_length == 0xFFu8 { iface.ipv6[i].prefix_len } else { input.prefix_length }
+                        update_guest_unicast_v6(mut st, iface.luid(), HostIpv6 {
+                            addr: ip, scope_id: iface.ipv6[i].scope_id, prefix_len: eff_plen, contiguous_mask: true
+                        })
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found {
+                st.admin.nested_depth -= 1u32
+                return ERROR_NOT_FOUND
+            }
+            let prev = st.netio.unicast_meta.get_cloned(meta_key)
+            let po = if input.prefix_origin == 16u32 {
+                match prev { .Some(m) => m.prefix_origin, .None => 1u32 }
+            } else {
+                input.prefix_origin
+            }
+            let so = if input.suffix_origin == 16u32 {
+                match prev { .Some(m) => m.suffix_origin, .None => 1u32 }
+            } else {
+                input.suffix_origin
+            }
+            st.netio.unicast_meta.insert(meta_key, UnicastMeta {
+                prefix_origin: po, suffix_origin: so
+                valid: input.valid, preferred: input.preferred
+                prefix_length: eff_plen
+                skip_source: if input.skip_source != 0u8 { 1u8 } else { 0u8 }
+            })
+            st.admin.nested_depth -= 1u32
+            emit_nsi_change(st, NsiChangeEvent {
+                kind: NSI_CHG_UNICAST, ipv6: is_v6, luid: iface.luid()
+                addr: key16, prefix_len: 0u8, next_hop: [0u8; 16]
+                value: 0u32, notification: NSI_PARAM_NOTIFICATION, restricted: false
+            })
+            ERROR_SUCCESS
+        }
+        .Delete => {
+            st.admin.nested_depth += 1u32
+            let status: u32 = if !is_v6 {
+                delete_guest_unicast_v4(mut st, iface.luid(), sockaddr_v4_bytes(input.address))
+            } else {
+                delete_guest_unicast_v6(mut st, iface.luid(), sockaddr_v6_bytes(input.address))
+            }
+            if status == ERROR_SUCCESS {
+                let _ = st.netio.unicast_meta.remove(meta_key)
+            }
+            st.admin.nested_depth -= 1u32
+            if status == ERROR_SUCCESS {
+                emit_nsi_change(st, NsiChangeEvent {
+                    kind: NSI_CHG_UNICAST, ipv6: is_v6, luid: iface.luid()
+                    addr: key16, prefix_len: 0u8, next_hop: [0u8; 16]
+                    value: 0u32, notification: NSI_DELETE_INSTANCE, restricted: false
+                })
+            }
+            status
+        }
+        .CreateOrSet => ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn create_unicast_ip_address_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_unicast_entry(mut st, row_va, .Create)
+}
+pub fn set_unicast_ip_address_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_unicast_entry(mut st, row_va, .Update)
+}
+pub fn delete_unicast_ip_address_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_unicast_entry(mut st, row_va, .Delete)
+}

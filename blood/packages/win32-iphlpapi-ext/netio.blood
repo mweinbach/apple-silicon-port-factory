@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NetIO table/entry queries, row serializers/initializers, and legacy `GetIpNetTable`.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/netio.rs`.
+// Layouts and field mapping adapted from Wine 12.0-rc2 `include/netioapi.h`,
+// `include/ws2ipdef.h` and `dlls/iphlpapi/iphlpapi_main.c`.
+// Copyright (C) 2003, 2006 Juan Lang, 2009 Robert Shearman and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// `SockAddrInet` helpers
+// ---------------------------------------------------------------------------
+
+pub fn sockaddr_v4(ip: [u8; 4]) -> SockAddrInet {
+    let body: [u8; 24] = [0u8; 24]
+    body[0] = ip[0]
+    body[1] = ip[1]
+    body[2] = ip[2]
+    body[3] = ip[3]
+    SockAddrInet { family: WIN_AF_INET, port: 0u16, body }
+}
+
+pub fn sockaddr_v6(ip: [u8; 16], scope_id: u32) -> SockAddrInet {
+    let body: [u8; 24] = [0u8; 24]
+    for i in 0u64..16u64 { body[4u64 + i] = ip[i] }
+    put_u32_le(mut body, 20u64, scope_id)
+    SockAddrInet { family: WIN_AF_INET6, port: 0u16, body }
+}
+
+pub fn sockaddr_v4_bytes(a: SockAddrInet) -> [u8; 4] {
+    [a.body[0], a.body[1], a.body[2], a.body[3]]
+}
+
+pub fn sockaddr_v6_bytes(a: SockAddrInet) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = a.body[4u64 + i] }
+    out
+}
+
+pub fn sockaddr_key_16(a: SockAddrInet) -> [u8; 16] {
+    if a.family == WIN_AF_INET {
+        ipv4_pad_to_16(sockaddr_v4_bytes(a))
+    } else {
+        sockaddr_v6_bytes(a)
+    }
+}
+
+pub fn sockaddr_ip_eq(a: SockAddrInet, b: SockAddrInet) -> bool {
+    if a.family != b.family { return false }
+    if a.family == WIN_AF_INET {
+        bytes_eq_4(sockaddr_v4_bytes(a), sockaddr_v4_bytes(b))
+    } else {
+        bytes_eq_16(sockaddr_v6_bytes(a), sockaddr_v6_bytes(b))
+    }
+}
+
+pub fn sockaddr_scope(a: SockAddrInet) -> u32 {
+    sl_u32_le(a.body, 20u64)
+}
+
+pub fn sockaddr_link_local(a: SockAddrInet) -> bool {
+    a.family == WIN_AF_INET6 && a.body[4] == 0xFEu8 && (a.body[5] & 0xC0u8) == 0x80u8
+}
+
+pub fn sockaddr_unspecified(a: SockAddrInet) -> bool {
+    if a.family == WIN_AF_INET {
+        bytes_zero_4(sockaddr_v4_bytes(a))
+    } else {
+        bytes_zero_16(sockaddr_v6_bytes(a))
+    }
+}
+
+pub fn sockaddr_common_bits(a: SockAddrInet, b: SockAddrInet) -> u8 {
+    let count: u8 = 0u8
+    if a.family == WIN_AF_INET {
+        for i in 0u64..4u64 {
+            let x = a.body[i] ^ b.body[i]
+            count += u8_leading_zeros(x)
+            if x != 0u8 { break }
+        }
+    } else {
+        for i in 0u64..16u64 {
+            let x = a.body[4u64 + i] ^ b.body[4u64 + i]
+            count += u8_leading_zeros(x)
+            if x != 0u8 { break }
+        }
+    }
+    count
+}
+
+pub fn decode_sockaddr_raw(b: [u8], off: u64) -> SockAddrInet {
+    let family = sl_u16_le(b, off)
+    let port = sl_u16_le(b, off + 2u64)
+    let body: [u8; 24] = [0u8; 24]
+    for i in 0u64..24u64 { body[i] = b[off + 4u64 + i] }
+    SockAddrInet { family, port, body }
+}
+
+pub fn decode_sockaddr_checked(b: [u8], off: u64) -> Result<SockAddrInet, u32> {
+    let family = sl_u16_le(b, off)
+    if family == WIN_AF_INET {
+        .Ok(sockaddr_v4([b[off + 4u64], b[off + 5u64], b[off + 6u64], b[off + 7u64]]))
+    } else if family == WIN_AF_INET6 {
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { ip[i] = b[off + 8u64 + i] }
+        .Ok(sockaddr_v6(ip, sl_u32_le(b, off + 24u64)))
+    } else {
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn guest_rd_sockaddr_checked(va: u64) -> Result<SockAddrInet, u32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(fam) = guest_rd_u16(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if fam == WIN_AF_INET {
+        let ip: [u8; 4] = [0u8; 4]
+        if !guest_rd_bytes_into(va + 4u64, mut ip) { return .Err(ERROR_INVALID_PARAMETER) }
+        .Ok(sockaddr_v4(ip))
+    } else if fam == WIN_AF_INET6 {
+        let ip: [u8; 16] = [0u8; 16]
+        if !guest_rd_bytes_into(va + 8u64, mut ip) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(scope) = guest_rd_u32(va + 24u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Ok(sockaddr_v6(ip, scope))
+    } else {
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+pub fn encode_sockaddr(mut b: [u8], off: u64, a: SockAddrInet) {
+    put_u16_le(mut b, off, a.family)
+    put_u16_le(mut b, off + 2u64, a.port)
+    for i in 0u64..24u64 { b[off + 4u64 + i] = a.body[i] }
+}
+
+// ---------------------------------------------------------------------------
+// Wire serializers & deserializers (exact Win64 `netioapi.h` offsets)
+// ---------------------------------------------------------------------------
+
+pub fn encode_anycast_row(mut b: [u8], off: u64, e: AnycastEntry) {
+    encode_sockaddr(mut b, off + 0u64, sockaddr_v6(e.addr, e.scope_id))
+    put_u64_le(mut b, off + 32u64, e.luid)
+    put_u32_le(mut b, off + 40u64, e.index)
+    put_u32_le(mut b, off + 44u64, e.scope_id)
+}
+
+pub fn encode_unicast_row(mut b: [u8], off: u64, r: NetioUnicast) {
+    encode_sockaddr(mut b, off + 0u64, r.address)
+    put_u64_le(mut b, off + 32u64, r.luid)
+    put_u32_le(mut b, off + 40u64, r.index)
+    put_u32_le(mut b, off + 44u64, r.prefix_origin)
+    put_u32_le(mut b, off + 48u64, r.suffix_origin)
+    put_u32_le(mut b, off + 52u64, r.valid)
+    put_u32_le(mut b, off + 56u64, r.preferred)
+    b[off + 60u64] = r.prefix_length
+    b[off + 61u64] = r.skip_source
+    put_u32_le(mut b, off + 64u64, r.dad_state)
+    put_u32_le(mut b, off + 68u64, r.scope_id)
+    put_u64_le(mut b, off + 72u64, r.created)
+}
+
+pub fn decode_unicast_row(b: [u8], off: u64) -> NetioUnicast {
+    NetioUnicast {
+        address: decode_sockaddr_raw(b, off)
+        luid: sl_u32_le(b, off + 32u64).to_u64() | (sl_u32_le(b, off + 36u64).to_u64() << 32u64)
+        index: sl_u32_le(b, off + 40u64)
+        prefix_origin: sl_u32_le(b, off + 44u64)
+        suffix_origin: sl_u32_le(b, off + 48u64)
+        valid: sl_u32_le(b, off + 52u64)
+        preferred: sl_u32_le(b, off + 56u64)
+        prefix_length: b[off + 60u64]
+        skip_source: b[off + 61u64]
+        dad_state: sl_u32_le(b, off + 64u64)
+        scope_id: sl_u32_le(b, off + 68u64)
+        created: sl_u32_le(b, off + 72u64).to_u64() | (sl_u32_le(b, off + 76u64).to_u64() << 32u64)
+    }
+}
+
+pub fn encode_neighbour_row(mut b: [u8], off: u64, r: NetioNeighbour) {
+    encode_sockaddr(mut b, off + 0u64, r.address)
+    put_u32_le(mut b, off + 28u64, r.index)
+    put_u64_le(mut b, off + 32u64, r.luid)
+    for i in 0u64..32u64 { b[off + 40u64 + i] = r.physical[i] }
+    put_u32_le(mut b, off + 72u64, r.physical_len)
+    put_u32_le(mut b, off + 76u64, r.state)
+    b[off + 80u64] = r.flags
+    put_u32_le(mut b, off + 84u64, r.time)
+}
+
+pub fn decode_neighbour_row(b: [u8], off: u64) -> NetioNeighbour {
+    let phys: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { phys[i] = b[off + 40u64 + i] }
+    NetioNeighbour {
+        address: decode_sockaddr_raw(b, off)
+        index: sl_u32_le(b, off + 28u64)
+        luid: sl_u32_le(b, off + 32u64).to_u64() | (sl_u32_le(b, off + 36u64).to_u64() << 32u64)
+        physical: phys
+        physical_len: sl_u32_le(b, off + 72u64)
+        state: sl_u32_le(b, off + 76u64)
+        flags: b[off + 80u64]
+        time: sl_u32_le(b, off + 84u64)
+    }
+}
+
+pub fn encode_route_row(mut b: [u8], off: u64, r: NetioRoute) {
+    put_u64_le(mut b, off + 0u64, r.luid)
+    put_u32_le(mut b, off + 8u64, r.index)
+    encode_sockaddr(mut b, off + 12u64, r.prefix)
+    b[off + 40u64] = r.prefix_length
+    encode_sockaddr(mut b, off + 44u64, r.next_hop)
+    b[off + 72u64] = r.site_prefix_length
+    put_u32_le(mut b, off + 76u64, r.valid)
+    put_u32_le(mut b, off + 80u64, r.preferred)
+    put_u32_le(mut b, off + 84u64, r.metric)
+    put_u32_le(mut b, off + 88u64, r.protocol)
+    b[off + 92u64] = r.loopback
+    b[off + 93u64] = r.autoconfigure
+    b[off + 94u64] = r.publish
+    b[off + 95u64] = r.immortal
+    put_u32_le(mut b, off + 96u64, r.age)
+    put_u32_le(mut b, off + 100u64, r.origin)
+}
+
+pub fn decode_route_row(b: [u8], off: u64) -> NetioRoute {
+    NetioRoute {
+        luid: sl_u32_le(b, off + 0u64).to_u64() | (sl_u32_le(b, off + 4u64).to_u64() << 32u64)
+        index: sl_u32_le(b, off + 8u64)
+        prefix: decode_sockaddr_raw(b, off + 12u64)
+        prefix_length: b[off + 40u64]
+        next_hop: decode_sockaddr_raw(b, off + 44u64)
+        site_prefix_length: b[off + 72u64]
+        valid: sl_u32_le(b, off + 76u64)
+        preferred: sl_u32_le(b, off + 80u64)
+        metric: sl_u32_le(b, off + 84u64)
+        protocol: sl_u32_le(b, off + 88u64)
+        loopback: b[off + 92u64]
+        autoconfigure: b[off + 93u64]
+        publish: b[off + 94u64]
+        immortal: b[off + 95u64]
+        age: sl_u32_le(b, off + 96u64)
+        origin: sl_u32_le(b, off + 100u64)
+    }
+}
+
+pub fn encode_interface_row(mut b: [u8], off: u64, r: NetioInterface) {
+    put_u16_le(mut b, off + 0u64, r.family)
+    put_u64_le(mut b, off + 8u64, r.luid)
+    put_u32_le(mut b, off + 16u64, r.index)
+    put_u32_le(mut b, off + 20u64, r.max_reassembly)
+    put_u64_le(mut b, off + 24u64, r.identifier)
+    put_u32_le(mut b, off + 32u64, r.min_advertisement)
+    put_u32_le(mut b, off + 36u64, r.max_advertisement)
+    b[off + 40u64] = r.advertising
+    b[off + 41u64] = r.forwarding
+    b[off + 42u64] = r.weak_host_send
+    b[off + 43u64] = r.weak_host_receive
+    b[off + 44u64] = r.auto_metric
+    b[off + 45u64] = r.neighbor_detection
+    b[off + 46u64] = r.managed
+    b[off + 47u64] = r.stateful
+    b[off + 48u64] = r.advertise_default
+    put_u32_le(mut b, off + 52u64, r.discovery)
+    put_u32_le(mut b, off + 56u64, r.dad_transmits)
+    put_u32_le(mut b, off + 60u64, r.base_reachable)
+    put_u32_le(mut b, off + 64u64, r.retransmit)
+    put_u32_le(mut b, off + 68u64, r.path_mtu_timeout)
+    put_u32_le(mut b, off + 72u64, r.link_local)
+    put_u32_le(mut b, off + 76u64, r.link_timeout)
+    for i in 0u64..16u64 { put_u32_le(mut b, off + 80u64 + i * 4u64, r.zones[i]) }
+    put_u32_le(mut b, off + 144u64, r.site_prefix_length)
+    put_u32_le(mut b, off + 148u64, r.metric)
+    put_u32_le(mut b, off + 152u64, r.mtu)
+    b[off + 156u64] = r.connected
+    b[off + 157u64] = r.wake_patterns
+    b[off + 158u64] = r.neighbor_discovery
+    b[off + 159u64] = r.router_discovery
+    put_u32_le(mut b, off + 160u64, r.reachable)
+    b[off + 164u64] = r.transmit_offload
+    b[off + 165u64] = r.receive_offload
+    b[off + 166u64] = r.disable_default
+}
+
+pub fn decode_interface_row(b: [u8], off: u64) -> NetioInterface {
+    let zones: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 { zones[i] = sl_u32_le(b, off + 80u64 + i * 4u64) }
+    NetioInterface {
+        family: sl_u16_le(b, off + 0u64)
+        luid: sl_u32_le(b, off + 8u64).to_u64() | (sl_u32_le(b, off + 12u64).to_u64() << 32u64)
+        index: sl_u32_le(b, off + 16u64)
+        max_reassembly: sl_u32_le(b, off + 20u64)
+        identifier: sl_u32_le(b, off + 24u64).to_u64() | (sl_u32_le(b, off + 28u64).to_u64() << 32u64)
+        min_advertisement: sl_u32_le(b, off + 32u64)
+        max_advertisement: sl_u32_le(b, off + 36u64)
+        advertising: b[off + 40u64]
+        forwarding: b[off + 41u64]
+        weak_host_send: b[off + 42u64]
+        weak_host_receive: b[off + 43u64]
+        auto_metric: b[off + 44u64]
+        neighbor_detection: b[off + 45u64]
+        managed: b[off + 46u64]
+        stateful: b[off + 47u64]
+        advertise_default: b[off + 48u64]
+        discovery: sl_u32_le(b, off + 52u64)
+        dad_transmits: sl_u32_le(b, off + 56u64)
+        base_reachable: sl_u32_le(b, off + 60u64)
+        retransmit: sl_u32_le(b, off + 64u64)
+        path_mtu_timeout: sl_u32_le(b, off + 68u64)
+        link_local: sl_u32_le(b, off + 72u64)
+        link_timeout: sl_u32_le(b, off + 76u64)
+        zones
+        site_prefix_length: sl_u32_le(b, off + 144u64)
+        metric: sl_u32_le(b, off + 148u64)
+        mtu: sl_u32_le(b, off + 152u64)
+        connected: b[off + 156u64]
+        wake_patterns: b[off + 157u64]
+        neighbor_discovery: b[off + 158u64]
+        router_discovery: b[off + 159u64]
+        reachable: sl_u32_le(b, off + 160u64)
+        transmit_offload: b[off + 164u64]
+        receive_offload: b[off + 165u64]
+        disable_default: b[off + 166u64]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Effective NetIO snapshots (host + `IphlpapiExtState` overlays)
+// ---------------------------------------------------------------------------
+
+pub fn check_netio_family(family: u16) -> u32 {
+    if family == WIN_AF_UNSPEC || family == WIN_AF_INET || family == WIN_AF_INET6 {
+        ERROR_SUCCESS
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+}
+
+pub fn netio_unicast(
+    st: IphlpapiExtState,
+    family: u16,
+) -> Result<Vec<NetioUnicast>, u32> needs { IphlpapiExtHost } {
+    if check_netio_family(family) != ERROR_SUCCESS { return .Err(ERROR_INVALID_PARAMETER) }
+    let rows = match IphlpapiExtHost.read_netio_unicast(family) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if family != WIN_AF_INET6 {
+        let s_keys = st.admin.static_ipv4.keys_view()
+        for i in 0u64..s_keys.len() {
+            let luid = s_keys[i]
+            if st.admin.static_ipv4.get_cloned(luid) is .Some(sip) {
+                let sa = sockaddr_v4(sip.addr)
+                let exists = for k in 0u64..rows.len() {
+                    if rows[k].luid == luid && sockaddr_ip_eq(rows[k].address, sa) { break true }
+                } else { false }
+                if !exists {
+                    let row = NetioUnicast.default()
+                    row.address = sa
+                    row.luid = luid
+                    row.index = low_u32((luid >> 24u64) & 0x00FF_FFFFu64)
+                    row.prefix_origin = 1u32
+                    row.suffix_origin = 1u32
+                    row.valid = 0xFFFF_FFFFu32
+                    row.preferred = 0xFFFF_FFFFu32
+                    row.prefix_length = sip.prefix_len
+                    row.dad_state = 4u32
+                    rows.push(move row)
+                }
+            }
+        }
+        let a_keys = st.admin.addresses.keys_view()
+        for i in 0u64..a_keys.len() {
+            if st.admin.addresses.get_cloned(a_keys[i]) is .Some(rec) {
+                let sa = sockaddr_v4(rec.ip.addr)
+                let exists = for k in 0u64..rows.len() {
+                    if rows[k].luid == rec.luid && sockaddr_ip_eq(rows[k].address, sa) { break true }
+                } else { false }
+                if !exists {
+                    let row = NetioUnicast.default()
+                    row.address = sa
+                    row.luid = rec.luid
+                    row.index = low_u32((rec.luid >> 24u64) & 0x00FF_FFFFu64)
+                    row.prefix_origin = 1u32
+                    row.suffix_origin = 1u32
+                    row.valid = 0xFFFF_FFFFu32
+                    row.preferred = 0xFFFF_FFFFu32
+                    row.prefix_length = rec.ip.prefix_len
+                    row.dad_state = 4u32
+                    rows.push(move row)
+                }
+            }
+        }
+        let u4_keys = st.admin.unicast_v4.keys_view()
+        for i in 0u64..u4_keys.len() {
+            let key = u4_keys[i]
+            if st.admin.unicast_v4.get_cloned(key) is .Some(ip) {
+                let sa = sockaddr_v4(ip.addr)
+                let exists = for k in 0u64..rows.len() {
+                    if rows[k].luid == key.luid && sockaddr_ip_eq(rows[k].address, sa) { break true }
+                } else { false }
+                if !exists {
+                    let row = NetioUnicast.default()
+                    row.address = sa
+                    row.luid = key.luid
+                    row.index = low_u32((key.luid >> 24u64) & 0x00FF_FFFFu64)
+                    row.prefix_origin = 1u32
+                    row.suffix_origin = 1u32
+                    row.valid = 0xFFFF_FFFFu32
+                    row.preferred = 0xFFFF_FFFFu32
+                    row.prefix_length = ip.prefix_len
+                    row.dad_state = 4u32
+                    rows.push(move row)
+                }
+            }
+        }
+    }
+    if family != WIN_AF_INET {
+        let u6_keys = st.admin.unicast_v6.keys_view()
+        for i in 0u64..u6_keys.len() {
+            let key = u6_keys[i]
+            if st.admin.unicast_v6.get_cloned(key) is .Some(ip) {
+                let sa = sockaddr_v6(ip.addr, ip.scope_id)
+                let exists = for k in 0u64..rows.len() {
+                    if rows[k].luid == key.luid && sockaddr_ip_eq(rows[k].address, sa) { break true }
+                } else { false }
+                if !exists {
+                    let row = NetioUnicast.default()
+                    row.address = sa
+                    row.luid = key.luid
+                    row.index = low_u32((key.luid >> 24u64) & 0x00FF_FFFFu64)
+                    row.prefix_origin = 1u32
+                    row.suffix_origin = 1u32
+                    row.valid = 0xFFFF_FFFFu32
+                    row.preferred = 0xFFFF_FFFFu32
+                    row.prefix_length = ip.prefix_len
+                    row.dad_state = 4u32
+                    row.scope_id = ip.scope_id
+                    rows.push(move row)
+                }
+            }
+        }
+    }
+    if !st.netio.unicast_meta.is_empty() {
+        for i in 0u64..rows.len() {
+            let mk = FamLuidAddr16Key {
+                family: rows[i].address.family
+                luid: rows[i].luid
+                addr: sockaddr_key_16(rows[i].address)
+            }
+            if st.netio.unicast_meta.get_cloned(mk) is .Some(meta) {
+                rows[i].prefix_origin = meta.prefix_origin
+                rows[i].suffix_origin = meta.suffix_origin
+                rows[i].valid = meta.valid
+                rows[i].preferred = meta.preferred
+                rows[i].prefix_length = meta.prefix_length
+                rows[i].skip_source = meta.skip_source
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn netio_neighbours(
+    st: IphlpapiExtState,
+    family: u16,
+) -> Result<Vec<NetioNeighbour>, u32> needs { IphlpapiExtHost } {
+    if check_netio_family(family) != ERROR_SUCCESS { return .Err(ERROR_INVALID_PARAMETER) }
+    let rows = match IphlpapiExtHost.read_netio_neighbours(family) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if family != WIN_AF_INET6 && !st.tables.neighbours.is_empty() {
+        let keys = st.tables.neighbours.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if st.tables.neighbours.get_view(k) is .Some(gn) {
+                let phys: [u8; 32] = [0u8; 32]
+                let plen = u64_min(gn.physical.len(), 32u64)
+                for b in 0u64..plen { phys[b] = gn.physical[b] }
+                let row = NetioNeighbour {
+                    address: sockaddr_v4(gn.ip)
+                    index: low_u32((gn.luid >> 24u64) & 0x00FF_FFFFu64)
+                    luid: gn.luid
+                    physical: phys
+                    physical_len: low_u32(plen)
+                    state: if gn.permanent { NLNS_PERMANENT } else { 5u32 }
+                    flags: 0u8
+                    time: 0u32
+                }
+                let replaced = for r in 0u64..rows.len() {
+                    if rows[r].address.family == WIN_AF_INET
+                        && rows[r].luid == gn.luid
+                        && bytes_eq_4(sockaddr_v4_bytes(rows[r].address), gn.ip)
+                    {
+                        rows[r] = row.clone_row()
+                        break true
+                    }
+                } else { false }
+                if !replaced { rows.push(move row) }
+            }
+        }
+    }
+    if family != WIN_AF_INET6 && !st.netio.neighbour_meta_v4.is_empty() {
+        for i in 0u64..rows.len() {
+            if rows[i].address.family == WIN_AF_INET {
+                let mk = LuidV4Key { luid: rows[i].luid, addr: sockaddr_v4_bytes(rows[i].address) }
+                if st.netio.neighbour_meta_v4.get_cloned(mk) is .Some(meta) {
+                    rows[i].flags = meta.flags
+                    if meta.state != 0u32 { rows[i].state = meta.state }
+                }
+            }
+        }
+    }
+    if family != WIN_AF_INET && !st.netio.neighbours_v6.is_empty() {
+        let ifaces = match effective_interfaces(st, false) {
+            .Ok(list) => move list
+            .Err(e) => return .Err(e)
+        }
+        let keys = st.netio.neighbours_v6.keys_view()
+        for i in 0u64..keys.len() {
+            if st.netio.neighbours_v6.get_view(keys[i]) is .Some(item) {
+                let live = for k in 0u64..ifaces.len() {
+                    if ifaces[k].luid() == item.luid { break true }
+                } else { false }
+                if !live { continue }
+                let replaced = for r in 0u64..rows.len() {
+                    if rows[r].address.family == WIN_AF_INET6
+                        && rows[r].luid == item.luid
+                        && sockaddr_ip_eq(rows[r].address, item.address)
+                    {
+                        rows[r] = item.clone_row()
+                        break true
+                    }
+                } else { false }
+                if !replaced { rows.push(item.clone_row()) }
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn netio_routes(
+    st: IphlpapiExtState,
+    family: u16,
+) -> Result<Vec<NetioRoute>, u32> needs { IphlpapiExtHost } {
+    if check_netio_family(family) != ERROR_SUCCESS { return .Err(ERROR_INVALID_PARAMETER) }
+    let rows = match IphlpapiExtHost.read_netio_routes(family) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if family != WIN_AF_INET6 && !st.tables.routes.is_empty() {
+        let keys = st.tables.routes.keys_view()
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if st.tables.routes.get_cloned(key) is .Some(entry) {
+                let hr = entry.row
+                let nr = NetioRoute {
+                    luid: hr.luid, index: hr.if_index
+                    prefix: sockaddr_v4(hr.prefix), prefix_length: hr.prefix_len
+                    next_hop: sockaddr_v4(hr.next_hop)
+                    site_prefix_length: 0u8, valid: 0xFFFF_FFFFu32, preferred: 0xFFFF_FFFFu32
+                    metric: hr.metric, protocol: MIB_IPROUTE_PROTO_NETMGMT
+                    loopback: if hr.is_loopback { 1u8 } else { 0u8 }
+                    autoconfigure: 0u8, publish: 0u8, immortal: 1u8
+                    age: 0u32, origin: 1u32
+                }
+                let replaced = for r in 0u64..rows.len() {
+                    if rows[r].prefix.family == WIN_AF_INET
+                        && rows[r].luid == hr.luid
+                        && rows[r].prefix_length == hr.prefix_len
+                        && bytes_eq_4(sockaddr_v4_bytes(rows[r].prefix), hr.prefix)
+                        && bytes_eq_4(sockaddr_v4_bytes(rows[r].next_hop), hr.next_hop)
+                    {
+                        rows[r] = nr.clone_row()
+                        break true
+                    }
+                } else { false }
+                if !replaced { rows.push(move nr) }
+            }
+        }
+    }
+    if family != WIN_AF_INET6 && !st.netio.route_meta_v4.is_empty() {
+        for i in 0u64..rows.len() {
+            if rows[i].prefix.family == WIN_AF_INET {
+                let mk = RouteKeyV4 {
+                    luid: rows[i].luid
+                    prefix: sockaddr_v4_bytes(rows[i].prefix)
+                    prefix_len: rows[i].prefix_length
+                    next_hop: sockaddr_v4_bytes(rows[i].next_hop)
+                }
+                if st.netio.route_meta_v4.get_cloned(mk) is .Some(meta) {
+                    rows[i].site_prefix_length = meta.site_prefix_length
+                    rows[i].valid = meta.valid
+                    rows[i].preferred = meta.preferred
+                    rows[i].protocol = meta.protocol
+                    rows[i].loopback = meta.loopback
+                    rows[i].autoconfigure = meta.autoconfigure
+                    rows[i].publish = meta.publish
+                    rows[i].immortal = meta.immortal
+                    rows[i].origin = meta.origin
+                }
+            }
+        }
+    }
+    if family != WIN_AF_INET && !st.netio.routes_v6.is_empty() {
+        let ifaces = match effective_interfaces(st, false) {
+            .Ok(list) => move list
+            .Err(e) => return .Err(e)
+        }
+        let keys = st.netio.routes_v6.keys_view()
+        for i in 0u64..keys.len() {
+            if st.netio.routes_v6.get_view(keys[i]) is .Some(item) {
+                let live = for k in 0u64..ifaces.len() {
+                    if ifaces[k].luid() == item.luid { break true }
+                } else { false }
+                if !live { continue }
+                let replaced = for r in 0u64..rows.len() {
+                    if rows[r].prefix.family == WIN_AF_INET6
+                        && rows[r].luid == item.luid
+                        && rows[r].prefix_length == item.prefix_length
+                        && sockaddr_ip_eq(rows[r].prefix, item.prefix)
+                        && sockaddr_ip_eq(rows[r].next_hop, item.next_hop)
+                    {
+                        rows[r] = item.clone_row()
+                        break true
+                    }
+                } else { false }
+                if !replaced { rows.push(item.clone_row()) }
+            }
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn netio_interfaces(
+    st: IphlpapiExtState,
+    family: u16,
+) -> Result<Vec<NetioInterface>, u32> needs { IphlpapiExtHost } {
+    if check_netio_family(family) != ERROR_SUCCESS { return .Err(ERROR_INVALID_PARAMETER) }
+    let rows = match IphlpapiExtHost.read_netio_interfaces(family) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..rows.len() {
+        if st.admin.status.get_cloned(rows[i].luid) is .Some(up) {
+            if !up { rows[i].connected = 0u8 }
+        }
+        let mk = FamLuidKey { family: rows[i].family, luid: rows[i].luid }
+        if st.netio.interfaces.get_view(mk) is .Some(ov) {
+            rows[i].min_advertisement = ov.min_advertisement
+            rows[i].max_advertisement = ov.max_advertisement
+            rows[i].advertising = ov.advertising
+            rows[i].forwarding = ov.forwarding
+            rows[i].weak_host_send = ov.weak_host_send
+            rows[i].weak_host_receive = ov.weak_host_receive
+            rows[i].auto_metric = ov.auto_metric
+            rows[i].neighbor_detection = ov.neighbor_detection
+            rows[i].managed = ov.managed
+            rows[i].stateful = ov.stateful
+            rows[i].advertise_default = ov.advertise_default
+            rows[i].discovery = ov.discovery
+            rows[i].dad_transmits = ov.dad_transmits
+            rows[i].base_reachable = ov.base_reachable
+            rows[i].retransmit = ov.retransmit
+            rows[i].path_mtu_timeout = ov.path_mtu_timeout
+            rows[i].link_local = ov.link_local
+            rows[i].link_timeout = ov.link_timeout
+            rows[i].site_prefix_length = ov.site_prefix_length
+            rows[i].metric = ov.metric
+            rows[i].mtu = ov.mtu
+            rows[i].disable_default = ov.disable_default
+        }
+    }
+    .Ok(move rows)
+}
+
+// ---------------------------------------------------------------------------
+// Table & entry query exports
+// ---------------------------------------------------------------------------
+
+priv fn publish_mib_payload(
+    mut st: IphlpapiExtState,
+    out_va: u64,
+    payload: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let (table_va, from_host) = alloc_mib_block(mut st, payload.len())
+    if table_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    if !guest_wr_bytes(table_va, payload) {
+        rollback_mib_block(mut st, table_va, from_host)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, table_va)
+    ERROR_SUCCESS
+}
+
+pub fn get_anycast_ip_address_table(
+    mut st: IphlpapiExtState,
+    family: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if check_netio_family(family) != ERROR_SUCCESS { return ERROR_INVALID_PARAMETER }
+    if family == WIN_AF_INET { return ERROR_NOT_SUPPORTED }
+    let rows = match IphlpapiExtHost.read_anycast_v6() {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    if rows.len() > 0xFFFF_FFFFu64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(bytes) = table_bytes_u32(rows.len(), NETIO_ANYCAST_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_anycast_row(mut buf.view_of_mut(), 8u64 + i * NETIO_ANYCAST_SIZE, rows[i])
+    }
+    publish_mib_payload(mut st, out_va, buf.view_of())
+}
+
+pub fn get_unicast_ip_address_table(
+    mut st: IphlpapiExtState,
+    family: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let rows = match netio_unicast(st, family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let .Some(bytes) = table_bytes_u32(rows.len(), NETIO_UNICAST_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_unicast_row(mut buf.view_of_mut(), 8u64 + i * NETIO_UNICAST_SIZE, rows[i])
+    }
+    publish_mib_payload(mut st, out_va, buf.view_of())
+}
+
+pub fn get_ip_interface_table(
+    mut st: IphlpapiExtState,
+    family: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let rows = match netio_interfaces(st, family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let .Some(bytes) = table_bytes_u32(rows.len(), NETIO_INTERFACE_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_interface_row(mut buf.view_of_mut(), 8u64 + i * NETIO_INTERFACE_SIZE, rows[i])
+    }
+    publish_mib_payload(mut st, out_va, buf.view_of())
+}
+
+pub fn get_ip_forward_table2(
+    mut st: IphlpapiExtState,
+    family: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let rows = match netio_routes(st, family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let .Some(bytes) = table_bytes_u32(rows.len(), NETIO_ROUTE_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_route_row(mut buf.view_of_mut(), 8u64 + i * NETIO_ROUTE_SIZE, rows[i])
+    }
+    publish_mib_payload(mut st, out_va, buf.view_of())
+}
+
+pub fn get_ip_net_table2(
+    mut st: IphlpapiExtState,
+    family: u16,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let rows = match netio_neighbours(st, family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let .Some(bytes) = table_bytes_u32(rows.len(), NETIO_NEIGHBOUR_SIZE, 8u64) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for i in 0u64..rows.len() {
+        encode_neighbour_row(mut buf.view_of_mut(), 8u64 + i * NETIO_NEIGHBOUR_SIZE, rows[i])
+    }
+    publish_mib_payload(mut st, out_va, buf.view_of())
+}
+
+pub fn query_ip_net_table_buf(
+    st: IphlpapiExtState,
+    table_va: u64,
+    cap: u32,
+    order: i32,
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let rows = match netio_neighbours(st, WIN_AF_INET) {
+        .Ok(r) => move r
+        .Err(e) => return (e, cap)
+    }
+    let .Some(required) = table_bytes_u32(rows.len(), MIB_IPNETROW_SIZE, 4u64) else {
+        return (ERROR_NOT_ENOUGH_MEMORY, cap)
+    }
+    if table_va == 0u64 || cap.to_u64() < required {
+        return (ERROR_INSUFFICIENT_BUFFER, low_u32(required))
+    }
+    if rows.is_empty() {
+        let _ = guest_wr_u32(table_va, 0u32)
+        return (ERROR_NO_DATA, cap)
+    }
+    let idx: Vec<u64> = []
+    for i in 0u64..rows.len() { idx.push(i) }
+    if order != 0i32 && idx.len() > 1u64 {
+        let i: u64 = 1u64
+        while i < idx.len() {
+            let j = i
+            while j > 0u64 {
+                let a = rows[idx[j - 1u64]]
+                let b = rows[idx[j]]
+                let greater = if a.index != b.index {
+                    a.index > b.index
+                } else {
+                    cmp_bytes_4(sockaddr_v4_bytes(a.address), sockaddr_v4_bytes(b.address)) > 0i32
+                }
+                if !greater { break }
+                let tmp = idx[j - 1u64]
+                idx[j - 1u64] = idx[j]
+                idx[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let buf = Vec.zeroed_u8(required)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(rows.len()))
+    for s in 0u64..idx.len() {
+        let r = rows[idx[s]]
+        let off = 4u64 + s * MIB_IPNETROW_SIZE
+        let length: u32 = if r.physical_len <= 8u32 { r.physical_len } else { 0u32 }
+        let kind: u32 = match r.state {
+            0u32 | 1u32 => 2u32
+            2u32 | 3u32 | 4u32 | 5u32 => 3u32
+            6u32 => 4u32
+            _ => 1u32
+        }
+        put_u32_le(mut buf.view_of_mut(), off + 0u64, r.index)
+        put_u32_le(mut buf.view_of_mut(), off + 4u64, length)
+        for b in 0u64..length.to_u64() { buf[off + 8u64 + b] = r.physical[b] }
+        let ip = sockaddr_v4_bytes(r.address)
+        for b in 0u64..4u64 { buf[off + 16u64 + b] = ip[b] }
+        put_u32_le(mut buf.view_of_mut(), off + 20u64, kind)
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    (ERROR_SUCCESS, cap)
+}
+
+pub fn get_ip_net_table(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size_va: u64,
+    order: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    let (rc, needed) = query_ip_net_table_buf(st, table_va, cap, order)
+    if rc == ERROR_INSUFFICIENT_BUFFER {
+        let _ = guest_wr_u32(size_va, needed)
+    }
+    rc
+}
+
+priv fn read_row_selector_luid(
+    st: IphlpapiExtState,
+    row_va: u64,
+    luid_off: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(luid) = guest_rd_u64(row_va + luid_off) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if luid != 0u64 { return .Ok(luid) }
+    let .Some(index) = guest_rd_u32(row_va + luid_off + 8u64) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    match find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND) {
+        .Ok(i) => .Ok(i.luid())
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn get_unicast_ip_address_entry(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Ok(addr) = guest_rd_sockaddr_checked(row_va) else { return ERROR_INVALID_PARAMETER }
+    let luid = match read_row_selector_luid(st, row_va, 32u64) {
+        .Ok(l) => l
+        .Err(e) => return e
+    }
+    let rows = match netio_unicast(st, addr.family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].luid == luid && sockaddr_ip_eq(rows[i].address, addr) {
+            let buf: [u8; 80] = [0u8; 80]
+            encode_unicast_row(mut buf, 0u64, rows[i])
+            let _ = guest_wr_bytes(row_va, buf)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+pub fn get_ip_interface_entry(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(family) = guest_rd_u16(row_va) else { return ERROR_INVALID_PARAMETER }
+    if family != WIN_AF_INET && family != WIN_AF_INET6 { return ERROR_INVALID_PARAMETER }
+    let .Ok(luid) = read_row_selector_luid(st, row_va, 8u64) else { return ERROR_NOT_FOUND }
+    let rows = match netio_interfaces(st, family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].luid == luid {
+            let buf = Vec.zeroed_u8(NETIO_INTERFACE_SIZE)
+            encode_interface_row(mut buf.view_of_mut(), 0u64, rows[i])
+            let _ = guest_wr_bytes(row_va, buf.view_of())
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+pub fn get_ip_forward_entry2(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Ok(prefix) = guest_rd_sockaddr_checked(row_va + 12u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(length) = guest_rd_u8(row_va + 40u64) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(hop) = guest_rd_sockaddr_checked(row_va + 44u64) else { return ERROR_INVALID_PARAMETER }
+    let max_bits: u8 = if prefix.family == WIN_AF_INET { 32u8 } else { 128u8 }
+    if prefix.family != hop.family || length > max_bits { return ERROR_INVALID_PARAMETER }
+    let .Some(raw_luid) = guest_rd_u64(row_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(raw_idx) = guest_rd_u32(row_va + 8u64) else { return ERROR_INVALID_PARAMETER }
+    if raw_luid == 0u64 && raw_idx == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Ok(luid) = read_row_selector_luid(st, row_va, 0u64) else { return ERROR_NOT_FOUND }
+    let rows = match netio_routes(st, prefix.family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.luid == luid
+            && r.prefix_length == length
+            && sockaddr_ip_eq(r.prefix, prefix)
+            && sockaddr_ip_eq(r.next_hop, hop)
+        {
+            let buf: [u8; 104] = [0u8; 104]
+            encode_route_row(mut buf, 0u64, r)
+            let _ = guest_wr_bytes(row_va, buf)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+pub fn get_ip_net_entry2(
+    st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(row_va, NETIO_NEIGHBOUR_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 88] = [0u8; 88]
+    if !guest_rd_bytes_into(row_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let input = decode_neighbour_row(raw, 0u64)
+    if input.address.family != WIN_AF_INET && input.address.family != WIN_AF_INET6 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let iface = match resolve_netio_interface(st, input.luid, input.index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let rows = match netio_neighbours(st, input.address.family) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].luid == iface.luid() && sockaddr_ip_eq(rows[i].address, input.address) {
+            let buf: [u8; 88] = [0u8; 88]
+            encode_neighbour_row(mut buf, 0u64, rows[i])
+            let _ = guest_wr_bytes(row_va, buf)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// Initializers
+// ---------------------------------------------------------------------------
+
+pub fn initialize_unicast_ip_address_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if row_va == 0u64 { return }
+    let row = NetioUnicast.default()
+    row.prefix_origin = 16u32
+    row.suffix_origin = 16u32
+    row.valid = 0xFFFF_FFFFu32
+    row.preferred = 0xFFFF_FFFFu32
+    row.prefix_length = 0xFFu8
+    let buf: [u8; 80] = [0u8; 80]
+    encode_unicast_row(mut buf, 0u64, row)
+    let _ = guest_wr_bytes(row_va, buf)
+}
+
+pub fn initialize_ip_interface_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if row_va == 0u64 { return }
+    let _ = guest_zero(row_va, NETIO_INTERFACE_SIZE)
+}
+
+pub fn initialize_ip_forward_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if row_va == 0u64 { return }
+    let row = NetioRoute.default()
+    row.site_prefix_length = 0xFFu8
+    row.valid = 0xFFFF_FFFFu32
+    row.preferred = 0xFFFF_FFFFu32
+    row.metric = 0xFFFF_FFFFu32
+    row.protocol = 0xFFFF_FFFFu32
+    row.loopback = 1u8
+    row.autoconfigure = 1u8
+    row.publish = 1u8
+    row.immortal = 1u8
+    let buf: [u8; 104] = [0u8; 104]
+    encode_route_row(mut buf, 0u64, row)
+    let _ = guest_wr_bytes(row_va, buf)
+}

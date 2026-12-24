@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_iphlpapi_ext` (slot 0x64): contract, registration,
+// fail-closed default host, pure/offline helpers, `ParseNetworkString`,
+// ICMP reply parsing/checksums, NetIO row initializers, and packet-filter
+// (`_Pf*@N`) engine.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// Shared test helpers (also used by `win32_iphlpapi_ext_mock_tests.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn t_page_align(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let need = if len == 0u64 { eff } else { len }
+    align_up64(need, eff) ?? eff
+}
+
+priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = t_page_align(len)
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, sz)
+    base
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let ok = port_guest_mem.GuestMemSys.vm_free(va, t_page_align(len))
+    assert ok == 0i32
+}
+
+priv fn t_call(
+    mut st: IphlpapiExtState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let va = DISPATCH_BASE + id * DISPATCH_STRIDE
+    let a = Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    let .Some(res) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv fn t_call_stk(
+    mut st: IphlpapiExtState,
+    name: str,
+    regs: [u64; 4],
+    rsp: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    for i in 0u64..extra.len() {
+        assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
+    }
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let va = DISPATCH_BASE + id * DISPATCH_STRIDE
+    let a = Win64Args.from_host_call(regs[0], regs[1], regs[2], regs[3], rsp)
+    let .Some(res) = dispatch_va_with_host(mut st, va, a) else {
+        assert false
+        return 0u64
+    }
+    res
+}
+
+priv fn t_read_ansi(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    match guest_read_cstr_bounded(va, max_len) {
+        .Ok(bytes) => (try std.text.from_utf8(bytes)).ok() ?? ""
+        .Err(_) => ""
+    }
+}
+
+priv fn t_make_ipv4_pkt(
+    src: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    frag_field_be: u16,
+    ident: u16,
+    payload: [u8],
+) -> Vec<u8> {
+    let total = 20u64 + payload.len()
+    let pkt = Vec.zeroed_u8(total)
+    pkt[0] = 0x45u8
+    pkt[2] = ((total >> 8u64) & 0xFFu64).to_u8()
+    pkt[3] = (total & 0xFFu64).to_u8()
+    pkt[4] = ((ident >> 8u16) & 0xFFu16).to_u8()
+    pkt[5] = (ident & 0xFFu16).to_u8()
+    pkt[6] = ((frag_field_be >> 8u16) & 0xFFu16).to_u8()
+    pkt[7] = (frag_field_be & 0xFFu16).to_u8()
+    pkt[8] = 64u8
+    pkt[9] = proto
+    for i in 0u64..4u64 {
+        pkt[12u64 + i] = src[i]
+        pkt[16u64 + i] = dst[i]
+    }
+    for i in 0u64..payload.len() { pkt[20u64 + i] = payload[i] }
+    move pkt
+}
+
+priv fn t_write_pf_desc(
+    base: u64,
+    ip_pool: u64,
+    flags: u32,
+    rule: u32,
+    pfat: u32,
+    ips: [[u8; 4]; 4],
+    proto: u32,
+    late_bound: u32,
+    ports: [u16; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    assert guest_zero(base, 0x40u64)
+    assert guest_wr_bytes(ip_pool + 0u64, ips[0])
+    assert guest_wr_bytes(ip_pool + 4u64, ips[1])
+    assert guest_wr_bytes(ip_pool + 8u64, ips[2])
+    assert guest_wr_bytes(ip_pool + 12u64, ips[3])
+    assert guest_wr_u32(base + 0x00u64, flags)
+    assert guest_wr_u32(base + 0x04u64, rule)
+    assert guest_wr_u32(base + 0x08u64, pfat)
+    assert guest_wr_u64(base + 0x10u64, ip_pool + 0u64)
+    assert guest_wr_u64(base + 0x18u64, ip_pool + 4u64)
+    assert guest_wr_u64(base + 0x20u64, ip_pool + 8u64)
+    assert guest_wr_u64(base + 0x28u64, ip_pool + 12u64)
+    assert guest_wr_u32(base + 0x30u64, proto)
+    assert guest_wr_u32(base + 0x34u64, late_bound)
+    assert guest_wr_u16(base + 0x38u64, ports[0])
+    assert guest_wr_u16(base + 0x3Au64, ports[1])
+    assert guest_wr_u16(base + 0x3Cu64, ports[2])
+    assert guest_wr_u16(base + 0x3Eu64, ports[3])
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contract, table sorting, zero overlap, registration & dispatch
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext contract table and registration" {
+    assert ABI_VERSION == 1u32
+    assert IPHLPAPI_DLL == "iphlpapi.dll"
+    assert DISPATCH_BASE == 0xFFFF_4000_6400_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 186u64
+    assert ORDINAL_COUNT == 0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 186u64 * 16u64
+    assert DISPATCH_END <= DISPATCH_LIMIT
+    assert (PF_IFACE_HANDLE_START >> 56u64) == 0u64
+    assert (PF_FILTER_HANDLE_START >> 56u64) == 0u64
+
+    // Strictly ASCII-sorted export table with round-trip IDs and no fixed ordinals.
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else {
+            assert false
+            return
+        }
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id(i - 1u64) else {
+                assert false
+                return
+            }
+            assert prev < name
+        }
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i) == .None
+        let .Some(tok) = export_token(i) else {
+            assert false
+            return
+        }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(tok) == .Some(i)
+        assert is_dispatch_va(tok)
+        assert export_id_from_va(tok + 1u64) == .None
+    }
+    assert export_name_by_id(EXPORT_COUNT) == .None
+    assert export_token(EXPORT_COUNT) == .None
+    assert export_id_from_va(DISPATCH_BASE - DISPATCH_STRIDE) == .None
+    assert export_id_from_va(DISPATCH_END) == .None
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_id_by_name("NoSuchExport") == .None
+    assert export_id_by_name("EnableRouter") == .None
+    assert export_id_by_name("UnenableRouter") == .None
+
+    // Zero overlap with the 14 `iphlpapi.dll` exports owned by `win32-shell-misc`.
+    let shell_misc_names: [str; 14] = [
+        "ConvertInterfaceLuidToNameA"
+        "ConvertInterfaceLuidToNameW"
+        "ConvertInterfaceNameToLuidA"
+        "ConvertInterfaceNameToLuidW"
+        "FreeMibTable"
+        "GetAdaptersAddresses"
+        "GetAdaptersInfo"
+        "GetBestInterface"
+        "GetBestInterfaceEx"
+        "GetIfTable"
+        "GetIfTable2"
+        "GetIpAddrTable"
+        "GetNetworkParams"
+        "GetNumberOfInterfaces"
+    ]
+    for i in 0u64..14u64 {
+        assert export_id_by_name(shell_misc_names[i]) == .None
+    }
+
+    // Registration: skips pre-registered concrete FnPtr, replaces nothing on second pass.
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(
+        IPHLPAPI_DLL,
+        win32_abi_core.ExportKey.Name("GetFriendlyIfIndex"),
+        .FnPtr(0x0000_7777_0000_0001u64),
+    )
+    assert register_exports(mut reg) == 185u64
+    assert register_exports(mut reg) == 0u64
+    match try reg.resolve_detailed(IPHLPAPI_DLL, win32_abi_core.ExportKey.Name("GetFriendlyIfIndex")) {
+        .Ok(res) => assert res.target == .FnPtr(0x0000_7777_0000_0001u64)
+        .Err(_) => assert false
+    }
+
+    let fresh = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut fresh) == 186u64
+    assert register_exports(mut fresh) == 0u64
+
+    // `register_exports_at` error handling.
+    let err_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut err_reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut err_reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut err_reg, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)) == .Err(.AddressOverflow)
+    assert (try register_exports_at(mut err_reg, 0x1000u64, 0x1000_0000_0000_0000u64)) == .Err(.AddressOverflow)
+
+    // Custom base/stride decoding.
+    let custom_base = 0xFFFF_5000_0000_0000u64
+    assert (try register_exports_at(mut err_reg, custom_base, 32u64)) == .Ok(186u64)
+    assert export_id_from_va_at(custom_base, 32u64, custom_base + 5u64 * 32u64) == .Some(5u64)
+    assert export_id_from_va_at(custom_base, 32u64, custom_base + 5u64 * 32u64 + 16u64) == .None
+    assert export_id_from_va_at(0u64, 16u64, 0u64) == .None
+    assert export_id_from_va_at(custom_base, 0u64, custom_base) == .None
+}
+
+test "iphlpapi_ext dispatch entrypoints and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert live_local_mib_table_count(st) == 0u64
+
+        let .Some(fid) = export_id_by_name("GetFriendlyIfIndex") else {
+            assert false
+            return
+        }
+        let fva = DISPATCH_BASE + fid * DISPATCH_STRIDE
+        let args = Win64Args.from_host_call(0xDEAD_0007u64, 0u64, 0u64, 0u64, 0u64)
+        assert dispatch_by_id(mut st, fid, args) == .Some(0x00AD_0007u64)
+        assert dispatch_va(mut st, fva, args) == .Some(0x00AD_0007u64)
+        assert dispatch_by_name(mut st, "GetFriendlyIfIndex", args) == .Some(0x00AD_0007u64)
+        assert dispatch_va_at(mut st, 0x2000u64, 8u64, 0x2000u64 + fid * 8u64, args) == .Some(0x00AD_0007u64)
+        assert dispatch_by_id(mut st, EXPORT_COUNT, args) == .None
+        assert dispatch_va(mut st, fva + 4u64, args) == .None
+        assert dispatch_by_name(mut st, "getfriendlyifindex", args) == .None
+
+        // Context dispatch updates RAX on hit and preserves RAX on miss.
+        let ctx = win32_abi_core.Context.zeroed()
+        ctx.gpr[win32_abi_core.RAX] = 0x1234u64
+        ctx.gpr[win32_abi_core.RCX] = 0x5555_0042u64
+        assert !dispatch_context(mut st, 0x1234u64, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == 0x1234u64
+        assert dispatch_context(mut st, fva, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == 0x0055_0042u64
+
+        // Allocate fallback MIB block and confirm idempotent teardown releases it.
+        provide { IphlpapiExtHost.Unavailable } {
+            let (blk, from_host) = alloc_mib_block(mut st, 128u64)
+            assert blk != 0u64 && !from_host
+            assert live_local_mib_table_count(st) == 1u64
+            st.destroy()
+            st.destroy()
+            st.destroy_with_host()
+        }
+        assert st.is_destroyed()
+        assert live_local_mib_table_count(st) == 0u64
+        assert !try_free_mib_table(mut st, 0x1000u64)
+        assert dispatch_by_id(mut st, fid, args) == .None
+        assert !dispatch_context(mut st, fva, mut ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed `IphlpapiExtHost.Unavailable`
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext fail closed under unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let rsp = mem + 0x3000u64
+        let buf = mem + 0x100u64
+        let sz_p = mem + 0x80u64
+        let st = new()
+        defer st.destroy()
+
+        provide { IphlpapiExtHost.Unavailable } {
+            assert guest_wr_u32(sz_p, 4096u32)
+            assert t_call(mut st, "GetIfEntry", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIfTable2Ex", 0u64, buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetInterfaceInfo", buf, sz_p, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetPerAdapterInfo", 1u64, buf, sz_p, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetAdapterOrderMap", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert t_call(mut st, "if_nametoindex", buf, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "if_indextoname", 1u64, buf, 0u64, 0u64) == 0u64
+
+            // Routes, NetIO, stats, transport, IGMP, DHCP.
+            assert t_call(mut st, "GetIpForwardTable", buf, sz_p, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetBestRoute", 0x01010101u64, 0u64, buf, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetUnicastIpAddressTable", WIN_AF_INET.to_u64(), buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIpForwardTable2", WIN_AF_INET.to_u64(), buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIpInterfaceTable", WIN_AF_INET.to_u64(), buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIpNetTable2", WIN_AF_INET.to_u64(), buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetAnycastIpAddressTable", WIN_AF_INET6.to_u64(), buf, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIcmpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetTcpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetUdpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetTcpTable", buf, sz_p, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetUdpTable", buf, sz_p, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "GetIgmpList", LOCALHOST_V4_NE.to_u64(), buf, sz_p, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert guest_zero(buf, 260u64)
+            assert guest_wr_u32(buf, 1u32)
+            guest_write_wide_z(buf + 4u64, 128u64, "\\DEVICE\\TCPIP_${format_guid_upper_braced(if_guid("en0", 4u32))}")
+            assert t_call(mut st, "IpRenewAddress", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "IpReleaseAddress", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+
+            // Admin write, ICMP, notifications, packet-filter log, stack/retail allocators.
+            assert t_call(mut st, "SetIpTTL", 64u64, 0u64, 0u64, 0u64) == ERROR_ACCESS_DENIED.to_u64()
+            assert t_call(mut st, "IcmpCreateFile", 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert t_call(mut st, "Icmp6CreateFile", 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert t_call(mut st, "register_icmp", 0u64, 0u64, 0u64, 0u64) == REGISTER_ICMP_INVALID
+            assert t_call(mut st, "NotifyAddrChange", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "NotifyRouteChange", buf, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "CancelIPChangeNotify", buf, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "AllocateAndGetIfTableFromStack", buf, 0u64, 1u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "InternalGetIfTable", buf, 1u64, 0u64, 0u64) == ERROR_NOT_ENOUGH_MEMORY.to_u64()
+            assert t_call(mut st, "InternalGetTcpTable", buf, 1u64, 0u64, 0u64) == ERROR_NOT_ENOUGH_MEMORY.to_u64()
+            assert t_call(mut st, "_PfMakeLog@4", 0x10u64, 0u64, 0u64, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "_PfMakeLog@4", 0u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let set_rc = t_call_stk(
+                mut st,
+                "_PfSetLogBuffer@28",
+                [buf, 256u64, 64u64, 4u64],
+                rsp,
+                [mem + 0x400u64, mem + 0x404u64, mem + 0x408u64],
+            )
+            assert set_rc != ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfDeleteLog@0", 0u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert live_local_mib_table_count(st) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure/offline helpers, `ParseNetworkString`, ICMP & NetIO initializers
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext pure helpers and parse network string" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let st = new()
+        defer st.destroy()
+
+        provide { IphlpapiExtHost.Unavailable } {
+            assert t_call(mut st, "GetFriendlyIfIndex", 0xABCD_1234u64, 0u64, 0u64, 0u64) == 0x00CD_1234u64
+            assert t_call(mut st, "GetCurrentThreadCompartmentId", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "SetCurrentThreadCompartmentId", 1u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "SetCurrentThreadCompartmentId", 0u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "SetCurrentThreadCompartmentId", 2u64, 0u64, 0u64, 0u64) == ERROR_NOT_FOUND.to_u64()
+
+            // Unaligned `+1` mask conversions.
+            let mask_p = mem + 0x11u64
+            let len_p = mem + 0x21u64
+            assert t_call(mut st, "ConvertLengthToIpv4Mask", 24u64, mask_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mask_p) == .Some(0x00FF_FFFFu32)
+            assert t_call(mut st, "ConvertIpv4MaskToLength", 0x00FF_FFFFu64, len_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u8(len_p) == .Some(24u8)
+            assert t_call(mut st, "ConvertLengthToIpv4Mask", 0u64, mask_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mask_p) == .Some(0u32)
+            assert t_call(mut st, "ConvertLengthToIpv4Mask", 33u64, mask_p, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "ConvertIpv4MaskToLength", 0x000F_FFFFu64, len_p, 0u64, 0u64) == ERROR_INVALID_PARAMETER.to_u64()
+
+            // GUID string conversions (unaligned buffers).
+            let guid_p = mem + 0x41u64
+            let guid_out = mem + 0x61u64
+            let str_a = mem + 0x101u64
+            let str_w = mem + 0x201u64
+            let g = if_guid("en0", 4u32)
+            assert guest_wr_guid(guid_p, g)
+            assert t_call(mut st, "ConvertGuidToStringA", guid_p, str_a, 38u64, 0u64) == ERROR_INSUFFICIENT_BUFFER.to_u64()
+            assert t_call(mut st, "ConvertGuidToStringA", guid_p, str_a, 39u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_read_ansi(str_a, 40u64) == format_guid_upper_braced(g)
+            assert t_call(mut st, "ConvertGuidToStringW", guid_p, str_w, 39u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "ConvertStringToGuidW", str_w, guid_out, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_guid(guid_out) == .Some(g)
+
+            // `GetUniDirectionalAdapterInfo` reports 0 adapters on valid buffer.
+            let uni_p = mem + 0x301u64
+            let uni_sz = mem + 0x341u64
+            assert guest_wr_u32(uni_sz, 2u32)
+            assert t_call(mut st, "GetUniDirectionalAdapterInfo", uni_p, uni_sz, 0u64, 0u64) == ERROR_INSUFFICIENT_BUFFER.to_u64()
+            assert guest_rd_u32(uni_sz) == .Some(4u32)
+            assert t_call(mut st, "GetUniDirectionalAdapterInfo", uni_p, uni_sz, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(uni_p) == .Some(0u32)
+
+            // `ParseNetworkString` on unaligned `+1` guest buffers.
+            let rsp = mem + 0x3000u64
+            let in_w = mem + 0x401u64
+            let info = mem + 0x801u64
+            let port_p = mem + 0x701u64
+            let pref_p = mem + 0x711u64
+
+            // IPv4 address.
+            guest_write_wide_z(in_w, 64u64, "192.168.1.42")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV4_ADDRESS.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(info) == .Some(NET_ADDR_FORMAT_IPV4)
+            assert guest_rd_u16(info + 4u64) == .Some(WIN_AF_INET)
+            assert guest_rd_u32(info + 8u64) == .Some(ipv4_to_ne_u32([192u8, 168u8, 1u8, 42u8]))
+            assert guest_rd_u8(pref_p) == .Some(255u8)
+
+            // IPv4 service.
+            guest_write_wide_z(in_w, 64u64, "10.0.0.5:8080")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV4_SERVICE.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u16(port_p) == .Some(8080u16)
+            assert guest_rd_u16(info + 6u64) == .Some(bswap16(8080u16))
+
+            // Abbreviated IPv4 CIDR `192.168.100/24`.
+            guest_write_wide_z(in_w, 64u64, "192.168.100/24")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV4_NETWORK.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(info + 8u64) == .Some(ipv4_to_ne_u32([192u8, 168u8, 100u8, 0u8]))
+            assert guest_rd_u8(pref_p) == .Some(24u8)
+
+            // IPv6 with scope and bracketed service.
+            guest_write_wide_z(in_w, 64u64, "fe80::1%7")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV6_ADDRESS.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(info) == .Some(NET_ADDR_FORMAT_IPV6)
+            assert guest_rd_u32(info + 28u64) == .Some(7u32)
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV6_ADDRESS_NO_SCOPE.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_INVALID_PARAMETER.to_u64()
+
+            guest_write_wide_z(in_w, 64u64, "[::1]:443")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV6_SERVICE.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u16(port_p) == .Some(443u16)
+
+            // IPv6 CIDR & DNS named service.
+            guest_write_wide_z(in_w, 64u64, "2001:db8::/32")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV6_NETWORK.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u8(pref_p) == .Some(32u8)
+
+            guest_write_wide_z(in_w, 64u64, "example.com:443")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_NAMED_SERVICE.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(info) == .Some(NET_ADDR_FORMAT_DNS)
+            assert guest_rd_u16(port_p) == .Some(443u16)
+            assert guest_read_wstr_strict(info + 4u64, 256u64) == .Some("example.com")
+
+            // Invalid input rejected.
+            guest_write_wide_z(in_w, 64u64, "999.0.0.1")
+            assert t_call_stk(mut st, "ParseNetworkString", [in_w, NET_STRING_IPV4_ADDRESS.to_u64(), info, port_p], rsp, [pref_p]) == ERROR_INVALID_PARAMETER.to_u64()
+
+            // `Initialize*Entry` defaults.
+            let u_row = mem + 0x1001u64
+            let r_row = mem + 0x1101u64
+            let i_row = mem + 0x1201u64
+            assert t_call(mut st, "InitializeUnicastIpAddressEntry", u_row, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(u_row + 52u64) == .Some(0xFFFF_FFFFu32)
+            assert guest_rd_u8(u_row + 60u64) == .Some(0xFFu8)
+            assert t_call(mut st, "InitializeIpForwardEntry", r_row, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u8(r_row + 72u64) == .Some(0xFFu8)
+            assert guest_rd_u32(r_row + 76u64) == .Some(0xFFFF_FFFFu32)
+            assert guest_wr_u32(i_row, 0xDEAD_BEEFu32)
+            assert t_call(mut st, "InitializeIpInterfaceEntry", i_row, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(i_row) == .Some(0u32)
+
+            // ICMP checksum, packet parser, and `IcmpParseReplies` (consumes `Reserved`).
+            let raw_icmp: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8, 0x00u8, 0x01u8]
+            let csum = icmp_checksum(raw_icmp)
+            let pkt_icmp: [u8; 8] = [0u8, 0u8, ((csum >> 8u16) & 0xFFu16).to_u8(), (csum & 0xFFu16).to_u8(), 0x12u8, 0x34u8, 0x00u8, 0x01u8]
+            assert icmp_checksum(pkt_icmp) == 0u16
+            let sent_icmp: [u8; 8] = [8u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8, 0x00u8, 0x01u8]
+            let full_icmp = t_make_ipv4_pkt([127u8, 0u8, 0u8, 1u8], [127u8, 0u8, 0u8, 1u8], 1u8, 0u16, 1u16, pkt_icmp)
+            assert icmp_parse_packet(full_icmp.view_of(), sent_icmp, false, 7u32).is_some()
+
+            let rep_va = mem + 0x1401u64
+            let (pub_rc, pub_len) = publish_icmp_echo_reply(
+                rep_va,
+                EchoReplyMode { ipv6: false, ok: true, pending: true },
+                0u32,
+                EchoReply { data: [0x61u8, 0x62u8], ttl: 64u8, tos: 0u8, elapsed: 2u32 },
+            )
+            assert pub_rc == ERROR_SUCCESS && pub_len == V4_ECHO_REPLY_SIZE + 2u64
+            assert t_call(mut st, "IcmpParseReplies", rep_va, 64u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "IcmpParseReplies", rep_va, 64u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERROR_SUCCESS
+
+            let rep6_va = mem + 0x1501u64
+            let (pub6_rc, _) = publish_icmp_echo_reply(
+                rep6_va,
+                EchoReplyMode { ipv6: true, ok: true, pending: false },
+                0u32,
+                EchoReply { data: [0x63u8], ttl: 64u8, tos: 0u8, elapsed: 5u32 },
+            )
+            assert pub6_rc == ERROR_SUCCESS
+            assert t_call(mut st, "Icmp6ParseReplies", rep6_va, 64u64, 0u64, 0u64) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Packet-filter engine (`_Pf*@N`) offline behavior
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext packet filter engine offline" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let rsp = mem + 0x3000u64
+        let ih_p = mem + 0x11u64
+        let ih2_p = mem + 0x21u64
+        let act_p = mem + 0x31u64
+        let fh_p = mem + 0x41u64
+        let desc = mem + 0x100u64
+        let ip_pool = mem + 0x200u64
+        let pkt_va = mem + 0x401u64
+        let st = new()
+        defer st.destroy()
+
+        provide { IphlpapiExtHost.Unavailable } {
+            // Create interface (FORWARD default), enforce uniqueness, verify 0x00 top byte.
+            assert t_call_stk(mut st, "_PfCreateInterface@24", [10u64, PF_ACTION_FORWARD.to_u64(), PF_ACTION_FORWARD.to_u64(), 0u64], rsp, [1u64, ih_p]) == ERROR_SUCCESS.to_u64()
+            let .Some(ih) = guest_rd_u64(ih_p) else {
+                assert false
+                return
+            }
+            assert ih == PF_IFACE_HANDLE_START
+            assert (ih >> 56u64) == 0u64
+            assert t_call_stk(mut st, "_PfCreateInterface@24", [10u64, PF_ACTION_FORWARD.to_u64(), PF_ACTION_FORWARD.to_u64(), 0u64], rsp, [1u64, ih2_p]) == ERROR_ALREADY_EXISTS.to_u64()
+
+            // Null-both & same-handle & short-packet edge cases.
+            assert t_call_stk(mut st, "_PfTestPacket@20", [0u64, 0u64, 0u64, 0u64], rsp, [act_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(act_p) == .Some(PF_ACTION_FORWARD)
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, ih, 20u64, pkt_va], rsp, [act_p]) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, 0u64, 10u64, pkt_va], rsp, [act_p]) == ERROR_INSUFFICIENT_BUFFER.to_u64()
+
+            // Reject IPv6 filter descriptor.
+            let any4: [[u8; 4]; 4] = [[0u8; 4], [0u8; 4], [0u8; 4], [0u8; 4]]
+            t_write_pf_desc(desc, ip_pool, 0u32, 0u32, PF_IPV6, any4, FILTER_PROTO_TCP, 0u32, [0u16; 4])
+            assert t_call_stk(mut st, "_PfAddFiltersToInterface@24", [ih, 1u64, desc, 0u64], rsp, [0u64, fh_p]) == ERROR_IPV6_NOT_IMPLEMENTED.to_u64()
+
+            // Add inbound TCP `FD_FLAGS_NOSYN` filter on dst port 80..90 (drops non-SYN only).
+            t_write_pf_desc(desc, ip_pool, FD_FLAGS_NOSYN, 7u32, PF_IPV4, any4, FILTER_PROTO_TCP, 0u32, [0u16, 80u16, 0u16, 90u16])
+            assert t_call_stk(mut st, "_PfAddFiltersToInterface@24", [ih, 1u64, desc, 0u64], rsp, [0u64, fh_p]) == ERROR_SUCCESS.to_u64()
+            let .Some(fh) = guest_rd_u64(fh_p) else {
+                assert false
+                return
+            }
+            assert fh == PF_FILTER_HANDLE_START
+            assert (fh >> 56u64) == 0u64
+
+            // TCP SYN to port 80 (flags=0x02): NOSYN filter does NOT match -> FORWARD.
+            let tcp_syn = Vec.zeroed_u8(20u64)
+            tcp_syn[0] = 0x30u8
+            tcp_syn[1] = 0x39u8
+            tcp_syn[3] = 80u8
+            tcp_syn[12] = 0x50u8
+            tcp_syn[13] = 0x02u8
+            let pkt_syn = t_make_ipv4_pkt([10u8, 0u8, 0u8, 1u8], [10u8, 0u8, 0u8, 2u8], 6u8, 0u16, 1u16, tcp_syn.view_of())
+            assert guest_wr_bytes(pkt_va, pkt_syn.view_of())
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, 0u64, pkt_syn.len(), pkt_va], rsp, [act_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(act_p) == .Some(PF_ACTION_FORWARD)
+
+            // TCP ACK to port 85 (flags=0x10): NOSYN filter matches -> DROP.
+            let tcp_ack = Vec.zeroed_u8(20u64)
+            tcp_ack[0] = 0x30u8
+            tcp_ack[1] = 0x39u8
+            tcp_ack[3] = 85u8
+            tcp_ack[12] = 0x50u8
+            tcp_ack[13] = 0x10u8
+            let pkt_ack = t_make_ipv4_pkt([10u8, 0u8, 0u8, 1u8], [10u8, 0u8, 0u8, 2u8], 6u8, 0u16, 2u16, tcp_ack.view_of())
+            assert guest_wr_bytes(pkt_va, pkt_ack.view_of())
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, 0u64, pkt_ack.len(), pkt_va], rsp, [act_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(act_p) == .Some(PF_ACTION_DROP)
+
+            // Global filter `GF_FRAGMENTS` drops non-initial IPv4 fragment.
+            assert t_call(mut st, "_PfAddGlobalFilterToInterface@8", ih, GF_FRAGMENTS.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let frag = t_make_ipv4_pkt([10u8, 0u8, 0u8, 1u8], [10u8, 0u8, 0u8, 2u8], 17u8, 0x0001u16, 9u16, [1u8, 2u8, 3u8, 4u8])
+            assert guest_wr_bytes(pkt_va, frag.view_of())
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, 0u64, frag.len(), pkt_va], rsp, [act_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(act_p) == .Some(PF_ACTION_DROP)
+            assert t_call(mut st, "_PfRemoveGlobalFilterFromInterface@8", ih, GF_FRAGMENTS.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfRemoveGlobalFilterFromInterface@8", ih, GF_FRAGMENTS.to_u64(), 0u64, 0u64) == ERROR_NOT_FOUND.to_u64()
+
+            // Binding fails closed without host interfaces; stats + reset, remove handle, delete work offline.
+            let bind_ip = mem + 0x260u64
+            assert guest_wr_bytes(bind_ip, [10u8, 0u8, 0u8, 2u8])
+            assert t_call(mut st, "_PfBindInterfaceToIPAddress@12", ih, PF_IPV4.to_u64(), bind_ip, 0u64) == ERROR_NOT_SUPPORTED.to_u64()
+            let stats_p = mem + 0x600u64
+            let stats_sz = mem + 0x5F0u64
+            assert guest_wr_u32(stats_sz, 256u32)
+            assert t_call(mut st, "_PfGetInterfaceStatistics@16", ih, stats_p, stats_sz, 1u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfRemoveFilterHandles@12", ih, 1u64, fh_p, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfDeleteInterface@4", ih, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfDeleteInterface@4", ih, 0u64, 0u64, 0u64) == PFERROR_NO_PF_INTERFACE.to_u64()
+        }
+    }
+}

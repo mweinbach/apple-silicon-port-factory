@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Process-local IP Helper administration and Proxy ARP table overlays.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/admin.rs` and `proxy655.rs`.
+// Win64 layouts from Wine 12.0-rc2 `include/{iphlpapi,ipmib,ipexport,ifdef}.h`.
+// Copyright (C) 2003, 2006 Juan Lang and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+priv const MAX_PROXY_ARP_PER_IFACE: u64 = 256u64
+priv const MAX_PROXY_ARP_TOTAL: u64 = 4096u64
+
+// Classful netmasks indexed by top nibble of first IPv4 octet (network byte order in LE u32).
+priv const NET_MASK_BY_NIBBLE: [u32; 16] = [
+    0x0000_00FFu32, 0x0000_00FFu32, 0x0000_00FFu32, 0x0000_00FFu32
+    0x0000_00FFu32, 0x0000_00FFu32, 0x0000_00FFu32, 0x0000_00FFu32
+    0x0000_FFFFu32, 0x0000_FFFFu32, 0x0000_FFFFu32, 0x0000_FFFFu32
+    0x00FF_FFFFu32, 0x00FF_FFFFu32, 0x0000_00F0u32, 0xFFFF_FFFFu32
+]
+
+// ---------------------------------------------------------------------------
+// Public overlay query/apply hooks for NSI / host interop
+// ---------------------------------------------------------------------------
+
+pub fn ipv4_default_ttl(st: IphlpapiExtState) -> Option<u8> {
+    if st.admin.default_ttl != 0u8 { .Some(st.admin.default_ttl) } else { .None }
+}
+
+pub fn ipv6_default_ttl(st: IphlpapiExtState) -> Option<u8> {
+    if st.admin.default_ttl_v6 != 0u8 { .Some(st.admin.default_ttl_v6) } else { .None }
+}
+
+priv fn has_v4_addr(list: [HostIpv4], addr: [u8; 4]) -> bool {
+    for i in 0u64..list.len() {
+        if bytes_eq_4(list[i].addr, addr) { return true }
+    }
+    false
+}
+
+priv fn has_v6_addr(list: [HostIpv6], addr: [u8; 16]) -> bool {
+    for i in 0u64..list.len() {
+        if bytes_eq_16(list[i].addr, addr) { return true }
+    }
+    false
+}
+
+/// Apply guest-local `AdminState` overlays (status, static IPv4, `AddIPAddress`,
+/// and NetIO unicast additions) onto a freshly enumerated interface list.
+pub fn apply_admin_interfaces(st: IphlpapiExtState, mut ifaces: Vec<HostInterface>) {
+    if st.admin.addresses.is_empty()
+        && st.admin.unicast_v4.is_empty()
+        && st.admin.unicast_v6.is_empty()
+        && st.admin.static_ipv4.is_empty()
+        && st.admin.status.is_empty()
+    {
+        return
+    }
+    let addr_keys = st.admin.addresses.keys_view()
+    let u4_keys = st.admin.unicast_v4.keys_view()
+    let u6_keys = st.admin.unicast_v6.keys_view()
+    for i in 0u64..ifaces.len() {
+        let luid = ifaces[i].luid()
+        if st.admin.status.get_cloned(luid) is .Some(up) {
+            if up {
+                ifaces[i].flags = ifaces[i].flags | IFF_UP
+            } else {
+                ifaces[i].flags = ifaces[i].flags & (IFF_UP ^ 0xFFFF_FFFFu32)
+            }
+        }
+        if st.admin.static_ipv4.get_cloned(luid) is .Some(sip) {
+            if !has_v4_addr(ifaces[i].ipv4.view_of(), sip.addr) {
+                let next_v4: Vec<HostIpv4> = [sip]
+                for k in 0u64..ifaces[i].ipv4.len() { next_v4.push(ifaces[i].ipv4[k]) }
+                ifaces[i].ipv4 = move next_v4
+            }
+        }
+        for k in 0u64..addr_keys.len() {
+            if st.admin.addresses.get_cloned(addr_keys[k]) is .Some(rec) {
+                if rec.luid == luid && !has_v4_addr(ifaces[i].ipv4.view_of(), rec.ip.addr) {
+                    ifaces[i].ipv4.push(rec.ip)
+                }
+            }
+        }
+        for k in 0u64..u4_keys.len() {
+            let key = u4_keys[k]
+            if key.luid == luid {
+                if st.admin.unicast_v4.get_cloned(key) is .Some(ip) {
+                    if !has_v4_addr(ifaces[i].ipv4.view_of(), ip.addr) {
+                        ifaces[i].ipv4.push(ip)
+                    }
+                }
+            }
+        }
+        for k in 0u64..u6_keys.len() {
+            let key = u6_keys[k]
+            if key.luid == luid {
+                if st.admin.unicast_v6.get_cloned(key) is .Some(ip) {
+                    if !has_v6_addr(ifaces[i].ipv6.view_of(), ip.addr) {
+                        ifaces[i].ipv6.push(ip)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn admin_address_type(st: IphlpapiExtState, index: u32, addr: [u8; 4]) -> u16 {
+    let keys = st.admin.addresses.keys_view()
+    for i in 0u64..keys.len() {
+        if st.admin.addresses.get_cloned(keys[i]) is .Some(rec) {
+            let rec_idx = low_u32((rec.luid >> 24u64) & 0x00FF_FFFFu64)
+            if rec_idx == index && bytes_eq_4(rec.ip.addr, addr) {
+                return 0x80u16 // MIB_IPADDR_TRANSIENT
+            }
+        }
+    }
+    1u16 // MIB_IPADDR_PRIMARY
+}
+
+pub fn admin_find_interface(
+    st: IphlpapiExtState,
+    index: u32,
+) -> Result<HostInterface, u32> needs { IphlpapiExtHost } {
+    if index == 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND)
+}
+
+pub fn set_interface_status_local(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    up: bool,
+) needs { IphlpapiExtHost } {
+    st.admin.status.insert(luid, up)
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_NDIS_INTERFACE
+        ipv6: false
+        luid
+        addr: [0u8; 16]
+        prefix_len: 0u8
+        next_hop: [0u8; 16]
+        value: if up { 1u32 } else { 2u32 }
+        notification: NSI_PARAM_NOTIFICATION
+        restricted: false
+    })
+}
+
+priv fn notify_unicast_v4(st: IphlpapiExtState, luid: u64, addr: [u8; 4], notif: u32) needs { IphlpapiExtHost } {
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_UNICAST
+        ipv6: false
+        luid
+        addr: ipv4_pad_to_16(addr)
+        prefix_len: 0u8
+        next_hop: [0u8; 16]
+        value: 0u32
+        notification: notif
+        restricted: false
+    })
+}
+
+priv fn notify_unicast_v6(st: IphlpapiExtState, luid: u64, addr: [u8; 16], notif: u32) needs { IphlpapiExtHost } {
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_UNICAST
+        ipv6: true
+        luid
+        addr
+        prefix_len: 0u8
+        next_hop: [0u8; 16]
+        value: 0u32
+        notification: notif
+        restricted: false
+    })
+}
+
+pub fn create_guest_unicast_v4(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    ip: HostIpv4,
+) -> u32 needs { IphlpapiExtHost } {
+    let key = LuidV4Key { luid, addr: ip.addr }
+    if st.admin.unicast_v4.contains(key) {
+        return ERROR_OBJECT_ALREADY_EXISTS
+    }
+    st.admin.unicast_v4.insert(key, ip)
+    st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+    proxy_arp_prune_luid_local_ipv4(mut st, luid, ip)
+    notify_unicast_v4(st, luid, ip.addr, NSI_ADD_INSTANCE)
+    ERROR_SUCCESS
+}
+
+pub fn update_guest_unicast_v4(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    ip: HostIpv4,
+) needs { IphlpapiExtHost } {
+    let key = LuidV4Key { luid, addr: ip.addr }
+    if !st.admin.unicast_v4.contains(key) { return }
+    st.admin.unicast_v4.insert(key, ip)
+    st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+    proxy_arp_prune_luid_local_ipv4(mut st, luid, ip)
+    notify_unicast_v4(st, luid, ip.addr, NSI_PARAM_NOTIFICATION)
+}
+
+pub fn delete_guest_unicast_v4(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    addr: [u8; 4],
+) -> u32 needs { IphlpapiExtHost } {
+    let key = LuidV4Key { luid, addr }
+    if st.admin.unicast_v4.remove(key).is_none() {
+        return ERROR_NOT_FOUND
+    }
+    st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+    proxy_arp_reconcile_after_remove(mut st, luid)
+    notify_unicast_v4(st, luid, addr, NSI_DELETE_INSTANCE)
+    ERROR_SUCCESS
+}
+
+pub fn create_guest_unicast_v6(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    ip: HostIpv6,
+) -> u32 needs { IphlpapiExtHost } {
+    let key = LuidV6Key { luid, addr: ip.addr }
+    if st.admin.unicast_v6.contains(key) {
+        return ERROR_OBJECT_ALREADY_EXISTS
+    }
+    st.admin.unicast_v6.insert(key, ip)
+    notify_unicast_v6(st, luid, ip.addr, NSI_ADD_INSTANCE)
+    ERROR_SUCCESS
+}
+
+pub fn update_guest_unicast_v6(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    ip: HostIpv6,
+) needs { IphlpapiExtHost } {
+    let key = LuidV6Key { luid, addr: ip.addr }
+    if !st.admin.unicast_v6.contains(key) { return }
+    st.admin.unicast_v6.insert(key, ip)
+    notify_unicast_v6(st, luid, ip.addr, NSI_PARAM_NOTIFICATION)
+}
+
+pub fn delete_guest_unicast_v6(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    addr: [u8; 16],
+) -> u32 needs { IphlpapiExtHost } {
+    let key = LuidV6Key { luid, addr }
+    if st.admin.unicast_v6.remove(key).is_none() {
+        return ERROR_NOT_FOUND
+    }
+    notify_unicast_v6(st, luid, addr, NSI_DELETE_INSTANCE)
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Administration exports (`admin.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn add_ip_address(
+    mut st: IphlpapiExtState,
+    address: u32,
+    mask: u32,
+    index: u32,
+    context_va: u64,
+    instance_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(context_va, 4u64) || !guest_writable(instance_va, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(prefix_len) = mask_ne_to_prefix_len(mask) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let addr = ne_u32_to_ipv4(address)
+    if addr[0] == 0u8 || addr[0] >= 224u8 || (prefix_len <= 30u8 && (address | mask) == 0xFFFF_FFFFu32) {
+        return ERROR_GEN_FAILURE
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return ERROR_DEV_NOT_EXIST }
+    let target = ifaces[fi]
+    if target.is_loopback() != (addr[0] == 127u8) {
+        return ERROR_INVALID_PARAMETER
+    }
+    for i in 0u64..ifaces.len() {
+        if has_v4_addr(ifaces[i].ipv4.view_of(), addr) {
+            return ERROR_DUP_DOMAINNAME
+        }
+    }
+    if !IphlpapiExtHost.can_write() {
+        return ERROR_INVALID_HANDLE
+    }
+    let keys = st.admin.addresses.keys_view()
+    for i in 0u64..keys.len() {
+        if st.admin.addresses.get_cloned(keys[i]) is .Some(rec) {
+            if bytes_eq_4(rec.ip.addr, addr) { return ERROR_DUP_DOMAINNAME }
+        }
+    }
+    if st.admin.addresses.len() >= 0xFFFF_FFFFu64 {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let id = st.admin.last_id
+    while true {
+        id = wrap_add_u32(id, 1u32)
+        if id == 0u32 { id = 1u32 }
+        if !st.admin.addresses.contains(id) { break }
+    }
+    st.admin.last_id = id
+    let luid = target.luid()
+    let ip = HostIpv4 { addr, mask: ne_u32_to_ipv4(mask), prefix_len }
+    st.admin.addresses.insert(id, AddedIpv4 { luid, ip })
+    st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+    proxy_arp_prune_luid_local_ipv4(mut st, luid, ip)
+    let _ = guest_wr_u32(context_va, id)
+    let _ = guest_wr_u32(instance_va, 0u32)
+    notify_unicast_v4(st, luid, addr, NSI_ADD_INSTANCE)
+    ERROR_SUCCESS
+}
+
+pub fn delete_ip_address(
+    mut st: IphlpapiExtState,
+    context: u32,
+) -> u32 needs { IphlpapiExtHost } {
+    if context == 0u32 { return ERROR_INVALID_PARAMETER }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let .Some(rec) = st.admin.addresses.remove(context) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+    proxy_arp_reconcile_after_remove(mut st, rec.luid)
+    notify_unicast_v4(st, rec.luid, rec.ip.addr, NSI_DELETE_INSTANCE)
+    ERROR_SUCCESS
+}
+
+pub fn set_if_entry(
+    mut st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(row_va, 0x220u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(status) = guest_rd_u32(row_va + 0x21Cu64) else { return ERROR_INVALID_PARAMETER }
+    if status != 1u32 && status != 2u32 { return ERROR_INVALID_PARAMETER }
+    let iface = match admin_find_interface(st, index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if iface.is_loopback() { return ERROR_NOT_SUPPORTED }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    set_interface_status_local(mut st, iface.luid(), status == 1u32)
+    ERROR_SUCCESS
+}
+
+pub fn internal_set_if_entry(
+    mut st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_if_entry(mut st, row_va)
+}
+
+pub fn set_current_thread_compartment_id(id: u32) -> u32 {
+    if id == 0u32 || id == get_current_thread_compartment_id() {
+        ERROR_SUCCESS
+    } else {
+        ERROR_NOT_FOUND
+    }
+}
+
+priv fn set_ttl_local(mut st: IphlpapiExtState, ipv6: bool, ttl: u8) needs { IphlpapiExtHost } {
+    if ipv6 {
+        st.admin.default_ttl_v6 = ttl
+    } else {
+        st.admin.default_ttl = ttl
+    }
+    if ttl != 0u8 {
+        emit_nsi_change(st, NsiChangeEvent {
+            kind: NSI_CHG_COMPARTMENT_TTL
+            ipv6
+            luid: 1u64
+            addr: [0u8; 16]
+            prefix_len: 0u8
+            next_hop: [0u8; 16]
+            value: ttl.to_u32()
+            notification: NSI_PARAM_NOTIFICATION
+            restricted: false
+        })
+    }
+}
+
+pub fn set_ip_ttl(mut st: IphlpapiExtState, ttl: u32) -> u32 needs { IphlpapiExtHost } {
+    if ttl < 1u32 || ttl > 255u32 { return ERROR_INVALID_PARAMETER }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    set_ttl_local(mut st, false, ttl.to_u8())
+    ERROR_SUCCESS
+}
+
+pub fn set_ip_statistics(
+    mut st: IphlpapiExtState,
+    stats_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_ip_statistics_ex(mut st, stats_va, WIN_AF_INET.to_u32())
+}
+
+pub fn set_ip_statistics_ex(
+    mut st: IphlpapiExtState,
+    stats_va: u64,
+    family: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if family != WIN_AF_INET.to_u32() && family != WIN_AF_INET6.to_u32() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !guest_readable(stats_va, 8u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(forwarding) = guest_rd_u32(stats_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(ttl) = guest_rd_u32(stats_va + 4u64) else { return ERROR_INVALID_PARAMETER }
+    if forwarding != 1u32 && forwarding != 2u32 && forwarding != 0xFFFF_FFFFu32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if ttl != 0xFFFF_FFFFu32 && (ttl < 1u32 || ttl > 255u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    if forwarding == 1u32 { return ERROR_NOT_SUPPORTED }
+    if ttl != 0xFFFF_FFFFu32 {
+        set_ttl_local(mut st, family == WIN_AF_INET6.to_u32(), ttl.to_u8())
+    }
+    ERROR_SUCCESS
+}
+
+pub fn internal_set_ip_stats(
+    mut st: IphlpapiExtState,
+    stats_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_ip_statistics(mut st, stats_va)
+}
+
+pub fn set_adapter_ip_address(
+    mut st: IphlpapiExtState,
+    adapter_guid_va: u64,
+    dhcp: u32,
+    address: u32,
+    mask: u32,
+    gateway: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if adapter_guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Ok(raw) = guest_read_cstr_bounded(adapter_guid_va, 128u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(text) = (try std.text.from_utf8(raw)) else { return ERROR_INVALID_PARAMETER }
+    let .Some(id) = parse_guid_ansi(text) else { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_guid(st, id, ERROR_DEV_NOT_EXIST) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let luid = iface.luid()
+    let ev_u0_ok = false
+    let ev_u0_addr: [u8; 4] = [0u8; 4]
+    let ev_u0_notif: u32 = 0u32
+    let ev_u1_ok = false
+    let ev_u1_addr: [u8; 4] = [0u8; 4]
+    let ev_u1_notif: u32 = 0u32
+    let route_events: Vec<(RouteKeyV4, u32)> = []
+
+    if dhcp == 0u32 {
+        let .Ok(prefix_len) = mask_ne_to_prefix_len(mask) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        let addr = ne_u32_to_ipv4(address)
+        if addr[0] == 0u8
+            || addr[0] >= 224u8
+            || iface.is_loopback() != (addr[0] == 127u8)
+            || (prefix_len <= 30u8 && (address | mask) == 0xFFFF_FFFFu32)
+        {
+            return ERROR_INVALID_PARAMETER
+        }
+        let gw_b = ne_u32_to_ipv4(gateway)
+        if gateway != 0u32 && (gw_b[0] == 0u8 || gw_b[0] >= 224u8) {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+        let ip = HostIpv4 { addr, mask: ne_u32_to_ipv4(mask), prefix_len }
+        let gw_opt: Option<HostRouteV4> = if gateway != 0u32 {
+            .Some(HostRouteV4 {
+                prefix: [0u8; 4], prefix_len: 0u8, next_hop: gw_b
+                if_index: iface.index, luid, is_gateway: true
+                is_loopback: iface.is_loopback(), metric: 0u32
+            })
+        } else {
+            .None
+        }
+        st.admin.nested_depth += 1u32
+        let prev = st.admin.static_ipv4.remove(luid)
+        st.admin.static_ipv4.insert(luid, ip)
+        st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+        match prev {
+            .Some(p) => {
+                if bytes_eq_4(p.addr, addr) {
+                    ev_u0_ok = true
+                    ev_u0_addr = addr
+                    ev_u0_notif = NSI_PARAM_NOTIFICATION
+                } else {
+                    ev_u0_ok = true
+                    ev_u0_addr = p.addr
+                    ev_u0_notif = NSI_DELETE_INSTANCE
+                    ev_u1_ok = true
+                    ev_u1_addr = addr
+                    ev_u1_notif = NSI_ADD_INSTANCE
+                }
+            }
+            .None => {
+                ev_u0_ok = true
+                ev_u0_addr = addr
+                ev_u0_notif = NSI_ADD_INSTANCE
+            }
+        }
+        proxy_arp_prune_luid_local_ipv4(mut st, luid, ip)
+        route_events = set_adapter_gateway_route_raw(mut st, luid, gw_opt)
+        st.admin.nested_depth -= 1u32
+    } else {
+        if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+        st.admin.nested_depth += 1u32
+        if st.admin.static_ipv4.remove(luid) is .Some(p) {
+            st.admin.guest_v4_epoch = wrap_add_u64(st.admin.guest_v4_epoch, 1u64)
+            ev_u0_ok = true
+            ev_u0_addr = p.addr
+            ev_u0_notif = NSI_DELETE_INSTANCE
+            proxy_arp_reconcile_after_remove(mut st, luid)
+        }
+        route_events = set_adapter_gateway_route_raw(mut st, luid, .None)
+        st.admin.nested_depth -= 1u32
+    }
+    if ev_u0_ok { notify_unicast_v4(st, luid, ev_u0_addr, ev_u0_notif) }
+    if ev_u1_ok { notify_unicast_v4(st, luid, ev_u1_addr, ev_u1_notif) }
+    emit_ipv4_route_events(st, route_events.view_of(), false)
+    ERROR_SUCCESS
+}
+
+pub fn get_uni_directional_adapter_info(
+    info_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(length_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(cap) = guest_rd_u32(length_va) else { return ERROR_INVALID_PARAMETER }
+    if info_va == 0u64 || cap < 4u32 {
+        let _ = guest_wr_u32(length_va, 4u32)
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !guest_writable(info_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(info_va, 0u32)
+    let _ = guest_wr_u32(length_va, 4u32)
+    ERROR_SUCCESS
+}
+
+priv fn ip_lease_op(
+    st: IphlpapiExtState,
+    adapter_va: u64,
+    renew: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(adapter_va, 260u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(text) = guest_read_wstr_strict(adapter_va + 4u64, 128u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(id) = parse_tcpip_device_guid(text) else { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_guid(st, id, ERROR_INVALID_PARAMETER) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    IphlpapiExtHost.dhcp_lease(iface.index, renew)
+}
+
+pub fn ip_renew_address(
+    st: IphlpapiExtState,
+    adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    ip_lease_op(st, adapter_va, true)
+}
+
+pub fn ip_release_address(
+    st: IphlpapiExtState,
+    adapter_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    ip_lease_op(st, adapter_va, false)
+}
+
+// ---------------------------------------------------------------------------
+// Proxy ARP (`proxy655.rs` + `CreateProxyArpEntry` / `DeleteProxyArpEntry`)
+// ---------------------------------------------------------------------------
+
+pub fn is_at_interface(iface: HostInterface) -> bool {
+    iface.index != 0u32 && !iface.is_loopback() && !iface.ipv4.is_empty()
+}
+
+priv fn sig_from_iface(iface: HostInterface) -> IfaceSig {
+    let mac_len = u64_min(iface.mac_len, IF_MAX_PHYS_ADDRESS_LENGTH)
+    let mac: [u8; 32] = [0u8; 32]
+    for i in 0u64..mac_len { mac[i] = iface.mac[i] }
+    IfaceSig { luid: iface.luid(), name: iface.name.clone(), mac, mac_len }
+}
+
+priv fn sig_matches(sig: IfaceSig, iface: HostInterface) -> bool {
+    let mac_len = u64_min(iface.mac_len, IF_MAX_PHYS_ADDRESS_LENGTH)
+    if sig.luid != iface.luid() || sig.name != iface.name || sig.mac_len != mac_len {
+        return false
+    }
+    for i in 0u64..mac_len {
+        if sig.mac[i] != iface.mac[i] { return false }
+    }
+    true
+}
+
+priv fn is_contiguous_mask_ne(mask: u32) -> bool {
+    let host_inv = bswap32(mask) ^ 0xFFFF_FFFFu32
+    (host_inv & wrap_add_u32(host_inv, 1u32)) == 0u32
+}
+
+priv fn conflicts_with_local_ipv4(local: HostIpv4, address: u32, mask: u32) -> bool {
+    let local_addr = ipv4_to_ne_u32(local.addr)
+    if local_addr == 0u32 { return false }
+    if (local_addr & mask) == address { return true }
+    let local_mask = ipv4_to_ne_u32(local.mask)
+    let subnet_bcast = (local_addr & local_mask) | (local_mask ^ 0xFFFF_FFFFu32)
+    if address == subnet_bcast { return true }
+    let class_mask = NET_MASK_BY_NIBBLE[(local.addr[0] >> 4u8).to_u64()]
+    let class_bcast = (local_addr & class_mask) | (class_mask ^ 0xFFFF_FFFFu32)
+    address == class_bcast
+}
+
+priv fn conflicts_with_iface(iface: HostInterface, address: u32, mask: u32) -> bool {
+    let first = ne_u32_to_ipv4(address)[0]
+    if address == 0xFFFF_FFFFu32 || (first & 0xF0u8) == 0xE0u8 { return true }
+    for i in 0u64..iface.ipv4.len() {
+        if conflicts_with_local_ipv4(iface.ipv4[i], address, mask) { return true }
+    }
+    false
+}
+
+priv fn proxy_arp_prune_live(mut st: IphlpapiExtState, ifaces: [HostInterface]) {
+    if ifaces.is_empty() || st.proxy_arp.by_luid.is_empty() { return }
+    let keys: Vec<u64> = []
+    let kv = st.proxy_arp.by_luid.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    for i in 0u64..keys.len() {
+        let luid = keys[i]
+        let .Some(bucket) = st.proxy_arp.by_luid.remove(luid) else { continue }
+        let matched: Option<u64> = .None
+        for k in 0u64..ifaces.len() {
+            if ifaces[k].luid() == luid {
+                matched = .Some(k)
+                break
+            }
+        }
+        match matched {
+            .Some(idx) => {
+                let ifc = ifaces[idx]
+                if is_at_interface(ifc) && sig_matches(bucket.sig, ifc) {
+                    let kept: Vec<ProxyArpEntry> = []
+                    for e in 0u64..bucket.entries.len() {
+                        let ent = bucket.entries[e]
+                        if !conflicts_with_iface(ifc, ent.address, ent.mask) {
+                            kept.push(ent)
+                        } else {
+                            st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, 1u64)
+                        }
+                    }
+                    if !kept.is_empty() {
+                        st.proxy_arp.by_luid.insert(luid, ProxyArpBucket { sig: move bucket.sig, entries: move kept })
+                    }
+                } else {
+                    st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, bucket.entries.len())
+                }
+            }
+            .None => {
+                st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, bucket.entries.len())
+            }
+        }
+    }
+}
+
+pub fn proxy_arp_prune_luid_local_ipv4(mut st: IphlpapiExtState, luid: u64, local: HostIpv4) {
+    let .Some(bucket) = st.proxy_arp.by_luid.remove(luid) else { return }
+    let kept: Vec<ProxyArpEntry> = []
+    for i in 0u64..bucket.entries.len() {
+        let ent = bucket.entries[i]
+        if !conflicts_with_local_ipv4(local, ent.address, ent.mask) {
+            kept.push(ent)
+        } else {
+            st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, 1u64)
+        }
+    }
+    if !kept.is_empty() {
+        st.proxy_arp.by_luid.insert(luid, ProxyArpBucket { sig: move bucket.sig, entries: move kept })
+    }
+}
+
+pub fn proxy_arp_reconcile_after_remove(
+    mut st: IphlpapiExtState,
+    luid: u64,
+) needs { IphlpapiExtHost } {
+    if !st.proxy_arp.by_luid.contains(luid) { return }
+    if effective_interfaces(st, false) is .Ok(ifaces) {
+        proxy_arp_prune_live(mut st, ifaces.view_of())
+    }
+}
+
+/// Snapshot guest-local Proxy ARP `(address, mask)` entries for `iface` in LIFO order.
+pub fn proxy_arp_snapshot(st: IphlpapiExtState, iface: HostInterface) -> Vec<ProxyArpEntry> {
+    if !is_at_interface(iface) { return [] }
+    let .Some(bucket) = st.proxy_arp.by_luid.get_view(iface.luid()) else { return [] }
+    if !sig_matches(bucket.sig, iface) { return [] }
+    let out: Vec<ProxyArpEntry> = []
+    for i in 0u64..bucket.entries.len() {
+        let ent = bucket.entries[i]
+        if !conflicts_with_iface(iface, ent.address, ent.mask) { out.push(ent) }
+    }
+    out
+}
+
+pub fn set_proxy_arp_entry_to_stack(
+    mut st: IphlpapiExtState,
+    address: u32,
+    mask: u32,
+    index: u32,
+    add_flag: i32,
+    _force: i32,
+) -> u32 needs { IphlpapiExtHost } {
+    if index == 0u32 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else {
+        proxy_arp_prune_live(mut st, ifaces.view_of())
+        return ERROR_INVALID_PARAMETER
+    }
+    let iface = clone_host_interface(ifaces[fi])
+    if !is_at_interface(iface) {
+        proxy_arp_prune_live(mut st, ifaces.view_of())
+        return ERROR_INVALID_PARAMETER
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let add = add_flag != 0i32
+    if add {
+        let first = ne_u32_to_ipv4(address)[0]
+        if !is_contiguous_mask_ne(mask)
+            || (address & mask) != address
+            || address == 0u32
+            || address == 0xFFFF_FFFFu32
+            || first == 127u8
+            || (first & 0xF0u8) == 0xE0u8
+            || (first & 0xF0u8) == 0xF0u8
+            || conflicts_with_iface(iface, address, mask)
+        {
+            proxy_arp_prune_live(mut st, ifaces.view_of())
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    proxy_arp_prune_live(mut st, ifaces.view_of())
+    let luid = iface.luid()
+    if add {
+        let existing_entries: Vec<ProxyArpEntry> = []
+        match st.proxy_arp.by_luid.remove(luid) {
+            .Some(b) => {
+                if sig_matches(b.sig, iface) {
+                    for i in 0u64..b.entries.len() {
+                        let ent = b.entries[i]
+                        if ent.address == address && ent.mask == mask {
+                            st.proxy_arp.by_luid.insert(luid, move b)
+                            return ERROR_NO_SYSTEM_RESOURCES
+                        }
+                    }
+                    if b.entries.len() >= MAX_PROXY_ARP_PER_IFACE || st.proxy_arp.total >= MAX_PROXY_ARP_TOTAL {
+                        st.proxy_arp.by_luid.insert(luid, move b)
+                        return ERROR_NO_SYSTEM_RESOURCES
+                    }
+                    existing_entries = move b.entries
+                } else {
+                    st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, b.entries.len())
+                }
+            }
+            .None => {}
+        }
+        if st.proxy_arp.total >= MAX_PROXY_ARP_TOTAL { return ERROR_NO_SYSTEM_RESOURCES }
+        let next: Vec<ProxyArpEntry> = [ProxyArpEntry { address, mask }]
+        for i in 0u64..existing_entries.len() { next.push(existing_entries[i]) }
+        st.proxy_arp.by_luid.insert(luid, ProxyArpBucket { sig: sig_from_iface(iface), entries: move next })
+        st.proxy_arp.total += 1u64
+        ERROR_SUCCESS
+    } else {
+        let .Some(b) = st.proxy_arp.by_luid.remove(luid) else { return ERROR_INVALID_PARAMETER }
+        if !sig_matches(b.sig, iface) {
+            st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, b.entries.len())
+            return ERROR_INVALID_PARAMETER
+        }
+        let next: Vec<ProxyArpEntry> = []
+        let removed = false
+        for i in 0u64..b.entries.len() {
+            let ent = b.entries[i]
+            if !removed && ent.address == address && ent.mask == mask {
+                removed = true
+            } else {
+                next.push(ent)
+            }
+        }
+        if !removed {
+            st.proxy_arp.by_luid.insert(luid, move b)
+            return ERROR_INVALID_PARAMETER
+        }
+        st.proxy_arp.total = sat_sub_u64(st.proxy_arp.total, 1u64)
+        if !next.is_empty() {
+            st.proxy_arp.by_luid.insert(luid, ProxyArpBucket { sig: move b.sig, entries: move next })
+        }
+        ERROR_SUCCESS
+    }
+}
+
+priv fn validate_proxy_arp_input(address: u32, mask: u32) -> bool {
+    let first = ne_u32_to_ipv4(address)[0]
+    if first == 127u8 || address == 0u32 || first >= 224u8 || (address & mask) != address {
+        return false
+    }
+    let class_mask: u32 = if first < 128u8 {
+        0x0000_00FFu32
+    } else if first < 192u8 {
+        0x0000_FFFFu32
+    } else {
+        0x00FF_FFFFu32
+    }
+    address != (address | (class_mask ^ 0xFFFF_FFFFu32))
+}
+
+pub fn create_proxy_arp_entry(
+    mut st: IphlpapiExtState,
+    address: u32,
+    mask: u32,
+    index: u32,
+) -> u32 needs { IphlpapiExtHost } {
+    if !validate_proxy_arp_input(address, mask) { return ERROR_INVALID_PARAMETER }
+    set_proxy_arp_entry_to_stack(mut st, address, mask, index, 1i32, 0i32)
+}
+
+pub fn delete_proxy_arp_entry(
+    mut st: IphlpapiExtState,
+    address: u32,
+    mask: u32,
+    index: u32,
+) -> u32 needs { IphlpapiExtHost } {
+    if !validate_proxy_arp_input(address, mask) { return ERROR_INVALID_PARAMETER }
+    set_proxy_arp_entry_to_stack(mut st, address, mask, index, 0i32, 0i32)
+}

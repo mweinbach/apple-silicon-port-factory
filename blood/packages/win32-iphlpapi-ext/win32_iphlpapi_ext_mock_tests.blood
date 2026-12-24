@@ -1,0 +1,1136 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Mock-host integration tests for `win32_iphlpapi_ext` (slot 0x64): interfaces,
+// conversions, admin/proxy-ARP overlays, routes/ARP/`SendARP`, NetIO queries
+// and mutations, RFC 6724 `CreateSortedAddressPairs`, stats/transport/EStats,
+// `stack75`/`retail`/`set94`, ICMP echo (10/11/12-arg Win64 stack slots),
+// change notifications, packet-filter log pinning, and `destroy_with_host`.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// Deterministic in-memory `MockHost` layer (backed by `Shared<Mutex<...>>`)
+// ---------------------------------------------------------------------------
+
+priv const MOCK_EV_A: u64 = 0x0000_0001_0000_0010u64
+priv const MOCK_CB_A: u64 = 0x0000_0001_0000_1000u64
+priv const MOCK_HEAP_H: u64 = 0x0000_0001_0000_2000u64
+
+priv struct MockData {
+    can_write: bool
+    use_host_mib: bool
+    routes_denied: bool
+    heap_base: u64
+    heap_cur: u64
+    heap_end: u64
+    heap_sizes: Map<u64, u64>
+    mib_allocs: u64
+    mib_frees: u64
+    next_icmp: u64
+    open_icmps: Set<u64>
+    closed_icmps: u64
+    echo_count: u64
+    echo_last_timeout: u32
+    next_watch: u64
+    open_watches: Set<u64>
+    canceled_watches: u64
+    next_pin: u64
+    active_pins: Set<u64>
+    unpinned_count: u64
+    callbacks_invoked: u64
+    events_signaled: u64
+    nsi_events: Vec<u32>
+    estats_enabled: bool
+    aborted_tcp: u64
+    dhcp_calls: u64
+}
+
+priv fn mock_data_new(heap_base: u64, heap_len: u64) -> MockData {
+    MockData {
+        can_write: true
+        use_host_mib: true
+        routes_denied: false
+        heap_base
+        heap_cur: heap_base
+        heap_end: heap_base + heap_len
+        heap_sizes: Map.new()
+        mib_allocs: 0u64
+        mib_frees: 0u64
+        next_icmp: 0x0000_0064_0010_0001u64
+        open_icmps: Set.new()
+        closed_icmps: 0u64
+        echo_count: 0u64
+        echo_last_timeout: 0u32
+        next_watch: 0x0000_0064_0020_0001u64
+        open_watches: Set.new()
+        canceled_watches: 0u64
+        next_pin: 100u64
+        active_pins: Set.new()
+        unpinned_count: 0u64
+        callbacks_invoked: 0u64
+        events_signaled: 0u64
+        nsi_events: Vec.new()
+        estats_enabled: false
+        aborted_tcp: 0u64
+        dhcp_calls: 0u64
+    }
+}
+
+priv linear struct MockHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<MockData>>
+}
+
+priv fn mock_new(heap_base: u64, heap_len: u64) -> MockHandle {
+    MockHandle { inner: std.sync.Shared.new_mutex(mock_data_new(heap_base, heap_len)) }
+}
+
+priv fn mock_share(h: MockHandle) -> MockHandle {
+    MockHandle { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn mock_drop(move h: MockHandle) {
+    let MockHandle { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn mock_bump(mut d: MockData, size: u64) -> u64 {
+    let eff = if size == 0u64 { 8u64 } else { size }
+    let aligned = align_up64(eff, 8u64) ?? eff
+    if d.heap_cur + aligned > d.heap_end { return 0u64 }
+    let ptr = d.heap_cur
+    d.heap_cur += aligned
+    d.heap_sizes.insert(ptr, eff)
+    ptr
+}
+
+priv fn t_make_ifaces() -> Vec<HostInterface> {
+    let mac0: [u8; 32] = [0u8; 32]
+    let lo = HostInterface {
+        name: "lo0"
+        index: 1u32
+        flags: IFF_UP | IFF_RUNNING | IFF_LOOPBACK
+        mac: mac0
+        mac_len: 0u64
+        if_type: IF_TYPE_SOFTWARE_LOOPBACK
+        mtu: 16384u32
+        speed: 10_000_000_000u64
+        counters: [0u64; 18]
+        ipv4: [HostIpv4 { addr: [127u8, 0u8, 0u8, 1u8], mask: [255u8, 0u8, 0u8, 0u8], prefix_len: 8u8 }]
+        ipv6: [HostIpv6 { addr: LOCALHOST_V6_BYTES, scope_id: 0u32, prefix_len: 128u8, contiguous_mask: true }]
+    }
+    let mac_en: [u8; 32] = [0u8; 32]
+    mac_en[0] = 0xAAu8
+    mac_en[1] = 0xBBu8
+    mac_en[2] = 0xCCu8
+    mac_en[3] = 0xDDu8
+    mac_en[4] = 0xEEu8
+    mac_en[5] = 0x01u8
+    let v6_ll: [u8; 16] = [0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    let en = HostInterface {
+        name: "en0"
+        index: 4u32
+        flags: IFF_UP | IFF_RUNNING
+        mac: mac_en
+        mac_len: 6u64
+        if_type: IF_TYPE_ETHERNET_CSMACD
+        mtu: 1500u32
+        speed: 1_000_000_000u64
+        counters: [0u64; 18]
+        ipv4: [HostIpv4 { addr: [192u8, 168u8, 1u8, 10u8], mask: [255u8, 255u8, 255u8, 0u8], prefix_len: 24u8 }]
+        ipv6: [HostIpv6 { addr: v6_ll, scope_id: 4u32, prefix_len: 64u8, contiguous_mask: true }]
+    }
+    [move lo, move en]
+}
+
+priv fn t_make_v4_routes() -> Vec<HostRouteV4> {
+    let lo_luid = make_luid(IF_TYPE_SOFTWARE_LOOPBACK, 1u32)
+    let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+    [
+        HostRouteV4 {
+            prefix: [127u8, 0u8, 0u8, 0u8], prefix_len: 8u8, next_hop: [0u8; 4]
+            if_index: 1u32, luid: lo_luid, is_gateway: false, is_loopback: true, metric: 75u32
+        }
+        HostRouteV4 {
+            prefix: [192u8, 168u8, 1u8, 0u8], prefix_len: 24u8, next_hop: [0u8; 4]
+            if_index: 4u32, luid: en_luid, is_gateway: false, is_loopback: false, metric: 25u32
+        }
+        HostRouteV4 {
+            prefix: [0u8; 4], prefix_len: 0u8, next_hop: [192u8, 168u8, 1u8, 1u8]
+            if_index: 4u32, luid: en_luid, is_gateway: true, is_loopback: false, metric: 35u32
+        }
+    ]
+}
+
+priv fn t_make_netio_unicast(family: u16) -> Vec<NetioUnicast> {
+    let out: Vec<NetioUnicast> = []
+    let lo_luid = make_luid(IF_TYPE_SOFTWARE_LOOPBACK, 1u32)
+    let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+    if family != WIN_AF_INET6 {
+        let u_lo = NetioUnicast.default()
+        u_lo.address = sockaddr_v4([127u8, 0u8, 0u8, 1u8])
+        u_lo.luid = lo_luid
+        u_lo.index = 1u32
+        u_lo.prefix_length = 8u8
+        u_lo.dad_state = 4u32
+        out.push(move u_lo)
+
+        let u_en = NetioUnicast.default()
+        u_en.address = sockaddr_v4([192u8, 168u8, 1u8, 10u8])
+        u_en.luid = en_luid
+        u_en.index = 4u32
+        u_en.prefix_length = 24u8
+        u_en.dad_state = 4u32
+        out.push(move u_en)
+    }
+    if family != WIN_AF_INET {
+        let u6 = NetioUnicast.default()
+        u6.address = sockaddr_v6(LOCALHOST_V6_BYTES, 0u32)
+        u6.luid = lo_luid
+        u6.index = 1u32
+        u6.prefix_length = 128u8
+        u6.dad_state = 4u32
+        out.push(move u6)
+    }
+    move out
+}
+
+priv fn t_make_netio_routes(family: u16) -> Vec<NetioRoute> {
+    let out: Vec<NetioRoute> = []
+    let lo_luid = make_luid(IF_TYPE_SOFTWARE_LOOPBACK, 1u32)
+    let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+    if family != WIN_AF_INET6 {
+        let r_lo = NetioRoute.default()
+        r_lo.luid = lo_luid
+        r_lo.index = 1u32
+        r_lo.prefix = sockaddr_v4([127u8, 0u8, 0u8, 0u8])
+        r_lo.prefix_length = 8u8
+        r_lo.loopback = 1u8
+        r_lo.metric = 75u32
+        out.push(move r_lo)
+
+        let r_def = NetioRoute.default()
+        r_def.luid = en_luid
+        r_def.index = 4u32
+        r_def.prefix = sockaddr_v4([0u8; 4])
+        r_def.prefix_length = 0u8
+        r_def.next_hop = sockaddr_v4([192u8, 168u8, 1u8, 1u8])
+        r_def.metric = 25u32
+        out.push(move r_def)
+    }
+    if family != WIN_AF_INET {
+        let r6 = NetioRoute.default()
+        r6.luid = lo_luid
+        r6.index = 1u32
+        r6.prefix = sockaddr_v6(LOCALHOST_V6_BYTES, 0u32)
+        r6.prefix_length = 128u8
+        r6.loopback = 1u8
+        r6.metric = 75u32
+        out.push(move r6)
+    }
+    move out
+}
+
+priv fn t_make_netio_ifaces(family: u16) -> Vec<NetioInterface> {
+    let out: Vec<NetioInterface> = []
+    let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+    if family != WIN_AF_INET6 {
+        let i4 = NetioInterface.default()
+        i4.family = WIN_AF_INET
+        i4.luid = en_luid
+        i4.index = 4u32
+        i4.mtu = 1500u32
+        i4.metric = 25u32
+        i4.connected = 1u8
+        out.push(move i4)
+    }
+    move out
+}
+
+priv fn t_make_tcp_ep_v4() -> TransportEndpoint {
+    let loc: [u8; 28] = [0u8; 28]
+    loc[0] = 2u8
+    loc[2] = 0x1Fu8
+    loc[3] = 0x90u8 // port 8080 BE
+    loc[4] = 127u8
+    loc[7] = 1u8
+    let rem: [u8; 28] = [0u8; 28]
+    rem[0] = 2u8
+    rem[2] = 0xC0u8
+    rem[3] = 0x01u8 // port 49153 BE
+    rem[4] = 127u8
+    rem[7] = 1u8
+    TransportEndpoint { local: loc, remote: rem, state: 5u32, pid: 4321u32, created: 99u64, flags: 0u32, module: 0u64 }
+}
+
+priv fn t_make_udp_ep_v4() -> TransportEndpoint {
+    let loc: [u8; 28] = [0u8; 28]
+    loc[0] = 2u8
+    loc[2] = 0x00u8
+    loc[3] = 0x35u8 // port 53 BE
+    loc[4] = 192u8
+    loc[5] = 168u8
+    loc[6] = 1u8
+    loc[7] = 10u8
+    TransportEndpoint { local: loc, remote: [0u8; 28], state: 0u32, pid: 4321u32, created: 77u64, flags: 0u32, module: 0u64 }
+}
+
+priv layer MockHost(move h: MockHandle): IphlpapiExtHost needs { port_guest_mem.GuestMemSys } {
+    defer mock_drop(move h)
+
+    fn probe_guest(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        .Some(guest_span_ok(addr, len) && addr >= 0x1000u64)
+    }
+    fn can_write() -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.can_write }
+    }
+    fn now_filetime() -> i64 { 133_000_000_000_000_000i64 }
+    fn current_pid() -> u32 { 4321u32 }
+    fn guest_main_module_path() -> Option<str> { .Some(r"C:\App\game.exe") }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<HostInterface>, u32> {
+        .Ok(t_make_ifaces())
+    }
+    fn read_ipv4_routes() -> Result<Vec<HostRouteV4>, u32> {
+        let denied = std.sync.Shared.with_mutex(h.inner) { mut d => d.routes_denied }
+        if denied { .Err(ERROR_ACCESS_DENIED) } else { .Ok(t_make_v4_routes()) }
+    }
+    fn read_netio_unicast(family: u16) -> Result<Vec<NetioUnicast>, u32> { .Ok(t_make_netio_unicast(family)) }
+    fn read_netio_neighbours(_family: u16) -> Result<Vec<NetioNeighbour>, u32> { .Ok([]) }
+    fn read_netio_routes(family: u16) -> Result<Vec<NetioRoute>, u32> { .Ok(t_make_netio_routes(family)) }
+    fn read_netio_interfaces(family: u16) -> Result<Vec<NetioInterface>, u32> { .Ok(t_make_netio_ifaces(family)) }
+    fn read_anycast_v6() -> Result<Vec<AnycastEntry>, u32> { .Ok([]) }
+    fn read_dns_servers_v4() -> Result<Vec<[u8; 4]>, u32> { .Ok([[192u8, 168u8, 1u8, 53u8]]) }
+    fn guest_igmp_groups(_addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> { .Ok([[224u8, 0u8, 0u8, 251u8]]) }
+    fn dhcp_lease(_if_index: u32, _renew: bool) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.dhcp_calls += 1u64 }
+        ERROR_SUCCESS
+    }
+
+    fn read_icmp_stats(_family: u16) -> Result<IcmpStatsRaw, u32> {
+        let in_t: Vec<u32> = [3u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let out_t: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 4u32]
+        .Ok(IcmpStatsRaw { in_msgs: 3u32, in_errors: 0u32, in_type_counts: move in_t, out_msgs: 4u32, out_errors: 0u32, out_type_counts: move out_t })
+    }
+    fn read_ip_stats(_family: u16) -> Result<IpStatsRaw, u32> {
+        let f: [u32; 23] = [0u32; 23]
+        f[0] = 2u32
+        f[1] = 64u32
+        .Ok(IpStatsRaw { fields: f })
+    }
+    fn read_tcp_stats(_family: u16) -> Result<TcpStatsRaw, u32> {
+        let f: [u32; 15] = [0u32; 15]
+        f[8] = 1u32
+        .Ok(TcpStatsRaw { fields: f })
+    }
+    fn read_udp_stats(_family: u16) -> Result<UdpStatsRaw, u32> {
+        let f: [u32; 5] = [0u32; 5]
+        f[0] = 9u32
+        .Ok(UdpStatsRaw { fields: f })
+    }
+    fn read_tcp_endpoints(table_kind: u32) -> Result<Vec<TransportEndpoint>, u32> {
+        if table_kind == TCP_TABLE_LISTEN { .Ok([]) } else { .Ok([t_make_tcp_ep_v4()]) }
+    }
+    fn read_udp_endpoints() -> Result<Vec<TransportEndpoint>, u32> { .Ok([t_make_udp_ep_v4()]) }
+    fn tcp_observed_window(_key: TcpConnKey, enable: Option<bool>) -> Result<Option<[u8; 16]>, u32> {
+        let out: Option<[u8; 16]> = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if enable is .Some(v) { d.estats_enabled = v }
+            if d.estats_enabled {
+                let raw: [u8; 16] = [0u8; 16]
+                raw[0] = 0x20u8
+                raw[1] = 0x4Eu8 // 20000 LE
+                Option.Some(raw)
+            } else {
+                Option.None
+            }
+        }
+        .Ok(out)
+    }
+    fn tcp_abort_loopback(_key: TcpConnKey) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.aborted_tcp += 1u64 }
+        ERROR_SUCCESS
+    }
+
+    fn icmp_open(_ipv6: bool) -> Result<u64, u32> {
+        let id = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let cur = d.next_icmp
+            d.next_icmp += 1u64
+            let _ = d.open_icmps.insert(cur)
+            cur
+        }
+        .Ok(id)
+    }
+    fn icmp_close(handle: u64) -> u32 {
+        let ok = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let removed = d.open_icmps.remove(handle)
+            if removed { d.closed_icmps += 1u64 }
+            removed
+        }
+        if ok { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn icmp_echo(_handle: u64, _ipv6: bool, data: [u8], opts: EchoOptions, timeout_ms: u32) -> Result<EchoReply, u32> {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.echo_count += 1u64
+            d.echo_last_timeout = timeout_ms
+        }
+        let copy: Vec<u8> = []
+        for i in 0u64..data.len() { copy.push(data[i]) }
+        .Ok(EchoReply { data: move copy, ttl: if opts.ttl == 0u8 { 64u8 } else { opts.ttl }, tos: opts.tos, elapsed: 3u32 })
+    }
+    fn icmp_submit_event(
+        _handle: u64, _ipv6: bool, _event_h: u64, _data: [u8],
+        _opts: EchoOptions, _reply_va: u64, timeout_ms: u32,
+    ) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.echo_count += 1u64
+            d.echo_last_timeout = timeout_ms
+        }
+        ERROR_SUCCESS
+    }
+    fn icmp_submit_apc(
+        _handle: u64, _ipv6: bool, _apc_va: u64, _ctx_va: u64,
+        _data: [u8], _opts: EchoOptions, _reply_va: u64, timeout_ms: u32,
+    ) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            d.echo_count += 1u64
+            d.echo_last_timeout = timeout_ms
+        }
+        ERROR_SUCCESS
+    }
+
+    fn event_validate_modify(event_h: u64) -> u32 {
+        if event_h == MOCK_EV_A { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+    fn event_set(event_h: u64) -> bool {
+        if event_h != MOCK_EV_A { return false }
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.events_signaled += 1u64 }
+        true
+    }
+    fn is_valid_callback(addr: u64) -> bool { addr == MOCK_CB_A }
+    fn call_guest_mib_callback(callback_va: u64, _context_va: u64, _row_va: u64, _notification: u32) -> bool {
+        if callback_va != MOCK_CB_A { return false }
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.callbacks_invoked += 1u64 }
+        true
+    }
+    fn nsi_request_change(_table_id: u32, handle_out_va: u64, _overlapped_va: u64) -> u32 {
+        if handle_out_va != 0u64 { let _ = guest_wr_u64(handle_out_va, MOCK_EV_A) }
+        ERROR_SUCCESS
+    }
+    fn nsi_legacy_route_change(handle_out_va: u64, _overlapped_va: u64, _subset: bool) -> u32 {
+        if handle_out_va != 0u64 { let _ = guest_wr_u64(handle_out_va, MOCK_EV_A) }
+        ERROR_SUCCESS
+    }
+    fn nsi_cancel_change(overlapped_va: u64) -> u32 {
+        if overlapped_va != 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
+    }
+    fn nsi_notify_change(event: NsiChangeEvent) {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.nsi_events.push(event.kind) }
+    }
+    fn mib_watch_open(_table: u32, _family: u16, _callback_va: u64, _context_va: u64) -> Result<u64, u32> {
+        let id = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let cur = d.next_watch
+            d.next_watch += 1u64
+            let _ = d.open_watches.insert(cur)
+            cur
+        }
+        .Ok(id)
+    }
+    fn mib_watch_cancel(handle: u64) -> u32 {
+        let ok = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let removed = d.open_watches.remove(handle)
+            if removed { d.canceled_watches += 1u64 }
+            removed
+        }
+        if ok { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
+
+    fn heap_alloc(_heap: u64, _flags: u32, size: u64) -> u64 {
+        let ptr = std.sync.Shared.with_mutex(h.inner) { mut d => mock_bump(mut d, size) }
+        if ptr != 0u64 { let _ = guest_zero(ptr, if size == 0u64 { 1u64 } else { size }) }
+        ptr
+    }
+    fn heap_realloc(_heap: u64, _flags: u32, old_ptr: u64, size: u64) -> u64 {
+        let (new_ptr, old_sz): (u64, u64) = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let np = mock_bump(mut d, size)
+            let os = d.heap_sizes.get_cloned(old_ptr) ?? 0u64
+            (np, os)
+        }
+        if new_ptr != 0u64 && old_ptr != 0u64 && old_sz > 0u64 {
+            let n = u64_min(old_sz, size)
+            let tmp = Vec.zeroed_u8(n)
+            if guest_rd_bytes_into(old_ptr, mut tmp.view_of_mut()) {
+                let _ = guest_wr_bytes(new_ptr, tmp.view_of())
+            }
+        }
+        new_ptr
+    }
+    fn heap_free(_heap: u64, _flags: u32, ptr: u64) -> bool { ptr != 0u64 }
+    fn local_alloc(_flags: u32, size: u64) -> u64 {
+        let ptr = std.sync.Shared.with_mutex(h.inner) { mut d => mock_bump(mut d, size) }
+        if ptr != 0u64 { let _ = guest_zero(ptr, if size == 0u64 { 1u64 } else { size }) }
+        ptr
+    }
+    fn mib_alloc(size: u64) -> u64 {
+        let ptr = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if !d.use_host_mib { 0u64 } else {
+                let p = mock_bump(mut d, size)
+                if p != 0u64 { d.mib_allocs += 1u64 }
+                p
+            }
+        }
+        if ptr != 0u64 { let _ = guest_zero(ptr, if size == 0u64 { 1u64 } else { size }) }
+        ptr
+    }
+    fn mib_free(_ptr: u64) {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.mib_frees += 1u64 }
+    }
+    fn pin_log_buffer(addr: u64, _size: u64) -> Option<u64> {
+        if addr == 0u64 { return .None }
+        let tok = std.sync.Shared.with_mutex(h.inner) { mut d =>
+            let cur = d.next_pin
+            d.next_pin += 1u64
+            let _ = d.active_pins.insert(cur)
+            cur
+        }
+        .Some(tok)
+    }
+    fn log_buffer_is_writable(token: u64, _offset: u64, _len: u64) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut d => d.active_pins.contains(token) }
+    }
+    fn unpin_log_buffer(token: u64) {
+        std.sync.Shared.with_mutex(h.inner) { mut d =>
+            if d.active_pins.remove(token) { d.unpinned_count += 1u64 }
+        }
+    }
+}
+
+priv fn t_write_ip_route_entry(
+    base: u64,
+    dest: [u8; 4],
+    if_index: u32,
+    metric1: u32,
+    next_hop: [u8; 4],
+    kind: u32,
+    proto: u32,
+    mask: [u8; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    assert guest_zero(base, 52u64)
+    assert guest_wr_u32(base + 0u64, ipv4_to_ne_u32(dest))
+    assert guest_wr_u32(base + 4u64, if_index)
+    assert guest_wr_u32(base + 8u64, metric1)
+    assert guest_wr_u32(base + 24u64, ipv4_to_ne_u32(next_hop))
+    assert guest_wr_u32(base + 28u64, kind)
+    assert guest_wr_u32(base + 32u64, proto)
+    assert guest_wr_u32(base + 40u64, ipv4_to_ne_u32(mask))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Interfaces, conversions, MIB allocator interop, admin & proxy ARP
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext mock interfaces conversions and mib alloc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(262_144u64)
+        defer t_free(heap, 262_144u64)
+        let mh = mock_new(heap, 262_144u64)
+        let mh_shared = mock_share(mh)
+        let st = new()
+        provide { MockHost(move mh_shared) } {
+            let luid_p = mem + 0x11u64
+            let idx_p = mem + 0x21u64
+            let guid_p = mem + 0x41u64
+            let str_a = mem + 0x101u64
+            let str_w = mem + 0x201u64
+            let sz_p = mem + 0x81u64
+            let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+
+            assert t_call(mut st, "ConvertInterfaceIndexToLuid", 4u64, luid_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u64(luid_p) == .Some(en_luid)
+            assert t_call(mut st, "ConvertInterfaceLuidToIndex", luid_p, idx_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(idx_p) == .Some(4u32)
+            assert t_call(mut st, "ConvertInterfaceLuidToAlias", luid_p, str_w, 64u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_read_wstr_strict(str_w, 64u64) == .Some("en0")
+            assert t_call(mut st, "ConvertInterfaceAliasToLuid", str_w, luid_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u64(luid_p) == .Some(en_luid)
+            assert t_call(mut st, "ConvertInterfaceLuidToGuid", luid_p, guid_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "ConvertInterfaceGuidToLuid", guid_p, luid_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u64(luid_p) == .Some(en_luid)
+
+            // `NhGetInterfaceNameFromGuid` / `NhGetGuidFromInterfaceName` / `if_nametoindex` / `if_indextoname`.
+            assert guest_wr_u32(sz_p, 128u32)
+            assert t_call(mut st, "NhGetInterfaceNameFromGuid", guid_p, str_w, sz_p, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "NhGetGuidFromInterfaceName", str_w, mem + 0x301u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            guest_write_ansi_z(str_a, 32u64, "en0")
+            assert t_call(mut st, "if_nametoindex", str_a, 0u64, 0u64, 0u64) == 4u64
+            let name_ret = t_call(mut st, "if_indextoname", 4u64, mem + 0x340u64, 0u64, 0u64)
+            assert name_ret == mem + 0x340u64
+            assert t_read_ansi(name_ret, 64u64) == "ethernet_4"
+
+            // `GetAdapterIndex`, `GetInterfaceInfo`, `GetIfEntry`, `GetIfEntry2{,Ex}`, `GetAdapterOrderMap`.
+            let dev_w = mem + 0x400u64
+            guest_write_wide_z(dev_w, 128u64, "\\DEVICE\\TCPIP_${format_guid_upper_braced(if_guid("en0", 4u32))}")
+            assert t_call(mut st, "GetAdapterIndex", dev_w, idx_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(idx_p) == .Some(4u32)
+            assert guest_wr_u32(sz_p, 4096u32)
+            assert t_call(mut st, "GetInterfaceInfo", mem + 0x600u64, sz_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mem + 0x600u64) == .Some(1u32) // excludes loopback
+
+            let ifrow = mem + 0x1000u64
+            assert guest_wr_u32(ifrow + 512u64, 4u32)
+            assert t_call(mut st, "GetIfEntry", ifrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let ifrow2 = mem + 0x1800u64
+            assert guest_wr_u64(ifrow2, en_luid)
+            assert t_call(mut st, "GetIfEntry2", ifrow2, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIfEntry2Ex", 2u64, ifrow2, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            let order_va = t_call(mut st, "GetAdapterOrderMap", 0u64, 0u64, 0u64, 0u64)
+            assert order_va != 0u64
+            assert guest_rd_u32(order_va) == .Some(1u32)
+            assert guest_rd_u32(order_va + 4u64) == .Some(4u32)
+
+            // `GetPerAdapterInfo` with DNS routing (including `ERROR_ACCESS_DENIED` on-link fallback).
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.routes_denied = true }
+            assert guest_wr_u32(sz_p, 1024u32)
+            assert t_call(mut st, "GetPerAdapterInfo", 4u64, mem + 0x2000u64, sz_p, 0u64) == ERROR_SUCCESS.to_u64()
+            let .Some(dns_ptr) = guest_rd_u64(mem + 0x2008u64) else {
+                assert false
+                return
+            }
+            assert t_read_ansi(dns_ptr + 8u64, 16u64) == "192.168.1.53"
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.routes_denied = false }
+
+            // `GetIfTable2Ex` using host `mib_alloc`, then fallback `GuestHeap` + `try_free_mib_table`.
+            let tbl_p = mem + 0x50u64
+            assert t_call(mut st, "GetIfTable2Ex", 0u64, tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.mib_allocs } == 1u64
+            assert live_local_mib_table_count(st) == 0u64
+
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.use_host_mib = false }
+            assert t_call(mut st, "GetIfTable2Ex", 0u64, tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert live_local_mib_table_count(st) == 1u64
+            let .Some(fb_va) = guest_rd_u64(tbl_p) else {
+                assert false
+                return
+            }
+            assert guest_rd_u32(fb_va) == .Some(2u32)
+            assert try_free_mib_table(mut st, fb_va)
+            assert !try_free_mib_table(mut st, fb_va)
+            assert live_local_mib_table_count(st) == 0u64
+
+            st.destroy_with_host()
+        }
+        mock_drop(move mh)
+    }
+}
+
+test "iphlpapi_ext mock admin proxy arp routes and sendarp" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let heap = t_alloc(65_536u64)
+        defer t_free(heap, 65_536u64)
+        let rsp = mem + 0x3000u64
+        let mh = mock_new(heap, 65_536u64)
+        let mh_shared = mock_share(mh)
+        let st = new()
+        provide { MockHost(move mh_shared) } {
+            let nte_ctx_p = mem + 0x10u64
+            let nte_inst_p = mem + 0x18u64
+            let new_ip = ipv4_to_ne_u32([192u8, 168u8, 1u8, 99u8]).to_u64()
+            let mask24 = ipv4_to_ne_u32([255u8, 255u8, 255u8, 0u8]).to_u64()
+            assert t_call_stk(mut st, "AddIPAddress", [new_ip, mask24, 4u64, nte_ctx_p], rsp, [nte_inst_p]) == ERROR_SUCCESS.to_u64()
+            let .Some(ctx_id) = guest_rd_u32(nte_ctx_p) else {
+                assert false
+                return
+            }
+            assert t_call(mut st, "IsLocalAddress", new_ip, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "DeleteIPAddress", ctx_id.to_u64(), 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "IsLocalAddress", new_ip, 0u64, 0u64, 0u64) == ERROR_INVALID_ADDRESS.to_u64()
+
+            // `SetIpTTL`, `SetIpStatisticsEx`, `InternalSetIpStats`, `SetIfEntry`.
+            assert t_call(mut st, "SetIpTTL", 96u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert ipv4_default_ttl(st) == .Some(96u8)
+            let stats_in = mem + 0x100u64
+            assert guest_wr_u32(stats_in + 0u64, 0xFFFF_FFFFu32)
+            assert guest_wr_u32(stats_in + 4u64, 48u32)
+            assert t_call(mut st, "SetIpStatisticsEx", stats_in, WIN_AF_INET6.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert ipv6_default_ttl(st) == .Some(48u8)
+
+            let ifrow = mem + 0x200u64
+            assert guest_wr_u32(ifrow + 512u64, 4u32)
+            assert guest_wr_u32(ifrow + 540u64, 2u32) // admin down
+            assert t_call(mut st, "SetIfEntry", ifrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_wr_u32(ifrow + 540u64, 1u32) // admin up
+            assert t_call(mut st, "InternalSetIfEntry", ifrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `SetAdapterIpAddress` surfaces in `netio_unicast` too.
+            let ag = mem + 0x600u64
+            guest_write_ansi_z(ag, 64u64, format_guid_upper_braced(if_guid("en0", 4u32)))
+            let static_ip = ipv4_to_ne_u32([10u8, 20u8, 30u8, 40u8]).to_u64()
+            assert t_call_stk(mut st, "SetAdapterIpAddress", [ag, 0u64, static_ip, mask24], rsp, [0u64]) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "IsLocalAddress", static_ip, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            match netio_unicast(st, WIN_AF_INET) {
+                .Ok(rows) => {
+                    let has_static = for i in 0u64..rows.len() {
+                        if bytes_eq_4(sockaddr_v4_bytes(rows[i].address), [10u8, 20u8, 30u8, 40u8]) { break true }
+                    } else { false }
+                    assert has_static
+                }
+                .Err(_) => assert false
+            }
+
+            // Proxy ARP create/snapshot/delete + `SetProxyArpEntryToStack`.
+            let parp_ip = ipv4_to_ne_u32([192u8, 168u8, 1u8, 200u8]).to_u64()
+            let mask32 = 0xFFFF_FFFFu64
+            assert t_call(mut st, "CreateProxyArpEntry", parp_ip, mask32, 4u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let snap_if = t_make_ifaces()
+            apply_admin_interfaces(st, mut snap_if)
+            assert proxy_arp_snapshot(st, snap_if[1]).len() == 1u64
+            assert t_call(mut st, "DeleteProxyArpEntry", parp_ip, mask32, 4u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert proxy_arp_snapshot(st, snap_if[1]).is_empty()
+            assert t_call_stk(mut st, "SetProxyArpEntryToStack", [parp_ip, mask32, 4u64, 1u64], rsp, [0u64]) == ERROR_SUCCESS.to_u64()
+            assert t_call_stk(mut st, "SetProxyArpEntryToStack", [parp_ip, mask32, 4u64, 0u64], rsp, [0u64]) == ERROR_SUCCESS.to_u64()
+
+            // DHCP release/renew.
+            let aim = mem + 0x900u64
+            assert guest_zero(aim, 260u64)
+            assert guest_wr_u32(aim, 4u32)
+            guest_write_wide_z(aim + 4u64, 128u64, "\\DEVICE\\TCPIP_${format_guid_upper_braced(if_guid("en0", 4u32))}")
+            assert t_call(mut st, "IpReleaseAddress", aim, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "IpRenewAddress", aim, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.dhcp_calls } == 2u64
+
+            // `CreateIpForwardEntry` / `SetIpForwardEntry` / `GetBestRoute` / `DeleteIpForwardEntry`.
+            let frow = mem + 0x700u64
+            assert guest_zero(frow, 56u64)
+            assert guest_wr_u32(frow + 0u64, ipv4_to_ne_u32([10u8, 99u8, 0u8, 0u8]))
+            assert guest_wr_u32(frow + 4u64, ipv4_to_ne_u32([255u8, 255u8, 0u8, 0u8]))
+            assert guest_wr_u32(frow + 12u64, ipv4_to_ne_u32([192u8, 168u8, 1u8, 2u8]))
+            assert guest_wr_u32(frow + 16u64, 4u32)
+            assert guest_wr_u32(frow + 20u64, MIB_IPROUTE_TYPE_INDIRECT)
+            assert guest_wr_u32(frow + 24u64, MIB_IPROUTE_PROTO_NETMGMT)
+            assert guest_wr_u32(frow + 36u64, 30u32)
+            assert t_call(mut st, "CreateIpForwardEntry", frow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_wr_u32(frow + 36u64, 28u32)
+            assert t_call(mut st, "SetIpForwardEntry", frow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let best_out = mem + 0x780u64
+            assert t_call(mut st, "GetBestRoute", ipv4_to_ne_u32([10u8, 99u8, 5u8, 6u8]).to_u64(), 0u64, best_out, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(best_out + 12u64) == .Some(ipv4_to_ne_u32([192u8, 168u8, 1u8, 2u8]))
+            assert t_call(mut st, "DeleteIpForwardEntry", frow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `CreateIpNetEntry` / `SendARP` / `FlushIpNetTable` (preserves static, flushes dynamic).
+            let nrow = mem + 0x800u64
+            assert guest_zero(nrow, 24u64)
+            assert guest_wr_u32(nrow + 0u64, 4u32)
+            assert guest_wr_u32(nrow + 4u64, 6u32)
+            assert guest_wr_bytes(nrow + 8u64, [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8])
+            let peer_ip = ipv4_to_ne_u32([192u8, 168u8, 1u8, 55u8]).to_u64()
+            assert guest_wr_u32(nrow + 16u64, peer_ip.to_u32())
+            assert guest_wr_u32(nrow + 20u64, MIB_IPNET_TYPE_STATIC)
+            assert t_call(mut st, "CreateIpNetEntry", nrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_wr_u32(nrow + 16u64, ipv4_to_ne_u32([192u8, 168u8, 1u8, 56u8]))
+            assert guest_wr_u32(nrow + 20u64, MIB_IPNET_TYPE_DYNAMIC)
+            assert t_call(mut st, "CreateIpNetEntry", nrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let mac_out = mem + 0x840u64
+            let mac_len = mem + 0x850u64
+            assert guest_wr_u32(mac_len, 6u32)
+            assert t_call(mut st, "SendARP", peer_ip, 0u64, mac_out, mac_len) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u8(mac_out) == .Some(0x11u8)
+            assert t_call(mut st, "FlushIpNetTable", 4u64, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_neighbours_v4(st).len() == 1u64
+            assert guest_wr_u32(nrow + 16u64, peer_ip.to_u32())
+            assert t_call(mut st, "DeleteIpNetEntry", nrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_neighbours_v4(st).is_empty()
+
+            // Read-only host rejects writes.
+            std.sync.Shared.with_mutex(mh.inner) { mut d => d.can_write = false }
+            assert t_call(mut st, "SetIpTTL", 32u64, 0u64, 0u64, 0u64) == ERROR_ACCESS_DENIED.to_u64()
+
+            st.destroy_with_host()
+        }
+        mock_drop(move mh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. NetIO read/write, `GetBestRoute2`, RFC 6724 `CreateSortedAddressPairs`
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext mock netio and sorted address pairs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let heap = t_alloc(131_072u64)
+        defer t_free(heap, 131_072u64)
+        let rsp = mem + 0x3000u64
+        let mh = mock_new(heap, 131_072u64)
+        let mh_shared = mock_share(mh)
+        let st = new()
+        provide { MockHost(move mh_shared) } {
+            let tbl_p = mem + 0x10u64
+            let en_luid = make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32)
+
+            assert t_call(mut st, "GetAnycastIpAddressTable", WIN_AF_UNSPEC.to_u64(), tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetUnicastIpAddressTable", WIN_AF_UNSPEC.to_u64(), tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpInterfaceTable", WIN_AF_INET.to_u64(), tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpForwardTable2", WIN_AF_UNSPEC.to_u64(), tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpNetTable2", WIN_AF_UNSPEC.to_u64(), tbl_p, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `CreateUnicastIpAddressEntry` / `GetUnicastIpAddressEntry` / `SetUnicastIpAddressEntry` / `DeleteUnicastIpAddressEntry`.
+            let urow = mem + 0x100u64
+            assert t_call(mut st, "InitializeUnicastIpAddressEntry", urow, 0u64, 0u64, 0u64) == 0u64
+            let sa_buf: [u8; 28] = [0u8; 28]
+            encode_sockaddr(mut sa_buf, 0u64, sockaddr_v4([192u8, 168u8, 1u8, 77u8]))
+            assert guest_wr_bytes(urow, sa_buf)
+            assert guest_wr_u64(urow + 32u64, en_luid)
+            assert guest_wr_u8(urow + 60u64, 24u8)
+            assert t_call(mut st, "CreateUnicastIpAddressEntry", urow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetUnicastIpAddressEntry", urow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "SetUnicastIpAddressEntry", urow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "DeleteUnicastIpAddressEntry", urow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `CreateIpForwardEntry2` / `GetIpForwardEntry2` / `SetIpForwardEntry2` / `DeleteIpForwardEntry2`.
+            let rrow = mem + 0x200u64
+            assert t_call(mut st, "InitializeIpForwardEntry", rrow, 0u64, 0u64, 0u64) == 0u64
+            let mut_r = NetioRoute.default()
+            mut_r.luid = en_luid
+            mut_r.index = 4u32
+            mut_r.prefix = sockaddr_v4([172u8, 16u8, 0u8, 0u8])
+            mut_r.prefix_length = 16u8
+            mut_r.next_hop = sockaddr_v4([192u8, 168u8, 1u8, 1u8])
+            mut_r.metric = 10u32
+            mut_r.protocol = MIB_IPROUTE_PROTO_NETMGMT
+            let rbuf: [u8; 104] = [0u8; 104]
+            encode_route_row(mut rbuf, 0u64, mut_r)
+            assert guest_wr_bytes(rrow, rbuf)
+            assert t_call(mut st, "CreateIpForwardEntry2", rrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpForwardEntry2", rrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "DeleteIpForwardEntry2", rrow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `CreateIpNetEntry2` / `FlushIpNetTable2`.
+            let nrow2 = mem + 0x300u64
+            let nn = NetioNeighbour.default()
+            nn.address = sockaddr_v4([192u8, 168u8, 1u8, 88u8])
+            nn.luid = en_luid
+            nn.index = 4u32
+            nn.physical_len = 6u32
+            nn.physical[0] = 0xDEu8
+            let nbuf: [u8; 88] = [0u8; 88]
+            encode_neighbour_row(mut nbuf, 0u64, nn)
+            assert guest_wr_bytes(nrow2, nbuf)
+            assert t_call(mut st, "CreateIpNetEntry2", nrow2, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpNetEntry2", nrow2, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "FlushIpNetTable2", WIN_AF_INET.to_u64(), 4u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `GetIpInterfaceEntry` / `SetIpInterfaceEntry`.
+            let irow = mem + 0x400u64
+            assert guest_wr_u16(irow, WIN_AF_INET)
+            assert guest_wr_u64(irow + 8u64, en_luid)
+            assert t_call(mut st, "GetIpInterfaceEntry", irow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "SetIpInterfaceEntry", irow, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // `GetBestRoute2`.
+            let dst_va = mem + 0x500u64
+            let dst_buf: [u8; 28] = [0u8; 28]
+            encode_sockaddr(mut dst_buf, 0u64, sockaddr_v4([8u8, 8u8, 8u8, 8u8]))
+            assert guest_wr_bytes(dst_va, dst_buf)
+            assert t_call_stk(mut st, "GetBestRoute2", [0u64, 0u64, 0u64, dst_va], rsp, [0u64, mem + 0x540u64, mem + 0x5C0u64]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mem + 0x548u64) == .Some(4u32)
+
+            // `CreateSortedAddressPairs`: `::1` (prec 50) ranks above `::ffff:8.8.8.8` (prec 35).
+            let dests = mem + 0x600u64
+            let d0_v6: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 8u8, 8u8, 8u8, 8u8]
+            let dbuf0: [u8; 28] = [0u8; 28]
+            let dbuf1: [u8; 28] = [0u8; 28]
+            encode_sockaddr(mut dbuf0, 0u64, sockaddr_v6(d0_v6, 0u32))
+            encode_sockaddr(mut dbuf1, 0u64, sockaddr_v6(LOCALHOST_V6_BYTES, 0u32))
+            assert guest_wr_bytes(dests, dbuf0)
+            assert guest_wr_bytes(dests + 28u64, dbuf1)
+            let pairs_p = mem + 0x680u64
+            let pcnt_p = mem + 0x688u64
+            assert t_call_stk(mut st, "CreateSortedAddressPairs", [0u64, 0u64, dests, 2u64], rsp, [0u64, pairs_p, pcnt_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(pcnt_p) == .Some(2u32)
+            let .Some(list_va) = guest_rd_u64(pairs_p) else {
+                assert false
+                return
+            }
+            let .Some(first_dst_va) = guest_rd_u64(list_va + 8u64) else {
+                assert false
+                return
+            }
+            assert guest_rd_u8(first_dst_va + 23u64) == .Some(1u8) // `::1`
+
+            st.destroy_with_host()
+        }
+        mock_drop(move mh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Stats, transport, EStats (11 args), IGMP, stack75, retail & set94
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext mock stats transport estats stack and set94" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(32_768u64)
+        defer t_free(mem, 32_768u64)
+        let heap = t_alloc(131_072u64)
+        defer t_free(heap, 131_072u64)
+        let rsp = mem + 0x7000u64
+        let mh = mock_new(heap, 131_072u64)
+        let mh_shared = mock_share(mh)
+        let st = new()
+        provide { MockHost(move mh_shared) } {
+            let buf = mem + 0x100u64
+            let sz_p = mem + 0x80u64
+
+            assert t_call(mut st, "GetIcmpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIcmpStatisticsEx", buf, WIN_AF_INET6.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIpStatisticsEx", buf, WIN_AF_INET.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetTcpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetTcpStatisticsEx", buf, WIN_AF_INET6.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetUdpStatistics", buf, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetUdpStatisticsEx", buf, WIN_AF_INET.to_u64(), 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            // TCP/UDP tables + extended owner-module + `GetOwnerModuleFromTcpEntry`.
+            assert guest_wr_u32(sz_p, 4096u32)
+            assert t_call(mut st, "GetTcpTable", buf, sz_p, 1u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(buf) == .Some(1u32)
+            assert guest_wr_u32(sz_p, 4096u32)
+            assert t_call(mut st, "GetUdpTable", buf, sz_p, 1u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(buf) == .Some(1u32)
+            assert guest_wr_u32(sz_p, 4096u32)
+            // `TCP_TABLE_OWNER_MODULE_ALL = 8`.
+            let ext_buf = mem + 0x1000u64
+            assert t_call_stk(mut st, "GetExtendedTcpTable", [ext_buf, sz_p, 1u64, WIN_AF_INET.to_u64()], rsp, [8u64, 0u64]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(ext_buf) == .Some(1u32)
+            let own_buf = mem + 0x2000u64
+            let own_sz = mem + 0x90u64
+            assert guest_wr_u32(own_sz, 1024u32)
+            assert t_call(mut st, "GetOwnerModuleFromTcpEntry", ext_buf + 8u64, 0u64, own_buf, own_sz) == ERROR_SUCCESS.to_u64()
+
+            // 11-arg `GetPerTcpConnectionEStats` & 5-arg `SetPerTcpConnectionEStats` (`ESTATS_OBS_REC = 6`).
+            let tcp_row = buf + 4u64
+            assert guest_wr_u32(sz_p, 4096u32)
+            assert t_call(mut st, "GetTcpTable", buf, sz_p, 1u64, 0u64) == ERROR_SUCCESS.to_u64()
+            let rw_in = mem + 0x2400u64
+            let rw_out = mem + 0x2410u64
+            let rod_out = mem + 0x2420u64
+            assert guest_wr_u8(rw_in, 1u8)
+            assert t_call_stk(mut st, "SetPerTcpConnectionEStats", [tcp_row, 6u64, rw_in, 0u64], rsp, [1u64, 0u64]) == ERROR_SUCCESS.to_u64()
+            let est_rc = t_call_stk(
+                mut st,
+                "GetPerTcpConnectionEStats",
+                [tcp_row, 6u64, rw_out, 0u64],
+                rsp,
+                [1u64, 0u64, 0u64, 0u64, rod_out, 0u64, 16u64],
+            )
+            assert est_rc == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u16(rod_out) == .Some(20000u16)
+
+            // `SetTcpEntry` abort loopback (`MIB_TCP_STATE_DELETE_TCB = 12`).
+            assert guest_wr_u32(tcp_row, 12u32)
+            assert t_call(mut st, "SetTcpEntry", tcp_row, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.aborted_tcp } == 1u64
+
+            // `GetIgmpList`.
+            let igmp_sz = mem + 0xA0u64
+            assert guest_wr_u32(igmp_sz, 16u32)
+            assert t_call(mut st, "GetIgmpList", ipv4_to_ne_u32([192u8, 168u8, 1u8, 10u8]).to_u64(), mem + 0x2500u64, igmp_sz, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mem + 0x2500u64) == .Some(ipv4_to_ne_u32([224u8, 0u8, 0u8, 251u8]))
+
+            // `stack75` & `retail`.
+            let out_ptr = mem + 0xB0u64
+            assert t_call(mut st, "AllocateAndGetIfTableFromStack", out_ptr, 1u64, MOCK_HEAP_H, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u64(out_ptr) != .Some(0u64)
+            assert t_call(mut st, "InternalGetIfTable", out_ptr, MOCK_HEAP_H, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "InternalGetTcpTable", out_ptr, MOCK_HEAP_H, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "InternalGetUdpTable", out_ptr, MOCK_HEAP_H, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetTcpTableFromStack", mem + 0x3000u64, 4096u64, 1u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetUdpTableFromStack", mem + 0x3000u64, 4096u64, 1u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "GetIfTableFromStack", mem + 0x3000u64, 4u64, 1u64, 0u64) == ERROR_MORE_DATA.to_u64()
+            assert t_call(mut st, "GetBestInterfaceFromStack", ipv4_to_ne_u32([8u8, 8u8, 8u8, 8u8]).to_u64(), mem + 0xC0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(mem + 0xC0u64) == .Some(4u32)
+
+            // `set94`: `SetIpRouteEntryToStack`, `SetRouteWithRef`, `SetBlockRoutes`, `SetIpMultihopRouteEntryToStack`, `SetIpForwardEntryToStack`.
+            let re = mem + 0x4000u64
+            t_write_ip_route_entry(re, [10u8, 50u8, 0u8, 0u8], 4u32, 30u32, [192u8, 168u8, 1u8, 1u8], MIB_IPROUTE_TYPE_INDIRECT, MIB_IPROUTE_PROTO_NETMGMT, [255u8, 255u8, 0u8, 0u8])
+            assert t_call(mut st, "SetIpRouteEntryToStack", re, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "SetRouteWithRef", re, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            let blk = mem + 0x4100u64
+            assert guest_wr_u32(blk, 1u32)
+            t_write_ip_route_entry(blk + 4u64, [10u8, 51u8, 0u8, 0u8], 4u32, 30u32, [192u8, 168u8, 1u8, 1u8], MIB_IPROUTE_TYPE_INDIRECT, MIB_IPROUTE_PROTO_NETMGMT, [255u8, 255u8, 0u8, 0u8])
+            let blk_len = mem + 0x4200u64
+            let blk_st = mem + 0x4210u64
+            assert guest_wr_u32(blk_len, 4u32)
+            assert t_call(mut st, "SetBlockRoutes", blk, blk_len, blk_st, 0u64) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(blk_st) == .Some(NTSTATUS_SUCCESS)
+
+            let st_in = mem + 0x4300u64
+            assert guest_zero(st_in, MIB_IPSTATS_SIZE)
+            assert guest_wr_u32(st_in + 0u64, 0xFFFF_FFFFu32)
+            assert guest_wr_u32(st_in + 4u64, 77u32)
+            assert t_call(mut st, "SetIpStatsToStack", st_in, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert ipv4_default_ttl(st) == .Some(77u8)
+            let fw_st = mem + 0x4400u64
+            assert guest_zero(fw_st, MIB_IPFORWARDROW_SIZE)
+            assert guest_wr_u32(fw_st + 0u64, ipv4_to_ne_u32([10u8, 52u8, 0u8, 0u8]))
+            assert guest_wr_u32(fw_st + 4u64, ipv4_to_ne_u32([255u8, 255u8, 0u8, 0u8]))
+            assert guest_wr_u32(fw_st + 12u64, ipv4_to_ne_u32([192u8, 168u8, 1u8, 1u8]))
+            assert guest_wr_u32(fw_st + 16u64, 4u32)
+            assert guest_wr_u32(fw_st + 20u64, MIB_IPROUTE_TYPE_INDIRECT)
+            assert guest_wr_u32(fw_st + 24u64, MIB_IPROUTE_PROTO_NETMGMT)
+            assert guest_wr_u32(fw_st + 36u64, 30u32)
+            assert t_call(mut st, "SetIpForwardEntryToStack", fw_st, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+
+            st.destroy_with_host()
+        }
+        mock_drop(move mh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. ICMP echo (10/11/12 args), change notifications, PF log & `destroy_with_host`
+// ---------------------------------------------------------------------------
+
+test "iphlpapi_ext mock icmp changes pf log and destroy_with_host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(16_384u64)
+        defer t_free(mem, 16_384u64)
+        let heap = t_alloc(65_536u64)
+        defer t_free(heap, 65_536u64)
+        let rsp = mem + 0x3000u64
+        let mh = mock_new(heap, 65_536u64)
+        let mh_shared = mock_share(mh)
+        let st = new()
+        provide { MockHost(move mh_shared) } {
+            let h4 = t_call(mut st, "IcmpCreateFile", 0u64, 0u64, 0u64, 0u64)
+            let h6 = t_call(mut st, "Icmp6CreateFile", 0u64, 0u64, 0u64, 0u64)
+            assert h4 != INVALID_HANDLE_VALUE && h6 != INVALID_HANDLE_VALUE
+
+            let req = mem + 0x100u64
+            let rep = mem + 0x200u64
+            assert guest_wr_bytes(req, [0x70u8, 0x69u8, 0x6Eu8, 0x67u8])
+
+            // 8-arg `IcmpSendEcho` to `127.0.0.1` (timeout = 1234 in stack slot 3).
+            assert t_call_stk(mut st, "IcmpSendEcho", [h4, LOCALHOST_V4_NE.to_u64(), req, 4u64], rsp, [0u64, rep, 128u64, 1234u64]) == 1u64
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.echo_last_timeout } == 1234u32
+
+            // 11-arg `IcmpSendEcho2` with event handle -> `ERROR_IO_PENDING`.
+            assert t_call_stk(
+                mut st,
+                "IcmpSendEcho2",
+                [h4, MOCK_EV_A, 0u64, 0u64],
+                rsp,
+                [LOCALHOST_V4_NE.to_u64(), req, 4u64, 0u64, rep, 128u64, 2345u64],
+            ) == 0u64
+            assert get_last_error() == ERROR_IO_PENDING
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.echo_last_timeout } == 2345u32
+
+            // 12-arg `IcmpSendEcho2Ex` (timeout = 3456 in stack slot 7).
+            assert t_call_stk(
+                mut st,
+                "IcmpSendEcho2Ex",
+                [h4, 0u64, 0u64, 0u64],
+                rsp,
+                [LOCALHOST_V4_NE.to_u64(), LOCALHOST_V4_NE.to_u64(), req, 4u64, 0u64, rep, 128u64, 3456u64],
+            ) == 1u64
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.echo_last_timeout } == 3456u32
+
+            // 12-arg `Icmp6SendEcho2` (timeout = 4567 in stack slot 7).
+            let sa6_src = mem + 0x300u64
+            let sa6_dst = mem + 0x340u64
+            let sa6_buf: [u8; 28] = [0u8; 28]
+            encode_sockaddr(mut sa6_buf, 0u64, sockaddr_v6(LOCALHOST_V6_BYTES, 0u32))
+            assert guest_wr_bytes(sa6_src, sa6_buf)
+            assert guest_wr_bytes(sa6_dst, sa6_buf)
+            assert t_call_stk(
+                mut st,
+                "Icmp6SendEcho2",
+                [h6, 0u64, 0u64, 0u64],
+                rsp,
+                [sa6_src, sa6_dst, req, 4u64, 0u64, rep, 128u64, 4567u64],
+            ) == 1u64
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.echo_last_timeout } == 4567u32
+
+            // `GetRTTAndHopCount`.
+            let hops_p = mem + 0x400u64
+            let rtt_p = mem + 0x404u64
+            assert t_call(mut st, "GetRTTAndHopCount", LOCALHOST_V4_NE.to_u64(), hops_p, 10u64, rtt_p) == 1u64
+
+            // `register_icmp` + 10-arg `do_echo_req` + 10-arg `do_echo_rep`.
+            let lh = t_call(mut st, "register_icmp", 0u64, 0u64, 0u64, 0u64)
+            assert lh != REGISTER_ICMP_INVALID
+            assert t_call_stk(mut st, "do_echo_req", [lh, LOCALHOST_V4_NE.to_u64(), req, 4u64], rsp, [0u64, 0u64, 64u64, 0u64, 0u64, 0u64]) == ERROR_SUCCESS.to_u64()
+            let rep_out = mem + 0x500u64
+            let st_out = mem + 0x540u64
+            let nrep = t_call_stk(
+                mut st,
+                "do_echo_rep",
+                [lh, rep_out, 32u64, st_out],
+                rsp,
+                [mem + 0x544u64, mem + 0x548u64, mem + 0x54Cu64, mem + 0x550u64, 0u64, 0u64],
+            )
+            assert nrep == 0u64
+            assert guest_rd_u8(rep_out) == .Some(0x70u8)
+            assert guest_rd_u32(st_out) == .Some(ERROR_SUCCESS)
+            assert t_call(mut st, "IcmpCloseHandle", h4, 0u64, 0u64, 0u64) == 1u64
+
+            // Legacy & NetIO change notifications (initial callback + leave one watch open for teardown).
+            let nh_p = mem + 0x600u64
+            assert t_call(mut st, "NotifyAddrChange", nh_p, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "NotifyRouteChange", nh_p, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "CancelIPChangeNotify", mem + 0x620u64, 0u64, 0u64, 0u64) == 1u64
+            let wh1_p = mem + 0x640u64
+            let wh2_p = mem + 0x648u64
+            assert t_call_stk(mut st, "NotifyIpInterfaceChange", [WIN_AF_INET.to_u64(), MOCK_CB_A, 0u64, 1u64], rsp, [wh1_p]) == ERROR_SUCCESS.to_u64()
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.callbacks_invoked } >= 1u64
+            let .Some(wh1) = guest_rd_u64(wh1_p) else {
+                assert false
+                return
+            }
+            assert t_call(mut st, "CancelMibChangeNotify2", wh1, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call_stk(mut st, "NotifyRouteChange2", [WIN_AF_INET.to_u64(), MOCK_CB_A, 0u64, 0u64], rsp, [wh2_p]) == ERROR_SUCCESS.to_u64()
+            assert encode_mib_change_row(NsiChangeEvent { kind: NSI_CHG_UNICAST, luid: make_luid(IF_TYPE_ETHERNET_CSMACD, 4u32) }, 4u32, 0u32).len() == NETIO_UNICAST_SIZE
+
+            // Packet-filter log pinning + `destroy_with_host` releases remaining ICMP, watch, and pin.
+            assert t_call(mut st, "_PfMakeLog@4", MOCK_EV_A, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call_stk(
+                mut st,
+                "_PfSetLogBuffer@28",
+                [mem + 0x1000u64, 512u64, 40u64, 1u64],
+                rsp,
+                [mem + 0x700u64, mem + 0x704u64, mem + 0x708u64],
+            ) == ERROR_SUCCESS.to_u64()
+            let ih_p = mem + 0x720u64
+            let act_p = mem + 0x728u64
+            assert t_call_stk(mut st, "_PfCreateInterface@24", [20u64, PF_ACTION_DROP.to_u64(), PF_ACTION_DROP.to_u64(), 1u64], rsp, [0u64, ih_p]) == ERROR_SUCCESS.to_u64()
+            let .Some(ih) = guest_rd_u64(ih_p) else {
+                assert false
+                return
+            }
+            let bind_ip = mem + 0x740u64
+            assert guest_wr_bytes(bind_ip, [192u8, 168u8, 1u8, 10u8])
+            assert t_call(mut st, "_PfBindInterfaceToIPAddress@12", ih, PF_IPV4.to_u64(), bind_ip, 0u64) == ERROR_SUCCESS.to_u64()
+            let pkt = t_make_ipv4_pkt([10u8, 0u8, 0u8, 1u8], [10u8, 0u8, 0u8, 2u8], 17u8, 0u16, 1u16, [0u8; 8])
+            assert guest_wr_bytes(mem + 0x800u64, pkt.view_of())
+            assert t_call_stk(mut st, "_PfTestPacket@20", [ih, 0u64, pkt.len(), mem + 0x800u64], rsp, [act_p]) == ERROR_SUCCESS.to_u64()
+            assert guest_rd_u32(act_p) == .Some(PF_ACTION_DROP)
+            assert std.sync.Shared.with_mutex(mh.inner) { mut d => d.events_signaled } >= 1u64
+
+            assert t_call(mut st, "_PfUnBindInterface@4", ih, 0u64, 0u64, 0u64) == ERROR_SUCCESS.to_u64()
+            assert t_call(mut st, "_PfBindInterfaceToIndex@16", ih, 4u64, PF_IPV4.to_u64(), 0u64) == ERROR_SUCCESS.to_u64()
+
+            st.destroy_with_host()
+            let (left_icmp, left_watch, left_pins, unpinned) = std.sync.Shared.with_mutex(mh.inner) { mut d =>
+                (d.open_icmps.len(), d.open_watches.len(), d.active_pins.len(), d.unpinned_count)
+            }
+            assert left_icmp == 0u64
+            assert left_watch == 0u64
+            assert left_pins == 0u64
+            assert unpinned == 1u64
+        }
+        mock_drop(move mh)
+    }
+}

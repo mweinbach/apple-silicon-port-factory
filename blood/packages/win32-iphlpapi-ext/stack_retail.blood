@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Legacy `*FromStack`, `IsLocalAddress`, `NhpGetInterfaceIndexFromStack`,
+// retail `InternalGet*Table`, and `Set*ToStack` / `SetBlockRoutes` /
+// `SetIpMultihopRouteEntryToStack` / `SetRouteWithRef` exports.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/{stack75,retail,set94}.rs`.
+// Derived from Wine 12.0-rc2 `dlls/iphlpapi/iphlpapi.spec` and Windows SDK `ipmib.h`.
+// Copyright (C) 2003, 2006 Juan Lang and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+priv const ARP_ENT_INITIAL_CAP: u64 = 16u64
+priv const NHP_IF_NAME_MAX_CHARS: u64 = 507u64
+priv const TABLE_HEADER_SLACK: u32 = 12u32
+priv const MAX_REALLOC_ATTEMPTS: u32 = 3u32
+
+priv const IF_ENTRY_STACK_READ_BYTES: u64 = 0x260u64
+priv const IP_ROUTE_ENTRY_SIZE: u64 = 0x34u64
+priv const BLOCK_ROUTES_MIN_SIZE: u64 = 4u64 + IP_ROUTE_ENTRY_SIZE
+priv const MAX_BLOCK_ROUTES: u64 = 1024u64
+priv const MULTIHOP_HEADER_SIZE: u64 = 8u64
+priv const MULTIHOP_NEXT_HOP_SIZE: u64 = 0x10u64
+priv const MULTIHOP_MIN_SIZE: u64 = MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE + MULTIHOP_NEXT_HOP_SIZE
+priv const MAX_MULTIHOP_NEXT_HOPS: u64 = 64u64
+priv const IMRE_FLAG_FLUSH_PREFIX: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// `stack75.rs`: `*FromStack`, `IsLocalAddress`, `NhpGetInterfaceIndexFromStack`
+// ---------------------------------------------------------------------------
+
+priv fn check_stack_table_buf(table_va: u64, size: u32) -> Result<u64, u32> needs { IphlpapiExtHost } {
+    let eff: u64 = if size == 0u32 { 1u64 } else { size.to_u64() }
+    if table_va == 0u64 || !guest_writable(table_va, eff) { return .Err(ERROR_INVALID_PARAMETER) }
+    if size < 4u32 { return .Err(ERROR_MORE_DATA) }
+    .Ok(size.to_u64())
+}
+
+priv fn copy_whole_table_from_stack(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size: u32,
+    order: i32,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let avail = match check_stack_table_buf(table_va, size) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let (rc, needed) = query_legacy_table_kind(st, kind, 0u64, 0u32, order)
+    if rc == ERROR_NO_DATA {
+        let _ = guest_wr_u32(table_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    if rc != ERROR_INSUFFICIENT_BUFFER { return rc }
+    if avail < needed.to_u64() { return ERROR_MORE_DATA }
+    let (wrc, _) = query_legacy_table_kind(st, kind, table_va, size, order)
+    if wrc == ERROR_INSUFFICIENT_BUFFER { return ERROR_MORE_DATA }
+    if wrc == ERROR_NO_DATA {
+        let _ = guest_wr_u32(table_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    wrc
+}
+
+pub fn is_local_address(st: IphlpapiExtState, addr: u32) -> u32 needs { IphlpapiExtHost } {
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let target = ne_u32_to_ipv4(addr)
+    if bytes_eq_4(target, LOCALHOST_V4_BYTES) { return ERROR_SUCCESS }
+    for i in 0u64..ifaces.len() {
+        for k in 0u64..ifaces[i].ipv4.len() {
+            if bytes_eq_4(ifaces[i].ipv4[k].addr, target) { return ERROR_SUCCESS }
+        }
+    }
+    ERROR_INVALID_ADDRESS
+}
+
+pub fn allocate_and_get_arp_ent_table_from_stack(
+    st: IphlpapiExtState,
+    table_va: u64,
+    count_va: u64,
+    heap: u64,
+    alloc_flags: u32,
+    realloc_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(table_va, 8u64)
+        || !guest_writable(count_va, 4u64)
+        || spans_overlap(table_va, 8u64, count_va, 4u64)
+        || heap == 0u64
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let seen_luids: Set<u64> = Set.new()
+    let seen_indices: Set<u32> = Set.new()
+    let entries: Vec<u32> = []
+    for i in 0u64..ifaces.len() {
+        let ifc = ifaces[i]
+        if is_at_interface(ifc) && seen_luids.insert(ifc.luid()) && seen_indices.insert(ifc.index) {
+            entries.push(ifc.index)
+        }
+    }
+    let _ = guest_wr_u64(table_va, 0u64)
+    let _ = guest_wr_u32(count_va, 0u32)
+    let cap = ARP_ENT_INITIAL_CAP
+    let buf = IphlpapiExtHost.heap_alloc(heap, alloc_flags, cap * 4u64)
+    if buf == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    while cap < entries.len() {
+        let .Some(next_cap) = checked_mul64(cap, 2u64) else {
+            let _ = IphlpapiExtHost.heap_free(heap, 0u32, buf)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        let .Some(next_bytes) = checked_mul64(next_cap, 4u64) else {
+            let _ = IphlpapiExtHost.heap_free(heap, 0u32, buf)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        let next = IphlpapiExtHost.heap_realloc(heap, realloc_flags, buf, next_bytes)
+        if next == 0u64 {
+            let _ = IphlpapiExtHost.heap_free(heap, 0u32, buf)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        buf = next
+        cap = next_cap
+    }
+    for i in 0u64..entries.len() {
+        let _ = guest_wr_u32(buf + i * 4u64, entries[i])
+    }
+    let _ = guest_wr_u64(table_va, buf)
+    let _ = guest_wr_u32(count_va, low_u32(entries.len()))
+    ERROR_SUCCESS
+}
+
+pub fn flush_ip_net_table_from_stack(mut st: IphlpapiExtState, if_index: u32) -> u32 needs { IphlpapiExtHost } {
+    flush_ip_net_table(mut st, if_index)
+}
+
+pub fn get_best_interface_from_stack(
+    st: IphlpapiExtState,
+    dest_addr: u32,
+    best_if_index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(best_if_index_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    match netio_best_interface_v4(st, dest_addr) {
+        .Ok(idx) => {
+            let _ = guest_wr_u32(best_if_index_va, idx)
+            ERROR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn get_best_route_from_stack(
+    st: IphlpapiExtState,
+    dest_addr: u32,
+    source_addr: u32,
+    best_route_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(best_route_va, MIB_IPFORWARDROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    get_best_route(st, dest_addr, source_addr, best_route_va)
+}
+
+pub fn get_icmp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(stats_va, MIB_ICMP_SIZE) { return ERROR_INVALID_PARAMETER }
+    get_icmp_statistics(stats_va)
+}
+
+pub fn get_ip_stats_from_stack(st: IphlpapiExtState, stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(stats_va, MIB_IPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
+    get_ip_statistics(st, stats_va)
+}
+
+pub fn get_tcp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(stats_va, MIB_TCPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
+    get_tcp_statistics(stats_va)
+}
+
+pub fn get_udp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(stats_va, MIB_UDPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
+    get_udp_statistics(stats_va)
+}
+
+pub fn get_if_entry_from_stack(
+    st: IphlpapiExtState,
+    row_va: u64,
+    adapter_index: u32,
+    _force_update: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(row_va, MIB_IFROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    let iface = match find_iface_by_index(st, adapter_index, ERROR_INVALID_DATA) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let buf = Vec.zeroed_u8(MIB_IFROW_SIZE)
+    encode_if_row(mut buf.view_of_mut(), 0u64, iface)
+    let _ = guest_wr_bytes(row_va, buf.view_of())
+    ERROR_SUCCESS
+}
+
+pub fn get_if_table_from_stack(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size: u32,
+    order: i32,
+    _force_update: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let avail = match check_stack_table_buf(table_va, size) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let max_rows = (avail - 4u64) / MIB_IFROW_SIZE
+    let written = u64_min(ifaces.len(), max_rows)
+    let truncated = ifaces.len() > max_rows
+    let idx: Vec<u64> = []
+    for i in 0u64..written { idx.push(i) }
+    if order != 0i32 && written > 1u64 {
+        let i: u64 = 1u64
+        while i < written {
+            let j = i
+            while j > 0u64 && ifaces[idx[j - 1u64]].index > ifaces[idx[j]].index {
+                let tmp = idx[j - 1u64]
+                idx[j - 1u64] = idx[j]
+                idx[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let bytes = 4u64 + written * MIB_IFROW_SIZE
+    let buf = Vec.zeroed_u8(bytes)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(written))
+    for s in 0u64..written {
+        encode_if_row(mut buf.view_of_mut(), 4u64 + s * MIB_IFROW_SIZE, ifaces[idx[s]])
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    if truncated { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+pub fn get_ip_addr_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_IPADDR)
+}
+
+pub fn get_ip_forward_table_from_stack(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size: u32,
+    order: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let avail = match check_stack_table_buf(table_va, size) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let all_rows = match query_legacy_ipv4_routes(st, ifaces.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let max_rows = (avail - 4u64) / MIB_IPFORWARDROW_SIZE
+    let written = u64_min(all_rows.len(), max_rows)
+    let truncated = all_rows.len() > max_rows
+    let subset: Vec<ForwardRow> = []
+    for i in 0u64..written { subset.push(all_rows[i]) }
+    if order != 0i32 { sort_forward_rows(mut subset.view_of_mut()) }
+    let buf = Vec.zeroed_u8(4u64 + written * MIB_IPFORWARDROW_SIZE)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(written))
+    for i in 0u64..written {
+        encode_ipv4_route(mut buf.view_of_mut(), 4u64 + i * MIB_IPFORWARDROW_SIZE, subset[i])
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    if truncated { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+pub fn get_ip_net_table_from_stack(
+    st: IphlpapiExtState,
+    table_va: u64,
+    size: u32,
+    order: i32,
+    _force_update: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let avail = match check_stack_table_buf(table_va, size) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let rows = match netio_neighbours(st, WIN_AF_INET) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let max_rows = (avail - 4u64) / MIB_IPNETROW_SIZE
+    let written = u64_min(rows.len(), max_rows)
+    let truncated = rows.len() > max_rows
+    let idx: Vec<u64> = []
+    for i in 0u64..written { idx.push(i) }
+    if order != 0i32 && written > 1u64 {
+        let i: u64 = 1u64
+        while i < written {
+            let j = i
+            while j > 0u64 {
+                let a = rows[idx[j - 1u64]]
+                let b = rows[idx[j]]
+                let greater = if a.index != b.index {
+                    a.index > b.index
+                } else {
+                    cmp_bytes_4(sockaddr_v4_bytes(a.address), sockaddr_v4_bytes(b.address)) > 0i32
+                }
+                if !greater { break }
+                let tmp = idx[j - 1u64]
+                idx[j - 1u64] = idx[j]
+                idx[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    let buf = Vec.zeroed_u8(4u64 + written * MIB_IPNETROW_SIZE)
+    put_u32_le(mut buf.view_of_mut(), 0u64, low_u32(written))
+    for s in 0u64..written {
+        let r = rows[idx[s]]
+        let off = 4u64 + s * MIB_IPNETROW_SIZE
+        let length: u32 = if r.physical_len <= 8u32 { r.physical_len } else { 0u32 }
+        let kind: u32 = match r.state {
+            0u32 | 1u32 => 2u32
+            2u32 | 3u32 | 4u32 | 5u32 => 3u32
+            6u32 => 4u32
+            _ => 1u32
+        }
+        put_u32_le(mut buf.view_of_mut(), off + 0u64, r.index)
+        put_u32_le(mut buf.view_of_mut(), off + 4u64, length)
+        for b in 0u64..length.to_u64() { buf[off + 8u64 + b] = r.physical[b] }
+        let ip = sockaddr_v4_bytes(r.address)
+        for b in 0u64..4u64 { buf[off + 16u64 + b] = ip[b] }
+        put_u32_le(mut buf.view_of_mut(), off + 20u64, kind)
+    }
+    let _ = guest_wr_bytes(table_va, buf.view_of())
+    if truncated { ERROR_MORE_DATA } else { ERROR_SUCCESS }
+}
+
+pub fn get_tcp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_TCP)
+}
+
+pub fn get_udp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_UDP)
+}
+
+pub fn nhp_get_interface_index_from_stack(
+    st: IphlpapiExtState,
+    name_va: u64,
+    index_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if name_va == 0u64 || !guest_writable(index_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(text) = guest_read_wstr_strict(name_va, NHP_IF_NAME_MAX_CHARS + 1u64) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(id) = parse_tcpip_device_guid(text) else {
+        let _ = guest_wr_u32(index_va, 0u32)
+        return ERROR_INVALID_PARAMETER
+    }
+    match find_iface_by_guid(st, id, ERROR_INVALID_PARAMETER) {
+        .Ok(iface) => {
+            let _ = guest_wr_u32(index_va, iface.index)
+            ERROR_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_wr_u32(index_va, 0u32)
+            e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `retail.rs`: `InternalGet*Table`
+// ---------------------------------------------------------------------------
+
+priv fn allocate_internal_table(
+    st: IphlpapiExtState,
+    table_out_va: u64,
+    heap: u64,
+    flags: u32,
+    row_size: u32,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if table_out_va == 0u64 || !guest_writable(table_out_va, 8u64) || heap == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(init_sz) = checked_add32(row_size, TABLE_HEADER_SLACK) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let size = init_sz
+    let buf = IphlpapiExtHost.heap_alloc(heap, flags, size.to_u64())
+    if buf == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let attempts: u32 = 0u32
+    let status: u32 = ERROR_SUCCESS
+    while true {
+        let (rc, next_sz) = query_legacy_table_kind(st, kind, buf, size, 1i32)
+        if rc != ERROR_INSUFFICIENT_BUFFER {
+            status = rc
+            break
+        }
+        let next = IphlpapiExtHost.heap_realloc(heap, flags, buf, next_sz.to_u64())
+        if next == 0u64 {
+            let _ = IphlpapiExtHost.heap_free(heap, flags, buf)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        buf = next
+        size = next_sz
+        attempts += 1u32
+        if attempts >= MAX_REALLOC_ATTEMPTS {
+            status = rc
+            break
+        }
+    }
+    let final_status = if status == ERROR_NO_DATA { ERROR_SUCCESS } else { status }
+    if final_status != ERROR_SUCCESS {
+        let _ = IphlpapiExtHost.heap_free(heap, flags, buf)
+        return final_status
+    }
+    let _ = guest_wr_u64(table_out_va, buf)
+    ERROR_SUCCESS
+}
+
+pub fn internal_get_if_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_IFROW_SIZE), LEGACY_TBL_IF)
+}
+pub fn internal_get_ip_addr_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_IPADDRROW_SIZE), LEGACY_TBL_IPADDR)
+}
+pub fn internal_get_ip_forward_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_IPFORWARDROW_SIZE), LEGACY_TBL_IPFORWARD)
+}
+pub fn internal_get_ip_net_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_IPNETROW_SIZE), LEGACY_TBL_IPNET)
+}
+pub fn internal_get_tcp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_TCPROW_SIZE), LEGACY_TBL_TCP)
+}
+pub fn internal_get_udp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    allocate_internal_table(st, t, h, f, low_u32(MIB_UDPROW_SIZE), LEGACY_TBL_UDP)
+}
+
+// ---------------------------------------------------------------------------
+// `set94.rs`: `Set*ToStack`, `SetBlockRoutes`, `SetIpMultihopRouteEntryToStack`, `SetRouteWithRef`
+// ---------------------------------------------------------------------------
+
+priv fn parse_route_entry_13(b: [u8], off: u64) -> [u32; 13] {
+    let out: [u32; 13] = [0u32; 13]
+    for i in 0u64..13u64 { out[i] = sl_u32_le(b, off + i * 4u64) }
+    out
+}
+
+priv fn decode_ip_route_entry(
+    fields: [u32; 13],
+    ifaces: [HostInterface],
+) -> Result<(HostRouteV4, TableOp), u32> {
+    let dest = fields[0]
+    let index = fields[1]
+    let metric1 = fields[2]
+    let next_hop = fields[6]
+    let kind = fields[7]
+    let proto = fields[8]
+    let mask = fields[10]
+    let op: TableOp = match kind {
+        MIB_IPROUTE_TYPE_INVALID => .Delete
+        MIB_IPROUTE_TYPE_DIRECT | MIB_IPROUTE_TYPE_INDIRECT => .CreateOrSet
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let delete = op == .Delete
+    let .Ok(prefix_len) = mask_ne_to_prefix_len(mask) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let dest_b = ne_u32_to_ipv4(dest)
+    let next_b = ne_u32_to_ipv4(next_hop)
+    if index == 0u32
+        || (dest & (mask ^ 0xFFFF_FFFFu32)) != 0u32
+        || dest_b[0] == 127u8
+        || dest_b[0] >= 224u8
+        || next_b[0] >= 224u8
+        || (!delete && proto != MIB_IPROUTE_PROTO_NETMGMT)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].index == index {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return .Err(ERROR_FILE_NOT_FOUND) }
+    let iface = ifaces[fi]
+    let direct = next_hop == 0u32
+    if !direct {
+        for i in 0u64..iface.ipv4.len() {
+            if bytes_eq_4(iface.ipv4[i].addr, next_b) {
+                direct = true
+                break
+            }
+        }
+    }
+    if !delete && direct != (kind == MIB_IPROUTE_TYPE_DIRECT) { return .Err(ERROR_INVALID_PARAMETER) }
+    if !delete && metric1 < iface.metric() { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok((HostRouteV4 {
+        prefix: dest_b, prefix_len
+        next_hop: if direct { [0u8; 4] } else { next_b }
+        if_index: index, luid: iface.luid()
+        is_gateway: !direct, is_loopback: iface.is_loopback()
+        metric: sat_sub_u32(metric1, iface.metric())
+    }, op))
+}
+
+priv fn apply_ip_route_entry_13(
+    mut st: IphlpapiExtState,
+    fields: [u32; 13],
+) -> u32 needs { IphlpapiExtHost } {
+    if fields[1] == 0u32 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let (row, op) = match decode_ip_route_entry(fields, ifaces.view_of()) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    apply_guest_route(mut st, row, op)
+}
+
+pub fn set_if_entry_to_stack(
+    mut st: IphlpapiExtState,
+    row_va: u64,
+    _force_update: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(row_va, IF_ENTRY_STACK_READ_BYTES) { return ERROR_INVALID_PARAMETER }
+    let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(status) = guest_rd_u32(row_va + 0x21Cu64) else { return ERROR_INVALID_PARAMETER }
+    if index == 0u32 { return ERROR_INVALID_DATA }
+    let iface = match find_iface_by_index(st, index, ERROR_INVALID_DATA) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    if status != 1u32 && status != 2u32 { return ERROR_INVALID_PARAMETER }
+    if iface.is_loopback() { return ERROR_NOT_SUPPORTED }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    set_interface_status_local(mut st, iface.luid(), status == 1u32)
+    ERROR_SUCCESS
+}
+
+pub fn set_ip_route_entry_to_stack(
+    mut st: IphlpapiExtState,
+    entry_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(entry_va, IP_ROUTE_ENTRY_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 52] = [0u8; 52]
+    if !guest_rd_bytes_into(entry_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    apply_ip_route_entry_13(mut st, parse_route_entry_13(raw, 0u64))
+}
+
+pub fn set_ip_forward_entry_to_stack(
+    mut st: IphlpapiExtState,
+    row_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(row_va, MIB_IPFORWARDROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 56] = [0u8; 56]
+    if !guest_rd_bytes_into(row_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let fwd: [u32; 14] = [0u32; 14]
+    for i in 0u64..14u64 { fwd[i] = sl_u32_le(raw, i * 4u64) }
+    let fields: [u32; 13] = [
+        fwd[0], fwd[4], fwd[9], fwd[10], fwd[11], fwd[12], fwd[3],
+        fwd[5], fwd[6], fwd[7], fwd[1], fwd[13], 0u32,
+    ]
+    apply_ip_route_entry_13(mut st, fields)
+}
+
+pub fn set_ip_net_entry_to_stack(
+    mut st: IphlpapiExtState,
+    arp_va: u64,
+    _force_update: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(arp_va, MIB_IPNETROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 24] = [0u8; 24]
+    if !guest_rd_bytes_into(arp_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let index = sl_u32_le(raw, 0u64)
+    let plen = sl_u32_le(raw, 4u64)
+    let addr: [u8; 4] = [raw[16], raw[17], raw[18], raw[19]]
+    let kind = sl_u32_le(raw, 20u64)
+    let op: TableOp = match kind {
+        MIB_IPNET_TYPE_INVALID => .Delete
+        MIB_IPNET_TYPE_DYNAMIC | MIB_IPNET_TYPE_STATIC => .CreateOrSet
+        _ => return ERROR_INVALID_PARAMETER
+    }
+    if index == 0u32 || addr[0] == 0u8 || addr[0] >= 224u8
+        || (op != .Delete && (plen < 1u32 || plen > 8u32))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(iface) = admin_find_interface(st, index) else { return ERROR_INVALID_PARAMETER }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let phys: Vec<u8> = []
+    if op != .Delete {
+        for i in 0u64..plen.to_u64() { phys.push(raw[8u64 + i]) }
+    }
+    apply_guest_neighbour(mut st, GuestNeighbour {
+        luid: iface.luid(), ip: addr, physical: move phys, permanent: kind == MIB_IPNET_TYPE_STATIC
+    }, op)
+}
+
+pub fn set_ip_stats_to_stack(
+    mut st: IphlpapiExtState,
+    stats_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(stats_va, MIB_IPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
+    set_ip_statistics(mut st, stats_va)
+}
+
+pub fn set_tcp_entry_to_stack(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_tcp_entry(row_va)
+}
+
+pub fn set_route_with_ref(
+    mut st: IphlpapiExtState,
+    entry_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(entry_va, IP_ROUTE_ENTRY_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 52] = [0u8; 52]
+    if !guest_rd_bytes_into(entry_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let fields = parse_route_entry_13(raw, 0u64)
+    if fields[1] == 0u32 { return ERROR_INVALID_PARAMETER }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    match decode_ip_route_entry(fields, ifaces.view_of()) {
+        .Ok((row, op)) => {
+            if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+            referenced_guest_route(mut st, row, op)
+        }
+        .Err(e) if e == ERROR_FILE_NOT_FOUND => ERROR_INVALID_PARAMETER
+        .Err(e) => e
+    }
+}
+
+pub fn set_block_routes(
+    mut st: IphlpapiExtState,
+    block_va: u64,
+    out_len_va: u64,
+    statuses_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if out_len_va == 0u64 || checked_add64(out_len_va, 4u64).is_none() {
+        return ERROR_INVALID_PARAMETER
+    }
+    let out_len_probe = guest_probe_strict(out_len_va, 4u64, true)
+    if out_len_probe != ERROR_SUCCESS { return ERROR_NOACCESS }
+    let .Some(out_cap) = guest_rd_u32(out_len_va) else { return ERROR_NOACCESS }
+    if block_va == 0u64 || !guest_readable(block_va, BLOCK_ROUTES_MIN_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(count_u32) = guest_rd_u32(block_va) else { return ERROR_INVALID_PARAMETER }
+    let count = count_u32.to_u64()
+    if count == 0u64 || count > MAX_BLOCK_ROUTES { return ERROR_INVALID_PARAMETER }
+    let entries_bytes = count * IP_ROUTE_ENTRY_SIZE
+    let total_in = 4u64 + entries_bytes
+    let .Some(end_in) = checked_add64(block_va, total_in) else { return ERROR_INVALID_PARAMETER }
+    if end_in > ISIZE_MAX_U64 || !guest_readable(block_va + 4u64, entries_bytes) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let raw_entries = Vec.zeroed_u8(entries_bytes)
+    if !guest_rd_bytes_into(block_va + 4u64, mut raw_entries.view_of_mut()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let needed_out = count * 4u64
+    if out_cap.to_u64() < needed_out {
+        if !guest_wr_u32(out_len_va, low_u32(needed_out)) { return ERROR_NOACCESS }
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if statuses_va == 0u64 || spans_overlap(out_len_va, 4u64, statuses_va, needed_out) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if guest_probe_strict(statuses_va, needed_out, true) != ERROR_SUCCESS {
+        return ERROR_NOACCESS
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let decoded: Vec<RouteBatchItem> = []
+    for i in 0u64..count {
+        let fields = parse_route_entry_13(raw_entries.view_of(), i * IP_ROUTE_ENTRY_SIZE)
+        match decode_ip_route_entry(fields, ifaces.view_of()) {
+            .Ok((row, op)) => decoded.push(RouteBatchItem { ok: true, err_status: 0u32, row, op })
+            .Err(_) => decoded.push(RouteBatchItem {
+                ok: false, err_status: NTSTATUS_INVALID_PARAMETER, row: HostRouteV4.default(), op: .Create
+            })
+        }
+    }
+    apply_guest_route_batch(mut st, decoded.view_of(), out_len_va, statuses_va, low_u32(needed_out))
+}
+
+pub fn set_ip_multihop_route_entry_to_stack(
+    mut st: IphlpapiExtState,
+    entry_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if entry_va == 0u64 || !guest_readable(entry_va, MULTIHOP_MIN_SIZE) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let base_buf: [u8; 76] = [0u8; 76]
+    if !guest_rd_bytes_into(entry_va, mut base_buf) { return ERROR_INVALID_PARAMETER }
+    let count = sl_u32_le(base_buf, 0u64).to_u64()
+    let flags = sl_u32_le(base_buf, 4u64)
+    let base_fields = parse_route_entry_13(base_buf, MULTIHOP_HEADER_SIZE)
+    if count == 0u64 {
+        return if base_fields[7] == MIB_IPROUTE_TYPE_INVALID {
+            ERROR_NOT_SUPPORTED
+        } else {
+            ERROR_INVALID_PARAMETER
+        }
+    }
+    if count > MAX_MULTIHOP_NEXT_HOPS { return ERROR_INVALID_PARAMETER }
+    if (flags & (IMRE_FLAG_FLUSH_PREFIX ^ 0xFFFF_FFFFu32)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    if flags != 0u32 { return ERROR_NOT_SUPPORTED }
+
+    let extra_hops = count - 1u64
+    let extra_bytes = extra_hops * MULTIHOP_NEXT_HOP_SIZE
+    let hop_list: Vec<[u32; 13]> = [base_fields]
+    if extra_hops == 1u64 {
+        let off = MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE
+        let f = base_fields
+        f[7] = sl_u32_le(base_buf, off + 0u64)
+        f[6] = sl_u32_le(base_buf, off + 4u64)
+        f[1] = sl_u32_le(base_buf, off + 8u64)
+        f[12] = sl_u32_le(base_buf, off + 12u64)
+        hop_list.push(f)
+    } else if extra_hops > 1u64 {
+        let total_bytes = MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE + extra_bytes
+        let .Some(end_va) = checked_add64(entry_va, total_bytes) else { return ERROR_INVALID_PARAMETER }
+        let extra_va = entry_va + MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE
+        if end_va > ISIZE_MAX_U64 || !guest_readable(extra_va, extra_bytes) {
+            return ERROR_INVALID_PARAMETER
+        }
+        let raw_hops = Vec.zeroed_u8(extra_bytes)
+        if !guest_rd_bytes_into(extra_va, mut raw_hops.view_of_mut()) { return ERROR_INVALID_PARAMETER }
+        for h in 0u64..extra_hops {
+            let off = h * MULTIHOP_NEXT_HOP_SIZE
+            let f = base_fields
+            f[7] = sl_u32_le(raw_hops.view_of(), off + 0u64)
+            f[6] = sl_u32_le(raw_hops.view_of(), off + 4u64)
+            f[1] = sl_u32_le(raw_hops.view_of(), off + 8u64)
+            f[12] = sl_u32_le(raw_hops.view_of(), off + 12u64)
+            hop_list.push(f)
+        }
+    }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let decoded: Vec<(HostRouteV4, TableOp)> = []
+    for i in 0u64..hop_list.len() {
+        match decode_ip_route_entry(hop_list[i], ifaces.view_of()) {
+            .Ok(pair) => decoded.push(pair)
+            .Err(e) => return e
+        }
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    apply_guest_route_multihop(mut st, decoded.view_of(), base_fields[7] != MIB_IPROUTE_TYPE_INVALID)
+}

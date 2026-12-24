@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Legacy IP/route change notifications and NetIO `Notify*Change*` / `CancelMibChangeNotify2`.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/changes.rs` and `iphlpapi.rs`.
+// ABI and initial notification contract from Wine 12.0-rc2 `include/netioapi.h`,
+// `dlls/iphlpapi/iphlpapi_main.c` and `dlls/iphlpapi/tests/iphlpapi.c`.
+// Copyright (C) 2003, 2006 Juan Lang, 2015 Hans Leidekker for CodeWeavers
+// and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+pub fn notify_addr_change(
+    handle_va: u64,
+    overlapped_va: u64,
+) -> u32 needs { IphlpapiExtHost } {
+    IphlpapiExtHost.nsi_request_change(NSI_REQ_TABLE_UNICAST_V4, handle_va, overlapped_va)
+}
+
+pub fn notify_route_change(
+    handle_va: u64,
+    overlapped_va: u64,
+) -> u32 needs { IphlpapiExtHost } {
+    IphlpapiExtHost.nsi_request_change(NSI_REQ_TABLE_FORWARD_V4, handle_va, overlapped_va)
+}
+
+pub fn notify_route_change_ex(
+    handle_va: u64,
+    overlapped_va: u64,
+    subset: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let status = IphlpapiExtHost.nsi_legacy_route_change(handle_va, overlapped_va, subset != 0i32)
+    if status != ERROR_SUCCESS { set_last_error(status) }
+    status
+}
+
+pub fn cancel_ip_change_notify(
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let status = IphlpapiExtHost.nsi_cancel_change(overlapped_va)
+    if status == ERROR_SUCCESS {
+        1i32
+    } else {
+        set_last_error(status)
+        0i32
+    }
+}
+
+priv fn register_mib_change(
+    mut st: IphlpapiExtState,
+    table: u32,
+    family: u16,
+    callback_va: u64,
+    context_va: u64,
+    initial: u8,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let probe = guest_probe_strict(out_va, 8u64, true)
+    if probe != ERROR_SUCCESS { return probe }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if callback_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if check_netio_family(family) != ERROR_SUCCESS { return ERROR_INVALID_PARAMETER }
+    let handle = match IphlpapiExtHost.mib_watch_open(table, family, callback_va, context_va) {
+        .Ok(h) => {
+            if h == 0u64 { return ERROR_NOT_SUPPORTED }
+            h
+        }
+        .Err(e) => return e
+    }
+    st.mib_watches.insert(handle, MibWatchRec { table, family, callback: callback_va, context: context_va })
+    let _ = guest_wr_u64(out_va, handle)
+    if initial != 0u8 {
+        let _ = IphlpapiExtHost.call_guest_mib_callback(callback_va, context_va, 0u64, NSI_INITIAL_NOTIFICATION)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn notify_ip_interface_change(
+    mut st: IphlpapiExtState,
+    family: u16,
+    callback_va: u64,
+    context_va: u64,
+    initial: u8,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    register_mib_change(mut st, MIB_CHANGE_TABLE_INTERFACES, family, callback_va, context_va, initial, out_va)
+}
+
+pub fn notify_unicast_ip_address_change(
+    mut st: IphlpapiExtState,
+    family: u16,
+    callback_va: u64,
+    context_va: u64,
+    initial: u8,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    register_mib_change(mut st, MIB_CHANGE_TABLE_UNICAST, family, callback_va, context_va, initial, out_va)
+}
+
+pub fn notify_route_change2(
+    mut st: IphlpapiExtState,
+    family: u16,
+    callback_va: u64,
+    context_va: u64,
+    initial: u8,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    register_mib_change(mut st, MIB_CHANGE_TABLE_ROUTES, family, callback_va, context_va, initial, out_va)
+}
+
+pub fn cancel_mib_change_notify2(
+    mut st: IphlpapiExtState,
+    handle: u64,
+) -> u32 needs { IphlpapiExtHost } {
+    if handle == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !st.mib_watches.contains(handle) { return ERROR_INVALID_HANDLE }
+    let rc = IphlpapiExtHost.mib_watch_cancel(handle)
+    if rc == ERROR_SUCCESS {
+        let _ = st.mib_watches.remove(handle)
+    }
+    rc
+}
+
+/// Serialize a partial key-only NetIO row into a fresh buffer for `port-runner`
+/// when dispatching a `Notify*Change*` callback on a guest thread.
+pub fn encode_mib_change_row(event: NsiChangeEvent, if_index: u32, scope_id: u32) -> Vec<u8> {
+    if event.kind == NSI_CHG_IP_INTERFACE {
+        let row = NetioInterface.default()
+        row.family = if event.ipv6 { WIN_AF_INET6 } else { WIN_AF_INET }
+        row.luid = event.luid
+        row.index = if_index
+        let buf = Vec.zeroed_u8(NETIO_INTERFACE_SIZE)
+        encode_interface_row(mut buf.view_of_mut(), 0u64, row)
+        return buf
+    }
+    if event.kind == NSI_CHG_UNICAST {
+        let row = NetioUnicast.default()
+        row.address = if event.ipv6 {
+            sockaddr_v6(event.addr, scope_id)
+        } else {
+            sockaddr_v4([event.addr[0], event.addr[1], event.addr[2], event.addr[3]])
+        }
+        row.luid = event.luid
+        row.index = if_index
+        row.scope_id = scope_id
+        let buf = Vec.zeroed_u8(NETIO_UNICAST_SIZE)
+        encode_unicast_row(mut buf.view_of_mut(), 0u64, row)
+        return buf
+    }
+    let row = NetioRoute.default()
+    row.luid = event.luid
+    row.index = if_index
+    row.prefix = if event.ipv6 {
+        sockaddr_v6(event.addr, 0u32)
+    } else {
+        sockaddr_v4([event.addr[0], event.addr[1], event.addr[2], event.addr[3]])
+    }
+    row.prefix_length = event.prefix_len
+    row.next_hop = if event.ipv6 {
+        sockaddr_v6(event.next_hop, 0u32)
+    } else {
+        sockaddr_v4([event.next_hop[0], event.next_hop[1], event.next_hop[2], event.next_hop[3]])
+    }
+    let buf = Vec.zeroed_u8(NETIO_ROUTE_SIZE)
+    encode_route_row(mut buf.view_of_mut(), 0u64, row)
+    buf
+}

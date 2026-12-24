@@ -1,0 +1,1369 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Root constants, Win64 argument helpers, unaligned-safe `port_guest_mem`
+// (`align 1`) helpers, GUID/IP/LUID formatting, and caller-owned
+// `IphlpapiExtState` for `win32_iphlpapi_ext` (slot 0x64).
+// Ported from `crates/win32-rt/src/misc/iphlpapi.rs` and `iphlpapi/*.rs`.
+// Adapted from Wine 12.0-rc2 `dlls/iphlpapi/iphlpapi_main.c` and
+// `include/{iphlpapi,netioapi,ipmib,ipexport}.h`.
+// Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies and 1999 Francois Gouget.
+namespace win32_iphlpapi_ext
+
+// ---------------------------------------------------------------------------
+// Package contract and dispatch band (slot 0x64, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+pub const IPHLPAPI_DLL: str = "iphlpapi.dll"
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6400_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_6500_0000u64
+pub const EXPORT_COUNT: u64 = 186u64
+pub const ORDINAL_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Byte offset from `rsp` to the 5th Win64 argument (`k = 0`) on `HostCall`
+/// (return address already popped; `from_callee_entry` adds `8` for `0x28`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+/// Initial lazy `GuestHeap` segment size for fallback `MIB_*` table allocation.
+priv const INITIAL_MIB_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+/// `0x00`-top-byte local handle bases (slot `0x64`, 16-byte stride).
+/// Defines zero top-byte handle-tag constants.
+pub const PF_IFACE_HANDLE_START: u64 = 0x0000_0064_0001_0010u64
+pub const PF_FILTER_HANDLE_START: u64 = 0x0000_0064_0002_0010u64
+pub const PF_HANDLE_STRIDE: u64 = 0x10u64
+
+// ---------------------------------------------------------------------------
+// Win32 / IP Helper / Packet Filter status codes
+// ---------------------------------------------------------------------------
+
+pub const INVALID_HANDLE_VALUE: u64 = win32_abi_core.INVALID_HANDLE_VALUE
+pub const REGISTER_ICMP_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_INVALID_FUNCTION: u32 = win32_abi_core.ERROR_INVALID_FUNCTION
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_DEV_NOT_EXIST: u32 = 55u32
+pub const ERROR_BAD_NET_NAME: u32 = 67u32
+pub const ERROR_ALREADY_ASSIGNED: u32 = 85u32
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_NO_DATA: u32 = 232u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_INVALID_ADDRESS: u32 = win32_abi_core.ERROR_INVALID_ADDRESS
+pub const ERROR_IO_PENDING: u32 = win32_abi_core.ERROR_IO_PENDING
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_MAPPED_ALIGNMENT: u32 = 1132u32
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_INVALID_NETNAME: u32 = 1214u32
+pub const ERROR_DUP_DOMAINNAME: u32 = 1221u32
+pub const ERROR_NETWORK_UNREACHABLE: u32 = 1231u32
+pub const ERROR_HOST_UNREACHABLE: u32 = 1232u32
+pub const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+pub const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010u32
+
+pub const IP_BUF_TOO_SMALL: u32 = 11001u32
+pub const IP_NO_RESOURCES: u32 = 11006u32
+pub const IP_BAD_OPTION: u32 = 11007u32
+pub const IP_PACKET_TOO_BIG: u32 = 11009u32
+pub const IP_REQ_TIMED_OUT: u32 = 11010u32
+pub const IP_GENERAL_FAILURE: u32 = 11050u32
+
+pub const PFERROR_NO_PF_INTERFACE: u32 = 23000u32
+pub const PFERROR_NO_FILTERS_GIVEN: u32 = 23001u32
+pub const PFERROR_BUFFER_TOO_SMALL: u32 = 23002u32
+pub const ERROR_IPV6_NOT_IMPLEMENTED: u32 = 23003u32
+
+pub const NTSTATUS_SUCCESS: u32 = 0u32
+pub const NTSTATUS_INVALID_PARAMETER: u32 = 0xC000_000Du32
+pub const NTSTATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009Au32
+
+// ---------------------------------------------------------------------------
+// Address families, interface flags, media, route & struct sizes
+// ---------------------------------------------------------------------------
+
+pub const WIN_AF_UNSPEC: u16 = 0u16
+pub const WIN_AF_INET: u16 = 2u16
+pub const WIN_AF_INET6: u16 = 23u16
+
+pub const IF_TYPE_OTHER: u32 = 1u32
+pub const IF_TYPE_ETHERNET_CSMACD: u32 = 6u32
+pub const IF_TYPE_PPP: u32 = 23u32
+pub const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24u32
+pub const IF_TYPE_IEEE80211: u32 = 71u32
+
+pub const IFF_UP: u32 = 0x1u32
+pub const IFF_LOOPBACK: u32 = 0x8u32
+pub const IFF_RUNNING: u32 = 0x40u32
+
+pub const NET_IF_ACCESS_LOOPBACK: u32 = 1u32
+pub const NET_IF_ACCESS_BROADCAST: u32 = 2u32
+pub const NET_IF_ACCESS_POINT_TO_POINT: u32 = 3u32
+
+pub const IF_OPER_STATUS_UP: u32 = 1u32
+pub const IF_OPER_STATUS_DOWN: u32 = 2u32
+pub const MIB_IF_OPER_STATUS_NON_OPERATIONAL: u32 = 0u32
+pub const MIB_IF_OPER_STATUS_OPERATIONAL: u32 = 5u32
+
+pub const IF_MAX_STRING_SIZE: u64 = 256u64
+pub const IF_MAX_PHYS_ADDRESS_LENGTH: u64 = 32u64
+
+pub const IP_ADDR_STRING_SIZE: u64 = 48u64
+pub const MIB_IFROW_SIZE: u64 = 860u64
+pub const MIB_IF_ROW2_SIZE: u64 = 1352u64
+pub const MIB_IPADDRROW_SIZE: u64 = 24u64
+pub const MIB_IPFORWARDROW_SIZE: u64 = 56u64
+pub const MIB_IPNETROW_SIZE: u64 = 24u64
+pub const MIB_TCPROW_SIZE: u64 = 20u64
+pub const MIB_UDPROW_SIZE: u64 = 8u64
+pub const MIB_ICMP_SIZE: u64 = 104u64
+pub const MIB_ICMP_EX_SIZE: u64 = 2064u64
+pub const MIB_IPSTATS_SIZE: u64 = 92u64
+pub const MIB_TCPSTATS_SIZE: u64 = 60u64
+pub const MIB_UDPSTATS_SIZE: u64 = 20u64
+pub const INTERFACE_NAME_INFO_SIZE: u64 = 44u64
+pub const IP_ADAPTER_INDEX_MAP_SIZE: u64 = 260u64
+pub const PER_ADAPTER_INFO_SIZE: u64 = 64u64
+
+pub const MIB_IPROUTE_TYPE_INVALID: u32 = 2u32
+pub const MIB_IPROUTE_TYPE_DIRECT: u32 = 3u32
+pub const MIB_IPROUTE_TYPE_INDIRECT: u32 = 4u32
+pub const MIB_IPROUTE_PROTO_LOCAL: u32 = 2u32
+pub const MIB_IPROUTE_PROTO_NETMGMT: u32 = 3u32
+
+pub const MIB_IPNET_TYPE_INVALID: u32 = 2u32
+pub const MIB_IPNET_TYPE_DYNAMIC: u32 = 3u32
+pub const MIB_IPNET_TYPE_STATIC: u32 = 4u32
+
+pub const NETIO_ADDR_SIZE: u64 = 28u64
+pub const NETIO_ANYCAST_SIZE: u64 = 48u64
+pub const NETIO_UNICAST_SIZE: u64 = 80u64
+pub const NETIO_NEIGHBOUR_SIZE: u64 = 88u64
+pub const NETIO_ROUTE_SIZE: u64 = 104u64
+pub const NETIO_INTERFACE_SIZE: u64 = 168u64
+
+pub const NLNS_PERMANENT: u32 = 6u32
+pub const LOCALHOST_V4_NE: u32 = 0x0100_007Fu32
+pub const LOCALHOST_V4_BYTES: [u8; 4] = [127u8, 0u8, 0u8, 1u8]
+pub const LOCALHOST_V6_BYTES: [u8; 16] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+]
+
+pub const V4_ECHO_REPLY_SIZE: u64 = 40u64
+pub const V6_ECHO_REPLY_SIZE: u64 = 36u64
+
+pub const ISIZE_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+// ---------------------------------------------------------------------------
+// Data-export descriptor, registration error & Win64Args
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer arguments at an `x86_interp.HostCall` stop (40 B).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest `rsp` pointing at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args { Win64Args.default() }
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(ko) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, ko) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.rsp, disp) else { return 0u64 }
+    if !guest_span_ok(addr, 8u64) { return 0u64 }
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+pub fn Win64Args.arg(a: Win64Args, idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match idx {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(idx - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(idx))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_i32(a.arg(idx))
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, idx: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(idx))
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, idx: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(idx) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic, bit, and byte-slice helpers (all `align 1`)
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { .None } else { .Some(s.to_u32()) }
+}
+
+pub fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    let p = a.to_u64() * b.to_u64()
+    if p > 0xFFFF_FFFFu64 { .None } else { .Some(p.to_u32()) }
+}
+
+pub fn align_up64(v: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return .None }
+    let a = checked_add64(v, align - 1u64)?
+    .Some(a & ((align - 1u64) ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+}
+
+pub fn table_bytes_u32(count: u64, stride: u64, header: u64) -> Option<u64> {
+    let rows = checked_mul64(count, stride)?
+    let total = checked_add64(rows, header)?
+    if total > 0xFFFF_FFFFu64 { .None } else { .Some(total) }
+}
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+pub fn u32_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+pub fn u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { s.to_u32() }
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0i64 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+pub fn bswap16(v: u16) -> u16 {
+    ((v & 0x00FFu16) << 8u16) | ((v >> 8u16) & 0x00FFu16)
+}
+
+pub fn bswap32(v: u32) -> u32 {
+    ((v & 0x0000_00FFu32) << 24u32)
+        | ((v & 0x0000_FF00u32) << 8u32)
+        | ((v >> 8u32) & 0x0000_FF00u32)
+        | ((v >> 24u32) & 0x0000_00FFu32)
+}
+
+/// Read 4 IPv4 octets as a host-endian `u32` containing network-order bytes (little-endian host).
+pub fn ipv4_to_ne_u32(b: [u8; 4]) -> u32 {
+    b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+pub fn ne_u32_to_ipv4(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn ipv4_to_be_u32(b: [u8; 4]) -> u32 {
+    (b[0].to_u32() << 24u32)
+        | (b[1].to_u32() << 16u32)
+        | (b[2].to_u32() << 8u32)
+        | b[3].to_u32()
+}
+
+pub fn be_u32_to_ipv4(v: u32) -> [u8; 4] {
+    [
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn u32_leading_ones(v: u32) -> u32 {
+    let n: u32 = 0u32
+    let x = v
+    while n < 32u32 && (x & 0x8000_0000u32) != 0u32 {
+        n += 1u32
+        x = (x & 0x7FFF_FFFFu32) << 1u32
+    }
+    n
+}
+
+pub fn u32_trailing_zeros(v: u32) -> u32 {
+    let n: u32 = 0u32
+    let x = v
+    while n < 32u32 && (x & 1u32) == 0u32 {
+        n += 1u32
+        x = x >> 1u32
+    }
+    n
+}
+
+pub fn u32_count_ones(v: u32) -> u32 {
+    let n: u32 = 0u32
+    let x = v
+    while x != 0u32 {
+        n += x & 1u32
+        x = x >> 1u32
+    }
+    n
+}
+
+pub fn u8_leading_zeros(v: u8) -> u8 {
+    let n: u8 = 0u8
+    let x = v
+    while n < 8u8 && (x & 0x80u8) == 0u8 {
+        n += 1u8
+        x = (x & 0x7Fu8) << 1u8
+    }
+    n
+}
+
+/// Convert prefix length `0..=32` to big-endian host `u32` mask.
+pub fn prefix_mask_v4_be(len: u32) -> u32 {
+    if len == 0u32 { return 0u32 }
+    if len >= 32u32 { return 0xFFFF_FFFFu32 }
+    let shift = 32u32 - len
+    0xFFFF_FFFFu32 << shift
+}
+
+/// Validate a network-order IPv4 mask and return its prefix length (`0..=32`).
+pub fn mask_ne_to_prefix_len(mask_ne: u32) -> Result<u8, u32> {
+    let bits = bswap32(mask_ne)
+    let ones = u32_leading_ones(bits)
+    if ones + u32_trailing_zeros(bits) != 32u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(ones.to_u8())
+}
+
+/// True iff the 128-bit IPv6 address has any nonzero host bit past `prefix_len` (`0..=128`).
+pub fn ipv6_has_host_bits(ip: [u8; 16], prefix_len: u8) -> bool {
+    let rem = prefix_len.to_u32()
+    for i in 0u64..16u64 {
+        let keep: u32 = if rem >= 8u32 { 8u32 } else { rem }
+        rem -= keep
+        if keep < 8u32 {
+            let host_mask = ((1u32 << (8u32 - keep)) - 1u32).to_u8()
+            if (ip[i] & host_mask) != 0u8 { return true }
+        }
+    }
+    false
+}
+
+pub fn ipv6_mask_prefix(ip: [u8; 16], prefix_len: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let rem = prefix_len.to_u32()
+    for i in 0u64..16u64 {
+        let keep: u32 = if rem >= 8u32 { 8u32 } else { rem }
+        rem -= keep
+        if keep == 8u32 {
+            out[i] = ip[i]
+        } else if keep > 0u32 {
+            let m = (0xFFu32 ^ ((1u32 << (8u32 - keep)) - 1u32)).to_u8()
+            out[i] = ip[i] & m
+        }
+    }
+    out
+}
+
+pub fn bytes_eq_4(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+pub fn bytes_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn bytes_zero_4(a: [u8; 4]) -> bool {
+    a[0] == 0u8 && a[1] == 0u8 && a[2] == 0u8 && a[3] == 0u8
+}
+
+pub fn bytes_zero_16(a: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != 0u8 { return false }
+    }
+    true
+}
+
+pub fn cmp_bytes_4(a: [u8; 4], b: [u8; 4]) -> i32 {
+    for i in 0u64..4u64 {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+pub fn cmp_bytes_slice(a: [u8], b: [u8], len: u64) -> i32 {
+    for i in 0u64..len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+pub fn ipv4_pad_to_16(ip: [u8; 4]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = ip[0]
+    out[1] = ip[1]
+    out[2] = ip[2]
+    out[3] = ip[3]
+    out
+}
+
+pub fn sl_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn sl_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+pub fn sl_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn put_u16_le(mut b: [u8], off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn put_u32_le(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_u64_le(mut b: [u8], off: u64, v: u64) {
+    put_u32_le(mut b, off, low_u32(v))
+    put_u32_le(mut b, off + 4u64, low_u32(v >> 32u64))
+}
+
+pub fn put_slice(mut b: [u8], off: u64, src: [u8]) {
+    for i in 0u64..src.len() {
+        b[off + i] = src[i]
+    }
+}
+
+pub fn vec_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = sat_add_u64(a, a_len)
+    let b_end = sat_add_u64(b, b_len)
+    a < b_end && b < a_end
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_ascii_digit(b: u8) -> bool { b >= 0x30u8 && b <= 0x39u8 }
+
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+pub fn parse_u64_dec_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - 0x30u8).to_u64()
+        let m = checked_mul64(acc, 10u64)?
+        acc = checked_add64(m, d)?
+    }
+    .Some(acc)
+}
+
+pub fn parse_u32_dec_strict(s: str) -> Option<u32> {
+    let v = parse_u64_dec_strict(s)?
+    if v > 0xFFFF_FFFFu64 { .None } else { .Some(v.to_u32()) }
+}
+
+pub fn format_ipv4(a: [u8; 4]) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, a[0].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, a[1].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, a[2].to_u64())
+    s.push(".")
+    std.text.push_u64(mut s, a[3].to_u64())
+    s
+}
+
+// ---------------------------------------------------------------------------
+// LUID & GUID helpers (matching `crates/win32-rt/src/misc/nsi.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn make_luid(if_type: u32, if_index: u32) -> u64 {
+    (if_type.to_u64() << 48u64) | ((if_index.to_u64() & 0x00FF_FFFFu64) << 24u64)
+}
+
+priv fn deterministic_guid(tag: u32, name: str, index: u32) -> port_bytes.Guid {
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64 ^ tag.to_u64()
+    let h2: u64 = 0xAF63_DC4C_8601_EC8Cu64 ^ (index.to_u64() << 32u64)
+    for i in 0u64..name.len() {
+        let bv = name.byte(i).to_u64()
+        h1 = wrap_mul_u64(h1 ^ bv, 0x0000_0100_0000_01B3u64)
+        h2 = wrap_mul_u64(h2 ^ wrap_mul_u64(bv, 0x9E37_79B9u64), 0x0000_0100_0000_01B3u64)
+    }
+    let d1 = low_u32(h1)
+    let d2 = low_u16(h1 >> 32u64)
+    let d3 = (low_u16(h1 >> 48u64) & 0x0FFFu16) | 0x4000u16
+    let b0 = ((h2 & 0x3Fu64).to_u8()) | 0x80u8
+    let b1 = ((h2 >> 8u64) & 0xFFu64).to_u8()
+    let b2 = ((h2 >> 16u64) & 0xFFu64).to_u8()
+    let b3 = ((h2 >> 24u64) & 0xFFu64).to_u8()
+    let b4 = ((h2 >> 32u64) & 0xFFu64).to_u8()
+    let b5 = ((h2 >> 40u64) & 0xFFu64).to_u8()
+    let b6 = ((h2 >> 48u64) & 0xFFu64).to_u8()
+    let b7 = ((h2 >> 56u64) & 0xFFu64).to_u8()
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+pub fn if_guid(name: str, index: u32) -> port_bytes.Guid {
+    deterministic_guid(0x4946_4755u32, name, index)
+}
+
+pub fn network_guid(name: str, index: u32) -> port_bytes.Guid {
+    deterministic_guid(0x4E45_5447u32, name, index)
+}
+
+priv fn push_hex_upper(mut s: str, val: u64, digits: u64) {
+    let hex: [u8; 16] = [
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+    ]
+    let out = std.bytes.Bytes.new()
+    let i = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib = ((val >> (i * 4u64)) & 0xFu64)
+        out.push_byte(hex[nib])
+    }
+    let chunk = (try out.to_str()).ok() ?? ""
+    s.push(chunk)
+}
+
+/// Format a GUID as uppercase braced `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub fn format_guid_upper_braced(g: port_bytes.Guid) -> str {
+    let s: str = "{"
+    push_hex_upper(mut s, g.data1.to_u64(), 8u64)
+    s.push("-")
+    push_hex_upper(mut s, g.data2.to_u64(), 4u64)
+    s.push("-")
+    push_hex_upper(mut s, g.data3.to_u64(), 4u64)
+    s.push("-")
+    push_hex_upper(mut s, g.data4[0].to_u64(), 2u64)
+    push_hex_upper(mut s, g.data4[1].to_u64(), 2u64)
+    s.push("-")
+    for i in 2u64..8u64 {
+        push_hex_upper(mut s, g.data4[i].to_u64(), 2u64)
+    }
+    s.push("}")
+    s
+}
+
+/// Parse `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` strictly (braces + 36 hyphenated chars).
+pub fn parse_guid_braced(text: str) -> Option<port_bytes.Guid> {
+    if text.len() != 38u64 { return .None }
+    if text.byte(0u64) != 0x7Bu8 || text.byte(37u64) != 0x7Du8 { return .None }
+    parse_guid_hyphenated_36(text[1u64..37u64])
+}
+
+pub fn parse_guid_hyphenated_36(inner: str) -> Option<port_bytes.Guid> {
+    if inner.len() != 36u64 { return .None }
+    for i in 0u64..36u64 {
+        let b = inner.byte(i)
+        let is_dash = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if is_dash {
+            if b != 0x2Du8 { return .None }
+        } else if !is_ascii_hexdigit(b) {
+            return .None
+        }
+    }
+    (try port_bytes.Guid.parse(inner)).ok()
+}
+
+pub fn parse_guid_ansi(text: str) -> Option<port_bytes.Guid> {
+    if parse_guid_braced(text) is .Some(g) { return .Some(g) }
+    parse_guid_hyphenated_36(text)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` (`align 1`) helpers & TLS LastError
+// ---------------------------------------------------------------------------
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn guest_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn guest_probe(addr: u64, len: u64, write: bool) -> bool needs { IphlpapiExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    if checked_add64(addr, len).is_none() { return false }
+    match IphlpapiExtHost.probe_guest(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+pub fn guest_readable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost } {
+    if addr == 0u64 { return false }
+    let eff = if len == 0u64 { 1u64 } else { len }
+    guest_probe(addr, eff, false)
+}
+
+pub fn guest_writable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost } {
+    if addr == 0u64 { return false }
+    let eff = if len == 0u64 { 1u64 } else { len }
+    guest_probe(addr, eff, true)
+}
+
+/// Probe `addr..addr+len`, distinguishing null (`ERROR_INVALID_PARAMETER`) from
+/// an explicit host probe failure (`ERROR_NOACCESS`).
+pub fn guest_probe_strict(addr: u64, len: u64, write: bool) -> u32 needs { IphlpapiExtHost } {
+    if addr == 0u64 { return ERROR_INVALID_PARAMETER }
+    if len == 0u64 { return ERROR_SUCCESS }
+    if checked_add64(addr, len).is_none() { return ERROR_NOACCESS }
+    match IphlpapiExtHost.probe_guest(addr, len, write) {
+        .Some(false) => ERROR_NOACCESS
+        _ => ERROR_SUCCESS
+    }
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !guest_span_ok(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_rd_bytes_into(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0u64 { return true }
+    if !guest_span_ok(addr, n) { return false }
+    (try port_guest_mem.read_into(addr, mut dst)).is_ok()
+}
+
+pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n == 0u64 { return true }
+    if !guest_span_ok(addr, n) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 16] = [0u8; 16]
+    if !guest_rd_bytes_into(addr, mut buf) { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_bytes(addr, g.to_le_bytes())
+}
+
+/// Read a NUL-terminated narrow string inspecting at most `max_units` bytes (incl. NUL).
+/// Returns `.Err(ERROR_INSUFFICIENT_BUFFER)` if unterminated, `.Err(ERROR_INVALID_PARAMETER)`
+/// on null/inaccessible/overflow.
+pub fn guest_read_cstr_bounded(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !guest_probe(cur, 1u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 {
+            return .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        out.push_byte(b)
+    }
+    .Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+/// Read a NUL-terminated UTF-16LE string inspecting at most `max_units` code units (incl. NUL).
+/// Rejects unterminated, inaccessible, or invalid-UTF-16 inputs.
+pub fn guest_read_wstr_strict(
+    addr: u64,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if addr == 0u64 { return .None }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let off = checked_mul64(i, 2u64)?
+        let cur = checked_add64(addr, off)?
+        if !guest_probe(cur, 2u64, false) { return .None }
+        let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if u == 0u16 {
+            return (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+        }
+        raw.push_u16_le(u)
+    }
+    .None
+}
+
+/// Write `text` as NUL-terminated ASCII/UTF-8 into `cap` bytes (truncating cleanly on UTF-8 boundary).
+pub fn guest_write_ansi_z(addr: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || cap == 0u64 { return }
+    if (try win32_rt_base.write_cstr_u8_trunc(addr, cap, text)).is_err() { return }
+}
+
+/// Write `text` as NUL-terminated UTF-16LE into `cap_units` code units (truncating safely).
+pub fn guest_write_wide_z(addr: u64, cap_units: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || cap_units == 0u64 { return }
+    if (try win32_rt_base.write_wstr_u16_trunc(addr, cap_units, text)).is_err() { return }
+}
+
+pub fn write_fixed_cstr_buf(mut buf: [u8], off: u64, cap: u64, text: str) {
+    if cap == 0u64 { return }
+    let max_n = cap - 1u64
+    let n = u64_min(text.len(), max_n)
+    for i in 0u64..n { buf[off + i] = text.byte(i) }
+    buf[off + n] = 0u8
+}
+
+pub fn write_fixed_wstr_buf(mut buf: [u8], off: u64, cap_units: u64, text: str) {
+    if cap_units == 0u64 { return }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let max_u = cap_units - 1u64
+    let n = u64_min(units.len(), max_u)
+    for i in 0u64..n { put_u16_le(mut buf, off + i * 2u64, units[i]) }
+    put_u16_le(mut buf, off + n * 2u64, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// Internal overlay map keys (`@derive(Copy, Eq, Hash)`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct LuidV4Key {
+    pub luid: u64
+    pub addr: [u8; 4]
+}
+
+@derive(Copy, Eq, Hash)
+pub struct LuidV6Key {
+    pub luid: u64
+    pub addr: [u8; 16]
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RouteKeyV4 {
+    pub luid: u64
+    pub prefix: [u8; 4]
+    pub prefix_len: u8
+    pub next_hop: [u8; 4]
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RouteKeyV6 {
+    pub luid: u64
+    pub prefix: [u8; 16]
+    pub prefix_len: u8
+    pub next_hop: [u8; 16]
+}
+
+@derive(Copy, Eq, Hash)
+pub struct FamLuidKey {
+    pub family: u16
+    pub luid: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct FamLuidAddr16Key {
+    pub family: u16
+    pub luid: u64
+    pub addr: [u8; 16]
+}
+
+// ---------------------------------------------------------------------------
+// Internal state sub-records (owned inside `IphlpapiExtState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+pub struct AddedIpv4 {
+    pub luid: u64 = 0u64
+    pub ip: HostIpv4 = HostIpv4 {}
+}
+
+pub struct AdminState {
+    pub default_ttl: u8
+    pub default_ttl_v6: u8
+    pub guest_v4_epoch: u64
+    pub nested_depth: u32
+    pub last_id: u32
+    pub addresses: Map<u32, AddedIpv4>
+    pub unicast_v4: Map<LuidV4Key, HostIpv4>
+    pub unicast_v6: Map<LuidV6Key, HostIpv6>
+    pub static_ipv4: Map<u64, HostIpv4>
+    pub status: Map<u64, bool>
+}
+
+pub struct IfaceSig {
+    pub luid: u64
+    pub name: str
+    pub mac: [u8; 32]
+    pub mac_len: u64
+}
+
+pub struct ProxyArpBucket {
+    pub sig: IfaceSig
+    pub entries: Vec<ProxyArpEntry>
+}
+
+pub struct ProxyArpState {
+    pub by_luid: Map<u64, ProxyArpBucket>
+    pub total: u64
+}
+
+@derive(Copy, Default, Eq)
+pub struct GuestRouteEntry {
+    pub row: HostRouteV4 = HostRouteV4 {}
+    pub ref_count: u32 = 1u32
+}
+
+pub struct TablesState {
+    pub routes: Map<RouteKeyV4, GuestRouteEntry>
+    pub adapter_gateways: Map<u64, RouteKeyV4>
+    pub neighbours: Map<LuidV4Key, GuestNeighbour>
+}
+
+@derive(Copy, Default, Eq)
+pub struct RouteMeta {
+    pub site_prefix_length: u8 = 0u8
+    pub valid: u32 = 0u32
+    pub preferred: u32 = 0u32
+    pub metric: u32 = 0u32
+    pub protocol: u32 = 0u32
+    pub loopback: u8 = 0u8
+    pub autoconfigure: u8 = 0u8
+    pub publish: u8 = 0u8
+    pub immortal: u8 = 0u8
+    pub origin: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+pub struct NeighbourMeta {
+    pub flags: u8 = 0u8
+    pub state: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+pub struct UnicastMeta {
+    pub prefix_origin: u32 = 0u32
+    pub suffix_origin: u32 = 0u32
+    pub valid: u32 = 0u32
+    pub preferred: u32 = 0u32
+    pub prefix_length: u8 = 0u8
+    pub skip_source: u8 = 0u8
+}
+
+pub struct NetioState {
+    pub route_meta_v4: Map<RouteKeyV4, RouteMeta>
+    pub routes_v6: Map<RouteKeyV6, NetioRoute>
+    pub neighbour_meta_v4: Map<LuidV4Key, NeighbourMeta>
+    pub neighbours_v6: Map<LuidV6Key, NetioNeighbour>
+    pub interfaces: Map<FamLuidKey, NetioInterface>
+    pub unicast_meta: Map<FamLuidAddr16Key, UnicastMeta>
+}
+
+pub struct LegacyEchoItem {
+    pub handle: u64
+    pub ok: bool
+    pub err_code: u32
+    pub reply: EchoReply
+}
+
+pub struct IcmpHandleRec {
+    pub ipv6: bool
+    pub legacy: Vec<LegacyEchoItem>
+}
+
+@derive(Copy, Default, Eq)
+pub struct MibWatchRec {
+    pub table: u32 = 0u32
+    pub family: u16 = 0u16
+    pub callback: u64 = 0u64
+    pub context: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq)
+pub struct PfBinding {
+    pub if_index: u32 = 0u32
+    pub ip: [u8; 4] = [0u8; 4]
+}
+
+@derive(Copy, Default, Eq)
+pub struct PfFilter {
+    pub handle: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub rule: u32 = 0u32
+    pub src_addr: [u8; 4] = [0u8; 4]
+    pub src_mask: [u8; 4] = [0u8; 4]
+    pub dst_addr: [u8; 4] = [0u8; 4]
+    pub dst_mask: [u8; 4] = [0u8; 4]
+    pub protocol: u32 = 0u32
+    pub late_bound: u32 = 0u32
+    pub src_port: u16 = 0u16
+    pub dst_port: u16 = 0u16
+    pub src_port_high: u16 = 0u16
+    pub dst_port_high: u16 = 0u16
+    pub packets_filtered: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+pub struct FragCacheKey {
+    pub src_ip: [u8; 4] = [0u8; 4]
+    pub dst_ip: [u8; 4] = [0u8; 4]
+    pub ip_id: u16 = 0u16
+    pub protocol: u8 = 0u8
+}
+
+@derive(Copy, Default, Eq)
+pub struct CachedTransport {
+    pub src_port_wire: u16 = 0u16
+    pub dst_port_wire: u16 = 0u16
+    pub tcp_established: bool = false
+    pub tcp_pure_syn: bool = false
+    pub icmp_type: u8 = 0u8
+    pub icmp_code: u8 = 0u8
+    pub has_ports: bool = false
+    pub has_icmp: bool = false
+}
+
+@derive(Copy, Default, Eq)
+pub struct FragCacheEntry {
+    pub key: FragCacheKey = FragCacheKey {}
+    pub transport: CachedTransport = CachedTransport {}
+}
+
+pub struct PfInterface {
+    pub handle: u64
+    pub name: u32
+    pub in_action: u32
+    pub out_action: u32
+    pub use_log: bool
+    pub has_log_id: bool
+    pub log_id: u64
+    pub has_binding: bool
+    pub binding: PfBinding
+    pub in_filters: Vec<PfFilter>
+    pub out_filters: Vec<PfFilter>
+    pub gf_fragments: u32
+    pub gf_stronghost: u32
+    pub gf_fragcache: u32
+    pub in_drops: u32
+    pub out_drops: u32
+    pub frag_drops: u32
+    pub spoof_drops: u32
+    pub syn_drops: i64
+    pub total_logged: i64
+    pub lost_log_entries: u32
+    pub frag_cache: Vec<FragCacheEntry>
+}
+
+@derive(Copy, Default, Eq)
+pub struct PfLogBuffer {
+    pub pin_token: u64 = 0u64
+    pub ptr: u64 = 0u64
+    pub size: u32 = 0u32
+    pub threshold: u32 = 0u32
+    pub max_entries: u32 = 0u32
+    pub logged_entries: u32 = 0u32
+    pub lost_entries: u32 = 0u32
+    pub size_used: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq)
+pub struct PfLog {
+    pub id: u64 = 0u64
+    pub event_h: u64 = 0u64
+    pub has_buffer: bool = false
+    pub buffer: PfLogBuffer = PfLogBuffer {}
+}
+
+pub struct PfState {
+    pub next_iface_handle: u64
+    pub next_filter_handle: u64
+    pub next_log_id: u64
+    pub interfaces: Map<u64, PfInterface>
+    pub has_log: bool
+    pub log: PfLog
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `IphlpapiExtState` with idempotent `.destroy()`
+// ---------------------------------------------------------------------------
+
+pub struct IphlpapiExtState {
+    pub destroyed: bool
+    pub admin: AdminState
+    pub proxy_arp: ProxyArpState
+    pub tables: TablesState
+    pub netio: NetioState
+    pub icmp_handles: Map<u64, IcmpHandleRec>
+    pub mib_watches: Map<u64, MibWatchRec>
+    pub pf: PfState
+    priv mib_heap: Option<win32_rt_base.GuestHeap>
+    priv local_mib_tables: Set<u64>
+}
+
+pub fn IphlpapiExtState.new() -> IphlpapiExtState {
+    IphlpapiExtState {
+        destroyed: false
+        admin: AdminState {
+            default_ttl: 0u8, default_ttl_v6: 0u8, guest_v4_epoch: 0u64
+            nested_depth: 0u32, last_id: 0u32
+            addresses: Map.new(), unicast_v4: Map.new(), unicast_v6: Map.new()
+            static_ipv4: Map.new(), status: Map.new()
+        }
+        proxy_arp: ProxyArpState { by_luid: Map.new(), total: 0u64 }
+        tables: TablesState {
+            routes: Map.new(), adapter_gateways: Map.new(), neighbours: Map.new()
+        }
+        netio: NetioState {
+            route_meta_v4: Map.new(), routes_v6: Map.new()
+            neighbour_meta_v4: Map.new(), neighbours_v6: Map.new()
+            interfaces: Map.new(), unicast_meta: Map.new()
+        }
+        icmp_handles: Map.new()
+        mib_watches: Map.new()
+        pf: PfState {
+            next_iface_handle: PF_IFACE_HANDLE_START
+            next_filter_handle: PF_FILTER_HANDLE_START
+            next_log_id: 1u64
+            interfaces: Map.new()
+            has_log: false
+            log: PfLog.default()
+        }
+        mib_heap: .None
+        local_mib_tables: Set.new()
+    }
+}
+
+/// Package-level constructor matching the uniform Wave W2/W3/W4 contract.
+pub fn new() -> IphlpapiExtState { IphlpapiExtState.new() }
+
+pub fn IphlpapiExtState.is_destroyed(st: IphlpapiExtState) -> bool { st.destroyed }
+
+priv fn clear_state_tables(mut st: IphlpapiExtState) {
+    st.admin.addresses.clear()
+    st.admin.unicast_v4.clear()
+    st.admin.unicast_v6.clear()
+    st.admin.static_ipv4.clear()
+    st.admin.status.clear()
+    st.proxy_arp.by_luid.clear()
+    st.proxy_arp.total = 0u64
+    st.tables.routes.clear()
+    st.tables.adapter_gateways.clear()
+    st.tables.neighbours.clear()
+    st.netio.route_meta_v4.clear()
+    st.netio.routes_v6.clear()
+    st.netio.neighbour_meta_v4.clear()
+    st.netio.neighbours_v6.clear()
+    st.netio.interfaces.clear()
+    st.netio.unicast_meta.clear()
+    st.icmp_handles.clear()
+    st.mib_watches.clear()
+    st.pf.interfaces.clear()
+    st.pf.has_log = false
+    st.pf.log = PfLog.default()
+    st.local_mib_tables.clear()
+}
+
+/// Idempotent teardown releasing all state and any lazily created fallback `GuestHeap`.
+/// Prefer `destroy_with_host` before `destroy` when open ICMP handles, MIB watches,
+/// or a pinned packet-filter log buffer must be released back to `IphlpapiExtHost`.
+pub fn IphlpapiExtState.destroy(mut st: IphlpapiExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let heap_opt = std.mem.replace(mut st.mib_heap, .None)
+    match heap_opt {
+        .Some(h) => {
+            if (try h.destroy()).is_err() { clear_state_tables(mut st) }
+        }
+        .None => {}
+    }
+    clear_state_tables(mut st)
+}
+
+/// Idempotent teardown that also releases host-backed ICMP handles, MIB watches,
+/// and any pinned packet-filter log buffer via `IphlpapiExtHost`.
+pub fn IphlpapiExtState.destroy_with_host(
+    mut st: IphlpapiExtState,
+) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if st.destroyed { return }
+    let icmp_keys: Vec<u64> = []
+    let ik = st.icmp_handles.keys_view()
+    for i in 0u64..ik.len() { icmp_keys.push(ik[i]) }
+    for i in 0u64..icmp_keys.len() {
+        let _ = IphlpapiExtHost.icmp_close(icmp_keys[i])
+    }
+    let watch_keys: Vec<u64> = []
+    let wk = st.mib_watches.keys_view()
+    for i in 0u64..wk.len() { watch_keys.push(wk[i]) }
+    for i in 0u64..watch_keys.len() {
+        let _ = IphlpapiExtHost.mib_watch_cancel(watch_keys[i])
+    }
+    if st.pf.has_log && st.pf.log.has_buffer {
+        IphlpapiExtHost.unpin_log_buffer(st.pf.log.buffer.pin_token)
+    }
+    st.destroy()
+}
+
+/// Allocate a zero-initialized `FreeMibTable`-owned block (`size` bytes).
+/// Prefers `IphlpapiExtHost.mib_alloc(size)` (for sharing with `win32_shell_misc.FreeMibTable`);
+/// falls back to a lazily created owned `GuestHeap` tracked in `local_mib_tables`
+/// (reclaimable via `try_free_mib_table` and released on `.destroy()`).
+pub fn alloc_mib_block(
+    mut st: IphlpapiExtState,
+    size: u64,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let eff = if size == 0u64 { 1u64 } else { size }
+    let host_va = IphlpapiExtHost.mib_alloc(eff)
+    if host_va != 0u64 {
+        let _ = guest_zero(host_va, eff)
+        return (host_va, true)
+    }
+    if st.destroyed { return (0u64, false) }
+    let heap_opt = std.mem.replace(mut st.mib_heap, .None)
+    let heap = match heap_opt {
+        .Some(h) => move h
+        .None => {
+            let .Ok(created) = (try win32_rt_base.GuestHeap.create(0u32, INITIAL_MIB_HEAP_BYTES, 0u64)) else {
+                return (0u64, false)
+            }
+            move created
+        }
+    }
+    let res = try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, eff)
+    st.mib_heap = .Some(move heap)
+    match res {
+        .Ok(va) => {
+            let _ = st.local_mib_tables.insert(va)
+            (va, false)
+        }
+        .Err(_) => (0u64, false)
+    }
+}
+
+pub fn rollback_mib_block(
+    mut st: IphlpapiExtState,
+    va: u64,
+    from_host: bool,
+) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if va == 0u64 { return }
+    if from_host {
+        IphlpapiExtHost.mib_free(va)
+    } else {
+        let _ = try_free_mib_table(mut st, va)
+    }
+}
+
+/// Free a block allocated from `st`'s fallback `GuestHeap` (returns `true` if owned).
+/// Wiring layers may call this from `win32_shell_misc.FreeMibTable` when not sharing
+/// `IphlpapiExtHost.mib_alloc`.
+pub fn try_free_mib_table(
+    mut st: IphlpapiExtState,
+    memory_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || memory_va == 0u64 { return false }
+    if !st.local_mib_tables.remove(memory_va) { return false }
+    let heap_opt = std.mem.replace(mut st.mib_heap, .None)
+    match heap_opt {
+        .Some(h) => {
+            let freed = (try h.free(memory_va)).is_ok()
+            st.mib_heap = .Some(move h)
+            return freed
+        }
+        .None => {}
+    }
+    true
+}
+
+/// Return count of currently live fallback-heap MIB table allocations.
+pub fn live_local_mib_table_count(st: IphlpapiExtState) -> u64 {
+    st.local_mib_tables.len()
+}
+
+pub fn emit_nsi_change(st: IphlpapiExtState, event: NsiChangeEvent) needs { IphlpapiExtHost } {
+    if st.admin.nested_depth == 0u32 {
+        IphlpapiExtHost.nsi_notify_change(event)
+    }
+}

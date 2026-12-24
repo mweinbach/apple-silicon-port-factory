@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Win64 ABI dispatch for all 186 `win32_iphlpapi_ext` exports, split into two
+// sub-dispatchers (`96` and `90` arms, both <= 128).
+// All 186 exports take and return integer/pointer values only (zero XMM args/returns).
+// Stack arguments `4 + k` (`k >= 0`) are read from `[rsp + 0x20 + k * 8]` via
+// `Win64Args` (8-byte Win64 slot per parameter).
+// Ported from `crates/win32-rt/src/misc/iphlpapi.rs` and `iphlpapi/*.rs`.
+// Derived from Wine 12.0-rc2 `dlls/iphlpapi/iphlpapi.spec` and `iphlpapi_main.c`.
+// Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies and 1999 Francois Gouget.
+namespace win32_iphlpapi_ext
+
+priv fn dispatch_band_0(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    match id {
+        0u64 => .Some(add_ip_address(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64)).to_u64())
+        1u64 => .Some(allocate_and_get_arp_ent_table_from_stack(st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.u32_arg(4u64)).to_u64())
+        2u64 => .Some(allocate_and_get_if_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        3u64 => .Some(allocate_and_get_ip_addr_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        4u64 => .Some(allocate_and_get_ip_forward_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        5u64 => .Some(allocate_and_get_ip_net_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        6u64 => .Some(allocate_and_get_tcp_ex_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64)).to_u64())
+        7u64 => .Some(allocate_and_get_tcp_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        8u64 => .Some(allocate_and_get_udp_table_from_stack(st, a.rcx, a.i32_arg(1u64), a.r8, a.u32_arg(3u64)).to_u64())
+        9u64 => .Some(i32_to_rax(cancel_ip_change_notify(a.rcx)))
+        10u64 => .Some(cancel_mib_change_notify2(mut st, a.rcx).to_u64())
+        11u64 => .Some(convert_guid_to_string_a(a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        12u64 => .Some(convert_guid_to_string_w(a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        13u64 => .Some(convert_interface_alias_to_luid(st, a.rcx, a.rdx).to_u64())
+        14u64 => .Some(convert_interface_guid_to_luid(st, a.rcx, a.rdx).to_u64())
+        15u64 => .Some(convert_interface_index_to_luid(st, a.u32_arg(0u64), a.rdx).to_u64())
+        16u64 => .Some(convert_interface_luid_to_alias(st, a.rcx, a.rdx, a.r8).to_u64())
+        17u64 => .Some(convert_interface_luid_to_guid(st, a.rcx, a.rdx).to_u64())
+        18u64 => .Some(convert_interface_luid_to_index(st, a.rcx, a.rdx).to_u64())
+        19u64 => .Some(convert_ipv4_mask_to_length(a.u32_arg(0u64), a.rdx).to_u64())
+        20u64 => .Some(convert_length_to_ipv4_mask(a.u32_arg(0u64), a.rdx).to_u64())
+        21u64 => .Some(convert_string_to_guid_w(a.rcx, a.rdx).to_u64())
+        22u64 => .Some(create_ip_forward_entry(mut st, a.rcx).to_u64())
+        23u64 => .Some(create_ip_forward_entry2(mut st, a.rcx).to_u64())
+        24u64 => .Some(create_ip_net_entry(mut st, a.rcx).to_u64())
+        25u64 => .Some(create_ip_net_entry2(mut st, a.rcx).to_u64())
+        26u64 => .Some(create_proxy_arp_entry(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64)).to_u64())
+        27u64 => .Some(create_sorted_address_pairs(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        28u64 => .Some(create_unicast_ip_address_entry(mut st, a.rcx).to_u64())
+        29u64 => .Some(delete_ip_address(mut st, a.u32_arg(0u64)).to_u64())
+        30u64 => .Some(delete_ip_forward_entry(mut st, a.rcx).to_u64())
+        31u64 => .Some(delete_ip_forward_entry2(mut st, a.rcx).to_u64())
+        32u64 => .Some(delete_ip_net_entry(mut st, a.rcx).to_u64())
+        33u64 => .Some(delete_ip_net_entry2(mut st, a.rcx).to_u64())
+        34u64 => .Some(delete_proxy_arp_entry(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64)).to_u64())
+        35u64 => .Some(delete_unicast_ip_address_entry(mut st, a.rcx).to_u64())
+        36u64 => .Some(flush_ip_net_table(mut st, a.u32_arg(0u64)).to_u64())
+        37u64 => .Some(flush_ip_net_table2(mut st, a.u16_arg(0u64), a.u32_arg(1u64)).to_u64())
+        38u64 => .Some(flush_ip_net_table_from_stack(mut st, a.u32_arg(0u64)).to_u64())
+        39u64 => .Some(get_adapter_index(st, a.rcx, a.rdx).to_u64())
+        40u64 => .Some(get_adapter_order_map(st))
+        41u64 => .Some(get_anycast_ip_address_table(mut st, a.u16_arg(0u64), a.rdx).to_u64())
+        42u64 => .Some(get_best_interface_from_stack(st, a.u32_arg(0u64), a.rdx).to_u64())
+        43u64 => .Some(get_best_route(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8).to_u64())
+        44u64 => .Some(get_best_route2(st, a.rcx, a.u32_arg(1u64), a.r8, a.r9, a.u32_arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        45u64 => .Some(get_best_route_from_stack(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8).to_u64())
+        46u64 => .Some(get_current_thread_compartment_id().to_u64())
+        47u64 => .Some(get_extended_tcp_table(a.rcx, a.rdx, a.i32_arg(2u64), a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64)).to_u64())
+        48u64 => .Some(get_extended_udp_table(a.rcx, a.rdx, a.i32_arg(2u64), a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64)).to_u64())
+        49u64 => .Some(get_friendly_if_index(a.u32_arg(0u64)).to_u64())
+        50u64 => .Some(get_icmp_statistics(a.rcx).to_u64())
+        51u64 => .Some(get_icmp_statistics_ex(a.rcx, a.u32_arg(1u64)).to_u64())
+        52u64 => .Some(get_icmp_stats_from_stack(a.rcx).to_u64())
+        53u64 => .Some(get_if_entry(st, a.rcx).to_u64())
+        54u64 => .Some(get_if_entry2(st, a.rcx).to_u64())
+        55u64 => .Some(get_if_entry2_ex(st, a.u32_arg(0u64), a.rdx).to_u64())
+        56u64 => .Some(get_if_entry_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)).to_u64())
+        57u64 => .Some(get_if_table2_ex(mut st, a.u32_arg(0u64), a.rdx).to_u64())
+        58u64 => .Some(get_if_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64)).to_u64())
+        59u64 => .Some(get_igmp_list(st, a.u32_arg(0u64), a.rdx, a.r8).to_u64())
+        60u64 => .Some(get_interface_info(st, a.rcx, a.rdx).to_u64())
+        61u64 => .Some(get_ip_addr_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)).to_u64())
+        62u64 => .Some(get_ip_forward_entry2(st, a.rcx).to_u64())
+        63u64 => .Some(get_ip_forward_table(st, a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        64u64 => .Some(get_ip_forward_table2(mut st, a.u16_arg(0u64), a.rdx).to_u64())
+        65u64 => .Some(get_ip_forward_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)).to_u64())
+        66u64 => .Some(get_ip_interface_entry(st, a.rcx).to_u64())
+        67u64 => .Some(get_ip_interface_table(mut st, a.u16_arg(0u64), a.rdx).to_u64())
+        68u64 => .Some(get_ip_net_entry2(st, a.rcx).to_u64())
+        69u64 => .Some(get_ip_net_table(st, a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        70u64 => .Some(get_ip_net_table2(mut st, a.u16_arg(0u64), a.rdx).to_u64())
+        71u64 => .Some(get_ip_net_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64), a.i32_arg(3u64)).to_u64())
+        72u64 => .Some(get_ip_statistics(st, a.rcx).to_u64())
+        73u64 => .Some(get_ip_statistics_ex(st, a.rcx, a.u32_arg(1u64)).to_u64())
+        74u64 => .Some(get_ip_stats_from_stack(st, a.rcx).to_u64())
+        75u64 => .Some(get_owner_module_from_tcp6_entry(a.rcx, a.u32_arg(1u64), a.r8, a.r9).to_u64())
+        76u64 => .Some(get_owner_module_from_tcp_entry(a.rcx, a.u32_arg(1u64), a.r8, a.r9).to_u64())
+        77u64 => .Some(get_per_adapter_info(st, a.u32_arg(0u64), a.rdx, a.r8).to_u64())
+        78u64 => .Some(get_per_tcp6_connection_estats(a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.arg(5u64), a.u32_arg(6u64), a.u32_arg(7u64), a.arg(8u64), a.u32_arg(9u64), a.u32_arg(10u64)).to_u64())
+        79u64 => .Some(get_per_tcp_connection_estats(a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.arg(5u64), a.u32_arg(6u64), a.u32_arg(7u64), a.arg(8u64), a.u32_arg(9u64), a.u32_arg(10u64)).to_u64())
+        80u64 => .Some(i32_to_rax(get_rtt_and_hop_count(mut st, a.u32_arg(0u64), a.rdx, a.u32_arg(2u64), a.r9)))
+        81u64 => .Some(get_tcp6_table(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        82u64 => .Some(get_tcp6_table2(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        83u64 => .Some(get_tcp_statistics(a.rcx).to_u64())
+        84u64 => .Some(get_tcp_statistics_ex(a.rcx, a.u32_arg(1u64)).to_u64())
+        85u64 => .Some(get_tcp_stats_from_stack(a.rcx).to_u64())
+        86u64 => .Some(get_tcp_table(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        87u64 => .Some(get_tcp_table2(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        88u64 => .Some(get_tcp_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)).to_u64())
+        89u64 => .Some(get_udp6_table(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        90u64 => .Some(get_udp_statistics(a.rcx).to_u64())
+        91u64 => .Some(get_udp_statistics_ex(a.rcx, a.u32_arg(1u64)).to_u64())
+        92u64 => .Some(get_udp_stats_from_stack(a.rcx).to_u64())
+        93u64 => .Some(get_udp_table(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        94u64 => .Some(get_udp_table_from_stack(st, a.rcx, a.u32_arg(1u64), a.i32_arg(2u64)).to_u64())
+        95u64 => .Some(get_uni_directional_adapter_info(a.rcx, a.rdx).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    match id {
+        96u64 => .Some(get_unicast_ip_address_entry(st, a.rcx).to_u64())
+        97u64 => .Some(get_unicast_ip_address_table(mut st, a.u16_arg(0u64), a.rdx).to_u64())
+        98u64 => .Some(icmp6_create_file(mut st))
+        99u64 => .Some(icmp6_parse_replies(a.rcx, a.u32_arg(1u64)).to_u64())
+        100u64 => .Some(icmp6_send_echo2(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u16_arg(7u64), a.arg(8u64), a.arg(9u64), a.u32_arg(10u64), a.u32_arg(11u64)).to_u64())
+        101u64 => .Some(i32_to_rax(icmp_close_handle(mut st, a.rcx)))
+        102u64 => .Some(icmp_create_file(mut st))
+        103u64 => .Some(icmp_parse_replies(a.rcx, a.u32_arg(1u64)).to_u64())
+        104u64 => .Some(icmp_send_echo(st, a.rcx, a.u32_arg(1u64), a.r8, a.u16_arg(3u64), a.arg(4u64), a.arg(5u64), a.u32_arg(6u64), a.u32_arg(7u64)).to_u64())
+        105u64 => .Some(icmp_send_echo2(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64), a.arg(5u64), a.u16_arg(6u64), a.arg(7u64), a.arg(8u64), a.u32_arg(9u64), a.u32_arg(10u64)).to_u64())
+        106u64 => .Some(icmp_send_echo2_ex(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_arg(4u64), a.u32_arg(5u64), a.arg(6u64), a.u16_arg(7u64), a.arg(8u64), a.arg(9u64), a.u32_arg(10u64), a.u32_arg(11u64)).to_u64())
+        107u64 => {
+            initialize_ip_forward_entry(a.rcx)
+            .Some(0u64)
+        }
+        108u64 => {
+            initialize_ip_interface_entry(a.rcx)
+            .Some(0u64)
+        }
+        109u64 => {
+            initialize_unicast_ip_address_entry(a.rcx)
+            .Some(0u64)
+        }
+        110u64 => .Some(internal_create_ip_forward_entry(mut st, a.rcx).to_u64())
+        111u64 => .Some(internal_create_ip_net_entry(mut st, a.rcx).to_u64())
+        112u64 => .Some(internal_delete_ip_forward_entry(mut st, a.rcx).to_u64())
+        113u64 => .Some(internal_delete_ip_net_entry(mut st, a.rcx).to_u64())
+        114u64 => .Some(internal_get_if_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        115u64 => .Some(internal_get_ip_addr_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        116u64 => .Some(internal_get_ip_forward_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        117u64 => .Some(internal_get_ip_net_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        118u64 => .Some(internal_get_tcp_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        119u64 => .Some(internal_get_udp_table(st, a.rcx, a.rdx, a.u32_arg(2u64)).to_u64())
+        120u64 => .Some(internal_set_if_entry(mut st, a.rcx).to_u64())
+        121u64 => .Some(internal_set_ip_forward_entry(mut st, a.rcx).to_u64())
+        122u64 => .Some(internal_set_ip_net_entry(mut st, a.rcx).to_u64())
+        123u64 => .Some(internal_set_ip_stats(mut st, a.rcx).to_u64())
+        124u64 => .Some(internal_set_tcp_entry(a.rcx).to_u64())
+        125u64 => .Some(ip_release_address(st, a.rcx).to_u64())
+        126u64 => .Some(ip_renew_address(st, a.rcx).to_u64())
+        127u64 => .Some(is_local_address(st, a.u32_arg(0u64)).to_u64())
+        128u64 => .Some(nh_get_guid_from_interface_name(st, a.rcx, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64)).to_u64())
+        129u64 => .Some(nh_get_interface_name_from_guid(st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.u32_arg(4u64)).to_u64())
+        130u64 => .Some(nhp_allocate_and_get_interface_info_from_stack(st, a.rcx, a.rdx, a.i32_arg(2u64), a.r9, a.u32_arg(4u64)).to_u64())
+        131u64 => .Some(nhp_get_interface_index_from_stack(st, a.rcx, a.rdx).to_u64())
+        132u64 => .Some(notify_addr_change(a.rcx, a.rdx).to_u64())
+        133u64 => .Some(notify_ip_interface_change(mut st, a.u16_arg(0u64), a.rdx, a.r8, a.u8_arg(3u64), a.arg(4u64)).to_u64())
+        134u64 => .Some(notify_route_change(a.rcx, a.rdx).to_u64())
+        135u64 => .Some(notify_route_change2(mut st, a.u16_arg(0u64), a.rdx, a.r8, a.u8_arg(3u64), a.arg(4u64)).to_u64())
+        136u64 => .Some(notify_route_change_ex(a.rcx, a.rdx, a.i32_arg(2u64)).to_u64())
+        137u64 => .Some(notify_unicast_ip_address_change(mut st, a.u16_arg(0u64), a.rdx, a.r8, a.u8_arg(3u64), a.arg(4u64)).to_u64())
+        138u64 => .Some(parse_network_string_api(a.rcx, a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64)).to_u64())
+        139u64 => .Some(send_arp(st, a.u32_arg(0u64), a.u32_arg(1u64), a.r8, a.r9).to_u64())
+        140u64 => .Some(set_adapter_ip_address(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.u32_arg(4u64)).to_u64())
+        141u64 => .Some(set_block_routes(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        142u64 => .Some(set_current_thread_compartment_id(a.u32_arg(0u64)).to_u64())
+        143u64 => .Some(set_if_entry(mut st, a.rcx).to_u64())
+        144u64 => .Some(set_if_entry_to_stack(mut st, a.rcx, a.i32_arg(1u64)).to_u64())
+        145u64 => .Some(set_ip_forward_entry(mut st, a.rcx).to_u64())
+        146u64 => .Some(set_ip_forward_entry2(mut st, a.rcx).to_u64())
+        147u64 => .Some(set_ip_forward_entry_to_stack(mut st, a.rcx).to_u64())
+        148u64 => .Some(set_ip_interface_entry(mut st, a.rcx).to_u64())
+        149u64 => .Some(set_ip_multihop_route_entry_to_stack(mut st, a.rcx).to_u64())
+        150u64 => .Some(set_ip_net_entry(mut st, a.rcx).to_u64())
+        151u64 => .Some(set_ip_net_entry2(mut st, a.rcx).to_u64())
+        152u64 => .Some(set_ip_net_entry_to_stack(mut st, a.rcx, a.i32_arg(1u64)).to_u64())
+        153u64 => .Some(set_ip_route_entry_to_stack(mut st, a.rcx).to_u64())
+        154u64 => .Some(set_ip_statistics(mut st, a.rcx).to_u64())
+        155u64 => .Some(set_ip_statistics_ex(mut st, a.rcx, a.u32_arg(1u64)).to_u64())
+        156u64 => .Some(set_ip_stats_to_stack(mut st, a.rcx).to_u64())
+        157u64 => .Some(set_ip_ttl(mut st, a.u32_arg(0u64)).to_u64())
+        158u64 => .Some(set_per_tcp6_connection_estats(a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64)).to_u64())
+        159u64 => .Some(set_per_tcp_connection_estats(a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.u32_arg(4u64), a.u32_arg(5u64)).to_u64())
+        160u64 => .Some(set_proxy_arp_entry_to_stack(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64)).to_u64())
+        161u64 => .Some(set_route_with_ref(mut st, a.rcx).to_u64())
+        162u64 => .Some(set_tcp_entry(a.rcx).to_u64())
+        163u64 => .Some(set_tcp_entry_to_stack(a.rcx).to_u64())
+        164u64 => .Some(set_unicast_ip_address_entry(mut st, a.rcx).to_u64())
+        165u64 => .Some(pf_add_filters_to_interface(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.arg(4u64), a.arg(5u64)).to_u64())
+        166u64 => .Some(pf_add_global_filter_to_interface(mut st, a.rcx, a.u32_arg(1u64)).to_u64())
+        167u64 => .Some(pf_bind_interface_to_ip_address(mut st, a.rcx, a.u32_arg(1u64), a.r8).to_u64())
+        168u64 => .Some(pf_bind_interface_to_index(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.r9).to_u64())
+        169u64 => .Some(pf_create_interface(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64), a.i32_arg(3u64), a.i32_arg(4u64), a.arg(5u64)).to_u64())
+        170u64 => .Some(pf_delete_interface(mut st, a.rcx).to_u64())
+        171u64 => .Some(pf_delete_log(mut st).to_u64())
+        172u64 => .Some(pf_get_interface_statistics(mut st, a.rcx, a.rdx, a.r8, a.i32_arg(3u64)).to_u64())
+        173u64 => .Some(pf_make_log(mut st, a.rcx).to_u64())
+        174u64 => .Some(pf_rebind_filters(mut st, a.rcx, a.rdx).to_u64())
+        175u64 => .Some(pf_remove_filter_handles(mut st, a.rcx, a.u32_arg(1u64), a.r8).to_u64())
+        176u64 => .Some(pf_remove_filters_from_interface(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.arg(4u64)).to_u64())
+        177u64 => .Some(pf_remove_global_filter_from_interface(mut st, a.rcx, a.u32_arg(1u64)).to_u64())
+        178u64 => .Some(pf_set_log_buffer(mut st, a.rcx, a.u32_arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        179u64 => .Some(pf_test_packet(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.arg(4u64)).to_u64())
+        180u64 => .Some(pf_unbind_interface(mut st, a.rcx).to_u64())
+        181u64 => .Some(i32_to_rax(do_echo_rep(mut st, a.rcx, a.rdx, a.i32_arg(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64))))
+        182u64 => .Some(do_echo_req(mut st, a.rcx, a.u32_arg(1u64), a.r8, a.u32_arg(3u64), a.arg(4u64), a.u32_arg(5u64), a.i32_arg(6u64), a.u32_arg(7u64), a.arg(8u64), a.u32_arg(9u64)).to_u64())
+        183u64 => .Some(if_indextoname_api(st, a.u32_arg(0u64), a.rdx))
+        184u64 => .Some(if_nametoindex_api(st, a.rcx).to_u64())
+        185u64 => .Some(register_icmp_api(mut st))
+        _ => .None
+    }
+}
+
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID (`0..EXPORT_COUNT`) with active `IphlpapiExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if st.destroyed { return .None }
+    if id < 96u64 { return dispatch_band_0(mut st, id, a) }
+    if id < EXPORT_COUNT { return dispatch_band_1(mut st, id, a) }
+    .None
+}
+
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID using fail-closed `IphlpapiExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `IphlpapiExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: IphlpapiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `IphlpapiExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: IphlpapiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `IphlpapiExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: IphlpapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(id) = export_id_from_va(va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using `IphlpapiExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: IphlpapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name with active `IphlpapiExtHost`.
+pub fn dispatch_by_name_with_host(
+    mut st: IphlpapiExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name using `IphlpapiExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: IphlpapiExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` with active `IphlpapiExtHost`.
+/// Writes `RAX` on hit; returns `false` without modifying `ctx` on miss or destroyed state.
+pub fn dispatch_context_with_host(
+    mut st: IphlpapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let a = Win64Args.from_context(ctx)
+    match dispatch_va_with_host(mut st, va, a) {
+        .Some(ret) => {
+            ctx.gpr[win32_abi_core.RAX] = ret
+            true
+        }
+        .None => false
+    }
+}
+
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` using `IphlpapiExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: IphlpapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

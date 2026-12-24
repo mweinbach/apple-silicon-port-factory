@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Guest IPv4 route and ARP neighbour overlays layered over read-only NSI snapshots.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/tables.rs`.
+// `MIB_IPFORWARDROW` and `MIB_IPNETROW` layouts from Wine 12.0-rc2 `include/ipmib.h`.
+// Copyright (C) 2003, 2006 Juan Lang and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+priv const MAX_GUEST_ROUTES: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum TableOp {
+    Create
+    CreateOrSet
+    Update
+    Delete
+}
+
+@derive(Copy)
+pub struct RouteBatchItem {
+    pub ok: bool
+    pub err_status: u32
+    pub row: HostRouteV4
+    pub op: TableOp
+}
+
+pub fn route_key_v4(row: HostRouteV4) -> RouteKeyV4 {
+    RouteKeyV4 {
+        luid: row.luid
+        prefix: row.prefix
+        prefix_len: row.prefix_len
+        next_hop: row.next_hop
+    }
+}
+
+pub fn clone_guest_neighbour(n: GuestNeighbour) -> GuestNeighbour {
+    let phys: Vec<u8> = []
+    for i in 0u64..n.physical.len() { phys.push(n.physical[i]) }
+    GuestNeighbour { luid: n.luid, ip: n.ip, physical: move phys, permanent: n.permanent }
+}
+
+priv fn clone_routes_map(m: Map<RouteKeyV4, GuestRouteEntry>) -> Map<RouteKeyV4, GuestRouteEntry> {
+    let out: Map<RouteKeyV4, GuestRouteEntry> = Map.new()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_cloned(k) is .Some(v) { out.insert(k, v) }
+    }
+    out
+}
+
+priv fn clone_gateways_map(m: Map<u64, RouteKeyV4>) -> Map<u64, RouteKeyV4> {
+    let out: Map<u64, RouteKeyV4> = Map.new()
+    let keys = m.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.get_cloned(k) is .Some(v) { out.insert(k, v) }
+    }
+    out
+}
+
+priv fn mutate_route_map(
+    mut routes: Map<RouteKeyV4, GuestRouteEntry>,
+    key: RouteKeyV4,
+    row: HostRouteV4,
+    op: TableOp,
+) -> Result<u32, u32> {
+    let existing = routes.get_cloned(key)
+    let is_add_op = op == .Create || op == .CreateOrSet
+    if existing.is_none() && routes.len() >= MAX_GUEST_ROUTES && is_add_op {
+        return .Err(ERROR_NO_SYSTEM_RESOURCES)
+    }
+    let ref_count: u32 = match existing {
+        .Some(e) => e.ref_count
+        .None => 1u32
+    }
+    match op {
+        .Create => {
+            if existing.is_some() { return .Err(ERROR_OBJECT_ALREADY_EXISTS) }
+            routes.insert(key, GuestRouteEntry { row, ref_count })
+            .Ok(NSI_ADD_INSTANCE)
+        }
+        .CreateOrSet => {
+            routes.insert(key, GuestRouteEntry { row, ref_count })
+            if existing.is_some() { .Ok(NSI_PARAM_NOTIFICATION) } else { .Ok(NSI_ADD_INSTANCE) }
+        }
+        .Update => {
+            if existing.is_none() { return .Err(ERROR_NOT_FOUND) }
+            routes.insert(key, GuestRouteEntry { row, ref_count })
+            .Ok(NSI_PARAM_NOTIFICATION)
+        }
+        .Delete => {
+            if routes.remove(key).is_none() { return .Err(ERROR_NOT_FOUND) }
+            .Ok(NSI_DELETE_INSTANCE)
+        }
+    }
+}
+
+pub fn emit_ipv4_route_events(
+    st: IphlpapiExtState,
+    events: [(RouteKeyV4, u32)],
+    restricted: bool,
+) needs { IphlpapiExtHost } {
+    for i in 0u64..events.len() {
+        let (key, notif) = events[i]
+        emit_nsi_change(st, NsiChangeEvent {
+            kind: NSI_CHG_ROUTE
+            ipv6: false
+            luid: key.luid
+            addr: ipv4_pad_to_16(key.prefix)
+            prefix_len: key.prefix_len
+            next_hop: ipv4_pad_to_16(key.next_hop)
+            value: 0u32
+            notification: notif
+            restricted
+        })
+    }
+}
+
+pub fn emit_ipv4_neighbour_event(
+    st: IphlpapiExtState,
+    luid: u64,
+    ip: [u8; 4],
+    notif: u32,
+) needs { IphlpapiExtHost } {
+    emit_nsi_change(st, NsiChangeEvent {
+        kind: NSI_CHG_NEIGHBOUR
+        ipv6: false
+        luid
+        addr: ipv4_pad_to_16(ip)
+        prefix_len: 0u8
+        next_hop: [0u8; 16]
+        value: 0u32
+        notification: notif
+        restricted: false
+    })
+}
+
+pub fn apply_guest_route_raw(
+    mut st: IphlpapiExtState,
+    row: HostRouteV4,
+    op: TableOp,
+) -> Result<u32, u32> {
+    let key = route_key_v4(row)
+    let outcome = mutate_route_map(mut st.tables.routes, key, row, op)
+    if op == .Delete && outcome == .Ok(NSI_DELETE_INSTANCE) {
+        if st.tables.adapter_gateways.get_cloned(row.luid) is .Some(gk) {
+            if gk == key { let _ = st.tables.adapter_gateways.remove(row.luid) }
+        }
+    }
+    outcome
+}
+
+pub fn apply_guest_route(
+    mut st: IphlpapiExtState,
+    row: HostRouteV4,
+    op: TableOp,
+) -> u32 needs { IphlpapiExtHost } {
+    let key = route_key_v4(row)
+    match apply_guest_route_raw(mut st, row, op) {
+        .Ok(notif) => {
+            let ev: [(RouteKeyV4, u32); 1] = [(key, notif)]
+            emit_ipv4_route_events(st, ev, false)
+            ERROR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+pub fn referenced_guest_route(
+    mut st: IphlpapiExtState,
+    row: HostRouteV4,
+    op: TableOp,
+) -> u32 needs { IphlpapiExtHost } {
+    let key = route_key_v4(row)
+    if st.tables.routes.get_cloned(key) is .Some(entry) {
+        if op == .Delete {
+            if entry.ref_count > 1u32 {
+                st.tables.routes.insert(key, GuestRouteEntry { row: entry.row, ref_count: entry.ref_count - 1u32 })
+                return ERROR_SUCCESS
+            }
+        } else {
+            let .Some(next) = checked_add32(entry.ref_count, 1u32) else {
+                return ERROR_NO_SYSTEM_RESOURCES
+            }
+            st.tables.routes.insert(key, GuestRouteEntry { row: entry.row, ref_count: next })
+        }
+    }
+    let notif = match mutate_route_map(mut st.tables.routes, key, row, op) {
+        .Ok(n) => n
+        .Err(code) if code == ERROR_NOT_FOUND => return ERROR_INVALID_PARAMETER
+        .Err(code) => return code
+    }
+    if op == .Delete {
+        if st.tables.adapter_gateways.get_cloned(row.luid) is .Some(gk) {
+            if gk == key { let _ = st.tables.adapter_gateways.remove(row.luid) }
+        }
+    }
+    let ev: [(RouteKeyV4, u32); 1] = [(key, notif)]
+    emit_ipv4_route_events(st, ev, false)
+    ERROR_SUCCESS
+}
+
+/// Stage a batch of guest IPv4 route mutations, publish `(needed_out, status_bytes)`
+/// to `(out_len_va, statuses_va)`, commit only on publish success, then notify.
+pub fn apply_guest_route_batch(
+    mut st: IphlpapiExtState,
+    items: [RouteBatchItem],
+    out_len_va: u64,
+    statuses_va: u64,
+    needed_out: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let staged_routes = clone_routes_map(st.tables.routes)
+    let staged_gateways = clone_gateways_map(st.tables.adapter_gateways)
+    let status_bytes: Vec<u8> = []
+    let events: Vec<(RouteKeyV4, u32)> = []
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if item.ok {
+            let key = route_key_v4(item.row)
+            match mutate_route_map(mut staged_routes, key, item.row, item.op) {
+                .Ok(notif) => {
+                    if item.op == .Delete && notif == NSI_DELETE_INSTANCE {
+                        if staged_gateways.get_cloned(item.row.luid) is .Some(gk) {
+                            if gk == key { let _ = staged_gateways.remove(item.row.luid) }
+                        }
+                    }
+                    events.push((key, notif))
+                    vec_push_u32_le(mut status_bytes, NTSTATUS_SUCCESS)
+                }
+                .Err(code) if code == ERROR_NO_SYSTEM_RESOURCES => vec_push_u32_le(mut status_bytes, NTSTATUS_INSUFFICIENT_RESOURCES)
+                .Err(_) => vec_push_u32_le(mut status_bytes, NTSTATUS_INVALID_PARAMETER)
+            }
+        } else {
+            vec_push_u32_le(mut status_bytes, item.err_status)
+        }
+    }
+    if guest_probe_strict(out_len_va, 4u64, true) != ERROR_SUCCESS
+        || guest_probe_strict(statuses_va, status_bytes.len(), true) != ERROR_SUCCESS
+    {
+        return ERROR_NOACCESS
+    }
+    if !guest_wr_u32(out_len_va, needed_out) || !guest_wr_bytes(statuses_va, status_bytes.view_of()) {
+        return ERROR_NOACCESS
+    }
+    st.tables.routes = move staged_routes
+    st.tables.adapter_gateways = move staged_gateways
+    emit_ipv4_route_events(st, events.view_of(), false)
+    ERROR_SUCCESS
+}
+
+/// Stage multihop guest IPv4 route mutations atomically; emit restricted notifications.
+pub fn apply_guest_route_multihop(
+    mut st: IphlpapiExtState,
+    items: [(HostRouteV4, TableOp)],
+    is_add: bool,
+) -> u32 needs { IphlpapiExtHost } {
+    let staged_routes = clone_routes_map(st.tables.routes)
+    let staged_gateways = clone_gateways_map(st.tables.adapter_gateways)
+    let events: Vec<(RouteKeyV4, u32)> = []
+    for i in 0u64..items.len() {
+        let (row, op) = items[i]
+        let key = route_key_v4(row)
+        match mutate_route_map(mut staged_routes, key, row, op) {
+            .Ok(notif) => {
+                if op == .Delete && notif == NSI_DELETE_INSTANCE {
+                    if staged_gateways.get_cloned(row.luid) is .Some(gk) {
+                        if gk == key { let _ = staged_gateways.remove(row.luid) }
+                    }
+                }
+                events.push((key, notif))
+            }
+            .Err(code) if code == ERROR_NOT_FOUND => {
+                if is_add || op != .Delete { return ERROR_NOT_FOUND }
+            }
+            .Err(code) => return code
+        }
+    }
+    st.tables.routes = move staged_routes
+    st.tables.adapter_gateways = move staged_gateways
+    emit_ipv4_route_events(st, events.view_of(), true)
+    ERROR_SUCCESS
+}
+
+priv fn upsert_route_keep_rc(mut st: IphlpapiExtState, key: RouteKeyV4, row: HostRouteV4) -> bool {
+    if st.tables.routes.get_cloned(key) is .Some(entry) {
+        st.tables.routes.insert(key, GuestRouteEntry { row, ref_count: entry.ref_count })
+        true
+    } else {
+        st.tables.routes.insert(key, GuestRouteEntry { row, ref_count: 1u32 })
+        false
+    }
+}
+
+pub fn set_adapter_gateway_route_raw(
+    mut st: IphlpapiExtState,
+    luid: u64,
+    route_opt: Option<HostRouteV4>,
+) -> Vec<(RouteKeyV4, u32)> {
+    let prev_opt = st.tables.adapter_gateways.remove(luid)
+    let events: Vec<(RouteKeyV4, u32)> = []
+    match route_opt {
+        .Some(row) => {
+            let key = route_key_v4(row)
+            if prev_opt is .Some(prev_key) {
+                if prev_key != key {
+                    if st.tables.routes.remove(prev_key).is_some() {
+                        events.push((prev_key, NSI_DELETE_INSTANCE))
+                    }
+                }
+            }
+            let replaced = upsert_route_keep_rc(mut st, key, row)
+            st.tables.adapter_gateways.insert(luid, key)
+            events.push((key, if replaced { NSI_PARAM_NOTIFICATION } else { NSI_ADD_INSTANCE }))
+        }
+        .None => {
+            if prev_opt is .Some(prev_key) {
+                if st.tables.routes.remove(prev_key).is_some() {
+                    events.push((prev_key, NSI_DELETE_INSTANCE))
+                }
+            }
+        }
+    }
+    events
+}
+
+pub fn apply_guest_neighbour_raw(
+    mut st: IphlpapiExtState,
+    move item: GuestNeighbour,
+    op: TableOp,
+) -> Result<u32, u32> {
+    let key = LuidV4Key { luid: item.luid, addr: item.ip }
+    let exists = st.tables.neighbours.contains(key)
+    match op {
+        .Create => {
+            if exists { return .Err(ERROR_OBJECT_ALREADY_EXISTS) }
+            st.tables.neighbours.insert(key, move item)
+            .Ok(NSI_ADD_INSTANCE)
+        }
+        .CreateOrSet => {
+            st.tables.neighbours.insert(key, move item)
+            if exists { .Ok(NSI_PARAM_NOTIFICATION) } else { .Ok(NSI_ADD_INSTANCE) }
+        }
+        .Update => {
+            if !exists { return .Err(ERROR_NOT_FOUND) }
+            st.tables.neighbours.insert(key, move item)
+            .Ok(NSI_PARAM_NOTIFICATION)
+        }
+        .Delete => {
+            if st.tables.neighbours.remove(key).is_none() { return .Err(ERROR_NOT_FOUND) }
+            .Ok(NSI_DELETE_INSTANCE)
+        }
+    }
+}
+
+pub fn apply_guest_neighbour(
+    mut st: IphlpapiExtState,
+    move item: GuestNeighbour,
+    op: TableOp,
+) -> u32 needs { IphlpapiExtHost } {
+    let luid = item.luid
+    let ip = item.ip
+    match apply_guest_neighbour_raw(mut st, move item, op) {
+        .Ok(notif) => {
+            emit_ipv4_neighbour_event(st, luid, ip, notif)
+            ERROR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+pub fn flush_guest_neighbours_raw(
+    mut st: IphlpapiExtState,
+    target_luid: Option<u64>,
+) -> Vec<LuidV4Key> {
+    let keys: Vec<LuidV4Key> = []
+    let kv = st.tables.neighbours.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    let removed: Vec<LuidV4Key> = []
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(n) = st.tables.neighbours.get_view(k) else { continue }
+        let other = match target_luid {
+            .Some(tl) => n.luid != tl
+            .None => false
+        }
+        if !n.permanent && !other {
+            let _ = st.tables.neighbours.remove(k)
+            removed.push(k)
+        }
+    }
+    removed
+}
+
+/// Overlay guest IPv4 routes onto a host route list for NSI / host interop.
+pub fn apply_guest_routes(
+    st: IphlpapiExtState,
+    mut rows: Vec<HostRouteV4>,
+    ifaces: [HostInterface],
+) {
+    if st.tables.routes.is_empty() { return }
+    let kept: Vec<HostRouteV4> = []
+    for i in 0u64..rows.len() {
+        if !st.tables.routes.contains(route_key_v4(rows[i])) {
+            kept.push(rows[i])
+        }
+    }
+    let keys = st.tables.routes.keys_view()
+    for i in 0u64..keys.len() {
+        if st.tables.routes.get_cloned(keys[i]) is .Some(entry) {
+            let live = for k in 0u64..ifaces.len() {
+                if ifaces[k].luid() == entry.row.luid { break true }
+            } else { false }
+            if live { kept.push(entry.row) }
+        }
+    }
+    rows = move kept
+}
+
+pub fn manual_route_metric(
+    st: IphlpapiExtState,
+    route: HostRouteV4,
+    ifaces: [HostInterface],
+) -> Option<u32> {
+    if !st.tables.routes.contains(route_key_v4(route)) { return .None }
+    for i in 0u64..ifaces.len() {
+        if ifaces[i].luid() == route.luid {
+            return .Some(sat_add_u32(route.metric, ifaces[i].metric()))
+        }
+    }
+    .None
+}
+
+/// Snapshot guest-local IPv4 neighbour overlay entries for NSI interoperability.
+pub fn guest_neighbours_v4(st: IphlpapiExtState) -> Vec<GuestNeighbour> {
+    let out: Vec<GuestNeighbour> = []
+    let keys = st.tables.neighbours.keys_view()
+    for i in 0u64..keys.len() {
+        if st.tables.neighbours.get_view(keys[i]) is .Some(n) {
+            out.push(clone_guest_neighbour(n))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Route, ARP neighbour, and `SendARP` exports
+// ---------------------------------------------------------------------------
+
+priv fn mutate_legacy_route(
+    mut st: IphlpapiExtState,
+    ptr_va: u64,
+    op: TableOp,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(ptr_va, MIB_IPFORWARDROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 56] = [0u8; 56]
+    if !guest_rd_bytes_into(ptr_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let dest = sl_u32_le(raw, 0u64)
+    let mask = sl_u32_le(raw, 4u64)
+    let policy = sl_u32_le(raw, 8u64)
+    let next = sl_u32_le(raw, 12u64)
+    let index = sl_u32_le(raw, 16u64)
+    let kind = sl_u32_le(raw, 20u64)
+    let proto = sl_u32_le(raw, 24u64)
+    let metric = sl_u32_le(raw, 36u64)
+    let delete = op == .Delete
+    let .Ok(prefix_len) = mask_ne_to_prefix_len(mask) else { return ERROR_INVALID_PARAMETER }
+    let dest_b = ne_u32_to_ipv4(dest)
+    let next_b = ne_u32_to_ipv4(next)
+    if index == 0u32
+        || (dest & (mask ^ 0xFFFF_FFFFu32)) != 0u32
+        || policy != 0u32
+        || dest_b[0] >= 224u8
+        || next_b[0] >= 224u8
+        || (!delete && proto != MIB_IPROUTE_PROTO_NETMGMT)
+        || (!delete && kind != MIB_IPROUTE_TYPE_DIRECT && kind != MIB_IPROUTE_TYPE_INDIRECT)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let iface = match admin_find_interface(st, index) {
+        .Ok(i) => move i
+        .Err(e) => return e
+    }
+    let is_local_next = next == 0u32
+    if !is_local_next {
+        for i in 0u64..iface.ipv4.len() {
+            if bytes_eq_4(iface.ipv4[i].addr, next_b) {
+                is_local_next = true
+                break
+            }
+        }
+    }
+    if !delete && is_local_next != (kind == MIB_IPROUTE_TYPE_DIRECT) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !delete && metric < iface.metric() {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let row = HostRouteV4 {
+        prefix: dest_b
+        prefix_len
+        next_hop: if is_local_next { [0u8; 4] } else { next_b }
+        if_index: index
+        luid: iface.luid()
+        is_gateway: !is_local_next
+        is_loopback: iface.is_loopback()
+        metric: sat_sub_u32(metric, iface.metric())
+    }
+    apply_guest_route(mut st, row, op)
+}
+
+pub fn create_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_route(mut st, row_va, .Create)
+}
+pub fn set_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_route(mut st, row_va, .Update)
+}
+pub fn delete_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_route(mut st, row_va, .Delete)
+}
+pub fn internal_create_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    create_ip_forward_entry(mut st, row_va)
+}
+pub fn internal_set_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_ip_forward_entry(mut st, row_va)
+}
+pub fn internal_delete_ip_forward_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    delete_ip_forward_entry(mut st, row_va)
+}
+
+priv fn mutate_legacy_neighbour(
+    mut st: IphlpapiExtState,
+    ptr_va: u64,
+    op: TableOp,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(ptr_va, MIB_IPNETROW_SIZE) { return ERROR_INVALID_PARAMETER }
+    let raw: [u8; 24] = [0u8; 24]
+    if !guest_rd_bytes_into(ptr_va, mut raw) { return ERROR_INVALID_PARAMETER }
+    let index = sl_u32_le(raw, 0u64)
+    let length = sl_u32_le(raw, 4u64)
+    let ip: [u8; 4] = [raw[16], raw[17], raw[18], raw[19]]
+    let kind = sl_u32_le(raw, 20u64)
+    if index == 0u32
+        || ip[0] == 0u8
+        || ip[0] >= 224u8
+        || (op != .Delete && (length < 1u32 || length > 8u32 || (kind != 3u32 && kind != 4u32)))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(iface) = admin_find_interface(st, index) else { return ERROR_INVALID_PARAMETER }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let phys: Vec<u8> = []
+    if op != .Delete {
+        for i in 0u64..length.to_u64() { phys.push(raw[8u64 + i]) }
+    }
+    apply_guest_neighbour(mut st, GuestNeighbour {
+        luid: iface.luid(), ip, physical: move phys, permanent: kind == 4u32
+    }, op)
+}
+
+pub fn create_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_neighbour(mut st, row_va, .Create)
+}
+pub fn set_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_neighbour(mut st, row_va, .Update)
+}
+pub fn delete_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    mutate_legacy_neighbour(mut st, row_va, .Delete)
+}
+pub fn internal_create_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    create_ip_net_entry(mut st, row_va)
+}
+pub fn internal_set_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    set_ip_net_entry(mut st, row_va)
+}
+pub fn internal_delete_ip_net_entry(mut st: IphlpapiExtState, row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    delete_ip_net_entry(mut st, row_va)
+}
+
+pub fn flush_ip_net_table(
+    mut st: IphlpapiExtState,
+    index: u32,
+) -> u32 needs { IphlpapiExtHost } {
+    let .Ok(iface) = admin_find_interface(st, index) else { return ERROR_INVALID_PARAMETER }
+    if !IphlpapiExtHost.can_write() { return ERROR_ACCESS_DENIED }
+    let removed = flush_guest_neighbours_raw(mut st, .Some(iface.luid()))
+    for i in 0u64..removed.len() {
+        emit_ipv4_neighbour_event(st, removed[i].luid, removed[i].addr, NSI_DELETE_INSTANCE)
+    }
+    ERROR_SUCCESS
+}
+
+pub fn send_arp(
+    st: IphlpapiExtState,
+    destination: u32,
+    source: u32,
+    mac_va: u64,
+    length_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if mac_va == 0u64 || !guest_writable(length_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let .Some(cap) = guest_rd_u32(length_va) else { return ERROR_INVALID_PARAMETER }
+    if cap < 6u32 { return ERROR_BUFFER_OVERFLOW }
+    let ifaces = match effective_interfaces(st, false) {
+        .Ok(list) => move list
+        .Err(e) => return e
+    }
+    let dst_b = ne_u32_to_ipv4(destination)
+    let src_b = ne_u32_to_ipv4(source)
+    let src_luid: Option<u64> = .None
+    if source != 0u32 {
+        for i in 0u64..ifaces.len() {
+            let ifc = ifaces[i]
+            for k in 0u64..ifc.ipv4.len() {
+                if bytes_eq_4(ifc.ipv4[k].addr, src_b) {
+                    src_luid = .Some(ifc.luid())
+                    break
+                }
+            }
+            if src_luid.is_some() { break }
+        }
+        if src_luid.is_none() {
+            let _ = guest_wr_u32(length_va, 0u32)
+            return ERROR_NOT_FOUND
+        }
+    }
+    let found_bytes: Vec<u8> = []
+    let found = for i in 0u64..ifaces.len() {
+        let ifc = ifaces[i]
+        if !ifc.is_up() { continue }
+        if src_luid is .Some(sl) {
+            if ifc.luid() != sl { continue }
+        }
+        let is_own = for k in 0u64..ifc.ipv4.len() {
+            if bytes_eq_4(ifc.ipv4[k].addr, dst_b) { break true }
+        } else { false }
+        if is_own && ifc.mac_len >= 1u64 && ifc.mac_len <= 8u64 {
+            for b in 0u64..ifc.mac_len { found_bytes.push(ifc.mac[b]) }
+            break true
+        }
+        let nkey = LuidV4Key { luid: ifc.luid(), addr: dst_b }
+        if st.tables.neighbours.get_view(nkey) is .Some(n) {
+            for b in 0u64..n.physical.len() { found_bytes.push(n.physical[b]) }
+            break true
+        }
+    } else { false }
+    if !found {
+        let _ = guest_wr_u32(length_va, 0u32)
+        return ERROR_BAD_NET_NAME
+    }
+    if found_bytes.len() > cap.to_u64() { return ERROR_BUFFER_OVERFLOW }
+    if !guest_writable(mac_va, found_bytes.len()) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_bytes(mac_va, found_bytes.view_of())
+    let _ = guest_wr_u32(length_va, low_u32(found_bytes.len()))
+    ERROR_SUCCESS
+}

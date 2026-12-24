@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// ICMP handle lifetime, loopback-only echo transport wrappers, reply parsers,
+// `GetRTTAndHopCount`, and legacy `register_icmp`/`do_echo_req`/`do_echo_rep`.
+// Ported from `crates/win32-rt/src/misc/iphlpapi/{icmp,echo}.rs` and `iphlpapi.rs`.
+// Adapted from Wine 12.0-rc2 `include/{icmpapi,ipexport}.h` and
+// `dlls/iphlpapi/{iphlpapi_main,tests/iphlpapi}.c`.
+// Copyright (C) 2003, 2006 Juan Lang and 2021 Huw Davies.
+namespace win32_iphlpapi_ext
+
+priv fn empty_echo_reply() -> EchoReply {
+    EchoReply { data: [], ttl: 0u8, tos: 0u8, elapsed: 0u32 }
+}
+
+/// RFC 1071 ones'-complement Internet checksum.
+pub fn icmp_checksum(packet: [u8]) -> u16 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    let n = packet.len()
+    while i < n {
+        let hi = packet[i].to_u32()
+        let lo = if i + 1u64 < n { packet[i + 1u64].to_u32() } else { 0u32 }
+        sum += (hi << 8u32) | lo
+        i += 2u64
+    }
+    while sum > 0xFFFFu32 {
+        sum = (sum & 0xFFFFu32) + (sum >> 16u32)
+    }
+    sum.to_u16() ^ 0xFFFFu16
+}
+
+/// Validate a raw loopback ICMPv4 (with IP header) or ICMPv6 reply packet against `sent`.
+pub fn icmp_parse_packet(
+    packet: [u8],
+    sent: [u8],
+    v6: bool,
+    elapsed: u32,
+) -> Option<EchoReply> {
+    let msg_off: u64 = 0u64
+    let ttl: u8 = 0u8
+    let tos: u8 = 0u8
+    if !v6 {
+        if packet.len() < 20u64
+            || (packet[0] >> 4u8) != 4u8
+            || packet[9] != 1u8 // IPPROTO_ICMP
+            || packet[12] != 127u8
+            || packet[13] != 0u8
+            || packet[14] != 0u8
+            || packet[15] != 1u8
+        {
+            return .None
+        }
+        let header = (packet[0] & 15u8).to_u64() * 4u64
+        if header < 20u64 || header > packet.len() { return .None }
+        msg_off = header
+        ttl = packet[8]
+        tos = packet[1]
+    }
+    let msg = packet[msg_off..packet.len()]
+    let want_type: u8 = if v6 { 129u8 } else { 0u8 }
+    if msg.len() < 8u64 || msg.len() != sent.len() || msg[0] != want_type || msg[1] != 0u8 {
+        return .None
+    }
+    for i in 4u64..sent.len() {
+        if msg[i] != sent[i] { return .None }
+    }
+    if !v6 && icmp_checksum(msg) != 0u16 { return .None }
+    let data: Vec<u8> = []
+    for i in 8u64..msg.len() { data.push(msg[i]) }
+    .Some(EchoReply { data: move data, ttl, tos, elapsed })
+}
+
+/// Flags governing how `publish_icmp_echo_reply` formats a guest reply buffer.
+@derive(Copy, Default, Eq, Show)
+pub struct EchoReplyMode {
+    pub ipv6: bool = false
+    pub ok: bool = false
+    pub pending: bool = false
+}
+
+/// Publish an ICMPv4 (`40` B header) or ICMPv6 (`36` B header) reply into guest memory.
+/// Returns `(status_code, total_bytes_written)`.
+pub fn publish_icmp_echo_reply(
+    reply_va: u64,
+    mode: EchoReplyMode,
+    err_code: u32,
+    echo: EchoReply,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let v6 = mode.ipv6
+    let ok = mode.ok
+    let pending = mode.pending
+    let header = if v6 { V6_ECHO_REPLY_SIZE } else { V4_ECHO_REPLY_SIZE }
+    let data_len = if ok { echo.data.len() } else { 0u64 }
+    let total = header + data_len
+    if !guest_writable(reply_va, total) { return (ERROR_INVALID_PARAMETER, 0u64) }
+    let _ = guest_zero(reply_va, header)
+    if !ok {
+        let _ = guest_wr_u32(reply_va + (if v6 { 28u64 } else { 4u64 }), err_code)
+        return (err_code, header)
+    }
+    let data_va = reply_va + header
+    if data_len > 0u64 {
+        let _ = guest_wr_bytes(data_va, echo.data.view_of())
+    }
+    if v6 {
+        let _ = guest_wr_bytes(reply_va + 6u64, LOCALHOST_V6_BYTES)
+        let _ = guest_wr_u32(reply_va + 32u64, echo.elapsed)
+    } else {
+        let _ = guest_wr_u32(reply_va + 0u64, LOCALHOST_V4_NE)
+        let _ = guest_wr_u32(reply_va + 8u64, echo.elapsed)
+        let _ = guest_wr_u16(reply_va + 12u64, low_u16(data_len))
+        let _ = guest_wr_u16(reply_va + 14u64, if pending { 1u16 } else { 0u16 })
+        let _ = guest_wr_u64(reply_va + 16u64, data_va)
+        let _ = guest_wr_u8(reply_va + 24u64, echo.ttl)
+        let _ = guest_wr_u8(reply_va + 25u64, echo.tos)
+    }
+    (ERROR_SUCCESS, total)
+}
+
+// ---------------------------------------------------------------------------
+// Handle lifetime & reply parser exports
+// ---------------------------------------------------------------------------
+
+priv fn icmp_create(
+    mut st: IphlpapiExtState,
+    ipv6: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    match IphlpapiExtHost.icmp_open(ipv6) {
+        .Ok(h) => {
+            if h == 0u64 || h == INVALID_HANDLE_VALUE {
+                set_last_error(ERROR_NOT_SUPPORTED)
+                return INVALID_HANDLE_VALUE
+            }
+            st.icmp_handles.insert(h, IcmpHandleRec { ipv6, legacy: [] })
+            h
+        }
+        .Err(e) => {
+            set_last_error(e)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub fn icmp_create_file(mut st: IphlpapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    icmp_create(mut st, false)
+}
+
+pub fn icmp6_create_file(mut st: IphlpapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    icmp_create(mut st, true)
+}
+
+pub fn icmp_close_handle(
+    mut st: IphlpapiExtState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    // Preserve LastError for the two sentinel values, matching Wine.
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return 0i32 }
+    if !st.icmp_handles.contains(handle) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0i32
+    }
+    let rc = IphlpapiExtHost.icmp_close(handle)
+    if rc != ERROR_SUCCESS {
+        set_last_error(rc)
+        return 0i32
+    }
+    let _ = st.icmp_handles.remove(handle)
+    1i32
+}
+
+pub fn icmp_parse_replies(
+    reply_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reply_va == 0u64 || size < 40u32 {
+        set_last_error(if reply_va == 0u64 { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL })
+        return 0u32
+    }
+    let .Some(count) = guest_rd_u16(reply_va + 14u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let _ = guest_wr_u16(reply_va + 14u64, 0u16)
+    if count == 0u16 {
+        let status = guest_rd_u32(reply_va + 4u64) ?? 0u32
+        set_last_error(status)
+    }
+    count.to_u32()
+}
+
+pub fn icmp6_parse_replies(
+    reply_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if reply_va == 0u64 || size < 36u32 {
+        set_last_error(if reply_va == 0u64 { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL })
+        return 0u32
+    }
+    let .Some(status) = guest_rd_u32(reply_va + 28u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if status != 0u32 {
+        set_last_error(status)
+        return 0u32
+    }
+    1u32
+}
+
+// ---------------------------------------------------------------------------
+// Echo validation & dispatch (`IcmpSendEcho*`, `Icmp6SendEcho2`, `GetRTTAndHopCount`)
+// ---------------------------------------------------------------------------
+
+priv fn check_peer_v4(src: u32, dst: u32) -> u32 {
+    if (src != 0u32 && src != LOCALHOST_V4_NE) || dst == 0u32 {
+        return ERROR_INVALID_NETNAME
+    }
+    if dst != LOCALHOST_V4_NE { return ERROR_NOT_SUPPORTED }
+    ERROR_SUCCESS
+}
+
+priv fn check_peer_v6(src: [u8; 28], dst: [u8; 28]) -> u32 {
+    let sf = sl_u16_le(src, 0u64)
+    let df = sl_u16_le(dst, 0u64)
+    if (sf != 0u16 && sf != WIN_AF_INET6) || (df != 0u16 && df != WIN_AF_INET6) {
+        return ERROR_INVALID_PARAMETER
+    }
+    for i in 24u64..28u64 {
+        if src[i] != 0u8 || dst[i] != 0u8 { return ERROR_NOT_SUPPORTED }
+    }
+    let src_ip: [u8; 16] = [0u8; 16]
+    let dst_ip: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        src_ip[i] = src[8u64 + i]
+        dst_ip[i] = dst[8u64 + i]
+    }
+    if (!bytes_zero_16(src_ip) && !bytes_eq_16(src_ip, LOCALHOST_V6_BYTES)) || bytes_zero_16(dst_ip) {
+        return ERROR_INVALID_NETNAME
+    }
+    if !bytes_eq_16(dst_ip, LOCALHOST_V6_BYTES) { return ERROR_NOT_SUPPORTED }
+    ERROR_SUCCESS
+}
+
+priv fn parse_echo_options_bytes(raw: [u8; 4], v6: bool) -> Result<EchoOptions, u32> {
+    let ttl = raw[0]
+    let tos = raw[1]
+    let flags = raw[2]
+    let length = raw[3]
+    if length > 40u8 || (flags & (2u8 ^ 0xFFu8)) != 0u8 { return .Err(IP_BAD_OPTION) }
+    if length != 0u8 || (v6 && (flags != 0u8 || tos != 0u8)) { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(EchoOptions { ttl, tos, df: (flags & 2u8) != 0u8, zero_hops: v6 && ttl == 0u8 })
+}
+
+priv fn submit_echo(
+    st: IphlpapiExtState,
+    handle: u64,
+    event_h: u64,
+    apc: u64,
+    context: u64,
+    v6: bool,
+    peer_err: u32,
+    data_va: u64,
+    size: u16,
+    options_va: u64,
+    reply_va: u64,
+    capacity: u32,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if handle == 0u64
+        || handle == INVALID_HANDLE_VALUE
+        || reply_va == 0u64
+        || capacity == 0u32
+        || (size != 0u16 && data_va == 0u64)
+        || timeout == 0u32
+        || timeout == 0xFFFF_FFFFu32
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if peer_err != ERROR_SUCCESS { return peer_err }
+    let header = if v6 { V6_ECHO_REPLY_SIZE } else { V4_ECHO_REPLY_SIZE }
+    let required = header + size.to_u64()
+    if capacity.to_u64() < required { return IP_GENERAL_FAILURE }
+    if !guest_writable(reply_va, required) { return ERROR_INVALID_PARAMETER }
+    let max_payload: u64 = if v6 { 65_527u64 } else { 65_507u64 }
+    if size.to_u64() > max_payload { return IP_PACKET_TOO_BIG }
+    let opts = if options_va == 0u64 {
+        EchoOptions.default()
+    } else {
+        if !guest_readable(options_va, 4u64) { return ERROR_INVALID_PARAMETER }
+        let raw: [u8; 4] = [0u8; 4]
+        if !guest_rd_bytes_into(options_va, mut raw) { return ERROR_INVALID_PARAMETER }
+        match parse_echo_options_bytes(raw, v6) {
+            .Ok(o) => o
+            .Err(e) => return e
+        }
+    }
+    if !v6 && opts.ttl == 0u8 && st.admin.default_ttl != 0u8 {
+        opts.ttl = st.admin.default_ttl
+    }
+    let payload: Vec<u8> = []
+    if size != 0u16 {
+        if !guest_readable(data_va, size.to_u64()) { return ERROR_INVALID_PARAMETER }
+        let buf = Vec.zeroed_u8(size.to_u64())
+        if !guest_rd_bytes_into(data_va, mut buf.view_of_mut()) { return ERROR_INVALID_PARAMETER }
+        payload = move buf
+    }
+    let .Some(rec) = st.icmp_handles.get_view(handle) else { return ERROR_INVALID_HANDLE }
+    if rec.ipv6 != v6 { return ERROR_INVALID_PARAMETER }
+    if event_h != 0u64 {
+        let ev_rc = IphlpapiExtHost.icmp_submit_event(
+            handle, v6, event_h, payload.view_of(), opts, reply_va, timeout,
+        )
+        return if ev_rc == ERROR_SUCCESS { ERROR_IO_PENDING } else { ev_rc }
+    }
+    if apc != 0u64 {
+        let apc_rc = IphlpapiExtHost.icmp_submit_apc(
+            handle, v6, apc, context, payload.view_of(), opts, reply_va, timeout,
+        )
+        return if apc_rc == ERROR_SUCCESS { ERROR_IO_PENDING } else { apc_rc }
+    }
+    let res: Result<EchoReply, u32> = if opts.zero_hops {
+        .Err(IP_GENERAL_FAILURE)
+    } else {
+        IphlpapiExtHost.icmp_echo(handle, v6, payload.view_of(), opts, timeout)
+    }
+    match res {
+        .Ok(echo) => {
+            let (code, _) = publish_icmp_echo_reply(
+                reply_va,
+                EchoReplyMode { ipv6: v6, ok: true, pending: false },
+                0u32,
+                echo,
+            )
+            code
+        }
+        .Err(e) => {
+            let (code, _) = publish_icmp_echo_reply(
+                reply_va,
+                EchoReplyMode { ipv6: v6, ok: false, pending: false },
+                e,
+                empty_echo_reply(),
+            )
+            code
+        }
+    }
+}
+
+priv fn finish_echo(err_code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(err_code)
+    if err_code == ERROR_SUCCESS { 1u32 } else { 0u32 }
+}
+
+pub fn icmp_send_echo(
+    st: IphlpapiExtState,
+    handle: u64,
+    destination: u32,
+    data_va: u64,
+    size: u16,
+    options_va: u64,
+    reply_va: u64,
+    capacity: u32,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    finish_echo(submit_echo(
+        st, handle, 0u64, 0u64, 0u64, false, check_peer_v4(0u32, destination),
+        data_va, size, options_va, reply_va, capacity, timeout,
+    ))
+}
+
+pub fn icmp_send_echo2(
+    st: IphlpapiExtState,
+    handle: u64,
+    event_h: u64,
+    apc: u64,
+    context: u64,
+    destination: u32,
+    data_va: u64,
+    size: u16,
+    options_va: u64,
+    reply_va: u64,
+    capacity: u32,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    finish_echo(submit_echo(
+        st, handle, event_h, apc, context, false, check_peer_v4(0u32, destination),
+        data_va, size, options_va, reply_va, capacity, timeout,
+    ))
+}
+
+pub fn icmp_send_echo2_ex(
+    st: IphlpapiExtState,
+    handle: u64,
+    event_h: u64,
+    apc: u64,
+    context: u64,
+    source: u32,
+    destination: u32,
+    data_va: u64,
+    size: u16,
+    options_va: u64,
+    reply_va: u64,
+    capacity: u32,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    finish_echo(submit_echo(
+        st, handle, event_h, apc, context, false, check_peer_v4(source, destination),
+        data_va, size, options_va, reply_va, capacity, timeout,
+    ))
+}
+
+pub fn icmp6_send_echo2(
+    st: IphlpapiExtState,
+    handle: u64,
+    event_h: u64,
+    apc: u64,
+    context: u64,
+    source_va: u64,
+    dest_va: u64,
+    data_va: u64,
+    size: u16,
+    options_va: u64,
+    reply_va: u64,
+    capacity: u32,
+    timeout: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_readable(source_va, 28u64) || !guest_readable(dest_va, 28u64) {
+        return finish_echo(ERROR_INVALID_PARAMETER)
+    }
+    let src: [u8; 28] = [0u8; 28]
+    let dst: [u8; 28] = [0u8; 28]
+    if !guest_rd_bytes_into(source_va, mut src) || !guest_rd_bytes_into(dest_va, mut dst) {
+        return finish_echo(ERROR_INVALID_PARAMETER)
+    }
+    finish_echo(submit_echo(
+        st, handle, event_h, apc, context, true, check_peer_v6(src, dst),
+        data_va, size, options_va, reply_va, capacity, timeout,
+    ))
+}
+
+pub fn get_rtt_and_hop_count(
+    mut st: IphlpapiExtState,
+    destination: u32,
+    hops_va: u64,
+    max_hops: u32,
+    time_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    if !guest_writable(hops_va, 4u64)
+        || !guest_writable(time_va, 4u64)
+        || max_hops == 0u32
+        || destination == 0xFFFF_FFFFu32
+    {
+        return 0i32
+    }
+    if destination != LOCALHOST_V4_NE {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let handle = icmp_create_file(mut st)
+    if handle == INVALID_HANDLE_VALUE { return 0i32 }
+    let payload: [u8; 32] = [0u8; 32]
+    let opts = EchoOptions { ttl: 1u8, tos: 0u8, df: false, zero_hops: false }
+    let res = IphlpapiExtHost.icmp_echo(handle, false, payload, opts, 5000u32)
+    let _ = icmp_close_handle(mut st, handle)
+    match res {
+        .Ok(echo) => {
+            set_last_error(ERROR_SUCCESS)
+            let _ = guest_wr_u32(hops_va, 1u32)
+            let _ = guest_wr_u32(time_va, echo.elapsed)
+            1i32
+        }
+        .Err(e) => {
+            set_last_error(e)
+            0i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy `register_icmp`, `do_echo_req`, `do_echo_rep`
+// ---------------------------------------------------------------------------
+
+pub fn register_icmp_api(
+    mut st: IphlpapiExtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let handle = icmp_create_file(mut st)
+    if handle == INVALID_HANDLE_VALUE {
+        set_last_error(ERROR_INVALID_FUNCTION)
+        return REGISTER_ICMP_INVALID
+    }
+    handle
+}
+
+pub fn do_echo_req(
+    mut st: IphlpapiExtState,
+    handle: u64,
+    destination: u32,
+    data_va: u64,
+    size: u32,
+    _options_va: u64,
+    options_size: u32,
+    df: i32,
+    ttl: u32,
+    precedence_slot: u64,
+    service: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let .Some(rec) = st.icmp_handles.remove(handle) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return ERROR_INVALID_HANDLE
+    }
+    let ttl_b: u8 = if ttl == 0u32 { 32u8 } else { (ttl & 0xFFu32).to_u8() }
+    let prec_b = ((precedence_slot & 0xFu64).to_u8()) << 4u8
+    let svc_b = (service & 0xFFu32).to_u8()
+    let df_b: u8 = if df != 0i32 { 2u8 } else { 0u8 }
+    let opt_raw: [u8; 4] = [ttl_b, prec_b | svc_b, df_b, (options_size & 0xFFu32).to_u8()]
+    let peer_err = check_peer_v4(0u32, destination)
+    let item = if size > 0xFFFFu32 || options_size > 0xFFu32 {
+        LegacyEchoItem { handle, ok: false, err_code: ERROR_INVALID_PARAMETER, reply: empty_echo_reply() }
+    } else if peer_err != ERROR_SUCCESS {
+        LegacyEchoItem { handle, ok: false, err_code: peer_err, reply: empty_echo_reply() }
+    } else if size > 65_507u32 {
+        LegacyEchoItem { handle, ok: false, err_code: IP_PACKET_TOO_BIG, reply: empty_echo_reply() }
+    } else if rec.ipv6 {
+        LegacyEchoItem { handle, ok: false, err_code: ERROR_INVALID_PARAMETER, reply: empty_echo_reply() }
+    } else {
+        match parse_echo_options_bytes(opt_raw, false) {
+            .Err(e) => LegacyEchoItem { handle, ok: false, err_code: e, reply: empty_echo_reply() }
+            .Ok(opts) => {
+                let payload: Vec<u8> = []
+                let data_ok = true
+                if size != 0u32 {
+                    if !guest_readable(data_va, size.to_u64()) {
+                        data_ok = false
+                    } else {
+                        let buf = Vec.zeroed_u8(size.to_u64())
+                        if !guest_rd_bytes_into(data_va, mut buf.view_of_mut()) {
+                            data_ok = false
+                        } else {
+                            payload = move buf
+                        }
+                    }
+                }
+                if !data_ok {
+                    LegacyEchoItem { handle, ok: false, err_code: ERROR_INVALID_PARAMETER, reply: empty_echo_reply() }
+                } else {
+                    match IphlpapiExtHost.icmp_echo(handle, false, payload.view_of(), opts, 1000u32) {
+                        .Ok(r) => LegacyEchoItem { handle, ok: true, err_code: 0u32, reply: move r }
+                        .Err(e) => LegacyEchoItem { handle, ok: false, err_code: e, reply: empty_echo_reply() }
+                    }
+                }
+            }
+        }
+    }
+    set_last_error(if item.ok { ERROR_SUCCESS } else { item.err_code })
+    rec.legacy.push(move item)
+    st.icmp_handles.insert(handle, move rec)
+    ERROR_SUCCESS
+}
+
+pub fn do_echo_rep(
+    mut st: IphlpapiExtState,
+    handle: u64,
+    data_va: u64,
+    size: i32,
+    status_va: u64,
+    ttl_va: u64,
+    precedence_va: u64,
+    service_va: u64,
+    df_va: u64,
+    options_va: u64,
+    options_size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    let popped: Option<LegacyEchoItem> = .None
+    match st.icmp_handles.remove(handle) {
+        .Some(rec) => {
+            if !rec.legacy.is_empty() {
+                popped = (try rec.legacy.pop()).ok()
+            }
+            st.icmp_handles.insert(handle, move rec)
+        }
+        .None => {}
+    }
+    let .Some(item) = popped else {
+        set_last_error(ERROR_INVALID_FUNCTION)
+        return -1i32
+    }
+    if !item.ok {
+        if item.err_code == IP_REQ_TIMED_OUT {
+            set_last_error(ERROR_SUCCESS)
+        } else {
+            set_last_error(ERROR_INVALID_FUNCTION)
+        }
+        return -1i32
+    }
+    if size < 0i32 || size.to_u64() < item.reply.data.len() {
+        set_last_error(ERROR_INVALID_FUNCTION)
+        return -1i32
+    }
+    if !guest_writable(status_va, 4u64)
+        || !guest_writable(ttl_va, 4u64)
+        || !guest_writable(precedence_va, 4u64)
+        || !guest_writable(service_va, 4u64)
+        || !guest_writable(df_va, 4u64)
+        || (!item.reply.data.is_empty() && !guest_writable(data_va, item.reply.data.len()))
+    {
+        set_last_error(ERROR_INVALID_FUNCTION)
+        return -1i32
+    }
+    if options_va != 0u64 {
+        if !guest_writable(options_size_va, 4u64) {
+            set_last_error(ERROR_INVALID_FUNCTION)
+            return -1i32
+        }
+        let .Some(opt_sz) = guest_rd_i32(options_size_va) else {
+            set_last_error(ERROR_INVALID_FUNCTION)
+            return -1i32
+        }
+        if opt_sz < 0i32 {
+            set_last_error(ERROR_INVALID_FUNCTION)
+            return -1i32
+        }
+    }
+    if !item.reply.data.is_empty() {
+        let _ = guest_wr_bytes(data_va, item.reply.data.view_of())
+    }
+    let _ = guest_wr_u32(status_va, 0u32)
+    let _ = guest_wr_u32(df_va, 0u32)
+    let _ = guest_wr_u32(ttl_va, item.reply.ttl.to_u32())
+    let _ = guest_wr_u32(precedence_va, (item.reply.tos >> 4u8).to_u32())
+    let _ = guest_wr_u32(service_va, (item.reply.tos & 0xFu8).to_u32())
+    if options_va != 0u64 {
+        let _ = guest_wr_u32(options_size_va, 0u32)
+    }
+    0i32
+}
