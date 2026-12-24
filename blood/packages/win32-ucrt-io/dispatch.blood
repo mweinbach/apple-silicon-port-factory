@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/ (minus win32-crt).
+//
+/// Win64 ABI dispatch for all 460 `ucrtbase.dll` function slots (`0..460`),
+/// split into four sub-dispatchers (`0..115`, `115..230`, `230..345`, `345..460`)
+/// so every `match` stays `<= 116` arms (`<= 128`).
+namespace win32_ucrt_io
+
+priv fn dispatch_ftell32_nolock(
+    mut crt: win32_crt.CrtState, fp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let r = ucrt_ftell64_nolock(mut crt, fp)
+    if r > std.i32.MAX.to_i64() {
+        set_errno(mut crt, win32_crt.EINVAL)
+        return -1
+    }
+    r.to_i32()
+}
+
+priv fn dispatch_stdin_fgetc(
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let fp = win32_crt.crt_acrt_iob_func(mut crt, 0u32)
+    io_fgetc(mut crt, fp)
+}
+
+priv fn dispatch_stdout_fputc(
+    mut crt: win32_crt.CrtState, ch: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crt.CrtStdio, UcrtIoHost } {
+    let fp = win32_crt.crt_acrt_iob_func(mut crt, 1u32)
+    io_fputc(mut crt, ch, fp)
+}
+
+priv fn dispatch_stdin_fgetwc(
+    mut crt: win32_crt.CrtState,
+) -> u32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let fp = win32_crt.crt_acrt_iob_func(mut crt, 0u32)
+    io_fgetwc(mut crt, fp)
+}
+
+priv fn dispatch_stdout_fputwc(
+    mut crt: win32_crt.CrtState, wc: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_crt.CrtStdio, UcrtIoHost } {
+    let fp = win32_crt.crt_acrt_iob_func(mut crt, 1u32)
+    io_fputwc(mut crt, wc, fp)
+}
+
+priv fn dispatch_str_case(
+    mut crt: win32_crt.CrtState, s: u64, upper: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let _ = ucrt_case_narrow_s(mut crt, s, std.u64.MAX, upper)
+    s
+}
+
+priv fn dispatch_wcs_case(
+    mut crt: win32_crt.CrtState, s: u64, upper: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let _ = ucrt_case_wide_s(mut crt, s, std.u64.MAX, upper)
+    s
+}
+
+priv fn dispatch_range_0(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtStdio, UcrtIoHost } {
+    match id {
+        0u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false, false, false))) // __conio_common_vcprintf
+        1u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false, true, false))) // __conio_common_vcprintf_p
+        2u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false, false, true))) // __conio_common_vcprintf_s
+        3u32 => ok_res(ret_i32(ucrt_vcscanf(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false))) // __conio_common_vcscanf
+        4u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, false, false))) // __conio_common_vcwprintf
+        5u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, true, false))) // __conio_common_vcwprintf_p
+        6u32 => ok_res(ret_i32(ucrt_vcprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, false, true))) // __conio_common_vcwprintf_s
+        7u32 => ok_res(ret_i32(ucrt_vcscanf(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true))) // __conio_common_vcwscanf
+        8u32 => ok_res(ret_i32(ucrt_isascii(a.i32(0u64)))) // __isascii
+        9u32 => ok_res(ret_i32(ucrt_iscsym(a.i32(0u64)))) // __iscsym
+        10u32 => ok_res(ret_i32(ucrt_iscsymf(a.i32(0u64)))) // __iscsymf
+        11u32 => ok_res(ret_u64(ucrt_p_mbcasemap(state))) // __p__mbcasemap
+        12u32 => ok_res(ret_u64(ucrt_pwctype_func(state))) // __pwctype_func
+        13u32 => ok_res(ret_i32(ucrt_vfprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false, true, false))) // __stdio_common_vfprintf_p
+        14u32 => ok_res(ret_i32(ucrt_vfscanf(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false))) // __stdio_common_vfscanf
+        15u32 => ok_res(ret_i32(ucrt_vfprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true, true, false))) // __stdio_common_vfwprintf_p
+        16u32 => ok_res(ret_i32(ucrt_vfprintf_mode(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true, false, true))) // __stdio_common_vfwprintf_s
+        17u32 => ok_res(ret_i32(ucrt_vfscanf(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true))) // __stdio_common_vfwscanf
+        18u32 => ok_res(ret_i32(ucrt_vsprintf_p(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), false))) // __stdio_common_vsprintf_p
+        19u32 => ok_res(ret_i32(ucrt_vsprintf_p(state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), true))) // __stdio_common_vswprintf_p
+        20u32 => ok_res(ret_i32(ucrt_toascii(a.i32(0u64)))) // __toascii
+        21u32 => ok_res(ret_u64(win32_crt.crt_wcsnlen(a.arg(0u64), a.arg(1u64)))) // __wcsncnt
+        22u32 => ok_res(ret_u64(ucrt_abs64((a.arg(0u64)).cast_signed()).cast_unsigned())) // _abs64
+        23u32 => ok_res(ret_i32(ucrt_atodbl_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _atodbl
+        24u32 => ok_res(ret_i32(ucrt_atodbl_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _atodbl_l
+        25u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), 0u64, a.arg(1u64), false)).to_bits()) // _atof_l
+        26u32 => ok_res(ret_i32(ucrt_atoflt_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _atoflt
+        27u32 => ok_res(ret_i32(ucrt_atoflt_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _atoflt_l
+        28u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _atoi64_l
+        29u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, false, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _atoi_l
+        30u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, false, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _atol_l
+        31u32 => ok_res(ret_i32(ucrt_atoldbl(mut crt, a.arg(0u64), a.arg(1u64)))) // _atoldbl
+        32u32 => ok_res(ret_i32(ucrt_atoldbl_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _atoldbl_l
+        33u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _atoll_l
+        34u32 => ok_res(ret_u64(ucrt_bswap64(a.arg(0u64)))) // _byteswap_uint64
+        35u32 => ok_res(.Return(ucrt_bswap32(a.u32(0u64)))) // _byteswap_ulong
+        36u32 => ok_res(.Return((ucrt_bswap16(a.u16(0u64))).to_u32())) // _byteswap_ushort
+        37u32 => ok_res(ret_u64(ucrt_cgets(mut state, mut crt, a.arg(0u64)))) // _cgets
+        38u32 => ok_res(ret_i32(ucrt_cgets_s(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _cgets_s
+        39u32 => ok_res(ret_u64(ucrt_cgetws(mut state, mut crt, a.arg(0u64)))) // _cgetws
+        40u32 => ok_res(ret_i32(ucrt_cgetws_s(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _cgetws_s
+        41u32 => ok_res(ret_i32(ucrt_chsize(mut crt, a.i32(0u64), a.i32(1u64)))) // _chsize
+        42u32 => ok_res(ret_i32(ucrt_chsize_s(mut crt, a.i32(0u64), (a.arg(1u64)).cast_signed()))) // _chsize_s
+        43u32 => ok_res(ret_i32(ucrt_cputws(mut crt, a.arg(0u64)))) // _cputws
+        44u32 => ok_res(ret_i32(ucrt_creat(state, mut crt, a.arg(0u64), a.i32(1u64), false))) // _creat
+        45u32 => ok_res(ret_u64(ucrt_ecvt(mut state, mut crt, xmm.f64(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64)))) // _ecvt
+        46u32 => ok_res(ret_i32(ucrt_ecvt_s(mut crt, a.arg(0u64), a.arg(1u64), xmm.f64(2u64), a.i32(3u64), a.arg(4u64), a.arg(5u64)))) // _ecvt_s
+        47u32 => ok_res(ret_i32(ucrt_fclose_nolock(mut crt, a.arg(0u64)))) // _fclose_nolock
+        48u32 => ok_res(ret_i32(ucrt_fcloseall(mut crt))) // _fcloseall
+        49u32 => ok_res(ret_u64(ucrt_fcvt(mut state, mut crt, xmm.f64(0u64), a.i32(1u64), a.arg(2u64), a.arg(3u64)))) // _fcvt
+        50u32 => ok_res(ret_i32(ucrt_fcvt_s(mut crt, a.arg(0u64), a.arg(1u64), xmm.f64(2u64), a.i32(3u64), a.arg(4u64), a.arg(5u64)))) // _fcvt_s
+        51u32 => ok_res(ret_i32(ucrt_fflush_nolock(mut crt, a.arg(0u64)))) // _fflush_nolock
+        52u32 => ok_res(ret_i32(io_fgetc(mut crt, a.arg(0u64)))) // _fgetc_nolock
+        53u32 => ok_res(ret_i32(dispatch_stdin_fgetc(mut crt))) // _fgetchar
+        54u32 => ok_res(.Return(io_fgetwc(mut crt, a.arg(0u64)))) // _fgetwc_nolock
+        55u32 => ok_res(.Return(dispatch_stdin_fgetwc(mut crt))) // _fgetwchar
+        56u32 => ok_res(ret_i32(ucrt_filelength(mut crt, a.i32(0u64)))) // _filelength
+        57u32 => ok_res(ret_i32(ucrt_flushall(mut crt))) // _flushall
+        58u32 => ok_res(ret_i32(io_fputc(mut crt, a.i32(0u64), a.arg(1u64)))) // _fputc_nolock
+        59u32 => ok_res(ret_i32(dispatch_stdout_fputc(mut crt, a.i32(0u64)))) // _fputchar
+        60u32 => ok_res(.Return(io_fputwc(mut crt, a.u16(0u64), a.arg(1u64)))) // _fputwc_nolock
+        61u32 => ok_res(.Return(dispatch_stdout_fputwc(mut crt, a.u16(0u64)))) // _fputwchar
+        62u32 => ok_res(ret_u64(io_fread(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _fread_nolock
+        63u32 => ok_res(ret_u64(ucrt_fread_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _fread_nolock_s
+        64u32 => ok_res(ret_i32(ucrt_fseek64_nolock(mut crt, a.arg(0u64), (a.i32(1u64)).to_i64(), a.i32(2u64)))) // _fseek_nolock
+        65u32 => ok_res(ret_i32(ucrt_fseek64_nolock(mut crt, a.arg(0u64), (a.arg(1u64)).cast_signed(), a.i32(2u64)))) // _fseeki64_nolock
+        66u32 => ok_res(ret_i32(dispatch_ftell32_nolock(mut crt, a.arg(0u64)))) // _ftell_nolock
+        67u32 => ok_res(ret_u64(ucrt_ftell64_nolock(mut crt, a.arg(0u64)).cast_unsigned())) // _ftelli64_nolock
+        68u32 => ok_res(ret_i32(ucrt_futime(mut crt, a.i32(0u64), a.arg(1u64), false))) // _futime32
+        69u32 => ok_res(ret_i32(ucrt_futime(mut crt, a.i32(0u64), a.arg(1u64), true))) // _futime64
+        70u32 => ok_res(ret_u64(io_fwrite(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _fwrite_nolock
+        71u32 => ok_res(ret_u64(ucrt_gcvt(mut crt, xmm.f64(0u64), a.i32(1u64), a.arg(2u64)))) // _gcvt
+        72u32 => ok_res(ret_i32(ucrt_gcvt_s(mut crt, a.arg(0u64), a.arg(1u64), xmm.f64(2u64), a.i32(3u64)))) // _gcvt_s
+        73u32 => ok_res(ret_i32(ucrt_get_printf_count_output(state))) // _get_printf_count_output
+        74u32 => ok_res(ret_i32(io_fgetc(mut crt, a.arg(0u64)))) // _getc_nolock
+        75u32 => ok_res(ret_i32(ucrt_getch_nolock(mut state, mut crt))) // _getch_nolock
+        76u32 => ok_res(ret_i32(ucrt_getche(mut state, mut crt))) // _getche
+        77u32 => ok_res(ret_i32(ucrt_getche(mut state, mut crt))) // _getche_nolock
+        78u32 => ok_res(ret_i32(ucrt_getmaxstdio(state))) // _getmaxstdio
+        79u32 => ok_res(ret_i32(ucrt_getw(state, mut crt, a.arg(0u64)))) // _getw
+        80u32 => ok_res(.Return(io_fgetwc(mut crt, a.arg(0u64)))) // _getwc_nolock
+        81u32 => ok_res(.Return((ucrt_getwch(mut state, mut crt)).to_u32())) // _getwch
+        82u32 => ok_res(.Return((ucrt_getwch(mut state, mut crt)).to_u32())) // _getwch_nolock
+        83u32 => ok_res(.Return((ucrt_getwche(mut state, mut crt)).to_u32())) // _getwche
+        84u32 => ok_res(.Return((ucrt_getwche(mut state, mut crt)).to_u32())) // _getwche_nolock
+        85u32 => ok_res(ret_u64(ucrt_getws_s(mut crt, a.arg(0u64), std.u64.MAX))) // _getws
+        86u32 => ok_res(ret_u64(ucrt_getws_s(mut crt, a.arg(0u64), a.arg(1u64)))) // _getws_s
+        87u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, false))) // _i64toa
+        88u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, true, false))) // _i64toa_s
+        89u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, true))) // _i64tow
+        90u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, true, true))) // _i64tow_s
+        91u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT).to_u32().cast_signed(), a.arg(1u64)))) // _isalnum_l
+        92u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_ALPHA_MASK.to_u32().cast_signed(), a.arg(1u64)))) // _isalpha_l
+        93u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_CONTROL.to_u32().cast_signed(), a.arg(1u64)))) // _iscntrl_l
+        94u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), a.i32(1u64), 0u64))) // _isctype
+        95u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), a.i32(1u64), a.arg(2u64)))) // _isctype_l
+        96u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_DIGIT.to_u32().cast_signed(), a.arg(1u64)))) // _isdigit_l
+        97u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT).to_u32().cast_signed(), a.arg(1u64)))) // _isgraph_l
+        98u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_LOWER.to_u32().cast_signed(), a.arg(1u64)))) // _islower_l
+        99u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_ALNUM, K_TEXT))) // _ismbbalnum
+        100u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_ALNUM, K_TEXT))) // _ismbbalnum_l
+        101u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha
+        102u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), CT_ALPHA_MASK, K_TEXT))) // _ismbbalpha_l
+        103u32 => ok_res(ret_i32(ucrt_ismbbblank_l(a.u32(0u64), 0u64))) // _ismbbblank
+        104u32 => ok_res(ret_i32(ucrt_ismbbblank_l(a.u32(0u64), a.arg(1u64)))) // _ismbbblank_l
+        105u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph
+        106u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_GRAPH, K_TEXT | K_PUNCT))) // _ismbbgraph_l
+        107u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_TEXT))) // _ismbbkalnum
+        108u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT))) // _ismbbkalnum_l
+        109u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint
+        110u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_TEXT | K_PUNCT))) // _ismbbkprint_l
+        111u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, 0u16, K_PUNCT))) // _ismbbkpunct
+        112u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), 0u16, K_PUNCT))) // _ismbbkpunct_l
+        113u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint
+        114u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), MB_GRAPH | CT_BLANK, K_TEXT | K_PUNCT))) // _ismbbprint_l
+        _ => ok_res(.Unimplemented)
+    }
+}
+
+priv fn dispatch_range_1(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    match id {
+        115u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), 0u64, CT_PUNCT, K_PUNCT))) // _ismbbpunct
+        116u32 => ok_res(ret_i32(ucrt_ismbb_class(a.u32(0u64), a.arg(1u64), CT_PUNCT, K_PUNCT))) // _ismbbpunct_l
+        117u32 => ok_res(ret_i32(ucrt_ismbcblank_l(a.u32(0u64), 0u64))) // _ismbcblank
+        118u32 => ok_res(ret_i32(ucrt_ismbcblank_l(a.u32(0u64), a.arg(1u64)))) // _ismbcblank_l
+        119u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), (CT_ALPHA_MASK | CT_DIGIT | CT_PUNCT | CT_BLANK).to_u32().cast_signed(), a.arg(1u64)))) // _isprint_l
+        120u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_PUNCT.to_u32().cast_signed(), a.arg(1u64)))) // _ispunct_l
+        121u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_SPACE.to_u32().cast_signed(), a.arg(1u64)))) // _isspace_l
+        122u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_UPPER.to_u32().cast_signed(), a.arg(1u64)))) // _isupper_l
+        123u32 => ok_res(ret_i32(ucrt_iswctype(a.u16(0u64), a.u16(1u64)))) // _iswctype_l
+        124u32 => ok_res(ret_i32(ucrt_isctype_l(a.i32(0u64), CT_HEX.to_u32().cast_signed(), a.arg(1u64)))) // _isxdigit_l
+        125u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, false))) // _itoa
+        126u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, false, false))) // _itoa_s
+        127u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, true))) // _itow
+        128u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, false, true))) // _itow_s
+        129u32 => ok_res(ret_u64(ucrt_linear_search(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false, 0u64, false))) // _lfind
+        130u32 => ok_res(ret_u64(ucrt_linear_search(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true, a.arg(5u64), false))) // _lfind_s
+        131u32 => ok_res(ret_i32(ucrt_locking(mut crt, a.i32(0u64), a.i32(1u64), a.i32(2u64)))) // _locking
+        132u32 => ok_res(.Return(ucrt_rotl32(a.u32(0u64), a.i32(1u64)))) // _lrotl
+        133u32 => ok_res(.Return(ucrt_rotr32(a.u32(0u64), a.i32(1u64)))) // _lrotr
+        134u32 => ok_res(ret_u64(ucrt_linear_search(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false, 0u64, true))) // _lsearch
+        135u32 => ok_res(ret_u64(ucrt_linear_search(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true, a.arg(5u64), true))) // _lsearch_s
+        136u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, false))) // _ltoa
+        137u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, false, false))) // _ltoa_s
+        138u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, true))) // _ltow
+        139u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), true, false, true))) // _ltow_s
+        140u32 => { let _ = ucrt_mbccpy_s_l(mut crt, a.arg(0u64), 2u64, 0u64, a.arg(1u64), 0u64); ok_res(.Return64(0u64)) } // _mbccpy
+        141u32 => { let _ = ucrt_mbccpy_s_l(mut crt, a.arg(0u64), 2u64, 0u64, a.arg(1u64), a.arg(2u64)); ok_res(.Return64(0u64)) } // _mbccpy_l
+        142u32 => ok_res(ret_i32(ucrt_mbccpy_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64))) // _mbccpy_s
+        143u32 => ok_res(ret_i32(ucrt_mbccpy_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbccpy_s_l
+        144u32 => ok_res(ret_u64(ucrt_mbclen_l(a.arg(0u64), 0u64))) // _mbclen
+        145u32 => ok_res(ret_u64(ucrt_mbclen_l(a.arg(0u64), a.arg(1u64)))) // _mbclen_l
+        146u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), 0u64, false))) // _mbctolower
+        147u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), a.arg(1u64), false))) // _mbctolower_l
+        148u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), 0u64, true))) // _mbctoupper
+        149u32 => ok_res(.Return(ucrt_mbccase_l(a.u32(0u64), a.arg(1u64), true))) // _mbctoupper_l
+        150u32 => ok_res(ret_i32(ucrt_mblen_l(a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mblen_l
+        151u32 => ok_res(ret_i32(ucrt_mbscat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbscat_s
+        152u32 => ok_res(ret_i32(ucrt_mbscat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbscat_s_l
+        153u32 => ok_res(ret_u64(ucrt_mbschr_l(mut crt, a.arg(0u64), a.u32(1u64), 0u64, false))) // _mbschr
+        154u32 => ok_res(ret_u64(ucrt_mbschr_l(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), false))) // _mbschr_l
+        155u32 => ok_res(ret_i32(ucrt_mbscmp_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbscmp
+        156u32 => ok_res(ret_i32(ucrt_mbscmp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbscmp_l
+        157u32 => ok_res(ret_i32(ucrt_mbsnbcpy_s_l(a.arg(0u64), a.arg(1u64), a.arg(2u64), std.u64.MAX, 0u64))) // _mbscpy_s
+        158u32 => ok_res(ret_i32(ucrt_mbsnbcpy_s_l(a.arg(0u64), a.arg(1u64), a.arg(2u64), std.u64.MAX, a.arg(3u64)))) // _mbscpy_s_l
+        159u32 => ok_res(ret_u64(ucrt_mbsspn_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, false))) // _mbscspn
+        160u32 => ok_res(ret_u64(ucrt_mbsspn_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false))) // _mbscspn_l
+        161u32 => ok_res(ret_u64(ucrt_mbsdec_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbsdec
+        162u32 => ok_res(ret_u64(ucrt_mbsdec_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsdec_l
+        163u32 => ok_res(ret_u64(win32_crt.crt_strdup(mut crt, a.arg(0u64)))) // _mbsdup
+        164u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), std.u64.MAX, 0u64, false, true))) // _mbsicmp
+        165u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), std.u64.MAX, a.arg(2u64), false, true))) // _mbsicmp_l
+        166u32 => ok_res(ret_u64(ucrt_mbsinc_l(a.arg(0u64), 0u64))) // _mbsinc
+        167u32 => ok_res(ret_u64(ucrt_mbsinc_l(a.arg(0u64), a.arg(1u64)))) // _mbsinc_l
+        168u32 => ok_res(ret_u64(ucrt_mbsnlen_l(a.arg(0u64), std.u64.MAX, 0u64))) // _mbslen
+        169u32 => ok_res(ret_u64(ucrt_mbsnlen_l(a.arg(0u64), std.u64.MAX, a.arg(1u64)))) // _mbslen_l
+        170u32 => ok_res(ret_u64(ucrt_mbs_case_l(mut crt, a.arg(0u64), false, 0u64))) // _mbslwr
+        171u32 => ok_res(ret_u64(ucrt_mbs_case_l(mut crt, a.arg(0u64), false, a.arg(1u64)))) // _mbslwr_l
+        172u32 => ok_res(ret_i32(ucrt_mbs_case_s_l(mut crt, a.arg(0u64), a.arg(1u64), false, 0u64))) // _mbslwr_s
+        173u32 => ok_res(ret_i32(ucrt_mbs_case_s_l(mut crt, a.arg(0u64), a.arg(1u64), false, a.arg(2u64)))) // _mbslwr_s_l
+        174u32 => ok_res(ret_u64(ucrt_mbsnbcat_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbsnbcat
+        175u32 => ok_res(ret_u64(ucrt_mbsnbcat_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbsnbcat_l
+        176u32 => ok_res(ret_i32(ucrt_mbsnbcat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64))) // _mbsnbcat_s
+        177u32 => ok_res(ret_i32(ucrt_mbsnbcat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbsnbcat_s_l
+        178u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, true, false))) // _mbsnbcmp
+        179u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, false))) // _mbsnbcmp_l
+        180u32 => ok_res(ret_u64(ucrt_mbsnbcnt_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbsnbcnt
+        181u32 => ok_res(ret_u64(ucrt_mbsnbcnt_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsnbcnt_l
+        182u32 => ok_res(ret_u64(ucrt_mbsnbcpy_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbsnbcpy
+        183u32 => ok_res(ret_u64(ucrt_mbsnbcpy_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbsnbcpy_l
+        184u32 => ok_res(ret_i32(ucrt_mbsnbcpy_s_l(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64))) // _mbsnbcpy_s
+        185u32 => ok_res(ret_i32(ucrt_mbsnbcpy_s_l(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbsnbcpy_s_l
+        186u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, true, true))) // _mbsnbicmp
+        187u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, true))) // _mbsnbicmp_l
+        188u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), true, 0u64))) // _mbsnbset
+        189u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), true, a.arg(3u64)))) // _mbsnbset_l
+        190u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), 2u8, 0u64))) // _mbsnbset_s
+        191u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), 2u8, a.arg(4u64)))) // _mbsnbset_s_l
+        192u32 => ok_res(ret_u64(ucrt_mbsncat_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbsncat
+        193u32 => ok_res(ret_u64(ucrt_mbsncat_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbsncat_l
+        194u32 => ok_res(ret_i32(ucrt_mbsncat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64))) // _mbsncat_s
+        195u32 => ok_res(ret_i32(ucrt_mbsncat_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbsncat_s_l
+        196u32 => ok_res(ret_u64(ucrt_mbsnccnt_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbsnccnt
+        197u32 => ok_res(ret_u64(ucrt_mbsnccnt_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsnccnt_l
+        198u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, false, false))) // _mbsncmp
+        199u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false, false))) // _mbsncmp_l
+        200u32 => ok_res(ret_i32(ucrt_mbsncoll_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, false))) // _mbsncoll
+        201u32 => ok_res(ret_i32(ucrt_mbsncoll_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false))) // _mbsncoll_l
+        202u32 => ok_res(ret_u64(ucrt_mbsncpy_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbsncpy
+        203u32 => ok_res(ret_u64(ucrt_mbsncpy_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbsncpy_l
+        204u32 => ok_res(ret_i32(ucrt_mbsncpy_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), 0u64))) // _mbsncpy_s
+        205u32 => ok_res(ret_i32(ucrt_mbsncpy_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // _mbsncpy_s_l
+        206u32 => ok_res(.Return(ucrt_mbsnextc_l(a.arg(0u64), 0u64))) // _mbsnextc
+        207u32 => ok_res(.Return(ucrt_mbsnextc_l(a.arg(0u64), a.arg(1u64)))) // _mbsnextc_l
+        208u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, false, true))) // _mbsnicmp
+        209u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false, true))) // _mbsnicmp_l
+        210u32 => ok_res(ret_i32(ucrt_mbsncoll_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64, true))) // _mbsnicoll
+        211u32 => ok_res(ret_i32(ucrt_mbsncoll_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true))) // _mbsnicoll_l
+        212u32 => ok_res(ret_u64(ucrt_mbsninc_l(a.arg(0u64), a.arg(1u64), 0u64))) // _mbsninc
+        213u32 => ok_res(ret_u64(ucrt_mbsninc_l(a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsninc_l
+        214u32 => ok_res(ret_u64(ucrt_mbsnlen_l(a.arg(0u64), a.arg(1u64), 0u64))) // _mbsnlen
+        215u32 => ok_res(ret_u64(ucrt_mbsnlen_l(a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsnlen_l
+        216u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), false, 0u64))) // _mbsnset
+        217u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), false, a.arg(3u64)))) // _mbsnset_l
+        218u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), 1u8, 0u64))) // _mbsnset_s
+        219u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), 1u8, a.arg(4u64)))) // _mbsnset_s_l
+        220u32 => ok_res(ret_u64(ucrt_mbsspnp_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, false))) // _mbspbrk
+        221u32 => ok_res(ret_u64(ucrt_mbsspnp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false))) // _mbspbrk_l
+        222u32 => ok_res(ret_u64(ucrt_mbschr_l(mut crt, a.arg(0u64), a.u32(1u64), 0u64, true))) // _mbsrchr
+        223u32 => ok_res(ret_u64(ucrt_mbschr_l(mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64), true))) // _mbsrchr_l
+        224u32 => ok_res(ret_u64(ucrt_mbsrev_l(mut crt, a.arg(0u64), 0u64))) // _mbsrev
+        225u32 => ok_res(ret_u64(ucrt_mbsrev_l(mut crt, a.arg(0u64), a.arg(1u64)))) // _mbsrev_l
+        226u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), std.u64.MAX, false, 0u64))) // _mbsset
+        227u32 => ok_res(ret_u64(ucrt_mbsset_plain(mut crt, a.arg(0u64), a.u32(1u64), std.u64.MAX, false, a.arg(2u64)))) // _mbsset_l
+        228u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), 0u64, 0u8, 0u64))) // _mbsset_s
+        229u32 => ok_res(ret_i32(ucrt_mbsset_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.u32(2u64), 0u64, 0u8, a.arg(3u64)))) // _mbsset_s_l
+        _ => ok_res(.Unimplemented)
+    }
+}
+
+priv fn dispatch_range_2(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, UcrtIoHost } {
+    match id {
+        230u32 => ok_res(ret_u64(ucrt_mbsspn_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, true))) // _mbsspn
+        231u32 => ok_res(ret_u64(ucrt_mbsspn_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true))) // _mbsspn_l
+        232u32 => ok_res(ret_u64(ucrt_mbsspnp_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, true))) // _mbsspnp
+        233u32 => ok_res(ret_u64(ucrt_mbsspnp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true))) // _mbsspnp_l
+        234u32 => ok_res(ret_u64(ucrt_mbsstr_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbsstr
+        235u32 => ok_res(ret_u64(ucrt_mbsstr_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbsstr_l
+        236u32 => ok_res(ret_u64(ucrt_mbstok_l(mut state, mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbstok
+        237u32 => ok_res(ret_u64(ucrt_mbstok_l(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbstok_l
+        238u32 => ok_res(ret_u64(ucrt_mbstok_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // _mbstok_s
+        239u32 => ok_res(ret_u64(ucrt_mbstok_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbstok_s_l
+        240u32 => ok_res(ret_u64(ucrt_mbstowcs_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbstowcs_l
+        241u32 => ok_res(ret_i32(ucrt_mbstowcs_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64)))) // _mbstowcs_s_l
+        242u32 => ok_res(ret_u64(ucrt_mbstrlen_l(mut crt, a.arg(0u64), 0u64))) // _mbstrlen
+        243u32 => ok_res(ret_u64(ucrt_mbstrlen_l(mut crt, a.arg(0u64), a.arg(1u64)))) // _mbstrlen_l
+        244u32 => ok_res(ret_u64(ucrt_mbstrnlen_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _mbstrnlen
+        245u32 => ok_res(ret_u64(ucrt_mbstrnlen_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _mbstrnlen_l
+        246u32 => ok_res(ret_u64(ucrt_mbs_case_l(mut crt, a.arg(0u64), true, 0u64))) // _mbsupr
+        247u32 => ok_res(ret_u64(ucrt_mbs_case_l(mut crt, a.arg(0u64), true, a.arg(1u64)))) // _mbsupr_l
+        248u32 => ok_res(ret_i32(ucrt_mbs_case_s_l(mut crt, a.arg(0u64), a.arg(1u64), true, 0u64))) // _mbsupr_s
+        249u32 => ok_res(ret_i32(ucrt_mbs_case_s_l(mut crt, a.arg(0u64), a.arg(1u64), true, a.arg(2u64)))) // _mbsupr_s_l
+        250u32 => ok_res(ret_i32(ucrt_mbtowc_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _mbtowc_l
+        251u32 => ok_res(ret_u64(ucrt_memccpy(a.arg(0u64), a.arg(1u64), a.i32(2u64), a.arg(3u64)))) // _memccpy
+        252u32 => ok_res(ret_i32(ucrt_memicmp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _memicmp
+        253u32 => ok_res(ret_i32(ucrt_memicmp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // _memicmp_l
+        254u32 => ok_res(ret_u64(ucrt_mktemp(mut crt, a.arg(0u64), false))) // _mktemp
+        255u32 => ok_res(ret_i32(ucrt_mktemp_s(mut crt, a.arg(0u64), a.arg(1u64), false))) // _mktemp_s
+        256u32 => ok_res(ret_i32(ucrt_mbs_cmp_n(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true, false))) // _o_mbsnbcmp_l
+        257u32 => ok_res(ret_i32(ucrt_open_osfhandle(mut crt, a.arg(0u64), a.i32(1u64)))) // _open_osfhandle
+        258u32 => ok_res(ret_i32(ucrt_pclose(mut crt, a.arg(0u64)))) // _pclose
+        259u32 => ok_res(ret_i32(ucrt_pipe(mut crt, a.arg(0u64), a.u32(1u64), a.i32(2u64)))) // _pipe
+        260u32 => ok_res(ret_u64(ucrt_popen(mut crt, a.arg(0u64), a.arg(1u64), false))) // _popen
+        261u32 => ok_res(ret_i32(io_fputc(mut crt, a.i32(0u64), a.arg(1u64)))) // _putc_nolock
+        262u32 => ok_res(ret_i32(ucrt_putch(mut crt, a.i32(0u64)))) // _putch
+        263u32 => ok_res(ret_i32(ucrt_putch(mut crt, a.i32(0u64)))) // _putch_nolock
+        264u32 => ok_res(ret_i32(ucrt_putw(state, mut crt, a.i32(0u64), a.arg(1u64)))) // _putw
+        265u32 => ok_res(.Return(io_fputwc(mut crt, a.u16(0u64), a.arg(1u64)))) // _putwc_nolock
+        266u32 => ok_res(.Return((ucrt_putwch(mut crt, a.u16(0u64))).to_u32())) // _putwch
+        267u32 => ok_res(.Return((ucrt_putwch(mut crt, a.u16(0u64))).to_u32())) // _putwch_nolock
+        268u32 => ok_res(ret_i32(ucrt_putws(state, mut crt, a.arg(0u64)))) // _putws
+        269u32 => ok_res(ret_i32(ucrt_rmtmp(mut crt))) // _rmtmp
+        270u32 => ok_res(.Return(ucrt_rotl32(a.u32(0u64), a.i32(1u64)))) // _rotl
+        271u32 => ok_res(ret_u64(ucrt_rotl64(a.arg(0u64), a.i32(1u64)))) // _rotl64
+        272u32 => ok_res(.Return(ucrt_rotr32(a.u32(0u64), a.i32(1u64)))) // _rotr
+        273u32 => ok_res(ret_u64(ucrt_rotr64(a.arg(0u64), a.i32(1u64)))) // _rotr64
+        274u32 => ok_res(ret_i32(ucrt_set_printf_count_output(mut state, a.i32(0u64)))) // _set_printf_count_output
+        275u32 => ok_res(ret_i32(ucrt_setmaxstdio(mut state, mut crt, a.i32(0u64)))) // _setmaxstdio
+        276u32 => ok_res(ret_i32(ucrt_sopen(state, mut crt, a.arg(0u64), a.i32(1u64), a.i32(2u64), a.i32(3u64), false))) // _sopen
+        277u32 => ok_res(ret_i32(ucrt_sopen_s(state, mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), false))) // _sopen_s
+        278u32 => ok_res(ret_i32(ucrt_strnicmp_l(mut crt, a.arg(0u64), a.arg(1u64), std.i32.MAX.to_u64(), 0u64))) // _strcmpi
+        279u32 => ok_res(ret_i32(ucrt_strnicmp_l(mut crt, a.arg(0u64), a.arg(1u64), std.i32.MAX.to_u64(), a.arg(2u64)))) // _stricmp_l
+        280u32 => ok_res(ret_i32(ucrt_narrow_coll(mut crt, a.arg(0u64), a.arg(1u64), false, 0u64, true))) // _stricoll
+        281u32 => ok_res(ret_u64(dispatch_str_case(mut crt, a.arg(0u64), false))) // _strlwr
+        282u32 => ok_res(ret_u64(dispatch_str_case(mut crt, a.arg(0u64), false))) // _strlwr_l
+        283u32 => ok_res(ret_i32(ucrt_case_narrow_s(mut crt, a.arg(0u64), a.arg(1u64), false))) // _strlwr_s
+        284u32 => ok_res(ret_i32(ucrt_case_narrow_s(mut crt, a.arg(0u64), a.arg(1u64), false))) // _strlwr_s_l
+        285u32 => ok_res(ret_i32(ucrt_narrow_coll(mut crt, a.arg(0u64), a.arg(1u64), true, a.arg(2u64), false))) // _strncoll
+        286u32 => ok_res(ret_i32(ucrt_strnicmp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _strnicmp_l
+        287u32 => ok_res(ret_i32(ucrt_narrow_coll(mut crt, a.arg(0u64), a.arg(1u64), true, a.arg(2u64), true))) // _strnicoll
+        288u32 => ok_res(ret_u64(ucrt_strnset(a.arg(0u64), a.i32(1u64), a.arg(2u64)))) // _strnset
+        289u32 => ok_res(ret_i32(ucrt_strnset_s(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), a.arg(3u64)))) // _strnset_s
+        290u32 => ok_res(ret_u64(ucrt_strrev(a.arg(0u64)))) // _strrev
+        291u32 => ok_res(ret_u64(ucrt_strnset(a.arg(0u64), a.i32(1u64), std.u64.MAX))) // _strset
+        292u32 => ok_res(ret_i32(ucrt_strnset_s(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), std.u64.MAX))) // _strset_s
+        293u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)).to_bits()) // _strtod_l
+        294u32 => xmm_res((ucrt_strtof_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)).to_bits().to_u64()) // _strtof_l
+        295u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _strtoi64_l
+        296u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _strtoimax_l
+        297u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _strtol_l
+        298u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)).to_bits()) // _strtold_l
+        299u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _strtoll_l
+        300u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, std.u64.MAX))) // _strtoui64_l
+        301u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _strtoul_l
+        302u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, std.u64.MAX))) // _strtoull_l
+        303u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, std.u64.MAX))) // _strtoumax_l
+        304u32 => ok_res(ret_u64(dispatch_str_case(mut crt, a.arg(0u64), true))) // _strupr
+        305u32 => ok_res(ret_u64(dispatch_str_case(mut crt, a.arg(0u64), true))) // _strupr_l
+        306u32 => ok_res(ret_i32(ucrt_case_narrow_s(mut crt, a.arg(0u64), a.arg(1u64), true))) // _strupr_s
+        307u32 => ok_res(ret_i32(ucrt_case_narrow_s(mut crt, a.arg(0u64), a.arg(1u64), true))) // _strupr_s_l
+        308u32 => { ucrt_swab(a.arg(0u64), a.arg(1u64), a.i32(2u64)); ok_res(.Return64(0u64)) } // _swab
+        309u32 => ok_res(ret_i32(ucrt_tell(mut crt, a.i32(0u64)))) // _tell
+        310u32 => ok_res(ret_u64(ucrt_telli64(mut crt, a.i32(0u64)).cast_unsigned())) // _telli64
+        311u32 => ok_res(ret_u64(ucrt_tempnam(mut state, mut crt, a.arg(0u64), a.arg(1u64), false))) // _tempnam
+        312u32 => ok_res(ret_i32(ucrt_u_tolower(a.i32(0u64)))) // _tolower
+        313u32 => ok_res(ret_i32(ucrt_tolower_l(a.i32(0u64), a.arg(1u64)))) // _tolower_l
+        314u32 => ok_res(ret_i32(ucrt_u_toupper(a.i32(0u64)))) // _toupper
+        315u32 => ok_res(ret_i32(ucrt_toupper_l(a.i32(0u64), a.arg(1u64)))) // _toupper_l
+        316u32 => ok_res(.Return((ucrt_towlower_l(a.u16(0u64), a.arg(1u64))).to_u32())) // _towlower_l
+        317u32 => ok_res(.Return((ucrt_towupper_l(a.u16(0u64), a.arg(1u64))).to_u32())) // _towupper_l
+        318u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, false))) // _ui64toa
+        319u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), false, true, false))) // _ui64toa_s
+        320u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, true))) // _ui64tow
+        321u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), false, true, true))) // _ui64tow_s
+        322u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, false))) // _ultoa
+        323u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), false, false, false))) // _ultoa_s
+        324u32 => ok_res(ret_u64(ucrt_xtoa(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, true))) // _ultow
+        325u32 => ok_res(ret_i32(ucrt_xtoa_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.i32(3u64), false, false, true))) // _ultow_s
+        326u32 => ok_res(ret_i32(ucrt_umask(mut state, a.i32(0u64)))) // _umask
+        327u32 => ok_res(ret_i32(ucrt_umask_s(mut state, mut crt, a.i32(0u64), a.arg(1u64)))) // _umask_s
+        328u32 => ok_res(ret_i32(io_ungetc(mut crt, a.i32(0u64), a.arg(1u64)))) // _ungetc_nolock
+        329u32 => ok_res(ret_i32(ucrt_ungetch(mut state, a.i32(0u64)))) // _ungetch
+        330u32 => ok_res(ret_i32(ucrt_ungetch(mut state, a.i32(0u64)))) // _ungetch_nolock
+        331u32 => ok_res(.Return(io_ungetwc(mut crt, a.u16(0u64), a.arg(1u64)))) // _ungetwc_nolock
+        332u32 => ok_res(.Return((ucrt_ungetwch(mut state, a.u16(0u64))).to_u32())) // _ungetwch
+        333u32 => ok_res(.Return((ucrt_ungetwch(mut state, a.u16(0u64))).to_u32())) // _ungetwch_nolock
+        334u32 => ok_res(ret_i32(ucrt_utime(state, mut crt, a.arg(0u64), a.arg(1u64), false, false))) // _utime32
+        335u32 => ok_res(ret_i32(ucrt_utime(state, mut crt, a.arg(0u64), a.arg(1u64), false, true))) // _utime64
+        336u32 => ok_res(ret_i32(ucrt_creat(state, mut crt, a.arg(0u64), a.i32(1u64), true))) // _wcreat
+        337u32 => ok_res(ret_i32(ucrt_wcsnicmp_l(mut crt, a.arg(0u64), a.arg(1u64), std.u64.MAX, a.arg(2u64)))) // _wcsicmp_l
+        338u32 => ok_res(ret_i32(ucrt_wide_coll(mut crt, a.arg(0u64), a.arg(1u64), false, 0u64, true))) // _wcsicoll
+        339u32 => ok_res(ret_u64(dispatch_wcs_case(mut crt, a.arg(0u64), false))) // _wcslwr
+        340u32 => ok_res(ret_u64(dispatch_wcs_case(mut crt, a.arg(0u64), false))) // _wcslwr_l
+        341u32 => ok_res(ret_i32(ucrt_case_wide_s(mut crt, a.arg(0u64), a.arg(1u64), false))) // _wcslwr_s
+        342u32 => ok_res(ret_i32(ucrt_case_wide_s(mut crt, a.arg(0u64), a.arg(1u64), false))) // _wcslwr_s_l
+        343u32 => ok_res(ret_i32(ucrt_wide_coll(mut crt, a.arg(0u64), a.arg(1u64), true, a.arg(2u64), false))) // _wcsncoll
+        344u32 => ok_res(ret_i32(ucrt_wcsnicmp_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _wcsnicmp_l
+        _ => ok_res(.Unimplemented)
+    }
+}
+
+priv fn dispatch_range_3(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, UcrtIoHost } {
+    match id {
+        345u32 => ok_res(ret_i32(ucrt_wide_coll(mut crt, a.arg(0u64), a.arg(1u64), true, a.arg(2u64), true))) // _wcsnicoll
+        346u32 => ok_res(ret_u64(ucrt_wcsnset(a.arg(0u64), a.u16(1u64), a.arg(2u64)))) // _wcsnset
+        347u32 => ok_res(ret_i32(ucrt_wcsnset_s(mut crt, a.arg(0u64), a.arg(1u64), a.u16(2u64), a.arg(3u64)))) // _wcsnset_s
+        348u32 => ok_res(ret_u64(ucrt_wcsrev(a.arg(0u64)))) // _wcsrev
+        349u32 => ok_res(ret_u64(ucrt_wcsnset(a.arg(0u64), a.u16(1u64), std.u64.MAX))) // _wcsset
+        350u32 => ok_res(ret_i32(ucrt_wcsnset_s(mut crt, a.arg(0u64), a.arg(1u64), a.u16(2u64), std.u64.MAX))) // _wcsset_s
+        351u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)).to_bits()) // _wcstod_l
+        352u32 => xmm_res((ucrt_strtof_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)).to_bits().to_u64()) // _wcstof_l
+        353u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wcstoi64_l
+        354u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wcstoimax_l
+        355u32 => ok_res(ret_u64(ucrt_wcstok(mut state, mut crt, a.arg(0u64), a.arg(1u64), 0u64))) // _wcstok
+        356u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _wcstol_l
+        357u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)).to_bits()) // _wcstold_l
+        358u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wcstoll_l
+        359u32 => ok_res(ret_u64(ucrt_wcstombs_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // _wcstombs_l
+        360u32 => ok_res(ret_i32(ucrt_wcstombs_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64)))) // _wcstombs_s_l
+        361u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, std.u64.MAX))) // _wcstoui64_l
+        362u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, 0xFFFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _wcstoul_l
+        363u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, std.u64.MAX))) // _wcstoull_l
+        364u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, std.u64.MAX))) // _wcstoumax_l
+        365u32 => ok_res(ret_u64(dispatch_wcs_case(mut crt, a.arg(0u64), true))) // _wcsupr
+        366u32 => ok_res(ret_u64(dispatch_wcs_case(mut crt, a.arg(0u64), true))) // _wcsupr_l
+        367u32 => ok_res(ret_i32(ucrt_case_wide_s(mut crt, a.arg(0u64), a.arg(1u64), true))) // _wcsupr_s
+        368u32 => ok_res(ret_i32(ucrt_case_wide_s(mut crt, a.arg(0u64), a.arg(1u64), true))) // _wcsupr_s_l
+        369u32 => ok_res(ret_i32(ucrt_wctomb_l(mut crt, a.arg(0u64), a.u16(1u64), a.arg(2u64)))) // _wctomb_l
+        370u32 => ok_res(ret_i32(ucrt_wctomb_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u16(3u64), a.arg(4u64)))) // _wctomb_s_l
+        371u32 => ok_res(ret_u64(ucrt_wfdopen(mut crt, a.i32(0u64), a.arg(1u64)))) // _wfdopen
+        372u32 => ok_res(ret_u64(ucrt_freopen(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), true))) // _wfreopen
+        373u32 => ok_res(ret_i32(ucrt_freopen_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true))) // _wfreopen_s
+        374u32 => ok_res(ret_u64(ucrt_mktemp(mut crt, a.arg(0u64), true))) // _wmktemp
+        375u32 => ok_res(ret_i32(ucrt_mktemp_s(mut crt, a.arg(0u64), a.arg(1u64), true))) // _wmktemp_s
+        376u32 => { ucrt_wperror(state, mut crt, a.arg(0u64)); ok_res(.Return64(0u64)) } // _wperror
+        377u32 => ok_res(ret_u64(ucrt_popen(mut crt, a.arg(0u64), a.arg(1u64), true))) // _wpopen
+        378u32 => ok_res(ret_i32(ucrt_sopen(state, mut crt, a.arg(0u64), a.i32(1u64), a.i32(2u64), a.i32(3u64), true))) // _wsopen
+        379u32 => ok_res(ret_i32(ucrt_sopen_s(state, mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64), true))) // _wsopen_s
+        380u32 => ok_res(ret_u64(ucrt_tempnam(mut state, mut crt, a.arg(0u64), a.arg(1u64), true))) // _wtempnam
+        381u32 => ok_res(ret_u64(ucrt_tmpnam(mut state, mut crt, a.arg(0u64), true))) // _wtmpnam
+        382u32 => ok_res(ret_i32(ucrt_tmpnam_s(mut state, mut crt, a.arg(0u64), a.arg(1u64), true))) // _wtmpnam_s
+        383u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), 0u64, a.arg(1u64), true)).to_bits()) // _wtof_l
+        384u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wtoi64_l
+        385u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _wtoi_l
+        386u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _wtol
+        387u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // _wtol_l
+        388u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wtoll
+        389u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), 0u64, 10, true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // _wtoll_l
+        390u32 => ok_res(ret_i32(ucrt_utime(state, mut crt, a.arg(0u64), a.arg(1u64), true, false))) // _wutime32
+        391u32 => ok_res(ret_i32(ucrt_utime(state, mut crt, a.arg(0u64), a.arg(1u64), true, true))) // _wutime64
+        392u32 => ok_res(ret_i32(ucrt_abs32(a.i32(0u64)))) // abs
+        393u32 => ok_res(ret_u64(ucrt_bsearch_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64)))) // bsearch_s
+        394u32 => ok_res(ret_u64(ucrt_c16rtomb(mut state, mut crt, a.arg(0u64), a.u16(1u64), a.arg(2u64)))) // c16rtomb
+        395u32 => ok_res(ret_u64(ucrt_c32rtomb(mut state, mut crt, a.arg(0u64), a.u32(1u64), a.arg(2u64)))) // c32rtomb
+        396u32 => ok_res(ret_i32(ucrt_clearerr_s(mut crt, a.arg(0u64)))) // clearerr_s
+        397u32 => ok_res(ucrt_div32(mut crt, a.i32(0u64), a.i32(1u64))) // div
+        398u32 => ok_res(ret_u64(ucrt_fgetws(mut crt, a.arg(0u64), a.i32(1u64), a.arg(2u64)))) // fgetws
+        399u32 => ok_res(ret_i32(ucrt_fputws(state, mut crt, a.arg(0u64), a.arg(1u64)))) // fputws
+        400u32 => ok_res(ret_u64(ucrt_fread_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64)))) // fread_s
+        401u32 => ok_res(ret_u64(ucrt_freopen(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), false))) // freopen
+        402u32 => ok_res(ret_i32(ucrt_freopen_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false))) // freopen_s
+        403u32 => ok_res(ret_i32(dispatch_stdin_fgetc(mut crt))) // getchar
+        404u32 => ok_res(ret_u64(ucrt_gets_s(mut crt, a.arg(0u64), std.u64.MAX))) // gets
+        405u32 => ok_res(ret_u64(ucrt_gets_s(mut crt, a.arg(0u64), a.arg(1u64)))) // gets_s
+        406u32 => ok_res(.Return(io_fgetwc(mut crt, a.arg(0u64)))) // getwc
+        407u32 => ok_res(.Return(dispatch_stdin_fgetwc(mut crt))) // getwchar
+        408u32 => ok_res(ret_u64(ucrt_abs64((a.arg(0u64)).cast_signed()).cast_unsigned())) // imaxabs
+        409u32 => ok_res(ucrt_div64(mut crt, a.arg(0u64), (a.arg(1u64)).cast_signed(), (a.arg(2u64)).cast_signed())) // imaxdiv
+        410u32 => ok_res(ret_i32(ucrt_isblank(a.i32(0u64)))) // isblank
+        411u32 => ok_res(ret_i32(ucrt_iswascii(a.u16(0u64)))) // iswascii
+        412u32 => ok_res(ret_i32(ucrt_iswblank(a.u16(0u64)))) // iswblank
+        413u32 => ok_res(ret_i32(ucrt_iswctype(a.u16(0u64), a.u16(1u64)))) // iswctype
+        414u32 => ok_res(ret_i32(ucrt_abs32(a.i32(0u64)))) // labs
+        415u32 => ok_res(ucrt_div32(mut crt, a.i32(0u64), a.i32(1u64))) // ldiv
+        416u32 => ok_res(ret_u64(ucrt_abs64((a.arg(0u64)).cast_signed()).cast_unsigned())) // llabs
+        417u32 => ok_res(ucrt_div64(mut crt, a.arg(0u64), (a.arg(1u64)).cast_signed(), (a.arg(2u64)).cast_signed())) // lldiv
+        418u32 => ok_res(ret_i32(ucrt_mblen_l(a.arg(0u64), a.arg(1u64), 0u64))) // mblen
+        419u32 => ok_res(ret_u64(ucrt_mbrtowc(mut crt, 0u64, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // mbrlen
+        420u32 => ok_res(ret_u64(ucrt_mbrtoc16(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // mbrtoc16
+        421u32 => ok_res(ret_u64(ucrt_mbrtoc32(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // mbrtoc32
+        422u32 => ok_res(ret_u64(ucrt_mbrtowc(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // mbrtowc
+        423u32 => ok_res(ret_i32(ucrt_mbsinit(a.arg(0u64)))) // mbsinit
+        424u32 => ok_res(ret_u64(ucrt_mbsrtowcs(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // mbsrtowcs
+        425u32 => ok_res(ret_i32(ucrt_mbsrtowcs_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64)))) // mbsrtowcs_s
+        426u32 => ok_res(ret_i32(ucrt_mbtowc_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), 0u64))) // mbtowc
+        427u32 => { ucrt_perror(state, mut crt, a.arg(0u64)); ok_res(.Return64(0u64)) } // perror
+        428u32 => ok_res(.Return(io_fputwc(mut crt, a.u16(0u64), a.arg(1u64)))) // putwc
+        429u32 => ok_res(.Return(dispatch_stdout_fputwc(mut crt, a.u16(0u64)))) // putwchar
+        430u32 => ok_res(ret_i32(ucrt_narrow_coll(mut crt, a.arg(0u64), a.arg(1u64), false, 0u64, false))) // strcoll
+        431u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // strtoimax
+        432u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, false)).to_bits()) // strtold
+        433u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), false, false, std.u64.MAX))) // strtoumax
+        434u32 => ok_res(ret_u64(ucrt_strxfrm(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // strxfrm
+        435u32 => ok_res(ret_u64(ucrt_tmpfile(mut crt))) // tmpfile
+        436u32 => ok_res(ret_i32(ucrt_tmpfile_s(mut crt, a.arg(0u64)))) // tmpfile_s
+        437u32 => ok_res(ret_u64(ucrt_tmpnam(mut state, mut crt, a.arg(0u64), false))) // tmpnam
+        438u32 => ok_res(ret_i32(ucrt_tmpnam_s(mut state, mut crt, a.arg(0u64), a.arg(1u64), false))) // tmpnam_s
+        439u32 => ok_res(ret_u64(ucrt_wcrtomb(mut crt, a.arg(0u64), a.u16(1u64)))) // wcrtomb
+        440u32 => ok_res(ret_i32(ucrt_wcrtomb_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u16(3u64)))) // wcrtomb_s
+        441u32 => ok_res(ret_i32(ucrt_wide_coll(mut crt, a.arg(0u64), a.arg(1u64), false, 0u64, false))) // wcscoll
+        442u32 => ok_res(ret_u64(ucrt_wcscspn(a.arg(0u64), a.arg(1u64)))) // wcscspn
+        443u32 => ok_res(ret_u64(ucrt_wcsrtombs(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64)))) // wcsrtombs
+        444u32 => ok_res(ret_i32(ucrt_wcsrtombs_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64)))) // wcsrtombs_s
+        445u32 => ok_res(ret_u64(ucrt_wcsspn(a.arg(0u64), a.arg(1u64)))) // wcsspn
+        446u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // wcstoimax
+        447u32 => ok_res(ret_u64(ucrt_wcstok(mut state, mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // wcstok
+        448u32 => ok_res(ret_u64(ucrt_wcstok_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // wcstok_s
+        449u32 => ok_res(.Return((ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFFu64) & 0xFFFF_FFFFu64).to_u32())) // wcstol
+        450u32 => xmm_res((ucrt_strtod_l(mut crt, a.arg(0u64), a.arg(1u64), 0u64, true)).to_bits()) // wcstold
+        451u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, true, 0x7FFF_FFFF_FFFF_FFFFu64))) // wcstoll
+        452u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, std.u64.MAX))) // wcstoull
+        453u32 => ok_res(ret_u64(ucrt_parse_int(mut crt, a.arg(0u64), a.arg(1u64), a.i32(2u64), true, false, std.u64.MAX))) // wcstoumax
+        454u32 => ok_res(ret_u64(ucrt_wcsxfrm(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64)))) // wcsxfrm
+        455u32 => ok_res(ret_i32(ucrt_wctomb_l(mut crt, a.arg(0u64), a.u16(1u64), 0u64))) // wctomb
+        456u32 => ok_res(ret_i32(ucrt_wctomb_s_l(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u16(3u64), 0u64))) // wctomb_s
+        457u32 => ok_res(ret_i32(ucrt_wmem_copy_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true))) // wmemcpy_s
+        458u32 => ok_res(ret_i32(ucrt_wmem_copy_s(mut crt, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false))) // wmemmove_s
+        459u32 => ok_res(ret_u64(ucrt_wmemset(a.arg(0u64), a.u16(1u64), a.arg(2u64)))) // wmemset
+        _ => ok_res(.Unimplemented)
+    }
+}
+
+/// Dispatch dense slot `id` (`0..460`) with full Win64 XMM registers and active `UcrtIoHost`.
+pub fn dispatch_by_id_xmm(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    id: u32,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    if id < 115u32 { return .Some(dispatch_range_0(mut state, mut crt, id, a, xmm)) }
+    if id < 230u32 { return .Some(dispatch_range_1(mut state, mut crt, id, a, xmm)) }
+    if id < 345u32 { return .Some(dispatch_range_2(mut state, mut crt, id, a, xmm)) }
+    if id < 460u32 { return .Some(dispatch_range_3(mut state, mut crt, id, a, xmm)) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with full Win64 XMM state.
+pub fn dispatch_va_xmm(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_xmm(mut state, mut crt, id, a, xmm)
+}
+
+/// Dispatch a default-band synthetic VA with full Win64 XMM state.
+pub fn dispatch_token(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    va: u64,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    dispatch_va_xmm(mut state, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va, a, xmm)
+}
+
+/// Dispatch an exact `ucrtbase.dll` symbol name with full Win64 XMM state.
+pub fn dispatch_by_name(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    name: str,
+    a: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> Option<win32_crt.CrtDispatchResult> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_xmm(mut state, mut crt, id, a, xmm)
+}
+
+/// Integer-only `win32-d3d10`-compatible dispatch helper with active `UcrtIoHost`.
+/// Returns `.None` honestly for unknown VAs, XMM-using slots (`export_uses_xmm`),
+/// or non-integer outcomes (such as `.RaiseException` from `div`/`lldiv`).
+pub fn dispatch_va_with_host(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_crt.Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner, UcrtIoHost } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    if export_uses_xmm(id) { return .None }
+    let .Some(res) = dispatch_by_id_xmm(mut state, mut crt, id, a, win32_crt.Win64XmmArgs {}) else { return .None }
+    if res.returns_xmm0 { return .None }
+    match res.outcome {
+        .Return(v) => .Some(v.to_u64())
+        .Return64(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// Integer-only dispatch helper backed by fail-closed `UcrtIoHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: win32_crt.Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtAllocator, win32_crt.CrtStdio, win32_crt.CrtCallbackRunner } {
+    provide { UcrtIoHost.Unavailable } {
+        dispatch_va_with_host(mut state, mut crt, base, stride, va, a)
+    }
+}

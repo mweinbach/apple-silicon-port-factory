@@ -1,0 +1,1234 @@
+/// Unit tests for `win32_ucrt_io` (registration, zero overlap with `win32_crt`,
+/// fail-closed `UcrtIoHost.Unavailable`, and all 10 UCRT I/O/format/string/convert domains).
+namespace win32_ucrt_io
+
+// ---------------------------------------------------------------------------
+// Scratch-memory and string helpers
+// ---------------------------------------------------------------------------
+
+priv fn test_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let rounded = align_up64(len, ps) ?? ps
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, rounded, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, rounded)
+    base
+}
+
+priv fn test_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let rounded = align_up64(len, ps) ?? ps
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
+}
+
+priv fn put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { assert wr_bytes(va, raw.view_of()) }
+    assert wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn get_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    rd_guest_cstr_lossy(va, 4096u64) ?? ""
+}
+
+priv fn put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert wr_bytes(va, raw.view_of())
+}
+
+priv fn get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    rd_guest_wstr_lossy(va, 4096u64) ?? ""
+}
+
+priv fn put_u64s(va: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < vals.len() {
+        assert wr_u64(va + i * 8u64, vals[i])
+        i += 1u64
+    }
+}
+
+priv fn read_err(mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    get_errno(mut crt)
+}
+
+priv fn clear_err(mut crt: win32_crt.CrtState) needs { port_guest_mem.GuestMemSys } {
+    set_errno(mut crt, 0)
+}
+
+// ---------------------------------------------------------------------------
+// In-memory mock `UcrtIoHost` and callback layers
+// ---------------------------------------------------------------------------
+
+priv struct MockFd {
+    data: Vec<u8>
+    pos: u64
+    atime: i64
+    mtime: i64
+    locked: bool
+    osf: u64
+}
+
+priv struct MockStream {
+    data: Vec<u8>
+    pos: u64
+    unget_b: Vec<u8>
+    unget_w: Vec<u16>
+    is_temp: bool
+    is_pipe: bool
+    flushes: u64
+}
+
+priv struct MockHostInner {
+    next_fd: i32
+    next_fp: u64
+    fds: Map<i32, MockFd>
+    streams: Map<u64, MockStream>
+    attrs: Map<str, u32>
+    temp_dir: str
+    pid: u32
+    deny_lower_maxstdio: bool
+    con_out_b: Vec<u8>
+    con_out_w: Vec<u16>
+    con_in_b: Vec<u8>
+    con_in_w: Vec<u16>
+    ctype_cp: u32
+    mbcs_cp: u32
+    decimal: str
+}
+
+priv linear struct MockHost {
+    inner: std.sync.Shared<std.sync.Mutex<MockHostInner>>
+}
+
+priv fn MockHost.new() -> MockHost {
+    let attrs: Map<str, u32> = Map.new()
+    attrs.insert("C:\\Temp", FILE_ATTRIBUTE_DIRECTORY)
+    attrs.insert(".", FILE_ATTRIBUTE_DIRECTORY)
+    MockHost {
+        inner: std.sync.Shared.new_mutex(MockHostInner {
+            next_fd: 3
+            next_fp: 0x0000_0001_8000_0000u64
+            fds: Map.new()
+            streams: Map.new()
+            attrs: move attrs
+            temp_dir: "C:\\Temp\\"
+            pid: 42u32
+            deny_lower_maxstdio: false
+            con_out_b: Vec.new()
+            con_out_w: Vec.new()
+            con_in_b: Vec.new()
+            con_in_w: Vec.new()
+            ctype_cp: 0u32
+            mbcs_cp: 0u32
+            decimal: "."
+        })
+    }
+}
+
+priv fn MockHost.share(h: MockHost) -> MockHost {
+    MockHost { inner: std.sync.Shared.share(h.inner) }
+}
+
+priv fn MockHost.close(move h: MockHost) {
+    let MockHost { inner } = h
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn close_mock_host(move h: MockHost) { h.close() }
+
+priv fn MockHost.set_locale(h: MockHost, ctype_cp: u32, mbcs_cp: u32, dec: str) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        st.ctype_cp = ctype_cp
+        st.mbcs_cp = mbcs_cp
+        st.decimal = dec.clone()
+    }
+}
+
+priv fn MockHost.add_attr(h: MockHost, path: str, attr: u32) {
+    std.sync.Shared.with_mutex(h.inner) { mut st => st.attrs.insert(path.clone(), attr) }
+}
+
+priv fn MockHost.add_stream(h: MockHost, fp: u64, bytes: [u8]) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let data: Vec<u8> = Vec.with_capacity(bytes.len())
+        for b in bytes { data.push(b) }
+        st.streams.insert(fp, MockStream {
+            data: move data, pos: 0u64, unget_b: Vec.new(), unget_w: Vec.new(),
+            is_temp: false, is_pipe: false, flushes: 0u64,
+        })
+    }
+}
+
+priv fn MockHost.stream_bytes(h: MockHost, fp: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        if st.streams.get_view(fp) is .Some(s) { s.data.clone() } else { Vec.new() }
+    }
+}
+
+priv fn MockHost.push_con_in(h: MockHost, bytes: [u8]) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        for b in bytes { st.con_in_b.push(b) }
+    }
+}
+
+priv fn MockHost.push_con_in_w(h: MockHost, units: [u16]) {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        for u in units { st.con_in_w.push(u) }
+    }
+}
+
+priv fn MockHost.take_con_out_b(h: MockHost) -> Vec<u8> {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let out = st.con_out_b.clone()
+        st.con_out_b.clear()
+        out
+    }
+}
+
+priv fn MockHost.take_con_out_w(h: MockHost) -> Vec<u16> {
+    std.sync.Shared.with_mutex(h.inner) { mut st =>
+        let out = st.con_out_w.clone()
+        st.con_out_w.clear()
+        out
+    }
+}
+
+priv layer MockIoHost(move h: MockHost): UcrtIoHost needs { port_guest_mem.GuestMemSys } {
+    defer close_mock_host(move h)
+
+    fn fd_open(path: str, oflag: i32, _sh: i32, _pmode: i32) -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if path.is_empty() { return .Err(win32_crt.ENOENT) }
+            let exists = st.attrs.contains(path)
+            if (oflag & O_CREAT) != 0 && (oflag & O_EXCL) != 0 && exists { return .Err(win32_crt.EEXIST) }
+            if (oflag & O_CREAT) == 0 && !exists { return .Err(win32_crt.ENOENT) }
+            let fd = st.next_fd
+            st.next_fd += 1
+            st.attrs.insert(path.clone(), 0x20u32)
+            st.fds.insert(fd, MockFd { data: Vec.new(), pos: 0u64, atime: 0i64, mtime: 0i64, locked: false, osf: 0u64 })
+            .Ok(fd)
+        }
+    }
+    fn fd_close(fd: i32) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.fds.remove(fd).is_some() { .Ok(()) } else { .Err(win32_crt.EBADF) }
+        }
+    }
+    fn fd_lseek64(fd: i32, offset: i64, origin: i32) -> Result<i64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(f) = st.fds.remove(fd) else { return .Err(win32_crt.EBADF) }
+            let base: i64 = match origin {
+                0 => 0i64
+                1 => f.pos.cast_signed()
+                2 => f.data.len().cast_signed()
+                _ => { st.fds.insert(fd, move f); return .Err(win32_crt.EINVAL) }
+            }
+            let np = base + offset
+            if np < 0i64 { st.fds.insert(fd, move f); return .Err(win32_crt.EINVAL) }
+            f.pos = np.cast_unsigned()
+            st.fds.insert(fd, move f)
+            .Ok(np)
+        }
+    }
+    fn fd_filelength64(fd: i32) -> Result<i64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.fds.get_view(fd) is .Some(f) { .Ok(f.data.len().cast_signed()) } else { .Err(win32_crt.EBADF) }
+        }
+    }
+    fn fd_chsize64(fd: i32, size: i64) -> Result<(), i32> {
+        if size < 0i64 { return .Err(win32_crt.EINVAL) }
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(f) = st.fds.remove(fd) else { return .Err(win32_crt.EBADF) }
+            let target = size.cast_unsigned()
+            if target < f.data.len() { f.data.truncate(target) }
+            else { while f.data.len() < target { f.data.push(0u8) } }
+            st.fds.insert(fd, move f)
+            .Ok(())
+        }
+    }
+    fn fd_futime64(fd: i32, atime: i64, mtime: i64, use_now: bool) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(f) = st.fds.remove(fd) else { return .Err(win32_crt.EBADF) }
+            f.atime = if use_now { 1000i64 } else { atime }
+            f.mtime = if use_now { 1000i64 } else { mtime }
+            st.fds.insert(fd, move f)
+            .Ok(())
+        }
+    }
+    fn fd_locking(fd: i32, mode: i32, _bytes: i32) -> Result<(), i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(f) = st.fds.remove(fd) else { return .Err(win32_crt.EBADF) }
+            if mode == 0 { f.locked = false }
+            else if f.locked { st.fds.insert(fd, move f); return .Err(win32_crt.EACCES) }
+            else { f.locked = true }
+            st.fds.insert(fd, move f)
+            .Ok(())
+        }
+    }
+    fn fd_open_osfhandle(osfhandle: u64, _flags: i32) -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let fd = st.next_fd
+            st.next_fd += 1
+            st.fds.insert(fd, MockFd { data: Vec.new(), pos: 0u64, atime: 0i64, mtime: 0i64, locked: false, osf: osfhandle })
+            .Ok(fd)
+        }
+    }
+    fn fd_pipe(_psize: u32, _textmode: i32) -> Result<(i32, i32), i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let r = st.next_fd
+            let w = r + 1
+            st.next_fd += 2
+            st.fds.insert(r, MockFd { data: Vec.new(), pos: 0u64, atime: 0i64, mtime: 0i64, locked: false, osf: 0u64 })
+            st.fds.insert(w, MockFd { data: Vec.new(), pos: 0u64, atime: 0i64, mtime: 0i64, locked: false, osf: 0u64 })
+            .Ok((r, w))
+        }
+    }
+    fn stream_fdopen(fd: i32, _mode: str) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if !st.fds.contains(fd) { return .Err(win32_crt.EBADF) }
+            let fp = st.next_fp
+            st.next_fp += 64u64
+            st.streams.insert(fp, MockStream {
+                data: Vec.new(), pos: 0u64, unget_b: Vec.new(), unget_w: Vec.new(),
+                is_temp: false, is_pipe: false, flushes: 0u64,
+            })
+            .Ok(fp)
+        }
+    }
+    fn stream_freopen(_path: str, _mode: str, stream_va: u64) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            st.streams.insert(stream_va, MockStream {
+                data: Vec.new(), pos: 0u64, unget_b: Vec.new(), unget_w: Vec.new(),
+                is_temp: false, is_pipe: false, flushes: 0u64,
+            })
+            .Ok(stream_va)
+        }
+    }
+    fn stream_tmpfile() -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let fp = st.next_fp
+            st.next_fp += 64u64
+            st.streams.insert(fp, MockStream {
+                data: Vec.new(), pos: 0u64, unget_b: Vec.new(), unget_w: Vec.new(),
+                is_temp: true, is_pipe: false, flushes: 0u64,
+            })
+            .Ok(fp)
+        }
+    }
+    fn stream_popen(_cmd: str, _mode: str) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_pclose(stream_va: u64) -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.streams.get_view(stream_va) is .Some(s) && s.is_pipe {
+                let _ = st.streams.remove(stream_va)
+                return .Ok(0)
+            }
+            .Err(win32_crt.EBADF)
+        }
+    }
+    fn stream_close(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.streams.remove(stream_va).is_some() { .Handled(0u64) } else { .NotManaged }
+        }
+    }
+    fn stream_flush(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            s.flushes += 1u64
+            st.streams.insert(stream_va, move s)
+            .Handled(0u64)
+        }
+    }
+    fn stream_clearerr(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.streams.contains(stream_va) { .Handled(0u64) } else { .NotManaged }
+        }
+    }
+    fn stream_read(stream_va: u64, buf_va: u64, count: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            let got: u64 = 0u64
+            while got < count {
+                if !s.unget_b.is_empty() {
+                    let b = (try s.unget_b.pop()).ok() ?? 0u8
+                    let _ = wr_u8(buf_va + got, b)
+                    got += 1u64
+                } else if s.pos < s.data.len() {
+                    let _ = wr_u8(buf_va + got, s.data[s.pos])
+                    s.pos += 1u64
+                    got += 1u64
+                } else {
+                    break
+                }
+            }
+            st.streams.insert(stream_va, move s)
+            .Handled(got)
+        }
+    }
+    fn stream_write(stream_va: u64, buf_va: u64, count: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            let i: u64 = 0u64
+            while i < count {
+                let b = rd_u8(buf_va + i) ?? 0u8
+                while s.data.len() < s.pos { s.data.push(0u8) }
+                if s.pos == s.data.len() { s.data.push(b) } else { s.data[s.pos] = b }
+                s.pos += 1u64
+                i += 1u64
+            }
+            st.streams.insert(stream_va, move s)
+            .Handled(count)
+        }
+    }
+    fn stream_getc(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            let out: u64 = if !s.unget_b.is_empty() {
+                ((try s.unget_b.pop()).ok() ?? 0u8).to_u64()
+            } else if s.pos < s.data.len() {
+                let b = s.data[s.pos].to_u64()
+                s.pos += 1u64
+                b
+            } else {
+                0xFFFF_FFFFu64
+            }
+            st.streams.insert(stream_va, move s)
+            .Handled(out)
+        }
+    }
+    fn stream_putc(stream_va: u64, ch: u8) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            while s.data.len() < s.pos { s.data.push(0u8) }
+            if s.pos == s.data.len() { s.data.push(ch) } else { s.data[s.pos] = ch }
+            s.pos += 1u64
+            st.streams.insert(stream_va, move s)
+            .Handled(ch.to_u64())
+        }
+    }
+    fn stream_ungetc(stream_va: u64, ch: u8) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            s.unget_b.push(ch)
+            st.streams.insert(stream_va, move s)
+            .Handled(ch.to_u64())
+        }
+    }
+    fn stream_getwc(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            let out: u64 = if !s.unget_w.is_empty() {
+                ((try s.unget_w.pop()).ok() ?? 0u16).to_u64()
+            } else if s.pos < s.data.len() {
+                let b = s.data[s.pos].to_u64()
+                s.pos += 1u64
+                b
+            } else {
+                0xFFFFu64
+            }
+            st.streams.insert(stream_va, move s)
+            .Handled(out)
+        }
+    }
+    fn stream_putwc(stream_va: u64, wc: u16) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            s.data.push((wc & 0xFFu16).to_u8())
+            s.pos = s.data.len()
+            st.streams.insert(stream_va, move s)
+            .Handled(wc.to_u64())
+        }
+    }
+    fn stream_ungetwc(stream_va: u64, wc: u16) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            s.unget_w.push(wc)
+            st.streams.insert(stream_va, move s)
+            .Handled(wc.to_u64())
+        }
+    }
+    fn stream_seek64(stream_va: u64, offset: i64, origin: i32) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let .Some(s) = st.streams.remove(stream_va) else { return .NotManaged }
+            let base: i64 = match origin {
+                0 => 0i64
+                1 => s.pos.cast_signed()
+                2 => s.data.len().cast_signed()
+                _ => { st.streams.insert(stream_va, move s); return .Error(win32_crt.EINVAL) }
+            }
+            let np = base + offset
+            if np < 0i64 { st.streams.insert(stream_va, move s); return .Error(win32_crt.EINVAL) }
+            s.pos = np.cast_unsigned()
+            s.unget_b.clear()
+            s.unget_w.clear()
+            st.streams.insert(stream_va, move s)
+            .Handled(0u64)
+        }
+    }
+    fn stream_tell64(stream_va: u64) -> HostStreamRes {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.streams.get_view(stream_va) is .Some(s) { .Handled(s.pos) } else { .NotManaged }
+        }
+    }
+    fn stream_close_all(temp_only: bool) -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            let keys = st.streams.keys_view()
+            let to_rm: Vec<u64> = Vec.new()
+            for k in keys {
+                if !temp_only { to_rm.push(k) }
+                else if st.streams.get_view(k) is .Some(s) && s.is_temp { to_rm.push(k) }
+            }
+            for k in to_rm { let _ = st.streams.remove(k) }
+            .Ok(to_rm.len().to_i32())
+        }
+    }
+    fn stream_flush_all() -> Result<i32, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st => .Ok(st.streams.len().to_i32()) }
+    }
+    fn can_lower_maxstdio(_new_limit: i32) -> bool {
+        std.sync.Shared.with_mutex(h.inner) { mut st => !st.deny_lower_maxstdio }
+    }
+    fn get_file_attributes(path: str) -> AttrResult {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.attrs.lookup(path) is .Some(a) { return .Found(a) }
+            .FileNotFound
+        }
+    }
+    fn temp_dir() -> Result<str, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st => .Ok(st.temp_dir.clone()) }
+    }
+    fn process_id() -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut st => st.pid }
+    }
+    fn console_write_bytes(bytes: [u8]) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            for b in bytes { st.con_out_b.push(b) }
+            .Ok(bytes.len())
+        }
+    }
+    fn console_write_wide(units: [u16]) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            for u in units { st.con_out_w.push(u) }
+            .Ok(units.len())
+        }
+    }
+    fn console_read_byte(_line_mode: bool) -> Result<Option<u8>, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.con_in_b.is_empty() { return .Ok(.None) }
+            .Ok((try st.con_in_b.remove_copy(0u64)).ok())
+        }
+    }
+    fn console_read_wide(_line_mode: bool) -> Result<Option<u16>, i32> {
+        std.sync.Shared.with_mutex(h.inner) { mut st =>
+            if st.con_in_w.is_empty() { return .Ok(.None) }
+            .Ok((try st.con_in_w.remove_copy(0u64)).ok())
+        }
+    }
+    fn ctype_codepage(_loc: u64) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut st => st.ctype_cp }
+    }
+    fn mbcs_codepage(_loc: u64) -> u32 {
+        std.sync.Shared.with_mutex(h.inner) { mut st => st.mbcs_cp }
+    }
+    fn numeric_decimal(_loc: u64) -> str {
+        std.sync.Shared.with_mutex(h.inner) { mut st => st.decimal.clone() }
+    }
+}
+
+priv layer I32CmpCallbacks: win32_crt.CrtCallbackRunner needs { port_guest_mem.GuestMemSys } {
+    fn call_void(_fn_va: u64) fails { win32_crt.CrtCallbackError } {}
+    fn call_ret_i32(_fn_va: u64) -> i32 fails { win32_crt.CrtCallbackError } { 0 }
+    fn call_cmp_i32(_fn_va: u64, a: u64, b: u64) -> i32 fails { win32_crt.CrtCallbackError } {
+        let va = (rd_u32(a) ?? 0u32).cast_signed()
+        let vb = (rd_u32(b) ?? 0u32).cast_signed()
+        if va < vb { -1 } else if va > vb { 1 } else { 0 }
+    }
+}
+
+priv layer I32CtxGuestDispatch: x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(_target: u64, ctx: u64, a: u64, b: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        let va = (rd_u32(a) ?? 0u32).cast_signed()
+        let vb = (rd_u32(b) ?? 0u32).cast_signed()
+        let ord: i32 = if va < vb { -1 } else if va > vb { 1 } else { 0 }
+        let res = if ctx == 2u64 { 0 - ord } else { ord }
+        res.cast_unsigned().to_u64()
+    }
+    fn is_executable_guest(addr: u64) -> bool { addr != 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration, zero overlap with `win32_crt`, and state lifecycle
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io registration zero overlap with win32_crt and state lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+            assert EXPORT_COUNT == 460u64
+            assert DATA_EXPORT_COUNT == 2u64
+            assert TOTAL_EXPORT_COUNT == 462u64
+            assert DISPATCH_END == DISPATCH_BASE + 460u64 * 16u64
+
+            let st = UcrtIoState.new()?
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+
+            assert !st.is_destroyed()
+            assert st.wctype_va() != 0u64
+            assert st.mbcasemap_va() != 0u64
+            assert st.is_wctype_sealed()
+
+            let reg = win32_abi_core.DllRegistry.new()
+            assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+            assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+            assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err()
+            assert reg.builtin_count() == 0u64
+
+            // Register all `win32_crt` exports first (including `_fmode` data export).
+            let _ = win32_crt.register_exports_table(mut reg, 0xFFFF_5543_0000_0000u64, 16u64)
+            let crt_data = win32_crt.crt_data_exports(crt)
+            for de in crt_data {
+                reg.register_export(de.dll, .Name(de.name.clone()), .DataPtr(de.va))
+            }
+            let before = reg.builtin_count()
+
+            // Verify zero overlap for every single function and data symbol.
+            for i in 0u64..EXPORT_COUNT {
+                let nm = EXPORT_NAMES[i]
+                assert (try reg.resolve_name(UCRTBASE_DLL, nm)).is_err()
+            }
+            for i in 0u64..DATA_EXPORT_COUNT {
+                assert (try reg.resolve_name(UCRTBASE_DLL, DATA_EXPORT_NAMES[i])).is_err()
+            }
+
+            let added = register_all_exports(mut reg, st)
+            assert added == 462u64
+            assert reg.builtin_count() == before + 462u64
+
+            let xmm_in_cnt: u64 = 0u64
+            let xmm_out_cnt: u64 = 0u64
+            for i in 0u64..EXPORT_COUNT {
+                let id = i.to_u32()
+                let .Some(nm) = export_name_by_id(id) else { assert false; break }
+                assert export_id_by_name(nm) == .Some(id)
+                let .Some(tok) = export_token(id) else { assert false; break }
+                assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+                assert is_dispatch_va(tok)
+                assert reg.resolve_name(UCRTBASE_DLL, nm)? == .FnPtr(tok)
+                if export_takes_xmm(id) { xmm_in_cnt += 1u64 }
+                if export_returns_xmm0(id) { xmm_out_cnt += 1u64 }
+            }
+            assert xmm_in_cnt == 6u64
+            assert xmm_out_cnt == 10u64
+            assert export_name_by_id(460u32).is_none()
+            assert export_id_by_name("malloc").is_none()
+            assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+            assert !is_dispatch_va(DISPATCH_END)
+
+            // Data exports and api-ms-win-crt-* redirection.
+            assert reg.resolve_name(UCRTBASE_DLL, "_mbcasemap")? == .DataPtr(st.mbcasemap_va())
+            assert reg.resolve_name(UCRTBASE_DLL, "_wctype")? == .DataPtr(st.wctype_va())
+            let .Some(ecvt_id) = export_id_by_name("_ecvt") else { assert false; return }
+            assert reg.resolve_name("api-ms-win-crt-convert-l1-1-0.dll", "_ecvt")? == .FnPtr(DISPATCH_BASE + ecvt_id.to_u64() * 16u64)
+
+            // Integer-only `dispatch_va` rejects XMM slots honestly.
+            assert dispatch_va(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE + ecvt_id.to_u64() * 16u64, win32_crt.Win64Args {}).is_none()
+
+            // Idempotent destroy.
+            assert data_exports(st).len() == 2u64
+            st.destroy()
+            assert st.is_destroyed()
+            assert st.wctype_va() == 0u64
+            assert st.mbcasemap_va() == 0u64
+            assert data_exports(st).is_empty()
+            st.destroy()
+            assert st.is_destroyed()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed `UcrtIoHost.Unavailable` & sentinel stdio fallback
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io unavailable host fails closed and sentinel stdio works" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable, UcrtIoHost.Unavailable } {
+        let stdio = win32_crt.CrtStdioBuffer.new()
+        let stdio_ref = stdio.share()
+        defer stdio.close()
+        provide { win32_crt.CrtStdio.Memory(move stdio_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+            put_cstr(mem, "C:\\foo.txt")
+
+            assert ucrt_sopen(st, mut crt, mem, O_RDONLY, SH_DENYNO, 0, false) == -1
+            assert read_err(mut crt) == win32_crt.ENOSYS
+            assert ucrt_tmpfile(mut crt) == 0u64
+            assert read_err(mut crt) == win32_crt.ENOSYS
+            assert ucrt_rmtmp(mut crt) == -1
+            assert read_err(mut crt) == win32_crt.ENOSYS
+            assert ucrt_getche(mut st, mut crt) == EOF
+            assert read_err(mut crt) == win32_crt.ENOSYS
+            assert io_fgetc(mut crt, 0xDEAD_BEEFu64) == EOF
+            assert read_err(mut crt) == win32_crt.EBADF
+
+            // Sentinel stdout/stderr continue working.
+            put_cstr(mem + 64u64, r"hi %2$s %1$d")
+            put_cstr(mem + 128u64, "ucrt")
+            put_u64s(mem + 256u64, [7u64, mem + 128u64])
+            let out_fp = win32_crt.crt_acrt_iob_func(mut crt, win32_crt.STREAM_STDOUT)
+            assert ucrt_vfprintf_mode(st, mut crt, 0u64, out_fp, mem + 64u64, 0u64, mem + 256u64, false, true, false) == 9
+            assert stdio.stdout_str() == "hi ucrt 7"
+
+            set_errno(mut crt, win32_crt.ENOENT)
+            put_cstr(mem + 320u64, "open")
+            ucrt_perror(st, mut crt, mem + 320u64)
+            assert stdio.stderr_str().starts_with("open: ")
+        }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `<uchar.h>` (`mbrtoc16`, `c16rtomb`, `mbrtoc32`, `c32rtomb`)
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io uchar utf8 utf16 utf32 conversions and unaligned state" {
+    provide { port_guest_mem.GuestMemSys } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let st = UcrtIoState.new()?
+        defer st.destroy()
+        let mem = test_alloc(4096u64)
+        defer test_free(mem, 4096u64)
+
+        // U+1F600 = F0 9F 98 80 -> D83D DE00
+        let src = mem
+        let _ = wr_bytes(src, [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x00u8])
+        let ps16 = mem + 33u64 // intentionally unaligned
+        let out16 = mem + 65u64
+        assert ucrt_mbrtoc16(mut st, mut crt, out16, src, 2u64, ps16) == std.u64.wrapping_sub(0u64, 2u64)
+        assert ucrt_mbrtoc16(mut st, mut crt, out16, src + 2u64, 2u64, ps16) == 2u64
+        assert rd_u16(out16) == .Some(0xD83Du16)
+        assert ucrt_mbrtoc16(mut st, mut crt, out16, src + 4u64, 1u64, ps16) == std.u64.wrapping_sub(0u64, 3u64)
+        assert rd_u16(out16) == .Some(0xDE00u16)
+        assert ucrt_mbrtoc16(mut st, mut crt, out16, src + 4u64, 1u64, ps16) == 0u64
+        assert rd_u16(out16) == .Some(0u16)
+
+        // `c16rtomb` round-trip with surrogate pair.
+        let dst = mem + 128u64
+        let ps_w = mem + 161u64
+        assert ucrt_c16rtomb(mut st, mut crt, dst, 0xD83Du16, ps_w) == 0u64
+        assert ucrt_c16rtomb(mut st, mut crt, dst, 0xDE00u16, ps_w) == 4u64
+        assert rd_u8(dst) == .Some(0xF0u8) && rd_u8(dst + 3u64) == .Some(0x80u8)
+
+        // `mbrtoc32` & `c32rtomb` with implicit null `ps`, plus malformed UTF-8.
+        let out32 = mem + 193u64
+        assert ucrt_mbrtoc32(mut st, mut crt, out32, src, 4u64, 0u64) == 4u64
+        assert rd_u32(out32) == .Some(0x1F600u32)
+        assert ucrt_c32rtomb(mut st, mut crt, dst + 16u64, 0x1F600u32, 0u64) == 4u64
+        assert rd_u8(dst + 16u64) == .Some(0xF0u8)
+        let _ = wr_u8(src + 10u64, 0xFFu8)
+        clear_err(mut crt)
+        assert ucrt_mbrtoc32(mut st, mut crt, out32, src + 10u64, 1u64, 0u64) == std.u64.MAX
+        assert read_err(mut crt) == win32_crt.EILSEQ
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `cvt` (`_atoldbl`, `_ecvt`, `_fcvt`, `_gcvt`, XMM0/XMM2 dispatch)
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io cvt atoldbl ecvt fcvt gcvt and xmm dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            // `_atoldbl`
+            let ld = mem
+            put_cstr(mem + 32u64, "1.5")
+            assert ucrt_atoldbl(mut crt, ld, mem + 32u64) == 0
+            assert rd_u64(ld) == .Some(0xC000_0000_0000_0000u64)
+            assert rd_u16(ld + 8u64) == .Some(0x3FFFu16)
+            put_cstr(mem + 32u64, "1e5000")
+            assert ucrt_atoldbl(mut crt, ld, mem + 32u64) == CRT_OVERFLOW
+            put_cstr(mem + 32u64, "1e-5000")
+            assert ucrt_atoldbl(mut crt, ld, mem + 32u64) == CRT_UNDERFLOW
+            put_cstr(mem + 32u64, "0.0")
+            assert ucrt_atoldbl(mut crt, ld, mem + 32u64) == 0
+            assert rd_u64(ld) == .Some(0u64) && rd_u16(ld + 8u64) == .Some(0u16)
+
+            // `_ecvt` via `dispatch_by_name` (`XMM0`, `rdx=count`, `r8=point`, `r9=sign`).
+            let pt = mem + 64u64
+            let sg = mem + 68u64
+            let .Some(r_e) = dispatch_by_name(
+                mut st, mut crt, "_ecvt",
+                win32_crt.Win64Args.from_regs(0u64, 1u64, pt, sg, 0u64),
+                win32_crt.Win64XmmArgs.new((2.5f64).to_bits(), 0u64, 0u64, 0u64),
+            ) else { assert false; return }
+            let .Some(ep) = r_e.outcome.to_rax() else { assert false; return }
+            assert get_cstr(ep) == "3"
+            assert rd_u32(pt) == .Some(1u32) && rd_u32(sg) == .Some(0u32)
+
+            // `_fcvt_s` via `dispatch_by_name` (`rcx=buf`, `rdx=size`, `XMM2`, `r9=count`, stack `point`, `sign`).
+            let buf = mem + 128u64
+            let stk = mem + 256u64
+            put_u64s(stk, [pt, sg])
+            let .Some(r_fs) = dispatch_by_name(
+                mut st, mut crt, "_fcvt_s",
+                win32_crt.Win64Args.from_regs(buf, 16u64, 0u64, 2u64, stk),
+                win32_crt.Win64XmmArgs.new(0u64, 0u64, (-0.125f64).to_bits(), 0u64),
+            ) else { assert false; return }
+            assert r_fs.outcome.to_rax() == .Some(0u64)
+            assert get_cstr(buf) == "13"
+            assert rd_u32(pt) == .Some(0u32) && rd_u32(sg) == .Some(1u32)
+
+            // `_gcvt_s` & `ERANGE`.
+            assert ucrt_gcvt_s(mut crt, buf, 16u64, 12.5f64, 4) == 0
+            assert get_cstr(buf) == "12.5"
+            assert ucrt_ecvt_s(mut crt, buf, 2u64, 12.5f64, 4, pt, sg) == win32_crt.ERANGE
+        }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `convert` (int, float XMM0, xtoa, mb, search, div, bitops)
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io convert integers floats xtoa mb search div and bitops" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, I32CmpCallbacks, I32CtxGuestDispatch } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            // Full-width digits in `wcstol`.
+            put_wstr(mem, "１２３x")
+            let endp = mem + 32u64
+            let .Some(rw) = dispatch_by_name(mut st, mut crt, "wcstol", win32_crt.Win64Args.from_regs(mem, endp, 10u64, 0u64, 0u64), win32_crt.Win64XmmArgs {}) else { assert false; return }
+            assert rw.outcome.to_rax() == .Some(123u64)
+            assert rd_u64(endp) == .Some(mem + 6u64)
+
+            // `strtold` / `_strtof_l` XMM0 return.
+            mh.set_locale(0u32, 0u32, ",")
+            put_cstr(mem + 64u64, "3,25")
+            let .Some(rd_res) = dispatch_by_name(mut st, mut crt, "_strtod_l", win32_crt.Win64Args.from_regs(mem + 64u64, 0u64, 1u64, 0u64, 0u64), win32_crt.Win64XmmArgs {}) else { assert false; return }
+            assert rd_res.returns_xmm0 && rd_res.xmm0 == (3.25f64).to_bits()
+            put_cstr(mem + 64u64, "0x1p-2")
+            let .Some(rf_res) = dispatch_by_name(mut st, mut crt, "_strtof_l", win32_crt.Win64Args.from_regs(mem + 64u64, 0u64, 0u64, 0u64, 0u64), win32_crt.Win64XmmArgs {}) else { assert false; return }
+            assert rf_res.returns_xmm0 && rf_res.xmm0 == (0.25f32).to_bits().to_u64()
+            mh.set_locale(0u32, 0u32, ".")
+
+            // `_atodbl` preserves errno on overflow.
+            set_errno(mut crt, win32_crt.ENOENT)
+            put_cstr(mem + 64u64, "1e999")
+            assert ucrt_atodbl_l(mut crt, mem + 96u64, mem + 64u64, 0u64) == CRT_OVERFLOW
+            assert read_err(mut crt) == win32_crt.ENOENT
+
+            // `_itoa_s` & `_i64tow_s`.
+            let buf = mem + 128u64
+            assert ucrt_xtoa_s(mut crt, 255u64, buf, 8u64, 16, false, false, false) == 0
+            assert get_cstr(buf) == "ff"
+            assert ucrt_xtoa_s(mut crt, (-42i64).cast_unsigned(), buf, 8u64, 10, true, true, true) == 0
+            assert get_wstr(buf) == "-42"
+            assert ucrt_xtoa_s(mut crt, 12345u64, buf, 3u64, 10, true, false, false) == win32_crt.ERANGE
+
+            // Multibyte `mbsrtowcs_s` / `wcsrtombs_s` in UTF-8.
+            mh.set_locale(65001u32, 0u32, ".")
+            put_cstr(mem + 192u64, "Aé")
+            let src_pp = mem + 208u64
+            let _ = wr_u64(src_pp, mem + 192u64)
+            let wdst = mem + 224u64
+            let ret_n = mem + 256u64
+            let ps = mem + 264u64
+            let _ = wr_u32(ps, 0u32)
+            assert ucrt_mbsrtowcs_s(mut crt, ret_n, wdst, 8u64, src_pp, 8u64, ps) == 0
+            assert rd_u64(ret_n) == .Some(3u64) && rd_u64(src_pp) == .Some(0u64)
+            assert get_wstr(wdst) == "Aé"
+            assert ucrt_mbsinit(ps) != 0
+
+            // `_lfind`, `_lsearch`, `bsearch_s` (descending with `ctx = 2`).
+            let arr = mem + 320u64
+            let _ = wr_u32(arr, 10u32); let _ = wr_u32(arr + 4u64, 20u32); let _ = wr_u32(arr + 8u64, 30u32)
+            let cnt = mem + 360u64
+            let _ = wr_u32(cnt, 3u32)
+            let key = mem + 368u64
+            let _ = wr_u32(key, 20u32)
+            assert ucrt_linear_search(mut crt, key, arr, cnt, 4u64, 0x1000u64, false, 0u64, false) == arr + 4u64
+            let _ = wr_u32(key, 40u32)
+            assert ucrt_linear_search(mut crt, key, arr, cnt, 4u64, 0x1000u64, false, 0u64, true) == arr + 12u64
+            assert rd_u32(cnt) == .Some(4u32) && rd_u32(arr + 12u64) == .Some(40u32)
+            let darr = mem + 384u64
+            let _ = wr_u32(darr, 30u32); let _ = wr_u32(darr + 4u64, 20u32); let _ = wr_u32(darr + 8u64, 10u32)
+            let _ = wr_u32(key, 10u32)
+            assert ucrt_bsearch_s(mut crt, key, darr, 3u64, 4u64, 0x1000u64, 2u64) == darr + 8u64
+
+            // `div`, `lldiv` (and div-by-zero `.RaiseException`).
+            assert ucrt_div32(mut crt, 17, 5) == .Return64(3u64 | (2u64 << 32u64))
+            assert ucrt_div32(mut crt, 1, 0) is .RaiseException(_)
+            let lld = mem + 416u64
+            assert ucrt_div64(mut crt, lld, -17i64, 5i64) == .Return64(lld)
+            assert rd_u64(lld) == .Some((-3i64).cast_unsigned()) && rd_u64(lld + 8u64) == .Some((-2i64).cast_unsigned())
+
+            // Bit ops.
+            assert ucrt_rotl32(0x8000_0001u32, 1) == 0x0000_0003u32
+            assert ucrt_rotr64(1u64, 1) == (1u64 << 63u64)
+            assert ucrt_bswap16(0x1234u16) == 0x3412u16
+            assert ucrt_bswap32(0x1234_5678u32) == 0x7856_3412u32
+            assert ucrt_bswap64(0x0102_0304_0506_0708u64) == 0x0807_0605_0403_0201u64
+        }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `string` & `mbcs` (CP932 DBCS + half-width katakana)
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io string and mbcs cp932 routines" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            // `_wctype` / `__pwctype_func` / ctype helpers.
+            assert ucrt_pwctype_func(st) == st.wctype_va() + 2u64
+            assert rd_u16(st.wctype_va()) == .Some(0u16)
+            assert ucrt_isblank(0x09) == 1 && ucrt_isblank(0x20) == 1 && ucrt_isblank(0x41) == 0
+            assert ucrt_u_tolower(65) == 97 && ucrt_u_toupper(97) == 65
+            assert ucrt_tolower_l(65, 0u64) == 97 && ucrt_tolower_l(97, 0u64) == 97
+
+            // `_strlwr_s`, `_strrev`, `_strnset_s`, `_swab`, `wmemcpy_s`, `wmemset`, `_memccpy`, `wcstok`.
+            let s = mem
+            put_cstr(s, "AbCd")
+            assert ucrt_case_narrow_s(mut crt, s, 8u64, false) == 0 && get_cstr(s) == "abcd"
+            assert ucrt_strrev(s) == s && get_cstr(s) == "dcba"
+            assert ucrt_strnset_s(mut crt, s, 8u64, 0x78, 2u64) == 0 && get_cstr(s) == "xxba"
+            let sw = mem + 32u64
+            ucrt_swab(s, sw, 4)
+            let _ = wr_u8(sw + 4u64, 0u8)
+            assert get_cstr(sw) == "xxab"
+
+            let ws = mem + 64u64
+            let _ = ucrt_wmemset(ws, 0x41u16, 3u64)
+            let _ = wr_u16(ws + 6u64, 0u16)
+            assert get_wstr(ws) == "AAA"
+            let ws2 = mem + 96u64
+            assert ucrt_wmem_copy_s(mut crt, ws2, 4u64, ws, 4u64, true) == 0
+            assert get_wstr(ws2) == "AAA"
+
+            put_wstr(ws, "a,b,,c")
+            let wd = mem + 128u64
+            put_wstr(wd, ",")
+            let wctx = mem + 144u64
+            let _ = wr_u64(wctx, 0u64)
+            assert get_wstr(ucrt_wcstok_s(mut crt, ws, wd, wctx)) == "a"
+            assert get_wstr(ucrt_wcstok_s(mut crt, 0u64, wd, wctx)) == "b"
+            assert get_wstr(ucrt_wcstok_s(mut crt, 0u64, wd, wctx)) == "c"
+            assert ucrt_wcstok_s(mut crt, 0u64, wd, wctx) == 0u64
+
+            // `_mbcasemap` and CP932 classifiers + DBCS strings.
+            assert ucrt_p_mbcasemap(st) == st.mbcasemap_va()
+            assert rd_u8(st.mbcasemap_va() + 65u64) == .Some('a')
+            mh.set_locale(0u32, 932u32, ".")
+            assert ucrt_ismbb_class(0xA1u32, 0u64, 0u16, K_PUNCT) == 1
+            assert ucrt_ismbb_class(0xB1u32, 0u64, 0u16, K_TEXT) == 1
+            assert ucrt_ismbb_class(0xB1u32, 0u64, 0u16, K_PUNCT) == 0
+            assert ucrt_ismbcblank_l(9u32, 0u64) == 1 && ucrt_ismbcblank_l(0x8140u32, 0u64) == 0
+
+            // CP932: 0x82 0xA0 (2B), 'A' (1B), 0x82 0xA2 (2B), NUL
+            let mb = mem + 256u64
+            let _ = wr_bytes(mb, [0x82u8, 0xA0u8, 'A', 0x82u8, 0xA2u8, 0u8])
+            assert ucrt_mbsnlen_l(mb, std.u64.MAX, 0u64) == 3u64
+            assert ucrt_mbsninc_l(mb, 2u64, 0u64) == mb + 3u64
+            assert ucrt_mbsdec_l(mut crt, mb, mb + 2u64, 0u64) == mb
+            let _ = ucrt_mbsrev_l(mut crt, mb, 0u64)
+            assert rd_u8(mb) == .Some(0x82u8) && rd_u8(mb + 1u64) == .Some(0xA2u8) && rd_u8(mb + 2u64) == .Some('A')
+
+            // `_mbsdup` and `_o_mbsnbcmp_l` via dispatch.
+            let .Some(dres) = dispatch_by_name(mut st, mut crt, "_mbsdup", win32_crt.Win64Args.from_regs(mb, 0u64, 0u64, 0u64, 0u64), win32_crt.Win64XmmArgs {}) else { assert false; return }
+            let .Some(dup) = dres.outcome.to_rax() else { assert false; return }
+            assert dup != 0u64
+            let .Some(cres) = dispatch_by_name(mut st, mut crt, "_o_mbsnbcmp_l", win32_crt.Win64Args.from_regs(mb, dup, 5u64, 0u64, 0u64), win32_crt.Win64XmmArgs {}) else { assert false; return }
+            assert cres.outcome.to_rax() == .Some(0u64)
+            win32_crt.crt_free(dup)
+        }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `stdio`, `printf`, `scanf`, `conio`, and `temp`
+// ---------------------------------------------------------------------------
+
+test "win32_ucrt_io stdio fd and managed stream operations" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            // Reject high `pmode` / `umask` bits.
+            let pfh = mem
+            put_cstr(mem + 16u64, "C:\\Temp\\a.bin")
+            assert ucrt_sopen_s(st, mut crt, pfh, mem + 16u64, O_RDWR | O_CREAT, SH_DENYNO, 0x1_0180, false) == win32_crt.EINVAL
+            assert ucrt_umask_s(mut st, mut crt, 0x1_0000, mem + 4u64) == win32_crt.EINVAL
+            assert ucrt_umask_s(mut st, mut crt, 0x80, mem + 4u64) == 0 && ucrt_umask(mut st, 0) == 0x80
+
+            // Valid `_sopen_s`, `_chsize_s`, `_filelength`, `_tell`, `_futime64`, `_locking`, `_pipe`.
+            assert ucrt_sopen_s(st, mut crt, pfh, mem + 16u64, O_RDWR | O_CREAT, SH_DENYNO, 0x180, false) == 0
+            let fd = (rd_u32(pfh) ?? 0u32).cast_signed()
+            assert ucrt_chsize_s(mut crt, fd, 12i64) == 0
+            assert ucrt_filelength(mut crt, fd) == 12
+            assert ucrt_tell(mut crt, fd) == 0
+            assert ucrt_futime(mut crt, fd, 0u64, true) == 0
+            assert ucrt_locking(mut crt, fd, 1, 4) == 0
+            assert ucrt_locking(mut crt, fd, 1, 4) == -1
+            assert ucrt_locking(mut crt, fd, 0, 4) == 0
+            assert ucrt_pipe(mut crt, mem + 64u64, 1024u32, O_BINARY) == 0
+
+            // `_getmaxstdio` / `_setmaxstdio`.
+            assert ucrt_getmaxstdio(st) == DEFAULT_MAX_STREAMS
+            assert ucrt_setmaxstdio(mut st, mut crt, 1024) == 1024
+            assert ucrt_setmaxstdio(mut st, mut crt, 2) == -1
+
+            // Managed `tmpfile_s`, `_putw`/`_getw`, `fread_s`, `_fseek_nolock`, `_rmtmp`.
+            let pfp = mem + 80u64
+            assert ucrt_tmpfile_s(mut crt, pfp) == 0
+            let fp = rd_u64(pfp) ?? 0u64
+            assert fp != 0u64
+            assert ucrt_putw(st, mut crt, 0x0403_0201, fp) == 0x0403_0201
+            assert ucrt_fseek64_nolock(mut crt, fp, 0i64, 0) == 0
+            assert ucrt_getw(st, mut crt, fp) == 0x0403_0201
+            assert ucrt_fseek64_nolock(mut crt, fp, 0i64, 0) == 0
+            let rbuf = mem + 128u64
+            assert ucrt_fread_s(mut crt, rbuf, 2u64, 1u64, 4u64, fp) == 0u64
+            assert read_err(mut crt) == win32_crt.ERANGE
+            assert ucrt_fseek64_nolock(mut crt, fp, 0i64, 0) == 0
+            assert ucrt_fread_s(mut crt, rbuf, 8u64, 1u64, 4u64, fp) == 4u64
+            assert ucrt_flushall(mut crt) >= 1
+            assert ucrt_rmtmp(mut crt) == 1
+        }
+        }
+    }
+}
+
+test "win32_ucrt_io printf positional secure floats and console" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            let buf = mem
+            let fmt = mem + 256u64
+            let sarg = mem + 384u64
+            let va = mem + 512u64
+
+            // Positional `%2$s=%1$d` and reuse `%1$d`.
+            put_cstr(fmt, r"%2$s=%1$d (%1$d)")
+            put_cstr(sarg, "k")
+            put_u64s(va, [42u64, sarg])
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == 9
+            assert get_cstr(buf) == "k=42 (42)"
+
+            // Truncation policy (`-2` vs `STANDARD_SNPRINTF_BEHAVIOR` vs `LEGACY_VSPRINTF_NULL_TERM`).
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 4u64, fmt, 0u64, va, false) == -2
+            assert get_cstr(buf) == "k=4"
+            assert ucrt_vsprintf_p(st, mut crt, PRINTF_STANDARD_SNPRINTF_BEHAVIOR, buf, 4u64, fmt, 0u64, va, false) == 9
+            assert get_cstr(buf) == "k=4"
+
+            // Gap & type mismatch rejection.
+            put_cstr(fmt, r"%2$d")
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == -1
+            put_cstr(fmt, r"%1$d %1$s")
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == -1
+
+            // `%n` gating.
+            let nout = mem + 640u64
+            put_cstr(fmt, "abc%n")
+            put_u64s(va, [nout])
+            assert ucrt_get_printf_count_output(st) == 0
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == -1
+            assert ucrt_set_printf_count_output(mut st, 1) == 0
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == 3
+            assert rd_u32(nout) == .Some(3u32)
+
+            // Rounding (half-away vs ties-to-even) & hex float.
+            put_cstr(fmt, "%.0f %.1a")
+            put_u64s(va, [(2.5f64).to_bits(), (1.5f64).to_bits()])
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == 10
+            assert get_cstr(buf) == "3 0x1.8p+0"
+            assert ucrt_vsprintf_p(st, mut crt, PRINTF_STANDARD_ROUNDING, buf, 64u64, fmt, 0u64, va, false) == 10
+            assert get_cstr(buf) == "2 0x1.8p+0"
+
+            // Console printf & secure rejection of `%q`.
+            put_cstr(fmt, "hi %d")
+            put_u64s(va, [9u64])
+            assert ucrt_vcprintf_mode(st, mut crt, 0u64, fmt, 0u64, va, false, false, true) == 4
+            assert std.text.from_utf8_lossy(mh.take_con_out_b().view_of()) == "hi 9"
+            put_cstr(fmt, "%q")
+            assert ucrt_vcprintf_mode(st, mut crt, 0u64, fmt, 0u64, va, false, false, true) == -1
+
+            // Wide `vswprintf_p`, `LEGACY_MSVCRT_COMPAT` nonfinite, `LEGACY_THREE_DIGIT_EXP`, `%Z`.
+            put_wstr(fmt, r"%2$s=%1$d")
+            put_cstr(sarg, "ok")
+            put_u64s(va, [5u64, sarg])
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 32u64, fmt, 0u64, va, true) == 4
+            assert get_wstr(buf) == "ok=5"
+            put_cstr(fmt, "%e %f")
+            let inf_bits = 0x7FF0_0000_0000_0000u64
+            put_u64s(va, [(1.0f64).to_bits(), inf_bits])
+            assert ucrt_vsprintf_p(st, mut crt, PRINTF_LEGACY_THREE_DIGIT_EXP | PRINTF_LEGACY_MSVCRT_COMPAT, buf, 64u64, fmt, 0u64, va, false) == 22
+            assert get_cstr(buf) == "1.000000e+000 1.#INF00"
+            let ustr = mem + 700u64
+            let _ = wr_u16(ustr, 3u16) // odd byte length for wide `%Z`
+            let _ = wr_u64(ustr + 8u64, sarg)
+            put_cstr(fmt, "%Z")
+            put_u64s(va, [ustr])
+            clear_err(mut crt)
+            assert ucrt_vsprintf_p(st, mut crt, 0u64, buf, 64u64, fmt, 0u64, va, false) == -1
+            assert read_err(mut crt) == win32_crt.EINVAL
+        }
+        }
+    }
+}
+
+test "win32_ucrt_io scanf lookahead conio and temp" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { win32_crt.CrtAllocator.GuestHeap, win32_crt.CrtStdio.Buffered, win32_crt.CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable } {
+        let mh = MockHost.new()
+        let mh_ref = mh.share()
+        defer mh.close()
+        provide { MockIoHost(move mh_ref) } {
+            let st = UcrtIoState.new()?
+            defer st.destroy()
+            let crt = win32_crt.CrtState.default_state()?
+            defer crt.destroy()
+            let mem = test_alloc(4096u64)
+            defer test_free(mem, 4096u64)
+
+            // Console scanf restores multi-char float lookahead `"e+Q"` without double echo.
+            mh.set_locale(0u32, 0u32, ",")
+            mh.push_con_in(std.bytes.of_str("1,75e+Q").view_of())
+            let d_out = mem
+            let n_out = mem + 8u64
+            let fmt = mem + 64u64
+            let va = mem + 128u64
+            put_cstr(fmt, "%lf%n")
+            put_u64s(va, [d_out, n_out])
+            assert ucrt_vcscanf(mut st, mut crt, 0u64, fmt, 0u64, va, false) == 1
+            assert rd_u64(d_out) == .Some((1.75f64).to_bits())
+            assert rd_u32(n_out) == .Some(4u32)
+            let tail = mem + 160u64
+            put_cstr(fmt, "%3c")
+            put_u64s(va, [tail, 3u64])
+            assert ucrt_vcscanf(mut st, mut crt, SCANF_SECURECRT, fmt, 0u64, va, false) == 1
+            let _ = wr_u8(tail + 3u64, 0u8)
+            assert get_cstr(tail) == "e+Q"
+            assert std.text.from_utf8_lossy(mh.take_con_out_b().view_of()) == "1,75e+Q"
+            mh.set_locale(0u32, 0u32, ".")
+
+            // Stream `vfscanf` truncated `infi` -> EOF and `SECURECRT` overflow -> `ENOMEM`.
+            let fp1 = 0x1_9000_0000u64
+            mh.add_stream(fp1, std.bytes.of_str("infi").view_of())
+            put_cstr(fmt, "%lf")
+            put_u64s(va, [d_out])
+            assert ucrt_vfscanf(mut st, mut crt, 0u64, fp1, fmt, 0u64, va, false) == -1
+
+            let fp2 = 0x1_9000_0100u64
+            mh.add_stream(fp2, std.bytes.of_str("hello").view_of())
+            put_cstr(fmt, "%s")
+            put_u64s(va, [tail, 3u64])
+            clear_err(mut crt)
+            assert ucrt_vfscanf(mut st, mut crt, SCANF_SECURECRT, fp2, fmt, 0u64, va, false) == 0
+            assert read_err(mut crt) == win32_crt.ENOMEM
+
+            // Wide `vfwscanf` with `LEGACY_WIDE` and cross-width `%hs`.
+            let fp3 = 0x1_9000_0200u64
+            mh.add_stream(fp3, std.bytes.of_str("hi 99").view_of())
+            let wfmt = mem + 700u64
+            let nword = mem + 732u64
+            let ival = mem + 748u64
+            put_wstr(wfmt, "%hs %d")
+            put_u64s(va, [nword, ival])
+            assert ucrt_vfscanf(mut st, mut crt, SCANF_LEGACY_WIDE_SPECIFIERS, fp3, wfmt, 0u64, va, true) == 2
+            assert get_cstr(nword) == "hi" && rd_u32(ival) == .Some(99u32)
+
+            // `conio`: `_ungetch`, `_getch_nolock`, `_cgets_s`, `_putwch`.
+            assert ucrt_ungetch(mut st, 0x5A) == 0x5A
+            assert ucrt_getch_nolock(mut st, mut crt) == 0x5A
+            mh.push_con_in(std.bytes.of_str("ok\r\n").view_of())
+            let cbuf = mem + 200u64
+            let cread = mem + 216u64
+            assert ucrt_cgets_s(mut st, mut crt, cbuf, 8u64, cread) == 0
+            assert rd_u64(cread) == .Some(2u64) && get_cstr(cbuf) == "ok"
+            assert ucrt_putwch(mut crt, 0x42u16) == 0x42u16
+            assert mh.take_con_out_w().len() == 1u64
+
+            // `temp`: `_mktemp_s`, `tmpnam_s`, `_tempnam`.
+            let pat = mem + 256u64
+            put_cstr(pat, "C:\\Temp\\tXXXXXX")
+            mh.add_attr("C:\\Temp\\ta00042", 0x20u32)
+            assert ucrt_mktemp_s(mut crt, pat, 32u64, false) == 0
+            assert get_cstr(pat) != "C:\\Temp\\tXXXXXX"
+            assert get_cstr(pat) != "C:\\Temp\\ta00042"
+            let tbuf = mem + 320u64
+            assert ucrt_tmpnam_s(mut st, mut crt, tbuf, L_TMPNAM, false) == 0
+            assert get_cstr(tbuf).starts_with("C:\\Temp\\")
+            let pfx = mem + 640u64
+            put_cstr(pfx, "pf")
+            let tn = ucrt_tempnam(mut st, mut crt, 0u64, pfx, false)
+            assert tn != 0u64
+            assert get_cstr(tn).contains("pf")
+            win32_crt.crt_free(tn)
+        }
+        }
+    }
+}

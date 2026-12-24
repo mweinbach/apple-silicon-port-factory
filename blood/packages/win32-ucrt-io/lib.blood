@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/ (see per-file upstream copyright notices).
+//
+/// Core constants, `UcrtIoHost` service, owned `UcrtIoState` (with idempotent
+/// `.destroy()` and zero new `port_guest_mem` TLS or process-global slots),
+/// and unaligned-safe guest-memory / encoding helpers for `win32_ucrt_io`.
+namespace win32_ucrt_io
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name registered in `win32_abi_core.DllRegistry`.
+pub const UCRTBASE_DLL: str = "ucrtbase.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`"UCI"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5543_4900_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Data export symbol names exposed as `.DataPtr` on `ucrtbase.dll`.
+pub const SYM_MBCASEMAP: str = "_mbcasemap"
+pub const SYM_WCTYPE: str = "_wctype"
+pub const MBCASEMAP_BYTES: u64 = 256u64
+pub const WCTYPE_BYTES: u64 = 257u64 * 2u64
+
+// Layout of `UcrtIoState`'s sealed RO page and RW page.
+priv const RO_OFF_WCTYPE: u64 = 0x000u64
+priv const RO_OFF_TMP_ENV: u64 = 0x220u64
+priv const RO_MIN_BYTES: u64 = 0x240u64
+priv const RW_OFF_MBCASEMAP: u64 = 0x000u64
+priv const RW_OFF_SCRATCH: u64 = 0x100u64
+priv const RW_SCRATCH_BYTES: u64 = 0x1000u64
+priv const RW_MIN_BYTES: u64 = RW_OFF_SCRATCH + RW_SCRATCH_BYTES
+priv const ARENA_SLAB_BYTES: u64 = 16u64 * 1024u64
+
+// Extra MSVC `<errno.h>` values not re-exported by `win32_crt`.
+pub const E2BIG: i32 = 7
+pub const EDEADLK: i32 = 36
+pub const ENAMETOOLONG: i32 = 38
+pub const ENOTEMPTY: i32 = 41
+pub const EOVERFLOW: i32 = 132
+
+// Extra Win32 / MSVC constants.
+pub const WEOF_U16: u16 = 0xFFFFu16
+pub const WEOF_U32: u32 = 0xFFFFu32
+pub const EOF: i32 = win32_crt.EOF
+pub const NLSCMPERROR: i32 = std.i32.MAX
+pub const CRT_OVERFLOW: i32 = 3
+pub const CRT_UNDERFLOW: i32 = 4
+pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094u32
+pub const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095u32
+pub const IOB_ENTRIES: i32 = 3
+pub const DEFAULT_MAX_STREAMS: i32 = 512
+pub const MAX_STREAMS: i32 = 8192
+pub const L_TMPNAM: u64 = 260u64
+pub const CVTBUFSIZE: u64 = 309u64 + 40u64
+pub const ISIZE_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+// MSVC `<fcntl.h>` flags.
+pub const O_RDONLY: i32 = 0x0000
+pub const O_WRONLY: i32 = 0x0001
+pub const O_RDWR: i32 = 0x0002
+pub const O_APPEND: i32 = 0x0008
+pub const O_TEMPORARY: i32 = 0x0040
+pub const O_NOINHERIT: i32 = 0x0080
+pub const O_CREAT: i32 = 0x0100
+pub const O_TRUNC: i32 = 0x0200
+pub const O_EXCL: i32 = 0x0400
+pub const O_TEXT: i32 = 0x4000
+pub const O_BINARY: i32 = 0x8000
+pub const O_WTEXT: i32 = 0x10000
+pub const O_U16TEXT: i32 = 0x20000
+pub const O_U8TEXT: i32 = 0x40000
+
+// MSVC `<share.h>` flags.
+pub const SH_DENYRW: i32 = 0x10
+pub const SH_DENYWR: i32 = 0x20
+pub const SH_DENYRD: i32 = 0x30
+pub const SH_DENYNO: i32 = 0x40
+pub const SH_SECURE: i32 = 0x80
+
+// Win32 file attribute bit used by `_tempnam`.
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+priv const WIN32_ERROR_NOT_SUPPORTED: u32 = 50u32
+
+// MSVC `<ctype.h>` / `<wctype.h>` bit masks.
+pub const CT_UPPER: u16 = 0x0001u16
+pub const CT_LOWER: u16 = 0x0002u16
+pub const CT_DIGIT: u16 = 0x0004u16
+pub const CT_SPACE: u16 = 0x0008u16
+pub const CT_PUNCT: u16 = 0x0010u16
+pub const CT_CONTROL: u16 = 0x0020u16
+pub const CT_BLANK: u16 = 0x0040u16
+pub const CT_HEX: u16 = 0x0080u16
+pub const CT_ALPHA: u16 = 0x0100u16
+pub const CT_LEADBYTE: u16 = 0x8000u16
+pub const CT_ALPHA_MASK: u16 = CT_ALPHA | CT_UPPER | CT_LOWER
+
+// ---------------------------------------------------------------------------
+// Errors & `UcrtIoHost` service
+// ---------------------------------------------------------------------------
+
+/// Errors returned while constructing a `UcrtIoState`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    OutOfMemory
+    Memory(port_guest_mem.MemError)
+}
+
+/// Outcome of a `UcrtIoHost` call targeting a guest `FILE*` stream.
+@derive(Copy, Eq, Show)
+pub enum HostStreamRes {
+    /// Host owns the stream and completed the operation with payload `value`.
+    Handled(u64)
+    /// Host owns the stream (or encountered an error) and failed with MSVC `errno`.
+    Error(i32)
+    /// Stream is not managed by the host; caller falls back to `win32_crt`
+    /// sentinel `stdin`/`stdout`/`stderr` or fails with `EBADF`.
+    NotManaged
+}
+
+/// Outcome of `UcrtIoHost.get_file_attributes`.
+@derive(Copy, Eq, Show)
+pub enum AttrResult {
+    /// Path exists with Win32 `FILE_ATTRIBUTE_*` flags.
+    Found(u32)
+    /// Parent directory exists, leaf file is absent (`ERROR_FILE_NOT_FOUND`).
+    FileNotFound
+    /// An intermediate directory is absent (`ERROR_PATH_NOT_FOUND`).
+    PathNotFound
+    /// Query failed with MSVC `errno` and Win32 `doserrno`.
+    Error { pub errno: i32, pub doserrno: u32 }
+}
+
+/// Decoupled host service backing VFS/FD, managed `FILE*`, console, temp, and
+/// optional locale/codepage operations while keeping `win32_ucrt_io` `caps: []`.
+///
+/// The default `UcrtIoHost.Unavailable` layer fails closed with `ENOSYS` for
+/// host-only calls and `.NotManaged` for per-stream calls (so sentinel
+/// `stdin`/`stdout`/`stderr` continue using `win32_crt.CrtStdio` and unknown
+/// `FILE*` pointers fail honestly with `EBADF`).
+pub service UcrtIoHost default UcrtIoHost.Unavailable {
+    // Low-level CRT file descriptors.
+    fn fd_open(path: str, oflag: i32, shflag: i32, pmode: i32) -> Result<i32, i32>
+    fn fd_close(fd: i32) -> Result<(), i32>
+    fn fd_lseek64(fd: i32, offset: i64, origin: i32) -> Result<i64, i32>
+    fn fd_filelength64(fd: i32) -> Result<i64, i32>
+    fn fd_chsize64(fd: i32, size: i64) -> Result<(), i32>
+    fn fd_futime64(fd: i32, atime: i64, mtime: i64, use_now: bool) -> Result<(), i32>
+    fn fd_locking(fd: i32, mode: i32, bytes: i32) -> Result<(), i32>
+    fn fd_open_osfhandle(osfhandle: u64, flags: i32) -> Result<i32, i32>
+    fn fd_pipe(psize: u32, textmode: i32) -> Result<(i32, i32), i32>
+
+    // Managed `FILE*` streams (coordinated with `port-runner/crt_fs.blood`).
+    fn stream_fdopen(fd: i32, mode: str) -> Result<u64, i32>
+    fn stream_freopen(path: str, mode: str, stream_va: u64) -> Result<u64, i32>
+    fn stream_tmpfile() -> Result<u64, i32>
+    fn stream_popen(command: str, mode: str) -> Result<u64, i32>
+    fn stream_pclose(stream_va: u64) -> Result<i32, i32>
+    fn stream_close(stream_va: u64) -> HostStreamRes
+    fn stream_flush(stream_va: u64) -> HostStreamRes
+    fn stream_clearerr(stream_va: u64) -> HostStreamRes
+    fn stream_read(stream_va: u64, buf_va: u64, count: u64) -> HostStreamRes
+    fn stream_write(stream_va: u64, buf_va: u64, count: u64) -> HostStreamRes
+    /// Returns byte `0..=255`, or `0xFFFF_FFFF` (`EOF`) on end-of-file.
+    fn stream_getc(stream_va: u64) -> HostStreamRes
+    fn stream_putc(stream_va: u64, ch: u8) -> HostStreamRes
+    /// Returns `ch` on success, or `0xFFFF_FFFF` (`EOF`) on failure.
+    fn stream_ungetc(stream_va: u64, ch: u8) -> HostStreamRes
+    /// Returns UTF-16 code unit `0..=0xFFFE`, or `0xFFFF` (`WEOF`) on EOF.
+    fn stream_getwc(stream_va: u64) -> HostStreamRes
+    fn stream_putwc(stream_va: u64, wc: u16) -> HostStreamRes
+    /// Returns `wc` on success, or `0xFFFF` (`WEOF`) on failure.
+    fn stream_ungetwc(stream_va: u64, wc: u16) -> HostStreamRes
+    fn stream_seek64(stream_va: u64, offset: i64, origin: i32) -> HostStreamRes
+    /// Returns 64-bit byte offset (`i64.cast_unsigned()`).
+    fn stream_tell64(stream_va: u64) -> HostStreamRes
+    fn stream_close_all(temp_only: bool) -> Result<i32, i32>
+    fn stream_flush_all() -> Result<i32, i32>
+    fn can_lower_maxstdio(new_limit: i32) -> bool
+
+    // Path, temp directory, and process ID.
+    fn get_file_attributes(path: str) -> AttrResult
+    /// Returns the Windows temporary directory with a trailing backslash (matching `GetTempPathW`).
+    fn temp_dir() -> Result<str, i32>
+    fn process_id() -> u32
+
+    // Console I/O.
+    fn console_write_bytes(bytes: [u8]) -> Result<u64, i32>
+    fn console_write_wide(units: [u16]) -> Result<u64, i32>
+    fn console_read_byte(line_mode: bool) -> Result<Option<u8>, i32>
+    fn console_read_wide(line_mode: bool) -> Result<Option<u16>, i32>
+
+    // Optional locale/codepage hooks (`0` = C, `65001` = UTF-8, `932/936/949/950` = DBCS).
+    fn ctype_codepage(locale_va: u64) -> u32
+    fn mbcs_codepage(locale_va: u64) -> u32
+    fn numeric_decimal(locale_va: u64) -> str
+}
+
+/// Fail-closed default `UcrtIoHost` returning honest `ENOSYS` / `.NotManaged`.
+pub layer UcrtIoHost.Unavailable: UcrtIoHost {
+    fn fd_open(_path: str, _oflag: i32, _shflag: i32, _pmode: i32) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_close(_fd: i32) -> Result<(), i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_lseek64(_fd: i32, _offset: i64, _origin: i32) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_filelength64(_fd: i32) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_chsize64(_fd: i32, _size: i64) -> Result<(), i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_futime64(_fd: i32, _atime: i64, _mtime: i64, _use_now: bool) -> Result<(), i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_locking(_fd: i32, _mode: i32, _bytes: i32) -> Result<(), i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_open_osfhandle(_osfhandle: u64, _flags: i32) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fd_pipe(_psize: u32, _textmode: i32) -> Result<(i32, i32), i32> { .Err(win32_crt.ENOSYS) }
+
+    fn stream_fdopen(_fd: i32, _mode: str) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_freopen(_path: str, _mode: str, _stream_va: u64) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_tmpfile() -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_popen(_command: str, _mode: str) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_pclose(_stream_va: u64) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_close(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_flush(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_clearerr(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_read(_stream_va: u64, _buf_va: u64, _count: u64) -> HostStreamRes { .NotManaged }
+    fn stream_write(_stream_va: u64, _buf_va: u64, _count: u64) -> HostStreamRes { .NotManaged }
+    fn stream_getc(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_putc(_stream_va: u64, _ch: u8) -> HostStreamRes { .NotManaged }
+    fn stream_ungetc(_stream_va: u64, _ch: u8) -> HostStreamRes { .NotManaged }
+    fn stream_getwc(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_putwc(_stream_va: u64, _wc: u16) -> HostStreamRes { .NotManaged }
+    fn stream_ungetwc(_stream_va: u64, _wc: u16) -> HostStreamRes { .NotManaged }
+    fn stream_seek64(_stream_va: u64, _offset: i64, _origin: i32) -> HostStreamRes { .NotManaged }
+    fn stream_tell64(_stream_va: u64) -> HostStreamRes { .NotManaged }
+    fn stream_close_all(_temp_only: bool) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn stream_flush_all() -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn can_lower_maxstdio(_new_limit: i32) -> bool { true }
+
+    fn get_file_attributes(_path: str) -> AttrResult {
+        .Error { errno: win32_crt.ENOSYS, doserrno: WIN32_ERROR_NOT_SUPPORTED }
+    }
+    /// Returns the Windows temporary directory with a trailing backslash (matching `GetTempPathW`).
+    fn temp_dir() -> Result<str, i32> { .Err(win32_crt.ENOSYS) }
+    fn process_id() -> u32 { 1u32 }
+
+    fn console_write_bytes(_bytes: [u8]) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn console_write_wide(_units: [u16]) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn console_read_byte(_line_mode: bool) -> Result<Option<u8>, i32> { .Err(win32_crt.ENOSYS) }
+    fn console_read_wide(_line_mode: bool) -> Result<Option<u16>, i32> { .Err(win32_crt.ENOSYS) }
+
+    fn ctype_codepage(_locale_va: u64) -> u32 { 0u32 }
+    fn mbcs_codepage(_locale_va: u64) -> u32 { 0u32 }
+    fn numeric_decimal(_locale_va: u64) -> str { "." }
+}
+
+// ---------------------------------------------------------------------------
+// Owned `UcrtIoState` & lazy guest slab arena
+// ---------------------------------------------------------------------------
+
+/// 8-byte UCRT `mbstate_t` value stored for implicit per-thread `<uchar.h>` state.
+@derive(Copy, Default, Eq, Show)
+priv struct UcharMbState {
+    value: u32 = 0
+    width: u16 = 0
+    remaining: u16 = 0
+}
+
+priv struct IoArena {
+    slabs: Vec<(u64, u64)>
+    cur_base: u64
+    cur_len: u64
+    cur_off: u64
+}
+
+priv fn io_arena_new() -> IoArena {
+    IoArena { slabs: Vec.new(), cur_base: 0u64, cur_len: 0u64, cur_off: 0u64 }
+}
+
+priv fn io_arena_destroy(mut a: IoArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(slab.0, slab.1)).is_ok()
+        }
+    }
+    a.slabs.clear()
+    a.cur_base = 0u64
+    a.cur_len = 0u64
+    a.cur_off = 0u64
+}
+
+priv fn io_arena_alloc(
+    mut a: IoArena,
+    size: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_size = if size == 0u64 { 1u64 } else { size }
+    let eff_align = if align == 0u64 { 1u64 } else { align }
+    let .Some(aligned) = align_up64(a.cur_off, eff_align) else { return .None }
+    if a.cur_base != 0u64 {
+        if checked_add64(aligned, eff_size) is .Some(end) && end <= a.cur_len {
+            a.cur_off = end
+            return .Some(a.cur_base + aligned)
+        }
+    }
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let want = std.num.max(ARENA_SLAB_BYTES, eff_size)
+    let .Some(slab_len) = align_up64(want, ps) else { return .None }
+    let base = match (try port_guest_mem.vm_alloc(0u64, slab_len, port_guest_mem.PROT_RW, false)) {
+        .Ok(va) => va
+        .Err(_) => return .None
+    }
+    let _ = (try port_guest_mem.zero(base, slab_len)).is_ok()
+    a.slabs.push((base, slab_len))
+    a.cur_base = base
+    a.cur_len = slab_len
+    a.cur_off = eff_size
+    .Some(base)
+}
+
+/// Owned, global-free runtime state for `win32_ucrt_io`.
+///
+/// Always dispose with `UcrtIoState.destroy()` (idempotent) to release the
+/// sealed `_wctype` page, writable `_mbcasemap`/scratch page, and lazy guest
+/// arena slabs holding per-thread `_ecvt`/`tmpnam`/`wcstok`/`_mbstok` buffers.
+pub struct UcrtIoState {
+    priv ro_page_va: u64
+    priv ro_page_len: u64
+    priv ro_sealed: bool
+    priv rw_page_va: u64
+    priv rw_page_len: u64
+    priv arena: IoArena
+    priv printf_count_output: bool
+    priv umask: i32
+    priv max_stdio: i32
+    // Console pushback queues (index 0 = front) and CRLF line-mode state.
+    priv conio_narrow_pb: Vec<i32>
+    priv conio_wide_pb: Vec<u16>
+    priv conio_skip_lf: bool
+    // Temp-name generator state (`tmpnam` caches temp_dir and uses 4 counters).
+    priv tmp_dir_cached: Option<str>
+    priv tmpnam_counters: [u32; 4]
+    priv tempnam_next: u32
+    // Per-thread implicit guest buffers & slots keyed by `current_tid_u64()`.
+    priv cvt_bufs: Map<u64, u64>
+    priv tmpnam_narrow_bufs: Map<u64, u64>
+    priv tmpnam_wide_bufs: Map<u64, u64>
+    priv wcstok_slots: Map<u64, u64>
+    priv mbstok_slots: Map<u64, u64>
+    priv uchar_read16: Map<u64, UcharMbState>
+    priv uchar_read32: Map<u64, UcharMbState>
+    priv uchar_write16: Map<u64, UcharMbState>
+    priv uchar_write32: Map<u64, UcharMbState>
+    priv destroyed: bool
+}
+
+/// Allocate and initialize a fresh `UcrtIoState`.
+pub fn UcrtIoState.new() -> UcrtIoState needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let raw_ps = port_guest_mem.page_size()
+    let ps = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let .Some(ro_len) = align_up64(RO_MIN_BYTES, ps) else { fail .OutOfMemory }
+    let .Some(rw_len) = align_up64(RW_MIN_BYTES, ps) else { fail .OutOfMemory }
+
+    let ro_va = try {
+        port_guest_mem.vm_alloc(0u64, ro_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.zero(ro_va, ro_len)).is_ok()
+    init_wctype_table(ro_va + RO_OFF_WCTYPE)
+    let tmp_lit: [u8; 4] = ['T', 'M', 'P', 0u8]
+    port_guest_mem.GuestMemSys.write_from(ro_va + RO_OFF_TMP_ENV, tmp_lit, 4u64)
+    let ro_sealed = (try port_guest_mem.vm_protect(ro_va, ro_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let rw_va = try {
+        port_guest_mem.vm_alloc(0u64, rw_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(ro_va, ro_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    let _ = (try port_guest_mem.zero(rw_va, rw_len)).is_ok()
+    init_mbcasemap_table(rw_va + RW_OFF_MBCASEMAP)
+
+    UcrtIoState {
+        ro_page_va: ro_va
+        ro_page_len: ro_len
+        ro_sealed
+        rw_page_va: rw_va
+        rw_page_len: rw_len
+        arena: io_arena_new()
+        printf_count_output: false
+        umask: 0
+        max_stdio: DEFAULT_MAX_STREAMS
+        conio_narrow_pb: Vec.new()
+        conio_wide_pb: Vec.new()
+        conio_skip_lf: false
+        tmp_dir_cached: .None
+        tmpnam_counters: [0u32, 0u32, 0u32, 0u32]
+        tempnam_next: 1u32
+        cvt_bufs: Map.new()
+        tmpnam_narrow_bufs: Map.new()
+        tmpnam_wide_bufs: Map.new()
+        wcstok_slots: Map.new()
+        mbstok_slots: Map.new()
+        uchar_read16: Map.new()
+        uchar_read32: Map.new()
+        uchar_write16: Map.new()
+        uchar_write32: Map.new()
+        destroyed: false
+    }
+}
+
+/// Release all guest pages owned by `state`. Safe to call more than once.
+pub fn UcrtIoState.destroy(mut state: UcrtIoState) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    io_arena_destroy(mut state.arena)
+    if state.rw_page_va != 0u64 && state.rw_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.rw_page_va, state.rw_page_len)).is_ok()
+    }
+    if state.ro_page_va != 0u64 && state.ro_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.ro_page_va, state.ro_page_len)).is_ok()
+    }
+    state.ro_page_va = 0u64
+    state.ro_page_len = 0u64
+    state.ro_sealed = false
+    state.rw_page_va = 0u64
+    state.rw_page_len = 0u64
+    state.conio_narrow_pb.clear()
+    state.conio_wide_pb.clear()
+    state.tmp_dir_cached = .None
+    state.cvt_bufs.clear()
+    state.tmpnam_narrow_bufs.clear()
+    state.tmpnam_wide_bufs.clear()
+    state.wcstok_slots.clear()
+    state.mbstok_slots.clear()
+    state.uchar_read16.clear()
+    state.uchar_read32.clear()
+    state.uchar_write16.clear()
+    state.uchar_write32.clear()
+}
+
+pub fn UcrtIoState.is_destroyed(state: UcrtIoState) -> bool { state.destroyed }
+
+/// Guest VA of the 257-entry `_wctype` array (including leading `WEOF` slot).
+pub fn UcrtIoState.wctype_va(state: UcrtIoState) -> u64 {
+    if state.destroyed || state.ro_page_va == 0u64 { 0u64 } else { state.ro_page_va + RO_OFF_WCTYPE }
+}
+
+/// Guest VA of the 256-byte writable `_mbcasemap` array.
+pub fn UcrtIoState.mbcasemap_va(state: UcrtIoState) -> u64 {
+    if state.destroyed || state.rw_page_va == 0u64 { 0u64 } else { state.rw_page_va + RW_OFF_MBCASEMAP }
+}
+
+/// True iff the static `_wctype` page is sealed `PROT_READ`.
+pub fn UcrtIoState.is_wctype_sealed(state: UcrtIoState) -> bool {
+    !state.destroyed && state.ro_sealed
+}
+
+/// Read-only guest VA of `"TMP\0"` for `win32_crt.crt_getenv`.
+priv fn tmp_env_name_va(state: UcrtIoState) -> u64 {
+    if state.destroyed || state.ro_page_va == 0u64 { 0u64 } else { state.ro_page_va + RO_OFF_TMP_ENV }
+}
+
+/// Writable 4 KiB staging buffer inside `state`'s RW page.
+priv fn io_scratch_va(state: UcrtIoState) -> u64 {
+    if state.destroyed || state.rw_page_va == 0u64 { 0u64 } else { state.rw_page_va + RW_OFF_SCRATCH }
+}
+
+priv fn get_tls_cvt_buf(mut state: UcrtIoState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    if state.cvt_bufs.lookup(tid) is .Some(va) { return va }
+    let .Some(va) = io_arena_alloc(mut state.arena, CVTBUFSIZE, 8u64) else { return 0u64 }
+    state.cvt_bufs.insert(tid, va)
+    va
+}
+
+priv fn get_tls_tmpnam_buf(mut state: UcrtIoState, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    if wide {
+        if state.tmpnam_wide_bufs.lookup(tid) is .Some(va) { return va }
+        let .Some(va) = io_arena_alloc(mut state.arena, L_TMPNAM * 2u64, 8u64) else { return 0u64 }
+        state.tmpnam_wide_bufs.insert(tid, va)
+        return va
+    }
+    if state.tmpnam_narrow_bufs.lookup(tid) is .Some(va) { return va }
+    let .Some(va) = io_arena_alloc(mut state.arena, L_TMPNAM, 8u64) else { return 0u64 }
+    state.tmpnam_narrow_bufs.insert(tid, va)
+    va
+}
+
+priv fn get_tls_u64_slot(mut state: UcrtIoState, is_wcstok: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid_u64()
+    if is_wcstok {
+        if state.wcstok_slots.lookup(tid) is .Some(va) { return va }
+        let .Some(va) = io_arena_alloc(mut state.arena, 8u64, 8u64) else { return 0u64 }
+        state.wcstok_slots.insert(tid, va)
+        return va
+    }
+    if state.mbstok_slots.lookup(tid) is .Some(va) { return va }
+    let .Some(va) = io_arena_alloc(mut state.arena, 8u64, 8u64) else { return 0u64 }
+    state.mbstok_slots.insert(tid, va)
+    va
+}
+
+priv fn current_tid_u64() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+// ---------------------------------------------------------------------------
+// Shared errno / invalid-parameter / checked arithmetic / guest-mem helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_errno(mut crt: win32_crt.CrtState, code: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_crt.crt_set_errno(mut crt, code)
+}
+
+priv fn get_errno(mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let va = win32_crt.crt_errno(mut crt)
+    if va == 0u64 { return 0 }
+    port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+}
+
+priv fn invalid_param(
+    mut crt: win32_crt.CrtState,
+    code: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    set_errno(mut crt, code)
+    win32_crt.crt_invalid_parameter_noinfo(crt)
+    code
+}
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+priv fn waddr(base: u64, idx: u64) -> Option<u64> {
+    let .Some(off) = checked_mul64(idx, 2u64) else { return .None }
+    checked_add64(base, off)
+}
+
+priv fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn wr_code_unit(buf: u64, idx: u64, wide: bool, unit: u32) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        if waddr(buf, idx) is .Some(p) { let _ = wr_u16(p, (unit & 0xFFFFu32).to_u16()) }
+    } else {
+        if checked_add64(buf, idx) is .Some(p) { let _ = wr_u8(p, (unit & 0xFFu32).to_u8()) }
+    }
+}
+
+priv fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !span_ok(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn rd_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if !span_ok(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    }
+    true
+}
+
+priv fn rd_guest_cstr_lossy(addr: u64, max_len: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let .Ok(raw) = (try win32_rt_base.read_cstr_bytes(addr, max_len)) else { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn rd_guest_wstr_lossy(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+priv fn rd_guest_wstr_units(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if addr == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(p) = waddr(addr, i) else { break }
+        let .Some(u) = rd_u16(p) else { break }
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_ascii_space_u8(b: u8) -> bool {
+    b == ' ' || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+priv fn ascii_lower_u8(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_u8(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower_u16(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 { u + 32u16 } else { u }
+}
+
+priv fn ascii_upper_u16(u: u16) -> u16 {
+    if u >= 0x61u16 && u <= 0x7Au16 { u - 32u16 } else { u }
+}
+
+priv fn is_valid_scalar(v: u32) -> bool {
+    v <= 0x10_FFFFu32 && !(v >= 0xD800u32 && v <= 0xDFFFu32)
+}
+
+priv fn scalar_utf8_len(v: u32) -> u64 {
+    if v <= 0x7Fu32 { return 1u64 }
+    if v <= 0x7FFu32 { return 2u64 }
+    if v <= 0xFFFFu32 { return 3u64 }
+    4u64
+}
+
+priv fn push_scalar_utf8(mut out: Vec<u8>, v: u32) {
+    if v <= 0x7Fu32 {
+        out.push(v.to_u8())
+    } else if v <= 0x7FFu32 {
+        out.push((0xC0u32 | (v >> 6u32)).to_u8())
+        out.push((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else if v <= 0xFFFFu32 {
+        out.push((0xE0u32 | (v >> 12u32)).to_u8())
+        out.push((0x80u32 | ((v >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (v >> 18u32)).to_u8())
+        out.push((0x80u32 | ((v >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((v >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (v & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn utf16_units_to_utf8_lossy(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let lo = units[i + 1u64]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp = 0x10000u32 + ((u - 0xD800u16).to_u32() << 10u32) + (lo - 0xDC00u16).to_u32()
+                    push_scalar_utf8(mut out, cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            push_scalar_utf8(mut out, 0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            push_scalar_utf8(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_scalar_utf8(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn f64_is_neg(v: f64) -> bool {
+    (v.to_bits() >> 63u64) != 0u64
+}
+
+priv fn f64_abs(v: f64) -> f64 {
+    std.f64.from_bits(v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn f32_abs(v: f32) -> f32 {
+    std.f32.from_bits(v.to_bits() & 0x7FFF_FFFFu32)
+}
+
+priv fn is_dbcs_cp(cp: u32) -> bool {
+    cp == 932u32 || cp == 936u32 || cp == 949u32 || cp == 950u32
+}
+
+priv fn mb_lead_cp(cp: u32, b: u8) -> bool {
+    match cp {
+        932u32 => (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8)
+        936u32 | 949u32 | 950u32 => b >= 0x81u8 && b <= 0xFEu8
+        _ => false
+    }
+}
+
+priv fn has_ascii_prefix_cp(cp: u32) -> bool {
+    cp != 37u32 && cp != 500u32 && cp != 1026u32 && cp != 1047u32 && cp != 1140u32
+}
+
+priv fn ret_i32(v: i32) -> win32_crt.CrtCallOutcome {
+    .Return(v.cast_unsigned())
+}
+
+priv fn ret_u64(v: u64) -> win32_crt.CrtCallOutcome {
+    .Return64(v)
+}
+
+priv fn ok_res(outcome: win32_crt.CrtCallOutcome) -> win32_crt.CrtDispatchResult {
+    win32_crt.CrtDispatchResult { outcome, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn xmm_res(bits: u64) -> win32_crt.CrtDispatchResult {
+    win32_crt.CrtDispatchResult { outcome: .Return64(0u64), xmm0: bits, returns_xmm0: true }
+}

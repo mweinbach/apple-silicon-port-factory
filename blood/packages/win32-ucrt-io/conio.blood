@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/conio.rs.
+// Console locks, pushback and character I/O adapted from Wine 12.0-rc2,
+// dlls/msvcrt/{console.c,mtdll.h} and dlls/ucrtbase/ucrtbase.spec.
+// Copyright 2000 Jon Griffiths and 2002 TransGaming Technologies Inc.
+// LGPL-2.1-or-later (see LICENSE-LGPL-2.1).
+//
+/// Remaining 20 `ucrtbase.dll` `<conio.h>` exports (`_putch{,_nolock}`,
+/// `_putwch{,_nolock}`, `_cputws`, `_getch_nolock`, `_getche{,_nolock}`,
+/// `_getwch{,_nolock}`, `_getwche{,_nolock}`, `_ungetch{,_nolock}`,
+/// `_ungetwch{,_nolock}`, `_cgets{,_s}`, `_cgetws{,_s}`), plus shared
+/// console helpers for `printf` and `scanf`.
+namespace win32_ucrt_io
+
+priv fn conio_write_bytes(
+    mut crt: win32_crt.CrtState,
+    bytes: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if bytes.is_empty() { return true }
+    if bytes.len() > std.u32.MAX.to_u64() {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return false
+    }
+    match UcrtIoHost.console_write_bytes(bytes) {
+        .Ok(n) => n == bytes.len()
+        .Err(e) => { set_errno(mut crt, e); false }
+    }
+}
+
+priv fn conio_write_wide(
+    mut crt: win32_crt.CrtState,
+    units: [u16],
+) -> bool needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if units.is_empty() { return true }
+    if units.len() > std.u32.MAX.to_u64() {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return false
+    }
+    match UcrtIoHost.console_write_wide(units) {
+        .Ok(n) => n == units.len()
+        .Err(e) => { set_errno(mut crt, e); false }
+    }
+}
+
+priv fn pb_pop_narrow(mut state: UcrtIoState) -> Option<i32> {
+    if state.conio_narrow_pb.is_empty() { return .None }
+    (try state.conio_narrow_pb.remove_copy(0u64)).ok()
+}
+
+priv fn pb_pop_wide(mut state: UcrtIoState) -> Option<u16> {
+    if state.conio_wide_pb.is_empty() { return .None }
+    (try state.conio_wide_pb.remove_copy(0u64)).ok()
+}
+
+/// Restore tentative multi-unit lookahead from `__conio_common_vc*scanf` in read order.
+priv fn conio_restore_scan_lookahead(mut state: UcrtIoState, wide: bool, chars: [u32]) {
+    let i = chars.len()
+    while i > 0u64 {
+        i -= 1u64
+        if wide {
+            let _ = (try state.conio_wide_pb.insert_copy(0u64, chars[i].to_u16())).is_ok()
+        } else {
+            let _ = (try state.conio_narrow_pb.insert_copy(0u64, chars[i].cast_signed())).is_ok()
+        }
+    }
+}
+
+/// Read one console key for `_cscanf` / `_cwscanf` (echoing only freshly read keys).
+priv fn conio_scan_key(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    wide: bool,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if wide {
+        if pb_pop_wide(mut state) is .Some(q) {
+            return if q == WEOF_U16 { .None } else { .Some(q.to_u32()) }
+        }
+        let c = ucrt_getwche(mut state, mut crt)
+        return if c == WEOF_U16 { .None } else { .Some(c.to_u32()) }
+    }
+    if pb_pop_narrow(mut state) is .Some(q) {
+        return if q == EOF { .None } else { .Some(q.cast_unsigned() & 0xFFu32) }
+    }
+    let c = ucrt_getche(mut state, mut crt)
+    if c == EOF { .None } else { .Some(c.cast_unsigned() & 0xFFu32) }
+}
+
+pub fn ucrt_ungetch(mut state: UcrtIoState, c: i32) -> i32 {
+    if c == EOF || !state.conio_narrow_pb.is_empty() { return EOF }
+    state.conio_narrow_pb.push(c)
+    c
+}
+
+pub fn ucrt_ungetwch(mut state: UcrtIoState, c: u16) -> u16 {
+    if c == WEOF_U16 || !state.conio_wide_pb.is_empty() { return WEOF_U16 }
+    state.conio_wide_pb.push(c)
+    c
+}
+
+pub fn ucrt_putch(
+    mut crt: win32_crt.CrtState, c: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let one: [u8; 1] = [(c.cast_unsigned() & 0xFFu32).to_u8()]
+    if conio_write_bytes(mut crt, one) { c } else { EOF }
+}
+
+pub fn ucrt_putwch(
+    mut crt: win32_crt.CrtState, c: u16,
+) -> u16 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let one: [u16; 1] = [c]
+    if conio_write_wide(mut crt, one) { c } else { WEOF_U16 }
+}
+
+pub fn ucrt_cputws(
+    mut crt: win32_crt.CrtState, s_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if s_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return EOF
+    }
+    let units = rd_guest_wstr_units(s_va, win32_crt.MAX_STR_SCAN)
+    if conio_write_wide(mut crt, units.view_of()) { 0 } else { EOF }
+}
+
+priv fn conio_next_byte(
+    mut state: UcrtIoState, line_mode: bool,
+) -> Result<Option<u8>, i32> needs { UcrtIoHost } {
+    let b = match UcrtIoHost.console_read_byte(line_mode) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if state.conio_skip_lf {
+        state.conio_skip_lf = false
+        if b is .Some(ch) && ch == '\n' {
+            return UcrtIoHost.console_read_byte(line_mode)
+        }
+    }
+    .Ok(b)
+}
+
+priv fn conio_next_wide(
+    mut state: UcrtIoState, line_mode: bool,
+) -> Result<Option<u16>, i32> needs { UcrtIoHost } {
+    let w = match UcrtIoHost.console_read_wide(line_mode) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if state.conio_skip_lf {
+        state.conio_skip_lf = false
+        if w is .Some(ch) && ch == 0x0Au16 {
+            return UcrtIoHost.console_read_wide(line_mode)
+        }
+    }
+    .Ok(w)
+}
+
+pub fn ucrt_getch_nolock(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if pb_pop_narrow(mut state) is .Some(q) { return q }
+    match conio_next_byte(mut state, false) {
+        .Ok(.Some(b)) => b.to_i32()
+        .Ok(.None) => EOF
+        .Err(e) => { set_errno(mut crt, e); EOF }
+    }
+}
+
+pub fn ucrt_getche(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let c = ucrt_getch_nolock(mut state, mut crt)
+    if c == EOF { EOF } else { ucrt_putch(mut crt, c) }
+}
+
+priv fn read_wide_key(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    echo: bool,
+) -> u16 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if pb_pop_wide(mut state) is .Some(q) {
+        return if echo { ucrt_putwch(mut crt, q) } else { q }
+    }
+    match conio_next_wide(mut state, false) {
+        .Ok(.Some(w)) => {
+            if echo && w != WEOF_U16 { return ucrt_putwch(mut crt, w) }
+            w
+        }
+        .Ok(.None) => WEOF_U16
+        .Err(e) => { set_errno(mut crt, e); WEOF_U16 }
+    }
+}
+
+pub fn ucrt_getwch(
+    mut state: UcrtIoState, mut crt: win32_crt.CrtState,
+) -> u16 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    read_wide_key(mut state, mut crt, false)
+}
+
+pub fn ucrt_getwche(
+    mut state: UcrtIoState, mut crt: win32_crt.CrtState,
+) -> u16 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    read_wide_key(mut state, mut crt, true)
+}
+
+priv fn valid_console_buf(buf_va: u64, size: u64, width: u64) -> bool {
+    if buf_va == 0u64 || size == 0u64 { return false }
+    let .Some(bytes) = checked_mul64(size, width) else { return false }
+    bytes <= ISIZE_MAX_U64 && checked_add64(buf_va, bytes).is_some()
+}
+
+pub fn ucrt_cgets_s(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64, size: u64, read_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if !valid_console_buf(buf_va, size, 1u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let _ = wr_u8(buf_va, 0u8)
+    if read_va == 0u64 { return invalid_param(mut crt, win32_crt.EINVAL) }
+    let _ = wr_u64(read_va, 0u64)
+    let limit = size - 1u64
+    let len: u64 = 0u64
+    while len < limit {
+        match conio_next_byte(mut state, true) {
+            .Ok(.Some(c)) => {
+                if c == '\r' { state.conio_skip_lf = true; break }
+                if c == '\n' { break }
+                let _ = wr_u8(buf_va + len, c)
+                len += 1u64
+            }
+            .Ok(.None) => {
+                if len == 0u64 {
+                    let _ = wr_u8(buf_va, 0u8)
+                    set_errno(mut crt, win32_crt.EIO)
+                    return win32_crt.EIO
+                }
+                break
+            }
+            .Err(e) => {
+                let _ = wr_u8(buf_va, 0u8)
+                set_errno(mut crt, e)
+                return e
+            }
+        }
+    }
+    let _ = wr_u8(buf_va + len, 0u8)
+    let _ = wr_u64(read_va, len)
+    0
+}
+
+pub fn ucrt_cgetws_s(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64, size: u64, read_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if !valid_console_buf(buf_va, size, 2u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let _ = wr_u16(buf_va, 0u16)
+    if read_va == 0u64 { return invalid_param(mut crt, win32_crt.EINVAL) }
+    let _ = wr_u64(read_va, 0u64)
+    let limit = size - 1u64
+    let len: u64 = 0u64
+    while len < limit {
+        match conio_next_wide(mut state, true) {
+            .Ok(.Some(c)) => {
+                if c == 0x0Du16 { state.conio_skip_lf = true; break }
+                if c == 0x0Au16 { break }
+                let _ = wr_u16(buf_va + len * 2u64, c)
+                len += 1u64
+            }
+            .Ok(.None) => {
+                if len == 0u64 {
+                    let _ = wr_u16(buf_va, 0u16)
+                    set_errno(mut crt, win32_crt.EIO)
+                    return win32_crt.EIO
+                }
+                break
+            }
+            .Err(e) => {
+                let _ = wr_u16(buf_va, 0u16)
+                set_errno(mut crt, e)
+                return e
+            }
+        }
+    }
+    let _ = wr_u16(buf_va + len * 2u64, 0u16)
+    let _ = wr_u64(read_va, len)
+    0
+}
+
+pub fn ucrt_cgets(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if buf_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return 0u64
+    }
+    let limit = (rd_u8(buf_va) ?? 0u8).to_u64()
+    let text_va = buf_va + 2u64
+    let sc = io_scratch_va(state)
+    if sc == 0u64 { return 0u64 }
+    let err = ucrt_cgets_s(mut state, mut crt, text_va, limit + 1u64, sc)
+    let count = rd_u64(sc) ?? 0u64
+    let _ = wr_u8(buf_va + 1u64, (count & 0xFFu64).to_u8())
+    if err == 0 { text_va } else { 0u64 }
+}
+
+pub fn ucrt_cgetws(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if buf_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return 0u64
+    }
+    let limit = (rd_u16(buf_va) ?? 0u16).to_u64()
+    let text_va = buf_va + 4u64
+    let sc = io_scratch_va(state)
+    if sc == 0u64 { return 0u64 }
+    let err = ucrt_cgetws_s(mut state, mut crt, text_va, limit + 1u64, sc)
+    let count = rd_u64(sc) ?? 0u64
+    let _ = wr_u16(buf_va + 2u64, (count & 0xFFFFu64).to_u16())
+    if err == 0 { text_va } else { 0u64 }
+}

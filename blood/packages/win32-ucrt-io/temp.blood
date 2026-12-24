@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/temp.rs.
+// Temporary filenames and cleanup adapted from Wine 12.0-rc2
+// dlls/msvcrt/{file,errno}.c and dlls/{msvcrt,ucrtbase}/tests/file.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 2000 Jon Griffiths, 2004 Eric Pouech,
+// 2004 Juan Lang, 2002 Bill Currie, 2005 Paul Rupe,
+// 2024 Eric Pouech for CodeWeavers and the Wine project contributors.
+//
+/// Temporary filename generation and cleanup (`_mktemp{,_s}`, `_wmktemp{,_s}`,
+/// `tmpnam{,_s}`, `_wtmpnam{,_s}`, `_tempnam`, `_wtempnam`, `_rmtmp`).
+namespace win32_ucrt_io
+
+priv const TMP_MAX_S: u32 = 0x7FFF_FFFFu32
+priv const BASE36_CHARS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+priv fn reject_temp(
+    mut crt: win32_crt.CrtState, secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if secure {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    win32_crt.EINVAL
+}
+
+priv fn make_temp(
+    mut crt: win32_crt.CrtState,
+    pat_va: u64, size: u64, wide: bool, secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    let cap = std.num.min(size, ISIZE_MAX_U64 / width)
+    let len: u64 = 0u64
+    if pat_va != 0u64 {
+        let lim = std.num.min(cap, win32_crt.MAX_STR_SCAN)
+        while len < lim {
+            let u: u16 = if wide { rd_u16(pat_va + len * 2u64) ?? 0u16 } else { (rd_u8(pat_va + len) ?? 0u8).to_u16() }
+            if u == 0u16 { break }
+            len += 1u64
+        }
+    }
+    if len == cap || len < 6u64 {
+        if secure && cap != 0u64 && pat_va != 0u64 {
+            wr_unit(pat_va, 0u64, wide, 0u8)
+        }
+        return reject_temp(mut crt, secure)
+    }
+    let tail = pat_va + (len - 6u64) * width
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let u: u16 = if wide { rd_u16(tail + k * 2u64) ?? 0u16 } else { (rd_u8(tail + k) ?? 0u8).to_u16() }
+        if u != 0x58u16 {
+            return reject_temp(mut crt, secure)
+        }
+        k += 1u64
+    }
+    let pid = UcrtIoHost.process_id()
+    let i: u64 = 5u64
+    while i >= 1u64 {
+        wr_unit(tail, i, wide, '0' + (pid % 10u32).to_u8())
+        pid /= 10u32
+        i -= 1u64
+    }
+    let letter: u8 = 'a'
+    while letter <= 'z' {
+        wr_unit(tail, 0u64, wide, letter)
+        let cand = read_path(pat_va, wide) ?? ""
+        match UcrtIoHost.get_file_attributes(cand) {
+            .FileNotFound | .PathNotFound => return 0
+            .Found(_) => {}
+            .Error { errno: e, doserrno } => {
+                let _ = win32_crt.crt_set_doserrno(mut crt, doserrno)
+                wr_unit(pat_va, 0u64, wide, 0u8)
+                set_errno(mut crt, e)
+                return e
+            }
+        }
+        letter += 1u8
+    }
+    wr_unit(pat_va, 0u64, wide, 0u8)
+    set_errno(mut crt, win32_crt.EEXIST)
+    win32_crt.EEXIST
+}
+
+pub fn ucrt_mktemp_s(
+    mut crt: win32_crt.CrtState, pat_va: u64, size: u64, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    make_temp(mut crt, pat_va, size, wide, true)
+}
+
+pub fn ucrt_mktemp(
+    mut crt: win32_crt.CrtState, pat_va: u64, wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if make_temp(mut crt, pat_va, std.u64.MAX, wide, false) == 0 { pat_va } else { 0u64 }
+}
+
+priv fn push_radix_str(mut out: str, value_in: u32, radix: u32) {
+    let rev: Vec<u8> = Vec.with_capacity(12)
+    let v = value_in
+    while true {
+        rev.push(BASE36_CHARS.byte((v % radix).to_u64()))
+        v /= radix
+        if v == 0u32 { break }
+    }
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_scalar(mut out, rev[i].to_u32())
+    }
+}
+
+priv fn str_unit_len(s: str, wide: bool) -> u64 {
+    if wide { win32_rt_base.utf16_code_unit_len(s) } else { s.len() }
+}
+
+priv fn write_encoded_z(dst_va: u64, s: str, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let raw = win32_rt_base.utf8_to_utf16le_z(s)
+        let _ = wr_bytes(dst_va, raw.view_of())
+        return
+    }
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = wr_bytes(dst_va, raw.view_of()) }
+    let _ = wr_u8(dst_va + raw.len(), 0u8)
+}
+
+priv fn probe_unused_name(
+    mut crt: win32_crt.CrtState,
+    stem: str,
+    mut counter: u32,
+    radix: u32,
+    capacity: u64,
+    wide: bool,
+) -> (Result<str, i32>, u32) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if str_unit_len(stem, wide) > capacity {
+        return (.Err(win32_crt.ERANGE), counter)
+    }
+    while true {
+        if counter >= TMP_MAX_S {
+            return (.Err(win32_crt.EEXIST), counter)
+        }
+        let n = counter
+        counter += 1u32
+        let cand = stem.clone()
+        push_radix_str(mut cand, n, radix)
+        if str_unit_len(cand, wide) + 1u64 > capacity {
+            return (.Err(win32_crt.ERANGE), counter)
+        }
+        match UcrtIoHost.get_file_attributes(cand) {
+            .Found(_) => continue
+            .FileNotFound => return (.Ok(cand), counter)
+            .PathNotFound => {
+                let _ = win32_crt.crt_set_doserrno(mut crt, 3u32)
+                return (.Err(win32_crt.ENOENT), counter)
+            }
+            .Error { errno: e, doserrno } => {
+                let _ = win32_crt.crt_set_doserrno(mut crt, doserrno)
+                return (.Err(e), counter)
+            }
+        }
+    }
+    (.Err(win32_crt.EEXIST), counter)
+}
+
+priv fn tmpnam_write(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64, capacity: u64, wide: bool, secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if buf_va == 0u64 { return reject_temp(mut crt, secure) }
+    let idx: u64 = (if wide { 2u64 } else { 0u64 }) + (if secure { 1u64 } else { 0u64 })
+    let dir: str = match state.tmp_dir_cached.clone() {
+        .Some(d) => d
+        .None => {
+            let fetched = match UcrtIoHost.temp_dir() {
+                .Ok(d) => d
+                .Err(e) => {
+                    if capacity != 0u64 { wr_unit(buf_va, 0u64, wide, 0u8) }
+                    set_errno(mut crt, e)
+                    return e
+                }
+            }
+            let norm = if fetched.is_empty() || win32_rt_base.utf16_code_unit_len(fetched) >= L_TMPNAM {
+                "\\"
+            } else {
+                fetched
+            }
+            state.tmp_dir_cached = .Some(norm.clone())
+            norm
+        }
+    }
+    let prefixes: [str; 4] = ["s", "u", "v", "x"]
+    let stem = dir
+    stem.push(prefixes[idx])
+    push_radix_str(mut stem, UcrtIoHost.process_id(), 36u32)
+    stem.push(".")
+    let cur = state.tmpnam_counters[idx]
+    let (res, next_c) = probe_unused_name(mut crt, stem, mut cur, 36u32, capacity, wide)
+    state.tmpnam_counters[idx] = next_c
+    match res {
+        .Ok(name) => {
+            write_encoded_z(buf_va, name, wide)
+            0
+        }
+        .Err(e) => {
+            if capacity != 0u64 { wr_unit(buf_va, 0u64, wide, 0u8) }
+            set_errno(mut crt, e)
+            e
+        }
+    }
+}
+
+pub fn ucrt_tmpnam_s(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64, size: u64, wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    tmpnam_write(mut state, mut crt, buf_va, size, wide, true)
+}
+
+pub fn ucrt_tmpnam(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    buf_va: u64, wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let dst = if buf_va == 0u64 { get_tls_tmpnam_buf(mut state, wide) } else { buf_va }
+    if dst == 0u64 {
+        set_errno(mut crt, win32_crt.ENOMEM)
+        return 0u64
+    }
+    if tmpnam_write(mut state, mut crt, dst, L_TMPNAM, wide, false) == 0 { dst } else { 0u64 }
+}
+
+priv fn dir_exists(path: str) -> bool needs { UcrtIoHost } {
+    if path.is_empty() { return false }
+    match UcrtIoHost.get_file_attributes(path) {
+        .Found(attrs) => (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        _ => false
+    }
+}
+
+pub fn ucrt_tempnam(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    dir_va: u64, prefix_va: u64, wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, UcrtIoHost } {
+    let tmp_name = tmp_env_name_va(state)
+    let env_va = if tmp_name != 0u64 { win32_crt.crt_getenv(mut crt, tmp_name) } else { 0u64 }
+    let env_tmp: Option<str> = if env_va != 0u64 { rd_guest_cstr_lossy(env_va, 32_768u64) } else { .None }
+    let has_tmp = if env_tmp is .Some(ref_t) { !ref_t.is_empty() } else { false }
+    let arg_dir: Option<str> = if dir_va != 0u64 { read_path(dir_va, wide) } else { .None }
+    let prefix = if prefix_va != 0u64 { read_path(prefix_va, wide) ?? "" } else { "" }
+
+    let parent: Option<str> = .None
+    if has_tmp {
+        if env_tmp is .Some(t) && dir_exists(t) { parent = .Some(t.clone()) }
+    }
+    if parent.is_none() {
+        if arg_dir is .Some(d) && dir_exists(d) { parent = .Some(d.clone()) }
+    }
+    if parent.is_none() && (!has_tmp || arg_dir.is_none()) {
+        if dir_exists(".") { parent = .Some(".") }
+    }
+    let .Some(chosen) = parent else {
+        set_errno(mut crt, win32_crt.ENOENT)
+        return 0u64
+    }
+    let stem = chosen
+    let last_b = if stem.is_empty() { 0u8 } else { stem.byte(stem.len() - 1u64) }
+    if last_b != '\\' && last_b != '/' { stem.push("\\") }
+    stem.push(prefix)
+    let cur = state.tempnam_next
+    let (res, next_c) = probe_unused_name(mut crt, stem, mut cur, 10u32, L_TMPNAM, wide)
+    state.tempnam_next = next_c
+    let name = match res {
+        .Ok(nm) => nm
+        .Err(e) => { set_errno(mut crt, e); return 0u64 }
+    }
+    let units = str_unit_len(name, wide) + 1u64
+    let byte_sz = if wide { units * 2u64 } else { units }
+    let out = win32_crt.crt_malloc(mut crt, byte_sz)
+    if out != 0u64 {
+        write_encoded_z(out, name, wide)
+    }
+    out
+}
+
+pub fn ucrt_rmtmp(
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    match UcrtIoHost.stream_close_all(true) {
+        .Ok(n) => n
+        .Err(e) => { set_errno(mut crt, e); EOF }
+    }
+}

@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/scanf.rs.
+// Legacy scanner behavior adapted from Wine 12.0-rc2 dlls/msvcrt/scanf.h,
+// dlls/msvcrt/string.c, dlls/msvcrt/tests/scanf.c and dlls/ucrtbase/tests/scanf.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000, 2002, 2003 Uwe Bonnes, 2000 Jon Griffiths,
+// 2002 Daniel Gudbjartsson and the Wine project authors.
+// Adapted portions are LGPL-2.1-or-later.
+//
+/// Remaining 4 `ucrtbase.dll` scanf exports (`__stdio_common_vfscanf`,
+/// `__stdio_common_vfwscanf`, `__conio_common_vcscanf`,
+/// `__conio_common_vcwscanf`), with multi-unit lookahead restoration.
+namespace win32_ucrt_io
+
+pub const SCANF_SECURECRT: u64 = 1u64
+pub const SCANF_LEGACY_WIDE_SPECIFIERS: u64 = 2u64
+pub const SCANF_LEGACY_MSVCRT_COMPAT: u64 = 4u64
+
+priv const SCANF_FLOAT_MAX_LOOKAHEAD: u64 = 4096u64
+
+priv struct ScanInput {
+    wide: bool
+    is_console: bool
+    fp: u64
+    ahead: Vec<u32>
+    eof: bool
+    pos: u64
+}
+
+priv fn scan_input_new(wide: bool, is_console: bool, fp: u64) -> ScanInput {
+    ScanInput { wide, is_console, fp, ahead: Vec.new(), eof: false, pos: 0u64 }
+}
+
+priv fn scan_read_unit(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    wide: bool,
+    is_console: bool,
+    fp: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if is_console {
+        return conio_scan_key(mut state, mut crt, wide)
+    }
+    if wide {
+        let c = io_fgetwc(mut crt, fp)
+        return if c == WEOF_U32 { .None } else { .Some(c) }
+    }
+    let c = io_fgetc(mut crt, fp)
+    if c < 0 { .None } else { .Some(c.cast_unsigned() & 0xFFu32) }
+}
+
+priv fn scan_peek_at(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    off: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    while inp.ahead.len() <= off && !inp.eof {
+        match scan_read_unit(mut state, mut crt, inp.wide, inp.is_console, inp.fp) {
+            .Some(c) => inp.ahead.push(c)
+            .None => inp.eof = true
+        }
+    }
+    if off < inp.ahead.len() { .Some(inp.ahead[off]) } else { .None }
+}
+
+priv fn scan_peek(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    scan_peek_at(mut inp, mut state, mut crt, 0u64)
+}
+
+priv fn scan_advance(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    n: u64,
+) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let drain = std.num.min(n, inp.ahead.len())
+    let d: u64 = 0u64
+    while d < drain {
+        let _ = (try inp.ahead.remove_copy(0u64)).is_ok()
+        d += 1u64
+    }
+    let consumed = drain
+    let rem = n - drain
+    let r: u64 = 0u64
+    while r < rem && !inp.eof {
+        match scan_read_unit(mut state, mut crt, inp.wide, inp.is_console, inp.fp) {
+            .Some(_) => consumed += 1u64
+            .None => { inp.eof = true; break }
+        }
+        r += 1u64
+    }
+    inp.pos += consumed
+}
+
+priv fn scan_bump(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    scan_advance(mut inp, mut state, mut crt, 1u64)
+}
+
+/// Restore tentative multi-unit lookahead in read order without disturbing EOF on empty.
+priv fn scan_flush_unget(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if inp.ahead.is_empty() { return }
+    if inp.is_console {
+        conio_restore_scan_lookahead(mut state, inp.wide, inp.ahead.view_of())
+    } else if inp.wide {
+        let i = inp.ahead.len()
+        while i > 0u64 {
+            i -= 1u64
+            let _ = io_ungetwc(mut crt, (inp.ahead[i] & 0xFFFFu32).to_u16(), inp.fp)
+        }
+    } else {
+        let i = inp.ahead.len()
+        while i > 0u64 {
+            i -= 1u64
+            let _ = io_ungetc(mut crt, (inp.ahead[i] & 0xFFu32).cast_signed(), inp.fp)
+        }
+    }
+    inp.ahead.clear()
+}
+
+priv fn scan_is_space(c: u32, wide: bool, loc: u64) -> bool needs { UcrtIoHost } {
+    if c < 128u32 {
+        return c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32)
+    }
+    if wide {
+        return (wctype_bits((c & 0xFFFFu32).to_u16()) & CT_SPACE) != 0u16
+    }
+    ucrt_isctype_l(c.cast_signed(), CT_SPACE.to_u32().cast_signed(), loc) != 0
+}
+
+priv fn digit_val(c: u32, base: u32) -> Option<u32> {
+    let d: u32 = if c >= 0x30u32 && c <= 0x39u32 {
+        c - 0x30u32
+    } else if c >= 0x41u32 && c <= 0x5Au32 {
+        c - 0x41u32 + 10u32
+    } else if c >= 0x61u32 && c <= 0x7Au32 {
+        c - 0x61u32 + 10u32
+    } else {
+        return .None
+    }
+    if d < base { .Some(d) } else { .None }
+}
+
+priv fn scanset_match(set: [(u32, u32)], negate: bool, c: u32) -> bool {
+    let hit = for pair in set {
+        if c >= pair.0 && c <= pair.1 {
+            break true
+        }
+    } else {
+        false
+    }
+    hit != negate
+}
+
+priv fn scan_char_ok(lower: u8, set: [(u32, u32)], negate: bool, c: u32, wide: bool, loc: u64) -> bool needs { UcrtIoHost } {
+    if lower == 's' { return !scan_is_space(c, wide, loc) }
+    if lower == 'c' { return true }
+    scanset_match(set, negate, c)
+}
+
+priv fn scan_next_out(va_base: u64, mut args: win32_crt.PrintfArgs) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if va_base == 0u64 { return .None }
+    let p = args.next_u64()
+    if p == 0u64 { .None } else { .Some(p) }
+}
+
+priv fn unit_is_float_char(c: u32, dec: [u32]) -> bool {
+    if c == 0u32 { return false }
+    if c == 0x2Bu32 || c == 0x2Du32 || c == 0x2Eu32 || c == 0x28u32 || c == 0x29u32 || c == 0x5Fu32 {
+        return true
+    }
+    if (c >= 0x30u32 && c <= 0x39u32) || (c >= 0x41u32 && c <= 0x5Au32) || (c >= 0x61u32 && c <= 0x7Au32) {
+        return true
+    }
+    for d in dec {
+        if c == d { return true }
+    }
+    false
+}
+
+/// Returns `Ok(assigned_or_eof)` or `Err(())` for invalid NULL output destination.
+priv fn scan_stream_core(
+    mut inp: ScanInput,
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    opts: u64,
+    loc: u64,
+    va_base: u64,
+) -> Result<i32, ()> needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    let args = win32_crt.PrintfArgs.from_va_list(va_base)
+    let wide = inp.wide
+    let wide_default = wide && (opts & SCANF_LEGACY_WIDE_SPECIFIERS) != 0u64
+    let secure = (opts & SCANF_SECURECRT) != 0u64
+    let assigned: i32 = 0
+    let converted_any = false
+    let i: u64 = 0u64
+
+    while true {
+        let fc = fmt_at(fmt_va, wide, i)
+        if fc == 0u32 { break }
+        if scan_is_space(fc, wide, loc) {
+            while scan_peek(mut inp, mut state, mut crt) is .Some(ch) && scan_is_space(ch, wide, loc) {
+                scan_bump(mut inp, mut state, mut crt)
+            }
+            i += 1u64
+            continue
+        }
+        if fc != 0x25u32 {
+            match scan_peek(mut inp, mut state, mut crt) {
+                .Some(ch) if ch == fc => {
+                    scan_bump(mut inp, mut state, mut crt)
+                    i += 1u64
+                    continue
+                }
+                .None if !converted_any => return .Ok(-1)
+                _ => break
+            }
+        }
+        i += 1u64
+        if fmt_at(fmt_va, wide, i) == 0x25u32 {
+            while scan_peek(mut inp, mut state, mut crt) is .Some(ch) && scan_is_space(ch, wide, loc) {
+                scan_bump(mut inp, mut state, mut crt)
+            }
+            match scan_peek(mut inp, mut state, mut crt) {
+                .Some(ch) if ch == 0x25u32 => {
+                    scan_bump(mut inp, mut state, mut crt)
+                    i += 1u64
+                    continue
+                }
+                .None if !converted_any => return .Ok(-1)
+                _ => break
+            }
+        }
+        let suppress = false
+        if fmt_at(fmt_va, wide, i) == 0x2Au32 {
+            suppress = true
+            i += 1u64
+        }
+        let width: u64 = 0u64
+        while true {
+            let dc = fmt_at(fmt_va, wide, i)
+            if dc < 0x30u32 || dc > 0x39u32 { break }
+            let .Some(w10) = checked_mul64(width, 10u64) else { return .Ok(assigned) }
+            let .Some(wn) = checked_add64(w10, (dc - 0x30u32).to_u64()) else { return .Ok(assigned) }
+            width = wn
+            i += 1u64
+        }
+        let size: u64 = 4u64
+        let is_double = false
+        let wide_arg: Option<bool> = .None
+        while true {
+            let u = fmt_at(fmt_va, wide, i)
+            if u > 0xFFu32 { break }
+            match u.to_u8() {
+                'h' => {
+                    if fmt_at(fmt_va, wide, i + 1u64) == 0x68u32 {
+                        size = 1u64
+                        i += 1u64
+                    } else {
+                        size = 2u64
+                    }
+                    wide_arg = .Some(false)
+                }
+                'l' => {
+                    if fmt_at(fmt_va, wide, i + 1u64) == 0x6Cu32 {
+                        size = 8u64
+                        i += 1u64
+                    } else {
+                        is_double = true
+                        wide_arg = .Some(true)
+                    }
+                }
+                'L' => { size = 8u64; is_double = true }
+                'w' => wide_arg = .Some(true)
+                'j' | 'z' | 't' => size = 8u64
+                'I' => {
+                    let n1 = fmt_at(fmt_va, wide, i + 1u64)
+                    let n2 = fmt_at(fmt_va, wide, i + 2u64)
+                    if n1 == 0x36u32 && n2 == 0x34u32 {
+                        size = 8u64
+                        i += 2u64
+                    } else if n1 == 0x33u32 && n2 == 0x32u32 {
+                        size = 4u64
+                        i += 2u64
+                    } else {
+                        size = 8u64
+                    }
+                }
+                _ => break
+            }
+            i += 1u64
+        }
+        let code = fmt_at(fmt_va, wide, i)
+        if code == 0u32 { break }
+        let conv: u8 = if code <= 0xFFu32 { code.to_u8() } else { 0u8 }
+        i += 1u64
+        if conv != 'c' && conv != 'C' && conv != '[' && conv != 'n' {
+            while scan_peek(mut inp, mut state, mut crt) is .Some(ch) && scan_is_space(ch, wide, loc) {
+                scan_bump(mut inp, mut state, mut crt)
+            }
+        }
+        if conv != 'n' && scan_peek(mut inp, mut state, mut crt).is_none() {
+            if !converted_any { return .Ok(-1) }
+            break
+        }
+        let maxw: u64 = if width == 0u64 { std.u64.MAX } else { width }
+        match conv {
+            'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'p' => {
+                let base: u32 = match conv {
+                    'o' => 8u32
+                    'x' | 'X' | 'p' => 16u32
+                    'i' => 0u32
+                    _ => 10u32
+                }
+                let n: u64 = 0u64
+                let negative = scan_peek(mut inp, mut state, mut crt) == .Some(0x2Du32)
+                if negative || scan_peek(mut inp, mut state, mut crt) == .Some(0x2Bu32) {
+                    scan_bump(mut inp, mut state, mut crt)
+                    n += 1u64
+                }
+                let seen = false
+                if (base == 0u32 || base == 16u32) && n < maxw && scan_peek(mut inp, mut state, mut crt) == .Some(0x30u32) {
+                    scan_bump(mut inp, mut state, mut crt)
+                    n += 1u64
+                    let nx = scan_peek(mut inp, mut state, mut crt)
+                    if n < maxw && (nx == .Some(0x78u32) || nx == .Some(0x58u32)) {
+                        scan_bump(mut inp, mut state, mut crt)
+                        n += 1u64
+                        base = 16u32
+                    } else {
+                        seen = true
+                        if base == 0u32 { base = 8u32 }
+                    }
+                }
+                if base == 0u32 { base = 10u32 }
+                let mag: u64 = 0u64
+                while n < maxw {
+                    let .Some(ch) = scan_peek(mut inp, mut state, mut crt) else { break }
+                    let .Some(d) = digit_val(ch, base) else { break }
+                    mag = std.u64.saturating_add(std.u64.saturating_mul(mag, base.to_u64()), d.to_u64())
+                    seen = true
+                    scan_bump(mut inp, mut state, mut crt)
+                    n += 1u64
+                }
+                if !seen { break }
+                let v = if negative { std.u64.wrapping_sub(0u64, mag) } else { mag }
+                converted_any = true
+                if !suppress {
+                    let .Some(p) = scan_next_out(va_base, mut args) else { return .Err(()) }
+                    let sz = if conv == 'p' { 8u64 } else { size }
+                    match sz {
+                        1u64 => { let _ = wr_u8(p, (v & 0xFFu64).to_u8()) }
+                        2u64 => { let _ = wr_u16(p, (v & 0xFFFFu64).to_u16()) }
+                        8u64 => { let _ = wr_u64(p, v) }
+                        _ => { let _ = wr_u32(p, (v & 0xFFFF_FFFFu64).to_u32()) }
+                    }
+                    assigned += 1
+                }
+            }
+            'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
+                let dec = locale_decimal_units(loc)
+                let buf: Vec<u32> = Vec.with_capacity(32)
+                let cap_k = std.num.min(maxw, SCANF_FLOAT_MAX_LOOKAHEAD)
+                let k: u64 = 0u64
+                while k < cap_k {
+                    let .Some(ch) = scan_peek_at(mut inp, mut state, mut crt, k) else { break }
+                    if !unit_is_float_char(ch, dec.view_of()) { break }
+                    buf.push(ch)
+                    k += 1u64
+                }
+                let (v, used, _) = scan_float_units(buf.view_of(), dec.view_of())
+                let c0 = units_at(buf.view_of(), 0u64)
+                if used == 0u64 {
+                    if (c0 == 0x2Bu32 || c0 == 0x2Du32)
+                        && scan_peek_at(mut inp, mut state, mut crt, 1u64).is_none()
+                        && !converted_any
+                    {
+                        return .Ok(-1)
+                    }
+                    break
+                }
+                let start: u64 = if c0 == 0x2Bu32 || c0 == 0x2Du32 { 1u64 } else { 0u64 }
+                let abs_bits = v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+                let is_inf = abs_bits == 0x7FF0_0000_0000_0000u64
+                let is_nan = abs_bits > 0x7FF0_0000_0000_0000u64
+                // Reject truncated "infinity" prefixes (e.g. "infi" -> EOF, "infiz" -> 0).
+                if is_inf && used == start + 3u64 && units_lower(buf.view_of(), used) == 'i' {
+                    let tail = "inity"
+                    let m: u64 = 0u64
+                    while m < 5u64 {
+                        if units_lower(buf.view_of(), used + m) == tail.byte(m) {
+                            m += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if scan_peek_at(mut inp, mut state, mut crt, used + m).is_none() && !converted_any {
+                        return .Ok(-1)
+                    }
+                    break
+                }
+                // Reject exponent prefix terminated by EOF or field width ("1e", "1e+").
+                if !is_inf && !is_nan {
+                    let is_hex = used > start + 2u64
+                        && units_at(buf.view_of(), start) == 0x30u32
+                        && units_lower(buf.view_of(), start + 1u64) == 'x'
+                    let exp_ch: u8 = if is_hex { 'p' } else { 'e' }
+                    if units_lower(buf.view_of(), used) == exp_ch {
+                        let ek = used + 1u64
+                        let ec = units_at(buf.view_of(), ek)
+                        if ec == 0x2Bu32 || ec == 0x2Du32 { ek += 1u64 }
+                        if ek >= maxw {
+                            break
+                        }
+                        let peek_ek = scan_peek_at(mut inp, mut state, mut crt, ek)
+                        if peek_ek.is_none() || peek_ek == .Some(0u32) {
+                            if peek_ek.is_none() && !converted_any { return .Ok(-1) }
+                            break
+                        }
+                    }
+                }
+                scan_advance(mut inp, mut state, mut crt, used)
+                converted_any = true
+                if !suppress {
+                    let .Some(p) = scan_next_out(va_base, mut args) else { return .Err(()) }
+                    if is_double {
+                        let _ = wr_u64(p, v.to_bits())
+                    } else {
+                        let _ = wr_u32(p, v.to_f32().to_bits())
+                    }
+                    assigned += 1
+                }
+            }
+            's' | 'S' | 'c' | 'C' | '[' => {
+                let set: Vec<(u32, u32)> = Vec.new()
+                let negate = false
+                if conv == '[' {
+                    if fmt_at(fmt_va, wide, i) == 0x5Eu32 {
+                        negate = true
+                        i += 1u64
+                    }
+                    let first = true
+                    while true {
+                        let c = fmt_at(fmt_va, wide, i)
+                        if c == 0u32 { break }
+                        if c == 0x5Du32 && !first {
+                            i += 1u64
+                            break
+                        }
+                        first = false
+                        let c1 = fmt_at(fmt_va, wide, i + 1u64)
+                        let c2 = fmt_at(fmt_va, wide, i + 2u64)
+                        if c1 == 0x2Du32 && c2 != 0x5Du32 && c2 != 0u32 {
+                            set.push((std.num.min(c, c2), std.num.max(c, c2)))
+                            i += 3u64
+                        } else {
+                            set.push((c, c))
+                            i += 1u64
+                        }
+                    }
+                }
+                let lower = ascii_lower_u8(conv)
+                let def_w = if conv == 's' || conv == 'c' || conv == '[' { wide_default } else { !wide_default }
+                let is_wide = wide_arg ?? def_w
+                let maxc: u64 = if lower == 'c' && width == 0u64 { 1u64 } else { maxw }
+                let cp = UcrtIoHost.ctype_codepage(loc)
+                let units: Vec<u32> = Vec.new()
+                let converted: u64 = 0u64
+                let conv_failed = false
+
+                if !wide && is_wide {
+                    while converted < maxc {
+                        let .Some(b0u) = scan_peek(mut inp, mut state, mut crt) else { break }
+                        if !scan_char_ok(lower, set.view_of(), negate, b0u, wide, loc) { break }
+                        let b0 = (b0u & 0xFFu32).to_u8()
+                        let need_b: u64 = if cp == 0u32 {
+                            1u64
+                        } else if cp == 65001u32 {
+                            if b0 <= 0x7Fu8 { 1u64 }
+                            else if b0 >= 0xC2u8 && b0 <= 0xDFu8 { 2u64 }
+                            else if b0 >= 0xE0u8 && b0 <= 0xEFu8 { 3u64 }
+                            else if b0 >= 0xF0u8 && b0 <= 0xF4u8 { 4u64 }
+                            else { set_errno(mut crt, win32_crt.EILSEQ); conv_failed = true; break }
+                        } else if mb_lead_cp(cp, b0) {
+                            2u64
+                        } else {
+                            1u64
+                        }
+                        let seq: [u8; 4] = [b0, 0u8, 0u8, 0u8]
+                        let complete = true
+                        let k: u64 = 1u64
+                        while k < need_b {
+                            match scan_peek_at(mut inp, mut state, mut crt, k) {
+                                .Some(bk) => seq[k] = (bk & 0xFFu32).to_u8()
+                                .None => { complete = false; break }
+                            }
+                            k += 1u64
+                        }
+                        if !complete {
+                            set_errno(mut crt, win32_crt.EILSEQ)
+                            conv_failed = true
+                            break
+                        }
+                        match mb_decode_cp(cp, seq[0u64..need_b]) {
+                            .Complete { units: ws, used } => {
+                                if ws.len() > maxc - converted {
+                                    if lower == 'c' || converted == 0u64 {
+                                        set_errno(mut crt, win32_crt.EILSEQ)
+                                        conv_failed = true
+                                    }
+                                    break
+                                }
+                                converted += ws.len()
+                                if !suppress {
+                                    for wu in ws { units.push(wu.to_u32()) }
+                                }
+                                scan_advance(mut inp, mut state, mut crt, used)
+                            }
+                            .Incomplete | .Invalid => {
+                                set_errno(mut crt, win32_crt.EILSEQ)
+                                conv_failed = true
+                                break
+                            }
+                        }
+                    }
+                } else if wide && !is_wide {
+                    while converted < maxc {
+                        let .Some(u0u) = scan_peek(mut inp, mut state, mut crt) else { break }
+                        if !scan_char_ok(lower, set.view_of(), negate, u0u, wide, loc) { break }
+                        let u0 = (u0u & 0xFFFFu32).to_u16()
+                        let step: u64 = 1u64
+                        let enc: Option<Vec<u8>> = if u0 >= 0xD800u16 && u0 <= 0xDBFFu16 {
+                            if scan_peek_at(mut inp, mut state, mut crt, 1u64) is .Some(u1u) {
+                                let u1 = (u1u & 0xFFFFu32).to_u16()
+                                if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+                                    step = 2u64
+                                    let pair: [u16; 2] = [u0, u1]
+                                    wc_encode_slice_cp(cp, pair)
+                                } else {
+                                    wc_encode_cp(cp, u0)
+                                }
+                            } else {
+                                wc_encode_cp(cp, u0)
+                            }
+                        } else {
+                            wc_encode_cp(cp, u0)
+                        }
+                        match enc {
+                            .Some(bs) => {
+                                if bs.len() > maxc - converted {
+                                    if lower == 'c' || converted == 0u64 {
+                                        set_errno(mut crt, win32_crt.EILSEQ)
+                                        conv_failed = true
+                                    }
+                                    break
+                                }
+                                converted += bs.len()
+                                if !suppress {
+                                    for b in bs { units.push(b.to_u32()) }
+                                }
+                                scan_advance(mut inp, mut state, mut crt, step)
+                            }
+                            .None => {
+                                set_errno(mut crt, win32_crt.EILSEQ)
+                                conv_failed = true
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    while converted < maxc {
+                        let .Some(ch) = scan_peek(mut inp, mut state, mut crt) else { break }
+                        if !scan_char_ok(lower, set.view_of(), negate, ch, wide, loc) { break }
+                        if !suppress { units.push(ch) }
+                        scan_bump(mut inp, mut state, mut crt)
+                        converted += 1u64
+                    }
+                }
+
+                if conv_failed || converted == 0u64 { break }
+                converted_any = true
+                if !suppress {
+                    let .Some(p) = scan_next_out(va_base, mut args) else { return .Err(()) }
+                    let cap: u64 = if secure { (args.next_u64() & 0xFFFF_FFFFu64) } else { std.u64.MAX }
+                    let need = units.len() + (if lower != 'c' { 1u64 } else { 0u64 })
+                    if need > cap {
+                        set_errno(mut crt, win32_crt.ENOMEM)
+                        if cap > 0u64 { wr_code_unit(p, 0u64, is_wide, 0u32) }
+                        break
+                    }
+                    let k: u64 = 0u64
+                    while k < units.len() {
+                        wr_code_unit(p, k, is_wide, units[k])
+                        k += 1u64
+                    }
+                    if lower != 'c' {
+                        wr_code_unit(p, units.len(), is_wide, 0u32)
+                    }
+                    assigned += 1
+                }
+            }
+            'n' => {
+                if !suppress {
+                    let .Some(p) = scan_next_out(va_base, mut args) else { return .Err(()) }
+                    let cnt = inp.pos
+                    match size {
+                        1u64 => { let _ = wr_u8(p, (cnt & 0xFFu64).to_u8()) }
+                        2u64 => { let _ = wr_u16(p, (cnt & 0xFFFFu64).to_u16()) }
+                        8u64 => { let _ = wr_u64(p, cnt) }
+                        _ => { let _ = wr_u32(p, (cnt & 0xFFFF_FFFFu64).to_u32()) }
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    .Ok(assigned)
+}
+
+/// `__stdio_common_vfscanf` (`wide = false`) and `__stdio_common_vfwscanf` (`wide = true`).
+pub fn ucrt_vfscanf(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    opts: u64, fp: u64, fmt_va: u64, loc: u64, va_base: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if fp == 0u64 || fmt_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return -1
+    }
+    let inp = scan_input_new(wide, false, fp)
+    let res = scan_stream_core(mut inp, mut state, mut crt, fmt_va, opts, loc, va_base)
+    scan_flush_unget(mut inp, mut state, mut crt)
+    match res {
+        .Ok(n) => n
+        .Err(_) => { let _ = invalid_param(mut crt, win32_crt.EINVAL); -1 }
+    }
+}
+
+/// `__conio_common_vcscanf` (`wide = false`) and `__conio_common_vcwscanf` (`wide = true`).
+pub fn ucrt_vcscanf(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    opts: u64, fmt_va: u64, loc: u64, va_base: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if fmt_va == 0u64 || va_base == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return -1
+    }
+    let inp = scan_input_new(wide, true, 0u64)
+    let res = scan_stream_core(mut inp, mut state, mut crt, fmt_va, opts, loc, va_base)
+    scan_flush_unget(mut inp, mut state, mut crt)
+    match res {
+        .Ok(n) => n
+        .Err(_) => { let _ = invalid_param(mut crt, win32_crt.EINVAL); -1 }
+    }
+}

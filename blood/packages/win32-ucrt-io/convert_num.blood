@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/convert.rs.
+// Numeric, multibyte, and array utility behavior adapted from Wine 12.0-rc2,
+// dlls/msvcrt/{string,wcs,mbcs,misc}.c and dlls/ucrtbase/ucrtbase.spec.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes,
+// 1999 Alexandre Julliard, 2000 Jon Griffiths. LGPL-2.1-or-later.
+//
+/// Number <-> string conversion (`strto*`, `wcsto*`, `_ato*`, `_wto*`,
+/// `_atodbl*`, `_atoflt*`, `_itoa*`, `_ltoa*`, `_ultoa*`, `_i64toa*`,
+/// `_ui64toa*`, `_itow*`..`_ui64tow_s`) and integer arithmetic/bit utilities
+/// (`abs`, `labs`, `llabs`, `_abs64`, `imaxabs`, `div`, `ldiv`, `lldiv`,
+/// `imaxdiv`, `_rotl*`, `_rotr*`, `_lrot*`, `_byteswap_*`).
+namespace win32_ucrt_io
+
+// ---------------------------------------------------------------------------
+// Unicode wide digit & whitespace mapping (Wine `wctoint`)
+// ---------------------------------------------------------------------------
+
+priv const WIDE_DIGIT_ZEROS: [u16; 17] = [
+    0x0660u16, 0x06F0u16, 0x0966u16, 0x09E6u16, 0x0A66u16, 0x0AE6u16,
+    0x0B66u16, 0x0C66u16, 0x0CE6u16, 0x0D66u16, 0x0E50u16, 0x0ED0u16,
+    0x0F20u16, 0x1040u16, 0x17E0u16, 0x1810u16, 0xFF10u16,
+]
+
+priv fn is_unicode_space_u16(c: u16) -> bool {
+    c == 0x0085u16 || c == 0x00A0u16 || c == 0x1680u16
+        || (c >= 0x2000u16 && c <= 0x200Au16)
+        || c == 0x2028u16 || c == 0x2029u16
+        || c == 0x202Fu16 || c == 0x205Fu16 || c == 0x3000u16
+}
+
+priv fn wide_space_unit(c: u16) -> u32 {
+    if c >= 0x80u16 && is_unicode_space_u16(c) { 0x20u32 } else { c.to_u32() }
+}
+
+priv fn wide_numeric_unit(c: u16) -> u32 {
+    if c < 0x80u16 { return c.to_u32() }
+    for z in WIDE_DIGIT_ZEROS {
+        if c < z { break }
+        if c - z < 10u16 { return 0x30u32 + (c - z).to_u32() }
+    }
+    wide_space_unit(c)
+}
+
+priv fn unit_digit(c: u32) -> Option<u32> {
+    if c >= 0x30u32 && c <= 0x39u32 { return .Some(c - 0x30u32) }
+    if c >= 0x41u32 && c <= 0x5Au32 { return .Some(c - 0x41u32 + 10u32) }
+    if c >= 0x61u32 && c <= 0x7Au32 { return .Some(c - 0x61u32 + 10u32) }
+    .None
+}
+
+priv fn is_space_u32(c: u32) -> bool {
+    c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32)
+}
+
+priv fn read_int_unit(src: u64, wide: bool, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let .Some(p) = waddr(src, idx) else { return 0u32 }
+        let .Some(w) = rd_u16(p) else { return 0u32 }
+        return wide_numeric_unit(w)
+    }
+    let .Some(p) = checked_add64(src, idx) else { return 0u32 }
+    (rd_u8(p) ?? 0u8).to_u32()
+}
+
+priv fn scan_int_guest(
+    src: u64,
+    wide: bool,
+    base_in: u32,
+) -> (u64, bool, u64, bool) needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    let limit = win32_crt.MAX_STR_SCAN
+    while i < limit && is_space_u32(read_int_unit(src, wide, i)) {
+        i += 1u64
+    }
+    let neg = false
+    let ch = read_int_unit(src, wide, i)
+    if ch == 0x2Bu32 {
+        i += 1u64
+    } else if ch == 0x2Du32 {
+        neg = true
+        i += 1u64
+    }
+    let base = base_in
+    if (base == 0u32 || base == 16u32)
+        && read_int_unit(src, wide, i) == 0x30u32
+        && (read_int_unit(src, wide, i + 1u64) | 0x20u32) == 0x78u32
+    {
+        if unit_digit(read_int_unit(src, wide, i + 2u64)) is .Some(d2) && d2 < 16u32 {
+            i += 2u64
+            base = 16u32
+        }
+    }
+    if base == 0u32 {
+        base = if read_int_unit(src, wide, i) == 0x30u32 { 8u32 } else { 10u32 }
+    }
+    if base < 2u32 || base > 36u32 {
+        return (0u64, false, 0u64, false)
+    }
+    let start = i
+    let v: u64 = 0u64
+    let over = false
+    let b64 = base.to_u64()
+    while i < limit {
+        let .Some(d) = unit_digit(read_int_unit(src, wide, i)) else { break }
+        if d >= base { break }
+        if !over {
+            match checked_mul64(v, b64) {
+                .Some(p) => {
+                    match checked_add64(p, d.to_u64()) {
+                        .Some(n) => v = n
+                        .None => over = true
+                    }
+                }
+                .None => over = true
+            }
+        }
+        i += 1u64
+    }
+    if i == start { return (0u64, false, 0u64, false) }
+    (v, neg, i, over)
+}
+
+priv fn ucrt_parse_int(
+    mut crt: win32_crt.CrtState,
+    src_va: u64,
+    end_va: u64,
+    base: i32,
+    wide: bool,
+    signed: bool,
+    max_val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if src_va == 0u64 || (base != 0 && (base < 2 || base > 36)) {
+        if end_va != 0u64 { let _ = wr_u64(end_va, src_va) }
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return 0u64
+    }
+    let (mag, neg, used, over) = scan_int_guest(src_va, wide, base.cast_unsigned())
+    if end_va != 0u64 {
+        let step: u64 = if wide { 2u64 } else { 1u64 }
+        let _ = wr_u64(end_va, src_va + used * step)
+    }
+    let limit = if signed && neg { max_val + 1u64 } else { max_val }
+    if over || mag > limit {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return if neg && signed { std.u64.wrapping_sub(0u64, limit) } else { max_val }
+    }
+    if neg { std.u64.wrapping_sub(0u64, mag) } else { mag }
+}
+
+// ---------------------------------------------------------------------------
+// Floating-point parsing (`strtold`, `_*_l`, `_atodbl*`, `_atoflt*`, `scanf`)
+// ---------------------------------------------------------------------------
+
+priv fn build_hex_f64(neg: bool, mant: u64, sticky: bool, exp2: i64) -> (f64, bool) {
+    let sign_bit: u64 = if neg { 1u64 << 63u64 } else { 0u64 }
+    if mant == 0u64 {
+        return (std.f64.from_bits(sign_bit), false)
+    }
+    let lz = std.u64.leading_zeros(mant).to_i64()
+    let norm = mant << lz.cast_unsigned()
+    let exp = sat_add_i64(exp2, 63i64 - lz)
+    if exp > 1023i64 {
+        return (std.f64.from_bits(sign_bit | (0x7FFu64 << 52u64)), true)
+    }
+    if exp >= -1022i64 {
+        let sig = norm >> 11u64
+        let rem = norm & 0x7FFu64
+        if rem > 0x400u64 || (rem == 0x400u64 && (sticky || (sig & 1u64) != 0u64)) {
+            sig += 1u64
+        }
+        if sig == (1u64 << 53u64) {
+            sig = sig >> 1u64
+            exp += 1i64
+            if exp > 1023i64 {
+                return (std.f64.from_bits(sign_bit | (0x7FFu64 << 52u64)), true)
+            }
+        }
+        let bits = sign_bit | ((exp + 1023i64).cast_unsigned() << 52u64) | (sig & 0x000F_FFFF_FFFF_FFFFu64)
+        return (std.f64.from_bits(bits), false)
+    }
+    let shift = std.u64.saturating_add(11u64, (0i64 - 1022i64 - exp).cast_unsigned())
+    if shift > 64u64 {
+        return (std.f64.from_bits(sign_bit), true)
+    }
+    let sig: u64 = if shift == 64u64 {
+        if (norm & 0x7FFF_FFFF_FFFF_FFFFu64) != 0u64 || sticky { 1u64 } else { 0u64 }
+    } else {
+        let q = norm >> shift
+        let half = 1u64 << (shift - 1u64)
+        let rem = norm & ((1u64 << shift) - 1u64)
+        if rem > half || (rem == half && (sticky || (q & 1u64) != 0u64)) { q + 1u64 } else { q }
+    }
+    if sig == 0u64 { return (std.f64.from_bits(sign_bit), true) }
+    if sig == (1u64 << 52u64) { return (std.f64.from_bits(sign_bit | (1u64 << 52u64)), false) }
+    (std.f64.from_bits(sign_bit | sig), false)
+}
+
+priv fn units_at(units: [u32], idx: u64) -> u32 {
+    if idx < units.len() { units[idx] } else { 0u32 }
+}
+
+priv fn units_lower(units: [u32], idx: u64) -> u8 {
+    let c = units_at(units, idx)
+    if c < 0x80u32 { ascii_lower_u8(c.to_u8()) } else { 0u8 }
+}
+
+priv fn units_match_ci(units: [u32], pos: u64, lit: str) -> bool {
+    let ln = lit.len()
+    let i: u64 = 0u64
+    while i < ln {
+        let c = units_at(units, pos + i)
+        if c >= 0x80u32 || ascii_lower_u8(c.to_u8()) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn units_match_dec(units: [u32], pos: u64, dec: [u32]) -> bool {
+    if dec.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < dec.len() {
+        if units_at(units, pos + i) != dec[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parse the longest valid float prefix from `units` (terminated by end or `0`).
+/// Returns `(value, consumed_units, range_error)`. Shared by `strtod` and `scanf`.
+priv fn scan_float_units(units: [u32], dec: [u32]) -> (f64, u64, bool) {
+    let i: u64 = 0u64
+    while is_space_u32(units_at(units, i)) { i += 1u64 }
+    let neg = false
+    let sc = units_at(units, i)
+    if sc == 0x2Bu32 { i += 1u64 }
+    else if sc == 0x2Du32 { neg = true; i += 1u64 }
+
+    if units_match_ci(units, i, "infinity") {
+        return (if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, i + 8u64, false)
+    }
+    if units_match_ci(units, i, "inf") {
+        return (if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }, i + 3u64, false)
+    }
+    if units_match_ci(units, i, "nan") {
+        let j = i + 3u64
+        if units_at(units, j) == 0x28u32 {
+            let k = j + 1u64
+            while true {
+                let ck = units_at(units, k)
+                if ck < 0x80u32 {
+                    let b = ck.to_u8()
+                    if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+                        k += 1u64
+                        continue
+                    }
+                }
+                break
+            }
+            if units_at(units, k) == 0x29u32 { j = k + 1u64 }
+        }
+        let nan_bits = std.f64.NAN.to_bits() | (if neg { 1u64 << 63u64 } else { 0u64 })
+        return (std.f64.from_bits(nan_bits), j, false)
+    }
+    // Hex float (`0x...p...`).
+    if units_at(units, i) == 0x30u32 && units_lower(units, i + 1u64) == 'x' {
+        let j = i + 2u64
+        let mant: u64 = 0u64
+        let sticky = false
+        let exp: i64 = 0i64
+        let any = false
+        let seen_dot = false
+        while true {
+            let c = units_at(units, j)
+            if unit_digit(c) is .Some(d) && d < 16u32 {
+                any = true
+                if mant < (1u64 << 60u64) {
+                    mant = mant * 16u64 + d.to_u64()
+                    if seen_dot { exp = sat_add_i64(exp, -4i64) }
+                } else {
+                    if d != 0u32 { sticky = true }
+                    if !seen_dot { exp = sat_add_i64(exp, 4i64) }
+                }
+                j += 1u64
+            } else if !seen_dot && units_match_dec(units, j, dec) {
+                seen_dot = true
+                j += dec.len()
+            } else {
+                break
+            }
+        }
+        if !any {
+            let zbits: u64 = if neg { 1u64 << 63u64 } else { 0u64 }
+            return (std.f64.from_bits(zbits), i + 1u64, false)
+        }
+        if units_lower(units, j) == 'p' {
+            let k = j + 1u64
+            let eneg = false
+            if units_at(units, k) == 0x2Bu32 || units_at(units, k) == 0x2Du32 {
+                eneg = units_at(units, k) == 0x2Du32
+                k += 1u64
+            }
+            if units_at(units, k) >= 0x30u32 && units_at(units, k) <= 0x39u32 {
+                let e: i64 = 0i64
+                while units_at(units, k) >= 0x30u32 && units_at(units, k) <= 0x39u32 {
+                    let next_e = e * 10i64 + (units_at(units, k) - 0x30u32).to_i64()
+                    e = if next_e > 1_000_000_000i64 { 1_000_000_000i64 } else { next_e }
+                    k += 1u64
+                }
+                exp = sat_add_i64(exp, if eneg { 0i64 - e } else { e })
+                j = k
+            }
+        }
+        let (v, range) = build_hex_f64(neg, mant, sticky, exp)
+        return (v, j, range)
+    }
+    // Decimal float.
+    let buf = std.bytes.Bytes.with_capacity(32)
+    if neg { buf.push_byte('-') }
+    let j = i
+    let digits: u64 = 0u64
+    let nonzero = false
+    while units_at(units, j) >= 0x30u32 && units_at(units, j) <= 0x39u32 {
+        let b = units_at(units, j).to_u8()
+        if b != '0' { nonzero = true }
+        buf.push_byte(b)
+        j += 1u64
+        digits += 1u64
+    }
+    if units_match_dec(units, j, dec) {
+        let k = j + dec.len()
+        let frac = std.bytes.Bytes.with_capacity(16)
+        frac.push_byte('.')
+        while units_at(units, k) >= 0x30u32 && units_at(units, k) <= 0x39u32 {
+            let b = units_at(units, k).to_u8()
+            if b != '0' { nonzero = true }
+            frac.push_byte(b)
+            k += 1u64
+            digits += 1u64
+        }
+        if digits > 0u64 {
+            buf.push_bytes(frac.view_of())
+            j = k
+        }
+    }
+    if digits == 0u64 {
+        return (0.0, 0u64, false)
+    }
+    if units_lower(units, j) == 'e' {
+        let k = j + 1u64
+        let eb = std.bytes.Bytes.with_capacity(8)
+        eb.push_byte('e')
+        if units_at(units, k) == 0x2Bu32 || units_at(units, k) == 0x2Du32 {
+            eb.push_byte(units_at(units, k).to_u8())
+            k += 1u64
+        }
+        if units_at(units, k) >= 0x30u32 && units_at(units, k) <= 0x39u32 {
+            while units_at(units, k) >= 0x30u32 && units_at(units, k) <= 0x39u32 {
+                eb.push_byte(units_at(units, k).to_u8())
+                k += 1u64
+            }
+            buf.push_bytes(eb.view_of())
+            j = k
+        }
+    }
+    let s = (try buf.to_str()).ok() ?? ""
+    let v = (try std.num.parse_f64(s)).ok() ?? 0.0
+    let range = std.f64.is_infinite(v) || (v == 0.0 && nonzero)
+    (v, j, range)
+}
+
+priv fn locale_decimal_units(locale_va: u64) -> Vec<u32> needs { UcrtIoHost } {
+    let dec = UcrtIoHost.numeric_decimal(locale_va)
+    let out: Vec<u32> = Vec.with_capacity(4)
+    if dec.is_empty() {
+        out.push(0x2Eu32)
+        return out
+    }
+    for i in 0u64..dec.len() {
+        out.push(dec.byte(i).to_u32())
+    }
+    out
+}
+
+priv fn read_float_prefix_units(src_va: u64, wide: bool) -> Vec<u32> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u32> = Vec.with_capacity(64)
+    let i: u64 = 0u64
+    let max_len: u64 = 4096u64
+    while i < max_len {
+        let u: u32 = if wide {
+            let .Some(p) = waddr(src_va, i) else { break }
+            let .Some(w) = rd_u16(p) else { break }
+            if w == 0u16 { break }
+            wide_space_unit(w)
+        } else {
+            let .Some(p) = checked_add64(src_va, i) else { break }
+            let .Some(b) = rd_u8(p) else { break }
+            if b == 0u8 { break }
+            b.to_u32()
+        }
+        out.push(u)
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_double_guest(
+    mut crt: win32_crt.CrtState,
+    src_va: u64,
+    end_va: u64,
+    locale_va: u64,
+    wide: bool,
+) -> (f64, bool) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if src_va == 0u64 {
+        if end_va != 0u64 { let _ = wr_u64(end_va, 0u64) }
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return (0.0, false)
+    }
+    let units = read_float_prefix_units(src_va, wide)
+    let dec = locale_decimal_units(locale_va)
+    let (v, used, range) = scan_float_units(units.view_of(), dec.view_of())
+    if end_va != 0u64 {
+        let step: u64 = if wide { 2u64 } else { 1u64 }
+        let _ = wr_u64(end_va, src_va + used * step)
+    }
+    (v, range)
+}
+
+pub fn ucrt_strtod_l(
+    mut crt: win32_crt.CrtState,
+    src_va: u64,
+    end_va: u64,
+    locale_va: u64,
+    wide: bool,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let (v, range) = parse_double_guest(mut crt, src_va, end_va, locale_va, wide)
+    if range { set_errno(mut crt, win32_crt.ERANGE) }
+    v
+}
+
+pub fn ucrt_strtof_l(
+    mut crt: win32_crt.CrtState,
+    src_va: u64,
+    end_va: u64,
+    locale_va: u64,
+    wide: bool,
+) -> f32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let v = ucrt_strtod_l(mut crt, src_va, end_va, locale_va, wide)
+    let f = v.to_f32()
+    if std.f64.is_finite(v) && v != 0.0 && (std.f32.is_infinite(f) || f == 0.0f32) {
+        set_errno(mut crt, win32_crt.ERANGE)
+    }
+    f
+}
+
+pub fn ucrt_atodbl_l(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    src_va: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if out_va == 0u64 || src_va == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let (d, range) = parse_double_guest(mut crt, src_va, 0u64, locale_va, false)
+    let _ = wr_u64(out_va, d.to_bits())
+    if std.f64.is_infinite(d) { return CRT_OVERFLOW }
+    if (d != 0.0 || range) && f64_abs(d) < std.f64.MIN_POSITIVE { return CRT_UNDERFLOW }
+    0
+}
+
+pub fn ucrt_atoflt_l(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    src_va: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if out_va == 0u64 || src_va == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let (d, range) = parse_double_guest(mut crt, src_va, 0u64, locale_va, false)
+    let f = d.to_f32()
+    let _ = wr_u32(out_va, f.to_bits())
+    if std.f32.is_infinite(f) { return CRT_OVERFLOW }
+    if (d != 0.0 || range) && f32_abs(f) < std.f32.MIN_POSITIVE { return CRT_UNDERFLOW }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Integer -> string (`_itoa*`, `_ltoa*`, `_ultoa*`, `_i64toa*`, `_ui64toa*`, wide)
+// ---------------------------------------------------------------------------
+
+priv fn wr_unit(buf: u64, idx: u64, wide: bool, b: u8) needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        if waddr(buf, idx) is .Some(p) { let _ = wr_u16(p, b.to_u16()) }
+    } else {
+        if checked_add64(buf, idx) is .Some(p) { let _ = wr_u8(p, b) }
+    }
+}
+
+priv fn write_int_str(
+    mut crt: win32_crt.CrtState,
+    mag_in: u64,
+    neg: bool,
+    buf_va: u64,
+    size: u64,
+    radix: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if buf_va == 0u64 || size == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let sign_len: u64 = if neg { 1u64 } else { 0u64 }
+    if size <= 1u64 + sign_len {
+        wr_unit(buf_va, 0u64, wide, 0u8)
+        return invalid_param(mut crt, win32_crt.ERANGE)
+    }
+    if radix < 2 || radix > 36 {
+        wr_unit(buf_va, 0u64, wide, 0u8)
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let digits: [u8; 65] = [0u8; 65]
+    let len: u64 = 0u64
+    let m = mag_in
+    let r = radix.cast_unsigned().to_u64()
+    while true {
+        let d = (m % r).to_u8()
+        digits[len] = if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+        len += 1u64
+        m /= r
+        if m == 0u64 { break }
+    }
+    if neg {
+        digits[len] = '-'
+        len += 1u64
+    }
+    if len >= size {
+        let i: u64 = 1u64
+        while i < size {
+            wr_unit(buf_va, i, wide, digits[i - sign_len])
+            i += 1u64
+        }
+        wr_unit(buf_va, 0u64, wide, 0u8)
+        return invalid_param(mut crt, win32_crt.ERANGE)
+    }
+    let i: u64 = 0u64
+    while i < len {
+        wr_unit(buf_va, i, wide, digits[len - 1u64 - i])
+        i += 1u64
+    }
+    wr_unit(buf_va, len, wide, 0u8)
+    0
+}
+
+priv fn ucrt_xtoa_s(
+    mut crt: win32_crt.CrtState,
+    raw: u64,
+    buf_va: u64,
+    size: u64,
+    radix: i32,
+    signed: bool,
+    is_64: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if signed && is_64 {
+        let sv = raw.cast_signed()
+        let neg = radix == 10 && sv < 0i64
+        let mag = if neg { std.i64.unsigned_abs(sv) } else { raw }
+        return write_int_str(mut crt, mag, neg, buf_va, size, radix, wide)
+    }
+    if signed {
+        let sv = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        let neg = radix == 10 && sv < 0
+        let mag = if neg { std.i32.unsigned_abs(sv).to_u64() } else { raw & 0xFFFF_FFFFu64 }
+        return write_int_str(mut crt, mag, neg, buf_va, size, radix, wide)
+    }
+    let mag = if is_64 { raw } else { raw & 0xFFFF_FFFFu64 }
+    write_int_str(mut crt, mag, false, buf_va, size, radix, wide)
+}
+
+priv fn ucrt_xtoa(
+    mut crt: win32_crt.CrtState,
+    raw: u64,
+    buf_va: u64,
+    radix: i32,
+    signed: bool,
+    is_64: bool,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if ucrt_xtoa_s(mut crt, raw, buf_va, std.u64.MAX, radix, signed, is_64, wide) == 0 { buf_va } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// `abs`, `div`, `lldiv`, `_rotl*`, `_rotr*`, `_byteswap_*`
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn ucrt_abs32(v: i32) -> i32 {
+    if v < 0 { 0 - v } else { v }
+}
+
+@overflow(wrap)
+pub fn ucrt_abs64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+priv fn divide_fault(mut crt: win32_crt.CrtState, is_zero: bool) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    set_errno(mut crt, win32_crt.EDOM)
+    let code = if is_zero { STATUS_INTEGER_DIVIDE_BY_ZERO } else { STATUS_INTEGER_OVERFLOW }
+    .RaiseException(win32_crt.RaiseTarget { code, flags: 0u32, param_count: 0u32 })
+}
+
+pub fn ucrt_div32(mut crt: win32_crt.CrtState, a: i32, b: i32) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let q_opt: Option<i32> = try std.i32.checked_div(a, b)
+    let .Some(q) = q_opt else { return divide_fault(mut crt, b == 0) }
+    let r = a % b
+    .Return64(q.cast_unsigned().to_u64() | (r.cast_unsigned().to_u64() << 32u64))
+}
+
+pub fn ucrt_div64(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    a: i64,
+    b: i64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let q_opt: Option<i64> = try std.i64.checked_div(a, b)
+    let .Some(q) = q_opt else { return divide_fault(mut crt, b == 0i64) }
+    if ret_va == 0u64 || !span_ok(ret_va, 16u64) {
+        set_errno(mut crt, win32_crt.EINVAL)
+        return .Return64(0u64)
+    }
+    let r = a % b
+    let _ = wr_u64(ret_va, q.cast_unsigned())
+    let _ = wr_u64(ret_va + 8u64, r.cast_unsigned())
+    .Return64(ret_va)
+}
+
+pub fn ucrt_rotl32(v: u32, s: i32) -> u32 { std.u32.rotate_left(v, s.cast_unsigned() & 31u32) }
+pub fn ucrt_rotr32(v: u32, s: i32) -> u32 { std.u32.rotate_right(v, s.cast_unsigned() & 31u32) }
+pub fn ucrt_rotl64(v: u64, s: i32) -> u64 { std.u64.rotate_left(v, (s.cast_unsigned() & 63u32).to_u64()) }
+pub fn ucrt_rotr64(v: u64, s: i32) -> u64 { std.u64.rotate_right(v, (s.cast_unsigned() & 63u32).to_u64()) }
+pub fn ucrt_bswap16(v: u16) -> u16 { std.u16.swap_bytes(v) }
+pub fn ucrt_bswap32(v: u32) -> u32 { std.u32.swap_bytes(v) }
+pub fn ucrt_bswap64(v: u64) -> u64 { std.u64.swap_bytes(v) }

@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/convert.rs.
+// Numeric, multibyte, and array utility behavior adapted from Wine 12.0-rc2,
+// dlls/msvcrt/{string,wcs,mbcs,misc}.c and dlls/ucrtbase/ucrtbase.spec.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000 Uwe Bonnes,
+// 1999 Alexandre Julliard, 2000 Jon Griffiths. LGPL-2.1-or-later.
+//
+/// Multibyte <-> wide conversion (`mblen`, `mbrlen`, `mbtowc`, `mbrtowc`,
+/// `mbsinit`, `_mbstowcs_l`, `_mbstowcs_s_l`, `_wcstombs_l`, `_wcstombs_s_l`,
+/// `mbsrtowcs{,_s}`, `wcsrtombs{,_s}`, `wctomb{,_l,_s,_s_l}`, `wcrtomb{,_s}`)
+/// and linear/binary search (`_lfind{,_s}`, `_lsearch{,_s}`, `bsearch_s`).
+namespace win32_ucrt_io
+
+priv enum MbDecRes {
+    Complete { units: Vec<u16>, used: u64 }
+    Incomplete
+    Invalid
+}
+
+priv enum FragRes {
+    Complete { units: Vec<u16>, used: u64 }
+    Incomplete(u32)
+    Invalid
+}
+
+priv fn mb_decode_cp(cp: u32, bytes: [u8]) -> MbDecRes {
+    if bytes.is_empty() { return .Incomplete }
+    if cp == 0u32 {
+        let out: Vec<u16> = Vec.with_capacity(1)
+        out.push(bytes[0u64].to_u16())
+        return .Complete { units: move out, used: 1u64 }
+    }
+    if cp == 65001u32 {
+        let b0 = bytes[0u64]
+        let need: u64 = if b0 <= 0x7Fu8 {
+            1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            4u64
+        } else {
+            return .Invalid
+        }
+        if bytes.len() < need {
+            let i: u64 = 1u64
+            while i < bytes.len() {
+                if (bytes[i] & 0xC0u8) != 0x80u8 { return .Invalid }
+                i += 1u64
+            }
+            return .Incomplete
+        }
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes[0u64..need])) else { return .Invalid }
+        return .Complete { units: win32_rt_base.utf8_to_utf16_units(s), used: need }
+    }
+    // Single-byte ASCII fallback for non-UTF-8/non-C code pages without NLS tables.
+    if bytes[0u64] < 0x80u8 && has_ascii_prefix_cp(cp) {
+        let out: Vec<u16> = Vec.with_capacity(1)
+        out.push(bytes[0u64].to_u16())
+        return .Complete { units: move out, used: 1u64 }
+    }
+    .Invalid
+}
+
+priv fn wc_encode_cp(cp: u32, c: u16) -> Option<Vec<u8>> {
+    if cp == 0u32 {
+        if c < 256u16 {
+            let out: Vec<u8> = Vec.with_capacity(1)
+            out.push(c.to_u8())
+            return .Some(move out)
+        }
+        return .None
+    }
+    if cp == 65001u32 {
+        if !is_valid_scalar(c.to_u32()) { return .None }
+        let out: Vec<u8> = Vec.with_capacity(3)
+        push_scalar_utf8(mut out, c.to_u32())
+        return .Some(move out)
+    }
+    if c < 0x80u16 && has_ascii_prefix_cp(cp) {
+        let out: Vec<u8> = Vec.with_capacity(1)
+        out.push(c.to_u8())
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn wc_encode_slice_cp(cp: u32, units: [u16]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    if cp == 0u32 {
+        for u in units {
+            if u >= 256u16 { return .None }
+            out.push(u.to_u8())
+        }
+        return .Some(move out)
+    }
+    if cp == 65001u32 {
+        let i: u64 = 0u64
+        let n = units.len()
+        while i < n {
+            let u = units[i]
+            if u >= 0xD800u16 && u <= 0xDBFFu16 {
+                if i + 1u64 >= n { return .None }
+                let lo = units[i + 1u64]
+                if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .None }
+                let sc = 0x10000u32 + ((u - 0xD800u16).to_u32() << 10u32) + (lo - 0xDC00u16).to_u32()
+                push_scalar_utf8(mut out, sc)
+                i += 2u64
+            } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+                return .None
+            } else {
+                push_scalar_utf8(mut out, u.to_u32())
+                i += 1u64
+            }
+        }
+        return .Some(move out)
+    }
+    for u in units {
+        let .Some(b) = wc_encode_cp(cp, u) else { return .None }
+        for ch in b { out.push(ch) }
+    }
+    .Some(move out)
+}
+
+priv fn decode_fragment(cp: u32, s_va: u64, n: u64, st_val: u32) -> FragRes needs { port_guest_mem.GuestMemSys } {
+    let bytes: [u8; 4] = [
+        (st_val & 0xFFu32).to_u8(),
+        ((st_val >> 8u32) & 0xFFu32).to_u8(),
+        ((st_val >> 16u32) & 0xFFu32).to_u8(),
+        ((st_val >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    let prefix: u64 = 0u64
+    while prefix < 4u64 && bytes[prefix] != 0u8 { prefix += 1u64 }
+    if prefix == 4u64 { return .Invalid }
+    let ck = prefix
+    while ck < 4u64 {
+        if bytes[ck] != 0u8 { return .Invalid }
+        ck += 1u64
+    }
+    let used: u64 = 0u64
+    while true {
+        let len = prefix + used
+        if len != 0u64 {
+            match mb_decode_cp(cp, bytes[0u64..len]) {
+                .Complete { units, used: width } => {
+                    if width == len && used != 0u64 {
+                        return .Complete { units: move units, used }
+                    }
+                    return .Invalid
+                }
+                .Incomplete => {
+                    if len >= 4u64 { return .Invalid }
+                }
+                .Invalid => return .Invalid
+            }
+        }
+        if used == n {
+            let packed = bytes[0u64].to_u32()
+                | (bytes[1u64].to_u32() << 8u32)
+                | (bytes[2u64].to_u32() << 16u32)
+                | (bytes[3u64].to_u32() << 24u32)
+            return .Incomplete(packed)
+        }
+        let .Some(p) = checked_add64(s_va, used) else { return .Invalid }
+        let .Some(b) = rd_u8(p) else { return .Invalid }
+        if b == 0u8 && len != 0u64 { return .Invalid }
+        bytes[len] = b
+        used += 1u64
+    }
+    .Invalid
+}
+
+pub fn ucrt_mbtowc_l(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    s_va: u64,
+    n: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if s_va == 0u64 || n == 0u64 { return 0 }
+    if (rd_u8(s_va) ?? 0u8) == 0u8 {
+        if dst_va != 0u64 { let _ = wr_u16(dst_va, 0u16) }
+        return 0
+    }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    match decode_fragment(cp, s_va, n, 0u32) {
+        .Complete { units, used } => {
+            if units.len() == 1u64 {
+                if dst_va != 0u64 { let _ = wr_u16(dst_va, units[0u64]) }
+                return used.to_i32()
+            }
+        }
+        _ => {}
+    }
+    set_errno(mut crt, win32_crt.EILSEQ)
+    -1
+}
+
+pub fn ucrt_mbrtowc(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    s_va: u64,
+    n: u64,
+    st_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if dst_va != 0u64 { let _ = wr_u16(dst_va, 0u16) }
+    if s_va == 0u64 {
+        if st_va != 0u64 { let _ = wr_u32(st_va, 0u32) }
+        return 0u64
+    }
+    if n == 0u64 { return 0u64 }
+    let st_val = if st_va == 0u64 { 0u32 } else { rd_u32(st_va) ?? 0u32 }
+    if (rd_u8(s_va) ?? 0u8) == 0u8 && st_val == 0u32 { return 0u64 }
+    let cp = UcrtIoHost.ctype_codepage(0u64)
+    let res = decode_fragment(cp, s_va, n, st_val)
+    if st_va != 0u64 { let _ = wr_u32(st_va, 0u32) }
+    match move res {
+        .Complete { units, used } => {
+            if units.len() == 1u64 {
+                if dst_va != 0u64 { let _ = wr_u16(dst_va, units[0u64]) }
+                return if st_val != 0u32 && cp != 65001u32 { 2u64 } else { used }
+            }
+            set_errno(mut crt, win32_crt.EILSEQ)
+            std.u64.MAX
+        }
+        .Incomplete(packed) => {
+            if st_va != 0u64 { let _ = wr_u32(st_va, packed) }
+            std.u64.MAX - 1u64
+        }
+        .Invalid => {
+            set_errno(mut crt, win32_crt.EILSEQ)
+            std.u64.MAX
+        }
+    }
+}
+
+pub fn ucrt_mblen_l(
+    s_va: u64,
+    n: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if s_va == 0u64 || n == 0u64 { return 0 }
+    let b0 = rd_u8(s_va) ?? 0u8
+    if b0 == 0u8 { return 0 }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    if cp == 65001u32 {
+        return match decode_fragment(cp, s_va, n, 0u32) {
+            .Complete { units: _, used } => used.to_i32()
+            _ => -1
+        }
+    }
+    if !mb_lead_cp(cp, b0) { 1 } else if n >= 2u64 { 2 } else { -1 }
+}
+
+pub fn ucrt_wctomb_l(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    c: u16,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if dst_va == 0u64 { return 0 }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    match wc_encode_cp(cp, c) {
+        .Some(b) => {
+            let _ = wr_bytes(dst_va, b.view_of())
+            b.len().to_i32()
+        }
+        .None => {
+            set_errno(mut crt, win32_crt.EILSEQ)
+            -1
+        }
+    }
+}
+
+pub fn ucrt_wctomb_s_l(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    dst_va: u64,
+    sz: u64,
+    c: u16,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if dst_va == 0u64 && sz != 0u64 {
+        if ret_va != 0u64 { let _ = wr_u32(ret_va, 0u32) }
+        return 0
+    }
+    if ret_va != 0u64 { let _ = wr_u32(ret_va, std.u32.MAX) }
+    if sz > std.i32.MAX.to_u64() {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let .Some(b) = wc_encode_cp(cp, c) else {
+        if dst_va != 0u64 && cp == 0u32 && sz > 0u64 && span_ok(dst_va, sz) {
+            port_guest_mem.GuestMemSys.zero(dst_va, sz)
+        }
+        set_errno(mut crt, win32_crt.EILSEQ)
+        return win32_crt.EILSEQ
+    }
+    if dst_va != 0u64 {
+        if b.len() > sz {
+            if sz > 0u64 && span_ok(dst_va, sz) { port_guest_mem.GuestMemSys.zero(dst_va, sz) }
+            return invalid_param(mut crt, win32_crt.ERANGE)
+        }
+        let _ = wr_bytes(dst_va, b.view_of())
+    }
+    if ret_va != 0u64 { let _ = wr_u32(ret_va, b.len().to_u32()) }
+    0
+}
+
+pub fn ucrt_wcrtomb(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    c: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if dst_va == 0u64 { return 1u64 }
+    let n = ucrt_wctomb_l(mut crt, dst_va, c, 0u64)
+    if n < 0 { std.u64.MAX } else { n.cast_unsigned().to_u64() }
+}
+
+pub fn ucrt_wcrtomb_s(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    dst_va: u64,
+    sz: u64,
+    c: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if dst_va == 0u64 && sz != 0u64 {
+        if ret_va != 0u64 { let _ = wr_u64(ret_va, 0u64) }
+        return 0
+    }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, std.u64.MAX) }
+    if sz > std.i32.MAX.to_u64() {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let cp = UcrtIoHost.ctype_codepage(0u64)
+    let .Some(b) = wc_encode_cp(cp, c) else {
+        if dst_va != 0u64 && cp == 0u32 && sz > 0u64 && span_ok(dst_va, sz) {
+            port_guest_mem.GuestMemSys.zero(dst_va, sz)
+        }
+        set_errno(mut crt, win32_crt.EILSEQ)
+        return win32_crt.EILSEQ
+    }
+    if dst_va != 0u64 {
+        if b.len() > sz {
+            if sz > 0u64 && span_ok(dst_va, sz) { port_guest_mem.GuestMemSys.zero(dst_va, sz) }
+            return invalid_param(mut crt, win32_crt.ERANGE)
+        }
+        let _ = wr_bytes(dst_va, b.view_of())
+    }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, b.len()) }
+    0
+}
+
+pub fn ucrt_mbsinit(st_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st_va == 0u64 || (rd_u32(st_va) ?? 0u32) == 0u32 { 1 } else { 0 }
+}
+
+priv fn mbsrtowcs_cp(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_in: u64,
+    n: u64,
+    st_va: u64,
+    cp: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let src_p = src_in
+    let done: u64 = 0u64
+    let st_val = if st_va == 0u64 { 0u32 } else { rd_u32(st_va) ?? 0u32 }
+    while (dst_va == 0u64 || done < n) && done < win32_crt.MAX_STR_SCAN {
+        let b0 = rd_u8(src_p) ?? 0u8
+        if b0 == 0u8 && st_val == 0u32 {
+            if dst_va != 0u64 {
+                if waddr(dst_va, done) is .Some(dp) { let _ = wr_u16(dp, 0u16) }
+                src_p = 0u64
+            }
+            return (done, src_p)
+        }
+        if st_val == 0u32 && (cp == 0u32 || (cp == 65001u32 && b0 < 0x80u8)) {
+            if dst_va != 0u64 {
+                if waddr(dst_va, done) is .Some(dp) { let _ = wr_u16(dp, b0.to_u16()) }
+            }
+            src_p += 1u64
+            done += 1u64
+            continue
+        }
+        match decode_fragment(cp, src_p, 4u64, st_val) {
+            .Complete { units, used } => {
+                if dst_va != 0u64 {
+                    if units.len() > n - done { break }
+                    let i: u64 = 0u64
+                    while i < units.len() {
+                        if waddr(dst_va, done + i) is .Some(dp) { let _ = wr_u16(dp, units[i]) }
+                        i += 1u64
+                    }
+                    if st_va != 0u64 { let _ = wr_u32(st_va, 0u32) }
+                }
+                st_val = 0u32
+                done += units.len()
+                src_p += used
+            }
+            _ => {
+                set_errno(mut crt, win32_crt.EILSEQ)
+                return (std.u64.MAX, src_p)
+            }
+        }
+    }
+    (done, src_p)
+}
+
+priv fn wcsrtombs_cp(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_in: u64,
+    n: u64,
+    st_va: u64,
+    cp: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let src_p = src_in
+    let done: u64 = 0u64
+    if st_va != 0u64 && dst_va != 0u64 { let _ = wr_u32(st_va, 0u32) }
+    while (dst_va == 0u64 || done < n) && done < win32_crt.MAX_STR_SCAN {
+        let c = rd_u16(src_p) ?? 0u16
+        if c == 0u16 {
+            if dst_va != 0u64 {
+                let _ = wr_u8(dst_va + done, 0u8)
+                src_p = 0u64
+            }
+            return (done, src_p)
+        }
+        if (cp == 0u32 && c <= 0xFFu16) || (cp == 65001u32 && c < 0x80u16) {
+            if dst_va != 0u64 { let _ = wr_u8(dst_va + done, c.to_u8()) }
+            src_p += 2u64
+            done += 1u64
+            continue
+        }
+        let is_pair = cp == 65001u32 && c >= 0xD800u16 && c <= 0xDBFFu16
+        let enc_opt = if is_pair {
+            let pair: [u16; 2] = [c, rd_u16(src_p + 2u64) ?? 0u16]
+            wc_encode_slice_cp(cp, pair)
+        } else {
+            wc_encode_cp(cp, c)
+        }
+        let .Some(bytes) = move enc_opt else {
+            set_errno(mut crt, win32_crt.EILSEQ)
+            return (std.u64.MAX, src_p)
+        }
+        if dst_va != 0u64 {
+            if bytes.len() > n - done { break }
+            let _ = wr_bytes(dst_va + done, bytes.view_of())
+        }
+        done += bytes.len()
+        src_p += if is_pair { 4u64 } else { 2u64 }
+    }
+    (done, src_p)
+}
+
+pub fn ucrt_mbsrtowcs(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_pp: u64,
+    n: u64,
+    st_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let p = if src_pp == 0u64 { 0u64 } else { rd_u64(src_pp) ?? 0u64 }
+    if src_pp == 0u64 || p == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return std.u64.MAX
+    }
+    let cp = UcrtIoHost.ctype_codepage(0u64)
+    let (done, next_p) = mbsrtowcs_cp(mut crt, dst_va, p, n, st_va, cp)
+    if dst_va != 0u64 { let _ = wr_u64(src_pp, next_p) }
+    done
+}
+
+pub fn ucrt_wcsrtombs(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_pp: u64,
+    n: u64,
+    st_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let p = if src_pp == 0u64 { 0u64 } else { rd_u64(src_pp) ?? 0u64 }
+    if src_pp == 0u64 || p == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return std.u64.MAX
+    }
+    let cp = UcrtIoHost.ctype_codepage(0u64)
+    let (done, next_p) = wcsrtombs_cp(mut crt, dst_va, p, n, st_va, cp)
+    if dst_va != 0u64 { let _ = wr_u64(src_pp, next_p) }
+    done
+}
+
+pub fn ucrt_mbsrtowcs_s(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    dst_va: u64,
+    size: u64,
+    src_pp: u64,
+    count: u64,
+    st_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, std.u64.MAX) }
+    if (dst_va == 0u64) != (size == 0u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let conv = ucrt_mbsrtowcs(mut crt, dst_va, src_pp, std.num.min(count, size), st_va)
+    if conv == std.u64.MAX {
+        if dst_va != 0u64 { let _ = wr_u16(dst_va, 0u16) }
+        return get_errno(mut crt)
+    }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, conv + 1u64) }
+    if dst_va != 0u64 {
+        let nul_idx = if conv == size { 0u64 } else { conv }
+        if waddr(dst_va, nul_idx) is .Some(dp) { let _ = wr_u16(dp, 0u16) }
+    }
+    0
+}
+
+pub fn ucrt_wcsrtombs_s(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    dst_va: u64,
+    size: u64,
+    src_pp: u64,
+    count: u64,
+    st_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, 0u64) }
+    if (dst_va == 0u64) != (size == 0u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let cap = if count == win32_crt.CRT_TRUNCATE {
+        if size > 0u64 { size - 1u64 } else { 0u64 }
+    } else {
+        std.num.min(count, size)
+    }
+    let conv = ucrt_wcsrtombs(mut crt, dst_va, src_pp, cap, st_va)
+    if conv == std.u64.MAX {
+        if dst_va != 0u64 { let _ = wr_u8(dst_va, 0u8) }
+        return get_errno(mut crt)
+    }
+    if dst_va != 0u64 && conv >= size {
+        let _ = wr_u8(dst_va, 0u8)
+        return invalid_param(mut crt, win32_crt.ERANGE)
+    }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, conv + 1u64) }
+    if dst_va != 0u64 {
+        let _ = wr_u8(dst_va + conv, 0u8)
+        if count == win32_crt.CRT_TRUNCATE {
+            let next_p = rd_u64(src_pp) ?? 0u64
+            if next_p != 0u64 && (rd_u16(next_p) ?? 0u16) != 0u16 {
+                return win32_crt.STRUNCATE
+            }
+            let _ = wr_u64(src_pp, 0u64)
+        }
+    }
+    0
+}
+
+pub fn ucrt_mbstowcs_l(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    locale_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if src_va == 0u64 {
+        set_errno(mut crt, win32_crt.EINVAL)
+        return std.u64.MAX
+    }
+    if dst_va != 0u64 && n == 0u64 { return 0u64 }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let (done, _) = mbsrtowcs_cp(mut crt, dst_va, src_va, n, 0u64, cp)
+    done
+}
+
+pub fn ucrt_wcstombs_l(
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    locale_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtIoHost } {
+    if src_va == 0u64 {
+        set_errno(mut crt, win32_crt.EINVAL)
+        return std.u64.MAX
+    }
+    if dst_va != 0u64 && n == 0u64 { return 0u64 }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let (done, _) = wcsrtombs_cp(mut crt, dst_va, src_va, n, 0u64, cp)
+    done
+}
+
+priv fn secure_mb_conv(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64,
+    dst_va: u64,
+    size: u64,
+    src_va: u64,
+    count: u64,
+    locale_va: u64,
+    to_wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if (dst_va == 0u64) != (size == 0u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    if dst_va != 0u64 { wr_unit(dst_va, 0u64, to_wide, 0u8) }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, 0u64) }
+    if dst_va != 0u64 && count == 0u64 {
+        if ret_va != 0u64 { let _ = wr_u64(ret_va, 1u64) }
+        return 0
+    }
+    let limit = std.num.min(count, size)
+    if src_va == 0u64 || limit > std.i32.MAX.to_u64() {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let cp = UcrtIoHost.ctype_codepage(locale_va)
+    let cap = if count == win32_crt.CRT_TRUNCATE {
+        if size > 0u64 { size - 1u64 } else { 0u64 }
+    } else {
+        limit
+    }
+    let (used, next_p) = if to_wide {
+        mbsrtowcs_cp(mut crt, dst_va, src_va, cap, 0u64, cp)
+    } else {
+        wcsrtombs_cp(mut crt, dst_va, src_va, cap, 0u64, cp)
+    }
+    if used == std.u64.MAX {
+        if dst_va != 0u64 { wr_unit(dst_va, 0u64, to_wide, 0u8) }
+        return win32_crt.EILSEQ
+    }
+    if dst_va != 0u64 {
+        if used == size {
+            wr_unit(dst_va, 0u64, to_wide, 0u8)
+            return invalid_param(mut crt, win32_crt.ERANGE)
+        }
+        wr_unit(dst_va, used, to_wide, 0u8)
+    }
+    if ret_va != 0u64 { let _ = wr_u64(ret_va, used + 1u64) }
+    if dst_va != 0u64 && count == win32_crt.CRT_TRUNCATE && next_p != 0u64 {
+        let more = if to_wide { (rd_u8(next_p) ?? 0u8) != 0u8 } else { (rd_u16(next_p) ?? 0u16) != 0u16 }
+        if more { return win32_crt.STRUNCATE }
+    }
+    0
+}
+
+pub fn ucrt_mbstowcs_s_l(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64, dst_va: u64, size: u64, src_va: u64, count: u64, locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    secure_mb_conv(mut crt, ret_va, dst_va, size, src_va, count, locale_va, true)
+}
+
+pub fn ucrt_wcstombs_s_l(
+    mut crt: win32_crt.CrtState,
+    ret_va: u64, dst_va: u64, size: u64, src_va: u64, count: u64, locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    secure_mb_conv(mut crt, ret_va, dst_va, size, src_va, count, locale_va, false)
+}
+
+// ---------------------------------------------------------------------------
+// `_lfind{,_s}`, `_lsearch{,_s}`, `bsearch_s`
+// ---------------------------------------------------------------------------
+
+priv fn checked_arr_bytes(base: u64, count: u64, width: u64) -> Option<u64> {
+    let .Some(bytes) = checked_mul64(count, width) else { return .None }
+    if bytes > ISIZE_MAX_U64 || checked_add64(base, bytes).is_none() { return .None }
+    .Some(bytes)
+}
+
+priv fn checked_array_arg(
+    mut crt: win32_crt.CrtState,
+    base: u64, count: u64, width: u64, cmp_fn: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if (base == 0u64 && count != 0u64) || width == 0u64 || cmp_fn == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return .None
+    }
+    let span = checked_arr_bytes(base, count, width)
+    if span.is_none() { set_errno(mut crt, win32_crt.ERANGE) }
+    span
+}
+
+priv fn invoke_cmp(
+    cmp_fn: u64, has_ctx: bool, ctx: u64, a: u64, b: u64,
+) -> Option<i32> needs { win32_crt.CrtCallbackRunner, x86_eh.GuestDispatch } {
+    if has_ctx {
+        let .Ok(raw) = (try x86_eh.GuestDispatch.call_guest4(cmp_fn, ctx, a, b, 0u64)) else { return .None }
+        return .Some((raw & 0xFFFF_FFFFu64).to_u32().cast_signed())
+    }
+    (try win32_crt.CrtCallbackRunner.call_cmp_i32(cmp_fn, a, b)).ok()
+}
+
+priv fn ucrt_linear_search(
+    mut crt: win32_crt.CrtState,
+    key_va: u64,
+    base_va: u64,
+    count_va: u64,
+    width: u64,
+    cmp_fn: u64,
+    has_ctx: bool,
+    ctx: u64,
+    append: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtCallbackRunner, x86_eh.GuestDispatch } {
+    if key_va == 0u64 || count_va == 0u64 || (append && base_va == 0u64) {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return 0u64
+    }
+    let n = rd_u32(count_va) ?? 0u32
+    let .Some(bytes) = checked_array_arg(mut crt, base_va, n.to_u64(), width, cmp_fn) else { return 0u64 }
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        let slot = base_va + i * width
+        let .Some(r) = invoke_cmp(cmp_fn, has_ctx, ctx, key_va, slot) else {
+            set_errno(mut crt, win32_crt.ENOSYS)
+            return 0u64
+        }
+        if r == 0 { return slot }
+        i += 1u64
+    }
+    if !append { return 0u64 }
+    if n == std.u32.MAX
+        || checked_arr_bytes(base_va, n.to_u64() + 1u64, width).is_none()
+        || checked_arr_bytes(key_va, 1u64, width).is_none()
+    {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return 0u64
+    }
+    let slot = base_va + bytes
+    port_guest_mem.GuestMemSys.move_bytes(slot, key_va, width)
+    let _ = wr_u32(count_va, n + 1u32)
+    slot
+}
+
+pub fn ucrt_bsearch_s(
+    mut crt: win32_crt.CrtState,
+    key_va: u64,
+    base_va: u64,
+    n: u64,
+    width: u64,
+    cmp_fn: u64,
+    ctx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if checked_array_arg(mut crt, base_va, n, width, cmp_fn).is_none() { return 0u64 }
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let elem = base_va + mid * width
+        let .Ok(raw) = (try x86_eh.GuestDispatch.call_guest4(cmp_fn, ctx, key_va, elem, 0u64)) else {
+            set_errno(mut crt, win32_crt.ENOSYS)
+            return 0u64
+        }
+        let ord = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if ord < 0 { hi = mid }
+        else if ord > 0 { lo = mid + 1u64 }
+        else { return elem }
+    }
+    0u64
+}

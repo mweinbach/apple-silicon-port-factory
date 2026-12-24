@@ -1,0 +1,1384 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/printf.rs.
+// Wine 12.0-rc2 dlls/msvcrt/{wcs,main,errno,console}.c and printf.h (LGPL-2.1-or-later).
+// Copyright 1999 Alexandre Julliard, 2000 Jon Griffiths and 2011 Piotr Caban for CodeWeavers.
+//
+/// Remaining 13 `ucrtbase.dll` printf exports (`_get_printf_count_output`,
+/// `_set_printf_count_output`, `__stdio_common_vsprintf_p`,
+/// `__stdio_common_vswprintf_p`, `__stdio_common_vfprintf_p`,
+/// `__stdio_common_vfwprintf_p`, `__stdio_common_vfwprintf_s`,
+/// `__conio_common_vcprintf{,_p,_s}`, `__conio_common_vcwprintf{,_p,_s}`).
+namespace win32_ucrt_io
+
+pub const PRINTF_LEGACY_VSPRINTF_NULL_TERM: u64 = 1u64
+pub const PRINTF_STANDARD_SNPRINTF_BEHAVIOR: u64 = 2u64
+pub const PRINTF_LEGACY_WIDE_SPECIFIERS: u64 = 4u64
+pub const PRINTF_LEGACY_MSVCRT_COMPAT: u64 = 8u64
+pub const PRINTF_LEGACY_THREE_DIGIT_EXP: u64 = 0x10u64
+pub const PRINTF_STANDARD_ROUNDING: u64 = 0x20u64
+
+priv const PRINTF_ARG_MAX: u64 = 100u64
+priv const PRINTF_EXACT_DECIMALS: u64 = 1074u64
+priv const I32_MAX_U64: u64 = 0x7FFF_FFFFu64
+
+/// Return whether `%n` output is currently enabled in `state` (starts disabled).
+pub fn ucrt_get_printf_count_output(state: UcrtIoState) -> i32 {
+    if state.printf_count_output { 1 } else { 0 }
+}
+
+/// Enable or disable `%n` output in `state`, returning the previous setting.
+pub fn ucrt_set_printf_count_output(mut state: UcrtIoState, enable: i32) -> i32 {
+    let prev = state.printf_count_output
+    state.printf_count_output = enable != 0
+    if prev { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Format spec, output buffer, and Win64 `va_list` cursor
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+priv struct PrintfSpec {
+    left: bool = false
+    plus: bool = false
+    space: bool = false
+    alt: bool = false
+    zero: bool = false
+    width: u64 = 0
+    has_prec: bool = false
+    prec: u64 = 0
+}
+
+priv struct PrintfOut {
+    wide: bool
+    units: Vec<u32>
+    limit: u64
+    total: u64
+}
+
+priv fn pout_new(wide: bool, limit: u64) -> PrintfOut {
+    PrintfOut { wide, units: Vec.new(), limit, total: 0u64 }
+}
+
+priv fn pout_advance(mut out: PrintfOut, n: u64) -> u64 {
+    out.total = std.u64.saturating_add(out.total, n)
+    if out.total > I32_MAX_U64 { return 0u64 }
+    let rem = if out.limit > out.units.len() { out.limit - out.units.len() } else { 0u64 }
+    std.num.min(n, rem)
+}
+
+priv fn pout_push(mut out: PrintfOut, unit: u32) {
+    if pout_advance(mut out, 1u64) != 0u64 {
+        out.units.push(unit)
+    }
+}
+
+priv fn pout_push_ascii(mut out: PrintfOut, s: str) {
+    let n = pout_advance(mut out, s.len())
+    let i: u64 = 0u64
+    while i < n {
+        out.units.push(s.byte(i).to_u32())
+        i += 1u64
+    }
+}
+
+priv fn pout_push_bytes(mut out: PrintfOut, bs: [u8]) {
+    let n = pout_advance(mut out, bs.len())
+    let i: u64 = 0u64
+    while i < n {
+        out.units.push(bs[i].to_u32())
+        i += 1u64
+    }
+}
+
+priv fn pout_push_units(mut out: PrintfOut, us: [u32]) {
+    let n = pout_advance(mut out, us.len())
+    let i: u64 = 0u64
+    while i < n {
+        out.units.push(us[i])
+        i += 1u64
+    }
+}
+
+priv fn pout_pad(mut out: PrintfOut, n: u64, ch: u32) {
+    let keep = pout_advance(mut out, n)
+    let i: u64 = 0u64
+    while i < keep {
+        out.units.push(ch)
+        i += 1u64
+    }
+}
+
+priv fn pad_counted_field(mut out: PrintfOut, sp: PrintfSpec, prefix: [u32], n: u64) {
+    if sp.width > n && !sp.left {
+        let ch: u32 = if sp.zero { 0x30u32 } else { 0x20u32 }
+        pout_pad(mut out, sp.width - n, ch)
+    }
+    let kept = pout_advance(mut out, n)
+    let i: u64 = 0u64
+    while i < kept && i < prefix.len() {
+        out.units.push(prefix[i])
+        i += 1u64
+    }
+    if sp.width > n && sp.left {
+        pout_pad(mut out, sp.width - n, 0x20u32)
+    }
+}
+
+priv fn pad_field(mut out: PrintfOut, sp: PrintfSpec, body: [u32]) {
+    pad_counted_field(mut out, sp, body, body.len())
+}
+
+priv fn fmt_at(fmt_va: u64, wide: bool, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if wide {
+        let .Some(p) = waddr(fmt_va, idx) else { return 0u32 }
+        (rd_u16(p) ?? 0u16).to_u32()
+    } else {
+        let .Some(p) = checked_add64(fmt_va, idx) else { return 0u32 }
+        (rd_u8(p) ?? 0u8).to_u32()
+    }
+}
+
+/// Parse an optional `1..=100` followed by `'$'`.
+/// Returns `1` (ok, found -> 0-based slot in `out_slot`), `0` (not an index), `-1` (invalid index).
+priv fn parse_pos_index(fmt_va: u64, wide: bool, cursor: u64) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let end = cursor
+    let val: u64 = 0u64
+    while true {
+        let c = fmt_at(fmt_va, wide, end)
+        if c < 0x30u32 || c > 0x39u32 { break }
+        let d = (c - 0x30u32).to_u64()
+        let next = val * 10u64 + d
+        val = if next > PRINTF_ARG_MAX + 1u64 { PRINTF_ARG_MAX + 1u64 } else { next }
+        end += 1u64
+    }
+    if fmt_at(fmt_va, wide, end) != 0x24u32 {
+        return (0, cursor, 0u64)
+    }
+    if val < 1u64 || val > PRINTF_ARG_MAX {
+        return (-1, cursor, 0u64)
+    }
+    (1, end + 1u64, val - 1u64)
+}
+
+@derive(Copy, Eq)
+priv enum PrintfType {
+    Int
+    Int64
+    Double
+    Pointer
+    Count(u64)
+    String { wide: bool, counted: bool }
+}
+
+priv struct PrintfSlots {
+    indexed: Vec<Option<PrintfType>>
+    sequential: bool
+    overflow: bool
+}
+
+priv fn slots_new() -> PrintfSlots {
+    PrintfSlots { indexed: Vec.new(), sequential: false, overflow: false }
+}
+
+priv fn slots_record(mut s: PrintfSlots, has_idx: bool, idx: u64, ty: PrintfType) -> bool {
+    if !has_idx {
+        s.sequential = true
+        return s.indexed.is_empty()
+    }
+    if s.sequential { return false }
+    if s.indexed.len() <= idx { s.indexed.reserve((idx + 1u64) - s.indexed.len()) }
+    while s.indexed.len() <= idx {
+        s.indexed.push(.None)
+    }
+    if s.indexed[idx] is .Some(prev) {
+        return prev == ty
+    }
+    s.indexed[idx] = .Some(ty)
+    true
+}
+
+priv fn va_read_slot(va_base: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if va_base == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return 0u64 }
+    let .Some(p) = checked_add64(va_base, off) else { return 0u64 }
+    rd_u64(p) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Integer & floating-point formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt_u64_radix(val: u64, base: u64, upper: bool) -> Vec<u8> {
+    if val == 0u64 {
+        let z: Vec<u8> = Vec.with_capacity(1)
+        z.push('0')
+        return z
+    }
+    let rev: Vec<u8> = Vec.with_capacity(24)
+    let v = val
+    while v > 0u64 {
+        let d = (v % base).to_u8()
+        let ch: u8 = if d < 10u8 {
+            '0' + d
+        } else if upper {
+            'A' + (d - 10u8)
+        } else {
+            'a' + (d - 10u8)
+        }
+        rev.push(ch)
+        v = v / base
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+priv fn fmt_int(mut out: PrintfOut, sp: PrintfSpec, neg: bool, mag: u64, conv: u8) {
+    let base: u64 = match conv {
+        'o' => 8u64
+        'x' | 'X' => 16u64
+        _ => 10u64
+    }
+    let digits: Vec<u8> = if sp.has_prec && sp.prec == 0u64 && mag == 0u64 {
+        Vec.new()
+    } else {
+        fmt_u64_radix(mag, base, conv == 'X')
+    }
+    let prec_zeros: u64 = if sp.has_prec && sp.prec > digits.len() { sp.prec - digits.len() } else { 0u64 }
+    let prefix: Vec<u8> = Vec.with_capacity(4)
+    if neg {
+        prefix.push('-')
+    } else if conv == 'd' || conv == 'i' {
+        if sp.plus { prefix.push('+') }
+        else if sp.space { prefix.push(' ') }
+    }
+    if sp.alt {
+        if conv == 'x' && mag != 0u64 {
+            prefix.push('0')
+            prefix.push('x')
+        } else if conv == 'X' && mag != 0u64 {
+            prefix.push('0')
+            prefix.push('X')
+        } else if conv == 'o' && prec_zeros == 0u64 {
+            if digits.is_empty() || digits[0u64] != '0' {
+                prefix.push('0')
+            }
+        }
+    }
+    let used = std.u64.saturating_add(prefix.len(), std.u64.saturating_add(prec_zeros, digits.len()))
+    let pad = if sp.width > used { sp.width - used } else { 0u64 }
+    let zero_pad = sp.zero && !sp.left && !sp.has_prec
+    if !sp.left && !zero_pad {
+        pout_pad(mut out, pad, 0x20u32)
+    }
+    pout_push_bytes(mut out, prefix.view_of())
+    pout_pad(mut out, if zero_pad { pad } else { prec_zeros }, 0x30u32)
+    pout_push_bytes(mut out, digits.view_of())
+    if sp.left {
+        pout_pad(mut out, pad, 0x20u32)
+    }
+}
+
+/// Round exact finite non-negative `v` to `keep` significant digits (`keep >= 1`).
+/// Returns `(digits_of_len_keep, point)` where `v ~= 0.<digits> * 10^point`.
+priv fn round_sig_decimal(v: f64, keep: u64, round_away: bool) -> (Vec<u8>, i32) {
+    let k = if keep == 0u64 { 1u64 } else { keep }
+    if (v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 {
+        let z: Vec<u8> = Vec.with_capacity(k)
+        let i: u64 = 0u64
+        while i < k { z.push('0'); i += 1u64 }
+        return (move z, 1)
+    }
+    let dd = f64_exact_decimal(v, k + 1u64)
+    let point = dd.point
+    let dlen = dd.digits.len()
+    let out: Vec<u8> = Vec.with_capacity(k)
+    let i: u64 = 0u64
+    while i < k {
+        out.push(if i < dlen { dd.digits[i] } else { '0' })
+        i += 1u64
+    }
+    let next: u8 = if k < dlen { dd.digits[k] } else { '0' }
+    let has_tail = dd.has_more
+    let last_odd = ((out[k - 1u64] - '0') & 1u8) != 0u8
+    let round_up = next > '5' || (next == '5' && (has_tail || round_away || last_odd))
+    if round_up {
+        let pos = k
+        let carry = true
+        while pos > 0u64 && carry {
+            pos -= 1u64
+            if out[pos] == '9' {
+                out[pos] = '0'
+            } else {
+                out[pos] = out[pos] + 1u8
+                carry = false
+            }
+        }
+        if carry {
+            out[0u64] = '1'
+            let j: u64 = 1u64
+            while j < k { out[j] = '0'; j += 1u64 }
+            point += 1
+        }
+    }
+    (move out, point)
+}
+
+priv fn push_exp_suffix(mut out: Vec<u8>, exp: i32, upper: bool, three: bool) {
+    out.push(if upper { 'E' } else { 'e' })
+    let mag: u64 = if exp < 0 {
+        out.push('-')
+        std.i32.unsigned_abs(exp).to_u64()
+    } else {
+        out.push('+')
+        exp.cast_unsigned().to_u64()
+    }
+    let mind: u64 = if three { 3u64 } else { 2u64 }
+    let ed = fmt_u64_radix(mag, 10u64, false)
+    let p: u64 = if mind > ed.len() { mind - ed.len() } else { 0u64 }
+    let i: u64 = 0u64
+    while i < p { out.push('0'); i += 1u64 }
+    for b in ed { out.push(b) }
+}
+
+priv fn format_fixed_from_sig(digits: [u8], point: i32, prec: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(prec + 16u64)
+    let dlen = digits.len()
+    if point <= 0 {
+        out.push('0')
+        if prec > 0u64 {
+            out.push('.')
+            let lead_z = std.i32.unsigned_abs(point).to_u64()
+            let i: u64 = 0u64
+            while i < prec {
+                if i < lead_z {
+                    out.push('0')
+                } else {
+                    let di = i - lead_z
+                    out.push(if di < dlen { digits[di] } else { '0' })
+                }
+                i += 1u64
+            }
+        }
+        return out
+    }
+    let p_u = point.cast_unsigned().to_u64()
+    let i: u64 = 0u64
+    while i < p_u {
+        out.push(if i < dlen { digits[i] } else { '0' })
+        i += 1u64
+    }
+    if prec > 0u64 {
+        out.push('.')
+        let j: u64 = 0u64
+        while j < prec {
+            let di = p_u + j
+            out.push(if di < dlen { digits[di] } else { '0' })
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn format_fixed_f64(v: f64, prec: u64, round_away: bool) -> Vec<u8> {
+    let exact = std.num.min(prec, PRINTF_EXACT_DECIMALS)
+    let bits = v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    if bits == 0u64 {
+        let z: Vec<u8> = Vec.with_capacity(1)
+        z.push('0')
+        return format_fixed_from_sig(z.view_of(), 0, prec)
+    }
+    let probe = f64_exact_decimal(v, 1u64)
+    let keep_i = probe.point.to_i64() + exact.to_i64()
+    if keep_i < 0i64 {
+        let z: Vec<u8> = Vec.with_capacity(1)
+        z.push('0')
+        return format_fixed_from_sig(z.view_of(), 0, prec)
+    }
+    if keep_i == 0i64 {
+        let d0 = if probe.digits.is_empty() { '0' } else { probe.digits[0u64] }
+        let up = d0 > '5' || (d0 == '5' && (probe.has_more || round_away))
+        let one: Vec<u8> = Vec.with_capacity(1)
+        if up {
+            one.push('1')
+            return format_fixed_from_sig(one.view_of(), 1 - exact.to_i32(), prec)
+        }
+        one.push('0')
+        return format_fixed_from_sig(one.view_of(), 0, prec)
+    }
+    let (digits, point) = round_sig_decimal(v, keep_i.cast_unsigned(), round_away)
+    format_fixed_from_sig(digits.view_of(), point, prec)
+}
+
+priv fn format_exp_from_sig(digits: [u8], point: i32, prec: u64, upper: bool, three: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(prec + 12u64)
+    let dlen = digits.len()
+    out.push(if dlen > 0u64 { digits[0u64] } else { '0' })
+    if prec > 0u64 {
+        out.push('.')
+        let i: u64 = 0u64
+        while i < prec {
+            out.push(if i + 1u64 < dlen { digits[i + 1u64] } else { '0' })
+            i += 1u64
+        }
+    }
+    push_exp_suffix(mut out, point - 1, upper, three)
+    out
+}
+
+priv fn format_exp_f64(v: f64, prec: u64, upper: bool, three: bool, round_away: bool) -> Vec<u8> {
+    let exact = std.num.min(prec, PRINTF_EXACT_DECIMALS)
+    let (digits, point) = round_sig_decimal(v, exact + 1u64, round_away)
+    let exp_val = if (v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 { 1 } else { point }
+    format_exp_from_sig(digits.view_of(), exp_val, prec, upper, three)
+}
+
+priv fn strip_trailing_zeros_bytes(mut s: Vec<u8>) {
+    let exp_pos = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] == 'e' || s[i] == 'E' {
+            exp_pos = i
+            break
+        }
+        i += 1u64
+    }
+    let has_dot = false
+    let j: u64 = 0u64
+    while j < exp_pos {
+        if s[j] == '.' { has_dot = true; break }
+        j += 1u64
+    }
+    if !has_dot { return }
+    let end = exp_pos
+    while end > 0u64 && s[end - 1u64] == '0' { end -= 1u64 }
+    if end > 0u64 && s[end - 1u64] == '.' { end -= 1u64 }
+    if end == exp_pos { return }
+    let tail: Vec<u8> = Vec.with_capacity(s.len() - exp_pos)
+    let k = exp_pos
+    while k < s.len() { tail.push(s[k]); k += 1u64 }
+    s.truncate(end)
+    for b in tail { s.push(b) }
+}
+
+priv fn format_hex_float(v: f64, has_prec: bool, prec: u64, upper: bool, alt: bool, std_round: bool) -> Vec<u8> {
+    let bits = v.to_bits()
+    let exp_bits = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let mant = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let lead: u32 = if exp_bits == 0 { 0u32 } else { 1u32 }
+    let exp: i32 = if exp_bits == 0 {
+        if mant == 0u64 { 0 } else { -1022 }
+    } else {
+        exp_bits - 1023
+    }
+    let p: u64 = if has_prec { prec } else { 13u64 }
+    let frac: Vec<u8> = Vec.with_capacity(p)
+    if p == 0u64 {
+        let half = 1u64 << 51u64
+        let up = if std_round { mant > half || (mant == half && (lead & 1u32) != 0u32) } else { mant >= half }
+        if up { lead += 1u32 }
+    } else if p < 13u64 {
+        let shift = (13u64 - p) * 4u64
+        let half = 1u64 << (shift - 1u64)
+        let rem = mant & ((1u64 << shift) - 1u64)
+        let q = mant >> shift
+        let up = if std_round { rem > half || (rem == half && (q & 1u64) != 0u64) } else { rem >= half }
+        if up {
+            q += 1u64
+            if q >= (1u64 << (p * 4u64)) {
+                lead += 1u32
+                q = 0u64
+            }
+        }
+        let hd = fmt_u64_radix(q, 16u64, upper)
+        let pad = if p > hd.len() { p - hd.len() } else { 0u64 }
+        let i: u64 = 0u64
+        while i < pad { frac.push('0'); i += 1u64 }
+        for b in hd { frac.push(b) }
+    } else {
+        let hd = fmt_u64_radix(mant, 16u64, upper)
+        let pad = if 13u64 > hd.len() { 13u64 - hd.len() } else { 0u64 }
+        let i: u64 = 0u64
+        while i < pad { frac.push('0'); i += 1u64 }
+        for b in hd { frac.push(b) }
+        let z: u64 = 13u64
+        while z < p { frac.push('0'); z += 1u64 }
+    }
+    let out: Vec<u8> = Vec.with_capacity(frac.len() + 12u64)
+    out.push('0')
+    out.push(if upper { 'X' } else { 'x' })
+    out.push('0' + lead.to_u8())
+    if !frac.is_empty() {
+        out.push('.')
+        for b in frac { out.push(b) }
+    } else if alt {
+        out.push('.')
+    }
+    out.push(if upper { 'P' } else { 'p' })
+    let emag: u64 = if exp < 0 {
+        out.push('-')
+        std.i32.unsigned_abs(exp).to_u64()
+    } else {
+        out.push('+')
+        exp.cast_unsigned().to_u64()
+    }
+    let ed = fmt_u64_radix(emag, 10u64, false)
+    for b in ed { out.push(b) }
+    out
+}
+
+priv fn format_legacy_nonfinite(is_inf: bool, neg: bool, sp: PrintfSpec, conv: u8, opts: u64) -> Vec<u8> {
+    let label: str = if is_inf { "#INF" } else if neg { "#IND" } else { "#QNAN" }
+    let lc = ascii_lower_u8(conv)
+    let precision: u64 = if lc == 'g' {
+        let p = if sp.has_prec && sp.prec > 0u64 { sp.prec - 1u64 } else { label.len() }
+        if sp.alt { p } else { std.num.min(p, label.len()) }
+    } else if lc == 'a' {
+        if sp.has_prec { sp.prec } else { 13u64 }
+    } else {
+        if sp.has_prec { sp.prec } else { 6u64 }
+    }
+    let out: Vec<u8> = Vec.with_capacity(precision + 12u64)
+    if conv == 'a' { out.push('0'); out.push('x'); out.push('1') }
+    else if conv == 'A' { out.push('0'); out.push('X'); out.push('1') }
+    else { out.push('1') }
+    if precision != 0u64 {
+        out.push('.')
+        if precision < label.len() {
+            let i: u64 = 0u64
+            while i + 1u64 < precision { out.push(label.byte(i)); i += 1u64 }
+            out.push(label.byte(precision - 1u64) + 1u8)
+        } else {
+            let i: u64 = 0u64
+            while i < label.len() { out.push(label.byte(i)); i += 1u64 }
+            let z: u64 = label.len()
+            while z < precision { out.push('0'); z += 1u64 }
+        }
+    }
+    if conv == 'a' || conv == 'A' {
+        out.push(if conv == 'A' { 'P' } else { 'p' })
+        out.push('+'); out.push('0')
+    } else if conv == 'e' || conv == 'E' {
+        out.push(conv); out.push('+'); out.push('0'); out.push('0')
+        if (opts & PRINTF_LEGACY_THREE_DIGIT_EXP) != 0u64 { out.push('0') }
+    }
+    out
+}
+
+priv fn fmt_float(
+    mut out: PrintfOut,
+    sp_in: PrintfSpec,
+    v: f64,
+    conv: u8,
+    opts: u64,
+    loc: u64,
+) needs { UcrtIoHost } {
+    let upper = conv >= 'A' && conv <= 'Z'
+    let lc = ascii_lower_u8(conv)
+    let neg = f64_is_neg(v)
+    let bits = v.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    let is_nan = bits > 0x7FF0_0000_0000_0000u64
+    let is_inf = bits == 0x7FF0_0000_0000_0000u64
+    let is_finite = !is_nan && !is_inf
+    let a = f64_abs(v)
+    let legacy = (opts & PRINTF_LEGACY_MSVCRT_COMPAT) != 0u64
+
+    let sp = sp_in
+    let extra_zeros: u64 = 0u64
+    if sp.has_prec {
+        let kept = std.num.min(sp.prec, PRINTF_EXACT_DECIMALS + 1u64)
+        if (is_finite || legacy) && (lc != 'g' || sp.alt) {
+            extra_zeros = sp.prec - kept
+        }
+        sp.prec = kept
+    }
+
+    let body: Vec<u8> = if !is_finite && legacy {
+        format_legacy_nonfinite(is_inf, neg, sp, conv, opts)
+    } else if is_nan {
+        let s: str = if neg {
+            if upper { "NAN(IND)" } else { "nan(ind)" }
+        } else {
+            if upper { "NAN" } else { "nan" }
+        }
+        std.bytes.of_str(s)
+    } else if is_inf {
+        std.bytes.of_str(if upper { "INF" } else { "inf" })
+    } else {
+        let three = (opts & PRINTF_LEGACY_THREE_DIGIT_EXP) != 0u64
+        let std_round = (opts & PRINTF_STANDARD_ROUNDING) != 0u64
+        let round_away = !std_round
+        let p: u64 = if sp.has_prec { sp.prec } else { 6u64 }
+        let b: Vec<u8> = if lc == 'f' {
+            format_fixed_f64(a, p, round_away)
+        } else if lc == 'e' {
+            format_exp_f64(a, p, upper, three, round_away)
+        } else if lc == 'a' {
+            format_hex_float(a, sp.has_prec, sp.prec, upper, sp.alt, std_round)
+        } else {
+            let gp = if p == 0u64 { 1u64 } else { std.num.min(p, PRINTF_EXACT_DECIMALS + 1u64) }
+            let gs: Vec<u8> = if bits == 0u64 {
+                let z: Vec<u8> = Vec.with_capacity(1)
+                z.push('0')
+                format_fixed_from_sig(z.view_of(), 0, gp - 1u64)
+            } else {
+                let (digits, point) = round_sig_decimal(a, gp, round_away)
+                let x = point - 1
+                if x.to_i64() < gp.to_i64() && x >= -4 {
+                    let fp = (gp.to_i64() - 1i64 - x.to_i64()).cast_unsigned()
+                    format_fixed_from_sig(digits.view_of(), point, fp)
+                } else {
+                    format_exp_from_sig(digits.view_of(), point, gp - 1u64, upper, three)
+                }
+            }
+            if !sp.alt { strip_trailing_zeros_bytes(mut gs) }
+            move gs
+        }
+        if sp.alt && lc != 'a' {
+            let has_dot = false
+            let exp_i = b.len()
+            let i: u64 = 0u64
+            while i < b.len() {
+                if b[i] == '.' { has_dot = true; break }
+                if (b[i] == 'e' || b[i] == 'E') && exp_i == b.len() { exp_i = i }
+                i += 1u64
+            }
+            if !has_dot {
+                let _ = (try b.insert_copy(exp_i, '.')).is_ok()
+            }
+        }
+        move b
+    }
+
+    let sign: str = if neg { "-" } else if sp.plus { "+" } else if sp.space { " " } else { "" }
+    let dec = locale_decimal_units(loc)
+    let pfx_len: u64 = if body.len() >= 2u64 && body[0u64] == '0' && (body[1u64] == 'x' || body[1u64] == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+    let exp_pos = body.len()
+    if extra_zeros != 0u64 {
+        let i = body.len()
+        while i > pfx_len {
+            i -= 1u64
+            let c = body[i]
+            if c == 'e' || c == 'E' || c == 'p' || c == 'P' {
+                exp_pos = i
+                break
+            }
+        }
+    }
+    let mant_units: Vec<u32> = Vec.with_capacity(exp_pos - pfx_len + dec.len())
+    let mi = pfx_len
+    while mi < exp_pos {
+        let c = body[mi]
+        if c == '.' {
+            for du in dec { mant_units.push(du) }
+        } else {
+            mant_units.push(c.to_u32())
+        }
+        mi += 1u64
+    }
+    let exp_len = body.len() - exp_pos
+    let total = sign.len() + pfx_len + mant_units.len() + extra_zeros + exp_len
+    let field = if sp.width > total { sp.width - total } else { 0u64 }
+    let zero = sp.zero && !sp.left && (is_finite || legacy)
+    if !sp.left && !zero { pout_pad(mut out, field, 0x20u32) }
+    pout_push_ascii(mut out, sign)
+    if pfx_len == 2u64 {
+        pout_push(mut out, body[0u64].to_u32())
+        pout_push(mut out, body[1u64].to_u32())
+    }
+    if zero { pout_pad(mut out, field, 0x30u32) }
+    pout_push_units(mut out, mant_units.view_of())
+    pout_pad(mut out, extra_zeros, 0x30u32)
+    let ei = exp_pos
+    while ei < body.len() { pout_push(mut out, body[ei].to_u32()); ei += 1u64 }
+    if sp.left { pout_pad(mut out, field, 0x20u32) }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-width string append helpers
+// ---------------------------------------------------------------------------
+
+priv fn append_wide_text(
+    mut out: PrintfOut,
+    p: u64,
+    has_len: bool,
+    length: u64,
+    cp: u32,
+    has_prec: bool,
+    precision: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let input = if has_len { length } else { std.u64.MAX }
+    let limit = if has_prec { precision } else { std.u64.MAX }
+    let pos: u64 = 0u64
+    while pos < input && out.total < limit && out.total <= I32_MAX_U64 {
+        let .Some(addr) = waddr(p, pos) else { return false }
+        let unit = rd_u16(addr) ?? 0u16
+        if unit == 0u16 && !has_len { break }
+        pos += 1u64
+        if out.wide || (cp == 0u32 && unit <= 255u16) || (cp == 65001u32 && unit < 128u16) {
+            pout_push(mut out, unit.to_u32())
+            continue
+        }
+        let enc: Option<Vec<u8>> = if unit >= 0xD800u16 && unit <= 0xDBFFu16 && pos < input {
+            let .Some(la) = waddr(p, pos) else { return false }
+            let low = rd_u16(la) ?? 0u16
+            if low >= 0xDC00u16 && low <= 0xDFFFu16 {
+                pos += 1u64
+                let pair: [u16; 2] = [unit, low]
+                wc_encode_slice_cp(cp, pair)
+            } else {
+                wc_encode_cp(cp, unit)
+            }
+        } else {
+            wc_encode_cp(cp, unit)
+        }
+        let .Some(bytes) = enc else { return false }
+        if bytes.len() > limit - out.total { break }
+        for b in bytes { pout_push(mut out, b.to_u32()) }
+    }
+    true
+}
+
+priv fn append_narrow_text(
+    mut out: PrintfOut,
+    p: u64,
+    has_len: bool,
+    length: u64,
+    cp: u32,
+    has_prec: bool,
+    precision: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let limit = if has_prec { precision } else { std.u64.MAX }
+    if !out.wide || cp == 0u32 {
+        let n: u64 = if has_len {
+            std.num.min(length, limit)
+        } else if has_prec {
+            win32_crt.crt_strnlen(p, limit)
+        } else {
+            win32_crt.crt_strlen(p)
+        }
+        let kept = pout_advance(mut out, n)
+        let i: u64 = 0u64
+        while i < kept {
+            let b = rd_u8(p + i) ?? 0u8
+            out.units.push(b.to_u32())
+            i += 1u64
+        }
+        return true
+    }
+    let input = if has_len { length } else { std.u64.MAX }
+    let pos: u64 = 0u64
+    while pos < input && out.total < limit && out.total <= I32_MAX_U64 {
+        let .Some(a0) = checked_add64(p, pos) else { return false }
+        let first = rd_u8(a0) ?? 0u8
+        if first == 0u8 && !has_len { break }
+        if first < 0x80u8 && cp == 65001u32 {
+            pout_push(mut out, first.to_u32())
+            pos += 1u64
+            continue
+        }
+        let seq: [u8; 4] = [first, 0u8, 0u8, 0u8]
+        let slen: u64 = 1u64
+        let decoded: Vec<u16> = Vec.new()
+        let ok = false
+        while true {
+            match mb_decode_cp(cp, seq[0u64..slen]) {
+                .Complete { units, used } => {
+                    pos += used
+                    decoded = move units
+                    ok = true
+                    break
+                }
+                .Invalid => { return false }
+                .Incomplete => {
+                    if slen == 4u64 || slen == input - pos { return false }
+                    let .Some(ak) = checked_add64(p, pos + slen) else { return false }
+                    let nxt = rd_u8(ak) ?? 0u8
+                    if nxt == 0u8 && !has_len { return false }
+                    seq[slen] = nxt
+                    slen += 1u64
+                }
+            }
+        }
+        if !ok { return false }
+        if decoded.len() > limit - out.total { break }
+        for u in decoded { pout_push(mut out, u.to_u32()) }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Core two-pass UCRT formatter
+// ---------------------------------------------------------------------------
+
+priv fn is_known_conv(c: u8) -> bool {
+    match c {
+        '%' | 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'p'
+        | 'c' | 'C' | 's' | 'S' | 'Z' | 'n'
+        | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => true
+        _ => false
+    }
+}
+
+priv fn format_pass(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    wide: bool,
+    indexed: bool,
+    mut out: PrintfOut,
+    opts: u64,
+    loc: u64,
+    va_base: u64,
+    checking: bool,
+    mut slots: PrintfSlots,
+) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let seq = win32_crt.PrintfArgs.from_va_list(va_base)
+    let wide_default = wide && (opts & PRINTF_LEGACY_WIDE_SPECIFIERS) != 0u64
+    let i: u64 = 0u64
+    while true {
+        if out.total > I32_MAX_U64 {
+            if checking { slots.overflow = true } else { set_errno(mut crt, win32_crt.ERANGE) }
+            return false
+        }
+        let c = fmt_at(fmt_va, wide, i)
+        if c == 0u32 { break }
+        if c != 0x25u32 {
+            if !checking { pout_push(mut out, c) }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if indexed && fmt_at(fmt_va, wide, i) == 0x25u32 {
+            if !checking { pout_push(mut out, 0x25u32) }
+            i += 1u64
+            continue
+        }
+        let has_idx = false
+        let arg_idx: u64 = 0u64
+        if indexed {
+            let (st, next_i, sl) = parse_pos_index(fmt_va, wide, i)
+            if st < 0 { return false }
+            if st > 0 { has_idx = true; arg_idx = sl; i = next_i }
+        }
+        let sp = PrintfSpec {}
+        while true {
+            let u = fmt_at(fmt_va, wide, i)
+            if u > 0x7Fu32 { break }
+            match u.to_u8() {
+                '-' => sp.left = true
+                '+' => sp.plus = true
+                ' ' => sp.space = true
+                '#' => sp.alt = true
+                '0' => sp.zero = true
+                _ => break
+            }
+            i += 1u64
+        }
+        // Width
+        if fmt_at(fmt_va, wide, i) == 0x2Au32 {
+            i += 1u64
+            let w_has_idx = false
+            let w_slot: u64 = 0u64
+            if indexed {
+                let (st, next_i, sl) = parse_pos_index(fmt_va, wide, i)
+                if st < 0 { return false }
+                if st > 0 { w_has_idx = true; w_slot = sl; i = next_i }
+            }
+            let w: i32 = 0
+            if checking {
+                if !slots_record(mut slots, w_has_idx, w_slot, .Int) { return false }
+            } else {
+                if va_base == 0u64 {
+                    let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                    return false
+                }
+                w = if w_has_idx {
+                    (va_read_slot(va_base, w_slot) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                } else {
+                    seq.next_i32()
+                }
+            }
+            if w < 0 { sp.left = true }
+            if w == std.i32.MIN {
+                if checking { slots.overflow = true } else { set_errno(mut crt, win32_crt.ERANGE) }
+                return false
+            }
+            sp.width = std.i32.unsigned_abs(w).to_u64()
+            let nc = fmt_at(fmt_va, wide, i)
+            if nc >= 0x30u32 && nc <= 0x39u32 { sp.width = 0u64 }
+        }
+        while true {
+            let dc = fmt_at(fmt_va, wide, i)
+            if dc < 0x30u32 || dc > 0x39u32 { break }
+            sp.width = sp.width * 10u64 + (dc - 0x30u32).to_u64()
+            if sp.width > I32_MAX_U64 {
+                if checking { slots.overflow = true } else { set_errno(mut crt, win32_crt.ERANGE) }
+                return false
+            }
+            i += 1u64
+        }
+        // Precision
+        if fmt_at(fmt_va, wide, i) == 0x2Eu32 {
+            i += 1u64
+            if fmt_at(fmt_va, wide, i) == 0x2Au32 {
+                i += 1u64
+                let p_has_idx = false
+                let p_slot: u64 = 0u64
+                if indexed {
+                    let (st, next_i, sl) = parse_pos_index(fmt_va, wide, i)
+                    if st < 0 { return false }
+                    if st > 0 { p_has_idx = true; p_slot = sl; i = next_i }
+                }
+                let p: i32 = 0
+                if checking {
+                    if !slots_record(mut slots, p_has_idx, p_slot, .Int) { return false }
+                } else {
+                    if va_base == 0u64 {
+                        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                        return false
+                    }
+                    p = if p_has_idx {
+                        (va_read_slot(va_base, p_slot) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                    } else {
+                        seq.next_i32()
+                    }
+                }
+                if p < 0 {
+                    sp.has_prec = false
+                    sp.prec = 0u64
+                } else {
+                    sp.has_prec = true
+                    sp.prec = p.cast_unsigned().to_u64()
+                }
+            } else {
+                let p: u64 = 0u64
+                while true {
+                    let dc = fmt_at(fmt_va, wide, i)
+                    if dc < 0x30u32 || dc > 0x39u32 { break }
+                    p = p * 10u64 + (dc - 0x30u32).to_u64()
+                    if p > I32_MAX_U64 {
+                        if checking { slots.overflow = true } else { set_errno(mut crt, win32_crt.ERANGE) }
+                        return false
+                    }
+                    i += 1u64
+                }
+                sp.has_prec = true
+                sp.prec = p
+            }
+        }
+        // Length modifiers
+        let size: u64 = 4u64
+        let wide_arg: Option<bool> = .None
+        let forced_wide = false
+        while true {
+            let u = fmt_at(fmt_va, wide, i)
+            if u > 0x7Fu32 { break }
+            match u.to_u8() {
+                'h' => {
+                    if fmt_at(fmt_va, wide, i + 1u64) == 0x68u32 {
+                        size = 1u64
+                        i += 1u64
+                    } else {
+                        size = 2u64
+                    }
+                    wide_arg = .Some(false)
+                }
+                'l' => {
+                    if fmt_at(fmt_va, wide, i + 1u64) == 0x6Cu32 {
+                        size = 8u64
+                        i += 1u64
+                    } else {
+                        size = 4u64
+                        wide_arg = .Some(true)
+                    }
+                }
+                'w' => forced_wide = true
+                'L' | 'q' | 'j' | 'z' | 't' => size = 8u64
+                'I' => {
+                    let n1 = fmt_at(fmt_va, wide, i + 1u64)
+                    let n2 = fmt_at(fmt_va, wide, i + 2u64)
+                    if n1 == 0x36u32 && n2 == 0x34u32 {
+                        size = 8u64
+                        i += 2u64
+                    } else if n1 == 0x33u32 && n2 == 0x32u32 {
+                        size = 4u64
+                        i += 2u64
+                    } else {
+                        size = 8u64
+                    }
+                }
+                'T' => wide_arg = .Some(wide)
+                _ => break
+            }
+            i += 1u64
+        }
+        let conv = fmt_at(fmt_va, wide, i)
+        i += 1u64
+        let conv8: u8 = if conv < 0x80u32 { conv.to_u8() } else { 0u8 }
+        if forced_wide { wide_arg = .Some(true) }
+
+        if checking {
+            let ty_opt: Option<PrintfType> = match conv8 {
+                'd' | 'i' | 'u' | 'o' | 'x' | 'X' => .Some(if size == 8u64 { .Int64 } else { .Int })
+                'c' | 'C' => .Some(.Int)
+                'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => .Some(.Double)
+                'p' => .Some(.Pointer)
+                'n' => if state.printf_count_output { .Some(.Count(size)) } else { .None }
+                's' | 'S' | 'Z' => {
+                    let def_w = if conv8 == 's' { wide_default } else { !wide_default }
+                    .Some(.String { wide: wide_arg ?? def_w, counted: conv8 == 'Z' })
+                }
+                _ => .None
+            }
+            let .Some(ty) = ty_opt else { return false }
+            if !slots_record(mut slots, has_idx, arg_idx, ty) { return false }
+            continue
+        }
+        if !indexed && !is_known_conv(conv8) {
+            if conv == 0u32 { break }
+            pout_push(mut out, conv)
+            continue
+        }
+        if conv8 == '%' {
+            pout_push(mut out, 0x25u32)
+            continue
+        }
+        if va_base == 0u64 {
+            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            return false
+        }
+        let raw = if has_idx { va_read_slot(va_base, arg_idx) } else { seq.next_u64() }
+        match conv8 {
+            'd' | 'i' => {
+                let sv: i64 = match size {
+                    1u64 => {
+                        let b = raw & 0xFFu64
+                        if b >= 0x80u64 { b.cast_signed() - 256i64 } else { b.cast_signed() }
+                    }
+                    2u64 => {
+                        let w = raw & 0xFFFFu64
+                        if w >= 0x8000u64 { w.cast_signed() - 65536i64 } else { w.cast_signed() }
+                    }
+                    4u64 => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()
+                    _ => raw.cast_signed()
+                }
+                fmt_int(mut out, sp, sv < 0i64, std.i64.unsigned_abs(sv), 'd')
+            }
+            'u' | 'o' | 'x' | 'X' => {
+                let uv: u64 = match size {
+                    1u64 => raw & 0xFFu64
+                    2u64 => raw & 0xFFFFu64
+                    4u64 => raw & 0xFFFF_FFFFu64
+                    _ => raw
+                }
+                fmt_int(mut out, sp, false, uv, conv8)
+            }
+            'p' => {
+                let pbuf: Vec<u32> = Vec.with_capacity(18)
+                if sp.alt && raw != 0u64 {
+                    pbuf.push(0x30u32)
+                    pbuf.push(0x58u32)
+                }
+                let hd = fmt_u64_radix(raw, 16u64, true)
+                let pad = if 16u64 > hd.len() { 16u64 - hd.len() } else { 0u64 }
+                let k: u64 = 0u64
+                while k < pad { pbuf.push(0x30u32); k += 1u64 }
+                for b in hd { pbuf.push(b.to_u32()) }
+                if sp.has_prec && sp.prec < pbuf.len() { pbuf.truncate(sp.prec) }
+                let psp = sp
+                psp.zero = false
+                pad_field(mut out, psp, pbuf.view_of())
+            }
+            'c' | 'C' => {
+                let def_w = if conv8 == 'c' { wide_default } else { !wide_default }
+                let is_wide = wide_arg ?? def_w
+                let cp = UcrtIoHost.ctype_codepage(loc)
+                let unit: Vec<u32> = Vec.with_capacity(4)
+                let ok = true
+                if is_wide {
+                    let ch = (raw & 0xFFFFu64).to_u16()
+                    if out.wide {
+                        unit.push(ch.to_u32())
+                    } else if wc_encode_cp(cp, ch) is .Some(bs) {
+                        for b in bs { unit.push(b.to_u32()) }
+                    } else {
+                        set_errno(mut crt, win32_crt.EILSEQ)
+                        ok = false
+                    }
+                } else if out.wide {
+                    let ba: [u8; 1] = [(raw & 0xFFu64).to_u8()]
+                    match mb_decode_cp(cp, ba) {
+                        .Complete { units, .. } => {
+                            for u in units { unit.push(u.to_u32()) }
+                        }
+                        .Incomplete | .Invalid => {
+                            set_errno(mut crt, win32_crt.EILSEQ)
+                            ok = false
+                        }
+                    }
+                } else {
+                    unit.push((raw & 0xFFu64).to_u32())
+                }
+                if ok { pad_field(mut out, sp, unit.view_of()) }
+            }
+            's' | 'S' | 'Z' => {
+                let def_w = if conv8 == 's' { wide_default } else { !wide_default }
+                let is_wide = wide_arg ?? def_w
+                let cp = UcrtIoHost.ctype_codepage(loc)
+                let text = raw
+                let has_len = false
+                let length: u64 = 0u64
+                if conv8 == 'Z' && raw != 0u64 {
+                    let bytes = (rd_u16(raw) ?? 0u16).to_u64()
+                    if is_wide && (bytes % 2u64) != 0u64 {
+                        set_errno(mut crt, win32_crt.EINVAL)
+                        return false
+                    }
+                    text = rd_u64(raw + 8u64) ?? 0u64
+                    has_len = true
+                    length = if is_wide { bytes / 2u64 } else { bytes }
+                }
+                let rem_lim = if out.limit > out.units.len() { out.limit - out.units.len() } else { 0u64 }
+                let body = pout_new(out.wide, rem_lim)
+                if text == 0u64 {
+                    let n_null = if sp.has_prec { std.num.min(sp.prec, 6u64) } else { 6u64 }
+                    let nul_s = "(null)"
+                    let k: u64 = 0u64
+                    while k < n_null { pout_push(mut body, nul_s.byte(k).to_u32()); k += 1u64 }
+                } else {
+                    let ok = if is_wide {
+                        append_wide_text(mut body, text, has_len, length, cp, sp.has_prec, sp.prec)
+                    } else {
+                        append_narrow_text(mut body, text, has_len, length, cp, sp.has_prec, sp.prec)
+                    }
+                    if !ok {
+                        set_errno(mut crt, win32_crt.EILSEQ)
+                        return false
+                    }
+                }
+                pad_counted_field(mut out, sp, body.units.view_of(), body.total)
+            }
+            'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
+                fmt_float(mut out, sp, std.f64.from_bits(raw), conv8, opts, loc)
+            }
+            'n' => {
+                if !state.printf_count_output || raw == 0u64 {
+                    let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                    return false
+                }
+                let cnt = out.total
+                match size {
+                    1u64 => { let _ = wr_u8(raw, (cnt & 0xFFu64).to_u8()) }
+                    2u64 => { let _ = wr_u16(raw, (cnt & 0xFFFFu64).to_u16()) }
+                    4u64 => { let _ = wr_u32(raw, (cnt & 0xFFFF_FFFFu64).to_u32()) }
+                    _ => { let _ = wr_u64(raw, cnt) }
+                }
+            }
+            _ => {
+                let _ = invalid_param(mut crt, win32_crt.EINVAL)
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_format_slots(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    wide: bool,
+    opts: u64,
+    allow_indexed: bool,
+    va_base: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if fmt_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return false
+    }
+    let slots = slots_new()
+    let sink = pout_new(wide, 0u64)
+    let ok = format_pass(state, mut crt, fmt_va, wide, true, mut sink, opts, 0u64, 0u64, true, mut slots)
+    if !ok || slots.overflow {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return false
+    }
+    if !allow_indexed {
+        if !slots.indexed.is_empty() {
+            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            return false
+        }
+        return true
+    }
+    for entry in slots.indexed {
+        if entry.is_none() {
+            let _ = invalid_param(mut crt, win32_crt.EINVAL)
+            return false
+        }
+    }
+    if va_base == 0u64 && (slots.sequential || !slots.indexed.is_empty()) {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return false
+    }
+    true
+}
+
+priv fn format_ucrt_out(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    fmt_va: u64,
+    wide: bool,
+    opts: u64,
+    loc: u64,
+    va_base: u64,
+    indexed: bool,
+    secure: bool,
+    limit: u64,
+) -> Option<PrintfOut> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if indexed {
+        if !validate_format_slots(state, mut crt, fmt_va, wide, opts, true, va_base) {
+            return .None
+        }
+        let dummy = slots_new()
+        let out = pout_new(wide, limit)
+        if !format_pass(state, mut crt, fmt_va, wide, true, mut out, opts, loc, va_base, false, mut dummy) {
+            return .None
+        }
+        return .Some(move out)
+    }
+    if secure {
+        if !validate_format_slots(state, mut crt, fmt_va, wide, opts, false, va_base) {
+            return .None
+        }
+    }
+    if fmt_va == 0u64 {
+        let _ = invalid_param(mut crt, win32_crt.EINVAL)
+        return .None
+    }
+    let dummy = slots_new()
+    let out = pout_new(wide, limit)
+    if !format_pass(state, mut crt, fmt_va, wide, false, mut out, opts, loc, va_base, false, mut dummy) {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn store_counted_units(
+    mut crt: win32_crt.CrtState,
+    units: [u32],
+    total: u64,
+    buf_va: u64,
+    count: u64,
+    opts: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if total > I32_MAX_U64 {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return -1
+    }
+    if buf_va == 0u64 {
+        return if count == 0u64 { total.to_i32() } else { -1 }
+    }
+    if units.len() < std.num.min(total, count) {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return -1
+    }
+    if total < count {
+        let i: u64 = 0u64
+        while i < total {
+            wr_code_unit(buf_va, i, wide, units[i])
+            i += 1u64
+        }
+        wr_code_unit(buf_va, total, wide, 0u32)
+        return total.to_i32()
+    }
+    let i: u64 = 0u64
+    while i < count {
+        wr_code_unit(buf_va, i, wide, units[i])
+        i += 1u64
+    }
+    if (opts & PRINTF_LEGACY_VSPRINTF_NULL_TERM) != 0u64 {
+        return if total == count { total.to_i32() } else { -1 }
+    }
+    if (opts & PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0u64 {
+        if count > 0u64 { wr_code_unit(buf_va, count - 1u64, wide, 0u32) }
+        return total.to_i32()
+    }
+    if count > 0u64 {
+        wr_code_unit(buf_va, count - 1u64, wide, 0u32)
+        return -2
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points for the 11 missing formatting exports
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_vsprintf_p(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    opts: u64, buf_va: u64, count: u64, fmt_va: u64, loc: u64, va_base: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let limit = if buf_va == 0u64 { 0u64 } else { count }
+    let .Some(out) = format_ucrt_out(state, mut crt, fmt_va, wide, opts, loc, va_base, true, false, limit) else {
+        return -1
+    }
+    store_counted_units(mut crt, out.units.view_of(), out.total, buf_va, count, opts, wide)
+}
+
+priv fn ucrt_vfprintf_mode(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    opts: u64, stream_va: u64, fmt_va: u64, loc: u64, va_base: u64,
+    wide: bool, indexed: bool, secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, win32_crt.CrtStdio, UcrtIoHost } {
+    let .Some(out) = format_ucrt_out(state, mut crt, fmt_va, wide, opts, loc, va_base, indexed, secure, std.u64.MAX) else {
+        return -1
+    }
+    if wide {
+        let ws: Vec<u16> = Vec.with_capacity(out.units.len())
+        for u in out.units { ws.push((u & 0xFFFFu32).to_u16()) }
+        let cp = UcrtIoHost.ctype_codepage(loc)
+        return io_write_host_wide(state, mut crt, stream_va, ws.view_of(), cp)
+    }
+    let bs: Vec<u8> = Vec.with_capacity(out.units.len())
+    for u in out.units { bs.push((u & 0xFFu32).to_u8()) }
+    io_write_host_bytes(state, mut crt, stream_va, bs.view_of())
+}
+
+priv fn ucrt_vcprintf_mode(
+    state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    opts: u64, fmt_va: u64, loc: u64, va_base: u64,
+    wide: bool, indexed: bool, secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    let .Some(out) = format_ucrt_out(state, mut crt, fmt_va, wide, opts, loc, va_base, indexed, secure, std.u64.MAX) else {
+        return -1
+    }
+    if out.units.len() > I32_MAX_U64 {
+        set_errno(mut crt, win32_crt.ERANGE)
+        return -1
+    }
+    let count = out.units.len().to_i32()
+    if count == 0 { return 0 }
+    if wide {
+        let ws: Vec<u16> = Vec.with_capacity(out.units.len())
+        for u in out.units { ws.push((u & 0xFFFFu32).to_u16()) }
+        return if conio_write_wide(mut crt, ws.view_of()) { count } else { -1 }
+    }
+    let bs: Vec<u8> = Vec.with_capacity(out.units.len())
+    for u in out.units { bs.push((u & 0xFFu32).to_u8()) }
+    if conio_write_bytes(mut crt, bs.view_of()) { count } else { -1 }
+}

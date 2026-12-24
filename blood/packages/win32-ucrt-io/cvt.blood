@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/ucrt/cvt.rs.
+// Calling conventions, conversion behavior and test cases adapted from Wine
+// 12.0-rc2, dlls/ucrtbase/ucrtbase.spec, dlls/msvcrt/{math,string}.c,
+// dlls/msvcrt/tests/{printf,string}.c and include/msvcrt/stdlib.h.
+// Copyright 1996,1998 Marcus Meissner, 1996 Jukka Iivonen, 1997,2000,2002,2004
+// Uwe Bonnes, 2000 Jon Griffiths, 2004 Aneurin Price, 2005 Mike McCormack.
+//
+/// UCRT floating-point digit strings (`_ecvt`, `_ecvt_s`, `_fcvt`, `_fcvt_s`,
+/// `_gcvt`, `_gcvt_s`) and exact packed 80-bit `_LDOUBLE` conversion
+/// (`_atoldbl`, `_atoldbl_l`).
+namespace win32_ucrt_io
+
+priv const EXT_INTEGER_BIT: u64 = 1u64 << 63u64
+priv const EXT_BIAS: i32 = 16383
+priv const MAX_DECIMAL_DIGITS: u64 = 11_540u64
+priv const POW5_13: u32 = 1_220_703_125u32
+
+// Unsigned little-endian base-2^32 arbitrary-precision integer (`[]` == 0).
+priv struct BigUint {
+    limbs: Vec<u32>
+}
+
+priv fn big_zero() -> BigUint { BigUint { limbs: Vec.new() } }
+
+priv fn big_from_u64(v: u64) -> BigUint {
+    let out: Vec<u32> = Vec.with_capacity(2)
+    if v != 0u64 {
+        out.push((v & 0xFFFF_FFFFu64).to_u32())
+        let hi = (v >> 32u64).to_u32()
+        if hi != 0u32 { out.push(hi) }
+    }
+    BigUint { limbs: move out }
+}
+
+priv fn big_bits(b: BigUint) -> i32 {
+    let n = b.limbs.len()
+    if n == 0u64 { return 0 }
+    let msw = b.limbs[n - 1u64]
+    let lz = std.u32.leading_zeros(msw).to_i32()
+    (n.to_i32() * 32) - lz
+}
+
+priv fn big_cmp(a: BigUint, b: BigUint) -> i32 {
+    if a.limbs.len() < b.limbs.len() { return -1 }
+    if a.limbs.len() > b.limbs.len() { return 1 }
+    let i = a.limbs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let la = a.limbs[i]
+        let lb = b.limbs[i]
+        if la < lb { return -1 }
+        if la > lb { return 1 }
+    }
+    0
+}
+
+priv fn big_trim(mut b: BigUint) {
+    while !b.limbs.is_empty() && b.limbs[b.limbs.len() - 1u64] == 0u32 {
+        let _ = b.limbs.try_pop()
+    }
+}
+
+priv fn big_mul_add(mut b: BigUint, factor: u32, addend: u32) {
+    if factor == 0u32 {
+        b.limbs.clear()
+        if addend != 0u32 { b.limbs.push(addend) }
+        return
+    }
+    let carry = addend.to_u64()
+    let f = factor.to_u64()
+    let n = b.limbs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let prod = b.limbs[i].to_u64() * f + carry
+        b.limbs[i] = (prod & 0xFFFF_FFFFu64).to_u32()
+        carry = prod >> 32u64
+        i += 1u64
+    }
+    if carry != 0u64 {
+        b.limbs.push(carry.to_u32())
+    }
+}
+
+priv fn big_mul_pow5(mut b: BigUint, power_in: u32) {
+    if b.limbs.is_empty() || power_in == 0u32 { return }
+    let p = power_in
+    while p >= 13u32 {
+        big_mul_add(mut b, POW5_13, 0u32)
+        p -= 13u32
+    }
+    if p > 0u32 {
+        let f: u32 = 1u32
+        let k: u32 = 0u32
+        while k < p {
+            f *= 5u32
+            k += 1u32
+        }
+        big_mul_add(mut b, f, 0u32)
+    }
+}
+
+priv fn big_shl(mut b: BigUint, bits: u32) {
+    if b.limbs.is_empty() || bits == 0u32 { return }
+    let words = (bits / 32u32).to_u64()
+    if words != 0u64 {
+        let old_n = b.limbs.len()
+        let next: Vec<u32> = Vec.with_capacity(old_n + words)
+        let w: u64 = 0u64
+        while w < words {
+            next.push(0u32)
+            w += 1u64
+        }
+        let i: u64 = 0u64
+        while i < old_n {
+            next.push(b.limbs[i])
+            i += 1u64
+        }
+        b.limbs = move next
+    }
+    let rem = bits % 32u32
+    if rem != 0u32 {
+        big_mul_add(mut b, 1u32 << rem, 0u32)
+    }
+}
+
+@overflow(wrap)
+priv fn big_sub(mut a: BigUint, b: BigUint) {
+    let borrow: i64 = 0i64
+    let n = a.limbs.len()
+    let bn = b.limbs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let bl = if i < bn { b.limbs[i].to_u64().cast_signed() } else { 0i64 }
+        let diff = a.limbs[i].to_u64().cast_signed() - bl - borrow
+        a.limbs[i] = (diff.cast_unsigned() & 0xFFFF_FFFFu64).to_u32()
+        borrow = if diff < 0i64 { 1i64 } else { 0i64 }
+        i += 1u64
+    }
+    big_trim(mut a)
+}
+
+priv fn u32_pow(base: u32, exp: u32) -> u32 {
+    let out: u32 = 1u32
+    let i: u32 = 0u32
+    while i < exp {
+        out *= base
+        i += 1u32
+    }
+    out
+}
+
+priv fn digit_radix(b: u8, radix: u32) -> Option<u32> {
+    let d: u32 = if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_u32() + 10u32
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u32() + 10u32
+    } else {
+        return .None
+    }
+    if d < radix { .Some(d) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Packed 80-bit `_LDOUBLE` (`_atoldbl`, `_atoldbl_l`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct ExtFloat {
+    mantissa: u64
+    exponent: u16
+    status: i32
+}
+
+priv fn ext_zero() -> ExtFloat { ExtFloat { mantissa: 0u64, exponent: 0u16, status: 0 } }
+priv fn ext_underflow() -> ExtFloat { ExtFloat { mantissa: 0u64, exponent: 0u16, status: CRT_UNDERFLOW } }
+priv fn ext_overflow() -> ExtFloat { ExtFloat { mantissa: EXT_INTEGER_BIT, exponent: 0x7FFFu16, status: CRT_OVERFLOW } }
+
+priv fn ext_from_ratio(mut num: BigUint, mut den: BigUint, power: i32, sticky: bool) -> ExtFloat {
+    let shift = big_bits(num) - big_bits(den)
+    if shift > 0 {
+        big_shl(mut den, shift.cast_unsigned())
+    } else if shift < 0 {
+        big_shl(mut num, std.i32.unsigned_abs(shift))
+    }
+    let exponent = power + shift
+    if big_cmp(num, den) < 0 {
+        big_shl(mut num, 1u32)
+        exponent -= 1
+    }
+    if exponent > EXT_BIAS { return ext_overflow() }
+    if exponent < 1 - EXT_BIAS - 64 { return ext_underflow() }
+    let sub_loss = std.num.max(0, 1 - EXT_BIAS - exponent)
+    let keep = 64 - sub_loss
+    let mantissa: u64 = 0u64
+    let i: i32 = 0
+    while i < keep {
+        mantissa = mantissa << 1u64
+        if big_cmp(num, den) >= 0 {
+            big_sub(mut num, den)
+            mantissa = mantissa | 1u64
+        }
+        big_mul_add(mut num, 2u32, 0u32)
+        i += 1
+    }
+    let half = big_cmp(num, den)
+    if half > 0 || (half == 0 && (sticky || (mantissa & 1u64) != 0u64)) {
+        if mantissa == std.u64.MAX {
+            mantissa = EXT_INTEGER_BIT
+            exponent += 1
+        } else {
+            mantissa += 1u64
+        }
+    }
+    if exponent > EXT_BIAS { return ext_overflow() }
+    if mantissa == 0u64 { return ext_underflow() }
+    if mantissa < EXT_INTEGER_BIT {
+        return ExtFloat { mantissa, exponent: 0u16, status: 0 }
+    }
+    ExtFloat { mantissa, exponent: std.num.max(1i32, exponent + EXT_BIAS).to_u16(), status: 0 }
+}
+
+priv fn bytes_starts_ascii_ci(bytes: [u8], pos: u64, lit: str) -> bool {
+    let ln = lit.len()
+    if pos + ln > bytes.len() { return false }
+    let i: u64 = 0u64
+    while i < ln {
+        if ascii_lower_u8(bytes[pos + i]) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_starts_with(bytes: [u8], pos: u64, pat: [u8]) -> bool {
+    let pn = pat.len()
+    if pn == 0u64 || pos + pn > bytes.len() { return false }
+    let i: u64 = 0u64
+    while i < pn {
+        if bytes[pos + i] != pat[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    match (try std.i64.checked_add(a, b)) {
+        .Ok(v) => v
+        .Err(_) => if b < 0i64 { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    match (try std.i64.checked_mul(a, b)) {
+        .Ok(v) => v
+        .Err(_) => if (a < 0i64) != (b < 0i64) { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+priv fn parse_ext_exponent(bytes: [u8], mut offset: u64) -> i64 {
+    let i = offset + 1u64
+    let n = bytes.len()
+    let neg = i < n && bytes[i] == '-'
+    if neg || (i < n && bytes[i] == '+') { i += 1u64 }
+    let exp: i64 = 0i64
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+        exp = sat_add_i64(sat_mul_i64(exp, 10i64), (bytes[i] - '0').to_i64())
+        i += 1u64
+        offset = i
+    }
+    if neg { if exp == std.i64.MIN { std.i64.MAX } else { 0i64 - exp } } else { exp }
+}
+
+priv fn parse_ext_magnitude(bytes: [u8], start: u64, decimal: [u8]) -> (ExtFloat, u64) {
+    let n = bytes.len()
+    if bytes_starts_ascii_ci(bytes, start, "inf") {
+        let len: u64 = if bytes_starts_ascii_ci(bytes, start, "infinity") { 8u64 } else { 3u64 }
+        return (ExtFloat { mantissa: EXT_INTEGER_BIT, exponent: 0x7FFFu16, status: 0 }, len)
+    }
+    if bytes_starts_ascii_ci(bytes, start, "nan") {
+        return (ExtFloat { mantissa: std.u64.MAX, exponent: 0x7FFFu16, status: 0 }, 3u64)
+    }
+    let hex = bytes_starts_ascii_ci(bytes, start, "0x")
+    let radix: u32 = if hex { 16u32 } else { 10u32 }
+    let limit: u64 = if hex { 18u64 } else { MAX_DECIMAL_DIGITS }
+    let chunk_size: u64 = if hex { 7u64 } else { 9u64 }
+    let i: u64 = if hex { start + 2u64 } else { start }
+    let any_digit = false
+    let fractional = false
+    let place: i64 = 0i64
+    let kept: u64 = 0u64
+    let sticky = false
+    let integer = big_zero()
+    let chunk: u32 = 0u32
+    while i < n {
+        let b = bytes[i]
+        if digit_radix(b, radix) is .Some(d) {
+            any_digit = true
+            if fractional { place -= 1i64 }
+            if kept == limit {
+                if d != 0u32 { sticky = true }
+                place += 1i64
+            } else if kept != 0u64 || d != 0u32 {
+                chunk = chunk * radix + d
+                kept += 1u64
+                if (kept % chunk_size) == 0u64 {
+                    big_mul_add(mut integer, u32_pow(radix, chunk_size.to_u32()), chunk)
+                    chunk = 0u32
+                }
+            }
+            i += 1u64
+        } else if !fractional && bytes_starts_with(bytes, i, decimal) {
+            fractional = true
+            i += decimal.len()
+        } else {
+            break
+        }
+    }
+    if !any_digit {
+        return (ext_zero(), if hex { 1u64 } else { 0u64 })
+    }
+    let exponent: i64 = 0i64
+    if i < n {
+        let mk = ascii_lower_u8(bytes[i])
+        if (hex && mk == 'p') || (!hex && (mk == 'e' || mk == 'd')) {
+            exponent = parse_ext_exponent(bytes, mut i)
+        }
+    }
+    let consumed = i - start
+    if kept == 0u64 {
+        return (ext_zero(), consumed)
+    }
+    let rem = (kept % chunk_size).to_u32()
+    if rem != 0u32 {
+        big_mul_add(mut integer, u32_pow(radix, rem), chunk)
+    }
+    let den = big_from_u64(1u64)
+    if hex {
+        let power = sat_add_i64(exponent, sat_mul_i64(place, 4i64))
+        if power > 16383i64 { return (ext_overflow(), consumed) }
+        if power < -16446i64 - 71i64 { return (ext_underflow(), consumed) }
+        return (ext_from_ratio(mut integer, mut den, power.to_i32(), sticky), consumed)
+    }
+    let power = sat_add_i64(exponent, place)
+    let mag = sat_add_i64(power, kept.cast_signed() - 1i64)
+    if mag > 4932i64 { return (ext_overflow(), consumed) }
+    if mag < -4951i64 { return (ext_underflow(), consumed) }
+    if power >= 0i64 {
+        big_mul_pow5(mut integer, power.to_u32())
+    } else {
+        big_mul_pow5(mut den, (0i64 - power).to_u32())
+    }
+    (ext_from_ratio(mut integer, mut den, power.to_i32(), sticky), consumed)
+}
+
+priv fn atoldbl_impl(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    input_va: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if out_va == 0u64 || input_va == 0u64 || !span_ok(out_va, 10u64) {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let .Ok(bytes) = (try win32_rt_base.read_cstr_bytes(input_va, 1_048_576u64)) else {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let slice = bytes.view_of()
+    let start: u64 = 0u64
+    while start < slice.len() && is_ascii_space_u8(slice[start]) {
+        start += 1u64
+    }
+    let neg = start < slice.len() && slice[start] == '-'
+    if neg || (start < slice.len() && slice[start] == '+') { start += 1u64 }
+    let dec_str = UcrtIoHost.numeric_decimal(locale_va)
+    let dec_bytes = std.bytes.of_str(if dec_str.is_empty() { "." } else { dec_str })
+    let (res, consumed) = parse_ext_magnitude(slice, start, dec_bytes.view_of())
+    let final_res = if consumed == 0u64 {
+        ext_zero()
+    } else if neg {
+        ExtFloat { mantissa: res.mantissa, exponent: res.exponent | 0x8000u16, status: res.status }
+    } else {
+        res
+    }
+    let _ = wr_u64(out_va, final_res.mantissa)
+    let _ = wr_u16(out_va + 8u64, final_res.exponent)
+    final_res.status
+}
+
+pub fn ucrt_atoldbl(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    input_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    atoldbl_impl(mut crt, out_va, input_va, 0u64)
+}
+
+pub fn ucrt_atoldbl_l(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    input_va: u64,
+    locale_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    atoldbl_impl(mut crt, out_va, input_va, locale_va)
+}
+
+// ---------------------------------------------------------------------------
+// Exact binary64 -> decimal digits & `_ecvt`, `_fcvt`, `_gcvt`
+// ---------------------------------------------------------------------------
+
+priv struct DecimalDigits {
+    digits: Vec<u8>
+    point: i32
+    has_more: bool
+}
+
+/// Compute exact decimal digits of `abs(value)` (up to `max_digits` digits)
+/// using exact `BigUint` arithmetic (shared by `_ecvt`/`_fcvt`/`_gcvt` and `printf`).
+priv fn f64_exact_decimal(value: f64, max_digits: u64) -> DecimalDigits {
+    let bits = value.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    if bits == 0u64 {
+        let z: Vec<u8> = Vec.with_capacity(1)
+        z.push('0')
+        return DecimalDigits { digits: move z, point: 0, has_more: false }
+    }
+    let exp_bits = ((bits >> 52u64) & 0x7FFu64).to_i32()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let sig = if exp_bits == 0 { frac } else { frac | (1u64 << 52u64) }
+    let e2 = (if exp_bits == 0 { 1 } else { exp_bits }) - 1075
+    let num = big_from_u64(sig)
+    let den = big_from_u64(1u64)
+    // Estimate floor(log10(sig * 2^e2)): log2(v) = big_bits(sig) - 1 + e2.
+    let log2_v = big_bits(num) - 1 + e2
+    let k = (log2_v.to_i64() * 30103i64)
+    let k10 = if k >= 0i64 { (k / 100000i64).to_i32() } else { ((k - 99999i64) / 100000i64).to_i32() }
+    // Scale (num / den) by 10^(-k10) so 1 <= num/den < 10 (up to 1-2 tweaks).
+    let net_e2 = e2 - k10
+    if net_e2 > 0 { big_shl(mut num, net_e2.cast_unsigned()) }
+    else if net_e2 < 0 { big_shl(mut den, std.i32.unsigned_abs(net_e2)) }
+    if k10 > 0 { big_mul_pow5(mut den, k10.cast_unsigned()) }
+    else if k10 < 0 { big_mul_pow5(mut num, std.i32.unsigned_abs(k10)) }
+    while big_cmp(num, den) < 0 {
+        big_mul_add(mut num, 10u32, 0u32)
+        k10 -= 1
+    }
+    let ten_den = BigUint { limbs: den.limbs.clone() }
+    big_mul_add(mut ten_den, 10u32, 0u32)
+    while big_cmp(num, ten_den) >= 0 {
+        big_mul_add(mut den, 10u32, 0u32)
+        big_mul_add(mut ten_den, 10u32, 0u32)
+        k10 += 1
+    }
+    let cap = if max_digits == 0u64 { 1u64 } else { max_digits }
+    let digits: Vec<u8> = Vec.with_capacity(std.num.min(cap, 64u64))
+    let count: u64 = 0u64
+    while count < cap && !num.limbs.is_empty() {
+        let d: u8 = 0u8
+        while big_cmp(num, den) >= 0 {
+            big_sub(mut num, den)
+            d += 1u8
+        }
+        digits.push('0' + d)
+        big_mul_add(mut num, 10u32, 0u32)
+        count += 1u64
+    }
+    if digits.is_empty() {
+        digits.push('0')
+    }
+    DecimalDigits { digits: move digits, point: k10 + 1, has_more: !num.limbs.is_empty() }
+}
+
+priv fn cvt_exceptional_legacy(value: f64) -> str {
+    let bits = value.to_bits()
+    if std.f64.is_infinite(value) { return "1#INF" }
+    if bits == 0xFFF8_0000_0000_0000u64 { return "1#IND" }
+    if (bits & (1u64 << 51u64)) == 0u64 { return "1#SNAN" }
+    "1#QNAN"
+}
+
+priv fn cvt_exceptional_modern(value: f64) -> str {
+    let bits = value.to_bits()
+    if std.f64.is_infinite(value) { return "inf" }
+    if bits == 0xFFF8_0000_0000_0000u64 { return "nan(ind)" }
+    if (bits & (1u64 << 51u64)) == 0u64 { return "nan(snan)" }
+    "nan"
+}
+
+priv fn cvt_decimal_new(value: f64) -> DecimalDigits {
+    if !std.f64.is_finite(value) {
+        return DecimalDigits { digits: std.bytes.of_str(cvt_exceptional_legacy(value)), point: 1, has_more: false }
+    }
+    f64_exact_decimal(value, CVTBUFSIZE)
+}
+
+/// Legacy half-away-from-zero rounding (matching `cvt.rs`).
+priv fn cvt_decimal_round(mut d: DecimalDigits, requested: i32, fixed: bool) -> u64 {
+    let count: u64 = if requested < 0 { 0u64 } else { requested.cast_unsigned().to_u64() }
+    let up = requested >= 0 && count < d.digits.len() && d.digits[count] >= '5'
+    if d.digits.len() > count {
+        d.digits.truncate(count)
+    }
+    if up {
+        let i = d.digits.len()
+        while i > 0u64 {
+            i -= 1u64
+            if d.digits[i] != '9' {
+                d.digits[i] = d.digits[i] + 1u8
+                return count
+            }
+            d.digits[i] = '0'
+        }
+        d.point += 1
+        let next: Vec<u8> = Vec.with_capacity(d.digits.len() + 1u64)
+        next.push('1')
+        for ch in d.digits { next.push(ch) }
+        d.digits = move next
+        if fixed { return count + 1u64 }
+        if d.digits.len() > count { d.digits.truncate(count) }
+    }
+    count
+}
+
+priv fn write_cvt_digits(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    size: u64,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+    fixed: bool,
+    secure: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if buf_va == 0u64 || size == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let _ = wr_u8(buf_va, 0u8)
+    if point_va == 0u64 || sign_va == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let number = cvt_decimal_new(value)
+    let requested = if fixed {
+        match (try std.i32.checked_add(count, number.point)) {
+            .Ok(v) => v
+            .Err(_) => if number.point < 0 { std.i32.MIN } else { std.i32.MAX }
+        }
+    } else {
+        count
+    }
+    let cap_plain = (CVTBUFSIZE - 2u64).to_i32()
+    if !secure && requested > cap_plain {
+        requested = cap_plain
+    }
+    let req_u = if requested < 0 { 0u64 } else { requested.cast_unsigned().to_u64() }
+    if requested > std.i32.MAX - 2 || req_u + 2u64 > size {
+        return invalid_param(mut crt, win32_crt.ERANGE)
+    }
+    let n = cvt_decimal_round(mut number, requested, fixed)
+    let used = number.digits.len()
+    if used > 0u64 {
+        let _ = wr_bytes(buf_va, number.digits.view_of())
+    }
+    if n > used {
+        port_guest_mem.GuestMemSys.fill(buf_va + used, '0', n - used)
+    }
+    let _ = wr_u8(buf_va + n, 0u8)
+    let _ = wr_u32(sign_va, if f64_is_neg(value) { 1u32 } else { 0u32 })
+    let _ = wr_u32(point_va, number.point.cast_unsigned())
+    0
+}
+
+pub fn ucrt_ecvt(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let buf = get_tls_cvt_buf(mut state)
+    if write_cvt_digits(mut crt, buf, CVTBUFSIZE, value, count, point_va, sign_va, false, false) == 0 { buf } else { 0u64 }
+}
+
+pub fn ucrt_ecvt_s(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    size: u64,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    write_cvt_digits(mut crt, buf_va, size, value, count, point_va, sign_va, false, true)
+}
+
+pub fn ucrt_fcvt(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let buf = get_tls_cvt_buf(mut state)
+    if write_cvt_digits(mut crt, buf, CVTBUFSIZE, value, count, point_va, sign_va, true, false) == 0 { buf } else { 0u64 }
+}
+
+pub fn ucrt_fcvt_s(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    size: u64,
+    value: f64,
+    count: i32,
+    point_va: u64,
+    sign_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    write_cvt_digits(mut crt, buf_va, size, value, count, point_va, sign_va, true, true)
+}
+
+priv fn push_exp3(mut out: Vec<u8>, exp: i32, upper: bool) {
+    out.push(if upper { 'E' } else { 'e' })
+    let mag: u32 = if exp < 0 {
+        out.push('-')
+        std.i32.unsigned_abs(exp)
+    } else {
+        out.push('+')
+        exp.cast_unsigned()
+    }
+    let tmp: Vec<u8> = Vec.with_capacity(4)
+    let v = mag
+    while v > 0u32 {
+        tmp.push('0' + (v % 10u32).to_u8())
+        v /= 10u32
+    }
+    if tmp.len() < 3u64 { tmp.reserve(3u64 - tmp.len()) }
+    while tmp.len() < 3u64 { tmp.push('0') }
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(tmp[i])
+    }
+}
+
+priv fn general_digits(value: f64, prec_in: i32, size: u64, decimal: [u8]) -> Result<Vec<u8>, i32> {
+    let text: Vec<u8> = Vec.new()
+    if f64_is_neg(value) { text.push('-') }
+    if !std.f64.is_finite(value) {
+        let special = cvt_exceptional_modern(value)
+        if text.len() + special.len() >= size && std.f64.is_nan(value) {
+            special = "nan"
+        }
+        if text.len() + special.len() >= size {
+            return .Err(win32_crt.ENOMEM)
+        }
+        for i in 0u64..special.len() { text.push(special.byte(i)) }
+        return .Ok(move text)
+    }
+    let number = cvt_decimal_new(value)
+    let scientific = number.point < 0 || number.point > prec_in
+    let precision = std.num.max(1, prec_in)
+    let minimum: u64 = if scientific {
+        precision.cast_unsigned().to_u64() + 9u64
+    } else {
+        text.len() + precision.cast_unsigned().to_u64() + 2u64
+    }
+    if size < minimum { return .Err(win32_crt.ERANGE) }
+    let has_sep = precision > (if scientific { 1 } else { number.point })
+    let _ = cvt_decimal_round(mut number, precision, !scientific)
+    let point: u64 = if scientific { 1u64 } else { number.point.cast_unsigned().to_u64() }
+    if point == 0u64 {
+        text.push('0')
+    } else {
+        let i: u64 = 0u64
+        while i < point && i < number.digits.len() {
+            text.push(number.digits[i])
+            i += 1u64
+        }
+        while i < point {
+            text.push('0')
+            i += 1u64
+        }
+    }
+    if has_sep {
+        for b in decimal { text.push(b) }
+        let end = number.digits.len()
+        while end > point && number.digits[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        let i = point
+        while i < end {
+            text.push(number.digits[i])
+            i += 1u64
+        }
+    }
+    if scientific {
+        push_exp3(mut text, number.point - 1, false)
+    }
+    if text.len() >= size { return .Err(win32_crt.ERANGE) }
+    .Ok(move text)
+}
+
+pub fn ucrt_gcvt_s(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    size: u64,
+    value: f64,
+    digits: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if buf_va == 0u64 || size == 0u64 {
+        return invalid_param(mut crt, win32_crt.EINVAL)
+    }
+    let _ = wr_u8(buf_va, 0u8)
+    if digits < 0 || digits.cast_unsigned().to_u64() >= size || digits > std.i32.MAX - 9 {
+        return invalid_param(mut crt, win32_crt.ERANGE)
+    }
+    let dec_str = UcrtIoHost.numeric_decimal(0u64)
+    let dec_bytes = std.bytes.of_str(if dec_str.is_empty() { "." } else { dec_str })
+    match general_digits(value, digits, size, dec_bytes.view_of()) {
+        .Ok(text) => {
+            if !text.is_empty() { let _ = wr_bytes(buf_va, text.view_of()) }
+            let _ = wr_u8(buf_va + text.len(), 0u8)
+            0
+        }
+        .Err(code) => {
+            if code == win32_crt.ERANGE {
+                return invalid_param(mut crt, win32_crt.ERANGE)
+            }
+            set_errno(mut crt, code)
+            code
+        }
+    }
+}
+
+pub fn ucrt_gcvt(
+    mut crt: win32_crt.CrtState,
+    value: f64,
+    digits: i32,
+    buf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtIoHost } {
+    if ucrt_gcvt_s(mut crt, buf_va, std.u64.MAX, value, digits) == 0 { buf_va } else { 0u64 }
+}

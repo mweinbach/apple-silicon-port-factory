@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from db/win32_apis.tsv and crates/win32-rt/src/ucrt/ (minus win32-crt).
+//
+/// Export symbol table, dense slot lookup, XMM metadata, and `DllRegistry`
+/// registration helpers for the 462 `ucrtbase.dll` exports owned by
+/// `win32_ucrt_io` (460 `.FnPtr` slots + 2 `.DataPtr` exports: `_mbcasemap`, `_wctype`).
+namespace win32_ucrt_io
+
+/// Number of synthetic `.FnPtr` dispatch slots (`0..460`).
+pub const EXPORT_COUNT: u64 = 460u64
+/// Number of `.DataPtr` exports (`_mbcasemap`, `_wctype`).
+pub const DATA_EXPORT_COUNT: u64 = 2u64
+/// Total `ucrtbase.dll` exports registered by `win32_ucrt_io` (`460 + 2 = 462`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT
+/// Exclusive upper bound of the default dispatch VA band (`DISPATCH_BASE + 460 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Sorted exact `ucrtbase.dll` function export names (460 entries, slots `0..460`).
+pub const EXPORT_NAMES: [str; 460] = [
+    "__conio_common_vcprintf" // 0
+    "__conio_common_vcprintf_p" // 1
+    "__conio_common_vcprintf_s" // 2
+    "__conio_common_vcscanf" // 3
+    "__conio_common_vcwprintf" // 4
+    "__conio_common_vcwprintf_p" // 5
+    "__conio_common_vcwprintf_s" // 6
+    "__conio_common_vcwscanf" // 7
+    "__isascii" // 8
+    "__iscsym" // 9
+    "__iscsymf" // 10
+    "__p__mbcasemap" // 11
+    "__pwctype_func" // 12
+    "__stdio_common_vfprintf_p" // 13
+    "__stdio_common_vfscanf" // 14
+    "__stdio_common_vfwprintf_p" // 15
+    "__stdio_common_vfwprintf_s" // 16
+    "__stdio_common_vfwscanf" // 17
+    "__stdio_common_vsprintf_p" // 18
+    "__stdio_common_vswprintf_p" // 19
+    "__toascii" // 20
+    "__wcsncnt" // 21
+    "_abs64" // 22
+    "_atodbl" // 23
+    "_atodbl_l" // 24
+    "_atof_l" // 25
+    "_atoflt" // 26
+    "_atoflt_l" // 27
+    "_atoi64_l" // 28
+    "_atoi_l" // 29
+    "_atol_l" // 30
+    "_atoldbl" // 31
+    "_atoldbl_l" // 32
+    "_atoll_l" // 33
+    "_byteswap_uint64" // 34
+    "_byteswap_ulong" // 35
+    "_byteswap_ushort" // 36
+    "_cgets" // 37
+    "_cgets_s" // 38
+    "_cgetws" // 39
+    "_cgetws_s" // 40
+    "_chsize" // 41
+    "_chsize_s" // 42
+    "_cputws" // 43
+    "_creat" // 44
+    "_ecvt" // 45
+    "_ecvt_s" // 46
+    "_fclose_nolock" // 47
+    "_fcloseall" // 48
+    "_fcvt" // 49
+    "_fcvt_s" // 50
+    "_fflush_nolock" // 51
+    "_fgetc_nolock" // 52
+    "_fgetchar" // 53
+    "_fgetwc_nolock" // 54
+    "_fgetwchar" // 55
+    "_filelength" // 56
+    "_flushall" // 57
+    "_fputc_nolock" // 58
+    "_fputchar" // 59
+    "_fputwc_nolock" // 60
+    "_fputwchar" // 61
+    "_fread_nolock" // 62
+    "_fread_nolock_s" // 63
+    "_fseek_nolock" // 64
+    "_fseeki64_nolock" // 65
+    "_ftell_nolock" // 66
+    "_ftelli64_nolock" // 67
+    "_futime32" // 68
+    "_futime64" // 69
+    "_fwrite_nolock" // 70
+    "_gcvt" // 71
+    "_gcvt_s" // 72
+    "_get_printf_count_output" // 73
+    "_getc_nolock" // 74
+    "_getch_nolock" // 75
+    "_getche" // 76
+    "_getche_nolock" // 77
+    "_getmaxstdio" // 78
+    "_getw" // 79
+    "_getwc_nolock" // 80
+    "_getwch" // 81
+    "_getwch_nolock" // 82
+    "_getwche" // 83
+    "_getwche_nolock" // 84
+    "_getws" // 85
+    "_getws_s" // 86
+    "_i64toa" // 87
+    "_i64toa_s" // 88
+    "_i64tow" // 89
+    "_i64tow_s" // 90
+    "_isalnum_l" // 91
+    "_isalpha_l" // 92
+    "_iscntrl_l" // 93
+    "_isctype" // 94
+    "_isctype_l" // 95
+    "_isdigit_l" // 96
+    "_isgraph_l" // 97
+    "_islower_l" // 98
+    "_ismbbalnum" // 99
+    "_ismbbalnum_l" // 100
+    "_ismbbalpha" // 101
+    "_ismbbalpha_l" // 102
+    "_ismbbblank" // 103
+    "_ismbbblank_l" // 104
+    "_ismbbgraph" // 105
+    "_ismbbgraph_l" // 106
+    "_ismbbkalnum" // 107
+    "_ismbbkalnum_l" // 108
+    "_ismbbkprint" // 109
+    "_ismbbkprint_l" // 110
+    "_ismbbkpunct" // 111
+    "_ismbbkpunct_l" // 112
+    "_ismbbprint" // 113
+    "_ismbbprint_l" // 114
+    "_ismbbpunct" // 115
+    "_ismbbpunct_l" // 116
+    "_ismbcblank" // 117
+    "_ismbcblank_l" // 118
+    "_isprint_l" // 119
+    "_ispunct_l" // 120
+    "_isspace_l" // 121
+    "_isupper_l" // 122
+    "_iswctype_l" // 123
+    "_isxdigit_l" // 124
+    "_itoa" // 125
+    "_itoa_s" // 126
+    "_itow" // 127
+    "_itow_s" // 128
+    "_lfind" // 129
+    "_lfind_s" // 130
+    "_locking" // 131
+    "_lrotl" // 132
+    "_lrotr" // 133
+    "_lsearch" // 134
+    "_lsearch_s" // 135
+    "_ltoa" // 136
+    "_ltoa_s" // 137
+    "_ltow" // 138
+    "_ltow_s" // 139
+    "_mbccpy" // 140
+    "_mbccpy_l" // 141
+    "_mbccpy_s" // 142
+    "_mbccpy_s_l" // 143
+    "_mbclen" // 144
+    "_mbclen_l" // 145
+    "_mbctolower" // 146
+    "_mbctolower_l" // 147
+    "_mbctoupper" // 148
+    "_mbctoupper_l" // 149
+    "_mblen_l" // 150
+    "_mbscat_s" // 151
+    "_mbscat_s_l" // 152
+    "_mbschr" // 153
+    "_mbschr_l" // 154
+    "_mbscmp" // 155
+    "_mbscmp_l" // 156
+    "_mbscpy_s" // 157
+    "_mbscpy_s_l" // 158
+    "_mbscspn" // 159
+    "_mbscspn_l" // 160
+    "_mbsdec" // 161
+    "_mbsdec_l" // 162
+    "_mbsdup" // 163
+    "_mbsicmp" // 164
+    "_mbsicmp_l" // 165
+    "_mbsinc" // 166
+    "_mbsinc_l" // 167
+    "_mbslen" // 168
+    "_mbslen_l" // 169
+    "_mbslwr" // 170
+    "_mbslwr_l" // 171
+    "_mbslwr_s" // 172
+    "_mbslwr_s_l" // 173
+    "_mbsnbcat" // 174
+    "_mbsnbcat_l" // 175
+    "_mbsnbcat_s" // 176
+    "_mbsnbcat_s_l" // 177
+    "_mbsnbcmp" // 178
+    "_mbsnbcmp_l" // 179
+    "_mbsnbcnt" // 180
+    "_mbsnbcnt_l" // 181
+    "_mbsnbcpy" // 182
+    "_mbsnbcpy_l" // 183
+    "_mbsnbcpy_s" // 184
+    "_mbsnbcpy_s_l" // 185
+    "_mbsnbicmp" // 186
+    "_mbsnbicmp_l" // 187
+    "_mbsnbset" // 188
+    "_mbsnbset_l" // 189
+    "_mbsnbset_s" // 190
+    "_mbsnbset_s_l" // 191
+    "_mbsncat" // 192
+    "_mbsncat_l" // 193
+    "_mbsncat_s" // 194
+    "_mbsncat_s_l" // 195
+    "_mbsnccnt" // 196
+    "_mbsnccnt_l" // 197
+    "_mbsncmp" // 198
+    "_mbsncmp_l" // 199
+    "_mbsncoll" // 200
+    "_mbsncoll_l" // 201
+    "_mbsncpy" // 202
+    "_mbsncpy_l" // 203
+    "_mbsncpy_s" // 204
+    "_mbsncpy_s_l" // 205
+    "_mbsnextc" // 206
+    "_mbsnextc_l" // 207
+    "_mbsnicmp" // 208
+    "_mbsnicmp_l" // 209
+    "_mbsnicoll" // 210
+    "_mbsnicoll_l" // 211
+    "_mbsninc" // 212
+    "_mbsninc_l" // 213
+    "_mbsnlen" // 214
+    "_mbsnlen_l" // 215
+    "_mbsnset" // 216
+    "_mbsnset_l" // 217
+    "_mbsnset_s" // 218
+    "_mbsnset_s_l" // 219
+    "_mbspbrk" // 220
+    "_mbspbrk_l" // 221
+    "_mbsrchr" // 222
+    "_mbsrchr_l" // 223
+    "_mbsrev" // 224
+    "_mbsrev_l" // 225
+    "_mbsset" // 226
+    "_mbsset_l" // 227
+    "_mbsset_s" // 228
+    "_mbsset_s_l" // 229
+    "_mbsspn" // 230
+    "_mbsspn_l" // 231
+    "_mbsspnp" // 232
+    "_mbsspnp_l" // 233
+    "_mbsstr" // 234
+    "_mbsstr_l" // 235
+    "_mbstok" // 236
+    "_mbstok_l" // 237
+    "_mbstok_s" // 238
+    "_mbstok_s_l" // 239
+    "_mbstowcs_l" // 240
+    "_mbstowcs_s_l" // 241
+    "_mbstrlen" // 242
+    "_mbstrlen_l" // 243
+    "_mbstrnlen" // 244
+    "_mbstrnlen_l" // 245
+    "_mbsupr" // 246
+    "_mbsupr_l" // 247
+    "_mbsupr_s" // 248
+    "_mbsupr_s_l" // 249
+    "_mbtowc_l" // 250
+    "_memccpy" // 251
+    "_memicmp" // 252
+    "_memicmp_l" // 253
+    "_mktemp" // 254
+    "_mktemp_s" // 255
+    "_o_mbsnbcmp_l" // 256
+    "_open_osfhandle" // 257
+    "_pclose" // 258
+    "_pipe" // 259
+    "_popen" // 260
+    "_putc_nolock" // 261
+    "_putch" // 262
+    "_putch_nolock" // 263
+    "_putw" // 264
+    "_putwc_nolock" // 265
+    "_putwch" // 266
+    "_putwch_nolock" // 267
+    "_putws" // 268
+    "_rmtmp" // 269
+    "_rotl" // 270
+    "_rotl64" // 271
+    "_rotr" // 272
+    "_rotr64" // 273
+    "_set_printf_count_output" // 274
+    "_setmaxstdio" // 275
+    "_sopen" // 276
+    "_sopen_s" // 277
+    "_strcmpi" // 278
+    "_stricmp_l" // 279
+    "_stricoll" // 280
+    "_strlwr" // 281
+    "_strlwr_l" // 282
+    "_strlwr_s" // 283
+    "_strlwr_s_l" // 284
+    "_strncoll" // 285
+    "_strnicmp_l" // 286
+    "_strnicoll" // 287
+    "_strnset" // 288
+    "_strnset_s" // 289
+    "_strrev" // 290
+    "_strset" // 291
+    "_strset_s" // 292
+    "_strtod_l" // 293
+    "_strtof_l" // 294
+    "_strtoi64_l" // 295
+    "_strtoimax_l" // 296
+    "_strtol_l" // 297
+    "_strtold_l" // 298
+    "_strtoll_l" // 299
+    "_strtoui64_l" // 300
+    "_strtoul_l" // 301
+    "_strtoull_l" // 302
+    "_strtoumax_l" // 303
+    "_strupr" // 304
+    "_strupr_l" // 305
+    "_strupr_s" // 306
+    "_strupr_s_l" // 307
+    "_swab" // 308
+    "_tell" // 309
+    "_telli64" // 310
+    "_tempnam" // 311
+    "_tolower" // 312
+    "_tolower_l" // 313
+    "_toupper" // 314
+    "_toupper_l" // 315
+    "_towlower_l" // 316
+    "_towupper_l" // 317
+    "_ui64toa" // 318
+    "_ui64toa_s" // 319
+    "_ui64tow" // 320
+    "_ui64tow_s" // 321
+    "_ultoa" // 322
+    "_ultoa_s" // 323
+    "_ultow" // 324
+    "_ultow_s" // 325
+    "_umask" // 326
+    "_umask_s" // 327
+    "_ungetc_nolock" // 328
+    "_ungetch" // 329
+    "_ungetch_nolock" // 330
+    "_ungetwc_nolock" // 331
+    "_ungetwch" // 332
+    "_ungetwch_nolock" // 333
+    "_utime32" // 334
+    "_utime64" // 335
+    "_wcreat" // 336
+    "_wcsicmp_l" // 337
+    "_wcsicoll" // 338
+    "_wcslwr" // 339
+    "_wcslwr_l" // 340
+    "_wcslwr_s" // 341
+    "_wcslwr_s_l" // 342
+    "_wcsncoll" // 343
+    "_wcsnicmp_l" // 344
+    "_wcsnicoll" // 345
+    "_wcsnset" // 346
+    "_wcsnset_s" // 347
+    "_wcsrev" // 348
+    "_wcsset" // 349
+    "_wcsset_s" // 350
+    "_wcstod_l" // 351
+    "_wcstof_l" // 352
+    "_wcstoi64_l" // 353
+    "_wcstoimax_l" // 354
+    "_wcstok" // 355
+    "_wcstol_l" // 356
+    "_wcstold_l" // 357
+    "_wcstoll_l" // 358
+    "_wcstombs_l" // 359
+    "_wcstombs_s_l" // 360
+    "_wcstoui64_l" // 361
+    "_wcstoul_l" // 362
+    "_wcstoull_l" // 363
+    "_wcstoumax_l" // 364
+    "_wcsupr" // 365
+    "_wcsupr_l" // 366
+    "_wcsupr_s" // 367
+    "_wcsupr_s_l" // 368
+    "_wctomb_l" // 369
+    "_wctomb_s_l" // 370
+    "_wfdopen" // 371
+    "_wfreopen" // 372
+    "_wfreopen_s" // 373
+    "_wmktemp" // 374
+    "_wmktemp_s" // 375
+    "_wperror" // 376
+    "_wpopen" // 377
+    "_wsopen" // 378
+    "_wsopen_s" // 379
+    "_wtempnam" // 380
+    "_wtmpnam" // 381
+    "_wtmpnam_s" // 382
+    "_wtof_l" // 383
+    "_wtoi64_l" // 384
+    "_wtoi_l" // 385
+    "_wtol" // 386
+    "_wtol_l" // 387
+    "_wtoll" // 388
+    "_wtoll_l" // 389
+    "_wutime32" // 390
+    "_wutime64" // 391
+    "abs" // 392
+    "bsearch_s" // 393
+    "c16rtomb" // 394
+    "c32rtomb" // 395
+    "clearerr_s" // 396
+    "div" // 397
+    "fgetws" // 398
+    "fputws" // 399
+    "fread_s" // 400
+    "freopen" // 401
+    "freopen_s" // 402
+    "getchar" // 403
+    "gets" // 404
+    "gets_s" // 405
+    "getwc" // 406
+    "getwchar" // 407
+    "imaxabs" // 408
+    "imaxdiv" // 409
+    "isblank" // 410
+    "iswascii" // 411
+    "iswblank" // 412
+    "iswctype" // 413
+    "labs" // 414
+    "ldiv" // 415
+    "llabs" // 416
+    "lldiv" // 417
+    "mblen" // 418
+    "mbrlen" // 419
+    "mbrtoc16" // 420
+    "mbrtoc32" // 421
+    "mbrtowc" // 422
+    "mbsinit" // 423
+    "mbsrtowcs" // 424
+    "mbsrtowcs_s" // 425
+    "mbtowc" // 426
+    "perror" // 427
+    "putwc" // 428
+    "putwchar" // 429
+    "strcoll" // 430
+    "strtoimax" // 431
+    "strtold" // 432
+    "strtoumax" // 433
+    "strxfrm" // 434
+    "tmpfile" // 435
+    "tmpfile_s" // 436
+    "tmpnam" // 437
+    "tmpnam_s" // 438
+    "wcrtomb" // 439
+    "wcrtomb_s" // 440
+    "wcscoll" // 441
+    "wcscspn" // 442
+    "wcsrtombs" // 443
+    "wcsrtombs_s" // 444
+    "wcsspn" // 445
+    "wcstoimax" // 446
+    "wcstok" // 447
+    "wcstok_s" // 448
+    "wcstol" // 449
+    "wcstold" // 450
+    "wcstoll" // 451
+    "wcstoull" // 452
+    "wcstoumax" // 453
+    "wcsxfrm" // 454
+    "wctomb" // 455
+    "wctomb_s" // 456
+    "wmemcpy_s" // 457
+    "wmemmove_s" // 458
+    "wmemset" // 459
+]
+
+/// Sorted exact `ucrtbase.dll` data export names (2 entries).
+pub const DATA_EXPORT_NAMES: [str; 2] = [
+    "_mbcasemap"
+    "_wctype"
+]
+
+/// Errors returned by `register_exports_at` on invalid `(base, stride)`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Return the exact symbol name for dense function slot `id` (`0..460`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense slot `id` (`0..460`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let cur = EXPORT_NAMES[mid]
+        if cur == name { return .Some(mid.to_u32()) }
+        if cur < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..460`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its dense ID (`0..460`).
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a valid default `.FnPtr` dispatch token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+/// True iff slot `id` reads a Win64 floating-point argument from `XMM0`/`XMM2`
+/// (`_ecvt{,_s}`, `_fcvt{,_s}`, `_gcvt{,_s}`).
+pub fn export_takes_xmm(id: u32) -> bool {
+    match id {
+        45u32 | 46u32 | 49u32 | 50u32 | 71u32 | 72u32 => true
+        _ => false
+    }
+}
+
+/// True iff slot `id` returns a Win64 `float`/`double` result in `XMM0`.
+pub fn export_returns_xmm0(id: u32) -> bool {
+    match id {
+        25u32 | 293u32 | 294u32 | 298u32 | 351u32 | 352u32 | 357u32 | 383u32 | 432u32 | 450u32 => true
+        _ => false
+    }
+}
+
+/// True iff slot `id` requires `Win64XmmArgs` / `CrtDispatchResult.xmm0`.
+pub fn export_uses_xmm(id: u32) -> bool {
+    export_takes_xmm(id) || export_returns_xmm0(id)
+}
+
+/// Register all 460 `.FnPtr` exports on `ucrtbase.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
+}
+
+/// Register all 460 `.FnPtr` exports on `ucrtbase.dll` at `(base, stride)`,
+/// validating bounds before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    for i in 0u64..EXPORT_COUNT {
+        let va = base + i * stride
+        reg.register_export(UCRTBASE_DLL, .Name(EXPORT_NAMES[i]), .FnPtr(va))
+    }
+}
+
+/// Return `CrtDataExport` descriptors for `_mbcasemap` and `_wctype` (empty if destroyed).
+pub fn data_exports(state: UcrtIoState) -> Vec<win32_crt.CrtDataExport> {
+    let out: Vec<win32_crt.CrtDataExport> = Vec.with_capacity(2)
+    if state.is_destroyed() { return out }
+    let mb = state.mbcasemap_va()
+    if mb != 0u64 {
+        out.push(win32_crt.CrtDataExport { dll: UCRTBASE_DLL, name: SYM_MBCASEMAP, va: mb, size: MBCASEMAP_BYTES })
+    }
+    let wc = state.wctype_va()
+    if wc != 0u64 {
+        out.push(win32_crt.CrtDataExport { dll: UCRTBASE_DLL, name: SYM_WCTYPE, va: wc, size: WCTYPE_BYTES })
+    }
+    out
+}
+
+/// Register the 2 `.DataPtr` exports (`_mbcasemap`, `_wctype`) on `ucrtbase.dll`.
+/// Returns the number of registered entries (`2`, or `0` if `state` is destroyed).
+pub fn register_data_exports(mut reg: win32_abi_core.DllRegistry, state: UcrtIoState) -> u64 {
+    let entries = data_exports(state)
+    let count: u64 = 0u64
+    for e in entries {
+        reg.register_export(e.dll, .Name(e.name.clone()), .DataPtr(e.va))
+        count += 1u64
+    }
+    count
+}
+
+/// Register all 460 `.FnPtr` exports at `(base, stride)` plus both `.DataPtr` exports.
+pub fn register_all_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    state: UcrtIoState,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    register_exports_at(mut reg, base, stride)?
+    EXPORT_COUNT + register_data_exports(mut reg, state)
+}
+
+/// Register all 462 exports (`460` `.FnPtr` + `2` `.DataPtr`) at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_all_exports(mut reg: win32_abi_core.DllRegistry, state: UcrtIoState) -> u64 {
+    register_exports(mut reg)
+    EXPORT_COUNT + register_data_exports(mut reg, state)
+}

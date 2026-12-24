@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+/// Restartable C11 `<uchar.h>` character conversion (`c16rtomb`, `c32rtomb`,
+/// `mbrtoc16`, `mbrtoc32`). Ported from `crates/win32-rt/src/ucrt/uchar.rs`.
+///
+/// Microsoft's UCRT keeps these four APIs UTF-8 regardless of `LC_CTYPE`.
+/// The 8-byte `mbstate_t` layout follows the Windows SDK `<corecrt.h>`:
+/// `{ value: u32, width: u16, remaining: u16 }`. When `ps` is null, per-thread
+/// implicit state lives inside `UcrtIoState` keyed by thread ID.
+namespace win32_ucrt_io
+
+priv const UCHAR_TRAIL_SURROGATE: u16 = std.u16.MAX
+priv const UCHAR_ERR: u64 = std.u64.MAX
+priv const UCHAR_INCOMPLETE: u64 = std.u64.MAX - 1u64
+priv const UCHAR_SURROGATE: u64 = std.u64.MAX - 2u64
+
+priv fn uchar_initial() -> UcharMbState {
+    UcharMbState { value: 0u32, width: 0u16, remaining: 0u16 }
+}
+
+priv fn rd_uchar_state(addr: u64) -> UcharMbState needs { port_guest_mem.GuestMemSys } {
+    UcharMbState {
+        value: rd_u32(addr) ?? 0u32
+        width: rd_u16(addr + 4u64) ?? 0u16
+        remaining: rd_u16(addr + 6u64) ?? 0u16
+    }
+}
+
+priv fn wr_uchar_state(addr: u64, st: UcharMbState) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(addr, st.value)
+    let _ = wr_u16(addr + 4u64, st.width)
+    let _ = wr_u16(addr + 6u64, st.remaining)
+}
+
+priv fn utf8_leading_ones(b: u8) -> u16 {
+    if (b & 0x80u8) == 0u8 { return 0u16 }
+    if (b & 0x40u8) == 0u8 { return 1u16 }
+    if (b & 0x20u8) == 0u8 { return 2u16 }
+    if (b & 0x10u8) == 0u8 { return 3u16 }
+    if (b & 0x08u8) == 0u8 { return 4u16 }
+    5u16
+}
+
+priv fn load_uchar_slot(
+    state: UcrtIoState,
+    ps_va: u64,
+    slot_kind: u8,
+) -> (UcharMbState, u64) needs { port_guest_mem.GuestMemSys } {
+    if ps_va != 0u64 {
+        return (rd_uchar_state(ps_va), 0u64)
+    }
+    let tid = current_tid_u64()
+    let st = match slot_kind {
+        0u8 => state.uchar_read16.lookup(tid) ?? uchar_initial()
+        1u8 => state.uchar_read32.lookup(tid) ?? uchar_initial()
+        2u8 => state.uchar_write16.lookup(tid) ?? uchar_initial()
+        _ => state.uchar_write32.lookup(tid) ?? uchar_initial()
+    }
+    (st, tid)
+}
+
+priv fn store_uchar_slot(
+    mut state: UcrtIoState,
+    ps_va: u64,
+    slot_kind: u8,
+    tid: u64,
+    st: UcharMbState,
+) needs { port_guest_mem.GuestMemSys } {
+    if ps_va != 0u64 {
+        wr_uchar_state(ps_va, st)
+        return
+    }
+    match slot_kind {
+        0u8 => state.uchar_read16.insert(tid, st)
+        1u8 => state.uchar_read32.insert(tid, st)
+        2u8 => state.uchar_write16.insert(tid, st)
+        _ => state.uchar_write32.insert(tid, st)
+    }
+}
+
+priv fn uchar_encode(
+    dst_va: u64,
+    value: u32,
+    mut st: UcharMbState,
+) -> Result<u64, ()> needs { port_guest_mem.GuestMemSys } {
+    st = uchar_initial()
+    if dst_va == 0u64 {
+        return .Ok(1u64)
+    }
+    if !is_valid_scalar(value) {
+        return .Err(())
+    }
+    let buf: Vec<u8> = Vec.with_capacity(4)
+    push_scalar_utf8(mut buf, value)
+    if !wr_bytes(dst_va, buf.view_of()) {
+        return .Err(())
+    }
+    .Ok(buf.len())
+}
+
+/// Decodes one UTF-8 scalar, returning `.Ok(.Some((scalar, used)))`,
+/// `.Ok(.None)` if more bytes are needed, or `.Err(())` on invalid input.
+priv fn uchar_decode(
+    src_va: u64,
+    n: u64,
+    mut st: UcharMbState,
+) -> Result<Option<(u32, u64)>, ()> needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 {
+        if st.remaining != 0u16 {
+            return .Err(())
+        }
+        st = uchar_initial()
+        return .Ok(.Some((0u32, 0u64)))
+    }
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    let used: u64 = 0u64
+    if st.remaining == 0u16 {
+        let .Some(lead) = rd_u8(src_va) else { return .Err(()) }
+        if lead < 0x80u8 {
+            st = uchar_initial()
+            let consumed: u64 = if lead == 0u8 { 0u64 } else { 1u64 }
+            return .Ok(.Some((lead.to_u32(), consumed)))
+        }
+        let width = utf8_leading_ones(lead)
+        if width < 2u16 || width > 4u16 {
+            return .Err(())
+        }
+        let mask = (0x7Fu32 >> width.to_u32()).to_u8()
+        st = UcharMbState {
+            value: (lead & mask).to_u32()
+            width
+            remaining: width - 1u16
+        }
+        used = 1u64
+    } else {
+        if st.width < 2u16 || st.width > 4u16 || st.remaining >= st.width {
+            return .Err(())
+        }
+        let bits = (7u32 - st.width.to_u32()) + 6u32 * (st.width - st.remaining - 1u16).to_u32()
+        if (st.value >> bits) != 0u32 {
+            return .Err(())
+        }
+    }
+    while used < n && st.remaining > 0u16 {
+        let .Some(p) = checked_add64(src_va, used) else { return .Err(()) }
+        let .Some(byte) = rd_u8(p) else { return .Err(()) }
+        if (byte & 0xC0u8) != 0x80u8 {
+            return .Err(())
+        }
+        st.value = (st.value << 6u32) | (byte & 0x3Fu8).to_u32()
+        st.remaining -= 1u16
+        used += 1u64
+    }
+    if st.remaining != 0u16 {
+        return .Ok(.None)
+    }
+    if !is_valid_scalar(st.value) || scalar_utf8_len(st.value) != st.width.to_u64() {
+        return .Err(())
+    }
+    let scalar = st.value
+    st = uchar_initial()
+    .Ok(.Some((scalar, used)))
+}
+
+/// C11 `c32rtomb(dst, value, ps)`.
+pub fn ucrt_c32rtomb(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    value: u32,
+    ps_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (st, tid) = load_uchar_slot(state, ps_va, 3u8)
+    let out = match uchar_encode(dst_va, value, mut st) {
+        .Ok(v) => v
+        .Err(_) => {
+            st = uchar_initial()
+            set_errno(mut crt, win32_crt.EILSEQ)
+            UCHAR_ERR
+        }
+    }
+    store_uchar_slot(mut state, ps_va, 3u8, tid, st)
+    out
+}
+
+priv fn c16rtomb_inner(
+    dst_va: u64,
+    unit_in: u16,
+    mut st: UcharMbState,
+) -> Result<u64, ()> needs { port_guest_mem.GuestMemSys } {
+    let unit = if dst_va == 0u64 { 0u16 } else { unit_in }
+    if st.remaining != 0u16 || st.width != 0u16 {
+        return .Err(())
+    }
+    if st.value != 0u32 {
+        if st.value < 0x10000u32 || st.value > 0x10_FC00u32
+            || (st.value & 0x3FFu32) != 0u32
+            || unit < 0xDC00u16 || unit > 0xDFFFu16
+        {
+            return .Err(())
+        }
+        return uchar_encode(dst_va, st.value | (unit - 0xDC00u16).to_u32(), mut st)
+    }
+    if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
+        st.value = 0x10000u32 + ((unit - 0xD800u16).to_u32() << 10u32)
+        return .Ok(0u64)
+    }
+    uchar_encode(dst_va, unit.to_u32(), mut st)
+}
+
+/// C11 `c16rtomb(dst, unit, ps)`.
+pub fn ucrt_c16rtomb(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    unit: u16,
+    ps_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (st, tid) = load_uchar_slot(state, ps_va, 2u8)
+    let out = match c16rtomb_inner(dst_va, unit, mut st) {
+        .Ok(v) => v
+        .Err(_) => {
+            st = uchar_initial()
+            set_errno(mut crt, win32_crt.EILSEQ)
+            UCHAR_ERR
+        }
+    }
+    store_uchar_slot(mut state, ps_va, 2u8, tid, st)
+    out
+}
+
+/// C11 `mbrtoc32(dst, src, n, ps)`.
+pub fn ucrt_mbrtoc32(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    ps_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (st, tid) = load_uchar_slot(state, ps_va, 1u8)
+    let out = match uchar_decode(src_va, n, mut st) {
+        .Ok(.None) => UCHAR_INCOMPLETE
+        .Ok(.Some((scalar, used))) => {
+            if dst_va != 0u64 && src_va != 0u64 {
+                let _ = wr_u32(dst_va, scalar)
+            }
+            used
+        }
+        .Err(_) => {
+            st = uchar_initial()
+            set_errno(mut crt, win32_crt.EILSEQ)
+            UCHAR_ERR
+        }
+    }
+    store_uchar_slot(mut state, ps_va, 1u8, tid, st)
+    out
+}
+
+priv fn mbrtoc16_inner(
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    mut st: UcharMbState,
+) -> Result<u64, ()> needs { port_guest_mem.GuestMemSys } {
+    let pending = st.remaining == UCHAR_TRAIL_SURROGATE
+    let scalar: u32 = 0u32
+    let used: u64 = 0u64
+    if pending {
+        if st.width != 0u16 || st.value <= 0xFFFFu32 || !is_valid_scalar(st.value) {
+            return .Err(())
+        }
+        scalar = st.value
+        used = UCHAR_SURROGATE
+        st = uchar_initial()
+    } else {
+        match uchar_decode(src_va, n, mut st) {
+            .Ok(.None) => return .Ok(UCHAR_INCOMPLETE)
+            .Ok(.Some((s, u))) => {
+                scalar = s
+                used = u
+            }
+            .Err(_) => return .Err(())
+        }
+    }
+    let unit: u16 = if scalar > 0xFFFFu32 {
+        let adj = scalar - 0x10000u32
+        let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+        let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+        if !pending {
+            st.value = scalar
+            st.remaining = UCHAR_TRAIL_SURROGATE
+            hi
+        } else {
+            lo
+        }
+    } else {
+        scalar.to_u16()
+    }
+    if dst_va != 0u64 && src_va != 0u64 {
+        let _ = wr_u16(dst_va, unit)
+    }
+    .Ok(used)
+}
+
+/// C11 `mbrtoc16(dst, src, n, ps)`.
+pub fn ucrt_mbrtoc16(
+    mut state: UcrtIoState,
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    ps_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (st, tid) = load_uchar_slot(state, ps_va, 0u8)
+    let out = match mbrtoc16_inner(dst_va, src_va, n, mut st) {
+        .Ok(v) => v
+        .Err(_) => {
+            st = uchar_initial()
+            set_errno(mut crt, win32_crt.EILSEQ)
+            UCHAR_ERR
+        }
+    }
+    store_uchar_slot(mut state, ps_va, 0u8, tid, st)
+    out
+}
