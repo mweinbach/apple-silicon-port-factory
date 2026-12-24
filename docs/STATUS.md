@@ -116,33 +116,49 @@ An incremental Blood `0.0.21` rewrite workspace lives alongside `crates/` under
 separately from the Rust `crates/` catalog totals above (`games/`, `macos/ASPF`, and `ios/PortHost`
 remain outside Blood).
 
-- **Workspace (`cc86cd425`, `50` consecutive zero-conflict commits over `865203d57`, `104` over
-  `839257d6d`):** **`125` packages** (`122` libraries + `3` executables; `1,233` `.blood` files /
-  `1,024,856` LOC + `32` native `.c`/`.h`/`.m`/`.S` files / `34,360` LOC = **`1,059,216` LOC**,
-  plus `blood/packages/wwise-vorbis/gen_codebooks.py`), `156` `BUILTIN_DLL_NAMES`, `30` inline
-  ARM64 `APFT` fast thunks, `942/942` `db/isa_coverage.tsv` `Arm64` mnemonics verified by
-  `port-factory doctor --repo .` **`11/11`** (`cf393eff3`), `647` EVEX + `467/467` decoded VEX +
-  `34` `fast_loops` kernels, `83` ported `port-factory` commands, and `native-dxil` **`371/392`**
-  live Metal 4 (`21` unsupported, `0` invalid).
+- **Workspace (Wave W0/W1, `134cc2259` on `swarm-w0-w1-wire-dc8393d4`; prior `cc86cd425` baseline
+  had `125` packages):** **`137` packages** (`134` libraries + `3` executables; `1,427` `.blood`
+  files / `1,138,944` LOC + `32` native `.c`/`.h`/`.m`/`.S` files / `34,360` LOC = **`1,173,304`
+  LOC**, plus `blood/packages/wwise-vorbis/gen_codebooks.py`; `58` `win32-*` packages = `2` base +
+  `56` wired, adding the `12` Wave W1 packages `win32-{concrt,crtdll,msvcp-facets,msvcp-legacy,msvcp-locale,msvcp-streams,msvcp-tables,msvcrt-ext,ucrt-io,ucrt-sys,unicows,winevulkan}`),
+  `162` `BUILTIN_DLL_NAMES`, `30` inline ARM64 `APFT` fast thunks, `942/942` `db/isa_coverage.tsv`
+  `Arm64` mnemonics verified by `port-factory doctor --repo .` **`11/11`** (`69be15b72`), `647`
+  EVEX + `467/467` decoded VEX + `34` `fast_loops` kernels, `83` ported `port-factory` commands,
+  and `native-dxil` **`371/392`** live Metal 4 (`21` unsupported, `0` invalid).
+- **Live `DllRegistry` coverage (`69be15b72`, `--ops-report --no-run` vs. `db/win32_apis.tsv`):**
+  **`242` canonical DLLs / `36,756` entries** (`172` with `>=1` concrete / `70` TSV-only);
+  **`32,246 / 61,737` (`52.23%`)** `impl` resolved (`real=32,043/58,130`, `partial=203/3,607`,
+  `stub=0`, `failing=1`; **`+20,774` / `+33.65 pp`** vs. `11,472` / `18.58%` pre-W1). Entry kinds
+  (`36,627 / 36,754` classified): `FnPtr` `27,038`, `DataPtr` `1,731`, `Forward` `6,852`
+  (**`6,076` resolved / `776` dangling**, down from `8,274` dangling), `WineStub` `1,006`.
 - **Tests, builds & gates:**
-  - `blood check --all-errors` PASS (`16.40s` at `cc86cd425`), `blood lint` **`0`** findings
-    (`7.81s` at `cc86cd425`), `scripts/audit_repo_hygiene.sh` PASS (`9/10` `[OK]`, `[7/10]` skipped
-    without `--doctor`), and all 3 generator `--check`s PASS (`gen_blood_codegen_hash.py` `67`
-    files, `gen_blood_dll_tables.py`, `gen_win32_forwards.py`).
+  - `blood check --all-errors` PASS (`18.77s` at `134cc2259`), `blood lint` **`0`** findings across
+    all `6` touched packages at `134cc2259` (`0` workspace-wide at `cc86cd425`),
+    `scripts/audit_repo_hygiene.sh` PASS (`[1/10]`–`[10/10]` `[OK]`, `[7/10]` skipped without
+    `--doctor`; `168` `LGPL-2.1-or-later` files in `win32-*/` + `6` allowlisted `port-manifest`
+    files), and all `4` generator `--check`s PASS (`gen_blood_ordinals.py` [`12` target DLLs: `4`
+    generated, `2` verified], `gen_blood_codegen_hash.py` [`67` files], `gen_blood_dll_tables.py`,
+    `gen_win32_forwards.py`).
   - Release binaries (`--release --opt 3 --lto thin`, **`0`** warnings, 100% Apple-only `otool -L`):
-    `port-runner` **`22.69 MiB`** (`23,789,091` B thin, `21` deps, `cc86cd425`), `port-factory`
-    **`12.87 MiB`** (`13,495,890` B, `13` deps, `cf393eff3`), and `d3d12-replay` **`5.40 MiB`**
+    `port-runner` **`29.27 MiB`** (`30,692,483` B, `21` deps, `134cc2259`), `port-factory`
+    **`12.98 MiB`** (`13,614,115` B, `13` deps, `69be15b72`), and `d3d12-replay` **`5.40 MiB`**
     (`5,664,054` B, `10` deps, `cf393eff3`).
   - `x86-verify` (**`92/92`** PASS under `X86_VERIFY_REQUIRE_JIT=1 X86_JIT_EXT_REQUIRE_JIT=1`).
-  - Full workspace `blood test`: **`2,077/2,079`** at `cf393eff3` + **`249/249`** across the 2
-    fixed packages (`x86-jit-ext` `11/11`, `d3d12-replay` `18/18`), all touched packages, and
-    `x86-verify` at `cc86cd425` + **`147/147`** across the 7 reverse-dep packages (`metal-core`,
-    `win32-d3d12-com`, `win32-d3d11`, `port-factory`, `vulkan-pipeline`, `sm13-metal`,
-    `opengl-metal`; `0` failed, `0` skipped, `0` refused) at `cc86cd425`.
-- **Release guest corpora (default `8176` KiB stack, `tools/blood_guest_corpus.py`):** **`65/65`**
-  unique non-Wine PASS (`os` `24/24`, `stubs` `1/1`, `abi` `25/25`, `gpu` `8/8`, `e2e` `7/7`;
-  `148/148` mode rows at `cf393eff3`, `114/114` rows re-verified at `cc86cd425`). `wine --limit
-  100`: **`0/100`** at `540b2396b` (`91` missing exports `err=127`).
+  - Targeted `blood test` at `134cc2259`: **`102/102`** across all `6` touched packages
+    (`win32-ucrt-sys` `7/7`, `win32-msvcp` `22/22`, `win32-msvcp-locale` `7/7`, `win32-msvcp-legacy`
+    `6/6`, `win32-msvcp-streams` `7/7`, `port-runner/port_runner_tests.blood` `53/53`). Prior
+    workspace baseline: **`2,077/2,079`** at `cf393eff3` + `249/249` touched/fixed + `147/147`
+    reverse-dep packages at `cc86cd425`.
+- **Release guest corpora (default `8176` KiB stack, `tools/blood_guest_corpus.py`, `134cc2259`):**
+  **`65/65`** unique non-Wine PASS (**`114/114`** runs: `os` jit/aot `24/24`, `abi` jit/aot `25/25`,
+  `stubs` jit `1/1`, `gpu` jit `8/8`, `e2e` jit `7/7`). Full `1,651`-test `wine_guest_corpus`
+  (`--mode jit -j 32 --timeout 15`): **`37/1,651`** PASS (`1,614` fail, `0` skip, `0` compile_err,
+  **`0` timeout**, **`0` `SIGSEGV`**, **`0` `SIGBUS`**; **`msvcp_strtransfer` PASS**; up from
+  `0/100` at `540b2396b` and `1/1,651` pre-W1; `bindings` `28/695`, `ordinal_pass` `9/947`,
+  `paired` `0/9`; by subdir: `msvcp` `19/49`, `cpp` `6/13`, `ucrt` `6/40`, `msvcrt` `3/46`, `crt`
+  `1/10`, `exception` `1/4`, `network` `1/62`; exit codes: `exit 1` `1,604` [`err=127` `1,172`,
+  `err=0` `172`, `err=182` `146`, `err=126` `92`, other `21`, no-GLE `1`], `exit 125` `5` [`4`
+  `ucrt_fh4*` + `1` `crt_resource_manager`], `exit 126` `5`).
 - **Headless Alan Wake 2 (M3 Ultra 32-core, macOS `27.3`, `PORT_HEADLESS=1`):** Rust reference rows
   below are the pre-wave headless baseline (`865203d57`); Blood columns distinguish `cf393eff3` and
   `cc86cd425` explicitly.
@@ -159,6 +175,15 @@ remain outside Blood).
 
   - Warm 45s (`lse2`) at `cc86cd425` recorded `arc_hits=1,083`, `0` worker bailouts, and `0`
     `pso_err`.
+  - **Wave W0/W1 15s headless smoke (`134cc2259`, isolated `TRANSLATOR_HOME`/`PORT_AOT_DIR`/`PORT_PSO_CACHE`,
+    `PORT_HEADLESS=1 PORT_TRACE_GPU=1`):** 16T prewarm `20` modules / `0` failed / `3,371,897`
+    blocks (`587,646,018` B) in `6.34s` (`2.73 GiB` max RSS); cold 15s run exited cleanly (`124`),
+    `0` crashes, `unresolved_count=0`, `stubs.total_hits=0`, `0` worker bailouts (`64` worker JIT
+    lines; main `137`), `dxgi_presents=381`, `first_present_ms=9201`, `pso_ok=451` / `pso_err=0`,
+    `max RSS=4.61 GiB` *(cold 15s present count varies with Metal shader compilation; `680` presents
+    / `first_present_ms=6315` / `pso_ok=988` / `pso_err=0` / `4.85 GiB` RSS right before the VC60–90
+    `basic_streambuf` vtable-slot fix, and `717` presents / `first_present_ms=6609` / `pso_ok=1,015`
+    / `pso_err=0` / `4.78 GiB` RSS at `69be15b72`)*.
   - **`alanwake2.exe` v9 `.aot` density (`lse2`, `cf393eff3`):** `95.61 B/blk` (`53.67` hot /
     `41.93` cold), `strb [x15]` `52,659`, `cset` `48,627`, `sub x8` `537,087` (`0.30/blk`),
     `aot-coverage` `99.99%` (`142,409/142,429`).
@@ -185,10 +210,10 @@ remain outside Blood).
   5. Metal 4 exposes no runtime `MTLLibrary` export API; Tier-1 `.metallib` caches are read-only at
      runtime (`bundle-app --precompiled-shaders` for offline pre-bundling).
   6. `port-factory` leaves `7` Rust-crate-only commands unimplemented (`aot`, `aot-crate`,
-     `cubin-audit`, `launcher`, `launcher-app`, `scaffold-op`, `scaffold-dll`), and
-     `SDK_REQUIRED_FILES` is `32` vs. Rust `33`.
+     `cubin-audit`, `launcher`, `launcher-app`, `scaffold-op`, `scaffold-dll`);
+     `SDK_REQUIRED_FILES` matches Rust `33/33`.
 
-See [`blood/README.md`](../blood/README.md) for the full 125-package index, build commands,
+See [`blood/README.md`](../blood/README.md) for the full 137-package index, build commands,
 slot/VA-band/handle-tag invariants, and FFI rules.
 
 ---

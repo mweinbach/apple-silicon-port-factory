@@ -368,10 +368,20 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `1,583` presents / `52.77 FPS` at `cf393eff3`), box `RunnerJitSlot`, shard `record_call_count`,
       and cut 16T AW2 prewarm RSS from `63.87 GiB` to `2.71 GiB` (`6.14s`) with warm 45s headless
       AW2 reaching `4,608` presents (`102.40 FPS`, `inc 30→45s 117.20 FPS`) at `cc86cd425`.
-- [ ] Expand clean-room Win32 coverage against `wine --limit 100` (`0/100` at `540b2396b`, `91`
-      missing exports `err=127`; Rust's `crates/win32-rt/src/` is `3.48M` LOC across `625` DLLs,
-      `68.2%` Wine-derived copyleft, while `blood/packages/win32-*` remains clean-room
-      `MIT OR Apache-2.0`).
+- [x] Land Wave W0 fixed-ordinal tables (`tools/gen_blood_ordinals.py`, `12` target DLLs: `4`
+      generated, `2` verified; `46` `wsock32 → ws2_32` forwards; `5` `shlwapi` `shcore` mirrors)
+      and wire all `12` Wave W1 CRT/MSVCP/ConcRT/wrapper packages
+      (`win32-{concrt,crtdll,msvcp-facets,msvcp-legacy,msvcp-locale,msvcp-streams,msvcp-tables,msvcrt-ext,ucrt-io,ucrt-sys,unicows,winevulkan}`),
+      reaching **`137` Blood packages** (`58` `win32-*`, `56` wired), `162` `BUILTIN_DLL_NAMES`,
+      `242` canonical DLLs / `36,756` live `DllRegistry` entries, **`32,246 / 61,737` (`52.23%`)**
+      `db/win32_apis.tsv` `impl` coverage (dangling forwards `8,274 → 776` at `69be15b72`), and
+      **`37 / 1,651`** `wine_guest_corpus` PASS with `0` `SIGSEGV`, `0` `SIGBUS`, `0` timeouts,
+      `msvcp_strtransfer` PASS, and `65/65` (`114/114`) non-Wine PASS at `134cc2259`.
+- [ ] Expand Win32 coverage against the remaining `wine_guest_corpus` (`37 / 1,651` PASS at
+      `134cc2259`; `1,172` `err=127` missing exports, `172` `err=0`, `146` `err=182`, `92`
+      `err=126`, `5` `exit 125` incl. `4` `ucrt_fh4*` FH4 continuation-index drops, `5` `exit 126`;
+      `blood/packages/win32-*` permits `LGPL-2.1-or-later` Wine-derived ports with SPDX + upstream
+      copyright/origin headers alongside clean-room `MIT OR Apache-2.0` files).
 - [ ] Link a single-binary static `libport_runner.a` (macOS/`ios/PortHost`) once `blood`
       `--emit staticlib` and `ld_flags` support `-l`/`-framework` passthrough, removing the
       `Contents/Frameworks/libaot_*.dylib` workaround.
