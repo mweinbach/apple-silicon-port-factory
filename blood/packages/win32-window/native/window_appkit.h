@@ -38,6 +38,7 @@ extern "C" {
 #define ASPF_WIN_ERR_OOM             -6
 #define ASPF_WIN_ERR_FULL            -7
 #define ASPF_WIN_ERR_OBJC            -8
+#define ASPF_WIN_ERR_TOO_SMALL       -9
 
 /* Window creation flags (`AspfWinDesc.flags`). */
 #define ASPF_WIN_FLAG_RESIZABLE       (1u << 0)
@@ -94,6 +95,8 @@ extern "C" {
 /* Bounds enforced by the native bridge. */
 #define ASPF_WIN_MAX_DIM              65535u
 #define ASPF_WIN_MAX_TITLE_LEN        4096u
+#define ASPF_WIN_MAX_CLIPBOARD_LEN    (16u * 1024u * 1024u)
+#define ASPF_WIN_MONITOR_NAME_CAP     128u
 #define ASPF_WIN_EVENT_RING_CAP       1024u
 
 /* Window creation descriptor (40 bytes, align 8, zero implicit padding on LP64). */
@@ -134,6 +137,24 @@ typedef struct AspfWinEvent {
     uint64_t timestamp_ns;
 } AspfWinEvent;
 
+/* Display monitor geometry in top-left-origin Win32 coordinates (180 bytes, align 4). */
+typedef struct AspfWinMonitorInfo {
+    int32_t  frame_x;
+    int32_t  frame_y;
+    int32_t  frame_w;
+    int32_t  frame_h;
+    int32_t  work_x;
+    int32_t  work_y;
+    int32_t  work_w;
+    int32_t  work_h;
+    uint32_t scale_num;
+    uint32_t scale_den;
+    uint32_t dpi;
+    uint32_t is_primary;
+    uint32_t name_len;
+    uint8_t  name_utf8[ASPF_WIN_MONITOR_NAME_CAP];
+} AspfWinMonitorInfo;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(AspfWinDesc) == 40u, "AspfWinDesc must be 40 bytes");
 _Static_assert(offsetof(AspfWinDesc, width) == 0u, "AspfWinDesc.width offset");
@@ -166,6 +187,14 @@ _Static_assert(offsetof(AspfWinEvent, flags) == 12u, "AspfWinEvent.flags offset"
 _Static_assert(offsetof(AspfWinEvent, a) == 16u, "AspfWinEvent.a offset");
 _Static_assert(offsetof(AspfWinEvent, b) == 24u, "AspfWinEvent.b offset");
 _Static_assert(offsetof(AspfWinEvent, timestamp_ns) == 32u, "AspfWinEvent.timestamp_ns offset");
+
+_Static_assert(sizeof(AspfWinMonitorInfo) == 180u, "AspfWinMonitorInfo must be 180 bytes");
+_Static_assert(offsetof(AspfWinMonitorInfo, frame_x) == 0u, "AspfWinMonitorInfo.frame_x offset");
+_Static_assert(offsetof(AspfWinMonitorInfo, work_x) == 16u, "AspfWinMonitorInfo.work_x offset");
+_Static_assert(offsetof(AspfWinMonitorInfo, scale_num) == 32u, "AspfWinMonitorInfo.scale_num offset");
+_Static_assert(offsetof(AspfWinMonitorInfo, is_primary) == 44u, "AspfWinMonitorInfo.is_primary offset");
+_Static_assert(offsetof(AspfWinMonitorInfo, name_len) == 48u, "AspfWinMonitorInfo.name_len offset");
+_Static_assert(offsetof(AspfWinMonitorInfo, name_utf8) == 52u, "AspfWinMonitorInfo.name_utf8 offset");
 #endif
 
 uint32_t aspf_win_abi_version(void);
@@ -180,8 +209,21 @@ int32_t  aspf_win_set_visible(uint64_t handle, int32_t visible);
 int32_t  aspf_win_set_size(uint64_t handle, uint32_t width, uint32_t height);
 int32_t  aspf_win_set_fullscreen(uint64_t handle, int32_t fullscreen);
 int32_t  aspf_win_set_cursor_lock(uint64_t handle, int32_t locked);
+int32_t  aspf_win_set_cursor_visible(int32_t visible);
+/* Warp cursor to client-relative (x, y) when handle != 0, or global top-left screen (x, y) when handle == 0. */
+int32_t  aspf_win_warp_cursor(uint64_t handle, int32_t x, int32_t y);
 int32_t  aspf_win_get_metrics(uint64_t handle, AspfWinMetrics *out_metrics);
 int32_t  aspf_win_metal_layer(uint64_t handle, uint64_t *out_layer_ptr);
+
+/* Host clipboard UTF-8 helpers (main thread only, requires GUI session). */
+int32_t  aspf_win_clipboard_get_utf8(uint8_t *out_buf, uint32_t cap, uint32_t *out_len);
+int32_t  aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len);
+int32_t  aspf_win_clipboard_clear(void);
+int32_t  aspf_win_clipboard_has_text(void);
+
+/* Multi-monitor queries via NSScreen.screens (main thread only, requires GUI session). */
+uint32_t aspf_win_monitor_count(void);
+int32_t  aspf_win_monitor_info(uint32_t idx, AspfWinMonitorInfo *out_info);
 
 int32_t  aspf_win_pump_events(uint32_t max_events);
 int32_t  aspf_win_poll_events(AspfWinEvent *out_buf, uint32_t cap,

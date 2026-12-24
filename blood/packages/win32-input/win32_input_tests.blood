@@ -1133,3 +1133,68 @@ test "InputBackend service syncs gamepad snapshots and forwards vibration" {
         assert st.packet_number(0) == 2
     }
 }
+
+test "native macOS input shim ABI, pre-start offline guards, and fallback descriptor" {
+    provide { InputMacosFfi } {
+        assert macos_input_abi_version() == IN_ABI_VERSION
+        assert IN_ABI_VERSION == 1u32
+        assert InputMacosFfi.abi_version() == 1u32
+
+        // Before explicit start (and without any physical hardware), queries stay idle.
+        for slot in 0u32..IN_MAX_GAMEPADS {
+            assert poll_native_gamepad(slot) is .None
+        }
+        let raw = RawGamepadSnapshot.zero()
+        assert InputMacosFfi.gamepad_snapshot(99u32, mut raw) == IN_ERR_INVALID
+        assert apply_native_rumble(99u32, 1000u16, 1000u16) == IN_ERR_INVALID
+        let rc_rumble = apply_native_rumble(0u32, 0u16, 0u16)
+        assert rc_rumble == IN_ERR_NOT_STARTED || rc_rumble == IN_ERR_NOT_FOUND || rc_rumble == IN_OK
+
+        assert enumerate_native_hid_devices().is_empty()
+        assert native_hid_report_descriptor(0u32) is .None
+        assert native_hid_read_input_report(0u32, 0u8) is .None
+        assert native_hid_get_feature_report(0u32, 0u8) is .None
+        let empty: [u8; 0] = []
+        assert native_hid_write_output_report(0u32, empty) == IN_ERR_INVALID
+        assert native_hid_set_feature_report(0u32, empty) == IN_ERR_INVALID
+
+        // Stopping when already stopped is idempotent and safe.
+        assert macos_input_stop() == IN_OK
+
+        // InputState.new() remains strictly offline/pure.
+        let pure = InputState.new()
+        assert !pure.xinput.is_connected(0)
+        assert pure.hid.device_count() == 0
+    }
+
+    // External tag keeps top byte 0x00 (disjoint from 0xXX << 56 handle tags).
+    let tag = native_hid_external_tag(0xDEAD_BEEF_1234_5678u64)
+    assert (tag >> 56u64) == 0u64
+    assert (tag & NATIVE_HID_EXT_TAG_MASK) == NATIVE_HID_EXT_TAG_PREFIX
+    assert (tag & 0xFFFF_FFFFu64) == 0x1234_5678u64
+
+    // Fallback HID descriptor is valid USB HID 1.11 and parses cleanly.
+    let dev = NativeHidDevice {
+        device_id: 7
+        index: 0
+        vendor_id: 0x054Cu16
+        product_id: 0x0CE6u16
+        version_number: 0x0100u16
+        usage_page: 0x0001u16
+        usage: 0x0005u16
+        input_report_len: 64u16
+        output_report_len: 48u16
+        feature_report_len: 37u16
+        path: "\\\\?\\hid#vid_054c&pid_0ce6#0#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        serial: "001122334455"
+        product: "Test Gamepad"
+        manufacturer: "Test Vendor"
+        container_id: "{11111111-2222-3333-4444-555555555555}"
+    }
+    let desc = build_fallback_hid_descriptor(dev)
+    let .Ok(parsed) = try parse_report_descriptor(desc.view_of()) else {
+        assert false
+        return
+    }
+    assert parsed.win_byte_len(.Input) >= 2u16
+}

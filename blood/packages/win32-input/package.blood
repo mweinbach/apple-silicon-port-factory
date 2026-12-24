@@ -10,9 +10,11 @@
 /// Win64 dispatch helpers using the `x86_interp` `[rsp + 0x20 + k * 8]`
 /// stack-argument convention.
 ///
-/// Declares `caps: []` and `ffi: Ffi { symbols: [] }` (zero C/ObjC sources,
-/// zero frameworks, `staticlib`-safe) and reserves zero new TLS or global slots
-/// (reusing `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` slot `3`).
+/// Declares `caps: []` and an opt-in native Apple shim (`aspf_in_*` in
+/// `native/input_macos.{h,m}`: `GameController` + `CoreHaptics`, plus macOS
+/// `IOHIDManager` on a dedicated `CFRunLoop` pthread; `InputState.new()` stays
+/// offline/pure until `macos_input_start()` is called) and reserves zero new
+/// TLS or global slots (reusing `win32_rt_base`'s `TLS_SLOT_LAST_ERROR` slot `3`).
 Package {
     name: "win32_input"
     version: "0.1.0"
@@ -24,5 +26,16 @@ Package {
         Dep { name: "win32_rt_base", allow_ffi: true }
         Dep { name: "port_guest_mem", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["aspf_in_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/input_macos.m"]
+            c_flags: ["-O2", "-fobjc-arc", "-Wall", "-Wextra", "-Wstrict-prototypes", "-Wno-unused-parameter"]
+            frameworks: ["Foundation", "GameController", "CoreHaptics", "CoreFoundation"]
+        }
+        macos: Link {
+            frameworks: ["IOKit"]
+        }
+    }
 }

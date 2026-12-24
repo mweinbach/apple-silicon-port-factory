@@ -1052,3 +1052,106 @@ test "DllRegistry registration and Win64 [rsp + 0x20 + k*8] dispatch" {
         free_scratch(base, len)
     }
 }
+
+
+test "sync_hid_devices registers HID interfaces, container IDs, and replaces stale nodes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(4)?
+        defer { free_scratch(base, len) }
+        let state = SetupApiState.new()
+        defer { state.destroy() }
+        let (_, _, _, _, _) = seed_sample_tree(mut state)
+
+        let dev_a = HidDeviceEntry {
+            vid: 0x054Cu16
+            pid: 0x0CE6u16
+            version: 0x0100u16
+            usage_page: 0x0001u16
+            usage: 0x0005u16
+            path: "\\\\?\\hid#vid_054c&pid_0ce6#live0#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            product: "DualSense Test"
+            manufacturer: "TestCo"
+            serial: "SER01"
+            container_id: "{11223344-5566-7788-99aa-bbccddeeff00}"
+        }
+        let dev_b = HidDeviceEntry {
+            vid: 0x045Eu16
+            pid: 0x028Eu16
+            version: 0x0114u16
+            usage_page: 0x0001u16
+            usage: 0x0005u16
+            path: "\\\\?\\hid#vid_045e&pid_028e#live1#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            product: "Pad B"
+            manufacturer: "TestCo"
+            serial: "SER02"
+            container_id: ""
+        }
+        let entries: [HidDeviceEntry; 2] = [move dev_a, move dev_b]
+        assert sync_hid_devices(mut state, entries) == 2u32
+
+        let guid_va = base
+        let did_va = base + 0x40
+        let ifd_va = base + 0x80
+        let detail_va = base + 0x100
+        let prop_va = base + 0x500
+        let req_va = base + 0x900
+        let reg_type_va = base + 0x910
+        let key_va = base + 0x920
+        write_guest_guid(guid_va, GUID_DEVINTERFACE_HID)
+
+        let h = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)
+        assert h != INVALID_HANDLE_VALUE
+
+        let found_live_a = false
+        let total_ifaces: u32 = 0u32
+        loop (idx: u32 = 0u32) {
+            assert guest_write_u32(ifd_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+            if setup_di_enum_device_interfaces(state, h, 0, guid_va, idx, ifd_va) == WIN32_FALSE {
+                break
+            }
+            total_ifaces += 1u32
+            assert guest_write_u32(detail_va, 8u32)
+            assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+            assert setup_di_get_device_interface_detail_w(state, h, ifd_va, detail_va, 512u32, req_va, did_va) == WIN32_TRUE
+            let p_str = (try win32_rt_base.read_wstr_u16(detail_va + 4u64, 250u64)).ok() ?? ""
+            if p_str.contains("vid_054c&pid_0ce6#live0") {
+                found_live_a = true
+                assert setup_di_get_device_registry_property_w(
+                    state, h, did_va, SPDRP_BASE_CONTAINERID, reg_type_va, prop_va, 256u32, req_va,
+                ) == WIN32_TRUE
+                let cid_s = (try win32_rt_base.read_wstr_u16(prop_va, 120u64)).ok() ?? ""
+                assert cid_s == "{11223344-5566-7788-99aa-bbccddeeff00}"
+
+                assert setup_di_get_device_registry_property_w(
+                    state, h, did_va, SPDRP_HARDWAREID, reg_type_va, prop_va, 256u32, req_va,
+                ) == WIN32_TRUE
+                let hwid = (try win32_rt_base.read_wstr_u16(prop_va, 120u64)).ok() ?? ""
+                assert hwid.contains("VID_054C&PID_0CE6")
+
+                write_guest_devpropkey(key_va, DEVPKEY_DEVICE_CONTAINERID)
+                assert setup_di_get_device_property_w(
+                    state, h, did_va, key_va, reg_type_va, prop_va, 64u32, req_va, 0u32,
+                ) == WIN32_TRUE
+                assert (guest_read_u32(req_va) ?? 0u32) == 16u32
+            }
+            continue(idx + 1u32)
+        }
+        assert found_live_a
+        assert setup_di_destroy_device_info_list(mut state, h) == WIN32_TRUE
+
+        let empty: [HidDeviceEntry; 0] = []
+        assert sync_hid_devices(mut state, empty) == 0u32
+        let h2 = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)
+        let after_ifaces: u32 = 0u32
+        loop (idx: u32 = 0u32) {
+            assert guest_write_u32(ifd_va, SP_DEVICE_INTERFACE_DATA_SIZE)
+            if setup_di_enum_device_interfaces(state, h2, 0, guid_va, idx, ifd_va) == WIN32_FALSE {
+                break
+            }
+            after_ifaces += 1u32
+            continue(idx + 1u32)
+        }
+        assert after_ifaces + 2u32 == total_ifaces
+        assert setup_di_destroy_device_info_list(mut state, h2) == WIN32_TRUE
+    }
+}

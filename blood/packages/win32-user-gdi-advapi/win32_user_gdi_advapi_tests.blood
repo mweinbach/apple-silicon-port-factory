@@ -975,7 +975,7 @@ test "extended user32, gdi32, and advapi32 exports" {
         let page = port_guest_mem.vm_alloc(0, TEST_PAGE_SIZE, port_guest_mem.PROT_RW, false)?
         defer { let _ = (try port_guest_mem.vm_free(page, TEST_PAGE_SIZE)).is_ok() }
 
-        assert EXPORT_COUNT == 165u64
+        assert EXPORT_COUNT == 202u64
         assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
         assert export_entry(EXPORT_SEND_MESSAGE_W) is .Some(e_sm) && e_sm.symbol == "SendMessageW"
         assert export_entry(EXPORT_MESSAGE_BOX_A) is .Some(e_mb) && e_mb.symbol == "MessageBoxA"
@@ -1365,5 +1365,699 @@ test "wsprintf and wvsprintf format specifiers embedded nul many args and trunca
         assert std.bytes.load_u16_le(tail_w, 0) == 0u16 && tail_w[2] == 0xCCu8 && tail_w[3] == 0xDDu8
 
         set_last_error(saved_err)
+    }
+}
+
+
+priv layer RecordMonitorsCb(log_va: u64, count_va: u64): GuestWndProc needs { port_guest_mem.GuestMemSys } {
+    fn call(_wndproc_va: u64, hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        let n = guest_read_u64(count_va) ?? 0u64
+        if n < 16u64 {
+            let _ = guest_write_u64(log_va + n * 8u64, hwnd)
+        }
+        let _ = guest_write_u64(count_va, n + 1u64)
+        1u64
+    }
+}
+
+priv layer RecordAnsiCharWndProc(out_va: u64): GuestWndProc needs { port_guest_mem.GuestMemSys } {
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        if wndproc_va == TEST_WNDPROC_VA {
+            let _ = guest_write_u32(out_va, msg)
+            let _ = guest_write_u64(out_va + 8u64, wparam)
+            let _ = guest_write_u64(out_va + 16u64, lparam)
+            return wparam
+        }
+        def_window_proc_a(hwnd, msg, wparam, lparam)
+    }
+}
+
+priv fn make_test_window(
+    mut st: UserGdiAdvapiState,
+    page: u64,
+    rsp: u64,
+    cls_name: str,
+    title: str,
+    w: u64,
+    h: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    let cls_va = page + 0x100u64
+    let title_va = page + 0x180u64
+    let wc_va = page + 0x200u64
+    test_wr_wstr(cls_va, cls_name)
+    test_wr_wstr(title_va, title)
+    write_wndclass_guest(wc_va, WndClassW {
+        lpfn_wnd_proc: TEST_WNDPROC_VA
+        lpsz_class_name: cls_va
+    })
+    assert register_class_w(mut st.user32, wc_va) != 0u16
+    assert write_win64_stack_arg(rsp, 0u64, 10u64)
+    assert write_win64_stack_arg(rsp, 1u64, 20u64)
+    assert write_win64_stack_arg(rsp, 2u64, w)
+    assert write_win64_stack_arg(rsp, 3u64, h)
+    assert write_win64_stack_arg(rsp, 4u64, 0u64)
+    assert write_win64_stack_arg(rsp, 5u64, 0u64)
+    assert write_win64_stack_arg(rsp, 6u64, 0u64)
+    assert write_win64_stack_arg(rsp, 7u64, 0u64)
+    let .Some(hwnd) = dispatch_export(
+        mut st, DLL_USER32, "CreateWindowExW", Win64Args.from_regs(0u64, cls_va, title_va, 0u64, rsp),
+    ) else {
+        assert false
+        return 0u64
+    }
+    assert hwnd != 0u64
+    hwnd
+}
+
+test "export table has 202 unique entries including all new Wave G2 symbols" {
+    assert EXPORT_COUNT == 202u64
+    assert BOOT_EXPORT_COUNT == 174u64
+    assert USER32_EXPORT_COUNT + GDI32_EXPORT_COUNT + ADVAPI32_EXPORT_COUNT == EXPORT_COUNT
+    let seen: Set<str> = Set.new()
+    for id in 0u64..EXPORT_COUNT {
+        let .Some(ent) = export_entry(id.to_u32()) else {
+            assert false
+            return
+        }
+        assert seen.insert("${ent.dll}!${ent.symbol}")
+    }
+    assert seen.len() == EXPORT_COUNT
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == EXPORT_COUNT
+    assert export_entry(EXPORT_REGISTER_CLASS_A) is .Some(e1) && e1.symbol == "RegisterClassA"
+    assert export_entry(EXPORT_REGISTER_CLASS_EX_A) is .Some(e2) && e2.symbol == "RegisterClassExA"
+    assert export_entry(EXPORT_CREATE_WINDOW_EX_A) is .Some(e3) && e3.symbol == "CreateWindowExA"
+    assert export_entry(EXPORT_PEEK_MESSAGE_A) is .Some(e4) && e4.symbol == "PeekMessageA"
+    assert export_entry(EXPORT_DISPATCH_MESSAGE_A) is .Some(e5) && e5.symbol == "DispatchMessageA"
+    assert export_entry(EXPORT_DEF_WINDOW_PROC_A) is .Some(e6) && e6.symbol == "DefWindowProcA"
+}
+
+test "CURRENT_PROCESS_TOKEN (-4) works in token queries, duplicate, and rejects close_token" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 8192, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 8192)).is_ok() }
+
+        let adv = Advapi32State.new()
+        assert CURRENT_PROCESS_TOKEN == 0xFFFF_FFFF_FFFF_FFFCu64
+        assert adv.is_live_token(CURRENT_PROCESS_TOKEN)
+        assert !is_token_handle(CURRENT_PROCESS_TOKEN)
+        assert !close_token(mut adv, CURRENT_PROCESS_TOKEN)
+
+        let buf = page + 0x100u64
+        let ret_len = page + 0x80u64
+        // TokenType -> TOKEN_PRIMARY (1)
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_TYPE, buf, 4u32, ret_len) == WIN32_TRUE
+        assert (guest_read_u32(buf) ?? 0u32) == TOKEN_PRIMARY
+        assert (guest_read_u32(ret_len) ?? 0u32) == 4u32
+
+        // TokenUser -> query size then read
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_USER, 0u64, 0u32, ret_len) == WIN32_FALSE
+        let need_u = guest_read_u32(ret_len) ?? 0u32
+        assert need_u >= 16u32
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_USER, buf, need_u, ret_len) == WIN32_TRUE
+
+        // TokenGroups -> query size then read
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_GROUPS, 0u64, 0u32, ret_len) == WIN32_FALSE
+        let need_g = guest_read_u32(ret_len) ?? 0u32
+        assert need_g >= 8u32
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_GROUPS, buf + 0x400u64, need_g, ret_len) == WIN32_TRUE
+
+        // TokenImpersonationLevel -> invalid on primary pseudo-token
+        assert get_token_information(adv, CURRENT_PROCESS_TOKEN, TOKEN_INFO_IMPERSONATION_LEVEL, buf, 4u32, ret_len) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // CheckTokenMembership rejects primary pseudo-token with ERROR_NO_IMPERSONATION_TOKEN
+        let sid_va = page + 0x800u64
+        let is_mem_va = page + 0x880u64
+        write_sid_guest(sid_va, Sid.everyone())
+        assert check_token_membership(adv, CURRENT_PROCESS_TOKEN, sid_va, is_mem_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_NO_IMPERSONATION_TOKEN
+
+        // DuplicateToken produces a real 'T'-tagged impersonation token usable with CheckTokenMembership
+        let dup_va = page + 0x900u64
+        assert duplicate_token(mut adv, CURRENT_PROCESS_TOKEN, SECURITY_IMPERSONATION, dup_va) == WIN32_TRUE
+        let dup = guest_read_u64(dup_va) ?? 0u64
+        assert is_token_handle(dup)
+        assert check_token_membership(adv, dup, sid_va, is_mem_va) == WIN32_TRUE
+        assert (guest_read_u32(is_mem_va) ?? 0u32) == 1u32
+        assert close_token(mut adv, dup)
+    }
+}
+
+test "ANSI core windowing round-trips CP-1252 titles, classes, and WM_CHAR messages" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+        let cb_out = page + 0x2000u64
+
+        provide { RecordAnsiCharWndProc(cb_out) } {
+            let cls_a = page + 0x100u64
+            let title_a = page + 0x180u64
+            let wc_a = page + 0x200u64
+            test_wr_cstr(cls_a, "AnsiCls")
+            // "Caf\xE9 \x80\0" -> "Café €"
+            let raw_title: [u8; 7] = [0x43u8, 0x61u8, 0x66u8, 0xE9u8, 0x20u8, 0x80u8, 0x00u8]
+            assert guest_write_exact(title_a, raw_title)
+
+            write_wndclass_guest(wc_a, WndClassW {
+                lpfn_wnd_proc: TEST_WNDPROC_VA
+                lpsz_class_name: cls_a
+            })
+            assert (dispatch_by_id(mut st, EXPORT_REGISTER_CLASS_A, Win64Args.from_regs(wc_a, 0, 0, 0, rsp)) ?? 0u64) != 0u64
+
+            // RegisterClassExA (80 B Win64 WNDCLASSEXA)
+            let cls_ex_a = page + 0x280u64
+            let wcx_va = page + 0x300u64
+            test_wr_cstr(cls_ex_a, "AnsiExCls")
+            assert (try port_guest_mem.zero(wcx_va, 80u64)).is_ok()
+            assert guest_write_u32(wcx_va + 0u64, 80u32)
+            assert guest_write_u64(wcx_va + 8u64, TEST_WNDPROC_VA)
+            assert guest_write_u64(wcx_va + 64u64, cls_ex_a)
+            assert (dispatch_by_id(mut st, EXPORT_REGISTER_CLASS_EX_A, Win64Args.from_regs(wcx_va, 0, 0, 0, rsp)) ?? 0u64) != 0u64
+
+            for k in 0u64..8u64 {
+                assert write_win64_stack_arg(rsp, k, if k == 2u64 { 320u64 } else if k == 3u64 { 240u64 } else { 0u64 })
+            }
+            let hwnd = dispatch_by_id(
+                mut st, EXPORT_CREATE_WINDOW_EX_A, Win64Args.from_regs(0u64, cls_a, title_a, 0u64, rsp),
+            ) ?? 0u64
+            assert hwnd != 0u64
+
+            // GetWindowTextLengthA & GetWindowTextA return exact CP-1252 bytes; GetWindowTextW decodes UTF-16.
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextLengthA", Win64Args.from_regs(hwnd, 0, 0, 0, rsp)) == .Some(6u64)
+            let out_a = page + 0x400u64
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextA", Win64Args.from_regs(hwnd, out_a, 32u64, 0, rsp)) == .Some(6u64)
+            let got_a: [u8; 7] = [0u8; 7]
+            assert guest_read_exact(out_a, mut got_a)
+            assert got_a == raw_title
+            let out_w = page + 0x480u64
+            let nw = dispatch_export(mut st, DLL_USER32, "GetWindowTextW", Win64Args.from_regs(hwnd, out_w, 32u64, 0, rsp)) ?? 0u64
+            assert nw == 6u64
+            assert (guest_read_u16(out_w + 6u64) ?? 0u16) == 0x00E9u16
+            assert (guest_read_u16(out_w + 10u64) ?? 0u16) == 0x20ACu16
+
+            // SetWindowTextA updates both A and W reads.
+            let title2: [u8; 4] = [0x48u8, 0x69u8, 0x80u8, 0x00u8]
+            assert guest_write_exact(title_a, title2)
+            assert dispatch_export(mut st, DLL_USER32, "SetWindowTextA", Win64Args.from_regs(hwnd, title_a, 0, 0, rsp)) == .Some(1u64)
+            assert (dispatch_export(mut st, DLL_USER32, "GetWindowTextW", Win64Args.from_regs(hwnd, out_w, 32u64, 0, rsp)) ?? 0u64) == 3u64
+            assert (guest_read_u16(out_w + 4u64) ?? 0u16) == 0x20ACu16
+
+            // PostMessageA widens CP-1252 0x80 -> U+20AC in the queue; PeekMessageA narrows back to 0x80.
+            assert dispatch_export(mut st, DLL_USER32, "PostMessageA", Win64Args.from_regs(hwnd, WM_CHAR.to_u64(), 0x80u64, 1u64, rsp)) == .Some(1u64)
+            let msg_va = page + 0x500u64
+            assert write_win64_stack_arg(rsp, 0u64, PM_NOREMOVE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "PeekMessageW", Win64Args.from_regs(msg_va, hwnd, 0, 0, rsp)) == .Some(1u64)
+            assert read_msg_guest(msg_va).wparam == 0x20ACu64
+            assert write_win64_stack_arg(rsp, 0u64, PM_REMOVE.to_u64())
+            assert dispatch_by_id(mut st, EXPORT_PEEK_MESSAGE_A, Win64Args.from_regs(msg_va, hwnd, 0, 0, rsp)) == .Some(1u64)
+            assert read_msg_guest(msg_va).wparam == 0x80u64
+            assert dispatch_by_id(mut st, EXPORT_DISPATCH_MESSAGE_A, Win64Args.from_regs(msg_va, 0, 0, 0, rsp)) == .Some(0x80u64)
+            assert (guest_read_u32(cb_out) ?? 0u32) == WM_CHAR
+            assert dispatch_by_id(mut st, EXPORT_DEF_WINDOW_PROC_A, Win64Args.from_regs(hwnd, WM_APP.to_u64(), 0, 0, rsp)) == .Some(0u64)
+        }
+    }
+}
+
+test "key state, MapVirtualKey, ToUnicode, ToAscii, and TranslateMessage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            let hwnd = make_test_window(mut st, page, rsp, "KeyCls", "Key", 100, 100)
+
+            // Press 'A' (0x41): GetKeyState has down+toggle, GetAsyncKeyState has down+latched (clears latch on read).
+            record_key_event(mut st, 0x41u8, true)
+            let ks1 = (dispatch_export(mut st, DLL_USER32, "GetKeyState", Win64Args.from_regs(0x41u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64
+            assert ks1 == 0x8001u64
+            let aks1 = (dispatch_export(mut st, DLL_USER32, "GetAsyncKeyState", Win64Args.from_regs(0x41u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64
+            assert (aks1 & 0x8001u64) == 0x8001u64
+            let aks2 = (dispatch_export(mut st, DLL_USER32, "GetAsyncKeyState", Win64Args.from_regs(0x41u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64
+            assert (aks2 & 0x8000u64) != 0u64 && (aks2 & 0x0001u64) == 0u64
+
+            // Release 'A': toggle bit stays set, down clears; second press toggles off.
+            record_key_event(mut st, 0x41u8, false)
+            assert ((dispatch_export(mut st, DLL_USER32, "GetKeyState", Win64Args.from_regs(0x41u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64) == 0x0001u64
+            record_key_event(mut st, 0x41u8, true)
+            assert ((dispatch_export(mut st, DLL_USER32, "GetKeyState", Win64Args.from_regs(0x41u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64) == 0x8000u64
+
+            // GetKeyboardState / SetKeyboardState / reset_key_state.
+            let kbs = page + 0x400u64
+            assert dispatch_export(mut st, DLL_USER32, "GetKeyboardState", Win64Args.from_regs(kbs, 0, 0, 0, rsp)) == .Some(1u64)
+            assert (try port_guest_mem.rd_u8(kbs + 0x41u64)).ok() == .Some(0x80u8)
+            assert (try port_guest_mem.zero(kbs, 256u64)).is_ok()
+            assert (try port_guest_mem.wr_u8(kbs + 0x10u64, 0x80u8)).is_ok() // VK_SHIFT
+            assert dispatch_export(mut st, DLL_USER32, "SetKeyboardState", Win64Args.from_regs(kbs, 0, 0, 0, rsp)) == .Some(1u64)
+
+            // ToUnicode (Shift+'1' -> '!', Shift+'a' -> 'A', plain 'a' -> 'a') and ToAscii.
+            let ubuf = page + 0x600u64
+            assert write_win64_stack_arg(rsp, 0u64, 8u64)
+            assert write_win64_stack_arg(rsp, 1u64, 0u64)
+            assert dispatch_export(mut st, DLL_USER32, "ToUnicode", Win64Args.from_regs(0x31u64, 0u64, kbs, ubuf, rsp)) == .Some(1u64)
+            assert (guest_read_u16(ubuf) ?? 0u16) == 0x0021u16 // '!'
+            assert dispatch_export(mut st, DLL_USER32, "ToAscii", Win64Args.from_regs(0x41u64, 0u64, kbs, ubuf, rsp)) == .Some(1u64)
+            assert (guest_read_u16(ubuf) ?? 0u16) == 0x0041u16 // 'A'
+
+            // MapVirtualKeyA / W / ExA / ExW.
+            let vsc_a = dispatch_export(mut st, DLL_USER32, "MapVirtualKeyA", Win64Args.from_regs(0x41u64, MAPVK_VK_TO_VSC.to_u64(), 0, 0, rsp)) ?? 0u64
+            assert vsc_a == 0x1Eu64
+            assert dispatch_export(mut st, DLL_USER32, "MapVirtualKeyW", Win64Args.from_regs(0x1Eu64, MAPVK_VSC_TO_VK.to_u64(), 0, 0, rsp)) == .Some(0x41u64)
+            assert dispatch_export(mut st, DLL_USER32, "MapVirtualKeyExA", Win64Args.from_regs(0x41u64, MAPVK_VK_TO_CHAR.to_u64(), 0, 0, rsp)) == .Some(0x41u64)
+            assert dispatch_export(mut st, DLL_USER32, "MapVirtualKeyExW", Win64Args.from_regs(0x41u64, MAPVK_VK_TO_VSC_EX.to_u64(), 0, 0, rsp)) == .Some(0x1Eu64)
+
+            // TranslateMessage posts WM_CHAR ('B') with Shift held, and WM_SYSCHAR for WM_SYSKEYDOWN.
+            let msg_va = page + 0x700u64
+            write_msg_guest(msg_va, Msg { hwnd, message: WM_KEYDOWN, wparam: 0x42u64, lparam: 1u64 })
+            assert dispatch_export(mut st, DLL_USER32, "TranslateMessage", Win64Args.from_regs(msg_va, 0, 0, 0, rsp)) == .Some(1u64)
+            assert write_win64_stack_arg(rsp, 0u64, PM_REMOVE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "PeekMessageW", Win64Args.from_regs(msg_va, hwnd, 0, 0, rsp)) == .Some(1u64)
+            let m = read_msg_guest(msg_va)
+            assert m.message == WM_CHAR && m.wparam == 0x42u64
+
+            reset_key_state(mut st)
+            assert ((dispatch_export(mut st, DLL_USER32, "GetKeyState", Win64Args.from_regs(0x10u64, 0, 0, 0, rsp)) ?? 0u64) & 0xFFFFu64) == 0u64
+            write_msg_guest(msg_va, Msg { hwnd, message: WM_SYSKEYDOWN, wparam: 0x46u64, lparam: 1u64 })
+            assert dispatch_export(mut st, DLL_USER32, "TranslateMessage", Win64Args.from_regs(msg_va, 0, 0, 0, rsp)) == .Some(1u64)
+            assert write_win64_stack_arg(rsp, 0u64, PM_REMOVE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "PeekMessageW", Win64Args.from_regs(msg_va, hwnd, 0, 0, rsp)) == .Some(1u64)
+            let ms = read_msg_guest(msg_va)
+            assert ms.message == WM_SYSCHAR && ms.wparam == 0x66u64 // 'f'
+        }
+    }
+}
+
+test "raw mouse input registration, WM_INPUT 48-byte layout, and ring eviction" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            let hwnd = make_test_window(mut st, page, rsp, "RawCls", "Raw", 200, 200)
+            // Unregistered delta is ignored.
+            assert push_raw_mouse_delta(mut st, hwnd, 5, -3, 0, 0) == 0u64
+
+            // Register mouse (usage_page=1, usage=2) with RIDEV_INPUTSINK | RIDEV_NOLEGACY.
+            let rid_va = page + 0x400u64
+            assert guest_write_u16(rid_va + 0u64, 1u16)
+            assert guest_write_u16(rid_va + 2u64, 2u16)
+            assert guest_write_u32(rid_va + 4u64, RIDEV_INPUTSINK | RIDEV_NOLEGACY)
+            assert guest_write_u64(rid_va + 8u64, hwnd)
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 1u64, 16u64, 0, rsp)) == .Some(1u64)
+            assert is_raw_mouse_no_legacy(st)
+
+            // Bad cbSize rejected; RIDEV_REMOVE with non-null hwndTarget rejected.
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 1u64, 8u64, 0, rsp)) == .Some(0u64)
+            assert guest_write_u32(rid_va + 4u64, RIDEV_REMOVE)
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 1u64, 16u64, 0, rsp)) == .Some(0u64)
+
+            // GetRegisteredRawInputDevices returns 1 entry.
+            let cnt_va = page + 0x480u64
+            assert guest_write_u32(cnt_va, 4u32)
+            let out_rid = page + 0x500u64
+            assert dispatch_export(mut st, DLL_USER32, "GetRegisteredRawInputDevices", Win64Args.from_regs(out_rid, cnt_va, 16u64, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u64(out_rid + 8u64) ?? 0u64) == hwnd
+
+            // GetRawInputDeviceList reports 2 devices (mouse + keyboard).
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputDeviceList", Win64Args.from_regs(0u64, cnt_va, 16u64, 0, rsp)) == .Some(0u64)
+            assert (guest_read_u32(cnt_va) ?? 0u32) == 2u32
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputDeviceList", Win64Args.from_regs(out_rid, cnt_va, 16u64, 0, rsp)) == .Some(2u64)
+
+            // Push delta and verify WM_INPUT message + exact 24 B header / 48 B input layout.
+            let hri = push_raw_mouse_delta(mut st, hwnd, -12, 34, RI_MOUSE_WHEEL, 120u16)
+            assert hri != 0u64 && (hri & HANDLE_TAG_MASK) == HRAWINPUT_HANDLE_TAG
+            let msg_va = page + 0x600u64
+            assert write_win64_stack_arg(rsp, 0u64, PM_REMOVE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "PeekMessageW", Win64Args.from_regs(msg_va, hwnd, 0, 0, rsp)) == .Some(1u64)
+            let m = read_msg_guest(msg_va)
+            assert m.message == WM_INPUT && m.lparam == hri
+
+            let sz_va = page + 0x680u64
+            let data_va = page + 0x700u64
+            assert write_win64_stack_arg(rsp, 0u64, RAWINPUTHEADER_SIZE.to_u64())
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hri, RID_HEADER.to_u64(), 0u64, sz_va, rsp)) == .Some(0u64)
+            assert (guest_read_u32(sz_va) ?? 0u32) == 24u32
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hri, RID_INPUT.to_u64(), 0u64, sz_va, rsp)) == .Some(0u64)
+            assert (guest_read_u32(sz_va) ?? 0u32) == 48u32
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hri, RID_INPUT.to_u64(), data_va, sz_va, rsp)) == .Some(48u64)
+            assert (guest_read_u32(data_va + 0u64) ?? 99u32) == RIM_TYPEMOUSE
+            assert (guest_read_u32(data_va + 4u64) ?? 0u32) == 48u32
+            assert (guest_read_u64(data_va + 8u64) ?? 0u64) == RAW_DEVICE_MOUSE_HANDLE
+            assert (guest_read_u16(data_va + 28u64) ?? 0u16) == RI_MOUSE_WHEEL
+            assert (guest_read_u16(data_va + 30u64) ?? 0u16) == 120u16
+            assert (guest_read_u32(data_va + 36u64) ?? 0u32).cast_signed() == -12i32
+            assert (guest_read_u32(data_va + 40u64) ?? 0u32).cast_signed() == 34i32
+
+            assert dispatch_export(mut st, DLL_USER32, "DefRawInputProc", Win64Args.from_regs(0, 0, 24u64, 0, rsp)) == .Some(0u64)
+
+            // Evict oldest handle by pushing MAX_RAW_INPUT_RING more events.
+            let last_hri = 0u64
+            for i in 0u64..MAX_RAW_INPUT_RING {
+                last_hri = push_raw_mouse_delta(mut st, hwnd, i.to_i32(), 0, 0, 0)
+            }
+            assert last_hri != 0u64
+            assert guest_write_u32(sz_va, 48u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(hri, RID_INPUT.to_u64(), data_va, sz_va, rsp))
+                == .Some(0xFFFF_FFFFu64)
+            assert dispatch_export(mut st, DLL_USER32, "GetRawInputData", Win64Args.from_regs(last_hri, RID_INPUT.to_u64(), data_va, sz_va, rsp))
+                == .Some(48u64)
+
+            // RIDEV_REMOVE with null target unregisters mouse.
+            assert guest_write_u32(rid_va + 4u64, RIDEV_REMOVE)
+            assert guest_write_u64(rid_va + 8u64, 0u64)
+            assert dispatch_export(mut st, DLL_USER32, "RegisterRawInputDevices", Win64Args.from_regs(rid_va, 1u64, 16u64, 0, rsp)) == .Some(1u64)
+            assert !is_raw_mouse_no_legacy(st)
+        }
+    }
+}
+
+test "ClipCursor, DPI, focus loss, and host-window mutation queue" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            let hwnd = make_test_window(mut st, page, rsp, "OpCls", "Init", 300, 200)
+            set_display_dpi(mut st, 192u32)
+            assert st.display.dpi == 192u32
+
+            set_focus_state(mut st, hwnd, true)
+            assert dispatch_export(mut st, DLL_USER32, "GetFocus", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(hwnd)
+            assert dispatch_export(mut st, DLL_USER32, "GetForegroundWindow", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(hwnd)
+            record_key_event(mut st, 0x57u8, true) // 'W'
+            set_focus_state(mut st, hwnd, false)
+            assert dispatch_export(mut st, DLL_USER32, "GetFocus", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(0u64)
+            assert ((dispatch_export(mut st, DLL_USER32, "GetKeyState", Win64Args.from_regs(0x57u64, 0, 0, 0, rsp)) ?? 0u64) & 0x8000u64) == 0u64
+
+            let r_va = page + 0x400u64
+            let _ = write_rect_guest(r_va, Rect { left: 10, top: 20, right: 110, bottom: 120 })
+            assert dispatch_export(mut st, DLL_USER32, "ClipCursor", Win64Args.from_regs(r_va, 0, 0, 0, rsp)) == .Some(1u64)
+            let out_r = page + 0x420u64
+            assert dispatch_export(mut st, DLL_USER32, "GetClipCursor", Win64Args.from_regs(out_r, 0, 0, 0, rsp)) == .Some(1u64)
+            assert read_rect_guest(out_r) == Rect { left: 10, top: 20, right: 110, bottom: 120 }
+
+            // SetCursorPos is clamped to clip rect [10, 109] x [20, 119].
+            assert dispatch_export(mut st, DLL_USER32, "SetCursorPos", Win64Args.from_regs(500, 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_USER32, "ShowCursor", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(i32_to_rax(-1i32))
+            assert dispatch_export(mut st, DLL_USER32, "ShowWindow", Win64Args.from_regs(hwnd, 5u64, 0, 0, rsp)) == .Some(0u64)
+            assert write_win64_stack_arg(rsp, 0u64, 640u64)
+            assert write_win64_stack_arg(rsp, 1u64, 480u64)
+            assert write_win64_stack_arg(rsp, 2u64, 0u64)
+            assert dispatch_export(mut st, DLL_USER32, "SetWindowPos", Win64Args.from_regs(hwnd, 0, 50, 60, rsp)) == .Some(1u64)
+            assert write_win64_stack_arg(rsp, 0u64, 400u64)
+            assert write_win64_stack_arg(rsp, 1u64, 1u64)
+            assert dispatch_export(mut st, DLL_USER32, "MoveWindow", Win64Args.from_regs(hwnd, 5, 6, 300, rsp)) == .Some(1u64)
+            let t_va = page + 0x500u64
+            test_wr_wstr(t_va, "Next")
+            assert dispatch_export(mut st, DLL_USER32, "SetWindowTextW", Win64Args.from_regs(hwnd, t_va, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_USER32, "ClipCursor", Win64Args.from_regs(0u64, 0, 0, 0, rsp)) == .Some(1u64)
+
+            let ops = drain_host_win_ops(mut st)
+            assert ops.len() == 8u64
+            assert ops[0] == .ClipCursor { rect: .Some(Rect { left: 10, top: 20, right: 110, bottom: 120 }) }
+            assert ops[1] == .SetCursorPos { x: 109, y: 20 }
+            assert ops[2] == .ShowCursor { visible: false, count: -1 }
+            assert ops[3] == .ShowWindow { hwnd, cmd: 5u32, visible: true }
+            assert ops[4] == .SetWindowPos { hwnd, x: 50, y: 60, width: 640, height: 480, flags: 0u32 }
+            assert ops[5] == .MoveWindow { hwnd, x: 5, y: 6, width: 300, height: 400 }
+            assert ops[6] == .SetWindowText { hwnd, title: "Next" }
+            assert ops[7] == .ClipCursor { rect: .None }
+            assert drain_host_win_ops(mut st).is_empty()
+        }
+    }
+}
+
+test "clipboard Win32 APIs and host pasteboard sync hooks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            // Host -> guest sync does not mark pending host write.
+            sync_clipboard_from_host(mut st, .Some("Hello!"))
+            assert take_clipboard_to_host(mut st) is .None
+            assert dispatch_export(mut st, DLL_USER32, "IsClipboardFormatAvailable", Win64Args.from_regs(CF_UNICODETEXT.to_u64(), 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_USER32, "IsClipboardFormatAvailable", Win64Args.from_regs(CF_TEXT.to_u64(), 0, 0, 0, rsp)) == .Some(1u64)
+
+            // Must open clipboard first.
+            assert dispatch_export(mut st, DLL_USER32, "GetClipboardData", Win64Args.from_regs(CF_UNICODETEXT.to_u64(), 0, 0, 0, rsp)) == .Some(0u64)
+            assert get_last_error() == ERROR_CLIPBOARD_NOT_OPEN
+
+            assert dispatch_export(mut st, DLL_USER32, "OpenClipboard", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_USER32, "OpenClipboard", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(0u64)
+            let p_u = dispatch_export(mut st, DLL_USER32, "GetClipboardData", Win64Args.from_regs(CF_UNICODETEXT.to_u64(), 0, 0, 0, rsp)) ?? 0u64
+            assert p_u != 0u64
+            assert test_rd_wstr(p_u) == "Hello!"
+            let p_a = dispatch_export(mut st, DLL_USER32, "GetClipboardData", Win64Args.from_regs(CF_TEXT.to_u64(), 0, 0, 0, rsp)) ?? 0u64
+            assert p_a != 0u64
+            assert test_rd_cstr(p_a) == "Hello!"
+
+            // Guest SetClipboardData(CF_TEXT) populates CF_UNICODETEXT & take_clipboard_to_host.
+            assert dispatch_export(mut st, DLL_USER32, "EmptyClipboard", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(1u64)
+            let src_a = page + 0x200u64
+            test_wr_cstr(src_a, "FromGuest")
+            assert dispatch_export(mut st, DLL_USER32, "SetClipboardData", Win64Args.from_regs(CF_TEXT.to_u64(), src_a, 0, 0, rsp)) == .Some(src_a)
+            assert take_clipboard_to_host(mut st) == .Some("FromGuest")
+            let p_u2 = dispatch_export(mut st, DLL_USER32, "GetClipboardData", Win64Args.from_regs(CF_UNICODETEXT.to_u64(), 0, 0, 0, rsp)) ?? 0u64
+            assert test_rd_wstr(p_u2) == "FromGuest"
+
+            // RegisterClipboardFormatA/W are case-insensitive and share atoms.
+            let fn_a = page + 0x300u64
+            let fn_w = page + 0x380u64
+            test_wr_cstr(fn_a, "Custom.Fmt")
+            test_wr_wstr(fn_w, "custom.fmt")
+            let f1 = dispatch_export(mut st, DLL_USER32, "RegisterClipboardFormatA", Win64Args.from_regs(fn_a, 0, 0, 0, rsp)) ?? 0u64
+            let f2 = dispatch_export(mut st, DLL_USER32, "RegisterClipboardFormatW", Win64Args.from_regs(fn_w, 0, 0, 0, rsp)) ?? 0u64
+            assert f1 >= 0xC000u64 && f1 == f2
+
+            assert dispatch_export(mut st, DLL_USER32, "CloseClipboard", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(1u64)
+            assert dispatch_export(mut st, DLL_USER32, "CloseClipboard", Win64Args.from_regs(0, 0, 0, 0, rsp)) == .Some(0u64)
+        }
+    }
+}
+
+test "multi-monitor queries, EnumDisplayMonitors, GetMonitorInfoA/W, and GetSystemMetrics" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        let mons: Vec<MonitorDesc> = [
+            MonitorDesc {
+                handle: 0
+                frame: Rect { left: 0, top: 0, right: 1920, bottom: 1080 }
+                work: Rect { left: 0, top: 25, right: 1920, bottom: 1040 }
+                dpi: 192
+                is_primary: true
+                device_name: "\\\\.\\DISPLAY1"
+            },
+            MonitorDesc {
+                handle: 0
+                frame: Rect { left: -1280, top: 0, right: 0, bottom: 1024 }
+                work: Rect { left: -1280, top: 25, right: 0, bottom: 1024 }
+                dpi: 96
+                is_primary: false
+                device_name: "\\\\.\\DISPLAY2"
+            },
+        ]
+        set_monitors(mut st, move mons)
+        let stored = get_monitors(st)
+        assert stored.len() == 2u64
+        assert stored[0].handle == HMONITOR_PRIMARY_PSEUDO
+        assert stored[1].handle == HMONITOR_EXTRA_BASE
+
+        let log_va = page + 0x1000u64
+        let cnt_va = page + 0x1100u64
+        assert guest_write_u64(cnt_va, 0u64)
+        provide { RecordMonitorsCb(log_va, cnt_va) } {
+            assert dispatch_export(mut st, DLL_USER32, "EnumDisplayMonitors", Win64Args.from_regs(0, 0, 0x1234u64, 0, rsp)) == .Some(1u64)
+            assert (guest_read_u64(cnt_va) ?? 0u64) == 2u64
+            assert (guest_read_u64(log_va) ?? 0u64) == HMONITOR_PRIMARY_PSEUDO
+            assert (guest_read_u64(log_va + 8u64) ?? 0u64) == HMONITOR_EXTRA_BASE
+
+            // MonitorFromPoint passes packed POINT (x low32, y high32) in rcx on Win64.
+            let pt_sec = ((-100i32).cast_unsigned().to_u64()) | (50u64 << 32u64)
+            assert dispatch_export(mut st, DLL_USER32, "MonitorFromPoint", Win64Args.from_regs(pt_sec, MONITOR_DEFAULTTONULL.to_u64(), 0, 0, rsp))
+                == .Some(HMONITOR_EXTRA_BASE)
+            let pt_far = (5000u64) | (5000u64 << 32u64)
+            assert dispatch_export(mut st, DLL_USER32, "MonitorFromPoint", Win64Args.from_regs(pt_far, MONITOR_DEFAULTTONULL.to_u64(), 0, 0, rsp))
+                == .Some(0u64)
+            assert dispatch_export(mut st, DLL_USER32, "MonitorFromPoint", Win64Args.from_regs(pt_far, MONITOR_DEFAULTTOPRIMARY.to_u64(), 0, 0, rsp))
+                == .Some(HMONITOR_PRIMARY_PSEUDO)
+
+            // GetMonitorInfoW & GetMonitorInfoA on secondary monitor.
+            let mi_w = page + 0x400u64
+            assert guest_write_u32(mi_w, 104u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetMonitorInfoW", Win64Args.from_regs(HMONITOR_EXTRA_BASE, mi_w, 0, 0, rsp)) == .Some(1u64)
+            assert read_rect_guest(mi_w + 4u64) == Rect { left: -1280, top: 0, right: 0, bottom: 1024 }
+            assert read_rect_guest(mi_w + 20u64) == Rect { left: -1280, top: 25, right: 0, bottom: 1024 }
+            assert (guest_read_u32(mi_w + 36u64) ?? 99u32) == 0u32
+            assert test_rd_wstr(mi_w + 40u64) == "\\\\.\\DISPLAY2"
+
+            let mi_a = page + 0x500u64
+            assert guest_write_u32(mi_a, 72u32)
+            assert dispatch_export(mut st, DLL_USER32, "GetMonitorInfoA", Win64Args.from_regs(HMONITOR_EXTRA_BASE, mi_a, 0, 0, rsp)) == .Some(1u64)
+            assert test_rd_cstr(mi_a + 40u64) == "\\\\.\\DISPLAY2"
+
+            // GetSystemMetrics virtual screen 76..80 via both dispatch_by_id and dispatch_export.
+            assert dispatch_by_id(mut st, EXPORT_GET_SYSTEM_METRICS, Win64Args.from_regs(76, 0, 0, 0, rsp)) == .Some(i32_to_rax(-1280))
+            assert dispatch_export(mut st, DLL_USER32, "GetSystemMetrics", Win64Args.from_regs(78, 0, 0, 0, rsp)) == .Some(3200u64)
+            assert dispatch_export(mut st, DLL_USER32, "GetSystemMetrics", Win64Args.from_regs(79, 0, 0, 0, rsp)) == .Some(1080u64)
+            assert dispatch_export(mut st, DLL_USER32, "GetSystemMetrics", Win64Args.from_regs(80, 0, 0, 0, rsp)) == .Some(2u64)
+        }
+    }
+}
+
+test "GDI SelectObject, GetObject, BitBlt, PatBlt, FillRect, StretchDIBits, SetDIBitsToDevice" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        defer { set_last_error(saved_err) }
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        let rsp = page + 0x3000u64
+        let st = UserGdiAdvapiState.new()
+        defer { st.destroy() }
+
+        provide { GuestWndProc.Zero } {
+            let dc = create_compatible_dc(mut st.gdi32, 0u64)
+            let bmp = dispatch_export(mut st, DLL_GDI32, "CreateCompatibleBitmap", Win64Args.from_regs(dc, 4, 4, 0, rsp)) ?? 0u64
+            assert bmp != 0u64
+            let old_bmp = dispatch_export(mut st, DLL_GDI32, "SelectObject", Win64Args.from_regs(dc, bmp, 0, 0, rsp)) ?? 0u64
+            assert old_bmp == HGDIOBJ_DEFAULT_BITMAP
+            assert dispatch_export(mut st, DLL_GDI32, "GetCurrentObject", Win64Args.from_regs(dc, OBJ_BITMAP.to_u64(), 0, 0, rsp)) == .Some(bmp)
+
+            // GetObjectA returns 32-byte Win64 BITMAP struct.
+            let obj_va = page + 0x400u64
+            assert dispatch_export(mut st, DLL_GDI32, "GetObjectA", Win64Args.from_regs(bmp, 32u64, obj_va, 0, rsp)) == .Some(32u64)
+            assert (guest_read_u32(obj_va + 4u64) ?? 0u32) == 4u32
+            assert (guest_read_u32(obj_va + 8u64) ?? 0u32) == 4u32
+
+            // FillRect with red solid brush (COLORREF 0x000000FF -> BGRA [0, 0, 255, 255]).
+            let red = dispatch_export(mut st, DLL_GDI32, "CreateSolidBrush", Win64Args.from_regs(0x0000_00FFu64, 0, 0, 0, rsp)) ?? 0u64
+            assert red != 0u64
+            let r_va = page + 0x440u64
+            let _ = write_rect_guest(r_va, Rect { left: 0, top: 0, right: 2, bottom: 2 })
+            assert dispatch_export(mut st, DLL_USER32, "FillRect", Win64Args.from_regs(dc, r_va, red, 0, rsp)) == .Some(1u64)
+
+            // PatBlt WHITENESS on (2,0)-(4,2) and BitBlt SRCCOPY red (0,0) -> (2,2), then BLACKNESS (0,2) -> (2,4).
+            assert write_win64_stack_arg(rsp, 0u64, 2u64)
+            assert write_win64_stack_arg(rsp, 1u64, WHITENESS.to_u64())
+            assert dispatch_export(mut st, DLL_GDI32, "PatBlt", Win64Args.from_regs(dc, 2, 0, 2, rsp)) == .Some(1u64)
+
+            assert write_win64_stack_arg(rsp, 0u64, 2u64)
+            assert write_win64_stack_arg(rsp, 1u64, dc)
+            assert write_win64_stack_arg(rsp, 2u64, 0u64)
+            assert write_win64_stack_arg(rsp, 3u64, 0u64)
+            assert write_win64_stack_arg(rsp, 4u64, SRCCOPY.to_u64())
+            assert dispatch_export(mut st, DLL_GDI32, "BitBlt", Win64Args.from_regs(dc, 2, 2, 2, rsp)) == .Some(1u64)
+
+            let .Some(snap) = dc_pixel_snapshot(st, dc) else {
+                assert false
+                return
+            }
+            assert snap.width == 4u32 && snap.height == 4u32 && snap.stride_bytes == 16u32
+            // (0,0) red
+            assert snap.bgra[0] == 0u8 && snap.bgra[1] == 0u8 && snap.bgra[2] == 255u8 && snap.bgra[3] == 255u8
+            // (2,0) white
+            assert snap.bgra[8] == 255u8 && snap.bgra[9] == 255u8 && snap.bgra[10] == 255u8
+            // (2,2) copied red (offset 2*16 + 2*4 = 40)
+            assert snap.bgra[40] == 0u8 && snap.bgra[42] == 255u8
+
+            // DSTINVERT on (0,0) 1x1 -> cyan (255, 255, 0)
+            assert write_win64_stack_arg(rsp, 0u64, 1u64)
+            assert write_win64_stack_arg(rsp, 1u64, DSTINVERT.to_u64())
+            assert dispatch_export(mut st, DLL_GDI32, "PatBlt", Win64Args.from_regs(dc, 0, 0, 1, rsp)) == .Some(1u64)
+            let .Some(snap_inv) = dc_pixel_snapshot(st, dc) else {
+                assert false
+                return
+            }
+            assert snap_inv.bgra[0] == 255u8 && snap_inv.bgra[1] == 255u8 && snap_inv.bgra[2] == 0u8
+
+            // StretchDIBits: 2x1 top-down 24-bpp DIB [green, blue] stretched to 4x1 at y=3.
+            let bmi = page + 0x500u64
+            assert (try port_guest_mem.zero(bmi, 40u64)).is_ok()
+            assert guest_write_u32(bmi + 0u64, 40u32)
+            assert guest_write_u32(bmi + 4u64, 2u32)
+            assert guest_write_u32(bmi + 8u64, (-1i32).cast_unsigned())
+            assert guest_write_u16(bmi + 12u64, 1u16)
+            assert guest_write_u16(bmi + 14u64, 24u16)
+            let bits = page + 0x580u64
+            // Row padded to 8 bytes: [0,255,0] [255,0,0] [0,0]
+            let row24: [u8; 8] = [0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+            assert guest_write_exact(bits, row24)
+            assert write_win64_stack_arg(rsp, 0u64, 1u64) // dest_h
+            assert write_win64_stack_arg(rsp, 1u64, 0u64) // x_src
+            assert write_win64_stack_arg(rsp, 2u64, 0u64) // y_src
+            assert write_win64_stack_arg(rsp, 3u64, 2u64) // src_w
+            assert write_win64_stack_arg(rsp, 4u64, 1u64) // src_h
+            assert write_win64_stack_arg(rsp, 5u64, bits)
+            assert write_win64_stack_arg(rsp, 6u64, bmi)
+            assert write_win64_stack_arg(rsp, 7u64, 0u64) // DIB_RGB_COLORS
+            assert write_win64_stack_arg(rsp, 8u64, SRCCOPY.to_u64())
+            assert dispatch_export(mut st, DLL_GDI32, "StretchDIBits", Win64Args.from_regs(dc, 0, 3, 4, rsp)) == .Some(1u64)
+            let .Some(snap_s) = dc_pixel_snapshot(st, dc) else {
+                assert false
+                return
+            }
+            // y=3 -> offset 48: x=0,1 green; x=2,3 blue
+            assert snap_s.bgra[48 + 1] == 255u8 && snap_s.bgra[48 + 5] == 255u8
+            assert snap_s.bgra[48 + 8] == 255u8 && snap_s.bgra[48 + 12] == 255u8 && snap_s.bgra[48 + 15] == 255u8
+
+            // SetDIBitsToDevice: 1x1 32-bpp pixel onto a window DC via GetDC + window_pixel_snapshot.
+            let hwnd = make_test_window(mut st, page, rsp, "GdiCls", "Gdi", 4, 4)
+            let wdc = dispatch_export(mut st, DLL_USER32, "GetDC", Win64Args.from_regs(hwnd, 0, 0, 0, rsp)) ?? 0u64
+            assert wdc != 0u64
+            assert guest_write_u32(bmi + 4u64, 1u32)
+            assert guest_write_u32(bmi + 8u64, 1u32)
+            assert guest_write_u16(bmi + 14u64, 32u16)
+            let px32: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            assert guest_write_exact(bits, px32)
+            assert write_win64_stack_arg(rsp, 0u64, 1u64) // h
+            assert write_win64_stack_arg(rsp, 1u64, 0u64) // x_src
+            assert write_win64_stack_arg(rsp, 2u64, 0u64) // y_src
+            assert write_win64_stack_arg(rsp, 3u64, 0u64) // start_scan
+            assert write_win64_stack_arg(rsp, 4u64, 1u64) // c_lines
+            assert write_win64_stack_arg(rsp, 5u64, bits)
+            assert write_win64_stack_arg(rsp, 6u64, bmi)
+            assert write_win64_stack_arg(rsp, 7u64, 0u64)
+            assert dispatch_export(mut st, DLL_GDI32, "SetDIBitsToDevice", Win64Args.from_regs(wdc, 1, 2, 1, rsp)) == .Some(1u64)
+            let .Some(wsnap) = window_pixel_snapshot(st, hwnd) else {
+                assert false
+                return
+            }
+            let off = (2u64 * wsnap.stride_bytes.to_u64()) + 4u64
+            assert wsnap.bgra[off] == 0x11u8 && wsnap.bgra[off + 1] == 0x22u8 && wsnap.bgra[off + 2] == 0x33u8 && wsnap.bgra[off + 3] == 0x44u8
+        }
     }
 }

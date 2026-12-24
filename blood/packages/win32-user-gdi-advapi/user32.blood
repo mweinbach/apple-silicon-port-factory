@@ -34,6 +34,15 @@ pub const WM_DESTROY: u32 = 0x0002
 pub const WM_QUIT: u32 = 0x0012
 pub const WM_NCCREATE: u32 = 0x0081
 pub const WM_NCDESTROY: u32 = 0x0082
+pub const WM_INPUT: u32 = 0x00FF
+pub const WM_KEYDOWN: u32 = 0x0100
+pub const WM_KEYUP: u32 = 0x0101
+pub const WM_CHAR: u32 = 0x0102
+pub const WM_DEADCHAR: u32 = 0x0103
+pub const WM_SYSKEYDOWN: u32 = 0x0104
+pub const WM_SYSKEYUP: u32 = 0x0105
+pub const WM_SYSCHAR: u32 = 0x0106
+pub const WM_SYSDEADCHAR: u32 = 0x0107
 pub const WM_USER: u32 = 0x0400
 pub const WM_APP: u32 = 0x8000
 
@@ -529,49 +538,11 @@ priv fn system_parameters_info_impl(
 // Exported Win32 `user32.dll` operations
 // ---------------------------------------------------------------------------
 
-/// Win32 `RegisterClassW(lpWndClass)`.
-///
-/// Reads a 72-byte Win64 `WNDCLASSW` unaligned from `wnd_class_va`, validates
-/// non-negative extra byte counts and a non-empty class name (`<= 256` UTF-16
-/// code units, rejecting low-page integer atoms `<= 0xFFFF`), enforces
-/// case-insensitive ASCII uniqueness (`ERROR_CLASS_ALREADY_EXISTS = 1410`),
-/// and returns a unique `u16` atom `>= 0xC000` (or `0` on failure).
-pub fn register_class_w(
+priv fn register_class_with_name(
     mut state: User32State,
-    wnd_class_va: u64,
+    cls: WndClassW,
+    move name: str,
 ) -> u16 needs { port_guest_mem.GuestMemSys } {
-    if !checked_va_span(wnd_class_va, WNDCLASSW_SIZE) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u16
-    }
-    let raw: [u8; 72] = [0u8; 72]
-    if !guest_read_exact(wnd_class_va, mut raw) {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u16
-    }
-    let cls = match (try WndClassW.read_le(raw, 0)) {
-        .Ok(c) => move c
-        .Err(_) => {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return 0u16
-        }
-    }
-    if cls.cb_cls_extra < 0 || cls.cb_wnd_extra < 0 || cls.lpsz_class_name <= 0xFFFF {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u16
-    }
-    let name = try {
-        win32_rt_base.read_wstr_u16(cls.lpsz_class_name, MAX_CLASS_NAME_LEN + 1)?
-    } catch {
-        win32_rt_base.StringError.Unterminated => {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return 0u16
-        }
-        e => {
-            set_last_error(e.win32_code())
-            return 0u16
-        }
-    }
     if name.is_empty() {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u16
@@ -602,6 +573,79 @@ pub fn register_class_w(
     state.atoms_by_lower_name.insert(move lower_name, atom)
     state.classes_by_atom.insert(atom, move record)
     atom
+}
+
+priv fn register_class_impl(
+    mut state: User32State,
+    wnd_class_va: u64,
+    wide: bool,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(wnd_class_va, WNDCLASSW_SIZE) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let raw: [u8; 72] = [0u8; 72]
+    if !guest_read_exact(wnd_class_va, mut raw) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let cls = match (try WndClassW.read_le(raw, 0)) {
+        .Ok(c) => move c
+        .Err(_) => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u16
+        }
+    }
+    if cls.cb_cls_extra < 0 || cls.cb_wnd_extra < 0 || cls.lpsz_class_name <= 0xFFFF {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u16
+    }
+    let name = if wide {
+        try {
+            win32_rt_base.read_wstr_u16(cls.lpsz_class_name, MAX_CLASS_NAME_LEN + 1)?
+        } catch {
+            win32_rt_base.StringError.Unterminated => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u16
+            }
+            e => {
+                set_last_error(e.win32_code())
+                return 0u16
+            }
+        }
+    } else {
+        match read_cp1252_guest(cls.lpsz_class_name, MAX_CLASS_NAME_LEN + 1) {
+            .Some(s) => move s
+            .None => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u16
+            }
+        }
+    }
+    register_class_with_name(mut state, cls, move name)
+}
+
+/// Win32 `RegisterClassW(lpWndClass)`.
+///
+/// Reads a 72-byte Win64 `WNDCLASSW` unaligned from `wnd_class_va`, validates
+/// non-negative extra byte counts and a non-empty class name (`<= 256` UTF-16
+/// code units, rejecting low-page integer atoms `<= 0xFFFF`), enforces
+/// case-insensitive ASCII uniqueness (`ERROR_CLASS_ALREADY_EXISTS = 1410`),
+/// and returns a unique `u16` atom `>= 0xC000` (or `0` on failure).
+pub fn register_class_w(
+    mut state: User32State,
+    wnd_class_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    register_class_impl(mut state, wnd_class_va, true)
+}
+
+/// Win32 `RegisterClassA(lpWndClass)` — decodes CP-1252 `lpszClassName` and
+/// shares the `RegisterClassW` class registry.
+pub fn register_class_a(
+    mut state: User32State,
+    wnd_class_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    register_class_impl(mut state, wnd_class_va, false)
 }
 
 /// Win32 `UnregisterClassW(lpClassName, hInstance)`.
@@ -643,13 +687,45 @@ pub fn unregister_class_w(
     WIN32_TRUE
 }
 
-/// Explicit-`tid` implementation of Win32 `CreateWindowExW`.
-pub fn create_window_ex_w_for_tid(
+priv fn resolve_class_atom_a(
+    state: User32State,
+    name_or_atom: u64,
+) -> ClassLookup needs { port_guest_mem.GuestMemSys } {
+    if name_or_atom == 0 {
+        return .Invalid(ERROR_INVALID_PARAMETER)
+    }
+    if name_or_atom <= 0xFFFF {
+        let atom = low_u16(name_or_atom)
+        if state.classes_by_atom.contains(atom) {
+            return .Found(atom)
+        }
+        return .NotFound
+    }
+    let .Some(name) = read_cp1252_guest(name_or_atom, MAX_CLASS_NAME_LEN + 1) else {
+        return .NotFound
+    }
+    if name.is_empty() {
+        return .NotFound
+    }
+    let key = ascii_lower(name)
+    match state.atoms_by_lower_name.get_cloned_str(key) {
+        .Some(atom) => .Found(atom)
+        .None => .NotFound
+    }
+}
+
+priv fn create_window_ex_resolved(
     mut state: User32State,
     owner_tid: u64,
     args: CreateWindowExArgs,
+    wide: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let atom = match resolve_class_atom(state, args.class_name) {
+    let lookup = if wide {
+        resolve_class_atom(state, args.class_name)
+    } else {
+        resolve_class_atom_a(state, args.class_name)
+    }
+    let atom = match lookup {
         .Found(a) => a
         .NotFound => {
             set_last_error(ERROR_CANNOT_FIND_WND_CLASS)
@@ -690,7 +766,7 @@ pub fn create_window_ex_w_for_tid(
     } else if args.window_name <= 0xFFFF {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
-    } else {
+    } else if wide {
         try {
             win32_rt_base.read_wstr_u16_lossy(args.window_name, MAX_WINDOW_TITLE_LEN + 1)?
         } catch {
@@ -700,6 +776,14 @@ pub fn create_window_ex_w_for_tid(
             }
             e => {
                 set_last_error(e.win32_code())
+                return 0
+            }
+        }
+    } else {
+        match read_cp1252_guest(args.window_name, MAX_WINDOW_TITLE_LEN + 1) {
+            .Some(s) => move s
+            .None => {
+                set_last_error(ERROR_INVALID_PARAMETER)
                 return 0
             }
         }
@@ -738,6 +822,32 @@ pub fn create_window_ex_w_for_tid(
     }
     adjust_class_window_count(mut state, atom, true)
     hwnd
+}
+
+/// Explicit-`tid` implementation of Win32 `CreateWindowExW`.
+pub fn create_window_ex_w_for_tid(
+    mut state: User32State,
+    owner_tid: u64,
+    args: CreateWindowExArgs,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_window_ex_resolved(mut state, owner_tid, args, true)
+}
+
+/// Explicit-`tid` implementation of Win32 `CreateWindowExA` (CP-1252 -> UTF-8).
+pub fn create_window_ex_a_for_tid(
+    mut state: User32State,
+    owner_tid: u64,
+    args: CreateWindowExArgs,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_window_ex_resolved(mut state, owner_tid, args, false)
+}
+
+/// Win32 `CreateWindowExA(...)` owned by the calling thread (`current_tid()`).
+pub fn create_window_ex_a(
+    mut state: User32State,
+    args: CreateWindowExArgs,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_window_ex_resolved(mut state, current_tid(), args, false)
 }
 
 /// Win32 `CreateWindowExW(...)` owned by the calling thread (`current_tid()`).
@@ -998,6 +1108,63 @@ pub fn dispatch_message_w(
         return 0
     }
     GuestWndProc.call(wndproc_va, msg.hwnd, msg.message, msg.wparam, msg.lparam)
+}
+
+priv fn is_char_message(msg: u32) -> bool {
+    msg == WM_CHAR || msg == WM_SYSCHAR || msg == WM_DEADCHAR || msg == WM_SYSDEADCHAR
+}
+
+/// Win32 `PostMessageA(hWnd, Msg, wParam, lParam)` — widens character messages
+/// from CP-1252 to UTF-16 code units and delegates to `post_message_w`.
+pub fn post_message_a(
+    mut state: User32State,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let wp = if is_char_message(message) {
+        cp1252_byte_to_unicode((wparam & 0xFFu64).to_u8()).to_u64()
+    } else {
+        wparam
+    }
+    post_message_w(mut state, hwnd, message, wp, lparam)
+}
+
+/// Win32 `PeekMessageA(...)` — delegates to `peek_message_w` and narrows
+/// character messages (`WM_CHAR`/`WM_SYSCHAR`/`WM_DEADCHAR`/`WM_SYSDEADCHAR`)
+/// from UTF-16 code units to CP-1252 bytes.
+pub fn peek_message_a(
+    mut state: User32State,
+    out_msg_va: u64,
+    hwnd: u64,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let got = peek_message_w(mut state, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
+    if got != 0i32 {
+        let mid = guest_read_u32(out_msg_va + MSG_OFF_MESSAGE) ?? 0u32
+        if is_char_message(mid) {
+            let wp = guest_read_u64(out_msg_va + MSG_OFF_WPARAM) ?? 0u64
+            let ansi = unicode_to_cp1252_byte((wp & 0xFFFFu64).to_u32()).to_u64()
+            let _ = guest_write_u64(out_msg_va + MSG_OFF_WPARAM, ansi)
+        }
+    }
+    got
+}
+
+/// Win32 `DispatchMessageA(lpMsg)` — delegates to `dispatch_message_w`.
+pub fn dispatch_message_a(
+    state: User32State,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    dispatch_message_w(state, msg_va)
+}
+
+/// Win32 `DefWindowProcA(hWnd, Msg, wParam, lParam)` — delegates to `def_window_proc_w`.
+pub fn def_window_proc_a(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 {
+    def_window_proc_w(hwnd, message, wparam, lparam)
 }
 
 /// Win32 `DefWindowProcW(hWnd, Msg, wParam, lParam)`.

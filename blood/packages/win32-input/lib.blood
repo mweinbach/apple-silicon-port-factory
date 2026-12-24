@@ -105,6 +105,105 @@ pub fn sync_xinput_backend(mut state: XInputState) needs { InputBackend } {
     }
 }
 
+/// `InputBackend` layer backed by Apple `GameController` and `CoreHaptics`.
+/// Set `hide_sony_hid` to `true` to hide DualSense/DS4 controllers exposed via
+/// `IOHIDManager` so games do not double-read them through XInput and HID.
+pub layer MacosInputBackend(hide_sony_hid: bool): InputBackend needs { InputMacosFfi } {
+    fn poll_xinput_slot(user_index: u32) -> Option<XInputGamepad> {
+        let .Some(snap) = poll_native_gamepad(user_index) else { return .None }
+        if hide_sony_hid && snap.is_sony_hid {
+            return .None
+        }
+        .Some(snap.gamepad)
+    }
+
+    fn apply_xinput_vibration(user_index: u32, vibration: XInputVibration) {
+        let _ = apply_native_rumble(user_index, vibration.left, vibration.right)
+    }
+}
+
+/// Synchronize all 4 XInput slots from `GameController` and push effective
+/// rumble speeds to `CoreHaptics` (also updating battery metadata).
+pub fn sync_macos_gamepads_with_options(
+    mut state: XInputState,
+    hide_sony_hid: bool,
+) needs { InputMacosFfi } {
+    provide { MacosInputBackend(hide_sony_hid) } {
+        sync_xinput_backend(mut state)
+    }
+    for i in 0..XUSER_MAX_COUNT {
+        if state.is_connected(i) {
+            if poll_native_gamepad(i) is .Some(snap) {
+                let _ = state.set_battery(
+                    i,
+                    BATTERY_DEVTYPE_GAMEPAD,
+                    snap.battery.battery_type,
+                    snap.battery.battery_level,
+                )
+            }
+        }
+    }
+}
+
+/// Synchronize all 4 XInput slots from `GameController` (defaulting to
+/// `hide_sony_hid = false`). Leaves `InputState.new()` strictly offline/pure.
+pub fn sync_macos_gamepads(mut state: XInputState) needs { InputMacosFfi } {
+    sync_macos_gamepads_with_options(mut state, false)
+}
+
+/// Synchronize live macOS `IOHIDManager` devices into `state`, registering new
+/// devices with their real `kIOHIDReportDescriptorKey` descriptor (falling back
+/// to a minimal synthetic descriptor if unavailable), pulling latest input
+/// reports, forwarding queued output/feature reports, and pruning disconnected
+/// native tags. Returns the enumerated live devices for forwarding into
+/// `win32_setupapi` and `win32_dinput`.
+pub fn sync_macos_hid_devices(mut state: HidState) -> Vec<NativeHidDevice> needs { InputMacosFfi } {
+    let devices = enumerate_native_hid_devices()
+    let live_ids: Set<u64> = Set.new()
+    for dev in devices.view_of() {
+        let ext_tag = native_hid_external_tag(dev.device_id)
+        let _ = live_ids.insert(ext_tag)
+        if !state.has_device(ext_tag) {
+            let info = HidDeviceInfo.new(
+                dev.vendor_id,
+                dev.product_id,
+                dev.version_number,
+                dev.manufacturer,
+                dev.product,
+                dev.serial,
+            )
+            let registered = if native_hid_report_descriptor(dev.index) is .Some(raw_desc) {
+                let info_try = HidDeviceInfo.new(
+                    dev.vendor_id,
+                    dev.product_id,
+                    dev.version_number,
+                    dev.manufacturer,
+                    dev.product,
+                    dev.serial,
+                )
+                (try state.register_device_with_tag(ext_tag, move info_try, raw_desc.view_of())).is_ok()
+            } else {
+                false
+            }
+            if !registered {
+                let fallback = build_fallback_hid_descriptor(dev)
+                let _ = (try state.register_device_with_tag(ext_tag, move info, fallback.view_of())).is_ok()
+            }
+        }
+        if native_hid_read_input_report(dev.index, 0u8) is .Some(rep) {
+            let _ = (try state.push_input_report(ext_tag, rep.view_of())).is_ok()
+        }
+        while state.pop_output_report(ext_tag) is .Some(out_rep) {
+            let _ = native_hid_write_output_report(dev.index, out_rep.view_of())
+        }
+        while state.pop_written_feature_report(ext_tag) is .Some(feat_rep) {
+            let _ = native_hid_set_feature_report(dev.index, feat_rep.view_of())
+        }
+    }
+    state.prune_external_tags(NATIVE_HID_EXT_TAG_MASK, NATIVE_HID_EXT_TAG_PREFIX, live_ids)
+    devices
+}
+
 // ---------------------------------------------------------------------------
 // Scalar, TLS LastError, and ASCII helpers
 // ---------------------------------------------------------------------------

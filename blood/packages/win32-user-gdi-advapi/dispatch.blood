@@ -465,6 +465,11 @@ pub fn dispatch_by_id(
         return dispatch_boot_export(mut state, entry.symbol, args)
     }
     if entry.dll == DLL_USER32 {
+        if id == EXPORT_GET_SYSTEM_METRICS {
+            if monitor_system_metric(state, low_u32(args.rcx).cast_signed()) is .Some(v) {
+                return .Some(v)
+            }
+        }
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
     if entry.dll == DLL_GDI32 {
@@ -473,6 +478,17 @@ pub fn dispatch_by_id(
     if entry.dll == DLL_ADVAPI32 {
         return dispatch_advapi32(mut state.advapi32, entry.symbol, args)
     }
+    .None
+}
+
+priv fn monitor_system_metric(state: UserGdiAdvapiState, idx: i32) -> Option<u64> {
+    if state.ext.monitors.is_empty() { return .None }
+    let vr = virtual_screen_rect(state)
+    if idx == 76i32 { return .Some(i32_to_rax(vr.left)) }
+    if idx == 77i32 { return .Some(i32_to_rax(vr.top)) }
+    if idx == 78i32 { return .Some(i32_to_rax(vr.right - vr.left)) }
+    if idx == 79i32 { return .Some(i32_to_rax(vr.bottom - vr.top)) }
+    if idx == 80i32 { return .Some(state.ext.monitors.len()) }
     .None
 }
 
@@ -486,6 +502,11 @@ pub fn dispatch_export(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc } {
     let norm = ascii_lower(dll)
     if norm == "user32" || norm == DLL_USER32 {
+        if symbol == "GetSystemMetrics" {
+            if monitor_system_metric(state, low_u32(args.rcx).cast_signed()) is .Some(v) {
+                return .Some(v)
+            }
+        }
         if dispatch_user32(mut state.user32, state.display, symbol, args) is .Some(v) { return .Some(v) }
         return dispatch_boot_export_for_dll(mut state, DLL_USER32, symbol, args)
     }

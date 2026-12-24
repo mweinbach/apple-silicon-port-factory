@@ -303,6 +303,31 @@ pub fn HidState.unregister_device(mut state: HidState, handle: u64) -> bool {
     res.is_ok()
 }
 
+/// Return `true` iff `handle` resolves to a currently registered HID device.
+pub fn HidState.has_device(state: HidState, handle: u64) -> bool {
+    let .Some(raw) = resolve_device_raw(state, handle) else { return false }
+    state.devices.is_live(raw)
+}
+
+/// Remove any externally-tagged native HID devices matching `prefix_mask`/`prefix_val`
+/// that are absent from `live_ids`.
+pub fn HidState.prune_external_tags(
+    mut state: HidState,
+    prefix_mask: u64,
+    prefix_val: u64,
+    live_ids: Set<u64>,
+) {
+    let stale: Vec<u64> = Vec.new()
+    for k in state.external_tags.keys_view() {
+        if (k & prefix_mask) == prefix_val && !live_ids.contains(k) {
+            stale.push(k)
+        }
+    }
+    for k in stale {
+        let _ = state.unregister_device(k)
+    }
+}
+
 /// Return the number of currently registered virtual HID devices.
 pub fn HidState.device_count(state: HidState) -> u64 {
     state.devices.object_count()

@@ -459,3 +459,88 @@ test "window flags and raw event decoding edge cases" {
         kind: .DpiChanged { dpi: 144, scale_num: 3, scale_den: 2 }
     })
 }
+
+test "event_raw_mouse_delta extracts relative deltas without changing event_to_win32" {
+    let raw_ev = make_ev(10, .MouseRawDelta { dx: -17, dy: 42 })
+    assert event_raw_mouse_delta(raw_ev) == .Some((-17, 42))
+    assert event_to_win32(raw_ev) is .None
+
+    let move_ev = make_ev(11, .MouseMove { x: 100, y: 200, flags: 0 })
+    assert event_raw_mouse_delta(move_ev) is .None
+    assert event_to_win32(move_ev) is .Some(_)
+
+    let zero_ev = make_ev(12, .MouseRawDelta { dx: 0, dy: 0 })
+    assert event_raw_mouse_delta(zero_ev) == .Some((0, 0))
+}
+
+test "MonitorInfo.from_raw decodes valid UTF-8 and falls back cleanly on bad bytes" {
+    let raw = WinMonitorInfo.zero()
+    raw.frame_x = -1920
+    raw.frame_y = 0
+    raw.frame_w = 1920
+    raw.frame_h = 1080
+    raw.work_x = -1920
+    raw.work_y = 25
+    raw.work_w = 1920
+    raw.work_h = 1005
+    raw.scale_num = 2
+    raw.scale_den = 1
+    raw.dpi = 192
+    raw.is_primary = 1
+    raw.name_utf8[0] = 0x44u8 // 'D'
+    raw.name_utf8[1] = 0x69u8 // 'i'
+    raw.name_utf8[2] = 0x73u8 // 's'
+    raw.name_utf8[3] = 0x70u8 // 'p'
+    raw.name_len = 4
+    let info = MonitorInfo.from_raw(raw)
+    assert info.frame_x == -1920 && info.frame_y == 0
+    assert info.frame_w == 1920 && info.frame_h == 1080
+    assert info.work_y == 25 && info.work_h == 1005
+    assert info.scale_num == 2 && info.scale_den == 1 && info.dpi == 192
+    assert info.is_primary
+    assert info.name == "Disp"
+
+    // Oversized name_len and invalid UTF-8 byte sequence are handled safely.
+    let bad = WinMonitorInfo.zero()
+    bad.name_utf8[0] = 0x41u8 // 'A'
+    bad.name_utf8[1] = 0xFFu8
+    bad.name_len = 999
+    let bad_info = MonitorInfo.from_raw(bad)
+    assert bad_info.name.len() == WIN_MONITOR_NAME_CAP - 1u64
+    assert bad_info.name.starts_with("A?")
+}
+
+test "cursor warp, cursor visibility, monitor query, and read-only clipboard checks" {
+    provide { WindowAppkitFfi } {
+        let null_w = Window.null()
+        let forged = Window.from_raw(0x5700_0001_0000_0000)
+        if has_gui_session() && is_main_thread() {
+            assert_werr(try null_w.warp_cursor(10, 20), .InvalidArgument)
+            assert_werr(try forged.warp_cursor(10, 20), .NotFound)
+            assert_ok(try set_cursor_visible(true))
+            let n = monitor_count()
+            assert_werr(try monitor_info(n + 10u32), .NotFound)
+            let mons = enumerate_monitors()
+            assert mons.len() == n.to_u64()
+            if n > 0u32 {
+                assert mons[0].frame_w > 0 && mons[0].frame_h > 0
+                assert mons[0].dpi > 0u32
+            }
+            // Read-only probe: never mutate the user's live pasteboard in tests.
+            let _has = clipboard_has_text()
+        } else if !is_main_thread() {
+            assert_werr(try null_w.warp_cursor(0, 0), .NotMainThread)
+            assert_werr(try warp_cursor_screen(0, 0), .NotMainThread)
+            assert_werr(try set_cursor_visible(true), .NotMainThread)
+            assert_werr(try monitor_info(0), .NotMainThread)
+            assert !clipboard_has_text()
+        } else {
+            assert_werr(try null_w.warp_cursor(0, 0), .NoGuiSession)
+            assert_werr(try warp_cursor_screen(0, 0), .NoGuiSession)
+            assert_werr(try set_cursor_visible(true), .NoGuiSession)
+            assert monitor_count() == 0u32
+            assert_werr(try monitor_info(0), .NoGuiSession)
+            assert !clipboard_has_text()
+        }
+    }
+}

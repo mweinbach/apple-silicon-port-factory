@@ -58,6 +58,7 @@ pub enum WindowError {
     TableFull
     ObjcException
     Overflow
+    BufferTooSmall
 }
 
 priv fn map_rc(rc: i32) -> WindowError {
@@ -70,6 +71,7 @@ priv fn map_rc(rc: i32) -> WindowError {
         WIN_ERR_OOM => .OutOfMemory
         WIN_ERR_FULL => .TableFull
         WIN_ERR_OBJC => .ObjcException
+        WIN_ERR_TOO_SMALL => .BufferTooSmall
         _ => .ObjcException
     }
 }
@@ -443,6 +445,26 @@ pub fn Window.set_cursor_lock(w: Window, locked: bool) needs { WindowAppkitFfi }
     check_rc(WindowAppkitFfi.set_cursor_lock(w.raw, flag))?
 }
 
+/// Warp the cursor to client-relative top-left coordinates `(x, y)` inside `w`.
+pub fn Window.warp_cursor(w: Window, x: i32, y: i32) needs { WindowAppkitFfi } fails { WindowError } {
+    if w.raw == 0 {
+        fail .InvalidArgument
+    }
+    check_rc(WindowAppkitFfi.warp_cursor(w.raw, x, y))?
+}
+
+/// Warp the cursor to global top-left screen coordinates `(x, y)` (main thread only).
+pub fn warp_cursor_screen(x: i32, y: i32) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.warp_cursor(0, x, y))?
+}
+
+/// Show (`true`) or hide (`false`) the cursor using a balanced flag coordinated
+/// with active per-window cursor locks (main thread only).
+pub fn set_cursor_visible(visible: bool) needs { WindowAppkitFfi } fails { WindowError } {
+    let flag: i32 = if visible { 1 } else { 0 }
+    check_rc(WindowAppkitFfi.set_cursor_visible(flag))?
+}
+
 /// Query the window's current metrics (thread-safe).
 pub fn Window.metrics(w: Window) -> WindowMetrics needs { WindowAppkitFfi } fails { WindowError } {
     let raw = WinMetrics.zero()
@@ -530,6 +552,149 @@ pub fn poll_events(max_events: u32) -> PollResult needs { WindowAppkitFfi } fail
 /// Push a synthetic raw event directly into the native ring buffer (thread-safe).
 pub fn push_synthetic_event(ev: WinEvent) needs { WindowAppkitFfi } fails { WindowError } {
     check_rc(WindowAppkitFfi.push_synthetic_event(ev))?
+}
+
+/// Read UTF-8 text from the host clipboard, returning `.None` when no text is
+/// present (main thread only, requires a GUI session).
+pub fn clipboard_get_utf8() -> Option<str> needs { WindowAppkitFfi } fails { WindowError } {
+    let probe: [u8; 1] = [0u8; 1]
+    let needed: u32 = 0
+    let rc0 = WindowAppkitFfi.clipboard_get_utf8(mut probe, 0, mut needed)
+    if rc0 == WIN_ERR_NOT_FOUND {
+        return .None
+    }
+    if rc0 == WIN_OK && needed == 0 {
+        return .Some("")
+    }
+    if rc0 != WIN_ERR_TOO_SMALL && rc0 != WIN_OK {
+        fail map_rc(rc0)
+    }
+    let cap = needed
+    let buf: Vec<u8> = Vec.with_capacity(cap.to_u64())
+    for _ in 0u32..cap {
+        buf.push(0u8)
+    }
+    let got: u32 = 0
+    let rc1 = WindowAppkitFfi.clipboard_get_utf8(mut buf, cap, mut got)
+    if rc1 == WIN_ERR_NOT_FOUND {
+        return .None
+    }
+    check_rc(rc1)?
+    let take = if got < cap { got } else { cap }
+    let text = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..take.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidArgument
+    }
+    .Some(text)
+}
+
+/// Replace the host clipboard contents with UTF-8 `text` (main thread only).
+pub fn clipboard_set_utf8(text: str) needs { WindowAppkitFfi } fails { WindowError } {
+    if text.len() > WIN_MAX_CLIPBOARD_LEN.to_u64() {
+        fail .InvalidArgument
+    }
+    if text.is_empty() {
+        let empty: [u8; 1] = [0u8; 1]
+        check_rc(WindowAppkitFfi.clipboard_set_utf8(empty, 0))?
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    check_rc(WindowAppkitFfi.clipboard_set_utf8(bytes, bytes.len().to_u32()))?
+}
+
+/// Clear the host clipboard (main thread only).
+pub fn clipboard_clear() needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.clipboard_clear())?
+}
+
+/// Return `true` when the host clipboard currently contains UTF-8 text.
+pub fn clipboard_has_text() -> bool needs { WindowAppkitFfi } {
+    WindowAppkitFfi.clipboard_has_text() != 0
+}
+
+/// Decoded monitor descriptor in top-left-origin Win32 virtual screen coordinates.
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub frame_x: i32
+    pub frame_y: i32
+    pub frame_w: i32
+    pub frame_h: i32
+    pub work_x: i32
+    pub work_y: i32
+    pub work_w: i32
+    pub work_h: i32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub is_primary: bool
+    pub name: str
+}
+
+/// Convert a raw `WinMonitorInfo` into a typed `MonitorInfo`.
+pub fn MonitorInfo.from_raw(raw: WinMonitorInfo) -> MonitorInfo {
+    let n = if raw.name_len.to_u64() < WIN_MONITOR_NAME_CAP {
+        raw.name_len.to_u64()
+    } else {
+        WIN_MONITOR_NAME_CAP - 1u64
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        bytes.push_byte(raw.name_utf8[i])
+    }
+    let name = match (try std.bytes.Bytes.into_str(move bytes)) {
+        .Ok(s) => s
+        .Err(_) => {
+            let fb = std.bytes.Bytes.with_capacity(n)
+            for i in 0u64..n {
+                let b = raw.name_utf8[i]
+                fb.push_byte(if b < 0x80u8 { b } else { 0x3Fu8 })
+            }
+            match (try std.bytes.Bytes.into_str(move fb)) {
+                .Ok(s) => s
+                .Err(_) => "?"
+            }
+        }
+    }
+    MonitorInfo {
+        frame_x: raw.frame_x
+        frame_y: raw.frame_y
+        frame_w: raw.frame_w
+        frame_h: raw.frame_h
+        work_x: raw.work_x
+        work_y: raw.work_y
+        work_w: raw.work_w
+        work_h: raw.work_h
+        scale_num: raw.scale_num
+        scale_den: raw.scale_den
+        dpi: raw.dpi
+        is_primary: raw.is_primary != 0
+        name
+    }
+}
+
+/// Return the number of active displays reported by `NSScreen.screens` (0 when headless/off-main-thread).
+pub fn monitor_count() -> u32 needs { WindowAppkitFfi } {
+    WindowAppkitFfi.monitor_count()
+}
+
+/// Query display `idx` in top-left-origin Win32 coordinates (main thread only).
+pub fn monitor_info(idx: u32) -> MonitorInfo needs { WindowAppkitFfi } fails { WindowError } {
+    let raw = WinMonitorInfo.zero()
+    check_rc(WindowAppkitFfi.monitor_info(idx, mut raw))?
+    MonitorInfo.from_raw(raw)
+}
+
+/// Enumerate all active displays reported by `NSScreen.screens`.
+pub fn enumerate_monitors() -> Vec<MonitorInfo> needs { WindowAppkitFfi } {
+    let count = monitor_count()
+    let out: Vec<MonitorInfo> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        if (try monitor_info(i)) is .Ok(info) {
+            out.push(move info)
+        }
+    }
+    out
 }
 
 /// Owns the set of open window handles and provides deterministic `.close_all()`.
@@ -785,6 +950,16 @@ pub struct Win32Message {
 
 priv fn pack_u16_pair(lo: u32, hi: u32) -> u64 {
     ((hi & 0xFFFF).to_u64() << 16) | (lo & 0xFFFF).to_u64()
+}
+
+/// Extract a relative raw mouse delta `(dx, dy)` from `ev`, returning `.None`
+/// for all other event kinds. Pairs with `event_to_win32` (which returns `.None`
+/// for `MouseRawDelta` so callers can route deltas to `WM_INPUT`).
+pub fn event_raw_mouse_delta(ev: WindowEvent) -> Option<(i32, i32)> {
+    match ev.kind {
+        .MouseRawDelta { dx, dy } => .Some((dx, dy))
+        _ => .None
+    }
 }
 
 /// Translate a `WindowEvent` into a Win32 `(msg, wparam, lparam)` tuple.

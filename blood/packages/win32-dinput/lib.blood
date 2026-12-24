@@ -1092,6 +1092,190 @@ pub fn DInputState.set_mouse_button(mut state: DInputState, button: u8, pressed:
     }
 }
 
+/// Update a single DirectInput key (`dik` `0..256`), forwarding to `DInputState.set_key`.
+pub fn DInputState.push_key_state(mut state: DInputState, dik: u8, pressed: bool) {
+    state.set_key(dik, pressed)
+}
+
+/// Apply a 256-byte DirectInput key-state snapshot (high bit `0x80` = pressed),
+/// emitting buffered transition events only for keys whose state changed.
+pub fn DInputState.push_keyboard_snapshot(mut state: DInputState, keys: [u8]) {
+    let n = if keys.len() < KEYBOARD_KEY_COUNT { keys.len() } else { KEYBOARD_KEY_COUNT }
+    for i in 0u64..n {
+        state.set_key(i.to_u8(), (keys[i] & 0x80u8) != 0u8)
+    }
+}
+
+/// Update all 8 virtual mouse buttons from an 8-bit bitmask (bit `i` = button `i`),
+/// emitting buffered transition events only for buttons whose state changed.
+pub fn DInputState.push_mouse_buttons(mut state: DInputState, button_mask: u8) {
+    for i in 0u8..8u8 {
+        let pressed = ((button_mask >> i) & 1u8) != 0u8
+        state.set_mouse_button(i, pressed)
+    }
+}
+
+/// Free-function helper forwarding to `DInputState.push_key_state`.
+pub fn push_key_state(mut state: DInputState, dik: u8, pressed: bool) {
+    state.set_key(dik, pressed)
+}
+
+/// Free-function helper forwarding to `DInputState.push_mouse_delta`.
+pub fn push_mouse_delta(mut state: DInputState, dx: i32, dy: i32, dz: i32) {
+    state.push_mouse_delta(dx, dy, dz)
+}
+
+/// Free-function helper forwarding to `DInputState.push_mouse_buttons`.
+pub fn push_mouse_buttons(mut state: DInputState, button_mask: u8) {
+    state.push_mouse_buttons(button_mask)
+}
+
+/// Live gamepad slot snapshot (XInput-compatible button mask & axes) passed to
+/// `DInputState.sync_gamepad_slot`.
+@derive(Eq, Show)
+pub struct GamepadSlotSnapshot {
+    pub connected: bool
+    pub vid: u16
+    pub pid: u16
+    pub name: str
+    pub buttons: u16
+    pub left_trigger: u8
+    pub right_trigger: u8
+    pub thumb_lx: i16
+    pub thumb_ly: i16
+    pub thumb_rx: i16
+    pub thumb_ry: i16
+}
+
+/// Minimal HID device descriptor forwarded from `win32_input` to
+/// `DInputState.sync_hid_devices`.
+@derive(Eq, Show)
+pub struct HidDeviceSnapshot {
+    pub vid: u16
+    pub pid: u16
+    pub usage_page: u16
+    pub usage: u16
+    pub name: str
+}
+
+priv fn signed_axis_to_dinput(v: i16, invert: bool) -> i32 {
+    let raw = v.to_i32()
+    let centered = if invert { 32767i32 - raw } else { 32768i32 + raw }
+    if centered < JOY_AXIS_RAW_MIN {
+        JOY_AXIS_RAW_MIN
+    } else if centered > JOY_AXIS_RAW_MAX {
+        JOY_AXIS_RAW_MAX
+    } else {
+        centered
+    }
+}
+
+priv fn dpad_bits_to_pov(buttons: u16) -> u32 {
+    let up = (buttons & 0x0001u16) != 0u16
+    let down = (buttons & 0x0002u16) != 0u16
+    let left = (buttons & 0x0004u16) != 0u16
+    let right = (buttons & 0x0008u16) != 0u16
+    if up && right && !down && !left { return 4_500u32 }
+    if up && left && !down && !right { return 31_500u32 }
+    if down && right && !up && !left { return 13_500u32 }
+    if down && left && !up && !right { return 22_500u32 }
+    if up && !down { return 0u32 }
+    if right && !left { return 9_000u32 }
+    if down && !up { return 18_000u32 }
+    if left && !right { return 27_000u32 }
+    POV_CENTERED
+}
+
+/// Synchronize virtual joystick `slot` (`0..16`) from a live XInput-shaped
+/// `GamepadSlotSnapshot`. Connects only when disconnected or when `(vid, pid, name)`
+/// changes (avoiding spurious `DIERR_INPUTLOST` transitions), maps sticks/triggers/
+/// D-pad/buttons, and disconnects when `!snap.connected`.
+pub fn DInputState.sync_gamepad_slot(
+    mut state: DInputState,
+    slot: u32,
+    snap: GamepadSlotSnapshot,
+) -> bool {
+    if slot >= MAX_JOYSTICKS {
+        return false
+    }
+    let s = slot.to_u64()
+    if !snap.connected {
+        return state.disconnect_joystick(slot)
+    }
+    let need_connect = !state.joysticks[s].connected
+        || state.joysticks[s].vid != snap.vid
+        || state.joysticks[s].pid != snap.pid
+        || state.joysticks[s].name != snap.name
+    if need_connect {
+        let _ = state.connect_joystick(slot, snap.vid, snap.pid, snap.name)
+    }
+    let input = JoystickInput.neutral()
+    input.axes[0] = signed_axis_to_dinput(snap.thumb_lx, false)
+    input.axes[1] = signed_axis_to_dinput(snap.thumb_ly, true)
+    let z = 32767i32 + (snap.left_trigger.to_i32() - snap.right_trigger.to_i32()) * 128i32
+    input.axes[2] = if z < 0i32 { 0i32 } else if z > 65535i32 { 65535i32 } else { z }
+    input.axes[3] = signed_axis_to_dinput(snap.thumb_rx, false)
+    input.axes[4] = signed_axis_to_dinput(snap.thumb_ry, true)
+    input.axes[5] = JOY_AXIS_RAW_CENTER
+    input.axes[6] = snap.left_trigger.to_i32() * 257i32
+    input.axes[7] = snap.right_trigger.to_i32() * 257i32
+    input.povs[0] = dpad_bits_to_pov(snap.buttons)
+    input.set_button(0, (snap.buttons & 0x1000u16) != 0u16)  // A
+    input.set_button(1, (snap.buttons & 0x2000u16) != 0u16)  // B
+    input.set_button(2, (snap.buttons & 0x4000u16) != 0u16)  // X
+    input.set_button(3, (snap.buttons & 0x8000u16) != 0u16)  // Y
+    input.set_button(4, (snap.buttons & 0x0100u16) != 0u16)  // LB
+    input.set_button(5, (snap.buttons & 0x0200u16) != 0u16)  // RB
+    input.set_button(6, (snap.buttons & 0x0020u16) != 0u16)  // Back
+    input.set_button(7, (snap.buttons & 0x0010u16) != 0u16)  // Start
+    input.set_button(8, (snap.buttons & 0x0040u16) != 0u16)  // LS
+    input.set_button(9, (snap.buttons & 0x0080u16) != 0u16)  // RS
+    input.set_button(10, (snap.buttons & 0x0400u16) != 0u16) // Guide
+    state.update_joystick(slot, input)
+}
+
+/// Synchronize connected virtual joystick slots from a list of live HID devices
+/// (filtering to Generic Desktop Joystick `0x04`, Gamepad `0x05`, and Multi-axis
+/// `0x08`). Leaves matching slots intact and disconnects trailing slots.
+pub fn DInputState.sync_hid_devices(mut state: DInputState, devices: [HidDeviceSnapshot]) -> u32 {
+    let slot: u32 = 0u32
+    for dev in devices {
+        if slot >= MAX_JOYSTICKS {
+            break
+        }
+        let is_ctrl = dev.usage_page == 0x0001u16
+            && (dev.usage == 0x0004u16 || dev.usage == 0x0005u16 || dev.usage == 0x0008u16)
+        if !is_ctrl {
+            continue
+        }
+        let s = slot.to_u64()
+        let need_connect = !state.joysticks[s].connected
+            || state.joysticks[s].vid != dev.vid
+            || state.joysticks[s].pid != dev.pid
+            || state.joysticks[s].name != dev.name
+        if need_connect {
+            let _ = state.connect_joystick(slot, dev.vid, dev.pid, dev.name)
+        }
+        slot += 1u32
+    }
+    let tail = slot
+    while tail < MAX_JOYSTICKS {
+        let _ = state.disconnect_joystick(tail)
+        tail += 1u32
+    }
+    slot
+}
+
+/// Free-function helper forwarding to `DInputState.sync_gamepad_slot`.
+pub fn sync_gamepad_slot(mut state: DInputState, slot: u32, snap: GamepadSlotSnapshot) -> bool {
+    state.sync_gamepad_slot(slot, snap)
+}
+
+/// Free-function helper forwarding to `DInputState.sync_hid_devices`.
+pub fn sync_hid_devices(mut state: DInputState, devices: [HidDeviceSnapshot]) -> u32 {
+    state.sync_hid_devices(devices)
+}
+
 /// Connect (or replace) a virtual joystick in `slot` (`0..16`). Returns its
 /// deterministic `guidInstance`, or `.None` if `slot >= MAX_JOYSTICKS`.
 pub fn DInputState.connect_joystick(

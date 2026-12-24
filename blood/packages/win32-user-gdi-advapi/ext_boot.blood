@@ -10,9 +10,9 @@
 namespace win32_user_gdi_advapi
 
 pub const BOOT_EXPORT_BASE: u32 = 28
-pub const BOOT_EXPORT_COUNT: u64 = 137
-pub const BOOT_USER32_COUNT: u64 = 108
-pub const BOOT_GDI32_COUNT: u64 = 7
+pub const BOOT_EXPORT_COUNT: u64 = 174
+pub const BOOT_USER32_COUNT: u64 = 136
+pub const BOOT_GDI32_COUNT: u64 = 16
 pub const BOOT_ADVAPI32_COUNT: u64 = 22
 
 // Special pseudo-handles (low page-aligned space, top byte 0x00, no tag collision).
@@ -39,6 +39,12 @@ pub const EXPORT_WSPRINTF_A: u32 = 161
 pub const EXPORT_WSPRINTF_W: u32 = 162
 pub const EXPORT_WVSPRINTF_A: u32 = 163
 pub const EXPORT_WVSPRINTF_W: u32 = 164
+pub const EXPORT_REGISTER_CLASS_A: u32 = 165
+pub const EXPORT_REGISTER_CLASS_EX_A: u32 = 166
+pub const EXPORT_CREATE_WINDOW_EX_A: u32 = 167
+pub const EXPORT_PEEK_MESSAGE_A: u32 = 168
+pub const EXPORT_DISPATCH_MESSAGE_A: u32 = 169
+pub const EXPORT_DEF_WINDOW_PROC_A: u32 = 170
 
 priv const SW_HIDE: u32 = 0u32
 priv const SW_SHOWMINIMIZED: u32 = 2u32
@@ -209,6 +215,45 @@ priv fn boot_export_spec(idx: u64) -> Option<(str, str)> {
         134u64 => .Some((DLL_USER32, "wsprintfW"))
         135u64 => .Some((DLL_USER32, "wvsprintfA"))
         136u64 => .Some((DLL_USER32, "wvsprintfW"))
+        // Additional user32.dll ANSI, keyboard, raw input, clip, monitor & clipboard (137..165 -> IDs 165..193)
+        137u64 => .Some((DLL_USER32, "RegisterClassA"))
+        138u64 => .Some((DLL_USER32, "RegisterClassExA"))
+        139u64 => .Some((DLL_USER32, "CreateWindowExA"))
+        140u64 => .Some((DLL_USER32, "PeekMessageA"))
+        141u64 => .Some((DLL_USER32, "DispatchMessageA"))
+        142u64 => .Some((DLL_USER32, "DefWindowProcA"))
+        143u64 => .Some((DLL_USER32, "SetWindowTextA"))
+        144u64 => .Some((DLL_USER32, "GetWindowTextA"))
+        145u64 => .Some((DLL_USER32, "GetWindowTextLengthA"))
+        146u64 => .Some((DLL_USER32, "GetAsyncKeyState"))
+        147u64 => .Some((DLL_USER32, "SetKeyboardState"))
+        148u64 => .Some((DLL_USER32, "MapVirtualKeyW"))
+        149u64 => .Some((DLL_USER32, "MapVirtualKeyExA"))
+        150u64 => .Some((DLL_USER32, "MapVirtualKeyExW"))
+        151u64 => .Some((DLL_USER32, "ToAscii"))
+        152u64 => .Some((DLL_USER32, "GetRegisteredRawInputDevices"))
+        153u64 => .Some((DLL_USER32, "DefRawInputProc"))
+        154u64 => .Some((DLL_USER32, "GetRawInputDeviceList"))
+        155u64 => .Some((DLL_USER32, "ClipCursor"))
+        156u64 => .Some((DLL_USER32, "GetClipCursor"))
+        157u64 => .Some((DLL_USER32, "MonitorFromPoint"))
+        158u64 => .Some((DLL_USER32, "OpenClipboard"))
+        159u64 => .Some((DLL_USER32, "EmptyClipboard"))
+        160u64 => .Some((DLL_USER32, "IsClipboardFormatAvailable"))
+        161u64 => .Some((DLL_USER32, "GetClipboardData"))
+        162u64 => .Some((DLL_USER32, "SetClipboardData"))
+        163u64 => .Some((DLL_USER32, "RegisterClipboardFormatA"))
+        164u64 => .Some((DLL_USER32, "RegisterClipboardFormatW"))
+        // Additional gdi32.dll object selection & blit exports (165..174 -> IDs 193..202)
+        165u64 => .Some((DLL_GDI32, "SelectObject"))
+        166u64 => .Some((DLL_GDI32, "BitBlt"))
+        167u64 => .Some((DLL_GDI32, "StretchDIBits"))
+        168u64 => .Some((DLL_GDI32, "SetDIBitsToDevice"))
+        169u64 => .Some((DLL_GDI32, "PatBlt"))
+        170u64 => .Some((DLL_GDI32, "CreateCompatibleBitmap"))
+        171u64 => .Some((DLL_GDI32, "GetObjectA"))
+        172u64 => .Some((DLL_GDI32, "GetObjectW"))
+        173u64 => .Some((DLL_GDI32, "GetCurrentObject"))
         _ => .None
     }
 }
@@ -236,6 +281,21 @@ pub struct UgaBootExt {
     pub registered_msgs: Map<str, u16>
     pub next_msg_atom: u32
     pub next_luid: u64
+    priv key_state: [u8; 256]
+    priv async_key_pressed: [bool; 256]
+    priv raw_devices: Vec<RawInputDevice>
+    priv raw_mouse_table: win32_rt_base.HandleTable<RawMouseEvent>
+    priv raw_mouse_order: Vec<u64>
+    priv clip_rect: Option<Rect>
+    priv monitors: Vec<MonitorDesc>
+    priv host_win_ops: Vec<HostWinOp>
+    priv clipboard_open: bool
+    priv clipboard_owner: u64
+    priv clipboard_formats: Map<u32, ClipboardEntry>
+    priv clipboard_stale_vas: Vec<(u64, u64)>
+    priv clipboard_host_pending: Option<str>
+    priv clipboard_format_names: Map<str, u16>
+    priv next_clipboard_atom: u32
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -261,6 +321,21 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         registered_msgs: Map.new()
         next_msg_atom: ATOM_BASE.to_u32()
         next_luid: 0x1000u64
+        key_state: [0u8; 256]
+        async_key_pressed: [false; 256]
+        raw_devices: Vec.new()
+        raw_mouse_table: win32_rt_base.HandleTable.new()
+        raw_mouse_order: Vec.new()
+        clip_rect: .None
+        monitors: Vec.new()
+        host_win_ops: Vec.new()
+        clipboard_open: false
+        clipboard_owner: 0u64
+        clipboard_formats: Map.new()
+        clipboard_stale_vas: Vec.new()
+        clipboard_host_pending: .None
+        clipboard_format_names: Map.new()
+        next_clipboard_atom: ATOM_BASE.to_u32()
     }
 }
 
@@ -305,9 +380,10 @@ priv fn try_read_rect_guest(va: u64) -> Option<Rect> needs { port_guest_mem.Gues
     (try Rect.read_le(buf, 0u64)).ok()
 }
 
-priv fn register_class_ex_w_impl(
+priv fn register_class_ex_impl(
     mut state: User32State,
     wcx_va: u64,
+    wide: bool,
 ) -> u16 needs { port_guest_mem.GuestMemSys } {
     if wcx_va == 0u64 || !checked_va_span(wcx_va, 80u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -336,42 +412,52 @@ priv fn register_class_ex_w_impl(
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u16
     }
-    let name = match (try win32_rt_base.read_wstr_u16(cls_name_va, MAX_CLASS_NAME_LEN + 1)) {
-        .Ok(s) => s
-        .Err(_) => {
-            set_last_error(ERROR_INVALID_PARAMETER)
-            return 0u16
+    let name = if wide {
+        match (try win32_rt_base.read_wstr_u16(cls_name_va, MAX_CLASS_NAME_LEN + 1)) {
+            .Ok(s) => s
+            .Err(_) => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u16
+            }
+        }
+    } else {
+        match read_cp1252_guest(cls_name_va, MAX_CLASS_NAME_LEN + 1) {
+            .Some(s) => s
+            .None => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u16
+            }
         }
     }
-    if name.is_empty() {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return 0u16
-    }
-    let lower_name = ascii_lower(name)
-    if state.atoms_by_lower_name.contains_str(lower_name) {
-        set_last_error(ERROR_CLASS_ALREADY_EXISTS)
-        return 0u16
-    }
-    let .Some(atom) = alloc_class_atom(mut state) else {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
-        return 0u16
-    }
-    state.atoms_by_lower_name.insert(lower_name.clone(), atom)
-    state.classes_by_atom.insert(atom, WindowClassRecord {
-        atom
-        name: move name
-        lower_name: move lower_name
+    register_class_with_name(mut state, WndClassW {
         style
-        wndproc_va: wndproc
-        cb_cls_extra: cls_extra.cast_unsigned()
-        cb_wnd_extra: wnd_extra.cast_unsigned()
+        lpfn_wnd_proc: wndproc
+        cb_cls_extra: cls_extra
+        cb_wnd_extra: wnd_extra
         h_instance: hinst
         h_icon: hicon
         h_cursor: hcur
         hbr_background: hbr
-        window_count: 0u64
-    })
-    atom
+        lpsz_menu_name: 0u64
+        lpsz_class_name: cls_name_va
+    }, move name)
+}
+
+/// Win32 `RegisterClassExA(lpWndClassEx)` — decodes CP-1252 class name and shares
+/// the `RegisterClassW` class registry.
+pub fn register_class_ex_a(
+    mut state: User32State,
+    wcx_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    register_class_ex_impl(mut state, wcx_va, false)
+}
+
+/// Win32 `RegisterClassExW(lpWndClassEx)`.
+pub fn register_class_ex_w(
+    mut state: User32State,
+    wcx_va: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys } {
+    register_class_ex_impl(mut state, wcx_va, true)
 }
 
 priv fn default_sys_color(index: i32) -> u32 {
@@ -408,32 +494,6 @@ priv fn default_sys_color(index: i32) -> u32 {
         30i32 => 0x00F0_F0F0u32 // COLOR_MENUBAR
         _ => 0x0000_0000u32
     }
-}
-
-priv fn write_monitor_info_guest(
-    display: DisplayMetrics,
-    va: u64,
-    wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if va == 0u64 || !checked_va_span(va, 40u64) { return 0u64 }
-    let cb = (try port_guest_mem.rd_u32(va)).ok() ?? 0u32
-    if cb < 40u32 { return 0u64 }
-    let r = Rect { left: 0, top: 0, right: clamp_u32_to_i32(display.width), bottom: clamp_u32_to_i32(display.height) }
-    let _ = write_rect_guest(va + 4u64, r)
-    let _ = write_rect_guest(va + 20u64, r)
-    let _ = guest_write_u32(va + 36u64, MONITORINFOF_PRIMARY)
-    if wide {
-        if cb >= 104u32 && checked_va_span(va, 104u64) {
-            let _ = (try port_guest_mem.zero(va + 40u64, 64u64)).is_ok()
-            let enc = win32_rt_base.utf8_to_utf16le_z("\\\\.\\DISPLAY1")
-            let _ = (try port_guest_mem.write_from(va + 40u64, enc.view_of())).is_ok()
-        }
-    } else if cb >= 72u32 && checked_va_span(va, 72u64) {
-        let _ = (try port_guest_mem.zero(va + 40u64, 32u64)).is_ok()
-        let dev = std.bytes.of_str("\\\\.\\DISPLAY1\0")
-        let _ = (try port_guest_mem.write_from(va + 40u64, dev.view_of())).is_ok()
-    }
-    1u64
 }
 
 priv fn find_window_ex_a_impl(
@@ -518,9 +578,33 @@ priv fn dispatch_boot_export(
             } else {
                 state.ext.cursor_count -= 1i32
             }
+            push_host_win_op(mut state.ext, .ShowCursor {
+                visible: state.ext.cursor_count >= 0i32
+                count: state.ext.cursor_count
+            })
             .Some(i32_to_rax(state.ext.cursor_count))
         }
-        "RegisterClassExW" => .Some(register_class_ex_w_impl(mut state.user32, args.rcx).to_u64())
+        "RegisterClassExW" => .Some(register_class_ex_impl(mut state.user32, args.rcx, true).to_u64())
+        "RegisterClassExA" => .Some(register_class_ex_impl(mut state.user32, args.rcx, false).to_u64())
+        "RegisterClassA" => .Some(register_class_a(mut state.user32, args.rcx).to_u64())
+        "CreateWindowExA" => {
+            let .Some(cw) = read_create_window_args(args) else { return fail_bad_stack_arg() }
+            .Some(create_window_ex_a(mut state.user32, cw))
+        }
+        "PeekMessageA" => {
+            let .Some(remove_raw) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
+            let res = peek_message_a(
+                mut state.user32,
+                args.rcx,
+                args.rdx,
+                low_u32(args.r8),
+                low_u32(args.r9),
+                low_u32(remove_raw),
+            )
+            .Some(i32_to_rax(res))
+        }
+        "DispatchMessageA" => .Some(dispatch_message_a(state.user32, args.rcx))
+        "DefWindowProcA" => .Some(def_window_proc_a(args.rcx, low_u32(args.rdx), args.r8, args.r9))
         "ShowWindow" => {
             let hwnd = args.rcx
             let cmd = low_u32(args.rdx)
@@ -536,6 +620,7 @@ priv fn dispatch_boot_export(
                 state.ext.fg_hwnd = hwnd
                 state.ext.focus_hwnd = hwnd
             }
+            push_host_win_op(mut state.ext, .ShowWindow { hwnd, cmd, visible: cmd != SW_HIDE })
             .Some(if was_vis { 1u64 } else { 0u64 })
         }
         "SetWindowPos" => {
@@ -553,6 +638,7 @@ priv fn dispatch_boot_export(
             state.ext.rect_ov.insert(hwnd, Rect { left: nx, top: ny, right: nx + nw, bottom: ny + nh })
             if (flags & SWP_SHOWWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, 5u32) }
             if (flags & SWP_HIDEWINDOW) != 0u32 { state.ext.show_cmd.insert(hwnd, SW_HIDE) }
+            push_host_win_op(mut state.ext, .SetWindowPos { hwnd, x: nx, y: ny, width: nw, height: nh, flags })
             .Some(1u64)
         }
         "MoveWindow" => {
@@ -563,6 +649,7 @@ priv fn dispatch_boot_export(
             let w = std.num.max(0i32, args.arg_i32(3))
             let h = std.num.max(0i32, args.arg_i32(4))
             state.ext.rect_ov.insert(hwnd, Rect { left: x, top: y, right: x + w, bottom: y + h })
+            push_host_win_op(mut state.ext, .MoveWindow { hwnd, x, y, width: w, height: h })
             .Some(1u64)
         }
         "GetClientRect" => {
@@ -629,8 +716,47 @@ priv fn dispatch_boot_export(
             } else {
                 ""
             }
+            push_host_win_op(mut state.ext, .SetWindowText { hwnd, title: s.clone() })
             state.ext.title_ov.insert(hwnd, s)
             .Some(1u64)
+        }
+        "SetWindowTextA" => {
+            let hwnd = args.rcx
+            if !state.user32.is_live_window(hwnd) { return .Some(0u64) }
+            let s = if args.rdx != 0u64 {
+                read_cp1252_guest(args.rdx, MAX_WINDOW_TITLE_LEN + 1u64) ?? ""
+            } else {
+                ""
+            }
+            push_host_win_op(mut state.ext, .SetWindowText { hwnd, title: s.clone() })
+            state.ext.title_ov.insert(hwnd, s)
+            .Some(1u64)
+        }
+        "GetWindowTextA" => {
+            let hwnd = args.rcx
+            let dst = args.rdx
+            let cap = low_u32(args.r8).cast_signed()
+            if dst == 0u64 || cap <= 0i32 { return .Some(0u64) }
+            let title: str = match state.ext.title_ov.get_cloned(hwnd) {
+                .Some(s) => s
+                .None => match state.user32.get_window(hwnd) { .Some(w) => w.title.clone(), .None => "" }
+            }
+            let enc = encode_cp1252(title)
+            let copy_n = std.num.min(enc.len(), (cap - 1i32).to_u64())
+            if copy_n > 0u64 {
+                let _ = guest_write_exact(dst, enc.view_of()[0u64..copy_n])
+            }
+            let _ = (try port_guest_mem.wr_u8(dst + copy_n, 0u8)).is_ok()
+            .Some(copy_n)
+        }
+        "GetWindowTextLengthA" => {
+            let hwnd = args.rcx
+            if !state.user32.is_live_window(hwnd) { return .Some(0u64) }
+            let title: str = match state.ext.title_ov.get_cloned(hwnd) {
+                .Some(s) => s
+                .None => match state.user32.get_window(hwnd) { .Some(w) => w.title.clone(), .None => "" }
+            }
+            .Some(encode_cp1252(title).len())
         }
         "GetWindowTextW" => {
             let hwnd = args.rcx
@@ -687,30 +813,54 @@ priv fn dispatch_boot_export(
             .Some(1u64)
         }
         "SetCursorPos" => {
-            state.ext.cursor_x = low_u32(args.rcx).cast_signed()
-            state.ext.cursor_y = low_u32(args.rdx).cast_signed()
+            let (cx, cy) = clamp_point_to_clip(
+                state.ext,
+                low_u32(args.rcx).cast_signed(),
+                low_u32(args.rdx).cast_signed(),
+            )
+            state.ext.cursor_x = cx
+            state.ext.cursor_y = cy
+            push_host_win_op(mut state.ext, .SetCursorPos { x: cx, y: cy })
             .Some(1u64)
         }
-        "GetKeyState" | "MapVirtualKeyA" | "ToUnicode" | "TranslateMessage" | "GetRawInputData" => .Some(0u64)
-        "GetKeyboardState" => {
-            if args.rcx == 0u64 || !checked_va_span(args.rcx, 256u64) { return .Some(0u64) }
-            let _ = (try port_guest_mem.zero(args.rcx, 256u64)).is_ok()
-            .Some(1u64)
+        "ClipCursor" => .Some(clip_cursor_impl(mut state.ext, args.rcx))
+        "GetClipCursor" => .Some(get_clip_cursor_impl(state, args.rcx))
+        "GetKeyState" => .Some(get_key_state_impl(state.ext, low_u32(args.rcx).cast_signed()))
+        "GetAsyncKeyState" => .Some(get_async_key_state_impl(mut state.ext, low_u32(args.rcx).cast_signed()))
+        "GetKeyboardState" => .Some(get_keyboard_state_impl(state.ext, args.rcx))
+        "SetKeyboardState" => .Some(set_keyboard_state_impl(mut state.ext, args.rcx))
+        "MapVirtualKeyA" | "MapVirtualKeyW" | "MapVirtualKeyExA" | "MapVirtualKeyExW" => {
+            .Some(map_virtual_key_impl(low_u32(args.rcx), low_u32(args.rdx)))
+        }
+        "ToUnicode" => .Some(to_unicode_impl(args))
+        "ToAscii" => .Some(to_ascii_impl(args))
+        "TranslateMessage" => .Some(translate_message_impl(mut state, args.rcx))
+        "GetRawInputData" => .Some(get_raw_input_data_impl(state.ext, args))
+        "GetRegisteredRawInputDevices" => {
+            .Some(get_registered_raw_input_devices_impl(state.ext, args.rcx, args.rdx, low_u32(args.r8)))
+        }
+        "DefRawInputProc" => .Some(def_raw_input_proc_impl(low_u32(args.r8)))
+        "GetRawInputDeviceList" => {
+            .Some(get_raw_input_device_list_impl(args.rcx, args.rdx, low_u32(args.r8)))
         }
         "PostQuitMessage" => {
             let _ = post_message_w(mut state.user32, 0u64, WM_QUIT, args.rcx, 0u64)
             .Some(0u64)
         }
         "EnumDisplayMonitors" => {
-            if args.r8 == 0u64 { return .Some(0u64) }
-            let _ = GuestWndProc.call(args.r8, HMONITOR_PRIMARY_PSEUDO, 0u32, 0u64, args.r9)
-            .Some(1u64)
+            .Some(enum_display_monitors_impl(state, args.rdx, args.r8, args.r9))
         }
-        "MonitorFromWindow" | "MonitorFromRect" => .Some(HMONITOR_PRIMARY_PSEUDO)
-        "GetMonitorInfoA" => .Some(write_monitor_info_guest(state.display, args.rdx, false))
-        "GetMonitorInfoW" => .Some(write_monitor_info_guest(state.display, args.rdx, true))
+        "MonitorFromWindow" => .Some(monitor_from_window_impl(state, args.rcx, low_u32(args.rdx)))
+        "MonitorFromRect" => .Some(monitor_from_rect_impl(state, args.rcx, low_u32(args.rdx)))
+        "MonitorFromPoint" => .Some(monitor_from_point_impl(state, args.rcx, low_u32(args.rdx)))
+        "GetMonitorInfoA" => .Some(write_monitor_info_by_handle(state, args.rcx, args.rdx, false))
+        "GetMonitorInfoW" => .Some(write_monitor_info_by_handle(state, args.rcx, args.rdx, true))
         "GetDesktopWindow" => .Some(HWND_DESKTOP_PSEUDO)
-        "GetDC" => .Some(create_compatible_dc(mut state.gdi32, 0u64))
+        "GetDC" => {
+            let hdc = create_compatible_dc(mut state.gdi32, 0u64)
+            bind_dc_hwnd(mut state.gdi32, hdc, args.rcx)
+            .Some(hdc)
+        }
         "ReleaseDC" => {
             let _ = delete_dc(mut state.gdi32, args.rdx)
             .Some(1u64)
@@ -822,7 +972,10 @@ priv fn dispatch_boot_export(
             let py = low_u32(args.rdx >> 32u64).cast_signed()
             .Some(if px >= r.left && px < r.right && py >= r.top && py < r.bottom { 1u64 } else { 0u64 })
         }
-        "RegisterRawInputDevices" | "RegisterHotKey" | "UnregisterHotKey"
+        "RegisterRawInputDevices" => {
+            .Some(register_raw_input_devices_impl(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        }
+        "RegisterHotKey" | "UnregisterHotKey"
         | "UnregisterDeviceNotification" | "KillTimer" | "EndPaint" => .Some(1u64)
         "MessageBoxW" | "MessageBoxA" => .Some(1u64)
         "GetWindowPlacement" => {
@@ -842,6 +995,7 @@ priv fn dispatch_boot_export(
         "RegisterDeviceNotificationW" => .Some(alloc_pseudo(mut state.ext))
         "BeginPaint" => {
             let hdc = create_compatible_dc(mut state.gdi32, 0u64)
+            bind_dc_hwnd(mut state.gdi32, hdc, args.rcx)
             if args.rdx != 0u64 && checked_va_span(args.rdx, 72u64) {
                 let _ = (try port_guest_mem.zero(args.rdx, 72u64)).is_ok()
                 port_guest_mem.GuestMemSys.wr_u64(args.rdx, hdc)
@@ -855,16 +1009,67 @@ priv fn dispatch_boot_export(
             .Some(if vp != 0u64 { GuestWndProc.call(vp, args.rcx, low_u32(args.rdx), args.r8, args.r9) } else { 0u64 })
         }
         "GetMessageW" | "GetMessageA" => {
-            let got = peek_message_w(mut state.user32, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), PM_REMOVE)
+            let got = if symbol == "GetMessageA" {
+                peek_message_a(mut state.user32, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), PM_REMOVE)
+            } else {
+                peek_message_w(mut state.user32, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), PM_REMOVE)
+            }
             if got == 0i32 { return .Some(0u64) }
             let m = (try port_guest_mem.rd_u32(args.rcx + MSG_OFF_MESSAGE)).ok() ?? 0u32
             .Some(if m == WM_QUIT { 0u64 } else { 1u64 })
         }
-        "PostMessageA" => .Some(i32_to_rax(post_message_w(mut state.user32, args.rcx, low_u32(args.rdx), args.r8, args.r9)))
+        "PostMessageA" => .Some(i32_to_rax(post_message_a(mut state.user32, args.rcx, low_u32(args.rdx), args.r8, args.r9)))
         "MsgWaitForMultipleObjectsEx" => .Some(args.rcx & 0xFFFF_FFFFu64)
         // gdi32.dll
         "GetStockObject" => .Some(HGDIOBJ_STOCK_BASE + (args.rcx & 0xFFu64))
-        "CreateFontA" | "CreateFontIndirectA" => .Some(alloc_pseudo(mut state.ext))
+        "CreateFontA" | "CreateFontIndirectA" => {
+            let hf = alloc_pseudo(mut state.ext)
+            register_font_handle(mut state.gdi32, hf)
+            .Some(hf)
+        }
+        "SelectObject" => .Some(select_object(mut state.gdi32, args.rcx, args.rdx))
+        "GetCurrentObject" => .Some(get_current_object(state.gdi32, args.rcx, low_u32(args.rdx)))
+        "CreateCompatibleBitmap" => {
+            .Some(create_compatible_bitmap(mut state.gdi32, args.rcx, args.arg_i32(1), args.arg_i32(2)))
+        }
+        "GetObjectA" | "GetObjectW" => {
+            .Some(i32_to_rax(get_object_gdi(state.gdi32, args.rcx, args.arg_i32(1), args.r8)))
+        }
+        "PatBlt" => {
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(pat_blt(
+                mut state.gdi32,
+                args.rcx,
+                args.arg_i32(1),
+                args.arg_i32(2),
+                args.arg_i32(3),
+                args.arg_i32(4),
+                args.arg_u32(5),
+            )))
+        }
+        "BitBlt" => {
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(bit_blt(
+                mut state.gdi32,
+                args.rcx,
+                args.arg_i32(1),
+                args.arg_i32(2),
+                args.arg_i32(3),
+                args.arg_i32(4),
+                args.arg_u64(5),
+                args.arg_i32(6),
+                args.arg_i32(7),
+                args.arg_u32(8),
+            )))
+        }
+        "StretchDIBits" => {
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(stretch_di_bits(mut state.gdi32, args)))
+        }
+        "SetDIBitsToDevice" => {
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(set_di_bits_to_device(mut state.gdi32, args)))
+        }
         "GetTextExtentPoint32W" => {
             let c = std.num.max(0i32, low_u32(args.r8).cast_signed())
             if args.r9 == 0u64 || !checked_va_span(args.r9, 8u64) { return .Some(0u64) }
@@ -912,7 +1117,15 @@ priv fn dispatch_boot_export(
             }
             .Some(i32_to_rax(post_message_w_for_tid(mut state.user32, tid, 0u64, low_u32(args.rdx), args.r8, args.r9)))
         }
-        "CloseClipboard" | "EndDialog" => .Some(1u64)
+        "OpenClipboard" => .Some(open_clipboard_impl(mut state.ext, args.rcx))
+        "CloseClipboard" => .Some(close_clipboard_impl(mut state.ext))
+        "EmptyClipboard" => .Some(empty_clipboard_impl(mut state.ext))
+        "IsClipboardFormatAvailable" => .Some(is_clipboard_format_available_impl(state.ext, low_u32(args.rcx)))
+        "GetClipboardData" => .Some(get_clipboard_data_impl(mut state.ext, low_u32(args.rcx)))
+        "SetClipboardData" => .Some(set_clipboard_data_impl(mut state.ext, low_u32(args.rcx), args.rdx))
+        "RegisterClipboardFormatA" => .Some(register_clipboard_format_impl(mut state.ext, args.rcx, false))
+        "RegisterClipboardFormatW" => .Some(register_clipboard_format_impl(mut state.ext, args.rcx, true))
+        "EndDialog" => .Some(1u64)
         "GetUserObjectInformationW" => {
             let idx = low_u32(args.rdx)
             let buf = args.r8
@@ -1013,7 +1226,9 @@ priv fn dispatch_boot_export(
             if args.rcx == 0u64 || args.rdx == 0u64 || args.r8 == 0u64 || !checked_va_span(args.rdx, RECT_SIZE) {
                 return .Some(0u64)
             }
-            .Some(1u64)
+            let .Some(r) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(fill_rect_gdi(mut state.gdi32, args.rcx, r, args.r8)))
         }
         "GetSysColor" => .Some(default_sys_color(low_u32(args.rcx).cast_signed()).to_u64())
         "InvalidateRect" => {

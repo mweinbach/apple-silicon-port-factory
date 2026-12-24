@@ -41,6 +41,29 @@ pub const DT_RASDISPLAY: i32 = 1
 /// Device supports transferring bitmaps (`RASTERCAPS` flag).
 pub const RC_BITBLT: i32 = 1
 
+/// GDI object type selectors (`GetCurrentObject`, `wingdi.h`).
+pub const OBJ_PEN: u32 = 1
+pub const OBJ_BRUSH: u32 = 2
+pub const OBJ_DC: u32 = 3
+pub const OBJ_FONT: u32 = 6
+pub const OBJ_BITMAP: u32 = 7
+pub const OBJ_MEMDC: u32 = 10
+
+/// Raster operation codes (`BitBlt`, `PatBlt`, `StretchDIBits`, `wingdi.h`).
+pub const SRCCOPY: u32 = 0x00CC_0020
+pub const PATCOPY: u32 = 0x00F0_0021
+pub const BLACKNESS: u32 = 0x0000_0042
+pub const WHITENESS: u32 = 0x00FF_0062
+pub const DSTINVERT: u32 = 0x0055_0009
+
+/// Default stock GDI handles assigned to newly created DCs.
+pub const HGDIOBJ_DEFAULT_BRUSH: u64 = HGDIOBJ_STOCK_BASE + 0u64   // WHITE_BRUSH
+pub const HGDIOBJ_DEFAULT_PEN: u64 = HGDIOBJ_STOCK_BASE + 7u64     // BLACK_PEN
+pub const HGDIOBJ_DEFAULT_FONT: u64 = HGDIOBJ_STOCK_BASE + 13u64   // SYSTEM_FONT
+pub const HGDIOBJ_DEFAULT_BITMAP: u64 = HGDIOBJ_STOCK_BASE + 21u64 // 1x1 stock bitmap sentinel
+
+priv const MAX_COMPAT_BITMAP_DIM: u32 = 16_384
+
 // ---------------------------------------------------------------------------
 // Owned GDI memory DC table
 // ---------------------------------------------------------------------------
@@ -86,14 +109,45 @@ pub struct BrushObj {
 
 priv const MAX_DIB_SECTION_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 
+@derive(Copy, Eq)
+priv struct DcSelection {
+    bitmap: u64
+    pen: u64
+    brush: u64
+    font: u64
+    hwnd: u64
+}
+
+priv fn DcSelection.default_sel() -> DcSelection {
+    DcSelection {
+        bitmap: HGDIOBJ_DEFAULT_BITMAP
+        pen: HGDIOBJ_DEFAULT_PEN
+        brush: HGDIOBJ_DEFAULT_BRUSH
+        font: HGDIOBJ_DEFAULT_FONT
+        hwnd: 0u64
+    }
+}
+
+/// Top-down tightly packed BGRA8 pixel snapshot of a DC's selected bitmap surface.
+pub struct DcPixelSnapshot {
+    pub width: u32
+    pub height: u32
+    pub stride_bytes: u32
+    pub bgra: Vec<u8>
+}
+
 /// Owned `gdi32` state tracking live compatible memory device contexts, bitmaps,
-/// DIB section backing mappings, pens, brushes, and icons.
+/// DIB section backing mappings, selected DC objects, pens, brushes, fonts, and icons.
 pub struct Gdi32State {
     priv dcs: win32_rt_base.HandleTable<MemoryDc>
+    priv dc_sel: Map<u64, DcSelection>
+    priv hwnd_backbuf: Map<u64, u64>
     priv bitmaps: win32_rt_base.HandleTable<BitmapObj>
     priv dib_mappings: Map<u64, (u64, u64)>
+    priv dib_top_down: Set<u64>
     priv pens: win32_rt_base.HandleTable<PenObj>
     priv brushes: win32_rt_base.HandleTable<BrushObj>
+    priv fonts: Set<u64>
     priv icons: win32_rt_base.HandleTable<IconObj>
 }
 
@@ -101,10 +155,14 @@ pub struct Gdi32State {
 pub fn Gdi32State.new() -> Gdi32State {
     Gdi32State {
         dcs: win32_rt_base.HandleTable.new()
+        dc_sel: Map.new()
+        hwnd_backbuf: Map.new()
         bitmaps: win32_rt_base.HandleTable.new()
         dib_mappings: Map.new()
+        dib_top_down: Set.new()
         pens: win32_rt_base.HandleTable.new()
         brushes: win32_rt_base.HandleTable.new()
+        fonts: Set.new()
         icons: win32_rt_base.HandleTable.new()
     }
 }
@@ -169,7 +227,10 @@ pub fn create_compatible_dc(mut state: Gdi32State, hdc: u64) -> u64 {
 pub fn delete_dc(mut state: Gdi32State, hdc: u64) -> i32 {
     let .Some(raw) = untag_handle(hdc, HDC_HANDLE_TAG) else { return WIN32_FALSE }
     match (try state.dcs.close(raw)) {
-        .Ok(_) => WIN32_TRUE
+        .Ok(_) => {
+            let _ = state.dc_sel.remove(hdc)
+            WIN32_TRUE
+        }
         .Err(_) => WIN32_FALSE
     }
 }
@@ -329,6 +390,9 @@ pub fn create_dib_section(
         return 0u64
     }
     state.dib_mappings.insert(hbm, (buf_va, alloc_len))
+    if bi_h_raw < 0i32 {
+        let _ = state.dib_top_down.insert(hbm)
+    }
     if ppv_bits_va != 0u64 && checked_va_span(ppv_bits_va, 8u64) {
         let _ = guest_write_u64(ppv_bits_va, buf_va)
     }
@@ -360,7 +424,10 @@ pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
     }
     if untag_handle(ho, HBITMAP_HANDLE_TAG) is .Some(raw) {
         return match (try state.bitmaps.close(raw)) {
-            .Ok(_) => WIN32_TRUE
+            .Ok(_) => {
+                let _ = state.dib_top_down.remove(ho)
+                WIN32_TRUE
+            }
             .Err(_) => WIN32_FALSE
         }
     }
@@ -583,4 +650,783 @@ pub fn mirror_icon_handle(mut state: Gdi32State, h_icon: u64) -> Option<u64> {
     }
     let new_raw = (try state.icons.insert(.Other, move mirrored)).ok()?
     .Some(tag_handle(HICON_HANDLE_TAG, new_raw))
+}
+
+// ---------------------------------------------------------------------------
+// Object selection, queries, compatible bitmaps, and software GDI blitting
+// ---------------------------------------------------------------------------
+
+priv fn register_font_handle(mut state: Gdi32State, hfont: u64) {
+    if hfont != 0u64 {
+        let _ = state.fonts.insert(hfont)
+    }
+}
+
+priv fn bind_dc_hwnd(mut state: Gdi32State, hdc: u64, hwnd: u64) {
+    if !state.is_live_dc(hdc) || hwnd == 0u64 {
+        return
+    }
+    let sel = state.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+    sel.hwnd = hwnd
+    if state.hwnd_backbuf.lookup(hwnd) is .Some(hbm) {
+        sel.bitmap = hbm
+    }
+    state.dc_sel.insert(hdc, sel)
+}
+
+priv fn ensure_window_dc_surface(mut state: UserGdiAdvapiState, hdc: u64) {
+    if !state.gdi32.is_live_dc(hdc) {
+        return
+    }
+    let sel = state.gdi32.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+    if sel.bitmap != HGDIOBJ_DEFAULT_BITMAP && sel.bitmap != 0u64 {
+        return
+    }
+    if sel.hwnd == 0u64 {
+        return
+    }
+    if state.gdi32.hwnd_backbuf.lookup(sel.hwnd) is .Some(existing) {
+        sel.bitmap = existing
+        state.gdi32.dc_sel.insert(hdc, sel)
+        return
+    }
+    let .Some(r) = effective_window_rect(state, sel.hwnd) else { return }
+    let w = std.num.clamp(std.num.max(r.right - r.left, 1i32), 1i32, 4096i32)
+    let h = std.num.clamp(std.num.max(r.bottom - r.top, 1i32), 1i32, 4096i32)
+    let hbm = create_compatible_bitmap(mut state.gdi32, hdc, w, h)
+    if hbm != 0u64 {
+        state.gdi32.hwnd_backbuf.insert(sel.hwnd, hbm)
+        sel.bitmap = hbm
+        state.gdi32.dc_sel.insert(hdc, sel)
+    }
+}
+
+priv fn is_stock_brush(h: u64) -> bool {
+    if h < HGDIOBJ_STOCK_BASE { return false }
+    let idx = h - HGDIOBJ_STOCK_BASE
+    idx <= 5u64 || idx == 18u64
+}
+
+priv fn is_stock_pen(h: u64) -> bool {
+    if h < HGDIOBJ_STOCK_BASE { return false }
+    let idx = h - HGDIOBJ_STOCK_BASE
+    (idx >= 6u64 && idx <= 8u64) || idx == 19u64
+}
+
+priv fn is_stock_font(h: u64) -> bool {
+    if h < HGDIOBJ_STOCK_BASE { return false }
+    let idx = h - HGDIOBJ_STOCK_BASE
+    idx >= 10u64 && idx <= 17u64
+}
+
+/// Win32 `CreateCompatibleBitmap(hdc, cx, cy)` — creates a zeroed top-down
+/// 32-bpp `HBITMAP` compatible with `hdc`.
+pub fn create_compatible_bitmap(mut state: Gdi32State, _hdc: u64, cx: i32, cy: i32) -> u64 {
+    if cx < 0i32 || cy < 0i32 {
+        return 0u64
+    }
+    let w: u32 = if cx == 0i32 { 1u32 } else { cx.cast_unsigned() }
+    let h: u32 = if cy == 0i32 { 1u32 } else { cy.cast_unsigned() }
+    if w > MAX_COMPAT_BITMAP_DIM || h > MAX_COMPAT_BITMAP_DIM {
+        return 0u64
+    }
+    let total = w.to_u64() * h.to_u64() * 4u64
+    if total > MAX_DIB_SECTION_BYTES {
+        return 0u64
+    }
+    let bits: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total { bits.push(0u8) }
+    insert_bitmap(mut state, BitmapObj { width: w, height: h, bpp: 32u16, bits: move bits })
+}
+
+/// Win32 `SelectObject(hdc, h)` — selects a live `HBITMAP`, `HPEN`, `HBRUSH`,
+/// font, or stock GDI object into `hdc` and returns the previously selected handle.
+pub fn select_object(mut state: Gdi32State, hdc: u64, h: u64) -> u64 {
+    if !state.is_live_dc(hdc) || h == 0u64 {
+        return 0u64
+    }
+    let sel = state.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+    if h == HGDIOBJ_DEFAULT_BITMAP {
+        let prev = sel.bitmap
+        sel.bitmap = h
+        state.dc_sel.insert(hdc, sel)
+        return prev
+    }
+    if untag_handle(h, HBITMAP_HANDLE_TAG) is .Some(raw) && state.bitmaps.is_live(raw) {
+        let prev = sel.bitmap
+        sel.bitmap = h
+        state.dc_sel.insert(hdc, sel)
+        return prev
+    }
+    if is_stock_pen(h) || (untag_handle(h, HPEN_HANDLE_TAG) is .Some(raw) && state.pens.is_live(raw)) {
+        let prev = sel.pen
+        sel.pen = h
+        state.dc_sel.insert(hdc, sel)
+        return prev
+    }
+    if is_stock_brush(h) || (untag_handle(h, HBRUSH_HANDLE_TAG) is .Some(raw) && state.brushes.is_live(raw)) {
+        let prev = sel.brush
+        sel.brush = h
+        state.dc_sel.insert(hdc, sel)
+        return prev
+    }
+    if is_stock_font(h) || state.fonts.contains(h) {
+        let prev = sel.font
+        sel.font = h
+        state.dc_sel.insert(hdc, sel)
+        return prev
+    }
+    0u64
+}
+
+/// Win32 `GetCurrentObject(hdc, type)`.
+pub fn get_current_object(state: Gdi32State, hdc: u64, obj_type: u32) -> u64 {
+    if !state.is_live_dc(hdc) {
+        return 0u64
+    }
+    let sel = state.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+    match obj_type {
+        OBJ_PEN => sel.pen
+        OBJ_BRUSH => sel.brush
+        OBJ_BITMAP => sel.bitmap
+        OBJ_FONT => sel.font
+        _ => 0u64
+    }
+}
+
+priv fn stock_brush_color(h: u64) -> Option<u32> {
+    if h < HGDIOBJ_STOCK_BASE { return .None }
+    match h - HGDIOBJ_STOCK_BASE {
+        0u64 => .Some(0x00FF_FFFFu32) // WHITE_BRUSH
+        1u64 => .Some(0x00C0_C0C0u32) // LTGRAY_BRUSH
+        2u64 => .Some(0x0080_8080u32) // GRAY_BRUSH
+        3u64 => .Some(0x0040_4040u32) // DKGRAY_BRUSH
+        4u64 => .Some(0x0000_0000u32) // BLACK_BRUSH
+        18u64 => .Some(0x00FF_FFFFu32) // DC_BRUSH
+        _ => .None
+    }
+}
+
+priv fn resolve_brush_colorref(state: Gdi32State, hbr: u64, allow_sys_color: bool) -> Option<u32> {
+    if hbr == HGDIOBJ_STOCK_BASE + 5u64 {
+        return .None // NULL_BRUSH / HOLLOW_BRUSH
+    }
+    if stock_brush_color(hbr) is .Some(c) {
+        return .Some(c)
+    }
+    if untag_handle(hbr, HBRUSH_HANDLE_TAG) is .Some(raw) {
+        if state.brushes.get(raw) is .Some(br) {
+            return .Some(br.color)
+        }
+    }
+    if allow_sys_color && hbr >= 1u64 && hbr <= 31u64 {
+        return .Some(default_sys_color((hbr - 1u64).to_i32()))
+    }
+    .None
+}
+
+priv fn colorref_to_bgra(c: u32) -> [u8; 4] {
+    let r = (c & 0xFFu32).to_u8()
+    let g = ((c >> 8u32) & 0xFFu32).to_u8()
+    let b = ((c >> 16u32) & 0xFFu32).to_u8()
+    [b, g, r, 0xFFu8]
+}
+
+/// Win32 `GetObjectA` / `GetObjectW` (`HBITMAP`, `HBRUSH`, `HPEN`, stock objects).
+pub fn get_object_gdi(
+    state: Gdi32State,
+    h: u64,
+    cb: i32,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if untag_handle(h, HBITMAP_HANDLE_TAG) is .Some(raw) {
+        let meta: Option<(u32, u32, u16)> = match state.bitmaps.get(raw) {
+            .Some(b) => .Some((b.width, b.height, b.bpp))
+            .None => .None
+        }
+        let .Some((w, ht, bpp)) = meta else { return 0i32 }
+        let dib_va: u64 = match state.dib_mappings.lookup(h) {
+            .Some((va, _)) => va
+            .None => 0u64
+        }
+        let stride = if dib_va != 0u64 { row_stride_32(w, bpp) } else { row_stride_16(w, bpp) }
+        let want_ds = dib_va != 0u64 && cb >= 104i32
+        let need: u64 = if want_ds { 104u64 } else { 32u64 }
+        if pv_va == 0u64 {
+            return if dib_va != 0u64 { 104i32 } else { 32i32 }
+        }
+        if cb < need.to_i32() || !checked_va_span(pv_va, need) {
+            return 0i32
+        }
+        let _ = (try port_guest_mem.zero(pv_va, need)).is_ok()
+        let _ = guest_write_u32(pv_va + 0u64, 0u32) // bmType
+        let _ = guest_write_u32(pv_va + 4u64, w)
+        let _ = guest_write_u32(pv_va + 8u64, ht)
+        let _ = guest_write_u32(pv_va + 12u64, low_u32(stride))
+        let _ = guest_write_u16(pv_va + 16u64, 1u16) // bmPlanes
+        let _ = guest_write_u16(pv_va + 18u64, bpp)
+        let _ = guest_write_u64(pv_va + 24u64, dib_va)
+        if want_ds {
+            let signed_h = if state.dib_top_down.contains(h) { (0i32 - ht.cast_signed()).cast_unsigned() } else { ht }
+            let _ = guest_write_u32(pv_va + 32u64, 40u32) // dsBmih.biSize
+            let _ = guest_write_u32(pv_va + 36u64, w)
+            let _ = guest_write_u32(pv_va + 40u64, signed_h)
+            let _ = guest_write_u16(pv_va + 44u64, 1u16)
+            let _ = guest_write_u16(pv_va + 46u64, bpp)
+            let _ = guest_write_u32(pv_va + 48u64, 0u32) // BI_RGB
+            let _ = guest_write_u32(pv_va + 52u64, low_u32(stride * ht.to_u64()))
+        }
+        return need.to_i32()
+    }
+    if resolve_brush_colorref(state, h, false) is .Some(color) {
+        if pv_va == 0u64 { return 16i32 }
+        if cb < 16i32 || !checked_va_span(pv_va, 16u64) { return 0i32 }
+        let _ = guest_write_u32(pv_va + 0u64, 0u32) // BS_SOLID
+        let _ = guest_write_u32(pv_va + 4u64, color)
+        let _ = guest_write_u64(pv_va + 8u64, 0u64)
+        return 16i32
+    }
+    if h == HGDIOBJ_STOCK_BASE + 5u64 {
+        if pv_va == 0u64 { return 16i32 }
+        if cb < 16i32 || !checked_va_span(pv_va, 16u64) { return 0i32 }
+        let _ = guest_write_u32(pv_va + 0u64, 1u32) // BS_NULL
+        let _ = guest_write_u32(pv_va + 4u64, 0u32)
+        let _ = guest_write_u64(pv_va + 8u64, 0u64)
+        return 16i32
+    }
+    if untag_handle(h, HPEN_HANDLE_TAG) is .Some(raw) {
+        let .Some(pen) = state.pens.get(raw) else { return 0i32 }
+        if pv_va == 0u64 { return 16i32 }
+        if cb < 16i32 || !checked_va_span(pv_va, 16u64) { return 0i32 }
+        let _ = guest_write_u32(pv_va + 0u64, pen.style)
+        let _ = guest_write_u32(pv_va + 4u64, pen.width.cast_unsigned())
+        let _ = guest_write_u32(pv_va + 8u64, 0u32)
+        let _ = guest_write_u32(pv_va + 12u64, pen.color)
+        return 16i32
+    }
+    if is_stock_pen(h) {
+        if pv_va == 0u64 { return 16i32 }
+        if cb < 16i32 || !checked_va_span(pv_va, 16u64) { return 0i32 }
+        let idx = h - HGDIOBJ_STOCK_BASE
+        let style = if idx == 8u64 { 5u32 } else { 0u32 } // PS_NULL : PS_SOLID
+        let color = if idx == 6u64 { 0x00FF_FFFFu32 } else { 0u32 }
+        let _ = guest_write_u32(pv_va + 0u64, style)
+        let _ = guest_write_u32(pv_va + 4u64, 1u32)
+        let _ = guest_write_u32(pv_va + 8u64, 0u32)
+        let _ = guest_write_u32(pv_va + 12u64, color)
+        return 16i32
+    }
+    0i32
+}
+
+@derive(Copy, Eq)
+priv struct SurfaceDesc {
+    hbm: u64
+    raw: u64
+    width: u32
+    height: u32
+    bpp: u16
+    top_down: bool
+    dib_va: u64
+    dib_len: u64
+}
+
+priv fn resolve_dc_surface(state: Gdi32State, hdc: u64) -> Option<SurfaceDesc> {
+    if !state.is_live_dc(hdc) { return .None }
+    let sel = state.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+    resolve_bitmap_surface(state, sel.bitmap)
+}
+
+priv fn resolve_bitmap_surface(state: Gdi32State, hbm: u64) -> Option<SurfaceDesc> {
+    if hbm == 0u64 || hbm == HGDIOBJ_DEFAULT_BITMAP { return .None }
+    let .Some(raw) = untag_handle(hbm, HBITMAP_HANDLE_TAG) else { return .None }
+    let .Some(bmp) = state.bitmaps.get(raw) else { return .None }
+    if bmp.width == 0u32 || bmp.height == 0u32 { return .None }
+    let (dib_va, dib_len) = state.dib_mappings.get_cloned(hbm) ?? (0u64, 0u64)
+    let top_down = if dib_va != 0u64 { state.dib_top_down.contains(hbm) } else { true }
+    .Some(SurfaceDesc { hbm, raw, width: bmp.width, height: bmp.height, bpp: bmp.bpp, top_down, dib_va, dib_len })
+}
+
+priv fn read_surface_row_bgra(
+    state: Gdi32State,
+    surf: SurfaceDesc,
+    y: u32,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let w = surf.width.to_u64()
+    if surf.bpp != 32u16 && surf.bpp != 24u16 {
+        return .None
+    }
+    let src_y = if surf.top_down { y.to_u64() } else { (surf.height - 1u32 - y).to_u64() }
+    let bpp_b = (surf.bpp / 8u16).to_u64()
+    let stride = if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
+    let row_raw: Vec<u8> = Vec.with_capacity(w * bpp_b)
+    for _ in 0u64..(w * bpp_b) { row_raw.push(0u8) }
+    if surf.dib_va != 0u64 {
+        let off = src_y * stride
+        if off + w * bpp_b > surf.dib_len { return .None }
+        if !guest_read_exact(surf.dib_va + off, mut row_raw.view_of_mut()) { return .None }
+    } else {
+        let .Some(bmp) = state.bitmaps.get(surf.raw) else { return .None }
+        let off = src_y * stride
+        if off + w * bpp_b > bmp.bits.len() { return .None }
+        for i in 0u64..(w * bpp_b) { row_raw[i] = bmp.bits[off + i] }
+    }
+    if surf.bpp == 32u16 {
+        return .Some(row_raw)
+    }
+    let out: Vec<u8> = Vec.with_capacity(w * 4u64)
+    for x in 0u64..w {
+        out.push(row_raw[x * 3u64 + 0u64])
+        out.push(row_raw[x * 3u64 + 1u64])
+        out.push(row_raw[x * 3u64 + 2u64])
+        out.push(0xFFu8)
+    }
+    .Some(out)
+}
+
+priv fn write_surface_row_span_bgra(
+    mut state: Gdi32State,
+    surf: SurfaceDesc,
+    y: u32,
+    x0: u32,
+    bgra: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if surf.bpp != 32u16 && surf.bpp != 24u16 {
+        return false
+    }
+    let count = bgra.len() / 4u64
+    if count == 0u64 || x0.to_u64() + count > surf.width.to_u64() || y >= surf.height {
+        return false
+    }
+    let dst_y = if surf.top_down { y.to_u64() } else { (surf.height - 1u32 - y).to_u64() }
+    let bpp_b = (surf.bpp / 8u16).to_u64()
+    let stride = if surf.dib_va != 0u64 { row_stride_32(surf.width, surf.bpp) } else { row_stride_16(surf.width, surf.bpp) }
+    let off = dst_y * stride + x0.to_u64() * bpp_b
+    let packed: Vec<u8> = Vec.with_capacity(count * bpp_b)
+    if surf.bpp == 32u16 {
+        for i in 0u64..(count * 4u64) { packed.push(bgra[i]) }
+    } else {
+        for x in 0u64..count {
+            packed.push(bgra[x * 4u64 + 0u64])
+            packed.push(bgra[x * 4u64 + 1u64])
+            packed.push(bgra[x * 4u64 + 2u64])
+        }
+    }
+    if surf.dib_va != 0u64 {
+        if off + packed.len() > surf.dib_len { return false }
+        return guest_write_exact(surf.dib_va + off, packed.view_of())
+    }
+    let res: Option<bool> = state.bitmaps.get_mut(surf.raw) { (mut bmp: BitmapObj) -> bool =>
+        if off + packed.len() > bmp.bits.len() { return false }
+        for i in 0u64..packed.len() { bmp.bits[off + i] = packed[i] }
+        true
+    }
+    res ?? false
+}
+
+priv fn fill_surface_rect_solid(
+    mut state: Gdi32State,
+    surf: SurfaceDesc,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    px: [u8; 4],
+) needs { port_guest_mem.GuestMemSys } {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = std.num.max(x, 0i32)
+    let y0 = std.num.max(y, 0i32)
+    let x1 = std.num.min(x.to_i64() + w.to_i64(), surf.width.to_i64()).to_i32()
+    let y1 = std.num.min(y.to_i64() + h.to_i64(), surf.height.to_i64()).to_i32()
+    if x1 <= x0 || y1 <= y0 { return }
+    let rw = (x1 - x0).cast_unsigned().to_u64()
+    let row: Vec<u8> = Vec.with_capacity(rw * 4u64)
+    for _ in 0u64..rw {
+        row.push(px[0])
+        row.push(px[1])
+        row.push(px[2])
+        row.push(px[3])
+    }
+    for yy in y0..y1 {
+        let _ = write_surface_row_span_bgra(mut state, surf, yy.cast_unsigned(), x0.cast_unsigned(), row.view_of())
+    }
+}
+
+priv fn invert_surface_rect(
+    mut state: Gdi32State,
+    surf: SurfaceDesc,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = std.num.max(x, 0i32)
+    let y0 = std.num.max(y, 0i32)
+    let x1 = std.num.min(x.to_i64() + w.to_i64(), surf.width.to_i64()).to_i32()
+    let y1 = std.num.min(y.to_i64() + h.to_i64(), surf.height.to_i64()).to_i32()
+    if x1 <= x0 || y1 <= y0 { return }
+    let rw = (x1 - x0).cast_unsigned().to_u64()
+    for yy in y0..y1 {
+        let .Some(full) = read_surface_row_bgra(state, surf, yy.cast_unsigned()) else { continue }
+        let span: Vec<u8> = Vec.with_capacity(rw * 4u64)
+        let base = x0.cast_unsigned().to_u64() * 4u64
+        for dx in 0u64..rw {
+            span.push(full[base + dx * 4u64 + 0u64] ^ 0xFFu8)
+            span.push(full[base + dx * 4u64 + 1u64] ^ 0xFFu8)
+            span.push(full[base + dx * 4u64 + 2u64] ^ 0xFFu8)
+            span.push(full[base + dx * 4u64 + 3u64])
+        }
+        let _ = write_surface_row_span_bgra(mut state, surf, yy.cast_unsigned(), x0.cast_unsigned(), span.view_of())
+    }
+}
+
+priv fn apply_rop_no_src(
+    mut state: Gdi32State,
+    hdc: u64,
+    surf: SurfaceDesc,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if rop == BLACKNESS {
+        fill_surface_rect_solid(mut state, surf, x, y, w, h, [0u8, 0u8, 0u8, 0xFFu8])
+        return true
+    }
+    if rop == WHITENESS {
+        fill_surface_rect_solid(mut state, surf, x, y, w, h, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        return true
+    }
+    if rop == DSTINVERT {
+        invert_surface_rect(mut state, surf, x, y, w, h)
+        return true
+    }
+    if rop == PATCOPY {
+        let sel = state.dc_sel.lookup(hdc) ?? DcSelection.default_sel()
+        if resolve_brush_colorref(state, sel.brush, false) is .Some(c) {
+            fill_surface_rect_solid(mut state, surf, x, y, w, h, colorref_to_bgra(c))
+        }
+        return true
+    }
+    false
+}
+
+/// Win32 `PatBlt(hdc, x, y, w, h, rop)` (`PATCOPY`, `BLACKNESS`, `WHITENESS`, `DSTINVERT`).
+pub fn pat_blt(
+    mut state: Gdi32State,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_live_dc(hdc) { return WIN32_FALSE }
+    let nx = if w < 0i32 { std.i32.wrapping_add(x, w) } else { x }
+    let ny = if h < 0i32 { std.i32.wrapping_add(y, h) } else { y }
+    let nw = if w < 0i32 { std.i32.wrapping_sub(0i32, w) } else { w }
+    let nh = if h < 0i32 { std.i32.wrapping_sub(0i32, h) } else { h }
+    let .Some(surf) = resolve_dc_surface(state, hdc) else { return WIN32_TRUE }
+    if apply_rop_no_src(mut state, hdc, surf, nx, ny, nw, nh, rop) {
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+/// Win32 `BitBlt(hdc, x, y, cx, cy, hdcSrc, x1, y1, rop)` supporting
+/// `SRCCOPY`, `BLACKNESS`, `WHITENESS`, `PATCOPY`, and `DSTINVERT`.
+pub fn bit_blt(
+    mut state: Gdi32State,
+    hdc: u64,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    hdc_src: u64,
+    x1: i32,
+    y1: i32,
+    rop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_live_dc(hdc) { return WIN32_FALSE }
+    let .Some(dst) = resolve_dc_surface(state, hdc) else { return WIN32_TRUE }
+    if rop == BLACKNESS || rop == WHITENESS || rop == PATCOPY || rop == DSTINVERT {
+        return if apply_rop_no_src(mut state, hdc, dst, x, y, cx, cy, rop) { WIN32_TRUE } else { WIN32_FALSE }
+    }
+    if rop != SRCCOPY {
+        set_last_error(ERROR_NOT_SUPPORTED_U32)
+        return WIN32_FALSE
+    }
+    if cx <= 0i32 || cy <= 0i32 { return WIN32_TRUE }
+    let .Some(src) = resolve_dc_surface(state, hdc_src) else { return WIN32_FALSE }
+    let dx0 = x.to_i64()
+    let dy0 = y.to_i64()
+    let sx0 = x1.to_i64()
+    let sy0 = y1.to_i64()
+    let cw = cx.to_i64()
+    let ch = cy.to_i64()
+    if dx0 < 0 {
+        let s = 0 - dx0
+        dx0 += s
+        sx0 += s
+        cw -= s
+    }
+    if dy0 < 0 {
+        let s = 0 - dy0
+        dy0 += s
+        sy0 += s
+        ch -= s
+    }
+    if sx0 < 0 {
+        let s = 0 - sx0
+        dx0 += s
+        sx0 += s
+        cw -= s
+    }
+    if sy0 < 0 {
+        let s = 0 - sy0
+        dy0 += s
+        sy0 += s
+        ch -= s
+    }
+    cw = std.num.min(cw, dst.width.to_i64() - dx0)
+    cw = std.num.min(cw, src.width.to_i64() - sx0)
+    ch = std.num.min(ch, dst.height.to_i64() - dy0)
+    ch = std.num.min(ch, src.height.to_i64() - sy0)
+    if cw <= 0 || ch <= 0 { return WIN32_TRUE }
+
+    // Buffer all source rows first so overlapping same-surface BitBlt is exact.
+    let rows: Vec<Vec<u8>> = Vec.with_capacity(ch.to_u64())
+    for ry in 0..ch {
+        let .Some(full) = read_surface_row_bgra(state, src, (sy0 + ry).to_u32()) else { return WIN32_FALSE }
+        let span: Vec<u8> = Vec.with_capacity(cw.to_u64() * 4u64)
+        let base = sx0.to_u64() * 4u64
+        for rx in 0u64..(cw.to_u64() * 4u64) { span.push(full[base + rx]) }
+        rows.push(move span)
+    }
+    for ry in 0..ch {
+        let _ = write_surface_row_span_bgra(mut state, dst, (dy0 + ry).to_u32(), dx0.to_u32(), rows[ry.to_u64()].view_of())
+    }
+    WIN32_TRUE
+}
+
+/// Fill rectangle `r` in `hdc`'s selected bitmap with `hbr` (solid/stock brush or `COLOR_* + 1`).
+pub fn fill_rect_gdi(
+    mut state: Gdi32State,
+    hdc: u64,
+    r: Rect,
+    hbr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 || hbr == 0u64 { return WIN32_FALSE }
+    let .Some(surf) = resolve_dc_surface(state, hdc) else { return WIN32_TRUE }
+    if resolve_brush_colorref(state, hbr, true) is .Some(c) {
+        fill_surface_rect_solid(mut state, surf, r.left, r.top, r.right - r.left, r.bottom - r.top, colorref_to_bgra(c))
+    }
+    WIN32_TRUE
+}
+
+priv fn read_dib_header(
+    lpbmi_va: u64,
+) -> Option<(u32, u32, u16, bool)> needs { port_guest_mem.GuestMemSys } {
+    if lpbmi_va == 0u64 || !checked_va_span(lpbmi_va, 40u64) { return .None }
+    let bi_size = guest_read_u32(lpbmi_va + 0u64) ?? 0u32
+    let bi_w = (guest_read_u32(lpbmi_va + 4u64) ?? 0u32).cast_signed()
+    let bi_h = (guest_read_u32(lpbmi_va + 8u64) ?? 0u32).cast_signed()
+    let bi_bpp = guest_read_u16(lpbmi_va + 14u64) ?? 0u16
+    let bi_comp = guest_read_u32(lpbmi_va + 16u64) ?? 0u32
+    if bi_size < 40u32 || bi_w <= 0i32 || bi_h == 0i32 || bi_h == std.i32.MIN { return .None }
+    if bi_bpp != 24u16 && bi_bpp != 32u16 { return .None }
+    if bi_comp != 0u32 && bi_comp != 3u32 { return .None }
+    let top_down = bi_h < 0i32
+    let h = if top_down { (0i32 - bi_h).cast_unsigned() } else { bi_h.cast_unsigned() }
+    .Some((bi_w.cast_unsigned(), h, bi_bpp, top_down))
+}
+
+/// Win32 `StretchDIBits` — nearest-neighbor blit from caller-supplied 24/32-bpp
+/// DIB pixels into `hdc`'s selected bitmap.
+pub fn stretch_di_bits(
+    mut state: Gdi32State,
+    args: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hdc = args.rcx
+    if !state.is_live_dc(hdc) { return 0i32 }
+    let x_dest = args.arg_i32(1)
+    let y_dest = args.arg_i32(2)
+    let dest_w = args.arg_i32(3)
+    let dest_h = args.arg_i32(4)
+    let x_src = args.arg_i32(5)
+    let y_src = args.arg_i32(6)
+    let src_w = args.arg_i32(7)
+    let src_h = args.arg_i32(8)
+    let lp_bits = args.arg_u64(9)
+    let lpbmi = args.arg_u64(10)
+    let rop = args.arg_u32(12)
+
+    let .Some(dst) = resolve_dc_surface(state, hdc) else {
+        return if src_h < 0i32 { 0i32 - src_h } else { src_h }
+    }
+    if rop == BLACKNESS || rop == WHITENESS || rop == PATCOPY || rop == DSTINVERT {
+        let _ = apply_rop_no_src(mut state, hdc, dst, x_dest, y_dest, dest_w, dest_h, rop)
+        return if dest_h < 0i32 { 0i32 - dest_h } else { dest_h }
+    }
+    if lp_bits == 0u64 || dest_w == 0i32 || dest_h == 0i32 || src_w == 0i32 || src_h == 0i32 {
+        return 0i32
+    }
+    let .Some((bw, bh, bpp, top_down)) = read_dib_header(lpbmi) else { return 0i32 }
+    let stride = row_stride_32(bw, bpp)
+    let bpp_b = (bpp / 8u16).to_u64()
+    let .Ok(total) = try port_bytes.checked_mul_u64(stride, bh.to_u64()) else { return 0i32 }
+    if total > MAX_DIB_SECTION_BYTES || !checked_va_span(lp_bits, total) { return 0i32 }
+
+    let flip_x = dest_w < 0i32
+    let flip_y = dest_h < 0i32
+    let dw = if flip_x { (0i32 - dest_w).cast_unsigned() } else { dest_w.cast_unsigned() }
+    let dh = if flip_y { (0i32 - dest_h).cast_unsigned() } else { dest_h.cast_unsigned() }
+    let sw = if src_w < 0i32 { (0i32 - src_w).to_i64() } else { src_w.to_i64() }
+    let sh = if src_h < 0i32 { (0i32 - src_h).to_i64() } else { src_h.to_i64() }
+
+    let row_buf: Vec<u8> = Vec.with_capacity(bw.to_u64() * bpp_b)
+    for _ in 0u64..(bw.to_u64() * bpp_b) { row_buf.push(0u8) }
+    let out_row: Vec<u8> = Vec.with_capacity(dw.to_u64() * 4u64)
+
+    for dy_i in 0u32..dh {
+        let ty = y_dest.to_i64() + (if flip_y { (dh - 1u32 - dy_i).to_i64() } else { dy_i.to_i64() })
+        if ty < 0 || ty >= dst.height.to_i64() { continue }
+        let sy_rel = (dy_i.to_i64() * sh) / dh.to_i64()
+        let sy_top = if top_down {
+            y_src.to_i64() + sy_rel
+        } else {
+            (bh.to_i64() - 1i64) - (y_src.to_i64() + (sh - 1i64 - sy_rel))
+        }
+        if sy_top < 0 || sy_top >= bh.to_i64() { continue }
+        let mem_y = if top_down { sy_top } else { (bh.to_i64() - 1i64) - sy_top }
+        if !guest_read_exact(lp_bits + mem_y.to_u64() * stride, mut row_buf.view_of_mut()) { continue }
+
+        let x0 = std.num.max(x_dest, 0i32)
+        let x1 = std.num.min(x_dest.to_i64() + dw.to_i64(), dst.width.to_i64()).to_i32()
+        if x1 <= x0 { continue }
+        out_row.clear()
+        for tx in x0..x1 {
+            let local_x = (tx.to_i64() - x_dest.to_i64())
+            let dx_i = if flip_x { dw.to_i64() - 1i64 - local_x } else { local_x }
+            let sx = std.num.clamp(x_src.to_i64() + (dx_i * sw) / dw.to_i64(), 0i64, bw.to_i64() - 1i64).to_u64()
+            out_row.push(row_buf[sx * bpp_b + 0u64])
+            out_row.push(row_buf[sx * bpp_b + 1u64])
+            out_row.push(row_buf[sx * bpp_b + 2u64])
+            out_row.push(if bpp == 32u16 { row_buf[sx * bpp_b + 3u64] } else { 0xFFu8 })
+        }
+        let _ = write_surface_row_span_bgra(mut state, dst, ty.to_u32(), x0.cast_unsigned(), out_row.view_of())
+    }
+    if src_h < 0i32 { 0i32 - src_h } else { src_h }
+}
+
+/// Win32 `SetDIBitsToDevice` — copies `cLines` scan lines starting at `StartScan`
+/// into `hdc`'s selected bitmap.
+pub fn set_di_bits_to_device(
+    mut state: Gdi32State,
+    args: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let hdc = args.rcx
+    if !state.is_live_dc(hdc) { return 0i32 }
+    let x_dest = args.arg_i32(1)
+    let y_dest = args.arg_i32(2)
+    let w = args.arg_u32(3)
+    let h = args.arg_u32(4)
+    let x_src = args.arg_i32(5)
+    let y_src = args.arg_i32(6)
+    let start_scan = args.arg_u32(7)
+    let c_lines = args.arg_u32(8)
+    let lp_bits = args.arg_u64(9)
+    let lpbmi = args.arg_u64(10)
+    if lp_bits == 0u64 || c_lines == 0u32 || w == 0u32 || h == 0u32 { return 0i32 }
+    let .Some((bw, bh, bpp, top_down)) = read_dib_header(lpbmi) else { return 0i32 }
+    let .Some(dst) = resolve_dc_surface(state, hdc) else { return clamp_u32_to_i32(c_lines) }
+    let stride = row_stride_32(bw, bpp)
+    let bpp_b = (bpp / 8u16).to_u64()
+    let .Ok(total) = try port_bytes.checked_mul_u64(stride, c_lines.to_u64()) else { return 0i32 }
+    if total > MAX_DIB_SECTION_BYTES || !checked_va_span(lp_bits, total) { return 0i32 }
+
+    let row_buf: Vec<u8> = Vec.with_capacity(bw.to_u64() * bpp_b)
+    for _ in 0u64..(bw.to_u64() * bpp_b) { row_buf.push(0u8) }
+    let out_row: Vec<u8> = Vec.with_capacity(w.to_u64() * 4u64)
+    let copied: u32 = 0u32
+
+    for line_i in 0u32..c_lines {
+        let scan = start_scan.to_i64() + line_i.to_i64()
+        let sy_rel = if top_down {
+            scan - y_src.to_i64()
+        } else {
+            (y_src.to_i64() + h.to_i64() - 1i64) - scan
+        }
+        if scan < 0 || scan >= bh.to_i64() || sy_rel < 0 || sy_rel >= h.to_i64() { continue }
+        let ty = y_dest.to_i64() + sy_rel
+        if ty < 0 || ty >= dst.height.to_i64() { continue }
+        if !guest_read_exact(lp_bits + line_i.to_u64() * stride, mut row_buf.view_of_mut()) { continue }
+
+        let x0 = std.num.max(x_dest, 0i32)
+        let x1 = std.num.min(x_dest.to_i64() + w.to_i64(), dst.width.to_i64()).to_i32()
+        if x1 <= x0 { continue }
+        out_row.clear()
+        for tx in x0..x1 {
+            let sx = x_src.to_i64() + (tx.to_i64() - x_dest.to_i64())
+            if sx < 0 || sx >= bw.to_i64() {
+                out_row.push(0u8)
+                out_row.push(0u8)
+                out_row.push(0u8)
+                out_row.push(0xFFu8)
+            } else {
+                let s = sx.to_u64()
+                out_row.push(row_buf[s * bpp_b + 0u64])
+                out_row.push(row_buf[s * bpp_b + 1u64])
+                out_row.push(row_buf[s * bpp_b + 2u64])
+                out_row.push(if bpp == 32u16 { row_buf[s * bpp_b + 3u64] } else { 0xFFu8 })
+            }
+        }
+        let _ = write_surface_row_span_bgra(mut state, dst, ty.to_u32(), x0.cast_unsigned(), out_row.view_of())
+        copied += 1u32
+    }
+    clamp_u32_to_i32(copied)
+}
+
+/// Capture a tightly packed top-down BGRA8 pixel snapshot of `hdc`'s currently
+/// selected bitmap (either a `CreateDIBSection` or `CreateCompatibleBitmap`).
+pub fn Gdi32State.dc_pixel_snapshot(
+    state: Gdi32State,
+    hdc: u64,
+) -> Option<DcPixelSnapshot> needs { port_guest_mem.GuestMemSys } {
+    let .Some(surf) = resolve_dc_surface(state, hdc) else { return .None }
+    let stride_bytes = surf.width * 4u32
+    let bgra: Vec<u8> = Vec.with_capacity(stride_bytes.to_u64() * surf.height.to_u64())
+    for y in 0u32..surf.height {
+        let .Some(row) = read_surface_row_bgra(state, surf, y) else { return .None }
+        for b in row { bgra.push(b) }
+    }
+    .Some(DcPixelSnapshot { width: surf.width, height: surf.height, stride_bytes, bgra: move bgra })
+}
+
+/// Capture a tightly packed top-down BGRA8 pixel snapshot of `hdc`'s selected bitmap.
+pub fn dc_pixel_snapshot(
+    state: UserGdiAdvapiState,
+    hdc: u64,
+) -> Option<DcPixelSnapshot> needs { port_guest_mem.GuestMemSys } {
+    state.gdi32.dc_pixel_snapshot(hdc)
+}
+
+/// Capture a tightly packed top-down BGRA8 pixel snapshot of `hwnd`'s lazily
+/// allocated GDI window backing bitmap (if `GetDC(hwnd)` was drawn to).
+pub fn window_pixel_snapshot(
+    state: UserGdiAdvapiState,
+    hwnd: u64,
+) -> Option<DcPixelSnapshot> needs { port_guest_mem.GuestMemSys } {
+    let .Some(hbm) = state.gdi32.hwnd_backbuf.lookup(hwnd) else { return .None }
+    let .Some(surf) = resolve_bitmap_surface(state.gdi32, hbm) else { return .None }
+    let stride_bytes = surf.width * 4u32
+    let bgra: Vec<u8> = Vec.with_capacity(stride_bytes.to_u64() * surf.height.to_u64())
+    for y in 0u32..surf.height {
+        let .Some(row) = read_surface_row_bgra(state.gdi32, surf, y) else { return .None }
+        for b in row { bgra.push(b) }
+    }
+    .Some(DcPixelSnapshot { width: surf.width, height: surf.height, stride_bytes, bgra: move bgra })
 }

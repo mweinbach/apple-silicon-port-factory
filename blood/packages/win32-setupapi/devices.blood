@@ -272,6 +272,148 @@ pub fn DeviceTree.get_device(tree: DeviceTree, devinst: u32) -> Option<view Devi
     tree.nodes.get_view(idx)
 }
 
+/// Live HID device descriptor forwarded from `win32_input` into
+/// `SetupApiState.sync_hid_devices`.
+@derive(Eq, Show)
+pub struct HidDeviceEntry {
+    pub vid: u16
+    pub pid: u16
+    pub version: u16
+    pub usage_page: u16
+    pub usage: u16
+    pub path: str
+    pub product: str
+    pub manufacturer: str
+    pub serial: str
+    pub container_id: str
+}
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    let n = v & 0x0Fu8
+    if n < 10u8 { 0x30u8 + n } else { 0x37u8 + n }
+}
+
+priv fn format_hex4_upper(v: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(hex_upper_nibble(((v >> 12) & 0x0F).to_u8()))
+    b.push_byte(hex_upper_nibble(((v >> 8) & 0x0F).to_u8()))
+    b.push_byte(hex_upper_nibble(((v >> 4) & 0x0F).to_u8()))
+    b.push_byte(hex_upper_nibble((v & 0x0F).to_u8()))
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "0000" }
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some((b - 0x30u8).to_u32()) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some((b - 0x37u8).to_u32()) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some((b - 0x57u8).to_u32()) }
+    .None
+}
+
+priv fn parse_guid_text(text: str) -> Option<port_bytes.Guid> {
+    let hex: Vec<u32> = Vec.with_capacity(32)
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 0x7Bu8 || b == 0x7Du8 || b == 0x2Du8 {
+            continue
+        }
+        let .Some(d) = parse_hex_digit(b) else { return .None }
+        hex.push(d)
+    }
+    if hex.len() != 32u64 {
+        return .None
+    }
+    let d1: u32 = 0u32
+    for i in 0u64..8u64 { d1 = (d1 << 4) | hex[i] }
+    let d2: u32 = 0u32
+    for i in 8u64..12u64 { d2 = (d2 << 4) | hex[i] }
+    let d3: u32 = 0u32
+    for i in 12u64..16u64 { d3 = (d3 << 4) | hex[i] }
+    let d4: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        d4[i] = ((hex[16u64 + i * 2u64] << 4) | hex[17u64 + i * 2u64]).to_u8()
+    }
+    .Some(port_bytes.Guid {
+        data1: d1
+        data2: (d2 & 0xFFFFu32).to_u16()
+        data3: (d3 & 0xFFFFu32).to_u16()
+        data4: d4
+    })
+}
+
+/// Replace all previously synced HID device nodes in `state.devices` with
+/// `entries` (preserving any manually registered non-HID devices). Each entry
+/// is registered under `GUID_DEVCLASS_HIDCLASS` with an active
+/// `GUID_DEVINTERFACE_HID` interface, `SPDRP_HARDWAREID`, `SPDRP_DEVICEDESC`,
+/// `SPDRP_MFG`, `SPDRP_BASE_CONTAINERID`, and (when parseable as a GUID)
+/// `DEVPKEY_DEVICE_CONTAINERID`. Returns the number of devices added.
+pub fn SetupApiState.sync_hid_devices(mut state: SetupApiState, entries: [HidDeviceEntry]) -> u32 {
+    if state.destroyed {
+        return 0u32
+    }
+    for old_id in state.synced_hid_devinsts.view_of() {
+        let _ = state.devices.remove_device(old_id)
+    }
+    state.synced_hid_devinsts.clear()
+    let added: u32 = 0u32
+    for idx in 0u64..entries.len() {
+        let e = entries[idx]
+        let vid_s = format_hex4_upper(e.vid)
+        let pid_s = format_hex4_upper(e.pid)
+        let rev_s = format_hex4_upper(e.version)
+        let suffix: str = if !e.serial.is_empty() {
+            e.serial.clone()
+        } else {
+            let s: str = "DEV"
+            std.text.push_u64(mut s, idx)
+            s
+        }
+        let inst_id = "HID\\VID_$vid_s&PID_$pid_s\\$suffix"
+        let devinst = state.devices.add_device(0u32, inst_id, GUID_DEVCLASS_HIDCLASS, true)
+        if devinst == 0u32 {
+            break
+        }
+        let iface_path = if !e.path.is_empty() {
+            e.path.clone()
+        } else {
+            "\\\\?\\hid#vid_$vid_s&pid_$pid_s#$suffix#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        }
+        let _ = state.devices.add_interface(devinst, DeviceInterface {
+            interface_class_guid: GUID_DEVINTERFACE_HID
+            path: move iface_path
+            flags: SPINT_ACTIVE
+            enabled: true
+        })
+        let hw_ids: Vec<str> = [
+            "HID\\VID_$vid_s&PID_$pid_s&REV_$rev_s",
+            "HID\\VID_$vid_s&PID_$pid_s",
+        ]
+        let _ = state.devices.set_reg_property(devinst, SPDRP_HARDWAREID, .MultiSz(move hw_ids))
+        let _ = state.devices.set_reg_property(devinst, SPDRP_ENUMERATOR_NAME, .Sz("HID"))
+        let _ = state.devices.set_reg_property(devinst, SPDRP_CLASS, .Sz("HIDClass"))
+        if !e.product.is_empty() {
+            let _ = state.devices.set_reg_property(devinst, SPDRP_DEVICEDESC, .Sz(e.product.clone()))
+            let _ = state.devices.set_reg_property(devinst, SPDRP_FRIENDLYNAME, .Sz(e.product.clone()))
+        }
+        if !e.manufacturer.is_empty() {
+            let _ = state.devices.set_reg_property(devinst, SPDRP_MFG, .Sz(e.manufacturer.clone()))
+        }
+        if !e.container_id.is_empty() {
+            let _ = state.devices.set_reg_property(devinst, SPDRP_BASE_CONTAINERID, .Sz(e.container_id.clone()))
+            if parse_guid_text(e.container_id) is .Some(g) {
+                let _ = state.devices.set_dev_property(devinst, DEVPKEY_DEVICE_CONTAINERID, DevPropValue.guid(g))
+            }
+        }
+        state.synced_hid_devinsts.push(devinst)
+        added += 1u32
+    }
+    added
+}
+
+/// Free-function helper forwarding to `SetupApiState.sync_hid_devices`.
+pub fn sync_hid_devices(mut state: SetupApiState, entries: [HidDeviceEntry]) -> u32 {
+    state.sync_hid_devices(entries)
+}
+
 // ---------------------------------------------------------------------------
 // Internal snapshot backing an `HDEVINFO` handle
 // ---------------------------------------------------------------------------

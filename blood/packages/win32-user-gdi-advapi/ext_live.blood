@@ -1,0 +1,1554 @@
+/// Clean-room MIT/Apache-2.0 live input, CP-1252/UTF-8 conversion, raw mouse
+/// input (`WM_INPUT`), multi-monitor queries, cursor clipping, clipboard, and
+/// bounded host-window mutation queue helpers for `win32_user_gdi_advapi`.
+///
+/// Strictly based on public Microsoft Learn Win32 specifications (`winuser.h`).
+/// Zero AppKit, CoreGraphics, Metal, or `objc2` dependencies.
+namespace win32_user_gdi_advapi
+
+// ---------------------------------------------------------------------------
+// Constants (`winuser.h`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_RAW_INPUT_RING: u64 = 256
+pub const MAX_HOST_WIN_OPS: u64 = 256
+
+pub const RIDEV_REMOVE: u32 = 0x0000_0001
+pub const RIDEV_EXCLUDE: u32 = 0x0000_0010
+pub const RIDEV_PAGEONLY: u32 = 0x0000_0020
+pub const RIDEV_NOLEGACY: u32 = 0x0000_0030
+pub const RIDEV_INPUTSINK: u32 = 0x0000_0100
+pub const RIDEV_CAPTUREMOUSE: u32 = 0x0000_0200
+pub const RIDEV_APPKEYS: u32 = 0x0000_0400
+pub const RIDEV_EXINPUTSINK: u32 = 0x0000_1000
+pub const RIDEV_DEVNOTIFY: u32 = 0x0000_2000
+
+pub const RID_INPUT: u32 = 0x1000_0003
+pub const RID_HEADER: u32 = 0x1000_0005
+
+pub const RIM_TYPEMOUSE: u32 = 0
+pub const RIM_TYPEKEYBOARD: u32 = 1
+pub const RIM_TYPEHID: u32 = 2
+
+pub const RIM_INPUT: u64 = 0
+pub const RIM_INPUTSINK: u64 = 1
+
+pub const RAWINPUTDEVICE_SIZE: u32 = 16
+pub const RAWINPUTHEADER_SIZE: u32 = 24
+pub const RAWMOUSE_SIZE: u32 = 24
+pub const RAWINPUT_MOUSE_SIZE: u32 = 48
+pub const RAWINPUTDEVICELIST_SIZE: u32 = 16
+
+pub const RAW_DEVICE_MOUSE_HANDLE: u64 = 0x0001_0201u64
+pub const RAW_DEVICE_KEYBOARD_HANDLE: u64 = 0x0001_0202u64
+pub const HMONITOR_EXTRA_BASE: u64 = 0x0001_0300u64
+
+pub const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001
+pub const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002
+pub const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004
+pub const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008
+pub const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010
+pub const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020
+pub const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040
+pub const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080
+pub const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100
+pub const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200
+pub const RI_MOUSE_WHEEL: u16 = 0x0400
+pub const RI_MOUSE_HWHEEL: u16 = 0x0800
+
+pub const MAPVK_VK_TO_VSC: u32 = 0
+pub const MAPVK_VSC_TO_VK: u32 = 1
+pub const MAPVK_VK_TO_CHAR: u32 = 2
+pub const MAPVK_VSC_TO_VK_EX: u32 = 3
+pub const MAPVK_VK_TO_VSC_EX: u32 = 4
+
+pub const MONITOR_DEFAULTTONULL: u32 = 0
+pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2
+
+pub const CF_TEXT: u32 = 1
+pub const CF_OEMTEXT: u32 = 7
+pub const CF_DIB: u32 = 8
+pub const CF_UNICODETEXT: u32 = 13
+
+priv const UINT_ERR: u64 = 0xFFFF_FFFFu64
+priv const MAX_CLIPBOARD_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public records & enums
+// ---------------------------------------------------------------------------
+
+/// Registered `RAWINPUTDEVICE` entry (`RegisterRawInputDevices`).
+@derive(Copy, Eq, Show)
+pub struct RawInputDevice {
+    pub usage_page: u16
+    pub usage: u16
+    pub flags: u32
+    pub hwnd_target: u64
+}
+
+/// Queued raw mouse event referenced by a generational `HRAWINPUT` (`'r'` tag).
+@derive(Copy, Eq, Show)
+pub struct RawMouseEvent {
+    pub hwnd: u64
+    pub wparam: u64
+    pub device_handle: u64
+    pub dx: i32
+    pub dy: i32
+    pub button_flags: u16
+    pub button_data: u16
+}
+
+/// Host-supplied display monitor descriptor (top-left-origin virtual screen coords).
+@derive(Eq, Show)
+pub struct MonitorDesc {
+    pub handle: u64
+    pub frame: Rect
+    pub work: Rect
+    pub dpi: u32
+    pub is_primary: bool
+    pub device_name: str
+}
+
+/// Window or cursor mutation emitted by `user32` for `port-runner` to proxy to
+/// the native host window (`win32_window`).
+@derive(Eq, Show)
+pub enum HostWinOp {
+    ShowWindow { hwnd: u64, cmd: u32, visible: bool }
+    SetWindowPos { hwnd: u64, x: i32, y: i32, width: i32, height: i32, flags: u32 }
+    MoveWindow { hwnd: u64, x: i32, y: i32, width: i32, height: i32 }
+    SetWindowText { hwnd: u64, title: str }
+    SetCursorPos { x: i32, y: i32 }
+    ShowCursor { visible: bool, count: i32 }
+    ClipCursor { rect: Option<Rect> }
+}
+
+priv struct ClipboardEntry {
+    bytes: Vec<u8>
+    opaque_handle: u64
+    guest_va: u64
+    guest_alloc_len: u64
+    dirty_va: bool
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room Windows-1252 <-> Unicode / UTF-8 conversion
+// ---------------------------------------------------------------------------
+
+priv const CP1252_HIGH: [u16; 32] = [
+    0x20ACu16, 0x0081u16, 0x201Au16, 0x0192u16, 0x201Eu16, 0x2026u16, 0x2020u16, 0x2021u16,
+    0x02C6u16, 0x2030u16, 0x0160u16, 0x2039u16, 0x0152u16, 0x008Du16, 0x017Du16, 0x008Fu16,
+    0x0090u16, 0x2018u16, 0x2019u16, 0x201Cu16, 0x201Du16, 0x2022u16, 0x2013u16, 0x2014u16,
+    0x02DCu16, 0x2122u16, 0x0161u16, 0x203Au16, 0x0153u16, 0x009Du16, 0x017Eu16, 0x0178u16,
+]
+
+/// Decode a single Windows-1252 byte to its Unicode scalar value.
+pub fn cp1252_byte_to_unicode(b: u8) -> u32 {
+    if b < 0x80u8 || b >= 0xA0u8 {
+        b.to_u32()
+    } else {
+        CP1252_HIGH[(b - 0x80u8).to_u64()].to_u32()
+    }
+}
+
+/// Encode a Unicode scalar value to Windows-1252, substituting `'?'` if unmapped.
+pub fn unicode_to_cp1252_byte(cp: u32) -> u8 {
+    if cp < 0x80u32 || (cp >= 0xA0u32 && cp <= 0xFFu32) {
+        (cp & 0xFFu32).to_u8()
+    } else if cp <= 0xFFFFu32 {
+        let u = (cp & 0xFFFFu32).to_u16()
+        for i in 0u64..32u64 {
+            if CP1252_HIGH[i] == u {
+                return (0x80u64 + i).to_u8()
+            }
+        }
+        0x3Fu8
+    } else {
+        0x3Fu8
+    }
+}
+
+priv fn push_utf8_bmp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte((cp & 0x7Fu32).to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ascii_lossy(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(if b < 0x80u8 { b } else { 0x3Fu8 })
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s
+        .Err(_) => "?"
+    }
+}
+
+/// Decode a Windows-1252 byte slice into UTF-8 `str`.
+pub fn decode_cp1252(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        push_utf8_bmp(mut out, cp1252_byte_to_unicode(b))
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => s
+        .Err(_) => ascii_lossy(raw)
+    }
+}
+
+/// Encode UTF-8 `str` into Windows-1252 bytes (no trailing NUL).
+pub fn encode_cp1252(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for cp in text.chars() {
+        out.push(unicode_to_cp1252_byte(cp))
+    }
+    out
+}
+
+/// Encode UTF-8 `str` into NUL-terminated Windows-1252 bytes.
+pub fn encode_cp1252_z(text: str) -> Vec<u8> {
+    let out = encode_cp1252(text)
+    out.push(0u8)
+    out
+}
+
+/// Read a NUL-terminated CP-1252 string from unaligned guest memory (scanning at
+/// most `max_bytes` bytes including terminator). Returns `.None` if null,
+/// invalid, or unterminated within `max_bytes`.
+priv fn read_cp1252_guest(va: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let raw = match (try win32_rt_base.read_cstr_bytes(va, max_bytes)) {
+        .Ok(b) => move b
+        .Err(_) => return .None
+    }
+    .Some(decode_cp1252(raw.view_of()))
+}
+
+priv fn read_utf16le_to_utf8_guest(va: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    match (try win32_rt_base.read_wstr_u16_lossy(va, max_units)) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-window mutation queue
+// ---------------------------------------------------------------------------
+
+priv fn push_host_win_op(mut ext: UgaBootExt, move op: HostWinOp) {
+    if ext.host_win_ops.len() >= MAX_HOST_WIN_OPS {
+        let _ = ext.host_win_ops.try_remove(0u64)
+    }
+    ext.host_win_ops.push(move op)
+}
+
+/// Drain all pending host-window mutation operations in FIFO order.
+pub fn drain_host_win_ops(mut s: UserGdiAdvapiState) -> Vec<HostWinOp> {
+    std.mem.replace(mut s.ext.host_win_ops, [])
+}
+
+/// Method forwarding to `drain_host_win_ops`.
+pub fn UserGdiAdvapiState.drain_host_win_ops(mut s: UserGdiAdvapiState) -> Vec<HostWinOp> {
+    drain_host_win_ops(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// 256-byte key state & translation (`GetKeyState`, `ToUnicode`, `TranslateMessage`)
+// ---------------------------------------------------------------------------
+
+priv fn sync_aggregate_modifier(mut ext: UgaBootExt, agg: u64, left: u64, right: u64) {
+    let any_down = ((ext.key_state[left] | ext.key_state[right]) & 0x80u8) != 0u8
+    let was_down = (ext.key_state[agg] & 0x80u8) != 0u8
+    if any_down && !was_down {
+        ext.key_state[agg] = (ext.key_state[agg] ^ 0x01u8) | 0x80u8
+        ext.async_key_pressed[agg] = true
+    } else if !any_down && was_down {
+        ext.key_state[agg] = ext.key_state[agg] & 0x7Fu8
+    }
+}
+
+/// Record a physical/host key transition into the 256-byte keyboard state table,
+/// updating down bit (`0x80`), toggle bit (`0x01`), async-pressed latch, and
+/// aggregate `VK_SHIFT`/`VK_CONTROL`/`VK_MENU` bits.
+pub fn record_key_event(mut s: UserGdiAdvapiState, vk: u8, down: bool) {
+    let idx = vk.to_u64()
+    let was_down = (s.ext.key_state[idx] & 0x80u8) != 0u8
+    if down {
+        if !was_down {
+            s.ext.key_state[idx] = (s.ext.key_state[idx] ^ 0x01u8) | 0x80u8
+            s.ext.async_key_pressed[idx] = true
+        } else {
+            s.ext.key_state[idx] = s.ext.key_state[idx] | 0x80u8
+        }
+    } else {
+        s.ext.key_state[idx] = s.ext.key_state[idx] & 0x7Fu8
+    }
+    if vk == 0xA0u8 || vk == 0xA1u8 {
+        sync_aggregate_modifier(mut s.ext, 0x10u64, 0xA0u64, 0xA1u64)
+    } else if vk == 0xA2u8 || vk == 0xA3u8 {
+        sync_aggregate_modifier(mut s.ext, 0x11u64, 0xA2u64, 0xA3u64)
+    } else if vk == 0xA4u8 || vk == 0xA5u8 {
+        sync_aggregate_modifier(mut s.ext, 0x12u64, 0xA4u64, 0xA5u64)
+    }
+}
+
+/// Method forwarding to `record_key_event`.
+pub fn UserGdiAdvapiState.record_key_event(mut s: UserGdiAdvapiState, vk: u8, down: bool) {
+    record_key_event(mut s, vk, down)
+}
+
+/// Clear all pressed bits and async-pressed latches (e.g. on focus loss),
+/// preserving lock-key toggle bits (`VK_CAPITAL`, `VK_NUMLOCK`, `VK_SCROLL`).
+pub fn reset_key_state(mut s: UserGdiAdvapiState) {
+    for i in 0u64..256u64 {
+        let is_lock = i == 0x14u64 || i == 0x90u64 || i == 0x91u64
+        s.ext.key_state[i] = if is_lock { s.ext.key_state[i] & 0x01u8 } else { 0u8 }
+        s.ext.async_key_pressed[i] = false
+    }
+}
+
+/// Method forwarding to `reset_key_state`.
+pub fn UserGdiAdvapiState.reset_key_state(mut s: UserGdiAdvapiState) {
+    reset_key_state(mut s)
+}
+
+/// Update tracked focus/foreground state from host `FocusGained` / `FocusLost`
+/// events. Resets pressed key state when focus is lost.
+pub fn set_focus_state(mut s: UserGdiAdvapiState, hwnd: u64, focused: bool) {
+    if focused {
+        s.ext.focus_hwnd = hwnd
+        s.ext.fg_hwnd = hwnd
+    } else {
+        if hwnd == 0u64 || s.ext.focus_hwnd == hwnd {
+            s.ext.focus_hwnd = 0u64
+        }
+        if hwnd == 0u64 || s.ext.fg_hwnd == hwnd {
+            s.ext.fg_hwnd = 0u64
+        }
+        reset_key_state(mut s)
+    }
+}
+
+/// Method forwarding to `set_focus_state`.
+pub fn UserGdiAdvapiState.set_focus_state(mut s: UserGdiAdvapiState, hwnd: u64, focused: bool) {
+    set_focus_state(mut s, hwnd, focused)
+}
+
+priv fn get_key_state_impl(ext: UgaBootExt, vk_raw: i32) -> u64 {
+    if vk_raw < 0i32 || vk_raw >= 256i32 {
+        return 0u64
+    }
+    let b = ext.key_state[vk_raw.cast_unsigned().to_u64()]
+    let out: u16 = (if (b & 0x80u8) != 0u8 { 0x8000u16 } else { 0u16 })
+        | (if (b & 0x01u8) != 0u8 { 0x0001u16 } else { 0u16 })
+    out.to_u64()
+}
+
+priv fn get_async_key_state_impl(mut ext: UgaBootExt, vk_raw: i32) -> u64 {
+    if vk_raw < 0i32 || vk_raw >= 256i32 {
+        return 0u64
+    }
+    let idx = vk_raw.cast_unsigned().to_u64()
+    let down = (ext.key_state[idx] & 0x80u8) != 0u8
+    let pressed = ext.async_key_pressed[idx]
+    ext.async_key_pressed[idx] = false
+    let out: u16 = (if down { 0x8000u16 } else { 0u16 })
+        | (if pressed { 0x0001u16 } else { 0u16 })
+    out.to_u64()
+}
+
+priv fn get_keyboard_state_impl(ext: UgaBootExt, dst_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || !checked_va_span(dst_va, 256u64) {
+        return 0u64
+    }
+    let _ = guest_write_exact(dst_va, ext.key_state)
+    1u64
+}
+
+priv fn set_keyboard_state_impl(mut ext: UgaBootExt, src_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 || !checked_va_span(src_va, 256u64) {
+        return 0u64
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    if !guest_read_exact(src_va, mut buf) {
+        return 0u64
+    }
+    ext.key_state = buf
+    1u64
+}
+
+priv fn vk_to_scancode_us(vk: u32) -> (u32, bool) {
+    match vk {
+        0x1Bu32 => (0x01u32, false) // ESC
+        0x31u32 => (0x02u32, false) // 1
+        0x32u32 => (0x03u32, false) // 2
+        0x33u32 => (0x04u32, false) // 3
+        0x34u32 => (0x05u32, false) // 4
+        0x35u32 => (0x06u32, false) // 5
+        0x36u32 => (0x07u32, false) // 6
+        0x37u32 => (0x08u32, false) // 7
+        0x38u32 => (0x09u32, false) // 8
+        0x39u32 => (0x0Au32, false) // 9
+        0x30u32 => (0x0Bu32, false) // 0
+        0xBDu32 => (0x0Cu32, false) // OEM_MINUS
+        0xBBu32 => (0x0Du32, false) // OEM_PLUS
+        0x08u32 => (0x0Eu32, false) // BACK
+        0x09u32 => (0x0Fu32, false) // TAB
+        0x51u32 => (0x10u32, false) // Q
+        0x57u32 => (0x11u32, false) // W
+        0x45u32 => (0x12u32, false) // E
+        0x52u32 => (0x13u32, false) // R
+        0x54u32 => (0x14u32, false) // T
+        0x59u32 => (0x15u32, false) // Y
+        0x55u32 => (0x16u32, false) // U
+        0x49u32 => (0x17u32, false) // I
+        0x4Fu32 => (0x18u32, false) // O
+        0x50u32 => (0x19u32, false) // P
+        0xDBu32 => (0x1Au32, false) // OEM_4 [
+        0xDDu32 => (0x1Bu32, false) // OEM_6 ]
+        0x0Du32 => (0x1Cu32, false) // RETURN
+        0x11u32 | 0xA2u32 => (0x1Du32, false) // CONTROL / LCONTROL
+        0x41u32 => (0x1Eu32, false) // A
+        0x53u32 => (0x1Fu32, false) // S
+        0x44u32 => (0x20u32, false) // D
+        0x46u32 => (0x21u32, false) // F
+        0x47u32 => (0x22u32, false) // G
+        0x48u32 => (0x23u32, false) // H
+        0x4Au32 => (0x24u32, false) // J
+        0x4Bu32 => (0x25u32, false) // K
+        0x4Cu32 => (0x26u32, false) // L
+        0xBAu32 => (0x27u32, false) // OEM_1 ;
+        0xDEu32 => (0x28u32, false) // OEM_7 '
+        0xC0u32 => (0x29u32, false) // OEM_3 `
+        0x10u32 | 0xA0u32 => (0x2Au32, false) // SHIFT / LSHIFT
+        0xDCu32 => (0x2Bu32, false) // OEM_5 \
+        0x5Au32 => (0x2Cu32, false) // Z
+        0x58u32 => (0x2Du32, false) // X
+        0x43u32 => (0x2Eu32, false) // C
+        0x56u32 => (0x2Fu32, false) // V
+        0x42u32 => (0x30u32, false) // B
+        0x4Eu32 => (0x31u32, false) // N
+        0x4Du32 => (0x32u32, false) // M
+        0xBCu32 => (0x33u32, false) // OEM_COMMA
+        0xBEu32 => (0x34u32, false) // OEM_PERIOD
+        0xBFu32 => (0x35u32, false) // OEM_2 /
+        0xA1u32 => (0x36u32, false) // RSHIFT
+        0x6Au32 => (0x37u32, false) // MULTIPLY
+        0x12u32 | 0xA4u32 => (0x38u32, false) // MENU / LMENU
+        0x20u32 => (0x39u32, false) // SPACE
+        0x14u32 => (0x3Au32, false) // CAPITAL
+        0x70u32 => (0x3Bu32, false) // F1
+        0x71u32 => (0x3Cu32, false) // F2
+        0x72u32 => (0x3Du32, false) // F3
+        0x73u32 => (0x3Eu32, false) // F4
+        0x74u32 => (0x3Fu32, false) // F5
+        0x75u32 => (0x40u32, false) // F6
+        0x76u32 => (0x41u32, false) // F7
+        0x77u32 => (0x42u32, false) // F8
+        0x78u32 => (0x43u32, false) // F9
+        0x79u32 => (0x44u32, false) // F10
+        0x90u32 => (0x45u32, true)  // NUMLOCK
+        0x91u32 => (0x46u32, false) // SCROLL
+        0x67u32 => (0x47u32, false) // NUMPAD7
+        0x68u32 => (0x48u32, false) // NUMPAD8
+        0x69u32 => (0x49u32, false) // NUMPAD9
+        0x6Du32 => (0x4Au32, false) // SUBTRACT
+        0x64u32 => (0x4Bu32, false) // NUMPAD4
+        0x65u32 => (0x4Cu32, false) // NUMPAD5
+        0x66u32 => (0x4Du32, false) // NUMPAD6
+        0x6Bu32 => (0x4Eu32, false) // ADD
+        0x61u32 => (0x4Fu32, false) // NUMPAD1
+        0x62u32 => (0x50u32, false) // NUMPAD2
+        0x63u32 => (0x51u32, false) // NUMPAD3
+        0x60u32 => (0x52u32, false) // NUMPAD0
+        0x6Eu32 => (0x53u32, false) // DECIMAL
+        0x7Au32 => (0x57u32, false) // F11
+        0x7Bu32 => (0x58u32, false) // F12
+        0xA3u32 => (0x1Du32, true)  // RCONTROL
+        0x6Fu32 => (0x35u32, true)  // DIVIDE
+        0xA5u32 => (0x38u32, true)  // RMENU
+        0x24u32 => (0x47u32, true)  // HOME
+        0x26u32 => (0x48u32, true)  // UP
+        0x21u32 => (0x49u32, true)  // PRIOR
+        0x25u32 => (0x4Bu32, true)  // LEFT
+        0x27u32 => (0x4Du32, true)  // RIGHT
+        0x23u32 => (0x4Fu32, true)  // END
+        0x28u32 => (0x50u32, true)  // DOWN
+        0x22u32 => (0x51u32, true)  // NEXT
+        0x2Du32 => (0x52u32, true)  // INSERT
+        0x2Eu32 => (0x53u32, true)  // DELETE
+        0x5Bu32 => (0x5Bu32, true)  // LWIN
+        0x5Cu32 => (0x5Cu32, true)  // RWIN
+        _ => (0u32, false)
+    }
+}
+
+priv fn scancode_to_vk_us(code: u32, distinguish_lr: bool) -> u32 {
+    let ext = (code & 0xFF00u32) == 0xE000u32
+    let sc = code & 0xFFu32
+    if ext {
+        return match sc {
+            0x1Du32 => if distinguish_lr { 0xA3u32 } else { 0x11u32 }
+            0x35u32 => 0x6Fu32
+            0x38u32 => if distinguish_lr { 0xA5u32 } else { 0x12u32 }
+            0x47u32 => 0x24u32
+            0x48u32 => 0x26u32
+            0x49u32 => 0x21u32
+            0x4Bu32 => 0x25u32
+            0x4Du32 => 0x27u32
+            0x4Fu32 => 0x23u32
+            0x50u32 => 0x28u32
+            0x51u32 => 0x22u32
+            0x52u32 => 0x2Du32
+            0x53u32 => 0x2Eu32
+            0x5Bu32 => 0x5Bu32
+            0x5Cu32 => 0x5Cu32
+            _ => 0u32
+        }
+    }
+    match sc {
+        0x1Du32 => if distinguish_lr { 0xA2u32 } else { 0x11u32 }
+        0x2Au32 => if distinguish_lr { 0xA0u32 } else { 0x10u32 }
+        0x36u32 => if distinguish_lr { 0xA1u32 } else { 0x10u32 }
+        0x38u32 => if distinguish_lr { 0xA4u32 } else { 0x12u32 }
+        _ => {
+            for vk in 1u32..256u32 {
+                if vk == 0xA0u32 || vk == 0xA1u32 || vk == 0xA2u32 || vk == 0xA3u32
+                    || vk == 0xA4u32 || vk == 0xA5u32
+                {
+                    continue
+                }
+                let (m_sc, m_ext) = vk_to_scancode_us(vk)
+                if m_sc == sc && !m_ext {
+                    return vk
+                }
+            }
+            0u32
+        }
+    }
+}
+
+/// US ANSI `vk` -> uppercase/unshifted character value for `MAPVK_VK_TO_CHAR`.
+priv fn vk_to_unshifted_upper_char(vk: u32) -> u32 {
+    if (vk >= 0x30u32 && vk <= 0x39u32) || (vk >= 0x41u32 && vk <= 0x5Au32) {
+        return vk
+    }
+    match vk {
+        0x08u32 => 0x08u32
+        0x09u32 => 0x09u32
+        0x0Du32 => 0x0Du32
+        0x1Bu32 => 0x1Bu32
+        0x20u32 => 0x20u32
+        0x6Au32 => 0x2Au32 // *
+        0x6Bu32 => 0x2Bu32 // +
+        0x6Du32 => 0x2Du32 // -
+        0x6Eu32 => 0x2Eu32 // .
+        0x6Fu32 => 0x2Fu32 // /
+        0xBAu32 => 0x3Bu32 // ;
+        0xBBu32 => 0x3Du32 // =
+        0xBCu32 => 0x2Cu32 // ,
+        0xBDu32 => 0x2Du32 // -
+        0xBEu32 => 0x2Eu32 // .
+        0xBFu32 => 0x2Fu32 // /
+        0xC0u32 => 0x60u32 // `
+        0xDBu32 => 0x5Bu32 // [
+        0xDCu32 => 0x5Cu32 // \
+        0xDDu32 => 0x5Du32 // ]
+        0xDEu32 => 0x27u32 // '
+        _ => 0u32
+    }
+}
+
+priv fn map_virtual_key_impl(code: u32, map_type: u32) -> u64 {
+    match map_type {
+        MAPVK_VK_TO_VSC => {
+            let (sc, _) = vk_to_scancode_us(code)
+            sc.to_u64()
+        }
+        MAPVK_VSC_TO_VK => scancode_to_vk_us(code, false).to_u64()
+        MAPVK_VK_TO_CHAR => vk_to_unshifted_upper_char(code).to_u64()
+        MAPVK_VSC_TO_VK_EX => scancode_to_vk_us(code, true).to_u64()
+        MAPVK_VK_TO_VSC_EX => {
+            let (sc, ext) = vk_to_scancode_us(code)
+            if sc == 0u32 { 0u64 } else if ext { (0xE000u32 | sc).to_u64() } else { sc.to_u64() }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn vk_to_unicode_us(vk: u32, keys: [u8; 256]) -> Option<u16> {
+    let shift = ((keys[0x10] | keys[0xA0] | keys[0xA1]) & 0x80u8) != 0u8
+    let ctrl = ((keys[0x11] | keys[0xA2] | keys[0xA3]) & 0x80u8) != 0u8
+    let alt = ((keys[0x12] | keys[0xA4] | keys[0xA5]) & 0x80u8) != 0u8
+    let caps = (keys[0x14] & 0x01u8) != 0u8
+    if vk >= 0x41u32 && vk <= 0x5Au32 {
+        if ctrl && !alt {
+            return .Some((vk - 0x40u32).to_u16())
+        }
+        let upper = shift != caps
+        return .Some((if upper { vk } else { vk + 32u32 }).to_u16())
+    }
+    if vk >= 0x30u32 && vk <= 0x39u32 {
+        if ctrl && !alt {
+            return .None
+        }
+        if !shift {
+            return .Some(vk.to_u16())
+        }
+        let shifted: [u16; 10] = [
+            0x29u16, 0x21u16, 0x40u16, 0x23u16, 0x24u16,
+            0x25u16, 0x5Eu16, 0x26u16, 0x2Au16, 0x28u16,
+        ]
+        return .Some(shifted[(vk - 0x30u32).to_u64()])
+    }
+    if vk >= 0x60u32 && vk <= 0x69u32 {
+        return .Some((0x30u32 + (vk - 0x60u32)).to_u16())
+    }
+    match vk {
+        0x08u32 => .Some(0x08u16)
+        0x09u32 => .Some(0x09u16)
+        0x0Du32 => .Some(0x0Du16)
+        0x1Bu32 => .Some(0x1Bu16)
+        0x20u32 => .Some(0x20u16)
+        0x6Au32 => .Some(0x2Au16)
+        0x6Bu32 => .Some(0x2Bu16)
+        0x6Du32 => .Some(0x2Du16)
+        0x6Eu32 => .Some(0x2Eu16)
+        0x6Fu32 => .Some(0x2Fu16)
+        0xBAu32 => .Some(if shift { 0x3Au16 } else { 0x3Bu16 }) // : ;
+        0xBBu32 => .Some(if shift { 0x2Bu16 } else { 0x3Du16 }) // + =
+        0xBCu32 => .Some(if shift { 0x3Cu16 } else { 0x2Cu16 }) // < ,
+        0xBDu32 => .Some(if shift { 0x5Fu16 } else { 0x2Du16 }) // _ -
+        0xBEu32 => .Some(if shift { 0x3Eu16 } else { 0x2Eu16 }) // > .
+        0xBFu32 => .Some(if shift { 0x3Fu16 } else { 0x2Fu16 }) // ? /
+        0xC0u32 => .Some(if shift { 0x7Eu16 } else { 0x60u16 }) // ~ `
+        0xDBu32 => .Some(if shift { 0x7Bu16 } else { 0x5Bu16 }) // { [
+        0xDCu32 => .Some(if shift { 0x7Cu16 } else { 0x5Cu16 }) // | \
+        0xDDu32 => .Some(if shift { 0x7Du16 } else { 0x5Du16 }) // } ]
+        0xDEu32 => .Some(if shift { 0x22u16 } else { 0x27u16 }) // " '
+        _ => .None
+    }
+}
+
+priv fn to_unicode_impl(args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vk = low_u32(args.rcx)
+    let key_state_va = args.r8
+    let out_va = args.r9
+    let cch = args.arg_i32(4)
+    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
+        return 0u64
+    }
+    let keys: [u8; 256] = [0u8; 256]
+    if !guest_read_exact(key_state_va, mut keys) {
+        return 0u64
+    }
+    let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0u64 }
+    if out_va != 0u64 && cch > 0i32 {
+        if !guest_write_u16(out_va, ch) {
+            return 0u64
+        }
+        if cch >= 2i32 {
+            let _ = guest_write_u16(out_va + 2u64, 0u16)
+        }
+    }
+    1u64
+}
+
+priv fn to_ascii_impl(args: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vk = low_u32(args.rcx)
+    let key_state_va = args.r8
+    let lp_char = args.r9
+    if key_state_va == 0u64 || !checked_va_span(key_state_va, 256u64) {
+        return 0u64
+    }
+    let keys: [u8; 256] = [0u8; 256]
+    if !guest_read_exact(key_state_va, mut keys) {
+        return 0u64
+    }
+    let .Some(ch) = vk_to_unicode_us(vk, keys) else { return 0u64 }
+    let ansi = unicode_to_cp1252_byte(ch.to_u32()).to_u16()
+    if lp_char != 0u64 {
+        let _ = guest_write_u16(lp_char, ansi)
+    }
+    1u64
+}
+
+priv fn translate_message_impl(
+    mut state: UserGdiAdvapiState,
+    msg_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if msg_va == 0u64 || !checked_va_span(msg_va, MSG_SIZE) {
+        return 0u64
+    }
+    let raw: [u8; 48] = [0u8; 48]
+    if !guest_read_exact(msg_va, mut raw) {
+        return 0u64
+    }
+    let .Ok(msg) = try Msg.read_le(raw, 0u64) else { return 0u64 }
+    let is_down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN
+    let is_up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP
+    if !is_down && !is_up {
+        return 0u64
+    }
+    if is_down {
+        let vk = low_u32(msg.wparam)
+        if vk_to_unicode_us(vk, state.ext.key_state) is .Some(ch) {
+            let out_msg = if msg.message == WM_SYSKEYDOWN { WM_SYSCHAR } else { WM_CHAR }
+            let _ = post_message_w(mut state.user32, msg.hwnd, out_msg, ch.to_u64(), msg.lparam)
+        }
+    }
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// Raw mouse input (`WM_INPUT`, `RAWINPUTDEVICE`, `GetRawInputData`)
+// ---------------------------------------------------------------------------
+
+priv fn register_raw_input_devices_impl(
+    mut ext: UgaBootExt,
+    arr_va: u64,
+    num: u32,
+    cb_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cb_size != RAWINPUTDEVICE_SIZE || num == 0u32 || num > 256u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let total = num.to_u64() * RAWINPUTDEVICE_SIZE.to_u64()
+    if arr_va == 0u64 || !checked_va_span(arr_va, total) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let parsed: Vec<RawInputDevice> = Vec.with_capacity(num.to_u64())
+    for i in 0u64..num.to_u64() {
+        let base = arr_va + i * 16u64
+        let page = guest_read_u16(base + 0u64) ?? 0u16
+        let usage = guest_read_u16(base + 2u64) ?? 0u16
+        let flags = guest_read_u32(base + 4u64) ?? 0u32
+        let target = guest_read_u64(base + 8u64) ?? 0u64
+        if (flags & RIDEV_REMOVE) != 0u32 && target != 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        if (flags & RIDEV_INPUTSINK) != 0u32 && target == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        parsed.push(RawInputDevice { usage_page: page, usage, flags, hwnd_target: target })
+    }
+    for dev in parsed {
+        let found: Option<u64> = .None
+        for j in 0u64..ext.raw_devices.len() {
+            if ext.raw_devices[j].usage_page == dev.usage_page && ext.raw_devices[j].usage == dev.usage {
+                found = .Some(j)
+                break
+            }
+        }
+        if (dev.flags & RIDEV_REMOVE) != 0u32 {
+            if found is .Some(j) {
+                let _ = ext.raw_devices.try_remove(j)
+            }
+        } else if found is .Some(j) {
+            ext.raw_devices[j] = dev
+        } else {
+            ext.raw_devices.push(dev)
+        }
+    }
+    1u64
+}
+
+priv fn get_registered_raw_input_devices_impl(
+    ext: UgaBootExt,
+    arr_va: u64,
+    pnum_va: u64,
+    cb_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cb_size != RAWINPUTDEVICE_SIZE || pnum_va == 0u64 || !checked_va_span(pnum_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let count = low_u32(ext.raw_devices.len())
+    if arr_va == 0u64 {
+        let _ = guest_write_u32(pnum_va, count)
+        return 0u64
+    }
+    let cap = guest_read_u32(pnum_va) ?? 0u32
+    let _ = guest_write_u32(pnum_va, count)
+    if cap < count {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return UINT_ERR
+    }
+    let total = count.to_u64() * 16u64
+    if count > 0u32 && !checked_va_span(arr_va, total) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    for i in 0u64..ext.raw_devices.len() {
+        let d = ext.raw_devices[i]
+        let base = arr_va + i * 16u64
+        let _ = guest_write_u16(base + 0u64, d.usage_page)
+        let _ = guest_write_u16(base + 2u64, d.usage)
+        let _ = guest_write_u32(base + 4u64, d.flags)
+        let _ = guest_write_u64(base + 8u64, d.hwnd_target)
+    }
+    count.to_u64()
+}
+
+priv fn find_registered_mouse_device(ext: UgaBootExt) -> Option<RawInputDevice> {
+    let page_only: Option<RawInputDevice> = .None
+    for d in ext.raw_devices.view_of() {
+        if d.usage_page == 0x01u16 && d.usage == 0x02u16 {
+            return .Some(d)
+        }
+        if d.usage_page == 0x01u16 && d.usage == 0x00u16 && (d.flags & RIDEV_PAGEONLY) != 0u32 {
+            page_only = .Some(d)
+        }
+    }
+    page_only
+}
+
+/// Enqueue a relative raw mouse event and post `WM_INPUT` (`0x00FF`) with a
+/// generational `'r'`-tagged `HRAWINPUT` handle when raw mouse input is registered.
+/// Returns the posted `HRAWINPUT`, or `0` if raw mouse input is not registered
+/// or no eligible live target window exists.
+pub fn push_raw_mouse_delta(
+    mut s: UserGdiAdvapiState,
+    hwnd: u64,
+    dx: i32,
+    dy: i32,
+    button_flags: u16,
+    button_data: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dev) = find_registered_mouse_device(s.ext) else { return 0u64 }
+    let target = if dev.hwnd_target != 0u64 {
+        dev.hwnd_target
+    } else if hwnd != 0u64 {
+        hwnd
+    } else {
+        s.ext.focus_hwnd
+    }
+    if target == 0u64 || !s.user32.is_live_window(target) {
+        return 0u64
+    }
+    let is_focused = s.ext.focus_hwnd == 0u64 || s.ext.focus_hwnd == target
+    if !is_focused && (dev.flags & RIDEV_INPUTSINK) == 0u32 {
+        return 0u64
+    }
+    let wparam = if is_focused { RIM_INPUT } else { RIM_INPUTSINK }
+    while s.ext.raw_mouse_order.len() >= MAX_RAW_INPUT_RING {
+        if s.ext.raw_mouse_order.try_remove(0u64) is .Some(old_raw) {
+            let _ = (try s.ext.raw_mouse_table.close(old_raw)).is_ok()
+        } else {
+            break
+        }
+    }
+    let ev = RawMouseEvent {
+        hwnd: target
+        wparam
+        device_handle: RAW_DEVICE_MOUSE_HANDLE
+        dx
+        dy
+        button_flags
+        button_data
+    }
+    let .Ok(raw) = try s.ext.raw_mouse_table.insert(.Other, ev) else { return 0u64 }
+    s.ext.raw_mouse_order.push(raw)
+    let hraw = tag_handle(HRAWINPUT_HANDLE_TAG, raw)
+    let _ = post_message_w(mut s.user32, target, WM_INPUT, wparam, hraw)
+    hraw
+}
+
+/// Method forwarding to `push_raw_mouse_delta`.
+pub fn UserGdiAdvapiState.push_raw_mouse_delta(
+    mut s: UserGdiAdvapiState,
+    hwnd: u64,
+    dx: i32,
+    dy: i32,
+    button_flags: u16,
+    button_data: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    push_raw_mouse_delta(mut s, hwnd, dx, dy, button_flags, button_data)
+}
+
+/// Return `true` when raw mouse input is registered with `RIDEV_NOLEGACY`.
+pub fn is_raw_mouse_no_legacy(s: UserGdiAdvapiState) -> bool {
+    match find_registered_mouse_device(s.ext) {
+        .Some(d) => (d.flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY
+        .None => false
+    }
+}
+
+priv fn get_raw_input_data_impl(
+    ext: UgaBootExt,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let hraw = args.rcx
+    let cmd = low_u32(args.rdx)
+    let pdata = args.r8
+    let pcb_va = args.r9
+    let cb_hdr = args.arg_u32(4)
+    if cb_hdr != RAWINPUTHEADER_SIZE || pcb_va == 0u64 || !checked_va_span(pcb_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let .Some(raw) = untag_handle(hraw, HRAWINPUT_HANDLE_TAG) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return UINT_ERR
+    }
+    let .Some(ev) = ext.raw_mouse_table.get(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return UINT_ERR
+    }
+    let needed: u32 = if cmd == RID_HEADER {
+        RAWINPUTHEADER_SIZE
+    } else if cmd == RID_INPUT {
+        RAWINPUT_MOUSE_SIZE
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    if pdata == 0u64 {
+        let _ = guest_write_u32(pcb_va, needed)
+        return 0u64
+    }
+    let cap = guest_read_u32(pcb_va) ?? 0u32
+    let _ = guest_write_u32(pcb_va, needed)
+    if cap < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return UINT_ERR
+    }
+    if !checked_va_span(pdata, needed.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let _ = (try port_guest_mem.zero(pdata, needed.to_u64())).is_ok()
+    // RAWINPUTHEADER (24 B)
+    let _ = guest_write_u32(pdata + 0u64, RIM_TYPEMOUSE)
+    let _ = guest_write_u32(pdata + 4u64, RAWINPUT_MOUSE_SIZE)
+    let _ = guest_write_u64(pdata + 8u64, ev.device_handle)
+    let _ = guest_write_u64(pdata + 16u64, ev.wparam)
+    if cmd == RID_INPUT {
+        // RAWMOUSE (24 B at offset 24)
+        let _ = guest_write_u16(pdata + 24u64, 0u16) // usFlags = MOUSE_MOVE_RELATIVE
+        let _ = guest_write_u16(pdata + 26u64, 0u16) // alignment padding
+        let _ = guest_write_u16(pdata + 28u64, ev.button_flags)
+        let _ = guest_write_u16(pdata + 30u64, ev.button_data)
+        let _ = guest_write_u32(pdata + 32u64, 0u32) // ulRawButtons
+        let _ = guest_write_u32(pdata + 36u64, ev.dx.cast_unsigned())
+        let _ = guest_write_u32(pdata + 40u64, ev.dy.cast_unsigned())
+        let _ = guest_write_u32(pdata + 44u64, 0u32) // ulExtraInformation
+    }
+    needed.to_u64()
+}
+
+priv fn def_raw_input_proc_impl(cb_hdr: u32) -> u64 {
+    if cb_hdr != RAWINPUTHEADER_SIZE { UINT_ERR } else { 0u64 }
+}
+
+priv fn get_raw_input_device_list_impl(
+    arr_va: u64,
+    pnum_va: u64,
+    cb_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cb_size != RAWINPUTDEVICELIST_SIZE || pnum_va == 0u64 || !checked_va_span(pnum_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let count: u32 = 2u32
+    if arr_va == 0u64 {
+        let _ = guest_write_u32(pnum_va, count)
+        return 0u64
+    }
+    let cap = guest_read_u32(pnum_va) ?? 0u32
+    let _ = guest_write_u32(pnum_va, count)
+    if cap < count {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return UINT_ERR
+    }
+    if !checked_va_span(arr_va, 32u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let _ = guest_write_u64(arr_va + 0u64, RAW_DEVICE_MOUSE_HANDLE)
+    let _ = guest_write_u32(arr_va + 8u64, RIM_TYPEMOUSE)
+    let _ = guest_write_u32(arr_va + 12u64, 0u32)
+    let _ = guest_write_u64(arr_va + 16u64, RAW_DEVICE_KEYBOARD_HANDLE)
+    let _ = guest_write_u32(arr_va + 24u64, RIM_TYPEKEYBOARD)
+    let _ = guest_write_u32(arr_va + 28u64, 0u32)
+    count.to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Cursor clipping (`ClipCursor`, `GetClipCursor`)
+// ---------------------------------------------------------------------------
+
+priv fn clamp_point_to_clip(ext: UgaBootExt, x: i32, y: i32) -> (i32, i32) {
+    let .Some(r) = ext.clip_rect else { return (x, y) }
+    let max_x = if r.right > r.left { r.right - 1i32 } else { r.left }
+    let max_y = if r.bottom > r.top { r.bottom - 1i32 } else { r.top }
+    (std.num.clamp(x, r.left, max_x), std.num.clamp(y, r.top, max_y))
+}
+
+priv fn clip_cursor_impl(
+    mut ext: UgaBootExt,
+    rect_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rect_va == 0u64 {
+        ext.clip_rect = .None
+        push_host_win_op(mut ext, .ClipCursor { rect: .None })
+        return 1u64
+    }
+    let .Some(r) = try_read_rect_guest(rect_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if r.left > r.right || r.top > r.bottom {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    ext.clip_rect = .Some(r)
+    let (cx, cy) = clamp_point_to_clip(ext, ext.cursor_x, ext.cursor_y)
+    ext.cursor_x = cx
+    ext.cursor_y = cy
+    push_host_win_op(mut ext, .ClipCursor { rect: .Some(r) })
+    1u64
+}
+
+priv fn get_clip_cursor_impl(
+    state: UserGdiAdvapiState,
+    rect_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rect_va == 0u64 || !checked_va_span(rect_va, RECT_SIZE) {
+        return 0u64
+    }
+    let r = match state.ext.clip_rect {
+        .Some(cr) => cr
+        .None => virtual_screen_rect(state)
+    }
+    if write_rect_guest(rect_va, r) { 1u64 } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-monitor registry & queries
+// ---------------------------------------------------------------------------
+
+priv fn default_monitor_name(idx: u64) -> str {
+    let s: str = "\\\\.\\DISPLAY"
+    std.text.push_u64(mut s, idx + 1u64)
+    s
+}
+
+/// Replace the host display monitor list backing `EnumDisplayMonitors`,
+/// `MonitorFromWindow`/`Rect`/`Point`, and `GetMonitorInfoA`/`W`. Pass an empty
+/// vector to fall back to the single synthetic monitor derived from `state.display`.
+pub fn set_monitors(mut s: UserGdiAdvapiState, move monitors: Vec<MonitorDesc>) {
+    let primary_idx: u64 = 0u64
+    let found_primary = false
+    for i in 0u64..monitors.len() {
+        if monitors[i].is_primary && !found_primary {
+            primary_idx = i
+            found_primary = true
+        }
+    }
+    let out: Vec<MonitorDesc> = Vec.with_capacity(monitors.len())
+    let extra_n: u64 = 0u64
+    for i in 0u64..monitors.len() {
+        let m = monitors[i]
+        let is_pri = i == primary_idx
+        let handle = if m.handle != 0u64 {
+            m.handle
+        } else if is_pri {
+            HMONITOR_PRIMARY_PSEUDO
+        } else {
+            let h = HMONITOR_EXTRA_BASE + extra_n
+            extra_n += 1u64
+            h
+        }
+        let name = if !m.device_name.is_empty() { m.device_name.clone() } else { default_monitor_name(i) }
+        out.push(MonitorDesc {
+            handle
+            frame: m.frame
+            work: m.work
+            dpi: if m.dpi > 0u32 { m.dpi } else { s.display.dpi }
+            is_primary: is_pri
+            device_name: move name
+        })
+    }
+    s.ext.monitors = move out
+}
+
+/// Method forwarding to `set_monitors`.
+pub fn UserGdiAdvapiState.set_monitors(mut s: UserGdiAdvapiState, move monitors: Vec<MonitorDesc>) {
+    set_monitors(mut s, move monitors)
+}
+
+/// Return a snapshot of the effective monitor list (synthesizing one primary
+/// monitor from `state.display` when `set_monitors` has not been populated).
+pub fn get_monitors(state: UserGdiAdvapiState) -> Vec<MonitorDesc> {
+    if !state.ext.monitors.is_empty() {
+        let out: Vec<MonitorDesc> = Vec.with_capacity(state.ext.monitors.len())
+        for m in state.ext.monitors.view_of() {
+            out.push(MonitorDesc {
+                handle: m.handle
+                frame: m.frame
+                work: m.work
+                dpi: m.dpi
+                is_primary: m.is_primary
+                device_name: m.device_name.clone()
+            })
+        }
+        return out
+    }
+    let r = Rect {
+        left: 0i32
+        top: 0i32
+        right: clamp_u32_to_i32(state.display.width)
+        bottom: clamp_u32_to_i32(state.display.height)
+    }
+    [MonitorDesc {
+        handle: HMONITOR_PRIMARY_PSEUDO
+        frame: r
+        work: r
+        dpi: state.display.dpi
+        is_primary: true
+        device_name: "\\\\.\\DISPLAY1"
+    }]
+}
+
+priv fn virtual_screen_rect(state: UserGdiAdvapiState) -> Rect {
+    let mons = get_monitors(state)
+    let min_x = mons[0].frame.left
+    let min_y = mons[0].frame.top
+    let max_x = mons[0].frame.right
+    let max_y = mons[0].frame.bottom
+    for i in 1u64..mons.len() {
+        let f = mons[i].frame
+        if f.left < min_x { min_x = f.left }
+        if f.top < min_y { min_y = f.top }
+        if f.right > max_x { max_x = f.right }
+        if f.bottom > max_y { max_y = f.bottom }
+    }
+    Rect { left: min_x, top: min_y, right: max_x, bottom: max_y }
+}
+
+priv fn primary_monitor_handle(mons: [MonitorDesc]) -> u64 {
+    for m in mons {
+        if m.is_primary { return m.handle }
+    }
+    if mons.len() > 0u64 { mons[0].handle } else { HMONITOR_PRIMARY_PSEUDO }
+}
+
+priv fn rect_intersect_area(a: Rect, b: Rect) -> u64 {
+    let l = std.num.max(a.left.to_i64(), b.left.to_i64())
+    let t = std.num.max(a.top.to_i64(), b.top.to_i64())
+    let r = std.num.min(a.right.to_i64(), b.right.to_i64())
+    let bt = std.num.min(a.bottom.to_i64(), b.bottom.to_i64())
+    if r <= l || bt <= t {
+        0u64
+    } else {
+        (r - l).to_u64() * (bt - t).to_u64()
+    }
+}
+
+priv fn rect_dist_sq(a: Rect, b: Rect) -> u64 {
+    let dx: i64 = if a.right < b.left {
+        b.left.to_i64() - a.right.to_i64()
+    } else if b.right < a.left {
+        a.left.to_i64() - b.right.to_i64()
+    } else {
+        0i64
+    }
+    let dy: i64 = if a.bottom < b.top {
+        b.top.to_i64() - a.bottom.to_i64()
+    } else if b.bottom < a.top {
+        a.top.to_i64() - b.bottom.to_i64()
+    } else {
+        0i64
+    }
+    (dx * dx + dy * dy).to_u64()
+}
+
+priv fn select_monitor_for_rect(mons: [MonitorDesc], r: Rect, flags: u32) -> u64 {
+    let best_area: u64 = 0u64
+    let best_h: u64 = 0u64
+    for m in mons {
+        let area = rect_intersect_area(r, m.frame)
+        if area > best_area {
+            best_area = area
+            best_h = m.handle
+        }
+    }
+    if best_h != 0u64 {
+        return best_h
+    }
+    if flags == MONITOR_DEFAULTTOPRIMARY {
+        return primary_monitor_handle(mons)
+    }
+    if flags == MONITOR_DEFAULTTONEAREST && mons.len() > 0u64 {
+        let near_h = mons[0].handle
+        let near_d = rect_dist_sq(r, mons[0].frame)
+        for i in 1u64..mons.len() {
+            let d = rect_dist_sq(r, mons[i].frame)
+            if d < near_d {
+                near_d = d
+                near_h = mons[i].handle
+            }
+        }
+        return near_h
+    }
+    0u64
+}
+
+priv fn monitor_from_window_impl(state: UserGdiAdvapiState, hwnd: u64, flags: u32) -> u64 {
+    let mons = get_monitors(state)
+    let .Some(r) = effective_window_rect(state, hwnd) else {
+        return if flags == MONITOR_DEFAULTTONULL { 0u64 } else { primary_monitor_handle(mons.view_of()) }
+    }
+    select_monitor_for_rect(mons.view_of(), r, flags)
+}
+
+priv fn monitor_from_rect_impl(
+    state: UserGdiAdvapiState,
+    rect_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let mons = get_monitors(state)
+    let .Some(r) = try_read_rect_guest(rect_va) else {
+        return if flags == MONITOR_DEFAULTTONULL { 0u64 } else { primary_monitor_handle(mons.view_of()) }
+    }
+    select_monitor_for_rect(mons.view_of(), r, flags)
+}
+
+priv fn monitor_from_point_impl(state: UserGdiAdvapiState, pt_packed: u64, flags: u32) -> u64 {
+    let px = low_u32(pt_packed).cast_signed()
+    let py = low_u32(pt_packed >> 32u64).cast_signed()
+    let r = Rect { left: px, top: py, right: std.i32.wrapping_add(px, 1i32), bottom: std.i32.wrapping_add(py, 1i32) }
+    let mons = get_monitors(state)
+    select_monitor_for_rect(mons.view_of(), r, flags)
+}
+
+priv fn enum_display_monitors_impl(
+    state: UserGdiAdvapiState,
+    clip_va: u64,
+    cb_va: u64,
+    dw_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    if cb_va == 0u64 {
+        return 0u64
+    }
+    let clip: Option<Rect> = if clip_va != 0u64 { try_read_rect_guest(clip_va) } else { .None }
+    let mons = get_monitors(state)
+    for m in mons {
+        if clip is .Some(cr) && rect_intersect_area(m.frame, cr) == 0u64 {
+            continue
+        }
+        let cont = GuestWndProc.call(cb_va, m.handle, 0u32, 0u64, dw_data)
+        if cont == 0u64 {
+            break
+        }
+    }
+    1u64
+}
+
+priv fn write_monitor_info_by_handle(
+    state: UserGdiAdvapiState,
+    hmon: u64,
+    va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || !checked_va_span(va, 40u64) {
+        return 0u64
+    }
+    let cb = (try port_guest_mem.rd_u32(va)).ok() ?? 0u32
+    if cb < 40u32 {
+        return 0u64
+    }
+    let mons = get_monitors(state)
+    let found: Option<u64> = .None
+    for i in 0u64..mons.len() {
+        if mons[i].handle == hmon {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        set_last_error(ERROR_INVALID_MONITOR_HANDLE)
+        return 0u64
+    }
+    let m = mons[idx]
+    let _ = write_rect_guest(va + 4u64, m.frame)
+    let _ = write_rect_guest(va + 20u64, m.work)
+    let _ = guest_write_u32(va + 36u64, if m.is_primary { MONITORINFOF_PRIMARY } else { 0u32 })
+    if wide {
+        if cb >= 104u32 && checked_va_span(va, 104u64) {
+            let _ = (try port_guest_mem.zero(va + 40u64, 64u64)).is_ok()
+            let _ = (try win32_rt_base.write_wstr_u16_trunc(va + 40u64, 32u64, m.device_name)).is_ok()
+        }
+    } else if cb >= 72u32 && checked_va_span(va, 72u64) {
+        let _ = (try port_guest_mem.zero(va + 40u64, 32u64)).is_ok()
+        let enc = encode_cp1252(m.device_name)
+        let n = std.num.min(enc.len(), 31u64)
+        if n > 0u64 {
+            let _ = guest_write_exact(va + 40u64, enc.view_of()[0u64..n])
+        }
+    }
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard (`OpenClipboard`, `GetClipboardData`, `SetClipboardData`, ...)
+// ---------------------------------------------------------------------------
+
+priv fn free_clipboard_entry_va(mut entry: ClipboardEntry) needs { port_guest_mem.GuestMemSys } {
+    if entry.guest_va != 0u64 && entry.guest_alloc_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(entry.guest_va, entry.guest_alloc_len)).is_ok()
+        entry.guest_va = 0u64
+        entry.guest_alloc_len = 0u64
+        entry.dirty_va = true
+    }
+}
+
+priv fn destroy_clipboard_buffers(mut ext: UgaBootExt) needs { port_guest_mem.GuestMemSys } {
+    let keys: Vec<u32> = ext.clipboard_formats.keys()
+    for k in keys {
+        if ext.clipboard_formats.remove(k) is .Some(ent) {
+            free_clipboard_entry_va(mut ent)
+        }
+    }
+    for seg in ext.clipboard_stale_vas.view_of() {
+        if seg.0 != 0u64 && seg.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(seg.0, seg.1)).is_ok()
+        }
+    }
+    ext.clipboard_stale_vas.clear()
+}
+
+priv fn flush_stale_clipboard_vas(mut ext: UgaBootExt) needs { port_guest_mem.GuestMemSys } {
+    for seg in ext.clipboard_stale_vas.view_of() {
+        if seg.0 != 0u64 && seg.1 != 0u64 {
+            let _ = (try port_guest_mem.vm_free(seg.0, seg.1)).is_ok()
+        }
+    }
+    ext.clipboard_stale_vas.clear()
+}
+
+priv fn stage_clipboard_bytes(mut ext: UgaBootExt, fmt: u32, move bytes: Vec<u8>) {
+    if ext.clipboard_formats.remove(fmt) is .Some(old) {
+        if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
+            ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
+        }
+    }
+    ext.clipboard_formats.insert(fmt, ClipboardEntry {
+        bytes: move bytes
+        opaque_handle: 0u64
+        guest_va: 0u64
+        guest_alloc_len: 0u64
+        dirty_va: true
+    })
+}
+
+priv fn clear_clipboard_format_pure(mut ext: UgaBootExt, fmt: u32) {
+    if ext.clipboard_formats.remove(fmt) is .Some(old) {
+        if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
+            ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
+        }
+    }
+}
+
+/// Synchronize UTF-8 text from the host pasteboard (`win32_window.clipboard_get_utf8`)
+/// into the in-state `CF_TEXT` and `CF_UNICODETEXT` buffers without marking
+/// `take_clipboard_to_host` dirty. Pure (guest RW views are materialized lazily).
+pub fn sync_clipboard_from_host(mut s: UserGdiAdvapiState, text: Option<str>) {
+    match text {
+        .Some(t) => {
+            stage_clipboard_bytes(mut s.ext, CF_UNICODETEXT, win32_rt_base.utf8_to_utf16le_z(t))
+            stage_clipboard_bytes(mut s.ext, CF_TEXT, encode_cp1252_z(t))
+        }
+        .None => {
+            clear_clipboard_format_pure(mut s.ext, CF_UNICODETEXT)
+            clear_clipboard_format_pure(mut s.ext, CF_TEXT)
+        }
+    }
+}
+
+/// Take the pending host clipboard update written by guest `SetClipboardData` /
+/// `EmptyClipboard` (`.Some("")` indicates cleared or empty text; `.None` when
+/// no guest change occurred since the last call).
+pub fn take_clipboard_to_host(mut s: UserGdiAdvapiState) -> Option<str> {
+    std.mem.take(mut s.ext.clipboard_host_pending)
+}
+
+priv fn open_clipboard_impl(
+    mut ext: UgaBootExt,
+    hwnd_owner: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ext.clipboard_open {
+        set_last_error(ERROR_ACCESS_DENIED)
+        return 0u64
+    }
+    ext.clipboard_open = true
+    ext.clipboard_owner = hwnd_owner
+    1u64
+}
+
+priv fn close_clipboard_impl(mut ext: UgaBootExt) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ext.clipboard_open {
+        set_last_error(ERROR_CLIPBOARD_NOT_OPEN)
+        return 0u64
+    }
+    ext.clipboard_open = false
+    ext.clipboard_owner = 0u64
+    1u64
+}
+
+priv fn empty_clipboard_impl(mut ext: UgaBootExt) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ext.clipboard_open {
+        set_last_error(ERROR_CLIPBOARD_NOT_OPEN)
+        return 0u64
+    }
+    destroy_clipboard_buffers(mut ext)
+    ext.clipboard_host_pending = .Some("")
+    1u64
+}
+
+priv fn is_clipboard_format_available_impl(ext: UgaBootExt, fmt: u32) -> u64 {
+    if ext.clipboard_formats.contains(fmt) {
+        return 1u64
+    }
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) && ext.clipboard_formats.contains(CF_UNICODETEXT) {
+        return 1u64
+    }
+    if fmt == CF_UNICODETEXT && (ext.clipboard_formats.contains(CF_TEXT) || ext.clipboard_formats.contains(CF_OEMTEXT)) {
+        return 1u64
+    }
+    0u64
+}
+
+priv fn get_clipboard_data_impl(
+    mut ext: UgaBootExt,
+    fmt: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ext.clipboard_open {
+        set_last_error(ERROR_CLIPBOARD_NOT_OPEN)
+        return 0u64
+    }
+    flush_stale_clipboard_vas(mut ext)
+    let .Some(ent) = ext.clipboard_formats.remove(fmt) else { return 0u64 }
+    if ent.opaque_handle != 0u64 && ent.bytes.is_empty() {
+        let h = ent.opaque_handle
+        ext.clipboard_formats.insert(fmt, move ent)
+        return h
+    }
+    if ent.dirty_va || ent.guest_va == 0u64 {
+        free_clipboard_entry_va(mut ent)
+        let need = std.num.max(ent.bytes.len(), 2u64)
+        let ps = std.num.max(port_guest_mem.page_size(), 0x1000u64)
+        let .Ok(alloc_len) = try port_bytes.align_up_u64(need, ps) else {
+            ext.clipboard_formats.insert(fmt, move ent)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else {
+            ext.clipboard_formats.insert(fmt, move ent)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let _ = guest_write_exact(va, ent.bytes.view_of())
+        ent.guest_va = va
+        ent.guest_alloc_len = alloc_len
+        ent.dirty_va = false
+    }
+    let va_out = ent.guest_va
+    ext.clipboard_formats.insert(fmt, move ent)
+    va_out
+}
+
+priv fn set_clipboard_data_impl(
+    mut ext: UgaBootExt,
+    fmt: u32,
+    h_mem: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ext.clipboard_open {
+        set_last_error(ERROR_CLIPBOARD_NOT_OPEN)
+        return 0u64
+    }
+    if h_mem == 0u64 {
+        return 0u64
+    }
+    flush_stale_clipboard_vas(mut ext)
+    // Only dereference untagged guest VAs (e.g. GMEM_FIXED or raw RW pointers);
+    // tagged handles (such as HGLOBAL_HANDLE_TAG 0x5A) are stored opaquely.
+    let is_raw_va = (h_mem & HANDLE_TAG_MASK) == 0u64
+    if is_raw_va && fmt == CF_UNICODETEXT {
+        let .Some(text) = read_utf16le_to_utf8_guest(h_mem, MAX_CLIPBOARD_BYTES / 2u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        stage_clipboard_bytes(mut ext, CF_UNICODETEXT, win32_rt_base.utf8_to_utf16le_z(text))
+        stage_clipboard_bytes(mut ext, CF_TEXT, encode_cp1252_z(text))
+        ext.clipboard_host_pending = .Some(move text)
+        return h_mem
+    }
+    if is_raw_va && (fmt == CF_TEXT || fmt == CF_OEMTEXT) {
+        let .Some(text) = read_cp1252_guest(h_mem, MAX_CLIPBOARD_BYTES) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        stage_clipboard_bytes(mut ext, CF_TEXT, encode_cp1252_z(text))
+        stage_clipboard_bytes(mut ext, CF_UNICODETEXT, win32_rt_base.utf8_to_utf16le_z(text))
+        ext.clipboard_host_pending = .Some(move text)
+        return h_mem
+    }
+    clear_clipboard_format_pure(mut ext, fmt)
+    ext.clipboard_formats.insert(fmt, ClipboardEntry {
+        bytes: []
+        opaque_handle: h_mem
+        guest_va: 0u64
+        guest_alloc_len: 0u64
+        dirty_va: false
+    })
+    h_mem
+}
+
+priv fn register_clipboard_format_impl(
+    mut ext: UgaBootExt,
+    str_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if str_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name_opt = if wide {
+        (try win32_rt_base.read_wstr_u16(str_va, MAX_CLASS_NAME_LEN + 1u64)).ok()
+    } else {
+        read_cp1252_guest(str_va, MAX_CLASS_NAME_LEN + 1u64)
+    }
+    let .Some(name) = name_opt else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if name.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let key = ascii_lower(name)
+    if ext.clipboard_format_names.get_cloned_str(key) is .Some(existing) {
+        return existing.to_u64()
+    }
+    if ext.next_clipboard_atom > 0xFFFFu32 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let atom = (ext.next_clipboard_atom & 0xFFFFu32).to_u16()
+    ext.next_clipboard_atom += 1u32
+    ext.clipboard_format_names.insert(move key, atom)
+    atom.to_u64()
+}

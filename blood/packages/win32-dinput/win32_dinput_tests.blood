@@ -1066,3 +1066,142 @@ test "enum objects device info properties stack arg dispatch and device release"
     }
     }
 }
+
+
+test "live-feed helpers push keyboard, mouse, gamepad slot, and HID devices" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = alloc_test_buf()
+        defer { free_test_buf(buf) }
+        let st = DInputState.new()
+        defer { st.destroy() }
+        let ppv = buf + 0x00
+        let scratch = buf + 0x20
+        let fmt_va = buf + 0x200
+        let state_va = buf + 0x4000
+        let log_va = buf + 0x5000
+
+        provide { RecordingCallback(log_va, 0u32) } {
+            must_wr_guid(scratch, iid_idirectinput8_w())
+            assert st.direct_input8_create(0, DIRECTINPUT_VERSION, scratch, ppv, 0) == DI_OK
+            let di = must_rd_u64(ppv)
+
+            // Keyboard: push_key_state + push_keyboard_snapshot.
+            must_wr_guid(scratch, guid_sys_keyboard())
+            assert st.create_device(di, scratch, ppv, 0) == DI_OK
+            let kbd = must_rd_u64(ppv)
+            let kfmt = write_keyboard_256_format(fmt_va)
+            assert st.set_data_format(kbd, kfmt) == DI_OK
+            assert st.acquire(kbd) == DI_OK
+            push_key_state(mut st, 0x1Eu8, true) // DIK_A
+            assert st.get_device_state(kbd, 256u32, state_va) == DI_OK
+            assert must_rd_u8(state_va + 0x1Eu64) == 0x80u8
+            assert must_rd_u8(state_va + 0x1Fu64) == 0x00u8
+
+            let snap_keys: [u8; 256] = [0u8; 256]
+            snap_keys[0x1Fu64] = 0x80u8 // DIK_S
+            st.push_keyboard_snapshot(snap_keys)
+            assert st.get_device_state(kbd, 256u32, state_va) == DI_OK
+            assert must_rd_u8(state_va + 0x1Eu64) == 0x00u8
+            assert must_rd_u8(state_va + 0x1Fu64) == 0x80u8
+
+            // Mouse: push_mouse_delta + push_mouse_buttons.
+            must_wr_guid(scratch, guid_sys_mouse())
+            assert st.create_device(di, scratch, ppv, 0) == DI_OK
+            let mouse = must_rd_u64(ppv)
+            let mfmt = write_mouse2_format(fmt_va + 0x1000, DIDF_RELAXIS)
+            assert st.set_data_format(mouse, mfmt) == DI_OK
+            assert st.acquire(mouse) == DI_OK
+            push_mouse_delta(mut st, -5i32, 12i32, 120i32)
+            push_mouse_delta(mut st, 2i32, -2i32, 0i32)
+            push_mouse_buttons(mut st, 0b0000_0101u8) // buttons 0 and 2
+            assert st.get_device_state(mouse, DIMOUSESTATE2_SIZE, state_va) == DI_OK
+            assert must_rd_u32(state_va + 0u64).cast_signed() == -3i32
+            assert must_rd_u32(state_va + 4u64).cast_signed() == 10i32
+            assert must_rd_u32(state_va + 8u64).cast_signed() == 120i32
+            assert must_rd_u8(state_va + 12u64) == 0x80u8
+            assert must_rd_u8(state_va + 13u64) == 0x00u8
+            assert must_rd_u8(state_va + 14u64) == 0x80u8
+
+            // Gamepad slot: connect, update without spurious DIERR_INPUTLOST, then disconnect.
+            assert !sync_gamepad_slot(mut st, MAX_JOYSTICKS, GamepadSlotSnapshot {
+                connected: true, vid: 1, pid: 2, name: "bad",
+                buttons: 0, left_trigger: 0, right_trigger: 0,
+                thumb_lx: 0, thumb_ly: 0, thumb_rx: 0, thumb_ry: 0,
+            })
+            let pad1 = GamepadSlotSnapshot {
+                connected: true
+                vid: 0x045Eu16
+                pid: 0x028Eu16
+                name: "XInput Pad"
+                buttons: 0x1001u16 // A + DPad Up
+                left_trigger: 255u8
+                right_trigger: 0u8
+                thumb_lx: 32767i16
+                thumb_ly: 32767i16
+                thumb_rx: -32768i16
+                thumb_ry: 0i16
+            }
+            assert sync_gamepad_slot(mut st, 0u32, pad1)
+            let .Some(joy_guid) = joystick_instance_guid(0u32) else { assert false; return }
+            must_wr_guid(scratch, joy_guid)
+            assert st.create_device(di, scratch, ppv, 0) == DI_OK
+            let joy = must_rd_u64(ppv)
+            let jfmt = write_joystick_format(fmt_va + 0x2000)
+            assert st.set_data_format(joy, jfmt) == DI_OK
+            assert st.acquire(joy) == DI_OK
+            assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DI_OK
+            let .Ok(js1) = (try DiJoyState.read_guest(state_va)) else { assert false; return }
+            assert js1.rgb_buttons[0] == 0x80u8
+            assert js1.rgdw_pov[0] == 0u32
+
+            // Second update with identical metadata keeps acquisition alive.
+            let pad2 = GamepadSlotSnapshot {
+                connected: true
+                vid: 0x045Eu16
+                pid: 0x028Eu16
+                name: "XInput Pad"
+                buttons: 0x2009u16 // B + DPad Up-Right
+                left_trigger: 0u8
+                right_trigger: 0u8
+                thumb_lx: 0i16
+                thumb_ly: 0i16
+                thumb_rx: 0i16
+                thumb_ry: 0i16
+            }
+            assert sync_gamepad_slot(mut st, 0u32, pad2)
+            assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DI_OK
+            let .Ok(js2) = (try DiJoyState.read_guest(state_va)) else { assert false; return }
+            assert js2.rgb_buttons[0] == 0x00u8
+            assert js2.rgb_buttons[1] == 0x80u8
+            assert js2.rgdw_pov[0] == 4500u32
+
+            assert sync_gamepad_slot(mut st, 0u32, GamepadSlotSnapshot {
+                connected: false, vid: 0, pid: 0, name: "",
+                buttons: 0, left_trigger: 0, right_trigger: 0,
+                thumb_lx: 0, thumb_ly: 0, thumb_rx: 0, thumb_ry: 0,
+            })
+            assert st.get_device_state(joy, DIJOYSTATE_SIZE, state_va) == DIERR_INPUTLOST
+
+            // sync_hid_devices filters non-controllers and disconnects trailing slots.
+            let devs: [HidDeviceSnapshot; 3] = [
+                HidDeviceSnapshot { vid: 0x1111, pid: 0x2222, usage_page: 0x0001, usage: 0x0006, name: "Keyboard" },
+                HidDeviceSnapshot { vid: 0x054C, pid: 0x0CE6, usage_page: 0x0001, usage: 0x0005, name: "DualSense" },
+                HidDeviceSnapshot { vid: 0x3333, pid: 0x4444, usage_page: 0x0001, usage: 0x0004, name: "Stick" },
+            ]
+            assert sync_hid_devices(mut st, devs) == 2u32
+            let .Some(g1) = joystick_instance_guid(1u32) else { assert false; return }
+            must_wr_guid(scratch, g1)
+            assert st.get_device_status(di, scratch) == DI_OK
+            let .Some(g2) = joystick_instance_guid(2u32) else { assert false; return }
+            must_wr_guid(scratch, g2)
+            assert st.get_device_status(di, scratch) == DI_NOTATTACHED
+
+            let one: [HidDeviceSnapshot; 1] = [
+                HidDeviceSnapshot { vid: 0x054C, pid: 0x0CE6, usage_page: 0x0001, usage: 0x0005, name: "DualSense" },
+            ]
+            assert sync_hid_devices(mut st, one) == 1u32
+            must_wr_guid(scratch, g1)
+            assert st.get_device_status(di, scratch) == DI_NOTATTACHED
+        }
+    }
+}

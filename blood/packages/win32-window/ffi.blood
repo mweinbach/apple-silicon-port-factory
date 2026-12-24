@@ -18,6 +18,7 @@ pub const WIN_ERR_UNSUPPORTED: i32 = -5
 pub const WIN_ERR_OOM: i32 = -6
 pub const WIN_ERR_FULL: i32 = -7
 pub const WIN_ERR_OBJC: i32 = -8
+pub const WIN_ERR_TOO_SMALL: i32 = -9
 
 // Window creation flag bits (`WinDesc.flags`).
 pub const WIN_FLAG_RESIZABLE: u32 = 1
@@ -73,6 +74,8 @@ pub const WIN_BTN_X2: u8 = 4
 // Native bridge limits.
 pub const WIN_MAX_DIM: u32 = 65_535
 pub const WIN_MAX_TITLE_LEN: u32 = 4096
+pub const WIN_MAX_CLIPBOARD_LEN: u32 = 16_777_216
+pub const WIN_MONITOR_NAME_CAP: u64 = 128
 pub const WIN_EVENT_RING_CAP: u32 = 1024
 
 /// Window creation descriptor (`AspfWinDesc`, 40 B, align 8, zero padding).
@@ -162,6 +165,46 @@ pub fn WinEvent.zero() -> WinEvent {
     }
 }
 
+/// Raw display monitor record (`AspfWinMonitorInfo`, 180 B, align 4, zero padding).
+/// Omits `Copy` because size exceeds 64 bytes.
+@repr(C, nopad) @derive(Eq)
+pub struct WinMonitorInfo {
+    pub frame_x: i32
+    pub frame_y: i32
+    pub frame_w: i32
+    pub frame_h: i32
+    pub work_x: i32
+    pub work_y: i32
+    pub work_w: i32
+    pub work_h: i32
+    pub scale_num: u32
+    pub scale_den: u32
+    pub dpi: u32
+    pub is_primary: u32
+    pub name_len: u32
+    pub name_utf8: [u8; 128]
+}
+
+/// Construct a zeroed `WinMonitorInfo`.
+pub fn WinMonitorInfo.zero() -> WinMonitorInfo {
+    WinMonitorInfo {
+        frame_x: 0
+        frame_y: 0
+        frame_w: 0
+        frame_h: 0
+        work_x: 0
+        work_y: 0
+        work_w: 0
+        work_h: 0
+        scale_num: 0
+        scale_den: 0
+        dpi: 0
+        is_primary: 0
+        name_len: 0
+        name_utf8: [0u8; 128]
+    }
+}
+
 /// Flat C-ABI service wrapping `native/window_appkit.m`.
 ///
 /// Marked `shareable` because every symbol is safe to invoke from any thread:
@@ -181,8 +224,18 @@ pub shareable extern service WindowAppkitFfi {
     fn set_size(handle: u64, width: u32, height: u32) -> i32 = "aspf_win_set_size"
     fn set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "aspf_win_set_fullscreen"
     fn set_cursor_lock(handle: u64, locked: i32) -> i32 = "aspf_win_set_cursor_lock"
+    fn set_cursor_visible(visible: i32) -> i32 = "aspf_win_set_cursor_visible"
+    fn warp_cursor(handle: u64, x: i32, y: i32) -> i32 = "aspf_win_warp_cursor"
     fn get_metrics(handle: u64, mut out_metrics: WinMetrics) -> i32 = "aspf_win_get_metrics"
     fn metal_layer(handle: u64, mut out_layer_ptr: u64) -> i32 = "aspf_win_metal_layer"
+
+    fn clipboard_get_utf8(@ptr mut out_buf: [u8], cap: u32, mut out_len: u32) -> i32 = "aspf_win_clipboard_get_utf8"
+    fn clipboard_set_utf8(@ptr buf: [u8], len: u32) -> i32 = "aspf_win_clipboard_set_utf8"
+    fn clipboard_clear() -> i32 = "aspf_win_clipboard_clear"
+    fn clipboard_has_text() -> i32 = "aspf_win_clipboard_has_text"
+
+    fn monitor_count() -> u32 = "aspf_win_monitor_count"
+    fn monitor_info(idx: u32, mut out_info: WinMonitorInfo) -> i32 = "aspf_win_monitor_info"
 
     fn pump_events(max_events: u32) -> i32 = "aspf_win_pump_events"
     fn poll_events(

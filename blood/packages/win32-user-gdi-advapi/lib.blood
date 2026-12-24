@@ -43,6 +43,8 @@ pub const HICON_HANDLE_TAG: u64 = 0x3A00_0000_0000_0000
 pub const HPEN_HANDLE_TAG: u64 = 0x7000_0000_0000_0000
 /// Distinct tag for `gdi32` `HBRUSH` values (`'b'` in bits `56..63`).
 pub const HBRUSH_HANDLE_TAG: u64 = 0x6200_0000_0000_0000
+/// Distinct tag for `user32` `HRAWINPUT` values (`'r'` in bits `56..63`).
+pub const HRAWINPUT_HANDLE_TAG: u64 = 0x7200_0000_0000_0000
 
 // ---------------------------------------------------------------------------
 // Win32 error and boolean constants (`winerror.h` / `minwindef.h`)
@@ -67,6 +69,8 @@ pub const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407
 pub const ERROR_CLASS_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_CLASS_ALREADY_EXISTS
 pub const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411
 pub const ERROR_CLASS_HAS_WINDOWS: u32 = 1412
+pub const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418
+pub const ERROR_INVALID_MONITOR_HANDLE: u32 = 1461
 pub const ERROR_NOT_ENOUGH_QUOTA: u32 = win32_abi_core.ERROR_NOT_ENOUGH_QUOTA
 
 // ---------------------------------------------------------------------------
@@ -189,6 +193,25 @@ pub fn UserGdiAdvapiState.with_display(display: DisplayMetrics) -> UserGdiAdvapi
 /// Update the shared `DisplayMetrics` observed by both `user32` and `gdi32`.
 pub fn UserGdiAdvapiState.set_display(mut state: UserGdiAdvapiState, display: DisplayMetrics) {
     state.display = display
+}
+
+/// Update the shared display DPI (`GetDpiForWindow`, `GetDeviceCaps(LOGPIXELS*)`).
+/// Ignores zero values.
+pub fn set_display_dpi(mut state: UserGdiAdvapiState, dpi: u32) {
+    if dpi > 0u32 {
+        state.display.dpi = dpi
+    }
+}
+
+/// Method forwarding to `set_display_dpi`.
+pub fn UserGdiAdvapiState.set_display_dpi(mut state: UserGdiAdvapiState, dpi: u32) {
+    set_display_dpi(mut state, dpi)
+}
+
+/// Release guest RW backing mappings owned by `state` (DIB sections and clipboard).
+pub fn UserGdiAdvapiState.destroy(mut state: UserGdiAdvapiState) needs { port_guest_mem.GuestMemSys } {
+    state.gdi32.destroy()
+    destroy_clipboard_buffers(mut state.ext)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +365,28 @@ pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.Gues
         .Ok(_) => true
         .Err(_) => false
     }
+}
+
+/// Read a little-endian `u16` from unaligned raw guest address `va`.
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return .None
+    }
+    let buf: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0))
+}
+
+/// Write a little-endian `u16` to unaligned raw guest address `va`.
+pub fn guest_write_u16(va: u64, value: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(va, 2) {
+        return false
+    }
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0, value)
+    guest_write_exact(va, buf)
 }
 
 /// Read a little-endian `u32` from unaligned raw guest address `va`.

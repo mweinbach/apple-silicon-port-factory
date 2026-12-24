@@ -17,6 +17,10 @@ namespace win32_user_gdi_advapi
 // Token, impersonation, SID, and group-attribute constants (`winnt.h`)
 // ---------------------------------------------------------------------------
 
+/// Pseudo-handle representing the current process's primary access token (`(HANDLE)-4`),
+/// also emitted by `kernel32!OpenProcessToken` / `GetCurrentProcessToken`.
+pub const CURRENT_PROCESS_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFC
+
 /// `TOKEN_TYPE` discriminants.
 pub const TOKEN_PRIMARY: u32 = 1
 pub const TOKEN_IMPERSONATION: u32 = 2
@@ -453,8 +457,11 @@ pub fn close_token(mut state: Advapi32State, h: u64) -> bool {
     }
 }
 
-/// Return `true` iff `h` refers to a currently live token in `state`.
+/// Return `true` iff `h` refers to a currently live token in `state` (including `CURRENT_PROCESS_TOKEN`).
 pub fn Advapi32State.is_live_token(state: Advapi32State, h: u64) -> bool {
+    if h == CURRENT_PROCESS_TOKEN {
+        return true
+    }
     let .Some(raw) = untag_handle(h, TOKEN_HANDLE_TAG) else { return false }
     state.tokens.is_live(raw)
 }
@@ -699,13 +706,17 @@ pub fn duplicate_token(
     impersonation_level: u32,
     out_dup_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(existing_raw) = untag_handle(existing_token, TOKEN_HANDLE_TAG) else {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
-    }
-    let cloned: Option<(Sid, Vec<TokenGroup>)> = match state.tokens.get(existing_raw) {
-        .Some(tok) => .Some((tok.user.clone(), clone_groups(tok.groups.view_of())))
-        .None => .None
+    let cloned: Option<(Sid, Vec<TokenGroup>)> = if existing_token == CURRENT_PROCESS_TOKEN {
+        .Some((state.default_user.clone(), clone_groups(state.default_groups.view_of())))
+    } else {
+        let .Some(existing_raw) = untag_handle(existing_token, TOKEN_HANDLE_TAG) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        match state.tokens.get(existing_raw) {
+            .Some(tok) => .Some((tok.user.clone(), clone_groups(tok.groups.view_of())))
+            .None => .None
+        }
     }
     let .Some((user, groups)) = cloned else {
         set_last_error(ERROR_INVALID_HANDLE)
@@ -762,6 +773,25 @@ pub fn get_token_information(
     buf_len: u32,
     out_ret_len_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if token_handle == CURRENT_PROCESS_TOKEN {
+        if !checked_va_span(out_ret_len_va, 4) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        return match info_class {
+            TOKEN_INFO_USER => write_token_user(state.default_user, out_buf_va, buf_len, out_ret_len_va)
+            TOKEN_INFO_GROUPS => write_token_groups(state.default_groups.view_of(), out_buf_va, buf_len, out_ret_len_va)
+            TOKEN_INFO_TYPE => write_token_u32_info(TOKEN_PRIMARY, out_buf_va, buf_len, out_ret_len_va)
+            TOKEN_INFO_IMPERSONATION_LEVEL => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                WIN32_FALSE
+            }
+            _ => {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                WIN32_FALSE
+            }
+        }
+    }
     let .Some(raw) = untag_handle(token_handle, TOKEN_HANDLE_TAG) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return WIN32_FALSE
@@ -828,6 +858,9 @@ pub fn check_token_membership(
             return WIN32_FALSE
         }
         groups_contain_enabled_sid(state.default_groups.view_of(), target)
+    } else if token_handle == CURRENT_PROCESS_TOKEN {
+        set_last_error(ERROR_NO_IMPERSONATION_TOKEN)
+        return WIN32_FALSE
     } else {
         let .Some(raw) = untag_handle(token_handle, TOKEN_HANDLE_TAG) else {
             set_last_error(ERROR_INVALID_HANDLE)
