@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/fontobj.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDK `FONTOBJ` and `XFORMOBJ` `NtGdi*` syscalls (`ntgdi/fontobj.rs`,
+/// 10 exports) plus `fontobj_on_realization_dropped` cache-reclamation hook.
+namespace win32_win32u_c
+
+priv const FO_OUTLINE_CAPABLE: u32 = 2u32
+priv const FO_VERT_FACE: u32 = 0x0080_0000u32
+priv const FO_ATTR_MODE_ROTATE: u32 = 1u32
+priv const FO_GLYPHBITS: u32 = 1u32
+priv const FO_PATHOBJ: u32 = 2u32
+
+priv const FM_INFO_ARB_XFORMS: u32 = 0x0000_0010u32
+priv const FM_INFO_1BPP: u32 = 0x0000_0020u32
+priv const FM_INFO_4BPP: u32 = 0x0000_0040u32
+priv const FM_INFO_RETURNS_OUTLINES: u32 = 0x0000_8000u32
+priv const FM_INFO_RETURNS_BITMAPS: u32 = 0x0002_0000u32
+priv const FM_INFO_RIGHT_HANDED: u32 = 0x0008_0000u32
+priv const FM_INFO_INTEGRAL_SCALING: u32 = 0x0010_0000u32
+priv const FM_INFO_90DEGREE_ROTATIONS: u32 = 0x0020_0000u32
+priv const FM_INFO_TECH_CFF: u32 = 0x0400_0000u32
+
+priv const FO_MAX_GLYPHS_PER_BATCH: u64 = 64u64
+priv const FO_MAX_GLYPH_BATCH_CACHE: u64 = 256u64
+priv const FO_MAX_XFORM_POINTS: u64 = 65536u64
+priv const FO_MAX_XFORM_CACHE: u64 = 1024u64
+priv const FO_MAX_FONT_BLOB_CACHE: u64 = 1024u64
+
+priv const GX_IDENTITY: u32 = 0u32
+priv const GX_OFFSET: u32 = 1u32
+priv const GX_SCALE: u32 = 2u32
+priv const GX_GENERAL: u32 = 3u32
+
+priv const XF_LTOL: u32 = 0u32
+priv const XF_INV_LTOL: u32 = 1u32
+priv const XF_LTOFX: u32 = 2u32
+priv const XF_INV_FXTOL: u32 = 3u32
+
+priv const FONTINFO_SIZE: u64 = 28u64
+priv const XFORML_SIZE: u64 = 24u64
+priv const IFIMETRICS_SIZE: u64 = 192u64
+priv const FD_GLYPHATTR_HDR_SIZE: u64 = 12u64
+priv const GLYPHDATA_SIZE: u64 = 64u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct FontObjHdr {
+    fl_font_type: u32 = 0u32
+    i_tt_uniq: u64 = 0u64
+    i_file: u64 = 0u64
+    dpi_cx: i32 = 0i32
+    dpi_cy: i32 = 0i32
+    ul_style_size: u32 = 0u32
+}
+
+priv struct ResolvedFont {
+    fo: FontObjHdr
+    snap: RealizedFontSnap
+}
+
+// ---------------------------------------------------------------------------
+// Cache reclamation & lifecycle hook
+// ---------------------------------------------------------------------------
+
+priv fn free_font_blob_cache(
+    mut state: Win32uCState,
+    move blob: FontBlobCache,
+) needs { port_guest_mem.GuestMemSys } {
+    if blob.ttf_va != 0u64 { guest_free(mut state, blob.ttf_va) }
+    if blob.pfdg_va != 0u64 { guest_free(mut state, blob.pfdg_va) }
+    if blob.pifi_va != 0u64 { guest_free(mut state, blob.pifi_va) }
+    if blob.attrs_va != 0u64 { guest_free(mut state, blob.attrs_va) }
+}
+
+priv fn free_glyph_batch(
+    mut state: Win32uCState,
+    move batch: LiveGlyphBatch,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if batch.glyphs_va != 0u64 { guest_free(mut state, batch.glyphs_va) }
+    for i in 0u64..batch.bitmap_vas.len() {
+        let va = batch.bitmap_vas[i]
+        if va != 0u64 { guest_free(mut state, va) }
+    }
+    for i in 0u64..batch.path_handles.len() {
+        let p = batch.path_handles[i]
+        if p != 0u64 { Win32uCHost.gdi_ext_delete_path(p) }
+    }
+}
+
+priv fn prune_dead_font_blobs(
+    mut state: Win32uCState,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let keys = Vec.new<FontCacheKey>()
+    let kv = state.font_blobs.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if !Win32uCHost.gdi_is_font_realization_live(k.font_id, k.generation) {
+            if state.font_blobs.remove(k) is .Some(blob) {
+                free_font_blob_cache(mut state, move blob)
+            }
+        }
+    }
+}
+
+priv fn prune_dead_xforms(
+    mut state: Win32uCState,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let vas = clone_u64_vec(state.xform_by_va.keys_view())
+    for i in 0u64..vas.len() {
+        let va = vas[i]
+        if state.xform_by_va.lookup(va) is .Some(entry) {
+            if !Win32uCHost.gdi_is_font_realization_live(entry.key.font_id, entry.key.generation) {
+                let _ = state.xform_by_va.remove(va)
+                let _ = state.xform_by_key.remove(entry.key)
+                guest_free(mut state, va)
+            }
+        }
+    }
+}
+
+priv fn prune_dead_glyph_batches(
+    mut state: Win32uCState,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let ids = clone_u32_vec(state.glyph_batches.keys_view())
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let dead = match state.glyph_batches.get_view(id) {
+            .Some(b) => !Win32uCHost.gdi_is_font_realization_live(id, b.generation)
+            .None => false
+        }
+        if dead {
+            if state.glyph_batches.remove(id) is .Some(old) {
+                free_glyph_batch(mut state, move old)
+            }
+        }
+    }
+}
+
+/// Reclaim cached SFNT blobs, `XFORMOBJ`s, and glyph batches when a host font
+/// realization `(id, generation)` is dropped.
+pub fn fontobj_on_realization_dropped(
+    mut state: Win32uCState,
+    id: u32,
+    generation: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if state.destroyed { return }
+    let fkey = FontCacheKey { font_id: id, generation }
+    if state.font_blobs.remove(fkey) is .Some(blob) {
+        free_font_blob_cache(mut state, move blob)
+    }
+    let vas = clone_u64_vec(state.xform_by_va.keys_view())
+    for i in 0u64..vas.len() {
+        let va = vas[i]
+        if state.xform_by_va.lookup(va) is .Some(entry) {
+            if entry.key.font_id == id && entry.key.generation == generation {
+                let _ = state.xform_by_va.remove(va)
+                let _ = state.xform_by_key.remove(entry.key)
+                guest_free(mut state, va)
+            }
+        }
+    }
+    let drop_batch = match state.glyph_batches.get_view(id) {
+        .Some(b) => b.generation == generation
+        .None => false
+    }
+    if drop_batch {
+        if state.glyph_batches.remove(id) is .Some(old) {
+            free_glyph_batch(mut state, move old)
+        }
+    }
+}
+
+priv fn blob_cache_get_or_default(mut state: Win32uCState, key: FontCacheKey) -> FontBlobCache {
+    state.font_blobs.remove(key) ?? FontBlobCache { ttf_va: 0u64, pfdg_va: 0u64, pifi_va: 0u64, attrs_va: 0u64 }
+}
+
+priv fn resolve_font_obj(
+    pfo_va: u64,
+) -> Option<ResolvedFont> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pfo_va, 1u64, FONTOBJ_SIZE, false) { return .None }
+    let b = rd_bytes(pfo_va, FONTOBJ_SIZE)?
+    let bv = b.view_of()
+    let fo = FontObjHdr {
+        fl_font_type: le_u32(bv, 12u64)
+        i_tt_uniq: le_u64(bv, 16u64)
+        i_file: le_u64(bv, 24u64)
+        dpi_cx: le_i32(bv, 32u64)
+        dpi_cy: le_i32(bv, 36u64)
+        ul_style_size: le_u32(bv, 40u64)
+    }
+    if fo.i_file != 0u64 {
+        if Win32uCHost.gdi_realized_font_snapshot(fo.i_file) is .Some(snap) {
+            return .Some(ResolvedFont { fo, snap: move snap })
+        }
+    }
+    if fo.i_tt_uniq != 0u64 && fo.i_tt_uniq != fo.i_file {
+        if Win32uCHost.gdi_realized_font_snapshot(fo.i_tt_uniq) is .Some(snap) {
+            return .Some(ResolvedFont { fo, snap: move snap })
+        }
+    }
+    .None
+}
+
+priv fn compute_notional_xform(fo: FontObjHdr, snap: RealizedFontSnap, units_per_em: u16) -> XFormL {
+    let upem_u: u16 = if units_per_em == 0u16 { 1u16 } else { units_per_em }
+    let upem = upem_u.to_f32()
+    let (em_px_x, em_px_y): (f32, f32) = if fo.ul_style_size > 0u32 && fo.dpi_cx > 0i32 && fo.dpi_cy > 0i32 {
+        let pt = fo.ul_style_size.to_f32()
+        (pt * fo.dpi_cx.to_f32() / 72.0f32, pt * fo.dpi_cy.to_f32() / 72.0f32)
+    } else if snap.height != 0i32 {
+        let h = f32_abs(snap.height.to_f32())
+        let w = if snap.width > 0i32 { snap.width.to_f32() } else { h }
+        (w, h)
+    } else {
+        let dx = if fo.dpi_cx > 0i32 { fo.dpi_cx.to_f32() } else { 96.0f32 }
+        let dy = if fo.dpi_cy > 0i32 { fo.dpi_cy.to_f32() } else { 96.0f32 }
+        (12.0f32 * dx / 72.0f32, 12.0f32 * dy / 72.0f32)
+    }
+    let sx = (em_px_x / upem).to_f64()
+    let sy = (em_px_y / upem).to_f64()
+    if snap.escapement != 0i32 {
+        let rad = snap.escapement.to_f64() * std.f64.PI / 1800.0f64
+        let (raw_sin, raw_cos) = std.f64.sin_cos(rad)
+        let sin_a = if f64_abs(raw_sin) < 1e-12f64 { 0.0f64 } else { raw_sin }
+        let cos_a = if f64_abs(raw_cos) < 1e-12f64 { 0.0f64 } else { raw_cos }
+        return XFormL {
+            m11: (sx * cos_a).to_f32()
+            m12: ((0.0f64 - sx) * sin_a).to_f32()
+            m21: (sy * sin_a).to_f32()
+            m22: (sy * cos_a).to_f32()
+            dx: 0.0f32
+            dy: 0.0f32
+        }
+    }
+    XFormL {
+        m11: sx.to_f32()
+        m12: 0.0f32
+        m21: 0.0f32
+        m22: sy.to_f32()
+        dx: 0.0f32
+        dy: 0.0f32
+    }
+}
+
+priv fn xform_complexity(xf: XFormL) -> u32 {
+    if xf.m12 != 0.0f32 || xf.m21 != 0.0f32 {
+        GX_GENERAL
+    } else if xf.m11 != 1.0f32 || xf.m22 != 1.0f32 {
+        GX_SCALE
+    } else if xf.dx != 0.0f32 || xf.dy != 0.0f32 {
+        GX_OFFSET
+    } else {
+        GX_IDENTITY
+    }
+}
+
+priv fn max_glyph_bytes_for_bpp(w_px: u32, h_px: u32, bpp: u32) -> u32 {
+    let row = div_ceil_u32(sat_mul_u32(w_px, bpp), 8u32)
+    let raw = sat_add_u32(16u32, sat_mul_u32(row, h_px))
+    sat_add_u32(raw, 3u32) & 0xFFFF_FFFCu32
+}
+
+// ---------------------------------------------------------------------------
+// FONTOBJ_vGetInfo / pxoGetXform / XFORMOBJ_{iGetXform, bApplyXform}
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_fontobj_v_get_info(
+    pfo_va: u64,
+    cj_size: u32,
+    pfi_va: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let copy_len = min_u64(cj_size.to_u64(), FONTINFO_SIZE)
+    if copy_len == 0u64 || !valid_buf(pfi_va, copy_len, 1u64, true) { return }
+    let .Some(res) = resolve_font_obj(pfo_va) else { return }
+    let face_off = res.snap.face_offset.to_u64()
+    let bv = res.snap.bytes.view_of()
+    let .Some(num_glyphs) = parse_sfnt_num_glyphs(bv, face_off) else { return }
+    let .Some(head) = parse_sfnt_head(bv, face_off) else { return }
+    let xf = compute_notional_xform(res.fo, res.snap, head.units_per_em)
+    let scale_x = std.f32.hypot(xf.m11, xf.m12)
+    let scale_y = std.f32.hypot(xf.m21, xf.m22)
+    let upem_i = head.units_per_em.to_i32()
+    let span_x = max_i32(max_i32(head.x_max.to_i32() - head.x_min.to_i32(), upem_i), 1i32).to_f32()
+    let span_y = max_i32(max_i32(head.y_max.to_i32() - head.y_min.to_i32(), upem_i), 1i32).to_f32()
+    let w_px = f32_clamp(std.f32.ceil(span_x * scale_x), 1.0f32, 4096.0f32).to_u32()
+    let h_px = f32_clamp(std.f32.ceil(span_y * scale_y), 1.0f32, 4096.0f32).to_u32()
+    let out = Vec.zeroed_u8(FONTINFO_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0u64, FONTINFO_SIZE.to_u32())
+    put_le_u32(mut out.view_of_mut(), 4u64, FO_OUTLINE_CAPABLE)
+    put_le_u32(mut out.view_of_mut(), 8u64, num_glyphs.to_u32())
+    put_le_u32(mut out.view_of_mut(), 12u64, max_glyph_bytes_for_bpp(w_px, h_px, 1u32))
+    put_le_u32(mut out.view_of_mut(), 16u64, max_glyph_bytes_for_bpp(w_px, h_px, 4u32))
+    put_le_u32(mut out.view_of_mut(), 20u64, max_glyph_bytes_for_bpp(w_px, h_px, 8u32))
+    put_le_u32(mut out.view_of_mut(), 24u64, max_glyph_bytes_for_bpp(w_px, h_px, 32u32))
+    let _ = wr_bytes(pfi_va, out.view_of()[0u64..copy_len])
+}
+
+priv fn fn_nt_gdi_fontobj_pxo_get_xform(
+    mut state: Win32uCState,
+    pfo_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(head) = parse_sfnt_head(res.snap.bytes.view_of(), res.snap.face_offset.to_u64()) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let xf = compute_notional_xform(res.fo, res.snap, head.units_per_em)
+    let key = XFormKey {
+        font_id: res.snap.id
+        generation: res.snap.generation
+        dpi_x: res.fo.dpi_cx
+        dpi_y: res.fo.dpi_cy
+        style_size: res.fo.ul_style_size
+        height: res.snap.height
+        width: res.snap.width
+        escapement: res.snap.escapement
+    }
+    if state.xform_by_key.lookup(key) is .Some(va) {
+        if state.xform_by_va.contains(va) { return va }
+        let _ = state.xform_by_key.remove(key)
+    }
+    if state.xform_by_va.len() >= FO_MAX_XFORM_CACHE {
+        prune_dead_xforms(mut state)
+        if state.xform_by_va.len() >= FO_MAX_XFORM_CACHE {
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+    }
+    let node_va = guest_alloc(mut state, 4u64, true)
+    if node_va == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = wr_u32(node_va, res.snap.id)
+    state.xform_by_va.insert(node_va, LiveTransform { key, transform: xf })
+    state.xform_by_key.insert(key, node_va)
+    node_va
+}
+
+priv fn lookup_live_xform(state: Win32uCState, pxo_va: u64) -> Option<XFormL> needs { Win32uCHost } {
+    if pxo_va == 0u64 { return .None }
+    let entry = state.xform_by_va.lookup(pxo_va)?
+    if !Win32uCHost.gdi_is_font_realization_live(entry.key.font_id, entry.key.generation) {
+        return .None
+    }
+    .Some(entry.transform)
+}
+
+priv fn fn_nt_gdi_xformobj_i_get_xform(
+    state: Win32uCState,
+    pxo_va: u64,
+    pxform_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(xf) = lookup_live_xform(state, pxo_va) else { return DDI_ERROR_U32 }
+    if pxform_va != 0u64 {
+        if !valid_buf(pxform_va, 1u64, XFORML_SIZE, true) {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return DDI_ERROR_U32
+        }
+        let _ = wr_f32(pxform_va, xf.m11)
+        let _ = wr_f32(pxform_va + 4u64, xf.m12)
+        let _ = wr_f32(pxform_va + 8u64, xf.m21)
+        let _ = wr_f32(pxform_va + 12u64, xf.m22)
+        let _ = wr_f32(pxform_va + 16u64, xf.dx)
+        let _ = wr_f32(pxform_va + 20u64, xf.dy)
+    }
+    xform_complexity(xf)
+}
+
+priv fn fn_nt_gdi_xformobj_b_apply_xform(
+    state: Win32uCState,
+    pxo_va: u64,
+    i_mode: u32,
+    c_points: u32,
+    pv_in_va: u64,
+    pv_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if i_mode != XF_LTOL && i_mode != XF_INV_LTOL && i_mode != XF_LTOFX && i_mode != XF_INV_FXTOL {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(xf) = lookup_live_xform(state, pxo_va) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let count = c_points.to_u64()
+    if count == 0u64 { return WIN_TRUE }
+    if count > FO_MAX_XFORM_POINTS
+        || !valid_buf(pv_in_va, count, 8u64, false)
+        || !valid_buf(pv_out_va, count, 8u64, true)
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let m11 = xf.m11.to_f64()
+    let m12 = xf.m12.to_f64()
+    let m21 = xf.m21.to_f64()
+    let m22 = xf.m22.to_f64()
+    let dx = xf.dx.to_f64()
+    let dy = xf.dy.to_f64()
+    let inverse = i_mode == XF_INV_LTOL || i_mode == XF_INV_FXTOL
+    let det = m11 * m22 - m12 * m21
+    if inverse && (!std.f64.is_finite(det) || f64_abs(det) < 1e-12f64) {
+        return WIN_FALSE
+    }
+    let results = Vec.with_capacity<Point>(count)
+    for i in 0u64..count {
+        let .Some(raw_x) = rd_i32(pv_in_va + i * 8u64) else { return WIN_FALSE }
+        let .Some(raw_y) = rd_i32(pv_in_va + i * 8u64 + 4u64) else { return WIN_FALSE }
+        let (ix, iy) = if i_mode == XF_INV_FXTOL {
+            (raw_x.to_f64() / 16.0f64, raw_y.to_f64() / 16.0f64)
+        } else {
+            (raw_x.to_f64(), raw_y.to_f64())
+        }
+        let (ox, oy) = if inverse {
+            let tx = ix - dx
+            let ty = iy - dy
+            ((tx * m22 - ty * m21) / det, ((0.0f64 - tx) * m12 + ty * m11) / det)
+        } else {
+            let fx = ix * m11 + iy * m21 + dx
+            let fy = ix * m12 + iy * m22 + dy
+            if i_mode == XF_LTOFX { (fx * 16.0f64, fy * 16.0f64) } else { (fx, fy) }
+        }
+        let .Some(qx) = f64_to_i32_checked(ox) else { return WIN_FALSE }
+        let .Some(qy) = f64_to_i32_checked(oy) else { return WIN_FALSE }
+        results.push(Point { x: qx, y: qy })
+    }
+    for i in 0u64..count {
+        let pt = results[i]
+        let _ = wr_i32(pv_out_va + i * 8u64, pt.x)
+        let _ = wr_i32(pv_out_va + i * 8u64 + 4u64, pt.y)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// pvTrueTypeFontFile / cGetAllGlyphHandles / pfdg
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_fontobj_pv_true_type_font_file(
+    mut state: Win32uCState,
+    pfo_va: u64,
+    pcj_file_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pcj_file_va, 1u64, 4u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let len = res.snap.bytes.len()
+    if len == 0u64 || len > 0xFFFF_FFFFu64 { return 0u64 }
+    let fkey = FontCacheKey { font_id: res.snap.id, generation: res.snap.generation }
+    if state.font_blobs.get_view(fkey) is .Some(b) {
+        if b.ttf_va != 0u64 {
+            let _ = wr_u32(pcj_file_va, len.to_u32())
+            return b.ttf_va
+        }
+    }
+    if state.font_blobs.len() >= FO_MAX_FONT_BLOB_CACHE {
+        prune_dead_font_blobs(mut state)
+    }
+    let va = guest_alloc_bytes(mut state, res.snap.bytes.view_of())
+    if va == 0u64 { return 0u64 }
+    let blob = blob_cache_get_or_default(mut state, fkey)
+    if blob.ttf_va != 0u64 {
+        guest_free(mut state, va)
+        let existing = blob.ttf_va
+        state.font_blobs.insert(fkey, move blob)
+        let _ = wr_u32(pcj_file_va, len.to_u32())
+        return existing
+    }
+    blob.ttf_va = va
+    state.font_blobs.insert(fkey, move blob)
+    let _ = wr_u32(pcj_file_va, len.to_u32())
+    va
+}
+
+priv fn fn_nt_gdi_fontobj_c_get_all_glyph_handles(
+    pfo_va: u64,
+    phg_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(ng) = parse_sfnt_num_glyphs(res.snap.bytes.view_of(), res.snap.face_offset.to_u64()) else {
+        return 0u32
+    }
+    let count = ng.to_u32()
+    if phg_va == 0u64 { return count }
+    let cnt_u = count.to_u64()
+    if !valid_buf(phg_va, cnt_u, 4u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    for g in 0u64..cnt_u {
+        let _ = wr_u32(phg_va + g * 4u64, g.to_u32())
+    }
+    count
+}
+
+priv fn fn_nt_gdi_fontobj_pfdg(
+    mut state: Win32uCState,
+    pfo_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let fkey = FontCacheKey { font_id: res.snap.id, generation: res.snap.generation }
+    if state.font_blobs.get_view(fkey) is .Some(b) {
+        if b.pfdg_va != 0u64 { return b.pfdg_va }
+    }
+    let face_off = res.snap.face_offset.to_u64()
+    let bv = res.snap.bytes.view_of()
+    let .Some(ng_u16) = parse_sfnt_num_glyphs(bv, face_off) else { return 0u64 }
+    let .Some(pairs) = parse_sfnt_bmp_cmap(bv, face_off, ng_u16.to_u32()) else { return 0u64 }
+    if pairs.is_empty() { return 0u64 }
+
+    let runs = Vec.new<(u16, u64, u16)>()
+    let gids = Vec.with_capacity<u32>(pairs.len())
+    let (first_cp, first_gid) = pairs[0u64]
+    let run_start = first_cp
+    let run_gid_off: u64 = 0u64
+    let run_len: u16 = 1u16
+    gids.push(first_gid)
+    for i in 1u64..pairs.len() {
+        let (cp, gid) = pairs[i]
+        if cp.to_u32() == (run_start.to_u32() + run_len.to_u32()) && run_len < 0xFFFFu16 {
+            run_len += 1u16
+        } else {
+            runs.push((run_start, run_gid_off, run_len))
+            run_start = cp
+            run_gid_off = gids.len()
+            run_len = 1u16
+        }
+        gids.push(gid)
+    }
+    runs.push((run_start, run_gid_off, run_len))
+
+    let runs_bytes = runs.len() * WCRUN_SIZE
+    let glyphs_off = FD_GLYPHSET_HDR_SIZE + runs_bytes
+    let total_bytes = glyphs_off + gids.len() * 4u64
+    let alloc_bytes = div_ceil_u64(total_bytes, 8u64) * 8u64
+    if state.font_blobs.len() >= FO_MAX_FONT_BLOB_CACHE {
+        prune_dead_font_blobs(mut state)
+    }
+    let base = guest_alloc(mut state, alloc_bytes, true)
+    if base == 0u64 { return 0u64 }
+    let buf = Vec.zeroed_u8(alloc_bytes)
+    put_le_u32(mut buf.view_of_mut(), 0u64, total_bytes.to_u32())
+    put_le_u32(mut buf.view_of_mut(), 4u64, 0u32)
+    put_le_u32(mut buf.view_of_mut(), 8u64, gids.len().to_u32())
+    put_le_u32(mut buf.view_of_mut(), 12u64, runs.len().to_u32())
+    for i in 0u64..runs.len() {
+        let (wc_low, gid_off, c_glyphs) = runs[i]
+        let off = FD_GLYPHSET_HDR_SIZE + i * WCRUN_SIZE
+        let phg = base + glyphs_off + gid_off * 4u64
+        put_le_u16(mut buf.view_of_mut(), off, wc_low)
+        put_le_u16(mut buf.view_of_mut(), off + 2u64, c_glyphs)
+        put_le_u32(mut buf.view_of_mut(), off + 4u64, 0u32)
+        put_le_u64(mut buf.view_of_mut(), off + 8u64, phg)
+    }
+    for i in 0u64..gids.len() {
+        put_le_u32(mut buf.view_of_mut(), glyphs_off + i * 4u64, gids[i])
+    }
+    if !wr_bytes(base, buf.view_of()) {
+        guest_free(mut state, base)
+        return 0u64
+    }
+    let blob = blob_cache_get_or_default(mut state, fkey)
+    blob.pfdg_va = base
+    state.font_blobs.insert(fkey, move blob)
+    base
+}
+
+// ---------------------------------------------------------------------------
+// pifi (192-byte Win64 IFIMETRICS + 4-byte-aligned trailing UTF-16LE names)
+// ---------------------------------------------------------------------------
+
+priv fn opt_table_u16(bytes: [u8], tbl: Option<(u64, u64)>, off: u64) -> Option<u16> {
+    let (base, len) = tbl?
+    sub_be_u16(bytes, base, len, off)
+}
+
+priv fn opt_table_i16(bytes: [u8], tbl: Option<(u64, u64)>, off: u64) -> Option<i16> {
+    let (base, len) = tbl?
+    sub_be_i16(bytes, base, len, off)
+}
+
+priv fn opt_table_u32(bytes: [u8], tbl: Option<(u64, u64)>, off: u64) -> Option<u32> {
+    let (base, len) = tbl?
+    sub_be_u32(bytes, base, len, off)
+}
+
+priv fn put_le_i16(mut b: [u8], off: u64, v: i16) {
+    put_le_u16(mut b, off, i16_to_u16(v))
+}
+
+priv fn write_utf16_into_buf(mut buf: [u8], off: u64, units: [u16]) {
+    for i in 0u64..units.len() {
+        put_le_u16(mut buf, off + i * 2u64, units[i])
+    }
+}
+
+priv fn fn_nt_gdi_fontobj_pifi(
+    mut state: Win32uCState,
+    pfo_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let fkey = FontCacheKey { font_id: res.snap.id, generation: res.snap.generation }
+    if state.font_blobs.get_view(fkey) is .Some(b) {
+        if b.pifi_va != 0u64 { return b.pifi_va }
+    }
+    let face_off = res.snap.face_offset.to_u64()
+    let bv = res.snap.bytes.view_of()
+    let .Some(head) = parse_sfnt_head(bv, face_off) else { return 0u64 }
+    let head_raw = find_sfnt_table_range(bv, face_off, 104u8, 101u8, 97u8, 100u8)
+    let hhea = find_sfnt_table_range(bv, face_off, 104u8, 104u8, 101u8, 97u8)
+    let os2 = find_sfnt_table_range(bv, face_off, 79u8, 83u8, 47u8, 50u8)
+    let post = find_sfnt_table_range(bv, face_off, 112u8, 111u8, 115u8, 116u8)
+    let is_cff = find_sfnt_table_range(bv, face_off, 67u8, 70u8, 70u8, 32u8).is_some()
+        || find_sfnt_table_range(bv, face_off, 67u8, 70u8, 70u8, 50u8).is_some()
+
+    let lowest_ppem = u32_min_i16(opt_table_u16(bv, head_raw, 46u64) ?? 8u16)
+    let mac_asc = opt_table_i16(bv, hhea, 4u64) ?? head.y_max
+    let mac_desc = opt_table_i16(bv, hhea, 6u64) ?? head.y_min
+    let mac_gap = opt_table_i16(bv, hhea, 8u64) ?? 0i16
+    let max_inc = u32_min_i16(opt_table_u16(bv, hhea, 10u64) ?? head.units_per_em)
+    let caret_rise = opt_table_i16(bv, hhea, 18u64) ?? 1i16
+    let caret_run = opt_table_i16(bv, hhea, 20u64) ?? 0i16
+
+    let os2_version = opt_table_u16(bv, os2, 0u64) ?? 0u16
+    let ave_raw = opt_table_i16(bv, os2, 2u64) ?? 0i16
+    let ave_fallback = max_u32((head.units_per_em / 2u16).to_u32(), 1u32).to_u16()
+    let ave_width = if ave_raw > 0i16 { ave_raw } else { u32_min_i16(ave_fallback) }
+    let wt_raw = opt_table_u16(bv, os2, 4u64) ?? 0u16
+    let win_weight: u16 = if wt_raw > 0u16 {
+        wt_raw
+    } else if res.snap.weight > 0i32 {
+        clamp_i32(res.snap.weight, 100i32, 1000i32).cast_unsigned().to_u16()
+    } else {
+        400u16
+    }
+    let fs_type = opt_table_u16(bv, os2, 8u64) ?? 0u16
+    let sub_x_sz = opt_table_i16(bv, os2, 10u64) ?? 0i16
+    let sub_y_sz = opt_table_i16(bv, os2, 12u64) ?? 0i16
+    let sub_x_off = opt_table_i16(bv, os2, 14u64) ?? 0i16
+    let sub_y_off = opt_table_i16(bv, os2, 16u64) ?? 0i16
+    let sup_x_sz = opt_table_i16(bv, os2, 18u64) ?? 0i16
+    let sup_y_sz = opt_table_i16(bv, os2, 20u64) ?? 0i16
+    let sup_x_off = opt_table_i16(bv, os2, 22u64) ?? 0i16
+    let sup_y_off = opt_table_i16(bv, os2, 24u64) ?? 0i16
+    let strike_sz = opt_table_i16(bv, os2, 26u64) ?? 0i16
+    let strike_pos = opt_table_i16(bv, os2, 28u64) ?? 0i16
+
+    let fs_selection: u16 = match opt_table_u16(bv, os2, 62u64) {
+        .Some(v) => v
+        .None => {
+            let s: u16 = 0u16
+            if res.snap.italic != 0u8 { s |= 0x0001u16 }
+            if win_weight >= 700u16 { s |= 0x0020u16 }
+            if s == 0u16 { s = 0x0040u16 }
+            s
+        }
+    }
+    let wc_first = opt_table_u16(bv, os2, 64u64) ?? 0x0020u16
+    let wc_last = opt_table_u16(bv, os2, 66u64) ?? 0x00FFu16
+    let typo_asc = opt_table_i16(bv, os2, 68u64) ?? mac_asc
+    let typo_desc = opt_table_i16(bv, os2, 70u64) ?? mac_desc
+    let typo_gap = opt_table_i16(bv, os2, 72u64) ?? mac_gap
+    let win_asc: i16 = match opt_table_u16(bv, os2, 74u64) {
+        .Some(v) => u32_min_i16(v)
+        .None => if mac_asc > 0i16 { mac_asc } else { 0i16 }
+    }
+    let win_desc: i16 = match opt_table_u16(bv, os2, 76u64) {
+        .Some(v) => u32_min_i16(v)
+        .None => {
+            let neg = sat_neg_i16(mac_desc)
+            if neg > 0i16 { neg } else { 0i16 }
+        }
+    }
+    let x_h_fb = max_i32(win_asc.to_i32() / 2i32, 1i32).to_i16()
+    let cap_h_fb = max_i32(win_asc.to_i32() * 3i32 / 4i32, 1i32).to_i16()
+    let x_height = if os2_version >= 2u16 { opt_table_i16(bv, os2, 86u64) ?? x_h_fb } else { x_h_fb }
+    let cap_height = if os2_version >= 2u16 { opt_table_i16(bv, os2, 88u64) ?? cap_h_fb } else { cap_h_fb }
+    let wc_default = if os2_version >= 2u16 { opt_table_u16(bv, os2, 90u64) ?? 0x0020u16 } else { 0x0020u16 }
+    let wc_break = if os2_version >= 2u16 { opt_table_u16(bv, os2, 92u64) ?? 0x0020u16 } else { 0x0020u16 }
+
+    let italic_angle: i32 = match opt_table_u32(bv, post, 4u64) {
+        .Some(raw) => f64_to_i32_checked(raw.cast_signed().to_f64() / 65536.0f64 * 10.0f64) ?? 0i32
+        .None => 0i32
+    }
+    let underscore_pos = opt_table_i16(bv, post, 8u64) ?? -100i16
+    let underscore_sz = opt_table_i16(bv, post, 10u64) ?? 50i16
+    let is_fixed_pitch = (opt_table_u32(bv, post, 12u64) ?? 0u32) != 0u32
+
+    let fl_info = FM_INFO_ARB_XFORMS
+        | FM_INFO_1BPP
+        | FM_INFO_4BPP
+        | FM_INFO_RETURNS_OUTLINES
+        | FM_INFO_RETURNS_BITMAPS
+        | FM_INFO_RIGHT_HANDED
+        | FM_INFO_INTEGRAL_SCALING
+        | FM_INFO_90DEGREE_ROTATIONS
+        | (if is_cff { FM_INFO_TECH_CFF } else { FM_INFO_TECH_TRUETYPE })
+    if is_fixed_pitch { fl_info |= FM_INFO_CONSTANT_WIDTH }
+
+    let family: str = match parse_sfnt_name(bv, face_off, 1u16) {
+        .Some(s) => move s
+        .None => match parse_sfnt_name(bv, face_off, 16u16) {
+            .Some(s) => move s
+            .None => if res.snap.face.is_empty() { "System" } else { res.snap.face.clone() }
+        }
+    }
+    let style: str = match parse_sfnt_name(bv, face_off, 2u16) {
+        .Some(s) => move s
+        .None => match parse_sfnt_name(bv, face_off, 17u16) {
+            .Some(s) => move s
+            .None => "Regular"
+        }
+    }
+    let full_face: str = match parse_sfnt_name(bv, face_off, 4u16) {
+        .Some(s) => move s
+        .None => if eq_ascii_icase(style, "Regular") { family.clone() } else { "$family $style" }
+    }
+    let unique: str = match parse_sfnt_name(bv, face_off, 3u16) {
+        .Some(s) => move s
+        .None => full_face.clone()
+    }
+
+    let w_family = win32_rt_base.utf8_to_utf16_units(family)
+    w_family.push(0u16)
+    let w_style = win32_rt_base.utf8_to_utf16_units(style)
+    w_style.push(0u16)
+    let w_face = win32_rt_base.utf8_to_utf16_units(full_face)
+    w_face.push(0u16)
+    let w_unique = win32_rt_base.utf8_to_utf16_units(unique)
+    w_unique.push(0u16)
+
+    let off_family = IFIMETRICS_SIZE
+    let off_style = align4_u64(off_family + w_family.len() * 2u64)
+    let off_face = align4_u64(off_style + w_style.len() * 2u64)
+    let off_unique = align4_u64(off_face + w_face.len() * 2u64)
+    let total_bytes = align4_u64(off_unique + w_unique.len() * 2u64)
+    let alloc_bytes = div_ceil_u64(total_bytes, 8u64) * 8u64
+
+    let buf = Vec.zeroed_u8(alloc_bytes)
+    put_le_u32(mut buf.view_of_mut(), 0u64, total_bytes.to_u32())
+    put_le_u32(mut buf.view_of_mut(), 4u64, 0u32)
+    put_le_i32(mut buf.view_of_mut(), 8u64, off_family.to_u32().cast_signed())
+    put_le_i32(mut buf.view_of_mut(), 12u64, off_style.to_u32().cast_signed())
+    put_le_i32(mut buf.view_of_mut(), 16u64, off_face.to_u32().cast_signed())
+    put_le_i32(mut buf.view_of_mut(), 20u64, off_unique.to_u32().cast_signed())
+    put_le_i32(mut buf.view_of_mut(), 32u64, italic_angle)
+    buf[44u64] = res.snap.charset
+    buf[45u64] = if is_fixed_pitch {
+        (res.snap.pitch_and_family & 0xFCu8) | 1u8
+    } else {
+        res.snap.pitch_and_family
+    }
+    put_le_u16(mut buf.view_of_mut(), 46u64, win_weight)
+    put_le_u32(mut buf.view_of_mut(), 48u64, fl_info)
+    put_le_u16(mut buf.view_of_mut(), 52u64, fs_selection)
+    put_le_u16(mut buf.view_of_mut(), 54u64, fs_type)
+    put_le_i16(mut buf.view_of_mut(), 56u64, u32_min_i16(head.units_per_em))
+    put_le_i16(mut buf.view_of_mut(), 58u64, lowest_ppem)
+    put_le_i16(mut buf.view_of_mut(), 60u64, win_asc)
+    put_le_i16(mut buf.view_of_mut(), 62u64, win_desc)
+    put_le_i16(mut buf.view_of_mut(), 64u64, mac_asc)
+    put_le_i16(mut buf.view_of_mut(), 66u64, mac_desc)
+    put_le_i16(mut buf.view_of_mut(), 68u64, mac_gap)
+    put_le_i16(mut buf.view_of_mut(), 70u64, typo_asc)
+    put_le_i16(mut buf.view_of_mut(), 72u64, typo_desc)
+    put_le_i16(mut buf.view_of_mut(), 74u64, typo_gap)
+    put_le_i16(mut buf.view_of_mut(), 76u64, ave_width)
+    put_le_i16(mut buf.view_of_mut(), 78u64, max_inc)
+    put_le_i16(mut buf.view_of_mut(), 80u64, cap_height)
+    put_le_i16(mut buf.view_of_mut(), 82u64, x_height)
+    put_le_i16(mut buf.view_of_mut(), 84u64, sub_x_sz)
+    put_le_i16(mut buf.view_of_mut(), 86u64, sub_y_sz)
+    put_le_i16(mut buf.view_of_mut(), 88u64, sub_x_off)
+    put_le_i16(mut buf.view_of_mut(), 90u64, sub_y_off)
+    put_le_i16(mut buf.view_of_mut(), 92u64, sup_x_sz)
+    put_le_i16(mut buf.view_of_mut(), 94u64, sup_y_sz)
+    put_le_i16(mut buf.view_of_mut(), 96u64, sup_x_off)
+    put_le_i16(mut buf.view_of_mut(), 98u64, sup_y_off)
+    put_le_i16(mut buf.view_of_mut(), 100u64, underscore_sz)
+    put_le_i16(mut buf.view_of_mut(), 102u64, underscore_pos)
+    put_le_i16(mut buf.view_of_mut(), 104u64, strike_sz)
+    put_le_i16(mut buf.view_of_mut(), 106u64, strike_pos)
+    buf[108u64] = min_u32(wc_first.to_u32(), 0xFFu32).to_u8()
+    buf[109u64] = min_u32(wc_last.to_u32(), 0xFFu32).to_u8()
+    buf[110u64] = min_u32(wc_default.to_u32(), 0xFFu32).to_u8()
+    buf[111u64] = min_u32(wc_break.to_u32(), 0xFFu32).to_u8()
+    put_le_u16(mut buf.view_of_mut(), 112u64, wc_first)
+    put_le_u16(mut buf.view_of_mut(), 114u64, wc_last)
+    put_le_u16(mut buf.view_of_mut(), 116u64, wc_default)
+    put_le_u16(mut buf.view_of_mut(), 118u64, wc_break)
+    put_le_i32(mut buf.view_of_mut(), 120u64, 1i32)
+    put_le_i32(mut buf.view_of_mut(), 124u64, 0i32)
+    put_le_i32(mut buf.view_of_mut(), 128u64, 1i32)
+    put_le_i32(mut buf.view_of_mut(), 132u64, 1i32)
+    put_le_i32(mut buf.view_of_mut(), 136u64, caret_run.to_i32())
+    put_le_i32(mut buf.view_of_mut(), 140u64, caret_rise.to_i32())
+    put_le_i32(mut buf.view_of_mut(), 144u64, head.x_min.to_i32())
+    put_le_i32(mut buf.view_of_mut(), 148u64, head.y_max.to_i32())
+    put_le_i32(mut buf.view_of_mut(), 152u64, head.x_max.to_i32())
+    put_le_i32(mut buf.view_of_mut(), 156u64, head.y_min.to_i32())
+    if os2 is .Some((ob, ol)) {
+        if ol >= 62u64 {
+            copy_slice_into(mut buf.view_of_mut(), 160u64, bv, ob + 58u64, 4u64)
+        }
+        if ol >= 42u64 {
+            copy_slice_into(mut buf.view_of_mut(), 172u64, bv, ob + 32u64, 10u64)
+        }
+    }
+    put_le_u32(mut buf.view_of_mut(), 164u64, parse_sfnt_kern_pair_count(bv, face_off))
+    write_utf16_into_buf(mut buf.view_of_mut(), off_family, w_family.view_of())
+    write_utf16_into_buf(mut buf.view_of_mut(), off_style, w_style.view_of())
+    write_utf16_into_buf(mut buf.view_of_mut(), off_face, w_face.view_of())
+    write_utf16_into_buf(mut buf.view_of_mut(), off_unique, w_unique.view_of())
+
+    if state.font_blobs.len() >= FO_MAX_FONT_BLOB_CACHE {
+        prune_dead_font_blobs(mut state)
+    }
+    let base = guest_alloc_bytes(mut state, buf.view_of())
+    if base == 0u64 { return 0u64 }
+    let blob = blob_cache_get_or_default(mut state, fkey)
+    blob.pifi_va = base
+    state.font_blobs.insert(fkey, move blob)
+    base
+}
+
+// ---------------------------------------------------------------------------
+// pQueryGlyphAttrs & cGetGlyphs
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_fontobj_p_query_glyph_attrs(
+    mut state: Win32uCState,
+    pfo_va: u64,
+    i_mode: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if i_mode != FO_ATTR_MODE_ROTATE {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let is_vertical = (res.fo.fl_font_type & FO_VERT_FACE) != 0u32
+        || res.snap.face.starts_with("@")
+    if !is_vertical { return 0u64 }
+    let fkey = FontCacheKey { font_id: res.snap.id, generation: res.snap.generation }
+    if state.font_blobs.get_view(fkey) is .Some(b) {
+        if b.attrs_va != 0u64 { return b.attrs_va }
+    }
+    let face_off = res.snap.face_offset.to_u64()
+    let bv = res.snap.bytes.view_of()
+    let .Some(ng_u16) = parse_sfnt_num_glyphs(bv, face_off) else { return 0u64 }
+    let num_glyphs = ng_u16.to_u32()
+    let mask_len = div_ceil_u64(num_glyphs.to_u64(), 8u64)
+    let total_bytes = FD_GLYPHATTR_HDR_SIZE + mask_len
+    let alloc_bytes = div_ceil_u64(total_bytes, 8u64) * 8u64
+    let buf = Vec.zeroed_u8(alloc_bytes)
+    put_le_u32(mut buf.view_of_mut(), 0u64, total_bytes.to_u32())
+    put_le_u32(mut buf.view_of_mut(), 4u64, num_glyphs)
+    put_le_u32(mut buf.view_of_mut(), 8u64, FO_ATTR_MODE_ROTATE)
+    if parse_sfnt_bmp_cmap(bv, face_off, num_glyphs) is .Some(pairs) {
+        for i in 0u64..pairs.len() {
+            let (cp, gid) = pairs[i]
+            if codepoint_rotates_in_vertical_mode(cp) {
+                let idx = gid.to_u64()
+                let pos = FD_GLYPHATTR_HDR_SIZE + (idx / 8u64)
+                buf[pos] = buf[pos] | (0x80u8 >> (idx & 7u64).to_u8())
+            }
+        }
+    }
+    let upright = collect_gsub_vertical_glyphs(bv, face_off, num_glyphs)
+    for i in 0u64..upright.len() {
+        let idx = upright[i].to_u64()
+        let pos = FD_GLYPHATTR_HDR_SIZE + (idx / 8u64)
+        buf[pos] = buf[pos] & (0xFFu8 ^ (0x80u8 >> (idx & 7u64).to_u8()))
+    }
+    if state.font_blobs.len() >= FO_MAX_FONT_BLOB_CACHE {
+        prune_dead_font_blobs(mut state)
+    }
+    let base = guest_alloc_bytes(mut state, buf.view_of())
+    if base == 0u64 { return 0u64 }
+    let blob = blob_cache_get_or_default(mut state, fkey)
+    blob.attrs_va = base
+    state.font_blobs.insert(fkey, move blob)
+    base
+}
+
+priv fn fn_nt_gdi_fontobj_c_get_glyphs(
+    mut state: Win32uCState,
+    pfo_va: u64,
+    i_mode: u32,
+    c_glyph: u32,
+    phg_va: u64,
+    ppv_glyph_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if (i_mode != FO_GLYPHBITS && i_mode != FO_PATHOBJ)
+        || c_glyph == 0u32
+        || !valid_buf(ppv_glyph_va, 1u64, 8u64, true)
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let batch_len = min_u64(c_glyph.to_u64(), FO_MAX_GLYPHS_PER_BATCH)
+    if !valid_buf(phg_va, batch_len, 4u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(res) = resolve_font_obj(pfo_va) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(ng_u16) = parse_sfnt_num_glyphs(res.snap.bytes.view_of(), res.snap.face_offset.to_u64()) else {
+        return 0u32
+    }
+    let num_glyphs = ng_u16.to_u32()
+    let handles = Vec.with_capacity<u32>(batch_len)
+    for i in 0u64..batch_len {
+        let .Some(hg) = rd_u32(phg_va + i * 4u64) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        if hg >= num_glyphs {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        handles.push(hg)
+    }
+
+    let want_bits = i_mode == FO_GLYPHBITS
+    let want_path = i_mode == FO_PATHOBJ
+    let gd_buf = Vec.zeroed_u8(batch_len * GLYPHDATA_SIZE)
+    let bitmap_vas = Vec.new<u64>()
+    let path_handles = Vec.new<u64>()
+    for i in 0u64..batch_len {
+        let hg = handles[i]
+        let .Some(rendered) = Win32uCHost.gdi_realized_glyph_render(
+            res.snap.id, hg.to_u16(), want_bits, want_path,
+        ) else {
+            free_glyph_batch(mut state, LiveGlyphBatch {
+                generation: res.snap.generation
+                glyphs_va: 0u64
+                bitmap_vas: move bitmap_vas
+                path_handles: move path_handles
+            })
+            return 0u32
+        }
+        let gdf: u64 = if want_bits {
+            let body_len = max_u64(rendered.bits.len(), 1u64)
+            let gb_va = guest_alloc(mut state, GLYPHBITS_HDR_SIZE + body_len, true)
+            if gb_va == 0u64 {
+                free_glyph_batch(mut state, LiveGlyphBatch {
+                    generation: res.snap.generation
+                    glyphs_va: 0u64
+                    bitmap_vas: move bitmap_vas
+                    path_handles: move path_handles
+                })
+                return 0u32
+            }
+            let _ = wr_i32(gb_va, rendered.origin_x)
+            let _ = wr_i32(gb_va + 4u64, rendered.origin_y)
+            let _ = wr_i32(gb_va + 8u64, rendered.width)
+            let _ = wr_i32(gb_va + 12u64, rendered.height)
+            if !rendered.bits.is_empty() {
+                let _ = wr_bytes(gb_va + GLYPHBITS_HDR_SIZE, rendered.bits.view_of())
+            }
+            bitmap_vas.push(gb_va)
+            gb_va
+        } else {
+            let b0 = sat_mul_i32(rendered.rcl_ink_left, 16i32)
+            let b1 = sat_mul_i32(rendered.rcl_ink_top, 16i32)
+            let b2 = sat_mul_i32(rendered.rcl_ink_right, 16i32)
+            let b3 = sat_mul_i32(rendered.rcl_ink_bottom, 16i32)
+            let ppo = Win32uCHost.gdi_ext_create_outline_path(b0, b1, b2, b3, rendered.subpaths.view_of())
+            if ppo == 0u64 {
+                free_glyph_batch(mut state, LiveGlyphBatch {
+                    generation: res.snap.generation
+                    glyphs_va: 0u64
+                    bitmap_vas: move bitmap_vas
+                    path_handles: move path_handles
+                })
+                return 0u32
+            }
+            path_handles.push(ppo)
+            ppo
+        }
+        let off = i * GLYPHDATA_SIZE
+        put_le_u64(mut gd_buf.view_of_mut(), off, gdf)
+        put_le_u32(mut gd_buf.view_of_mut(), off + 8u64, hg)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 12u64, rendered.advance_fx)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 16u64, rendered.lsb_fx)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 20u64, rendered.ab_fx)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 24u64, rendered.ink_top_fx)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 28u64, rendered.ink_bottom_fx)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 32u64, rendered.rcl_ink_left)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 36u64, rendered.rcl_ink_top)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 40u64, rendered.rcl_ink_right)
+        put_le_i32(mut gd_buf.view_of_mut(), off + 44u64, rendered.rcl_ink_bottom)
+        put_le_u64(mut gd_buf.view_of_mut(), off + 48u64, rendered.ptq_d_x.cast_unsigned())
+        put_le_u64(mut gd_buf.view_of_mut(), off + 56u64, rendered.ptq_d_y.cast_unsigned())
+    }
+
+    let glyphs_va = guest_alloc_bytes(mut state, gd_buf.view_of())
+    if glyphs_va == 0u64 {
+        free_glyph_batch(mut state, LiveGlyphBatch {
+            generation: res.snap.generation
+            glyphs_va: 0u64
+            bitmap_vas: move bitmap_vas
+            path_handles: move path_handles
+        })
+        return 0u32
+    }
+    if state.glyph_batches.len() >= FO_MAX_GLYPH_BATCH_CACHE {
+        prune_dead_glyph_batches(mut state)
+    }
+    let old_opt = state.glyph_batches.remove(res.snap.id)
+    state.glyph_batches.insert(res.snap.id, LiveGlyphBatch {
+        generation: res.snap.generation
+        glyphs_va
+        bitmap_vas: move bitmap_vas
+        path_handles: move path_handles
+    })
+    if old_opt is .Some(old) {
+        free_glyph_batch(mut state, move old)
+    }
+    let _ = wr_u64(ppv_glyph_va, glyphs_va)
+    batch_len.to_u32()
+}

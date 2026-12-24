@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{arrange294,bind309,cursor66,
+// filter292,gdi_objects,icons,input_more,keyed_mutex,ndu207,ntgdi,ntgpu,
+// shell286,space102,state,target301,visual297,wndops}.rs and
+// Wine 12.0-rc2 dlls/win32u/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host service contract (`Win32uCHost`) routing cross-package
+/// memory, process/thread/registry/NLS, DComp/KMT/DXGI, IAM/IMM/station,
+/// window/message/cursor/input, display/monitor/DXVA2, GDI32, `gdi_ext`, and
+/// MSCMS operations out of the strict-leaf `win32_win32u_c` package.
+/// The default `Win32uCHost.Unavailable` layer fails closed without faking success.
+namespace win32_win32u_c
+
+/// Host contract provided by `port-runner` (or test fixtures) when dispatching
+/// `win32_win32u_c` exports.
+pub service Win32uCHost {
+    // Memory, process, thread, time, security, registry, NLS
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn heap_size(ptr: u64) -> Option<u64>
+    fn current_thread_id() -> u32
+    /// Unique non-recycled owner token for keyed mutex tracking (`0` falls back to `GuestMemSys.thr_self_id`).
+    fn current_owner_thread_token() -> u64
+    fn host_pid() -> u64
+    fn peb_va() -> u64
+    fn kuser_shadow_page() -> u64
+    fn publish_rit_tick(page: u64)
+    fn now_filetime() -> u64
+    fn active_console_session_id() -> u32
+    fn can_set_current_process_info(handle: u64) -> Result<bool, i32>
+    fn job_allows_session_handle(hwnd: u64) -> bool
+    fn capability_check(name: str) -> Result<bool, i32>
+    fn ntstatus_to_dos_error(status: i32) -> u32
+    fn reg_read_dword(hklm: bool, subkey: str, value: str) -> Option<u32>
+    fn get_acp() -> u32
+    fn mb_to_wc_single(cp: u32, byte: u8) -> Option<u16>
+
+    // DComp / KMT / DXGI / keyed mutex wait
+    fn dconn_connected() -> bool
+    fn resolve_composition_surface(handle: u64, required_access: u32) -> Result<u64, i32>
+    fn kmt_retain_composition_resource(handle: u64) -> Result<u64, i32>
+    fn kmt_release_composition_resource(resource_id: u64)
+    fn kmt_realization_grant_insert(resource_id: u64) -> Result<u64, i32>
+    fn kmt_close_granted_handle(handle: u64)
+    fn kmt_enum_adapters2(v2_va: u64) -> i32
+    fn dxgi_monitor_exclusively_owned(monitor_id: u32) -> bool
+    /// Optional cooperative wait hook for contended keyed mutex acquisition.
+    /// Returning `false` ends the wait with `STATUS_TIMEOUT` (never deadlocks).
+    fn wait_keyed_mutex(shared_id: u32, local_id: u32, timeout_100ns: Option<u64>) -> bool
+
+    // IAM / IMM / window station / desktop
+    fn iam_access(caller_tid: u32) -> Option<IamAccessSnap>
+    fn iam_is_eligible_shell_window(hwnd: u64) -> bool
+    fn imm_is_enabled() -> bool
+    fn station_on_input_desktop() -> bool
+    fn station_same_desktop(tid_a: u32, tid_b: u32) -> bool
+    fn station_open_and_close_desktop(station: str, desktop: str) -> i32
+    fn get_process_window_station() -> u64
+
+    // Window state & operations
+    fn get_shell_window() -> u64
+    fn get_foreground_window() -> u64
+    fn window_exists(hwnd: u64) -> bool
+    fn window_snap(hwnd: u64) -> Option<WindowSnap>
+    fn window_top_level_list() -> Vec<u64>
+    fn window_is_visible(hwnd: u64) -> bool
+    fn window_is_iconic(hwnd: u64) -> bool
+    fn window_is_hung(hwnd: u64) -> bool
+    fn window_thread_is_hung(tid: u32, timeout_ms: u32) -> bool
+    fn window_hung_from_ghost(hwnd: u64) -> u64
+    fn window_thread_in_move_size(tid: u32) -> bool
+    fn window_thread_process_id(hwnd: u64) -> Option<(u32, u32)>
+    fn window_has_queue(tid: u32) -> bool
+    fn window_queue_arrange_op(tid: u32, op_id: u64) -> bool
+    fn window_maximize_bounds(hwnd: u64) -> Option<Rect>
+    fn window_client_origin_screen(hwnd: u64) -> Option<Point>
+    fn window_client_size(hwnd: u64) -> Option<(i32, i32)>
+    fn window_rect_screen(hwnd: u64) -> Option<Rect>
+    fn window_set_normal_rect(hwnd: u64, normal: Rect) -> bool
+    fn window_set_arranged_and_normal(
+        hwnd: u64, has_arranged: bool, arranged: Rect, set_normal: bool, normal: Rect,
+    ) -> bool
+    fn window_set_show_flags(
+        hwnd: u64, minimized: bool, maximized: bool, restore_maximized: bool, style: u32,
+    ) -> bool
+    fn window_set_style_bits(hwnd: u64, style: u32, style_dirty: bool) -> bool
+    fn window_set_app_ime_level(hwnd: u64, level: u32) -> bool
+    fn window_native_minimize(hwnd: u64, minimize: bool)
+    fn window_set_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool
+    fn window_set_active(hwnd: u64)
+    fn window_activate_replacement(hwnd: u64)
+    fn window_send_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn window_set_shell_boost(boost: bool, active_console: bool) -> bool
+    fn window_publish_shell_clip(shell_hwnd: u64, rotation: u32, regions: [Rect]) -> bool
+    fn window_dwm_cloaked(hwnd: u64) -> u32
+    fn window_get_dc(hwnd: u64) -> u64
+    fn window_child_from_point_ex(parent: u64, x: i32, y: i32, flags: u32) -> u64
+    fn window_real_child_from_point(parent: u64, x: i32, y: i32) -> u64
+    fn window_defer_pos(
+        batch: u64, hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32,
+    ) -> u64
+    fn window_end_defer_pos(batch: u64) -> i32
+    fn dialog_proc_alias(hwnd: u64, proc_va: u64, target_ansi: bool, is_dialog: bool) -> u64
+
+    // Cursor / icon
+    fn cursor_is_valid(hcur: u64) -> bool
+    fn cursor_get_current() -> u64
+    fn cursor_get_frame_info(hcur: u64, step: u32, rate_va: u64, steps_va: u64) -> u64
+    fn cursor_icon_dimensions(handle: u64) -> Option<(u32, u32)>
+    fn cursor_reserve_image() -> u64
+    fn cursor_prepare_image(info: IconInfo, w: u32, h: u32, alpha: u64) -> Option<u64>
+    fn cursor_clone_prepared(prepared_id: u64) -> u64
+    fn cursor_discard_prepared(prepared_id: u64)
+    fn cursor_install_image_at(handle: u64, prepared_id: u64, shared: bool, origin: Option<IconOrigin>)
+    fn cursor_forget_image(handle: u64)
+    fn cursor_image_origin(handle: u64) -> Option<IconOrigin>
+    fn cursor_get_icon_info(handle: u64, out_va: u64) -> i32
+    fn cursor_set_contents(handle: u64, icon_info_va: u64) -> i32
+
+    // User32 metrics / DPI / IMM / input / message queues
+    fn user_get_system_metrics(index: i32) -> i32
+    fn user_get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32
+    fn user_get_sys_color(index: i32) -> u32
+    fn user_spi_get_cursor_size() -> Option<u32>
+    fn user_get_dpi_for_system() -> u32
+    fn user_get_process_dpi_context(process: u64) -> u64
+    fn user_get_thread_dpi_awareness() -> i32
+    fn user_get_gui_thread_info(tid: u32) -> Option<GuiThreadInfo>
+    fn user_get_input_state() -> u64
+    fn user_get_message_extra_info() -> u64
+    fn user_in_send_message_ex() -> u64
+    fn user_get_message_time() -> u32
+    fn user_disable_ghosting() -> bool
+    fn user_trigger_sound_sentry() -> i32
+    fn imm_default_ime_wnd(hwnd: u64) -> u64
+    fn imm_default_input_context() -> u64
+    fn imm_window_input_context(hwnd: u64) -> u64
+    fn input_get_pointer_device_rects(device: u64) -> Option<(Rect, Rect)>
+    fn input_is_live_pointer_device(device: u64) -> bool
+    fn input_is_mouse_raw_device(device: u64) -> bool
+    fn input_current_pointer_frame_times(pointer_id: u32) -> Option<PointerFrameTimes>
+    fn input_init_device_injection(
+        page: u16, ca_usage: u16, usages_va: u64, c_usages: u32,
+        monitor: u64, visual_mode: u32, device_va: u64,
+    ) -> i32
+    fn input_inject_device_input(device: u64, values_va: u64, count: u32) -> i32
+    fn input_mark_window_for_raw_mouse(hwnd: u64) -> i32
+    fn input_shell_register_hotkey(hwnd: u64, id: i32, modifiers: i32, vk: u32, target_hwnd: u64) -> i32
+    fn input_enable_modern_kbd_intercept(hwnd: u64, enable: i32) -> i32
+    fn input_promote_pointer(pointer_id: u32, flags: u32) -> i32
+    fn input_pointer_proprietary_id(pointer_id: u32, out_va: u64) -> i32
+    fn input_set_brokered_foreground(hwnd: u64) -> i32
+    fn input_enable_gdi_scaled_dpi(hwnd: u64, enable: i32) -> i32
+    fn input_enable_mouse_in_pointer(hwnd: u64, enable: i32) -> i32
+    fn input_allow_set_foreground(pid: u32) -> i32
+    fn input_set_wheel_routing_mode(mode: u32) -> i32
+    fn msg_clear_wake_mask() -> i32
+    fn msg_get_queue_status_readonly(flags: u32) -> u32
+    fn msg_get_send_message_receiver(tid: u32) -> u64
+    fn msg_get_input_event(wake_mask: u32) -> u64
+    fn msg_set_thread_input_blocked(tid: u32, blocked: i32) -> i32
+    fn msg_reset_double_click() -> i32
+
+    // Display / monitor / DXVA2
+    fn display_monitors() -> Vec<MonitorInfo>
+    fn display_ccd_adapter_luid() -> u64
+    fn display_primary_dpi() -> u32
+    fn monitor_from_point(pt: u64, flags: u32) -> u64
+    fn monitor_from_rect(rect: Rect, flags: u32) -> u64
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64
+    fn monitor_bounds(hmon: u64) -> Option<Rect>
+    fn monitor_work_area(hmon: u64) -> Option<Rect>
+    fn monitor_work_area_for_window(hwnd: u64) -> Rect
+    fn monitor_dpi(hmon: u64) -> Option<u32>
+    fn monitor_device_name(hmon: u64) -> Option<Vec<u16>>
+    fn dxva2_get_num_physical_monitors(hmon: u64) -> Option<u32>
+    fn dxva2_get_physical_monitor(hmon: u64) -> Option<PhysicalMonitorInfo>
+    fn dxva2_destroy_physical_monitor(hmon: u64)
+    fn dxva2_is_valid_physical_monitor(hmon: u64) -> bool
+    fn dxva2_get_caps_length(hmon: u64) -> Option<u32>
+    fn dxva2_get_caps_string(hmon: u64, buf_va: u64, len: u32) -> bool
+    fn dxva2_get_timing_report(hmon: u64) -> Option<TimingReport>
+    fn dxva2_get_vcp_feature(hmon: u64, code: u8) -> Option<(u32, u32, u32)>
+    fn dxva2_set_vcp_feature(hmon: u64, code: u8, val: u32) -> bool
+
+    // GDI32 / gdi_ext / MSCMS
+    fn gdi_init() -> i32
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_delete_object(h: u64) -> i32
+    fn gdi_get_stock_object(idx: i32) -> u64
+    fn gdi_get_device_caps(hdc: u64, idx: i32) -> i32
+    fn gdi_dc_layout_width(hdc: u64) -> Option<i32>
+    fn gdi_get_bitmap_planes_bpp(hbm: u64) -> Option<(u16, u16)>
+    fn gdi_get_layout(hdc: u64) -> u32
+    fn gdi_set_layout(hdc: u64, layout: u32) -> u32
+    fn gdi_get_graphics_mode(hdc: u64) -> i32
+    fn gdi_refresh_world_transform(hdc: u64) -> i32
+    fn gdi_refresh_window_org(hdc: u64) -> i32
+    fn gdi_set_virtual_resolution(hdc: u64, hx: u32, hy: u32, vx: u32, vy: u32) -> i32
+    fn gdi_set_system_object(h: u64, is_sys: bool)
+    fn gdi_get_palette_entries(hpal: u64, first: u32, count: u32, out_va: u64) -> u32
+    fn gdi_set_palette_entries(hpal: u64, first: u32, count: u32, in_va: u64) -> u32
+    fn gdi_bitmap_color_space(hsurf: u64) -> Option<u64>
+    fn gdi_make_info_dc(hdc: u64, is_info: bool) -> i32
+    fn gdi_do_banding(hdc: u64, start: bool) -> Option<(i32, i32, i32, i32)>
+    fn gdi_per_band_info(hdc: u64) -> Option<(i32, i32)>
+    fn gdi_get_icm_profile(hdc: u64) -> Option<str>
+    fn gdi_get_text_metrics(hdc: u64) -> Option<TextMetricInfo>
+    fn gdi_get_char_width(hdc: u64, ch: u32) -> Option<i32>
+    fn gdi_get_text_extent(hdc: u64, units: [u16]) -> Option<Size>
+    /// Rasterize `units` onto a top-down 32-bpp BGRA `width * height` surface (black bg, white fg)
+    /// using `hdc`'s currently selected font and return raw pixel bytes (`width * height * 4`).
+    fn gdi_rasterize_text_bgra(hdc: u64, units: [u16], width: u32, height: u32) -> Option<Vec<u8>>
+    /// Alpha-blend a premultiplied top-down 32-bpp BGRA `w * h` buffer onto `dc` at `(dx, dy)`.
+    fn gdi_alpha_blend_bgra(dc: u64, dx: i32, dy: i32, w: i32, h: i32, pixels: [u8]) -> bool
+    fn gdi_set_font_enumeration(ul_type: u32) -> u32
+    fn gdi_public_font_table_change_cookie() -> u64
+    fn gdi_add_initial_fonts() -> bool
+    fn gdi_set_eudc_enabled(enable: bool) -> bool
+    fn gdi_eudc_enabled() -> bool
+    fn gdi_selected_font_face_and_charset(hdc: u64) -> Option<(str, u8)>
+    fn gdi_add_font_file(path: str, flags: u32) -> i32
+    fn gdi_remove_font_file(path: str, flags: u32) -> bool
+    fn gdi_add_font_mem(bytes: [u8]) -> (u64, u32)
+    fn gdi_remove_font_mem(handle: u64) -> bool
+    fn gdi_realize_font_info(hdc: u64) -> Option<RealizedFontInfo>
+    fn gdi_registered_font_infos() -> Vec<RealizedFontInfo>
+    fn gdi_realized_font_snapshot(handle_or_id: u64) -> Option<RealizedFontSnap>
+    fn gdi_is_font_realization_live(id: u32, generation: u64) -> bool
+    fn gdi_realized_glyph_render(
+        id: u32, glyph: u16, want_bits: bool, want_path: bool,
+    ) -> Option<RealizedGlyphRender>
+    fn gdi_ext_surface_mark_changed(pso_va: u64) -> bool
+    fn gdi_ext_mark_banding_surface(hsurf: u64) -> i32
+    fn gdi_ext_path_enum_start(ppo_va: u64)
+    fn gdi_ext_path_enum_next(ppo_va: u64, pd_va: u64) -> i32
+    fn gdi_ext_create_outline_path(
+        b0: i32, b1: i32, b2: i32, b3: i32, subpaths: [GlyphSubpath],
+    ) -> u64
+    fn gdi_ext_delete_path(ppo_va: u64)
+    fn mscms_open_profile_mem(bytes: [u8]) -> u64
+    fn mscms_open_profile_file(path: str) -> u64
+    fn mscms_close_profile(h: u64)
+    fn mscms_get_standard_srgb_profile() -> Option<str>
+    fn mscms_create_multi_profile_transform(profiles: [u64]) -> u64
+    fn mscms_create_color_transform_w(lcs_va: u64, h_dst: u64, h_target: u64) -> u64
+    fn mscms_delete_color_transform(h: u64) -> i32
+    fn mscms_check_bitmap_bits(
+        h: u64, pv_bits: u64, bm_format: u32, w: u32, h_px: u32, stride: u32, results_va: u64,
+    ) -> i32
+}
+
+/// Fail-closed default `Win32uCHost` layer used when no runtime host is wired.
+pub layer Win32uCHost.Unavailable: Win32uCHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn current_owner_thread_token() -> u64 { 0u64 }
+    fn host_pid() -> u64 { 0u64 }
+    fn peb_va() -> u64 { 0u64 }
+    fn kuser_shadow_page() -> u64 { 0u64 }
+    fn publish_rit_tick(_page: u64) {}
+    fn now_filetime() -> u64 { 0u64 }
+    fn active_console_session_id() -> u32 { 0xFFFF_FFFFu32 }
+    fn can_set_current_process_info(_handle: u64) -> Result<bool, i32> { .Err(STATUS_ACCESS_DENIED) }
+    fn job_allows_session_handle(_hwnd: u64) -> bool { false }
+    fn capability_check(_name: str) -> Result<bool, i32> { .Err(STATUS_ACCESS_DENIED) }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { default_ntstatus_to_dos(status) }
+    fn reg_read_dword(_hklm: bool, _subkey: str, _value: str) -> Option<u32> { .None }
+    fn get_acp() -> u32 { 0u32 }
+    fn mb_to_wc_single(_cp: u32, _byte: u8) -> Option<u16> { .None }
+
+    fn dconn_connected() -> bool { false }
+    fn resolve_composition_surface(_handle: u64, _required_access: u32) -> Result<u64, i32> {
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn kmt_retain_composition_resource(_handle: u64) -> Result<u64, i32> {
+        .Err(STATUS_INVALID_HANDLE)
+    }
+    fn kmt_release_composition_resource(_resource_id: u64) {}
+    fn kmt_realization_grant_insert(_resource_id: u64) -> Result<u64, i32> {
+        .Err(STATUS_NOT_SUPPORTED)
+    }
+    fn kmt_close_granted_handle(_handle: u64) {}
+    fn kmt_enum_adapters2(_v2_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { false }
+    fn wait_keyed_mutex(_shared_id: u32, _local_id: u32, _timeout_100ns: Option<u64>) -> bool { false }
+
+    fn iam_access(_caller_tid: u32) -> Option<IamAccessSnap> { .None }
+    fn iam_is_eligible_shell_window(_hwnd: u64) -> bool { false }
+    fn imm_is_enabled() -> bool { false }
+    fn station_on_input_desktop() -> bool { false }
+    fn station_same_desktop(_tid_a: u32, _tid_b: u32) -> bool { false }
+    fn station_open_and_close_desktop(_station: str, _desktop: str) -> i32 { STATUS_ACCESS_DENIED }
+    fn get_process_window_station() -> u64 { 0u64 }
+
+    fn get_shell_window() -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowSnap> { .None }
+    fn window_top_level_list() -> Vec<u64> { [] }
+    fn window_is_visible(_hwnd: u64) -> bool { false }
+    fn window_is_iconic(_hwnd: u64) -> bool { false }
+    fn window_is_hung(_hwnd: u64) -> bool { false }
+    fn window_thread_is_hung(_tid: u32, _timeout_ms: u32) -> bool { false }
+    fn window_hung_from_ghost(_hwnd: u64) -> u64 { 0u64 }
+    fn window_thread_in_move_size(_tid: u32) -> bool { false }
+    fn window_thread_process_id(_hwnd: u64) -> Option<(u32, u32)> { .None }
+    fn window_has_queue(_tid: u32) -> bool { false }
+    fn window_queue_arrange_op(_tid: u32, _op_id: u64) -> bool { false }
+    fn window_maximize_bounds(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_client_origin_screen(_hwnd: u64) -> Option<Point> { .None }
+    fn window_client_size(_hwnd: u64) -> Option<(i32, i32)> { .None }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .None }
+    fn window_set_normal_rect(_hwnd: u64, _normal: Rect) -> bool { false }
+    fn window_set_arranged_and_normal(
+        _hwnd: u64, _has_arranged: bool, _arranged: Rect, _set_normal: bool, _normal: Rect,
+    ) -> bool { false }
+    fn window_set_show_flags(
+        _hwnd: u64, _minimized: bool, _maximized: bool, _restore_maximized: bool, _style: u32,
+    ) -> bool { false }
+    fn window_set_style_bits(_hwnd: u64, _style: u32, _style_dirty: bool) -> bool { false }
+    fn window_set_app_ime_level(_hwnd: u64, _level: u32) -> bool { false }
+    fn window_native_minimize(_hwnd: u64, _minimize: bool) {}
+    fn window_set_pos(_hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32) -> bool { false }
+    fn window_set_active(_hwnd: u64) {}
+    fn window_activate_replacement(_hwnd: u64) {}
+    fn window_send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn window_set_shell_boost(_boost: bool, _active_console: bool) -> bool { false }
+    fn window_publish_shell_clip(_shell_hwnd: u64, _rotation: u32, _regions: [Rect]) -> bool { false }
+    fn window_dwm_cloaked(_hwnd: u64) -> u32 { 0u32 }
+    fn window_get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn window_child_from_point_ex(_parent: u64, _x: i32, _y: i32, _flags: u32) -> u64 { 0u64 }
+    fn window_real_child_from_point(_parent: u64, _x: i32, _y: i32) -> u64 { 0u64 }
+    fn window_defer_pos(
+        _batch: u64, _hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32,
+    ) -> u64 { 0u64 }
+    fn window_end_defer_pos(_batch: u64) -> i32 { 0i32 }
+    fn dialog_proc_alias(_hwnd: u64, _proc_va: u64, _target_ansi: bool, _is_dialog: bool) -> u64 { 0u64 }
+
+    fn cursor_is_valid(_hcur: u64) -> bool { false }
+    fn cursor_get_current() -> u64 { 0u64 }
+    fn cursor_get_frame_info(_hcur: u64, _step: u32, _rate_va: u64, _steps_va: u64) -> u64 { 0u64 }
+    fn cursor_icon_dimensions(_handle: u64) -> Option<(u32, u32)> { .None }
+    fn cursor_reserve_image() -> u64 { 0u64 }
+    fn cursor_prepare_image(_info: IconInfo, _w: u32, _h: u32, _alpha: u64) -> Option<u64> { .None }
+    fn cursor_clone_prepared(_prepared_id: u64) -> u64 { 0u64 }
+    fn cursor_discard_prepared(_prepared_id: u64) {}
+    fn cursor_install_image_at(_handle: u64, _prepared_id: u64, _shared: bool, _origin: Option<IconOrigin>) {}
+    fn cursor_forget_image(_handle: u64) {}
+    fn cursor_image_origin(_handle: u64) -> Option<IconOrigin> { .None }
+    fn cursor_get_icon_info(_handle: u64, _out_va: u64) -> i32 { 0i32 }
+    fn cursor_set_contents(_handle: u64, _icon_info_va: u64) -> i32 { 0i32 }
+
+    fn user_get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn user_get_system_metrics_for_dpi(_index: i32, _dpi: u32) -> i32 { 0i32 }
+    fn user_get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn user_spi_get_cursor_size() -> Option<u32> { .None }
+    fn user_get_dpi_for_system() -> u32 { 0u32 }
+    fn user_get_process_dpi_context(_process: u64) -> u64 { 0u64 }
+    fn user_get_thread_dpi_awareness() -> i32 { 0i32 }
+    fn user_get_gui_thread_info(_tid: u32) -> Option<GuiThreadInfo> { .None }
+    fn user_get_input_state() -> u64 { 0u64 }
+    fn user_get_message_extra_info() -> u64 { 0u64 }
+    fn user_in_send_message_ex() -> u64 { 0u64 }
+    fn user_get_message_time() -> u32 { 0u32 }
+    fn user_disable_ghosting() -> bool { false }
+    fn user_trigger_sound_sentry() -> i32 { 0i32 }
+    fn imm_default_ime_wnd(_hwnd: u64) -> u64 { 0u64 }
+    fn imm_default_input_context() -> u64 { 0u64 }
+    fn imm_window_input_context(_hwnd: u64) -> u64 { 0u64 }
+    fn input_get_pointer_device_rects(_device: u64) -> Option<(Rect, Rect)> { .None }
+    fn input_is_live_pointer_device(_device: u64) -> bool { false }
+    fn input_is_mouse_raw_device(_device: u64) -> bool { false }
+    fn input_current_pointer_frame_times(_pointer_id: u32) -> Option<PointerFrameTimes> { .None }
+    fn input_init_device_injection(
+        _page: u16, _ca_usage: u16, _usages_va: u64, _c_usages: u32,
+        _monitor: u64, _visual_mode: u32, _device_va: u64,
+    ) -> i32 { 0i32 }
+    fn input_inject_device_input(_device: u64, _values_va: u64, _count: u32) -> i32 { 0i32 }
+    fn input_mark_window_for_raw_mouse(_hwnd: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn input_shell_register_hotkey(_hwnd: u64, _id: i32, _modifiers: i32, _vk: u32, _target_hwnd: u64) -> i32 { 0i32 }
+    fn input_enable_modern_kbd_intercept(_hwnd: u64, _enable: i32) -> i32 { 0i32 }
+    fn input_promote_pointer(_pointer_id: u32, _flags: u32) -> i32 { 0i32 }
+    fn input_pointer_proprietary_id(_pointer_id: u32, _out_va: u64) -> i32 { 0i32 }
+    fn input_set_brokered_foreground(_hwnd: u64) -> i32 { 0i32 }
+    fn input_enable_gdi_scaled_dpi(_hwnd: u64, _enable: i32) -> i32 { 0i32 }
+    fn input_enable_mouse_in_pointer(_hwnd: u64, _enable: i32) -> i32 { 0i32 }
+    fn input_allow_set_foreground(_pid: u32) -> i32 { 0i32 }
+    fn input_set_wheel_routing_mode(_mode: u32) -> i32 { 0i32 }
+    fn msg_clear_wake_mask() -> i32 { 0i32 }
+    fn msg_get_queue_status_readonly(_flags: u32) -> u32 { 0u32 }
+    fn msg_get_send_message_receiver(_tid: u32) -> u64 { 0u64 }
+    fn msg_get_input_event(_wake_mask: u32) -> u64 { 0u64 }
+    fn msg_set_thread_input_blocked(_tid: u32, _blocked: i32) -> i32 { 0i32 }
+    fn msg_reset_double_click() -> i32 { 0i32 }
+
+    fn display_monitors() -> Vec<MonitorInfo> { [] }
+    fn display_ccd_adapter_luid() -> u64 { 0u64 }
+    fn display_primary_dpi() -> u32 { 96u32 }
+    fn monitor_from_point(_pt: u64, _flags: u32) -> u64 { 0u64 }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { 0u64 }
+    fn monitor_from_window(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn monitor_bounds(_hmon: u64) -> Option<Rect> { .None }
+    fn monitor_work_area(_hmon: u64) -> Option<Rect> { .None }
+    fn monitor_work_area_for_window(_hwnd: u64) -> Rect { Rect {} }
+    fn monitor_dpi(_hmon: u64) -> Option<u32> { .None }
+    fn monitor_device_name(_hmon: u64) -> Option<Vec<u16>> { .None }
+    fn dxva2_get_num_physical_monitors(_hmon: u64) -> Option<u32> { .None }
+    fn dxva2_get_physical_monitor(_hmon: u64) -> Option<PhysicalMonitorInfo> { .None }
+    fn dxva2_destroy_physical_monitor(_hmon: u64) {}
+    fn dxva2_is_valid_physical_monitor(_hmon: u64) -> bool { false }
+    fn dxva2_get_caps_length(_hmon: u64) -> Option<u32> { .None }
+    fn dxva2_get_caps_string(_hmon: u64, _buf_va: u64, _len: u32) -> bool { false }
+    fn dxva2_get_timing_report(_hmon: u64) -> Option<TimingReport> { .None }
+    fn dxva2_get_vcp_feature(_hmon: u64, _code: u8) -> Option<(u32, u32, u32)> { .None }
+    fn dxva2_set_vcp_feature(_hmon: u64, _code: u8, _val: u32) -> bool { false }
+
+    fn gdi_init() -> i32 { 0i32 }
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_delete_object(_h: u64) -> i32 { 0i32 }
+    fn gdi_get_stock_object(_idx: i32) -> u64 { 0u64 }
+    fn gdi_get_device_caps(_hdc: u64, _idx: i32) -> i32 { 0i32 }
+    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .None }
+    fn gdi_get_bitmap_planes_bpp(_hbm: u64) -> Option<(u16, u16)> { .None }
+    fn gdi_get_layout(_hdc: u64) -> u32 { DDI_ERROR_U32 }
+    fn gdi_set_layout(_hdc: u64, _layout: u32) -> u32 { DDI_ERROR_U32 }
+    fn gdi_get_graphics_mode(_hdc: u64) -> i32 { 0i32 }
+    fn gdi_refresh_world_transform(_hdc: u64) -> i32 { 0i32 }
+    fn gdi_refresh_window_org(_hdc: u64) -> i32 { 0i32 }
+    fn gdi_set_virtual_resolution(_hdc: u64, _hx: u32, _hy: u32, _vx: u32, _vy: u32) -> i32 { 0i32 }
+    fn gdi_set_system_object(_h: u64, _is_sys: bool) {}
+    fn gdi_get_palette_entries(_hpal: u64, _first: u32, _count: u32, _out_va: u64) -> u32 { 0u32 }
+    fn gdi_set_palette_entries(_hpal: u64, _first: u32, _count: u32, _in_va: u64) -> u32 { 0u32 }
+    fn gdi_bitmap_color_space(_hsurf: u64) -> Option<u64> { .None }
+    fn gdi_make_info_dc(_hdc: u64, _is_info: bool) -> i32 { 0i32 }
+    fn gdi_do_banding(_hdc: u64, _start: bool) -> Option<(i32, i32, i32, i32)> { .None }
+    fn gdi_per_band_info(_hdc: u64) -> Option<(i32, i32)> { .None }
+    fn gdi_get_icm_profile(_hdc: u64) -> Option<str> { .None }
+    fn gdi_get_text_metrics(_hdc: u64) -> Option<TextMetricInfo> { .None }
+    fn gdi_get_char_width(_hdc: u64, _ch: u32) -> Option<i32> { .None }
+    fn gdi_get_text_extent(_hdc: u64, _units: [u16]) -> Option<Size> { .None }
+    fn gdi_rasterize_text_bgra(_hdc: u64, _units: [u16], _width: u32, _height: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_alpha_blend_bgra(_dc: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _pixels: [u8]) -> bool { false }
+    fn gdi_set_font_enumeration(_ul_type: u32) -> u32 { DDI_ERROR_U32 }
+    fn gdi_public_font_table_change_cookie() -> u64 { 0u64 }
+    fn gdi_add_initial_fonts() -> bool { false }
+    fn gdi_set_eudc_enabled(_enable: bool) -> bool { false }
+    fn gdi_eudc_enabled() -> bool { false }
+    fn gdi_selected_font_face_and_charset(_hdc: u64) -> Option<(str, u8)> { .None }
+    fn gdi_add_font_file(_path: str, _flags: u32) -> i32 { 0i32 }
+    fn gdi_remove_font_file(_path: str, _flags: u32) -> bool { false }
+    fn gdi_add_font_mem(_bytes: [u8]) -> (u64, u32) { (0u64, 0u32) }
+    fn gdi_remove_font_mem(_handle: u64) -> bool { false }
+    fn gdi_realize_font_info(_hdc: u64) -> Option<RealizedFontInfo> { .None }
+    fn gdi_registered_font_infos() -> Vec<RealizedFontInfo> { [] }
+    fn gdi_realized_font_snapshot(_handle_or_id: u64) -> Option<RealizedFontSnap> { .None }
+    fn gdi_is_font_realization_live(_id: u32, _generation: u64) -> bool { false }
+    fn gdi_realized_glyph_render(
+        _id: u32, _glyph: u16, _want_bits: bool, _want_path: bool,
+    ) -> Option<RealizedGlyphRender> { .None }
+    fn gdi_ext_surface_mark_changed(_pso_va: u64) -> bool { false }
+    fn gdi_ext_mark_banding_surface(_hsurf: u64) -> i32 { 0i32 }
+    fn gdi_ext_path_enum_start(_ppo_va: u64) {}
+    fn gdi_ext_path_enum_next(_ppo_va: u64, _pd_va: u64) -> i32 { 0i32 }
+    fn gdi_ext_create_outline_path(
+        _b0: i32, _b1: i32, _b2: i32, _b3: i32, _subpaths: [GlyphSubpath],
+    ) -> u64 { 0u64 }
+    fn gdi_ext_delete_path(_ppo_va: u64) {}
+    fn mscms_open_profile_mem(_bytes: [u8]) -> u64 { 0u64 }
+    fn mscms_open_profile_file(_path: str) -> u64 { 0u64 }
+    fn mscms_close_profile(_h: u64) {}
+    fn mscms_get_standard_srgb_profile() -> Option<str> { .None }
+    fn mscms_create_multi_profile_transform(_profiles: [u64]) -> u64 { 0u64 }
+    fn mscms_create_color_transform_w(_lcs_va: u64, _h_dst: u64, _h_target: u64) -> u64 { 0u64 }
+    fn mscms_delete_color_transform(_h: u64) -> i32 { 0i32 }
+    fn mscms_check_bitmap_bits(
+        _h: u64, _pv_bits: u64, _bm_format: u32, _w: u32, _h_px: u32, _stride: u32, _results_va: u64,
+    ) -> i32 { 0i32 }
+}

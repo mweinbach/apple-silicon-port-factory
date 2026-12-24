@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/gdi_objects/eng.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared WDK `SURFOBJ`/`CLIPOBJ`/`BRUSHOBJ`/`STROBJ`/`GLYPHPOS` helpers and
+/// `NtGdiEngTextOut`, `NtGdiEngMarkBandingSurface`, `NtGdiDoBanding`, and
+/// `NtGdiGetPerBandInfo` (`gdi_objects/eng.rs`, 4 exports).
+namespace win32_win32u_c
+
+priv const ENG_MAX_IMAGE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const ENG_MAX_EXTRA_RECTS: u64 = 1024u64
+priv const ENG_MAX_GLYPHS_PER_CALL: u64 = 65536u64
+priv const STYPE_BITMAP: u16 = 0u16
+priv const DC_TRIVIAL: u8 = 0u8
+priv const DC_RECT: u8 = 1u8
+priv const FO_GRAY16: u32 = 0x0001_0000u32
+priv const NON_SOLID_COLOR: u32 = 0xFFFF_FFFFu32
+
+priv const SURFOBJ_SIZE: u64 = 80u64
+priv const SURFOBJ_OFF_UNIQUE: u64 = 68u64
+priv const CLIPOBJ_SIZE: u64 = 24u64
+priv const BRUSHOBJ_SIZE: u64 = 24u64
+priv const STROBJ_SIZE: u64 = 48u64
+priv const FONTOBJ_SIZE: u64 = 64u64
+priv const GLYPHPOS_SIZE: u64 = 24u64
+priv const GLYPHBITS_HDR_SIZE: u64 = 16u64
+priv const PERBANDINFO_SIZE: u64 = 20u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct SurfObj {
+    width: i32 = 0i32
+    height: i32 = 0i32
+    bytes: u32 = 0u32
+    bits: u64 = 0u64
+    scan0: u64 = 0u64
+    delta: i32 = 0i32
+    unique: u32 = 0u32
+    format: u32 = 0u32
+    kind: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct StrObj {
+    c_glyphs: u32 = 0u32
+    fl_accel: u32 = 0u32
+    ul_char_inc: u32 = 0u32
+    rcl_bk_ground: Rect = Rect {}
+    pgp: u64 = 0u64
+    pwsz_org: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct GlyphPos {
+    hg: u32 = 0u32
+    pgdf: u64 = 0u64
+    x: i32 = 0i32
+    y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ValidGlyph {
+    x0: i32 = 0i32
+    y0: i32 = 0i32
+    cx: i32 = 0i32
+    cy: i32 = 0i32
+    row_bytes: u64 = 0u64
+    bits_va: u64 = 0u64
+}
+
+priv fn bpp_for_format(format: u32) -> Option<u64> {
+    match format {
+        1u32 => .Some(1u64)
+        2u32 => .Some(4u64)
+        3u32 => .Some(8u64)
+        4u32 => .Some(16u64)
+        5u32 => .Some(24u64)
+        6u32 => .Some(32u64)
+        _ => .None
+    }
+}
+
+priv fn surf_read_header(va: u64) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(va, 1u64, SURFOBJ_SIZE, false) { return .None }
+    let b = rd_bytes(va, SURFOBJ_SIZE)?
+    .Some(SurfObj {
+        width: le_i32(b.view_of(), 32u64)
+        height: le_i32(b.view_of(), 36u64)
+        bytes: le_u32(b.view_of(), 40u64)
+        bits: le_u64(b.view_of(), 48u64)
+        scan0: le_u64(b.view_of(), 56u64)
+        delta: le_i32(b.view_of(), 64u64)
+        unique: le_u32(b.view_of(), 68u64)
+        format: le_u32(b.view_of(), 72u64)
+        kind: le_u16(b.view_of(), 76u64)
+    })
+}
+
+priv fn surf_validate_bitmap(
+    va: u64,
+    write: bool,
+    strict_scan0: bool,
+) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let s = surf_read_header(va)?
+    let bpp = bpp_for_format(s.format)?
+    if s.kind != STYPE_BITMAP || s.width <= 0i32 || s.height <= 0i32 || s.bits == 0u64 || s.scan0 == 0u64 {
+        return .None
+    }
+    if s.delta == 0i32 { return .None }
+    if strict_scan0 && s.delta == std.i32.MIN { return .None }
+    let abs_delta = abs_i32_u32(s.delta).to_u64()
+    let min_row = div_ceil_u64(checked_mul64(s.width.cast_unsigned().to_u64(), bpp)?, 8u64)
+    if abs_delta < min_row { return .None }
+    let h_u = s.height.cast_unsigned().to_u64()
+    let span = checked_mul64(abs_delta, h_u)?
+    if span == 0u64 || span > ENG_MAX_IMAGE_BYTES || s.bytes.to_u64() < span { return .None }
+    if strict_scan0 {
+        let expected_scan0 = if s.delta > 0i32 { s.bits } else { checked_add64(s.bits, span - abs_delta)? }
+        if s.scan0 != expected_scan0 { return .None }
+    } else {
+        let dist = checked_mul64(h_u - 1u64, abs_delta)?
+        let last_row = if s.delta > 0i32 {
+            checked_add64(s.scan0, dist)?
+        } else {
+            if s.scan0 < dist { return .None }
+            s.scan0 - dist
+        }
+        let lo = min_u64(s.scan0, last_row)
+        let hi = checked_add64(max_u64(s.scan0, last_row), min_row)?
+        let end = checked_add64(s.bits, s.bytes.to_u64())?
+        if lo < s.bits || hi > end { return .None }
+    }
+    if !valid_buf(s.bits, s.bytes.to_u64(), 1u64, write) { return .None }
+    .Some(s)
+}
+
+priv fn surf_bounds(s: SurfObj) -> Rect {
+    Rect.new(0i32, 0i32, s.width, s.height)
+}
+
+priv fn surf_pixel_mask(format: u32) -> u32 {
+    match format {
+        1u32 => 0x1u32
+        2u32 => 0xFu32
+        3u32 => 0xFFu32
+        4u32 => 0xFFFFu32
+        5u32 => 0x00FF_FFFFu32
+        6u32 => 0xFFFF_FFFFu32
+        _ => 0u32
+    }
+}
+
+priv fn surf_pixel_addr(s: SurfObj, x: i32, y: i32) -> (u64, u32) {
+    let bpp = bpp_for_format(s.format) ?? 8u64
+    let y_off = y.to_i64() * s.delta.to_i64()
+    let row = if y_off >= 0i64 { s.scan0 + y_off.cast_unsigned() } else { s.scan0 - abs_i64_u64(y_off) }
+    let bit = x.cast_unsigned().to_u64() * bpp
+    (row + (bit / 8u64), (bit % 8u64).to_u32())
+}
+
+priv fn surf_read_pixel(s: SurfObj, x: i32, y: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (addr, bit) = surf_pixel_addr(s, x, y)
+    match s.format {
+        1u32 => (((rd_u8(addr) ?? 0u8) >> (7u32 - bit).to_u8()) & 1u8).to_u32()
+        2u32 => (((rd_u8(addr) ?? 0u8) >> (4u32 - bit).to_u8()) & 0xFu8).to_u32()
+        3u32 => (rd_u8(addr) ?? 0u8).to_u32()
+        4u32 => (rd_u16(addr) ?? 0u16).to_u32()
+        5u32 => {
+            let b0 = (rd_u8(addr) ?? 0u8).to_u32()
+            let b1 = (rd_u8(addr + 1u64) ?? 0u8).to_u32()
+            let b2 = (rd_u8(addr + 2u64) ?? 0u8).to_u32()
+            b0 | (b1 << 8u32) | (b2 << 16u32)
+        }
+        6u32 => rd_u32(addr) ?? 0u32
+        _ => 0u32
+    }
+}
+
+priv fn surf_write_pixel(s: SurfObj, x: i32, y: i32, color: u32) needs { port_guest_mem.GuestMemSys } {
+    let (addr, bit) = surf_pixel_addr(s, x, y)
+    match s.format {
+        1u32 => {
+            let sh = (7u32 - bit).to_u8()
+            let cur = rd_u8(addr) ?? 0u8
+            let _ = wr_u8(addr, (cur & (0xFFu8 ^ (1u8 << sh))) | (((color & 1u32).to_u8()) << sh))
+        }
+        2u32 => {
+            let sh = (4u32 - bit).to_u8()
+            let cur = rd_u8(addr) ?? 0u8
+            let _ = wr_u8(addr, (cur & (0xFFu8 ^ (0xFu8 << sh))) | (((color & 0xFu32).to_u8()) << sh))
+        }
+        3u32 => { let _ = wr_u8(addr, (color & 0xFFu32).to_u8()) }
+        4u32 => { let _ = wr_u16(addr, (color & 0xFFFFu32).to_u16()) }
+        5u32 => {
+            let _ = wr_u8(addr, (color & 0xFFu32).to_u8())
+            let _ = wr_u8(addr + 1u64, ((color >> 8u32) & 0xFFu32).to_u8())
+            let _ = wr_u8(addr + 2u64, ((color >> 16u32) & 0xFFu32).to_u8())
+        }
+        6u32 => { let _ = wr_u32(addr, color) }
+        _ => {}
+    }
+}
+
+priv fn surf_bump_unique(va: u64, s: SurfObj) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if s.unique != 0u32 && valid_buf(va, SURFOBJ_SIZE, 1u64, true) {
+        let next = max_u32(wrap_add_u32(s.unique, 1u32), 1u32)
+        let _ = wr_u32(va + SURFOBJ_OFF_UNIQUE, next)
+    }
+}
+
+priv fn read_clip_rect(
+    pco_va: u64,
+    bounds: Rect,
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if pco_va == 0u64 { return .Some(bounds) }
+    if !valid_buf(pco_va, 1u64, CLIPOBJ_SIZE, false) { return .None }
+    let b = rd_bytes(pco_va, CLIPOBJ_SIZE)?
+    let rect = get_le_rect(b.view_of(), 4u64)
+    let complexity = b[20u64]
+    if complexity == DC_TRIVIAL { return .Some(bounds) }
+    if complexity == DC_RECT && rect.valid() { return .Some(bounds.intersect(rect)) }
+    .None
+}
+
+priv fn read_strobj(va: u64) -> Option<StrObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(va, 1u64, STROBJ_SIZE, false) { return .None }
+    let b = rd_bytes(va, STROBJ_SIZE)?
+    .Some(StrObj {
+        c_glyphs: le_u32(b.view_of(), 0u64)
+        fl_accel: le_u32(b.view_of(), 4u64)
+        ul_char_inc: le_u32(b.view_of(), 8u64)
+        rcl_bk_ground: get_le_rect(b.view_of(), 12u64)
+        pgp: le_u64(b.view_of(), 32u64)
+        pwsz_org: le_u64(b.view_of(), 40u64)
+    })
+}
+
+priv fn read_glyphpos(va: u64) -> Option<GlyphPos> needs { port_guest_mem.GuestMemSys } {
+    let b = rd_bytes(va, GLYPHPOS_SIZE)?
+    .Some(GlyphPos {
+        hg: le_u32(b.view_of(), 0u64)
+        pgdf: le_u64(b.view_of(), 8u64)
+        x: le_i32(b.view_of(), 16u64)
+        y: le_i32(b.view_of(), 20u64)
+    })
+}
+
+priv fn eng_apply_rop2(rop2: u8, dst: u32, pen: u32, mask: u32) -> u32 {
+    let all = 0xFFFF_FFFFu32
+    let out = match rop2 {
+        1u8 => 0u32
+        2u8 => all ^ (dst | pen)
+        3u8 => dst & (all ^ pen)
+        4u8 => all ^ pen
+        5u8 => pen & (all ^ dst)
+        6u8 => all ^ dst
+        7u8 => dst ^ pen
+        8u8 => all ^ (dst & pen)
+        9u8 => dst & pen
+        10u8 => all ^ (dst ^ pen)
+        11u8 => dst
+        12u8 => dst | (all ^ pen)
+        13u8 => pen
+        14u8 => pen | (all ^ dst)
+        15u8 => dst | pen
+        16u8 => mask
+        _ => dst
+    }
+    out & mask
+}
+
+priv fn eng_blend_gray16(format: u32, dst: u32, fg: u32, alpha: u32) -> u32 {
+    if alpha == 0u32 { return dst }
+    if alpha >= 16u32 { return fg }
+    let inv = 16u32 - alpha
+    if format == 5u32 || format == 6u32 {
+        let b = (((dst & 0xFFu32) * inv + (fg & 0xFFu32) * alpha + 8u32) >> 4u32) & 0xFFu32
+        let g = ((((dst >> 8u32) & 0xFFu32) * inv + ((fg >> 8u32) & 0xFFu32) * alpha + 8u32) >> 4u32) & 0xFFu32
+        let r = ((((dst >> 16u32) & 0xFFu32) * inv + ((fg >> 16u32) & 0xFFu32) * alpha + 8u32) >> 4u32) & 0xFFu32
+        let a = if format == 6u32 { dst & 0xFF00_0000u32 } else { 0u32 }
+        return a | (r << 16u32) | (g << 8u32) | b
+    }
+    if format == 4u32 {
+        let b = (((dst & 0x1Fu32) * inv + (fg & 0x1Fu32) * alpha + 8u32) >> 4u32) & 0x1Fu32
+        let g = ((((dst >> 5u32) & 0x3Fu32) * inv + ((fg >> 5u32) & 0x3Fu32) * alpha + 8u32) >> 4u32) & 0x3Fu32
+        let r = ((((dst >> 11u32) & 0x1Fu32) * inv + ((fg >> 11u32) & 0x1Fu32) * alpha + 8u32) >> 4u32) & 0x1Fu32
+        return (r << 11u32) | (g << 5u32) | b
+    }
+    if alpha >= 8u32 { fg } else { dst }
+}
+
+priv fn eng_fill_rect_rop2(
+    dst: SurfObj,
+    area: Rect,
+    color: u32,
+    rop2: u8,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if area.empty() { return false }
+    let mask = surf_pixel_mask(dst.format)
+    let y = area.top
+    while y < area.bottom {
+        let x = area.left
+        while x < area.right {
+            let prev = surf_read_pixel(dst, x, y)
+            surf_write_pixel(dst, x, y, eng_apply_rop2(rop2, prev, color, mask))
+            x += 1i32
+        }
+        y += 1i32
+    }
+    true
+}
+
+priv fn eng_read_solid_brush(va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(va, 1u64, BRUSHOBJ_SIZE, false) { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(solid) = rd_u32(va) else { return .Err(ERR_INVALID_PARAMETER) }
+    if solid == NON_SOLID_COLOR { return .Err(ERR_NOT_SUPPORTED) }
+    .Ok(solid)
+}
+
+priv fn fn_nt_gdi_eng_text_out(
+    pso_va: u64,
+    pstro_va: u64,
+    pfo_va: u64,
+    pco_va: u64,
+    prcl_extra_va: u64,
+    prcl_opaque_va: u64,
+    pbo_fore_va: u64,
+    pbo_opaque_va: u64,
+    pptl_org_va: u64,
+    mix: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(dst) = surf_validate_bitmap(pso_va, true, false) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(stro) = read_strobj(pstro_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if stro.c_glyphs.to_u64() > ENG_MAX_GLYPHS_PER_CALL { return fail_bool(ERR_INVALID_PARAMETER) }
+    let fg_rop2 = (mix & 0xFFu32).to_u8()
+    let bg_raw = ((mix >> 8u32) & 0xFFu32).to_u8()
+    let bg_rop2 = if bg_raw == 0u8 { fg_rop2 } else { bg_raw }
+    if fg_rop2 < 1u8 || fg_rop2 > 16u8 || bg_rop2 < 1u8 || bg_rop2 > 16u8 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if pptl_org_va != 0u64 && !valid_buf(pptl_org_va, 1u64, 8u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(clip) = read_clip_rect(pco_va, surf_bounds(dst)) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let gray16 = false
+    if pfo_va != 0u64 {
+        if !valid_buf(pfo_va, 1u64, FONTOBJ_SIZE, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(fl) = rd_u32(pfo_va + 12u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        gray16 = (fl & FO_GRAY16) != 0u32
+    }
+    let has_opaque = false
+    let opaque_area = Rect {}
+    let opaque_color: u32 = 0u32
+    if prcl_opaque_va != 0u64 {
+        if !valid_buf(prcl_opaque_va, 1u64, 16u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(rect) = rd_rect(prcl_opaque_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        if !rect.valid() { return fail_bool(ERR_INVALID_PARAMETER) }
+        let col = match eng_read_solid_brush(pbo_opaque_va) {
+            .Ok(c) => c
+            .Err(e) => return fail_bool(e)
+        }
+        has_opaque = true
+        opaque_area = rect.intersect(clip)
+        opaque_color = col
+    }
+    let extra_rects = Vec.new<Rect>()
+    if prcl_extra_va != 0u64 {
+        let cur = prcl_extra_va
+        loop {
+            if extra_rects.len() >= ENG_MAX_EXTRA_RECTS { return fail_bool(ERR_INVALID_PARAMETER) }
+            if !valid_buf(cur, 1u64, 16u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(rect) = rd_rect(cur) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            if rect.is_zero() { break }
+            if !rect.valid() { return fail_bool(ERR_INVALID_PARAMETER) }
+            extra_rects.push(rect.intersect(clip))
+            let .Some(nxt) = checked_add64(cur, 16u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            cur = nxt
+        }
+    }
+    let need_fore = stro.c_glyphs > 0u32 || !extra_rects.is_empty()
+    let fg_color: u32 = if need_fore {
+        match eng_read_solid_brush(pbo_fore_va) {
+            .Ok(c) => c
+            .Err(e) => return fail_bool(e)
+        }
+    } else {
+        0u32
+    }
+    let glyphs = Vec.new<ValidGlyph>()
+    if stro.c_glyphs > 0u32 {
+        if stro.pgp == 0u64 { return fail_bool(ERR_NOT_SUPPORTED) }
+        let cnt = stro.c_glyphs.to_u64()
+        if !valid_buf(stro.pgp, cnt, GLYPHPOS_SIZE, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+        for i in 0u64..cnt {
+            let .Some(gp) = read_glyphpos(stro.pgp + i * GLYPHPOS_SIZE) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            if gp.pgdf == 0u64 { return fail_bool(ERR_NOT_SUPPORTED) }
+            if !valid_buf(gp.pgdf, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(pgb) = rd_u64(gp.pgdf) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            if pgb == 0u64 { continue }
+            if !valid_buf(pgb, 1u64, GLYPHBITS_HDR_SIZE, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(ox) = rd_i32(pgb) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(oy) = rd_i32(pgb + 4u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(cx) = rd_i32(pgb + 8u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(cy) = rd_i32(pgb + 12u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            if cx < 0i32 || cy < 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+            if cx == 0i32 || cy == 0i32 { continue }
+            let row_bytes = if gray16 {
+                div_ceil_u64(cx.cast_unsigned().to_u64(), 2u64)
+            } else {
+                div_ceil_u64(cx.cast_unsigned().to_u64(), 8u64)
+            }
+            let .Some(total) = checked_mul64(row_bytes, cy.cast_unsigned().to_u64()) else {
+                return fail_bool(ERR_INVALID_PARAMETER)
+            }
+            if total > ENG_MAX_IMAGE_BYTES { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(bits_va) = checked_add64(pgb, GLYPHBITS_HDR_SIZE) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            if !valid_buf(bits_va, total, 1u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(x0) = checked_add_i32(gp.x, ox) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            let .Some(y0) = checked_add_i32(gp.y, oy) else { return fail_bool(ERR_INVALID_PARAMETER) }
+            glyphs.push(ValidGlyph { x0, y0, cx, cy, row_bytes, bits_va })
+        }
+    }
+
+    let mutated = false
+    let mask = surf_pixel_mask(dst.format)
+    if has_opaque && eng_fill_rect_rop2(dst, opaque_area, opaque_color, bg_rop2) {
+        mutated = true
+    }
+    for i in 0u64..glyphs.len() {
+        let g = glyphs[i]
+        let gy: i32 = 0i32
+        while gy < g.cy {
+            let dy = wrap_add_i32(g.y0, gy)
+            if dy >= clip.top && dy < clip.bottom {
+                let row_va = g.bits_va + gy.cast_unsigned().to_u64() * g.row_bytes
+                let gx: i32 = 0i32
+                while gx < g.cx {
+                    let dx = wrap_add_i32(g.x0, gx)
+                    if dx >= clip.left && dx < clip.right {
+                        let gxu = gx.cast_unsigned().to_u64()
+                        if gray16 {
+                            let byte = rd_u8(row_va + gxu / 2u64) ?? 0u8
+                            let nib = if (gx & 1i32) == 0i32 { (byte >> 4u8) & 0xFu8 } else { byte & 0xFu8 }
+                            if nib != 0u8 {
+                                let alpha = if nib == 15u8 { 16u32 } else { nib.to_u32() }
+                                let prev = surf_read_pixel(dst, dx, dy)
+                                let blended = eng_blend_gray16(dst.format, prev, fg_color, alpha)
+                                surf_write_pixel(dst, dx, dy, eng_apply_rop2(fg_rop2, prev, blended, mask))
+                                mutated = true
+                            }
+                        } else {
+                            let byte = rd_u8(row_va + gxu / 8u64) ?? 0u8
+                            let bit = (byte >> (7u64 - (gxu & 7u64)).to_u8()) & 1u8
+                            if bit != 0u8 {
+                                let prev = surf_read_pixel(dst, dx, dy)
+                                surf_write_pixel(dst, dx, dy, eng_apply_rop2(fg_rop2, prev, fg_color, mask))
+                                mutated = true
+                            }
+                        }
+                    }
+                    gx += 1i32
+                }
+            }
+            gy += 1i32
+        }
+    }
+    for i in 0u64..extra_rects.len() {
+        if eng_fill_rect_rop2(dst, extra_rects[i], fg_color, fg_rop2) {
+            mutated = true
+        }
+    }
+    if mutated && !Win32uCHost.gdi_ext_surface_mark_changed(pso_va) {
+        surf_bump_unique(pso_va, dst)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_eng_mark_banding_surface(hsurf: u64) -> i32 needs { Win32uCHost } {
+    Win32uCHost.gdi_ext_mark_banding_surface(hsurf)
+}
+
+priv fn fn_nt_gdi_do_banding(
+    hdc: u64,
+    b_start: i32,
+    pptl_va: u64,
+    psize_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pptl_va, 1u64, 8u64, true) || !valid_buf(psize_va, 1u64, 8u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some((x, y, cx, cy)) = Win32uCHost.gdi_do_banding(hdc, b_start != WIN_FALSE) else {
+        return WIN_FALSE
+    }
+    let _ = wr_i32(pptl_va, x)
+    let _ = wr_i32(pptl_va + 4u64, y)
+    let _ = wr_i32(psize_va, cx)
+    let _ = wr_i32(psize_va + 4u64, cy)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_per_band_info(
+    hdc: u64,
+    ppbi_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(ppbi_va, 1u64, PERBANDINFO_SIZE, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return DDI_ERROR_U32
+    }
+    let .Some((w, h)) = Win32uCHost.gdi_per_band_info(hdc) else {
+        return DDI_ERROR_U32
+    }
+    let _ = wr_i32(ppbi_va, WIN_FALSE)
+    let _ = wr_i32(ppbi_va + 4u64, w)
+    let _ = wr_i32(ppbi_va + 8u64, h)
+    let _ = wr_u32(ppbi_va + 12u64, max_i32(w, 0i32).cast_unsigned())
+    let _ = wr_u32(ppbi_va + 16u64, max_i32(h, 0i32).cast_unsigned())
+    1u32
+}

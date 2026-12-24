@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/gdi_objects/dc_color.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// GDI palette ICM, bitmap color-space, and info-DC syscalls (`dc_color.rs`, 3 exports).
+namespace win32_win32u_c
+
+priv const COLOR_PALETTE_QUERY: u32 = 0u32
+priv const COLOR_PALETTE_SET: u32 = 1u32
+priv const STOCK_DEFAULT_PALETTE: i32 = 15i32
+
+priv fn fn_nt_gdi_color_correct_palette(
+    hdc: u64,
+    hpal: u64,
+    first_entry: u32,
+    number_of_entries: u32,
+    pal_entry_va: u64,
+    command: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) || Win32uCHost.gdi_get_object_type(hpal) != OBJ_PAL {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    if command > COLOR_PALETTE_SET {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let total = Win32uCHost.gdi_get_palette_entries(hpal, 0u32, 0u32, 0u64)
+    if total == 0u32 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(end) = checked_add32(first_entry, number_of_entries) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if number_of_entries == 0u32 || end > total {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let writable = command == COLOR_PALETTE_QUERY
+    if !valid_buf(pal_entry_va, number_of_entries.to_u64(), 4u64, writable) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if command == COLOR_PALETTE_QUERY {
+        return Win32uCHost.gdi_get_palette_entries(hpal, first_entry, number_of_entries, pal_entry_va)
+    }
+    if hpal == Win32uCHost.gdi_get_stock_object(STOCK_DEFAULT_PALETTE) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    Win32uCHost.gdi_set_palette_entries(hpal, first_entry, number_of_entries, pal_entry_va)
+}
+
+priv fn fn_nt_gdi_get_color_space_for_bitmap(
+    hsurf: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    match Win32uCHost.gdi_bitmap_color_space(hsurf) {
+        .Some(cs) => cs
+        .None => {
+            set_last_error(ERR_INVALID_HANDLE)
+            0u64
+        }
+    }
+}
+
+priv fn fn_nt_gdi_make_info_dc(hdc: u64, b_set: i32) -> i32 needs { Win32uCHost } {
+    Win32uCHost.gdi_make_info_dc(hdc, b_set != WIN_FALSE)
+}

@@ -1,0 +1,1417 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ unit tests and
+// Wine 12.0-rc2 dlls/win32u/tests/.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests (part A): contract, registration, lifecycle, mock host layer,
+/// minimal SFNT builder, halftone, input spaces, keyed mutex, and DDI tests
+/// for `win32_win32u_c` (`win32u.dll` slot `0x52`).
+namespace win32_win32u_c
+
+// ---------------------------------------------------------------------------
+// Test dispatch & guest-arena helpers
+// ---------------------------------------------------------------------------
+
+priv fn t_heap_new() -> win32_rt_base.GuestHeap needs { port_guest_mem.GuestMemSys } {
+    let .Ok(h) = try win32_rt_base.GuestHeap.create(0u32, 262144u64, 0u64) else {
+        assert false
+        let .Ok(h2) = try win32_rt_base.GuestHeap.create(0u32, 4096u64, 0u64) else {
+            return t_heap_new()
+        }
+        return move h2
+    }
+    move h
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, n) else {
+        assert false
+        return 0u64
+    }
+    assert va != 0u64
+    va
+}
+
+priv fn t_free_heap(move h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try h.destroy()).is_ok()
+}
+
+priv fn t_write_wstr(va: u64, s: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..units.len() {
+        assert wr_u16(va + i * 2u64, units[i])
+    }
+    assert wr_u16(va + units.len() * 2u64, 0u16)
+    units.len().to_u32()
+}
+
+priv fn t_read_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let units = Vec.new<u16>()
+    for i in 0u64..max_u {
+        let ch = rd_u16(va + i * 2u64) ?? 0u16
+        if ch == 0u16 { break }
+        units.push(ch)
+    }
+    utf16_units_to_str_lossy(units.view_of())
+}
+
+priv fn t_sc_new(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sc = t_alloc(mut h, 4096u64)
+    let _ = wr_u32(sc + 0x00u64, 100u32)
+    let _ = wr_u64(sc + 0x10u64, 1000u64)
+    let _ = wr_u32(sc + 0x18u64, 1u32)
+    let _ = wr_u32(sc + 0x1Cu64, 1u32)
+    let _ = wr_u64(sc + 0x28u64, 500u64)
+    let _ = wr_u32(sc + 0x5Cu64, 1u32)
+    let _ = wr_u32(sc + 0x80u64, 75u32)
+    let _ = wr_u64(sc + 0x98u64, 0x4000u64)
+    let _ = wr_u64(sc + 0xA0u64, 1u64)
+    let _ = wr_u64(sc + 0xB0u64, 0x9000u64)
+    let _ = wr_u32(sc + 0xD0u64, 1u32)
+    sc
+}
+
+priv fn t_sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(sc + off, (rd_u32(sc + off) ?? 0u32) + 1u32)
+}
+
+priv fn t_call(
+    mut state: Win32uCState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_args(
+    mut state: Win32uCState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut state, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_h(
+    mut state: Win32uCState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(r) = dispatch_by_name_with_host(mut state, name, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_args_h(
+    mut state: Win32uCState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(r) = dispatch_by_name_with_host(mut state, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_make_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = t_alloc(mut h, max_u64(extra.len(), 1u64) * 8u64)
+    for i in 0u64..extra.len() {
+        assert wr_u64(va + i * 8u64, extra[i])
+    }
+    va
+}
+
+priv fn t_make_surf(
+    mut h: win32_rt_base.GuestHeap,
+    w: i32,
+    height: i32,
+    fmt: u32,
+    delta: i32,
+    unique: u32,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let abs_d = abs_i32_u32(delta).to_u64()
+    let bytes = abs_d * height.cast_unsigned().to_u64()
+    let bits = t_alloc(mut h, bytes)
+    let scan0 = if delta > 0i32 { bits } else { bits + bytes - abs_d }
+    let so = t_alloc(mut h, 80u64)
+    let _ = wr_i32(so + 32u64, w)
+    let _ = wr_i32(so + 36u64, height)
+    let _ = wr_u32(so + 40u64, bytes.to_u32())
+    let _ = wr_u64(so + 48u64, bits)
+    let _ = wr_u64(so + 56u64, scan0)
+    let _ = wr_i32(so + 64u64, delta)
+    let _ = wr_u32(so + 68u64, unique)
+    let _ = wr_u32(so + 72u64, fmt)
+    let _ = wr_u16(so + 76u64, STYPE_BITMAP)
+    (so, bits)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal valid in-memory SFNT builder (9 tables)
+// ---------------------------------------------------------------------------
+
+priv fn sfnt_pad4(mut b: std.bytes.Bytes) {
+    while (b.len() & 3u64) != 0u64 { b.push_byte(0u8) }
+}
+
+priv fn sfnt_name_push_utf16be(mut b: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() { b.push_u16_be(s.byte(i).to_u16()) }
+}
+
+priv fn t_build_minimal_sfnt() -> Vec<u8> {
+    // GSUB (52B): vert single-sub covering GID 2.
+    let gsub = std.bytes.Bytes.new()
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(10u16)
+    gsub.push_u16_be(12u16)
+    gsub.push_u16_be(28u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_str("vert")
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(4u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(0u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(8u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(6u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(1u16)
+    gsub.push_u16_be(2u16)
+    let gsub_len = gsub.len().to_u32()
+    sfnt_pad4(mut gsub)
+
+    // OS/2 (96B, version 2).
+    let os2 = Vec.zeroed_u8(96u64)
+    os2[1u64] = 2u8
+    os2[2u64] = 0x01u8
+    os2[3u64] = 0xF4u8
+    os2[4u64] = 0x01u8
+    os2[5u64] = 0x90u8
+    os2[32u64] = 2u8
+    os2[58u64] = 84u8
+    os2[59u64] = 69u8
+    os2[60u64] = 83u8
+    os2[61u64] = 84u8
+    os2[63u64] = 0x40u8
+    os2[65u64] = 0x41u8
+    os2[67u64] = 0x5Au8
+    os2[68u64] = 0x03u8
+    os2[69u64] = 0x0Cu8
+    os2[74u64] = 0x03u8
+    os2[75u64] = 0x34u8
+    os2[77u64] = 0xD2u8
+    os2[86u64] = 0x01u8
+    os2[87u64] = 0xC2u8
+    os2[88u64] = 0x02u8
+    os2[89u64] = 0xBCu8
+    os2[91u64] = 0x20u8
+    os2[93u64] = 0x20u8
+
+    // cmap (52B): format 4 mapping 'A'->1, 'B'->2, 'Z'->3.
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u32_be(12u32)
+    cmap.push_u16_be(4u16)
+    cmap.push_u16_be(40u16)
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(6u16)
+    cmap.push_u16_be(4u16)
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(2u16)
+    cmap.push_u16_be(0x0042u16)
+    cmap.push_u16_be(0x005Au16)
+    cmap.push_u16_be(0xFFFFu16)
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0x0041u16)
+    cmap.push_u16_be(0x005Au16)
+    cmap.push_u16_be(0xFFFFu16)
+    cmap.push_u16_be(i16_to_u16(-64i16))
+    cmap.push_u16_be(i16_to_u16(-87i16))
+    cmap.push_u16_be(1u16)
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0u16)
+    let cmap_len = cmap.len().to_u32()
+    sfnt_pad4(mut cmap)
+
+    // head (54B, padded to 56B).
+    let head = Vec.zeroed_u8(56u64)
+    head[1u64] = 1u8
+    head[18u64] = 0x03u8
+    head[19u64] = 0xE8u8
+    head[36u64] = 0xFFu8
+    head[37u64] = 0x9Cu8
+    head[38u64] = 0xFFu8
+    head[39u64] = 0x38u8
+    head[40u64] = 0x03u8
+    head[41u64] = 0x84u8
+    head[42u64] = 0x03u8
+    head[43u64] = 0x20u8
+    head[47u64] = 9u8
+
+    // hhea (36B).
+    let hhea = Vec.zeroed_u8(36u64)
+    hhea[1u64] = 1u8
+    hhea[4u64] = 0x03u8
+    hhea[5u64] = 0x20u8
+    hhea[6u64] = 0xFFu8
+    hhea[7u64] = 0x38u8
+    hhea[9u64] = 50u8
+    hhea[10u64] = 0x03u8
+    hhea[11u64] = 0xE8u8
+    hhea[19u64] = 1u8
+
+    // kern (18B, padded to 20B): 2 pairs.
+    let kern = std.bytes.Bytes.new()
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(1u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(14u16)
+    kern.push_u16_be(0x0001u16)
+    kern.push_u16_be(2u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(0u16)
+    kern.push_u16_be(0u16)
+    let kern_len = kern.len().to_u32()
+    sfnt_pad4(mut kern)
+
+    // maxp (6B, padded to 8B): 8 glyphs.
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0001_0000u32)
+    maxp.push_u16_be(8u16)
+    let maxp_len = maxp.len().to_u32()
+    sfnt_pad4(mut maxp)
+
+    // name: 4 records (family, style, unique, full).
+    let s1 = "TestMono"
+    let s2 = "Regular"
+    let s3 = "TestMono-1.0"
+    let s4 = "TestMono Regular"
+    let name = std.bytes.Bytes.new()
+    name.push_u16_be(0u16)
+    name.push_u16_be(4u16)
+    name.push_u16_be(54u16)
+    let o1: u16 = 0u16
+    let l1 = (s1.len() * 2u64).to_u16()
+    let o2 = o1 + l1
+    let l2 = (s2.len() * 2u64).to_u16()
+    let o3 = o2 + l2
+    let l3 = (s3.len() * 2u64).to_u16()
+    let o4 = o3 + l3
+    let l4 = (s4.len() * 2u64).to_u16()
+    name.push_u16_be(3u16)
+    name.push_u16_be(1u16)
+    name.push_u16_be(0x0409u16)
+    name.push_u16_be(1u16)
+    name.push_u16_be(l1)
+    name.push_u16_be(o1)
+    name.push_u16_be(3u16)
+    name.push_u16_be(1u16)
+    name.push_u16_be(0x0409u16)
+    name.push_u16_be(2u16)
+    name.push_u16_be(l2)
+    name.push_u16_be(o2)
+    name.push_u16_be(3u16)
+    name.push_u16_be(1u16)
+    name.push_u16_be(0x0409u16)
+    name.push_u16_be(3u16)
+    name.push_u16_be(l3)
+    name.push_u16_be(o3)
+    name.push_u16_be(3u16)
+    name.push_u16_be(1u16)
+    name.push_u16_be(0x0409u16)
+    name.push_u16_be(4u16)
+    name.push_u16_be(l4)
+    name.push_u16_be(o4)
+    sfnt_name_push_utf16be(mut name, s1)
+    sfnt_name_push_utf16be(mut name, s2)
+    sfnt_name_push_utf16be(mut name, s3)
+    sfnt_name_push_utf16be(mut name, s4)
+    let name_len = name.len().to_u32()
+    sfnt_pad4(mut name)
+
+    // post (32B): fixed pitch = 1.
+    let post = Vec.zeroed_u8(32u64)
+    post[1u64] = 2u8
+    post[8u64] = 0xFFu8
+    post[9u64] = 0x9Cu8
+    post[11u64] = 50u8
+    post[15u64] = 1u8
+
+    let off0: u32 = 12u32 + 9u32 * 16u32
+    let off_gsub = off0
+    let off_os2 = off_gsub + gsub.len().to_u32()
+    let off_cmap = off_os2 + 96u32
+    let off_head = off_cmap + cmap.len().to_u32()
+    let off_hhea = off_head + 56u32
+    let off_kern = off_hhea + 36u32
+    let off_maxp = off_kern + kern.len().to_u32()
+    let off_name = off_maxp + maxp.len().to_u32()
+    let off_post = off_name + name.len().to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x0001_0000u32)
+    out.push_u16_be(9u16)
+    out.push_u16_be(128u16)
+    out.push_u16_be(3u16)
+    out.push_u16_be(16u16)
+    out.push_str("GSUB")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_gsub)
+    out.push_u32_be(gsub_len)
+    out.push_str("OS/2")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_os2)
+    out.push_u32_be(96u32)
+    out.push_str("cmap")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_cmap)
+    out.push_u32_be(cmap_len)
+    out.push_str("head")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_head)
+    out.push_u32_be(54u32)
+    out.push_str("hhea")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_hhea)
+    out.push_u32_be(36u32)
+    out.push_str("kern")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_kern)
+    out.push_u32_be(kern_len)
+    out.push_str("maxp")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_maxp)
+    out.push_u32_be(maxp_len)
+    out.push_str("name")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_name)
+    out.push_u32_be(name_len)
+    out.push_str("post")
+    out.push_u32_be(0u32)
+    out.push_u32_be(off_post)
+    out.push_u32_be(32u32)
+    out.push_bytes(gsub.view_of())
+    out.push_bytes(os2.view_of())
+    out.push_bytes(cmap.view_of())
+    out.push_bytes(head.view_of())
+    out.push_bytes(hhea.view_of())
+    out.push_bytes(kern.view_of())
+    out.push_bytes(maxp.view_of())
+    out.push_bytes(name.view_of())
+    out.push_bytes(post.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t_load_sfnt(sc: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let va = rd_u64(sc + 0x60u64) ?? 0u64
+    let len = (rd_u32(sc + 0x68u64) ?? 0u32).to_u64()
+    if va == 0u64 || len == 0u64 { return [] }
+    rd_bytes(va, len) ?? []
+}
+
+// ---------------------------------------------------------------------------
+// Configurable MockHost layer backed by guest scratch page `sc`
+// ---------------------------------------------------------------------------
+
+priv layer MockWin32uCHost(sc: u64): Win32uCHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr == 0u64 || addr == 0xDEAD_BEEFu64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn current_thread_id() -> u32 { rd_u32(sc + 0x00u64) ?? 100u32 }
+    fn current_owner_thread_token() -> u64 { rd_u64(sc + 0x10u64) ?? 1000u64 }
+    fn host_pid() -> u64 { 4242u64 }
+    fn peb_va() -> u64 { 0u64 }
+    fn kuser_shadow_page() -> u64 { 0u64 }
+    fn publish_rit_tick(_page: u64) {}
+    fn now_filetime() -> u64 { 133_000_000_000_000_000u64 }
+    fn active_console_session_id() -> u32 { 1u32 }
+    fn can_set_current_process_info(handle: u64) -> Result<bool, i32> {
+        if handle == CURRENT_PROCESS_HANDLE { .Ok(true) } else { .Err(STATUS_ACCESS_DENIED) }
+    }
+    fn job_allows_session_handle(hwnd: u64) -> bool { hwnd != 0xBAD0u64 }
+    fn capability_check(_name: str) -> Result<bool, i32> { .Ok(true) }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { default_ntstatus_to_dos(status) }
+    fn reg_read_dword(_hklm: bool, _subkey: str, value: str) -> Option<u32> {
+        if value == UNIFORM_SPACE_DPI_VALUE && (rd_u32(sc + 0xE4u64) ?? 0u32) != 0u32 {
+            return .Some(rd_u32(sc + 0xE0u64) ?? 0u32)
+        }
+        .None
+    }
+    fn get_acp() -> u32 { 1252u32 }
+    fn mb_to_wc_single(_cp: u32, byte: u8) -> Option<u16> { .Some(byte.to_u16()) }
+
+    fn dconn_connected() -> bool { (rd_u32(sc + 0x5Cu64) ?? 0u32) != 0u32 }
+    fn resolve_composition_surface(handle: u64, _required_access: u32) -> Result<u64, i32> {
+        if handle == 0x5001u64 { .Ok(1u64) } else if handle == 0x5002u64 { .Ok(2u64) } else { .Err(STATUS_INVALID_HANDLE) }
+    }
+    fn kmt_retain_composition_resource(handle: u64) -> Result<u64, i32> {
+        if handle == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        t_sc_inc32(sc, 0x20u64)
+        let id = rd_u64(sc + 0x28u64) ?? 500u64
+        let _ = wr_u64(sc + 0x28u64, id + 1u64)
+        .Ok(id)
+    }
+    fn kmt_release_composition_resource(_resource_id: u64) { t_sc_inc32(sc, 0x24u64) }
+    fn kmt_realization_grant_insert(resource_id: u64) -> Result<u64, i32> { .Ok(0x6000u64 + resource_id) }
+    fn kmt_close_granted_handle(_handle: u64) {}
+    fn kmt_enum_adapters2(v2_va: u64) -> i32 {
+        let count = rd_u32(v2_va) ?? 0u32
+        let _ = wr_u32(v2_va, 1u32)
+        if count == 0u32 { return STATUS_SUCCESS }
+        let arr = rd_u64(v2_va + 8u64) ?? 0u64
+        if arr != 0u64 { let _ = wr_u32(arr, 0x1234u32) }
+        STATUS_SUCCESS
+    }
+    fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { (rd_u32(sc + 0x84u64) ?? 0u32) != 0u32 }
+    fn wait_keyed_mutex(_shared_id: u32, _local_id: u32, _timeout_100ns: Option<u64>) -> bool { false }
+
+    fn iam_access(_caller_tid: u32) -> Option<IamAccessSnap> {
+        if (rd_u32(sc + 0xD0u64) ?? 0u32) == 0u32 { return .None }
+        .Some(IamAccessSnap { owner_tid: 100u32, has_callout: true, callout_generation: 7u64 })
+    }
+    fn iam_is_eligible_shell_window(hwnd: u64) -> bool { hwnd == 0x2001u64 }
+    fn imm_is_enabled() -> bool { true }
+    fn station_on_input_desktop() -> bool { true }
+    fn station_same_desktop(_tid_a: u32, _tid_b: u32) -> bool { true }
+    fn station_open_and_close_desktop(_station: str, desktop: str) -> i32 {
+        if desktop == "Default" { STATUS_SUCCESS } else { STATUS_OBJECT_NAME_NOT_FOUND }
+    }
+    fn get_process_window_station() -> u64 { 0x3001u64 }
+
+    fn get_shell_window() -> u64 { 0x2001u64 }
+    fn get_foreground_window() -> u64 { 0x1001u64 }
+    fn window_exists(hwnd: u64) -> bool { hwnd == 0x1001u64 || hwnd == 0x1002u64 || hwnd == 0x2001u64 }
+    fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        if hwnd == 0x1001u64 || hwnd == 0x1002u64 || hwnd == 0x2001u64 {
+            let tid = if hwnd == 0x1002u64 { 200u32 } else { 100u32 }
+            return .Some(WindowSnap {
+                hwnd
+                tid
+                generation: 1u64
+                parent: 0u64
+                style: rd_u32(sc + 0xC8u64) ?? 0u32
+                exstyle: 0u32
+                visible: true
+                enabled: true
+                minimized: (rd_u32(sc + 0xC0u64) ?? 0u32) != 0u32
+                maximized: (rd_u32(sc + 0xC4u64) ?? 0u32) != 0u32
+                restore_maximized: false
+                destroying: false
+                message_only: false
+                native: false
+                has_arranged: false
+                arranged: Rect {}
+                normal: Rect.new(10i32, 10i32, 410i32, 310i32)
+                rect: if (rd_u32(sc + 0x110u64) ?? 0u32) != 0u32 {
+                    rd_rect(sc + 0x100u64) ?? Rect.new(10i32, 10i32, 410i32, 310i32)
+                } else {
+                    Rect.new(10i32, 10i32, 410i32, 310i32)
+                }
+                window_band: 1u32
+                app_ime_level: rd_u32(sc + 0x94u64) ?? 0u32
+                feedback_touch: .None
+                feedback_pen: .None
+            })
+        }
+        .None
+    }
+    fn window_top_level_list() -> Vec<u64> {
+        let v = Vec.new<u64>()
+        v.push(0x1001u64)
+        v.push(0x1002u64)
+        move v
+    }
+    fn window_is_visible(hwnd: u64) -> bool { hwnd == 0x1001u64 || hwnd == 0x1002u64 }
+    fn window_is_iconic(_hwnd: u64) -> bool { (rd_u32(sc + 0xC0u64) ?? 0u32) != 0u32 }
+    fn window_is_hung(_hwnd: u64) -> bool { false }
+    fn window_thread_is_hung(_tid: u32, _timeout_ms: u32) -> bool { false }
+    fn window_hung_from_ghost(_hwnd: u64) -> u64 { 0u64 }
+    fn window_thread_in_move_size(_tid: u32) -> bool { false }
+    fn window_thread_process_id(hwnd: u64) -> Option<(u32, u32)> {
+        if hwnd == 0x1001u64 { .Some((100u32, 4242u32)) } else if hwnd == 0x1002u64 { .Some((200u32, 4242u32)) } else { .None }
+    }
+    fn window_has_queue(_tid: u32) -> bool { true }
+    fn window_queue_arrange_op(_tid: u32, op_id: u64) -> bool {
+        let _ = wr_u64(sc + 0x40u64, op_id)
+        true
+    }
+    fn window_maximize_bounds(_hwnd: u64) -> Option<Rect> { .Some(Rect.new(0i32, 0i32, 1920i32, 1040i32)) }
+    fn window_client_origin_screen(_hwnd: u64) -> Option<Point> { .Some(Point { x: 10i32, y: 10i32 }) }
+    fn window_client_size(_hwnd: u64) -> Option<(i32, i32)> { .Some((400i32, 300i32)) }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .Some(Rect.new(10i32, 10i32, 410i32, 310i32)) }
+    fn window_set_normal_rect(_hwnd: u64, _normal: Rect) -> bool { true }
+    fn window_set_arranged_and_normal(
+        _hwnd: u64, _has_arranged: bool, _arranged: Rect, _set_normal: bool, _normal: Rect,
+    ) -> bool {
+        t_sc_inc32(sc, 0x48u64)
+        true
+    }
+    fn window_set_show_flags(
+        _hwnd: u64, minimized: bool, maximized: bool, _restore_maximized: bool, style: u32,
+    ) -> bool {
+        t_sc_inc32(sc, 0x4Cu64)
+        let _ = wr_u32(sc + 0xC0u64, if minimized { 1u32 } else { 0u32 })
+        let _ = wr_u32(sc + 0xC4u64, if maximized { 1u32 } else { 0u32 })
+        let _ = wr_u32(sc + 0xC8u64, style)
+        true
+    }
+    fn window_set_style_bits(_hwnd: u64, style: u32, _style_dirty: bool) -> bool {
+        let _ = wr_u32(sc + 0xC8u64, style)
+        true
+    }
+    fn window_set_app_ime_level(_hwnd: u64, level: u32) -> bool {
+        let _ = wr_u32(sc + 0x94u64, level)
+        true
+    }
+    fn window_native_minimize(_hwnd: u64, _minimize: bool) {}
+    fn window_set_pos(_hwnd: u64, _after: u64, x: i32, y: i32, cx: i32, cy: i32, _flags: u32) -> bool {
+        t_sc_inc32(sc, 0x50u64)
+        let _ = wr_rect(sc + 0x100u64, Rect.new(x, y, x + cx, y + cy))
+        let _ = wr_u32(sc + 0x110u64, 1u32)
+        true
+    }
+    fn window_set_active(_hwnd: u64) {}
+    fn window_activate_replacement(hwnd: u64) { let _ = wr_u64(sc + 0xD8u64, hwnd) }
+    fn window_send_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 1i64 }
+    fn window_set_shell_boost(boost: bool, _active_console: bool) -> bool {
+        let _ = wr_u32(sc + 0x54u64, if boost { 1u32 } else { 0u32 })
+        true
+    }
+    fn window_publish_shell_clip(_shell_hwnd: u64, _rotation: u32, regions: [Rect]) -> bool {
+        let _ = wr_u32(sc + 0x58u64, regions.len().to_u32())
+        true
+    }
+    fn window_dwm_cloaked(_hwnd: u64) -> u32 { 0u32 }
+    fn window_get_dc(hwnd: u64) -> u64 { if hwnd == 0x1001u64 { 0xDC01u64 } else { 0u64 } }
+    fn window_child_from_point_ex(parent: u64, _x: i32, _y: i32, _flags: u32) -> u64 { parent }
+    fn window_real_child_from_point(parent: u64, _x: i32, _y: i32) -> u64 { parent }
+    fn window_defer_pos(
+        batch: u64, _hwnd: u64, _after: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32,
+    ) -> u64 { batch }
+    fn window_end_defer_pos(batch: u64) -> i32 { if batch != 0u64 { 1i32 } else { 0i32 } }
+    fn dialog_proc_alias(_hwnd: u64, _proc_va: u64, _target_ansi: bool, _is_dialog: bool) -> u64 { 0xFFFF_0001u64 }
+
+    fn cursor_is_valid(hcur: u64) -> bool { hcur != 0u64 }
+    fn cursor_get_current() -> u64 { 0x4000u64 }
+    fn cursor_get_frame_info(hcur: u64, _step: u32, rate_va: u64, steps_va: u64) -> u64 {
+        if rate_va != 0u64 { let _ = wr_u32(rate_va, 10u32) }
+        if steps_va != 0u64 { let _ = wr_u32(steps_va, 1u32) }
+        hcur
+    }
+    fn cursor_icon_dimensions(_handle: u64) -> Option<(u32, u32)> { .Some((32u32, 32u32)) }
+    fn cursor_reserve_image() -> u64 {
+        let h = rd_u64(sc + 0x98u64) ?? 0x4000u64
+        let _ = wr_u64(sc + 0x98u64, h + 4u64)
+        h
+    }
+    fn cursor_prepare_image(_info: IconInfo, _w: u32, _h: u32, _alpha: u64) -> Option<u64> {
+        let id = rd_u64(sc + 0xA0u64) ?? 1u64
+        let _ = wr_u64(sc + 0xA0u64, id + 1u64)
+        .Some(id)
+    }
+    fn cursor_clone_prepared(prepared_id: u64) -> u64 { prepared_id }
+    fn cursor_discard_prepared(_prepared_id: u64) {}
+    fn cursor_install_image_at(_handle: u64, _prepared_id: u64, _shared: bool, _origin: Option<IconOrigin>) {}
+    fn cursor_forget_image(_handle: u64) { t_sc_inc32(sc, 0xA8u64) }
+    fn cursor_image_origin(_handle: u64) -> Option<IconOrigin> { .None }
+    fn cursor_get_icon_info(_handle: u64, _out_va: u64) -> i32 { 1i32 }
+    fn cursor_set_contents(handle: u64, _icon_info_va: u64) -> i32 { if handle != 0u64 { 1i32 } else { 0i32 } }
+
+    fn user_get_system_metrics(index: i32) -> i32 {
+        match index {
+            13i32 => 32i32
+            78i32 => 1920i32
+            79i32 => 1080i32
+            _ => 0i32
+        }
+    }
+    fn user_get_system_metrics_for_dpi(index: i32, _dpi: u32) -> i32 {
+        if index == 13i32 { 32i32 } else { 0i32 }
+    }
+    fn user_get_sys_color(_index: i32) -> u32 { 0x00FF_8000u32 }
+    fn user_spi_get_cursor_size() -> Option<u32> { .Some(32u32) }
+    fn user_get_dpi_for_system() -> u32 { 96u32 }
+    fn user_get_process_dpi_context(_process: u64) -> u64 { 2u64 }
+    fn user_get_thread_dpi_awareness() -> i32 { 2i32 }
+    fn user_get_gui_thread_info(_tid: u32) -> Option<GuiThreadInfo> {
+        .Some(GuiThreadInfo { active: 0x1001u64, focus: 0x1001u64, capture: 0u64 })
+    }
+    fn user_get_input_state() -> u64 { 1u64 }
+    fn user_get_message_extra_info() -> u64 { 0xCAFEu64 }
+    fn user_in_send_message_ex() -> u64 { 0u64 }
+    fn user_get_message_time() -> u32 { 777u32 }
+    fn user_disable_ghosting() -> bool { true }
+    fn user_trigger_sound_sentry() -> i32 { 1i32 }
+    fn imm_default_ime_wnd(_hwnd: u64) -> u64 { 0x7001u64 }
+    fn imm_default_input_context() -> u64 { 0x7002u64 }
+    fn imm_window_input_context(_hwnd: u64) -> u64 { 0x7003u64 }
+    fn input_get_pointer_device_rects(_device: u64) -> Option<(Rect, Rect)> {
+        .Some((Rect.new(0i32, 0i32, 1920i32, 1080i32), Rect.new(0i32, 0i32, 1920i32, 1080i32)))
+    }
+    fn input_is_live_pointer_device(device: u64) -> bool { device == 0x8001u64 }
+    fn input_is_mouse_raw_device(device: u64) -> bool { device == 0x8002u64 }
+    fn input_current_pointer_frame_times(pointer_id: u32) -> Option<PointerFrameTimes> {
+        if pointer_id == 5u32 {
+            .Some(PointerFrameTimes {
+                available_history: 1u32
+                input_start_qpc: 100u64
+                generate_msg_qpc: 200u64
+                app_retrieve_qpc: 300u64
+            })
+        } else {
+            .None
+        }
+    }
+    fn input_init_device_injection(
+        _page: u16, _ca_usage: u16, _usages_va: u64, _c_usages: u32,
+        _monitor: u64, _visual_mode: u32, device_va: u64,
+    ) -> i32 {
+        if device_va != 0u64 { let _ = wr_u64(device_va, 0x8001u64) }
+        1i32
+    }
+    fn input_inject_device_input(_device: u64, _values_va: u64, _count: u32) -> i32 { 1i32 }
+    fn input_mark_window_for_raw_mouse(_hwnd: u64) -> i32 { STATUS_SUCCESS }
+    fn input_shell_register_hotkey(_hwnd: u64, _id: i32, _modifiers: i32, _vk: u32, _target_hwnd: u64) -> i32 { 1i32 }
+    fn input_enable_modern_kbd_intercept(_hwnd: u64, _enable: i32) -> i32 { 1i32 }
+    fn input_promote_pointer(_pointer_id: u32, _flags: u32) -> i32 { 1i32 }
+    fn input_pointer_proprietary_id(_pointer_id: u32, out_va: u64) -> i32 {
+        let _ = wr_u64(out_va, 0x11223344u64)
+        1i32
+    }
+    fn input_set_brokered_foreground(_hwnd: u64) -> i32 { 1i32 }
+    fn input_enable_gdi_scaled_dpi(_hwnd: u64, _enable: i32) -> i32 { 1i32 }
+    fn input_enable_mouse_in_pointer(_hwnd: u64, _enable: i32) -> i32 { 1i32 }
+    fn input_allow_set_foreground(_pid: u32) -> i32 { 1i32 }
+    fn input_set_wheel_routing_mode(_mode: u32) -> i32 { 1i32 }
+    fn msg_clear_wake_mask() -> i32 { 1i32 }
+    fn msg_get_queue_status_readonly(flags: u32) -> u32 { flags & 0xFFu32 }
+    fn msg_get_send_message_receiver(_tid: u32) -> u64 { 0x1001u64 }
+    fn msg_get_input_event(_wake_mask: u32) -> u64 { 0xE001u64 }
+    fn msg_set_thread_input_blocked(_tid: u32, _blocked: i32) -> i32 { 1i32 }
+    fn msg_reset_double_click() -> i32 { 1i32 }
+
+    fn display_monitors() -> Vec<MonitorInfo> {
+        let v = Vec.new<MonitorInfo>()
+        v.push(MonitorInfo {
+            id: 0x0042u32
+            hmonitor: 0xA001u64
+            primary: true
+            rect: Rect.new(0i32, 0i32, 1920i32, 1080i32)
+            dpi: 96u32
+            name: "Builtin Display"
+        })
+        if (rd_u32(sc + 0x18u64) ?? 1u32) >= 2u32 {
+            v.push(MonitorInfo {
+                id: 0x0043u32
+                hmonitor: 0xA002u64
+                primary: false
+                rect: Rect.new(1920i32, 0i32, 3840i32, 1080i32)
+                dpi: 144u32
+                name: "External Display"
+            })
+        }
+        move v
+    }
+    fn display_ccd_adapter_luid() -> u64 { 0x0000_0000_0000_1111u64 }
+    fn display_primary_dpi() -> u32 { 96u32 }
+    fn monitor_from_point(_pt: u64, _flags: u32) -> u64 { 0xA001u64 }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { 0xA001u64 }
+    fn monitor_from_window(_hwnd: u64, _flags: u32) -> u64 { 0xA001u64 }
+    fn monitor_bounds(hmon: u64) -> Option<Rect> {
+        if hmon == 0xA001u64 { .Some(Rect.new(0i32, 0i32, 1920i32, 1080i32)) } else { .None }
+    }
+    fn monitor_work_area(hmon: u64) -> Option<Rect> {
+        if hmon == 0xA001u64 { .Some(Rect.new(0i32, 0i32, 1920i32, 1040i32)) } else { .None }
+    }
+    fn monitor_work_area_for_window(_hwnd: u64) -> Rect { Rect.new(0i32, 0i32, 1920i32, 1040i32) }
+    fn monitor_dpi(hmon: u64) -> Option<u32> { if hmon == 0xA001u64 { .Some(96u32) } else { .None } }
+    fn monitor_device_name(hmon: u64) -> Option<Vec<u16>> {
+        if hmon != 0xA001u64 { return .None }
+        let u = win32_rt_base.utf8_to_utf16_units("\\\\.\\DISPLAY1")
+        u.push(0u16)
+        .Some(move u)
+    }
+    fn dxva2_get_num_physical_monitors(hmon: u64) -> Option<u32> {
+        if hmon == 0xA001u64 { .Some(1u32) } else { .None }
+    }
+    fn dxva2_get_physical_monitor(hmon: u64) -> Option<PhysicalMonitorInfo> {
+        if hmon != 0xA001u64 { return .None }
+        let d = win32_rt_base.utf8_to_utf16_units("Mock Panel")
+        d.push(0u16)
+        .Some(PhysicalMonitorInfo { handle: 0xB001u64, description: move d })
+    }
+    fn dxva2_destroy_physical_monitor(_hmon: u64) {}
+    fn dxva2_is_valid_physical_monitor(hmon: u64) -> bool { hmon == 0xB001u64 }
+    fn dxva2_get_caps_length(hmon: u64) -> Option<u32> { if hmon == 0xB001u64 { .Some(6u32) } else { .None } }
+    fn dxva2_get_caps_string(hmon: u64, buf_va: u64, len: u32) -> bool {
+        if hmon != 0xB001u64 || len < 6u32 { return false }
+        wr_bytes(buf_va, [40u8, 65u8, 66u8, 67u8, 41u8, 0u8])
+    }
+    fn dxva2_get_timing_report(hmon: u64) -> Option<TimingReport> {
+        if hmon != 0xB001u64 { return .None }
+        .Some(TimingReport { horz_freq_hz: 67500u32, vert_freq_hz: 60u32, status_byte: 1u8 })
+    }
+    fn dxva2_get_vcp_feature(hmon: u64, _code: u8) -> Option<(u32, u32, u32)> {
+        if hmon != 0xB001u64 { return .None }
+        .Some((1u32, rd_u32(sc + 0x80u64) ?? 75u32, 100u32))
+    }
+    fn dxva2_set_vcp_feature(hmon: u64, _code: u8, val: u32) -> bool {
+        if hmon != 0xB001u64 { return false }
+        let _ = wr_u32(sc + 0x80u64, val)
+        true
+    }
+
+    fn gdi_init() -> i32 { 1i32 }
+    fn gdi_get_object_type(h: u64) -> u32 {
+        if h == 0xDC01u64 { return OBJ_DC }
+        if h == 0xDC02u64 { return if (rd_u32(sc + 0x88u64) ?? 0u32) == 0u32 { OBJ_MEMDC } else { 0u32 } }
+        if h == 0xB101u64 || h == 0xB102u64 { return OBJ_BITMAP }
+        if h == 0xB201u64 { return OBJ_BRUSH }
+        if h == 0xF001u64 { return OBJ_PAL }
+        0u32
+    }
+    fn gdi_delete_object(_h: u64) -> i32 {
+        t_sc_inc32(sc, 0xACu64)
+        1i32
+    }
+    fn gdi_get_stock_object(idx: i32) -> u64 { if idx == 15i32 { 0xF001u64 } else { 0u64 } }
+    fn gdi_get_device_caps(_hdc: u64, idx: i32) -> i32 { if idx == 8i32 { 1920i32 } else { 96i32 } }
+    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .Some(1280i32) }
+    fn gdi_get_bitmap_planes_bpp(hbm: u64) -> Option<(u16, u16)> {
+        if hbm == 0xB101u64 { .Some((1u16, 1u16)) } else if hbm == 0xB102u64 { .Some((1u16, 32u16)) } else { .None }
+    }
+    fn gdi_get_layout(_hdc: u64) -> u32 { 0u32 }
+    fn gdi_set_layout(_hdc: u64, _layout: u32) -> u32 { 0u32 }
+    fn gdi_get_graphics_mode(_hdc: u64) -> i32 { 2i32 }
+    fn gdi_refresh_world_transform(_hdc: u64) -> i32 { 1i32 }
+    fn gdi_refresh_window_org(_hdc: u64) -> i32 { 1i32 }
+    fn gdi_set_virtual_resolution(_hdc: u64, _hx: u32, _hy: u32, _vx: u32, _vy: u32) -> i32 { 1i32 }
+    fn gdi_set_system_object(_h: u64, is_sys: bool) { let _ = wr_u32(sc + 0xCCu64, if is_sys { 1u32 } else { 0u32 }) }
+    fn gdi_get_palette_entries(_hpal: u64, _first: u32, count: u32, out_va: u64) -> u32 {
+        if count == 0u32 { return 16u32 }
+        for i in 0u64..count.to_u64() { let _ = wr_u32(out_va + i * 4u64, 0x00112233u32) }
+        count
+    }
+    fn gdi_set_palette_entries(_hpal: u64, _first: u32, count: u32, _in_va: u64) -> u32 { count }
+    fn gdi_bitmap_color_space(hsurf: u64) -> Option<u64> {
+        if hsurf == 0xB102u64 { .Some(0xC501u64) } else { .None }
+    }
+    fn gdi_make_info_dc(_hdc: u64, _is_info: bool) -> i32 { 1i32 }
+    fn gdi_do_banding(_hdc: u64, _start: bool) -> Option<(i32, i32, i32, i32)> { .Some((0i32, 0i32, 640i32, 480i32)) }
+    fn gdi_per_band_info(_hdc: u64) -> Option<(i32, i32)> { .Some((640i32, 480i32)) }
+    fn gdi_get_icm_profile(_hdc: u64) -> Option<str> { .Some("C:\\Windows\\srgb.icm") }
+    fn gdi_get_text_metrics(_hdc: u64) -> Option<TextMetricInfo> {
+        .Some(TextMetricInfo {
+            height: 16i32, ave_char_width: 8i32, overhang: 0i32,
+            first_char: 32u16, last_char: 126u16, default_char: 32u16, break_char: 32u16,
+            pitch_and_family: 0u8,
+        })
+    }
+    fn gdi_get_char_width(_hdc: u64, ch: u32) -> Option<i32> { .Some(if ch == 65u32 { 9i32 } else { 8i32 }) }
+    fn gdi_get_text_extent(_hdc: u64, _units: [u16]) -> Option<Size> { .Some(Size { cx: 4i32, cy: 2i32 }) }
+    fn gdi_rasterize_text_bgra(_hdc: u64, _units: [u16], width: u32, height: u32) -> Option<Vec<u8>> {
+        let buf = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4u64)
+        // Set pixel (0, 0) bright white and pixel (2, 1) bright green.
+        buf[0u64] = 255u8
+        buf[1u64] = 255u8
+        buf[2u64] = 255u8
+        let p21 = (width.to_u64() + 2u64) * 4u64
+        buf[p21 + 1u64] = 200u8
+        .Some(move buf)
+    }
+    fn gdi_alpha_blend_bgra(_dc: u64, _dx: i32, _dy: i32, _w: i32, _h: i32, _pixels: [u8]) -> bool { true }
+    fn gdi_set_font_enumeration(ul_type: u32) -> u32 {
+        let prev = rd_u32(sc + 0x08u64) ?? 0u32
+        let _ = wr_u32(sc + 0x08u64, ul_type)
+        prev
+    }
+    fn gdi_public_font_table_change_cookie() -> u64 { (rd_u32(sc + 0x0Cu64) ?? 7u32).to_u64() }
+    fn gdi_add_initial_fonts() -> bool { true }
+    fn gdi_set_eudc_enabled(enable: bool) -> bool {
+        let _ = wr_u32(sc + 0x04u64, if enable { 1u32 } else { 0u32 })
+        true
+    }
+    fn gdi_eudc_enabled() -> bool { (rd_u32(sc + 0x04u64) ?? 0u32) != 0u32 }
+    fn gdi_selected_font_face_and_charset(_hdc: u64) -> Option<(str, u8)> { .Some(("TestMono", 0u8)) }
+    fn gdi_add_font_file(_path: str, _flags: u32) -> i32 {
+        t_sc_inc32(sc, 0x8Cu64)
+        1i32
+    }
+    fn gdi_remove_font_file(_path: str, _flags: u32) -> bool {
+        t_sc_inc32(sc, 0x90u64)
+        true
+    }
+    fn gdi_add_font_mem(_bytes: [u8]) -> (u64, u32) {
+        t_sc_inc32(sc, 0x34u64)
+        let n = rd_u32(sc + 0x34u64) ?? 1u32
+        (0xF500u64 + n.to_u64(), 1u32)
+    }
+    fn gdi_remove_font_mem(_handle: u64) -> bool {
+        t_sc_inc32(sc, 0x38u64)
+        true
+    }
+    fn gdi_realize_font_info(hdc: u64) -> Option<RealizedFontInfo> {
+        let bytes = t_load_sfnt(sc)
+        if bytes.is_empty() { return .None }
+        let is_mem = hdc == 0xDC02u64
+        .Some(RealizedFontInfo {
+            bytes: move bytes
+            path: if is_mem { "" } else { "C:\\Windows\\Fonts\\testmono.ttf" }
+            face_index: 0u32
+            is_private: false
+            is_memory: is_mem
+            design: []
+        })
+    }
+    fn gdi_registered_font_infos() -> Vec<RealizedFontInfo> { [] }
+    fn gdi_realized_font_snapshot(handle_or_id: u64) -> Option<RealizedFontSnap> {
+        if handle_or_id != 77u64 { return .None }
+        let bytes = t_load_sfnt(sc)
+        if bytes.is_empty() { return .None }
+        let vert = (rd_u32(sc + 0x6Cu64) ?? 0u32) != 0u32
+        .Some(RealizedFontSnap {
+            id: 77u32
+            generation: 3u64
+            bytes: move bytes
+            face_offset: 0u32
+            height: -20i32
+            width: 0i32
+            escapement: 0i32
+            face: if vert { "@TestMono" } else { "TestMono" }
+            charset: 0u8
+            pitch_and_family: 0u8
+            weight: 400i32
+            italic: 0u8
+        })
+    }
+    fn gdi_is_font_realization_live(id: u32, generation: u64) -> bool {
+        id == 77u32 && generation == 3u64 && (rd_u32(sc + 0x1Cu64) ?? 0u32) != 0u32
+    }
+    fn gdi_realized_glyph_render(
+        _id: u32, _glyph: u16, want_bits: bool, _want_path: bool,
+    ) -> Option<RealizedGlyphRender> {
+        let bits = Vec.new<u8>()
+        if want_bits { bits.push(0xAAu8) }
+        .Some(RealizedGlyphRender {
+            origin_x: 1i32, origin_y: -8i32, width: 4i32, height: 1i32,
+            advance_fx: 160i32, lsb_fx: 16i32, ab_fx: 80i32, ink_top_fx: -128i32, ink_bottom_fx: 0i32,
+            rcl_ink_left: 1i32, rcl_ink_top: -8i32, rcl_ink_right: 5i32, rcl_ink_bottom: -7i32,
+            ptq_d_x: 10i64 * 268435456i64, ptq_d_y: 0i64,
+            bits: move bits,
+            subpaths: [],
+        })
+    }
+    fn gdi_ext_surface_mark_changed(_pso_va: u64) -> bool { false }
+    fn gdi_ext_mark_banding_surface(hsurf: u64) -> i32 { if hsurf != 0u64 { 1i32 } else { 0i32 } }
+    fn gdi_ext_path_enum_start(_ppo_va: u64) { let _ = wr_u32(sc + 0x70u64, 0u32) }
+    fn gdi_ext_path_enum_next(_ppo_va: u64, pd_va: u64) -> i32 {
+        let st = rd_u32(sc + 0x70u64) ?? 0u32
+        if st != 0u32 { return 0i32 }
+        let _ = wr_u32(sc + 0x70u64, 1u32)
+        let pts = rd_u64(sc + 0x78u64) ?? 0u64
+        let _ = wr_u32(pd_va, 0u32)
+        let _ = wr_u32(pd_va + 4u64, 2u32)
+        let _ = wr_u64(pd_va + 8u64, pts)
+        0i32
+    }
+    fn gdi_ext_create_outline_path(
+        _b0: i32, _b1: i32, _b2: i32, _b3: i32, _subpaths: [GlyphSubpath],
+    ) -> u64 {
+        let id = rd_u64(sc + 0xB0u64) ?? 0x9000u64
+        let _ = wr_u64(sc + 0xB0u64, id + 4u64)
+        id
+    }
+    fn gdi_ext_delete_path(ppo_va: u64) {
+        t_sc_inc32(sc, 0x3Cu64)
+        let _ = wr_u64(sc + 0xB8u64, ppo_va)
+    }
+    fn mscms_open_profile_mem(_bytes: [u8]) -> u64 { 0xC101u64 }
+    fn mscms_open_profile_file(_path: str) -> u64 { 0xC102u64 }
+    fn mscms_close_profile(_h: u64) {}
+    fn mscms_get_standard_srgb_profile() -> Option<str> { .Some("C:\\Windows\\srgb.icm") }
+    fn mscms_create_multi_profile_transform(_profiles: [u64]) -> u64 { 0xC201u64 }
+    fn mscms_create_color_transform_w(_lcs_va: u64, _h_dst: u64, _h_target: u64) -> u64 { 0xC202u64 }
+    fn mscms_delete_color_transform(_h: u64) -> i32 {
+        t_sc_inc32(sc, 0x30u64)
+        1i32
+    }
+    fn mscms_check_bitmap_bits(
+        _h: u64, _pv_bits: u64, _bm_format: u32, w: u32, h_px: u32, _stride: u32, results_va: u64,
+    ) -> i32 {
+        for i in 0u64..(w.to_u64() * h_px.to_u64()) { let _ = wr_u8(results_va + i, 1u8) }
+        1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests 1-4
+// ---------------------------------------------------------------------------
+
+test "contract, sorted names, registration, overlap, and destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DISPATCH_BASE == 0xFFFF_4000_5200_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert EXPORT_COUNT == 165u64
+        assert NAMED_EXPORT_COUNT == 165u64
+        assert ORDINAL_ONLY_EXPORT_COUNT == 0u64
+        assert FIXED_ORDINAL_COUNT == 0u64
+        assert DATA_EXPORT_COUNT == 0u64
+        assert FORWARD_EXPORT_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + (165u64 * 16u64)
+        assert DISPATCH_END < BAND_END
+        assert (GDI_XFORM_HANDLE_BASE >> 56u64) == 0u64
+        assert (EMB_FONT_ID_BASE >> 56u64) == 0u64
+        assert (DESKTOP_HWND >> 56u64) == 0u64
+        assert data_exports().is_empty()
+
+        for i in 1u64..EXPORT_COUNT {
+            assert WIN32U_C_NAMES[i - 1u64] < WIN32U_C_NAMES[i]
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+
+        // Pre-seed 1 direct FnPtr (preserved), 1 direct DataPtr (preserved), 1 WineStub & 1 Forward (upgraded).
+        reg.register_export(WIN32U_DLL, .Name("NtGdiInit"), .FnPtr(0x1111_0000u64))
+        reg.register_export(WIN32U_DLL, .Name("NtUserSoundSentry"), .DataPtr(0x2222_0000u64))
+        reg.register_export(WIN32U_DLL, .Name("NtEnableOneCoreTransformMode"), .WineStub { module: "win32u.dll", key: .Name("NtEnableOneCoreTransformMode"), syscall: true })
+        reg.register_export(WIN32U_DLL, .Name("NtIsOneCoreTransformMode"), .Forward { dll: "user32.dll", key: .Name("IsOneCore") })
+
+        assert register_exports(mut reg) == 163u64
+        assert register_exports(mut reg) == 0u64
+
+        // Confirm preserved 0-hop entries vs upgraded entries.
+        let .Ok(r_fn) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtGdiInit")) else {
+            assert false
+            return
+        }
+        assert r_fn.target is .FnPtr(0x1111_0000u64)
+        let .Ok(r_dp) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtUserSoundSentry")) else {
+            assert false
+            return
+        }
+        assert r_dp.target is .DataPtr(0x2222_0000u64)
+        let .Ok(r_up) = try reg.resolve_detailed(WIN32U_DLL, .Name("NtEnableOneCoreTransformMode")) else {
+            assert false
+            return
+        }
+        assert r_up.target is .FnPtr(0xFFFF_4000_5200_0030u64)
+        assert !reg.contains_direct("user32.dll", .Name("NtGdiInit"))
+        assert !reg.contains_direct("gdi32.dll", .Name("NtGdiInit"))
+
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            assert ordinal_for_id(id).is_none()
+            let .Some(nm) = export_name_by_id(id) else {
+                assert false
+                return
+            }
+            assert export_id_by_name(nm) == .Some(id)
+            let .Some(tok) = export_token(id) else {
+                assert false
+                return
+            }
+            assert is_dispatch_va(tok)
+            assert !is_dispatch_va(tok + 1u64)
+            assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+        }
+        assert !is_dispatch_va(DISPATCH_END)
+        assert export_token(165u32).is_none()
+        assert export_name_by_id(165u32).is_none()
+
+        let h = t_heap_new()
+        let rsp = t_alloc(mut h, 128u64)
+        assert wr_u64(rsp + 0x20u64, 0xAAAAu64)
+        assert wr_u64(rsp + 0x28u64, 0xBBBBu64)
+        assert wr_u64(rsp + 0x50u64, 0xCCCCu64)
+        let hc = Win64Args.from_host_call(1u64, 2u64, 3u64, 4u64, rsp)
+        assert hc.arg(0u64) == 1u64 && hc.arg(3u64) == 4u64
+        assert hc.arg(4u64) == 0xAAAAu64 && hc.arg(10u64) == 0xCCCCu64
+        let ce = Win64Args.from_callee_entry(1u64, 2u64, 3u64, 4u64, rsp)
+        assert ce.arg(4u64) == 0xBBBBu64
+
+        let st = new()
+        assert !st.is_destroyed()
+        let p = guest_alloc(mut st, 64u64, true)
+        assert p != 0u64
+        assert try_free_alloc(mut st, p)
+        assert !try_free_alloc(mut st, p)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_by_id(mut st, 0u32, Win64Args {}).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_by_name(mut st, "NtGdiInit", Win64Args {}).is_none()
+        t_free_heap(move h)
+    }
+}
+
+test "halftone, one-core transform, input spaces, and vis rgn" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        assert t_call(mut st, "NtIsOneCoreTransformMode", 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_call(mut st, "NtEnableOneCoreTransformMode", 0u64, 0u64, 0u64, 0u64) == 1u64
+        assert t_call(mut st, "NtIsOneCoreTransformMode", 0u64, 0u64, 0u64, 0u64) == 1u64
+
+        let pal = t_alloc(mut h, 256u64 * 4u64)
+        assert t_call(mut st, "NtGdiHT_Get8BPPFormatPalette", 0u64, 10000u64, 10000u64, 10000u64) == 256u64
+        assert t_call(mut st, "NtGdiHT_Get8BPPFormatPalette", pal, 10000u64, 10000u64, 10000u64) == 256u64
+        assert (rd_u32(pal) ?? 1u32) == 0u32
+        assert (rd_u32(pal + 255u64 * 4u64) ?? 0u32) == 0x00FF_FFFFu32
+
+        let st_mask = t_make_stack(mut h, [10000u64, 10000u64])
+        let mcnt = t_call_args(mut st, "NtGdiHT_Get8BPPMaskPalette", Win64Args.from_regs(0u64, 1u64, 0u64, 10000u64, st_mask))
+        assert mcnt == 256u64
+        assert t_call_args(mut st, "NtGdiHT_Get8BPPMaskPalette", Win64Args.from_regs(pal, 1u64, 0u64, 10000u64, st_mask)) == 256u64
+
+        provide { MockWin32uCHost(sc) } {
+            let g1 = t_call_h(mut st, "NtGdiDdQueryVisRgnUniqueness", 0u64, 0u64, 0u64, 0u64)
+            let g2 = t_call_h(mut st, "NtGdiDdQueryVisRgnUniqueness", 0u64, 0u64, 0u64, 0u64)
+            assert g1 == g2
+            let _ = wr_u32(sc + 0x18u64, 2u32)
+            let g3 = t_call_h(mut st, "NtGdiDdQueryVisRgnUniqueness", 0u64, 0u64, 0u64, 0u64)
+            assert g3 != g2
+
+            // Configure 1 input space with 1 display region.
+            let sp = t_alloc(mut h, INPUT_SPACE_SIZE)
+            assert wr_u64(sp, 0x7777u64)
+            assert wr_u32(sp + 8u64, 0u32)
+            let reg = t_alloc(mut h, INPUT_SPACE_REGION_SIZE)
+            assert wr_rect(reg, Rect.new(0i32, 0i32, 1920i32, 1080i32))
+            assert wr_u32(reg + 0x10u64, REGION_FLAG_DISPLAY | REGION_FLAG_PRIMARY)
+            assert wr_u16(reg + 0x14u64, 96u16)
+            assert wr_u32(reg + 0xA4u64, 1u32)
+            assert wr_rect(reg + 0xA8u64, Rect.new(0i32, 0i32, 1920i32, 1080i32))
+            assert wr_rect(reg + 0xB8u64, Rect.new(0i32, 0i32, 1920i32, 1080i32))
+            assert t_call_h(mut st, "NtConfigureInputSpace", sp, reg, 1u64, 0u64) == 1u64
+            let out_reg = t_alloc(mut h, INPUT_SPACE_REGION_SIZE)
+            let pt_packed = 500u64 | (500u64 << 32u64)
+            assert t_call_h(mut st, "NtInputSpaceRegionFromPoint", 0x7777u64, pt_packed, out_reg, 0u64) == 1u64
+            assert (rd_i32(out_reg + 8u64) ?? 0i32) == 1920i32
+            assert t_call_h(mut st, "NtSetCursorInputSpace", 0x7777u64, 0u64, 0u64, 0u64) == 1u64
+            let out_id = t_alloc(mut h, 8u64)
+            assert t_call_h(mut st, "NtUserGetPointerDeviceInputSpace", 0x8002u64, out_id, 0u64, 0u64) == 1u64
+            assert (rd_u64(out_id) ?? 0u64) == 0x7777u64
+            let sid_va = t_alloc(mut h, 8u64)
+            assert wr_u64(sid_va, 0x7777u64)
+            assert t_call_h(mut st, "NtSetPointerDeviceInputSpace", 0x8001u64, sid_va, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtUserGetPointerDeviceInputSpace", 0x8001u64, out_id, 0u64, 0u64) == 1u64
+            assert (rd_u64(out_id) ?? 0u64) == 0x7777u64
+
+            let _ = wr_u32(sc + 0xE4u64, 1u32)
+            let _ = wr_u32(sc + 0xE0u64, 1u32)
+            let map_out = t_alloc(mut h, 16u64)
+            assert t_call_h(mut st, "NtUserGetUniformSpaceMapping", 0xA001u64, map_out, 0u64, 0u64) == 1u64
+            assert (rd_i32(map_out + 8u64) ?? 0i32) == 1920i32
+            assert (rd_i32(map_out + 12u64) ?? 0i32) == 1080i32
+        }
+
+        st.destroy()
+        t_free_heap(move h)
+    }
+}
+
+test "keyed mutex create, open, acquire, release, timeout, private data, and abandon" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        provide { MockWin32uCHost(sc) } {
+            let pkt = t_alloc(mut h, 64u64)
+            assert wr_u64(pkt, 1u64)
+            assert t_call_h(mut st, "NtGdiDdDDICreateKeyedMutex", pkt, 0u64, 0u64, 0u64) == 0u64
+            let shared = rd_u32(pkt + 8u64) ?? 0u32
+            let local1 = rd_u32(pkt + 12u64) ?? 0u32
+            assert shared != 0u32 && local1 != 0u32
+
+            let opkt = t_alloc(mut h, 16u64)
+            assert wr_u32(opkt, shared)
+            assert t_call_h(mut st, "NtGdiDdDDIOpenKeyedMutex", opkt, 0u64, 0u64, 0u64) == 0u64
+            let local2 = rd_u32(opkt + 4u64) ?? 0u32
+            assert local2 != 0u32 && local2 != local1
+
+            // Acquire wrong key -> STATUS_TIMEOUT, fence zeroed.
+            let apkt = t_alloc(mut h, 64u64)
+            assert wr_u32(apkt, local1)
+            assert wr_u64(apkt + 8u64, 99u64)
+            assert wr_u64(apkt + 24u64, 0xDEADu64)
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex", apkt, 0u64, 0u64, 0u64) == ret_status(STATUS_TIMEOUT)
+            assert (rd_u64(apkt + 24u64) ?? 1u64) == 0u64
+
+            // Acquire key 1 -> SUCCESS; release to key 2 with fence 42.
+            assert wr_u64(apkt + 8u64, 1u64)
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex", apkt, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex", apkt, 0u64, 0u64, 0u64) == ret_status(STATUS_TIMEOUT)
+            let rpkt = t_alloc(mut h, 64u64)
+            assert wr_u32(rpkt, local1)
+            assert wr_u64(rpkt + 8u64, 2u64)
+            assert wr_u64(rpkt + 16u64, 42u64)
+            assert t_call_h(mut st, "NtGdiDdDDIReleaseKeyedMutex", rpkt, 0u64, 0u64, 0u64) == 0u64
+
+            // Acquire via local2 with key 2 -> sees fence 42.
+            assert wr_u32(apkt, local2)
+            assert wr_u64(apkt + 8u64, 2u64)
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex", apkt, 0u64, 0u64, 0u64) == 0u64
+            assert (rd_u64(apkt + 24u64) ?? 0u64) == 42u64
+
+            // Thread exit abandons owned mutex and clears UMPD.
+            assert t_call_h(mut st, "NtGdiSetPUMPDOBJ", 0x5555u64, 1u64, 0u64, 0u64) == 1u64
+            on_thread_exit(mut st, 100u32, 1000u64)
+            let prev_umpd = t_alloc(mut h, 8u64)
+            let wow = t_alloc(mut h, 4u64)
+            assert t_call_h(mut st, "NtGdiSetPUMPDOBJ", 0u64, 0u64, prev_umpd, wow) == 1u64
+            assert (rd_u64(prev_umpd) ?? 1u64) == 0u64
+            assert (rd_u32(wow) ?? 1u32) == 0u32
+            assert wr_u32(apkt, local1)
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex", apkt, 0u64, 0u64, 0u64) == ret_status(STATUS_ABANDONED)
+
+            let dpkt = t_alloc(mut h, 8u64)
+            assert wr_u32(dpkt, local1)
+            assert t_call_h(mut st, "NtGdiDdDDIDestroyKeyedMutex", dpkt, 0u64, 0u64, 0u64) == 0u64
+            assert wr_u32(dpkt, local2)
+            assert t_call_h(mut st, "NtGdiDdDDIDestroyKeyedMutex", dpkt, 0u64, 0u64, 0u64) == 0u64
+
+            // KeyedMutex2 with 4-byte private data.
+            let pdata = t_alloc(mut h, 8u64)
+            let pdata_out = t_alloc(mut h, 8u64)
+            assert wr_u32(pdata, 0x1357_9BDFu32)
+            let c2 = t_alloc(mut h, 40u64)
+            assert wr_u64(c2, 5u64)
+            assert wr_u64(c2 + 16u64, pdata)
+            assert wr_u32(c2 + 24u64, 4u32)
+            assert t_call_h(mut st, "NtGdiDdDDICreateKeyedMutex2", c2, 0u64, 0u64, 0u64) == 0u64
+            let sh2 = rd_u32(c2 + 8u64) ?? 0u32
+            let l2 = rd_u32(c2 + 12u64) ?? 0u32
+            let o2 = t_alloc(mut h, 32u64)
+            assert wr_u32(o2, sh2)
+            assert wr_u32(o2 + 16u64, 0u32)
+            assert t_call_h(mut st, "NtGdiDdDDIOpenKeyedMutex2", o2, 0u64, 0u64, 0u64) == 0u64
+            let l2b = rd_u32(o2 + 4u64) ?? 0u32
+            let a2 = t_alloc(mut h, 48u64)
+            assert wr_u32(a2, l2b)
+            assert wr_u64(a2 + 8u64, 5u64)
+            assert wr_u64(a2 + 32u64, pdata_out)
+            assert wr_u32(a2 + 40u64, 4u32)
+            assert t_call_h(mut st, "NtGdiDdDDIAcquireKeyedMutex2", a2, 0u64, 0u64, 0u64) == 0u64
+            assert (rd_u32(pdata_out) ?? 0u32) == 0x1357_9BDFu32
+            let r2 = t_alloc(mut h, 48u64)
+            assert wr_u32(pdata, 0x2468_ACE0u32)
+            assert wr_u32(r2, l2b)
+            assert wr_u64(r2 + 8u64, 6u64)
+            assert wr_u64(r2 + 16u64, 99u64)
+            assert wr_u64(r2 + 24u64, pdata)
+            assert wr_u32(r2 + 32u64, 4u32)
+            assert t_call_h(mut st, "NtGdiDdDDIReleaseKeyedMutex2", r2, 0u64, 0u64, 0u64) == 0u64
+            assert wr_u32(dpkt, l2)
+            assert t_call_h(mut st, "NtGdiDdDDIDestroyKeyedMutex", dpkt, 0u64, 0u64, 0u64) == 0u64
+            assert wr_u32(dpkt, l2b)
+            assert t_call_h(mut st, "NtGdiDdDDIDestroyKeyedMutex", dpkt, 0u64, 0u64, 0u64) == 0u64
+
+            // NT share helper round-trip.
+            let .Ok(nt_sh) = km_nt_share_create(mut st) else {
+                assert false
+                return
+            }
+            let .Ok(lk) = km_local_key_open(mut st, nt_sh) else {
+                assert false
+                return
+            }
+            km_local_key_drop(mut st, mut lk)
+            km_nt_share_drop(mut st, nt_sh)
+        }
+
+        st.destroy()
+        t_free_heap(move h)
+    }
+}
+
+test "ddi brushobj, xlateobj, gradient fill, plgblt, textout, pathobj, strobj, glyphset" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        // BRUSHOBJ
+        let bo = t_alloc(mut h, 24u64)
+        assert wr_u32(bo, 0x00112233u32)
+        assert t_call(mut st, "NtGdiBRUSHOBJ_ulGetBrushColor", bo, 0u64, 0u64, 0u64) == 0x00112233u64
+        let rb = t_call(mut st, "NtGdiBRUSHOBJ_pvAllocRbrush", bo, 32u64, 0u64, 0u64)
+        assert rb != 0u64
+        assert t_call(mut st, "NtGdiBRUSHOBJ_pvGetRbrush", bo, 0u64, 0u64, 0u64) == rb
+        let bo_copy = t_alloc(mut h, 24u64)
+        assert wr_u64(bo_copy + 8u64, rb)
+        assert t_call(mut st, "NtGdiBRUSHOBJ_DeleteRbrush", 0u64, bo_copy, 0u64, 0u64) == 1u64
+        assert (rd_u64(bo_copy + 8u64) ?? 1u64) == 0u64
+        assert t_call(mut st, "NtGdiBRUSHOBJ_DeleteRbrush", bo, 0u64, 0u64, 0u64) == 0u64
+
+        // XLATEOBJ bitfields & indexed
+        let xlo = t_alloc(mut h, 24u64)
+        let xtbl = t_alloc(mut h, 16u64)
+        assert wr_u32(xtbl, 0x0000_00FFu32)
+        assert wr_u32(xtbl + 4u64, 0x0000_FF00u32)
+        assert wr_u32(xlo + 4u64, XO_TABLE)
+        assert wr_u16(xlo + 8u64, PAL_INDEXED)
+        assert wr_u16(xlo + 10u64, PAL_BGR)
+        assert wr_u32(xlo + 12u64, 2u32)
+        assert wr_u64(xlo + 16u64, xtbl)
+        assert t_call(mut st, "NtGdiXLATEOBJ_cGetPalette", xlo, XO_SRCPALETTE.to_u64(), 0u64, 0u64) == 2u64
+        let pout = t_alloc(mut h, 16u64)
+        assert t_call(mut st, "NtGdiXLATEOBJ_cGetPalette", xlo, XO_SRCPALETTE.to_u64(), 2u64, pout) == 2u64
+        assert (rd_u32(pout + 4u64) ?? 0u32) == 0x0000_FF00u32
+        assert t_call(mut st, "NtGdiXLATEOBJ_cGetPalette", xlo, XO_DESTBITFIELDS.to_u64(), 3u64, pout) == 3u64
+        assert (rd_u32(pout) ?? 0u32) == 0x00FF_0000u32
+
+        // EngGradientFill H-rect + triangle
+        let (so, bits) = t_make_surf(mut h, 4i32, 4i32, 6u32, 16i32, 1u32)
+        let verts = t_alloc(mut h, 48u64)
+        assert wr_i32(verts, 0i32)
+        assert wr_i32(verts + 4u64, 0i32)
+        assert wr_u16(verts + 8u64, 0u16)
+        assert wr_i32(verts + 16u64, 4i32)
+        assert wr_i32(verts + 20u64, 4i32)
+        assert wr_u16(verts + 24u64, 0xFF00u16)
+        assert wr_i32(verts + 32u64, 0i32)
+        assert wr_i32(verts + 36u64, 4i32)
+        assert wr_u16(verts + 42u64, 0xFF00u16)
+        let mesh = t_alloc(mut h, 16u64)
+        assert wr_u32(mesh, 0u32)
+        assert wr_u32(mesh + 4u64, 1u32)
+        let ext = t_alloc(mut h, 16u64)
+        assert wr_rect(ext, Rect.new(0i32, 0i32, 4i32, 4i32))
+        let gs = t_make_stack(mut h, [2u64, mesh, 1u64, ext, 0u64, GRADIENT_FILL_RECT_H.to_u64()])
+        assert t_call_args(mut st, "NtGdiEngGradientFill", Win64Args.from_regs(so, 0u64, 0u64, verts, gs)) == 1u64
+        assert (rd_u32(bits) ?? 1u32) == 0u32
+        assert (rd_u32(bits + 8u64) ?? 0u32) == 0x007F_0000u32
+        assert (rd_u32(so + 68u64) ?? 0u32) == 2u32
+
+        let tmesh = t_alloc(mut h, 16u64)
+        assert wr_u32(tmesh, 0u32)
+        assert wr_u32(tmesh + 4u64, 1u32)
+        assert wr_u32(tmesh + 8u64, 2u32)
+        let gts = t_make_stack(mut h, [3u64, tmesh, 1u64, ext, 0u64, GRADIENT_FILL_TRIANGLE.to_u64()])
+        assert t_call_args(mut st, "NtGdiEngGradientFill", Win64Args.from_regs(so, 0u64, 0u64, verts, gts)) == 1u64
+
+        // EngPlgBlt (11 args): 2x2 32-bpp direct copy with 1-bpp mask.
+        let (src_so, src_bits) = t_make_surf(mut h, 2i32, 2i32, 6u32, 8i32, 1u32)
+        assert wr_u32(src_bits, 0x00AA_BBCCu32)
+        assert wr_u32(src_bits + 4u64, 0x0011_2233u32)
+        let (msk_so, msk_bits) = t_make_surf(mut h, 2i32, 2i32, 1u32, 4i32, 1u32)
+        assert wr_u8(msk_bits, 0x80u8)
+        let (dst_so, dst_bits) = t_make_surf(mut h, 4i32, 4i32, 6u32, 16i32, 5u32)
+        let pptfx = t_alloc(mut h, 24u64)
+        assert wr_i32(pptfx, 0i32)
+        assert wr_i32(pptfx + 4u64, 0i32)
+        assert wr_i32(pptfx + 8u64, 32i32)
+        assert wr_i32(pptfx + 12u64, 0i32)
+        assert wr_i32(pptfx + 16u64, 0i32)
+        assert wr_i32(pptfx + 20u64, 32i32)
+        let srect = t_alloc(mut h, 16u64)
+        assert wr_rect(srect, Rect.new(0i32, 0i32, 2i32, 2i32))
+        let mpt = t_alloc(mut h, 8u64)
+        let ps = t_make_stack(mut h, [0u64, 0u64, 0u64, pptfx, srect, mpt, 1u64])
+        assert t_call_args(mut st, "NtGdiEngPlgBlt", Win64Args.from_regs(dst_so, src_so, msk_so, 0u64, ps)) == 1u64
+        assert (rd_u32(dst_bits) ?? 0u32) == 0x00AA_BBCCu32
+        assert (rd_u32(dst_bits + 4u64) ?? 1u32) == 0u32
+        assert (rd_u32(dst_so + 68u64) ?? 0u32) == 6u32
+
+        // EngTextOut (10 args): 1-bpp glyph + opaque rect.
+        let stro = t_alloc(mut h, 48u64)
+        let ws = t_alloc(mut h, 8u64)
+        let _ = t_write_wstr(ws, "AB")
+        assert wr_u32(stro, 2u32)
+        assert wr_u32(stro + 8u64, 8u32)
+        assert wr_rect(stro + 12u64, Rect.new(10i32, 20i32, 26i32, 30i32))
+        assert wr_u64(stro + 40u64, ws)
+        let cnt_out = t_alloc(mut h, 4u64)
+        let gp_ptr_out = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "NtGdiSTROBJ_vEnumStart", stro, 0u64, 0u64, 0u64) == 0u64
+        // bEnum without pgp -> DDI_ERROR (-1).
+        assert t_call(mut st, "NtGdiSTROBJ_bEnum", stro, cnt_out, gp_ptr_out, 0u64) == ret_i32(DDI_ERROR_I32)
+        assert t_call(mut st, "NtGdiSTROBJ_bEnumPositionsOnly", stro, cnt_out, gp_ptr_out, 0u64) == 0u64
+        assert (rd_u32(cnt_out) ?? 0u32) == 2u32
+        let gp_arr = rd_u64(gp_ptr_out) ?? 0u64
+        assert gp_arr != 0u64 && (rd_u32(gp_arr) ?? 0u32) == 65u32 && (rd_i32(gp_arr + 24u64 + 16u64) ?? 0i32) == 18i32
+        let adv = t_alloc(mut h, 32u64)
+        assert t_call(mut st, "NtGdiSTROBJ_bGetAdvanceWidths", stro, 0u64, 2u64, adv) == 1u64
+        assert (rd_u64(adv) ?? 0u64) == (8u64 * 268435456u64)
+
+        let (tso, tbits) = t_make_surf(mut h, 4i32, 4i32, 6u32, 16i32, 1u32)
+        let stro0 = t_alloc(mut h, 48u64)
+        let bo_op = t_alloc(mut h, 24u64)
+        assert wr_u32(bo_op, 0x0055_6677u32)
+        let orect = t_alloc(mut h, 16u64)
+        assert wr_rect(orect, Rect.new(0i32, 0i32, 2i32, 2i32))
+        let ts = t_make_stack(mut h, [0u64, orect, bo_op, bo_op, 0u64, 0x0D0Du64])
+        assert t_call_args(mut st, "NtGdiEngTextOut", Win64Args.from_regs(tso, stro0, 0u64, 0u64, ts)) == 1u64
+        assert (rd_u32(tbits) ?? 0u32) == 0x0055_6677u32
+
+        provide { MockWin32uCHost(sc) } {
+            assert t_call_h(mut st, "NtGdiSTROBJ_dwGetCodePage", stro, 0u64, 0u64, 0u64) == 1252u64
+            let gs1 = t_call_h(mut st, "NtGdiEngComputeGlyphSet", 0u64, 65u64, 3u64, 0u64)
+            let gs2 = t_call_h(mut st, "NtGdiEngComputeGlyphSet", 1252u64, 65u64, 3u64, 0u64)
+            assert gs1 != 0u64 && gs1 == gs2
+            assert (rd_u32(gs1 + 8u64) ?? 0u32) == 3u32
+            assert (rd_u32(gs1 + 12u64) ?? 0u32) == 1u32
+
+            // PATHOBJ clip lines
+            let ppo = t_alloc(mut h, 8u64)
+            assert wr_u32(ppo, PO_ENUM_AS_INTEGERS)
+            let pts = t_alloc(mut h, 16u64)
+            assert wr_i32(pts, -10i32)
+            assert wr_i32(pts + 4u64, 2i32)
+            assert wr_i32(pts + 8u64, 30i32)
+            assert wr_i32(pts + 12u64, 2i32)
+            assert wr_u64(sc + 0x78u64, pts)
+            assert t_call_h(mut st, "NtGdiPATHOBJ_vEnumStartClipLines", ppo, 0u64, dst_so, 0u64) == 0u64
+            let pcl = t_alloc(mut h, 32u64)
+            assert t_call_h(mut st, "NtGdiPATHOBJ_bEnumClipLines", ppo, 32u64, pcl, 0u64) == 0u64
+            assert (rd_u32(pcl + 20u64) ?? 0u32) == 1u32
+            assert (rd_i32(pcl + 24u64) ?? 0i32) == 10i32
+            assert (rd_i32(pcl + 28u64) ?? 0i32) == 14i32
+        }
+
+        st.destroy()
+        t_free_heap(move h)
+    }
+}

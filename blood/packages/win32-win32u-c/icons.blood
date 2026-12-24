@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/icons.rs and Wine 12.0-rc2
+// include/ntuser.h, dlls/win32u/cursoricon.c and dlls/user32/cursoricon.c.
+// Copyright 1995 Alexandre Julliard, 1996 Martin Von Loewis, 1997 Alex Korobka,
+// 1998 Turchanov Sergey, 2007 Henri Verbeet, 2009 Vincent Povirk for CodeWeavers,
+// 2016 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win32u cursor/icon staging, shared-resource cache, and animation sequence
+/// store (`icons.rs`, 2 exports plus cross-module `icons_*` hooks).
+namespace win32_win32u_c
+
+priv const ICON_LR_SHARED: u32 = 0x8000u32
+priv const ICON_FRAME_SIZE: u64 = 40u64
+priv const ICON_DESC_SIZE: u64 = 48u64
+priv const ICON_MAX_PIXELS: u64 = 4096u64 * 4096u64
+
+/// Return `true` iff any cursor/icon slot is currently reserved or installed.
+pub fn icons_has_entries(state: Win32uCState) -> bool {
+    state.icon_entries.len() > 0u64
+}
+
+/// Reserve a fresh cursor/icon slot via `Win32uCHost.cursor_reserve_image`.
+pub fn icons_reserve(mut state: Win32uCState, is_icon: bool) -> u64 needs { Win32uCHost } {
+    let handle = Win32uCHost.cursor_reserve_image()
+    if handle != 0u64 {
+        state.icon_entries.insert(handle, .Empty(is_icon))
+    }
+    handle
+}
+
+/// Release a non-shared cursor/icon handle owned by `win32u::icons`.
+pub fn icons_release_cursor(
+    mut state: Win32uCState,
+    handle: u64,
+) -> bool needs { Win32uCHost } {
+    let is_shared: bool = match state.icon_entries.get_view(handle) {
+        .Some(.Ready(img)) => img.shared
+        _ => false
+    }
+    if is_shared { return true }
+    let .Some(entry) = state.icon_entries.remove(handle) else { return false }
+    if entry is .Ready(img) {
+        Win32uCHost.cursor_forget_image(handle)
+        for i in 0u64..img.children.len() {
+            Win32uCHost.cursor_forget_image(img.children[i])
+        }
+        for i in 0u64..img.bitmaps.len() {
+            let _ = Win32uCHost.gdi_delete_object(img.bitmaps[i])
+        }
+    }
+    true
+}
+
+/// Resolve an animation `step` to its frame handle (`.None` for unpopulated slots).
+pub fn icons_icon_step(state: Win32uCState, handle: u64, step: u32) -> Option<u64> {
+    match state.icon_entries.get_view(handle) {
+        .Some(.Empty(_)) => .None
+        .Some(.Ready(img)) => {
+            if img.steps.is_empty() {
+                .Some(handle)
+            } else {
+                let idx = step.to_u64()
+                if idx < img.steps.len() {
+                    let (frame, _) = img.steps[idx]
+                    .Some(frame)
+                } else {
+                    .None
+                }
+            }
+        }
+        .None => .Some(handle)
+    }
+}
+
+/// Query `(frame_handle, rate, total_steps)` for an animated cursor step.
+/// `.None` lets USER32 use its normal static-image path.
+pub fn icons_animated_frame(
+    state: Win32uCState,
+    handle: u64,
+    step: u32,
+) -> Option<(u64, u32, u32)> {
+    match state.icon_entries.get_view(handle) {
+        .Some(.Ready(img)) => {
+            if img.steps.is_empty() { return .None }
+            let idx = step.to_u64()
+            if idx >= img.steps.len() { return .Some((0u64, 0u32, 0u32)) }
+            let (frame, rate) = img.steps[idx]
+            if img.frames == 1u32 {
+                .Some((handle, 0u32, 1u32))
+            } else if img.steps.len() == 1u64 {
+                .Some((frame, img.delay, 0xFFFF_FFFFu32))
+            } else {
+                .Some((frame, rate, img.steps.len().to_u32()))
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Return `true` iff `handle` was installed as an individual animation frame.
+pub fn icons_is_animation_frame(state: Win32uCState, handle: u64) -> bool {
+    match state.icon_entries.get_view(handle) {
+        .Some(.Ready(img)) => img.animation_frame
+        _ => false
+    }
+}
+
+priv fn icons_read_res_id(
+    value_va: u64,
+) -> Result<IconResId, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if value_va == 0u64 {
+        return .Ok(IconResId { is_int: true, int_id: 0u16, name: "" })
+    }
+    if !valid_guest(value_va, 16u64, false) {
+        return .Err(ERR_NOACCESS)
+    }
+    let .Some(hdr) = rd_bytes(value_va, 16u64) else { return .Err(ERR_NOACCESS) }
+    let len = le_u16(hdr.view_of(), 0u64)
+    let max_len = le_u16(hdr.view_of(), 2u64)
+    let buf_va = le_u64(hdr.view_of(), 8u64)
+    if len == 0u16 {
+        return .Ok(IconResId { is_int: true, int_id: (buf_va & 0xFFFFu64).to_u16(), name: "" })
+    }
+    if (len % 2u16) != 0u16 || len > max_len {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(buf_va, len.to_u64(), false) {
+        return .Err(ERR_NOACCESS)
+    }
+    let .Some(raw) = rd_bytes(buf_va, len.to_u64()) else { return .Err(ERR_NOACCESS) }
+    let .Ok(s) = try win32_rt_base.utf16le_to_utf8(raw.view_of()) else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    .Ok(IconResId { is_int: false, int_id: 0u16, name: move s })
+}
+
+priv fn fn_nt_user_find_existing_cursor_icon(
+    state: Win32uCState,
+    module_va: u64,
+    _res_name_va: u64,
+    descriptor: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let mod_name: str = match icons_read_res_id(module_va) {
+        .Ok(r) if !r.is_int => move r.name
+        .Ok(_) => return 0u64
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let key = SharedIconKey { module: move mod_name, descriptor }
+    state.icon_shared.lookup(key) ?? 0u64
+}
+
+priv fn icons_discard_all(prepared: [u64]) needs { Win32uCHost } {
+    for i in 0u64..prepared.len() {
+        Win32uCHost.cursor_discard_prepared(prepared[i])
+    }
+}
+
+priv fn icons_push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    if v == 0u64 { return }
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+/// Install a `CURSORDESCRIPTION` onto a reserved `win32u` icon/cursor handle
+/// (shared by `NtUserSetCursorIconData` and `menu73::NtUserSetCursorIconDataEx`).
+pub fn icons_install(
+    mut state: Win32uCState,
+    handle: u64,
+    module_va: u64,
+    name_va: u64,
+    desc_va: u64,
+    icon_override: Option<bool>,
+    animation_frame: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let base_is_icon: bool = match state.icon_entries.get_view(handle) {
+        .Some(.Empty(b)) => b
+        _ => return .Err(ERR_INVALID_CURSOR_HANDLE)
+    }
+    let is_icon = icon_override ?? base_is_icon
+    if !valid_guest(desc_va, ICON_DESC_SIZE, false) {
+        return .Err(ERR_NOACCESS)
+    }
+    let .Some(db) = rd_bytes(desc_va, ICON_DESC_SIZE) else { return .Err(ERR_NOACCESS) }
+    let flags = le_u32(db.view_of(), 0u64)
+    let steps = le_u32(db.view_of(), 4u64).to_u64()
+    let raw_frames = le_u32(db.view_of(), 8u64).to_u64()
+    let delay = le_u32(db.view_of(), 12u64)
+    let data_va = le_u64(db.view_of(), 16u64)
+    let seq_va = le_u64(db.view_of(), 24u64)
+    let rates_va = le_u64(db.view_of(), 32u64)
+    let resource = le_u64(db.view_of(), 40u64)
+
+    let frames = if steps == 0u64 { 1u64 } else { raw_frames }
+    if frames == 0u64 || frames > 4096u64 || steps > 65536u64 || (seq_va == 0u64 && steps > frames) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(data_va, frames * ICON_FRAME_SIZE, false) {
+        return .Err(ERR_NOACCESS)
+    }
+    if steps != 0u64 {
+        if seq_va != 0u64 && !valid_guest(seq_va, steps * 4u64, false) {
+            return .Err(ERR_NOACCESS)
+        }
+        if rates_va != 0u64 && !valid_guest(rates_va, steps * 4u64, false) {
+            return .Err(ERR_NOACCESS)
+        }
+    }
+    let origin: Option<IconOrigin> = match icons_read_res_id(module_va) {
+        .Err(e) => return .Err(e)
+        .Ok(mr) => {
+            if !mr.is_int {
+                match icons_read_res_id(name_va) {
+                    .Err(e) => return .Err(e)
+                    .Ok(nr) => .Some(IconOrigin { module: move mr.name, resource: move nr })
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let shared = (flags & ICON_LR_SHARED) != 0u32
+    let bitmaps = Vec.new<u64>()
+    let prepared = Vec.with_capacity<u64>(frames)
+    let pixels: u64 = 0u64
+    for i in 0u64..frames {
+        let .Some(fb) = rd_bytes(data_va + i * ICON_FRAME_SIZE, ICON_FRAME_SIZE) else {
+            icons_discard_all(prepared.view_of())
+            return .Err(ERR_NOACCESS)
+        }
+        let w = le_u32(fb.view_of(), 0u64)
+        let h = le_u32(fb.view_of(), 4u64)
+        let color = le_u64(fb.view_of(), 8u64)
+        let alpha = le_u64(fb.view_of(), 16u64)
+        let mask = le_u64(fb.view_of(), 24u64)
+        let hx = le_u32(fb.view_of(), 32u64)
+        let hy = le_u32(fb.view_of(), 36u64)
+        let area = w.to_u64() * h.to_u64()
+        if area == 0u64 || area > (ICON_MAX_PIXELS - pixels) {
+            icons_discard_all(prepared.view_of())
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        pixels += area
+        let info = IconInfo { f_icon: ret_bool(is_icon), x_hotspot: hx, y_hotspot: hy, hbm_mask: mask, hbm_color: color }
+        let .Some(pid) = Win32uCHost.cursor_prepare_image(info, w, h, alpha) else {
+            icons_discard_all(prepared.view_of())
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+        prepared.push(pid)
+        icons_push_unique_u64(mut bitmaps, mask)
+        icons_push_unique_u64(mut bitmaps, color)
+        icons_push_unique_u64(mut bitmaps, alpha)
+    }
+
+    let children = Vec.new<u64>()
+    let step_list = Vec.with_capacity<(u64, u32)>(steps)
+    let first: u64 = 0u64
+    if steps > 0u64 {
+        for _ in 0u64..frames {
+            children.push(Win32uCHost.cursor_reserve_image())
+        }
+        let delays_set = Vec.with_capacity<bool>(frames)
+        let delays_val = Vec.with_capacity<u32>(frames)
+        for _ in 0u64..frames {
+            delays_set.push(false)
+            delays_val.push(0u32)
+        }
+        for s in 0u64..steps {
+            let idx = if seq_va == 0u64 {
+                s
+            } else {
+                let .Some(v) = rd_u32(seq_va + s * 4u64) else {
+                    icons_discard_all(prepared.view_of())
+                    return .Err(ERR_NOACCESS)
+                }
+                v.to_u64()
+            }
+            if idx >= frames {
+                icons_discard_all(prepared.view_of())
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            if s == 0u64 { first = idx }
+            let rate: u32 = if delays_set[idx] {
+                delays_val[idx]
+            } else {
+                let r = if rates_va == 0u64 {
+                    delay
+                } else {
+                    let .Some(rv) = rd_u32(rates_va + s * 4u64) else {
+                        icons_discard_all(prepared.view_of())
+                        return .Err(ERR_NOACCESS)
+                    }
+                    rv
+                }
+                delays_set[idx] = true
+                delays_val[idx] = r
+                r
+            }
+            step_list.push((children[idx], rate))
+        }
+    }
+
+    if shared {
+        if origin is .Some(o) {
+            state.icon_shared.insert(SharedIconKey { module: o.module.clone(), descriptor: resource }, handle)
+        }
+    }
+    if steps == 0u64 {
+        Win32uCHost.cursor_install_image_at(handle, prepared[0u64], shared, origin)
+    } else {
+        let primary = Win32uCHost.cursor_clone_prepared(prepared[first])
+        for i in 0u64..frames {
+            Win32uCHost.cursor_install_image_at(children[i], prepared[i], true, .None)
+        }
+        Win32uCHost.cursor_install_image_at(handle, primary, shared, origin)
+    }
+    state.icon_entries.insert(handle, .Ready(IconImage {
+        shared
+        animation_frame
+        bitmaps: move bitmaps
+        children: move children
+        steps: move step_list
+        frames: frames.to_u32()
+        delay
+    }))
+    .Ok(())
+}
+
+priv fn fn_nt_user_set_cursor_icon_data(
+    mut state: Win32uCState,
+    handle: u64,
+    module_va: u64,
+    name_va: u64,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let last = get_last_error()
+    match icons_install(mut state, handle, module_va, name_va, desc_va, .None, false) {
+        .Ok(()) => {
+            set_last_error(last)
+            WIN_TRUE
+        }
+        .Err(code) => fail_bool(code)
+    }
+}
+
+priv fn icons_check_out_us(
+    va: u64,
+    text_units: u64,
+) -> Option<(u16, u64)> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if va == 0u64 { return .Some((0u16, 0u64)) }
+    if !valid_guest(va, 16u64, false) || !valid_guest(va, 16u64, true) { return .None }
+    let .Some(hdr) = rd_bytes(va, 16u64) else { return .None }
+    let max_len = le_u16(hdr.view_of(), 2u64)
+    let buf_va = le_u64(hdr.view_of(), 8u64)
+    let cap = (max_len / 2u16).to_u64()
+    let units = min_u64(text_units, cap)
+    if units > 0u64 && !valid_guest(buf_va, units * 2u64, true) { return .None }
+    .Some((max_len, buf_va))
+}
+
+priv fn icons_write_us_units(
+    va: u64,
+    max_len: u16,
+    buf_va: u64,
+    units: [u16],
+) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let take = min_u64(units.len(), (max_len / 2u16).to_u64())
+    for i in 0u64..take {
+        let _ = wr_u16(buf_va + i * 2u64, units[i])
+    }
+    // NtUserGetIconInfo writes a character count (not byte count) to Length, without NUL.
+    let _ = wr_u16(va, take.to_u16())
+}
+
+/// Shared helper for `win32u!NtUserGetIconInfo` (owned by slice `0x50`).
+pub fn icons_info(
+    handle: u64,
+    output_va: u64,
+    module_va: u64,
+    resource_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let origin = Win32uCHost.cursor_image_origin(handle)
+    let mod_units: Vec<u16> = match origin {
+        .Some(o) => win32_rt_base.utf8_to_utf16_units(o.module)
+        .None => []
+    }
+    let has_res_str: bool = match origin {
+        .Some(o) => !o.resource.is_int
+        .None => false
+    }
+    let res_units: Vec<u16> = match origin {
+        .Some(o) if !o.resource.is_int => win32_rt_base.utf8_to_utf16_units(o.resource.name)
+        _ => []
+    }
+    let res_num: u16 = match origin {
+        .Some(o) if o.resource.is_int => o.resource.int_id
+        _ => 0u16
+    }
+    let .Some((m_max, m_buf)) = icons_check_out_us(module_va, mod_units.len()) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some((r_max, r_buf)) = icons_check_out_us(resource_va, res_units.len()) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if Win32uCHost.cursor_get_icon_info(handle, output_va) == WIN_FALSE {
+        return WIN_FALSE
+    }
+    icons_write_us_units(module_va, m_max, m_buf, mod_units.view_of())
+    if has_res_str {
+        icons_write_us_units(resource_va, r_max, r_buf, res_units.view_of())
+    } else if resource_va != 0u64 {
+        let _ = wr_u16(resource_va, 0u16)
+        let _ = wr_u64(resource_va + 8u64, res_num.to_u64())
+    }
+    WIN_TRUE
+}

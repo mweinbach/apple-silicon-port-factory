@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/ddi.rs (lines 1-940).
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Graphics engine DDI (`winddi.h`) `BRUSHOBJ`, `XLATEOBJ`,
+/// `NtGdiEngComputeGlyphSet`, and `NtGdiEngGradientFill` (`ntgdi/ddi.rs` part A,
+/// 7 exports).
+namespace win32_win32u_c
+
+priv const DDI_MAX_RBRUSH_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const DDI_MAX_GLYPHSETS: u64 = 1024u64
+
+priv const XO_TRIVIAL: u32 = 1u32
+priv const XO_TABLE: u32 = 2u32
+priv const XO_TO_MONO: u32 = 4u32
+priv const XO_HOST_ICM: u32 = 32u32
+priv const XO_KNOWN_MASK: u32 = XO_TRIVIAL | XO_TABLE | XO_TO_MONO | XO_HOST_ICM
+
+priv const XO_SRCPALETTE: u32 = 1u32
+priv const XO_DESTPALETTE: u32 = 2u32
+priv const XO_SRCBITFIELDS: u32 = 4u32
+priv const XO_DESTBITFIELDS: u32 = 5u32
+
+priv const PAL_INDEXED: u16 = 1u16
+priv const PAL_RGB: u16 = 4u16
+priv const PAL_BGR: u16 = 8u16
+
+priv const GRADIENT_FILL_RECT_H: u32 = 0u32
+priv const GRADIENT_FILL_RECT_V: u32 = 1u32
+priv const GRADIENT_FILL_TRIANGLE: u32 = 2u32
+
+priv const GS_UNICODE_HANDLES: u32 = 1u32
+
+priv const XLATEOBJ_SIZE: u64 = 24u64
+priv const TRIVERTEX_SIZE: u64 = 16u64
+priv const GRADIENT_RECT_SIZE: u64 = 8u64
+priv const GRADIENT_TRIANGLE_SIZE: u64 = 12u64
+priv const WCRUN_SIZE: u64 = 16u64
+priv const FD_GLYPHSET_HDR_SIZE: u64 = 16u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct XlateObj {
+    unique: u32 = 0u32
+    flags: u32 = 0u32
+    src_type: u16 = 0u16
+    dst_type: u16 = 0u16
+    count: u32 = 0u32
+    table: u64 = 0u64
+}
+
+priv struct XlateTable {
+    is_indexed: bool
+    entries: Vec<u32>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct TriVertex {
+    x: i32 = 0i32
+    y: i32 = 0i32
+    red: u16 = 0u16
+    green: u16 = 0u16
+    blue: u16 = 0u16
+    alpha: u16 = 0u16
+}
+
+priv fn read_xlateobj(va: u64) -> Option<XlateObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(va, 1u64, XLATEOBJ_SIZE, false) { return .None }
+    let b = rd_bytes(va, XLATEOBJ_SIZE)?
+    let bv = b.view_of()
+    .Some(XlateObj {
+        unique: le_u32(bv, 0u64)
+        flags: le_u32(bv, 4u64)
+        src_type: le_u16(bv, 8u64)
+        dst_type: le_u16(bv, 10u64)
+        count: le_u32(bv, 12u64)
+        table: le_u64(bv, 16u64)
+    })
+}
+
+priv fn load_xlate_table(
+    pxlo_va: u64,
+) -> Option<XlateTable> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if pxlo_va == 0u64 {
+        return .Some(XlateTable { is_indexed: false, entries: [] })
+    }
+    let obj = read_xlateobj(pxlo_va)?
+    if (obj.flags & (0xFFFF_FFFFu32 ^ XO_KNOWN_MASK)) != 0u32 { return .None }
+    if (obj.flags & XO_TRIVIAL) != 0u32 {
+        return .Some(XlateTable { is_indexed: false, entries: [] })
+    }
+    if (obj.flags & XO_TABLE) == 0u32 || obj.count == 0u32 || obj.count > 65536u32 {
+        return .None
+    }
+    let cnt = obj.count.to_u64()
+    if !valid_buf(obj.table, cnt, 4u64, false) { return .None }
+    let entries = Vec.with_capacity<u32>(cnt)
+    for i in 0u64..cnt {
+        let v = rd_u32(obj.table + i * 4u64)?
+        entries.push(v)
+    }
+    .Some(XlateTable { is_indexed: true, entries: move entries })
+}
+
+priv fn xlate_map(xt: XlateTable, val: u32) -> Option<u32> {
+    if !xt.is_indexed { return .Some(val) }
+    let idx = val.to_u64()
+    if idx >= xt.entries.len() { return .None }
+    .Some(xt.entries[idx])
+}
+
+priv fn surf_write_rgb(
+    s: SurfObj,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+) needs { port_guest_mem.GuestMemSys } {
+    let encoded: u32 = match s.format {
+        4u32 => {
+            let r5 = (r >> 3u8).to_u32()
+            let g5 = (g >> 3u8).to_u32()
+            let b5 = (b >> 3u8).to_u32()
+            (r5 << 10u32) | (g5 << 5u32) | b5
+        }
+        5u32 | 6u32 => b.to_u32() | (g.to_u32() << 8u32) | (r.to_u32() << 16u32)
+        _ => return
+    }
+    surf_write_pixel(s, x, y, encoded)
+}
+
+// ---------------------------------------------------------------------------
+// BRUSHOBJ
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_brushobj_pv_alloc_rbrush(
+    mut state: Win32uCState,
+    pbo_va: u64,
+    cj: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let len = cj.to_u64()
+    if cj == 0u32 || len > DDI_MAX_RBRUSH_BYTES || !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ptr = guest_alloc(mut state, len, true)
+    if ptr == 0u64 {
+        set_last_error(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if state.rbrushes.remove(pbo_va) is .Some(old_va) {
+        guest_free(mut state, old_va)
+    }
+    state.rbrushes.insert(pbo_va, ptr)
+    let _ = wr_u64(pbo_va + 8u64, ptr)
+    ptr
+}
+
+priv fn fn_nt_gdi_brushobj_pv_get_rbrush(
+    pbo_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, false) { return 0u64 }
+    rd_u64(pbo_va + 8u64) ?? 0u64
+}
+
+priv fn fn_nt_gdi_brushobj_ul_get_brush_color(
+    pbo_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, false) { return 0xFFFF_FFFFu32 }
+    rd_u32(pbo_va) ?? 0xFFFF_FFFFu32
+}
+
+priv fn brushobj_delete_one(
+    mut state: Win32uCState,
+    target: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if target == 0u64 { return false }
+    if state.rbrushes.remove(target) is .Some(old_va) {
+        guest_free(mut state, old_va)
+        if valid_buf(target, 1u64, BRUSHOBJ_SIZE, true) {
+            let _ = wr_u64(target + 8u64, 0u64)
+        }
+        return true
+    }
+    if !valid_buf(target, 1u64, BRUSHOBJ_SIZE, false) { return false }
+    let pv = rd_u64(target + 8u64) ?? 0u64
+    if pv == 0u64 { return false }
+    let found_key: u64 = 0u64
+    let found = false
+    let kv = state.rbrushes.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if state.rbrushes.lookup(k) is .Some(v) {
+            if v == pv {
+                found_key = k
+                found = true
+                break
+            }
+        }
+    }
+    if !found { return false }
+    let _ = state.rbrushes.remove(found_key)
+    guest_free(mut state, pv)
+    if valid_buf(target, 1u64, BRUSHOBJ_SIZE, true) {
+        let _ = wr_u64(target + 8u64, 0u64)
+    }
+    true
+}
+
+priv fn fn_nt_gdi_brushobj_delete_rbrush(
+    mut state: Win32uCState,
+    pbo_va: u64,
+    pbo_b_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if pbo_va == 0u64 && pbo_b_va == 0u64 { return WIN_FALSE }
+    let f1 = brushobj_delete_one(mut state, pbo_va)
+    let f2 = brushobj_delete_one(mut state, pbo_b_va)
+    ret_bool(f1 || f2)
+}
+
+// ---------------------------------------------------------------------------
+// XLATEOBJ
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_xlateobj_c_get_palette(
+    pxlo_va: u64,
+    i_pal: u32,
+    c_pal: u32,
+    p_pal_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(obj) = read_xlateobj(pxlo_va) else { return 0u32 }
+    if i_pal == XO_SRCPALETTE || i_pal == XO_DESTPALETTE {
+        let ty = if i_pal == XO_SRCPALETTE { obj.src_type } else { obj.dst_type }
+        if ty != PAL_INDEXED && ((obj.flags & XO_TABLE) == 0u32 || obj.count == 0u32 || obj.table == 0u64) {
+            return 0u32
+        }
+        if obj.count == 0u32 || obj.count > 65536u32 || obj.table == 0u64 {
+            return 0u32
+        }
+        let cnt = obj.count.to_u64()
+        if !valid_buf(obj.table, cnt, 4u64, false) { return 0u32 }
+        if p_pal_va == 0u64 { return obj.count }
+        let n = min_u32(c_pal, obj.count).to_u64()
+        if n == 0u64 || !valid_buf(p_pal_va, n, 4u64, true) { return 0u32 }
+        for i in 0u64..n {
+            let v = rd_u32(obj.table + i * 4u64) ?? 0u32
+            let _ = wr_u32(p_pal_va + i * 4u64, v)
+        }
+        return n.to_u32()
+    }
+    if i_pal == XO_SRCBITFIELDS || i_pal == XO_DESTBITFIELDS {
+        let ty = if i_pal == XO_SRCBITFIELDS { obj.src_type } else { obj.dst_type }
+        let m0: u32 = 0u32
+        let m1: u32 = 0u32
+        let m2: u32 = 0u32
+        if ty == PAL_RGB {
+            m0 = 0x0000_00FFu32
+            m1 = 0x0000_FF00u32
+            m2 = 0x00FF_0000u32
+        } else if ty == PAL_BGR {
+            m0 = 0x00FF_0000u32
+            m1 = 0x0000_FF00u32
+            m2 = 0x0000_00FFu32
+        } else {
+            return 0u32
+        }
+        if p_pal_va == 0u64 { return 3u32 }
+        if c_pal < 3u32 || !valid_buf(p_pal_va, 3u64, 4u64, true) { return 0u32 }
+        let _ = wr_u32(p_pal_va, m0)
+        let _ = wr_u32(p_pal_va + 4u64, m1)
+        let _ = wr_u32(p_pal_va + 8u64, m2)
+        return 3u32
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// EngComputeGlyphSet
+// ---------------------------------------------------------------------------
+
+priv fn sort_and_dedup_u16(mut xs: Vec<u16>) -> Vec<u16> {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && key < xs[j - 1u64] {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+    let out = Vec.with_capacity<u16>(n)
+    for k in 0u64..n {
+        let v = xs[k]
+        if out.is_empty() || out[out.len() - 1u64] != v {
+            out.push(v)
+        }
+    }
+    move out
+}
+
+priv fn fn_nt_gdi_eng_compute_glyph_set(
+    mut state: Win32uCState,
+    code_page: i32,
+    first_char: i32,
+    c_chars: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if first_char < 0i32 || c_chars <= 0i32 || sat_add_i32(first_char, c_chars) > 256i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let cp = if code_page <= 0i32 { Win32uCHost.get_acp() } else { code_page.cast_unsigned() }
+    let key = GlyphSetKey { cp, first_char, c_chars }
+    if state.glyphsets.lookup(key) is .Some(existing) {
+        state.glyphset_seq = wrap_add_u64(state.glyphset_seq, 1u64)
+        let now = state.glyphset_seq
+        state.glyphsets.insert(key, CachedGlyphSet { last_used: now, va: existing.va })
+        return existing.va
+    }
+    let raw = Vec.with_capacity<u16>(c_chars.cast_unsigned().to_u64())
+    let end_ch = first_char + c_chars
+    let ch = first_char
+    while ch < end_ch {
+        if Win32uCHost.mb_to_wc_single(cp, (ch & 0xFFi32).to_u8()) is .Some(u) {
+            raw.push(u)
+        }
+        ch += 1i32
+    }
+    if raw.is_empty() { return 0u64 }
+    let unicodes = sort_and_dedup_u16(mut raw)
+    let runs = Vec.new<(u16, u16)>()
+    let start = unicodes[0u64]
+    let run_len: u16 = 1u16
+    for i in 1u64..unicodes.len() {
+        let u = unicodes[i]
+        if u.to_u32() == (start.to_u32() + run_len.to_u32()) && run_len < 0xFFFFu16 {
+            run_len += 1u16
+        } else {
+            runs.push((start, run_len))
+            start = u
+            run_len = 1u16
+        }
+    }
+    runs.push((start, run_len))
+    let total_bytes = FD_GLYPHSET_HDR_SIZE + runs.len() * WCRUN_SIZE
+    let alloc_bytes = div_ceil_u64(total_bytes, 8u64) * 8u64
+    let base = guest_alloc(mut state, alloc_bytes, true)
+    if base == 0u64 { return 0u64 }
+    let _ = wr_u32(base, total_bytes.to_u32())
+    let _ = wr_u32(base + 4u64, GS_UNICODE_HANDLES)
+    let _ = wr_u32(base + 8u64, unicodes.len().to_u32())
+    let _ = wr_u32(base + 12u64, runs.len().to_u32())
+    for i in 0u64..runs.len() {
+        let (wc_low, c_glyphs) = runs[i]
+        let off = base + FD_GLYPHSET_HDR_SIZE + i * WCRUN_SIZE
+        let _ = wr_u16(off, wc_low)
+        let _ = wr_u16(off + 2u64, c_glyphs)
+        let _ = wr_u32(off + 4u64, 0u32)
+        let _ = wr_u64(off + 8u64, 0u64)
+    }
+    state.glyphset_seq = wrap_add_u64(state.glyphset_seq, 1u64)
+    let now = state.glyphset_seq
+    if state.glyphsets.lookup(key) is .Some(existing) {
+        guest_free(mut state, base)
+        state.glyphsets.insert(key, CachedGlyphSet { last_used: now, va: existing.va })
+        return existing.va
+    }
+    if state.glyphsets.len() >= DDI_MAX_GLYPHSETS {
+        let has_evict = false
+        let evict_key = key
+        let evict_used: u64 = 0u64
+        let kv = state.glyphsets.keys_view()
+        for i in 0u64..kv.len() {
+            let k = kv[i]
+            if state.glyphsets.lookup(k) is .Some(c) {
+                if !has_evict || c.last_used < evict_used {
+                    has_evict = true
+                    evict_key = k
+                    evict_used = c.last_used
+                }
+            }
+        }
+        if has_evict {
+            if state.glyphsets.remove(evict_key) is .Some(old) {
+                guest_free(mut state, old.va)
+            }
+        }
+    }
+    state.glyphsets.insert(key, CachedGlyphSet { last_used: now, va: base })
+    base
+}
+
+// ---------------------------------------------------------------------------
+// EngGradientFill
+// ---------------------------------------------------------------------------
+
+priv fn lerp_channel(c0: u16, c1: u16, num: i64, den: i64) -> u8 {
+    let v0 = (c0 >> 8u16).to_i64()
+    let v1 = (c1 >> 8u16).to_i64()
+    let val = v0 + ((v1 - v0) * num) / den
+    clamp_i64(val, 0i64, 255i64).to_u8()
+}
+
+priv fn tri_mix_channel(c0: u16, c1: u16, c2: u16, w0: i64, w1: i64, w2: i64, denom: i64) -> u8 {
+    let num = (c0 >> 8u16).to_i64() * w0 + (c1 >> 8u16).to_i64() * w1 + (c2 >> 8u16).to_i64() * w2
+    clamp_i64(num / denom, 0i64, 255i64).to_u8()
+}
+
+priv fn edge_fn(ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64) -> i64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+priv fn fn_nt_gdi_eng_gradient_fill(
+    pso_va: u64,
+    pco_va: u64,
+    pxlo_va: u64,
+    p_vert_va: u64,
+    n_vert: u32,
+    p_mesh_va: u64,
+    n_mesh: u32,
+    prcl_ext_va: u64,
+    _pptl_dither_va: u64,
+    ul_mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if ul_mode != GRADIENT_FILL_RECT_H
+        && ul_mode != GRADIENT_FILL_RECT_V
+        && ul_mode != GRADIENT_FILL_TRIANGLE
+    {
+        return WIN_FALSE
+    }
+    let .Some(dst) = surf_validate_bitmap(pso_va, true, true) else { return WIN_FALSE }
+    if dst.format != 4u32 && dst.format != 5u32 && dst.format != 6u32 { return WIN_FALSE }
+    if !valid_buf(prcl_ext_va, 1u64, 16u64, false) { return WIN_FALSE }
+    let .Some(extents) = rd_rect(prcl_ext_va) else { return WIN_FALSE }
+    if !extents.valid() { return WIN_FALSE }
+    let .Some(clip) = read_clip_rect(pco_va, surf_bounds(dst).intersect(extents)) else {
+        return WIN_FALSE
+    }
+    if pxlo_va != 0u64 {
+        let .Some(xlate) = read_xlateobj(pxlo_va) else { return WIN_FALSE }
+        if (xlate.flags & XO_TRIVIAL) == 0u32 { return WIN_FALSE }
+    }
+    if n_vert == 0u32 || n_mesh == 0u32 { return WIN_TRUE }
+    if n_vert > 65536u32 || n_mesh > 65536u32 { return WIN_FALSE }
+    let nv = n_vert.to_u64()
+    if !valid_buf(p_vert_va, nv, TRIVERTEX_SIZE, false) { return WIN_FALSE }
+    let verts = Vec.with_capacity<TriVertex>(nv)
+    for i in 0u64..nv {
+        let off = p_vert_va + i * TRIVERTEX_SIZE
+        let .Some(b) = rd_bytes(off, TRIVERTEX_SIZE) else { return WIN_FALSE }
+        let bv = b.view_of()
+        verts.push(TriVertex {
+            x: le_i32(bv, 0u64)
+            y: le_i32(bv, 4u64)
+            red: le_u16(bv, 8u64)
+            green: le_u16(bv, 10u64)
+            blue: le_u16(bv, 12u64)
+            alpha: le_u16(bv, 14u64)
+        })
+    }
+    let drew = false
+    let nm = n_mesh.to_u64()
+    if ul_mode == GRADIENT_FILL_RECT_H || ul_mode == GRADIENT_FILL_RECT_V {
+        if !valid_buf(p_mesh_va, nm, GRADIENT_RECT_SIZE, false) { return WIN_FALSE }
+        let rects = Vec.with_capacity<(u32, u32)>(nm)
+        for i in 0u64..nm {
+            let off = p_mesh_va + i * GRADIENT_RECT_SIZE
+            let .Some(ul) = rd_u32(off) else { return WIN_FALSE }
+            let .Some(lr) = rd_u32(off + 4u64) else { return WIN_FALSE }
+            if ul >= n_vert || lr >= n_vert { return WIN_FALSE }
+            rects.push((ul, lr))
+        }
+        if clip.empty() { return WIN_TRUE }
+        for i in 0u64..nm {
+            let (ul, lr) = rects[i]
+            let v0 = verts[ul.to_u64()]
+            let v1 = verts[lr.to_u64()]
+            if v0.x == v1.x || v0.y == v1.y { continue }
+            if v0.x > v1.x {
+                let tx = v0.x
+                v0.x = v1.x
+                v1.x = tx
+                if ul_mode == GRADIENT_FILL_RECT_H {
+                    let tr = v0.red
+                    v0.red = v1.red
+                    v1.red = tr
+                    let tg = v0.green
+                    v0.green = v1.green
+                    v1.green = tg
+                    let tb = v0.blue
+                    v0.blue = v1.blue
+                    v1.blue = tb
+                }
+            }
+            if v0.y > v1.y {
+                let ty = v0.y
+                v0.y = v1.y
+                v1.y = ty
+                if ul_mode == GRADIENT_FILL_RECT_V {
+                    let tr = v0.red
+                    v0.red = v1.red
+                    v1.red = tr
+                    let tg = v0.green
+                    v0.green = v1.green
+                    v1.green = tg
+                    let tb = v0.blue
+                    v0.blue = v1.blue
+                    v1.blue = tb
+                }
+            }
+            let area = clip.intersect(Rect.new(v0.x, v0.y, v1.x, v1.y))
+            if area.empty() { continue }
+            let span_x = v1.x.to_i64() - v0.x.to_i64()
+            let span_y = v1.y.to_i64() - v0.y.to_i64()
+            let y = area.top
+            while y < area.bottom {
+                let x = area.left
+                while x < area.right {
+                    let (num, den) = if ul_mode == GRADIENT_FILL_RECT_H {
+                        (x.to_i64() - v0.x.to_i64(), span_x)
+                    } else {
+                        (y.to_i64() - v0.y.to_i64(), span_y)
+                    }
+                    let cr = lerp_channel(v0.red, v1.red, num, den)
+                    let cg = lerp_channel(v0.green, v1.green, num, den)
+                    let cb = lerp_channel(v0.blue, v1.blue, num, den)
+                    surf_write_rgb(dst, x, y, cr, cg, cb)
+                    x += 1i32
+                }
+                y += 1i32
+            }
+            drew = true
+        }
+    } else {
+        if !valid_buf(p_mesh_va, nm, GRADIENT_TRIANGLE_SIZE, false) { return WIN_FALSE }
+        let tris = Vec.with_capacity<(u32, u32, u32)>(nm)
+        for i in 0u64..nm {
+            let off = p_mesh_va + i * GRADIENT_TRIANGLE_SIZE
+            let .Some(i1) = rd_u32(off) else { return WIN_FALSE }
+            let .Some(i2) = rd_u32(off + 4u64) else { return WIN_FALSE }
+            let .Some(i3) = rd_u32(off + 8u64) else { return WIN_FALSE }
+            if i1 >= n_vert || i2 >= n_vert || i3 >= n_vert { return WIN_FALSE }
+            tris.push((i1, i2, i3))
+        }
+        if clip.empty() { return WIN_TRUE }
+        for i in 0u64..nm {
+            let (i1, i2, i3) = tris[i]
+            let a = verts[i1.to_u64()]
+            let b = verts[i2.to_u64()]
+            let c = verts[i3.to_u64()]
+            let area2 = edge_fn(a.x.to_i64(), a.y.to_i64(), b.x.to_i64(), b.y.to_i64(), c.x.to_i64(), c.y.to_i64())
+            if area2 == 0i64 { continue }
+            let bx0 = min_i32(min_i32(a.x, b.x), c.x)
+            let by0 = min_i32(min_i32(a.y, b.y), c.y)
+            let bx1 = max_i32(max_i32(a.x, b.x), c.x)
+            let by1 = max_i32(max_i32(a.y, b.y), c.y)
+            let bbox = clip.intersect(Rect.new(bx0, by0, bx1, by1))
+            if bbox.empty() { continue }
+            let (v0, v1, v2, denom) = if area2 > 0i64 {
+                (a, b, c, area2)
+            } else {
+                (a, c, b, 0i64 - area2)
+            }
+            let y = bbox.top
+            while y < bbox.bottom {
+                let py = y.to_i64()
+                let x = bbox.left
+                while x < bbox.right {
+                    let px = x.to_i64()
+                    let w0 = edge_fn(v1.x.to_i64(), v1.y.to_i64(), v2.x.to_i64(), v2.y.to_i64(), px, py)
+                    let w1 = edge_fn(v2.x.to_i64(), v2.y.to_i64(), v0.x.to_i64(), v0.y.to_i64(), px, py)
+                    let w2 = edge_fn(v0.x.to_i64(), v0.y.to_i64(), v1.x.to_i64(), v1.y.to_i64(), px, py)
+                    if w0 >= 0i64 && w1 >= 0i64 && w2 >= 0i64 {
+                        let cr = tri_mix_channel(v0.red, v1.red, v2.red, w0, w1, w2, denom)
+                        let cg = tri_mix_channel(v0.green, v1.green, v2.green, w0, w1, w2, denom)
+                        let cb = tri_mix_channel(v0.blue, v1.blue, v2.blue, w0, w1, w2, denom)
+                        surf_write_rgb(dst, x, y, cr, cg, cb)
+                        drew = true
+                    }
+                    x += 1i32
+                }
+                y += 1i32
+            }
+        }
+    }
+    if drew { surf_bump_unique(pso_va, dst) }
+    WIN_TRUE
+}

@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ unit tests and
+// Wine 12.0-rc2 dlls/win32u/tests/.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests (part B): `bind309`, `filter292`, `target301`, `visual297`,
+/// `shell286`, `arrange294`, `cursor66`, `input_misc`, `icons`, `state_exports`,
+/// `wndops`, `gdi_dc_color`, `ntgdi_dc_ops`, `ntgdi_icm`, `ntgdi_monitors`,
+/// `gdi_fonts`, `ntgdi_font_services`, and `ntgdi_fontobj` for `win32_win32u_c`.
+namespace win32_win32u_c
+
+test "bind309 composition surface lifecycle and destroy cleanup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        provide { MockWin32uCHost(sc) } {
+            let info = t_alloc(mut h, CSM_BUFFER_INFO_SIZE)
+            assert wr_u32(info, CSM_BUFFER_TYPE_FLIPEX)
+            assert wr_u32(info + CSM_SWAPCHAIN_OFFSET, 2u32)
+            assert wr_u32(info + CSM_SWAPCHAIN_OFFSET + 4u64, 1u32)
+            assert wr_u64(info + CSM_REALIZATIONS_OFFSET, 0x99u64)
+            let bid_va = t_alloc(mut h, 8u64)
+            let bs = t_make_stack(mut h, [info, bid_va])
+            assert t_call_args_h(mut st, "NtBindCompositionSurface", Win64Args.from_regs(0x5001u64, 0u64, 0u64, 0u64, bs)) == 0u64
+            let bid = rd_u64(bid_va) ?? 0u64
+            assert bid == 1u64
+            assert bind_has_active(st, 1u64)
+            assert (rd_u32(sc + 0x20u64) ?? 0u32) == 1u32
+            assert t_call_args_h(mut st, "NtBindCompositionSurface", Win64Args.from_regs(0x5001u64, 0u64, 0u64, 0u64, bs)) == ret_status(STATUS_SURFACE_ALREADY_BOUND)
+            assert (rd_u64(bid_va) ?? 1u64) == 0u64
+            assert wr_u64(bid_va, bid)
+
+            let qinfo = t_alloc(mut h, CSM_BUFFER_INFO_SIZE)
+            assert t_call_h(mut st, "NtQueryCompositionSurfaceBinding", 0x5001u64, 0u64, qinfo, 0u64) == 0u64
+            assert (rd_u32(qinfo) ?? 0u32) == CSM_BUFFER_TYPE_FLIPEX
+
+            let rcnt = t_alloc(mut h, 4u64)
+            assert wr_u32(rcnt, 1u32)
+            let rbuf = t_alloc(mut h, 64u64)
+            assert t_call_h(mut st, "NtOpenCompositionSurfaceRealizationInfo", 0x5001u64, bid_va, rcnt, rbuf) == 0u64
+            assert (rd_u32(rcnt) ?? 0u32) == 1u32
+
+            let dbuf = t_alloc(mut h, CSM_DIRTY_REGION_SIZE)
+            assert t_call_h(mut st, "NtOpenCompositionSurfaceDirtyRegion", 0x5001u64, bid_va, rbuf, dbuf) == 0u64
+
+            assert t_call_h(mut st, "NtSetCompositionSurfaceAnalogExclusive", 0x5001u64, 1u64, 0u64, 0u64) == 0u64
+            let us = t_make_stack(mut h, [1u64])
+            assert t_call_args_h(mut st, "NtSetCompositionSurfaceBufferUsage", Win64Args.from_regs(0x5001u64, bid_va, 1u64, 1u64, us)) == 0u64
+
+            let fstats_in = t_alloc(mut h, CSM_FRAME_STATS_SIZE)
+            assert wr_u64(fstats_in, 12u64)
+            assert t_call_h(mut st, "NtSetCompositionSurfaceStatistics", 0x5001u64, bid_va, fstats_in, 0u64) == 0u64
+            let bstats_out = t_alloc(mut h, CSM_BUFFER_STATS_SIZE)
+            assert t_call_h(mut st, "NtQueryCompositionSurfaceStatistics", 0x5001u64, bstats_out, 0u64, 0u64) == 0u64
+            assert (rd_u64(bstats_out + CSM_STATS_FRAME_OFF) ?? 0u64) == 12u64
+
+            assert t_call_h(mut st, "NtUnBindCompositionSurface", 0x5001u64, 1u64, 0u64, 0u64) == 0u64
+            assert !bind_has_active(st, 1u64)
+            on_surface_retired(mut st, 1u64)
+            assert (rd_u32(sc + 0x24u64) ?? 0u32) == 1u32
+
+            // Leave surface 2 bound so destroy_with_host releases it.
+            assert t_call_args_h(mut st, "NtBindCompositionSurface", Win64Args.from_regs(0x5002u64, 0u64, 0u64, 0u64, bs)) == 0u64
+            st.destroy_with_host()
+            assert (rd_u32(sc + 0x24u64) ?? 0u32) == 2u32
+        }
+
+        t_free_heap(move h)
+    }
+}
+
+test "filter292, target301, visual297, shell286, arrange294, cursor66, ndu207, ntgpu, icons" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        provide { MockWin32uCHost(sc) } {
+            // filter292
+            assert t_call_h(mut st, "NtUserSetActivationFilter", 0x1001u64, 1u64, 0u64, 0u64) == 1u64
+            assert filter_skip_window_on_monitor(st, 0x1002u64)
+            on_window_destroyed(mut st, 0x1001u64)
+            assert !filter_skip_window_on_monitor(st, 0x1002u64)
+
+            // target301
+            assert t_call_h(mut st, "NtUserRegisterPointerInputTarget", 0x1001u64, 0u64, 2u64, 1u64) == 1u64
+            assert target_redirect_target(mut st, 2u32) == .Some(0x1001u64)
+            assert t_call_h(mut st, "NtUserRegisterPointerInputTarget", 0x1001u64, 0u64, 2u64, 0u64) == 1u64
+            assert target_redirect_target(mut st, 2u32).is_none()
+
+            // visual297
+            let contacts = Vec.new<VisualContact>()
+            contacts.push(VisualContact {
+                pointer_id: 5u32, source: 0x8001u64, kind: 2u32, target: 0x1001u64,
+                pixel: Point { x: 20i32, y: 20i32 }, flags: 0x0000_0006u32, barrel: false, feedback_mode: 1u32,
+            })
+            visual_on_pointer_frame(mut st, contacts.view_of())
+            let dib = Vec.zeroed_u8(40u64 * 40u64 * 4u64)
+            visual_compose_desktop_bgra(st, 0i32, 0i32, 40u32, 40u32, mut dib.view_of_mut())
+            assert !visual_is_contact_hidden(st, 5u32)
+            assert t_call_h(mut st, "NtUserHidePointerContactVisualization", 5u64, 0u64, 0u64, 0u64) == 1u64
+            assert visual_is_contact_hidden(st, 5u32)
+            on_device_removed(mut st, 0x8001u64)
+            on_display_changed(mut st)
+
+            // shell286
+            assert t_call_h(mut st, "NtUserSetFallbackForeground", 0x1002u64, 1u64, 0u64, 0u64) == 1u64
+            assert shell_fallback_foreground(st) == 0x1002u64
+            assert t_call_h(mut st, "NtUserShellForegroundBoostProcess", CURRENT_PROCESS_HANDLE, 1u64, 0u64, 0u64) == 1u64
+            assert (rd_u32(sc + 0x54u64) ?? 0u32) == 1u32
+            let clip_r = t_alloc(mut h, 16u64)
+            assert wr_rect(clip_r, Rect.new(0i32, 0i32, 100i32, 100i32))
+            assert t_call_h(mut st, "NtSetShellCursorState", 0u64, clip_r, 1u64, 0u64) == 0u64
+            assert t_call_h(mut st, "NtSetShellCursorState", 1u64, clip_r, 1u64, 0u64) == 1u64
+            assert (rd_u32(sc + 0x58u64) ?? 0u32) == 1u32
+            assert t_call_h(mut st, "NtUserCitSetInfo", 0u64, 0u64, 0u64, 0u64) == STATUS_NOT_ENABLED.to_i64().cast_unsigned()
+            cleanup_shell_state(mut st)
+            assert shell_fallback_foreground(st) == 0u64
+
+            // arrange294 (target 0x1002 owned by tid 200; resizable top-level)
+            let _ = wr_u32(sc + 0xC8u64, WS_THICKFRAME)
+            let arr_r = t_alloc(mut h, 16u64)
+            assert wr_rect(arr_r, Rect.new(0i32, 0i32, 960i32, 1040i32))
+            assert t_call_h(mut st, "NtUserSetWindowArrangement", 0x1002u64, arr_r, 0u64, 0u64) == 1u64
+            let op1 = rd_u64(sc + 0x40u64) ?? 0u64
+            assert op1 != 0u64
+            let _ = wr_u32(sc + 0x00u64, 200u32)
+            assert arrange_run_queued(mut st, op1)
+            let _ = wr_u32(sc + 0x00u64, 100u32)
+            assert (rd_u32(sc + 0x48u64) ?? 0u32) == 1u32
+            assert !arrange_run_queued(mut st, op1)
+            assert t_call_h(mut st, "NtUserSetWindowShowState", 0x1002u64, 3u64, 0u64, 0u64) == 1u64
+            let op2 = rd_u64(sc + 0x40u64) ?? 0u64
+            let _ = wr_u32(sc + 0x00u64, 200u32)
+            assert arrange_run_queued(mut st, op2)
+            let _ = wr_u32(sc + 0x00u64, 100u32)
+            assert (rd_u32(sc + 0x4Cu64) ?? 0u32) == 1u32
+            assert (rd_u32(sc + 0xC4u64) ?? 0u32) == 1u32
+
+            // cursor66
+            let sizes = t_alloc(mut h, REQ_CURSOR_SIZES_BYTES)
+            assert t_call_h(mut st, "NtUserGetRequiredCursorSizes", 0x4000u64, sizes, 0u64, 0u64) == 1u64
+            assert (rd_u32(sizes) ?? 0u32) == 1u32 && (rd_u32(sizes + 4u64) ?? 0u32) == 32u32
+            let hdev = t_alloc(mut h, HDEV_NAME_BYTES)
+            assert t_call_h(mut st, "NtUserGetHDevName", 0xA001u64, hdev, 0u64, 0u64) == 1u64
+            assert t_read_wstr(hdev, 32u64) == "\\\\.\\DISPLAY1"
+            let sx = t_alloc(mut h, 4u64)
+            let sy = t_alloc(mut h, 4u64)
+            let pt_him = 100u64 | (100u64 << 32u64)
+            assert t_call_h(mut st, "NtUserGetHimetricScaleFactorFromPixelLocation", 0x8001u64, pt_him, sx, sy) == 1u64
+            assert (rd_u32(sx) ?? 0u32) > 0u32
+            let us = t_alloc(mut h, 16u64)
+            let ubuf = t_alloc(mut h, 128u64)
+            let ulen = t_write_wstr(ubuf, "Default") * 2u32
+            assert wr_u16(us, ulen.to_u16())
+            assert wr_u16(us + 2u64, 128u16)
+            assert wr_u64(us + 8u64, ubuf)
+            assert t_call_h(mut st, "NtUserResolveDesktopForWOW", us, 0u64, 0u64, 0u64) == 0u64
+            assert t_read_wstr(ubuf, 64u64) == "WinSta0\\Default"
+
+            // ndu207 & ntgpu
+            let ft = t_alloc(mut h, POINTER_FRAME_TIMES_SIZE)
+            assert t_call_h(mut st, "NtUserGetPointerFrameTimes", 5u64, 1u64, ft, 0u64) == 1u64
+            assert (rd_u64(ft + NDU_OFF_INPUT_PROCESSOR_START_QPC) ?? 0u64) == 100u64
+            assert t_call_h(mut st, "NtGdiDdDDICheckExclusiveOwnership", 0u64, 0u64, 0u64, 0u64) == 0u64
+            let _ = wr_u32(sc + 0x84u64, 1u32)
+            assert t_call_h(mut st, "NtGdiDdDDICheckExclusiveOwnership", 0u64, 0u64, 0u64, 0u64) == 1u64
+            let ea = t_alloc(mut h, 32u64)
+            assert t_call_h(mut st, "NtDxgkEnumAdapters3", ea, 0u64, 0u64, 0u64) == 0u64
+            assert (rd_u32(ea + 8u64) ?? 0u32) == 1u32
+
+            // icons
+            let ih = icons_reserve(mut st, true)
+            assert ih != 0u64 && icons_has_entries(st)
+            let iw = t_alloc(mut h, 4u64)
+            let ihe = t_alloc(mut h, 4u64)
+            assert t_call_h(mut st, "NtUserGetIconSize", ih, 0u64, iw, ihe) == 0u64
+            assert t_call_h(mut st, "NtUserGetIconSize", 0x4100u64, 0u64, iw, ihe) == 1u64
+            assert (rd_i32(iw) ?? 0i32) == 32i32 && (rd_i32(ihe) ?? 0i32) == 64i32
+            assert t_call_h(mut st, "NtUserGetCursorFrameInfo", 0x4000u64, 0u64, 0u64, 0u64) == 0x4000u64
+            assert t_call_h(mut st, "NtUserFindExistingCursorIcon", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert icons_release_cursor(mut st, ih)
+            st.destroy_with_host()
+        }
+
+        t_free_heap(move h)
+    }
+}
+
+test "state_exports, wndops, gdi_dc_color, ntgdi_dc_ops, ntgdi_icm, ntgdi_monitors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+
+        provide { MockWin32uCHost(sc) } {
+            assert t_call_h(mut st, "NtUserGetSystemDpiForProcess", CURRENT_PROCESS_HANDLE, 0u64, 0u64, 0u64) == 96u64
+            assert t_call_h(mut st, "NtUserGetThreadState", 0u64, 0u64, 0u64, 0u64) == 0x1001u64
+            assert t_call_h(mut st, "NtUserQueryWindow", 0x1001u64, 0u64, 0u64, 0u64) == 4242u64
+            assert t_call_h(mut st, "NtUserGetQueueStatusReadonly", 0x3Fu64, 0u64, 0u64, 0u64) == 0x3Fu64
+            assert t_call_h(mut st, "NtUserDisableProcessWindowsGhosting", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtUserSoundSentry", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtUserGetCPD", 0x1001u64, CPD_UNICODE_TO_ANSI.to_u64(), 0x401000u64, 0u64) == 0xFFFF_0001u64
+            assert t_call_h(mut st, "NtUserSetAppImeLevel", 0x1001u64, 2u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtUserGetAppImeLevel", 0x1001u64, 0u64, 0u64, 0u64) == 2u64
+            let ime = t_alloc(mut h, IMEINFOEX_SIZE)
+            assert wr_u64(ime, 0x0411_0411u64)
+            assert wr_u32(ime + IMEINFOEX_LOAD_FLAG_OFF, 1u32)
+            let _ = t_write_wstr(ime + IMEINFOEX_FILE_OFF, "mockime.ime")
+            assert t_call_h(mut st, "NtUserSetImeInfoEx", ime, 0u64, 0u64, 0u64) == 1u64
+            let ime_out = t_alloc(mut h, IMEINFOEX_SIZE)
+            assert wr_u64(ime_out, 0x0411_0411u64)
+            assert t_call_h(mut st, "NtUserGetImeInfoEx", ime_out, IME_INFO_EX_KEYBOARD_LAYOUT.to_u64(), 0u64, 0u64) == 1u64
+            assert t_read_wstr(ime_out + IMEINFOEX_FILE_OFF, 32u64) == "mockime.ime"
+            assert t_call_h(mut st, "NtUserAlterWindowStyle", 0x1001u64, WS_TABSTOP.to_u64(), WS_TABSTOP.to_u64(), 0u64) == 0u64
+            let ds_bad = t_make_stack(mut h, [0u64, 100u64, 100u64, 0u64, 1u64, 0u64])
+            assert t_call_args_h(mut st, "NtUserDeferWindowPosAndBand", Win64Args.from_regs(0xD001u64, 0x1001u64, 0u64, 0u64, ds_bad)) == 0u64
+            let ds = t_make_stack(mut h, [0u64, 100u64, 100u64, 0u64, 0u64, 0u64])
+            assert t_call_args_h(mut st, "NtUserDeferWindowPosAndBand", Win64Args.from_regs(0xD001u64, 0x1001u64, 0u64, 0u64, ds)) == 0xD001u64
+            assert t_call_h(mut st, "NtUserEndDeferWindowPosEx", 0xD001u64, 0u64, 0u64, 0u64) == 1u64
+
+            // GDI DC / color / ops
+            assert t_call_h(mut st, "NtGdiInit", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiGetDeviceWidth", 0xDC01u64, 0u64, 0u64, 0u64) == 1280u64
+            let dcaps = t_alloc(mut h, DEVCAPS_SIZE)
+            assert t_call_h(mut st, "NtGdiGetDeviceCapsAll", 0xDC01u64, dcaps, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiMonoBitmap", 0xB101u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiMonoBitmap", 0xB102u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_h(mut st, "NtGdiMakeInfoDC", 0xDC01u64, 1u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiMirrorWindowOrg", 0xDC01u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiUpdateTransform", 0xDC01u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiSetSizeDevice", 0xDC01u64, 1920u64, 1080u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiGetColorSpaceforBitmap", 0xB102u64, 0u64, 0u64, 0u64) == 0xC501u64
+            let pe = t_alloc(mut h, 8u64)
+            let ccs = t_make_stack(mut h, [pe, COLOR_PALETTE_QUERY.to_u64()])
+            assert t_call_args_h(mut st, "NtGdiColorCorrectPalette", Win64Args.from_regs(0xDC01u64, 0xF001u64, 0u64, 2u64, ccs)) == 2u64
+            assert (rd_u32(pe) ?? 0u32) == 0x00112233u32
+            assert t_call_h(mut st, "NtGdiSetBitmapAttributes", 0xB101u64, SC_BB_STOCKOBJ.to_u64(), 0u64, 0u64) == 0xB101u64
+            assert (rd_u32(sc + 0xCCu64) ?? 0u32) == 1u32
+            assert t_call_h(mut st, "NtGdiClearBitmapAttributes", 0xB101u64, SC_BB_STOCKOBJ.to_u64(), 0u64, 0u64) == 0xB101u64
+            assert (rd_u32(sc + 0xCCu64) ?? 1u32) == 0u32
+            assert t_call_h(mut st, "NtGdiEnumObjects", 0xDC01u64, OBJ_PEN.to_u64(), 0u64, 0u64) > 0u64
+            let bpt = t_alloc(mut h, 8u64)
+            let bsz = t_alloc(mut h, 8u64)
+            assert t_call_h(mut st, "NtGdiDoBanding", 0xDC01u64, 1u64, bpt, bsz) == 1u64
+            assert (rd_i32(bsz) ?? 0i32) == 640i32
+            let pbi = t_alloc(mut h, PERBANDINFO_SIZE)
+            assert t_call_h(mut st, "NtGdiGetPerBandInfo", 0xDC01u64, pbi, 0u64, 0u64) == 1u64
+            assert (rd_i32(pbi + 4u64) ?? 0i32) == 640i32
+
+            // ICM color transform
+            let prof = t_alloc(mut h, 16u64)
+            let cs = t_make_stack(mut h, [0u64, 0u64, 0u64, 0u64])
+            let hxf = t_call_args_h(mut st, "NtGdiCreateColorTransform", Win64Args.from_regs(0xDC01u64, 0u64, prof, 16u64, cs))
+            assert hxf != 0u64
+            let bbits = t_alloc(mut h, 16u64)
+            let bres = t_alloc(mut h, 4u64)
+            let cbs = t_make_stack(mut h, [2u64, 1u64, 8u64, bres])
+            assert t_call_args_h(mut st, "NtGdiCheckBitmapBits", Win64Args.from_regs(0xDC01u64, hxf, bbits, 0x0004u64, cbs)) == 1u64
+            assert (rd_u8(bres) ?? 0u8) == 1u8
+            assert t_call_h(mut st, "NtGdiDeleteColorTransform", 0xDC01u64, hxf, 0u64, 0u64) == 1u64
+            assert (rd_u32(sc + 0x30u64) ?? 0u32) == 1u32
+            let hxf2 = t_call_args_h(mut st, "NtGdiCreateColorTransform", Win64Args.from_regs(0xDC01u64, 0u64, prof, 16u64, cs))
+            assert hxf2 != 0u64
+
+            // Physical monitors + DDC/CI + LastError preservation
+            set_last_error(0x1234u32)
+            let dn = t_alloc(mut h, 16u64)
+            let dnb = t_alloc(mut h, 64u64)
+            let dnl = t_write_wstr(dnb, "\\\\.\\DISPLAY1") * 2u32
+            assert wr_u16(dn, dnl.to_u16())
+            assert wr_u16(dn + 2u64, 64u16)
+            assert wr_u64(dn + 8u64, dnb)
+            let nmon = t_alloc(mut h, 4u64)
+            assert t_call_h(mut st, "NtGdiGetNumberOfPhysicalMonitors", dn, nmon, 0u64, 0u64) == 0u64
+            assert (rd_u32(nmon) ?? 0u32) == 1u32
+            let hmons = t_alloc(mut h, 8u64)
+            assert t_call_h(mut st, "NtGdiGetPhysicalMonitors", dn, 1u64, nmon, hmons) == 0u64
+            let pmon = rd_u64(hmons) ?? 0u64
+            assert pmon == 0xB001u64
+            let desc = t_alloc(mut h, 256u64)
+            assert t_call_h(mut st, "NtGdiGetPhysicalMonitorDescription", pmon, 128u64, desc, 0u64) == 0u64
+            assert t_read_wstr(desc, 128u64) == "Mock Panel"
+            let clen = t_alloc(mut h, 4u64)
+            assert t_call_h(mut st, "NtGdiDDCCIGetCapabilitiesStringLength", pmon, clen, 0u64, 0u64) == 0u64
+            assert (rd_u32(clen) ?? 0u32) == 6u32
+            let cstr = t_alloc(mut h, 16u64)
+            assert t_call_h(mut st, "NtGdiDDCCIGetCapabilitiesString", pmon, cstr, 6u64, 0u64) == 0u64
+            let tr = t_alloc(mut h, 16u64)
+            assert t_call_h(mut st, "NtGdiDDCCIGetTimingReport", pmon, tr, 0u64, 0u64) == 0u64
+            assert (rd_u32(tr) ?? 0u32) == 67500u32 && (rd_u8(tr + 8u64) ?? 0u8) == 1u8
+            let pvct = t_alloc(mut h, 4u64)
+            let vcur = t_alloc(mut h, 4u64)
+            let vmax = t_alloc(mut h, 4u64)
+            let vs = t_make_stack(mut h, [vmax])
+            assert t_call_args_h(mut st, "NtGdiDDCCIGetVCPFeature", Win64Args.from_regs(pmon, 0x10u64, pvct, vcur, vs)) == 0u64
+            assert (rd_u32(vcur) ?? 0u32) == 75u32 && (rd_u32(vmax) ?? 0u32) == 100u32
+            assert t_call_h(mut st, "NtGdiDDCCISetVCPFeature", pmon, 0x10u64, 50u64, 0u64) == 0u64
+            assert t_call_args_h(mut st, "NtGdiDDCCIGetVCPFeature", Win64Args.from_regs(pmon, 0x10u64, pvct, vcur, vs)) == 0u64
+            assert (rd_u32(vcur) ?? 0u32) == 50u32
+            assert get_last_error() == 0x1234u32
+
+            st.destroy_with_host()
+            assert (rd_u32(sc + 0x30u64) ?? 0u32) == 2u32
+        }
+
+        t_free_heap(move h)
+    }
+}
+
+test "gdi_fonts, ntgdi_font_services, and ntgdi_fontobj with real minimal SFNT" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = t_heap_new()
+        let sc = t_sc_new(mut h)
+        let st = new()
+        let sfnt = t_build_minimal_sfnt()
+        let sfnt_va = t_alloc(mut h, sfnt.len())
+        assert wr_bytes(sfnt_va, sfnt.view_of())
+        assert wr_u64(sc + 0x60u64, sfnt_va)
+        assert wr_u32(sc + 0x68u64, sfnt.len().to_u32())
+
+        provide { MockWin32uCHost(sc) } {
+            // gdi_fonts
+            let ufi = t_alloc(mut h, 8u64)
+            let fl = t_alloc(mut h, 4u64)
+            let us = t_make_stack(mut h, [0u64, fl])
+            assert t_call_args_h(mut st, "NtGdiGetUFI", Win64Args.from_regs(0xDC01u64, ufi, 0u64, 0u64, us)) == 1u64
+            assert (rd_u32(ufi) ?? 0u32) != 0u32
+            assert t_call_h(mut st, "NtGdiQueryFonts", 0u64, 0u64, 0u64, 0u64) == 1u64
+            let cwc = t_alloc(mut h, 4u64)
+            assert wr_u32(cwc, 260u32)
+            let pwsz = t_alloc(mut h, 520u64)
+            let ps = t_make_stack(mut h, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+            assert t_call_args_h(mut st, "NtGdiGetUFIPathname", Win64Args.from_regs(ufi, cwc, pwsz, 0u64, ps)) == 1u64
+            assert t_read_wstr(pwsz, 128u64) == "C:\\Windows\\Fonts\\testmono.ttf"
+
+            assert t_call_h(mut st, "NtGdiAnyLinkedFonts", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_h(mut st, "NtGdiSetLinkedUFIs", 0xDC01u64, ufi, 1u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiAnyLinkedFonts", 0u64, 0u64, 0u64, 0u64) == 1u64
+            let uout = t_alloc(mut h, 8u64)
+            assert t_call_h(mut st, "NtGdiGetLinkedUFIs", 0xDC01u64, uout, 1u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiForceUFIMapping", 0xDC01u64, ufi, 0u64, 0u64) == 1u64
+
+            let wchars = t_alloc(mut h, 4u64)
+            assert wr_u16(wchars, 65u16)
+            assert wr_u16(wchars + 2u64, 66u16)
+            let wout = t_alloc(mut h, 4u64)
+            let wfl = t_alloc(mut h, 4u64)
+            let ws = t_make_stack(mut h, [wout, 0u64, wfl])
+            assert t_call_args_h(mut st, "NtGdiGetWidthTable", Win64Args.from_regs(0xDC01u64, 0u64, wchars, 2u64, ws)) == 1u64
+            assert (rd_u16(wout) ?? 0u16) == 9u16 && (rd_u16(wout + 2u64) ?? 0u16) == 8u16
+
+            // font_services
+            let sbs = t_make_stack(mut h, [0u64])
+            assert t_call_args_h(mut st, "NtGdiGetStringBitmapW", Win64Args.from_regs(0xDC01u64, wchars, 2u64, 0u64, sbs)) == 10u64
+            let sb = t_alloc(mut h, 16u64)
+            let sbs2 = t_make_stack(mut h, [10u64])
+            assert t_call_args_h(mut st, "NtGdiGetStringBitmapW", Win64Args.from_regs(0xDC01u64, wchars, 2u64, sb, sbs2)) == 10u64
+            assert (rd_u32(sb) ?? 0u32) == 4u32 && (rd_u32(sb + 4u64) ?? 0u32) == 2u32
+            assert (rd_u8(sb + 8u64) ?? 0u8) == 0x80u8 && (rd_u8(sb + 9u64) ?? 0u8) == 0x20u8
+
+            assert t_call_h(mut st, "NtGdiSetFontEnumeration", 1u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_h(mut st, "NtGdiSetFontEnumeration", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiAddInitialFonts", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiEnableEudc", 1u64, 0u64, 0u64, 0u64) == 1u64
+            let base_f = t_alloc(mut h, 32u64)
+            let base_l = t_write_wstr(base_f, "TestMono")
+            let epath = t_alloc(mut h, 64u64)
+            let epath_l = t_write_wstr(epath, "C:\\eudc.tte")
+            let es = t_make_stack(mut h, [0u64, 2u64, 1u64])
+            assert t_call_args_h(mut st, "NtGdiEudcLoadUnloadLink", Win64Args.from_regs(base_f, base_l.to_u64(), epath, epath_l.to_u64(), es)) == 1u64
+            assert t_call_h(mut st, "NtGdiGetEudcTimeStampEx", base_f, base_l.to_u64(), 0u64, 0u64) == 2u64
+            assert t_call_h(mut st, "NtGdiQueryFontAssocInfo", 0xDC01u64, 0u64, 0u64, 0u64) == (FONTASSOC_ANSI | FONTASSOC_DEFAULT).to_u64()
+            let es_u = t_make_stack(mut h, [0u64, 2u64, 0u64])
+            assert t_call_args_h(mut st, "NtGdiEudcLoadUnloadLink", Win64Args.from_regs(base_f, base_l.to_u64(), epath, epath_l.to_u64(), es_u)) == 1u64
+            assert (rd_u32(sc + 0x90u64) ?? 0u32) == 1u32
+
+            let emb_id = t_alloc(mut h, 8u64)
+            let eus = t_make_stack(mut h, [0u64, 0u64, emb_id])
+            assert t_call_args_h(mut st, "NtGdiGetEmbUFI", Win64Args.from_regs(0xDC01u64, ufi, 0u64, 0u64, eus)) == 1u64
+            assert (rd_u64(emb_id) ?? 0u64) == EMB_FONT_ID_BASE
+            assert t_call_h(mut st, "NtGdiAddEmbFontToDC", 0xDC01u64, emb_id, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiChangeGhostFont", emb_id, 1u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiGetEmbedFonts", 0u64, 0u64, 0u64, 0u64) == 2u64
+            assert t_call_h(mut st, "NtGdiChangeGhostFont", emb_id, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_h(mut st, "NtGdiGetEmbedFonts", 0u64, 0u64, 0u64, 0u64) == 1u64
+
+            let mid = t_alloc(mut h, 128u64)
+            assert t_call_h(mut st, "NtGdiGetMonitorID", 0xDC01u64, 128u64, mid, 0u64) == 1u64
+            assert t_read_wstr(mid, 64u64) == "MONITOR\\APPL0042\\DISPLAY1"
+
+            // fontobj
+            let pfo = t_alloc(mut h, 64u64)
+            assert wr_u64(pfo + 24u64, 77u64)
+            let pfi = t_alloc(mut h, 32u64)
+            assert t_call_h(mut st, "NtGdiFONTOBJ_vGetInfo", pfo, 28u64, pfi, 0u64) == 0u64
+            assert (rd_u32(pfi) ?? 0u32) == 28u32 && (rd_u32(pfi + 8u64) ?? 0u32) == 8u32
+
+            let pxo = t_call_h(mut st, "NtGdiFONTOBJ_pxoGetXform", pfo, 0u64, 0u64, 0u64)
+            assert pxo != 0u64
+            assert t_call_h(mut st, "NtGdiFONTOBJ_pxoGetXform", pfo, 0u64, 0u64, 0u64) == pxo
+            let xfl = t_alloc(mut h, 24u64)
+            assert t_call_h(mut st, "NtGdiXFORMOBJ_iGetXform", pxo, xfl, 0u64, 0u64) == GX_SCALE.to_u64()
+            let pt = t_alloc(mut h, 8u64)
+            assert wr_i32(pt, 500i32)
+            assert wr_i32(pt + 4u64, 1000i32)
+            let xas = t_make_stack(mut h, [pt])
+            assert t_call_args_h(mut st, "NtGdiXFORMOBJ_bApplyXform", Win64Args.from_regs(pxo, XF_LTOL.to_u64(), 1u64, pt, xas)) == 1u64
+            assert (rd_i32(pt) ?? 0i32) == 10i32 && (rd_i32(pt + 4u64) ?? 0i32) == 20i32
+            assert t_call_args_h(mut st, "NtGdiXFORMOBJ_bApplyXform", Win64Args.from_regs(pxo, XF_INV_LTOL.to_u64(), 1u64, pt, xas)) == 1u64
+            assert (rd_i32(pt) ?? 0i32) == 500i32 && (rd_i32(pt + 4u64) ?? 0i32) == 1000i32
+
+            let cj = t_alloc(mut h, 4u64)
+            let ttf1 = t_call_h(mut st, "NtGdiFONTOBJ_pvTrueTypeFontFile", pfo, cj, 0u64, 0u64)
+            let ttf2 = t_call_h(mut st, "NtGdiFONTOBJ_pvTrueTypeFontFile", pfo, cj, 0u64, 0u64)
+            assert ttf1 != 0u64 && ttf1 == ttf2 && (rd_u32(cj) ?? 0u32) == sfnt.len().to_u32()
+
+            assert t_call_h(mut st, "NtGdiFONTOBJ_cGetAllGlyphHandles", pfo, 0u64, 0u64, 0u64) == 8u64
+            let all_g = t_alloc(mut h, 32u64)
+            assert t_call_h(mut st, "NtGdiFONTOBJ_cGetAllGlyphHandles", pfo, all_g, 0u64, 0u64) == 8u64
+            assert (rd_u32(all_g + 28u64) ?? 0u32) == 7u32
+
+            let pfdg = t_call_h(mut st, "NtGdiFONTOBJ_pfdg", pfo, 0u64, 0u64, 0u64)
+            assert pfdg != 0u64
+            assert (rd_u32(pfdg + 8u64) ?? 0u32) == 3u32 && (rd_u32(pfdg + 12u64) ?? 0u32) == 2u32
+            assert (rd_u16(pfdg + 16u64) ?? 0u16) == 0x0041u16 && (rd_u16(pfdg + 18u64) ?? 0u16) == 2u16
+            let phg0 = rd_u64(pfdg + 24u64) ?? 0u64
+            assert phg0 != 0u64 && (rd_u32(phg0) ?? 0u32) == 1u32 && (rd_u32(phg0 + 4u64) ?? 0u32) == 2u32
+            assert (rd_u16(pfdg + 32u64) ?? 0u16) == 0x005Au16 && (rd_u16(pfdg + 34u64) ?? 0u16) == 1u16
+
+            let pifi = t_call_h(mut st, "NtGdiFONTOBJ_pifi", pfo, 0u64, 0u64, 0u64)
+            assert pifi != 0u64
+            assert ((rd_u32(pifi + 48u64) ?? 0u32) & FM_INFO_CONSTANT_WIDTH) != 0u32
+            assert (rd_u16(pifi + 56u64) ?? 0u16) == 1000u16
+            assert (rd_u32(pifi + 164u64) ?? 0u32) == 2u32
+            let fam_off = (rd_i32(pifi + 8u64) ?? 0i32).cast_unsigned().to_u64()
+            assert fam_off == 192u64 && t_read_wstr(pifi + fam_off, 32u64) == "TestMono"
+
+            assert t_call_h(mut st, "NtGdiFONTOBJ_pQueryGlyphAttrs", pfo, FO_ATTR_MODE_ROTATE.to_u64(), 0u64, 0u64) == 0u64
+            assert wr_u32(pfo + 12u64, FO_VERT_FACE)
+            let attrs = t_call_h(mut st, "NtGdiFONTOBJ_pQueryGlyphAttrs", pfo, FO_ATTR_MODE_ROTATE.to_u64(), 0u64, 0u64)
+            assert attrs != 0u64 && (rd_u32(attrs + 4u64) ?? 0u32) == 8u32
+            // GID 1 ('A') rotated (bit 6 = 0x40), GID 2 ('B') cleared by GSUB vert, GID 3 ('Z') rotated (bit 4 = 0x10).
+            assert (rd_u8(attrs + 12u64) ?? 0u8) == 0x50u8
+
+            let gh = t_alloc(mut h, 4u64)
+            assert wr_u32(gh, 1u32)
+            let ppvg = t_alloc(mut h, 8u64)
+            let cgs = t_make_stack(mut h, [ppvg])
+            assert t_call_args_h(mut st, "NtGdiFONTOBJ_cGetGlyphs", Win64Args.from_regs(pfo, FO_GLYPHBITS.to_u64(), 1u64, gh, cgs)) == 1u64
+            let gd = rd_u64(ppvg) ?? 0u64
+            assert gd != 0u64
+            let gb = rd_u64(gd) ?? 0u64
+            assert gb != 0u64 && (rd_u8(gb + 16u64) ?? 0u8) == 0xAAu8
+            assert t_call_args_h(mut st, "NtGdiFONTOBJ_cGetGlyphs", Win64Args.from_regs(pfo, FO_PATHOBJ.to_u64(), 1u64, gh, cgs)) == 1u64
+            let gd2 = rd_u64(ppvg) ?? 0u64
+            let ppo = rd_u64(gd2) ?? 0u64
+            assert ppo == 0x9000u64
+            let _ = wr_u32(sc + 0x1Cu64, 0u32)
+            fontobj_on_realization_dropped(mut st, 77u32, 3u64)
+            assert (rd_u32(sc + 0x3Cu64) ?? 0u32) == 1u32
+            assert (rd_u64(sc + 0xB8u64) ?? 0u64) == 0x9000u64
+            assert t_call_h(mut st, "NtGdiXFORMOBJ_iGetXform", pxo, xfl, 0u64, 0u64) == DDI_ERROR_U32.to_u64()
+
+            st.destroy_with_host()
+        }
+
+        t_free_heap(move h)
+    }
+}

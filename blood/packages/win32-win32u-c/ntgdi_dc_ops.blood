@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/dc_ops.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core GDI DC, bitmap, brush, enumeration, and vis-rgn uniqueness syscalls
+/// (`ntgdi/dc_ops.rs`, 13 exports).
+namespace win32_win32u_c
+
+priv const GM_ADVANCED: i32 = 2i32
+priv const SC_BB_STOCKOBJ: u32 = 0x0000_0001u32
+priv const PS_SOLID: u32 = 0u32
+priv const BS_SOLID: u32 = 0u32
+priv const BS_HATCHED: u32 = 2u32
+priv const HS_DIAGCROSS: u64 = 5u64
+priv const DEVCAPS_SIZE: u64 = 144u64
+
+priv const DCOPS_SOLID_COLORS: [u32; 16] = [
+    0x000000u32, 0xFFFFFFu32, 0x0000FFu32, 0x00FF00u32,
+    0xFF0000u32, 0x00FFFFu32, 0xFF00FFu32, 0xFFFF00u32,
+    0x000080u32, 0x008000u32, 0x008080u32, 0x800000u32,
+    0x800080u32, 0x808000u32, 0x808080u32, 0xC0C0C0u32,
+]
+
+priv fn fn_nt_gdi_init() -> i32 needs { Win32uCHost } {
+    Win32uCHost.gdi_init()
+}
+
+priv fn fn_nt_gdi_get_device_caps_all(
+    hdc: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if !valid_buf(out_va, 1u64, DEVCAPS_SIZE, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let buf = Vec.zeroed_u8(DEVCAPS_SIZE)
+    let horz_mm = Win32uCHost.gdi_get_device_caps(hdc, 4i32).cast_unsigned()
+    let vert_mm = Win32uCHost.gdi_get_device_caps(hdc, 6i32).cast_unsigned()
+    put_le_u32(mut buf.view_of_mut(), 0u64, Win32uCHost.gdi_get_device_caps(hdc, 0i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 4u64, Win32uCHost.gdi_get_device_caps(hdc, 2i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 8u64, horz_mm)
+    put_le_u32(mut buf.view_of_mut(), 12u64, vert_mm)
+    put_le_u32(mut buf.view_of_mut(), 16u64, horz_mm)
+    put_le_u32(mut buf.view_of_mut(), 20u64, vert_mm)
+    put_le_u32(mut buf.view_of_mut(), 24u64, Win32uCHost.gdi_get_device_caps(hdc, 8i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 28u64, Win32uCHost.gdi_get_device_caps(hdc, 10i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 32u64, Win32uCHost.gdi_get_device_caps(hdc, 12i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 36u64, Win32uCHost.gdi_get_device_caps(hdc, 14i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 40u64, Win32uCHost.gdi_get_device_caps(hdc, 18i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 44u64, Win32uCHost.gdi_get_device_caps(hdc, 22i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 48u64, Win32uCHost.gdi_get_device_caps(hdc, 24i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 52u64, Win32uCHost.gdi_get_device_caps(hdc, 38i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 56u64, Win32uCHost.gdi_get_device_caps(hdc, 40i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 60u64, Win32uCHost.gdi_get_device_caps(hdc, 42i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 64u64, Win32uCHost.gdi_get_device_caps(hdc, 44i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 68u64, Win32uCHost.gdi_get_device_caps(hdc, 88i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 72u64, Win32uCHost.gdi_get_device_caps(hdc, 90i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 76u64, Win32uCHost.gdi_get_device_caps(hdc, 104i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 80u64, Win32uCHost.gdi_get_device_caps(hdc, 108i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 84u64, Win32uCHost.gdi_get_device_caps(hdc, 110i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 88u64, Win32uCHost.gdi_get_device_caps(hdc, 111i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 92u64, Win32uCHost.gdi_get_device_caps(hdc, 112i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 96u64, Win32uCHost.gdi_get_device_caps(hdc, 113i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 100u64, Win32uCHost.gdi_get_device_caps(hdc, 34i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 104u64, Win32uCHost.gdi_get_device_caps(hdc, 116i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 108u64, Win32uCHost.gdi_get_device_caps(hdc, 118i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 112u64, Win32uCHost.gdi_get_device_caps(hdc, 117i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 116u64, Win32uCHost.gdi_get_device_caps(hdc, 119i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 136u64, Win32uCHost.gdi_get_device_caps(hdc, 120i32).cast_unsigned())
+    put_le_u32(mut buf.view_of_mut(), 140u64, Win32uCHost.gdi_get_device_caps(hdc, 121i32).cast_unsigned())
+    let _ = wr_bytes(out_va, buf.view_of())
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_device_width(hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    match Win32uCHost.gdi_dc_layout_width(hdc) {
+        .Some(w) => w
+        .None => {
+            set_last_error(ERR_INVALID_HANDLE)
+            0i32
+        }
+    }
+}
+
+priv fn fn_nt_gdi_mono_bitmap(hbm: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if Win32uCHost.gdi_get_object_type(hbm) != OBJ_BITMAP {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    match Win32uCHost.gdi_get_bitmap_planes_bpp(hbm) {
+        .Some((planes, bpp)) => ret_bool(planes == 1u16 && bpp == 1u16)
+        .None => WIN_FALSE
+    }
+}
+
+priv fn fn_nt_gdi_mirror_window_org(hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let layout = Win32uCHost.gdi_get_layout(hdc)
+    if layout == DDI_ERROR_U32 { return WIN_FALSE }
+    ret_bool(Win32uCHost.gdi_set_layout(hdc, layout) != DDI_ERROR_U32)
+}
+
+priv fn fn_nt_gdi_update_transform(hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if Win32uCHost.gdi_get_graphics_mode(hdc) == GM_ADVANCED {
+        return Win32uCHost.gdi_refresh_world_transform(hdc)
+    }
+    Win32uCHost.gdi_refresh_window_org(hdc)
+}
+
+priv fn fn_nt_gdi_set_size_device(
+    hdc: u64,
+    cx: i32,
+    cy: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if cx <= 0i32 || cy <= 0i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let hr = max_i32(Win32uCHost.gdi_get_device_caps(hdc, 8i32), 1i32).cast_unsigned()
+    let vr = max_i32(Win32uCHost.gdi_get_device_caps(hdc, 10i32), 1i32).cast_unsigned()
+    Win32uCHost.gdi_set_virtual_resolution(hdc, hr, vr, cx.cast_unsigned(), cy.cast_unsigned())
+}
+
+priv fn fn_nt_gdi_enum_objects(
+    hdc: u64,
+    object_type: i32,
+    cj_buf: u32,
+    pv_buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let kind = object_type.cast_unsigned()
+    let total: u64 = if kind == OBJ_PEN {
+        16u64
+    } else if kind == OBJ_BRUSH {
+        16u64 + HS_DIAGCROSS + 1u64
+    } else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if pv_buf_va == 0u64 { return total.to_u32() }
+    let cap = cj_buf.to_u64() / 16u64
+    if cap == 0u64 {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    let count = min_u64(total, cap)
+    if !valid_buf(pv_buf_va, count, 16u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if kind == OBJ_PEN {
+        for i in 0u64..count {
+            let p = pv_buf_va + i * 16u64
+            let _ = wr_u32(p, PS_SOLID)
+            let _ = wr_i32(p + 4u64, 1i32)
+            let _ = wr_i32(p + 8u64, 0i32)
+            let _ = wr_u32(p + 12u64, DCOPS_SOLID_COLORS[i])
+        }
+    } else {
+        for i in 0u64..count {
+            let p = pv_buf_va + i * 16u64
+            if i < 16u64 {
+                let _ = wr_u32(p, BS_SOLID)
+                let _ = wr_u32(p + 4u64, DCOPS_SOLID_COLORS[i])
+                let _ = wr_u64(p + 8u64, 0u64)
+            } else {
+                let _ = wr_u32(p, BS_HATCHED)
+                let _ = wr_u32(p + 4u64, 0u32)
+                let _ = wr_u64(p + 8u64, i - 16u64)
+            }
+        }
+    }
+    count.to_u32()
+}
+
+priv fn dcops_set_stock_attr(
+    handle: u64,
+    expected_type: u32,
+    flags: u32,
+    set_flag: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if Win32uCHost.gdi_get_object_type(handle) != expected_type {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ SC_BB_STOCKOBJ)) != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    if (flags & SC_BB_STOCKOBJ) != 0u32 {
+        Win32uCHost.gdi_set_system_object(handle, set_flag)
+    }
+    handle
+}
+
+priv fn fn_nt_gdi_set_bitmap_attributes(hbm: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    dcops_set_stock_attr(hbm, OBJ_BITMAP, flags, true)
+}
+
+priv fn fn_nt_gdi_clear_bitmap_attributes(hbm: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    dcops_set_stock_attr(hbm, OBJ_BITMAP, flags, false)
+}
+
+priv fn fn_nt_gdi_set_brush_attributes(hbr: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    dcops_set_stock_attr(hbr, OBJ_BRUSH, flags, true)
+}
+
+priv fn fn_nt_gdi_clear_brush_attributes(hbr: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    dcops_set_stock_attr(hbr, OBJ_BRUSH, flags, false)
+}
+
+priv fn fn_nt_gdi_dd_query_vis_rgn_uniqueness(mut state: Win32uCState) -> u32 needs { Win32uCHost } {
+    let mons = Win32uCHost.display_monitors()
+    let snap = Vec.with_capacity<(u32, Rect, u32, bool)>(mons.len())
+    for i in 0u64..mons.len() {
+        snap.push((mons[i].id, mons[i].rect, mons[i].dpi, mons[i].primary))
+    }
+    let changed = state.vis_rgn_gen == 0u32 || snap.len() != state.vis_rgn_monitors.len()
+    if !changed {
+        for i in 0u64..snap.len() {
+            if snap[i] != state.vis_rgn_monitors[i] {
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        state.vis_rgn_gen = max_u32(wrap_add_u32(state.vis_rgn_gen, 1u32), 1u32)
+        state.vis_rgn_monitors = move snap
+    }
+    state.vis_rgn_gen
+}

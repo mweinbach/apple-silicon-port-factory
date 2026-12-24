@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/cursor66.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local cursor-size, monitor device-name, pointer HIMETRIC scale, and
+/// WOW desktop-resolution syscalls (`cursor66.rs`, 4 exports).
+namespace win32_win32u_c
+
+priv const REQ_CURSOR_SIZES_COUNT: u64 = 5u64
+priv const REQ_CURSOR_SIZES_BYTES: u64 = 40u64
+priv const CURSOR_BUCKET_BASE_PX: [u32; 5] = [32u32, 48u32, 64u32, 96u32, 128u32]
+priv const SM_CXCURSOR: i32 = 13i32
+priv const SM_XVIRTUALSCREEN: i32 = 76i32
+priv const SM_YVIRTUALSCREEN: i32 = 77i32
+priv const SM_CXVIRTUALSCREEN: i32 = 78i32
+priv const SM_CYVIRTUALSCREEN: i32 = 79i32
+priv const HDEV_NAME_CHARS: u64 = 32u64
+priv const HDEV_NAME_BYTES: u64 = 64u64
+priv const DPI_AWARENESS_UNAWARE: i32 = 0i32
+priv const DPI_AWARENESS_PER_MONITOR_AWARE: i32 = 2i32
+
+priv fn cursor66_dpi_bucket(dpi: u32) -> u64 {
+    if dpi < 144u32 { return 0u64 }
+    if dpi < 192u32 { return 1u64 }
+    if dpi < 288u32 { return 2u64 }
+    if dpi < 384u32 { return 3u64 }
+    4u64
+}
+
+priv fn cursor66_mul_div_u32(a: u32, b: u32, c: u32) -> u32 {
+    if c == 0u32 { return 0u32 }
+    (((a.to_u64() * b.to_u64()) + (c.to_u64() / 2u64)) / c.to_u64()).to_u32()
+}
+
+priv fn cursor66_reduce_ratio(num: u64, den: u64) -> (u32, u32) {
+    if num == 0u64 || den == 0u64 { return (1u32, 1u32) }
+    let a = num
+    let b = den
+    while b != 0u64 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    let x = num / a
+    let y = den / a
+    while x > 0x7FFF_FFFFu64 || y > 0x7FFF_FFFFu64 {
+        x = x >> 1u64
+        y = y >> 1u64
+    }
+    if x == 0u64 || y == 0u64 { (1u32, 1u32) } else { (x.to_u32(), y.to_u32()) }
+}
+
+priv fn cursor66_compute_scale(pt: u64, disp_rect: Rect) -> (u32, u32) needs { Win32uCHost } {
+    let mons = Win32uCHost.display_monitors()
+    if mons.len() <= 1u64 { return (1u32, 1u32) }
+    let vx = Win32uCHost.user_get_system_metrics(SM_XVIRTUALSCREEN)
+    let vy = Win32uCHost.user_get_system_metrics(SM_YVIRTUALSCREEN)
+    let vw = Win32uCHost.user_get_system_metrics(SM_CXVIRTUALSCREEN)
+    let vh = Win32uCHost.user_get_system_metrics(SM_CYVIRTUALSCREEN)
+    let vscreen = Rect.new(vx, vy, sat_add_i32(vx, vw), sat_add_i32(vy, vh))
+    if disp_rect != vscreen { return (1u32, 1u32) }
+    let awareness = Win32uCHost.user_get_thread_dpi_awareness()
+    if awareness == DPI_AWARENESS_PER_MONITOR_AWARE { return (1u32, 1u32) }
+    let hmon = Win32uCHost.monitor_from_point(pt, MONITOR_DEFAULTTONEAREST)
+    let .Some(mon_rect) = Win32uCHost.monitor_bounds(hmon) else { return (1u32, 1u32) }
+    let .Some(mon_dpi) = Win32uCHost.monitor_dpi(hmon) else { return (1u32, 1u32) }
+    let thread_dpi = if awareness == DPI_AWARENESS_UNAWARE {
+        96u32
+    } else {
+        max_u32(Win32uCHost.user_get_dpi_for_system(), 1u32)
+    }
+    let primary_dpi = max_u32(Win32uCHost.display_primary_dpi(), 1u32)
+    let mon_phys_w = max_i32(sat_sub_i32(mon_rect.right, mon_rect.left), 0i32).cast_unsigned()
+    let vscreen_phys_w = max_i32(sat_sub_i32(vscreen.right, vscreen.left), 0i32).cast_unsigned()
+    if mon_phys_w == 0u32 || vscreen_phys_w == 0u32 || mon_dpi == 0u32 {
+        return (1u32, 1u32)
+    }
+    let mon_logical_w = cursor66_mul_div_u32(mon_phys_w, thread_dpi, mon_dpi)
+    let vscreen_logical_w = cursor66_mul_div_u32(vscreen_phys_w, thread_dpi, primary_dpi)
+    cursor66_reduce_ratio(
+        mon_logical_w.to_u64() * vscreen_phys_w.to_u64(),
+        mon_phys_w.to_u64() * vscreen_logical_w.to_u64(),
+    )
+}
+
+priv fn fn_nt_user_get_required_cursor_sizes(
+    hcur: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !Win32uCHost.cursor_is_valid(hcur) {
+        return fail_bool(ERR_INVALID_CURSOR_HANDLE)
+    }
+    if out_va == 0u64 || (out_va & 3u64) != 0u64 || !valid_guest(out_va, REQ_CURSOR_SIZES_BYTES, true) {
+        return WIN_FALSE
+    }
+    let saved = get_last_error()
+    let base_cursor_px: u32 = match Win32uCHost.user_spi_get_cursor_size() {
+        .Some(sz) if sz > 0u32 => sz
+        _ => max_i32(Win32uCHost.user_get_system_metrics_for_dpi(SM_CXCURSOR, 96u32), 1i32).cast_unsigned()
+    }
+    set_last_error(saved)
+
+    let required: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+    let mons = Win32uCHost.display_monitors()
+    if mons.is_empty() {
+        required[cursor66_dpi_bucket(Win32uCHost.display_primary_dpi())] = 1u32
+    } else {
+        for i in 0u64..mons.len() {
+            let hmon = mons[i].hmonitor
+            let fallback_dpi = mons[i].dpi
+            let dpi = if hmon != 0u64 {
+                Win32uCHost.monitor_dpi(hmon) ?? fallback_dpi
+            } else {
+                fallback_dpi
+            }
+            required[cursor66_dpi_bucket(dpi)] = 1u32
+        }
+    }
+
+    let buf = Vec.zeroed_u8(REQ_CURSOR_SIZES_BYTES)
+    for i in 0u64..REQ_CURSOR_SIZES_COUNT {
+        let px = cursor66_mul_div_u32(CURSOR_BUCKET_BASE_PX[i], base_cursor_px, 32u32)
+        put_le_u32(mut buf.view_of_mut(), i * 8u64, required[i])
+        put_le_u32(mut buf.view_of_mut(), i * 8u64 + 4u64, px)
+    }
+    if !write_io_exact(out_va, buf.view_of()) {
+        return WIN_FALSE
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_get_hdev_name(
+    hmonitor: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(dev_units) = Win32uCHost.monitor_device_name(hmonitor) else {
+        return fail_bool(ERR_INVALID_MONITOR_HANDLE)
+    }
+    if out_va == 0u64 || (out_va & 3u64) != 0u64 || !valid_guest(out_va, HDEV_NAME_BYTES, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let copy_chars: u64 = 0u64
+    let limit = min_u64(dev_units.len(), HDEV_NAME_CHARS - 1u64)
+    while copy_chars < limit {
+        if dev_units[copy_chars] == 0u16 { break }
+        copy_chars += 1u64
+    }
+    let payload = std.bytes.Bytes.with_capacity((copy_chars + 1u64) * 2u64)
+    for i in 0u64..copy_chars {
+        payload.push_u16_le(dev_units[i])
+    }
+    payload.push_u16_le(0u16)
+    if !write_io_exact(out_va, payload.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_get_himetric_scale_factor_from_pixel_location(
+    device: u64,
+    pt: u64,
+    out_x_va: u64,
+    out_y_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if device == 0u64 || out_x_va == 0u64 || out_y_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let saved = get_last_error()
+    let .Some((_, disp_rect)) = Win32uCHost.input_get_pointer_device_rects(device) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    set_last_error(saved)
+    if !valid_guest(out_x_va, 4u64, true) || !valid_guest(out_y_va, 4u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let (sx, sy) = cursor66_compute_scale(pt, disp_rect)
+    if !wr_u32(out_x_va, sx) || !wr_u32(out_y_va, sy) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_resolve_desktop_for_wow(
+    desktop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if desktop_va == 0u64 || !valid_guest(desktop_va, 16u64, true) {
+        return STATUS_UNSUCCESSFUL
+    }
+    let .Some(hdr) = read_io_exact(desktop_va, 16u64) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    let length = le_u16(hdr.view_of(), 0u64)
+    let max_len = le_u16(hdr.view_of(), 2u64)
+    let buf_va = le_u64(hdr.view_of(), 8u64)
+    if max_len == 0u16
+        || length > max_len
+        || (length & 1u16) != 0u16
+        || (buf_va & 1u64) != 0u64
+        || !valid_guest(buf_va, max_len.to_u64(), true)
+    {
+        return STATUS_UNSUCCESSFUL
+    }
+    let input_str: str = if length == 0u16 {
+        ""
+    } else {
+        let .Some(raw) = read_io_exact(buf_va, length.to_u64()) else {
+            return STATUS_UNSUCCESSFUL
+        }
+        let .Ok(decoded) = try win32_rt_base.utf16le_to_utf8(raw.view_of()) else {
+            return STATUS_OBJECT_NAME_INVALID
+        }
+        move decoded
+    }
+    let station_name: str = ""
+    let desktop_name: str = ""
+    if input_str.is_empty() {
+        station_name = "WinSta0"
+        desktop_name = "Default"
+    } else {
+        match try input_str.find("\\") {
+            .Ok(sep) => {
+                station_name = input_str[0u64..sep].clone()
+                desktop_name = input_str[(sep + 1u64)..input_str.len()].clone()
+            }
+            .Err(_) => {
+                station_name = "WinSta0"
+                desktop_name = input_str.clone()
+            }
+        }
+    }
+    let saved = get_last_error()
+    if station_name.is_empty() {
+        set_last_error(saved)
+        return STATUS_ACCESS_DENIED
+    }
+    let st = Win32uCHost.station_open_and_close_desktop(station_name, desktop_name)
+    set_last_error(saved)
+    if st != STATUS_SUCCESS {
+        return st
+    }
+
+    let max_chars = (max_len / 2u16).to_u64()
+    let st_u16 = win32_rt_base.utf8_to_utf16_units(station_name)
+    let dk_u16 = win32_rt_base.utf8_to_utf16_units(desktop_name)
+    let out_units = Vec.with_capacity<u16>(max_chars)
+    let take_st = min_u64(st_u16.len(), max_chars)
+    for i in 0u64..take_st { out_units.push(st_u16[i]) }
+    if out_units.len() + 1u64 <= max_chars {
+        out_units.push(92u16) // '\\'
+    }
+    if out_units.len() + dk_u16.len() <= max_chars {
+        for i in 0u64..dk_u16.len() { out_units.push(dk_u16[i]) }
+    }
+    let out_byte_len = (out_units.len() * 2u64).to_u16()
+    let out_bytes = std.bytes.Bytes.with_capacity((out_units.len() + 1u64) * 2u64)
+    for i in 0u64..out_units.len() { out_bytes.push_u16_le(out_units[i]) }
+    if out_units.len() < max_chars {
+        out_bytes.push_u16_le(0u16)
+    }
+    if out_bytes.len() > 0u64 && !write_io_exact(buf_va, out_bytes.view_of()) {
+        return STATUS_UNSUCCESSFUL
+    }
+    put_le_u16(mut hdr.view_of_mut(), 0u64, out_byte_len)
+    if !write_io_exact(desktop_va, hdr.view_of()) {
+        return STATUS_UNSUCCESSFUL
+    }
+    STATUS_SUCCESS
+}

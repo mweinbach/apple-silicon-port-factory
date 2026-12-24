@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/icm.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// GDI ICM color transform syscalls (`ntgdi/icm.rs`, 3 exports).
+namespace win32_win32u_c
+
+priv const LOGCOLORSPACE_PREFIX_BYTES: u64 = 68u64
+priv const ICM_MAX_PROFILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const ICM_MAX_CHECK_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn icm_open_mem_profile(
+    data_va: u64,
+    size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let sz = size.to_u64()
+    if data_va == 0u64 || sz == 0u64 || sz > ICM_MAX_PROFILE_BYTES || !valid_buf(data_va, sz, 1u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(copy) = rd_bytes(data_va, sz) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    Win32uCHost.mscms_open_profile_mem(copy.view_of())
+}
+
+priv fn icm_open_default_dc_profile(hdc: u64) -> u64 needs { Win32uCHost } {
+    let path_opt: Option<str> = match Win32uCHost.gdi_get_icm_profile(hdc) {
+        .Some(p) if !p.is_empty() => .Some(move p)
+        _ => Win32uCHost.mscms_get_standard_srgb_profile()
+    }
+    let .Some(path) = path_opt else { return 0u64 }
+    if path.is_empty() { return 0u64 }
+    Win32uCHost.mscms_open_profile_file(path)
+}
+
+priv fn icm_bmformat_bpp(fmt: u32) -> Option<u64> {
+    match fmt {
+        0x0001u32 | 0x0101u32 | 0x000Bu32 | 0x0402u32 => .Some(2u64)
+        0x0002u32 | 0x0003u32 | 0x0102u32 | 0x0103u32 => .Some(3u64)
+        0x0004u32 | 0x0005u32 | 0x0006u32 | 0x0007u32 | 0x0008u32 | 0x0009u32 | 0x000Au32 => .Some(4u64)
+        0x0401u32 => .Some(1u64)
+        0x0104u32 | 0x0201u32 | 0x0202u32 => .Some(6u64)
+        0x0203u32 | 0x0204u32 => .Some(8u64)
+        _ => .None
+    }
+}
+
+priv fn fn_nt_gdi_create_color_transform(
+    mut state: Win32uCState,
+    hdc: u64,
+    lcs_va: u64,
+    src_va: u64,
+    src_size: u32,
+    dst_va: u64,
+    dst_size: u32,
+    tgt_va: u64,
+    tgt_size: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u64
+    }
+    if (src_va == 0u64 && src_size != 0u32)
+        || (dst_va == 0u64 && dst_size != 0u32)
+        || (tgt_va == 0u64 && tgt_size != 0u32)
+        || (lcs_va == 0u64 && src_va == 0u64)
+        || (lcs_va != 0u64 && !valid_buf(lcs_va, LOGCOLORSPACE_PREFIX_BYTES, 1u64, false))
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let h_dst = if dst_va != 0u64 {
+        icm_open_mem_profile(dst_va, dst_size)
+    } else {
+        icm_open_default_dc_profile(hdc)
+    }
+    if h_dst == 0u64 { return 0u64 }
+    let h_tgt: u64 = 0u64
+    if tgt_va != 0u64 {
+        h_tgt = icm_open_mem_profile(tgt_va, tgt_size)
+        if h_tgt == 0u64 {
+            Win32uCHost.mscms_close_profile(h_dst)
+            return 0u64
+        }
+    }
+    let mscms_xform: u64 = if src_va != 0u64 {
+        let h_src = icm_open_mem_profile(src_va, src_size)
+        if h_src == 0u64 {
+            if h_tgt != 0u64 { Win32uCHost.mscms_close_profile(h_tgt) }
+            Win32uCHost.mscms_close_profile(h_dst)
+            return 0u64
+        }
+        let profs = Vec.with_capacity<u64>(3u64)
+        profs.push(h_src)
+        profs.push(h_dst)
+        if h_tgt != 0u64 { profs.push(h_tgt) }
+        let h = Win32uCHost.mscms_create_multi_profile_transform(profs.view_of())
+        Win32uCHost.mscms_close_profile(h_src)
+        h
+    } else {
+        Win32uCHost.mscms_create_color_transform_w(lcs_va, h_dst, h_tgt)
+    }
+    if h_tgt != 0u64 { Win32uCHost.mscms_close_profile(h_tgt) }
+    Win32uCHost.mscms_close_profile(h_dst)
+    if mscms_xform == 0u64 { return 0u64 }
+    let handle = state.next_gdi_xform
+    state.next_gdi_xform = wrap_add_u64(handle, 4u64) & 0x00FF_FFFF_FFFF_FFFFu64
+    if state.next_gdi_xform == 0u64 { state.next_gdi_xform = GDI_XFORM_HANDLE_BASE }
+    state.gdi_xforms.insert(handle, GdiColorTransform { hdc, mscms_handle: mscms_xform })
+    handle
+}
+
+priv fn fn_nt_gdi_delete_color_transform(
+    mut state: Win32uCState,
+    hdc: u64,
+    h_xform: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) || h_xform == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
+    let matches_dc = match state.gdi_xforms.lookup(h_xform) {
+        .Some(tr) => tr.hdc == hdc
+        .None => false
+    }
+    if !matches_dc { return fail_bool(ERR_INVALID_HANDLE) }
+    let .Some(entry) = state.gdi_xforms.remove(h_xform) else { return fail_bool(ERR_INVALID_HANDLE) }
+    Win32uCHost.mscms_delete_color_transform(entry.mscms_handle)
+}
+
+priv fn fn_nt_gdi_check_bitmap_bits(
+    state: Win32uCState,
+    hdc: u64,
+    h_xform: u64,
+    pv_bits_va: u64,
+    bm_format: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    results_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let mscms_handle: u64 = match state.gdi_xforms.lookup(h_xform) {
+        .Some(tr) if tr.hdc == hdc => tr.mscms_handle
+        _ => return fail_bool(ERR_INVALID_HANDLE)
+    }
+    let .Some(bpp) = icm_bmformat_bpp(bm_format) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(pixels) = checked_mul64(width.to_u64(), height.to_u64()) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if pixels > ICM_MAX_CHECK_PIXELS { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(min_row) = checked_mul64(width.to_u64(), bpp) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let row_bytes: u64 = if stride == 0u32 {
+        align4_u64(min_row)
+    } else {
+        if stride.to_u64() < min_row { return fail_bool(ERR_INVALID_PARAMETER) }
+        stride.to_u64()
+    }
+    let src_bytes: u64 = if height == 0u32 {
+        0u64
+    } else {
+        let .Some(prev) = checked_mul64(row_bytes, height.to_u64() - 1u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(total) = checked_add64(prev, min_row) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        total
+    }
+    if pv_bits_va == 0u64 || results_va == 0u64
+        || !valid_buf(pv_bits_va, src_bytes, 1u64, false)
+        || !valid_buf(results_va, pixels, 1u64, true)
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    Win32uCHost.mscms_check_bitmap_bits(mscms_handle, pv_bits_va, bm_format, width, height, stride, results_va)
+}

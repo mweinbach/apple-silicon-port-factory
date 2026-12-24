@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/halftone.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// WDK 8-bpp halftone palette syscalls (`ntgdi/halftone.rs`, 2 exports).
+namespace win32_win32u_c
+
+priv const HT_SYS_RGB: [u8; 60] = [
+    0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x80u8, 0x80u8, 0x00u8,
+    0x00u8, 0x00u8, 0x80u8, 0x80u8, 0x00u8, 0x80u8, 0x00u8, 0x80u8, 0x80u8, 0xC0u8, 0xC0u8, 0xC0u8,
+    0xC0u8, 0xDCu8, 0xC0u8, 0xA6u8, 0xCAu8, 0xF0u8, 0xFFu8, 0xFBu8, 0xF0u8, 0xA0u8, 0xA0u8, 0xA4u8,
+    0x80u8, 0x80u8, 0x80u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8,
+    0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+priv fn ht_gamma_channel(step: u64, levels: u64, raw_gamma: u16) -> u8 {
+    if levels <= 1u64 || step == 0u64 { return 0u8 }
+    if step >= levels - 1u64 { return 255u8 }
+    let gamma = if raw_gamma == 0u16 { 1.0f64 } else { raw_gamma.to_f64() / 10000.0f64 }
+    let norm = step.to_f64() / (levels - 1u64).to_f64()
+    let corrected = f64_clamp(std.f64.pow(norm, 1.0f64 / gamma), 0.0f64, 1.0f64)
+    std.f64.round(corrected * 255.0f64).to_u32().to_u8()
+}
+
+priv fn ht_write_entry(out_va: u64, index: u64, r: u8, g: u8, b: u8) needs { port_guest_mem.GuestMemSys } {
+    let p = out_va + index * 4u64
+    let _ = wr_u8(p, r)
+    let _ = wr_u8(p + 1u64, g)
+    let _ = wr_u8(p + 2u64, b)
+    let _ = wr_u8(p + 3u64, 0u8)
+}
+
+priv fn fn_nt_gdi_ht_get_8bpp_format_palette(
+    out_va: u64,
+    red_gamma: u16,
+    green_gamma: u16,
+    blue_gamma: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let total: u64 = 256u64
+    if out_va == 0u64 { return 256i32 }
+    if !valid_buf(out_va, total * 4u64, 1u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    for i in 0u64..10u64 {
+        let base = i * 3u64
+        ht_write_entry(out_va, i, HT_SYS_RGB[base], HT_SYS_RGB[base + 1u64], HT_SYS_RGB[base + 2u64])
+    }
+    let idx: u64 = 10u64
+    for r in 0u64..6u64 {
+        let rv = ht_gamma_channel(r, 6u64, red_gamma)
+        for g in 0u64..6u64 {
+            let gv = ht_gamma_channel(g, 6u64, green_gamma)
+            for b in 0u64..6u64 {
+                let bv = ht_gamma_channel(b, 6u64, blue_gamma)
+                ht_write_entry(out_va, idx, rv, gv, bv)
+                idx += 1u64
+            }
+        }
+    }
+    for step in 1u64..=20u64 {
+        ht_write_entry(
+            out_va,
+            idx,
+            ht_gamma_channel(step, 22u64, red_gamma),
+            ht_gamma_channel(step, 22u64, green_gamma),
+            ht_gamma_channel(step, 22u64, blue_gamma),
+        )
+        idx += 1u64
+    }
+    for i in 0u64..10u64 {
+        let base = (10u64 + i) * 3u64
+        ht_write_entry(out_va, 246u64 + i, HT_SYS_RGB[base], HT_SYS_RGB[base + 1u64], HT_SYS_RGB[base + 2u64])
+    }
+    256i32
+}
+
+priv fn fn_nt_gdi_ht_get_8bpp_mask_palette(
+    out_va: u64,
+    use_mask_pal: i32,
+    cmy_mask: u8,
+    red_gamma: u16,
+    green_gamma: u16,
+    blue_gamma: u16,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if use_mask_pal == WIN_FALSE {
+        return fn_nt_gdi_ht_get_8bpp_format_palette(out_va, red_gamma, green_gamma, blue_gamma)
+    }
+    if cmy_mask == 0u8 {
+        if out_va == 0u64 { return 256i32 }
+        if !valid_buf(out_va, 1024u64, 1u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+        for i in 0u64..256u64 {
+            ht_write_entry(
+                out_va,
+                i,
+                ht_gamma_channel(i, 256u64, red_gamma),
+                ht_gamma_channel(i, 256u64, green_gamma),
+                ht_gamma_channel(i, 256u64, blue_gamma),
+            )
+        }
+        return 256i32
+    }
+    let c_lvl: u64 = if cmy_mask == 1u8 { 5u64 } else if cmy_mask == 2u8 { 6u64 } else { ((cmy_mask >> 5u8) & 0x7u8).to_u64() }
+    let m_lvl: u64 = if cmy_mask == 1u8 { 5u64 } else if cmy_mask == 2u8 { 6u64 } else { ((cmy_mask >> 2u8) & 0x7u8).to_u64() }
+    let y_lvl: u64 = if cmy_mask == 1u8 { 5u64 } else if cmy_mask == 2u8 { 6u64 } else { (cmy_mask & 0x3u8).to_u64() }
+    if c_lvl == 0u64 || m_lvl == 0u64 || y_lvl == 0u64 { return 0i32 }
+    let count = c_lvl * m_lvl * y_lvl
+    if out_va == 0u64 { return count.to_u32().cast_signed() }
+    if !valid_buf(out_va, count * 4u64, 1u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let idx: u64 = 0u64
+    for c in 0u64..c_lvl {
+        let r = 255u8 - ht_gamma_channel(c, c_lvl, red_gamma)
+        for m in 0u64..m_lvl {
+            let g = 255u8 - ht_gamma_channel(m, m_lvl, green_gamma)
+            for y in 0u64..y_lvl {
+                let b = 255u8 - ht_gamma_channel(y, y_lvl, blue_gamma)
+                ht_write_entry(out_va, idx, r, g, b)
+                idx += 1u64
+            }
+        }
+    }
+    count.to_u32().cast_signed()
+}

@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/keyed_mutex.rs.
+// Based on Wine 12.0-rc2 include/ddk/d3dkmthk.h,
+// dlls/win32u/{d3dkmt,tests/d3dkmt}.c and server/d3dkmt.c.
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2024-2025 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Process-local D3DKMT keyed mutexes (`keyed_mutex.rs`, 9 exports plus
+/// cross-module `km_*` helpers for `NtShare` / `LocalKey` / thread exit).
+///
+/// Cooperative waiting: on contention, `Win32uCHost.wait_keyed_mutex` is
+/// invoked; if it returns `false` (default `.Unavailable`), acquisition fails
+/// promptly with `STATUS_TIMEOUT` (`0x102`) rather than deadlocking.
+namespace win32_win32u_c
+
+priv const KM_MAX_HANDLES: u32 = 1u32 << 24u32
+priv const KM_HANDLE_HIGH_BIT: u32 = 0x8000_0000u32
+priv const KM_MAX_PRIVATE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn km_owner_token() -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let tok = Win32uCHost.current_owner_thread_token()
+    if tok != 0u64 { return tok }
+    port_guest_mem.GuestMemSys.thr_self_id()
+}
+
+priv fn km_next_local(mut state: Win32uCState) -> Result<u32, i32> {
+    if state.km_next >= KM_MAX_HANDLES {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let id = KM_HANDLE_HIGH_BIT | (state.km_next << 6u32)
+    state.km_next += 1u32
+    .Ok(id)
+}
+
+priv fn km_packet_ok(va: u64, len: u64, writes: bool) -> bool needs { Win32uCHost } {
+    valid_guest(va, len, false) && (!writes || valid_guest(va, len, true))
+}
+
+priv fn km_read_buf_desc(
+    pkt_va: u64,
+    offset: u64,
+    extended: bool,
+    output: bool,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !extended { return .Ok((0u64, 0u64)) }
+    let .Some(ptr) = rd_u64(pkt_va + offset) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(len32) = rd_u32(pkt_va + offset + 8u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let len = len32.to_u64()
+    if len != 0u64 && !valid_guest(ptr, len, output) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok((ptr, len))
+}
+
+priv fn km_capture_buf(
+    ptr: u64,
+    len: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Ok([]) }
+    if len > KM_MAX_PRIVATE_BYTES { return .Err(STATUS_NO_MEMORY) }
+    let .Some(data) = rd_bytes(ptr, len) else { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok(move data)
+}
+
+priv fn km_parse_timeout(
+    timeout_ptr: u64,
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if timeout_ptr == 0u64 { return .Ok(.None) }
+    if !km_packet_ok(timeout_ptr, 8u64, false) { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(raw) = rd_u64(timeout_ptr) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let t = raw.cast_signed()
+    let ticks = if t < 0i64 {
+        abs_i64_u64(t)
+    } else {
+        sat_sub_u64(raw, Win32uCHost.now_filetime())
+    }
+    .Ok(.Some(ticks))
+}
+
+priv fn km_create(
+    mut state: Win32uCState,
+    pkt_va: u64,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let pkt_len = if extended { 32u64 } else { 16u64 }
+    if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
+    let nt_only: bool = if extended {
+        let .Some(flags) = rd_u32(pkt_va + 28u64) else { return STATUS_INVALID_PARAMETER }
+        if (flags & 0xFFFF_FFFEu32) != 0u32 { return STATUS_INVALID_PARAMETER }
+        flags != 0u32
+    } else {
+        false
+    }
+    let .Some(key) = rd_u64(pkt_va) else { return STATUS_INVALID_PARAMETER }
+    let (buf_ptr, buf_len) = match km_read_buf_desc(pkt_va, 16u64, extended, false) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let private_data = match km_capture_buf(buf_ptr, buf_len) {
+        .Ok(v) => move v
+        .Err(s) => return s
+    }
+    let local = match km_next_local(mut state) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let shared = local | 2u32
+    state.km_global.insert(shared, KeyedMutexEntry {
+        opens: 1u32
+        nt_only
+        key
+        fence: 0u64
+        private_data: move private_data
+        has_owner: false
+        owner_thread: 0u64
+        owner_local: 0u32
+        abandoned: false
+    })
+    state.km_local.insert(local, shared)
+    let out_shared = if nt_only { 0u32 } else { shared }
+    if !wr_u32(pkt_va + 8u64, out_shared) || !wr_u32(pkt_va + 12u64, local) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+priv fn km_open(
+    mut state: Win32uCState,
+    pkt_va: u64,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let pkt_len = if extended { 24u64 } else { 8u64 }
+    if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
+    let .Some(shared) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
+    let (buf_ptr, buf_len) = match km_read_buf_desc(pkt_va, 8u64, extended, false) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let .Some(entry) = state.km_global.remove(shared) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if entry.nt_only {
+        state.km_global.insert(shared, move entry)
+        return STATUS_INVALID_PARAMETER
+    }
+    let init_data: Option<Vec<u8>> = if entry.private_data.is_empty() && buf_len != 0u64 {
+        match km_capture_buf(buf_ptr, buf_len) {
+            .Ok(v) => .Some(move v)
+            .Err(s) => {
+                state.km_global.insert(shared, move entry)
+                return s
+            }
+        }
+    } else if buf_len != 0u64 && buf_len != entry.private_data.len() {
+        state.km_global.insert(shared, move entry)
+        return STATUS_INVALID_PARAMETER
+    } else {
+        .None
+    }
+    let local = match km_next_local(mut state) {
+        .Ok(v) => v
+        .Err(s) => {
+            state.km_global.insert(shared, move entry)
+            return s
+        }
+    }
+    if init_data is .Some(d) {
+        entry.private_data = move d
+    }
+    entry.opens += 1u32
+    state.km_global.insert(shared, move entry)
+    state.km_local.insert(local, shared)
+    if !wr_u32(pkt_va + 4u64, local) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
+priv fn km_destroy(
+    mut state: Win32uCState,
+    pkt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !km_packet_ok(pkt_va, 4u64, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
+    let .Some(shared) = state.km_local.remove(local) else { return STATUS_INVALID_PARAMETER }
+    let .Some(entry) = state.km_global.remove(shared) else { return STATUS_INVALID_PARAMETER }
+    entry.opens -= 1u32
+    if entry.has_owner && entry.owner_local == local {
+        entry.abandoned = true
+        entry.has_owner = false
+        entry.owner_thread = 0u64
+        entry.owner_local = 0u32
+    }
+    if entry.opens > 0u32 {
+        state.km_global.insert(shared, move entry)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn km_acquire_internal(
+    mut state: Win32uCState,
+    local: u32,
+    shared_override: Option<u32>,
+    key: u64,
+    limit_100ns: Option<u64>,
+    pkt_va: u64,
+    pkt_len: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+    fence_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let owner = km_owner_token()
+    let waited: bool = false
+    loop {
+        let shared = match shared_override {
+            .Some(id) => id
+            .None => {
+                let .Some(id) = state.km_local.lookup(local) else { return STATUS_INVALID_PARAMETER }
+                id
+            }
+        }
+        let .Some(entry) = state.km_global.remove(shared) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        if buf_len != 0u64 && buf_len != entry.private_data.len() {
+            state.km_global.insert(shared, move entry)
+            return STATUS_INVALID_PARAMETER
+        }
+        if waited && pkt_va != 0u64 {
+            if !valid_guest(pkt_va, pkt_len, true) || (buf_len != 0u64 && !valid_guest(buf_ptr, buf_len, true)) {
+                state.km_global.insert(shared, move entry)
+                return STATUS_INVALID_PARAMETER
+            }
+        }
+        if entry.abandoned {
+            state.km_global.insert(shared, move entry)
+            return STATUS_ABANDONED
+        }
+        if !entry.has_owner && entry.key == key {
+            if buf_len != 0u64 && !wr_bytes(buf_ptr, entry.private_data.view_of()) {
+                state.km_global.insert(shared, move entry)
+                return STATUS_INVALID_PARAMETER
+            }
+            if fence_va != 0u64 && !wr_u64(fence_va, entry.fence) {
+                state.km_global.insert(shared, move entry)
+                return STATUS_INVALID_PARAMETER
+            }
+            entry.has_owner = true
+            entry.owner_thread = owner
+            entry.owner_local = local
+            state.km_global.insert(shared, move entry)
+            return STATUS_SUCCESS
+        }
+        state.km_global.insert(shared, move entry)
+        if limit_100ns is .Some(0u64) {
+            return STATUS_TIMEOUT
+        }
+        waited = true
+        if !Win32uCHost.wait_keyed_mutex(shared, local, limit_100ns) {
+            return STATUS_TIMEOUT
+        }
+    }
+}
+
+priv fn km_acquire(
+    mut state: Win32uCState,
+    pkt_va: u64,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let pkt_len = if extended { 48u64 } else { 32u64 }
+    if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
+    let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
+    let .Some(key) = rd_u64(pkt_va + 8u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(to_ptr) = rd_u64(pkt_va + 16u64) else { return STATUS_INVALID_PARAMETER }
+    let limit = match km_parse_timeout(to_ptr) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let (buf_ptr, buf_len) = match km_read_buf_desc(pkt_va, 32u64, extended, true) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let fence_va = pkt_va + 24u64
+    let res = km_acquire_internal(
+        mut state, local, .None, key, limit, pkt_va, pkt_len, buf_ptr, buf_len, fence_va,
+    )
+    if res == STATUS_ABANDONED || res == STATUS_TIMEOUT {
+        let _ = wr_u64(fence_va, 0u64)
+    }
+    res
+}
+
+priv fn km_release(
+    mut state: Win32uCState,
+    pkt_va: u64,
+    extended: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let pkt_len = if extended { 40u64 } else { 24u64 }
+    if !km_packet_ok(pkt_va, pkt_len, false) { return STATUS_INVALID_PARAMETER }
+    let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
+    let .Some(key) = rd_u64(pkt_va + 8u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(fence) = rd_u64(pkt_va + 16u64) else { return STATUS_INVALID_PARAMETER }
+    let (buf_ptr, buf_len) = match km_read_buf_desc(pkt_va, 24u64, extended, false) {
+        .Ok(v) => v
+        .Err(s) => return s
+    }
+    let .Some(shared) = state.km_local.lookup(local) else { return STATUS_INVALID_PARAMETER }
+    let .Some(entry) = state.km_global.remove(shared) else { return STATUS_INVALID_PARAMETER }
+    if entry.abandoned {
+        state.km_global.insert(shared, move entry)
+        return STATUS_ABANDONED
+    }
+    let owner = km_owner_token()
+    if !entry.has_owner || entry.owner_thread != owner || (buf_len != 0u64 && buf_len != entry.private_data.len()) {
+        state.km_global.insert(shared, move entry)
+        return STATUS_INVALID_PARAMETER
+    }
+    if buf_len != 0u64 {
+        let .Some(new_data) = rd_bytes(buf_ptr, buf_len) else {
+            state.km_global.insert(shared, move entry)
+            return STATUS_INVALID_PARAMETER
+        }
+        entry.private_data = move new_data
+    }
+    entry.key = key
+    entry.fence = fence
+    entry.has_owner = false
+    entry.owner_thread = 0u64
+    entry.owner_local = 0u32
+    state.km_global.insert(shared, move entry)
+    STATUS_SUCCESS
+}
+
+/// Abandon every keyed mutex currently owned by exiting thread `owner_thread`.
+pub fn km_on_thread_exit(mut state: Win32uCState, owner_thread: u64) {
+    if owner_thread == 0u64 { return }
+    let keys = clone_u32_vec(state.km_global.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.km_global.remove(k) is .Some(entry) {
+            if entry.has_owner && entry.owner_thread == owner_thread {
+                entry.abandoned = true
+                entry.has_owner = false
+                entry.owner_thread = 0u64
+                entry.owner_local = 0u32
+            }
+            state.km_global.insert(k, move entry)
+        }
+    }
+}
+
+/// Create a process-local NT-only keyed mutex share (`NtShare::create`).
+pub fn km_nt_share_create(mut state: Win32uCState) -> Result<u32, i32> {
+    let local = match km_next_local(mut state) {
+        .Ok(v) => v
+        .Err(s) => return .Err(s)
+    }
+    let shared = local | 2u32
+    state.km_global.insert(shared, KeyedMutexEntry {
+        opens: 1u32
+        nt_only: true
+        key: 0u64
+        fence: 0u64
+        private_data: []
+        has_owner: false
+        owner_thread: 0u64
+        owner_local: 0u32
+        abandoned: false
+    })
+    .Ok(shared)
+}
+
+/// Retain an existing NT-only local keyed mutex handle as an NT share (`NtShare::retain`).
+pub fn km_nt_share_retain(mut state: Win32uCState, local: u32) -> Result<u32, i32> {
+    let .Some(shared) = state.km_local.lookup(local) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(entry) = state.km_global.remove(shared) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if !entry.nt_only {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(next) = checked_add32(entry.opens, 1u32) else {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    entry.opens = next
+    state.km_global.insert(shared, move entry)
+    .Ok(shared)
+}
+
+/// Open an NT share into a new local D3DKMT handle (`NtShare::open`).
+pub fn km_nt_share_open(
+    mut state: Win32uCState,
+    shared: u32,
+    out_va: u64,
+    size: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if size != 0u64 && !valid_guest(out_va, size, true) { return .Err(STATUS_INVALID_PARAMETER) }
+    let local = match km_next_local(mut state) {
+        .Ok(v) => v
+        .Err(s) => return .Err(s)
+    }
+    let .Some(entry) = state.km_global.remove(shared) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if size != 0u64 && size != entry.private_data.len() {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let .Some(next) = checked_add32(entry.opens, 1u32) else {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if size != 0u64 && !wr_bytes(out_va, entry.private_data.view_of()) {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    entry.opens = next
+    state.km_global.insert(shared, move entry)
+    state.km_local.insert(local, shared)
+    .Ok(local)
+}
+
+/// Abandon an NT share (`NtShare::abandon`).
+pub fn km_nt_share_abandon(mut state: Win32uCState, shared: u32) {
+    if state.km_global.remove(shared) is .Some(entry) {
+        entry.abandoned = true
+        entry.has_owner = false
+        entry.owner_thread = 0u64
+        entry.owner_local = 0u32
+        state.km_global.insert(shared, move entry)
+    }
+}
+
+/// Release one reference to an NT share (`Drop for NtShare`).
+pub fn km_nt_share_drop(mut state: Win32uCState, shared: u32) {
+    if state.km_global.remove(shared) is .Some(entry) {
+        entry.opens -= 1u32
+        if entry.opens > 0u32 {
+            state.km_global.insert(shared, move entry)
+        }
+    }
+}
+
+/// Open a private DXGI `LocalKey` not exposed in `km_local`.
+pub fn km_local_key_open(mut state: Win32uCState, shared: u32) -> Result<KmLocalKey, i32> {
+    let token = match km_next_local(mut state) {
+        .Ok(v) => v
+        .Err(s) => return .Err(s)
+    }
+    let .Some(entry) = state.km_global.remove(shared) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(next) = checked_add32(entry.opens, 1u32) else {
+        state.km_global.insert(shared, move entry)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    entry.opens = next
+    state.km_global.insert(shared, move entry)
+    .Ok(KmLocalKey { shared_id: shared, token, revoked: false })
+}
+
+/// Revoke a `KmLocalKey` (abandoning the mutex if currently owned by it).
+pub fn km_local_key_revoke(mut state: Win32uCState, mut lk: KmLocalKey) {
+    lk.revoked = true
+    if state.km_global.remove(lk.shared_id) is .Some(entry) {
+        if entry.has_owner && entry.owner_local == lk.token {
+            entry.abandoned = true
+            entry.has_owner = false
+            entry.owner_thread = 0u64
+            entry.owner_local = 0u32
+        }
+        state.km_global.insert(lk.shared_id, move entry)
+    }
+}
+
+/// Acquire a `KmLocalKey` for `key` with millisecond timeout (`0xFFFF_FFFF` = infinite).
+pub fn km_local_key_acquire(
+    mut state: Win32uCState,
+    lk: KmLocalKey,
+    key: u64,
+    timeout_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if lk.revoked { return STATUS_INVALID_PARAMETER }
+    let limit: Option<u64> = if timeout_ms == 0xFFFF_FFFFu32 {
+        .None
+    } else {
+        .Some(timeout_ms.to_u64() * 10000u64)
+    }
+    km_acquire_internal(mut state, lk.token, .Some(lk.shared_id), key, limit, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+/// Release a `KmLocalKey` transitioning to `key`.
+pub fn km_local_key_release(
+    mut state: Win32uCState,
+    lk: KmLocalKey,
+    key: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(entry) = state.km_global.remove(lk.shared_id) else { return STATUS_INVALID_PARAMETER }
+    if entry.abandoned {
+        state.km_global.insert(lk.shared_id, move entry)
+        return STATUS_ABANDONED
+    }
+    let owner = km_owner_token()
+    if !entry.has_owner || entry.owner_thread != owner || entry.owner_local != lk.token {
+        state.km_global.insert(lk.shared_id, move entry)
+        return STATUS_INVALID_PARAMETER
+    }
+    entry.key = key
+    entry.fence = 0u64
+    entry.has_owner = false
+    entry.owner_thread = 0u64
+    entry.owner_local = 0u32
+    state.km_global.insert(lk.shared_id, move entry)
+    STATUS_SUCCESS
+}
+
+/// Drop a `KmLocalKey` (abandons if currently held, then drops its retained share ref).
+pub fn km_local_key_drop(mut state: Win32uCState, mut lk: KmLocalKey) {
+    km_local_key_revoke(mut state, mut lk)
+    km_nt_share_drop(mut state, lk.shared_id)
+}
+
+priv fn fn_nt_gdi_ddddi_create_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_create(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_create_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_create(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_open_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_open(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_open_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_open(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_destroy_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_destroy(mut s, p) }
+priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_acquire(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_acquire(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_release_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_release(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_release_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_release(mut s, p, true) }

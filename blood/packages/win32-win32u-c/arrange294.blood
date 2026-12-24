@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/arrange294.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local window show-state and window arrangement syscalls (`arrange294.rs`,
+/// 2 exports plus `arrange_run_queued` target-thread dispatch hook).
+namespace win32_win32u_c
+
+priv const SWA_NOACTIVATE: u32 = 0x1u32
+priv const SWA_UNSUPPORTED_BIT: u32 = 0x2u32
+priv const SWA_TOGGLE_VERTICAL: u32 = 0x4u32
+priv const SWA_VALID_MASK: u32 = SWA_NOACTIVATE | SWA_UNSUPPORTED_BIT | SWA_TOGGLE_VERTICAL
+
+priv const ARR_STYLE_LEFT: u32 = 0xD901u32
+priv const ARR_STYLE_RIGHT: u32 = 0xD902u32
+priv const ARR_STYLE_BOTH: u32 = 0xD903u32
+priv const SHOW_STATE_MAX: u32 = 5u32
+priv const ARRANGE_RECT_MARGIN: i32 = 4096i32
+
+@derive(Copy, Eq, Show)
+priv enum ArrangeGate {
+    Ok { target_gen: u64, target_tid: u32, shell_hwnd: u64, shell_gen: u64, callout_gen: u64 }
+    InvalidHandle
+    SilentFalse
+    AccessDenied
+    InvalidParam
+}
+
+priv fn arrange_checked_extents(r: Rect) -> Option<(i32, i32)> {
+    let w = checked_sub_i32(r.right, r.left)?
+    let h = checked_sub_i32(r.bottom, r.top)?
+    if w <= 0i32 || h <= 0i32 { return .None }
+    if checked_sub_i32(r.left, ARRANGE_RECT_MARGIN).is_none() { return .None }
+    if checked_sub_i32(r.top, ARRANGE_RECT_MARGIN).is_none() { return .None }
+    if checked_add_i32(r.right, ARRANGE_RECT_MARGIN).is_none() { return .None }
+    if checked_add_i32(r.bottom, ARRANGE_RECT_MARGIN).is_none() { return .None }
+    .Some((w, h))
+}
+
+priv fn arrange_rect_non_empty(r: Rect) -> bool {
+    arrange_checked_extents(r).is_some()
+}
+
+priv fn arrange_rect_contained(inner: Rect, outer: Rect) -> bool {
+    arrange_rect_non_empty(inner)
+        && arrange_rect_non_empty(outer)
+        && inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+priv fn arrange_is_live_arranged(w: WindowSnap) -> bool {
+    !w.minimized && !w.maximized && w.has_arranged && w.arranged == w.rect
+}
+
+priv fn arrange_is_eligible(hwnd: u64, w: WindowSnap) -> bool {
+    is_eligible_top_level_snap(hwnd, w)
+        && w.visible
+        && (w.style & WS_THICKFRAME) != 0u32
+        && (w.exstyle & WS_EX_TOOLWINDOW) == 0u32
+}
+
+priv fn arrange_can_activate(hwnd: u64, w: WindowSnap) -> bool {
+    is_eligible_top_level_snap(hwnd, w) && w.visible && w.enabled && !w.minimized
+}
+
+priv fn arrange_overlap(work: Rect, rect: Rect) -> u32 {
+    if !arrange_rect_contained(rect, work) { return 0u32 }
+    let mask: u32 = 0u32
+    if work.left == rect.left { mask |= 0x1u32 }
+    if work.top == rect.top { mask |= 0x2u32 }
+    if work.right == rect.right { mask |= 0x4u32 }
+    if work.bottom == rect.bottom { mask |= 0x8u32 }
+    mask
+}
+
+priv fn arrange_style_from_overlap(overlap: u32) -> u32 {
+    let style: u32 = 0u32
+    if (overlap & 0x3u32) == 0x3u32 || (overlap & 0x9u32) == 0x9u32 {
+        style = ARR_STYLE_LEFT
+    }
+    if (overlap & 0x6u32) == 0x6u32 || (overlap & 0xCu32) == 0xCu32 {
+        style |= ARR_STYLE_RIGHT
+    }
+    style
+}
+
+priv fn arrange_is_vert_semi_max(arranged: Rect, work: Rect) -> bool {
+    arrange_rect_contained(arranged, work)
+        && arranged.top == work.top
+        && arranged.bottom == work.bottom
+        && arrange_style_from_overlap(arrange_overlap(work, arranged)) == 0u32
+}
+
+priv fn arrange_read_rect(
+    va: u64,
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if va <= 0xFFFFu64 || !valid_guest(va, 16u64, false) {
+        return .None
+    }
+    let raw = read_io_exact(va, 16u64)?
+    .Some(get_le_rect(raw.view_of(), 0u64))
+}
+
+priv fn arrange_work_area_for_rect(rect: Rect) -> Option<Rect> needs { Win32uCHost } {
+    let _ = arrange_checked_extents(rect)?
+    let hmon = Win32uCHost.monitor_from_rect(rect, MONITOR_DEFAULTTONULL)
+    if hmon == 0u64 { return .None }
+    let work = Win32uCHost.monitor_work_area(hmon)?
+    if arrange_rect_non_empty(work) { .Some(work) } else { .None }
+}
+
+priv fn arrange_live_same(hwnd: u64, gen: u64) -> Option<WindowSnap> needs { Win32uCHost } {
+    let w = Win32uCHost.window_snap(hwnd)?
+    if w.generation == gen { .Some(w) } else { .None }
+}
+
+priv fn arrange_grant_live(op: QueuedArrangeOp) -> bool needs { Win32uCHost } {
+    let .Some(shell) = arrange_live_same(op.shell_hwnd, op.shell_gen) else { return false }
+    if Win32uCHost.get_shell_window() != op.shell_hwnd || shell.destroying { return false }
+    match Win32uCHost.iam_access(op.caller_tid) {
+        .Some(iam) => iam.has_callout && iam.callout_generation == op.callout_gen
+        .None => false
+    }
+}
+
+priv fn arrange_validate_gate(
+    hwnd: u64,
+    caller_tid: u32,
+    require_top_level: bool,
+) -> ArrangeGate needs { Win32uCHost } {
+    if hwnd == 0u64 { return .InvalidHandle }
+    if hwnd == DESKTOP_HWND { return .SilentFalse }
+    if !Win32uCHost.job_allows_session_handle(hwnd) { return .InvalidHandle }
+    let sh = Win32uCHost.get_shell_window()
+    let shell_opt: Option<WindowSnap> = if sh == 0u64 {
+        .None
+    } else {
+        match Win32uCHost.window_snap(sh) {
+            .Some(sw) if !sw.destroying => .Some(sw)
+            _ => .None
+        }
+    }
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else { return .InvalidHandle }
+    if w.destroying { return .InvalidHandle }
+    if w.message_only { return .SilentFalse }
+    let .Some(iam) = Win32uCHost.iam_access(caller_tid) else { return .AccessDenied }
+    if !iam.has_callout { return .AccessDenied }
+    let .Some(shell) = shell_opt else { return .AccessDenied }
+    if w.tid == caller_tid || (require_top_level && !is_eligible_top_level_snap(hwnd, w)) {
+        return .InvalidParam
+    }
+    .Ok {
+        target_gen: w.generation
+        target_tid: w.tid
+        shell_hwnd: sh
+        shell_gen: shell.generation
+        callout_gen: iam.callout_generation
+    }
+}
+
+priv fn arrange_fail_gate(g: ArrangeGate) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match g {
+        .InvalidHandle => fail_bool(ERR_INVALID_WINDOW_HANDLE)
+        .SilentFalse => WIN_FALSE
+        .AccessDenied => fail_bool(ERR_ACCESS_DENIED)
+        .InvalidParam => fail_bool(ERR_INVALID_PARAMETER)
+        .Ok { .. } => WIN_TRUE
+    }
+}
+
+priv fn arrange_apply_restore(
+    op: QueuedArrangeOp,
+    had_restore_rect: bool,
+    no_zorder: bool,
+) -> bool needs { Win32uCHost } {
+    if !arrange_grant_live(op) { return false }
+    let .Some(w0) = arrange_live_same(op.target_hwnd, op.target_gen) else { return false }
+    let hwnd = op.target_hwnd
+    if w0.tid != Win32uCHost.current_thread_id() || Win32uCHost.window_thread_in_move_size(w0.tid) {
+        return false
+    }
+    let needs_restore0 = w0.minimized || w0.maximized || arrange_is_live_arranged(w0)
+    if !is_eligible_top_level_snap(hwnd, w0) || !needs_restore0 { return false }
+    let was_visible = w0.visible
+    if w0.minimized {
+        if Win32uCHost.window_send_message(hwnd, WM_QUERYOPEN, 0u64, 0i64) == 0i64
+            || !arrange_grant_live(op)
+            || Win32uCHost.window_thread_in_move_size(w0.tid)
+        {
+            return false
+        }
+        let .Some(w1) = arrange_live_same(hwnd, op.target_gen) else { return false }
+        let nr1 = w1.minimized || w1.maximized || arrange_is_live_arranged(w1)
+        if !is_eligible_top_level_snap(hwnd, w1) || !nr1 { return false }
+        was_visible = w1.visible
+    }
+    if !was_visible {
+        let _ = Win32uCHost.window_send_message(hwnd, WM_SHOWWINDOW, 1u64, 0i64)
+        if !arrange_grant_live(op) || Win32uCHost.window_thread_in_move_size(w0.tid) {
+            return false
+        }
+    }
+    let .Some(w2) = arrange_live_same(hwnd, op.target_gen) else { return false }
+    let nr2 = w2.minimized || w2.maximized || arrange_is_live_arranged(w2)
+    if !is_eligible_top_level_snap(hwnd, w2) || !nr2 { return false }
+    let next_has_arr = !(had_restore_rect || (!w2.minimized && !w2.maximized)) && w2.has_arranged
+    let next_arr = if next_has_arr { w2.arranged } else { Rect {} }
+    let target_rect = if next_has_arr { next_arr } else { w2.normal }
+    let .Some((cx, cy)) = arrange_checked_extents(target_rect) else { return false }
+    let was_min = w2.minimized
+    if w2.minimized || w2.maximized {
+        let new_style = w2.style & (0xFFFF_FFFFu32 ^ (WS_MINIMIZE | WS_MAXIMIZE))
+        let _ = Win32uCHost.window_set_show_flags(hwnd, false, false, false, new_style)
+    }
+    if was_min && w2.native {
+        Win32uCHost.window_native_minimize(hwnd, false)
+    }
+    let swp = SWP_STATECHANGED | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+        | (if no_zorder { SWP_NOZORDER } else { 0u32 })
+    if !Win32uCHost.window_set_pos(hwnd, HWND_TOP, target_rect.left, target_rect.top, cx, cy, swp) {
+        return false
+    }
+    if !arrange_grant_live(op) { return false }
+    let .Some(w3) = arrange_live_same(hwnd, op.target_gen) else { return false }
+    if !is_eligible_top_level_snap(hwnd, w3) || w3.minimized || w3.maximized || w3.rect != target_rect {
+        return false
+    }
+    let _ = Win32uCHost.window_set_arranged_and_normal(hwnd, next_has_arr, next_arr, false, Rect {})
+    true
+}
+
+priv fn arrange_apply_maximize(
+    op: QueuedArrangeOp,
+    had_restore_rect: bool,
+    no_zorder: bool,
+) needs { Win32uCHost } {
+    if !arrange_grant_live(op) { return }
+    let .Some(w0) = arrange_live_same(op.target_hwnd, op.target_gen) else { return }
+    let hwnd = op.target_hwnd
+    if w0.tid != Win32uCHost.current_thread_id() || Win32uCHost.window_thread_in_move_size(w0.tid) {
+        return
+    }
+    if !is_eligible_top_level_snap(hwnd, w0) || w0.maximized { return }
+    let was_visible = w0.visible
+    if w0.minimized {
+        if Win32uCHost.window_send_message(hwnd, WM_QUERYOPEN, 0u64, 0i64) == 0i64
+            || !arrange_grant_live(op)
+            || Win32uCHost.window_thread_in_move_size(w0.tid)
+        {
+            return
+        }
+        let .Some(w1) = arrange_live_same(hwnd, op.target_gen) else { return }
+        if !is_eligible_top_level_snap(hwnd, w1) || w1.maximized { return }
+        was_visible = w1.visible
+    }
+    if !was_visible {
+        let _ = Win32uCHost.window_send_message(hwnd, WM_SHOWWINDOW, 1u64, 0i64)
+        if !arrange_grant_live(op) || Win32uCHost.window_thread_in_move_size(w0.tid) { return }
+        let .Some(w1) = arrange_live_same(hwnd, op.target_gen) else { return }
+        if !is_eligible_top_level_snap(hwnd, w1) || w1.maximized { return }
+    }
+    let .Some(bounds) = Win32uCHost.window_maximize_bounds(hwnd) else { return }
+    if !arrange_grant_live(op) || Win32uCHost.window_thread_in_move_size(w0.tid) { return }
+    let .Some((cx, cy)) = arrange_checked_extents(bounds) else { return }
+    let .Some(w2) = arrange_live_same(hwnd, op.target_gen) else { return }
+    if !is_eligible_top_level_snap(hwnd, w2) || w2.maximized { return }
+    let do_save = !had_restore_rect && !w2.maximized && !w2.minimized
+        && !arrange_is_live_arranged(w2) && arrange_rect_non_empty(w2.rect)
+    let saved_normal = w2.rect
+    let was_min = w2.minimized
+    let restore_max = if was_min { true } else { w2.restore_maximized }
+    let new_style = (w2.style | WS_MAXIMIZE) & (0xFFFF_FFFFu32 ^ WS_MINIMIZE)
+    let _ = Win32uCHost.window_set_show_flags(hwnd, false, true, restore_max, new_style)
+    if was_min && w2.native {
+        Win32uCHost.window_native_minimize(hwnd, false)
+    }
+    let swp = SWP_FRAMECHANGED | SWP_STATECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+        | (if no_zorder { SWP_NOZORDER } else { 0u32 })
+    if !Win32uCHost.window_set_pos(hwnd, HWND_TOP, bounds.left, bounds.top, cx, cy, swp) {
+        return
+    }
+    if do_save && arrange_grant_live(op) {
+        if arrange_live_same(hwnd, op.target_gen) is .Some(w3) {
+            if is_eligible_top_level_snap(hwnd, w3) && w3.maximized && w3.rect == bounds {
+                let _ = Win32uCHost.window_set_normal_rect(hwnd, saved_normal)
+            }
+        }
+    }
+}
+
+priv fn arrange_apply_vertical_toggle(op: QueuedArrangeOp, w0: WindowSnap, activate: bool) needs { Win32uCHost } {
+    let hwnd = op.target_hwnd
+    let work = Win32uCHost.monitor_work_area_for_window(hwnd)
+    if !arrange_rect_non_empty(work) || !arrange_grant_live(op) || Win32uCHost.window_thread_in_move_size(w0.tid) {
+        return
+    }
+    let .Some(w) = arrange_live_same(hwnd, op.target_gen) else { return }
+    if !arrange_is_eligible(hwnd, w) { return }
+    let swp = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED
+    if w.minimized {
+        if arrange_apply_restore(op, false, true) && activate && arrange_grant_live(op) {
+            if arrange_live_same(hwnd, op.target_gen) is .Some(live) {
+                if arrange_can_activate(hwnd, live) { Win32uCHost.window_set_active(hwnd) }
+            }
+        }
+        return
+    }
+    if w.maximized { return }
+    if w.has_arranged && w.arranged == w.rect {
+        if !arrange_is_vert_semi_max(w.arranged, work) { return }
+        let cur_normal = w.normal
+        let .Some((cx, cy)) = arrange_checked_extents(cur_normal) else { return }
+        if !Win32uCHost.window_set_pos(hwnd, HWND_TOP, cur_normal.left, cur_normal.top, cx, cy, swp) { return }
+        if !arrange_grant_live(op) { return }
+        let .Some(live) = arrange_live_same(hwnd, op.target_gen) else { return }
+        if !is_eligible_top_level_snap(hwnd, live) || live.minimized || live.maximized || live.rect != cur_normal {
+            return
+        }
+        let _ = Win32uCHost.window_set_arranged_and_normal(hwnd, false, Rect {}, false, Rect {})
+        if activate && arrange_can_activate(hwnd, live) { Win32uCHost.window_set_active(hwnd) }
+        return
+    }
+    let cur = w.rect
+    let vert = Rect.new(cur.left, work.top, cur.right, work.bottom)
+    if !arrange_rect_non_empty(cur) || !arrange_rect_contained(vert, work) || vert == cur { return }
+    let .Some((cx, cy)) = arrange_checked_extents(vert) else { return }
+    if !Win32uCHost.window_set_pos(hwnd, HWND_TOP, vert.left, vert.top, cx, cy, swp) { return }
+    if !arrange_grant_live(op) { return }
+    let .Some(live) = arrange_live_same(hwnd, op.target_gen) else { return }
+    if !arrange_is_eligible(hwnd, live) || live.minimized || live.maximized || live.rect != vert {
+        return
+    }
+    let _ = Win32uCHost.window_set_arranged_and_normal(hwnd, true, vert, true, cur)
+    if activate && arrange_can_activate(hwnd, live) { Win32uCHost.window_set_active(hwnd) }
+}
+
+priv fn arrange_apply_end(
+    op: QueuedArrangeOp,
+    arranged_rect: Rect,
+    has_restore_rect: bool,
+    restore_rect: Rect,
+    flags: u32,
+) needs { Win32uCHost } {
+    if !arrange_grant_live(op) { return }
+    let .Some(w0) = arrange_live_same(op.target_hwnd, op.target_gen) else { return }
+    let hwnd = op.target_hwnd
+    if w0.tid != Win32uCHost.current_thread_id() || Win32uCHost.window_thread_in_move_size(w0.tid) {
+        return
+    }
+    let activate = (flags & SWA_NOACTIVATE) == 0u32
+    if (flags & SWA_TOGGLE_VERTICAL) != 0u32 {
+        arrange_apply_vertical_toggle(op, w0, activate)
+        return
+    }
+    let .Some((cx, cy)) = arrange_checked_extents(arranged_rect) else { return }
+    let .Some(work) = arrange_work_area_for_rect(arranged_rect) else { return }
+    if !arrange_rect_contained(arranged_rect, work) { return }
+    let arr_style = arrange_style_from_overlap(arrange_overlap(work, arranged_rect))
+    if arr_style == 0u32 || arr_style == ARR_STYLE_BOTH { return }
+    if has_restore_rect && !arrange_rect_contained(restore_rect, work) { return }
+    if !arrange_is_eligible(hwnd, w0) { return }
+    if w0.minimized {
+        if Win32uCHost.window_send_message(hwnd, WM_QUERYOPEN, 0u64, 0i64) == 0i64
+            || !arrange_grant_live(op)
+            || Win32uCHost.window_thread_in_move_size(w0.tid)
+        {
+            return
+        }
+    }
+    let .Some(w1) = arrange_live_same(hwnd, op.target_gen) else { return }
+    if !arrange_is_eligible(hwnd, w1) { return }
+    let save_normal = !w1.maximized && !w1.minimized && !arrange_is_live_arranged(w1)
+        && arrange_rect_non_empty(w1.rect)
+    let saved_rect = w1.rect
+    let was_min = w1.minimized
+    if w1.minimized || w1.maximized {
+        let new_style = w1.style & (0xFFFF_FFFFu32 ^ (WS_MINIMIZE | WS_MAXIMIZE))
+        let _ = Win32uCHost.window_set_show_flags(hwnd, false, false, false, new_style)
+    }
+    if was_min && w1.native {
+        Win32uCHost.window_native_minimize(hwnd, false)
+    }
+    let swp = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_STATECHANGED
+        | (if !activate { SWP_NOACTIVATE } else { 0u32 })
+    if !Win32uCHost.window_set_pos(hwnd, HWND_TOP, arranged_rect.left, arranged_rect.top, cx, cy, swp) {
+        return
+    }
+    if !arrange_grant_live(op) { return }
+    let .Some(live) = arrange_live_same(hwnd, op.target_gen) else { return }
+    if !arrange_is_eligible(hwnd, live) || live.minimized || live.maximized || live.rect != arranged_rect {
+        return
+    }
+    let set_norm = has_restore_rect || save_normal
+    let norm_val = if has_restore_rect { restore_rect } else { saved_rect }
+    let _ = Win32uCHost.window_set_arranged_and_normal(hwnd, true, arranged_rect, set_norm, norm_val)
+    if activate && arrange_can_activate(hwnd, live) { Win32uCHost.window_set_active(hwnd) }
+}
+
+/// Execute a previously queued `arrange294` operation `op_id` on the target
+/// window's owning thread. Returns `true` if `op_id` was found and consumed.
+pub fn arrange_run_queued(
+    mut state: Win32uCState,
+    op_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if state.destroyed { return false }
+    let .Some(op) = state.arrange_ops.remove(op_id) else { return false }
+    match op.kind {
+        .ShowState { show_state, had_restore_rect } => {
+            if show_state == 0u32 || show_state == 1u32 {
+                if arrange_grant_live(op) {
+                    if arrange_live_same(op.target_hwnd, op.target_gen) is .Some(w) {
+                        if w.tid == Win32uCHost.current_thread_id()
+                            && !Win32uCHost.window_thread_in_move_size(w.tid)
+                            && is_eligible_top_level_snap(op.target_hwnd, w)
+                        {
+                            set_last_error(ERR_INVALID_SHOWWIN_COMMAND)
+                        }
+                    }
+                }
+            } else if show_state == 2u32 {
+                let _ = arrange_apply_restore(op, had_restore_rect, false)
+            } else if show_state == 3u32 {
+                arrange_apply_maximize(op, had_restore_rect, false)
+            } else if show_state == 4u32 {
+                let _ = arrange_apply_restore(op, had_restore_rect, true)
+            } else if show_state == 5u32 {
+                arrange_apply_maximize(op, had_restore_rect, true)
+            }
+        }
+        .Arrangement { arranged_rect, has_restore_rect, restore_rect, flags } => {
+            arrange_apply_end(op, arranged_rect, has_restore_rect, restore_rect, flags)
+        }
+    }
+    true
+}
+
+priv fn arrange_enqueue(
+    mut state: Win32uCState,
+    move op: QueuedArrangeOp,
+) -> bool needs { Win32uCHost } {
+    let op_id = state.next_arrange_op
+    state.next_arrange_op = wrap_add_u64(op_id, 1u64)
+    if state.next_arrange_op == 0u64 { state.next_arrange_op = 1u64 }
+    let target_tid = op.target_tid
+    state.arrange_ops.insert(op_id, move op)
+    if !Win32uCHost.window_queue_arrange_op(target_tid, op_id) {
+        let _ = state.arrange_ops.remove(op_id)
+        return false
+    }
+    true
+}
+
+priv fn fn_nt_user_set_window_show_state(
+    mut state: Win32uCState,
+    hwnd: u64,
+    show_state: u32,
+    flags: u32,
+    restore_rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let caller_tid = Win32uCHost.current_thread_id()
+    let gate = arrange_validate_gate(hwnd, caller_tid, true)
+    let .Ok { target_gen, target_tid, shell_hwnd, shell_gen, callout_gen } = gate else {
+        return arrange_fail_gate(gate)
+    }
+    if Win32uCHost.window_thread_in_move_size(target_tid) { return fail_bool(ERR_INVALID_STATE) }
+    if flags != 0u32 { return fail_bool(ERR_INVALID_FLAGS) }
+    if show_state > SHOW_STATE_MAX { return fail_bool(ERR_INVALID_PARAMETER) }
+    let has_restore = restore_rect_va != 0u64
+    let restore_rc = Rect {}
+    if has_restore {
+        let .Some(rc) = arrange_read_rect(restore_rect_va) else { return fail_bool(ERR_NOACCESS) }
+        if Win32uCHost.monitor_from_window(hwnd, MONITOR_DEFAULTTONEAREST) == 0u64 {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        let work = Win32uCHost.monitor_work_area_for_window(hwnd)
+        if !arrange_rect_contained(rc, work) { return fail_bool(ERR_INVALID_PARAMETER) }
+        restore_rc = rc
+    }
+    let .Some(w) = arrange_live_same(hwnd, target_gen) else { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if w.message_only { return WIN_FALSE }
+    let is_restore = show_state == 0u32 || show_state == 2u32 || show_state == 4u32
+    let is_maximize = show_state == 1u32 || show_state == 3u32 || show_state == 5u32
+    let restore_eligible = w.minimized || w.maximized || arrange_is_live_arranged(w)
+    if is_restore && !restore_eligible { return WIN_TRUE }
+    if is_maximize && w.maximized {
+        if has_restore { let _ = Win32uCHost.window_set_normal_rect(hwnd, restore_rc) }
+        return WIN_TRUE
+    }
+    if !Win32uCHost.window_has_queue(target_tid) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    if has_restore { let _ = Win32uCHost.window_set_normal_rect(hwnd, restore_rc) }
+    let op = QueuedArrangeOp {
+        target_hwnd: hwnd
+        target_gen
+        target_tid
+        caller_tid
+        shell_hwnd
+        shell_gen
+        callout_gen
+        kind: .ShowState { show_state, had_restore_rect: has_restore }
+    }
+    if !arrange_enqueue(mut state, move op) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_window_arrangement(
+    mut state: Win32uCState,
+    hwnd: u64,
+    arranged_rect_va: u64,
+    restore_rect_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let caller_tid = Win32uCHost.current_thread_id()
+    let gate = arrange_validate_gate(hwnd, caller_tid, false)
+    let .Ok { target_gen, target_tid, shell_hwnd, shell_gen, callout_gen } = gate else {
+        return arrange_fail_gate(gate)
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ SWA_VALID_MASK)) != 0u32 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if (flags & SWA_UNSUPPORTED_BIT) != 0u32 { return fail_bool(ERR_NOT_SUPPORTED) }
+    if Win32uCHost.window_thread_is_hung(target_tid, 5000u32) || Win32uCHost.window_hung_from_ghost(hwnd) != 0u64 {
+        return fail_bool(ERR_INVALID_STATE)
+    }
+    if (flags & SWA_TOGGLE_VERTICAL) != 0u32 {
+        if arranged_rect_va != 0u64 || restore_rect_va != 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    } else if arranged_rect_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let arr_rc = Rect {}
+    if arranged_rect_va != 0u64 {
+        let .Some(rc) = arrange_read_rect(arranged_rect_va) else { return fail_bool(ERR_NOACCESS) }
+        arr_rc = rc
+    }
+    let has_restore = false
+    let rest_rc = Rect {}
+    if restore_rect_va != 0u64 {
+        let .Some(rc) = arrange_read_rect(restore_rect_va) else { return fail_bool(ERR_NOACCESS) }
+        if rc.left < rc.right && rc.top < rc.bottom {
+            has_restore = true
+            rest_rc = rc
+        }
+    }
+    if !Win32uCHost.window_has_queue(target_tid) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    let op = QueuedArrangeOp {
+        target_hwnd: hwnd
+        target_gen
+        target_tid
+        caller_tid
+        shell_hwnd
+        shell_gen
+        callout_gen
+        kind: .Arrangement { arranged_rect: arr_rc, has_restore_rect: has_restore, restore_rect: rest_rc, flags }
+    }
+    if !arrange_enqueue(mut state, move op) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+    WIN_TRUE
+}

@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/visual297.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local pointer contact visualization control syscall (`visual297.rs`,
+/// 1 export) and compositor overlay helpers (`visual_on_pointer_frame`,
+/// `visual_is_contact_hidden`, `visual_compose_window`, `visual_compose_desktop_bgra`).
+namespace win32_win32u_c
+
+priv const VIS_FEEDBACK_DEFAULT: u32 = 1u32
+priv const VIS_FLAG_INRANGE: u32 = 0x0000_0002u32
+priv const VIS_FLAG_INCONTACT: u32 = 0x0000_0004u32
+priv const VIS_FLAG_CANCELED: u32 = 0x0000_8000u32
+priv const VIS_FLAG_DOWN: u32 = 0x0001_0000u32
+priv const VIS_FLAG_UP: u32 = 0x0004_0000u32
+priv const VIS_COLOR_HIGHLIGHT: i32 = 13i32
+priv const VIS_MAX_ANCESTOR_DEPTH: u64 = 64u64
+
+priv fn vis_is_live_owner(c: ActiveVisualContact) -> Option<WindowSnap> needs { Win32uCHost } {
+    let w = Win32uCHost.window_snap(c.target)?
+    if w.generation != c.target_gen || w.destroying || w.message_only { return .None }
+    .Some(w)
+}
+
+priv fn vis_should_render(c: ActiveVisualContact) -> bool {
+    c.feedback_mode == VIS_FEEDBACK_DEFAULT
+        && (c.show || c.force_show)
+        && !c.hide
+        && (c.flags & VIS_FLAG_INCONTACT) != 0u32
+        && (c.flags & VIS_FLAG_CANCELED) == 0u32
+}
+
+priv fn vis_window_allows_feedback(hwnd: u64, kind: u32) -> bool needs { Win32uCHost } {
+    if kind != PT_TOUCH && kind != PT_PEN { return false }
+    let cur = hwnd
+    for _ in 0u64..VIS_MAX_ANCESTOR_DEPTH {
+        let .Some(w) = Win32uCHost.window_snap(cur) else { break }
+        let setting = if kind == PT_TOUCH { w.feedback_touch } else { w.feedback_pen }
+        if setting is .Some(enabled) { return enabled }
+        if w.parent == 0u64 || w.parent == cur || w.parent == DESKTOP_HWND { break }
+        cur = w.parent
+    }
+    true
+}
+
+priv fn vis_top_level_ancestor(hwnd: u64) -> u64 needs { Win32uCHost } {
+    let cur = hwnd
+    for _ in 0u64..VIS_MAX_ANCESTOR_DEPTH {
+        let .Some(w) = Win32uCHost.window_snap(cur) else { break }
+        if w.parent == 0u64 || w.parent == cur || w.parent == DESKTOP_HWND { break }
+        cur = w.parent
+    }
+    cur
+}
+
+priv fn vis_ring_radius(kind: u32, flags: u32, barrel: bool) -> i32 {
+    if kind == PT_PEN && barrel { 5i32 }
+    else if (flags & VIS_FLAG_DOWN) != 0u32 { 10i32 }
+    else if (flags & VIS_FLAG_UP) != 0u32 { 6i32 }
+    else { 8i32 }
+}
+
+priv fn vis_ring_alpha(dx: i32, dy: i32, radius: i32) -> u8 {
+    let dist2 = dx * dx + dy * dy
+    let outer = radius * radius
+    if dist2 > outer { return 0u8 }
+    let inner = radius - 2i32
+    if dist2 >= inner * inner { 224u8 } else { 64u8 }
+}
+
+priv fn vis_premul(ch: u8, alpha: u8) -> u8 {
+    ((ch.to_u32() * alpha.to_u32() + 127u32) / 255u32).to_u8()
+}
+
+/// Update active pointer visualization state when a guest pointer frame commits.
+pub fn visual_on_pointer_frame(
+    mut state: Win32uCState,
+    contacts: [VisualContact],
+) needs { Win32uCHost } {
+    if state.destroyed || contacts.is_empty() { return }
+    for i in 0u64..contacts.len() {
+        let c = contacts[i]
+        if wrap_sub_u32(c.pointer_id, 2u32) > 0xFFFDu32 { continue }
+        let id = (c.pointer_id & 0xFFFFu32).to_u16()
+        let stays = (c.flags & (VIS_FLAG_INRANGE | VIS_FLAG_CANCELED)) == VIS_FLAG_INRANGE
+        if !stays {
+            let _ = state.visual_contacts.remove(id)
+            continue
+        }
+        let .Some(w) = Win32uCHost.window_snap(c.target) else {
+            let _ = state.visual_contacts.remove(id)
+            continue
+        }
+        if w.destroying || w.message_only {
+            let _ = state.visual_contacts.remove(id)
+            continue
+        }
+        let is_down = (c.flags & VIS_FLAG_DOWN) != 0u32
+        let is_up = (c.flags & VIS_FLAG_UP) != 0u32
+        let prev_opt = state.visual_contacts.lookup(id)
+        let same = match prev_opt {
+            .Some(p) => p.source == c.source && p.target == c.target && p.target_gen == w.generation && p.kind == c.kind
+            .None => false
+        }
+        if is_down || !same {
+            let initial_show = if is_down {
+                c.feedback_mode == VIS_FEEDBACK_DEFAULT && vis_window_allows_feedback(c.target, c.kind)
+            } else {
+                c.feedback_mode == VIS_FEEDBACK_DEFAULT && (c.flags & VIS_FLAG_INCONTACT) != 0u32
+            }
+            state.visual_contacts.insert(id, ActiveVisualContact {
+                source: c.source
+                kind: c.kind
+                target: c.target
+                target_gen: w.generation
+                pixel: c.pixel
+                flags: c.flags
+                barrel: c.barrel
+                feedback_mode: c.feedback_mode
+                show: initial_show
+                force_show: false
+                hide: false
+            })
+        } else if prev_opt is .Some(prev) {
+            let next = ActiveVisualContact {
+                source: prev.source
+                kind: prev.kind
+                target: prev.target
+                target_gen: w.generation
+                pixel: c.pixel
+                flags: c.flags
+                barrel: c.barrel
+                feedback_mode: c.feedback_mode
+                show: if is_up { false } else { prev.show }
+                force_show: if is_up { false } else { prev.force_show }
+                hide: if is_up { false } else { prev.hide }
+            }
+            state.visual_contacts.insert(id, next)
+        }
+    }
+}
+
+/// Retire active pointer visualization entries targeting `hwnd`.
+pub fn visual_on_window_destroyed(mut state: Win32uCState, hwnd: u64) {
+    let keys = clone_u16_keys(state.visual_contacts.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.visual_contacts.lookup(k) is .Some(e) {
+            if e.target == hwnd { let _ = state.visual_contacts.remove(k) }
+        }
+    }
+}
+
+/// Retire active pointer visualization entries belonging to `source`.
+pub fn visual_on_device_removed(mut state: Win32uCState, source: u64) {
+    let keys = clone_u16_keys(state.visual_contacts.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.visual_contacts.lookup(k) is .Some(e) {
+            if e.source == source { let _ = state.visual_contacts.remove(k) }
+        }
+    }
+}
+
+/// Clear all active pointer visualization entries on display change.
+pub fn visual_on_display_changed(mut state: Win32uCState) {
+    state.visual_contacts = Map.new()
+}
+
+/// Return `true` iff `pointer_id` is a live contact explicitly hidden.
+pub fn visual_is_contact_hidden(state: Win32uCState, pointer_id: u32) -> bool {
+    if wrap_sub_u32(pointer_id, 2u32) > 0xFFFDu32 { return false }
+    let id = (pointer_id & 0xFFFFu32).to_u16()
+    match state.visual_contacts.lookup(id) {
+        .Some(e) => e.hide && !e.force_show
+        .None => false
+    }
+}
+
+priv fn fn_nt_user_hide_pointer_contact_visualization(
+    mut state: Win32uCState,
+    pointer_id: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if wrap_sub_u32(pointer_id, 2u32) > 0xFFFDu32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let id = (pointer_id & 0xFFFFu32).to_u16()
+    let .Some(entry) = state.visual_contacts.lookup(id) else {
+        return WIN_FALSE
+    }
+    if vis_is_live_owner(entry).is_none() {
+        let _ = state.visual_contacts.remove(id)
+        return WIN_FALSE
+    }
+    let updated = ActiveVisualContact {
+        source: entry.source
+        kind: entry.kind
+        target: entry.target
+        target_gen: entry.target_gen
+        pixel: entry.pixel
+        flags: entry.flags
+        barrel: entry.barrel
+        feedback_mode: entry.feedback_mode
+        show: false
+        force_show: entry.force_show
+        hide: true
+    }
+    state.visual_contacts.insert(id, updated)
+    WIN_TRUE
+}
+
+priv fn vis_draw_ring_to_dc(
+    dc: u64,
+    hwnd: u64,
+    contact: ActiveVisualContact,
+) -> bool needs { Win32uCHost } {
+    let .Some(origin) = Win32uCHost.window_client_origin_screen(hwnd) else { return true }
+    let .Some((cw, ch)) = Win32uCHost.window_client_size(hwnd) else { return true }
+    if cw <= 0i32 || ch <= 0i32 { return true }
+    let radius = vis_ring_radius(contact.kind, contact.flags, contact.barrel)
+    let cx = sat_sub_i32(contact.pixel.x, origin.x)
+    let cy = sat_sub_i32(contact.pixel.y, origin.y)
+    let dl = max_i32(sat_sub_i32(cx, radius), 0i32)
+    let dt = max_i32(sat_sub_i32(cy, radius), 0i32)
+    let dr = min_i32(sat_add_i32(cx, radius + 1i32), cw)
+    let db = min_i32(sat_add_i32(cy, radius + 1i32), ch)
+    let w = sat_sub_i32(dr, dl)
+    let h = sat_sub_i32(db, dt)
+    if w <= 0i32 || h <= 0i32 { return true }
+    let .Some(px_cnt) = checked_mul64(w.cast_unsigned().to_u64(), h.cast_unsigned().to_u64()) else { return true }
+    let .Some(byte_len) = checked_mul64(px_cnt, 4u64) else { return true }
+    let pixels = Vec.with_capacity<u8>(byte_len)
+    let col = Win32uCHost.user_get_sys_color(VIS_COLOR_HIGHLIGHT)
+    let r = (col & 0xFFu32).to_u8()
+    let g = ((col >> 8u32) & 0xFFu32).to_u8()
+    let b = ((col >> 16u32) & 0xFFu32).to_u8()
+    let py = dt
+    while py < db {
+        let dy = sat_sub_i32(py, cy)
+        let px = dl
+        while px < dr {
+            let dx = sat_sub_i32(px, cx)
+            let alpha = vis_ring_alpha(dx, dy, radius)
+            pixels.push(vis_premul(b, alpha))
+            pixels.push(vis_premul(g, alpha))
+            pixels.push(vis_premul(r, alpha))
+            pixels.push(alpha)
+            px += 1i32
+        }
+        py += 1i32
+    }
+    Win32uCHost.gdi_alpha_blend_bgra(dc, dl, dt, w, h, pixels.view_of())
+}
+
+/// Composite active default-feedback contact rings for `(hwnd, generation)` onto `dc`.
+pub fn visual_compose_window(
+    state: Win32uCState,
+    hwnd: u64,
+    generation: u64,
+    dc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if state.destroyed { return true }
+    let saved = get_last_error()
+    let items = Vec.new<ActiveVisualContact>()
+    let keys = clone_u16_keys(state.visual_contacts.keys_view())
+    for i in 0u64..keys.len() {
+        if state.visual_contacts.lookup(keys[i]) is .Some(e) {
+            if e.target == hwnd && e.target_gen == generation && vis_should_render(e) {
+                items.push(e)
+            }
+        }
+    }
+    if items.is_empty() {
+        set_last_error(saved)
+        return true
+    }
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else {
+        set_last_error(saved)
+        return true
+    }
+    if w.destroying || w.message_only
+        || !Win32uCHost.window_is_visible(hwnd)
+        || Win32uCHost.window_is_iconic(hwnd)
+        || Win32uCHost.window_dwm_cloaked(vis_top_level_ancestor(hwnd)) != 0u32
+    {
+        set_last_error(saved)
+        return true
+    }
+    let ok = for i in 0u64..items.len() {
+        if !vis_draw_ring_to_dc(dc, hwnd, items[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    set_last_error(saved)
+    ok
+}
+
+/// Composite active default-feedback contact rings into a top-down 32-bpp BGRA
+/// desktop capture buffer.
+pub fn visual_compose_desktop_bgra(
+    state: Win32uCState,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    mut dib: [u8],
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if state.destroyed || width == 0u32 || height == 0u32 { return }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let .Some(px_cnt) = checked_mul64(w_u, h_u) else { return }
+    let .Some(expected) = checked_mul64(px_cnt, 4u64) else { return }
+    if dib.len() < expected { return }
+    let saved = get_last_error()
+    let keys = clone_u16_keys(state.visual_contacts.keys_view())
+    let col = Win32uCHost.user_get_sys_color(VIS_COLOR_HIGHLIGHT)
+    let cr = (col & 0xFFu32).to_u8()
+    let cg = ((col >> 8u32) & 0xFFu32).to_u8()
+    let cb = ((col >> 16u32) & 0xFFu32).to_u8()
+    let cx0 = cap_x.to_i64()
+    let cy0 = cap_y.to_i64()
+    let cx1 = cx0 + width.to_i64()
+    let cy1 = cy0 + height.to_i64()
+    for i in 0u64..keys.len() {
+        let .Some(c) = state.visual_contacts.lookup(keys[i]) else { continue }
+        if !vis_should_render(c) { continue }
+        let .Some(w) = vis_is_live_owner(c) else { continue }
+        if w.native { continue }
+        let hwnd = w.hwnd
+        let top = vis_top_level_ancestor(hwnd)
+        if !Win32uCHost.window_is_visible(hwnd)
+            || Win32uCHost.window_is_iconic(hwnd)
+            || Win32uCHost.window_is_iconic(top)
+            || Win32uCHost.window_dwm_cloaked(top) != 0u32
+        {
+            continue
+        }
+        let .Some(bounds) = Win32uCHost.window_rect_screen(hwnd) else { continue }
+        if bounds.left >= bounds.right || bounds.top >= bounds.bottom { continue }
+        let rad = vis_ring_radius(c.kind, c.flags, c.barrel)
+        let rad64 = rad.to_i64()
+        let px = c.pixel.x.to_i64()
+        let py = c.pixel.y.to_i64()
+        let x0 = max_i64(max_i64(px - rad64, bounds.left.to_i64()), cx0)
+        let y0 = max_i64(max_i64(py - rad64, bounds.top.to_i64()), cy0)
+        let x1 = min_i64(min_i64(px + rad64 + 1i64, bounds.right.to_i64()), cx1)
+        let y1 = min_i64(min_i64(py + rad64 + 1i64, bounds.bottom.to_i64()), cy1)
+        if x0 >= x1 || y0 >= y1 { continue }
+        let sy = y0
+        while sy < y1 {
+            let dy = (sy - py).to_i32()
+            let row_base = (sy - cy0).to_u64() * w_u * 4u64
+            let sx = x0
+            while sx < x1 {
+                let dx = (sx - px).to_i32()
+                let alpha = vis_ring_alpha(dx, dy, rad)
+                if alpha != 0u8 {
+                    let off = row_base + (sx - cx0).to_u64() * 4u64
+                    let inv_a = (255u8 - alpha).to_u32()
+                    let sb = vis_premul(cb, alpha).to_u32()
+                    let sg = vis_premul(cg, alpha).to_u32()
+                    let sr = vis_premul(cr, alpha).to_u32()
+                    dib[off] = min_u32(sb + (dib[off].to_u32() * inv_a + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 1u64] = min_u32(sg + (dib[off + 1u64].to_u32() * inv_a + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 2u64] = min_u32(sr + (dib[off + 2u64].to_u32() * inv_a + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 3u64] = 0xFFu8
+                }
+                sx += 1i64
+            }
+            sy += 1i64
+        }
+    }
+    set_last_error(saved)
+}

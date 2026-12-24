@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/bind309.rs,
+// bind309/realization.rs, and bind309/stats.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local CompositionSurface binding, realization, dirty-region,
+/// analog-exclusive, statistics, and buffer-usage syscalls (`bind309`, 9 exports).
+namespace win32_win32u_c
+
+priv const CSM_BUFFER_INFO_SIZE: u64 = 0x520u64
+priv const CSM_ATTRS_OFFSET: u64 = 0x010u64
+priv const CSM_ATTRS_SIZE: u64 = 0x090u64
+priv const CSM_SWAPCHAIN_OFFSET: u64 = 0x0A0u64
+priv const CSM_REALIZATIONS_OFFSET: u64 = 0x0A8u64
+priv const CSM_HWND_OFFSET: u64 = 0x488u64
+priv const CSM_SEMAPHORE_OFFSET: u64 = 0x490u64
+priv const CSM_SHARED_SYNC_OFFSET: u64 = 0x498u64
+
+priv const CSM_BUFFER_TYPE_FLIPEX: u32 = 2u32
+priv const CSM_MAX_REALIZATIONS: u32 = 31u32
+priv const CSM_MAX_SURFACE_HISTORY: u64 = 1024u64
+priv const CSM_BUFFER_STATS_SIZE: u64 = 0x40u64
+priv const CSM_REALIZATION_STRIDE: u64 = 0x28u64
+priv const CSM_DIRTY_REGION_SIZE: u64 = 0xA4u64
+priv const CSM_FRAME_STATS_SIZE: u64 = 0x20u64
+priv const CSM_MAX_BUFFER_USAGE: u32 = 2u32
+
+priv const CSM_STATS_USAGE_OFF: u64 = 0x04u64
+priv const CSM_STATS_USAGE_FLAG_OFF: u64 = 0x08u64
+priv const CSM_STATS_USAGE_VALUE_OFF: u64 = 0x0Cu64
+priv const CSM_STATS_ZERO_D0_OFF: u64 = 0x10u64
+priv const CSM_STATS_FRAME_OFF: u64 = 0x18u64
+priv const CSM_STATS_ZERO_F8_OFF: u64 = 0x38u64
+
+priv struct ParsedBufferSpec {
+    metadata: Vec<u8>
+    attributes: Vec<u8>
+    realization_type: u32
+    realization_count: u32
+    resource_id: u64
+}
+
+priv fn bind_buffer_to_info(b: BoundBuffer) -> Vec<u8> {
+    let out = Vec.zeroed_u8(CSM_BUFFER_INFO_SIZE)
+    put_le_u32(mut out.view_of_mut(), 0u64, CSM_BUFFER_TYPE_FLIPEX)
+    put_le_u64(mut out.view_of_mut(), 8u64, b.binding_id)
+    copy_slice_into(mut out.view_of_mut(), CSM_ATTRS_OFFSET, b.attributes.view_of(), 0u64, CSM_ATTRS_SIZE)
+    put_le_u32(mut out.view_of_mut(), CSM_SWAPCHAIN_OFFSET, b.realization_type)
+    put_le_u32(mut out.view_of_mut(), CSM_SWAPCHAIN_OFFSET + 4u64, b.realization_count)
+    move out
+}
+
+priv fn bind_release_buffers(buffers: [BoundBuffer]) needs { Win32uCHost } {
+    for i in 0u64..buffers.len() {
+        let rid = buffers[i].resource_id
+        if rid != 0u64 {
+            Win32uCHost.kmt_release_composition_resource(rid)
+        }
+    }
+}
+
+/// Drop all active and inactive bindings for `surface_id` on surface teardown.
+pub fn bind_retire_surface(mut state: Win32uCState, surface_id: u64) needs { Win32uCHost } {
+    if state.surface_bindings.remove(surface_id) is .Some(sb) {
+        bind_release_buffers(sb.buffers.view_of())
+    }
+}
+
+/// Return `true` iff `surface_id` currently has an active bound buffer.
+pub fn bind_has_active(state: Win32uCState, surface_id: u64) -> bool {
+    match state.surface_bindings.get_view(surface_id) {
+        .Some(sb) => !sb.buffers.is_empty() && sb.buffers[0u64].active
+        .None => false
+    }
+}
+
+/// Mark any active binding on `surface_id` inactive while preserving history.
+pub fn bind_unbind_inactive_by_id(mut state: Win32uCState, surface_id: u64) {
+    if state.surface_bindings.remove(surface_id) is .Some(sb) {
+        if !sb.buffers.is_empty() {
+            sb.buffers[0u64].active = false
+        }
+        state.surface_bindings.insert(surface_id, move sb)
+    }
+}
+
+priv fn bind_is_pseudo_or_null(h: u64) -> bool {
+    h == 0u64 || h == CURRENT_PROCESS_HANDLE || h == CURRENT_THREAD_HANDLE
+}
+
+priv fn bind_resolve_surface(surface: u64, required_access: u32) -> Result<u64, i32> needs { Win32uCHost } {
+    if bind_is_pseudo_or_null(surface) {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    Win32uCHost.resolve_composition_surface(surface, required_access)
+}
+
+priv fn bind_resolve_resource(handle: u64) -> Result<u64, i32> needs { Win32uCHost } {
+    if handle == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    Win32uCHost.kmt_retain_composition_resource(handle)
+}
+
+priv fn bind_read_u64_exact(va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(raw) = read_io_exact(va, 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    .Ok(le_u64(raw.view_of(), 0u64))
+}
+
+priv fn bind_parse_buffer_info(raw: [u8]) -> Result<ParsedBufferSpec, i32> needs { Win32uCHost } {
+    if le_u32(raw, 0u64) != CSM_BUFFER_TYPE_FLIPEX {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let alpha_mode = le_u32(raw, CSM_ATTRS_OFFSET)
+    if alpha_mode > 3u32 || alpha_mode == 2u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let scaling = le_u32(raw, CSM_ATTRS_OFFSET + 0x10u64)
+    if scaling > 2u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let flags = le_u32(raw, CSM_ATTRS_OFFSET + 0x88u64)
+    if (flags & 0x10u32) != 0u32 {
+        let rotation = le_u32(raw, CSM_ATTRS_OFFSET + 0x44u64)
+        if rotation < 1u32 || rotation > 4u32 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    let realization_type = le_u32(raw, CSM_SWAPCHAIN_OFFSET)
+    if realization_type < 2u32 || realization_type > 4u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let realization_count = le_u32(raw, CSM_SWAPCHAIN_OFFSET + 4u64)
+    if realization_count == 0u32 || realization_count > CSM_MAX_REALIZATIONS {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if realization_count > 1u32 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let hwnd = le_u64(raw, CSM_HWND_OFFSET)
+    let h_sem = le_u64(raw, CSM_SEMAPHORE_OFFSET)
+    let h_sync = le_u64(raw, CSM_SHARED_SYNC_OFFSET)
+    if hwnd != 0u64 || h_sem != 0u64 || h_sync != 0u64 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let h_res = le_u64(raw, CSM_REALIZATIONS_OFFSET)
+    let resource_id = match bind_resolve_resource(h_res) {
+        .Ok(id) => id
+        .Err(s) => return .Err(s)
+    }
+    let attributes = clone_u8_range(raw, CSM_ATTRS_OFFSET, CSM_ATTRS_SIZE)
+    if (flags & 0xD0u32) != 0xD0u32 {
+        put_le_u32(mut attributes.view_of_mut(), 0x88u64, flags & (0xFFFF_FFFFu32 ^ 0x40u32))
+    }
+    let metadata = clone_u8_range(raw, CSM_REALIZATIONS_OFFSET + 8u64, 24u64)
+    .Ok(ParsedBufferSpec {
+        metadata: move metadata
+        attributes: move attributes
+        realization_type
+        realization_count
+        resource_id
+    })
+}
+
+priv fn fn_nt_bind_composition_surface(
+    mut state: Win32uCState,
+    surface: u64,
+    keep_history: u32,
+    _window_flag: u32,
+    _buffer_flag: u32,
+    buffer_info_va: u64,
+    out_binding_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if out_binding_id_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !valid_io(out_binding_id_va, 8u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if buffer_info_va == 0u64 {
+        return if wr_u64(out_binding_id_va, 0u64) { STATUS_INVALID_PARAMETER } else { STATUS_ACCESS_VIOLATION }
+    }
+    let raw_opt = read_io_exact(buffer_info_va, CSM_BUFFER_INFO_SIZE)
+    if !wr_u64(out_binding_id_va, 0u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(raw_info) = raw_opt else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_WRITE) {
+        .Ok(id) => id
+        .Err(s) => return s
+    }
+    if bind_has_active(state, surface_id) {
+        return STATUS_SURFACE_ALREADY_BOUND
+    }
+    let spec = match bind_parse_buffer_info(raw_info.view_of()) {
+        .Ok(p) => move p
+        .Err(s) => return s
+    }
+    let sb = state.surface_bindings.remove(surface_id) ?? SurfaceBindings {
+        last_binding_id: 0u64
+        analog_exclusive: false
+        buffers: []
+    }
+    if !sb.buffers.is_empty() && sb.buffers[0u64].active {
+        state.surface_bindings.insert(surface_id, move sb)
+        Win32uCHost.kmt_release_composition_resource(spec.resource_id)
+        return STATUS_SURFACE_ALREADY_BOUND
+    }
+    let .Some(next_id) = checked_add64(sb.last_binding_id, 1u64) else {
+        state.surface_bindings.insert(surface_id, move sb)
+        Win32uCHost.kmt_release_composition_resource(spec.resource_id)
+        return STATUS_NO_MEMORY
+    }
+    if keep_history != 0u32 && sb.buffers.len() >= CSM_MAX_SURFACE_HISTORY {
+        state.surface_bindings.insert(surface_id, move sb)
+        Win32uCHost.kmt_release_composition_resource(spec.resource_id)
+        return STATUS_NO_MEMORY
+    }
+    if !wr_u64(out_binding_id_va, next_id) {
+        state.surface_bindings.insert(surface_id, move sb)
+        Win32uCHost.kmt_release_composition_resource(spec.resource_id)
+        return STATUS_ACCESS_VIOLATION
+    }
+    let new_buf = BoundBuffer {
+        binding_id: next_id
+        active: true
+        has_statistics: false
+        statistics: Vec.zeroed_u8(CSM_BUFFER_STATS_SIZE)
+        attributes: move spec.attributes
+        realization_type: spec.realization_type
+        realization_count: spec.realization_count
+        resource_id: spec.resource_id
+        metadata: move spec.metadata
+    }
+    let drained = Vec.new<BoundBuffer>()
+    let next_buffers = Vec.with_capacity<BoundBuffer>(if keep_history == 0u32 { 1u64 } else { sb.buffers.len() + 1u64 })
+    next_buffers.push(move new_buf)
+    let old_buffers = std.mem.take(mut sb.buffers)
+    if keep_history == 0u32 {
+        drained = move old_buffers
+    } else {
+        for i in 0u64..old_buffers.len() {
+            let b = old_buffers[i]
+            next_buffers.push(BoundBuffer {
+                binding_id: b.binding_id
+                active: b.active
+                has_statistics: b.has_statistics
+                statistics: clone_u8_vec(b.statistics.view_of())
+                attributes: clone_u8_vec(b.attributes.view_of())
+                realization_type: b.realization_type
+                realization_count: b.realization_count
+                resource_id: b.resource_id
+                metadata: clone_u8_vec(b.metadata.view_of())
+            })
+        }
+    }
+    sb.last_binding_id = next_id
+    sb.buffers = move next_buffers
+    state.surface_bindings.insert(surface_id, move sb)
+    bind_release_buffers(drained.view_of())
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_unbind_composition_surface(
+    mut state: Win32uCState,
+    surface: u64,
+    keep_history: u32,
+) -> i32 needs { Win32uCHost } {
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_WRITE) {
+        .Ok(id) => id
+        .Err(s) => return s
+    }
+    let dropped = Vec.new<BoundBuffer>()
+    if state.surface_bindings.remove(surface_id) is .Some(sb) {
+        if keep_history != 0u32 {
+            if !sb.buffers.is_empty() {
+                sb.buffers[0u64].active = false
+            }
+        } else {
+            dropped = std.mem.take(mut sb.buffers)
+        }
+        state.surface_bindings.insert(surface_id, move sb)
+    }
+    bind_release_buffers(dropped.view_of())
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_query_composition_surface_binding(
+    state: Win32uCState,
+    surface: u64,
+    binding_id_va: u64,
+    out_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let out = Vec.zeroed_u8(CSM_BUFFER_INFO_SIZE)
+    let out_writable = out_info_va != 0u64 && valid_io(out_info_va, CSM_BUFFER_INFO_SIZE, true)
+    let req_res: Result<u64, i32> = if binding_id_va == 0u64 {
+        .Ok(0u64)
+    } else {
+        bind_read_u64_exact(binding_id_va)
+    }
+    let status: i32 = match req_res {
+        .Err(av) => av
+        .Ok(req_id) => match bind_resolve_surface(surface, COMPOSITIONOBJECT_READ) {
+            .Err(s) => s
+            .Ok(surface_id) => match state.surface_bindings.get_view(surface_id) {
+                .None => STATUS_NOT_FOUND
+                .Some(sb) => {
+                    let target = if req_id == 0u64 { sb.last_binding_id } else { req_id }
+                    let found: i32 = STATUS_NOT_FOUND
+                    if target != 0u64 {
+                        for i in 0u64..sb.buffers.len() {
+                            if sb.buffers[i].binding_id == target {
+                                out = bind_buffer_to_info(sb.buffers[i])
+                                found = STATUS_SUCCESS
+                                break
+                            }
+                        }
+                    }
+                    found
+                }
+            }
+        }
+    }
+    if out_info_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !out_writable || !wr_bytes(out_info_va, out.view_of()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// bind309/realization.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn bind_find_exact_snapshot(
+    state: Win32uCState,
+    surface: u64,
+    id: u64,
+) -> Result<(u32, u32, u64, Vec<u8>), i32> needs { Win32uCHost } {
+    if !Win32uCHost.dconn_connected() {
+        return .Err(STATUS_ACCESS_DENIED)
+    }
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_READ) {
+        .Ok(k) => k
+        .Err(s) => return .Err(s)
+    }
+    match state.surface_bindings.get_view(surface_id) {
+        .None => .Err(STATUS_NOT_FOUND)
+        .Some(sb) => {
+            for i in 0u64..sb.buffers.len() {
+                if sb.buffers[i].binding_id == id {
+                    let b = sb.buffers[i]
+                    return .Ok((
+                        b.realization_type,
+                        b.realization_count,
+                        b.resource_id,
+                        clone_u8_vec(b.metadata.view_of()),
+                    ))
+                }
+            }
+            .Err(STATUS_NOT_FOUND)
+        }
+    }
+}
+
+priv fn fn_nt_open_composition_surface_realization_info(
+    state: Win32uCState,
+    surface: u64,
+    binding_id_va: u64,
+    count_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if binding_id_va == 0u64 || count_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let id = match bind_read_u64_exact(binding_id_va) {
+        .Ok(v) => v
+        .Err(_) => return STATUS_ACCESS_VIOLATION
+    }
+    if !valid_io(count_va, 4u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(capacity) = rd_u32(count_va) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if info_va != 0u64 && capacity > CSM_MAX_REALIZATIONS {
+        return STATUS_NO_MEMORY
+    }
+    let (kind, _cnt, resource_id, metadata) = match bind_find_exact_snapshot(state, surface, id) {
+        .Ok(v) => move v
+        .Err(s) => return s
+    }
+    if capacity == 0u32 || info_va == 0u64 {
+        return if wr_u32(count_va, 1u32) { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
+    }
+    let len = capacity.to_u64() * CSM_REALIZATION_STRIDE
+    if !valid_io(info_va, len, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let records = Vec.zeroed_u8(len)
+    put_le_u32(mut records.view_of_mut(), 0u64, kind)
+    copy_slice_into(mut records.view_of_mut(), 16u64, metadata.view_of(), 0u64, 24u64)
+    let handle = match Win32uCHost.kmt_realization_grant_insert(resource_id) {
+        .Ok(h) => h
+        .Err(s) => return s
+    }
+    put_le_u64(mut records.view_of_mut(), 8u64, handle)
+    if !wr_u32(count_va, 1u32) || !wr_bytes(info_va, records.view_of()) {
+        Win32uCHost.kmt_close_granted_handle(handle)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_open_composition_surface_dirty_region(
+    state: Win32uCState,
+    surface: u64,
+    binding_id_va: u64,
+    info_va: u64,
+    region_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if region_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !valid_io(region_va, CSM_DIRTY_REGION_SIZE, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let bytes = Vec.zeroed_u8(CSM_DIRTY_REGION_SIZE)
+    let status: i32 = if binding_id_va == 0u64 || info_va == 0u64 {
+        STATUS_INVALID_PARAMETER
+    } else {
+        match bind_read_u64_exact(binding_id_va) {
+            .Err(_) => STATUS_ACCESS_VIOLATION
+            .Ok(id) => match read_io_exact(info_va, CSM_REALIZATION_STRIDE) {
+                .None => STATUS_ACCESS_VIOLATION
+                .Some(record) => match bind_find_exact_snapshot(state, surface, id) {
+                    .Err(s) => s
+                    .Ok((_, count, _, _)) => {
+                        if le_u32(record.view_of(), 4u64) >= count {
+                            STATUS_NOT_FOUND
+                        } else {
+                            put_le_u32(mut bytes.view_of_mut(), 0xA0u64, 0xFFFF_FFFFu32)
+                            STATUS_SUCCESS
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !wr_bytes(region_va, bytes.view_of()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// bind309/stats.rs (4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_set_composition_surface_analog_exclusive(
+    mut state: Win32uCState,
+    surface: u64,
+    analog_exclusive: i32,
+) -> i32 needs { Win32uCHost } {
+    if !Win32uCHost.dconn_connected() {
+        return STATUS_ACCESS_DENIED
+    }
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_WRITE) {
+        .Ok(id) => id
+        .Err(s) => return s
+    }
+    if analog_exclusive != WIN_FALSE {
+        let sb = state.surface_bindings.remove(surface_id) ?? SurfaceBindings {
+            last_binding_id: 0u64
+            analog_exclusive: false
+            buffers: []
+        }
+        sb.analog_exclusive = true
+        state.surface_bindings.insert(surface_id, move sb)
+    } else if state.surface_bindings.remove(surface_id) is .Some(sb) {
+        sb.analog_exclusive = false
+        state.surface_bindings.insert(surface_id, move sb)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_set_composition_surface_statistics(
+    mut state: Win32uCState,
+    surface: u64,
+    binding_id_va: u64,
+    stats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if stats_va == 0u64 || binding_id_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let captured_id = match bind_read_u64_exact(binding_id_va) {
+        .Ok(v) => v
+        .Err(_) => return STATUS_ACCESS_VIOLATION
+    }
+    let .Some(frame_stats) = read_io_exact(stats_va, CSM_FRAME_STATS_SIZE) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !Win32uCHost.dconn_connected() {
+        return STATUS_ACCESS_DENIED
+    }
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_WRITE) {
+        .Ok(id) => id
+        .Err(s) => return s
+    }
+    let .Some(sb) = state.surface_bindings.remove(surface_id) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    if !sb.analog_exclusive {
+        state.surface_bindings.insert(surface_id, move sb)
+        return STATUS_UNSUCCESSFUL
+    }
+    for i in 0u64..sb.buffers.len() {
+        if sb.buffers[i].binding_id == captured_id {
+            put_le_u32(mut sb.buffers[i].statistics.view_of_mut(), CSM_STATS_ZERO_D0_OFF, 0u32)
+            copy_slice_into(
+                mut sb.buffers[i].statistics.view_of_mut(),
+                CSM_STATS_FRAME_OFF,
+                frame_stats.view_of(),
+                0u64,
+                CSM_FRAME_STATS_SIZE,
+            )
+            put_le_u32(mut sb.buffers[i].statistics.view_of_mut(), CSM_STATS_ZERO_F8_OFF, 0u32)
+            sb.buffers[i].has_statistics = true
+            break
+        }
+    }
+    state.surface_bindings.insert(surface_id, move sb)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_query_composition_surface_statistics(
+    state: Win32uCState,
+    surface: u64,
+    out_stats_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if out_stats_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !valid_io(out_stats_va, CSM_BUFFER_STATS_SIZE, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let out = Vec.zeroed_u8(CSM_BUFFER_STATS_SIZE)
+    let status: i32 = match bind_resolve_surface(surface, COMPOSITIONOBJECT_READ) {
+        .Err(s) => s
+        .Ok(surface_id) => match state.surface_bindings.get_view(surface_id) {
+            .Some(sb) if !sb.buffers.is_empty() && sb.buffers[0u64].active && sb.buffers[0u64].has_statistics => {
+                out = clone_u8_vec(sb.buffers[0u64].statistics.view_of())
+                STATUS_SUCCESS
+            }
+            _ => STATUS_UNSUCCESSFUL
+        }
+    }
+    if !wr_bytes(out_stats_va, out.view_of()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    status
+}
+
+priv fn fn_nt_set_composition_surface_buffer_usage(
+    mut state: Win32uCState,
+    surface: u64,
+    binding_id_va: u64,
+    usage: u32,
+    usage_flag: i32,
+    usage_value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if binding_id_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let captured_id = match bind_read_u64_exact(binding_id_va) {
+        .Ok(v) => v
+        .Err(_) => return STATUS_ACCESS_VIOLATION
+    }
+    if usage > CSM_MAX_BUFFER_USAGE {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !Win32uCHost.dconn_connected() {
+        return STATUS_ACCESS_DENIED
+    }
+    let surface_id = match bind_resolve_surface(surface, COMPOSITIONOBJECT_WRITE) {
+        .Ok(id) => id
+        .Err(s) => return s
+    }
+    if state.surface_bindings.remove(surface_id) is .Some(sb) {
+        let flag_u32 = if usage_flag != WIN_FALSE { 1u32 } else { 0u32 }
+        for i in 0u64..sb.buffers.len() {
+            if sb.buffers[i].binding_id == captured_id {
+                put_le_u32(mut sb.buffers[i].statistics.view_of_mut(), CSM_STATS_USAGE_OFF, usage)
+                put_le_u32(mut sb.buffers[i].statistics.view_of_mut(), CSM_STATS_USAGE_FLAG_OFF, flag_u32)
+                put_le_u32(mut sb.buffers[i].statistics.view_of_mut(), CSM_STATS_USAGE_VALUE_OFF, usage_value)
+                break
+            }
+        }
+        state.surface_bindings.insert(surface_id, move sb)
+    }
+    STATUS_SUCCESS
+}

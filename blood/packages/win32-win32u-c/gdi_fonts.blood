@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/gdi_objects/fonts.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Universal Font ID (`UFI`), linked/remote font, and character width-table
+/// `NtGdi*` syscalls (`gdi_objects/fonts.rs`, 12 exports).
+namespace win32_win32u_c
+
+priv const FL_UFI_PRIVATEFONT: u32 = 1u32
+priv const FL_UFI_DESIGNVECTOR_PFF: u32 = 2u32
+priv const FL_UFI_MEMORYFONT: u32 = 4u32
+priv const STAMP_DESIGNVECTOR: u32 = 0x0800_7664u32
+priv const MM_MAX_NUMAXES: u64 = 16u64
+priv const MAX_LINKED_UFIS: u64 = 64u64
+priv const MAX_REMOTE_FONT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MAX_WIDTH_TABLE_CHARS: u64 = 65536u64
+priv const FM_INFO_TECH_TRUETYPE: u32 = 0x0000_0001u32
+priv const FM_INFO_CONSTANT_WIDTH: u32 = 0x0000_1000u32
+priv const TMPF_FIXED_PITCH: u8 = 0x01u8
+priv const FILETIME_EPOCH_OFFSET: i64 = 116_444_736_000_000_000i64
+
+priv fn ufi_sfnt_checksum(bytes: [u8]) -> u32 {
+    let sum: u32 = 0u32
+    let n = bytes.len()
+    let full = n & 0xFFFF_FFFF_FFFF_FFFCu64
+    let i: u64 = 0u64
+    while i < full {
+        let w = (bytes[i].to_u32() << 24u32)
+            | (bytes[i + 1u64].to_u32() << 16u32)
+            | (bytes[i + 2u64].to_u32() << 8u32)
+            | bytes[i + 3u64].to_u32()
+        sum = wrap_add_u32(sum, w)
+        i += 4u64
+    }
+    let rem = n - full
+    if rem > 0u64 {
+        let b0 = bytes[full].to_u32()
+        let b1 = if rem > 1u64 { bytes[full + 1u64].to_u32() } else { 0u32 }
+        let b2 = if rem > 2u64 { bytes[full + 2u64].to_u32() } else { 0u32 }
+        sum = wrap_add_u32(sum, (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32))
+    }
+    if sum == 0u32 { 1u32 } else { sum }
+}
+
+priv fn ufi_next_timestamp(prev: i64) -> i64 needs { Win32uCHost } {
+    let raw = Win32uCHost.now_filetime().cast_signed()
+    let ticks = if raw > 0i64 { raw } else { FILETIME_EPOCH_OFFSET }
+    max_i64(ticks, sat_add_i64(prev, 1i64))
+}
+
+priv fn ufi_register_info(
+    mut state: Win32uCState,
+    move info: RealizedFontInfo,
+) -> UniversalFontId needs { Win32uCHost } {
+    let cs = ufi_sfnt_checksum(info.bytes.view_of())
+    let ufi = UniversalFontId { check_sum: cs, index: info.face_index }
+    let is_new = !state.ufi_registry.contains(ufi)
+    if is_new {
+        let is_ttc = starts_with_ttcf(info.bytes.view_of())
+        state.ufi_registry.insert(ufi, UfiRecord {
+            path: move info.path
+            bytes: move info.bytes
+            face_index: info.face_index
+            is_ttc
+            is_memory: info.is_memory
+        })
+    }
+    if is_new || state.ufi_timestamp == 0i64 {
+        state.ufi_timestamp = ufi_next_timestamp(state.ufi_timestamp)
+    }
+    ufi
+}
+
+priv fn ufi_prune_dead_dcs(mut state: Win32uCState) needs { Win32uCHost } {
+    let lkeys = clone_u64_vec(state.ufi_linked.keys_view())
+    for i in 0u64..lkeys.len() {
+        let hdc = lkeys[i]
+        let empty = match state.ufi_linked.get_view(hdc) {
+            .Some(v) => v.is_empty()
+            .None => true
+        }
+        if empty || !is_valid_dc(hdc) { let _ = state.ufi_linked.remove(hdc) }
+    }
+    let fkeys = clone_u64_vec(state.ufi_forced.keys_view())
+    for i in 0u64..fkeys.len() {
+        let hdc = fkeys[i]
+        if !is_valid_dc(hdc) { let _ = state.ufi_forced.remove(hdc) }
+    }
+    let rkeys = clone_u64_vec(state.ufi_remote.keys_view())
+    for i in 0u64..rkeys.len() {
+        let hdc = rkeys[i]
+        if !is_valid_dc(hdc) {
+            if state.ufi_remote.remove(hdc) is .Some(entries) {
+                for j in 0u64..entries.len() {
+                    let _ = Win32uCHost.gdi_remove_font_mem(entries[j].mem_handle)
+                }
+            }
+        }
+    }
+}
+
+priv fn ufi_read(va: u64) -> Option<UniversalFontId> needs { port_guest_mem.GuestMemSys } {
+    let cs = rd_u32(va)?
+    let idx = rd_u32(va + 4u64)?
+    .Some(UniversalFontId { check_sum: cs, index: idx })
+}
+
+priv fn ufi_write(va: u64, ufi: UniversalFontId) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, ufi.check_sum)
+    let _ = wr_u32(va + 4u64, ufi.index)
+}
+
+priv fn ufi_lt(a: UniversalFontId, b: UniversalFontId) -> bool {
+    if a.check_sum != b.check_sum { a.check_sum < b.check_sum } else { a.index < b.index }
+}
+
+priv fn ufi_sort(mut xs: Vec<UniversalFontId>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && ufi_lt(key, xs[j - 1u64]) {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn fn_nt_gdi_get_ufi(
+    mut state: Win32uCState,
+    hdc: u64,
+    pufi_va: u64,
+    pdv_va: u64,
+    pcj_dv_va: u64,
+    pul_base_cs_va: u64,
+    pfl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if !valid_buf(pufi_va, 1u64, 8u64, true)
+        || (pcj_dv_va != 0u64 && !valid_buf(pcj_dv_va, 1u64, 4u64, true))
+        || (pul_base_cs_va != 0u64 && !valid_buf(pul_base_cs_va, 1u64, 4u64, true))
+        || (pfl_va != 0u64 && !valid_buf(pfl_va, 1u64, 4u64, true))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(info) = Win32uCHost.gdi_realize_font_info(hdc) else { return WIN_FALSE }
+    let axes = min_u64(info.design.len(), MM_MAX_NUMAXES)
+    let dv_bytes = if axes > 0u64 { 8u64 + axes * 4u64 } else { 0u64 }
+    if pdv_va != 0u64 && dv_bytes > 0u64 && !valid_buf(pdv_va, dv_bytes, 1u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let flags: u32 = 0u32
+    if info.is_private { flags |= FL_UFI_PRIVATEFONT }
+    if axes > 0u64 { flags |= FL_UFI_DESIGNVECTOR_PFF }
+    if info.is_memory { flags |= FL_UFI_MEMORYFONT }
+    let design = Vec.with_capacity<i32>(axes)
+    for i in 0u64..axes { design.push(info.design[i]) }
+    let ufi = ufi_register_info(mut state, move info)
+    ufi_write(pufi_va, ufi)
+    if pcj_dv_va != 0u64 { let _ = wr_u32(pcj_dv_va, dv_bytes.to_u32()) }
+    if pdv_va != 0u64 && axes > 0u64 {
+        let _ = wr_u32(pdv_va, STAMP_DESIGNVECTOR)
+        let _ = wr_u32(pdv_va + 4u64, axes.to_u32())
+        for i in 0u64..axes {
+            let _ = wr_i32(pdv_va + 8u64 + i * 4u64, design[i])
+        }
+    }
+    if pul_base_cs_va != 0u64 { let _ = wr_u32(pul_base_cs_va, ufi.check_sum) }
+    if pfl_va != 0u64 { let _ = wr_u32(pfl_va, flags) }
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_query_fonts(
+    mut state: Win32uCState,
+    pufi_list_va: u64,
+    n_buf: u32,
+    p_ts_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if p_ts_va != 0u64 && !valid_buf(p_ts_va, 1u64, 8u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    if pufi_list_va != 0u64 && n_buf > 0u32 && !valid_buf(pufi_list_va, n_buf.to_u64(), 8u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    let reg_infos = Win32uCHost.gdi_registered_font_infos()
+    while !reg_infos.is_empty() {
+        if (try reg_infos.pop()) is .Ok(info) {
+            let _ = ufi_register_info(mut state, move info)
+        }
+    }
+    if state.ufi_timestamp == 0i64 {
+        state.ufi_timestamp = ufi_next_timestamp(0i64)
+    }
+    if p_ts_va != 0u64 { let _ = wr_i64(p_ts_va, state.ufi_timestamp) }
+    let keys = Vec.new<UniversalFontId>()
+    let kv = state.ufi_registry.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    let total = keys.len()
+    if pufi_list_va == 0u64 || n_buf == 0u32 {
+        return min_u64(total, 0x7FFF_FFFFu64).to_u32().cast_signed()
+    }
+    ufi_sort(mut keys)
+    let count = min_u64(total, n_buf.to_u64())
+    for i in 0u64..count {
+        ufi_write(pufi_list_va + i * 8u64, keys[i])
+    }
+    count.to_u32().cast_signed()
+}
+
+priv fn fn_nt_gdi_get_ufi_pathname(
+    mut state: Win32uCState,
+    pufi_va: u64,
+    pcwc_va: u64,
+    pwsz_va: u64,
+    pc_num_files_va: u64,
+    _fl: u32,
+    pb_mem_va: u64,
+    pcj_view_va: u64,
+    pv_view_va: u64,
+    pb_ttc_va: u64,
+    pi_ttc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(pufi_va, 1u64, 8u64, false)
+        || (pcwc_va != 0u64 && !valid_buf(pcwc_va, 1u64, 4u64, true))
+        || (pc_num_files_va != 0u64 && !valid_buf(pc_num_files_va, 1u64, 4u64, true))
+        || (pb_mem_va != 0u64 && !valid_buf(pb_mem_va, 1u64, 4u64, true))
+        || (pcj_view_va != 0u64 && !valid_buf(pcj_view_va, 1u64, 4u64, true))
+        || (pv_view_va != 0u64 && !valid_buf(pv_view_va, 1u64, 8u64, true))
+        || (pb_ttc_va != 0u64 && !valid_buf(pb_ttc_va, 1u64, 4u64, true))
+        || (pi_ttc_va != 0u64 && !valid_buf(pi_ttc_va, 1u64, 4u64, true))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(key) = ufi_read(pufi_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let path: str = ""
+    let face_index: u32 = 0u32
+    let is_ttc = false
+    let is_memory = false
+    let bytes_copy = Vec.new<u8>()
+    let view_len: u32 = 0u32
+    match state.ufi_registry.get_view(key) {
+        .None => return fail_bool(ERR_INVALID_PARAMETER)
+        .Some(rec) => {
+            path = rec.path.clone()
+            face_index = rec.face_index
+            is_ttc = rec.is_ttc
+            is_memory = rec.is_memory
+            view_len = rec.bytes.len().to_u32()
+            if pv_view_va != 0u64 && is_memory {
+                bytes_copy = clone_u8_vec(rec.bytes.view_of())
+            }
+        }
+    }
+    let wide = win32_rt_base.utf8_to_utf16_units(path)
+    wide.push(0u16)
+    let required_cwc = wide.len().to_u32()
+    if pwsz_va != 0u64 {
+        let cap: u32 = if pcwc_va != 0u64 {
+            let v = rd_u32(pcwc_va) ?? 0u32
+            if v == 0u32 { 260u32 } else { v }
+        } else {
+            260u32
+        }
+        if cap < required_cwc {
+            if pcwc_va != 0u64 { let _ = wr_u32(pcwc_va, required_cwc) }
+            return fail_bool(ERR_INSUFFICIENT_BUFFER)
+        }
+        if !valid_buf(pwsz_va, required_cwc.to_u64(), 2u64, true) {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        for i in 0u64..wide.len() {
+            let _ = wr_u16(pwsz_va + i * 2u64, wide[i])
+        }
+    }
+    if pcwc_va != 0u64 { let _ = wr_u32(pcwc_va, required_cwc) }
+    if pc_num_files_va != 0u64 { let _ = wr_u32(pc_num_files_va, 1u32) }
+    if pb_mem_va != 0u64 { let _ = wr_i32(pb_mem_va, ret_bool(is_memory)) }
+    if pb_ttc_va != 0u64 { let _ = wr_i32(pb_ttc_va, ret_bool(is_ttc)) }
+    if pi_ttc_va != 0u64 { let _ = wr_u32(pi_ttc_va, face_index) }
+    if pcj_view_va != 0u64 { let _ = wr_u32(pcj_view_va, if is_memory { view_len } else { 0u32 }) }
+    if pv_view_va != 0u64 {
+        if is_memory {
+            let ptr = guest_alloc_bytes(mut state, bytes_copy.view_of())
+            if ptr == 0u64 { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
+            let _ = state.ufi_mem_views.insert(ptr)
+            let _ = wr_u64(pv_view_va, ptr)
+        } else {
+            let _ = wr_u64(pv_view_va, 0u64)
+        }
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_unmap_mem_font(
+    mut state: Win32uCState,
+    pv_view: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_view == 0u64 || !state.ufi_mem_views.remove(pv_view) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    guest_free(mut state, pv_view)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_set_linked_ufis(
+    mut state: Win32uCState,
+    hdc: u64,
+    pufi_links_va: u64,
+    u_num: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let count = u_num.to_u64()
+    if count > MAX_LINKED_UFIS { return fail_bool(ERR_INVALID_PARAMETER) }
+    if count > 0u64 && !valid_buf(pufi_links_va, count, 8u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let entries = Vec.with_capacity<UniversalFontId>(count)
+    for i in 0u64..count {
+        let .Some(u) = ufi_read(pufi_links_va + i * 8u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        entries.push(u)
+    }
+    ufi_prune_dead_dcs(mut state)
+    if entries.is_empty() {
+        let _ = state.ufi_linked.remove(hdc)
+    } else {
+        state.ufi_linked.insert(hdc, move entries)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_linked_ufis(
+    state: Win32uCState,
+    hdc: u64,
+    pufi_out_va: u64,
+    buf_size: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return -1i32
+    }
+    if buf_size < 0i32 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return -1i32
+    }
+    match state.ufi_linked.get_view(hdc) {
+        .None => 0i32
+        .Some(list) => {
+            if pufi_out_va == 0u64 || buf_size == 0i32 {
+                return list.len().to_u32().cast_signed()
+            }
+            let count = min_u64(list.len(), buf_size.cast_unsigned().to_u64())
+            if count > 0u64 && !valid_buf(pufi_out_va, count, 8u64, true) {
+                set_last_error(ERR_INVALID_PARAMETER)
+                return -1i32
+            }
+            for i in 0u64..count {
+                ufi_write(pufi_out_va + i * 8u64, list[i])
+            }
+            count.to_u32().cast_signed()
+        }
+    }
+}
+
+priv fn fn_nt_gdi_force_ufi_mapping(
+    mut state: Win32uCState,
+    hdc: u64,
+    pufi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if pufi_va == 0u64 {
+        let _ = state.ufi_forced.remove(hdc)
+        return WIN_TRUE
+    }
+    if !valid_buf(pufi_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(target) = ufi_read(pufi_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if !state.ufi_registry.contains(target) { return fail_bool(ERR_INVALID_PARAMETER) }
+    state.ufi_forced.insert(hdc, target)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_any_linked_fonts(mut state: Win32uCState) -> i32 needs { Win32uCHost } {
+    ufi_prune_dead_dcs(mut state)
+    ret_bool(state.ufi_linked.len() > 0u64)
+}
+
+priv fn ufi_add_remote_bytes(
+    mut state: Win32uCState,
+    hdc: u64,
+    move bytes: Vec<u8>,
+    caller_ufi: Option<UniversalFontId>,
+) -> i32 needs { Win32uCHost } {
+    let (mem_handle, num_fonts) = Win32uCHost.gdi_add_font_mem(bytes.view_of())
+    if mem_handle == 0u64 || num_fonts == 0u32 { return WIN_FALSE }
+    let ufi = caller_ufi ?? UniversalFontId { check_sum: ufi_sfnt_checksum(bytes.view_of()), index: 0u32 }
+    let is_ttc = starts_with_ttcf(bytes.view_of())
+    ufi_prune_dead_dcs(mut state)
+    if !state.ufi_registry.contains(ufi) {
+        state.ufi_registry.insert(ufi, UfiRecord {
+            path: ""
+            bytes: move bytes
+            face_index: ufi.index
+            is_ttc
+            is_memory: true
+        })
+    }
+    state.ufi_timestamp = ufi_next_timestamp(state.ufi_timestamp)
+    let list = state.ufi_remote.remove(hdc) ?? []
+    list.push(RemoteFontEntry { ufi, mem_handle })
+    state.ufi_remote.insert(hdc, move list)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_add_remote_font_to_dc(
+    mut state: Win32uCState,
+    hdc: u64,
+    pv_buf_va: u64,
+    cj_buf: u32,
+    pufi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let len = cj_buf.to_u64()
+    if len == 0u64 || len > MAX_REMOTE_FONT_BYTES || !valid_buf(pv_buf_va, len, 1u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let caller_ufi: Option<UniversalFontId> = if pufi_va != 0u64 {
+        if !valid_buf(pufi_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+        let .Some(u) = ufi_read(pufi_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        if u.check_sum != 0u32 { .Some(u) } else { .None }
+    } else {
+        .None
+    }
+    let .Some(bytes) = rd_bytes(pv_buf_va, len) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    ufi_add_remote_bytes(mut state, hdc, move bytes, caller_ufi)
+}
+
+priv fn fn_nt_gdi_add_remote_mm_instance_to_dc(
+    mut state: Win32uCState,
+    hdc: u64,
+    pddv_va: u64,
+    cj_ddv: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let min_ddv: u64 = 16u64
+    let max_ddv: u64 = 16u64 + MM_MAX_NUMAXES * 4u64
+    let len = cj_ddv.to_u64()
+    if len < min_ddv || len > max_ddv || !valid_buf(pddv_va, len, 1u64, false) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(ufi_base) = ufi_read(pddv_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(dv_reserved) = rd_u32(pddv_va + 8u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(dv_num_u32) = rd_u32(pddv_va + 12u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let dv_num = dv_num_u32.to_u64()
+    if dv_reserved != STAMP_DESIGNVECTOR || dv_num > MM_MAX_NUMAXES || len < (min_ddv + dv_num * 4u64) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let axes = Vec.with_capacity<u32>(dv_num)
+    for i in 0u64..dv_num {
+        let .Some(ax) = rd_u32(pddv_va + 16u64 + i * 4u64) else { return fail_bool(ERR_INVALID_PARAMETER) }
+        axes.push(ax)
+    }
+    let bytes = Vec.new<u8>()
+    let face_index: u32 = 0u32
+    let is_ttc = false
+    match state.ufi_registry.get_view(ufi_base) {
+        .None => return fail_bool(ERR_INVALID_PARAMETER)
+        .Some(r) => {
+            bytes = clone_u8_vec(r.bytes.view_of())
+            face_index = r.face_index
+            is_ttc = r.is_ttc
+        }
+    }
+    if bytes.len() > 0xFFFF_FFFFu64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let (mem_handle, num_fonts) = Win32uCHost.gdi_add_font_mem(bytes.view_of())
+    if mem_handle == 0u64 || num_fonts == 0u32 { return WIN_FALSE }
+    let inst_cs = wrap_mul_u32(ufi_base.check_sum, 0x0100_0193u32) ^ wrap_add_u32(0x4D4D_0001u32, dv_num_u32)
+    for i in 0u64..axes.len() {
+        inst_cs = wrap_mul_u32(inst_cs, 0x0100_0193u32) ^ axes[i]
+    }
+    if inst_cs == 0u32 || inst_cs == ufi_base.check_sum {
+        inst_cs = max_u32(wrap_add_u32(inst_cs, 1u32), 1u32)
+    }
+    let inst_ufi = UniversalFontId { check_sum: inst_cs, index: face_index }
+    ufi_prune_dead_dcs(mut state)
+    if !state.ufi_registry.contains(inst_ufi) {
+        state.ufi_registry.insert(inst_ufi, UfiRecord {
+            path: ""
+            bytes: move bytes
+            face_index
+            is_ttc
+            is_memory: true
+        })
+    }
+    state.ufi_timestamp = ufi_next_timestamp(state.ufi_timestamp)
+    let list = state.ufi_remote.remove(hdc) ?? []
+    list.push(RemoteFontEntry { ufi: inst_ufi, mem_handle })
+    state.ufi_remote.insert(hdc, move list)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_remove_merge_font(
+    mut state: Win32uCState,
+    hdc: u64,
+    pufi_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if !valid_buf(pufi_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(target) = ufi_read(pufi_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    ufi_prune_dead_dcs(mut state)
+    let .Some(list) = state.ufi_remote.remove(hdc) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    let removed_handle: u64 = 0u64
+    let found = false
+    let next = Vec.with_capacity<RemoteFontEntry>(list.len())
+    for i in 0u64..list.len() {
+        let e = list[i]
+        if !found && e.ufi == target {
+            removed_handle = e.mem_handle
+            found = true
+        } else {
+            next.push(e)
+        }
+    }
+    if !next.is_empty() {
+        state.ufi_remote.insert(hdc, move next)
+    }
+    if !found { return fail_bool(ERR_INVALID_PARAMETER) }
+    let still_ref = false
+    let rkeys = state.ufi_remote.keys_view()
+    for i in 0u64..rkeys.len() {
+        if state.ufi_remote.get_view(rkeys[i]) is .Some(entries) {
+            for j in 0u64..entries.len() {
+                if entries[j].ufi == target {
+                    still_ref = true
+                    break
+                }
+            }
+        }
+        if still_ref { break }
+    }
+    let is_mem = match state.ufi_registry.get_view(target) {
+        .Some(r) => r.is_memory
+        .None => false
+    }
+    if !still_ref && is_mem {
+        let _ = state.ufi_registry.remove(target)
+        state.ufi_timestamp = ufi_next_timestamp(state.ufi_timestamp)
+    }
+    let _ = Win32uCHost.gdi_remove_font_mem(removed_handle)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_width_table(
+    hdc: u64,
+    _c_special: u32,
+    pwc_va: u64,
+    cwc: u32,
+    ps_width_va: u64,
+    pwd_va: u64,
+    pfl_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    let count = cwc.to_u64()
+    if count > MAX_WIDTH_TABLE_CHARS
+        || (count > 0u64 && (!valid_buf(pwc_va, count, 2u64, false) || !valid_buf(ps_width_va, count, 2u64, true)))
+        || (pwd_va != 0u64 && !valid_buf(pwd_va, 1u64, 16u64, true))
+        || (pfl_info_va != 0u64 && !valid_buf(pfl_info_va, 1u64, 4u64, true))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(tm) = Win32uCHost.gdi_get_text_metrics(hdc) else { return WIN_FALSE }
+    let widths = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let .Some(ch) = rd_u16(pwc_va + i * 2u64) else { return WIN_FALSE }
+        let .Some(adv) = Win32uCHost.gdi_get_char_width(hdc, ch.to_u32()) else { return WIN_FALSE }
+        widths.push(clamp_i32(adv, 0i32, 0xFFFFi32).cast_unsigned().to_u16())
+    }
+    for i in 0u64..count {
+        let _ = wr_u16(ps_width_va + i * 2u64, widths[i])
+    }
+    if pwd_va != 0u64 {
+        let break_w = Win32uCHost.gdi_get_char_width(hdc, tm.break_char.to_u32()) ?? tm.ave_char_width
+        let def_w = Win32uCHost.gdi_get_char_width(hdc, tm.default_char.to_u32()) ?? tm.ave_char_width
+        let fixed = (tm.pitch_and_family & TMPF_FIXED_PITCH) == 0u8
+        let char_inc = if fixed { clamp_i32(tm.ave_char_width, 0i32, 0xFFFFi32).cast_unsigned().to_u16() } else { 0u16 }
+        let _ = wr_u16(pwd_va, clamp_i32(tm.overhang, 0i32, 0xFFFFi32).cast_unsigned().to_u16())
+        let _ = wr_u16(pwd_va + 2u64, clamp_i32(tm.height, 0i32, 0xFFFFi32).cast_unsigned().to_u16())
+        let _ = wr_u16(pwd_va + 4u64, char_inc)
+        let _ = wr_u16(pwd_va + 6u64, clamp_i32(break_w, 0i32, 0xFFFFi32).cast_unsigned().to_u16())
+        let _ = wr_u8(pwd_va + 8u64, (min_u32(tm.first_char.to_u32(), 0xFFu32)).to_u8())
+        let _ = wr_u8(pwd_va + 9u64, (min_u32(tm.last_char.to_u32(), 0xFFu32)).to_u8())
+        let _ = wr_u8(pwd_va + 10u64, (min_u32(tm.break_char.to_u32(), 0xFFu32)).to_u8())
+        let _ = wr_u8(pwd_va + 11u64, (min_u32(tm.default_char.to_u32(), 0xFFu32)).to_u8())
+        let _ = wr_u16(pwd_va + 12u64, 0u16)
+        let _ = wr_u16(pwd_va + 14u64, clamp_i32(def_w, 0i32, 0xFFFFi32).cast_unsigned().to_u16())
+    }
+    if pfl_info_va != 0u64 {
+        let flags = FM_INFO_TECH_TRUETYPE
+        if (tm.pitch_and_family & TMPF_FIXED_PITCH) == 0u8 {
+            flags |= FM_INFO_CONSTANT_WIDTH
+        }
+        let _ = wr_u32(pfl_info_va, flags)
+    }
+    WIN_TRUE
+}

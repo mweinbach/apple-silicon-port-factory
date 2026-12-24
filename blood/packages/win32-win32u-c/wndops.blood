@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/wndops.rs.
+// Signatures and Win32u constants cross-checked against Wine 12.0-rc2
+// include/winuser.h and dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window DPI/pointer opt-in, ghosting, CallProcData, foreground, queue wake /
+/// readonly / input-event / SendMessage receiver, thread input blocking,
+/// double-click reset, mousewheel routing, IME level & `IMEINFOEX`, cursor
+/// content replacement, and SoundSentry syscalls (`wndops.rs`, 18 exports).
+namespace win32_win32u_c
+
+priv const CPD_ANSI_TO_UNICODE: u32 = 0x01u32
+priv const CPD_UNICODE_TO_ANSI: u32 = 0x02u32
+priv const CPD_CLASS: u32 = 0x10u32
+priv const CPD_DIALOG: u32 = 0x40u32
+priv const CPD_VALID_MASK: u32 = 0xF3u32
+
+priv const IMEINFOEX_SIZE: u64 = 352u64
+priv const IMEINFOEX_LOAD_FLAG_OFF: u64 = 0x04Cu64
+priv const IMEINFOEX_FILE_OFF: u64 = 0x0BCu64
+priv const IMEINFOEX_FILE_CHARS: u64 = 80u64
+
+priv const IME_INFO_EX_KEYBOARD_LAYOUT: u32 = 0u32
+priv const IME_INFO_EX_KEYBOARD_LAYOUT_TFS: u32 = 1u32
+priv const IME_INFO_EX_IME_WINDOW: u32 = 2u32
+priv const IME_INFO_EX_IME_FILE_NAME: u32 = 3u32
+
+priv const ICONINFO_BYTES: u64 = 32u64
+
+priv fn wndops_extract_wide_z_lower(raw: [u8], off: u64, chars: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(chars)
+    for i in 0u64..chars {
+        let u = le_u16(raw, off + i * 2u64)
+        if u == 0u16 { break }
+        let lower = if u >= 65u16 && u <= 90u16 { u + 32u16 } else { u }
+        out.push(lower)
+    }
+    move out
+}
+
+priv fn fn_nt_user_enable_window_gdi_scaled_dpi_message(
+    hwnd: u64,
+    enable: i32,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_enable_gdi_scaled_dpi(hwnd, enable)
+}
+
+priv fn fn_nt_user_enable_mouse_in_pointer_for_window(
+    hwnd: u64,
+    enable: i32,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_enable_mouse_in_pointer(hwnd, enable)
+}
+
+priv fn fn_nt_user_disable_process_windows_ghosting() -> i32 needs { Win32uCHost } {
+    ret_bool(Win32uCHost.user_disable_ghosting())
+}
+
+priv fn fn_nt_user_get_cpd(
+    hwnd: u64,
+    flags: u32,
+    proc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !Win32uCHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let dir_mask = CPD_ANSI_TO_UNICODE | CPD_UNICODE_TO_ANSI
+    let dir = flags & dir_mask
+    let kind = flags & (0xFFFF_FFFFu32 ^ dir_mask)
+    if (flags & (0xFFFF_FFFFu32 ^ CPD_VALID_MASK)) != 0u32
+        || (dir != CPD_ANSI_TO_UNICODE && dir != CPD_UNICODE_TO_ANSI)
+        || kind == CPD_CLASS
+        || proc_va == 0u64
+    {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let target_ansi = dir == CPD_UNICODE_TO_ANSI
+    let is_dialog = (flags & CPD_DIALOG) != 0u32
+    Win32uCHost.dialog_proc_alias(hwnd, proc_va, target_ansi, is_dialog)
+}
+
+priv fn fn_nt_user_allow_set_foreground_window(pid: u32) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_allow_set_foreground(pid)
+}
+
+priv fn fn_nt_user_clear_wake_mask() -> i32 needs { Win32uCHost } {
+    Win32uCHost.msg_clear_wake_mask()
+}
+
+priv fn fn_nt_user_get_queue_status_readonly(
+    flags: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if flags > 0xFFFF_FFFFu64 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return 0u32
+    }
+    Win32uCHost.msg_get_queue_status_readonly(flags.to_u32())
+}
+
+priv fn fn_nt_user_get_send_message_receiver(tid: u32) -> u64 needs { Win32uCHost } {
+    Win32uCHost.msg_get_send_message_receiver(tid)
+}
+
+priv fn fn_nt_user_get_input_event(wake_mask: u32) -> u64 needs { Win32uCHost } {
+    Win32uCHost.msg_get_input_event(wake_mask)
+}
+
+priv fn fn_nt_user_set_thread_input_blocked(tid: u32, blocked: i32) -> i32 needs { Win32uCHost } {
+    Win32uCHost.msg_set_thread_input_blocked(tid, blocked)
+}
+
+priv fn fn_nt_user_reset_dbl_clk() -> i32 needs { Win32uCHost } {
+    Win32uCHost.msg_reset_double_click()
+}
+
+priv fn fn_nt_user_set_process_mousewheel_routing_mode(mode: u32) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_set_wheel_routing_mode(mode)
+}
+
+priv fn fn_nt_user_get_app_ime_level(
+    hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u32
+    }
+    w.app_ime_level
+}
+
+priv fn fn_nt_user_set_app_ime_level(
+    hwnd: u64,
+    level: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !Win32uCHost.window_set_app_ime_level(hwnd, level) {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_get_ime_info_ex(
+    state: Win32uCState,
+    info_va: u64,
+    search_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !Win32uCHost.imm_is_enabled() {
+        return WIN_FALSE
+    }
+    if info_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(info_va, IMEINFOEX_SIZE, false) || !valid_guest(info_va, IMEINFOEX_SIZE, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(query) = rd_bytes(info_va, IMEINFOEX_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let matched: Option<Vec<u8>> = if search_type == IME_INFO_EX_KEYBOARD_LAYOUT
+        || search_type == IME_INFO_EX_KEYBOARD_LAYOUT_TFS
+    {
+        let hkl = le_u64(query.view_of(), 0u64)
+        match state.ime_infos.get_view(hkl) {
+            .Some(v) => .Some(clone_u8_vec(v.view_of()))
+            .None => .None
+        }
+    } else if search_type == IME_INFO_EX_IME_WINDOW {
+        .None
+    } else if search_type == IME_INFO_EX_IME_FILE_NAME {
+        let needle = wndops_extract_wide_z_lower(query.view_of(), IMEINFOEX_FILE_OFF, IMEINFOEX_FILE_CHARS)
+        let found: Option<Vec<u8>> = .None
+        if !needle.is_empty() {
+            let keys = state.ime_infos.keys_view()
+            for i in 0u64..keys.len() {
+                if state.ime_infos.get_view(keys[i]) is .Some(entry) {
+                    let cand = wndops_extract_wide_z_lower(
+                        entry.view_of(), IMEINFOEX_FILE_OFF, IMEINFOEX_FILE_CHARS,
+                    )
+                    if u16_slice_eq(cand.view_of(), needle.view_of()) {
+                        found = .Some(clone_u8_vec(entry.view_of()))
+                        break
+                    }
+                }
+            }
+        }
+        move found
+    } else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(rec) = matched else {
+        return WIN_FALSE
+    }
+    if !wr_bytes(info_va, rec.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_ime_info_ex(
+    mut state: Win32uCState,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !Win32uCHost.imm_is_enabled() {
+        return WIN_FALSE
+    }
+    if info_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(info_va, IMEINFOEX_SIZE, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(record) = rd_bytes(info_va, IMEINFOEX_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let hkl = le_u64(record.view_of(), 0u64)
+    if hkl == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let already_loaded: bool = match state.ime_infos.get_view(hkl) {
+        .Some(existing) => le_i32(existing.view_of(), IMEINFOEX_LOAD_FLAG_OFF) != 0i32
+        .None => false
+    }
+    if already_loaded {
+        return WIN_TRUE
+    }
+    state.ime_infos.insert(hkl, move record)
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_set_cursor_contents(
+    handle: u64,
+    icon_info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if handle == 0u64 {
+        return fail_bool(ERR_INVALID_CURSOR_HANDLE)
+    }
+    if icon_info_va == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !valid_guest(icon_info_va, ICONINFO_BYTES, false) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    Win32uCHost.cursor_set_contents(handle, icon_info_va)
+}
+
+priv fn fn_nt_user_sound_sentry() -> i32 needs { Win32uCHost } {
+    Win32uCHost.user_trigger_sound_sentry()
+}

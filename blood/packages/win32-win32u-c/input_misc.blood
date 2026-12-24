@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/input_more.rs,
+// crates/win32-rt/src/misc/win32u/ndu207.rs, and
+// crates/win32-rt/src/misc/win32u/ntgpu.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local `win32u.dll` input injection/routing (`input_more.rs`, 8),
+/// pointer frame telemetry (`ndu207.rs`, 1), and WDDM adapter enumeration /
+/// exclusive ownership (`ntgpu.rs`, 2) syscalls (`11` exports).
+namespace win32_win32u_c
+
+// ---------------------------------------------------------------------------
+// input_more.rs (8 exports)
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_user_initialize_input_device_injection(
+    page: u16,
+    ca_usage: u16,
+    usages_va: u64,
+    c_usages: u32,
+    monitor: u64,
+    visual_mode: u32,
+    device_va: u64,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_init_device_injection(page, ca_usage, usages_va, c_usages, monitor, visual_mode, device_va)
+}
+
+priv fn fn_nt_user_inject_device_input(
+    device: u64,
+    values_va: u64,
+    count: u32,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_inject_device_input(device, values_va, count)
+}
+
+priv fn fn_nt_user_mark_window_for_raw_mouse(hwnd: u64) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_mark_window_for_raw_mouse(hwnd)
+}
+
+priv fn fn_nt_user_shell_register_hot_key(
+    hwnd: u64,
+    id: i32,
+    modifiers: i32,
+    vk: u32,
+    target_hwnd: u64,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_shell_register_hotkey(hwnd, id, modifiers, vk, target_hwnd)
+}
+
+priv fn fn_nt_user_enable_modern_app_window_keyboard_intercept(
+    hwnd: u64,
+    enable: i32,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_enable_modern_kbd_intercept(hwnd, enable)
+}
+
+priv fn fn_nt_user_promote_pointer(pointer_id: u32, flags: u32) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_promote_pointer(pointer_id, flags)
+}
+
+priv fn fn_nt_user_get_pointer_proprietary_id(
+    pointer_id: u32,
+    proprietary_id_va: u64,
+) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_pointer_proprietary_id(pointer_id, proprietary_id_va)
+}
+
+priv fn fn_nt_user_set_brokered_foreground(hwnd: u64) -> i32 needs { Win32uCHost } {
+    Win32uCHost.input_set_brokered_foreground(hwnd)
+}
+
+// ---------------------------------------------------------------------------
+// ndu207.rs (1 export)
+// ---------------------------------------------------------------------------
+
+/// Byte size of one `TELEMETRY_POINTER_FRAME_TIMES` record (`18 * u64`).
+pub const POINTER_FRAME_TIMES_SIZE: u64 = 0x90u64
+priv const NDU_MAX_HISTORY_COUNT: u32 = 100u32
+priv const NDU_MOUSE_POINTER_ID: u32 = 1u32
+priv const NDU_OFF_INPUT_PROCESSOR_START_QPC: u64 = 0x18u64
+priv const NDU_OFF_GENERATE_MESSAGES_QPC: u64 = 0x30u64
+priv const NDU_OFF_APP_INPUT_RETRIEVE_QPC: u64 = 0x38u64
+
+priv fn fn_nt_user_get_pointer_frame_times(
+    pointer_id: u32,
+    history_count: u32,
+    frame_times_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if pointer_id == 0u32
+        || (pointer_id >> 16u32) != 0u32
+        || history_count == 0u32
+        || history_count > NDU_MAX_HISTORY_COUNT
+        || frame_times_va == 0u64
+        || pointer_id == NDU_MOUSE_POINTER_ID
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(total_bytes) = checked_mul64(history_count.to_u64(), POINTER_FRAME_TIMES_SIZE) else {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if (frame_times_va & 3u64) != 0u64 || !valid_guest(frame_times_va, total_bytes, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    let .Some(times) = Win32uCHost.input_current_pointer_frame_times(pointer_id) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if history_count != 1u32 || history_count > times.available_history {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let rec = Vec.zeroed_u8(POINTER_FRAME_TIMES_SIZE)
+    put_le_u64(mut rec.view_of_mut(), NDU_OFF_INPUT_PROCESSOR_START_QPC, times.input_start_qpc)
+    put_le_u64(mut rec.view_of_mut(), NDU_OFF_GENERATE_MESSAGES_QPC, times.generate_msg_qpc)
+    put_le_u64(mut rec.view_of_mut(), NDU_OFF_APP_INPUT_RETRIEVE_QPC, times.app_retrieve_qpc)
+    if !write_io_exact(frame_times_va, rec.view_of()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// ntgpu.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv const NTGPU_INFO_SIZE: u64 = 20u64
+priv const NTGPU_ENUM3_SIZE: u64 = 24u64
+priv const NTGPU_ENUM2_SIZE: u64 = 16u64
+priv const NTGPU_KNOWN_FILTER_BITS: u64 = 0x7u64
+
+priv fn fn_nt_dxgk_enum_adapters3(
+    mut state: Win32uCState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(num_va) = checked_add64(desc_va, 8u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !valid_guest(desc_va, NTGPU_ENUM3_SIZE, false) || !valid_guest(num_va, 4u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(filter) = rd_u64(desc_va) else { return STATUS_INVALID_PARAMETER }
+    if (filter & (0xFFFF_FFFF_FFFF_FFFFu64 ^ NTGPU_KNOWN_FILTER_BITS)) != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(capacity) = rd_u32(num_va) else { return STATUS_INVALID_PARAMETER }
+    let .Some(out_va) = rd_u64(desc_va + 16u64) else { return STATUS_INVALID_PARAMETER }
+    if out_va != 0u64 {
+        let out_end = checked_add64(out_va, NTGPU_INFO_SIZE) ?? std.u64.MAX
+        let desc_end = checked_add64(desc_va, NTGPU_ENUM3_SIZE) ?? std.u64.MAX
+        if desc_va < out_end && out_va < desc_end {
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let v2_va = guest_alloc(mut state, NTGPU_ENUM2_SIZE, true)
+    if v2_va == 0u64 {
+        return STATUS_NO_MEMORY
+    }
+    if !wr_u32(v2_va, capacity) || !wr_u64(v2_va + 8u64, out_va) {
+        guest_free(mut state, v2_va)
+        return STATUS_INVALID_PARAMETER
+    }
+    let status = Win32uCHost.kmt_enum_adapters2(v2_va)
+    let count = rd_u32(v2_va) ?? 0u32
+    guest_free(mut state, v2_va)
+    if status == STATUS_SUCCESS {
+        let _ = wr_u32(num_va, count)
+    }
+    status
+}
+
+priv fn fn_nt_gdi_ddddi_check_exclusive_ownership() -> u8 needs { Win32uCHost } {
+    let mons = Win32uCHost.display_monitors()
+    for i in 0u64..mons.len() {
+        if Win32uCHost.dxgi_monitor_exclusively_owned(mons[i].id) {
+            return 1u8
+        }
+    }
+    0u8
+}

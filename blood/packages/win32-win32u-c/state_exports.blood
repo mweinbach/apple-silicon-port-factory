@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/state.rs and Wine 12.0-rc2
+// include/ntuser.h, dlls/win32u/{input,window,dce,cursoricon,sysparams}.c.
+// Copyright 1993 Bob Amstadt and David Metcalfe, 1993-2008 Alexandre Julliard,
+// 1996 Albrecht Kleine, Frans van Dorsselaer and Martin Von Loewis,
+// 1996-1999 Alex Korobka, 1997 David Faure, 1998 Morten Welinder, Ulrich Weigand
+// and Turchanov Sergey, 2001 Eric Pouech, 2007 Henri Verbeet, 2009 Vincent Povirk,
+// 2016 Dmitry Timoshkov, 2019 Zhiyi Zhang and 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window, cursor, and input state adapters (`state.rs`, 11 exports).
+namespace win32_win32u_c
+
+priv const ALTER_STYLE_ALLOWED: u32 = WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | 0x023Fu32
+priv const ALTER_STYLE_SCROLL: u32 = WS_VSCROLL | WS_HSCROLL
+
+priv fn fn_nt_user_get_window_dc(
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if hwnd != 0u64 && hwnd != DESKTOP_HWND && !Win32uCHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    Win32uCHost.window_get_dc(hwnd)
+}
+
+priv fn fn_nt_user_get_system_dpi_for_process(process: u64) -> u32 needs { Win32uCHost } {
+    if process != 0u64 && Win32uCHost.user_get_process_dpi_context(process) == 0u64 {
+        return 0u32
+    }
+    Win32uCHost.user_get_dpi_for_system()
+}
+
+priv fn fn_nt_user_get_thread_state(class_id: u32) -> u64 needs { Win32uCHost } {
+    if class_id <= 2u32 {
+        let .Some(info) = Win32uCHost.user_get_gui_thread_info(Win32uCHost.current_thread_id()) else {
+            return 0u64
+        }
+        if class_id == 0u32 { return info.focus }
+        if class_id == 1u32 { return info.active }
+        return info.capture
+    }
+    match class_id {
+        3u32 => Win32uCHost.imm_default_ime_wnd(0u64)
+        4u32 => Win32uCHost.imm_default_input_context()
+        5u32 => Win32uCHost.user_get_input_state()
+        6u32 => Win32uCHost.cursor_get_current()
+        7u32 => Win32uCHost.user_get_message_extra_info()
+        8u32 => Win32uCHost.user_in_send_message_ex()
+        9u32 => Win32uCHost.user_get_message_time().to_u64()
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_query_window(hwnd: u64, class_id: u32) -> u64 needs { Win32uCHost } {
+    let .Some((tid, pid)) = Win32uCHost.window_thread_process_id(hwnd) else {
+        return 0u64
+    }
+    if tid == 0u32 { return 0u64 }
+    match class_id {
+        0u32 => pid.to_u64()
+        1u32 => Win32uCHost.host_pid()
+        2u32 => tid.to_u64()
+        3u32 | 4u32 => {
+            let .Some(info) = Win32uCHost.user_get_gui_thread_info(tid) else { return 0u64 }
+            if class_id == 3u32 { info.active } else { info.focus }
+        }
+        5u32 => if Win32uCHost.window_is_hung(hwnd) { 1u64 } else { 0u64 }
+        7u32 => {
+            let fg = Win32uCHost.get_foreground_window()
+            match Win32uCHost.window_snap(fg) {
+                .Some(w) => if w.tid == tid { 1u64 } else { 0u64 }
+                .None => 0u64
+            }
+        }
+        8u32 => Win32uCHost.imm_default_ime_wnd(hwnd)
+        9u32 => Win32uCHost.imm_window_input_context(hwnd)
+        _ => 0u64
+    }
+}
+
+priv fn fn_nt_user_get_cursor_frame_info(
+    cursor_handle: u64,
+    step: u32,
+    rate_va: u64,
+    steps_va: u64,
+) -> u64 needs { Win32uCHost } {
+    Win32uCHost.cursor_get_frame_info(cursor_handle, step, rate_va, steps_va)
+}
+
+priv fn fn_nt_user_get_icon_size(
+    state: Win32uCState,
+    handle: u64,
+    step: u32,
+    width_va: u64,
+    height_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(resolved) = icons_icon_step(state, handle, step) else {
+        return fail_bool(ERR_INVALID_CURSOR_HANDLE)
+    }
+    let .Some((w, h)) = Win32uCHost.cursor_icon_dimensions(resolved) else {
+        return fail_bool(ERR_INVALID_CURSOR_HANDLE)
+    }
+    if !valid_buf(width_va, 1u64, 4u64, true) || !valid_buf(height_va, 1u64, 4u64, true) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if w > 0x7FFF_FFFFu32 || h > (0x7FFF_FFFFu32 / 2u32) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if !wr_i32(width_va, w.cast_signed()) || !wr_i32(height_va, (h * 2u32).cast_signed()) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_user_child_window_from_point_ex(
+    parent: u64,
+    x: i32,
+    y: i32,
+    flags: u32,
+) -> u64 needs { Win32uCHost } {
+    Win32uCHost.window_child_from_point_ex(parent, x, y, flags)
+}
+
+priv fn fn_nt_user_real_child_window_from_point(
+    parent: u64,
+    x: i32,
+    y: i32,
+) -> u64 needs { Win32uCHost } {
+    Win32uCHost.window_real_child_from_point(parent, x, y)
+}
+
+priv fn fn_nt_user_defer_window_pos_and_band(
+    batch: u64,
+    hwnd: u64,
+    after: u64,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    band: u32,
+    band_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if band != 0u32 || band_flags != 0u32 {
+        set_last_error(ERR_NOT_SUPPORTED)
+        return 0u64
+    }
+    Win32uCHost.window_defer_pos(batch, hwnd, after, x, y, cx, cy, flags)
+}
+
+priv fn fn_nt_user_end_defer_window_pos_ex(
+    batch: u64,
+    asynchronous: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if asynchronous != WIN_FALSE {
+        return fail_bool(ERR_NOT_SUPPORTED)
+    }
+    Win32uCHost.window_end_defer_pos(batch)
+}
+
+priv fn fn_nt_user_alter_window_style(
+    hwnd: u64,
+    mask: u32,
+    style: u32,
+) -> u32 needs { Win32uCHost } {
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else { return 0u32 }
+    let old = w.style
+    let eff = mask & ALTER_STYLE_ALLOWED
+    let next = (old & (0xFFFF_FFFFu32 ^ eff)) | (style & eff)
+    let dirty = ((old ^ next) & ALTER_STYLE_SCROLL) != 0u32
+    if !Win32uCHost.window_set_style_bits(hwnd, next, dirty) {
+        return 0u32
+    }
+    if old != 0u32 { 1u32 } else { 0u32 }
+}

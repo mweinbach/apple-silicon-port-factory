@@ -1,0 +1,1068 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{arrange294,bind309,cursor66,
+// filter292,gdi_objects,icons,input_more,keyed_mutex,ndu207,ntgdi,ntgpu,
+// shell286,space102,state,target301,visual297,wndops}.rs and
+// Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`Win32uCState`), dispatch-band constants (`0xFFFF_4000_5200_0000`),
+/// Win32/NTSTATUS codes, `Win64Args` ABI argument reader, shared host snapshot
+/// records, and lifecycle hooks for `win32_win32u_c` (`win32u.dll` slot `0x52`,
+/// `165` exports: `51` `real` + `114` `partial`, `0` fixed ordinals, `0` data
+/// exports, `0` forwards).
+namespace win32_win32u_c
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WIN32U_DLL: str = "win32u.dll"
+/// SHA-256 (first 12 hex chars) of the sorted 165-symbol authoritative `0x52` slice.
+pub const SPLIT_SHA256_12: str = "252164c2d036"
+
+/// Default synthetic `FnPtr` dispatch base (16 MiB band: `0xFFFF_4000_5200_0000..0xFFFF_4000_5300_0000`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5200_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `win32u.dll` part-C `FnPtr` export slots (`0..165`).
+pub const EXPORT_COUNT: u64 = 165u64
+/// Number of named public exports (`165`).
+pub const NAMED_EXPORT_COUNT: u64 = 165u64
+/// Number of ordinal-only `-noname` exports (`0`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed PE32+ ordinals bound (`0`).
+pub const FIXED_ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports owned by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports owned by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the default public export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Reserved 16 MiB band size.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the 16 MiB band.
+pub const BAND_END: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Offset from `RSP` to the 5th Win64 argument at `x86_interp.InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Offset from `RSP` to the 5th Win64 argument at raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Base handle for GDI ICM color transform wrappers (top byte `0x00`, 4-byte aligned).
+pub const GDI_XFORM_HANDLE_BASE: u64 = 0x00C1_0004u64
+/// Base opaque cookie for embedded UFI font records (top byte `0x00`, 4-byte aligned).
+pub const EMB_FONT_ID_BASE: u64 = 0x00E0_0004u64
+/// Process-wide desktop window sentinel matching `crates/win32-rt/src/user32/window.rs`.
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+/// `INVALID_HANDLE_VALUE` (`(HANDLE)-1`).
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Pseudo-handle for `GetCurrentProcess()` (`(HANDLE)-1`).
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Pseudo-handle for `GetCurrentThread()` (`(HANDLE)-2`).
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+/// `HWND_TOP` (`0`).
+pub const HWND_TOP: u64 = 0u64
+/// `PEB.SessionId` offset on Win64 (`0x2C0`).
+pub const PEB_OFF_SESSION_ID: u64 = 0x2C0u64
+
+/// `COMPOSITIONOBJECT_READ` / `COMPOSITIONOBJECT_WRITE` access flags.
+pub const COMPOSITIONOBJECT_READ: u32 = 0x0001u32
+pub const COMPOSITIONOBJECT_WRITE: u32 = 0x0002u32
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, error codes, and NTSTATUS constants
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERR_BAD_PATHNAME: u32 = 161u32
+pub const ERR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const ERR_MR_MID_NOT_FOUND: u32 = win32_abi_core.ERROR_MR_MID_NOT_FOUND
+pub const ERR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERR_INVALID_FLAGS: u32 = win32_abi_core.ERROR_INVALID_FLAGS
+pub const ERR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const ERR_INVALID_CURSOR_HANDLE: u32 = 1402u32
+pub const ERR_INVALID_SHOWWIN_COMMAND: u32 = 1449u32
+pub const ERR_INVALID_MONITOR_HANDLE: u32 = 1461u32
+pub const ERR_INVALID_STATE: u32 = 5023u32
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_ABANDONED: i32 = 0x0000_0080i32
+pub const STATUS_TIMEOUT: i32 = 0x0000_0102i32
+pub const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32.cast_signed()
+pub const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32.cast_signed()
+pub const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32.cast_signed()
+pub const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32.cast_signed()
+pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32.cast_signed()
+pub const STATUS_NO_MEMORY: i32 = 0xC000_0017u32.cast_signed()
+pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32.cast_signed()
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32.cast_signed()
+pub const STATUS_OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32.cast_signed()
+pub const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033u32.cast_signed()
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32.cast_signed()
+pub const STATUS_NOT_ENABLED: i32 = 0xC000_00B7u32.cast_signed()
+pub const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32.cast_signed()
+pub const STATUS_NOT_FOUND: i32 = 0xC000_0225u32.cast_signed()
+pub const STATUS_SURFACE_ALREADY_BOUND: i32 = 0xC000_0510u32.cast_signed()
+
+// Window styles, messages, and SetWindowPos flags
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_MINIMIZE: u32 = 0x2000_0000u32
+pub const WS_DISABLED: u32 = 0x0800_0000u32
+pub const WS_MAXIMIZE: u32 = 0x0100_0000u32
+pub const WS_VSCROLL: u32 = 0x0020_0000u32
+pub const WS_HSCROLL: u32 = 0x0010_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000u32
+
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+pub const SWP_NOOWNERZORDER: u32 = 0x0200u32
+pub const SWP_STATECHANGED: u32 = 0x8000u32
+
+pub const WM_QUERYOPEN: u32 = 0x0013u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+
+// GDI object types
+pub const OBJ_PEN: u32 = 1u32
+pub const OBJ_BRUSH: u32 = 2u32
+pub const OBJ_DC: u32 = 3u32
+pub const OBJ_PAL: u32 = 5u32
+pub const OBJ_FONT: u32 = 6u32
+pub const OBJ_BITMAP: u32 = 7u32
+pub const OBJ_MEMDC: u32 = 10u32
+pub const OBJ_ENHMETADC: u32 = 12u32
+
+pub const DDI_ERROR_U32: u32 = 0xFFFF_FFFFu32
+pub const DDI_ERROR_I32: i32 = -1i32
+
+// ---------------------------------------------------------------------------
+// ABI argument frame, registration error, and empty data export descriptor
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Exported PE data symbol descriptor (`win32_win32u_c` owns `0` data exports).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame for one inbound call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of argument 4 (first stack argument slot past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` from an `x86_interp.InterpStop.HostCall` (`arg4 = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` from raw callee entry (`arg4 = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+/// Construct `Win64Args` directly from register values and explicit 5th-arg VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (returns `0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Public geometry and host-bridge snapshot records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Size {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+pub fn Rect.valid(r: Rect) -> bool {
+    r.left <= r.right && r.top <= r.bottom
+}
+
+pub fn Rect.empty(r: Rect) -> bool {
+    r.left >= r.right || r.top >= r.bottom
+}
+
+pub fn Rect.is_zero(r: Rect) -> bool {
+    r.left == 0i32 && r.top == 0i32 && r.right == 0i32 && r.bottom == 0i32
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: max_i32(a.left, b.left)
+        top: max_i32(a.top, b.top)
+        right: min_i32(a.right, b.right)
+        bottom: min_i32(a.bottom, b.bottom)
+    }
+}
+
+pub fn Rect.checked_width(r: Rect) -> Option<i32> {
+    let w = checked_sub_i32(r.right, r.left)?
+    if w > 0i32 { .Some(w) } else { .None }
+}
+
+pub fn Rect.checked_height(r: Rect) -> Option<i32> {
+    let h = checked_sub_i32(r.bottom, r.top)?
+    if h > 0i32 { .Some(h) } else { .None }
+}
+
+/// Active IAM access grant snapshot from `win32u::iam284` (slice `0x54`).
+@derive(Copy, Default, Eq, Show)
+pub struct IamAccessSnap {
+    pub owner_tid: u32 = 0u32
+    pub has_callout: bool = false
+    pub callout_generation: u64 = 0u64
+}
+
+/// Live guest window snapshot (with `generation` distinguishing recycled HWNDs).
+@derive(Default, Eq, Show)
+pub struct WindowSnap {
+    pub hwnd: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub generation: u64 = 0u64
+    pub parent: u64 = 0u64
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub visible: bool = false
+    pub enabled: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub restore_maximized: bool = false
+    pub destroying: bool = false
+    pub message_only: bool = false
+    pub native: bool = false
+    pub has_arranged: bool = false
+    pub arranged: Rect = Rect {}
+    pub normal: Rect = Rect {}
+    pub rect: Rect = Rect {}
+    pub window_band: u32 = 1u32
+    pub app_ime_level: u32 = 0u32
+    pub feedback_touch: Option<bool> = .None
+    pub feedback_pen: Option<bool> = .None
+}
+
+/// Live guest monitor metadata.
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub id: u32
+    pub hmonitor: u64
+    pub primary: bool
+    pub rect: Rect
+    pub dpi: u32
+    pub name: str
+}
+
+/// Snapshot of `GUITHREADINFO` handle fields needed by `NtUserGetThreadState`/`NtUserQueryWindow`.
+@derive(Copy, Default, Eq, Show)
+pub struct GuiThreadInfo {
+    pub active: u64 = 0u64
+    pub focus: u64 = 0u64
+    pub capture: u64 = 0u64
+}
+
+/// Win32 `ICONINFO` fields.
+@derive(Copy, Default, Eq, Show)
+pub struct IconInfo {
+    pub f_icon: i32 = 0i32
+    pub x_hotspot: u32 = 0u32
+    pub y_hotspot: u32 = 0u32
+    pub hbm_mask: u64 = 0u64
+    pub hbm_color: u64 = 0u64
+}
+
+/// Resource identifier (integer `MAKEINTRESOURCE` or string).
+@derive(Eq, Show)
+pub struct IconResId {
+    pub is_int: bool
+    pub int_id: u16
+    pub name: str
+}
+
+/// Origin `(module, resource)` metadata attached to a cursor/icon.
+@derive(Eq, Show)
+pub struct IconOrigin {
+    pub module: str
+    pub resource: IconResId
+}
+
+/// Measured QPC timestamps for the current retrieved pointer frame (`ndu207`).
+@derive(Copy, Default, Eq, Show)
+pub struct PointerFrameTimes {
+    pub available_history: u32 = 0u32
+    pub input_start_qpc: u64 = 0u64
+    pub generate_msg_qpc: u64 = 0u64
+    pub app_retrieve_qpc: u64 = 0u64
+}
+
+/// Contact snapshot passed into `visual_on_pointer_frame` (`visual297`).
+@derive(Copy, Default, Eq, Show)
+pub struct VisualContact {
+    pub pointer_id: u32 = 0u32
+    pub source: u64 = 0u64
+    pub kind: u32 = 0u32
+    pub target: u64 = 0u64
+    pub pixel: Point = Point {}
+    pub flags: u32 = 0u32
+    pub barrel: bool = false
+    pub feedback_mode: u32 = 0u32
+}
+
+/// Packed `MC_TIMING_REPORT` (`dxva2`, 9 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TimingReport {
+    pub horz_freq_hz: u32 = 0u32
+    pub vert_freq_hz: u32 = 0u32
+    pub status_byte: u8 = 0u8
+}
+
+/// Allocated physical monitor handle and 128-WCHAR description (`dxva2`).
+pub struct PhysicalMonitorInfo {
+    pub handle: u64
+    pub description: Vec<u16>
+}
+
+/// Subset of `TEXTMETRICW` consumed by `NtGdiGetWidthTable`.
+@derive(Copy, Default, Eq, Show)
+pub struct TextMetricInfo {
+    pub height: i32 = 0i32
+    pub ave_char_width: i32 = 0i32
+    pub overhang: i32 = 0i32
+    pub first_char: u16 = 0u16
+    pub last_char: u16 = 0u16
+    pub default_char: u16 = 0u16
+    pub break_char: u16 = 0u16
+    pub pitch_and_family: u8 = 0u8
+}
+
+/// Realized font info returned by `Win32uCHost.gdi_realize_font_info` (`gdi_objects/fonts.rs`).
+pub struct RealizedFontInfo {
+    pub bytes: Vec<u8>
+    pub path: str
+    pub face_index: u32
+    pub is_private: bool
+    pub is_memory: bool
+    pub design: Vec<i32>
+}
+
+/// Realized font snapshot returned by `Win32uCHost.gdi_realized_font_snapshot` (`ntgdi/fontobj.rs`).
+pub struct RealizedFontSnap {
+    pub id: u32
+    pub generation: u64
+    pub bytes: Vec<u8>
+    pub face_offset: u32
+    pub height: i32
+    pub width: i32
+    pub escapement: i32
+    pub face: str
+    pub charset: u8
+    pub pitch_and_family: u8
+    pub weight: i32
+    pub italic: u8
+}
+
+/// One closed/open polyline subpath of fixed-point (28.4) outline points.
+pub struct GlyphSubpath {
+    pub points: Vec<Point>
+}
+
+/// Rendered glyph metrics and optional 1-bpp bitmap / vector outline (`ntgdi/fontobj.rs`).
+pub struct RealizedGlyphRender {
+    pub origin_x: i32
+    pub origin_y: i32
+    pub width: i32
+    pub height: i32
+    pub advance_fx: i32
+    pub lsb_fx: i32
+    pub ab_fx: i32
+    pub ink_top_fx: i32
+    pub ink_bottom_fx: i32
+    pub rcl_ink_left: i32
+    pub rcl_ink_top: i32
+    pub rcl_ink_right: i32
+    pub rcl_ink_bottom: i32
+    pub ptq_d_x: i64
+    pub ptq_d_y: i64
+    pub bits: Vec<u8>
+    pub subpaths: Vec<GlyphSubpath>
+}
+
+/// MS-EMFSPOOL / `ntgdi.h` `_UNIVERSAL_FONT_ID` (8 bytes).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct UniversalFontId {
+    pub check_sum: u32 = 0u32
+    pub index: u32 = 0u32
+}
+
+/// WDK `_XFORML` (24 bytes).
+@derive(Copy, Default, Show)
+pub struct XFormL {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Internal per-submodule state structures (owned inside `Win32uCState`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ArrangeOpKind {
+    ShowState { show_state: u32, had_restore_rect: bool }
+    Arrangement { arranged_rect: Rect, has_restore_rect: bool, restore_rect: Rect, flags: u32 }
+}
+
+@derive(Eq, Show)
+priv struct QueuedArrangeOp {
+    target_hwnd: u64
+    target_gen: u64
+    target_tid: u32
+    caller_tid: u32
+    shell_hwnd: u64
+    shell_gen: u64
+    callout_gen: u64
+    kind: ArrangeOpKind
+}
+
+priv struct BoundBuffer {
+    binding_id: u64
+    active: bool
+    has_statistics: bool
+    statistics: Vec<u8> // 0x40 bytes
+    attributes: Vec<u8> // 0x90 bytes
+    realization_type: u32
+    realization_count: u32
+    resource_id: u64
+    metadata: Vec<u8> // 24 bytes
+}
+
+priv struct SurfaceBindings {
+    last_binding_id: u64
+    analog_exclusive: bool
+    /// Newest first (`InsertHeadList`).
+    buffers: Vec<BoundBuffer>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActivationFilterEntry {
+    hwnd: u64
+    flags: u32
+}
+
+priv struct IconImage {
+    shared: bool
+    animation_frame: bool
+    bitmaps: Vec<u64>
+    children: Vec<u64>
+    steps: Vec<(u64, u32)>
+    frames: u32
+    delay: u32
+}
+
+priv enum IconEntry {
+    Empty(bool)
+    Ready(IconImage)
+}
+
+@derive(Eq, Hash)
+priv struct SharedIconKey {
+    module: str
+    descriptor: u64
+}
+
+priv struct KeyedMutexEntry {
+    opens: u32
+    nt_only: bool
+    key: u64
+    fence: u64
+    private_data: Vec<u8>
+    has_owner: bool
+    owner_thread: u64
+    owner_local: u32
+    abandoned: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct KmLocalKey {
+    pub shared_id: u32
+    pub token: u32
+    pub revoked: bool
+}
+
+priv struct StoredInputSpace {
+    id: u64
+    flags: u32
+    is_legacy: bool
+    /// Each entry is a `0xC8`-byte `INPUT_SPACE_REGION` payload.
+    regions: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct PointerDeviceOverride {
+    space_id: u64
+    has_bounds: bool
+    bounds: Rect
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TargetSlotKey {
+    winsta: u64
+    slot: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct TargetEntry {
+    hwnd: u64
+    generation: u64
+    tid: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveVisualContact {
+    source: u64
+    kind: u32
+    target: u64
+    target_gen: u64
+    pixel: Point
+    flags: u32
+    barrel: bool
+    feedback_mode: u32
+    show: bool
+    force_show: bool
+    hide: bool
+}
+
+priv struct UfiRecord {
+    path: str
+    bytes: Vec<u8>
+    face_index: u32
+    is_ttc: bool
+    is_memory: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct RemoteFontEntry {
+    ufi: UniversalFontId
+    mem_handle: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GdiColorTransform {
+    hdc: u64
+    mscms_handle: u64
+}
+
+priv struct EudcLink {
+    base_face_lower: str
+    path: str
+    path_lower: str
+    priority: i32
+    link_type: i32
+}
+
+priv struct EmbeddedFontRecord {
+    ufi: UniversalFontId
+    bytes: Vec<u8>
+    ghost_refs: u32
+    ghost_mem_handle: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct GlyphSetKey {
+    cp: u32
+    first_char: i32
+    c_chars: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct CachedGlyphSet {
+    last_used: u64
+    va: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ClipLine {
+    ax: i32
+    ay: i32
+    bx: i32
+    by: i32
+    style_state: i32
+    count: u32
+    run_start: i32
+    run_stop: i32
+}
+
+priv struct ClipLineEnum {
+    last_used: u64
+    lines: Vec<ClipLine>
+    index: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct StrEnumCursor {
+    last_used: u64
+    exhausted: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct XFormKey {
+    font_id: u32
+    generation: u64
+    dpi_x: i32
+    dpi_y: i32
+    style_size: u32
+    height: i32
+    width: i32
+    escapement: i32
+}
+
+@derive(Copy, Show)
+priv struct LiveTransform {
+    key: XFormKey
+    transform: XFormL
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FontCacheKey {
+    font_id: u32
+    generation: u64
+}
+
+@derive(Copy)
+priv struct FontBlobCache {
+    ttf_va: u64
+    pfdg_va: u64
+    pifi_va: u64
+    attrs_va: u64
+}
+
+priv struct LiveGlyphBatch {
+    generation: u64
+    glyphs_va: u64
+    bitmap_vas: Vec<u64>
+    path_handles: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Root owned state container (`Win32uCState`)
+// ---------------------------------------------------------------------------
+
+/// Owned state container for all 165 `win32_win32u_c` exports (zero globals or
+/// new TLS slots). Call `.destroy()` (or `.destroy_with_host()`) on shutdown.
+pub struct Win32uCState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv live_allocs: Set<u64>
+
+    // arrange294 queued async operations
+    priv next_arrange_op: u64
+    priv arrange_ops: Map<u64, QueuedArrangeOp>
+
+    // bind309 composition surface bindings
+    priv surface_bindings: Map<u64, SurfaceBindings>
+
+    // filter292 desktop activation filters (head-first)
+    priv activation_filters: Vec<ActivationFilterEntry>
+
+    // icons cursor/icon staging & animation table
+    priv icon_entries: Map<u64, IconEntry>
+    priv icon_shared: Map<SharedIconKey, u64>
+
+    // keyed_mutex process-local registry
+    priv km_next: u32
+    priv km_global: Map<u32, KeyedMutexEntry>
+    priv km_local: Map<u32, u32>
+
+    // shell286 fallback foreground window
+    priv fallback_foreground: u64
+
+    // space102 input spaces & OneCore transform mode
+    priv space_initialized: bool
+    priv space_legacy_only: bool
+    priv spaces: Vec<StoredInputSpace>
+    priv space_mouse_requested: u64
+    priv space_mouse_active: u64
+    priv space_device_overrides: Map<u64, PointerDeviceOverride>
+    priv one_core_transform_mode: bool
+
+    // target301 per-(winsta, slot) pointer input target redirection
+    priv pointer_targets: Map<TargetSlotKey, TargetEntry>
+
+    // visual297 active pointer contact visualizations (keyed by u16 pointer_id)
+    priv visual_contacts: Map<u16, ActiveVisualContact>
+
+    // wndops IMEINFOEX registry (keyed by HKL; 352-byte records)
+    priv ime_infos: Map<u64, Vec<u8>>
+
+    // gdi_objects/fonts UFI registry, linked/forced/remote fonts, memory views
+    priv ufi_registry: Map<UniversalFontId, UfiRecord>
+    priv ufi_linked: Map<u64, Vec<UniversalFontId>>
+    priv ufi_forced: Map<u64, UniversalFontId>
+    priv ufi_remote: Map<u64, Vec<RemoteFontEntry>>
+    priv ufi_mem_views: Set<u64>
+    priv ufi_timestamp: i64
+
+    // ntgdi/dc_ops visible-region uniqueness counter
+    priv vis_rgn_gen: u32
+    priv vis_rgn_monitors: Vec<(u32, Rect, u32, bool)>
+
+    // ntgdi/icm color transform wrapper map
+    priv next_gdi_xform: u64
+    priv gdi_xforms: Map<u64, GdiColorTransform>
+
+    // ntgdi/monitors physical monitor descriptions
+    priv monitor_descs: Map<u64, Vec<u16>>
+
+    // ntgdi/font_services EUDC, embedded/ghost fonts, per-thread UMPD
+    priv eudc_links: Vec<EudcLink>
+    priv eudc_sys_ts: u32
+    priv eudc_face_ts: Map<str, u32>
+    priv next_emb_font_id: u64
+    priv emb_records: Map<u64, EmbeddedFontRecord>
+    priv emb_dc_attachments: Map<u64, Vec<u64>>
+    priv thread_umpds: Map<u32, u64>
+
+    // ntgdi/ddi rbrush, glyphset cache, clip-line & strobj enumerators
+    priv rbrushes: Map<u64, u64>
+    priv glyphset_seq: u64
+    priv glyphsets: Map<GlyphSetKey, CachedGlyphSet>
+    priv clipline_seq: u64
+    priv cliplines: Map<u64, ClipLineEnum>
+    priv strobj_seq: u64
+    priv strobj_cursors: Map<u64, StrEnumCursor>
+    priv strobj_synth_ring: Vec<u64>
+
+    // ntgdi/fontobj cached XFORMOBJs, font blobs, and glyph batches
+    priv xform_by_va: Map<u64, LiveTransform>
+    priv xform_by_key: Map<XFormKey, u64>
+    priv font_blobs: Map<FontCacheKey, FontBlobCache>
+    priv glyph_batches: Map<u32, LiveGlyphBatch>
+}
+
+/// Top-level convenience constructor matching the uniform slice contract.
+pub fn new() -> Win32uCState {
+    Win32uCState.new()
+}
+
+/// Construct a fresh `Win32uCState` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32uCState.new() -> Win32uCState {
+    Win32uCState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `Win32uCState` bound to an explicit `(base, stride)`.
+pub fn Win32uCState.with_dispatch(base: u64, stride: u64) -> Win32uCState {
+    Win32uCState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        live_allocs: Set.new()
+        next_arrange_op: 1u64
+        arrange_ops: Map.new()
+        surface_bindings: Map.new()
+        activation_filters: []
+        icon_entries: Map.new()
+        icon_shared: Map.new()
+        km_next: 0u32
+        km_global: Map.new()
+        km_local: Map.new()
+        fallback_foreground: 0u64
+        space_initialized: false
+        space_legacy_only: false
+        spaces: []
+        space_mouse_requested: 0u64
+        space_mouse_active: 0xFFFF_FFFE_0000_0000u64
+        space_device_overrides: Map.new()
+        one_core_transform_mode: false
+        pointer_targets: Map.new()
+        visual_contacts: Map.new()
+        ime_infos: Map.new()
+        ufi_registry: Map.new()
+        ufi_linked: Map.new()
+        ufi_forced: Map.new()
+        ufi_remote: Map.new()
+        ufi_mem_views: Set.new()
+        ufi_timestamp: 0i64
+        vis_rgn_gen: 0u32
+        vis_rgn_monitors: []
+        next_gdi_xform: GDI_XFORM_HANDLE_BASE
+        gdi_xforms: Map.new()
+        monitor_descs: Map.new()
+        eudc_links: []
+        eudc_sys_ts: 1u32
+        eudc_face_ts: Map.new()
+        next_emb_font_id: EMB_FONT_ID_BASE
+        emb_records: Map.new()
+        emb_dc_attachments: Map.new()
+        thread_umpds: Map.new()
+        rbrushes: Map.new()
+        glyphset_seq: 0u64
+        glyphsets: Map.new()
+        clipline_seq: 0u64
+        cliplines: Map.new()
+        strobj_seq: 0u64
+        strobj_cursors: Map.new()
+        strobj_synth_ring: []
+        xform_by_va: Map.new()
+        xform_by_key: Map.new()
+        font_blobs: Map.new()
+        glyph_batches: Map.new()
+    }
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already been called.
+pub fn Win32uCState.is_destroyed(state: Win32uCState) -> bool {
+    state.destroyed
+}
+
+/// Release all internal tables and the lazy guest heap (idempotent).
+/// Post-destroy dispatch always returns `.None`.
+pub fn Win32uCState.destroy(mut state: Win32uCState) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32uCHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Release all internal tables, retained host resources (KMT composition
+/// resources, MSCMS transforms, memory fonts, `PATHOBJ`s, icon bitmaps), and
+/// the lazy owned `GuestHeap` (idempotent).
+pub fn Win32uCState.destroy_with_host(
+    mut state: Win32uCState,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+
+    // Release retained KMT composition resources.
+    let sids = clone_u64_vec(state.surface_bindings.keys_view())
+    for i in 0u64..sids.len() {
+        if state.surface_bindings.remove(sids[i]) is .Some(sb) {
+            for j in 0u64..sb.buffers.len() {
+                let rid = sb.buffers[j].resource_id
+                if rid != 0u64 {
+                    Win32uCHost.kmt_release_composition_resource(rid)
+                }
+            }
+        }
+    }
+
+    // Release MSCMS transforms.
+    let xids = clone_u64_vec(state.gdi_xforms.keys_view())
+    for i in 0u64..xids.len() {
+        if state.gdi_xforms.remove(xids[i]) is .Some(tr) {
+            if tr.mscms_handle != 0u64 {
+                let _ = Win32uCHost.mscms_delete_color_transform(tr.mscms_handle)
+            }
+        }
+    }
+
+    // Release remote memory fonts.
+    let rdcs = clone_u64_vec(state.ufi_remote.keys_view())
+    for i in 0u64..rdcs.len() {
+        if state.ufi_remote.remove(rdcs[i]) is .Some(list) {
+            for j in 0u64..list.len() {
+                let _ = Win32uCHost.gdi_remove_font_mem(list[j].mem_handle)
+            }
+        }
+    }
+
+    // Release ghost font memory handles.
+    let eids = clone_u64_vec(state.emb_records.keys_view())
+    for i in 0u64..eids.len() {
+        if state.emb_records.remove(eids[i]) is .Some(rec) {
+            if rec.ghost_mem_handle != 0u64 {
+                let _ = Win32uCHost.gdi_remove_font_mem(rec.ghost_mem_handle)
+            }
+        }
+    }
+
+    // Release live glyph batch PATHOBJs.
+    let gkeys = clone_u32_vec(state.glyph_batches.keys_view())
+    for i in 0u64..gkeys.len() {
+        if state.glyph_batches.remove(gkeys[i]) is .Some(batch) {
+            for j in 0u64..batch.path_handles.len() {
+                let p = batch.path_handles[j]
+                if p != 0u64 {
+                    Win32uCHost.gdi_ext_delete_path(p)
+                }
+            }
+        }
+    }
+
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    state.live_allocs = Set.new()
+    state.arrange_ops = Map.new()
+    state.surface_bindings = Map.new()
+    state.activation_filters = []
+    state.icon_entries = Map.new()
+    state.icon_shared = Map.new()
+    state.km_global = Map.new()
+    state.km_local = Map.new()
+    state.fallback_foreground = 0u64
+    state.space_initialized = false
+    state.space_legacy_only = false
+    state.spaces = []
+    state.space_device_overrides = Map.new()
+    state.one_core_transform_mode = false
+    state.pointer_targets = Map.new()
+    state.visual_contacts = Map.new()
+    state.ime_infos = Map.new()
+    state.ufi_registry = Map.new()
+    state.ufi_linked = Map.new()
+    state.ufi_forced = Map.new()
+    state.ufi_remote = Map.new()
+    state.ufi_mem_views = Set.new()
+    state.vis_rgn_gen = 0u32
+    state.vis_rgn_monitors = []
+    state.gdi_xforms = Map.new()
+    state.monitor_descs = Map.new()
+    state.eudc_links = []
+    state.eudc_face_ts = Map.new()
+    state.emb_records = Map.new()
+    state.emb_dc_attachments = Map.new()
+    state.thread_umpds = Map.new()
+    state.rbrushes = Map.new()
+    state.glyphsets = Map.new()
+    state.cliplines = Map.new()
+    state.strobj_cursors = Map.new()
+    state.strobj_synth_ring = []
+    state.xform_by_va = Map.new()
+    state.xform_by_key = Map.new()
+    state.font_blobs = Map.new()
+    state.glyph_batches = Map.new()
+}
+
+/// Notify all `win32_win32u_c` submodules when a guest window is destroyed.
+pub fn on_window_destroyed(mut state: Win32uCState, hwnd: u64) {
+    if state.destroyed || hwnd == 0u64 { return }
+    filter_on_window_destroyed(mut state, hwnd)
+    shell_retire_fallback_window(mut state, hwnd)
+    target_on_window_destroyed(mut state, hwnd)
+    visual_on_window_destroyed(mut state, hwnd)
+}
+
+/// Notify `win32_win32u_c` when a guest thread exits (abandons owned keyed
+/// mutexes and drops per-thread UMPD slot).
+pub fn on_thread_exit(mut state: Win32uCState, tid: u32, owner_thread_token: u64) {
+    if state.destroyed { return }
+    km_on_thread_exit(mut state, owner_thread_token)
+    let _ = state.thread_umpds.remove(tid)
+}
+
+/// Notify `win32_win32u_c` when a synthetic pointer device is removed.
+pub fn on_device_removed(mut state: Win32uCState, source: u64) {
+    if state.destroyed { return }
+    visual_on_device_removed(mut state, source)
+    let _ = state.space_device_overrides.remove(source)
+}
+
+/// Notify `win32_win32u_c` when the guest display topology changes.
+pub fn on_display_changed(mut state: Win32uCState) {
+    if state.destroyed { return }
+    visual_on_display_changed(mut state)
+}
+
+/// Notify `win32_win32u_c` when a `CompositionSurfaceHandle` object retires.
+pub fn on_surface_retired(mut state: Win32uCState, surface_id: u64) needs { Win32uCHost } {
+    if state.destroyed { return }
+    bind_retire_surface(mut state, surface_id)
+}
+
+/// Clear desktop activation filters and fallback foreground on IAM/shell cleanup.
+pub fn cleanup_shell_state(mut state: Win32uCState) {
+    if state.destroyed { return }
+    filter_cleanup(mut state)
+    shell_clear_fallback(mut state)
+}

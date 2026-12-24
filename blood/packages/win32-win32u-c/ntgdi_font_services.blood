@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/font_services.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Font services, string-bitmap rasterization, EUDC link/timestamp/association,
+/// embedded UFI & ghost font lifecycle, monitor hardware ID, and per-thread
+/// UMPD `NtGdi*` syscalls (`ntgdi/font_services.rs`, 14 exports).
+namespace win32_win32u_c
+
+priv const FS_FR_PRIVATE: u32 = 0x10u32
+priv const FS_EUDC_LINK_TYPE_MAX: i32 = 2i32
+priv const FS_MAX_STRING_BITMAP_CHARS: u32 = 1024u32
+priv const FS_MAX_STRING_BITMAP_DIM: u32 = 4096u32
+priv const FS_MAX_EUDC_LINKS: u64 = 512u64
+priv const FS_MAX_EMBEDDED_FONTS: u64 = 512u64
+
+priv const FONTASSOC_ANSI: u32 = 0x0001u32
+priv const FONTASSOC_OEM: u32 = 0x0002u32
+priv const FONTASSOC_SYMBOL: u32 = 0x0004u32
+priv const FONTASSOC_DEFAULT: u32 = 0x0010u32
+
+priv const FS_ANSI_CHARSET: u8 = 0u8
+priv const FS_SYMBOL_CHARSET: u8 = 2u8
+priv const FS_OEM_CHARSET: u8 = 255u8
+
+// ---------------------------------------------------------------------------
+// NtGdiGetStringBitmapW
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_get_string_bitmap_w(
+    hdc: u64,
+    pwsz_va: u64,
+    cwc: u32,
+    lp_sb_va: u64,
+    cj: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let count = cwc.to_u64()
+    if cwc == 0u32 || cwc > FS_MAX_STRING_BITMAP_CHARS || !valid_buf(pwsz_va, count, 2u64, false) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let text = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let .Some(ch) = rd_u16(pwsz_va + i * 2u64) else {
+            set_last_error(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        text.push(ch)
+    }
+    let .Some(ext) = Win32uCHost.gdi_get_text_extent(hdc, text.view_of()) else { return 0u32 }
+    let width = min_u32(max_i32(ext.cx, 1i32).cast_unsigned(), FS_MAX_STRING_BITMAP_DIM)
+    let height = min_u32(max_i32(ext.cy, 1i32).cast_unsigned(), FS_MAX_STRING_BITMAP_DIM)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = div_ceil_u64(w, 8u64)
+    let .Some(bits_bytes) = checked_mul64(stride, h) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(total_u64) = checked_add64(8u64, bits_bytes) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if total_u64 > 0xFFFF_FFFFu64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let total_bytes = total_u64.to_u32()
+    if lp_sb_va == 0u64 || cj == 0u32 {
+        return total_bytes
+    }
+    if cj < total_bytes {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if !valid_buf(lp_sb_va, total_u64, 1u64, true) {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(pixels) = Win32uCHost.gdi_rasterize_text_bgra(hdc, text.view_of(), width, height) else {
+        return 0u32
+    }
+    let .Some(px_count) = checked_mul64(w, h) else { return 0u32 }
+    let .Some(px_bytes) = checked_mul64(px_count, 4u64) else { return 0u32 }
+    if pixels.len() < px_bytes {
+        return 0u32
+    }
+    let packed = Vec.zeroed_u8(bits_bytes)
+    let pv = pixels.view_of()
+    for y in 0u64..h {
+        let row_off = y * w * 4u64
+        let dst_row = y * stride
+        for x in 0u64..w {
+            let off = row_off + x * 4u64
+            let b = pv[off]
+            let g = pv[off + 1u64]
+            let r = pv[off + 2u64]
+            let peak = if r >= g { if r >= b { r } else { b } } else { if g >= b { g } else { b } }
+            if peak >= 64u8 {
+                let dst_idx = dst_row + (x / 8u64)
+                let bit = (0x80u8 >> (x & 7u64).to_u8())
+                packed[dst_idx] = packed[dst_idx] | bit
+            }
+        }
+    }
+    let _ = wr_u32(lp_sb_va, width)
+    let _ = wr_u32(lp_sb_va + 4u64, height)
+    if bits_bytes > 0u64 {
+        let _ = wr_bytes(lp_sb_va + 8u64, packed.view_of())
+    }
+    total_bytes
+}
+
+// ---------------------------------------------------------------------------
+// Font Enumeration Filter, Change Cookie, and Initial Fonts
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_set_font_enumeration(ul_type: u32) -> u32 needs { Win32uCHost } {
+    Win32uCHost.gdi_set_font_enumeration(ul_type)
+}
+
+priv fn fn_nt_gdi_get_public_font_table_change_cookie() -> u64 needs { Win32uCHost } {
+    Win32uCHost.gdi_public_font_table_change_cookie()
+}
+
+priv fn fn_nt_gdi_add_initial_fonts() -> i32 needs { Win32uCHost } {
+    ret_bool(Win32uCHost.gdi_add_initial_fonts())
+}
+
+// ---------------------------------------------------------------------------
+// EUDC & Font Association
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_enable_eudc(enable: i32) -> i32 needs { Win32uCHost } {
+    let _ = Win32uCHost.gdi_set_eudc_enabled(enable != WIN_FALSE)
+    WIN_TRUE
+}
+
+priv fn eudc_find_link(
+    state: Win32uCState,
+    base_lower: str,
+    path_lower: str,
+    link_type: i32,
+) -> Option<u64> {
+    let n = state.eudc_links.len()
+    for i in 0u64..n {
+        if state.eudc_links.get_view(i) is .Some(l) {
+            if l.link_type == link_type
+                && l.base_face_lower == base_lower
+                && l.path_lower == path_lower
+            {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Insert `item` into `state.eudc_links` preserving ascending stable `priority` order.
+priv fn eudc_insert_sorted(mut state: Win32uCState, move item: EudcLink) {
+    let old = std.mem.take(mut state.eudc_links)
+    let rev = Vec.with_capacity<EudcLink>(old.len())
+    while !old.is_empty() {
+        if (try old.pop()) is .Ok(e) { rev.push(move e) }
+    }
+    let next = Vec.with_capacity<EudcLink>(rev.len() + 1u64)
+    let prio = item.priority
+    let pending: Option<EudcLink> = .Some(move item)
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(e) {
+            if e.priority > prio {
+                if std.mem.take(mut pending) is .Some(p) { next.push(move p) }
+            }
+            next.push(move e)
+        }
+    }
+    if std.mem.take(mut pending) is .Some(p) { next.push(move p) }
+    state.eudc_links = move next
+}
+
+/// Remove element at `idx` from `state.eudc_links` preserving order and return its `path`.
+priv fn eudc_remove_at(mut state: Win32uCState, idx: u64) -> str {
+    let old = std.mem.take(mut state.eudc_links)
+    let rev = Vec.with_capacity<EudcLink>(old.len())
+    while !old.is_empty() {
+        if (try old.pop()) is .Ok(e) { rev.push(move e) }
+    }
+    let next = Vec.with_capacity<EudcLink>(sat_sub_u64(rev.len(), 1u64))
+    let removed_path: str = ""
+    let cur: u64 = 0u64
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(e) {
+            if cur == idx {
+                removed_path = move e.path
+            } else {
+                next.push(move e)
+            }
+            cur += 1u64
+        }
+    }
+    state.eudc_links = move next
+    move removed_path
+}
+
+priv fn fn_nt_gdi_eudc_load_unload_link(
+    mut state: Win32uCState,
+    p_base_va: u64,
+    cwc_base: u32,
+    p_path_va: u64,
+    cwc_path: u32,
+    i_prio: i32,
+    i_type: i32,
+    b_load: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if i_type < 0i32 || i_type > FS_EUDC_LINK_TYPE_MAX || i_prio < 0i32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(font_path) = read_counted_wide_str(p_path_va, cwc_path) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let base_face: str = if cwc_base == 0u32 {
+        if i_type == 2i32 { return fail_bool(ERR_INVALID_PARAMETER) }
+        ""
+    } else {
+        let .Some(name) = read_counted_wide_str(p_base_va, cwc_base) else {
+            return fail_bool(ERR_INVALID_PARAMETER)
+        }
+        move name
+    }
+    let base_lower = str_to_ascii_lower(base_face)
+    let path_lower = str_to_ascii_lower(font_path)
+    if b_load != WIN_FALSE {
+        if state.eudc_links.len() >= FS_MAX_EUDC_LINKS {
+            return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+        }
+        if eudc_find_link(state, base_lower, path_lower, i_type).is_some() {
+            return WIN_TRUE
+        }
+        if Win32uCHost.gdi_add_font_file(font_path, FS_FR_PRIVATE) <= 0i32 {
+            return WIN_FALSE
+        }
+        if state.eudc_links.len() >= FS_MAX_EUDC_LINKS {
+            let _ = Win32uCHost.gdi_remove_font_file(font_path, FS_FR_PRIVATE)
+            return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+        }
+        let link = EudcLink {
+            base_face_lower: base_lower.clone()
+            path: move font_path
+            path_lower: move path_lower
+            priority: i_prio
+            link_type: i_type
+        }
+        eudc_insert_sorted(mut state, move link)
+        state.eudc_sys_ts = max_u32(wrap_add_u32(state.eudc_sys_ts, 1u32), 1u32)
+        let ts = state.eudc_sys_ts
+        if !base_lower.is_empty() {
+            state.eudc_face_ts.insert(move base_lower, ts)
+        }
+        return WIN_TRUE
+    }
+    let .Some(idx) = eudc_find_link(state, base_lower, path_lower, i_type) else {
+        return fail_bool(ERR_FILE_NOT_FOUND)
+    }
+    let removed_path = eudc_remove_at(mut state, idx)
+    state.eudc_sys_ts = max_u32(wrap_add_u32(state.eudc_sys_ts, 1u32), 1u32)
+    let ts = state.eudc_sys_ts
+    if !base_lower.is_empty() {
+        state.eudc_face_ts.insert(move base_lower, ts)
+    }
+    let _ = Win32uCHost.gdi_remove_font_file(removed_path, FS_FR_PRIVATE)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_eudc_time_stamp_ex(
+    state: Win32uCState,
+    lp_base_va: u64,
+    cwc_base: u32,
+    b_sys: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if b_sys != WIN_FALSE || cwc_base == 0u32 || lp_base_va == 0u64 {
+        return state.eudc_sys_ts
+    }
+    let .Some(face) = read_counted_wide_str(lp_base_va, cwc_base) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let lower = str_to_ascii_lower(face)
+    state.eudc_face_ts.lookup(lower) ?? state.eudc_sys_ts
+}
+
+priv fn fn_nt_gdi_query_font_assoc_info(
+    state: Win32uCState,
+    hdc: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) {
+        set_last_error(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    if !Win32uCHost.gdi_eudc_enabled() {
+        return 0u32
+    }
+    let .Some((face, charset)) = Win32uCHost.gdi_selected_font_face_and_charset(hdc) else {
+        return 0u32
+    }
+    let lower = str_to_ascii_lower(face)
+    let has_link = for i in 0u64..state.eudc_links.len() {
+        if state.eudc_links.get_view(i) is .Some(l) {
+            if l.base_face_lower.is_empty() || l.base_face_lower == lower {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let flags: u32 = match charset {
+        0u8 => FONTASSOC_ANSI
+        255u8 => FONTASSOC_OEM
+        2u8 => FONTASSOC_SYMBOL
+        _ => FONTASSOC_DEFAULT
+    }
+    if has_link { flags |= FONTASSOC_DEFAULT }
+    flags
+}
+
+// ---------------------------------------------------------------------------
+// Embedded UFI & Ghost Font Lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn emb_prune_dead_dcs(mut state: Win32uCState) needs { Win32uCHost } {
+    let keys = clone_u64_vec(state.emb_dc_attachments.keys_view())
+    for i in 0u64..keys.len() {
+        let hdc = keys[i]
+        if !is_valid_dc(hdc) {
+            let _ = state.emb_dc_attachments.remove(hdc)
+        }
+    }
+}
+
+priv fn emb_find_by_ufi(state: Win32uCState, ufi: UniversalFontId) -> Option<u64> {
+    let kv = state.emb_records.keys_view()
+    for i in 0u64..kv.len() {
+        let id = kv[i]
+        if state.emb_records.get_view(id) is .Some(rec) {
+            if rec.ufi == ufi { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn fn_nt_gdi_get_emb_ufi(
+    mut state: Win32uCState,
+    hdc: u64,
+    pufi_va: u64,
+    pdv_va: u64,
+    pcj_dv_va: u64,
+    pul_base_cs_va: u64,
+    pfl_va: u64,
+    emb_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if emb_id_va != 0u64 && !valid_buf(emb_id_va, 1u64, 8u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if fn_nt_gdi_get_ufi(mut state, hdc, pufi_va, pdv_va, pcj_dv_va, pul_base_cs_va, pfl_va) == WIN_FALSE {
+        return WIN_FALSE
+    }
+    let .Some(ufi) = ufi_read(pufi_va) else { return WIN_FALSE }
+    let .Some(info) = Win32uCHost.gdi_realize_font_info(hdc) else { return WIN_FALSE }
+    emb_prune_dead_dcs(mut state)
+    let id: u64 = match emb_find_by_ufi(state, ufi) {
+        .Some(existing) => existing
+        .None => {
+            if state.emb_records.len() >= FS_MAX_EMBEDDED_FONTS {
+                return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+            }
+            let next_id = state.next_emb_font_id
+            state.next_emb_font_id = wrap_add_u64(next_id, 4u64)
+            state.emb_records.insert(next_id, EmbeddedFontRecord {
+                ufi
+                bytes: move info.bytes
+                ghost_refs: 0u32
+                ghost_mem_handle: 0u64
+            })
+            next_id
+        }
+    }
+    if emb_id_va != 0u64 {
+        let _ = wr_u64(emb_id_va, id)
+    }
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_add_emb_font_to_dc(
+    mut state: Win32uCState,
+    hdc: u64,
+    p_font_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if !valid_buf(p_font_id_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(font_id) = rd_u64(p_font_id_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if font_id == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    emb_prune_dead_dcs(mut state)
+    if state.emb_dc_attachments.get_view(hdc) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i] == font_id { return WIN_TRUE }
+        }
+    }
+    let ufi = UniversalFontId {}
+    let bytes = Vec.new<u8>()
+    match state.emb_records.get_view(font_id) {
+        .None => return fail_bool(ERR_INVALID_HANDLE)
+        .Some(rec) => {
+            ufi = rec.ufi
+            bytes = clone_u8_vec(rec.bytes.view_of())
+        }
+    }
+    if bytes.len() > 0xFFFF_FFFFu64 { return WIN_FALSE }
+    if ufi_add_remote_bytes(mut state, hdc, move bytes, .Some(ufi)) == WIN_FALSE {
+        return WIN_FALSE
+    }
+    let list = state.emb_dc_attachments.remove(hdc) ?? []
+    let present = for i in 0u64..list.len() {
+        if list[i] == font_id { break true }
+    } else {
+        false
+    }
+    if !present { list.push(font_id) }
+    state.emb_dc_attachments.insert(hdc, move list)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_get_embed_fonts(mut state: Win32uCState) -> u32 needs { Win32uCHost } {
+    emb_prune_dead_dcs(mut state)
+    let attached: u64 = 0u64
+    let akeys = state.emb_dc_attachments.keys_view()
+    for i in 0u64..akeys.len() {
+        if state.emb_dc_attachments.get_view(akeys[i]) is .Some(list) {
+            attached = checked_add64(attached, list.len()) ?? 0xFFFF_FFFFu64
+        }
+    }
+    let ghosts: u64 = 0u64
+    let rkeys = state.emb_records.keys_view()
+    for i in 0u64..rkeys.len() {
+        if state.emb_records.get_view(rkeys[i]) is .Some(rec) {
+            if rec.ghost_refs > 0u32 {
+                ghosts = checked_add64(ghosts, 1u64) ?? 0xFFFF_FFFFu64
+            }
+        }
+    }
+    let total = checked_add64(attached, ghosts) ?? 0xFFFF_FFFFu64
+    min_u64(total, 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn fn_nt_gdi_change_ghost_font(
+    mut state: Win32uCState,
+    p_font_id_va: u64,
+    b_load: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(p_font_id_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(font_id) = rd_u64(p_font_id_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
+    if font_id == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if b_load != WIN_FALSE {
+        let .Some(rec) = state.emb_records.remove(font_id) else {
+            return fail_bool(ERR_INVALID_HANDLE)
+        }
+        if rec.ghost_refs > 0u32 {
+            rec.ghost_refs = sat_add_u32(rec.ghost_refs, 1u32)
+            state.emb_records.insert(font_id, move rec)
+            return WIN_TRUE
+        }
+        let bytes = clone_u8_vec(rec.bytes.view_of())
+        state.emb_records.insert(font_id, move rec)
+        if bytes.len() > 0xFFFF_FFFFu64 { return WIN_FALSE }
+        let (mem, count) = Win32uCHost.gdi_add_font_mem(bytes.view_of())
+        if mem == 0u64 || count == 0u32 { return WIN_FALSE }
+        if state.emb_records.remove(font_id) is .Some(rec2) {
+            if rec2.ghost_refs == 0u32 {
+                rec2.ghost_refs = 1u32
+                rec2.ghost_mem_handle = mem
+                state.emb_records.insert(font_id, move rec2)
+                return WIN_TRUE
+            }
+            rec2.ghost_refs = sat_add_u32(rec2.ghost_refs, 1u32)
+            state.emb_records.insert(font_id, move rec2)
+        }
+        let _ = Win32uCHost.gdi_remove_font_mem(mem)
+        return WIN_TRUE
+    }
+    let .Some(rec) = state.emb_records.remove(font_id) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if rec.ghost_refs == 0u32 {
+        state.emb_records.insert(font_id, move rec)
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    rec.ghost_refs -= 1u32
+    let to_remove: u64 = 0u64
+    if rec.ghost_refs == 0u32 {
+        to_remove = rec.ghost_mem_handle
+        rec.ghost_mem_handle = 0u64
+    }
+    state.emb_records.insert(font_id, move rec)
+    if to_remove != 0u64 {
+        let _ = Win32uCHost.gdi_remove_font_mem(to_remove)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Monitor Hardware ID & Per-Thread UMPD
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_get_monitor_id(
+    hdc: u64,
+    dw_size: u32,
+    psz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
+    if dw_size < 2u32 || !valid_buf(psz_va, dw_size.to_u64(), 1u64, true) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let monitors = Win32uCHost.display_monitors()
+    let idx: u64 = 1u64
+    let mon_id: u32 = 0u32
+    let found_primary = for i in 0u64..monitors.len() {
+        if monitors.get_view(i) is .Some(m) {
+            if m.primary {
+                idx = i + 1u64
+                mon_id = m.id
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !found_primary && monitors.len() > 0u64 {
+        if monitors.get_view(0u64) is .Some(m) {
+            idx = 1u64
+            mon_id = m.id
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_str("MONITOR\\APPL")
+    push_hex4_upper(mut buf, mon_id & 0xFFFFu32)
+    buf.push_str("\\DISPLAY")
+    buf.push_u64(idx)
+    let bv = buf.view_of()
+    let needed_units = bv.len() + 1u64
+    let needed_bytes = needed_units * 2u64
+    if dw_size.to_u64() < needed_bytes {
+        return fail_bool(ERR_INSUFFICIENT_BUFFER)
+    }
+    for i in 0u64..bv.len() {
+        let _ = wr_u16(psz_va + i * 2u64, bv[i].to_u16())
+    }
+    let _ = wr_u16(psz_va + bv.len() * 2u64, 0u16)
+    WIN_TRUE
+}
+
+priv fn fn_nt_gdi_set_pumpdobj(
+    mut state: Win32uCState,
+    humpd: u64,
+    b_store: i32,
+    phumpd_va: u64,
+    pb_wow64_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if (phumpd_va != 0u64 && !valid_buf(phumpd_va, 1u64, 8u64, true))
+        || (pb_wow64_va != 0u64 && !valid_buf(pb_wow64_va, 1u64, 4u64, true))
+    {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let tid = Win32uCHost.current_thread_id()
+    let prev: u64 = if b_store != WIN_FALSE {
+        let old = state.thread_umpds.remove(tid) ?? 0u64
+        if humpd != 0u64 {
+            state.thread_umpds.insert(tid, humpd)
+        }
+        old
+    } else {
+        state.thread_umpds.lookup(tid) ?? 0u64
+    }
+    if phumpd_va != 0u64 { let _ = wr_u64(phumpd_va, prev) }
+    if pb_wow64_va != 0u64 { let _ = wr_i32(pb_wow64_va, WIN_FALSE) }
+    WIN_TRUE
+}

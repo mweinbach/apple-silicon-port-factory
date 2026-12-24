@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/ddi.rs (lines 941-1563).
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Graphics engine DDI (`winddi.h`) `NtGdiEngPlgBlt`, `PATHOBJ` clip-line
+/// enumeration, and `STROBJ` enumeration/advance-width syscalls (`ntgdi/ddi.rs`
+/// part B, 8 exports).
+namespace win32_win32u_c
+
+priv const DDI_MAX_CLIP_LINE_ENUMS: u64 = 1024u64
+priv const DDI_MAX_STR_ENUMS: u64 = 1024u64
+priv const DDI_MAX_SYNTH_GLYPH_BUFFERS: u64 = 256u64
+priv const PO_ENUM_AS_INTEGERS: u32 = 8u32
+priv const PD_CLOSEFIGURE: u32 = 8u32
+priv const CLIPLINE_SIZE: u64 = 32u64
+priv const POINTQF_SIZE: u64 = 16u64
+priv const PATHDATA_SIZE: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// EngPlgBlt
+// ---------------------------------------------------------------------------
+
+priv fn fn_nt_gdi_eng_plg_blt(
+    pso_trg_va: u64,
+    pso_src_va: u64,
+    pso_msk_va: u64,
+    pco_va: u64,
+    pxlo_va: u64,
+    pca_va: u64,
+    _pptl_org_va: u64,
+    pptfx_dest_va: u64,
+    prcl_src_va: u64,
+    pptl_mask_va: u64,
+    i_mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if pca_va != 0u64 || i_mode < 1u32 || i_mode > 3u32 { return WIN_FALSE }
+    let .Some(dst) = surf_validate_bitmap(pso_trg_va, true, true) else { return WIN_FALSE }
+    let .Some(src) = surf_validate_bitmap(pso_src_va, false, true) else { return WIN_FALSE }
+    if !valid_buf(prcl_src_va, 1u64, 16u64, false) { return WIN_FALSE }
+    let .Some(src_rect) = rd_rect(prcl_src_va) else { return WIN_FALSE }
+    let .Some(sw) = src_rect.checked_width() else { return WIN_FALSE }
+    let .Some(sh) = src_rect.checked_height() else { return WIN_FALSE }
+    if src_rect.left < 0i32
+        || src_rect.top < 0i32
+        || src_rect.right > src.width
+        || src_rect.bottom > src.height
+    {
+        return WIN_FALSE
+    }
+    let .Some(xlate) = load_xlate_table(pxlo_va) else { return WIN_FALSE }
+    if !xlate.is_indexed && src.format != dst.format { return WIN_FALSE }
+    let has_mask = false
+    let mask_surf = SurfObj {}
+    let mask_x: i32 = 0i32
+    let mask_y: i32 = 0i32
+    if pso_msk_va != 0u64 {
+        let .Some(m) = surf_validate_bitmap(pso_msk_va, false, true) else { return WIN_FALSE }
+        if !valid_buf(pptl_mask_va, 1u64, 8u64, false) { return WIN_FALSE }
+        let .Some(mx) = rd_i32(pptl_mask_va) else { return WIN_FALSE }
+        let .Some(my) = rd_i32(pptl_mask_va + 4u64) else { return WIN_FALSE }
+        let .Some(mr) = checked_add_i32(mx, sw) else { return WIN_FALSE }
+        let .Some(mb) = checked_add_i32(my, sh) else { return WIN_FALSE }
+        if m.format != 1u32 || mx < 0i32 || my < 0i32 || mr > m.width || mb > m.height {
+            return WIN_FALSE
+        }
+        has_mask = true
+        mask_surf = m
+        mask_x = mx
+        mask_y = my
+    }
+    if !valid_buf(pptfx_dest_va, 3u64, 8u64, false) { return WIN_FALSE }
+    let .Some(pax) = rd_i32(pptfx_dest_va) else { return WIN_FALSE }
+    let .Some(pay) = rd_i32(pptfx_dest_va + 4u64) else { return WIN_FALSE }
+    let .Some(pbx) = rd_i32(pptfx_dest_va + 8u64) else { return WIN_FALSE }
+    let .Some(pby) = rd_i32(pptfx_dest_va + 12u64) else { return WIN_FALSE }
+    let .Some(pcx) = rd_i32(pptfx_dest_va + 16u64) else { return WIN_FALSE }
+    let .Some(pcy) = rd_i32(pptfx_dest_va + 20u64) else { return WIN_FALSE }
+    let .Some(clip) = read_clip_rect(pco_va, surf_bounds(dst)) else { return WIN_FALSE }
+
+    let ax = pax.to_f64() / 16.0f64
+    let ay = pay.to_f64() / 16.0f64
+    let ux = (pbx.to_f64() / 16.0f64) - ax
+    let uy = (pby.to_f64() / 16.0f64) - ay
+    let vx = (pcx.to_f64() / 16.0f64) - ax
+    let vy = (pcy.to_f64() / 16.0f64) - ay
+    let det = ux * vy - uy * vx
+    if f64_abs(det) < 1e-9f64 { return WIN_TRUE }
+
+    let dx_d = ax + ux + vx
+    let dy_d = ay + uy + vy
+    let min_x = f64_floor_i32_sat(f64_min(f64_min(ax, ax + ux), f64_min(ax + vx, dx_d)))
+    let min_y = f64_floor_i32_sat(f64_min(f64_min(ay, ay + uy), f64_min(ay + vy, dy_d)))
+    let max_x = f64_ceil_i32_sat(f64_max(f64_max(ax, ax + ux), f64_max(ax + vx, dx_d)))
+    let max_y = f64_ceil_i32_sat(f64_max(f64_max(ay, ay + uy), f64_max(ay + vy, dy_d)))
+    let area = clip.intersect(Rect.new(min_x, min_y, max_x, max_y))
+    if area.empty() { return WIN_TRUE }
+    let .Some(aw) = area.checked_width() else { return WIN_TRUE }
+    let .Some(ah) = area.checked_height() else { return WIN_TRUE }
+    let aw_u = aw.cast_unsigned().to_u64()
+    let ah_u = ah.cast_unsigned().to_u64()
+    let .Some(total) = checked_mul64(aw_u, ah_u) else { return WIN_FALSE }
+    if total > (ENG_MAX_IMAGE_BYTES / 4u64) { return WIN_FALSE }
+
+    // 0 = skip pixel; (0x1_0000_0000 | color) = write mapped color.
+    let staged = Vec.with_capacity<u64>(total)
+    let drew = false
+    let sw_f = sw.to_f64()
+    let sh_f = sh.to_f64()
+    let y = area.top
+    while y < area.bottom {
+        let py = y.to_f64() + 0.5f64 - ay
+        let x = area.left
+        while x < area.right {
+            let px = x.to_f64() + 0.5f64 - ax
+            let u = (px * vy - py * vx) / det
+            let v = (ux * py - uy * px) / det
+            if u >= 0.0f64 && u < 1.0f64 && v >= 0.0f64 && v < 1.0f64 {
+                let sx = clamp_i32(f64_floor_i32_sat(u * sw_f), 0i32, sw - 1i32)
+                let sy = clamp_i32(f64_floor_i32_sat(v * sh_f), 0i32, sh - 1i32)
+                if has_mask && surf_read_pixel(mask_surf, mask_x + sx, mask_y + sy) == 0u32 {
+                    staged.push(0u64)
+                } else {
+                    let raw = surf_read_pixel(src, src_rect.left + sx, src_rect.top + sy)
+                    let .Some(mapped) = xlate_map(xlate, raw) else { return WIN_FALSE }
+                    staged.push(0x1_0000_0000u64 | mapped.to_u64())
+                    drew = true
+                }
+            } else {
+                staged.push(0u64)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    if drew {
+        let idx: u64 = 0u64
+        let wy = area.top
+        while wy < area.bottom {
+            let wx = area.left
+            while wx < area.right {
+                let entry = staged[idx]
+                if entry != 0u64 {
+                    surf_write_pixel(dst, wx, wy, (entry & 0xFFFF_FFFFu64).to_u32())
+                }
+                idx += 1u64
+                wx += 1i32
+            }
+            wy += 1i32
+        }
+        surf_bump_unique(pso_trg_va, dst)
+    }
+    WIN_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// PATHOBJ clip-line enumeration
+// ---------------------------------------------------------------------------
+
+priv fn lb_clip_step(p: f64, q: f64, mut t0: f64, mut t1: f64) -> bool {
+    if p == 0.0f64 {
+        return q >= 0.0f64
+    }
+    let r = q / p
+    if p < 0.0f64 {
+        if r > t1 { return false }
+        t0 = f64_max(t0, r)
+    } else {
+        if r < t0 { return false }
+        t1 = f64_min(t1, r)
+    }
+    true
+}
+
+priv fn clip_segment_to_rect(
+    ax_i: i32,
+    ay_i: i32,
+    bx_i: i32,
+    by_i: i32,
+    clip: Rect,
+) -> Option<ClipLine> {
+    if clip.empty() || (ax_i == bx_i && ay_i == by_i) { return .None }
+    let ax = ax_i.to_f64() / 16.0f64
+    let ay = ay_i.to_f64() / 16.0f64
+    let bx = bx_i.to_f64() / 16.0f64
+    let by = by_i.to_f64() / 16.0f64
+    let dx = bx - ax
+    let dy = by - ay
+    let t0: f64 = 0.0f64
+    let t1: f64 = 1.0f64
+    if !lb_clip_step(0.0f64 - dx, ax - clip.left.to_f64(), mut t0, mut t1) { return .None }
+    if !lb_clip_step(dx, clip.right.to_f64() - ax, mut t0, mut t1) { return .None }
+    if !lb_clip_step(0.0f64 - dy, ay - clip.top.to_f64(), mut t0, mut t1) { return .None }
+    if !lb_clip_step(dy, clip.bottom.to_f64() - ay, mut t0, mut t1) { return .None }
+    if t0 >= t1 { return .None }
+    let major_len = f64_max(f64_abs(dx), f64_abs(dy))
+    let start = f64_floor_i32_sat(t0 * major_len)
+    let stop = f64_ceil_i32_sat(t1 * major_len)
+    if start >= stop { return .None }
+    .Some(ClipLine {
+        ax: ax_i
+        ay: ay_i
+        bx: bx_i
+        by: by_i
+        style_state: 0i32
+        count: 1u32
+        run_start: start
+        run_stop: stop
+    })
+}
+
+priv fn fn_nt_gdi_pathobj_v_enum_start_clip_lines(
+    mut state: Win32uCState,
+    ppo_va: u64,
+    pco_va: u64,
+    pso_va: u64,
+    _pla_va: u64,
+) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if ppo_va == 0u64 || !valid_buf(ppo_va, 8u64, 1u64, false) { return }
+    let unbounded = Rect.new(-67108864i32, -67108864i32, 67108863i32, 67108863i32)
+    let has_sb = false
+    let sb = Rect {}
+    if pso_va != 0u64 {
+        if surf_read_header(pso_va) is .Some(s) {
+            if s.width > 0i32 && s.height > 0i32 {
+                has_sb = true
+                sb = surf_bounds(s)
+            }
+        }
+    }
+    let clip_opt: Option<Rect> = if has_sb {
+        read_clip_rect(pco_va, sb)
+    } else if pco_va != 0u64 {
+        read_clip_rect(pco_va, unbounded)
+    } else {
+        .Some(unbounded)
+    }
+    let .Some(bounds) = clip_opt else {
+        let _ = state.cliplines.remove(ppo_va)
+        return
+    }
+    let path_flags = rd_u32(ppo_va) ?? 0u32
+    let scale: i32 = if (path_flags & PO_ENUM_AS_INTEGERS) != 0u32 { 16i32 } else { 1i32 }
+    let pd_va = guest_alloc(mut state, PATHDATA_SIZE, true)
+    if pd_va == 0u64 {
+        let _ = state.cliplines.remove(ppo_va)
+        return
+    }
+    Win32uCHost.gdi_ext_path_enum_start(ppo_va)
+    let lines = Vec.new<ClipLine>()
+    loop {
+        let _ = wr_u64(pd_va, 0u64)
+        let _ = wr_u64(pd_va + 8u64, 0u64)
+        let more = Win32uCHost.gdi_ext_path_enum_next(ppo_va, pd_va)
+        let pd_flags = rd_u32(pd_va) ?? 0u32
+        let pd_count = rd_u32(pd_va + 4u64) ?? 0u32
+        let pd_pts = rd_u64(pd_va + 8u64) ?? 0u64
+        if pd_count >= 2u32 && pd_pts != 0u64 {
+            let n = pd_count.to_u64()
+            if valid_buf(pd_pts, n, 8u64, false) {
+                let closed = (pd_flags & PD_CLOSEFIGURE) != 0u32
+                let edges = if closed { n } else { n - 1u64 }
+                for i in 0u64..edges {
+                    let j = (i + 1u64) % n
+                    let p0x = rd_i32(pd_pts + i * 8u64) ?? 0i32
+                    let p0y = rd_i32(pd_pts + i * 8u64 + 4u64) ?? 0i32
+                    let p1x = rd_i32(pd_pts + j * 8u64) ?? 0i32
+                    let p1y = rd_i32(pd_pts + j * 8u64 + 4u64) ?? 0i32
+                    let ax = sat_mul_i32(p0x, scale)
+                    let ay = sat_mul_i32(p0y, scale)
+                    let bx = sat_mul_i32(p1x, scale)
+                    let by = sat_mul_i32(p1y, scale)
+                    if clip_segment_to_rect(ax, ay, bx, by, bounds) is .Some(cl) {
+                        lines.push(cl)
+                    }
+                }
+            }
+        }
+        if more == WIN_FALSE { break }
+    }
+    guest_free(mut state, pd_va)
+    if lines.is_empty() {
+        let _ = state.cliplines.remove(ppo_va)
+        return
+    }
+    state.clipline_seq = wrap_add_u64(state.clipline_seq, 1u64)
+    let now = state.clipline_seq
+    if !state.cliplines.contains(ppo_va) && state.cliplines.len() >= DDI_MAX_CLIP_LINE_ENUMS {
+        let has_evict = false
+        let evict_key: u64 = 0u64
+        let evict_used: u64 = 0u64
+        let kv = state.cliplines.keys_view()
+        for i in 0u64..kv.len() {
+            let k = kv[i]
+            if state.cliplines.get_view(k) is .Some(e) {
+                if !has_evict || e.last_used < evict_used {
+                    has_evict = true
+                    evict_key = k
+                    evict_used = e.last_used
+                }
+            }
+        }
+        if has_evict { let _ = state.cliplines.remove(evict_key) }
+    }
+    state.cliplines.insert(ppo_va, ClipLineEnum { last_used: now, lines: move lines, index: 0u64 })
+}
+
+priv fn write_clipline(pcl_va: u64, cl: ClipLine) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_i32(pcl_va, cl.ax)
+    let _ = wr_i32(pcl_va + 4u64, cl.ay)
+    let _ = wr_i32(pcl_va + 8u64, cl.bx)
+    let _ = wr_i32(pcl_va + 12u64, cl.by)
+    let _ = wr_i32(pcl_va + 16u64, cl.style_state)
+    let _ = wr_u32(pcl_va + 20u64, cl.count)
+    let _ = wr_i32(pcl_va + 24u64, cl.run_start)
+    let _ = wr_i32(pcl_va + 28u64, cl.run_stop)
+}
+
+priv fn fn_nt_gdi_pathobj_b_enum_clip_lines(
+    mut state: Win32uCState,
+    ppo_va: u64,
+    cb: u32,
+    pcl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if cb.to_u64() < CLIPLINE_SIZE || !valid_buf(pcl_va, 1u64, CLIPLINE_SIZE, true) {
+        return WIN_FALSE
+    }
+    let .Some(en) = state.cliplines.remove(ppo_va) else {
+        write_clipline(pcl_va, ClipLine {
+            ax: 0i32, ay: 0i32, bx: 0i32, by: 0i32,
+            style_state: 0i32, count: 0u32, run_start: 0i32, run_stop: 0i32,
+        })
+        return WIN_FALSE
+    }
+    if en.index >= en.lines.len() {
+        write_clipline(pcl_va, ClipLine {
+            ax: 0i32, ay: 0i32, bx: 0i32, by: 0i32,
+            style_state: 0i32, count: 0u32, run_start: 0i32, run_stop: 0i32,
+        })
+        return WIN_FALSE
+    }
+    let line = en.lines[en.index]
+    en.index += 1u64
+    let more = en.index < en.lines.len()
+    if more {
+        state.cliplines.insert(ppo_va, move en)
+    }
+    write_clipline(pcl_va, line)
+    ret_bool(more)
+}
+
+// ---------------------------------------------------------------------------
+// STROBJ
+// ---------------------------------------------------------------------------
+
+priv fn strobj_set_cursor(mut state: Win32uCState, key: u64, exhausted: bool) {
+    state.strobj_seq = wrap_add_u64(state.strobj_seq, 1u64)
+    let now = state.strobj_seq
+    if state.strobj_cursors.contains(key) {
+        state.strobj_cursors.insert(key, StrEnumCursor { last_used: now, exhausted })
+        return
+    }
+    if state.strobj_cursors.len() >= DDI_MAX_STR_ENUMS {
+        let has_evict = false
+        let evict_key: u64 = 0u64
+        let evict_used: u64 = 0u64
+        let kv = state.strobj_cursors.keys_view()
+        for i in 0u64..kv.len() {
+            let k = kv[i]
+            if state.strobj_cursors.lookup(k) is .Some(c) {
+                if !has_evict || c.last_used < evict_used {
+                    has_evict = true
+                    evict_key = k
+                    evict_used = c.last_used
+                }
+            }
+        }
+        if has_evict { let _ = state.strobj_cursors.remove(evict_key) }
+    }
+    state.strobj_cursors.insert(key, StrEnumCursor { last_used: now, exhausted })
+}
+
+priv fn strobj_is_exhausted(state: Win32uCState, key: u64) -> bool {
+    if state.strobj_cursors.lookup(key) is .Some(c) { c.exhausted } else { false }
+}
+
+priv fn strobj_push_synth(
+    mut state: Win32uCState,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.strobj_synth_ring.len() >= DDI_MAX_SYNTH_GLYPH_BUFFERS {
+        let oldest = state.strobj_synth_ring[0u64]
+        let next = Vec.with_capacity<u64>(state.strobj_synth_ring.len())
+        for i in 1u64..state.strobj_synth_ring.len() {
+            next.push(state.strobj_synth_ring[i])
+        }
+        state.strobj_synth_ring = move next
+        guest_free(mut state, oldest)
+    }
+    state.strobj_synth_ring.push(va)
+}
+
+priv fn fn_nt_gdi_strobj_v_enum_start(mut state: Win32uCState, pstro_va: u64) {
+    if pstro_va == 0u64 { return }
+    strobj_set_cursor(mut state, pstro_va, false)
+}
+
+priv fn strobj_enum_impl(
+    mut state: Win32uCState,
+    pstro_va: u64,
+    pc_va: u64,
+    ppgpos_va: u64,
+    positions_only: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(obj) = read_strobj(pstro_va) else { return DDI_ERROR_I32 }
+    if !valid_buf(pc_va, 1u64, 4u64, true) || !valid_buf(ppgpos_va, 1u64, 8u64, true) {
+        return DDI_ERROR_I32
+    }
+    if strobj_is_exhausted(state, pstro_va) || obj.c_glyphs == 0u32 {
+        let _ = wr_u32(pc_va, 0u32)
+        let _ = wr_u64(ppgpos_va, 0u64)
+        strobj_set_cursor(mut state, pstro_va, true)
+        return WIN_FALSE
+    }
+    if obj.c_glyphs > 65536u32 { return DDI_ERROR_I32 }
+    let cnt = obj.c_glyphs.to_u64()
+    if obj.pgp != 0u64 {
+        if !valid_buf(obj.pgp, cnt, GLYPHPOS_SIZE, false) { return DDI_ERROR_I32 }
+        if !positions_only {
+            for i in 0u64..cnt {
+                let .Some(gp) = read_glyphpos(obj.pgp + i * GLYPHPOS_SIZE) else { return DDI_ERROR_I32 }
+                if gp.pgdf == 0u64 { return DDI_ERROR_I32 }
+            }
+        }
+        let _ = wr_u32(pc_va, obj.c_glyphs)
+        let _ = wr_u64(ppgpos_va, obj.pgp)
+        strobj_set_cursor(mut state, pstro_va, true)
+        return WIN_FALSE
+    }
+    if !positions_only || obj.pwsz_org == 0u64 { return DDI_ERROR_I32 }
+    if !valid_buf(obj.pwsz_org, cnt, 2u64, false) { return DDI_ERROR_I32 }
+    let .Some(alloc_bytes) = checked_mul64(cnt, GLYPHPOS_SIZE) else { return DDI_ERROR_I32 }
+    let ptr = guest_alloc(mut state, alloc_bytes, true)
+    if ptr == 0u64 { return DDI_ERROR_I32 }
+    let step = obj.ul_char_inc.cast_signed()
+    for i in 0u64..cnt {
+        let .Some(ch) = rd_u16(obj.pwsz_org + i * 2u64) else {
+            guest_free(mut state, ptr)
+            return DDI_ERROR_I32
+        }
+        let off = ptr + i * GLYPHPOS_SIZE
+        let gx = sat_add_i32(obj.rcl_bk_ground.left, sat_mul_i32(i.to_u32().cast_signed(), step))
+        let _ = wr_u32(off, ch.to_u32())
+        let _ = wr_u32(off + 4u64, 0u32)
+        let _ = wr_u64(off + 8u64, 0u64)
+        let _ = wr_i32(off + 16u64, gx)
+        let _ = wr_i32(off + 20u64, obj.rcl_bk_ground.top)
+    }
+    strobj_push_synth(mut state, ptr)
+    let _ = wr_u32(pc_va, obj.c_glyphs)
+    let _ = wr_u64(ppgpos_va, ptr)
+    strobj_set_cursor(mut state, pstro_va, true)
+    WIN_FALSE
+}
+
+priv fn fn_nt_gdi_strobj_b_enum(
+    mut state: Win32uCState,
+    pstro_va: u64,
+    pc_va: u64,
+    ppgpos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    strobj_enum_impl(mut state, pstro_va, pc_va, ppgpos_va, false)
+}
+
+priv fn fn_nt_gdi_strobj_b_enum_positions_only(
+    mut state: Win32uCState,
+    pstro_va: u64,
+    pc_va: u64,
+    ppgpos_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    strobj_enum_impl(mut state, pstro_va, pc_va, ppgpos_va, true)
+}
+
+priv fn fn_nt_gdi_strobj_dw_get_code_page(
+    pstro_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if read_strobj(pstro_va).is_none() { return 0u32 }
+    Win32uCHost.get_acp()
+}
+
+priv fn fn_nt_gdi_strobj_b_get_advance_widths(
+    pstro_va: u64,
+    i_first: u32,
+    c: u32,
+    pptq_d_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(obj) = read_strobj(pstro_va) else { return WIN_FALSE }
+    let .Some(end) = checked_add32(i_first, c) else { return WIN_FALSE }
+    if end > obj.c_glyphs { return WIN_FALSE }
+    if c == 0u32 { return WIN_TRUE }
+    let cnt = c.to_u64()
+    if !valid_buf(pptq_d_va, cnt, POINTQF_SIZE, true) { return WIN_FALSE }
+    let scale_28: i64 = 268435456i64
+    if obj.ul_char_inc != 0u32 {
+        let adv_x = obj.ul_char_inc.to_i64() * scale_28
+        for i in 0u64..cnt {
+            let off = pptq_d_va + i * POINTQF_SIZE
+            let _ = wr_i64(off, adv_x)
+            let _ = wr_i64(off + 8u64, 0i64)
+        }
+        return WIN_TRUE
+    }
+    if obj.pgp == 0u64 || !valid_buf(obj.pgp, obj.c_glyphs.to_u64(), GLYPHPOS_SIZE, false) {
+        return WIN_FALSE
+    }
+    let total_g = obj.c_glyphs.to_u64()
+    for idx in 0u64..cnt {
+        let gi = i_first.to_u64() + idx
+        let .Some(cur) = read_glyphpos(obj.pgp + gi * GLYPHPOS_SIZE) else { return WIN_FALSE }
+        let (dx, dy) = if gi + 1u64 < total_g {
+            let .Some(nxt) = read_glyphpos(obj.pgp + (gi + 1u64) * GLYPHPOS_SIZE) else { return WIN_FALSE }
+            (nxt.x.to_i64() - cur.x.to_i64(), nxt.y.to_i64() - cur.y.to_i64())
+        } else {
+            (max_i64(obj.rcl_bk_ground.right.to_i64() - cur.x.to_i64(), 0i64), 0i64)
+        }
+        let off = pptq_d_va + idx * POINTQF_SIZE
+        let _ = wr_i64(off, dx * scale_28)
+        let _ = wr_i64(off + 8u64, dy * scale_28)
+    }
+    WIN_TRUE
+}

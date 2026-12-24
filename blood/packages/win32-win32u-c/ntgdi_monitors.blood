@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/monitors.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Physical monitor enumeration and DDC/CI `NtGdi*` syscalls (`ntgdi/monitors.rs`,
+/// 8 exports). Every entry returns `NTSTATUS` and preserves thread `LastError`.
+namespace win32_win32u_c
+
+priv const PHYS_MON_DESC_CHARS: u64 = 128u64
+
+priv fn mon_read_unicode_string(
+    va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    if !valid_buf(va, 1u64, 16u64, false) { return .None }
+    let hdr = rd_bytes(va, 16u64)?
+    let len = le_u16(hdr.view_of(), 0u64)
+    let max_len = le_u16(hdr.view_of(), 2u64)
+    let buf_va = le_u64(hdr.view_of(), 8u64)
+    if len == 0u16 || (len % 2u16) != 0u16 || len > max_len || buf_va == 0u64 { return .None }
+    let units = (len / 2u16).to_u64()
+    if !valid_buf(buf_va, units, 2u64, false) { return .None }
+    let wide = Vec.with_capacity<u16>(units)
+    for i in 0u64..units { wide.push(rd_u16(buf_va + i * 2u64)?) }
+    while !wide.is_empty() && wide[wide.len() - 1u64] == 0u16 {
+        let _ = (try wide.pop()).is_ok()
+    }
+    utf16_units_to_str_strict(wide.view_of())
+}
+
+priv fn mon_resolve_device_hmonitor(name: str) -> Option<u64> needs { Win32uCHost } {
+    let upper = str_to_ascii_upper(name)
+    let suffix: str = if upper.starts_with("\\\\.\\DISPLAY") {
+        upper[11u64..upper.len()].clone()
+    } else if upper.starts_with("\\??\\DISPLAY") {
+        upper[11u64..upper.len()].clone()
+    } else {
+        return .None
+    }
+    let one_based = (try std.num.parse_u64(suffix)).ok()?
+    if one_based == 0u64 { return .None }
+    let idx = one_based - 1u64
+    let mons = Win32uCHost.display_monitors()
+    if idx >= mons.len() { return .None }
+    let hmon = mons[idx].hmonitor
+    if hmon != 0u64 { .Some(hmon) } else { .None }
+}
+
+priv fn mon_err_to_status(code: u32) -> i32 {
+    if code == ERR_INVALID_HANDLE { return STATUS_INVALID_HANDLE }
+    if code == ERR_INSUFFICIENT_BUFFER { return STATUS_BUFFER_TOO_SMALL }
+    if code == ERR_NOT_ENOUGH_MEMORY || code == ERR_OUTOFMEMORY { return STATUS_NO_MEMORY }
+    STATUS_INVALID_PARAMETER
+}
+
+priv fn fn_nt_gdi_get_number_of_physical_monitors(
+    device_name_va: u64,
+    number_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if !valid_buf(number_va, 1u64, 4u64, true) {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(name) = mon_read_unicode_string(device_name_va) else {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(hmon) = mon_resolve_device_hmonitor(name) else {
+        set_last_error(saved)
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    let .Some(count) = Win32uCHost.dxva2_get_num_physical_monitors(hmon) else {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    let _ = wr_u32(number_va, count)
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_get_physical_monitors(
+    mut state: Win32uCState,
+    device_name_va: u64,
+    array_size: u32,
+    num_handles_va: u64,
+    handles_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if !valid_buf(num_handles_va, 1u64, 4u64, true)
+        || (array_size > 0u32 && !valid_buf(handles_va, array_size.to_u64(), 8u64, true))
+    {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(name) = mon_read_unicode_string(device_name_va) else {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(hmon) = mon_resolve_device_hmonitor(name) else {
+        set_last_error(saved)
+        return STATUS_OBJECT_NAME_NOT_FOUND
+    }
+    if array_size < 1u32 {
+        let _ = wr_u32(num_handles_va, 1u32)
+        set_last_error(saved)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let .Some(pm) = Win32uCHost.dxva2_get_physical_monitor(hmon) else {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    state.monitor_descs.insert(pm.handle, move pm.description)
+    let _ = wr_u64(handles_va, pm.handle)
+    let _ = wr_u32(num_handles_va, 1u32)
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_get_physical_monitor_description(
+    mut state: Win32uCState,
+    hmonitor: u64,
+    size_in_chars: u32,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if size_in_chars == 0u32 || !valid_buf(desc_va, size_in_chars.to_u64(), 2u64, true) {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !Win32uCHost.dxva2_is_valid_physical_monitor(hmonitor) {
+        let _ = state.monitor_descs.remove(hmonitor)
+        set_last_error(saved)
+        return STATUS_INVALID_HANDLE
+    }
+    let wide: Vec<u16> = match state.monitor_descs.get_view(hmonitor) {
+        .Some(cached) => clone_u16_vec(cached.view_of())
+        .None => {
+            let mons = Win32uCHost.display_monitors()
+            let chosen: str = "Generic PnP Monitor"
+            let found_primary = for i in 0u64..mons.len() {
+                if mons[i].primary && !mons[i].name.is_empty() {
+                    chosen = mons[i].name.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_primary && !mons.is_empty() && !mons[0u64].name.is_empty() {
+                chosen = mons[0u64].name.clone()
+            }
+            win32_rt_base.utf8_to_utf16_units(chosen)
+        }
+    }
+    let max_body = PHYS_MON_DESC_CHARS - 1u64
+    let len: u64 = 0u64
+    let limit = min_u64(wide.len(), max_body)
+    while len < limit && wide[len] != 0u16 { len += 1u64 }
+    if size_in_chars.to_u64() < len + 1u64 {
+        set_last_error(saved)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    for i in 0u64..len {
+        let _ = wr_u16(desc_va + i * 2u64, wide[i])
+    }
+    let _ = wr_u16(desc_va + len * 2u64, 0u16)
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddcci_get_capabilities_string_length(
+    hmonitor: u64,
+    length_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if !valid_buf(length_va, 1u64, 4u64, true) {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(out) = Win32uCHost.dxva2_get_caps_length(hmonitor) else {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    let _ = wr_u32(length_va, out)
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddcci_get_capabilities_string(
+    hmonitor: u64,
+    buffer_va: u64,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if length == 0u32 || !valid_buf(buffer_va, length.to_u64(), 1u64, true) {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !Win32uCHost.dxva2_get_caps_string(hmonitor, buffer_va, length) {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddcci_get_timing_report(
+    hmonitor: u64,
+    report_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if !valid_buf(report_va, 1u64, 9u64, true) {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(rep) = Win32uCHost.dxva2_get_timing_report(hmonitor) else {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    let _ = wr_u32(report_va, rep.horz_freq_hz)
+    let _ = wr_u32(report_va + 4u64, rep.vert_freq_hz)
+    let _ = wr_u8(report_va + 8u64, rep.status_byte)
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddcci_get_vcp_feature(
+    hmonitor: u64,
+    vcp_code: u32,
+    pvct_va: u64,
+    current_va: u64,
+    max_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if vcp_code > 0xFFu32
+        || !valid_buf(current_va, 1u64, 4u64, true)
+        || (pvct_va != 0u64 && !valid_buf(pvct_va, 1u64, 4u64, true))
+        || (max_va != 0u64 && !valid_buf(max_va, 1u64, 4u64, true))
+    {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some((vct, cur, mx)) = Win32uCHost.dxva2_get_vcp_feature(hmonitor, vcp_code.to_u8()) else {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    if pvct_va != 0u64 { let _ = wr_u32(pvct_va, vct) }
+    let _ = wr_u32(current_va, cur)
+    if max_va != 0u64 { let _ = wr_u32(max_va, mx) }
+    set_last_error(saved)
+    STATUS_SUCCESS
+}
+
+priv fn fn_nt_gdi_ddcci_set_vcp_feature(
+    hmonitor: u64,
+    vcp_code: u32,
+    new_value: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let saved = get_last_error()
+    if vcp_code > 0xFFu32 {
+        set_last_error(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !Win32uCHost.dxva2_set_vcp_feature(hmonitor, vcp_code.to_u8(), new_value) {
+        let st = mon_err_to_status(get_last_error())
+        set_last_error(saved)
+        return st
+    }
+    set_last_error(saved)
+    STATUS_SUCCESS
+}

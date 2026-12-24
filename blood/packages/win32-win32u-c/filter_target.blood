@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/filter292.rs and
+// crates/win32-rt/src/misc/win32u/target301.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Desktop activation filter (`filter292.rs`, 1 export) and per-window-station
+/// pointer input target redirection (`target301.rs`, 1 export), plus their
+/// cross-module consumer and lifecycle helpers.
+namespace win32_win32u_c
+
+// ---------------------------------------------------------------------------
+// filter292.rs (`NtUserSetActivationFilter`)
+// ---------------------------------------------------------------------------
+
+priv const ZBID_DESKTOP: u32 = 1u32
+priv const MONITOR_DEFAULTTONULL: u32 = 0u32
+priv const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+priv const MAX_FILTER_ENTRIES: u64 = 4096u64
+
+/// Remove `hwnd` from the desktop activation-filter list on window teardown.
+pub fn filter_on_window_destroyed(mut state: Win32uCState, hwnd: u64) {
+    if hwnd == 0u64 { return }
+    let next = Vec.with_capacity<ActivationFilterEntry>(state.activation_filters.len())
+    for i in 0u64..state.activation_filters.len() {
+        let e = state.activation_filters[i]
+        if e.hwnd != hwnd { next.push(e) }
+    }
+    state.activation_filters = move next
+}
+
+/// Clear all desktop activation-filter entries on IAM/shell teardown.
+pub fn filter_cleanup(mut state: Win32uCState) {
+    state.activation_filters = []
+}
+
+priv fn fn_nt_user_set_activation_filter(
+    mut state: Win32uCState,
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let tid = Win32uCHost.current_thread_id()
+    let .Some(access) = Win32uCHost.iam_access(tid) else {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uCHost.job_allows_session_handle(hwnd) {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if w.destroying || w.tid != access.owner_tid {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let n = state.activation_filters.len()
+    for i in 0u64..n {
+        if state.activation_filters[i].hwnd == hwnd {
+            state.activation_filters[i] = ActivationFilterEntry { hwnd, flags }
+            return WIN_TRUE
+        }
+    }
+    if flags == 0u32 {
+        // Retail _SetActivationFilter preserves LastError when flags == 0 and absent.
+        return WIN_FALSE
+    }
+    if n >= MAX_FILTER_ENTRIES {
+        return fail_bool(ERR_NOT_ENOUGH_MEMORY)
+    }
+    let next = Vec.with_capacity<ActivationFilterEntry>(n + 1u64)
+    next.push(ActivationFilterEntry { hwnd, flags })
+    for i in 0u64..n {
+        next.push(state.activation_filters[i])
+    }
+    state.activation_filters = move next
+    WIN_TRUE
+}
+
+/// Return `true` when `hwnd` must be skipped during automatic activation because
+/// an active desktop activation filter covers `hwnd`'s monitor.
+pub fn filter_skip_window_on_monitor(
+    state: Win32uCState,
+    hwnd: u64,
+) -> bool needs { Win32uCHost } {
+    let active = Vec.new<u64>()
+    for i in 0u64..state.activation_filters.len() {
+        let e = state.activation_filters[i]
+        if e.flags != 0u32 { active.push(e.hwnd) }
+    }
+    if active.is_empty() || hwnd == 0u64 || hwnd == DESKTOP_HWND {
+        return false
+    }
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else { return false }
+    if w.destroying || w.window_band != ZBID_DESKTOP { return false }
+    let target_mon = Win32uCHost.monitor_from_window(hwnd, MONITOR_DEFAULTTONULL)
+    for i in 0u64..active.len() {
+        let fh = active[i]
+        if Win32uCHost.window_exists(fh)
+            && Win32uCHost.monitor_from_window(fh, MONITOR_DEFAULTTONULL) == target_mon
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Select and activate the next eligible top-level window after minimizing
+/// `minimized_hwnd`, honoring `filter_skip_window_on_monitor`.
+pub fn filter_activate_on_minimize(
+    state: Win32uCState,
+    minimized_hwnd: u64,
+) -> u64 needs { Win32uCHost } {
+    let min_band = match Win32uCHost.window_snap(minimized_hwnd) {
+        .Some(w) => w.window_band
+        .None => ZBID_DESKTOP
+    }
+    let chosen: u64 = 0u64
+    let tool_fallback: u64 = 0u64
+    let disallow = WS_CHILD | WS_DISABLED | WS_MINIMIZE
+    let tops = Win32uCHost.window_top_level_list()
+    for i in 0u64..tops.len() {
+        let cand = tops[i]
+        if cand == minimized_hwnd || cand == DESKTOP_HWND { continue }
+        let .Some(w) = Win32uCHost.window_snap(cand) else { continue }
+        let ok = !w.destroying
+            && !w.message_only
+            && w.visible
+            && w.enabled
+            && !w.minimized
+            && (w.style & disallow) == 0u32
+            && (w.exstyle & WS_EX_NOACTIVATE) == 0u32
+            && (min_band != ZBID_DESKTOP || w.window_band == ZBID_DESKTOP)
+        if !ok { continue }
+        if Win32uCHost.window_dwm_cloaked(cand) != 0u32 { continue }
+        if filter_skip_window_on_monitor(state, cand) { continue }
+        if (w.exstyle & WS_EX_TOOLWINDOW) != 0u32 {
+            if tool_fallback == 0u64 { tool_fallback = cand }
+        } else {
+            chosen = cand
+            break
+        }
+    }
+    let next = if chosen != 0u64 { chosen } else { tool_fallback }
+    if next != 0u64 {
+        Win32uCHost.window_activate_replacement(next)
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// target301.rs (`NtUserRegisterPointerInputTarget`)
+// ---------------------------------------------------------------------------
+
+priv const PT_TOUCH: u32 = 2u32
+priv const PT_PEN: u32 = 3u32
+
+priv fn target_slot_index(pointer_type: u32) -> Option<u32> {
+    if pointer_type == PT_TOUCH { return .Some(0u32) }
+    if pointer_type == PT_PEN { return .Some(1u32) }
+    .None
+}
+
+priv fn target_is_live(entry: TargetEntry) -> bool needs { Win32uCHost } {
+    let .Some(live) = Win32uCHost.window_snap(entry.hwnd) else { return false }
+    live.generation == entry.generation && live.tid == entry.tid && !live.destroying
+}
+
+/// Clear any registered pointer input target slots owned by `hwnd`.
+pub fn target_on_window_destroyed(mut state: Win32uCState, hwnd: u64) {
+    let keys = state.pointer_targets.keys_view()
+    let drop_keys = Vec.new<TargetSlotKey>()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.pointer_targets.lookup(k) is .Some(e) {
+            if e.hwnd == hwnd { drop_keys.push(k) }
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = state.pointer_targets.remove(drop_keys[i])
+    }
+}
+
+/// Return the live registered pointer input target HWND for `PT_TOUCH` or `PT_PEN`
+/// on the active window station and caller desktop, pruning stale entries.
+pub fn target_redirect_target(
+    mut state: Win32uCState,
+    pointer_type: u32,
+) -> Option<u64> needs { Win32uCHost } {
+    let slot = target_slot_index(pointer_type)?
+    let winsta = Win32uCHost.get_process_window_station()
+    if winsta == 0u64 { return .None }
+    let key = TargetSlotKey { winsta, slot }
+    let entry = state.pointer_targets.lookup(key)?
+    if !target_is_live(entry) {
+        let _ = state.pointer_targets.remove(key)
+        return .None
+    }
+    if !Win32uCHost.station_same_desktop(Win32uCHost.current_thread_id(), entry.tid) {
+        return .None
+    }
+    .Some(entry.hwnd)
+}
+
+priv fn fn_nt_user_register_pointer_input_target(
+    mut state: Win32uCState,
+    hwnd: u64,
+    _reserved: u64,
+    pointer_type: u32,
+    register: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    let .Some(w) = Win32uCHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.tid != Win32uCHost.current_thread_id() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let is_register = register != WIN_FALSE
+    if is_register && w.destroying {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let .Some(slot) = target_slot_index(pointer_type) else {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let winsta = Win32uCHost.get_process_window_station()
+    if winsta == 0u64 {
+        return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let key = TargetSlotKey { winsta, slot }
+    if state.pointer_targets.lookup(key) is .Some(cur) {
+        if !target_is_live(cur) {
+            let _ = state.pointer_targets.remove(key)
+        }
+    }
+    if is_register {
+        if state.pointer_targets.lookup(key) is .Some(cur) {
+            if cur.hwnd == w.hwnd && cur.generation == w.generation {
+                return WIN_TRUE
+            }
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        state.pointer_targets.insert(key, TargetEntry { hwnd: w.hwnd, generation: w.generation, tid: w.tid })
+        return WIN_TRUE
+    }
+    if state.pointer_targets.lookup(key) is .Some(cur) {
+        if cur.hwnd == w.hwnd && cur.generation == w.generation {
+            let _ = state.pointer_targets.remove(key)
+        }
+    }
+    WIN_TRUE
+}

@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ntgdi/fontobj.rs.
+// Syscall catalog adapted from Wine 12.0-rc2 dlls/win32u/win32u.spec.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Bounds-checked OpenType/SFNT table parsers (`head`, `maxp`, `cmap` format 4
+/// and 12, `name`, `kern`, `GSUB` vertical alternates) used by
+/// `ntgdi_fontobj.blood`.
+namespace win32_win32u_c
+
+@derive(Copy, Default, Eq, Show)
+priv struct SfntHead {
+    units_per_em: u16 = 0u16
+    x_min: i16 = 0i16
+    y_min: i16 = 0i16
+    x_max: i16 = 0i16
+    y_max: i16 = 0i16
+}
+
+priv fn find_sfnt_table_range(
+    bytes: [u8],
+    face_off: u64,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+    t3: u8,
+) -> Option<(u64, u64)> {
+    let nt_off = checked_add64(face_off, 4u64)?
+    let num_tables = be_u16(bytes, nt_off)?.to_u64()
+    let table_dir = checked_add64(face_off, 12u64)?
+    for i in 0u64..num_tables {
+        let rec = checked_add64(table_dir, checked_mul64(i, 16u64)?)?
+        let rec_end = checked_add64(rec, 16u64)?
+        if rec_end > bytes.len() { return .None }
+        if bytes[rec] == t0 && bytes[rec + 1u64] == t1 && bytes[rec + 2u64] == t2 && bytes[rec + 3u64] == t3 {
+            let off = be_u32(bytes, rec + 8u64)?.to_u64()
+            let len = be_u32(bytes, rec + 12u64)?.to_u64()
+            let end = checked_add64(off, len)?
+            if end > bytes.len() { return .None }
+            return .Some((off, len))
+        }
+    }
+    .None
+}
+
+priv fn sub_be_u16(bytes: [u8], base: u64, len: u64, off: u64) -> Option<u16> {
+    let end = checked_add64(off, 2u64)?
+    if end > len { return .None }
+    be_u16(bytes, checked_add64(base, off)?)
+}
+
+priv fn sub_be_i16(bytes: [u8], base: u64, len: u64, off: u64) -> Option<i16> {
+    let u = sub_be_u16(bytes, base, len, off)?
+    .Some(u16_to_i16(u))
+}
+
+priv fn sub_be_u32(bytes: [u8], base: u64, len: u64, off: u64) -> Option<u32> {
+    let end = checked_add64(off, 4u64)?
+    if end > len { return .None }
+    be_u32(bytes, checked_add64(base, off)?)
+}
+
+priv fn parse_sfnt_head(bytes: [u8], face_off: u64) -> Option<SfntHead> {
+    // "head"
+    let (base, len) = find_sfnt_table_range(bytes, face_off, 104u8, 101u8, 97u8, 100u8)?
+    if len < 54u64 { return .None }
+    let upem = sub_be_u16(bytes, base, len, 18u64)?
+    if upem == 0u16 { return .None }
+    .Some(SfntHead {
+        units_per_em: upem
+        x_min: sub_be_i16(bytes, base, len, 36u64)?
+        y_min: sub_be_i16(bytes, base, len, 38u64)?
+        x_max: sub_be_i16(bytes, base, len, 40u64)?
+        y_max: sub_be_i16(bytes, base, len, 42u64)?
+    })
+}
+
+priv fn parse_sfnt_num_glyphs(bytes: [u8], face_off: u64) -> Option<u16> {
+    // "maxp"
+    let (base, len) = find_sfnt_table_range(bytes, face_off, 109u8, 97u8, 120u8, 112u8)?
+    let count = sub_be_u16(bytes, base, len, 4u64)?
+    if count > 0u16 { .Some(count) } else { .None }
+}
+
+priv fn parse_cmap_format4(
+    bytes: [u8],
+    sub_base: u64,
+    sub_avail: u64,
+    num_glyphs: u32,
+    mut out: Vec<(u16, u32)>,
+) -> bool {
+    let .Some(length_u16) = sub_be_u16(bytes, sub_base, sub_avail, 2u64) else { return false }
+    let len = length_u16.to_u64()
+    if len > sub_avail { return false }
+    let .Some(seg_x2_u16) = sub_be_u16(bytes, sub_base, len, 6u64) else { return false }
+    let seg_x2 = seg_x2_u16.to_u64()
+    if seg_x2 == 0u64 || (seg_x2 & 1u64) != 0u64 { return false }
+    let seg_count = seg_x2 / 2u64
+    let end_base: u64 = 14u64
+    let start_base: u64 = 16u64 + seg_x2
+    let delta_base: u64 = start_base + seg_x2
+    let range_base: u64 = delta_base + seg_x2
+    if range_base + seg_x2 > len { return false }
+    let has_prev = false
+    let prev_end: u16 = 0u16
+    for s in 0u64..seg_count {
+        let off = s * 2u64
+        let .Some(end_c) = sub_be_u16(bytes, sub_base, len, end_base + off) else { break }
+        let .Some(start_c) = sub_be_u16(bytes, sub_base, len, start_base + off) else { break }
+        if start_c == 0xFFFFu16 && end_c == 0xFFFFu16 { break }
+        if start_c > end_c || (has_prev && start_c <= prev_end) { return false }
+        has_prev = true
+        prev_end = end_c
+        let .Some(id_delta) = sub_be_i16(bytes, sub_base, len, delta_base + off) else { break }
+        let id_delta_u = i16_to_u16(id_delta)
+        let range_pos = range_base + off
+        let .Some(range_off_u16) = sub_be_u16(bytes, sub_base, len, range_pos) else { break }
+        let id_range_off = range_off_u16.to_u64()
+        let c_u32 = start_c.to_u32()
+        let end_u32 = end_c.to_u32()
+        while c_u32 <= end_u32 {
+            let c = c_u32.to_u16()
+            let gid: u32 = if id_range_off == 0u64 {
+                wrap_add_u16(c, id_delta_u).to_u32()
+            } else {
+                let glyph_pos = range_pos + id_range_off + 2u64 * (c - start_c).to_u64()
+                match sub_be_u16(bytes, sub_base, len, glyph_pos) {
+                    .None => 0u32
+                    .Some(raw) => {
+                        if raw == 0u16 { 0u32 } else { wrap_add_u16(raw, id_delta_u).to_u32() }
+                    }
+                }
+            }
+            if gid != 0u32 && gid < num_glyphs {
+                out.push((c, gid))
+            }
+            c_u32 += 1u32
+        }
+    }
+    !out.is_empty()
+}
+
+priv fn parse_cmap_format12(
+    bytes: [u8],
+    sub_base: u64,
+    sub_avail: u64,
+    num_glyphs: u32,
+    mut out: Vec<(u16, u32)>,
+) -> bool {
+    let .Some(len_u32) = sub_be_u32(bytes, sub_base, sub_avail, 4u64) else { return false }
+    let len = len_u32.to_u64()
+    if len > sub_avail { return false }
+    let .Some(ng_u32) = sub_be_u32(bytes, sub_base, len, 12u64) else { return false }
+    let num_groups = ng_u32.to_u64()
+    let .Some(g_bytes) = checked_mul64(num_groups, 12u64) else { return false }
+    let .Some(end_off) = checked_add64(g_bytes, 16u64) else { return false }
+    if end_off > len { return false }
+    let has_prev = false
+    let prev_end: u32 = 0u32
+    for g in 0u64..num_groups {
+        let pos = 16u64 + g * 12u64
+        let .Some(start_c) = sub_be_u32(bytes, sub_base, len, pos) else { break }
+        let .Some(end_c) = sub_be_u32(bytes, sub_base, len, pos + 4u64) else { break }
+        let .Some(start_gid) = sub_be_u32(bytes, sub_base, len, pos + 8u64) else { break }
+        if start_c > 0xFFFFu32 { break }
+        if start_c > end_c || (has_prev && start_c <= prev_end) { return false }
+        has_prev = true
+        prev_end = end_c
+        let clamped_end = min_u32(end_c, 0xFFFFu32)
+        let c = start_c
+        while c <= clamped_end {
+            let .Some(gid) = checked_add32(start_gid, c - start_c) else { return false }
+            if gid != 0u32 && gid < num_glyphs {
+                out.push((c.to_u16(), gid))
+            }
+            c += 1u32
+        }
+    }
+    !out.is_empty()
+}
+
+priv fn sort_and_dedup_cmap_pairs(move pairs: Vec<(u16, u32)>) -> Vec<(u16, u32)> {
+    let n = pairs.len()
+    let strictly_sorted = for i in 1u64..n {
+        let (p_cp, _) = pairs[i - 1u64]
+        let (c_cp, _) = pairs[i]
+        if c_cp <= p_cp { break false }
+    } else {
+        true
+    }
+    if strictly_sorted { return move pairs }
+    pairs.sort_by { a, b =>
+        let (ac, _) = a
+        let (bc, _) = b
+        if ac < bc { Ordering.Less } else if ac > bc { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out = Vec.with_capacity<(u16, u32)>(n)
+    for i in 0u64..n {
+        let (cp, gid) = pairs[i]
+        if out.is_empty() {
+            out.push((cp, gid))
+        } else {
+            let (last_cp, _) = out[out.len() - 1u64]
+            if last_cp != cp { out.push((cp, gid)) }
+        }
+    }
+    move out
+}
+
+priv fn parse_sfnt_bmp_cmap(
+    bytes: [u8],
+    face_off: u64,
+    num_glyphs: u32,
+) -> Option<Vec<(u16, u32)>> {
+    // "cmap"
+    let (base, len) = find_sfnt_table_range(bytes, face_off, 99u8, 109u8, 97u8, 112u8)?
+    let num_sub = sub_be_u16(bytes, base, len, 2u64)?.to_u64()
+    let candidates = Vec.new<(u8, u64)>()
+    for i in 0u64..num_sub {
+        let rec = 4u64 + i * 8u64
+        let .Some(platform) = sub_be_u16(bytes, base, len, rec) else { break }
+        let .Some(encoding) = sub_be_u16(bytes, base, len, rec + 2u64) else { break }
+        let .Some(sub_off_u32) = sub_be_u32(bytes, base, len, rec + 4u64) else { break }
+        let sub_off = sub_off_u32.to_u64()
+        let prio: u8 = if platform == 3u16 && encoding == 1u16 {
+            0u8
+        } else if platform == 0u16 && encoding == 3u16 {
+            1u8
+        } else if platform == 3u16 && encoding == 10u16 {
+            2u8
+        } else if platform == 0u16 && encoding == 4u16 {
+            3u8
+        } else if platform == 0u16 {
+            4u8
+        } else {
+            continue
+        }
+        if sub_off < len {
+            candidates.push((prio, sub_off))
+        }
+    }
+    // Stable sort candidates by priority (tiny list).
+    let i: u64 = 1u64
+    while i < candidates.len() {
+        let key = candidates[i]
+        let (kp, _) = key
+        let j = i
+        while j > 0u64 {
+            let (pp, _) = candidates[j - 1u64]
+            if kp < pp {
+                candidates[j] = candidates[j - 1u64]
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        candidates[j] = key
+        i += 1u64
+    }
+    for k in 0u64..candidates.len() {
+        let (_, sub_off) = candidates[k]
+        let sub_base = base + sub_off
+        let sub_avail = len - sub_off
+        let .Some(fmt) = sub_be_u16(bytes, sub_base, sub_avail, 0u64) else { continue }
+        let pairs = Vec.new<(u16, u32)>()
+        let ok = if fmt == 4u16 {
+            parse_cmap_format4(bytes, sub_base, sub_avail, num_glyphs, mut pairs)
+        } else if fmt == 12u16 {
+            parse_cmap_format12(bytes, sub_base, sub_avail, num_glyphs, mut pairs)
+        } else {
+            false
+        }
+        if ok {
+            return .Some(sort_and_dedup_cmap_pairs(move pairs))
+        }
+    }
+    .None
+}
+
+priv fn trim_trailing_nuls(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    if end == s.len() { return s.clone() }
+    s[0u64..end].clone()
+}
+
+priv fn parse_sfnt_name(bytes: [u8], face_off: u64, target_id: u16) -> Option<str> {
+    // "name"
+    let (base, len) = find_sfnt_table_range(bytes, face_off, 110u8, 97u8, 109u8, 101u8)?
+    let count = sub_be_u16(bytes, base, len, 2u64)?.to_u64()
+    let storage_off = sub_be_u16(bytes, base, len, 4u64)?.to_u64()
+    let has_best = false
+    let best_prio: u8 = 255u8
+    let best_str: str = ""
+    for i in 0u64..count {
+        let rec = 6u64 + i * 12u64
+        if rec + 12u64 > len { break }
+        let platform = sub_be_u16(bytes, base, len, rec)?
+        let encoding = sub_be_u16(bytes, base, len, rec + 2u64)?
+        let lang = sub_be_u16(bytes, base, len, rec + 4u64)?
+        let name_id = sub_be_u16(bytes, base, len, rec + 6u64)?
+        if name_id != target_id { continue }
+        let slen = sub_be_u16(bytes, base, len, rec + 8u64)?.to_u64()
+        let rel_off = sub_be_u16(bytes, base, len, rec + 10u64)?.to_u64()
+        let off = checked_add64(storage_off, rel_off)?
+        let .Some(send) = checked_add64(off, slen) else { continue }
+        if send > len { continue }
+        let abs_off = base + off
+        let prio: u8 = 255u8
+        let decoded: str = ""
+        if (platform == 3u16 && (encoding == 1u16 || encoding == 10u16)) || platform == 0u16 {
+            if (slen & 1u64) != 0u64 { continue }
+            let ucnt = slen / 2u64
+            let units = Vec.with_capacity<u16>(ucnt)
+            for j in 0u64..ucnt {
+                let u = (bytes[abs_off + j * 2u64].to_u16() << 8u16)
+                    | bytes[abs_off + j * 2u64 + 1u64].to_u16()
+                units.push(u)
+            }
+            decoded = utf16_units_to_str_lossy(units.view_of())
+            prio = if platform == 3u16 && lang == 0x0409u16 {
+                0u8
+            } else if platform == 3u16 {
+                1u8
+            } else {
+                2u8
+            }
+        } else if platform == 1u16 && encoding == 0u16 {
+            // Match Rust `char::from(b)` (Latin-1 scalar -> UTF-8).
+            let buf = std.bytes.Bytes.with_capacity(slen * 2u64)
+            for j in 0u64..slen {
+                let b = bytes[abs_off + j]
+                if b < 0x80u8 {
+                    buf.push_byte(b)
+                } else {
+                    buf.push_byte(0xC0u8 | (b >> 6u8))
+                    buf.push_byte(0x80u8 | (b & 0x3Fu8))
+                }
+            }
+            decoded = (try buf.to_str()).ok() ?? ""
+            prio = 3u8
+        } else {
+            continue
+        }
+        let trimmed = trim_trailing_nuls(decoded)
+        if trimmed.is_empty() { continue }
+        if !has_best || prio < best_prio {
+            has_best = true
+            best_prio = prio
+            best_str = move trimmed
+            if prio == 0u8 { break }
+        }
+    }
+    if has_best { .Some(move best_str) } else { .None }
+}
+
+priv fn parse_sfnt_kern_pair_count(bytes: [u8], face_off: u64) -> u32 {
+    // "kern"
+    let .Some((base, len)) = find_sfnt_table_range(bytes, face_off, 107u8, 101u8, 114u8, 110u8) else {
+        return 0u32
+    }
+    let .Some(version) = sub_be_u16(bytes, base, len, 0u64) else { return 0u32 }
+    if version != 0u16 { return 0u32 }
+    let .Some(nt_u16) = sub_be_u16(bytes, base, len, 2u64) else { return 0u32 }
+    let n_tables = nt_u16.to_u64()
+    let off: u64 = 4u64
+    let total: u32 = 0u32
+    for _ in 0u64..n_tables {
+        let .Some(sl_u16) = sub_be_u16(bytes, base, len, off + 2u64) else { break }
+        let .Some(cov) = sub_be_u16(bytes, base, len, off + 4u64) else { break }
+        let sub_len = sl_u16.to_u64()
+        let .Some(sub_end) = checked_add64(off, sub_len) else { break }
+        if sub_len < 6u64 || sub_end > len { break }
+        if (cov >> 8u16) == 0u16 {
+            if sub_be_u16(bytes, base, len, off + 6u64) is .Some(n_pairs) {
+                total = sat_add_u32(total, n_pairs.to_u32())
+            }
+        }
+        off = sub_end
+    }
+    total
+}
+
+priv fn codepoint_rotates_in_vertical_mode(cp: u16) -> bool {
+    if (cp >= 0x1100u16 && cp <= 0x11FFu16)
+        || (cp >= 0x2E80u16 && cp <= 0x30FFu16)
+        || (cp >= 0x3100u16 && cp <= 0x31BFu16)
+        || (cp >= 0x31F0u16 && cp <= 0x4DBFu16)
+        || (cp >= 0x4E00u16 && cp <= 0x9FFFu16)
+        || (cp >= 0xA960u16 && cp <= 0xA97Fu16)
+        || (cp >= 0xAC00u16 && cp <= 0xD7FFu16)
+        || (cp >= 0xF900u16 && cp <= 0xFAFFu16)
+        || (cp >= 0xFE10u16 && cp <= 0xFE1Fu16)
+        || (cp >= 0xFE30u16 && cp <= 0xFE4Fu16)
+        || (cp >= 0xFF00u16 && cp <= 0xFF60u16)
+        || (cp >= 0xFFE0u16 && cp <= 0xFFE6u16)
+    {
+        return false
+    }
+    (cp >= 0x0021u16 && cp <= 0x007Eu16)
+        || (cp >= 0x00A1u16 && cp <= 0x05FFu16)
+        || (cp >= 0xFF61u16 && cp <= 0xFFDFu16)
+}
+
+priv fn collect_gsub_vertical_glyphs(bytes: [u8], face_off: u64, num_glyphs: u32) -> Vec<u32> {
+    // "GSUB"
+    let .Some((base, len)) = find_sfnt_table_range(bytes, face_off, 71u8, 83u8, 85u8, 66u8) else {
+        return []
+    }
+    let .Some(feat_u16) = sub_be_u16(bytes, base, len, 6u64) else { return [] }
+    let .Some(lookup_u16) = sub_be_u16(bytes, base, len, 8u64) else { return [] }
+    let feat_off = feat_u16.to_u64()
+    let lookup_off = lookup_u16.to_u64()
+    let .Some(fc_u16) = sub_be_u16(bytes, base, len, feat_off) else { return [] }
+    let feat_count = fc_u16.to_u64()
+    let lookup_indices = Vec.new<u64>()
+    for i in 0u64..feat_count {
+        let rec = feat_off + 2u64 + i * 6u64
+        if rec + 6u64 > len { break }
+        let a0 = bytes[base + rec]
+        let a1 = bytes[base + rec + 1u64]
+        let a2 = bytes[base + rec + 2u64]
+        let a3 = bytes[base + rec + 3u64]
+        // "vert" (118, 101, 114, 116) or "vrt2" (118, 114, 116, 50)
+        let is_vert = a0 == 118u8 && a1 == 101u8 && a2 == 114u8 && a3 == 116u8
+        let is_vrt2 = a0 == 118u8 && a1 == 114u8 && a2 == 116u8 && a3 == 50u8
+        if !is_vert && !is_vrt2 { continue }
+        let .Some(rel) = sub_be_u16(bytes, base, len, rec + 4u64) else { continue }
+        let ft = feat_off + rel.to_u64()
+        let .Some(lc_u16) = sub_be_u16(bytes, base, len, ft + 2u64) else { continue }
+        let lcount = lc_u16.to_u64()
+        for j in 0u64..lcount {
+            if sub_be_u16(bytes, base, len, ft + 4u64 + j * 2u64) is .Some(li) {
+                lookup_indices.push(li.to_u64())
+            }
+        }
+    }
+    if lookup_indices.is_empty() { return [] }
+    let .Some(tl_u16) = sub_be_u16(bytes, base, len, lookup_off) else { return [] }
+    let total_lookups = tl_u16.to_u64()
+    let upright = Vec.new<u32>()
+    for idx in 0u64..lookup_indices.len() {
+        let li = lookup_indices[idx]
+        if li >= total_lookups { continue }
+        let .Some(lrel) = sub_be_u16(bytes, base, len, lookup_off + 2u64 + li * 2u64) else { continue }
+        let lpos = lookup_off + lrel.to_u64()
+        let .Some(ltype) = sub_be_u16(bytes, base, len, lpos) else { continue }
+        let .Some(sc_u16) = sub_be_u16(bytes, base, len, lpos + 4u64) else { continue }
+        if ltype != 1u16 { continue }
+        let scount = sc_u16.to_u64()
+        for s in 0u64..scount {
+            let .Some(srel) = sub_be_u16(bytes, base, len, lpos + 6u64 + s * 2u64) else { continue }
+            let spos = lpos + srel.to_u64()
+            let .Some(cov_rel) = sub_be_u16(bytes, base, len, spos + 2u64) else { continue }
+            let cpos = spos + cov_rel.to_u64()
+            let .Some(cfmt) = sub_be_u16(bytes, base, len, cpos) else { continue }
+            if cfmt == 1u16 {
+                let cnt = (sub_be_u16(bytes, base, len, cpos + 2u64) ?? 0u16).to_u64()
+                for k in 0u64..cnt {
+                    if sub_be_u16(bytes, base, len, cpos + 4u64 + k * 2u64) is .Some(g) {
+                        let gid = g.to_u32()
+                        if gid < num_glyphs { upright.push(gid) }
+                    }
+                }
+            } else if cfmt == 2u16 {
+                let rcnt = (sub_be_u16(bytes, base, len, cpos + 2u64) ?? 0u16).to_u64()
+                for r in 0u64..rcnt {
+                    let rp = cpos + 4u64 + r * 6u64
+                    if sub_be_u16(bytes, base, len, rp) is .Some(lo) {
+                        if sub_be_u16(bytes, base, len, rp + 2u64) is .Some(hi) {
+                            let g = lo.to_u32()
+                            let hi_u = hi.to_u32()
+                            while g <= hi_u {
+                                if g < num_glyphs { upright.push(g) }
+                                g += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move upright
+}
